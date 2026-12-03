@@ -41,10 +41,10 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .llm import Message, TokenUsage, ToolCall
-from .request import CallConfig, RequestContext, RequestHeader
-from .session import ReplaceOp, SessionEvent
-from .turn import TurnEnd
+from ..llm.base import Message, TokenUsage, ToolCall
+from ..request import CallConfig, RequestContext, RequestHeader
+from .events import ReplaceOp, SessionEvent
+from ..turn import TurnEnd
 
 # 类型标签的键名。payload 的键都是 snake_case 语义名，不会撞上。
 TAG = "$t"

@@ -26,9 +26,9 @@ from datetime import datetime, timezone
 from agent.compaction import CompactionConfig, Compactor
 from agent.core import Agent
 from agent.llm import LLMResponse, Message
-from agent.llm_openai import LLMError, OpenAIConfig, OpenAICompatibleLLM, load_env_file
-from agent.persistence import SessionStore
-from agent.token_meter import TokenMeter
+from agent.llm.openai_compat import LLMError, OpenAIConfig, OpenAICompatibleLLM, load_env_file
+from agent.session.persistence import SessionStore
+from agent.context.meter import TokenMeter
 from agent.tools import ToolDefinition, ToolRegistry
 
 # 会话日志根目录。放工作区下，方便直接用编辑器打开看。

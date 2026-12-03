@@ -35,9 +35,9 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
-from .llm import Message, TokenUsage
-from .request import RequestHeader
-from .session import Session
+from ..llm.base import Message, TokenUsage
+from ..request import RequestHeader
+from ..session.events import Session
 
 # ---- 与 Harness estimate.ts 完全一致的常量 ----
 CHARS_PER_TOKEN = 4      # 固定文本密度：4 字符 ≈ 1 token
@@ -246,7 +246,7 @@ class TokenMeter:
 
 def _headers_equal(a: Optional[RequestHeader], b: Optional[RequestHeader]) -> bool:
     """None 只与 None 相等；否则逐字段比较（复用 request.header_equals）。"""
-    from .request import header_equals
+    from ..request import header_equals
 
     if a is None or b is None:
         return a is b

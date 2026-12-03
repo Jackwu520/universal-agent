@@ -49,9 +49,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
-from .llm import Message
-from .session import Session, SessionEvent
-from .token_meter import TokenMeasurement, TokenMeter, estimate_message
+from .llm.base import Message
+from .session.events import Session, SessionEvent
+from .context.meter import TokenMeasurement, TokenMeter, estimate_message
 
 # ---------------------------------------------------------------------------
 # 1. 配置与预算解析（对应 compaction-basic/src/config.ts）

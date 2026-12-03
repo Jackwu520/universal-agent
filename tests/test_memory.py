@@ -23,7 +23,7 @@ from agent import (
     resolve_scopes,
     select_compactable_range,
 )
-from agent.token_meter import TokenMeter
+from agent.context.meter import TokenMeter
 
 
 def src(name: str, tier: MemoryTier = MemoryTier.FACT, scope: str = "workspace:default") -> MemorySource:

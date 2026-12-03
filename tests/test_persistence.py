@@ -16,10 +16,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent.codec import CodecError, UnsupportedEventError, dumps_event, loads_event
+from agent.session.codec import CodecError, UnsupportedEventError, dumps_event, loads_event
 from agent.core import Agent
 from agent.llm import LLMResponse, MockLLM, TokenUsage, ToolCall
-from agent.persistence import (
+from agent.session.persistence import (
     SessionCorruptionError,
     SessionExistsError,
     SessionLockedError,
@@ -317,7 +317,7 @@ class TestStore(_TempStoreCase):
         s.append_user("ok")
         size_before = self.path("fail").stat().st_size
 
-        with mock.patch("agent.persistence.os.fsync", side_effect=OSError("disk full")):
+        with mock.patch("agent.session.persistence.os.fsync", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 s.append_user("这条不该留下")
 

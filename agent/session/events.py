@@ -42,9 +42,9 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
-from .llm import LLMResponse, Message, ToolCall, TokenUsage
-from .request import RequestContext, RequestHeader, fold_request_header
-from .turn import TurnEnd, TurnUsage, accumulate_turn_usage
+from ..llm.base import LLMResponse, Message, ToolCall, TokenUsage
+from ..request import RequestContext, RequestHeader, fold_request_header
+from ..turn import TurnEnd, TurnUsage, accumulate_turn_usage
 
 # 记忆事件的取代键：同 key 的这类事件，投影时只保留最后一条。
 MEMORY_SUPERSEDE_KEY = "memory"

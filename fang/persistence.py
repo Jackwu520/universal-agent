@@ -130,7 +130,24 @@ class _FileLock:
         self._fd = fd
 
     def release(self)->None:
-        
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            # 释放失败不该掩盖真正的错误；进程退出时内核也会收回。
+            pass
+        finally:
+            os.close(fd)
 
 
 

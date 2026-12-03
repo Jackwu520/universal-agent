@@ -49,7 +49,7 @@ from typing import Iterator, Optional
 
 from .codec import CodecError, UnsupportedEventError, dumps_event, loads_event
 from .repair import RepairReport, apply_interrupted_closers
-from .session import Session, SessionEvent
+from .events import Session, SessionEvent
 
 FORMAT_VERSION = 1
 HEADER_KIND = "session/header"

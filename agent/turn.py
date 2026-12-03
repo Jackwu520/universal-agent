@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Optional
 
-from .llm import TokenUsage
+from .llm.base import TokenUsage
 
 
 class TurnEndKind(str, Enum):

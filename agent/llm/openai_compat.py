@@ -45,8 +45,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from .llm import LLMResponse, Message, TokenUsage, ToolCall
-from .request import CallConfig
+from .base import LLMResponse, Message, TokenUsage, ToolCall
+from ..request import CallConfig
 
 # transport 的契约：给 URL/头/请求体/超时，返回 (HTTP 状态码, 响应体字节)。
 # 返回状态码而不是抛异常，是为了让"重试策略"和"HTTP 细节"解耦：

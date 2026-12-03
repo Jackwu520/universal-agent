@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .llm import Message
+from ..llm.base import Message
 
 
 @dataclass

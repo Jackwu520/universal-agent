@@ -11,7 +11,7 @@ import unittest
 
 from agent.core import Agent
 from agent.llm import MockLLM, ToolCall
-from agent.tool_pipeline import (
+from agent.tools.pipeline import (
     APPROVAL_CANCELLED,
     APPROVAL_REJECTED,
     AutoApprove,

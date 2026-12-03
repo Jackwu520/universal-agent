@@ -39,9 +39,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .llm import ToolCall
-from .session import Session, SessionEvent
-from .turn import TurnEnd, TurnEndKind
+from ..llm.base import ToolCall
+from .events import Session, SessionEvent
+from ..turn import TurnEnd, TurnEndKind
 
 # 崩溃恢复用的两个错误码。对应 Harness 的 TOOL_OUTCOME_UNKNOWN / TOOL_NOT_STARTED。
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"

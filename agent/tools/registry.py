@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from .llm import ToolCall
+from ..llm.base import ToolCall
 
 
 @dataclass

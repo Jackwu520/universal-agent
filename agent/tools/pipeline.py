@@ -38,8 +38,8 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol, Sequence
 
-from .llm import ToolCall
-from .tools import ToolDefinition, ToolExecutor, ToolRegistry, ToolResult
+from ..llm.base import ToolCall
+from .registry import ToolDefinition, ToolExecutor, ToolRegistry, ToolResult
 from .waterfall import run_waterfall
 
 DEFAULT_MAX_PARALLEL = 10

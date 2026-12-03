@@ -22,7 +22,7 @@ from agent import (
     select_compactable_range,
     simple_summarizer,
 )
-from agent.token_meter import TokenMeter
+from agent.context.meter import TokenMeter
 
 
 def make_call(call_id: str = "call_1", name: str = "get_weather") -> ToolCall:

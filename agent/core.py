@@ -26,19 +26,19 @@ import hashlib
 from dataclasses import dataclass, field
 
 from .compaction import CompactionConfig, CompactionResult, Compactor
-from .context import ContextBuilder
-from .llm import LLM
+from .context.builder import ContextBuilder
+from .llm.base import LLM
 from .memory import MemoryManager
-from .tool_pipeline import ToolPipeline
+from .tools.pipeline import ToolPipeline
 from .request import (
     CallConfig,
     RequestContext,
     canonical_header,
     header_equals,
 )
-from .session import Session
-from .token_meter import TokenMeter, TokenMeasurement
-from .tools import ToolRegistry
+from .session.events import Session
+from .context.meter import TokenMeter, TokenMeasurement
+from .tools.registry import ToolRegistry
 from .turn import (
     TurnEnd,
     TurnEndKind,

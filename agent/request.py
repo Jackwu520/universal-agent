@@ -35,7 +35,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
 
-from .llm import Message, ToolCall
+from .llm.base import Message, ToolCall
 
 
 @dataclass(frozen=True)

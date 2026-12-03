@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from agent.waterfall import run_waterfall
+from agent.tools.waterfall import run_waterfall
 
 
 class TestWaterfall(unittest.TestCase):

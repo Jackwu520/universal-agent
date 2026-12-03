@@ -13,7 +13,7 @@ import unittest
 from agent.compaction import CompactionConfig
 from agent.core import Agent
 from agent.llm import Message, TokenUsage, ToolCall
-from agent.llm_openai import (
+from agent.llm.openai_compat import (
     LLMError,
     OpenAIConfig,
     OpenAICompatibleLLM,
