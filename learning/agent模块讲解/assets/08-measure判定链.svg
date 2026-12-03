@@ -1,0 +1,51 @@
+<svg viewBox="0 0 680 500" width="100%" role="img" xmlns="http://www.w3.org/2000/svg">
+  <title>TokenMeter.measure() 判定链</title>
+  <desc>锚点可用性与账单可信性两级判定，最终计算有符号增量与总压力。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+    .th { font-size: 14px; font-weight: 500; }
+    .ts { font-size: 12px; }
+  </style>
+  <text class="th" x="40" y="36" fill="#0C447C">TokenMeter.measure() 判定链：先验锚点资格，再验账单资格</text>
+  <rect x="280" y="50" width="120" height="34" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+  <text class="th" x="340" y="67" text-anchor="middle" dominant-baseline="central" fill="#0C447C">measure(session)</text>
+  <path d="M340 84 L340 104" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="245" y="104" width="190" height="46" rx="8" fill="#F1EFE8" stroke="#888780" stroke-width="0.5"/>
+  <text class="ts" x="340" y="120" text-anchor="middle" dominant-baseline="central" fill="#444441">_sync() 增量折叠日志</text>
+  <text class="ts" x="340" y="138" text-anchor="middle" dominant-baseline="central" fill="#444441">surface_tokens = 所有节点价之和</text>
+  <path d="M340 150 L340 170" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="230" y="170" width="220" height="44" rx="8" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/>
+  <text class="th" x="340" y="192" text-anchor="middle" dominant-baseline="central" fill="#633806">锚点存在 且 header 相同？</text>
+  <path d="M230 192 L130 192 L130 240" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text class="ts" x="180" y="184" text-anchor="middle" fill="#791F1F">否</text>
+  <rect x="40" y="240" width="180" height="64" rx="8" fill="#F1EFE8" stroke="#888780" stroke-width="0.5"/>
+  <text class="ts" x="130" y="256" text-anchor="middle" dominant-baseline="central" fill="#444441">无可信锚点（estimated）</text>
+  <text class="ts" x="130" y="272" text-anchor="middle" dominant-baseline="central" fill="#444441">baseline = tools + surface</text>
+  <text class="ts" x="130" y="288" text-anchor="middle" dominant-baseline="central" fill="#444441">delta = 0，total = baseline</text>
+  <path d="M340 214 L340 246" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text class="ts" x="352" y="232" fill="#3B6D11">是</text>
+  <rect x="230" y="246" width="220" height="44" rx="8" fill="#FAEEDA" stroke="#854F0B" stroke-width="0.5"/>
+  <text class="th" x="340" y="268" text-anchor="middle" dominant-baseline="central" fill="#633806">usage.total ≥ estimated_anchor ?</text>
+  <path d="M290 290 L290 306 L215 306 L215 324" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text class="ts" x="278" y="302" fill="#3B6D11">是</text>
+  <rect x="100" y="324" width="230" height="44" rx="8" fill="#EAF3DE" stroke="#3B6D11" stroke-width="0.5"/>
+  <text class="ts" x="215" y="340" text-anchor="middle" dominant-baseline="central" fill="#27500A">是 → 用真实账单当锚点</text>
+  <text class="ts" x="215" y="356" text-anchor="middle" dominant-baseline="central" fill="#27500A">baseline = usage.total()</text>
+  <path d="M390 290 L390 306 L465 306 L465 324" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text class="ts" x="398" y="302" fill="#791F1F">否</text>
+  <rect x="350" y="324" width="230" height="44" rx="8" fill="#FCEBEB" stroke="#A32D2D" stroke-width="0.5"/>
+  <text class="ts" x="465" y="340" text-anchor="middle" dominant-baseline="central" fill="#791F1F">否 → 退回启发式锚点</text>
+  <text class="ts" x="465" y="356" text-anchor="middle" dominant-baseline="central" fill="#791F1F">baseline = estimated_anchor</text>
+  <path d="M215 368 L300 394" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M465 368 L380 394" fill="none" stroke="#5F5E5A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <rect x="190" y="394" width="300" height="56" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="0.5"/>
+  <text class="ts" x="340" y="412" text-anchor="middle" dominant-baseline="central" fill="#0C447C">delta = surface_tokens − anchor_surface（有符号）</text>
+  <text class="ts" x="340" y="430" text-anchor="middle" dominant-baseline="central" fill="#0C447C">total = max(0, baseline + delta)</text>
+  <text class="ts" x="40" y="474" fill="#5F5E5A">estimated_anchor = tools + anchor_surface：启发式对「那次请求」的估价。</text>
+  <text class="ts" x="40" y="492" fill="#5F5E5A">两条信任规则的本质：锚点与增量必须同一把尺子量、事实不跨信封（envelope）比较。</text>
+</svg>

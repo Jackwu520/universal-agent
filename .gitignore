@@ -1,0 +1,28 @@
+# 密钥与本地探测产物，不提交
+.env
+models.json
+probe.json
+probe_tmp.json
+resp1.json
+r.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# IDE
+.idea/
+
+# 工作区临时目录
+.workbuddy/
+
+# 会话日志（运行时产物）
+runs/
+
+# 参考仓库与压缩包（只读资料，不入库）
+_reference/
+deepseek-harness-master/
+home-generative-agent-main/
+mqtt-master/
+*.zip
