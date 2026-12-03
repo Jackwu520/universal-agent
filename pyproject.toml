@@ -27,8 +27,9 @@ dev = [
     "mypy>=1.10",
 ]
 
-[project.scripts]
-ua = "universal_agent.product.cli.main:app"
+# CLI 入口在 Phase 7 出现后再注册，现在注册会得到一个 import 就崩的假脚本。
+# [project.scripts]
+# ua = "universal_agent.product.cli.main:app"
 
 [project.entry-points."universal_agent.plugins"]
 # 插件通过 entry-point 静态装配；热插拔刻意不做，见 ARCHITECTURE.md §9.4
@@ -39,6 +40,7 @@ packages = ["src/universal_agent"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "-q"
 markers = [
     "live: 需要真实 LLM 凭据的用例，默认不跑（pytest -m live）",
@@ -52,7 +54,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
-ignore = ["E501"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003"]  # 本项目注释与文档用中文，全角标点不是错误
 
 [tool.mypy]
 python_version = "3.11"
