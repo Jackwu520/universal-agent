@@ -84,8 +84,10 @@ def tool_summary(
                 return f"{label} 未完成（{reason}）"
             return label + (f"（{steps} 步）" if steps is not None else "")
         case _:
+            # 不带工具名：调用方（CLI 的 `✓ name summary`、导出的同名格式）左边已经写了名字。
+            # 这里再拼一遍会得到 "mock_observe mock_observe 已读取..."。
             head = _first_line(content)
-            return f"{name} {_clip(head, _CLIP)}".strip() if head else name
+            return _clip(head, _CLIP) if head else name
 
 
 def failure_reason(content: str) -> str:

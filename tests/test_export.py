@@ -99,8 +99,12 @@ def test_grep_and_glob_show_counts() -> None:
 
 
 def test_unknown_tool_falls_back_to_first_line() -> None:
+    # 摘要不带工具名：调用方左边已经写了名字（`✓ custom_tool <摘要>`）。
+    # 带名字会渲染成 "custom_tool custom_tool 第一行内容"。
     summary = tool_summary("custom_tool", {}, None, "\n第一行内容\n第二行")
-    assert summary == "custom_tool 第一行内容"
+    assert summary == "第一行内容"
+    # 没有内容时退回工具名，调用方据此判断"没有可展示的摘要"。
+    assert tool_summary("custom_tool", {}, None, "") == "custom_tool"
 
 
 def test_failure_reason_skips_blank_lines_and_clips() -> None:

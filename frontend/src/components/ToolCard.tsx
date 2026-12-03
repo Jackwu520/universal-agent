@@ -22,7 +22,12 @@ export function ToolCard({ item }: { item: ToolItem }) {
   }, [item.status])
 
   const summary =
-    item.status === 'error' ? failureReason(item.content) : toolSummary(item.name, item.args, item.value)
+    item.status === 'error'
+      ? failureReason(item.content)
+      : toolSummary(item.name, item.args, item.value, item.content)
+  // 兜底分支会返回"工具名 + 首行"，若首行恰好是工具名（或没有结果），
+  // 右边就会重复左边一遍。宁可不显示，也别显示 "mock_observe mock_observe"。
+  const showSummary = summary.length > 0 && summary !== item.name
 
   const hasArgs = Object.keys(item.args).length > 0
   const hasResult = item.content.trim().length > 0
@@ -32,7 +37,7 @@ export function ToolCard({ item }: { item: ToolItem }) {
       <button className="tool__head" onClick={() => setOpen((prev) => !prev)} type="button">
         <span className="tool__icon">{ICON[item.status]}</span>
         <span className="tool__name">{item.name}</span>
-        <span className="tool__summary">{summary}</span>
+        {showSummary && <span className="tool__summary">{summary}</span>}
         <span className="tool__meta">
           {item.status === 'running' ? '运行中' : `${item.durationMs} ms`}
         </span>
