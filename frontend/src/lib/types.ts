@@ -92,6 +92,15 @@ export interface SessionDetail {
   meta: SessionMeta
   events: SessionEvent[]
   metrics: Metrics
+  /** 当前计划（最后一条 `todo/update` 的快照）。旧会话没有该字段时为 undefined。 */
+  todos?: Todo[]
+}
+
+export type TodoStatus = 'pending' | 'in_progress' | 'completed'
+
+export interface Todo {
+  content: string
+  status: TodoStatus
 }
 
 export interface ToolInfo {

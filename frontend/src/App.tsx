@@ -5,9 +5,11 @@ import { Composer } from './components/Composer'
 import { AssistantMessage, UserMessage } from './components/Message'
 import { Panel } from './components/Panel'
 import { Sidebar } from './components/Sidebar'
+import { TodoBar } from './components/TodoBar'
 import { ToolCard } from './components/ToolCard'
 import { api, streamTurn } from './lib/api'
 import { chatReducer, emptyChat } from './lib/chat'
+import { todosFromFrame } from './lib/todo'
 import type {
   ApprovalRequest,
   Metrics,
@@ -15,6 +17,7 @@ import type {
   SessionEvent,
   SessionMeta,
   StreamFrame,
+  Todo,
 } from './lib/types'
 
 type Theme = 'light' | 'dark'
@@ -24,6 +27,7 @@ export default function App() {
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [chat, dispatch] = useReducer(chatReducer, emptyChat)
   const [metrics, setMetrics] = useState<Metrics | null>(null)
+  const [todos, setTodos] = useState<Todo[]>([])
   const [streaming, setStreaming] = useState(false)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -70,6 +74,9 @@ export default function App() {
       const detail = await api.getSession(id)
       dispatch({ type: 'hydrate', events: detail.events })
       setMetrics(detail.metrics)
+      // 计划是会话状态而不是"上一轮输出的残影"：切回来必须看到同一份，
+      // 否则用户会以为模型把计划忘了。
+      setTodos(detail.todos ?? [])
       stickToBottom.current = true
       // 档位是会话自己的属性：回到昨天那个"全自动"的会话，不该悄悄按今天的默认值跑。
       const recorded = lastPermission(detail.events)
@@ -107,7 +114,13 @@ export default function App() {
       abortRef.current = controller
       try {
         await streamTurn(currentId, text, {
-          onFrame: (frame: StreamFrame) => dispatch({ type: 'frame', frame }),
+          onFrame: (frame: StreamFrame) => {
+            dispatch({ type: 'frame', frame })
+            // 计划不等整个 turn 结束才显示：模型写完计划的那一步就该出现在屏幕上，
+            // 否则"它现在在做什么"要等到回复完成才知道。
+            const next = todosFromFrame(frame)
+            if (next) setTodos(next)
+          },
           permission,
           signal: controller.signal,
         })
@@ -218,6 +231,7 @@ export default function App() {
           setCurrentId(null)
           dispatch({ type: 'reset' })
           setMetrics(null)
+          setTodos([])
         }
         await refreshSessions()
       } catch (err) {
@@ -296,6 +310,8 @@ export default function App() {
             {error}
           </div>
         )}
+
+        <TodoBar todos={todos} />
 
         <div className="chat" ref={chatRef} onScroll={onScroll}>
           <div className="chat__inner">

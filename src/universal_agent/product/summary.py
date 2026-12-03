@@ -65,6 +65,16 @@ def tool_summary(
         case "memory_search":
             count = _int(val.get("count"))
             return "检索长期记忆" + (f"（{count} 条）" if count is not None else "")
+        case "todo_write":
+            todos = val.get("todos")
+            if not isinstance(todos, list):
+                return "更新计划"
+            if not todos:
+                return "清空计划"
+            done = sum(
+                1 for item in todos if isinstance(item, dict) and item.get("status") == "completed"
+            )
+            return f"更新计划（{done}/{len(todos)} 项完成）"
         case _:
             head = _first_line(content)
             return f"{name} {_clip(head, _CLIP)}".strip() if head else name

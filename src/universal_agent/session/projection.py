@@ -61,6 +61,7 @@ def default_registry() -> ProjectionRegistry:
     registry.register("usage", _usage)
     registry.register("model", _model)
     registry.register("preview", _preview)
+    registry.register("todos", latest_todos)
     return registry
 
 
@@ -139,3 +140,20 @@ def _preview(events: Sequence[SessionEvent]) -> str | None:
         if text:
             preview = text[:80]
     return preview
+
+
+def latest_todos(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
+    """当前计划 = 最后一条 `todo/update` 的列表。
+
+    取最后一条而不是合并：每次写入都是全量快照，合并反而会把已删除的项粘回来。
+    空列表既表示"没有计划"也表示"计划被清空"，两者对调用方是同一件事——
+    都是从零开始，不需要区分。
+    """
+    todos: list[dict[str, Any]] = []
+    for event in events:
+        if event.type is not SessionEventType.TODO_UPDATE:
+            continue
+        raw = event.data.get("todos")
+        if isinstance(raw, list):
+            todos = [item for item in raw if isinstance(item, dict)]
+    return todos

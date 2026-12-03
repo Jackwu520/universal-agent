@@ -29,6 +29,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, TypeAdapter, field_validator
 
 from universal_agent.kernel.errors import ErrorCode, SessionError
+from universal_agent.kernel.todo import TodoItem
 from universal_agent.llm.types import JsonValue, Message, StrictModel
 
 # —— 事件类型（闭集） ——
@@ -47,6 +48,7 @@ class SessionEventType(StrEnum):
     LLM_RETRY = "llm/retry"
     APPROVAL_ASKED = "approval/asked"
     APPROVAL_DECIDED = "approval/decided"
+    TODO_UPDATE = "todo/update"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
     USER_MESSAGE = "user/message"
@@ -237,6 +239,18 @@ class LlmRetryData(StrictModel):
     delay: float
     code: str
     message: str
+    turn: int
+    step: int
+
+
+class TodoUpdateData(StrictModel):
+    """一次计划的全量快照，不是增量。
+
+    全量是刻意的：重放时只需取最后一条，前端不需要实现状态机，也不需要处理
+    "先删后加"的中间态。代价是每次多写几十字节——换掉一整类"本地状态与日志不一致"的 bug。
+    """
+
+    todos: list[TodoItem]
     turn: int
     step: int
 

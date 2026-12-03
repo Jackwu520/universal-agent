@@ -44,6 +44,7 @@ from universal_agent.runtime.events import (
     EVENT_TURN_END,
     EVENT_TURN_START,
 )
+from universal_agent.session.projection import latest_todos
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -193,6 +194,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
             "metrics": metrics.model_dump(mode="json"),
+            # 计划单独给一份：让前端不必为了显示"做到第几步"而解析整条事件流。
+            # 事件流里仍然有 `todo/update`，这份是投影，不是第二份事实。
+            "todos": latest_todos(log.events),
         }
 
     @api.post("/sessions/{session_id}/messages")

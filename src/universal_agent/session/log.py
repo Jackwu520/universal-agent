@@ -18,6 +18,7 @@ from typing import Any
 
 from universal_agent.kernel.clock import Clock
 from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.todo import TodoItem
 from universal_agent.llm.types import (
     AssistantMessage,
     JsonValue,
@@ -38,6 +39,7 @@ from universal_agent.session.events import (
     StepEndData,
     StepStartData,
     SurfaceOp,
+    TodoUpdateData,
     ToolCallData,
     ToolResultData,
     ToolStartData,
@@ -253,6 +255,17 @@ class SessionLog:
             tool_call_id=tool_call_id, approved=approved, note=note
         ).model_dump(exclude_none=True)
         return self.append(SessionEventType.APPROVAL_DECIDED, payload)
+
+    def todo_update(
+        self, todos: Sequence[TodoItem], *, turn: int, step: int
+    ) -> SessionEvent:
+        """计划变更落盘。由 Agent 在 `todo_write` 返回后立刻调用，而不是工具内部写——
+        工具不接触 session 层（分层约束），且"什么时候落盘"属于 loop 的决定。
+        """
+        payload = TodoUpdateData(
+            todos=list(todos), turn=turn, step=step
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.TODO_UPDATE, payload)
 
     # —— 观测 ——
 

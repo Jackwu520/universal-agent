@@ -360,6 +360,130 @@ textarea {
   font-weight: 600;
 }
 
+/* ————————————————— 计划条 ————————————————— */
+
+/* 宽度对齐消息列：`.chat__inner` 是 820 含两侧各 20 内边距，内容宽 780。
+   这里也取 820，否则计划条会比消息卡片宽出 40px，左右边缘都错开。 */
+.todo {
+  width: 100%;
+  max-width: 820px;
+  margin: 10px auto 0;
+  padding: 0 20px;
+}
+
+.todo__box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.todo__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 12px;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.todo__head:hover {
+  background: var(--bg-hover);
+}
+
+.todo__count {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.todo__now {
+  flex: 1;
+  overflow: hidden;
+  font-size: 12.5px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo__chev {
+  flex: none;
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
+.todo__track {
+  height: 3px;
+  background: var(--bg-sunken);
+}
+
+.todo__fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.todo__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 7px 12px 10px;
+  list-style: none;
+}
+
+.todo__item {
+  display: flex;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.todo__mark {
+  flex: none;
+  width: 13px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.todo__item--in_progress {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.todo__item--in_progress .todo__mark {
+  color: var(--accent);
+}
+
+.todo__item--completed .todo__mark {
+  color: var(--success);
+}
+
+.todo__item--completed .todo__text {
+  color: var(--text-faint);
+  text-decoration: line-through;
+}
+
+.todo--done .todo__fill {
+  background: var(--success);
+}
+
+.todo--done .todo__count {
+  border-color: var(--success-soft);
+  color: var(--success);
+}
+
 .chat {
   flex: 1;
   min-height: 0;

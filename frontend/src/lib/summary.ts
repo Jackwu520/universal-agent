@@ -62,6 +62,19 @@ export function toolSummary(
       const count = num(bag.count)
       return `检索长期记忆${count === null ? '' : `（${count} 条）`}`
     }
+    case 'todo_write': {
+      const items = bag.todos
+      if (!Array.isArray(items)) return '更新计划'
+      if (items.length === 0) return '清空计划'
+      const done = items.filter(
+        (item) =>
+          item !== null &&
+          typeof item === 'object' &&
+          !Array.isArray(item) &&
+          (item as Record<string, JsonValue>).status === 'completed',
+      ).length
+      return `更新计划（${done}/${items.length} 项完成）`
+    }
     default: {
       const first = str(args.path) || str(args.command) || str(args.pattern) || str(args.query)
       return first ? `${name} ${clip(first, 60)}` : name

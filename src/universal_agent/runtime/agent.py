@@ -35,6 +35,7 @@ from universal_agent.kernel.cancel import CancelCause, Cancelled, CancelToken
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.errors import AgentError, ErrorCode, as_agent_error
 from universal_agent.kernel.events import TypedEventBus
+from universal_agent.kernel.todo import TodoItem
 from universal_agent.llm.fold import fold_chunks
 from universal_agent.llm.registry import CallSpec, LlmRegistry, ModelSelection
 from universal_agent.llm.retry import RetryPolicy, RetryRecord, stream_with_retry
@@ -72,7 +73,7 @@ from universal_agent.runtime.inbox import InboxItem, InboxKind, SteeringInbox
 from universal_agent.runtime.prompt import ContextSource, PromptBuilder, PromptContext
 from universal_agent.session.events import TurnEndReason
 from universal_agent.session.log import SessionLog
-from universal_agent.tools.executor import ToolExecutor
+from universal_agent.tools.executor import ToolExecutor, ToolRun
 from universal_agent.tools.types import ToolContext
 
 
@@ -404,6 +405,7 @@ class Agent:
                 duration_ms=run.duration_ms,
                 value=run.outcome.value,
             )
+            self._persist_state_change(run, turn=turn, step=step)
             await self._bus.emit(
                 EVENT_TOOL_FINISH,
                 ToolFinished(
@@ -419,6 +421,30 @@ class Agent:
         self._log.step_end(turn, step, finish="tool_calls")
 
     # —— 组装 ——
+
+    def _persist_state_change(self, run: ToolRun, *, turn: int, step: int) -> None:
+        """有些工具的产出是**状态**而不是数据，必须单独落一条事件。
+
+        todo 清单就是这种：刷新页面、重启进程、导出对话，看到的都必须是同一份计划，
+        所以它不能只活在某一轮的内存里，也不能只藏在 `tool/result.value` 里——
+        后者要求每个读日志的人都先知道"去解析 todo_write 的输出"。独立事件把这份
+        知识收进 `SessionEventType` 一处。
+
+        放在 loop 而不是工具内部：工具不允许 import session（分层约束），
+        而且"什么时候成为事实"本来就该由 loop 决定。
+        特判工具名而不是做一个通用副作用协议：现在只有一个，等第二个出现再抽——
+        提前抽出来的协议，形状一定是错的。
+        """
+        if run.name != "todo_write" or run.outcome.is_error:
+            return
+        raw = run.outcome.value
+        if not isinstance(raw, dict):
+            return
+        todos = raw.get("todos")
+        if not isinstance(todos, list):
+            return
+        items = [TodoItem.model_validate(item) for item in todos]
+        self._log.todo_update(items, turn=turn, step=step)
 
     def _messages(self, spec: CallSpec) -> list[Message]:
         return self._context.build(self._system(spec), self._log.surface())
