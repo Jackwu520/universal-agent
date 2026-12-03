@@ -1,0 +1,106 @@
+"""统一错误族。
+
+三条规则，任何新代码都必须遵守：
+
+1. **错误码是闭集。** 新增码要同步改 `DECISIONS.md`，否则下游（UI / 恢复逻辑 / 重试策略）
+   无法穷举。这里只登记已经真实产生的码，不预先囤积。
+2. **异常必须可序列化。** `to_json()` 的结果要能直接写进 session 日志与 API 响应；
+   写不进去的错误等于丢了归因。
+3. **取消不是错误。** 取消走 `kernel.cancel.Cancelled`（BaseException 子类），
+   这样 `except Exception` 不会把它当普通失败吞掉。
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+from typing import Any
+
+
+class ErrorCode(StrEnum):
+    """错误码闭集。命名规则：`领域_具体原因`，全大写。"""
+
+    # —— 配置 ——
+    CONFIG_INVALID = "CONFIG_INVALID"
+
+    # —— LLM ——
+    LLM_HTTP_ERROR = "LLM_HTTP_ERROR"
+    LLM_TIMEOUT = "LLM_TIMEOUT"
+    LLM_RATE_LIMITED = "LLM_RATE_LIMITED"
+    LLM_AUTH = "LLM_AUTH"
+    LLM_BAD_RESPONSE = "LLM_BAD_RESPONSE"
+
+    # —— Session ——
+    SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
+    SESSION_CORRUPT = "SESSION_CORRUPT"
+    SESSION_SEQ_GAP = "SESSION_SEQ_GAP"
+
+    # —— 兜底：只用于"未预期的异常"包装，不允许主动 raise ——
+    UNKNOWN = "UNKNOWN"
+
+
+class AgentError(Exception):
+    """所有可归因错误的基类。
+
+    `retryable` 是给重试策略看的，不是给用户看的：它表示"同一请求原样重发可能成功"，
+    因此参数非法（INVALID_ARGUMENTS）永远是 False，而 429/5xx 是 True。
+    """
+
+    code: ErrorCode = ErrorCode.UNKNOWN
+    retryable: bool = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: ErrorCode | None = None,
+        retryable: bool | None = None,
+        details: dict[str, Any] | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        if code is not None:
+            self.code = code
+        if retryable is not None:
+            self.retryable = retryable
+        self.details: dict[str, Any] = details or {}
+        if cause is not None:
+            self.__cause__ = cause
+
+    def to_json(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "code": str(self.code),
+            "message": self.message,
+            "retryable": self.retryable,
+        }
+        if self.details:
+            payload["details"] = self.details
+        return payload
+
+    def __repr__(self) -> str:  # pragma: no cover - 只用于调试输出
+        return f"{type(self).__name__}(code={self.code}, message={self.message!r})"
+
+
+class ConfigError(AgentError):
+    code = ErrorCode.CONFIG_INVALID
+
+
+class LlmError(AgentError):
+    """LLM 层错误。
+
+    注意：HTTP 状态码放 `details["status"]`，不放异常属性——异常会被序列化进事件，
+    扁平属性容易在重构中改名，details 是显式契约。
+    """
+
+    code = ErrorCode.LLM_HTTP_ERROR
+
+
+class SessionError(AgentError):
+    code = ErrorCode.SESSION_CORRUPT
+
+
+def as_agent_error(exc: BaseException) -> AgentError:
+    """把任意异常包装成 AgentError，保留原始异常为 `__cause__`。"""
+    if isinstance(exc, AgentError):
+        return exc
+    return AgentError(f"{type(exc).__name__}: {exc}", cause=exc)
