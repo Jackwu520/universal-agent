@@ -78,7 +78,7 @@ HTTP API：
 | 分层不腐化 | `test_layering.py`：AST 扫反向 import，且对关键层单独守卫 |
 
 ```bash
-.venv/Scripts/python -m pytest              # 145 例，不碰网络
+.venv/Scripts/python -m pytest              # 144 例，不碰网络
 .venv/Scripts/python -m pytest -m live      # 真实模型冒烟（需 .env）
 ```
 

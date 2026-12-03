@@ -13,7 +13,7 @@
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API） |
 | 版本 | `0.1.0.dev1` |
 | 源码 | 51 个模块 / 约 6.4k 行（含注释） |
-| 测试 | **145 例全绿**（含真实子进程 / MCP 用例，1 例真实网关冒烟默认跳过） |
+| 测试 | **145 例**：默认跑 144，1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 |
 | 阻塞项 | 无 |
 | 下一步 | P10 摘要压缩（需真实长会话样本）或 P19 Subagent/Fork |
@@ -48,7 +48,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest              # 145 例
+测试     .venv/Scripts/python.exe -m pytest              # 144 例（+1 live）
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
          .venv/Scripts/python.exe -m mypy src/universal_agent

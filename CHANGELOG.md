@@ -37,7 +37,7 @@ Phase 4–16：从"能连模型"到"能对话、能干活、能被拦住"。
 ### Verified
 - 真实网关：`ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step / 2 次工具 / 文件真实落盘；
   `ua run "..." -s <id>` 续聊正确复用上下文。
-- 145 例测试、ruff 0、mypy --strict 0。
+- 145 例测试（144 默认运行 + 1 例真实网关）、ruff 0、mypy --strict 0。
 
 ## [0.1.0.dev0] - 2026-12-03
 
