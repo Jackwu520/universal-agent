@@ -70,6 +70,19 @@ def test_shell_shows_command_and_exit_code() -> None:
     assert tool_summary("shell", args, {"exit_code": 0}) == "执行 python x.py（exit=0）"
 
 
+def test_todo_and_task_summaries() -> None:
+    """这两个工具没有 path/command 参数，走 default 分支会显示成「todo_write todo_write」。"""
+    todos = [{"content": "a", "status": "completed"}, {"content": "b", "status": "pending"}]
+    assert tool_summary("todo_write", {}, {"todos": todos}) == "更新计划（1/2 项完成）"
+    assert tool_summary("todo_write", {}, {"todos": []}) == "清空计划"
+
+    args = {"description": "统计模块数"}
+    value = {"session_id": "s_1", "reason": "completed", "steps": 3}
+    assert tool_summary("task", args, value) == "子代理「统计模块数」（3 步）"
+    failed = {"session_id": "s_1", "reason": "blocked", "steps": 24}
+    assert "未完成" in tool_summary("task", args, failed)
+
+
 def test_shell_clips_long_command() -> None:
     summary = tool_summary("shell", {"command": "x" * 200}, {"exit_code": 0})
     assert "…" in summary

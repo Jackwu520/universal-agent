@@ -9,14 +9,14 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 0–18 + P10 压缩完成**（P19 Subagent/Fork、P21 生产加固未开始） |
+| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理完成**（Fork、P21 生产加固未开始） |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 62 个 Python 模块 / 约 8.3k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
-| 测试 | **186 例**：默认跑 185，1 例真实网关冒烟需 `-m live` |
+| 源码 | 63 个 Python 模块 / 约 8.6k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
+| 测试 | **191 例**：默认跑 190，1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | P19 Subagent/Fork |
+| 下一步 | 工具大输出落文件（spill）／P21 生产加固 |
 
 ---
 
@@ -39,6 +39,7 @@
 | 17 Web UI | `frontend/` + `product/{export,summary}.py` | 流式消息流、工具卡、审批弹窗、文件面板、双主题；SSE 帧补 `type` 标签 |
 | 18 计划 | `tools/builtin/todo.py` + `kernel/todo.py` + `todo/update` | 全量快照事件、READ 级、loop 落盘、计划条（进度 + 当前项） |
 | P10 压缩 | `runtime/compact.py` + `session/surface.py` | 摘要取代区间、代替者落在起点、失败即放弃、收益不足冷却、`agent/compacted` 注记 |
+| P19 子代理 | `tools/builtin/task.py` + `Runtime._make_spawner` | 独立子会话（`parent_session`）、服务注入代替深度计数、审批转发到父会话、取消前收尾 |
 
 **真实网关验证**（不是 mock）：
 `ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
@@ -51,7 +52,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest              # 185 例（+1 live）
+测试     .venv/Scripts/python.exe -m pytest              # 190 例（+1 live）
 前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
@@ -96,8 +97,8 @@ frontend/          React 19 + Vite + TS
 
 ## 下一步（按价值排序）
 
-1. **P19 Subagent/Fork**：`session/end-seed` + 子 Agent 取消级联；入口是一个 `task` 工具。
-2. **大输出落文件**：工具结果目前中段截断（真丢内容），应改成"写临时文件 + 回一句指针"。
+1. **大输出落文件**：工具结果目前中段截断（真丢内容），应改成"写临时文件 + 回一句指针"。
+2. **会话检索**：会话一多，侧栏只能靠标题找；需要按内容/工具名/文件路径检索（向量或关键词）。
 3. **P21 生产加固**：容器化执行后端（当前 `LocalExecution` **不是安全边界**，T-01）、
    鉴权与配额（T-14）、`uvicorn` 部署示例。
 

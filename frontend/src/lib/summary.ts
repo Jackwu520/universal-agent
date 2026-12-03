@@ -75,6 +75,14 @@ export function toolSummary(
       ).length
       return `更新计划（${done}/${items.length} 项完成）`
     }
+    case 'task': {
+      const title = str(args.description)
+      const label = title ? `子代理「${clip(title, 24)}」` : '子代理'
+      const reason = str(bag.reason)
+      if (reason && reason !== 'completed') return `${label} 未完成（${reason}）`
+      const steps = num(bag.steps)
+      return label + (steps === null ? '' : `（${steps} 步）`)
+    }
     default: {
       const first = str(args.path) || str(args.command) || str(args.pattern) || str(args.query)
       return first ? `${name} ${clip(first, 60)}` : name

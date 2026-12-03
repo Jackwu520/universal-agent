@@ -75,6 +75,14 @@ def tool_summary(
                 1 for item in todos if isinstance(item, dict) and item.get("status") == "completed"
             )
             return f"更新计划（{done}/{len(todos)} 项完成）"
+        case "task":
+            title = _text(args.get("description"))
+            steps = _int(val.get("steps"))
+            reason = _text(val.get("reason"))
+            label = f"子代理「{_clip(title, 24)}」" if title else "子代理"
+            if reason and reason != "completed":
+                return f"{label} 未完成（{reason}）"
+            return label + (f"（{steps} 步）" if steps is not None else "")
         case _:
             head = _first_line(content)
             return f"{name} {_clip(head, _CLIP)}".strip() if head else name
