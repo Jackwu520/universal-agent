@@ -26,3 +26,11 @@ deepseek-harness-master/
 home-generative-agent-main/
 mqtt-master/
 *.zip
+
+# 归档的旧实现（只读资料）
+_archive/
+
+# Python 构建产物
+dist/
+build/
+*.egg-info/
