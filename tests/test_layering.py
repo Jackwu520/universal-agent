@@ -12,11 +12,62 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src" / "universal_agent"
 
 # 每层允许依赖的层（含自身）。没列出的层默认只能依赖 kernel。
+#
+# 方向：kernel ← llm ← session ← runtime ← product
+#       kernel ← policy ← tools ← extensions
+#       kernel ← execution ← tools
+# 反向依赖一律禁止：session 不能知道 runtime 的存在，tools 不能 import runtime。
+_LOWER = {"kernel"}
+ALL_LAYERS = {
+    "kernel",
+    "llm",
+    "session",
+    "policy",
+    "execution",
+    "tools",
+    "extensions",
+    "memory",
+    "observability",
+    "runtime",
+    "product",
+}
+
 ALLOWED: dict[str, set[str]] = {
     "kernel": {"kernel"},
     "llm": {"kernel", "llm"},
     "session": {"kernel", "llm", "session"},
+    "policy": {"kernel", "llm", "policy"},
+    "execution": {"kernel", "llm", "execution"},
+    "tools": {"kernel", "llm", "policy", "execution", "tools"},
+    "extensions": {"kernel", "llm", "policy", "execution", "tools", "runtime"} | {"extensions"},
+    # memory / extensions 依赖 runtime 的**唯一原因**是 `runtime.prompt.ContextSource`——
+    # 那是它们要实现/使用的协议，不是 Agent Loop。runtime 反向绝不依赖它们，见下方守卫。
+    "memory": {"kernel", "llm", "policy", "execution", "tools", "runtime", "memory"},
+    "observability": {"kernel", "llm", "session", "observability"},
+    "runtime": {
+        "kernel",
+        "llm",
+        "session",
+        "policy",
+        "execution",
+        "tools",
+        "runtime",
+    },
+    "product": ALL_LAYERS,
 }
+
+# 这些层如果 import 了别的层，就是架构回归，必须红。用来防止"顺手 import"绕过上面的大集合。
+FORBIDDEN_EXAMPLES = [
+    ("session", "runtime"),
+    ("tools", "runtime"),
+    ("execution", "tools"),
+    ("llm", "tools"),
+    ("policy", "tools"),
+    ("runtime", "extensions"),
+    ("runtime", "memory"),
+    ("runtime", "product"),
+    ("session", "tools"),
+]
 
 ROOT = "universal_agent"
 
@@ -77,3 +128,10 @@ def test_llm_may_not_depend_on_session() -> None:
     source = "import universal_agent.session.log\n"
 
     assert violations_in_source(source, "llm") == ["llm -> session"]
+
+
+def test_key_layers_never_depend_upward() -> None:
+    """抽查几条最容易"顺手就写了"的向上依赖。"""
+    for layer, upper in FORBIDDEN_EXAMPLES:
+        source = f"from universal_agent.{upper}.anything import X\n"
+        assert violations_in_source(source, layer) == [f"{layer} -> {upper}"], layer

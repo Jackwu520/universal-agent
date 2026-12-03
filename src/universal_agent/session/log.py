@@ -29,6 +29,8 @@ from universal_agent.llm.types import (
     UserMessage,
 )
 from universal_agent.session.events import (
+    ApprovalAskedData,
+    ApprovalDecidedData,
     LlmRetryData,
     SessionCreatedData,
     SessionEvent,
@@ -228,6 +230,27 @@ class SessionLog:
             attempt=attempt, delay=delay, code=code, message=message, turn=turn, step=step
         ).model_dump()
         return self.append(SessionEventType.LLM_RETRY, payload)
+
+    def approval_asked(
+        self,
+        tool_call_id: str,
+        tool: str,
+        danger: str,
+        reason: str,
+        arguments: dict[str, JsonValue],
+    ) -> SessionEvent:
+        payload = ApprovalAskedData(
+            tool_call_id=tool_call_id, tool=tool, danger=danger, reason=reason, arguments=arguments
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.APPROVAL_ASKED, payload)
+
+    def approval_decided(
+        self, tool_call_id: str, *, approved: bool, note: str | None = None
+    ) -> SessionEvent:
+        payload = ApprovalDecidedData(
+            tool_call_id=tool_call_id, approved=approved, note=note
+        ).model_dump(exclude_none=True)
+        return self.append(SessionEventType.APPROVAL_DECIDED, payload)
 
     # —— 观测 ——
 

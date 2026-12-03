@@ -45,6 +45,8 @@ class SessionEventType(StrEnum):
     TOOL_START = "tool/start"
     TOOL_RESULT = "tool/result"
     LLM_RETRY = "llm/retry"
+    APPROVAL_ASKED = "approval/asked"
+    APPROVAL_DECIDED = "approval/decided"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
     USER_MESSAGE = "user/message"
@@ -198,6 +200,22 @@ class ToolResultData(StrictModel):
     message: Message
     code: str | None = None
     duration_ms: int | None = None
+
+
+class ApprovalAskedData(StrictModel):
+    """审批请求已发出。没有它，"用户拒绝了"与"系统根本没问"在日志里分不出来。"""
+
+    tool_call_id: str
+    tool: str
+    danger: str
+    reason: str
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ApprovalDecidedData(StrictModel):
+    tool_call_id: str
+    approved: bool
+    note: str | None = None
 
 
 class LlmRetryData(StrictModel):
