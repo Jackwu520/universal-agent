@@ -360,6 +360,27 @@ textarea {
   font-weight: 600;
 }
 
+/* ————————————————— 系统注记 ————————————————— */
+
+.note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.note__line {
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.note__text {
+  white-space: nowrap;
+}
+
 /* ————————————————— 计划条 ————————————————— */
 
 /* 宽度对齐消息列：`.chat__inner` 是 820 含两侧各 20 内边距，内容宽 780。
