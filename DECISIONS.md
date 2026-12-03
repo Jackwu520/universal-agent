@@ -569,3 +569,50 @@ Phase 0 的 Mock Home 用房间当设备身份（`lights["living_room"] = True`�
 
 `is_error=true` 只说"没成"，说不出"设备根本没收到命令"。不落盘的话，刷新页面之后
 这条信息就没了，只剩 `code=TOOL_FAILED`——而这两件事的修复方式完全不同。
+
+## D-037 MQTT 家居：paho + 一条"必须等到回话"的铁律
+
+`caps.py` 一行没改。变的只是 `build_home_tools(store)` 的 store 参数——
+这就是"Action Contract"的意义：**换实现换的是注入物，不是能力定义**。
+
+### 为什么最后没用 aiomqtt
+
+原计划用 aiomqtt（async 原生）。实测在 Windows 上直接不可用：
+
+- aiomqtt 依赖 `loop.add_reader()`，Windows 默认的 `ProactorEventLoop` **不支持**它；
+- 全局切到 `SelectorEventLoop` 能让 aiomqtt 工作，但 `create_subprocess_shell` 立刻
+  `NotImplementedError`——**shell 工具会整个废掉**。
+
+两个都不能牺牲（一个是要接的世界，一个是现有的电脑世界），所以换成不依赖事件循环的
+paho 同步客户端：它自己起一条网络线程，状态用 `threading.Condition` 保护，
+动作通过 `asyncio.to_thread` 进入。回调线程与事件循环的交界只有一处——
+**往缓存里写一个不可变的 `Entity` 快照**，没有回调去写事件流或调 LLM。
+
+### 一条铁律：publish 成功 ≠ 动作成功
+
+`wait_for_publish()` 返回只证明 broker 收下了消息。所以每个动作必须走完：
+
+    publish → 等设备回报 state → 用最新状态回答
+
+判断"等到了没有"用的是**收到该实体 state 的次数**（`seq`），不是"值变没变"。
+因为卡住的设备会回报一份内容不变的状态——那正是 `MISMATCH`，不是 `TIMEOUT`。
+两者对模型的意义完全相反：前者"再发也没用"，后者"等会儿再试"。
+
+设备侧必须用 `retain=True` 发布 state。没有它，Agent 重启后订阅是空的，
+`home_observe` 会返回一个 0 实体的世界，模型随即拒绝做任何事。真实设备都这么做。
+
+### 两处对 Phase 1 第一步的小修正
+
+1. **`HomeStore` 的动作改成 async，观察保持同步。** 发出命令可能要等回执，
+   而"看一眼现在什么样"永远读本地缓存。这不是迁就 MQTT，是这条边界本来该这么划。
+2. **场景从 store 移到 caps 层。** `run_scene` 留在 store 里，等于要求每个实现都
+   复制一遍"回家该开哪几盏灯"，而副本一定会漂移。现在场景是 caps 层用原语做的编排。
+
+### 一个真跑出来的 bug：期望校验也会漏
+
+`set_brightness` 原本只校验 `brightness == level`。当设备卡住、而亮度值恰好已经是目标值时：
+设备回报 `brightness=30, power=off` → 校验通过 → 报 `succeeded`，但灯根本没亮。
+
+这是"部分成功被当成成功"，比明确的失败更危险。修法是期望校验覆盖**所有**被这条命令
+隐含改变的字段：`brightness` 值 + `power` 状态。回归用例
+`test_brightness_expectation_includes_power` 钉住了它。

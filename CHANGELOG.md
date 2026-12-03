@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### Added
+- **MQTT 家居世界**（`worlds/home/mqtt.py`）：`HomeStore` 的第二种实现，
+  与 Mock 共用 `caps.py` 的能力定义。topic 为 `home/{type}/{name}/{set|state}`，
+  payload 是统一语义（`{"brightness": 50}`），不模拟任何厂商协议。
+  动作必须等到设备回报 state 才算完成——`publish` 成功只证明 broker 收下了消息（D-037）。
+- **虚拟家居设备**（`scripts/virtual_home.py`）：独立进程，4 个设备，支持
+  `--stuck` 与 `.../inject` 主题在运行时注入故障（`stuck` 回报不变状态 → mismatch；
+  `silent` 完全不回应 → timeout）。state 用 retained 发布，新订阅者立刻拿到当前状态。
+- `UA_HOME_WORLD=mock|mqtt|off` 取代 `UA_MOCK_WORLD`（旧变量仍兼容），
+  另有 `UA_MQTT_HOST` / `UA_MQTT_PORT` / `UA_HOME_TOPIC_PREFIX` / `UA_MQTT_TIMEOUT`。
 - **Entity / Capability / Action / ActionResult 契约**（World Phase 1 第一步）。
   家居设备改为实体寻址（`light.living_room_main`），房间降级为 `metadata.room`——同一房间的
   两盏灯现在能分别控制。`ToolDefinition.target_type` 声明能力作用于哪类实体；
@@ -58,6 +67,9 @@
 - `product/export.py`：markdown / JSON 导出从 CLI 抽出为纯函数，只消费事件流，可离线重放。
 
 ### Changed
+- `HomeStore` 的动作改为 async（观察保持同步）：发命令要等回执，看一眼现在什么样只读缓存。
+- 场景（回家/离家/睡眠）从 `HomeStore` 移到 `caps.py`：它是编排，不是设备能力，
+  否则每个实现都要复制一遍"回家开哪几盏灯"。
 - **目录按世界分组**：新增 `worlds/{home,computer,mobile}/`，Mock World 从
   `tools/builtin/mock_world.py` 迁到 `worlds/home/mock.py`（函数改名 `build_mock_home_tools`）。
   分层测试新增两条：`worlds` 不得 import `runtime/session/product`；各 world 之间不得互相 import。

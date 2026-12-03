@@ -92,19 +92,19 @@ class MockHomeStore:
             entities=[entity.model_copy(deep=True) for entity in self._entities.values()],
         )
 
-    def turn_on(self, target: str) -> Entity:
+    async def turn_on(self, target: str) -> Entity:
         entity = self._require(target, EntityType.LIGHT, "开灯")
         entity.state.power = "on"
         self._revision += 1
         return entity
 
-    def turn_off(self, target: str) -> Entity:
+    async def turn_off(self, target: str) -> Entity:
         entity = self._require(target, EntityType.LIGHT, "关灯")
         entity.state.power = "off"
         self._revision += 1
         return entity
 
-    def set_brightness(self, target: str, level: int) -> Entity:
+    async def set_brightness(self, target: str, level: int) -> Entity:
         entity = self._require(target, EntityType.LIGHT, "调亮度")
         entity.state.brightness = level
         # 亮度 0 就是关灯；大于 0 就开灯。接口这么说，实现就必须这么做，
@@ -113,13 +113,13 @@ class MockHomeStore:
         self._revision += 1
         return entity
 
-    def lock(self, target: str) -> Entity:
+    async def lock(self, target: str) -> Entity:
         entity = self._require(target, EntityType.LOCK, "上锁")
         entity.state.locked = True
         self._revision += 1
         return entity
 
-    def unlock(self, target: str) -> Entity:
+    async def unlock(self, target: str) -> Entity:
         entity = self._require(target, EntityType.LOCK, "开锁")
         if self._faults.get(target) == "stuck":
             # 命令送达了、设备也回应了，但机械结构没动。返回**没有变化**的状态，
@@ -128,27 +128,6 @@ class MockHomeStore:
         entity.state.locked = False
         self._revision += 1
         return entity
-
-    def run_scene(self, name: str) -> HomeSnapshot:
-        if name == "home":
-            self._entities["light.living_room_main"].state.power = "on"
-            self._entities["light.kitchen_main"].state.power = "on"
-            self._entities["lock.front_door"].state.locked = False
-        elif name == "away":
-            for entity in self._entities.values():
-                if entity.type is EntityType.LIGHT:
-                    entity.state.power = "off"
-            self._entities["lock.front_door"].state.locked = True
-        else:  # sleep
-            for entity in self._entities.values():
-                if entity.type is EntityType.LIGHT:
-                    entity.state.power = "off"
-            bedroom = self._entities["light.bedroom_main"]
-            bedroom.state.power = "on"
-            bedroom.state.brightness = 15
-            self._entities["lock.front_door"].state.locked = True
-        self._revision += 1
-        return self.observe()
 
     # —— 内部 ——
 

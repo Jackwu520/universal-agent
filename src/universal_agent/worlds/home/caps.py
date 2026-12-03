@@ -16,7 +16,7 @@ capability 定义 + 一个只依赖行为的存储协议**。
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
@@ -30,7 +30,13 @@ from universal_agent.tools.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.worlds.home.model import Entity, EntityState, HomeError, HomeSnapshot
+from universal_agent.worlds.home.model import (
+    Entity,
+    EntityState,
+    EntityType,
+    HomeError,
+    HomeSnapshot,
+)
 
 _MOCK_NOTE = "（当前连接的是模拟设备，状态在内存里，重启即复位）"
 
@@ -42,22 +48,22 @@ class HomeStore(Protocol):
     于是每个实现都要写一遍 `if action == "turn_on": ...` 的分派，而分派里的分支
     没有任何类型检查——工具层辛苦建立的参数校验就白费了。
 
-    六个方法看起来啰嗦，但每个实现只需要两行：发一条命令、返回新状态。
+    **动作是 async，观察不是。** 因为"发出命令"可能需要等回执（MQTT 要等设备回报状态），
+    而"看一眼现在是什么样"永远读的是本地缓存——它是所有实现的共同形态，包括真机。
+    这不是为了迁就 MQTT，而是这条边界本来就该这么划：动作会失败、会超时，观察不会。
     """
 
     def observe(self) -> HomeSnapshot: ...
 
-    def turn_on(self, target: str) -> Entity: ...
+    async def turn_on(self, target: str) -> Entity: ...
 
-    def turn_off(self, target: str) -> Entity: ...
+    async def turn_off(self, target: str) -> Entity: ...
 
-    def set_brightness(self, target: str, level: int) -> Entity: ...
+    async def set_brightness(self, target: str, level: int) -> Entity: ...
 
-    def lock(self, target: str) -> Entity: ...
+    async def lock(self, target: str) -> Entity: ...
 
-    def unlock(self, target: str) -> Entity: ...
-
-    def run_scene(self, name: str) -> HomeSnapshot: ...
+    async def unlock(self, target: str) -> Entity: ...
 
 
 class EmptyArgs(BaseModel):
@@ -178,8 +184,8 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
     """
     note = _MOCK_NOTE if simulated else ""
 
-    def act(
-        fn: Callable[[], Entity],
+    async def act(
+        fn: Callable[[], Awaitable[Entity]],
         *,
         target: str,
         done: str,
@@ -191,7 +197,7 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         而"记得加验证"这件事不能靠人。少加一个，那个动作就会永远报成功。
         """
         try:
-            entity = fn()
+            entity = await fn()
         except HomeError as exc:
             return _failure(target, exc)
         if expect is not None:
@@ -208,7 +214,7 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         )
 
     async def turn_on(ctx: ToolContext, args: TargetArgs) -> ToolOutcome:
-        return act(
+        return await act(
             lambda: store.turn_on(args.target),
             target=args.target,
             done="已打开",
@@ -216,7 +222,7 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         )
 
     async def turn_off(ctx: ToolContext, args: TargetArgs) -> ToolOutcome:
-        return act(
+        return await act(
             lambda: store.turn_off(args.target),
             target=args.target,
             done="已关闭",
@@ -224,19 +230,30 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         )
 
     async def set_brightness(ctx: ToolContext, args: BrightnessArgs) -> ToolOutcome:
-        return act(
+        def expect(entity: Entity) -> str | None:
+            """期望有两个维度，不只一个。
+
+            只查 brightness 会漏掉最坏的一种"假成功"：亮度值本来就是目标值，
+            但灯是灭的——设备卡住时收到 `brightness=30`、回报 `brightness=30, power=off`，
+            校验通过、模型以为开好了。这个 bug 是真实跑出来的，不是想出来的。
+            """
+            if entity.state.brightness != args.level:
+                return f"brightness 仍是 {entity.state.brightness}，期望 {args.level}"
+            if args.level > 0 and entity.state.power != "on":
+                return "亮度已是目标值，但灯没有点亮（power 仍是 off）"
+            if args.level == 0 and entity.state.power != "off":
+                return "亮度已设为 0，但灯还亮着"
+            return None
+
+        return await act(
             lambda: store.set_brightness(args.target, args.level),
             target=args.target,
             done=f"亮度已设为 {args.level}",
-            expect=lambda e: (
-                None
-                if e.state.brightness == args.level
-                else f"brightness 仍是 {e.state.brightness}，期望 {args.level}"
-            ),
+            expect=expect,
         )
 
     async def lock(ctx: ToolContext, args: TargetArgs) -> ToolOutcome:
-        return act(
+        return await act(
             lambda: store.lock(args.target),
             target=args.target,
             done="已上锁",
@@ -244,7 +261,7 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         )
 
     async def unlock(ctx: ToolContext, args: TargetArgs) -> ToolOutcome:
-        return act(
+        return await act(
             lambda: store.unlock(args.target),
             target=args.target,
             done="已开锁",
@@ -252,14 +269,63 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         )
 
     async def scene(ctx: ToolContext, args: SceneArgs) -> ToolOutcome:
-        try:
-            snapshot = store.run_scene(args.name)
-        except HomeError as exc:
-            return _failure(f"scene:{args.name}", exc)
+        """场景是**编排**，不是设备能力。
+
+        所以它不放进 `HomeStore`：否则每个实现都要把"回家该开哪几盏灯"抄一遍，
+        而抄的那一份一定会和另一份漂移。这里用 store 的原语组合，
+        换实现（MQTT / Home Assistant）时场景一个字都不用改。
+        """
+        snapshot = store.observe()
+        lights = [e.entity_id for e in snapshot.entities if e.type is EntityType.LIGHT]
+        failures: list[str] = []
+
+        async def fire(op: str, target: str) -> None:
+            try:
+                if op == "on":
+                    await store.turn_on(target)
+                elif op == "off":
+                    await store.turn_off(target)
+                elif op == "unlock":
+                    await store.unlock(target)
+                elif op == "lock":
+                    await store.lock(target)
+            except HomeError as exc:
+                failures.append(f"{target}: {exc.message}")
+
+        if args.name == "home":
+            for entity_id in lights:
+                if entity_id.endswith(("living_room_main", "kitchen_main")):
+                    await fire("on", entity_id)
+            await fire("unlock", "lock.front_door")
+        elif args.name == "away":
+            for entity_id in lights:
+                await fire("off", entity_id)
+            await fire("lock", "lock.front_door")
+        else:  # sleep
+            for entity_id in lights:
+                await fire("off", entity_id)
+            for entity_id in lights:
+                if entity_id.endswith("bedroom_main"):
+                    await fire("on", entity_id)
+            await fire("lock", "lock.front_door")
+
         label = {"home": "回家", "away": "离家", "sleep": "睡眠"}[args.name]
+        after = store.observe()
+        if failures:
+            return ToolOutcome(
+                content=f"「{label}」场景部分失败：\n" + "\n".join(failures),
+                is_error=True,
+                code=str(ErrorCode.TOOL_FAILED),
+                value=after.model_dump(mode="json", exclude_none=True),
+                action=ActionResult(
+                    status=ActionStatus.FAILED,
+                    target=f"scene:{args.name}",
+                    detail="; ".join(failures),
+                ),
+            )
         return ToolOutcome(
-            content=f"已切换到「{label}」场景。\n{_describe(snapshot)}",
-            value=snapshot.model_dump(mode="json", exclude_none=True),
+            content=f"已切换到「{label}」场景。\n{_describe(after)}",
+            value=after.model_dump(mode="json", exclude_none=True),
             action=ActionResult(status=ActionStatus.SUCCEEDED, target=f"scene:{args.name}"),
         )
 

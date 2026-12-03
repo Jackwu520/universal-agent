@@ -20,6 +20,11 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115", "uvicorn>=0.30"]
+# MQTT 家居世界。用 paho 的同步客户端 + 后台线程，不用 aiomqtt：
+# aiomqtt 依赖 `loop.add_reader`，而 Windows 默认的 ProactorEventLoop 不支持它；
+# 换成 SelectorEventLoop 又会让 shell 工具的 `create_subprocess_shell` 失效。
+# 两个都不能牺牲，所以选一个不依赖事件循环的客户端。
+mqtt = ["paho-mqtt>=2.1"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

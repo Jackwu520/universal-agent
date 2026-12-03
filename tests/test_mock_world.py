@@ -269,9 +269,9 @@ async def test_same_agent_loop_runs_a_home_task(tmp_path: Path) -> None:
     assert action["observed"]["brightness"] == 50
 
 
-def test_missing_entity_error_mentions_alternatives() -> None:
+async def test_missing_entity_error_mentions_alternatives() -> None:
     """错误文案必须能指导下一步。只写 "unknown entity" 会让模型重试同一个 id。"""
     store = MockHomeStore()
     with pytest.raises(Exception) as info:
-        store.turn_on("light.nope")
+        await store.turn_on("light.nope")
     assert "light.living_room_main" in str(info.value)

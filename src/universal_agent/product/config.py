@@ -54,8 +54,14 @@ class Settings(StrictModel):
     max_steps: int = 24
     max_prompt_chars: int = 160_000
     approval_timeout_s: float = 300.0
-    # 挂载 Mock World（内存家居设备）。Phase 0 的验证载体，接上真实 home 之后关掉。
-    mock_world: bool = True
+    # 家居世界的实现。一个枚举而不是两个布尔值：
+    # `mock_world=False` 与 `home_mqtt=True` 同时存在时，谁也不说清哪个优先。
+    home_world: str = "mock"
+    mqtt_host: str = "127.0.0.1"
+    mqtt_port: int = 1883
+    home_topic_prefix: str = "home"
+    # 单条 MQTT 命令的等待窗口（发出 → 设备回报状态）。
+    mqtt_timeout_s: float = 3.0
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -101,7 +107,11 @@ class Settings(StrictModel):
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
             max_prompt_chars=int(merged.get("UA_MAX_PROMPT_CHARS") or 160_000),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
-            mock_world=(merged.get("UA_MOCK_WORLD", "1").lower() not in {"0", "false", "no"}),
+            home_world=_home_world(merged),
+            mqtt_host=merged.get("UA_MQTT_HOST", "127.0.0.1"),
+            mqtt_port=int(merged.get("UA_MQTT_PORT") or 1883),
+            home_topic_prefix=merged.get("UA_HOME_TOPIC_PREFIX", "home"),
+            mqtt_timeout_s=float(merged.get("UA_MQTT_TIMEOUT") or 3.0),
             remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
@@ -111,6 +121,20 @@ class Settings(StrictModel):
         )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings
+
+
+def _home_world(env: Mapping[str, str]) -> str:
+    """`UA_HOME_WORLD=mock|mqtt|off`。
+
+    兼容旧的 `UA_MOCK_WORLD=0`（等价于 off）：配置名会变，但用户 `.env` 里已经写下的
+    那一行不该因为升级而突然失效。
+    """
+    raw = (env.get("UA_HOME_WORLD") or "").strip().lower()
+    if raw in {"mock", "mqtt", "off"}:
+        return raw
+    if env.get("UA_MOCK_WORLD", "1").lower() in {"0", "false", "no"}:
+        return "off"
+    return "mock"
 
 
 def _resolve(base: Path, raw: str) -> Path:

@@ -51,7 +51,8 @@ from universal_agent.tools.builtin.task import (
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
 from universal_agent.tools.spill import SpillStore
-from universal_agent.worlds.home import build_mock_home_tools
+from universal_agent.worlds.home import build_home_tools, build_mock_home_tools
+from universal_agent.worlds.home.mqtt import MqttHomeStore
 
 
 class Runtime:
@@ -66,6 +67,7 @@ class Runtime:
         memory: MemoryStore,
         execution: LocalExecution,
         spill: SpillStore,
+        home_store: MqttHomeStore | None = None,
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
     ) -> None:
@@ -77,6 +79,7 @@ class Runtime:
         self.memory = memory
         self.execution = execution
         self.spill = spill
+        self.home_store = home_store
         self.clock = clock or SystemClock()
         self._connectors = list(connectors)
 
@@ -109,10 +112,22 @@ class Runtime:
         tools = ToolRegistry()
         tools.extend(build_default_tools(execution))
         tools.extend(build_memory_tools(memory))
-        # World 的装配只有这一行。这是 Phase 0 要验证的核心：接入第二个世界，
-        # 需要改的是"装哪个工具集"，不是"Agent 怎么跑"。
-        if settings.mock_world:
+        # World 的装配只有这几行。接入第二个世界改的是"装哪个工具集"与"用哪个 store"，
+        # 不是"Agent 怎么跑"。capability 定义（caps.py）两边共用。
+        home_store: MqttHomeStore | None = None
+        if settings.home_world == "mock":
             tools.extend(build_mock_home_tools())
+        elif settings.home_world == "mqtt":
+            home_store = MqttHomeStore(
+                settings.mqtt_host,
+                settings.mqtt_port,
+                prefix=settings.home_topic_prefix,
+                timeout_s=settings.mqtt_timeout_s,
+            )
+            # 连不上**就让启动失败**，不静默降级到 mock：用户以为在控制真设备，
+            # 实际在操作内存里的假灯，是比启动失败严重得多的错误。
+            home_store.start()
+            tools.extend(build_home_tools(home_store))
 
         connectors: list[HttpConnector] = []
         for raw in _load_connectors(settings.connectors_file):
@@ -130,6 +145,7 @@ class Runtime:
             memory=memory,
             execution=execution,
             spill=spill,
+            home_store=home_store,
             clock=clock,
             connectors=connectors,
         )
@@ -277,6 +293,8 @@ class Runtime:
         return spawn
 
     async def close(self) -> None:
+        if self.home_store is not None:
+            self.home_store.close()
         for connector in self._connectors:
             await connector.aclose()
         await self.llm.aclose()
