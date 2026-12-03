@@ -19,14 +19,19 @@
 
 ---
 
-## Phase 0 — 架构（当前）
+## Phase 0 — 架构 ✅（2026-12-03）
+
+**出口已达成**：P-001~P-004 按推荐采纳（记录于 `DECISIONS.md` 顶部）。
 
 **产出**：`ARCHITECTURE.md` / `ROADMAP.md` / `PROJECT_STATE.md` / `DECISIONS.md` / `TODO.md` / `CHANGELOG.md`
 **出口**：用户确认 4 项关键决策（`DECISIONS.md` 的 P-001 ~ P-004）
 
 ---
 
-## Phase 1 — Kernel（基础设施）
+## Phase 1 — Kernel（基础设施）✅（2026-12-03）
+
+**交付**：`kernel/{errors,ids,clock,cancel,events,container}.py` + 4 个测试文件（25 例）。
+`test_layering.py` 的 AST 扫描同时上线，故意反向 import 会被抓。
 
 **范围**
 
@@ -43,7 +48,10 @@
 
 ---
 
-## Phase 2 — LLM 层
+## Phase 2 — LLM 层 ✅（2026-12-03）
+
+**交付**：`llm/{types,fold,adapter,openai_compat,registry,retry,meter}.py` + `tests/fakes/fake_llm.py`。
+MockTransport 覆盖 5 种 finish；`pytest -m live` 已对真实网关跑通（黏性头 + usage 口径验证）。
 
 **范围**
 
@@ -60,7 +68,10 @@ Mock HTTP server 喂 5 种 finish 场景，chunk 折叠结果与预期消息一�
 
 ---
 
-## Phase 3 — Session 事实层
+## Phase 3 — Session 事实层 ✅（2026-12-03）
+
+**交付**：`session/{events,store,log,surface,repair,projection}.py` + `test_session.py` / `test_recovery.py`。
+torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 均已测。
 
 **范围**
 
@@ -76,7 +87,7 @@ Mock HTTP server 喂 5 种 finish 场景，chunk 折叠结果与预期消息一�
 
 ---
 
-## Phase 4 — Agent Loop
+## Phase 4 — Agent Loop（下一步）
 
 **范围**
 

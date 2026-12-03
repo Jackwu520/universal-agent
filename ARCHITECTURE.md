@@ -1,7 +1,7 @@
 # Universal Agent — 架构设计
 
-> 状态：**Phase 0 提案，等待架构确认**
-> 版本：0.1.0-draft ｜ 最后更新：2026-12-03
+> 状态：**Phase 3 已落地（kernel / llm / session），Phase 4 待开工**
+> 版本：0.1.0-dev ｜ 最后更新：2026-12-03
 > 参考实现：`deepseek-harness-master/`（TypeScript / Cordis），研究结论见 `docs/research/`
 
 本文档不是"愿景描述"，而是**施工图**：每一条设计都对应到将要写的模块、以及一个可验证的测试。
@@ -300,40 +300,46 @@ src/universal_agent/
 
 ## 5. 核心数据模型
 
-### 5.1 Session 事件（V1 = 22 个）
+### 5.1 Session 事件
 
-控制面（进日志不进 prompt）：
+事件类型是**闭集**，未知类型拒绝加载（fail-closed）。只登记**已经有写入方**的类型——
+每加一个事件，必须同时有写入方、恢复语义、测试，否则就是死后代码。
+
+已实现（Phase 3，14 个）：
 
 | 事件 | 用途 |
 |---|---|
-| `session/created` `session/end-seed` `session/title` | 生命周期 |
-| `turn/start` `turn/end` | turn 边界 + 结束原因 |
+| `session/created` | 生命周期起点（含 cwd / parent） |
+| `turn/start` `turn/end` | turn 边界 + 7 元结束原因 |
 | `step/start` `step/end` | step 边界 |
 | `tool/call` | 工具调用被采纳（含参数），用于审计与恢复 |
-| `approval/asked` `approval/decided` | 审批配对 |
-| `permission/preset` `sandbox/mode` `approval/policy` | 三旋钮变更 |
-| `model/selection` | 模型切换（含 pending） |
-| `llm/retry` `llm/retry-started` | 重试可追溯 |
-| `compaction/start` `compaction/summary` `compaction/end` | 压缩事务 |
-| `agent/inbox/spliced` | 队列变更可回放 |
-| `job/registered` `job/settled` | 后台任务 |
-| `hook/invoked` `hook/result` | 插件拦截审计（可选） |
+| `tool/start` | dispatch 已开始——**没有它就无法区分"没启动"与"启动了但没结果"**（D-014） |
+| `tool/result` | 工具结果（`ToolResultMessage` + 错误码） |
+| `llm/retry` | 重试可追溯 |
+| `system/message` `developer/message` `user/message` `assistant/message` | 消息面（能进 prompt） |
 
-消息面（能进 prompt，5 类）：`system/message`、`developer/message`、`user/message`、`assistant/message`、`tool/result`。
+后续各自 Phase 落地时增补：`model/selection`（P6）、`permission/preset` / `sandbox/mode` /
+`approval/policy` / `approval/asked|decided`（P8）、`compaction/*`（P10）、`agent/inbox/spliced`（P4）、
+`job/*`（P14）、`hook/*`（P15）。**不预建**：定义了却没人发的事件，会在恢复逻辑里制造假分支。
 
 信封：
 
 ```python
 class SessionEvent(BaseModel):
     seq: int                 # 0 起连续，是 replace 区间的地址，断号即静默吞对话
-    ts: datetime
-    type: SessionEventType
-    data: dict[str, JsonValue]
+    ts: datetime             # 必须带时区
+    type: SessionEventType   # 闭集
+    data: dict[str, JsonValue]   # 载荷，lossless JSON
     surface: SurfaceOp | None    # append | replace{start,end}
     source_event_seqs: tuple[int, ...] | None   # 遮蔽溯源
-    ignorable: bool = False      # 未知类型的兼容开关
+    ignorable: bool = False      # 未知类型的兼容开关（当前恒为 False）
     v: int = 1                   # format_version
 ```
+
+**为什么是"信封 + 载荷模型"而不是 30 个 class 的判别联合**（D-013）：信封字段对所有事件完全一致，
+做成联合会有 30 份重复；只有 5 类消息事件需要强类型（要 fold 成 LLM `Message`），
+其余控制面事件只需要"合法 JSON"。信封固定 + 消息载荷走 `Message` 判别联合，
+既保住了 fail-closed，又不用为尚未存在的写入方写模型。
 
 ### 5.2 消息与流
 
@@ -367,6 +373,9 @@ class ToolRunContext(BaseModel):
 
 结果三态：`success{content, value?}` / `failure{code, message, retryable}` / `blocked{reason}`。
 错误码是闭集，新增必须改 `DECISIONS.md`。
+
+模型给出非法 JSON 参数时，`ToolCallBlock` 保留 `arguments_error` 而不抛异常：折叠器不做终审，
+让 Tool Runtime 返回 `INVALID_ARGUMENTS`、由模型下一轮自己改参数——比整个 step 失败便宜得多。
 
 ---
 

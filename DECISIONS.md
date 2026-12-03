@@ -8,6 +8,24 @@
 
 ---
 
+# 已确认（P → 采纳）
+
+> **2026-12-03 确认方式**：用户指令「直接删除原来的 agent 文件夹新创建一个开始做」，
+> 视为对下列推荐方案的授权。四项全部按推荐执行，已转为实现约束。
+> 你随时可以推翻；推翻时把条目改回 P 项重议，并接受对应返工。
+
+| 决策 | 采纳 | 落地位置 |
+|---|---|---|
+| P-001 内核契合度 | **A 忠实内核 + 精简外围** | 11 条 P0 机制全保留；投影 28→8；不做 zstd/迁移链 |
+| P-002 并发模型 | **A asyncio 单事件循环** | 全部 IO async；阻塞只在 `execution` 层 `to_thread` |
+| P-003 Session 存储 | **A JSONL 事实（SQLite 索引推迟）** | `session/store.py`：`JsonlStore` |
+| P-004 V1 边界 | **A 到 P16（不含 Web UI）** | 见 `ROADMAP.md` |
+| P-005 工具并行 | **fail-closed**（严格 `concurrency_safe=True` 才并行） | P5 落地 |
+
+以下是确认时的原始分析，保留以便回溯。
+
+---
+
 # 待确认（P）
 
 ## P-001 内核契合度：照抄多少 DSH 的机制？
@@ -95,10 +113,13 @@ DSH 只有 `concurrency_safe === true` 才并行（fail-closed）。
 `TurnNo` / `StepNo` / `Seq` 都是 `NewType(int)`。
 **理由**：`turn=step` 这类静默 bug 在 Agent Runtime 里极难排查（日志看起来完全正常）。
 
-## D-005 Python >= 3.11
+## D-005 Python >= 3.12
 
-用 `asyncio.TaskGroup`、`ExceptionGroup`、`StrEnum`、`typing.Self`。
-当前环境 3.13.14。**否决**：兼容 3.9（放弃结构化并发，得不偿失）。
+用 `asyncio.TaskGroup`、`ExceptionGroup`、`StrEnum`、`typing.Self`，以及 **PEP 695 `type` 别名**。
+当前环境 3.13.14。
+**为什么从 3.11 抬到 3.12**：JSON 值类型是递归别名，pydantic 只在**命名递归类型**上惰性解析；
+`MyAlias = ... | list["MyAlias"]` 的隐式写法在建模型时直接 `RecursionError`（已实测）。
+**否决**：兼容 3.9/3.11（要么放弃结构化并发，要么为类型别名引入 `typing_extensions` 依赖并写兼容层）。
 
 ## D-006 V1 只实现 OpenAI-compatible provider
 
@@ -134,3 +155,28 @@ entry-point 静态装配，重启即生效。
 
 已发布的事件字段只增不改。改就加新字段 + 版本号。
 **理由**：历史会话的 trace 必须永远可读。
+
+## D-013 事件 = 信封 + 载荷模型（不是 30 个 class 的联合）
+
+`SessionEvent` 是固定信封，`type` 是闭集；只有 5 类消息事件的 `data["message"]` 走 `Message`
+判别联合强校验，其余控制面事件只要求 legal JSON。
+**否决**：每个事件一个 class 再整体 `Field(discriminator="type")`——信封字段会重复 30 份，
+且会为尚未存在的写入方预先建模（正是"伪生产级代码"的来源）。
+
+## D-014 新增 `tool/start` 事件
+
+`tool/call` 只表示"调用被采纳"，不足以区分"dispatch 前崩溃"与"dispatch 后崩溃"。
+两者的恢复动作完全相反（前者可安全重试，后者可能已有副作用）。
+**否决**：在 `tool/call` 上加 `dispatched` 布尔——事件是不可变历史，事后翻转字段等于改写事实。
+
+## D-015 取消用 `BaseException` 子类
+
+`Cancelled` 继承 `BaseException`，`cause` 由 `CancelToken` 持有。
+**理由**：`except Exception` 遍布清理代码，取消若被吞掉会出现"日志说完成了、实际没做"的半死状态。
+**代价**：捕获必须显式写 `except Cancelled`；事件总线的三档派发都不隔离它（刻意的）。
+
+## D-016 部署名与协议名分离
+
+`LlmRegistry.register(adapter, name="opencode-go")`：注册键是**部署名**（用户认识的名字，
+写进 session 日志），adapter 自身的 `name` 是**协议名**（`openai_compat`）。
+**理由**：同一个协议适配器可以装配成多个网关实例；日志里记协议名会让"当时用的是哪个网关"无从查起。

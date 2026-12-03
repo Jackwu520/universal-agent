@@ -26,6 +26,11 @@
 | T-14 | 没有多用户 / 鉴权 / 配额 | 单机单用户 | P21 |
 | T-15 | 没有分布式 / 消息队列 | 进程内 asyncio 任务 | 有横向扩展需求时 |
 | T-16 | 不支持插件热插拔 | entry-point 静态装配，重启生效 | 不做（见 D-010） |
+| T-20 | 会话不能改名 | 只保留创建时的 title；没有 `session/title` 事件 | P16（UI 需要时） |
+| T-21 | 没有 `fork` | `parent_session` 字段已留，`session/end-seed` 未实现 | P19 |
+| T-22 | 事件类型闭集 = 14 个 | 审批/压缩/任务/钩子等事件在各 Phase 落地时增补 | 随对应 Phase |
+| T-23 | 真实 SIGKILL 恢复用例未写 | 当前用"构造崩溃后磁盘状态"覆盖同一批规则 | P4 出口补 `slow` 用例 |
+| T-24 | 没有 CLI / 无法手动体验 | 只能跑测试；Phase 7 才有 `ua run` | P7 |
 
 ---
 
@@ -41,7 +46,6 @@
 
 ## 交付前必须清理
 
-- [ ] `_archive/` 在 V1 发布前移出仓库（或保留但明确标注为只读考古资料）
 - [ ] `fang/`、`learning/`、`home-generative-agent-main/`、`mqtt-master/`、`_reference/` 都是历史资料，
       发布前应移出仓库主干，避免误导
 - [ ] `.env` 里的真实 key 在开源/分享前必须吊销重建
