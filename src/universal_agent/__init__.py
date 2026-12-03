@@ -1,14 +1,18 @@
 """Universal Agent — 可组合、可持久化的通用智能体运行时。
 
-内部分层（依赖方向严格单向，见 ARCHITECTURE.md §3.5）：
+内部分层（依赖方向严格单向，由 `tests/test_layering.py` 强制）：
 
-    product → runtime → tools / policy / execution / session / llm / memory → kernel
+    kernel ← llm ← session ← runtime ← product
+    kernel ← policy ← tools ← extensions
+    kernel ← execution ← tools
 
-本文件只暴露版本号。公开 API 在 Phase 1 之后逐步从 ``universal_agent.runtime`` 导出，
-在此之前不要 import 未实现的子模块——那只会制造假的完成度。
+本文件只暴露版本号。真正的入口是：
+- 命令行：`python -m universal_agent`
+- 装配：`universal_agent.product.runtime.Runtime`
+- 运行时：`universal_agent.runtime.agent.Agent`
 """
 
 from __future__ import annotations
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0.dev1"
 __all__ = ["__version__"]

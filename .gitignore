@@ -34,3 +34,6 @@ _archive/
 dist/
 build/
 *.egg-info/
+
+# 运行时数据：会话日志、记忆、连接器凭据
+.ua/

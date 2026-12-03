@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "universal-agent"
-version = "0.1.0.dev0"
+version = "0.1.0.dev1"
 description = "A composable, persistent, production-grade universal agent runtime in Python"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,9 +27,8 @@ dev = [
     "mypy>=1.10",
 ]
 
-# CLI 入口在 Phase 7 出现后再注册，现在注册会得到一个 import 就崩的假脚本。
-# [project.scripts]
-# ua = "universal_agent.product.cli.main:app"
+[project.scripts]
+ua = "universal_agent.product.cli:main"
 
 [project.entry-points."universal_agent.plugins"]
 # 插件通过 entry-point 静态装配；热插拔刻意不做，见 ARCHITECTURE.md §9.4
