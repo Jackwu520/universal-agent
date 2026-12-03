@@ -22,7 +22,9 @@ from universal_agent.observability.logging import setup_logging
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
 from universal_agent.product.config import Settings
+from universal_agent.product.export import render_json, render_markdown
 from universal_agent.product.runtime import Runtime
+from universal_agent.product.summary import failure_reason, tool_summary
 from universal_agent.runtime.events import (
     EVENT_CHUNK,
     EVENT_TOOL_FINISH,
@@ -44,6 +46,8 @@ class ConsoleRenderer:
         self._open_line = False
         self.tool_calls = 0
         self.errors = 0
+        # 摘要需要参数（路径、命令、模式），而 tool/finish 不带参数，故在 start 时留存。
+        self._pending_args: dict[str, dict[str, Any]] = {}
 
     def attach(self, bus: Any) -> None:
         bus.on(EVENT_CHUNK, self._on_chunk)
@@ -65,6 +69,7 @@ class ConsoleRenderer:
         if not isinstance(payload, ToolStarted):
             return
         self.tool_calls += 1
+        self._pending_args[payload.tool_call_id] = dict(payload.arguments)
         self.newline()
         args = json.dumps(payload.arguments, ensure_ascii=False)
         print(f"\n\033[36m▸ {payload.name}\033[0m {args[:160]}", flush=True)
@@ -73,12 +78,17 @@ class ConsoleRenderer:
         if not isinstance(payload, ToolFinished):
             return
         outcome = payload.outcome
+        arguments = self._pending_args.pop(payload.tool_call_id, {})
         if outcome.is_error:
             self.errors += 1
-            head = outcome.content.splitlines()[0] if outcome.content else "error"
-            print(f"\033[31m✗ {payload.name}: {head[:160]}\033[0m", flush=True)
+            detail = failure_reason(outcome.content)
+            print(f"\033[31m✗ {payload.name}\033[0m \033[2m{detail}\033[0m", flush=True)
         else:
-            print(f"\033[32m✓ {payload.name}\033[0m ({payload.duration_ms} ms)", flush=True)
+            detail = tool_summary(payload.name, arguments, outcome.value, outcome.content)
+            print(
+                f"\033[32m✓\033[0m {payload.name} \033[2m{detail} · {payload.duration_ms} ms\033[0m",
+                flush=True,
+            )
 
     def newline(self) -> None:
         if self._open_line:
@@ -106,6 +116,12 @@ class ConsoleApprover:
         return ApprovalOutcome(approved=answer in {"y", "yes"}, note=answer or "denied")
 
 
+def _title(prompt: str) -> str:
+    """会话标题。截断时补省略号——否则列表里看着像一句说完了的话。"""
+    text = " ".join(prompt.split())
+    return text if len(text) <= 40 else text[:40] + "…"
+
+
 def _settings(permission: str | None) -> Settings:
     settings = Settings.load()
     setup_logging(settings.log_level, json_output=settings.json_logs)
@@ -122,7 +138,7 @@ async def _single_turn(
         log = (
             await runtime.open_session(session_id)
             if session_id
-            else await runtime.new_session(title=prompt[:40])
+            else await runtime.new_session(title=_title(prompt))
         )
         bus = _new_bus()
         renderer = ConsoleRenderer()
@@ -287,31 +303,7 @@ async def _export(settings: Settings, session_id: str, output: str | None, fmt: 
     finally:
         await runtime.close()
 
-    if fmt == "json":
-        body = json.dumps(
-            {
-                "meta": log.meta.model_dump(mode="json"),
-                "metrics": SessionMetrics.from_events(log.events).model_dump(mode="json"),
-                "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    else:
-        lines = [f"# {log.meta.title or log.session_id}", "", f"- session: `{log.session_id}`"]
-        for event in log.events:
-            if event.type is SessionEventType.USER_MESSAGE:
-                lines += ["", "## 用户", "", event.message().text]
-            elif event.type is SessionEventType.ASSISTANT_MESSAGE:
-                text = event.message().text.strip()
-                if text:
-                    lines += ["", "## 助手", "", text]
-            elif event.type is SessionEventType.TOOL_RESULT:
-                code = event.tool_result_code()
-                preview = event.message().text.splitlines()[:1]
-                mark = "失败" if code else "成功"
-                lines += ["", f"> 工具{mark}：{preview[0][:120] if preview else ''}"]
-        body = "\n".join(lines)
+    body = render_json(log) if fmt == "json" else render_markdown(log)
 
     if output:
         # CLI 已经退出运行时，这里写盘不涉及事件循环里的阻塞——但仍用 to_thread 保持习惯一致。

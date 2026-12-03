@@ -319,7 +319,7 @@ src/universal_agent/
 | `step/start` `step/end` | step 边界 |
 | `tool/call` | 工具调用被采纳（含参数），用于审计与恢复 |
 | `tool/start` | dispatch 已开始——**没有它就无法区分"没启动"与"启动了但没结果"**（D-014） |
-| `tool/result` | 工具结果（`ToolResultMessage` + 错误码） |
+| `tool/result` | 工具结果（`ToolResultMessage` + 错误码 + 耗时 + 结构化 `value`，D-025） |
 | `llm/retry` | 重试可追溯 |
 | `system/message` `developer/message` `user/message` `assistant/message` | 消息面（能进 prompt） |
 

@@ -395,7 +395,12 @@ class Agent:
                 content=[TextBlock(text=run.outcome.content)],
                 is_error=run.outcome.is_error,
             )
-            self._log.tool_result(message, code=run.outcome.code, duration_ms=run.duration_ms)
+            self._log.tool_result(
+                message,
+                code=run.outcome.code,
+                duration_ms=run.duration_ms,
+                value=run.outcome.value,
+            )
             await self._bus.emit(
                 EVENT_TOOL_FINISH,
                 ToolFinished(

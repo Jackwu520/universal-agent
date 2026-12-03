@@ -238,3 +238,15 @@ frontmatter 只支持 `key: value` 与逗号列表。理由：为 6 个键引入
 `JobManager.cancel()` 对 body 是**协作式**的（body 返回后再检查 token，已取消则记 CANCELLED）。
 **否决**：`asyncio.Task.cancel()` 直接打断——它会跳过 `finally` 里的日志落盘，
 留下"日志说完成了、实际没做"的状态（与 D-015 同源）。
+
+## D-025 工具结果的结构化载荷进事件，摘要不解析文本
+
+`ToolOutcome` 一直是 `content`（喂模型）+ `value`（给 UI）双份，但 `value` 只活在内存里，
+落盘时丢了。后果是导出只能拿 `content` 首行当摘要，于是"列出目录"被渲染成
+`工具成功：.env`（`.env` 只是字母序第一个条目）——**看起来像对的那种错**。
+
+现在 `tool/result` 事件带 `value`（可选字段，旧日志读取时为 `None`）。摘要规则集中在
+`product/summary.py`，优先读 `value`，缺失才退化为"工具名 + 首行截断"。
+
+**否决**：在导出层用正则解析 `content`（如 `replaced (\d+) occurrence`）。
+文本措辞是写给模型看的，随实现改动；用正则等于把展示层焊死在实现细节上。

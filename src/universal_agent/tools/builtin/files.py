@@ -103,7 +103,10 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             )
         updated = text.replace(args.old_string, args.new_string, -1 if args.replace_all else 1)
         await execution.write_text(args.path, updated)
-        return ToolOutcome(content=f"replaced {count if args.replace_all else 1} occurrence(s)")
+        replaced = count if args.replace_all else 1
+        return ToolOutcome(
+            content=f"replaced {replaced} occurrence(s)", value={"replacements": replaced}
+        )
 
     async def list_dir(ctx: ToolContext, args: ListDirArgs) -> ToolOutcome:
         entries = await execution.list_dir(args.path)

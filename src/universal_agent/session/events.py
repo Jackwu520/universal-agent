@@ -123,6 +123,13 @@ class SessionEvent(StrictModel):
         code = self.data.get("code")
         return str(code) if isinstance(code, str) else None
 
+    def tool_result_value(self) -> dict[str, JsonValue] | None:
+        """工具结果的结构化载荷。旧日志（本字段引入前）返回 None。"""
+        if self.type is not SessionEventType.TOOL_RESULT:
+            return None
+        raw = self.data.get("value")
+        return raw if isinstance(raw, dict) else None
+
 
 _MESSAGE_ADAPTER: TypeAdapter[Message] = TypeAdapter(Message)
 
@@ -200,6 +207,10 @@ class ToolResultData(StrictModel):
     message: Message
     code: str | None = None
     duration_ms: int | None = None
+    # 工具返回的结构化载荷（`ToolOutcome.value`）。落盘是为了让导出与 UI 能给出准确摘要
+    # （"列出 20 项"而不是"成功：.env"），不必反向解析 content 文本——后者是给模型看的，
+    # 措辞随实现变动。见 D-025。旧日志没有该字段，读取时为 None，调用方需回退。
+    value: JsonValue = None
 
 
 class ApprovalAskedData(StrictModel):
