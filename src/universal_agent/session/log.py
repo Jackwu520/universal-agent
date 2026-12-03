@@ -1,0 +1,239 @@
+"""SessionLog：事件流的唯一写入入口。
+
+分工刻意分开：
+
+- `SessionLog` 管**顺序与语义**（seq 连续性、时间戳、surface 操作、检查点）。
+- `SessionStore` 管**字节**（缓冲、追加、fsync、断裂恢复）。
+
+`append()` 是同步的：它只改内存 + 进缓冲，不碰磁盘。真正的落盘在 `flush()`，
+由 agent loop 在三个检查点调用（发 LLM 请求前 / 执行顶层工具前 / pre-step 前）。
+这样"日志顺序"和"IO 时机"解耦——否则每次 append 都 fsync，一个 turn 会被磁盘拖死。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.ids import SessionId
+from universal_agent.llm.types import (
+    AssistantMessage,
+    JsonValue,
+    Message,
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+from universal_agent.session.events import (
+    LlmRetryData,
+    SessionCreatedData,
+    SessionEvent,
+    SessionEventType,
+    StepEndData,
+    StepStartData,
+    SurfaceOp,
+    ToolCallData,
+    ToolResultData,
+    ToolStartData,
+    TurnEndData,
+    TurnEndReason,
+    TurnStartData,
+    int_field,
+    message_payload,
+)
+from universal_agent.session.store import SessionMeta, SessionStore, new_meta
+from universal_agent.session.surface import fold_surface
+
+
+class SessionLog:
+    def __init__(
+        self,
+        session_id: SessionId,
+        store: SessionStore,
+        clock: Clock,
+        *,
+        meta: SessionMeta,
+        events: Sequence[SessionEvent] = (),
+    ) -> None:
+        self._session_id = session_id
+        self._store = store
+        self._clock = clock
+        self._meta = meta
+        self._events: list[SessionEvent] = list(events)
+
+    # —— 创建 / 恢复 ——
+
+    @classmethod
+    async def create(
+        cls,
+        store: SessionStore,
+        clock: Clock,
+        *,
+        session_id: SessionId,
+        title: str | None = None,
+        cwd: str | None = None,
+        parent_session: str | None = None,
+    ) -> SessionLog:
+        meta = new_meta(session_id, created=clock.now(), title=title, cwd=cwd)
+        if parent_session is not None:
+            meta = meta.model_copy(update={"parent_session": parent_session})
+        await store.create(meta)
+        log = cls(session_id, store, clock, meta=meta)
+        log.append(
+            SessionEventType.SESSION_CREATED,
+            SessionCreatedData(
+                session_id=str(session_id), title=title, cwd=cwd, parent_session=parent_session
+            ).model_dump(mode="json", exclude_none=True),
+        )
+        await log.flush(durable=True)
+        return log
+
+    @classmethod
+    async def load(cls, store: SessionStore, clock: Clock, session_id: SessionId) -> SessionLog:
+        events = await store.load(session_id)
+        meta = await store.read_meta(session_id)
+        return cls(session_id, store, clock, meta=meta, events=events)
+
+    # —— 基本属性 ——
+
+    @property
+    def session_id(self) -> SessionId:
+        return self._session_id
+
+    @property
+    def meta(self) -> SessionMeta:
+        return self._meta
+
+    @property
+    def events(self) -> Sequence[SessionEvent]:
+        return tuple(self._events)
+
+    @property
+    def next_seq(self) -> int:
+        return len(self._events)
+
+    def surface(self) -> list[Message]:
+        return fold_surface(self._events)
+
+    # —— 写入 ——
+
+    def append(
+        self,
+        event_type: SessionEventType,
+        data: dict[str, Any] | None = None,
+        *,
+        surface: SurfaceOp | None = None,
+        source_event_seqs: tuple[int, ...] | None = None,
+    ) -> SessionEvent:
+        event = SessionEvent(
+            seq=self.next_seq,
+            ts=self._clock.now(),
+            type=event_type,
+            data=data or {},
+            surface=surface,
+            source_event_seqs=source_event_seqs,
+        )
+        # 先入缓冲（可能在这里抛序列化错误）再进内存：反过来会留下写不进磁盘的内存事件。
+        self._store.append(self._session_id, event)
+        self._events.append(event)
+        return event
+
+    async def flush(self, *, durable: bool = False) -> None:
+        await self._store.flush(self._session_id, durable=durable)
+
+    # —— 消息事件 ——
+
+    def system_message(self, text: str) -> SessionEvent:
+        message = SystemMessage(content=[TextBlock(text=text)])
+        return self.append(SessionEventType.SYSTEM_MESSAGE, {"message": message_payload(message)})
+
+    def user_message(self, text: str) -> SessionEvent:
+        message = UserMessage(content=[TextBlock(text=text)])
+        return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
+
+    def assistant_message(
+        self,
+        message: AssistantMessage,
+        *,
+        usage: Usage | None = None,
+        model: str | None = None,
+    ) -> SessionEvent:
+        data: dict[str, JsonValue] = {"message": message_payload(message)}
+        # usage 跟着消息一起落盘：成本归因必须能按 step 回溯，不能只留一个总数。
+        if usage is not None:
+            data["usage"] = usage.model_dump(mode="json")
+        if model is not None:
+            data["model"] = model
+        return self.append(SessionEventType.ASSISTANT_MESSAGE, data)
+
+    def tool_result(
+        self,
+        message: ToolResultMessage,
+        *,
+        code: str | None = None,
+        duration_ms: int | None = None,
+    ) -> SessionEvent:
+        payload = ToolResultData(
+            message=message, code=code, duration_ms=duration_ms
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.TOOL_RESULT, payload)
+
+    # —— 控制面事件 ——
+
+    def turn_start(self, turn: int) -> SessionEvent:
+        return self.append(SessionEventType.TURN_START, TurnStartData(turn=turn).model_dump())
+
+    def turn_end(
+        self,
+        turn: int,
+        reason: TurnEndReason,
+        *,
+        error: dict[str, JsonValue] | None = None,
+        cancel_cause: str | None = None,
+    ) -> SessionEvent:
+        payload = TurnEndData(
+            turn=turn, reason=reason, error=error, cancel_cause=cancel_cause
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.TURN_END, payload)
+
+    def step_start(self, turn: int, step: int) -> SessionEvent:
+        return self.append(
+            SessionEventType.STEP_START, StepStartData(turn=turn, step=step).model_dump()
+        )
+
+    def step_end(self, turn: int, step: int, *, finish: str | None = None) -> SessionEvent:
+        payload = StepEndData(turn=turn, step=step, finish=finish).model_dump(exclude_none=True)
+        return self.append(SessionEventType.STEP_END, payload)
+
+    def tool_call(
+        self, tool_call_id: str, name: str, arguments: dict[str, JsonValue], *, turn: int, step: int
+    ) -> SessionEvent:
+        payload = ToolCallData(
+            tool_call_id=tool_call_id, name=name, arguments=arguments, turn=turn, step=step
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.TOOL_CALL, payload)
+
+    def tool_start(self, tool_call_id: str, *, turn: int, step: int) -> SessionEvent:
+        payload = ToolStartData(tool_call_id=tool_call_id, turn=turn, step=step).model_dump()
+        return self.append(SessionEventType.TOOL_START, payload)
+
+    def llm_retry(
+        self, attempt: int, delay: float, code: str, message: str, *, turn: int, step: int
+    ) -> SessionEvent:
+        payload = LlmRetryData(
+            attempt=attempt, delay=delay, code=code, message=message, turn=turn, step=step
+        ).model_dump()
+        return self.append(SessionEventType.LLM_RETRY, payload)
+
+    # —— 观测 ——
+
+    def last_turn(self) -> int:
+        turns = [int_field(event.data, "turn") for event in self._events if "turn" in event.data]
+        return max(turns, default=0)
+
+    def created_at(self) -> datetime:
+        return self._events[0].ts if self._events else self._clock.now()
