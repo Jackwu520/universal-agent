@@ -71,6 +71,15 @@ class TurnFinished(StrictModel):
     interrupted: bool = False
 
 
+class Compacted(StrictModel):
+    """一次压缩完成。只广播，事实在 `compaction` 事件里。"""
+
+    turn: int
+    units: int
+    before_chars: int
+    after_chars: int
+
+
 # 事件名常量：字符串散落在各处时，改名字等于全仓 grep。
 EVENT_TURN_START = "agent/turn-start"
 EVENT_STEP_START = "agent/step-start"
@@ -78,4 +87,5 @@ EVENT_CHUNK = "agent/chunk"
 EVENT_ASSISTANT = "agent/assistant"
 EVENT_TOOL_START = "agent/tool-start"
 EVENT_TOOL_FINISH = "agent/tool-finish"
+EVENT_COMPACTED = "agent/compacted"
 EVENT_TURN_END = "agent/turn-end"

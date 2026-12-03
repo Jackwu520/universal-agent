@@ -1,6 +1,6 @@
 import { useState } from 'react'
 
-import type { AssistantItem, UserItem } from '../lib/chat'
+import type { AssistantItem, NoteItem, UserItem } from '../lib/chat'
 import { Markdown } from './Markdown'
 
 export function UserMessage({ item }: { item: UserItem }) {
@@ -42,6 +42,19 @@ export function AssistantMessage({ item }: { item: AssistantItem }) {
         {item.text && <Markdown text={item.text} />}
         {item.streaming && <span className={empty ? 'cursor' : 'cursor'} />}
       </div>
+    </div>
+  )
+}
+
+/** 系统注记（目前只有"上下文已压缩"）。刻意做得比消息轻：它是解释，不是对话。 */
+export function NoteMessage({ item }: { item: NoteItem }) {
+  return (
+    <div className="note" role="note">
+      <span className="note__line" />
+      <span className="note__text" title={item.hint}>
+        {item.text}
+      </span>
+      <span className="note__line" />
     </div>
   )
 }

@@ -162,8 +162,13 @@ async def test_surface_replace_shadows_but_keeps_events(
 
     folded = fold_surface_detailed(log.events)
 
-    assert [message.role for message in folded.messages] == ["user", "user"]
-    assert folded.messages[-1].text == "compacted"
+    # 代替者出现在**区间起点**，不是它自己的 seq 处：真实压缩里摘要总是写在日志末尾，
+    # 但它在语义上属于被它取代的那段历史的开头。按自身 seq 排会把顺序倒过来——
+    # 模型会先读"最近发生的事"，再读"更早的摘要"，而这不报错。
+    assert [message.text for message in folded.messages] == [
+        "compacted",
+        "summary of the above",
+    ]
     assert folded.shadowed_seqs == frozenset({first.seq, second.seq})
     # 事件仍在日志里（可追溯），只是不进 prompt
     assert len(log.events) == 5

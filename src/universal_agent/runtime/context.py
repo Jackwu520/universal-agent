@@ -27,14 +27,16 @@ from universal_agent.llm.types import (
 def group_units(messages: Sequence[Message]) -> list[list[Message]]:
     units: list[list[Message]] = []
     for message in messages:
-        if isinstance(message, ToolResultMessage) and units and _is_tool_pair(units[-1][0]):
+        if isinstance(message, ToolResultMessage) and units and is_tool_call_message(units[-1][0]):
             units[-1].append(message)
             continue
         units.append([message])
     return units
 
 
-def _is_tool_pair(message: Message) -> bool:
+def is_tool_call_message(message: Message) -> bool:
+    """带工具调用的 assistant 消息。它与紧随其后的 tool 结果必须同进同退，
+    裁剪与压缩都靠这个判断划分不可分割的组。"""
     return isinstance(message, AssistantMessage) and bool(message.tool_calls)
 
 

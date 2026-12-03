@@ -49,6 +49,7 @@ class SessionEventType(StrEnum):
     APPROVAL_ASKED = "approval/asked"
     APPROVAL_DECIDED = "approval/decided"
     TODO_UPDATE = "todo/update"
+    COMPACTION = "compaction"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
     USER_MESSAGE = "user/message"
@@ -62,6 +63,9 @@ MESSAGE_EVENT_TYPES: frozenset[SessionEventType] = frozenset(
         SessionEventType.USER_MESSAGE,
         SessionEventType.ASSISTANT_MESSAGE,
         SessionEventType.TOOL_RESULT,
+        # 压缩产物是一条真实的消息（摘要），只是它同时遮蔽了一段旧消息。
+        # 把它算进消息事件，`fold_surface` 才不需要为它开一个特例分支。
+        SessionEventType.COMPACTION,
     }
 )
 
@@ -253,6 +257,22 @@ class TodoUpdateData(StrictModel):
     todos: list[TodoItem]
     turn: int
     step: int
+
+
+class CompactionData(StrictModel):
+    """一次上下文压缩：摘要消息 + 它遮蔽的区间。
+
+    `before_chars` / `after_chars` 是压缩前后的字符量，写进事件是为了能回答
+    "那次压缩到底省了多少"——否则只能靠重放整个会话去估。
+    """
+
+    message: Message
+    start_seq: int
+    end_seq: int
+    before_chars: int
+    after_chars: int
+    model: str | None = None
+    usage: dict[str, JsonValue] | None = None
 
 
 def message_payload(message: Message) -> dict[str, Any]:

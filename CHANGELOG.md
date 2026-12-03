@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Added
+- **上下文压缩**。历史超过预算的 60% 时，把最早的一段折叠成摘要，写入 `compaction` 事件并用
+  `surface.replace` 遮蔽区间；最近 35% 原样保留。摘要替代历史**出现在被取代区间的起点**
+  （按自身 seq 排会把顺序倒过来）。摘要失败 / 被 `max_tokens` 截断 / 收益不足 40% 时一律放弃，
+  并冷却 3 轮再试（D-030）。`agent/compacted` 广播 + 一条分隔注记在界面上说明发生了什么。
+- `SurfaceFold` 新增 `fold_surface_nodes`：折叠同时保留每个节点的 seq，压缩用它算遮蔽区间。
+- `ErrorCode.COMPACT_FAILED`；`AgentConfig.{compaction,compact_at,compact_keep}` 可关闭或调阈值。
 - **`todo_write` 工具 + 计划条**。模型可以把多步任务拆成计划并随进展更新状态；计划落成
   `todo/update` 事件（全量快照），`GET /sessions/{id}` 返回 `todos` 投影，前端在对话上方
   显示"完成数/总数 + 进度条 + 当前项"，刷新与重开会话都不丢（D-029）。
@@ -34,6 +40,10 @@
 - 会话标题超过 40 字时补省略号，避免 `ua sessions` 里读起来像一句说完的话。
 
 ### Fixed
+- **`surface.replace` 的代替者被排在历史末尾**。摘要事件的 seq 天然在日志尾部，按 seq 排序会让
+  模型先读最近的事、再读更早的摘要。现在折叠时把代替者输出在区间起点（D-030）。
+  这一条在本版之前没有写入方，所以是个潜伏的语义错误，不是回归。
+- 前端打开会话时会把会话 id 写进 URL（`?session=`），刷新或分享链接不再跳回最新会话。
 - 导出 markdown 时工具结果退化为"content 首行"，`list_dir` 因此渲染成 `工具成功：.env`
   （`.env` 只是目录列表的第一项，读起来像"写入了 .env"）。现在输出
   `✓ list_dir 列出 工作区根目录（31 项） · 3 ms`；失败则输出原因，不再把拒绝说成"写入 0 字节"。

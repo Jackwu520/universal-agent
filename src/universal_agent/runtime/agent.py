@@ -24,8 +24,10 @@
 from __future__ import annotations
 
 import functools
+import logging
 import platform as platform_module
 import secrets
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -52,10 +54,12 @@ from universal_agent.llm.types import (
     ToolResultMessage,
     Usage,
 )
+from universal_agent.runtime.compact import Compactor
 from universal_agent.runtime.context import ContextBuilder
 from universal_agent.runtime.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
+    EVENT_COMPACTED,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
@@ -63,6 +67,7 @@ from universal_agent.runtime.events import (
     EVENT_TURN_START,
     AssistantEmitted,
     ChunkEmitted,
+    Compacted,
     StepStarted,
     ToolFinished,
     ToolStarted,
@@ -73,8 +78,17 @@ from universal_agent.runtime.inbox import InboxItem, InboxKind, SteeringInbox
 from universal_agent.runtime.prompt import ContextSource, PromptBuilder, PromptContext
 from universal_agent.session.events import TurnEndReason
 from universal_agent.session.log import SessionLog
+from universal_agent.session.surface import fold_surface_nodes
 from universal_agent.tools.executor import ToolExecutor, ToolRun
 from universal_agent.tools.types import ToolContext
+
+_LOGGER = logging.getLogger(__name__)
+
+# 压不动之后停几轮再试。3 轮足够让新消息把收益重新变得可观，又不至于让上下文失控。
+_COMPACT_COOLDOWN_TURNS = 3
+# 摘要必须比原文小到这个比例以下才算"压动了"。0.6 是经验值：
+# 收益低于 40% 时，省下的 token 抵不上"细节被改写"的风险，还多花一次调用。
+_COMPACT_MIN_GAIN = 0.6
 
 
 class TurnResult(StrictModel):
@@ -95,6 +109,11 @@ class AgentConfig:
     max_steps: int = 24
     max_chars: int = 160_000
     retry: RetryPolicy = field(default_factory=RetryPolicy)
+    # 压缩阈值用比例而不是绝对值：这样调 max_chars 时压缩会跟着走，
+    # 不会出现"预算调大了但压缩还按旧数字触发"的错配。
+    compaction: bool = True
+    compact_at: float = 0.6
+    compact_keep: float = 0.35
 
 
 class Agent:
@@ -128,6 +147,18 @@ class Agent:
         self._clock = clock or SystemClock()
         self._inbox = SteeringInbox()
         self._steps = 0
+        # 压缩冷却：失败或收益不足时跳过若干轮。没有它，一次配置错误会让每个 turn
+        # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
+        self._compact_resume_turn = 0
+        self._compactor = (
+            Compactor(
+                threshold_chars=int(self._config.max_chars * self._config.compact_at),
+                keep_chars=int(self._config.max_chars * self._config.compact_keep),
+                retry=self._config.retry,
+            )
+            if self._config.compaction
+            else None
+        )
 
     # —— 属性 ——
 
@@ -190,7 +221,22 @@ class Agent:
             source.observe("\n\n".join(item.text for item in items))
 
         spec = self._llm.prepare(self._selection)
-        result = await self._drive(turn, spec)
+        # 压缩放在 turn 开头、第一个 step 之前：step 之间压会让同一轮里前后两次请求
+        # 看到不同的历史，模型会以为自己失忆；turn 之间压则一切自洽。
+        try:
+            await self._maybe_compact(spec, turn)
+            result = await self._drive(turn, spec)
+        except Cancelled as exc:
+            # `_drive` 内部已经处理了取消；走到这里说明是在压缩阶段被取消的。
+            # 不变量 3 要求任何路径都必须落到一个 turn/end 上，所以这里也要收尾。
+            self._cancel = exc.token
+            result = TurnResult(
+                turn=turn,
+                reason=TurnEndReason.ABORTED,
+                steps=self._steps,
+                cancel_cause=str(exc.cause),
+                interrupted=True,
+            )
 
         self._log.turn_end(
             turn,
@@ -215,6 +261,72 @@ class Agent:
         return result
 
     # —— 单个 turn 的驱动 ——
+
+    async def _maybe_compact(self, spec: CallSpec, turn: int) -> None:
+        """超过阈值就把最早的一段换成摘要。
+
+        失败一律放弃：摘要没生成出来却遮蔽了原文，等于把历史删了还假装压过。
+        此时日志里少一条 compaction 事件，下一轮会再试——比让整个 turn 失败合理。
+        """
+        if self._compactor is None or turn < self._compact_resume_turn:
+            return
+        nodes = fold_surface_nodes(self._log.events)
+        plan = self._compactor.plan(nodes)
+        if plan is None:
+            return
+        try:
+            result = await self._compactor.summarize(
+                plan,
+                llm=self._llm,
+                spec=spec,
+                cancel=self._cancel,
+                session_id=self.session_id,
+            )
+        except Cancelled:
+            raise
+        except Exception:
+            _LOGGER.warning(
+                "compaction skipped: summarizer failed (session=%s turn=%s): %s",
+                self.session_id,
+                turn,
+                _failure_detail(sys.exc_info()[1]),
+                exc_info=True,
+            )
+            self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
+            return
+
+        # 收益不足就放弃：摘要和原文差不多长时，压缩只是把历史重写了一遍，
+        # 不仅没省上下文，还多花一次调用、多丢一次细节。等历史再长一点再压。
+        if len(result.summary) > plan.before_chars * _COMPACT_MIN_GAIN:
+            _LOGGER.info(
+                "compaction skipped: summary %d chars vs source %d (session=%s turn=%s)",
+                len(result.summary),
+                plan.before_chars,
+                self.session_id,
+                turn,
+            )
+            self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
+            return
+
+        event = self._log.compaction(
+            result.summary,
+            start_seq=plan.start_seq,
+            end_seq=plan.end_seq,
+            before_chars=plan.before_chars,
+            model=spec.model,
+            usage=result.usage,
+        )
+        await self._log.flush(durable=True)
+        after = event.data.get("after_chars")
+        await self._bus.emit(
+            EVENT_COMPACTED,
+            Compacted(
+                turn=turn,
+                units=plan.units,
+                before_chars=plan.before_chars,
+                after_chars=after if isinstance(after, int) else len(result.summary),
+            ),
+        )
 
     async def _drive(self, turn: int, spec: CallSpec) -> TurnResult:
         tool_specs = self._executor.registry.schemas()
@@ -482,6 +594,21 @@ class Agent:
 
 def new_call_id() -> str:
     return f"call_{secrets.token_hex(6)}"
+
+
+def _failure_detail(exc: BaseException | None) -> str:
+    """把 AgentError 的错误码与详情压成一行，供日志归因。
+
+    只打 `exc_info` 不够：`LlmError` 的 400 详情在 `details["body"]` 里，
+    而 traceback 只会告诉你"抛了 LlmError"，不会告诉你网关说了什么。
+    """
+    if isinstance(exc, AgentError):
+        detail = f"{exc.code}: {exc.message}"
+        body = exc.details.get("body")
+        if isinstance(body, str) and body:
+            return f"{detail} | {body[:300]}"
+        return detail
+    return f"{type(exc).__name__}: {exc}" if exc is not None else "unknown"
 
 
 __all__ = ["Agent", "AgentConfig", "TurnResult", "new_call_id"]

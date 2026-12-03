@@ -38,6 +38,7 @@ from universal_agent.product.runtime import Runtime
 from universal_agent.runtime.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
+    EVENT_COMPACTED,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
@@ -49,6 +50,7 @@ from universal_agent.session.projection import latest_todos
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
     EVENT_TURN_START,
+    EVENT_COMPACTED,
     EVENT_STEP_START,
     EVENT_CHUNK,
     EVENT_ASSISTANT,

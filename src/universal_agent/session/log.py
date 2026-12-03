@@ -32,6 +32,7 @@ from universal_agent.llm.types import (
 from universal_agent.session.events import (
     ApprovalAskedData,
     ApprovalDecidedData,
+    CompactionData,
     LlmRetryData,
     SessionCreatedData,
     SessionEvent,
@@ -39,6 +40,7 @@ from universal_agent.session.events import (
     StepEndData,
     StepStartData,
     SurfaceOp,
+    SurfaceReplace,
     TodoUpdateData,
     ToolCallData,
     ToolResultData,
@@ -266,6 +268,38 @@ class SessionLog:
             todos=list(todos), turn=turn, step=step
         ).model_dump(mode="json")
         return self.append(SessionEventType.TODO_UPDATE, payload)
+
+    def compaction(
+        self,
+        summary: str,
+        *,
+        start_seq: int,
+        end_seq: int,
+        before_chars: int,
+        model: str | None = None,
+        usage: Usage | None = None,
+    ) -> SessionEvent:
+        """写入压缩记录：一条摘要消息 + 它遮蔽的区间。
+
+        前缀是给模型看的：不写清楚，它会把摘要当成用户刚说的话，然后回一句
+        "好的，我按这个继续"——而用户根本没说话。
+        """
+        body = f"【上下文已压缩】以下是更早对话的摘要，原始消息已省略。\n\n{summary}"
+        message = UserMessage(content=[TextBlock(text=body)])
+        payload = CompactionData(
+            message=message,
+            start_seq=start_seq,
+            end_seq=end_seq,
+            before_chars=before_chars,
+            after_chars=len(body),
+            model=model,
+            usage=usage.model_dump(mode="json") if usage is not None else None,
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(
+            SessionEventType.COMPACTION,
+            payload,
+            surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
+        )
 
     # —— 观测 ——
 

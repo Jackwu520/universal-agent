@@ -5,9 +5,13 @@
 
 规则：
 
-- 只有 5 类消息事件能成为节点（`system/developer/user/assistant/tool_result`）。
-- `surface.replace{start,end}` 表示"把 [start,end] 这段节点遮蔽掉，用我这条代替"；
+- 消息事件（system/developer/user/assistant/tool_result/compaction）成为节点。
+- `surface.replace{start,end}` 表示"把 [start,end] 这段遮蔽掉，用我这条代替"；
   被遮蔽的事件仍留在日志里，靠 `source_event_seqs` 追溯（影子计费需要它）。
+- **代替者的位置是区间的起点，不是它自己的 seq。** 这是本文件唯一容易写错的地方：
+  摘要事件总是写在日志末尾（seq 最大），但它在语义上属于被它取代的那段历史的开头。
+  若按自身的 seq 排序，模型会先看到"最近发生的事"、再看到"更早的摘要"——顺序颠倒，
+  而且不会报错，只会让模型把已经结束的事情当成刚发生的。
 - 区间的 seq 必须真实存在且 `start <= end`，否则是日志损坏，直接报错而不是跳过。
 """
 
@@ -32,10 +36,58 @@ class SurfaceFold:
 
 
 def fold_surface(events: Sequence[SessionEvent]) -> list[Message]:
-    return list(fold_surface_detailed(events).messages)
+    return [message for _, message in fold_surface_nodes(events)]
+
+
+def fold_surface_nodes(events: Sequence[SessionEvent]) -> list[tuple[int, Message]]:
+    """折叠后的节点，保留身份 seq。
+
+    压缩需要知道"要遮蔽哪一段"，而那段历史在日志里的身份是 seq 区间，不是消息下标。
+    用下标反查 seq，会在中间插进控制面事件（tool/call、approval）时错位一个——
+    错位的后果是把还在用的工具结果遮掉，下一次请求直接 400。
+
+    返回的 seq 用于再次压缩的区间端点：对摘要节点来说返回的是**摘要事件自身的 seq**
+    而不是它取代的区间起点，这样二次压缩的区间仍然连续、且能正确地遮蔽掉这份摘要。
+    """
+    shadowed = _shadowed(events)
+    at_start = _replacements_by_start(events)
+
+    nodes: list[tuple[int, Message]] = []
+    for event in events:
+        replacement = at_start.get(event.seq)
+        if replacement is not None:
+            # 区间起点：输出"代替者"的消息。
+            if replacement.seq not in shadowed:
+                nodes.append((replacement.seq, replacement.message()))
+            continue
+        if event.seq in shadowed:
+            continue
+        if isinstance(event.surface, SurfaceReplace):
+            # 摘要事件自身不在自己的 seq 处输出——它已经在上面的起点分支里出现过了。
+            continue
+        if is_message_event(event):
+            nodes.append((event.seq, event.message()))
+    return nodes
 
 
 def fold_surface_detailed(events: Sequence[SessionEvent]) -> SurfaceFold:
+    return SurfaceFold(
+        messages=tuple(message for _, message in fold_surface_nodes(events)),
+        shadowed_seqs=frozenset(_shadowed(events)),
+    )
+
+
+def _replacements_by_start(events: Sequence[SessionEvent]) -> dict[int, SessionEvent]:
+    at_start: dict[int, SessionEvent] = {}
+    for event in events:
+        if isinstance(event.surface, SurfaceReplace):
+            at_start[event.surface.start_seq] = event
+    return at_start
+
+
+def _shadowed(events: Sequence[SessionEvent]) -> set[int]:
+    """算出所有被 `surface.replace` 遮蔽的 seq。校验集中在这里——
+    两处各写一遍校验，迟早有一处漏掉"区间里有不存在的 seq"这种日志损坏。"""
     known = {event.seq for event in events}
     shadowed: set[int] = set()
 
@@ -55,11 +107,4 @@ def fold_surface_detailed(events: Sequence[SessionEvent]) -> SurfaceFold:
                 code=ErrorCode.SESSION_CORRUPT,
             )
         shadowed.update(range(start, end + 1))
-
-    messages: list[Message] = []
-    for event in events:
-        if event.seq in shadowed or not is_message_event(event):
-            continue
-        messages.append(event.message())
-
-    return SurfaceFold(messages=tuple(messages), shadowed_seqs=frozenset(shadowed))
+    return shadowed

@@ -203,6 +203,14 @@ export interface ToolFinishedPayload {
   duration_ms: number
 }
 
+/** 压缩完成的广播。事实存在 `compaction` 事件里，这里只够显示一行注记。 */
+export interface CompactedPayload {
+  turn: number
+  units: number
+  before_chars: number
+  after_chars: number
+}
+
 export interface TurnFinishedPayload {
   turn: number
   reason: string

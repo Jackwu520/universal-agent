@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 
 import { ApprovalDialog } from './components/ApprovalDialog'
 import { Composer } from './components/Composer'
-import { AssistantMessage, UserMessage } from './components/Message'
+import { AssistantMessage, NoteMessage, UserMessage } from './components/Message'
 import { Panel } from './components/Panel'
 import { Sidebar } from './components/Sidebar'
 import { TodoBar } from './components/TodoBar'
@@ -70,6 +70,12 @@ export default function App() {
     setApprovals([])
     setError(null)
     setCurrentId(id)
+    // 会话 id 写进 URL：刷新后还停在这个会话，链接也能直接发给别人。
+    // 用 replaceState 而不是 pushState——每切一次会话就往历史里塞一条，
+    // 用户按返回键会在一堆会话之间来回跳，而不是离开这个页面。
+    const url = new URL(window.location.href)
+    url.searchParams.set('session', id)
+    window.history.replaceState({}, '', url)
     try {
       const detail = await api.getSession(id)
       dispatch({ type: 'hydrate', events: detail.events })
@@ -98,8 +104,12 @@ export default function App() {
 
   // 打开页面时自动落到最近的会话：每次进来都先看空屏、再手点一次，
   // 等于把"选择"当成用户的义务，而不是默认行为。
+  // 但 URL 里指定了会话时以它为准——那是用户主动给的意图，比"最新"更可靠。
   useEffect(() => {
-    if (!currentId && sessions.length > 0) void openSession(sessions[0].session_id)
+    if (currentId || sessions.length === 0) return
+    const fromUrl = new URLSearchParams(window.location.search).get('session')
+    const target = sessions.find((item) => item.session_id === fromUrl)
+    void openSession(target ? target.session_id : sessions[0].session_id)
   }, [sessions, currentId, openSession])
 
   const send = useCallback(
@@ -328,6 +338,7 @@ export default function App() {
               chat.items.map((item) => {
                 if (item.kind === 'user') return <UserMessage key={item.key} item={item} />
                 if (item.kind === 'tool') return <ToolCard key={item.key} item={item} />
+                if (item.kind === 'note') return <NoteMessage key={item.key} item={item} />
                 return <AssistantMessage key={item.key} item={item} />
               })
             )}

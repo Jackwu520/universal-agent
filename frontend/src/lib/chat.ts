@@ -7,6 +7,7 @@
 
 import type {
   ChunkPayload,
+  CompactedPayload,
   JsonValue,
   Message,
   SessionEvent,
@@ -43,7 +44,21 @@ export interface ToolItem {
   decision: string
 }
 
-export type ChatItem = UserItem | AssistantItem | ToolItem
+/**
+ * 一条系统注记（目前只有"上下文已压缩"）。
+ *
+ * 不是 tool 卡也不是 assistant 消息：它不是模型说的话，也不该被当成一轮对话。
+ * 单独一种 item，渲染时才能做成不占视觉重心的分隔条。
+ */
+export interface NoteItem {
+  key: string
+  kind: 'note'
+  text: string
+  /** 悬浮说明。文案与"下面为什么还留着全部记录"有关，见 `compactionText`。 */
+  hint?: string
+}
+
+export type ChatItem = UserItem | AssistantItem | ToolItem | NoteItem
 
 export interface ChatState {
   items: ChatItem[]
@@ -87,19 +102,27 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
 export function rebuild(events: SessionEvent[]): ChatItem[] {
   const items: ChatItem[] = []
   const calls = new Map<string, { name: string; args: Record<string, JsonValue> }>()
+  const bySeq = new Map<number, ChatItem>()
+  const compactions: SessionEvent[] = []
+
+  /** 记录 seq → 渲染项。压缩注记要插到"被它取代的那段历史"的位置，而不是日志末尾。 */
+  const push = (seq: number, item: ChatItem) => {
+    bySeq.set(seq, item)
+    items.push(item)
+  }
 
   for (const event of events) {
     switch (event.type) {
       case 'user/message': {
         const text = messageText(event)
-        if (text) items.push({ key: uuid(), kind: 'user', text })
+        if (text) push(event.seq, { key: uuid(), kind: 'user', text })
         break
       }
       case 'assistant/message': {
         const text = messageText(event)
         const reasoning = messageReasoning(event)
         if (text || reasoning) {
-          items.push({ key: uuid(), kind: 'assistant', text, reasoning, streaming: false })
+          push(event.seq, { key: uuid(), kind: 'assistant', text, reasoning, streaming: false })
         }
         break
       }
@@ -117,7 +140,7 @@ export function rebuild(events: SessionEvent[]): ChatItem[] {
         const callId = message?.tool_call_id ?? ''
         const meta = calls.get(callId)
         const code = asString(event.data.code)
-        items.push({
+        push(event.seq, {
           key: uuid(),
           kind: 'tool',
           callId,
@@ -131,11 +154,49 @@ export function rebuild(events: SessionEvent[]): ChatItem[] {
         })
         break
       }
+      case 'compaction': {
+        // 先收集，循环结束后再插入：插入会改变下标，边遍历边插会错位。
+        compactions.push(event)
+        break
+      }
       default:
         break
     }
   }
+
+  for (const event of compactions) {
+    const note: NoteItem = {
+      key: uuid(),
+      kind: 'note',
+      ...compactionText(
+        asNumber(event.data.before_chars) ?? 0,
+        asNumber(event.data.after_chars) ?? 0,
+      ),
+    }
+    const start = asNumber(event.data.start_seq)
+    const anchor = start === null ? undefined : bySeq.get(start)
+    const at = anchor ? items.indexOf(anchor) : -1
+    // 找不到锚点（区间起点不是消息事件，或日志来自更早的版本）就放到末尾：
+    // 位置不完美，但比"这条注记彻底消失"好。
+    if (at >= 0) items.splice(at, 0, note)
+    else items.push(note)
+  }
+
   return items
+}
+
+function compactionText(before: number, after: number): { text: string; hint: string } {
+  return {
+    // 说"模型上下文"而不是"上下文"：下面那堆消息一条没少，写"原始消息已省略"
+    // 会和眼睛看到的东西打架。压缩只影响发给模型的那一份。
+    text: `模型上下文已压缩（约 ${formatChars(before)} → ${formatChars(after)} 字符）`,
+    hint: '更早的消息已折叠成摘要发给模型；这里的聊天记录仍然完整保留，可以继续回看与导出。',
+  }
+}
+
+function formatChars(count: number): string {
+  if (count < 1000) return String(count)
+  return `${(count / 1000).toFixed(1)}k`
 }
 
 function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
@@ -176,6 +237,21 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
     case 'agent/tool-finish': {
       const payload = frame.data as ToolFinishedPayload
       return { ...state, items: settleTool(state.items, payload), finished: false }
+    }
+    case 'agent/compacted': {
+      const payload = frame.data as CompactedPayload
+      // 必须先关掉正在流式的 assistant：否则后续 delta 会追加到这条注记后面。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          {
+            key: uuid(),
+            kind: 'note',
+            ...compactionText(payload.before_chars, payload.after_chars),
+          },
+        ],
+        finished: false,
+      }
     }
     case 'agent/turn-end': {
       const payload = frame.data as TurnFinishedPayload
