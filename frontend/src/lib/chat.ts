@@ -1,0 +1,278 @@
+/**
+ * 对话视图模型：把「落盘事件」与「流式帧」折叠成同一条渲染列表。
+ *
+ * 两种输入形状不同（历史是 `user/message` + `data.message`，流是 `agent/chunk` +
+ * `data.chunk`），但必须产出同一种 item —— 否则刷新页面和正在流式时，看到的界面会不一样。
+ */
+
+import type {
+  ChunkPayload,
+  JsonValue,
+  Message,
+  SessionEvent,
+  StreamFrame,
+  ToolFinishedPayload,
+  ToolStartedPayload,
+  TurnFinishedPayload,
+} from './types'
+
+export interface UserItem {
+  key: string
+  kind: 'user'
+  text: string
+}
+
+export interface AssistantItem {
+  key: string
+  kind: 'assistant'
+  text: string
+  reasoning: string
+  streaming: boolean
+}
+
+export interface ToolItem {
+  key: string
+  kind: 'tool'
+  callId: string
+  name: string
+  args: Record<string, JsonValue>
+  status: 'running' | 'ok' | 'error'
+  content: string
+  value: JsonValue
+  durationMs: number
+  decision: string
+}
+
+export type ChatItem = UserItem | AssistantItem | ToolItem
+
+export interface ChatState {
+  items: ChatItem[]
+  /** 本轮流式是否已结束（用于禁用输入框、显示"已完成"）。 */
+  finished: boolean
+}
+
+export const emptyChat: ChatState = { items: [], finished: true }
+
+export type ChatAction =
+  | { type: 'reset' }
+  | { type: 'hydrate'; events: SessionEvent[] }
+  | { type: 'local-user'; text: string }
+  | { type: 'frame'; frame: StreamFrame }
+  | { type: 'finish' }
+
+const uuid = (): string =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `k${Math.random().toString(36).slice(2)}`
+
+export function chatReducer(state: ChatState, action: ChatAction): ChatState {
+  switch (action.type) {
+    case 'reset':
+      return emptyChat
+    case 'hydrate':
+      return { items: rebuild(action.events), finished: true }
+    case 'local-user':
+      return {
+        items: [...state.items, { key: uuid(), kind: 'user', text: action.text }],
+        finished: false,
+      }
+    case 'finish':
+      return { items: closeStreaming(state.items), finished: true }
+    case 'frame':
+      return applyFrame(state, action.frame)
+  }
+}
+
+/** 历史重放：事件 → 渲染项。 */
+export function rebuild(events: SessionEvent[]): ChatItem[] {
+  const items: ChatItem[] = []
+  const calls = new Map<string, { name: string; args: Record<string, JsonValue> }>()
+
+  for (const event of events) {
+    switch (event.type) {
+      case 'user/message': {
+        const text = messageText(event)
+        if (text) items.push({ key: uuid(), kind: 'user', text })
+        break
+      }
+      case 'assistant/message': {
+        const text = messageText(event)
+        const reasoning = messageReasoning(event)
+        if (text || reasoning) {
+          items.push({ key: uuid(), kind: 'assistant', text, reasoning, streaming: false })
+        }
+        break
+      }
+      case 'tool/call': {
+        const callId = asString(event.data.tool_call_id)
+        const name = asString(event.data.name)
+        if (callId && name) {
+          calls.set(callId, { name, args: asRecord(event.data.arguments) })
+        }
+        break
+      }
+      case 'tool/result': {
+        const raw = event.data.message
+        const message = asMessage(raw)
+        const callId = message?.tool_call_id ?? ''
+        const meta = calls.get(callId)
+        const code = asString(event.data.code)
+        items.push({
+          key: uuid(),
+          kind: 'tool',
+          callId,
+          name: meta?.name ?? 'tool',
+          args: meta?.args ?? {},
+          status: code ? 'error' : 'ok',
+          content: messageText(event),
+          value: (event.data.value ?? null) as JsonValue,
+          durationMs: asNumber(event.data.duration_ms) ?? 0,
+          decision: '',
+        })
+        break
+      }
+      default:
+        break
+    }
+  }
+  return items
+}
+
+function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
+  switch (frame.type) {
+    case 'agent/chunk': {
+      const payload = frame.data as ChunkPayload
+      const chunk = payload.chunk
+      if (chunk.type === 'text-delta' && chunk.text) {
+        return { ...state, items: appendText(state.items, chunk.text), finished: false }
+      }
+      if (chunk.type === 'reasoning-delta' && chunk.text) {
+        return { ...state, items: appendReasoning(state.items, chunk.text), finished: false }
+      }
+      return { ...state, finished: false }
+    }
+    case 'agent/tool-start': {
+      const payload = frame.data as ToolStartedPayload
+      // 模型开始调工具：当前这段文本已经写完了，先把"正在输出"关掉。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          {
+            key: uuid(),
+            kind: 'tool',
+            callId: payload.tool_call_id,
+            name: payload.name,
+            args: payload.arguments ?? {},
+            status: 'running',
+            content: '',
+            value: null,
+            durationMs: 0,
+            decision: '',
+          },
+        ],
+        finished: false,
+      }
+    }
+    case 'agent/tool-finish': {
+      const payload = frame.data as ToolFinishedPayload
+      return { ...state, items: settleTool(state.items, payload), finished: false }
+    }
+    case 'agent/turn-end': {
+      const payload = frame.data as TurnFinishedPayload
+      if (payload.reason !== 'completed' && payload.reason !== 'aborted') {
+        // 失败原因挂到最后一条助手消息上，用户才知道"为什么停了"。
+        const note = payload.error ? `\n\n> 运行失败：${JSON.stringify(payload.error)}` : ''
+        if (note) {
+          return { items: closeStreaming(appendText(state.items, note)), finished: true }
+        }
+      }
+      return { items: closeStreaming(state.items), finished: true }
+    }
+    default:
+      return state
+  }
+}
+
+function appendText(items: ChatItem[], delta: string): ChatItem[] {
+  const last = items[items.length - 1]
+  if (last && last.kind === 'assistant' && last.streaming) {
+    return [...items.slice(0, -1), { ...last, text: last.text + delta }]
+  }
+  return [
+    ...items,
+    { key: uuid(), kind: 'assistant', text: delta, reasoning: '', streaming: true },
+  ]
+}
+
+function appendReasoning(items: ChatItem[], delta: string): ChatItem[] {
+  const last = items[items.length - 1]
+  if (last && last.kind === 'assistant' && last.streaming) {
+    return [...items.slice(0, -1), { ...last, reasoning: last.reasoning + delta }]
+  }
+  return [
+    ...items,
+    { key: uuid(), kind: 'assistant', text: '', reasoning: delta, streaming: true },
+  ]
+}
+
+function closeStreaming(items: ChatItem[]): ChatItem[] {
+  return items.map((item) =>
+    item.kind === 'assistant' && item.streaming ? { ...item, streaming: false } : item,
+  )
+}
+
+function settleTool(items: ChatItem[], payload: ToolFinishedPayload): ChatItem[] {
+  const outcome = payload.outcome
+  return items.map((item) =>
+    item.kind === 'tool' && item.callId === payload.tool_call_id
+      ? {
+          ...item,
+          status: outcome.is_error ? 'error' : 'ok',
+          content: outcome.content,
+          value: outcome.value,
+          durationMs: payload.duration_ms,
+          decision: payload.decision,
+        }
+      : item,
+  )
+}
+
+// —— 从事件里抠文本：消息模型是 content 块数组，不是字符串 ——
+
+function asMessage(raw: JsonValue | undefined): Message | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const candidate = raw as unknown as Message
+  return Array.isArray(candidate.content) ? candidate : null
+}
+
+function messageText(event: SessionEvent): string {
+  const message = asMessage(event.data.message)
+  if (!message) return ''
+  return message.content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('')
+}
+
+function messageReasoning(event: SessionEvent): string {
+  const message = asMessage(event.data.message)
+  if (!message) return ''
+  return message.content
+    .filter((block): block is { type: 'reasoning'; text: string } => block.type === 'reasoning')
+    .map((block) => block.text)
+    .join('')
+}
+
+function asString(raw: JsonValue | undefined): string {
+  return typeof raw === 'string' ? raw : ''
+}
+
+function asNumber(raw: JsonValue | undefined): number | null {
+  return typeof raw === 'number' ? raw : null
+}
+
+function asRecord(raw: JsonValue | undefined): Record<string, JsonValue> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, JsonValue>)
+    : {}
+}

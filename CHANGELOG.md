@@ -5,19 +5,32 @@
 ## [Unreleased]
 
 ### Added
+- **Web UI**（`frontend/`，React 19 + Vite + TS，约 2000 行）：会话列表（新建/搜索/重命名/删除）、
+  流式消息流、工具调用折叠卡、审批弹窗（含"本会话全部允许"）、停止按钮、
+  文件树与预览、工具与技能面板、用量统计条、浅/深双主题。
+- 后端端点：`PATCH/DELETE /sessions/{id}`、`GET /skills`、`GET /workspace/tree`、
+  `GET /workspace/file`（文本内联 / 图片 base64 / 二进制占位）。
+- 静态托管：`frontend/dist` 由 FastAPI 挂载，带 SPA fallback；未构建时静默跳过。
+- `Settings.ui_dir`（`UA_UI_DIR` 可覆盖）。
 - `tool/result` 事件新增 `value` 字段：工具的结构化载荷（字节数 / 行数 / 命中数 / exit code）落盘。
   旧日志没有该字段，读取为 `None` 并走回退路径（D-025）。
 - `product/summary.py`：`tool_summary` / `failure_reason`，按工具分派摘要而不是解析结果文本。
 - `product/export.py`：markdown / JSON 导出从 CLI 抽出为纯函数，只消费事件流，可离线重放。
+
+### Changed
+- **SSE 帧改为 `{"type": ..., "data": ...}`**。原先只序列化 payload，而 7 种运行时事件之间没有
+  共同判别字段，前端只能靠形状猜类型（D-026）。
+- 会话删除改为移入 `sessions/_trash/<id>_<ts>/`，不物理删除（D-027）。
+- 会话标题超过 40 字时补省略号，避免 `ua sessions` 里读起来像一句说完的话。
 
 ### Fixed
 - 导出 markdown 时工具结果退化为"content 首行"，`list_dir` 因此渲染成 `工具成功：.env`
   （`.env` 只是目录列表的第一项，读起来像"写入了 .env"）。现在输出
   `✓ list_dir 列出 工作区根目录（31 项） · 3 ms`；失败则输出原因，不再把拒绝说成"写入 0 字节"。
 - CLI 工具成功行只有工具名与耗时，现在补上与导出一致的摘要，并把时长格式统一为 `· N ms`。
-
-### Changed
-- 会话标题超过 40 字时补省略号，避免 `ua sessions` 里读起来像一句说完的话。
+- 前端刷新页面后，后端卡在审批中的 turn 不再被晾到超时：审批轮询改为"有选中会话就轮询"，
+  与 streaming 状态解耦。
+- 工作区文件预览的行数改用 `splitlines()`，修掉"以换行结尾的文件多算一行"。
 
 ## [0.1.0.dev1] - 2026-12-03
 

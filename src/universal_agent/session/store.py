@@ -23,7 +23,7 @@ import asyncio
 import hashlib
 import json
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -38,6 +38,9 @@ FORMAT_VERSION = 1
 META_FILE = "meta.json"
 LOG_FILE = "session.jsonl"
 BLOB_DIR = "blobs"
+# 删除的会话移到这里而不是物理删除。`list_meta` 只遍历一层且要求 meta.json，
+# 所以 `_trash/<session>_<ts>/` 天然不会被当成会话列出来。
+TRASH_DIR = "_trash"
 
 
 class SessionMeta(StrictModel):
@@ -63,6 +66,10 @@ class SessionStore(Protocol):
     async def read_meta(self, session_id: SessionId) -> SessionMeta: ...
 
     async def list_meta(self) -> list[SessionMeta]: ...
+
+    async def update_meta(self, meta: SessionMeta) -> None: ...
+
+    async def delete(self, session_id: SessionId) -> None: ...
 
     async def close(self) -> None: ...
 
@@ -209,6 +216,39 @@ class JsonlStore:
     async def close(self) -> None:
         # 未 flush 的缓冲在这里丢弃是刻意的：能走到 close 说明调用方已经做过检查点 flush。
         self._buffers.clear()
+
+    # —— 元数据变更与删除 ——
+
+    async def update_meta(self, meta: SessionMeta) -> None:
+        """改写 meta.json。只动标题一类的元信息，不碰事件流。"""
+        await asyncio.to_thread(self._update_meta_sync, meta)
+
+    def _update_meta_sync(self, meta: SessionMeta) -> None:
+        meta_path = self.session_dir(SessionId(meta.session_id)) / META_FILE
+        if not meta_path.exists():
+            raise SessionError(
+                f"session not found: {meta.session_id}", code=ErrorCode.SESSION_NOT_FOUND
+            )
+        _atomic_write(meta_path, meta.model_dump_json(indent=2).encode("utf-8"))
+
+    async def delete(self, session_id: SessionId) -> None:
+        """删除会话：移进 `_trash/`，不 `rmtree`。
+
+        误删一次会话等于丢掉整段对话历史，而"确认框"只能降低概率不能消除。
+        移到回收目录的成本是一个 rename，代价远低于不可逆。
+        """
+        await asyncio.to_thread(self._delete_sync, session_id)
+
+    def _delete_sync(self, session_id: SessionId) -> None:
+        directory = self.session_dir(session_id)
+        if not directory.exists():
+            raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
+        # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
+        self._buffers.pop(session_id, None)
+        trash = self.root / TRASH_DIR
+        trash.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        directory.rename(trash / f"{session_id}_{stamp}")
 
 
 class BlobStore:

@@ -20,13 +20,13 @@
 | T-08 | 没有 Fork | `session/end-seed` 事件类型已预留 | P19 |
 | T-09 | 没有向量记忆 / RAG | 文件式项目记忆 + 按需注入 | P11 之后按需 |
 | T-10 | 没有多模态输入（图/音） | 只处理文本；`ImageBlock` 类型已定义 | P18 之后 |
-| T-11 | 没有 Web UI | CLI + HTTP API（SSE + approvals 端点已够前端消费） | P17 |
+| T-11 | ~~没有 Web UI~~ | 已实现（P17，React + Vite，双主题） | 已完成 |
 | T-12 | ~~没有 Connector~~ | 已实现声明式 HTTP Connector（P18） | 已完成 |
 | T-13 | MCP 不含 OAuth 授权流 | 只支持 stdio / 无鉴权 HTTP | 接 SaaS 时 |
 | T-14 | 没有多用户 / 鉴权 / 配额 | 单机单用户 | P21 |
 | T-15 | 没有分布式 / 消息队列 | 进程内 asyncio 任务 | 有横向扩展需求时 |
 | T-16 | 不支持插件热插拔 | entry-point 静态装配，重启生效 | 不做（见 D-010） |
-| T-20 | 会话不能改名 | 只保留创建时的 title；没有 `session/title` 事件 | P16（UI 需要时） |
+| T-20 | 改名不留事件 | `PATCH /sessions/{id}` 直接改写 `meta.json`，事件流里没有 `session/title`。标题不是对话事实，删改它不应污染 surface | 需要审计标题变更时再加事件 |
 | T-21 | 没有 `fork` | `parent_session` 字段已留，`session/end-seed` 未实现 | P19 |
 | T-22 | 事件类型闭集 = 16 个 | 压缩/任务/钩子事件未落地（任务只走运行时广播，不落盘） | 随对应 Phase |
 | T-23 | 真实 SIGKILL 恢复用例未写 | 当前用"构造崩溃后磁盘状态"覆盖同一批规则 | P4 出口补 `slow` 用例 |

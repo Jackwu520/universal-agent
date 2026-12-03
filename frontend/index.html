@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Universal Agent</title>
+    <script>
+      // 在首帧之前定主题，避免深色偏好下闪一下白屏。
+      // 这段必须内联：等 JS bundle 加载完再设置就已经晚了。
+      try {
+        const fromUrl = new URLSearchParams(location.search).get('theme')
+        const stored = localStorage.getItem('ua.theme')
+        const dark = window.matchMedia('(prefers-color-scheme: dark)').matches
+        document.documentElement.dataset.theme =
+          fromUrl === 'light' || fromUrl === 'dark'
+            ? fromUrl
+            : stored === 'light' || stored === 'dark'
+              ? stored
+              : dark
+                ? 'dark'
+                : 'light'
+      } catch {
+        /* 隐私模式下 localStorage 会抛错，用 HTML 里的默认值即可 */
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

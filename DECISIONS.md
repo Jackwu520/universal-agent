@@ -250,3 +250,29 @@ frontmatter 只支持 `key: value` 与逗号列表。理由：为 6 个键引入
 
 **否决**：在导出层用正则解析 `content`（如 `replaced (\d+) occurrence`）。
 文本措辞是写给模型看的，随实现改动；用正则等于把展示层焊死在实现细节上。
+
+## D-026 SSE 帧是"信封 + 类型标签"，不是裸 payload
+
+```json
+{"type": "agent/chunk", "data": {...}}
+```
+
+7 种运行时事件（chunk / tool-start / tool-finish / turn-start / turn-end / step-start / assistant）
+之间**没有共同的判别字段**：`ChunkEmitted` 靠 `chunk`、`ToolStarted` 靠 `tool_call_id`、
+`TurnFinished` 靠 `reason`。裸推 payload 的效果是前端必须靠"有哪个字段"猜类型——
+后端哪天给 `ToolStarted` 加个字段，前端就会把工具启动当成 turn 结束，而且不会报错。
+
+与 D-013（session 事件用固定信封 + 载荷模型）同一思路：**判别的责任在协议层，不在消费方**。
+
+**否决**：给每个 payload 加一个 `kind` 字段。那等于把类型信息抄两遍，漏抄一处就是静默错位。
+
+## D-027 删除会话是移进 `_trash/`，不是 `rmtree`
+
+误删一次会话 = 丢掉整段对话历史。确认框只能降低概率，不能消除；而"移到回收目录"
+的成本是一个 `rename`，可逆性却从 0 变成 1。
+
+`_trash/<session_id>_<ts>/` 是嵌套目录，而 `list_meta` 只遍历一层且要求 `meta.json`，
+所以回收站里的会话天然不会被列出来，不需要额外的过滤分支。
+
+正在跑的会话拒绝删除（409）：目录移走后 Agent 仍持有旧路径，后续 flush 会在原地重建文件，
+得到一个"删了但又冒出来"的幽灵会话。

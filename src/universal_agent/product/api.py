@@ -13,26 +13,69 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
+import mimetypes
 from collections.abc import AsyncIterator
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from universal_agent.execution.local import ExecError, Workspace
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.events import TypedEventBus
+from universal_agent.kernel.ids import SessionId
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest
 from universal_agent.product.config import Settings
 from universal_agent.product.runtime import Runtime
+from universal_agent.runtime.events import (
+    EVENT_ASSISTANT,
+    EVENT_CHUNK,
+    EVENT_STEP_START,
+    EVENT_TOOL_FINISH,
+    EVENT_TOOL_START,
+    EVENT_TURN_END,
+    EVENT_TURN_START,
+)
+
+# 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
+_STREAM_EVENTS = (
+    EVENT_TURN_START,
+    EVENT_STEP_START,
+    EVENT_CHUNK,
+    EVENT_ASSISTANT,
+    EVENT_TOOL_START,
+    EVENT_TOOL_FINISH,
+    EVENT_TURN_END,
+)
+
+_TEXT_SUFFIXES = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".txt", ".toml", ".yaml", ".yml",
+    ".css", ".html", ".sh", ".bat", ".ps1", ".sql", ".go", ".rs", ".java", ".c", ".h",
+    ".cpp", ".ini", ".cfg", ".env", ".gitignore", ".log",
+}
+_MAX_PREVIEW_BYTES = 2_000_000
+
+# 文件树里折叠这些目录：不是"看不见"，而是展开一次就能让面板卡死。
+_HIDDEN_DIRS = {
+    ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache",
+    ".pytest_cache", "dist", ".idea", ".DS_Store",
+}
 
 
 class NewSession(BaseModel):
     title: str | None = None
+
+
+class RenameSession(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class SendMessage(BaseModel):
@@ -191,15 +234,23 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
 
-            async def forward(payload_: Any) -> None:
-                body = (
-                    payload_.model_dump_json()
-                    if isinstance(payload_, BaseModel)
-                    else json.dumps(payload_, default=str)
-                )
-                await queue.put(f"data: {body}\n\n")
+            def forward_for(event_name: str) -> Any:
+                async def forward(payload_: Any) -> None:
+                    data = (
+                        payload_.model_dump(mode="json")
+                        if isinstance(payload_, BaseModel)
+                        else payload_
+                    )
+                    # 帧里必须带事件名。这些 payload 之间没有共同判别字段，
+                    # 前端只能靠形状猜类型——加一个字段就会静默错位。
+                    frame = json.dumps(
+                        {"type": event_name, "data": data}, ensure_ascii=False, default=str
+                    )
+                    await queue.put(f"data: {frame}\n\n")
 
-            unsubscribe = bus.on_any(forward)
+                return forward
+
+            unsubscribers = [bus.on(name, forward_for(name)) for name in _STREAM_EVENTS]
             task = asyncio.create_task(run_turn())
             try:
                 while True:
@@ -217,7 +268,8 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 with contextlib.suppress(BaseException):
                     await task
             finally:
-                unsubscribe()
+                for unsubscribe in unsubscribers:
+                    unsubscribe()
                 if not task.done():
                     task.cancel()
 
@@ -251,7 +303,131 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             raise HTTPException(status_code=404, detail="no pending approval with that id")
         return JSONResponse({"resolved": True})
 
+    @api.patch("/sessions/{session_id}")
+    async def rename_session(session_id: str, payload: RenameSession) -> dict[str, Any]:
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        meta = log.meta.model_copy(update={"title": payload.title})
+        await rt.store.update_meta(meta)
+        return cast(dict[str, Any], meta.model_dump(mode="json"))
+
+    @api.delete("/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, bool]:
+        rt = get_runtime()
+        # 正在跑的会话不能删：删除只是把目录移进 _trash，运行中的 Agent 仍持有旧路径，
+        # 后续 flush 会在原地重建文件，得到一个"删了但又冒出来"的幽灵会话。
+        if state.lock(session_id).locked() or session_id in state.runners:
+            raise HTTPException(status_code=409, detail="session is running a turn")
+        try:
+            await rt.store.delete(SessionId(session_id))
+        except SessionError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        state.locks.pop(session_id, None)
+        return {"deleted": True}
+
+    @api.get("/skills")
+    async def skills() -> list[dict[str, Any]]:
+        return [
+            {
+                "name": skill.name,
+                "description": skill.description,
+                "when": list(skill.when),
+                "tools": list(skill.tools),
+                "path": str(skill.path) if skill.path else None,
+            }
+            for skill in get_runtime().skills.all()
+        ]
+
+    @api.get("/workspace/tree")
+    async def workspace_tree(path: str = ".") -> dict[str, Any]:
+        rt = get_runtime()
+        workspace = rt.execution.workspace
+        target = _resolve_in_workspace(workspace, path)
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="not a directory")
+        entries: list[dict[str, Any]] = []
+        for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+            if child.is_dir() and child.name in _HIDDEN_DIRS:
+                continue
+            entries.append(
+                {
+                    "name": child.name,
+                    "path": workspace.display(child),
+                    "isDir": child.is_dir(),
+                    "size": child.stat().st_size if child.is_file() else None,
+                }
+            )
+        return {"path": workspace.display(target), "entries": entries}
+
+    @api.get("/workspace/file")
+    async def workspace_file(path: str) -> dict[str, Any]:
+        rt = get_runtime()
+        workspace = rt.execution.workspace
+        target = _resolve_in_workspace(workspace, path)
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="file not found")
+
+        size = target.stat().st_size
+        mime, _ = mimetypes.guess_type(target.name)
+        if mime and mime.startswith("image/"):
+            if size > _MAX_PREVIEW_BYTES:
+                return {"kind": "too-large", "size": size, "mime": mime}
+            raw = await asyncio.to_thread(target.read_bytes)
+            encoded = base64.b64encode(raw).decode("ascii")
+            return {
+                "kind": "image",
+                "mime": mime,
+                "dataUrl": f"data:{mime};base64,{encoded}",
+                "size": size,
+            }
+
+        if target.suffix.lower() in _TEXT_SUFFIXES or (mime and mime.startswith("text/")):
+            text, truncated = await rt.execution.read_text(path, limit=200_000)
+            # 用 splitlines() 而不是 count("\n")+1：后者对"以换行结尾"的文件会多算一行。
+            return {
+                "kind": "text",
+                "content": text,
+                "size": size,
+                "truncated": truncated,
+                "lines": len(text.splitlines()),
+                "mime": mime,
+            }
+        return {"kind": "binary", "size": size, "mime": mime}
+
+    _mount_ui(api, state.settings.ui_dir)
+
     return api
+
+
+def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
+    """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
+
+    catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
+    """
+    if ui_dir is None:
+        return
+    index = ui_dir / "index.html"
+    if not index.is_file():
+        return
+
+    assets = ui_dir / "assets"
+    if assets.is_dir():
+        api.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @api.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str) -> FileResponse:
+        candidate = ui_dir / full_path
+        # 只允许命中 dist 内的真实文件，避免用 `../` 读出构建目录之外的东西。
+        if full_path and candidate.is_file() and candidate.resolve().is_relative_to(ui_dir.resolve()):
+            return FileResponse(candidate)
+        return FileResponse(index)
+
+
+def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
+    try:
+        return workspace.resolve(path)
+    except (ExecError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 async def _open(runtime: Runtime, session_id: str) -> Any:

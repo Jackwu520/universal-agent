@@ -573,9 +573,13 @@ class Plugin(Protocol):
 
 ## 10. 产品层与 World Adapter
 
-- `product/api`：FastAPI。`POST /sessions`、`POST /sessions/{id}/messages`、`GET /sessions/{id}/events`(SSE)、
-  `POST /sessions/{id}/cancel`、`POST /approvals/{id}`。**所有 UI 都消费同一条事件流**，不另建状态。
-- `product/cli`：Rich 终端，同一条 SSE 的本地订阅者。
+- `product/api`：FastAPI。会话 CRUD（`GET/POST /sessions`、`PATCH/DELETE /sessions/{id}`）、
+  流式对话（`POST /sessions/{id}/stream`，SSE）、取消（`POST .../cancel`）、
+  带外审批（`GET/POST /sessions/{id}/approvals`）、能力发现（`/tools`、`/skills`）、
+  工作区浏览（`/workspace/tree`、`/workspace/file`）。**两个 UI 消费同一条事件流**，不另建状态。
+- `product/cli`：终端，同一条 SSE 的本地订阅者。工具行用 `product/summary.py` 生成摘要。
+- `product/export.py`：会话 → markdown / JSON，纯函数，只读事件流，可离线重放。
+- `frontend/`：React 19 + Vite + TS。构建产物由 FastAPI 托管（同源，不引入第二个服务）。
 - `world/adapter.py`：
 
 ```python
@@ -586,6 +590,32 @@ class WorldAdapter(Protocol):
 ```
 
 Home / Mobile / Car 全部实现这个协议，**Agent Core 一行不改**。V1 只留协议 + 一个 fake adapter 用于测试。
+
+### 10.1 SSE 帧必须带类型标签
+
+```json
+{"type": "agent/chunk", "data": {...}}
+```
+
+运行时事件（`runtime/events.py` 的 7 种）之间**没有共同判别字段**：`ChunkEmitted` 有 `chunk`、
+`ToolStarted` 有 `tool_call_id`、`TurnFinished` 有 `reason`。早期实现直接序列化 payload，
+前端只能靠形状猜类型——加一个字段就会静默错位。用 `envelope + type` 是正确的做法：
+与 session 事件（D-013）保持同一套思路。
+
+### 10.2 审批为什么只能轮询
+
+审批是**带外通道**（D-018）：工具在等人类答复时，HTTP 请求不能一直挂着。
+`/approvals` 可随时查询，SSE 流里不推审批事件。因此前端必须轮询，
+且**轮询条件不能是"正在流式"**——刷新页面后 streaming 会重置为 false，
+而后端那个 turn 可能正卡在审批上。正确条件是"有选中的会话"：
+有流时 900ms，无流时 3s。这是实测踩出来的（固定 900ms 且在 `streaming` 为假时不轮询的版本，
+刷新后审批会永久挂起直到 300s 超时）。
+
+### 10.3 前端不重算业务语义
+
+工具摘要（`lib/summary.ts`）与后端 `product/summary.py` 是**同一套规则的镜像**，
+不各自发挥。代价是两处要一起改；收益是终端、导出、网页对同一件事说法一致。
+真正的事实来源仍是 `tool/result` 的 `value` 字段（D-025），前端只负责排版。
 
 ---
 

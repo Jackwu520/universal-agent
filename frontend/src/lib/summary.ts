@@ -1,0 +1,87 @@
+/**
+ * 工具调用摘要（前端版）。
+ *
+ * 规则与后端 `product/summary.py` 一致：优先读结构化的 `ToolOutcome.value`，
+ * 不解析 content 文本。两边各一份是因为时机不同——前端要在流式过程中立刻显示，
+ * 不能等后端渲染；规则一旦分叉，最坏结果是同一件事在终端和网页上说法不一样，
+ * 所以改动时两边必须一起动（`tests/test_export.py` 钉住了后端那一份）。
+ */
+
+import type { JsonValue } from './types'
+
+const ROOT_LABEL = '工作区根目录'
+
+export function toolSummary(
+  name: string,
+  args: Record<string, JsonValue> = {},
+  value: JsonValue = null,
+): string {
+  const bag = (value && typeof value === 'object' && !Array.isArray(value)
+    ? value
+    : {}) as Record<string, JsonValue>
+  const path = str(args.path) || ROOT_LABEL
+
+  switch (name) {
+    case 'read_file': {
+      const lines = num(bag.lines)
+      return `读取 ${path}${lines === null ? '' : `（共 ${lines} 行）`}`
+    }
+    case 'write_file': {
+      const size = num(bag.bytes)
+      return `写入 ${path}${size === null ? '' : `（${size} 字节）`}`
+    }
+    case 'edit_file': {
+      const replaced = num(bag.replacements)
+      return `编辑 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
+    }
+    case 'list_dir': {
+      const count = num(bag.count)
+      if (count === null) return `列出 ${path}`
+      return `列出 ${path}（${count === 0 ? '空目录' : `${count} 项`}）`
+    }
+    case 'glob': {
+      const count = num(bag.count)
+      return `匹配 ${str(args.pattern)}${count === null ? '' : `（${count} 个文件）`}`
+    }
+    case 'grep': {
+      const count = num(bag.count)
+      const include = str(args.include)
+      return `搜索 ${str(args.pattern)}${include ? ` in ${include}` : ''}${
+        count === null ? '' : `（${count} 处命中）`
+      }`
+    }
+    case 'shell': {
+      const exit = num(bag.exit_code)
+      return `执行 ${clip(str(args.command).replace(/\s+/g, ' '), 60)}${
+        exit === null ? '' : `（exit=${exit}）`
+      }`
+    }
+    case 'memory_write':
+      return '写入一条长期记忆'
+    case 'memory_search': {
+      const count = num(bag.count)
+      return `检索长期记忆${count === null ? '' : `（${count} 条）`}`
+    }
+    default: {
+      const first = str(args.path) || str(args.command) || str(args.pattern) || str(args.query)
+      return first ? `${name} ${clip(first, 60)}` : name
+    }
+  }
+}
+
+export function failureReason(content: string): string {
+  const line = content.split('\n').find((item) => item.trim())
+  return line ? clip(line.trim(), 160) : '失败（工具未返回原因）'
+}
+
+function str(raw: JsonValue | undefined): string {
+  return typeof raw === 'string' ? raw : ''
+}
+
+function num(raw: JsonValue | undefined): number | null {
+  return typeof raw === 'number' ? raw : null
+}
+
+function clip(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`
+}

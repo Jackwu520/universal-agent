@@ -11,10 +11,11 @@
 
 ## 现在处于什么阶段
 
-**Phase 0–16 完成**：能对话、能调工具、能审批、能恢复、能接 Skill / MCP / Connector，
-有 CLI 与 HTTP API。已用**真实网关**跑通多步工具任务与会话续聊。
+**Phase 0–18 完成**：能对话、能调工具、能审批、能恢复、能接 Skill / MCP / Connector，
+有 CLI、HTTP API 和 **Web UI**（React，浅/深双主题）。已用**真实网关**跑通多步工具任务、
+会话续聊、以及网页端的流式对话与审批。
 
-未完成的部分（Web UI、subagent/fork、摘要压缩、容器沙箱）全部记在 [`TODO.md`](TODO.md)，
+未完成的部分（subagent/fork、摘要压缩、容器沙箱）全部记在 [`TODO.md`](TODO.md)，
 每条都写了"为什么没做 / 现在用什么顶着"。进度以 [`PROJECT_STATE.md`](PROJECT_STATE.md) 为准。
 
 ```
@@ -28,7 +29,8 @@ extensions/    Skill · MCP(stdio) · Connector(声明式 HTTP)
 memory/        JSONL 长期笔记 · 关键词检索 · 注入上限
 observability/ JSON 日志 · 从事件流派生指标
 runtime/       inbox · prompt · context · agent loop · jobs
-product/       配置 · 装配 · CLI · HTTP API(SSE)
+product/       配置 · 装配 · CLI · HTTP API(SSE) · 导出
+frontend/      React 19 + Vite · 会话列表 · 流式消息流 · 工具卡 · 审批弹窗 · 文件/工具/技能面板
 ```
 
 ## 快速开始
@@ -59,8 +61,38 @@ HTTP API：
 
 ```bash
 .venv/Scripts/python -m uvicorn universal_agent.product.api:create_app --factory --port 8000
-# POST /sessions · POST /sessions/{id}/stream (SSE) · GET/POST /sessions/{id}/approvals
+# POST /sessions · PATCH/DELETE /sessions/{id} · POST /sessions/{id}/stream (SSE)
+# GET/POST /sessions/{id}/approvals · POST /sessions/{id}/cancel
+# GET /tools · GET /skills · GET /workspace/tree · GET /workspace/file
 ```
+
+### Web UI
+
+前端是 React 19 + Vite，产物由同一个 FastAPI 进程托管（同源，不用第二个服务）。
+
+```bash
+cd frontend && npm install && npm run build     # 产出 frontend/dist
+cd .. && .venv/Scripts/python -m uvicorn universal_agent.product.api:create_app --factory --port 8000
+# 打开 http://127.0.0.1:8000
+```
+
+开发态用 `npm run dev`（5173），Vite 会把 `/sessions` `/tools` `/skills` `/workspace`
+代理到 8000；后端换地址用 `UA_BACKEND=http://host:port` 覆盖。
+
+界面能力：会话列表（新建/搜索/重命名/删除）、流式消息流、工具调用折叠卡（运行中/成功/失败）、
+审批弹窗（拒绝/允许/本会话全部允许）、停止按钮、文件树与预览、工具与技能面板、用量统计条、
+浅/深主题切换（`?theme=dark` 可强制，`?panel=1` 直接展开右侧面板）。
+
+> 前端未构建时 API 照常工作，只是没有页面——不会因为缺一个 `dist/` 导致 CLI 也起不来。
+
+![对话界面](docs/screenshots/chat-light.png)
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/approval.png" alt="审批弹窗"></td>
+<td width="50%"><img src="docs/screenshots/chat-dark.png" alt="深色主题"></td>
+</tr>
+</table>
 
 ## 已经能被验证的行为
 
@@ -76,9 +108,10 @@ HTTP API：
 | 流式折叠 | `test_llm_fold.py`：参数增量拼装、max_tokens 丢弃半截工具调用 |
 | 真实网关 | `pytest -m live`：SSE 分帧 + 黏性 session header + usage 口径 |
 | 分层不腐化 | `test_layering.py`：AST 扫反向 import，且对关键层单独守卫 |
+| Web UI 契约 | `test_api_ui.py`：SSE 帧必须带类型标签、删除后列表不可见、越界路径 400 |
 
 ```bash
-.venv/Scripts/python -m pytest              # 144 例，不碰网络
+.venv/Scripts/python -m pytest              # 164 例，不碰网络
 .venv/Scripts/python -m pytest -m live      # 真实模型冒烟（需 .env）
 ```
 

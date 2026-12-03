@@ -48,6 +48,8 @@ class Settings(StrictModel):
     skills_dir: Path
     memory_file: Path
     connectors_file: Path | None = None
+    # 前端构建产物目录。None = 未构建（API 照常可用，只是没有页面）。
+    ui_dir: Path | None = None
     permission: PermissionMode = PermissionMode.ASK
     max_steps: int = 24
     max_prompt_chars: int = 160_000
@@ -84,6 +86,7 @@ class Settings(StrictModel):
             skills_dir=_resolve(base, merged.get("UA_SKILLS_DIR", f"{DEFAULT_DATA_DIR}/skills")),
             memory_file=_resolve(base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")),
             connectors_file=_optional_path(base, merged.get("UA_CONNECTORS_FILE")),
+            ui_dir=_optional_path(base, merged.get("UA_UI_DIR")) or _default_ui_dir(),
             permission=_permission(merged.get("UA_PERMISSION")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
             max_prompt_chars=int(merged.get("UA_MAX_PROMPT_CHARS") or 160_000),
@@ -99,6 +102,15 @@ class Settings(StrictModel):
 def _resolve(base: Path, raw: str) -> Path:
     candidate = Path(raw).expanduser()
     return candidate if candidate.is_absolute() else (base / candidate)
+
+
+def _default_ui_dir() -> Path | None:
+    """源码运行时指向 `<repo>/frontend/dist`；安装态找不到就返回 None，不报错。
+
+    前端未构建时 API 必须照常可用——否则"我只想跑个 CLI"会被一个缺目录卡住。
+    """
+    candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    return candidate if candidate.is_dir() else None
 
 
 def _optional_path(base: Path, raw: str | None) -> Path | None:

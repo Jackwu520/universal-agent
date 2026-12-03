@@ -9,14 +9,14 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 0–16 完成**（P10 部分、P17–P21 未开始） |
-| 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API） |
+| 阶段 | **Phase 0–18 完成**（P10 部分、P19–P21 未开始） |
+| 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 51 个模块 / 约 6.4k 行（含注释） |
-| 测试 | **145 例**：默认跑 144，1 例真实网关冒烟需 `-m live` |
-| 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 |
+| 源码 | 61 个 Python 模块 / 约 7.9k 行；前端 15 个 tsx/ts 文件 / 约 2.1k 行 |
+| 测试 | **164 例**：默认跑 163，1 例真实网关冒烟需 `-m live` |
+| 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | P10 摘要压缩（需真实长会话样本）或 P19 Subagent/Fork |
+| 下一步 | P19 Subagent/Fork，或 P10 摘要压缩（需真实长会话样本） |
 
 ---
 
@@ -36,6 +36,7 @@
 | 14 Jobs | `runtime/jobs.py` | submit/cancel/wait、协作式取消 |
 | 15 Observability | `observability/*` | JSON 日志、从事件流派生指标 |
 | 16 Product | `product/{config,runtime,api}.py` | 装配、HTTP API（SSE + 带外审批）、会话 CRUD |
+| 17 Web UI | `frontend/` + `product/{export,summary}.py` | 流式消息流、工具卡、审批弹窗、文件面板、双主题；SSE 帧补 `type` 标签 |
 
 **真实网关验证**（不是 mock）：
 `ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
@@ -48,7 +49,8 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest              # 144 例（+1 live）
+测试     .venv/Scripts/python.exe -m pytest              # 163 例（+1 live）
+前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
          .venv/Scripts/python.exe -m mypy src/universal_agent
@@ -78,11 +80,15 @@ src/universal_agent/
 ├── memory/        store（JSONL 笔记 + 检索）
 ├── observability/ logging · metrics
 ├── runtime/       inbox · prompt · context · agent · events · jobs
-└── product/       config · runtime（装配） · cli · api
+└── product/       config · runtime（装配） · cli · api · export · summary
+
+frontend/          React 19 + Vite + TS
+├── src/lib/       api（fetch + SSE 解析） · types（后端契约镜像） · chat（事件折叠） · summary
+└── src/components Sidebar · Message · ToolCard · Composer · ApprovalDialog · Panel · Markdown
 ```
 
-**还没写**：`world/`（World Adapter）、`product/web/`（Web UI）、subagent、fork、
-摘要压缩、SQLite 索引。全部记录在 `TODO.md`，不是遗漏。
+**还没写**：`world/`（World Adapter）、subagent、fork、摘要压缩、SQLite 索引。
+全部记录在 `TODO.md`，不是遗漏。
 
 ---
 
@@ -92,7 +98,6 @@ src/universal_agent/
 2. **P19 Subagent/Fork**：`session/end-seed` + 子 Agent 取消级联；入口是一个 `task` 工具。
 3. **P21 生产加固**：容器化执行后端（当前 `LocalExecution` **不是安全边界**，T-01）、
    鉴权与配额（T-14）、`uvicorn` 部署示例。
-4. **Web UI**：API 已经够用（SSE + approvals），前端只是消费者。
 
 ---
 
