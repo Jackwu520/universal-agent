@@ -1,10 +1,10 @@
-"""Mock World：内存里的家居设备，用来验证"能力 + 观察 + 策略"这条链路。
+"""Home World 的内存实现：不接硬件的家居设备，用来验证"能力 + 观察 + 策略"这条链路。
 
 它不是玩具。它的用途是回答一个具体问题：**不碰 Core 一行，能不能把第二个世界接进来。**
 如果接进来需要改 `runtime/` 或 `session/`，那说明抽象的位置错了；如果只需要在装配处加一行，
 说明现有的工具层本来就够用，World 只是它的一个分组维度。
 
-刻意照着 home 世界的样子造：
+刻意照着真实家居设备的样子造：
 
 - 一次动作**返回新的完整状态**（IoT 的真实形态：动作之后要读新状态才算完成）；
 - 状态是**结构化的**（`MockSnapshot`），不是一段中文。这是 `output_model` 的第一个真实用户；
@@ -118,8 +118,13 @@ def _describe(state: MockSnapshot) -> str:
     )
 
 
-def build_mock_world_tools() -> list[ToolDefinition]:
-    """一个 World 的全部能力。装配处只需要 `registry.extend(...)` 这一行。"""
+def build_mock_home_tools() -> list[ToolDefinition]:
+    """一个 World 的全部能力。装配处只需要 `registry.extend(...)` 这一行。
+
+    工具名带 `mock_` 前缀，`world` 字段却是 `"home"`——这是刻意的：名字说明**这是模拟实现**，
+    让模型别把"灯真的亮了"当真；归属说明**它操作的是哪个系统**，策略要按后者分组。
+    将来接真实 MQTT，工具名改成 `home_*`，`world` 一个字都不用动，策略也不用重写一遍。
+    """
     home = _MockHome()
 
     def outcome(state: MockSnapshot, action: str) -> ToolOutcome:
@@ -161,7 +166,7 @@ def build_mock_world_tools() -> list[ToolDefinition]:
             danger=DangerLevel.READ,
             concurrency_safe=True,
             output_model=MockSnapshot,
-            world="mock",
+            world="home",
         ),
         ToolDefinition(
             name="mock_set_light",
@@ -170,7 +175,7 @@ def build_mock_world_tools() -> list[ToolDefinition]:
             handler=set_light,
             danger=DangerLevel.WRITE,
             output_model=MockSnapshot,
-            world="mock",
+            world="home",
         ),
         ToolDefinition(
             name="mock_set_brightness",
@@ -179,7 +184,7 @@ def build_mock_world_tools() -> list[ToolDefinition]:
             handler=set_brightness,
             danger=DangerLevel.WRITE,
             output_model=MockSnapshot,
-            world="mock",
+            world="home",
         ),
         ToolDefinition(
             name="mock_lock_door",
@@ -190,7 +195,7 @@ def build_mock_world_tools() -> list[ToolDefinition]:
             # 不可撤销 + 影响物理安全：不参与 turn 内授权复用。
             always_confirm=True,
             output_model=MockSnapshot,
-            world="mock",
+            world="home",
         ),
         ToolDefinition(
             name="mock_scene",
@@ -199,9 +204,9 @@ def build_mock_world_tools() -> list[ToolDefinition]:
             handler=scene,
             danger=DangerLevel.WRITE,
             output_model=MockSnapshot,
-            world="mock",
+            world="home",
         ),
     ]
 
 
-__all__ = ["MockSnapshot", "build_mock_world_tools"]
+__all__ = ["MockSnapshot", "build_mock_home_tools"]

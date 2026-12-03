@@ -468,3 +468,42 @@ Observation 事件类型、独立的 World 注册表。
 
 **下一步才知道的事**：真实 home 需要连接生命周期（重连）、状态缓存、订阅唤醒。
 这些属于"状态持有者"内部，仍不进 Core。
+
+## D-035 目录按"世界"分组：worlds/ 是名字空间，不是一层运行时
+
+World Phase 0 把 Mock World 放在 `tools/builtin/mock_world.py`。第二个世界进来时，
+`builtin/` 会同时回答两个不同的问题：
+
+- "这个工具是不是内置的"（原来的含义）
+- "它操作的是什么系统、状态归谁管、默认风险多大"（World 的含义）
+
+两件事混在一起之后，`builtin/` 会变成杂物间：接第三个世界时没人说得清
+`home_light.py` 和 `read_file.py` 为什么在同一个目录里。
+
+所以改成按世界分组：
+
+```text
+worlds/<name>/     一个世界里的一切（状态持有者、capability、连接、该世界的策略默认值）
+tools/             与世界无关的工具运行时（read_file / shell / todo / task）
+policy/ kernel/    真正跨 World 的基础设施，不下沉
+```
+
+**它只是名字空间，不是一层运行时**：没有 `World` 基类、没有 `WorldAdapter` 协议、
+没有 `World Router`、没有 `ExecutionStrategy` 工厂——这些在 D-034 里已经被实测否掉了。
+新增一个世界仍然只改装配处一行。
+
+**两条硬边界**（`tests/test_layering.py` 机器检查）：
+
+1. `worlds` 只能向下依赖 `kernel / llm / policy / execution / tools`，
+   不能 import `runtime / session / product`。世界不该知道 Agent 怎么跑、对话怎么记。
+2. 各 world 之间禁止互相 import。共享的东西上浮到 `tools` / `policy` / `kernel`，
+   不许靠横向 import 抄近路——`home` 的状态机被 `mobile` 引用之后，
+   改一个字段就要问"会不会影响手机"。
+
+**`computer/` 与 `mobile/` 现在是空包，这是刻意的。** 把 `files`/`shell` 搬进 `computer/`
+需要一个理由（出现第二个执行后端：容器 / SSH），而手机需要一个前提（附件存储 + `scripted`
+形态）。没有行为要改的时候搬动代码，只是把风险从"未知的将来"换成"已知的回归"。
+
+**一个顺带纠正**：mock 工具的 `world` 字段从 `"mock"` 改成 `"home"`。名字说明**实现是模拟的**，
+归属说明**它操作哪个系统**——策略要按后者分组。将来真实 MQTT 工具叫 `home_*`，
+`world` 一个字不用改，策略也不用重写一遍。

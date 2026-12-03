@@ -232,10 +232,16 @@ product  ──► runtime ──► tools / policy / execution / session / llm 
                 │                    │
                 └────────────────────┴──► kernel（container / events / errors / ids / clock）
 extensions ──► tools(contracts) + llm(types)      ✗ 不得 import runtime
-world      ──► product(api contracts) + tools     ✗ 不得 import runtime
+worlds     ──► tools + policy + execution          ✗ 不得 import runtime / session / product
 ```
 
 反向 import 一律视为设计错误，由 `tests/test_layering.py` 在 CI 阶段拦截。
+
+> **实现期修订（World Phase 0.1）**：`worlds` 取代原来规划里的 `world`。它只向下依赖
+> "怎么定义工具（tools）、怎么判权限（policy）、怎么落副作用（execution）"，不知道 Agent
+> 怎么跑。各 world 之间也禁止互相 import —— 共享的东西上浮到 `tools` / `policy` / `kernel`，
+> 不许靠横向 import 抄近路。两条都由 `tests/test_layering.py` 检查。
+> 目录本身**不是**一层运行时：没有 `World` 基类、没有 Router、没有 ExecutionStrategy（D-034）。
 
 > **实现期修订（2026-12-03）**：`extensions` 与 `memory` 现在依赖 `runtime.prompt`
 > 的 `ContextSource` 协议（它们要实现它），因此这一条边被允许；反向仍然禁止——
@@ -294,7 +300,10 @@ src/universal_agent/
 ├── memory/                 store.py / recall.py（V1 只做会话内 + 项目记忆）
 ├── observability/          logging.py / trace.py / usage.py
 ├── product/                api/（FastAPI + SSE）/ cli/ / web/（后）
-└── world/                  adapter.py（协议）/ home.py（后）
+└── worlds/                 每一类"被操作的外部系统"，各自一个包
+    ├── home/               mock.py（内存设备，Phase 0 验证用）→ 未来 mqtt.py / devices.py
+    ├── computer/           空占位：等出现第二个 computer 后端（容器 / SSH）再搬 files/shell
+    └── mobile/             空占位：等附件存储与 scripted 形态就绪再动（T-35）
 ```
 
 **为什么不做 monorepo**：Python 的多包分发（poetry workspace / 私有 index）运维成本远高于 TS，

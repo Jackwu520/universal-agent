@@ -578,7 +578,7 @@ class Rule:
 
 - 一个内存世界：客厅灯（开关/亮度）、温度计、门锁；
 - 5 个能力：`mock__observe`、`mock__light_on`、`mock__light_off`、`mock__set_brightness`、`mock__lock`；
-- 只改 `product/runtime.py` 的装配 + 新增 `tools/builtin/mock_world.py`；
+- 只改 `product/runtime.py` 的装配 + 新增 `worlds/home/mock.py`；
 - 目标：跑通"看状态 → 开灯 → 再看状态确认"，并记录**这次到底被迫改了哪里**。
 
 这一步的产出不是功能，是**一份"需要改哪里"的清单**——那份清单才是 World 接口的真实需求。

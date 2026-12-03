@@ -43,7 +43,6 @@ from universal_agent.runtime.prompt import ContextSource
 from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore, SessionMeta
 from universal_agent.tools.builtin import build_default_tools
-from universal_agent.tools.builtin.mock_world import build_mock_world_tools
 from universal_agent.tools.builtin.task import (
     SubagentRequest,
     SubagentResult,
@@ -52,6 +51,7 @@ from universal_agent.tools.builtin.task import (
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
 from universal_agent.tools.spill import SpillStore
+from universal_agent.worlds.home import build_mock_home_tools
 
 
 class Runtime:
@@ -112,7 +112,7 @@ class Runtime:
         # World 的装配只有这一行。这是 Phase 0 要验证的核心：接入第二个世界，
         # 需要改的是"装哪个工具集"，不是"Agent 怎么跑"。
         if settings.mock_world:
-            tools.extend(build_mock_world_tools())
+            tools.extend(build_mock_home_tools())
 
         connectors: list[HttpConnector] = []
         for raw in _load_connectors(settings.connectors_file):

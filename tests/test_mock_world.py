@@ -24,10 +24,10 @@ from universal_agent.runtime.agent import Agent, AgentConfig
 from universal_agent.session.events import SessionEventType, TurnEndReason
 from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore
-from universal_agent.tools.builtin.mock_world import MockSnapshot, build_mock_world_tools
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
 from universal_agent.tools.types import ToolContext
+from universal_agent.worlds.home.mock import MockSnapshot, build_mock_home_tools
 
 SELECTION = ModelSelection(provider="fake", model="m")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
@@ -35,7 +35,7 @@ START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 
 def registry() -> ToolRegistry:
     tools = ToolRegistry()
-    tools.extend(build_mock_world_tools())
+    tools.extend(build_mock_home_tools())
     return tools
 
 
@@ -89,14 +89,15 @@ async def test_scene_changes_several_devices_at_once() -> None:
 
 
 def test_lock_is_unrecoverable_and_always_confirmed() -> None:
-    tool = next(t for t in build_mock_world_tools() if t.name == "mock_lock_door")
+    tool = next(t for t in build_mock_home_tools() if t.name == "mock_lock_door")
     assert tool.danger is DangerLevel.DESTRUCTIVE
     assert tool.always_confirm is True
-    assert tool.world == "mock"
+    # 归属是 home，不是"mock 世界"：mock 只是 home 的实现，策略要按世界分组。
+    assert tool.world == "home"
 
 
 def test_invalid_room_is_rejected_by_schema() -> None:
-    tool = next(t for t in build_mock_world_tools() if t.name == "mock_set_light")
+    tool = next(t for t in build_mock_home_tools() if t.name == "mock_set_light")
     try:
         tool.args_model.model_validate({"room": "garage", "on": True})
     except ValueError:

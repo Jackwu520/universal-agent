@@ -28,6 +28,7 @@ ALL_LAYERS = {
     "extensions",
     "memory",
     "observability",
+    "worlds",
     "runtime",
     "product",
 }
@@ -44,6 +45,9 @@ ALLOWED: dict[str, set[str]] = {
     # 那是它们要实现/使用的协议，不是 Agent Loop。runtime 反向绝不依赖它们，见下方守卫。
     "memory": {"kernel", "llm", "policy", "execution", "tools", "runtime", "memory"},
     "observability": {"kernel", "llm", "session", "observability"},
+    # 一个 world 只向下依赖"怎么定义工具、怎么判权限、怎么落副作用"，
+    # 不知道 Agent 怎么跑（runtime）、对话怎么记（session）、产品怎么装（product）。
+    "worlds": {"kernel", "llm", "policy", "execution", "tools", "worlds"},
     "runtime": {
         "kernel",
         "llm",
@@ -67,6 +71,9 @@ FORBIDDEN_EXAMPLES = [
     ("runtime", "memory"),
     ("runtime", "product"),
     ("session", "tools"),
+    ("worlds", "runtime"),
+    ("worlds", "session"),
+    ("worlds", "product"),
 ]
 
 ROOT = "universal_agent"
@@ -105,6 +112,51 @@ def collect_violations(root: Path = SRC) -> list[str]:
             continue
         found.extend(violations_in_source(path.read_text(encoding="utf-8"), layer))
     return found
+
+
+def _imported_worlds(tree: ast.AST) -> set[str]:
+    """这个文件 import 了哪些 world 包（`universal_agent.worlds.<name>...`）。"""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        modules: list[str] = []
+        if isinstance(node, ast.ImportFrom) and node.module:
+            modules.append(node.module)
+        elif isinstance(node, ast.Import):
+            modules.extend(alias.name for alias in node.names)
+        for module in modules:
+            parts = module.split(".")
+            if len(parts) >= 3 and parts[0] == ROOT and parts[1] == "worlds":
+                found.add(parts[2])
+    return found
+
+
+def test_worlds_do_not_import_each_other() -> None:
+    """worlds 之间禁止互相 import。
+
+    `home` 的状态机被 `mobile` 直接引用之后，改一个字段要问"会不会影响手机"——
+    而两个世界唯一的共同点只是"都是被操作的外部系统"。共享的东西应该上浮到
+    `tools` / `policy` / `kernel`，不能靠横向 import 抄近路。
+    """
+    root = SRC / "worlds"
+    violations: list[str] = []
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root)
+        if len(relative.parts) == 1:  # worlds/__init__.py 本身不属于任何 world
+            continue
+        own = relative.parts[0]
+        for other in _imported_worlds(ast.parse(path.read_text(encoding="utf-8"))):
+            if other != own:
+                violations.append(f"{own} -> {other}")
+    assert violations == []
+
+
+def test_world_isolation_checker_catches_violation() -> None:
+    """扫描器本身也要被测：否则 worlds 之间那条规则永远是绿的。"""
+    source = "from universal_agent.worlds.home.mock import build_mock_home_tools\n"
+    imported = _imported_worlds(ast.parse(source))
+    assert imported == {"home"}
+    # 站在 mobile 的位置看，这就是一次跨 world 依赖。
+    assert [world for world in imported if world != "mobile"] == ["home"]
 
 
 def test_no_reverse_imports() -> None:

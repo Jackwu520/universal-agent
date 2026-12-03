@@ -13,7 +13,7 @@
   `always_confirm`（高风险动作不复用授权）、`world`（归属分组）、`spillable`（是否参与落盘）。
 - **审批记忆**：同一 turn 内同名工具批准过一次就不再问；`always_confirm` 与 `Rule.remember=False`
   可以单独收紧；拒绝不进记忆（D-033）。`ToolExecutor.begin_turn` 是记忆的边界。
-- **Mock World**（`tools/builtin/mock_world.py`）：内存家居设备（灯 / 亮度 / 门锁 / 温度 / 场景），
+- **Mock World**（`worlds/home/mock.py`）：内存家居设备（灯 / 亮度 / 门锁 / 温度 / 场景），
   5 个能力，动作直接返回新状态。接入只改了装配处一行，`runtime/` 与 `session/` 零改动（D-034）。
   `UA_MOCK_WORLD=0` 可关。
 - **子代理（`task` 工具）**。把会产生大量中间输出的子任务交给独立会话（`parent_session`
@@ -47,6 +47,11 @@
 - `product/export.py`：markdown / JSON 导出从 CLI 抽出为纯函数，只消费事件流，可离线重放。
 
 ### Changed
+- **目录按世界分组**：新增 `worlds/{home,computer,mobile}/`，Mock World 从
+  `tools/builtin/mock_world.py` 迁到 `worlds/home/mock.py`（函数改名 `build_mock_home_tools`）。
+  分层测试新增两条：`worlds` 不得 import `runtime/session/product`；各 world 之间不得互相 import。
+  `computer/` 与 `mobile/` 是空占位（D-035）。
+- mock 工具的 `world` 归属从 `"mock"` 改为 `"home"`：名字说明实现是模拟的，归属说明它操作哪个系统。
 - 审批弹窗的"本会话全部允许"改为把档位切成 `allow`，不再是一个隐形的 ref：
   用户看得见它开着，也能改回去（D-028）。
 - **SSE 帧改为 `{"type": ..., "data": ...}`**。原先只序列化 payload，而 7 种运行时事件之间没有
