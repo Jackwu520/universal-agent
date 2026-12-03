@@ -5,6 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- **Profile 装配**（`product/profiles.py`）：`build_agent(log, profile="home_only")` 按名字造
+  Agent 实例，`default` 与实验前完全等价。profile 用 **glob** 裁工具（`home_*`），
+  加新工具不需要改 profile；选不到任何工具时报错而不是静默变成空壳（D-038）。
+- `task` 工具新增 `capabilities` 参数：子代理只拿到指定子集，且**永远不会比父代理更大**
+  （spawner 从父的注册表出发做 subset）。`test_subagent_inherits_parent_restriction` 钉住后门。
 - **MQTT 家居世界**（`worlds/home/mqtt.py`）：`HomeStore` 的第二种实现，
   与 Mock 共用 `caps.py` 的能力定义。topic 为 `home/{type}/{name}/{set|state}`，
   payload 是统一语义（`{"brightness": 50}`），不模拟任何厂商协议。

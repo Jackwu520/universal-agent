@@ -616,3 +616,89 @@ paho 同步客户端：它自己起一条网络线程，状态用 `threading.Con
 这是"部分成功被当成成功"，比明确的失败更危险。修法是期望校验覆盖**所有**被这条命令
 隐含改变的字段：`brightness` 值 + `power` 状态。回归用例
 `test_brightness_expectation_includes_power` 钉住了它。
+
+## D-038 Profile 实验：Agent 是一个，装配是数据
+
+验证目标：不同领域的 Agent 实例，能不能只靠装配差异产生，而 `runtime/` `session/`
+`agent.py` 一行不改。结论是能——`git diff` 对这三个目录是空的。
+
+### 形态
+
+```text
+Profile（product/profiles.py，纯数据）
+    │  被读
+    ▼
+product/runtime.py  ├─ tools: glob 筛选 ──► registry.subset()
+                    ├─ prompt: StaticSource ──► sources
+                    └─ profile 名 ──► 子代理继承
+```
+
+`Agent` 收到的仍然是那六个老参数，它不知道 Profile 存在。
+
+**为什么用 glob 而不是工具名单**：名单会在加工具时腐烂（新 home 能力永远进不了
+`home_only`）。`home_*` 表达的是"负责哪一族能力"，名单表达的是"恰好有这几个"。
+
+**为什么空集要报错**：`hom_*` 拼错会让 profile 静默变成一个什么都不能做的 Agent，
+现象是"模型说它没有工具"——不报错、极难查。宁可启动失败。
+
+### 子代理的裁剪必须从父的注册表出发
+
+`_make_spawner` 原来用 `self.tools`（Runtime 全量）。于是 `home_only` 的 Agent 派出的
+子代理会拿到完整工具集，限制形同虚设。现在 spawner 收到的是**当前 Agent 的 registry**，
+子代理在它上面做 subset，所以**永远不会比父更大**。
+
+`test_subagent_inherits_parent_restriction` 专门钉这条：父 home_only、子不传
+capabilities，子仍然不能 write_file。
+
+### 一个被暴露的结构缺陷
+
+**World 想提供自己的 prompt 片段，却没有合法的层可以放。** `ContextSource` 定义在
+`runtime/prompt.py`，而 `worlds` 被禁止 import `runtime`（分层测试会红）。
+
+本实验用 product 层的 `StaticSource` 兜住。等第二个 world 真的需要自己的 prompt 时，
+再做选择：把 `ContextSource` 下沉到 `kernel`/`tools`，或者允许 `worlds → runtime.prompt`
+（照 `memory`/`extensions` 的先例）。**现在不改**——一个 world 的 prompt 放在装配层
+完全够用，改分层是为了第二个 world。
+
+## D-038 Profile 实验：Agent 是一个，装配是数据
+
+验证目标：不同领域的 Agent 实例，能不能只靠装配差异产生，而 `runtime/` `session/`
+`agent.py` 一行不改。结论是能——`git diff` 对这三个目录是空的。
+
+### 形态
+
+```text
+Profile（product/profiles.py，纯数据）
+    │  被读
+    ▼
+product/runtime.py  ├─ tools: glob 筛选 ──► registry.subset()
+                    ├─ prompt: StaticSource ──► sources
+                    └─ profile 名 ──► 子代理继承
+```
+
+`Agent` 收到的仍然是那六个老参数，它不知道 Profile 存在。
+
+**为什么用 glob 而不是工具名单**：名单会在加工具时腐烂（新 home 能力永远进不了
+`home_only`）。`home_*` 表达的是"负责哪一族能力"，名单表达的是"恰好有这几个"。
+
+**为什么空集要报错**：`hom_*` 拼错会让 profile 静默变成一个什么都不能做的 Agent，
+现象是"模型说它没有工具"——不报错、极难查。宁可启动失败。
+
+### 子代理的裁剪必须从父的注册表出发
+
+`_make_spawner` 原来用 `self.tools`（Runtime 全量）。于是 `home_only` 的 Agent 派出的
+子代理会拿到完整工具集，限制形同虚设。现在 spawner 收到的是**当前 Agent 的 registry**，
+子代理在它上面做 subset，所以**永远不会比父更大**。
+
+`test_subagent_inherits_parent_restriction` 专门钉这条：父 home_only、子不传
+capabilities，子仍然不能 write_file。
+
+### 一个被暴露的结构缺陷
+
+**World 想提供自己的 prompt 片段，却没有合法的层可以放。** `ContextSource` 定义在
+`runtime/prompt.py`，而 `worlds` 被禁止 import `runtime`（分层测试会红）。
+
+本实验用 product 层的 `StaticSource` 兜住。等第二个 world 真的需要自己的 prompt 时，
+再做选择：把 `ContextSource` 下沉到 `kernel`/`tools`，或者允许 `worlds → runtime.prompt`
+（照 `memory`/`extensions` 的先例）。**现在不改**——一个 world 的 prompt 放在装配层
+完全够用，改分层是为了第二个 world。

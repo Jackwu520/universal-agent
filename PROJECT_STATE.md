@@ -12,8 +12,8 @@
 | 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 1（Action 契约 + MQTT 闭环）完成** |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 72 个 Python 模块 / 约 10.2k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
-| 测试 | **226 例**：默认跑 225（含 9 例需本地 mosquitto，缺 broker 时跳过），1 例真实网关冒烟需 `-m live` |
+| 源码 | 73 个 Python 模块 / 约 10.4k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
+| 测试 | **234 例**：默认跑 233（含 10 例需本地 mosquitto，缺 broker 时跳过），1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
 | 下一步 | World Phase 2：按 `output_model` 渲染状态卡 / `form=scripted` 形态 / 第二个真实世界 |
@@ -43,6 +43,7 @@
 | World P0 | `tools/spill.py` + 工具契约 | 输出落盘、`output_model`/`world`/`always_confirm`/`spillable`、turn 内审批记忆 |
 | World P1a | `worlds/home/{model,caps,mock}.py` + `ActionStatus` | 实体寻址、`target_type`、`ActionResult` 五态 + `observed`、期望校验发现 mismatch、action 落盘 |
 | World P1b | `worlds/home/mqtt.py` + `scripts/virtual_home.py` | paho 后台线程 + 线程安全缓存、retained state、publish≠成功、timeout 与 mismatch 分离、caps 零改动 |
+| Profile 实验 | `product/profiles.py` + `Runtime.build_agent` | glob 裁工具、prompt 片段、子代理继承父限制、Core 与 session 零改动 |
 
 **真实网关验证**（不是 mock）：
 `ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
@@ -55,7 +56,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest --basetemp=.ua/pyrun   # 225 例（+1 live，需 mosquitto 的 9 例会跳过）
+测试     .venv/Scripts/python.exe -m pytest --basetemp=.ua/pyrun   # 233 例（+1 live，需 mosquitto 的 10 例会跳过）
 前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests

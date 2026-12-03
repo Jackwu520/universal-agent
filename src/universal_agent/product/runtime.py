@@ -38,6 +38,7 @@ from universal_agent.policy.permission import (
     Policy,
 )
 from universal_agent.product.config import Settings
+from universal_agent.product.profiles import StaticSource, resolve, select
 from universal_agent.runtime.agent import Agent, AgentConfig, TurnResult
 from universal_agent.runtime.prompt import ContextSource
 from universal_agent.session.log import SessionLog
@@ -175,6 +176,21 @@ class Runtime:
         metas = await self.store.list_meta()
         return sorted(metas, key=lambda meta: meta.created, reverse=True)
 
+    def build_agent(
+        self,
+        log: SessionLog,
+        *,
+        profile: str = "default",
+        **kwargs: Any,
+    ) -> Agent:
+        """按 profile 名造一个 Agent 实例。
+
+        这是"同一个 Agent Core + 不同装配"的唯一入口。名字比 `agent(profile=...)`
+        更能表达意图：调用方说的是"给我一个 home_only 的 Agent"，而不是"我要构造一个
+        Agent 并且顺便传一个 profile 参数"。
+        """
+        return self.agent(log, profile=profile, **kwargs)
+
     def agent(
         self,
         log: SessionLog,
@@ -186,6 +202,8 @@ class Runtime:
         config: AgentConfig | None = None,
         cancel: CancelToken | None = None,
         allow_subagents: bool = True,
+        profile: str = "default",
+        tools: ToolRegistry | None = None,
     ) -> Agent:
         async def on_ask(request: ApprovalRequest) -> None:
             log.approval_asked(
@@ -201,9 +219,22 @@ class Runtime:
                 request.tool_call_id, approved=outcome.approved, note=outcome.note
             )
 
+        spec = resolve(profile)
+        # 显式传入的 `tools` 优先：子代理会用父代理裁剪过的注册表调回来，
+        # 那时不该再按 profile 裁一次（会把 task 自己裁掉）。
+        if tools is not None:
+            registry = tools
+        else:
+            selected = select(self.tools.names, spec.tools)
+            if spec.tools is not None and not selected:
+                # 拼错一个字符（`hom_*`）会让 profile 静默地变成一个什么都不能做的 Agent，
+                # 而现象是"模型说它没有工具"——不报错、极难查。宁可启动就失败。
+                raise ValueError(f"profile {profile!r} 没选中任何工具，检查 patterns={spec.tools}")
+            registry = self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
+
         mode = permission or self.settings.permission
         executor = ToolExecutor(
-            self.tools,
+            registry,
             Policy(mode=mode),
             approver=approver,
             approval_timeout_s=self.settings.approval_timeout_s,
@@ -222,14 +253,25 @@ class Runtime:
         # 在子代理里会明确返回"不可用"。这比一个 max_depth 计数器可靠——计数器漏减一次
         # 就是无限递归，而"服务不存在"没有状态可以搞错。
         if allow_subagents:
-            services["subagent"] = self._make_spawner(log, approver, mode)
+            # 把**当前这个 Agent 的**注册表往下传，而不是 self.tools（全量）。
+            # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
+            services["subagent"] = self._make_spawner(
+                log, approver, mode, registry=registry, profile=profile
+            )
 
         return Agent(
             log=log,
             llm=self.llm,
             executor=executor,
             bus=bus,
-            sources=[SkillSource(self.skills), MemorySource(self.memory), *sources],
+            sources=[
+                SkillSource(self.skills),
+                MemorySource(self.memory),
+                # profile 的 prompt 片段排在技能与记忆之前：它定义"我是谁、能做什么"，
+                # 而技能与记忆是"怎么做"和"记得什么"。
+                *([StaticSource(spec.title, spec.prompt)] if spec.prompt else []),
+                *sources,
+            ],
             services=services,
             cancel=cancel,
             clock=self.clock,
@@ -242,7 +284,13 @@ class Runtime:
     # —— 子代理 ——
 
     def _make_spawner(
-        self, parent_log: SessionLog, approver: Approver | None, permission: PermissionMode
+        self,
+        parent_log: SessionLog,
+        approver: Approver | None,
+        permission: PermissionMode,
+        *,
+        registry: ToolRegistry,
+        profile: str,
     ) -> SubagentSpawner:
         """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
 
@@ -259,6 +307,13 @@ class Runtime:
                 cwd=parent_log.meta.cwd,
                 parent_session=str(parent_log.session_id),
             )
+            # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
+            # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。
+            if request.capabilities:
+                names = select(registry.names, request.capabilities)
+                child_registry = registry.subset(names)
+            else:
+                child_registry = registry
             child_cancel = cancel.child() if cancel is not None else None
             relay = (
                 _RelayApprover(approver, str(parent_log.session_id))
@@ -271,6 +326,8 @@ class Runtime:
                 permission=permission,
                 cancel=child_cancel,
                 allow_subagents=False,
+                profile=profile,
+                tools=child_registry,
             )
             agent.send(request.prompt)
             result = await _run_child(agent)

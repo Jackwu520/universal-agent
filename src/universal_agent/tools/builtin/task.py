@@ -36,6 +36,9 @@ class SubagentRequest:
     title: str
     parent_session: str
     turn: int
+    # glob 列表，如 ("home_*",)。None = 继承父代理的全部工具。
+    # 工具只负责原样传下去，裁剪发生在装配层——因为"哪些工具存在"只有那一层知道。
+    capabilities: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +65,13 @@ class TaskArgs(BaseModel):
         description=(
             "交给子代理的完整任务描述。它看不到当前对话，所以背景、目标、"
             "验收标准都要写进来；不要写「参考上面的内容」。"
+        ),
+    )
+    capabilities: list[str] | None = Field(
+        default=None,
+        description=(
+            "只把这些工具交给子代理（glob，如 [\"home_*\"]）。不填则继承当前 Agent 的工具集。"
+            "子代理不会得到比你更多的工具。"
         ),
     )
 
@@ -98,6 +108,7 @@ def build_task_tool() -> ToolDefinition:
             title=args.description,
             parent_session=ctx.session_id,
             turn=ctx.turn,
+            capabilities=tuple(args.capabilities) if args.capabilities else None,
         )
         result = await spawner(request, ctx.cancel)
         return ToolOutcome(
