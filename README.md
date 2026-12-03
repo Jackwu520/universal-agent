@@ -11,52 +11,78 @@
 
 ## 现在处于什么阶段
 
-**Phase 3 完成：内核可用、能连真实模型、会话可持久化与崩溃修复。**
-Agent Loop 还没写，所以它现在还不是一个能对话的 Agent——这是 Roadmap 的顺序，不是遗漏。
-进度以 [`PROJECT_STATE.md`](PROJECT_STATE.md) 为准。
+**Phase 0–16 完成**：能对话、能调工具、能审批、能恢复、能接 Skill / MCP / Connector，
+有 CLI 与 HTTP API。已用**真实网关**跑通多步工具任务与会话续聊。
+
+未完成的部分（Web UI、subagent/fork、摘要压缩、容器沙箱）全部记在 [`TODO.md`](TODO.md)，
+每条都写了"为什么没做 / 现在用什么顶着"。进度以 [`PROJECT_STATE.md`](PROJECT_STATE.md) 为准。
 
 ```
-kernel/   错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
-llm/      7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 注册表 · 重试 · 记账
-session/  事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 投影
+kernel/        错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
+llm/           7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 注册表 · 重试 · 记账
+session/       事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 投影
+policy/        4 档权限 · glob 规则 · 审批协议
+execution/     路径监狱 · 进程组终止 · 输出截断
+tools/         定义 · 注册表 · 执行器（权限/超时/取消/归因）· 内置 7 个
+extensions/    Skill · MCP(stdio) · Connector(声明式 HTTP)
+memory/        JSONL 长期笔记 · 关键词检索 · 注入上限
+observability/ JSON 日志 · 从事件流派生指标
+runtime/       inbox · prompt · context · agent loop · jobs
+product/       配置 · 装配 · CLI · HTTP API(SSE)
 ```
 
 ## 快速开始
 
 ```bash
-.venv/Scripts/python -m pytest                 # 85 例，不碰网络
-.venv/Scripts/python -m pytest -m live        # 1 例真实模型冒烟（需 .env）
-.venv/Scripts/python -m ruff check src tests
-.venv/Scripts/python -m mypy src/universal_agent
-```
-
-环境：**Python ≥ 3.12**（D-005：PEP 695 命名递归类型）。当前开发环境 3.13.14。
-
-```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -e ".[dev]"
-# 凭据放仓库根 .env（已 gitignore）：UA_LLM_BASE_URL / UA_LLM_API_KEY / UA_LLM_MODEL ...
+.venv/Scripts/python -m pip install -e ".[dev,api]"
+
+# 凭据放仓库根 .env（已 gitignore）
+# UA_LLM_BASE_URL / UA_LLM_API_KEY / UA_LLM_MODEL [/ UA_LLM_SESSION_HEADER ...]
 ```
 
-Phase 7 之后才有可交互入口：
+然后：
 
 ```bash
-ua run "把这个仓库的测试跑一遍，失败的修掉"
-ua chat
-ua session list
+.venv/Scripts/python -m universal_agent chat                  # 交互式，边跑边看 token
+.venv/Scripts/python -m universal_agent run "跑一遍测试，失败的修掉" -y
+.venv/Scripts/python -m universal_agent sessions              # 历史会话
+.venv/Scripts/python -m universal_agent show <session_id>     # 回放 + 指标
+.venv/Scripts/python -m universal_agent export <id> -o s.md   # 导出
+.venv/Scripts/python -m universal_agent tools                 # 工具清单
+```
+
+装好后也可以直接用 `ua`。权限四档：`--permission ask|allow|readonly|deny`（默认 `ask`，
+需要确认的工具会在终端里问你；无人应答一律按拒绝处理）。
+
+HTTP API：
+
+```bash
+.venv/Scripts/python -m uvicorn universal_agent.product.api:create_app --factory --port 8000
+# POST /sessions · POST /sessions/{id}/stream (SSE) · GET/POST /sessions/{id}/approvals
 ```
 
 ## 已经能被验证的行为
 
 | 能力 | 怎么证明 |
 |---|---|
-| 流式折叠（7 chunk → 消息） | `test_llm_fold.py`：参数增量拼装、max_tokens 丢弃半截工具调用 |
-| OpenAI 兼容 SSE | `test_openai_compat.py`：MockTransport 喂真实字节流，5 种 finish |
-| 真实网关 | `pytest -m live`：流式 + 黏性 session header + usage 记账 |
-| 重试可观测 | `test_llm_retry.py`：只在零 chunk 时重试，退避可取消 |
-| 日志即事实 | `test_session.py`：重放后 surface 完全一致；replace 遮蔽但保留事件 |
-| 崩溃可恢复 | `test_recovery.py`：torn tail 截断、未知类型 fail-closed、synthetic tool_result |
-| 分层不腐化 | `test_layering.py`：AST 扫反向 import（扫描器自身也有测试） |
+| 一次完整 turn | `test_agent_loop.py`：断言**事件序列**而非文本；取消落半截消息；steering 在 step 边界生效 |
+| 工具往返 | `test_agent_loop.py`：tool/call + tool/start 先落盘再执行，第二个请求带上 tool 结果 |
+| 权限与审批 | `test_tools.py` / `test_product.py`：readonly 拒绝写、无 approver 即拒绝、审批事件成对落盘 |
+| 执行安全 | `test_policy.py` / `test_tools.py`：`../` 逃逸被拦、shell 超时被杀、输出截断 |
+| 恢复 | `test_recovery.py` / `test_product.py`：torn tail 截断、重新打开会话后 surface 与指标一致 |
+| Skill / MCP / Connector | `test_extensions.py` / `test_product.py`：真子进程 MCP server、MockTransport HTTP |
+| 后台任务 | `test_runtime_extras.py`：成功/失败/协作式取消三态 |
+| 流式折叠 | `test_llm_fold.py`：参数增量拼装、max_tokens 丢弃半截工具调用 |
+| 真实网关 | `pytest -m live`：SSE 分帧 + 黏性 session header + usage 口径 |
+| 分层不腐化 | `test_layering.py`：AST 扫反向 import，且对关键层单独守卫 |
+
+```bash
+.venv/Scripts/python -m pytest              # 145 例，不碰网络
+.venv/Scripts/python -m pytest -m live      # 真实模型冒烟（需 .env）
+```
+
+环境：**Python ≥ 3.12**（D-005：PEP 695 命名递归类型）。
 
 ## 设计底线
 
@@ -70,7 +96,7 @@ ua session list
 
 | 文件 | 内容 |
 |---|---|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 系统形状：第一性原理、契约、时序、不变量 |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 系统形状：第一性原理、契约、时序、不变量、实现现状 |
 | [`ROADMAP.md`](ROADMAP.md) | 22 个 Phase 与每阶段的验收门 |
 | [`PROJECT_STATE.md`](PROJECT_STATE.md) | 做到哪了、下一步、如何恢复上下文 |
 | [`DECISIONS.md`](DECISIONS.md) | 已确认决策 + 已决 ADR（每条都写"否决了什么"） |

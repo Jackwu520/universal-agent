@@ -1,7 +1,7 @@
 # Universal Agent — 架构设计
 
-> 状态：**Phase 3 已落地（kernel / llm / session），Phase 4 待开工**
-> 版本：0.1.0-dev ｜ 最后更新：2026-12-03
+> 状态：**Phase 0–16 已落地**，实现现状见 §15
+> 版本：0.1.0-dev1 ｜ 最后更新：2026-12-03
 > 参考实现：`deepseek-harness-master/`（TypeScript / Cordis），研究结论见 `docs/research/`
 
 本文档不是"愿景描述"，而是**施工图**：每一条设计都对应到将要写的模块、以及一个可验证的测试。
@@ -236,7 +236,12 @@ world      ──► product(api contracts) + tools     ✗ 不得 import runtim
 ```
 
 反向 import 一律视为设计错误，由 `tests/test_layering.py` 在 CI 阶段拦截。
-`extensions` 不许依赖 `runtime` 是刻意的：MCP/Skill 只产出工具与指令，不参与循环。
+
+> **实现期修订（2026-12-03）**：`extensions` 与 `memory` 现在依赖 `runtime.prompt`
+> 的 `ContextSource` 协议（它们要实现它），因此这一条边被允许；反向仍然禁止——
+> `runtime` 不得 import `extensions` / `memory` / `product`，由专门的守卫用例检查。
+> 实际依赖图见 **§15.1**（Phase 4–16 新增了 `policy` / `execution` / `tools` / `extensions` /
+> `memory` / `observability` / `product` 七层）。
 
 ---
 
@@ -643,3 +648,88 @@ Home / Mobile / Car 全部实现这个协议，**Agent Core 一行不改**。V1 
 | Seam | 接缝 | 可替换边界 |
 | Scope | 作用域 | 权限上浮的单位 |
 | Preset / Bundle | 预设 / 装配包 | |
+
+---
+
+## 15. 实现现状（Phase 4–16）
+
+这一节是**对账**：上文是设计，这里是代码里真实存在的东西。两者不一致时以本节为准，
+并且应该立刻改上文——设计文档说谎比没有设计文档更糟。
+
+### 15.1 实际依赖图（`tests/test_layering.py` 强制）
+
+```
+kernel ← llm ← session ← runtime ← product
+kernel ← policy ← tools ← extensions
+kernel ← execution ← tools
+memory ──┐
+extensions ─┴→ runtime.prompt（只为 ContextSource 协议）
+```
+
+三条守卫：`session` 不得 import `runtime`/`tools`；`runtime` 不得 import `extensions`/`memory`/`product`；
+`tools` 不得 import `runtime`。违反即红，且扫描器自身有测试。
+
+### 15.2 一次 turn 的真实事件序列
+
+无工具调用：
+
+```
+user/message → turn/start → step/start → assistant/message → step/end → turn/end{completed}
+```
+
+有工具（2 个 step）：
+
+```
+user/message
+turn/start
+step/start
+assistant/message                 ← 含 tool_call block
+tool/call · tool/start            ← **先落盘**（durable flush）再执行
+tool/result                       ← 成功 code=None / 失败带闭集码
+step/end{finish=tool_calls}
+step/start
+assistant/message
+step/end
+turn/end{completed}
+```
+
+需要审批时，`approval/asked` 与 `approval/decided` 成对插在 `tool/start` 前后。
+
+**取消**：`assistant/message{interrupted=true, finish=aborted}` 先落盘（半截内容），
+再 `step/end{aborted}`、`turn/end{aborted, cancel_cause}`。
+
+**步数用尽**：`turn/end{blocked}`——这不是错误，是"被预算挡住"，语义上与 `error` 分开。
+
+### 15.3 关键契约（代码即契约）
+
+```python
+ToolDefinition(name, description, args_model, handler,
+               danger, concurrency_safe=False, timeout_s, parameters)
+
+ToolOutcome(content, is_error=False, code=None, value=None)   # 三态：成功/失败/（由 code 区分）
+
+Decision(kind ∈ {allow, ask, deny}, reason, rule)             # 每次判定都可解释
+
+ToolRun(tool_call_id, name, outcome, decision, duration_ms)   # 一次执行的完整账
+```
+
+`Policy.check()` 是**唯一**判定点：规则按顺序匹配、末条优先，没有匹配才落到 mode 默认。
+`ASK` 在没有 approver 时一律变 `DENY`（fail-closed）。
+
+### 15.4 与设计稿的偏离（以及为什么）
+
+| 偏离 | 原因 |
+|---|---|
+| P10 只做预算裁剪，没做 LLM 摘要压缩 | 裁剪是无损可解释的；摘要失真需要真实长会话才能评估（D-019 / T-25） |
+| Skill 自己实现 frontmatter 解析，不用 YAML | 为 6 个键引入依赖不值；半吊子 YAML 比明确的小格式更危险（D-021） |
+| 工具参数用 pydantic 模型生成 schema | 手写 JSON Schema 校验必然漏（D-017） |
+| Job 不持久化 | 进程内 asyncio；真正的恢复需要任务快照而非消息队列（D-022） |
+| Connector 只做声明式 HTTP | OAuth/签名需要代码，硬塞进配置会让配置变成半吊子语言（D-023） |
+
+### 15.5 明确未实现（不是遗漏）
+
+`world/`（World Adapter）、Web UI、subagent、fork、MCP resources/prompts、容器沙箱、
+鉴权与配额、摘要压缩。逐条在 `TODO.md`，含临时方案。
+
+**`LocalExecution` 不是安全边界**：它只做路径监狱 + 超时 + 截断。把不可信的模型放进
+真实机器上跑命令，靠的是 Permission（人看一眼），不是这一层。生产部署必须换容器后端（T-01）。

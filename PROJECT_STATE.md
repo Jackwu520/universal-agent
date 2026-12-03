@@ -9,48 +9,57 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 3 完成；Phase 4（Agent Loop）待开工** |
-| 里程碑 | M0 ✅ ｜ M1（一次完整 turn）未达成——差 Agent Loop |
-| 版本 | `0.1.0.dev0` |
-| 源码 | 23 个模块 / 约 3.4k 行（含注释与文档字符串） |
-| 测试 | **85 例全绿**（含 1 例真实网关冒烟，默认跳过） |
-| 静态检查 | `ruff check` 0 问题 ｜ `mypy --strict` 0 问题 |
-| 阻塞项 | 无（P-001~P-004 已按推荐采纳） |
-| 下一步 | Phase 4：inbox + agent driver + turn/step |
+| 阶段 | **Phase 0–16 完成**（P10 部分、P17–P21 未开始） |
+| 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API） |
+| 版本 | `0.1.0.dev1` |
+| 源码 | 51 个模块 / 约 6.4k 行（含注释） |
+| 测试 | **145 例全绿**（含真实子进程 / MCP 用例，1 例真实网关冒烟默认跳过） |
+| 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 |
+| 阻塞项 | 无 |
+| 下一步 | P10 摘要压缩（需真实长会话样本）或 P19 Subagent/Fork |
 
 ---
 
-## 本次做了什么（2026-12-03，第二轮）
+## 本次做了什么（2026-12-03，第三轮：Phase 4–16）
 
-1. **按指令删除旧实现**：`_archive/v1-20261203/`（agent 30 文件 / 8,880 行 + 旧 tests + 旧 venv）
-   已物理删除。旧代码仍可从 git 历史取回（`dcce11c` / `bd0640b` 两个快照）。
-2. **Phase 1 Kernel**：错误族（闭集码 + 可序列化）、`NewType` 标识、时钟注入、
-   `CancelToken`（幂等 / 父子级联 / 可取消 sleep）、`TypedEventBus`（emit / serial / waterfall 三档语义）、
-   `ServiceContainer`（惰性单例 / 子作用域 / 逆序释放 / 环检测）。
-3. **Phase 2 LLM**：7 种 stream chunk、5 种 finish、`fold_chunks()` 折叠器、
-   OpenAI-compatible SSE 适配器（usage 双口径、工具参数增量拼装、延迟 usage、错误分类）、
-   registry（部署名 vs 协议名）、retry（只在零 chunk 时重试）、token meter。
-4. **Phase 3 Session**：事件信封 + 14 类事件闭集、JSONL store（torn tail 截断 / 中间损坏拒绝 /
-   未知类型 fail-closed / seq 连续性）、`fold_surface`（replace 遮蔽）、崩溃修复矩阵、8 个投影。
-5. **真实网关验证**：`pytest -m live` 通过——流式、黏性 session header、usage 记账都对上了。
-6. **分层守门**：`tests/test_layering.py` 用 AST 扫描反向 import，且扫描器自身有测试。
+| Phase | 交付 | 关键机制 |
+|---|---|---|
+| 4 Agent Loop | `runtime/{inbox,prompt,context,agent,events}.py` | 双队列 steering、多 step、7 元 turn end、取消落半截消息、步数预算 BLOCKED |
+| 5 Tool Runtime | `tools/{types,registry,executor}.py` | args_model 校验、权限判定唯一入口、超时/取消/异常归一化、并行 fail-closed |
+| 6 Prompt/Context | `PromptBuilder` + `ContextBuilder` | 分节确定性 prompt；按消息组裁剪，不拆 assistant↔tool |
+| 7 流式 + CLI | `product/cli.py` | chat/run/sessions/show/export/tools/skills；真实网关多 step 验证 |
+| 8 Permission | `policy/permission.py` + 审批事件 | 4 档 mode、glob 规则末条优先、无 approver 即拒绝 |
+| 9 Execution | `execution/{base,local}.py` + 7 内置工具 | 路径监狱、进程组终止、输出截断 |
+| 11 Memory | `memory/store.py` | JSONL 笔记、关键词打分、注入上限 |
+| 12 Skill | `extensions/skill.py` | SKILL.md 解析、关键词/`/name` 激活、单技能互斥 |
+| 13 MCP | `extensions/mcp.py` | stdio JSON-RPC、id 配对、stderr drain、tools/list+call |
+| 14 Jobs | `runtime/jobs.py` | submit/cancel/wait、协作式取消 |
+| 15 Observability | `observability/*` | JSON 日志、从事件流派生指标 |
+| 16 Product | `product/{config,runtime,api}.py` | 装配、HTTP API（SSE + 带外审批）、会话 CRUD |
+
+**真实网关验证**（不是 mock）：
+`ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
+随后 `ua run "我刚才让你创建的文件叫什么" -s <id>` 正确续上了上下文。
 
 ---
 
 ## 环境事实（复现用）
 
 ```
-Python   3.13.14   .venv/Scripts/python.exe
-         （最低要求提到 >=3.12，原因见 D-005：PEP 695 命名递归类型）
-安装     .venv/Scripts/python.exe -m pip install -e ".[dev]"
-测试     .venv/Scripts/python.exe -m pytest            # 85 例
-真实模型 .venv/Scripts/python.exe -m pytest -m live    # 需 .env 凭据，1 例
+Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
+安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
+测试     .venv/Scripts/python.exe -m pytest              # 145 例
+真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
          .venv/Scripts/python.exe -m mypy src/universal_agent
+运行     .venv/Scripts/python.exe -m universal_agent chat
 ```
 
 `.env`（gitignore）：`UA_LLM_BASE_URL` / `UA_LLM_API_KEY` / `UA_LLM_MODEL` / `UA_LLM_PROVIDER`
-/ `UA_LLM_SESSION_HEADER` / `UA_LLM_USAGE_SCHEMA` / `UA_LLM_MAX_TOKENS` / `UA_LLM_TIMEOUT`。
+/ `UA_LLM_SESSION_HEADER` / `UA_LLM_USAGE_SCHEMA` / `UA_LLM_MAX_TOKENS` / `UA_LLM_TIMEOUT`；
+产品侧：`UA_DATA_DIR` / `UA_SKILLS_DIR` / `UA_MEMORY_FILE` / `UA_CONNECTORS_FILE`
+/ `UA_PERMISSION` / `UA_MAX_STEPS` / `UA_MAX_PROMPT_CHARS` / `UA_APPROVAL_TIMEOUT` / `UA_LOG_LEVEL`。
+
 该网关是 OpenAI-compatible，**缺 `session_id` 黏性头会 400**，适配器已支持。
 
 ---
@@ -59,52 +68,36 @@ Python   3.13.14   .venv/Scripts/python.exe
 
 ```
 src/universal_agent/
-├── kernel/   errors · ids · clock · cancel · events · container
-├── llm/      types · fold · adapter · openai_compat · registry · retry · meter
-└── session/  events · store · log · surface · repair · projection
-tests/        9 个测试文件 + fakes/fake_llm.py
+├── kernel/        errors · ids · clock · cancel · events · container
+├── llm/           types · fold · adapter · openai_compat · registry · retry · meter
+├── session/       events · store · log · surface · repair · projection
+├── policy/        permission（mode + rules + approval 协议）
+├── execution/     base · local（路径监狱 / 进程组 / 截断）
+├── tools/         types · registry · executor · builtin/{files,shell}
+├── extensions/    skill · mcp · connector
+├── memory/        store（JSONL 笔记 + 检索）
+├── observability/ logging · metrics
+├── runtime/       inbox · prompt · context · agent · events · jobs
+└── product/       config · runtime（装配） · cli · api
 ```
 
-**还没写**：`runtime/`（agent loop / inbox / prompt / context）、`tools/`、`policy/`、
-`execution/`、`extensions/`、`memory/`、`product/`、`world/`、`observability/`。
-不是遗漏，是 Roadmap 顺序：没有 loop 之前写工具层只会写出没人调用的 API。
+**还没写**：`world/`（World Adapter）、`product/web/`（Web UI）、subagent、fork、
+摘要压缩、SQLite 索引。全部记录在 `TODO.md`，不是遗漏。
 
 ---
 
-## 下一步（Phase 4 施工顺序）
+## 下一步（按价值排序）
 
-1. `runtime/inbox.py`：双队列（next-turn / next-step）+ `claim` / `return_claims` / `splice`。
-2. `runtime/agent.py`：三态 phase（idle / running / maintenance）+ `kick()` / `turn()` / `step()`。
-3. `runtime/turn.py`：`TurnEndReason` 7 元闭集 + max-tokens sticky。
-4. 取消贯通：`CancelCause` → `turn/end{aborted}` → 半截 `assistant/message{interrupted}` 落盘。
-5. `test_agent_loop.py`：断言**事件序列**（不是文本），覆盖 streaming / steering / 取消 / 多 turn。
-
-Phase 4 的验收是 M1：FakeLlm 下跑出
-`turn/start → step/start → assistant/message → step/end → turn/end`，且断电可恢复。
+1. **P10 摘要压缩**：先攒真实长会话（>30 turn），再决定摘要 prompt 与遮蔽区间格式（T-25）。
+2. **P19 Subagent/Fork**：`session/end-seed` + 子 Agent 取消级联；入口是一个 `task` 工具。
+3. **P21 生产加固**：容器化执行后端（当前 `LocalExecution` **不是安全边界**，T-01）、
+   鉴权与配额（T-14）、`uvicorn` 部署示例。
+4. **Web UI**：API 已经够用（SSE + approvals），前端只是消费者。
 
 ---
 
-## 如何恢复上下文（给重启后的 AI / 新会话）
+## 已知噪声（不阻塞，别浪费时间查）
 
-```
-1. 读 PROJECT_STATE.md（本文件）→ 知道在哪
-2. 读 DECISIONS.md 顶部"已确认"表 → 四项已定，别再问一遍
-3. 读 ROADMAP.md 当前 Phase 的"出口" → 知道验收标准
-4. 读 ARCHITECTURE.md 对应章节 → 知道契约（§5 数据模型 / §6 turn 时序）
-5. 看 src/ 与 tests/ 实际状态 → 以代码为准
-6. 继续工作；收工时更新本文件 + CHANGELOG
-```
-
-**不要**从 `docs/research/` 开始读——那是参考资料，不是施工图。
-
----
-
-## 已知风险
-
-| 风险 | 影响 | 应对 |
-|---|---|---|
-| Agent Loop 的取消语义最难写对 | 取消后日志出现半死状态 | Phase 4 出口强制四项取消测试；`Cancelled` 是 BaseException |
-| surface replace 的 seq 校验 | 写错会静默吞对话 | 区间必须真实存在 + 有测试；压缩（P10）前不产生 replace |
-| 范围膨胀（想同时做 UI/MCP/World） | 内核永远到不了 M1 | 里程碑出口写死；P7 之前不碰前端 |
-| 旧代码的"熟悉感"诱惑 | 抄回已删除的结构 | 只从 ARCHITECTURE 的契约出发；旧码仅在 git 历史里 |
-| 事件类型闭集导致旧版读不了新日志 | 未来版本不兼容 | 升版本时写迁移；`v` 字段已留 |
+- Windows 上跑含"强杀子进程"的用例，pytest 收尾会打 1–2 条
+  `PytestUnraisableExceptionWarning: ... closed pipe`。来源是 CPython Proactor 在进程被
+  `taskkill` 后回收管道，不是测试泄漏；退出码仍为 0。见 T-31。

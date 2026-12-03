@@ -4,6 +4,43 @@
 
 ## [Unreleased]
 
+## [0.1.0.dev1] - 2026-12-03
+
+Phase 4–16：从"能连模型"到"能对话、能干活、能被拦住"。
+
+### Added
+- `runtime/`：`SteeringInbox`（next-turn / next-step 双队列）、`PromptBuilder`（分节确定性）、
+  `ContextBuilder`（按消息组裁剪）、`Agent`（turn/step 状态机、7 元结束原因、取消落半截消息、
+  步数预算）、`JobManager`（协作式取消）。
+- `tools/`：`ToolDefinition`（args_model + danger + concurrency_safe）、`ToolRegistry`（名字 sanitize）、
+  `ToolExecutor`（参数校验 / 权限 / 超时 / 取消 / 异常归因 / 并行闸门）。
+- `tools/builtin/`：`read_file` `write_file` `edit_file` `list_dir` `glob` `grep` `shell`。
+- `policy/`：4 档 mode、glob 规则（末条优先）、`Approver` 协议、fail-closed 默认。
+- `execution/`：`Workspace` 路径监狱、`LocalExecution`（进程组终止 / 输出截断 / 可取消）。
+- `extensions/`：`Skill`（SKILL.md 解析 + 激活）、`McpStdioClient`（JSON-RPC / id 配对 / stderr drain）、
+  `HttpConnector`（声明式工具）。
+- `memory/`：JSONL 长期笔记 + 关键词打分 + 注入上限 + 两个工具。
+- `observability/`：JSON 日志、`SessionMetrics`（可从历史事件重算）。
+- `product/`：`Settings`（.env + 环境变量）、`Runtime`（唯一装配点）、
+  `cli`（chat/run/sessions/show/export/tools/skills）、`api`（会话 CRUD / SSE / 带外审批 / cancel）。
+- 事件：新增 `approval/asked`、`approval/decided`（16 类）。
+
+### Changed
+- `LlmRegistry.create(..., llm=...)`：装配层支持注入 provider（测试与多网关）。
+- `ToolDefinition.parameters`：外部来源可自带 JSON Schema，与 args_model 二选一。
+- `Workspace.display()` 统一输出 `/` 分隔，避免 Windows 反斜杠进上下文。
+
+### Fixed
+- `JobManager` 协作式取消：body 正常返回但 token 已取消时记为 CANCELLED（原先误记成功）。
+- `read_file` 的 `offset` 在超大文件上会与截断叠加，现在明确提示"内容已截断"。
+
+### Verified
+- 真实网关：`ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step / 2 次工具 / 文件真实落盘；
+  `ua run "..." -s <id>` 续聊正确复用上下文。
+- 145 例测试、ruff 0、mypy --strict 0。
+
+## [0.1.0.dev0] - 2026-12-03
+
 ## [0.1.0.dev0] - 2026-12-03
 
 Phase 1–3 落地：内核可用、能连真实模型、会话可持久化与修复。

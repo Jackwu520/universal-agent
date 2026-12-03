@@ -180,3 +180,61 @@ entry-point 静态装配，重启即生效。
 `LlmRegistry.register(adapter, name="opencode-go")`：注册键是**部署名**（用户认识的名字，
 写进 session 日志），adapter 自身的 `name` 是**协议名**（`openai_compat`）。
 **理由**：同一个协议适配器可以装配成多个网关实例；日志里记协议名会让"当时用的是哪个网关"无从查起。
+
+---
+
+# Phase 4–16 落地时的新决策（2026-12-03）
+
+## D-017 工具参数用 pydantic 模型，不手写 JSON Schema 校验
+
+`ToolDefinition.args_model: type[BaseModel]`，执行器 `model_validate()`；`ToolSchema.parameters`
+由 `model_json_schema()` 生成。外部来源（MCP / Connector）可用 `parameters` 覆盖，
+但**两条路径只有一条生效**——否则模型看到的 schema 和实际校验规则会不一致。
+
+**否决**：自己写一个 JSON Schema 校验器。它一定写漏（oneOf / $ref / additionalProperties），
+而且漏掉的校验会让模型收到"看起来合法"的调用。
+
+## D-018 审批是 session 事件，不是日志
+
+新增 `approval/asked` 与 `approval/decided`。没有它们，"用户拒绝了"与"系统根本没问"
+在事后完全一样，而这两者的修复方向相反（前者改提示词，后者改权限配置）。
+事件由 `ToolExecutor` 的 `on_ask` / `on_decided` 回调写入，工具实现不接触审批。
+
+## D-019 上下文用预算裁剪，暂不做摘要压缩
+
+裁剪单位是**消息组**（assistant(tool_calls) + 它的 tool 结果），并在 system prompt 末尾注明
+省略了多少组。**否决**：先上 LLM 摘要压缩——摘要在长会话里会失真，而当前没有真实长会话
+数据来验证失真程度；裁剪至少是**无损可解释**的（模型知道有东西被省略，可以去重读）。
+摘要压缩留在 T-25，等有真实会话样本再做。
+
+## D-020 工具并行的开关是"全部安全 + 全部自动放行"
+
+`run_batch` 只有在**每一个**调用都 `concurrency_safe=True` 且权限判定为 ALLOW 时才 `gather`，
+否则严格串行。任何需要问人的调用都会让整批退化为串行——因为审批提示本身有顺序语义，
+并行弹窗会让用户分不清哪个对应哪次执行。
+
+## D-021 SKILL.md 不引入 YAML 解析器
+
+frontmatter 只支持 `key: value` 与逗号列表。理由：为 6 个键引入 PyYAML 不值；
+而"半吊子 YAML"比明确的小格式更危险——用户会以为 `|` 多行块、锚点能用。
+多行内容写在 frontmatter 之后的正文，那里本来就是自由文本。解析失败**抛错不跳过**：
+静默跳过会让"我的技能为什么没生效"变成一次考古。
+
+## D-022 Job 是进程内 asyncio，不上消息队列
+
+`JobManager` 用 `asyncio.Task` + `CancelToken`。**明确边界**：进程重启任务丢失。
+真正的持久化需求是"任务快照 + 恢复语义"，不是消息管道；`submit(factory)` 的签名
+已经为"从快照重建 factory"留好位置。现在引入 broker 只会把"跑起来"变成"先装 Redis"。
+
+## D-023 Connector 只做声明式无状态 HTTP
+
+`ConnectorSpec` → `HttpToolSpec`（method / path 占位符 / parameters / danger）。
+**不做** OAuth 刷新、请求签名、分页游标：这些需要代码而非声明，硬塞进配置会让配置变成
+一门半吊子编程语言。复杂认证走 MCP server，那里可以写任意代码且协议标准化。
+
+## D-024 取消令牌由 Agent 持有，Job 与 API 共享同一语义
+
+`Agent.cancel(cause)` → `CancelToken.cancel()` → turn 以 `aborted` 收尾并落半截消息；
+`JobManager.cancel()` 对 body 是**协作式**的（body 返回后再检查 token，已取消则记 CANCELLED）。
+**否决**：`asyncio.Task.cancel()` 直接打断——它会跳过 `finally` 里的日志落盘，
+留下"日志说完成了、实际没做"的状态（与 D-015 同源）。

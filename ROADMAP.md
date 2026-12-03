@@ -87,7 +87,10 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 4 — Agent Loop（下一步）
+## Phase 4 — Agent Loop ✅（2026-12-03）
+
+**交付**：`runtime/{inbox,turn,context,prompt,agent,events,jobs}.py` + `test_agent_loop.py`（13 例）。
+出口：事件序列断言（不依赖文本）、取消落半截消息、steering 在 step 边界生效、步数预算 BLOCKED。
 
 **范围**
 
@@ -101,7 +104,10 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 5 — Tool Runtime
+## Phase 5 — Tool Runtime ✅（2026-12-03）
+
+**交付**：`tools/{types,registry,executor}.py` + `test_tools.py`（18 例）。
+出口：参数校验、权限判定、超时、取消、异常归因；并行仅在"全部 concurrency_safe 且全部自动放行"时开启（D-020）。
 
 **范围**
 
@@ -116,7 +122,9 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 6 — Prompt & Context
+## Phase 6 — Prompt & Context ✅（2026-12-03）
+
+**交付**：`PromptBuilder`（分节、确定性）+ `ContextBuilder`（按"消息组"裁剪，不拆 tool 配对）+ `ContextSource` 扩展点。
 
 **范围**
 
@@ -129,7 +137,10 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 7 — 流式贯通 + 最小 CLI（M2 达成）
+## Phase 7 — 流式贯通 + 最小 CLI（M2 达成）✅（2026-12-03）
+
+**交付**：`product/cli.py`（chat / run / sessions / show / export / tools / skills）+ `agent/chunk` 事件流。
+**真实验证**：`ua run "..."` 在真实网关上跑通 3 step、2 次工具调用、会话可 resume 续聊。
 
 **范围**
 
@@ -143,7 +154,10 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 8 — Permission & Approval
+## Phase 8 — Permission & Approval ✅（2026-12-03）
+
+**交付**：`policy/permission.py`（4 档 mode + glob 规则 + 末条优先）+ 审批事件 `approval/asked|decided`。
+出口：无 approver 时 ASK → 拒绝（fail-closed）；审批全程可审计。
 
 **范围**
 
@@ -157,7 +171,9 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 9 — Execution & 内置工具
+## Phase 9 — Execution & 内置工具 ✅（2026-12-03）
+
+**交付**：`execution/{base,local}.py`（路径监狱 / 进程组终止 / 输出截断）+ 7 个内置工具（read/write/edit/list/glob/grep/shell）。
 
 **范围**
 
@@ -171,7 +187,12 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 10 — 压缩
+## Phase 10 — 压缩 ⚠️ 部分完成（2026-12-03）
+
+**已做**：上下文预算裁剪（`ContextBuilder`），裁剪单位是"消息组"，不拆 assistant↔tool 配对，并写入省略说明。
+**没做**：LLM 生成摘要式压缩（compaction 事件、遮蔽区间、摘要重放）。
+**为什么**：预算裁剪能保证请求不超限，这是硬需求；摘要压缩的价值在**长会话成本**，
+而当前还没有真实长会话数据来验证摘要是否失真。见 `TODO.md` T-25。
 
 **范围**
 
@@ -184,7 +205,9 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 11 — Memory
+## Phase 11 — Memory ✅（2026-12-03）
+
+**交付**：`memory/store.py`（JSONL 长期笔记 + 关键词打分 + 注入上限）+ `memory_write` / `memory_search` 工具。
 
 **范围**
 
@@ -197,7 +220,10 @@ torn tail 物理截断、中间行损坏拒绝加载、未知类型 fail-closed 
 
 ---
 
-## Phase 12 — Skill
+## Phase 12 — Skill ✅（2026-12-03）
+
+**交付**：`extensions/skill.py`（SKILL.md frontmatter 解析、按关键词/`/name` 激活、单技能互斥）。
+**取舍**：不支持完整 YAML（只支持 `key: value` 与逗号列表），理由见 D-021。
 
 **范围**
 
@@ -210,7 +236,10 @@ Skill 加载后工具集被收窄且不可绕过；Skill 不能凭空获得未�
 
 ---
 
-## Phase 13 — MCP
+## Phase 13 — MCP ✅（2026-12-03）
+
+**交付**：`extensions/mcp.py`（stdio JSON-RPC、按 id 配对、stderr drain、tools/list + tools/call）。
+**范围**：只做 tools；resources / prompts 未实现（T-30）。测试用自带的最小 MCP server（不依赖官方 SDK）。
 
 **范围**
 
@@ -224,7 +253,10 @@ Skill 加载后工具集被收窄且不可绕过；Skill 不能凭空获得未�
 
 ---
 
-## Phase 14 — 后台任务
+## Phase 14 — 后台任务 ✅（2026-12-03）
+
+**交付**：`runtime/jobs.py`（submit / cancel / wait / list，协作式取消）。
+**边界**：单进程 asyncio，进程重启即丢；不做分布式队列（D-022）。
 
 **范围**
 
@@ -237,7 +269,9 @@ Skill 加载后工具集被收窄且不可绕过；Skill 不能凭空获得未�
 
 ---
 
-## Phase 15 — 可观测性
+## Phase 15 — 可观测性 ✅（2026-12-03）
+
+**交付**：`observability/logging.py`（JSON 行）+ `observability/metrics.py`（从事件流派生，可对历史会话重算）。
 
 **范围**
 
@@ -250,7 +284,11 @@ Skill 加载后工具集被收窄且不可绕过；Skill 不能凭空获得未�
 
 ---
 
-## Phase 16 — Product API（M5 入口）
+## Phase 16 — Product API（M5 入口）✅（2026-12-03）
+
+**交付**：`product/{config,runtime,api,cli}.py`。HTTP：会话 CRUD、`/messages`、`/stream`(SSE)、
+`/approvals` 带外审批、`/cancel`、`/tools`。
+**未做**：鉴权、多用户、配额（T-14）。
 
 **范围**
 
@@ -263,32 +301,35 @@ curl 能完成一次带工具与审批的完整任务；SSE 断线重连能从 `
 
 ---
 
-## Phase 17 — Web UI
+## Phase 17 — Web UI（未开始）
 
 最小可用：会话列表、消息流、工具调用折叠卡、审批弹窗、取消按钮。消费同一条 SSE。
 
 ---
 
-## Phase 18 — Connector
+## Phase 18 — Connector ✅（2026-12-03）
+
+**交付**：`extensions/connector.py`（声明式 HTTP → 工具，路径占位符 / query vs body / 密钥不进错误信息）。
+**取舍**：只做无状态 HTTP；OAuth 刷新、签名等复杂认证走 MCP server（D-023）。
 
 统一凭据存储 + 至少一个真实 Connector（GitHub 或 Notion），产出 `ToolDefinition(kind="connector")`。
 
 ---
 
-## Phase 19 — Subagent & Fork
+## Phase 19 — Subagent & Fork（未开始）
 
 `spawn_agent` 工具 + 父子 scope + 取消级联 + `session/end-seed` fork。
 
 ---
 
-## Phase 20 — World Adapter
+## Phase 20 — World Adapter（未开始）
 
 `world/adapter.py` 协议 + `home` 适配器（复用现有 `home-generative-agent-main` 与 `mqtt` 资料）。
 **验收标准：接入它时 Agent Core 零改动。**
 
 ---
 
-## Phase 21 — 生产加固
+## Phase 21 — 生产加固（未开始）
 
 Docker 沙箱、限流、成本上限、多用户、部署脚本、崩溃演练。
 
