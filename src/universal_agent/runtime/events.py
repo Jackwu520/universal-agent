@@ -21,6 +21,7 @@ from universal_agent.tools.types import ToolOutcome
 
 class TurnStarted(StrictModel):
     turn: int
+    permission: str | None = None
 
 
 class StepStarted(StrictModel):

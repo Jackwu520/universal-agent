@@ -32,7 +32,7 @@ from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.events import TypedEventBus
 from universal_agent.kernel.ids import SessionId
 from universal_agent.observability.metrics import SessionMetrics
-from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest
+from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
 from universal_agent.product.config import Settings
 from universal_agent.product.runtime import Runtime
 from universal_agent.runtime.events import (
@@ -80,6 +80,9 @@ class RenameSession(BaseModel):
 
 class SendMessage(BaseModel):
     text: str = Field(min_length=1)
+    # 每轮显式声明权限档位，而不是读服务端那份全局配置：同一进程里可以一个会话
+    # 在只读分析、另一个在全自动重构，互不影响。非法值由 pydantic 拦成 422。
+    permission: PermissionMode | None = None
 
 
 class ApprovalDecision(BaseModel):
@@ -200,7 +203,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             raise HTTPException(status_code=409, detail="session is already running a turn")
         async with lock:
             log = await _open(rt, session_id)
-            agent = rt.agent(log, approver=state.broker)
+            agent = rt.agent(log, approver=state.broker, permission=payload.permission)
             state.runners[session_id] = agent
             try:
                 agent.send(payload.text)
@@ -223,7 +226,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
 
         async def run_turn() -> Any:
             async with lock:
-                agent = rt.agent(log, approver=state.broker, bus=bus)
+                agent = rt.agent(
+                    log, approver=state.broker, bus=bus, permission=payload.permission
+                )
                 state.runners[session_id] = agent
                 try:
                     agent.send(payload.text)

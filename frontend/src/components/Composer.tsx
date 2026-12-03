@@ -1,14 +1,26 @@
 import { useEffect, useRef, useState } from 'react'
 
+import type { PermissionMode } from '../lib/types'
+import { PermissionPicker } from './PermissionPicker'
+
 interface ComposerProps {
   streaming: boolean
   disabled: boolean
+  permission: PermissionMode
+  onPermissionChange: (mode: PermissionMode) => void
   onSend: (text: string) => void
   onStop: () => void
 }
 
 /** 输入框。Enter 发送 / Shift+Enter 换行，和大多数 IM 一致；流式中变成停止按钮。 */
-export function Composer({ streaming, disabled, onSend, onStop }: ComposerProps) {
+export function Composer({
+  streaming,
+  disabled,
+  permission,
+  onPermissionChange,
+  onSend,
+  onStop,
+}: ComposerProps) {
   const [text, setText] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
 
@@ -28,7 +40,7 @@ export function Composer({ streaming, disabled, onSend, onStop }: ComposerProps)
   }
 
   return (
-    <div className="composer">
+    <div className={`composer${permission === 'allow' ? ' composer--loose' : ''}`}>
       <div className="composer__inner">
         <div className="composer__box">
           <textarea
@@ -61,9 +73,9 @@ export function Composer({ streaming, disabled, onSend, onStop }: ComposerProps)
             </button>
           )}
         </div>
-        <div className="composer__hint">
-          <span>工具调用默认需要审批，可在弹窗中选择「本会话全部允许」</span>
-          <span>{text.length > 0 ? `${text.length} 字` : ''}</span>
+        <div className="composer__footer">
+          <PermissionPicker value={permission} onChange={onPermissionChange} />
+          <span className="composer__count">{text.length > 0 ? `${text.length} 字` : ''}</span>
         </div>
       </div>
     </div>

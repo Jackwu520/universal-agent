@@ -12,8 +12,8 @@
 | 阶段 | **Phase 0–18 完成**（P10 部分、P19–P21 未开始） |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 61 个 Python 模块 / 约 7.9k 行；前端 15 个 tsx/ts 文件 / 约 2.1k 行 |
-| 测试 | **164 例**：默认跑 163，1 例真实网关冒烟需 `-m live` |
+| 源码 | 61 个 Python 模块 / 约 7.9k 行；前端 16 个 tsx/ts 文件 / 约 2.3k 行 |
+| 测试 | **168 例**：默认跑 167，1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
 | 下一步 | P19 Subagent/Fork，或 P10 摘要压缩（需真实长会话样本） |
@@ -49,7 +49,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest              # 163 例（+1 live）
+测试     .venv/Scripts/python.exe -m pytest              # 167 例（+1 live）
 前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from fakes.fake_llm import FakeLlm, text_stream
+from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.llm.registry import LlmRegistry, ModelSelection
 from universal_agent.policy.permission import PermissionMode
 from universal_agent.product.api import create_app
@@ -148,3 +148,63 @@ def test_workspace_rejects_path_escape(client: TestClient) -> None:
     # 前端不会主动请求 ../，但浏览器地址栏和 curl 会。路径监狱必须在这里也生效。
     response = client.get("/workspace/file", params={"path": "../../etc/passwd"})
     assert response.status_code == 400
+
+
+def _collect(client: TestClient, session_id: str, text: str, **extra: object) -> list[dict]:
+    frames: list[dict] = []
+    body = {"text": text, **extra}
+    with client.stream("POST", f"/sessions/{session_id}/stream", json=body) as response:
+        assert response.status_code == 200
+        for line in response.iter_lines():
+            if line.startswith("data:"):
+                frames.append(json.loads(line[5:].strip()))
+    return frames
+
+
+def test_permission_travels_from_request_to_turn_start(tmp_path: Path) -> None:
+    """档位必须随请求到进程内，且落在 turn/start 上——否则事后说不清"当时凭什么放行"。"""
+    runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
+        frames = _collect(client, session_id, "hi", permission="readonly")
+        started = next(frame for frame in frames if frame["type"] == "agent/turn-start")
+        assert started["data"]["permission"] == "readonly"
+
+        events = client.get(f"/sessions/{session_id}").json()["events"]
+        record = next(event for event in events if event["type"] == "turn/start")
+        assert record["data"]["permission"] == "readonly"
+
+
+def test_readonly_denies_write_without_asking(tmp_path: Path) -> None:
+    """只读档下写文件应当被策略直接拒掉：不该弹审批，更不该落盘。
+
+    运行时的默认档是 ALLOW，所以这条能过就证明请求里的档位真的生效了，
+    而不是"默认值恰好也是拒绝"。
+    """
+    script = [
+        tool_stream([("c1", "write_file", {"path": "x.txt", "content": "hi"})]),
+        text_stream("done"),
+    ]
+    runtime = asyncio_run(runtime_for(tmp_path, script))
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
+        frames = _collect(client, session_id, "写个文件", permission="readonly")
+
+        assert not (tmp_path / "x.txt").exists()
+        assert client.get(f"/sessions/{session_id}/approvals").json() == []
+        finished = next(frame for frame in frames if frame["type"] == "agent/tool-finish")
+        assert finished["data"]["decision"]["kind"] == "deny"
+        assert finished["data"]["outcome"]["is_error"] is True
+
+
+def test_unknown_permission_is_rejected(tmp_path: Path) -> None:
+    runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
+        response = client.post(
+            f"/sessions/{session_id}/stream", json={"text": "hi", "permission": "yolo"}
+        )
+        assert response.status_code == 422

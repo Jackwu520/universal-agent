@@ -1,6 +1,7 @@
 import type {
   ApprovalRequest,
   FilePreview,
+  PermissionMode,
   SessionDetail,
   SessionMeta,
   SkillInfo,
@@ -89,17 +90,27 @@ export const api = {
  *
  * 用 fetch 而不是 EventSource：EventSource 只支持 GET，而发送消息必须是 POST
  * （要带消息体）。代价是自己解析 `data:` 帧——不值得为此把接口改成 GET+query。
+ *
+ * `permission` 跟着**这一轮**走，不改服务端配置：同一进程里两个会话可以
+ * 一个只读分析、一个全自动重构，互不影响。
  */
 export async function streamTurn(
   sessionId: string,
   text: string,
-  onFrame: (frame: StreamFrame) => void,
-  signal?: AbortSignal,
+  {
+    onFrame,
+    permission,
+    signal,
+  }: {
+    onFrame: (frame: StreamFrame) => void
+    permission?: PermissionMode
+    signal?: AbortSignal
+  },
 ): Promise<void> {
   const response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, permission: permission ?? null }),
     signal,
   })
 

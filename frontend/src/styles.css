@@ -746,12 +746,117 @@ textarea {
   line-height: 1.55;
 }
 
-.composer__hint {
-  margin-top: 6px;
+.composer__footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.composer__count {
+  margin-left: auto;
   font-size: 11.5px;
   color: var(--text-faint);
+}
+
+/* ————————————————— 权限档位 ————————————————— */
+
+/* 三档是一条谱，不是三个开关：左边最保守，右边最放手。
+   选中态用底色区分而不是加粗边框——1px 的粗细变化在常见缩放比下看不出来。 */
+.perm {
   display: flex;
-  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.perm__group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+
+.perm__opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms, color 120ms;
+}
+
+.perm__opt:hover:not(:disabled):not(.is-active) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.perm__opt:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.perm__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.perm__opt--readonly .perm__dot {
+  background: var(--accent);
+}
+
+.perm__opt--allow .perm__dot {
+  background: var(--warning);
+}
+
+.perm__opt.is-active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+  /* 一圈 inset 描边 + 微投影，做出 iOS 分段控件的"抬起"感。
+     只靠白底配浅灰底差 3% 亮度，在缩略图和低亮度屏上等于看不见。 */
+  box-shadow: inset 0 0 0 1px var(--border-strong), 0 1px 2px rgba(16, 24, 40, 0.08);
+}
+
+.perm__opt--allow.is-active {
+  background: var(--warning-soft);
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px var(--warning), 0 1px 2px rgba(16, 24, 40, 0.06);
+}
+
+.perm__hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.perm__hint--readonly {
+  color: var(--text-muted);
+}
+
+.perm__hint--allow {
+  color: var(--warning);
+  font-weight: 500;
+}
+
+/* 全自动时给输入框一圈提示色：光靠一行小字不够，这是"下一步会不会不问我"的边界。 */
+.composer--loose .composer__box {
+  border-color: var(--warning);
 }
 
 /* ————————————————— 审批弹窗 ————————————————— */

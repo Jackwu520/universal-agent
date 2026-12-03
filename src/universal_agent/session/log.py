@@ -187,8 +187,9 @@ class SessionLog:
 
     # —— 控制面事件 ——
 
-    def turn_start(self, turn: int) -> SessionEvent:
-        return self.append(SessionEventType.TURN_START, TurnStartData(turn=turn).model_dump())
+    def turn_start(self, turn: int, *, permission: str | None = None) -> SessionEvent:
+        payload = TurnStartData(turn=turn, permission=permission).model_dump(exclude_none=True)
+        return self.append(SessionEventType.TURN_START, payload)
 
     def turn_end(
         self,

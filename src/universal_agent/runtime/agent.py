@@ -178,9 +178,12 @@ class Agent:
 
         self._steps = 0
         turn = self._log.last_turn() + 1
-        self._log.turn_start(turn)
+        # 从执行器读，而不是从调用方再传一份：写进日志的档位必须就是真正生效的档位，
+        # 两个来源迟早会不一致，而不一致时人只会相信日志。
+        permission = str(self._executor.policy.mode)
+        self._log.turn_start(turn, permission=permission)
         await self._log.flush(durable=True)
-        await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn))
+        await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
         for source in self._sources:
             source.observe("\n\n".join(item.text for item in items))

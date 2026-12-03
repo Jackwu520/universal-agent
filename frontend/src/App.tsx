@@ -8,7 +8,14 @@ import { Sidebar } from './components/Sidebar'
 import { ToolCard } from './components/ToolCard'
 import { api, streamTurn } from './lib/api'
 import { chatReducer, emptyChat } from './lib/chat'
-import type { ApprovalRequest, Metrics, SessionMeta, StreamFrame } from './lib/types'
+import type {
+  ApprovalRequest,
+  Metrics,
+  PermissionMode,
+  SessionEvent,
+  SessionMeta,
+  StreamFrame,
+} from './lib/types'
 
 type Theme = 'light' | 'dark'
 
@@ -24,9 +31,9 @@ export default function App() {
     () => new URLSearchParams(window.location.search).get('panel') === '1',
   )
   const [theme, setTheme] = useState<Theme>(readTheme)
+  const [permission, setPermission] = useState<PermissionMode>(readPermission)
 
   const abortRef = useRef<AbortController | null>(null)
-  const allowAllRef = useRef(false)
   const chatRef = useRef<HTMLDivElement>(null)
   const stickToBottom = useRef(true)
 
@@ -35,6 +42,11 @@ export default function App() {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('ua.theme', theme)
   }, [theme])
+
+  // 记住上次的选择，但只当"新会话的默认值"；打开旧会话时以它自己最后一轮的记录为准。
+  useEffect(() => {
+    localStorage.setItem('ua.permission', permission)
+  }, [permission])
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -52,7 +64,6 @@ export default function App() {
     abortRef.current?.abort()
     setStreaming(false)
     setApprovals([])
-    allowAllRef.current = false
     setError(null)
     setCurrentId(id)
     try {
@@ -60,6 +71,9 @@ export default function App() {
       dispatch({ type: 'hydrate', events: detail.events })
       setMetrics(detail.metrics)
       stickToBottom.current = true
+      // 档位是会话自己的属性：回到昨天那个"全自动"的会话，不该悄悄按今天的默认值跑。
+      const recorded = lastPermission(detail.events)
+      if (recorded) setPermission(recorded)
     } catch (err) {
       setError(message(err))
     }
@@ -92,12 +106,11 @@ export default function App() {
       const controller = new AbortController()
       abortRef.current = controller
       try {
-        await streamTurn(
-          currentId,
-          text,
-          (frame: StreamFrame) => dispatch({ type: 'frame', frame }),
-          controller.signal,
-        )
+        await streamTurn(currentId, text, {
+          onFrame: (frame: StreamFrame) => dispatch({ type: 'frame', frame }),
+          permission,
+          signal: controller.signal,
+        })
       } catch (err) {
         if (!controller.signal.aborted) setError(message(err))
       } finally {
@@ -113,7 +126,7 @@ export default function App() {
           .catch(() => undefined)
       }
     },
-    [currentId, refreshSessions],
+    [currentId, permission, refreshSessions],
   )
 
   const stop = useCallback(async () => {
@@ -136,11 +149,14 @@ export default function App() {
       try {
         const list = await api.approvals(currentId)
         if (cancelled) return
-        if (allowAllRef.current && list.length > 0) {
+        // 档位是唯一真相，不另设一个 allowAll 标志：两处状态一旦不同步，
+        // 界面写着"询问"而实际全放行，是最难被发现的那种错。
+        // 中途切到"全自动"时，本轮的 Policy 已经定型，靠这里把剩下的问询直接答掉。
+        if (permission === 'allow' && list.length > 0) {
           await Promise.all(
             list.map((item) =>
               api
-                .decide(currentId, item.tool_call_id, true, 'allowed for session')
+                .decide(currentId, item.tool_call_id, true, 'allowed by permission=allow')
                 .catch(() => undefined),
             ),
           )
@@ -159,13 +175,14 @@ export default function App() {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [streaming, currentId])
+  }, [streaming, currentId, permission])
 
   const decide = useCallback(
     async (approved: boolean, applyToSession: boolean) => {
       const target = approvals[0]
       if (!target || !currentId) return
-      if (approved && applyToSession) allowAllRef.current = true
+      // "本会话全部允许"落地成档位，而不是一个隐形开关：用户下次还能看见它、改回去。
+      if (approved && applyToSession) setPermission('allow')
       setApprovals((prev) => prev.slice(1))
       try {
         await api.decide(
@@ -301,7 +318,14 @@ export default function App() {
           </div>
         </div>
 
-        <Composer streaming={streaming} disabled={!currentId} onSend={send} onStop={stop} />
+        <Composer
+          streaming={streaming}
+          disabled={!currentId}
+          permission={permission}
+          onPermissionChange={setPermission}
+          onSend={send}
+          onStop={stop}
+        />
       </main>
 
       {panelOpen && <Panel onClose={() => setPanelOpen(false)} />}
@@ -324,4 +348,32 @@ function readTheme(): Theme {
   const stored = localStorage.getItem('ua.theme')
   if (stored === 'light' || stored === 'dark') return stored
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+function readPermission(): PermissionMode {
+  const raw = new URLSearchParams(window.location.search).get('permission')
+  if (isPermission(raw)) return raw
+  const stored = localStorage.getItem('ua.permission')
+  return isPermission(stored) ? stored : 'ask'
+}
+
+function isPermission(value: unknown): value is PermissionMode {
+  return value === 'readonly' || value === 'ask' || value === 'allow'
+}
+
+/**
+ * 会话最后一轮用的档位。
+ *
+ * 不另存一份"会话 → 档位"的映射：`turn/start` 已经把每轮实际生效的档位写进事件流了，
+ * 再存一份就有两个真相。旧会话没这个字段（返回 null），此时保留当前选择而不是
+ * 把人拉回默认值——那会像个莫名其妙的跳变。
+ */
+function lastPermission(events: SessionEvent[]): PermissionMode | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.type !== 'turn/start') continue
+    const raw = event.data.permission
+    return isPermission(raw) ? raw : null
+  }
+  return null
 }

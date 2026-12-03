@@ -155,6 +155,9 @@ class SessionCreatedData(StrictModel):
 
 class TurnStartData(StrictModel):
     turn: int
+    # 这一轮实际生效的权限档位。事后解释"它当时凭什么能跑 rm -rf"靠这条记录，
+    # 而不是靠回忆设置里当时选的是什么。旧日志没有该字段，读取为 None。
+    permission: str | None = None
 
 
 class TurnEndReason(StrEnum):

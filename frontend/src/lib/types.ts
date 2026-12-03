@@ -159,6 +159,17 @@ export interface StreamFrame<T = unknown> {
   data: T
 }
 
+/**
+ * 权限档位。界面上只给三档——四档里 `deny` 是无人值守的兜底默认，
+ * 一个人坐在屏幕前不需要"什么都不许做"这个按钮。
+ */
+export type PermissionMode = 'readonly' | 'ask' | 'allow'
+
+export interface TurnStartedPayload {
+  turn: number
+  permission?: PermissionMode
+}
+
 export interface ChunkPayload {
   turn: number
   step: number

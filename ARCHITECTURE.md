@@ -315,7 +315,7 @@ src/universal_agent/
 | 事件 | 用途 |
 |---|---|
 | `session/created` | 生命周期起点（含 cwd / parent） |
-| `turn/start` `turn/end` | turn 边界 + 7 元结束原因 |
+| `turn/start` `turn/end` | turn 边界 + 7 元结束原因；`turn/start` 兼记本轮**实际生效**的权限档位（D-028） |
 | `step/start` `step/end` | step 边界 |
 | `tool/call` | 工具调用被采纳（含参数），用于审计与恢复 |
 | `tool/start` | dispatch 已开始——**没有它就无法区分"没启动"与"启动了但没结果"**（D-014） |
@@ -323,9 +323,10 @@ src/universal_agent/
 | `llm/retry` | 重试可追溯 |
 | `system/message` `developer/message` `user/message` `assistant/message` | 消息面（能进 prompt） |
 
-后续各自 Phase 落地时增补：`model/selection`（P6）、`permission/preset` / `sandbox/mode` /
+后续各自 Phase 落地时增补：`model/selection`（P6）、`sandbox/mode` /
 `approval/policy` / `approval/asked|decided`（P8）、`compaction/*`（P10）、`agent/inbox/spliced`（P4）、
-`job/*`（P14）、`hook/*`（P15）。**不预建**：定义了却没人发的事件，会在恢复逻辑里制造假分支。
+`job/*`（P14）、`hook/*`（P15）。原计划的 `permission/preset` **不做了**——档位改为随
+`turn/start` 落盘，理由见 D-028。**不预建**：定义了却没人发的事件，会在恢复逻辑里制造假分支。
 
 信封：
 
@@ -489,15 +490,20 @@ runs/index.sqlite3         # 会话列表 / FTS 检索（可从 jsonl 重建，�
 
 ## 8. 权限与执行
 
-### 8.1 三旋钮（正交，不合并）
+### 8.1 一个档位（原本设想三个旋钮）
 
-| 旋钮 | 取值 | 语义 |
-|---|---|---|
-| `permission/preset` | `read-only` / `workspace-write` / `danger-full-access` / `custom` | 能做多大的事 |
-| `sandbox/mode` | `none` / `workspace` / `strict` | 在多大的笼子里做 |
-| `approval/policy` | `never` / `on-request` / `always` / `untrusted` | 谁来点确认 |
+| 取值 | 读 | 写 | 执行 | 场景 |
+|---|---|---|---|---|
+| `readonly` | ✅ | ❌ | ❌ | 看懂一个陌生仓库、让它在别人的代码上做分析 |
+| `ask` | ✅ | 问 | 问 | 默认 |
+| `allow` | ✅ | ✅ | ✅ | 自己刚建的分支上重构、批量改 |
+| `deny` | ❌ | ❌ | ❌ | 无人值守的兜底默认，**不给 UI 按钮** |
 
-`custom` 是**推导态**，不是可切换目标（DSH 明确这点）：改任一单旋钮后 preset 自动变 custom。
+最初设想照搬 DSH 的三个正交旋钮（preset / sandbox / approval）。实现时合并成一个：
+`DangerLevel`（read / write / exec / destructive）已经编码了"能做多大的事"，
+再叠一层 preset 就是两套语法说同一件事；而 sandbox 根本没做（T-01），
+留着 `sandbox/mode` 等于留一个不接线的开关。
+合并的代价是"只读工作区但允许跑测试"这类组合表达不出来——等容器后端落地再拆（D-028）。
 
 ### 8.2 判定顺序（固定，不许工具自己判断）
 
@@ -580,6 +586,9 @@ class Plugin(Protocol):
 - `product/cli`：终端，同一条 SSE 的本地订阅者。工具行用 `product/summary.py` 生成摘要。
 - `product/export.py`：会话 → markdown / JSON，纯函数，只读事件流，可离线重放。
 - `frontend/`：React 19 + Vite + TS。构建产物由 FastAPI 托管（同源，不引入第二个服务）。
+- 权限档位在输入框下方，三档（只读 / 询问 / 全自动）。档位跟着**这一轮**走
+  （`POST /stream` 请求体里的 `permission`），不是服务端的全局配置：同一进程里
+  两个会话可以一个只读分析、一个全自动重构。实际生效的档位落进 `turn/start`（D-028）。
 - `world/adapter.py`：
 
 ```python
@@ -758,7 +767,7 @@ ToolRun(tool_call_id, name, outcome, decision, duration_ms)   # 一次执行的�
 
 ### 15.5 明确未实现（不是遗漏）
 
-`world/`（World Adapter）、Web UI、subagent、fork、MCP resources/prompts、容器沙箱、
+`world/`（World Adapter）、subagent、fork、MCP resources/prompts、容器沙箱、
 鉴权与配额、摘要压缩。逐条在 `TODO.md`，含临时方案。
 
 **`LocalExecution` 不是安全边界**：它只做路径监狱 + 超时 + 截断。把不可信的模型放进

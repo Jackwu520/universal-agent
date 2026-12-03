@@ -111,7 +111,7 @@ cd .. && .venv/Scripts/python -m uvicorn universal_agent.product.api:create_app 
 | Web UI 契约 | `test_api_ui.py`：SSE 帧必须带类型标签、删除后列表不可见、越界路径 400 |
 
 ```bash
-.venv/Scripts/python -m pytest              # 164 例，不碰网络
+.venv/Scripts/python -m pytest              # 167 例，不碰网络
 .venv/Scripts/python -m pytest -m live      # 真实模型冒烟（需 .env）
 ```
 

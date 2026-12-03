@@ -216,3 +216,16 @@ async def test_list_meta_returns_newest_first(store: JsonlStore, clock: FrozenCl
     metas = await store.list_meta()
 
     assert next(meta.session_id for meta in metas) == str(newer)
+
+
+async def test_turn_start_records_permission_only_when_given(
+    store: JsonlStore, clock: FrozenClock
+) -> None:
+    """档位是可审计的事实：给了就落盘，没给（旧调用 / 旧日志）就不写这个字段。"""
+    log = await make_session(store, clock, new_session_id(clock.now()))
+    log.turn_start(1)
+    log.turn_start(2, permission="ask")
+
+    starts = [event for event in log.events if event.type is SessionEventType.TURN_START]
+    assert "permission" not in starts[0].data
+    assert starts[1].data["permission"] == "ask"
