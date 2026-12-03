@@ -518,6 +518,11 @@ class Agent:
                 code=run.outcome.code,
                 duration_ms=run.duration_ms,
                 value=run.outcome.value,
+                action=(
+                    run.outcome.action.model_dump(mode="json", exclude_none=True)
+                    if run.outcome.action is not None
+                    else None
+                ),
             )
             self._persist_state_change(run, turn=turn, step=step)
             await self._bus.emit(

@@ -2,13 +2,33 @@
 
 包里的东西按"活得比一次调用更久"来分：
 
-- `mock.py` —— 内存设备。**只用于验证链路**（Phase 0），进程重启即复位，不接任何硬件。
-- 未来 `mqtt.py` / `devices.py` —— 真实连接与设备模型。它们与 `mock.py` 是**二选一**的
-  状态持有者，capability 定义应当共用，否则同一台灯会有两套参数与两套错误文案。
+- `model.py` —— Entity / EntityState / HomeSnapshot，纯数据。
+- `caps.py` —— capability 定义（`home_light_set_brightness` 之类）。**只描述能做什么。**
+- `mock.py` —— 内存设备表，实现 `HomeStore` 的六个动作。不定义任何 capability。
 
-对外只暴露"造这个 world 的工具集"这一件事，产品层不需要知道内部是 mock 还是 MQTT。
+这条分界是"换实现不改契约"的唯一保证：将来 `mqtt.py` 实现同一组动作，
+`caps.py` 一个字都不用改，模型看到的工具与参数也完全不变。
+
+对外只暴露"造工具集"这一件事，产品层不需要知道下面挂的是内存还是 MQTT。
 """
 
-from universal_agent.worlds.home.mock import build_mock_home_tools
+from universal_agent.worlds.home.caps import build_home_tools
+from universal_agent.worlds.home.mock import MockHomeStore, build_mock_home_tools
+from universal_agent.worlds.home.model import (
+    Entity,
+    EntityState,
+    EntityType,
+    HomeError,
+    HomeSnapshot,
+)
 
-__all__ = ["build_mock_home_tools"]
+__all__ = [
+    "Entity",
+    "EntityState",
+    "EntityType",
+    "HomeError",
+    "HomeSnapshot",
+    "MockHomeStore",
+    "build_home_tools",
+    "build_mock_home_tools",
+]

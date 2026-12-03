@@ -183,9 +183,10 @@ class SessionLog:
         code: str | None = None,
         duration_ms: int | None = None,
         value: JsonValue = None,
+        action: JsonValue = None,
     ) -> SessionEvent:
         payload = ToolResultData(
-            message=message, code=code, duration_ms=duration_ms, value=value
+            message=message, code=code, duration_ms=duration_ms, value=value, action=action
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TOOL_RESULT, payload)
 

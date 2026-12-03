@@ -1,12 +1,10 @@
-"""Mock World 的验收：第二个世界接进来，Core 一行没改。
+"""Home World 的契约测试：Entity / Capability / Action / ActionResult。
 
-测三件事：
+这一组用例守的是"上层决策"与"底层执行"之间那条线：
 
-1. 动作返回新状态（IoT 的真实形态：动作之后要读新状态才算完成）；
-2. 输出是结构化的（`output_model` 的第一个真实用户）；
-3. **同一个 Agent Loop 直接跑得动**——事件序列与调用 `read_file` 时完全一致。
-   第 3 条是这个 Phase 的全部意义：如果它需要改 `runtime/` 或 `session/`，
-   说明抽象的位置错了。
+1. **寻址靠实体，不靠房间**——同一个房间的两盏灯必须能分别控制；
+2. **动作结果要能区分四种坏消息**（失败 / 离线 / 未命中），因为它们的下一步不同；
+3. **同一个 Agent Loop 直接跑得动**——事件序列与调用 `read_file` 时逐条一致。
 """
 
 from __future__ import annotations
@@ -14,11 +12,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.llm.registry import LlmRegistry, ModelSelection
 from universal_agent.llm.retry import RetryPolicy
+from universal_agent.llm.types import ToolCallBlock
 from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
 from universal_agent.runtime.agent import Agent, AgentConfig
 from universal_agent.session.events import SessionEventType, TurnEndReason
@@ -26,110 +27,212 @@ from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolContext
-from universal_agent.worlds.home.mock import MockSnapshot, build_mock_home_tools
+from universal_agent.tools.types import ActionStatus, ToolContext, ToolOutcome
+from universal_agent.worlds.home.caps import build_home_tools
+from universal_agent.worlds.home.mock import MockHomeStore
+from universal_agent.worlds.home.model import EntityType, HomeSnapshot
 
 SELECTION = ModelSelection(provider="fake", model="m")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 
 
-def registry() -> ToolRegistry:
-    tools = ToolRegistry()
-    tools.extend(build_mock_home_tools())
-    return tools
+def harness() -> tuple[ToolRegistry, MockHomeStore]:
+    store = MockHomeStore()
+    registry = ToolRegistry()
+    registry.extend(build_home_tools(store, simulated=True))
+    return registry, store
 
 
-async def run(call_id: str, name: str, args: dict, tools: ToolRegistry):
-    executor = ToolExecutor(tools, Policy(mode=PermissionMode.ALLOW), clock=FrozenClock(START))
-    return await executor.run(
-        tool_call(call_id, name, args), ToolContext(session_id="s", turn=1, step=1)
+async def run(registry: ToolRegistry, name: str, args: dict) -> ToolOutcome:
+    executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=FrozenClock(START))
+    result = await executor.run(
+        ToolCallBlock(id=f"c_{name}", name=name, arguments=args),
+        ToolContext(session_id="s", turn=1, step=1),
+    )
+    return result.outcome
+
+
+# —— Entity：房间不是身份 ——
+
+
+async def test_observe_lists_entities_with_room_as_metadata() -> None:
+    registry, _ = harness()
+    outcome = await run(registry, "home_observe", {})
+    snapshot = HomeSnapshot.model_validate(outcome.value)
+
+    assert len(snapshot.entities) == 6
+    light = snapshot.find("light.living_room_main")
+    assert light is not None
+    # 房间在 metadata 里，不是 id 的一部分，也不是参数名。
+    assert light.metadata["room"] == "living_room"
+    assert light.type is EntityType.LIGHT
+    assert light.state.power == "off"
+
+
+async def test_two_lights_in_one_room_are_independent() -> None:
+    """旧模型把房间当主键时，这一条根本写不出来：客厅的第二盏灯无处安放。"""
+    registry, store = harness()
+
+    await run(registry, "home_light_turn_on", {"target": "light.living_room_main"})
+    snapshot = store.observe()
+
+    main = snapshot.find("light.living_room_main")
+    strip = snapshot.find("light.living_room_strip")
+    assert main is not None and strip is not None
+    assert main.state.power == "on"
+    assert strip.state.power == "off"
+    assert main.metadata["room"] == strip.metadata["room"] == "living_room"
+
+
+async def test_action_returns_observed_state() -> None:
+    """"成功"不能只是后端的自述：必须带回动作后的实际状态。"""
+    registry, _ = harness()
+    outcome = await run(
+        registry, "home_light_set_brightness", {"target": "light.bedroom_main", "level": 25}
     )
 
-
-def tool_call(call_id: str, name: str, args: dict):
-    from universal_agent.llm.types import ToolCallBlock
-
-    return ToolCallBlock(id=call_id, name=name, arguments=args)
-
-
-async def test_act_returns_new_state() -> None:
-    tools = registry()
-    before = await run("m1", "mock_observe", {}, tools)
-    assert isinstance(before.outcome.value, dict)
-    assert before.outcome.value["lights"]["living_room"] is False
-
-    after = await run("m2", "mock_set_light", {"room": "living_room", "on": True}, tools)
-    assert after.outcome.value["lights"]["living_room"] is True
-    # 动作结果本身就是一次完整观察，不需要再调 observe 才知道结果。
-    assert set(after.outcome.value) == set(MockSnapshot.model_fields)
-    assert "客厅亮" in after.outcome.content
+    assert outcome.is_error is False
+    action = outcome.action
+    assert action is not None
+    assert action.status is ActionStatus.SUCCEEDED
+    assert action.target == "light.bedroom_main"
+    assert action.observed == {"power": "on", "brightness": 25}
+    # 模型能从 content 里直接读到结构化状态，不必猜自然语言。
+    assert "brightness=25" in outcome.content
 
 
-async def test_brightness_above_zero_turns_light_on() -> None:
-    tools = registry()
-    result = await run("m1", "mock_set_brightness", {"room": "bedroom", "level": 30}, tools)
-    assert result.outcome.value["lights"]["bedroom"] is True
-    assert result.outcome.value["brightness"]["bedroom"] == 30
-
-    dark = await run("m2", "mock_set_brightness", {"room": "bedroom", "level": 0}, tools)
-    assert dark.outcome.value["lights"]["bedroom"] is False
+# —— 三种坏消息 ——
 
 
-async def test_scene_changes_several_devices_at_once() -> None:
-    """一个动作改多台设备是 home 世界的常态，不该让模型连调五次。"""
-    tools = registry()
-    await run("m1", "mock_set_light", {"room": "bedroom", "on": True}, tools)
-    away = await run("m2", "mock_scene", {"name": "away"}, tools)
-    assert away.outcome.value["lights"] == {
-        "living_room": False,
-        "bedroom": False,
-        "kitchen": False,
-    }
-    assert away.outcome.value["door_locked"] is True
+async def test_unknown_entity_is_failed_with_hint() -> None:
+    registry, _ = harness()
+    outcome = await run(registry, "home_light_turn_on", {"target": "light.garage"})
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    # 错误里要给出可用实体：模型下一步能自己纠正，而不是重试同一个错 id。
+    assert "light.living_room_main" in outcome.content
 
 
-def test_lock_is_unrecoverable_and_always_confirmed() -> None:
-    tool = next(t for t in build_mock_home_tools() if t.name == "mock_lock_door")
-    assert tool.danger is DangerLevel.DESTRUCTIVE
-    assert tool.always_confirm is True
-    # 归属是 home，不是"mock 世界"：mock 只是 home 的实现，策略要按世界分组。
-    assert tool.world == "home"
+async def test_wrong_entity_type_is_rejected() -> None:
+    """给锁调调亮度必须被拒，而不是把 brightness 悄悄塞进锁里。"""
+    registry, _ = harness()
+    outcome = await run(
+        registry, "home_light_set_brightness", {"target": "lock.front_door", "level": 50}
+    )
+
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "lock" in outcome.content
 
 
-def test_invalid_room_is_rejected_by_schema() -> None:
-    tool = next(t for t in build_mock_home_tools() if t.name == "mock_set_light")
-    try:
-        tool.args_model.model_validate({"room": "garage", "on": True})
-    except ValueError:
-        return
-    raise AssertionError("不存在的房间必须在参数层被拦，而不是静默不生效")
+async def test_offline_device_is_unreachable_not_failed() -> None:
+    """离线与失败必须分开：前者等一等再试，后者重试没用。"""
+    registry, store = harness()
+    store.inject("light.kitchen_main", "offline")
+
+    outcome = await run(registry, "home_light_turn_on", {"target": "light.kitchen_main"})
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.UNREACHABLE
+    assert "离线" in outcome.content
 
 
-async def test_same_agent_loop_runs_a_world_task(tmp_path: Path) -> None:
+async def test_command_accepted_but_no_effect_is_mismatch() -> None:
+    """门锁卡住：命令成功、设备回应了，但状态没变。
+
+    这是最危险的一种：如果只报"失败"，模型会重发；如果报"成功"，用户以为门开了。
+    必须让它知道"再发也没用"。
+    """
+    registry, store = harness()
+    store.inject("lock.front_door", "stuck")
+
+    outcome = await run(registry, "home_lock_unlock", {"target": "lock.front_door"})
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.MISMATCH
+    assert "重发同样的命令不会有用" in outcome.content
+    # 门确实还锁着——这是观察到的结果，不是猜的。
+    assert outcome.action.observed == {"locked": True}
+
+
+# —— 能力边界 ——
+
+
+def test_unlock_is_destructive_and_always_confirmed() -> None:
+    registry, _ = harness()
+    unlock = registry.require("home_lock_unlock")
+    lock = registry.require("home_lock_lock")
+    assert unlock.danger is DangerLevel.DESTRUCTIVE
+    assert unlock.always_confirm is True
+    # 上锁是安全方向，不需要每次确认。
+    assert lock.always_confirm is False
+
+
+def test_capabilities_declare_target_type() -> None:
+    """工具声明作用于哪类实体，才能在做之前拦住"用调亮度的工具去开锁"。"""
+    registry, _ = harness()
+    assert registry.require("home_light_turn_on").target_type == "light"
+    assert registry.require("home_lock_unlock").target_type == "lock"
+    assert registry.require("home_observe").target_type is None
+    assert registry.require("home_light_turn_on").world == "home"
+
+
+async def test_scene_changes_several_entities() -> None:
+    registry, _ = harness()
+    await run(registry, "home_light_turn_on", {"target": "light.bedroom_main"})
+    outcome = await run(registry, "home_scene", {"name": "away"})
+
+    snapshot = HomeSnapshot.model_validate(outcome.value)
+    lights = [e for e in snapshot.entities if e.type is EntityType.LIGHT]
+    assert all(e.state.power == "off" for e in lights)
+    front_door = snapshot.find("lock.front_door")
+    assert front_door is not None and front_door.state.locked is True
+    assert outcome.is_error is False
+
+
+# —— 同一个 Loop ——
+
+
+async def test_same_agent_loop_runs_a_home_task(tmp_path: Path) -> None:
     """Core 零改动的证据：事件序列与调用普通工具一模一样。"""
     clock = FrozenClock(start=START)
     store = JsonlStore(tmp_path / "sessions")
     log = await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
 
     script = [
-        tool_stream([("m1", "mock_observe", {})]),
-        tool_stream([("m2", "mock_set_light", {"room": "living_room", "on": True})]),
-        text_stream("客厅的灯已经打开了"),
+        tool_stream([("h1", "home_observe", {})]),
+        tool_stream(
+            [
+                (
+                    "h2",
+                    "home_light_set_brightness",
+                    {"target": "light.living_room_main", "level": 50},
+                )
+            ]
+        ),
+        text_stream("客厅主灯已调到 50%"),
     ]
     llm = LlmRegistry()
     llm.register(FakeLlm(script), name="fake", make_default=SELECTION)
 
-    tools = registry()
-    executor = ToolExecutor(tools, Policy(mode=PermissionMode.ALLOW), clock=clock)
+    registry, _ = harness()
+    executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=clock)
     agent = Agent(
         log=log,
         llm=llm,
         executor=executor,
         selection=SELECTION,
         clock=clock,
-        config=AgentConfig(max_steps=5, retry=RetryPolicy(max_attempts=1, base_delay=0, max_delay=0)),
+        config=AgentConfig(
+            max_steps=6,
+            retry=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
+        ),
     )
-    agent.send("把客厅的灯打开")
+    agent.send("把客厅主灯调到 50%")
     result = await agent.run_turn()
 
     assert result is not None and result.reason is TurnEndReason.COMPLETED
@@ -154,9 +257,21 @@ async def test_same_agent_loop_runs_a_world_task(tmp_path: Path) -> None:
         SessionEventType.STEP_END,
         SessionEventType.TURN_END,
     ]
+    # action 落盘：刷新页面之后仍然知道"这一步到底生效没有"。
     second = next(
         e
         for e in log.events
-        if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "m2"
+        if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "h2"
     )
-    assert second.tool_result_value()["lights"]["living_room"] is True
+    action = second.data["action"]
+    assert isinstance(action, dict)
+    assert action["status"] == "succeeded"
+    assert action["observed"]["brightness"] == 50
+
+
+def test_missing_entity_error_mentions_alternatives() -> None:
+    """错误文案必须能指导下一步。只写 "unknown entity" 会让模型重试同一个 id。"""
+    store = MockHomeStore()
+    with pytest.raises(Exception) as info:
+        store.turn_on("light.nope")
+    assert "light.living_room_main" in str(info.value)

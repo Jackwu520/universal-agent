@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any, TypeVar
 
 from pydantic import BaseModel
@@ -25,17 +26,67 @@ from universal_agent.policy.permission import DangerLevel
 T = TypeVar("T")
 
 
+class ActionStatus(StrEnum):
+    """一次动作的结局。五个值不是"错误分类"，而是**五种不同的下一步**。
+
+    只有把它们分开，模型才知道该重试、该换目标、还是该告诉用户"灯没反应"：
+
+    - `SUCCEEDED` —— 做到并且确认了；
+    - `FAILED` —— 命令本身没被接受（参数错、目标类型不匹配、后端拒绝），重试同样的调用没用；
+    - `UNREACHABLE` —— 目标不可达（设备离线、主机不通），等一会儿再试或换目标；
+    - `TIMEOUT` —— 发出去了但没等到回应，**结果未知**，不能假设失败也不能假设成功；
+    - `MISMATCH` —— 命令被接受了、也确实执行了，但观察到的状态不是期望的
+      （例如门锁卡住：unlock 返回成功，状态仍是 locked）。这一种最危险：
+      它看起来成功了，实际没有。
+
+    `is_error` 只说"是不是坏消息"，`ActionStatus` 说"坏在哪一步"。
+    """
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    UNREACHABLE = "unreachable"
+    TIMEOUT = "timeout"
+    MISMATCH = "mismatch"
+
+
+class ActionResult(StrictModel):
+    """动作结果的结构化形态。
+
+    它回答三个问题，缺一个模型就得靠猜：
+
+    1. **做了什么**（`target`）—— 模型可能同时管着十个灯，不能只看"成功了"；
+    2. **成没成**（`status`）—— 见 `ActionStatus`；
+    3. **现在是什么样**（`observed`）—— 动作后的实际状态。没有它，"成功"只是后端的自述，
+       而家居设备最常见的故障恰好是"命令收到了但没动"。
+
+    `observed` 是**该目标**的状态快照，不是整个世界的：整个世界由工具的 `value` 携带。
+    """
+
+    status: ActionStatus
+    target: str | None = None
+    observed: dict[str, JsonValue] | None = None
+    detail: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status is ActionStatus.SUCCEEDED
+
+
 class ToolOutcome(StrictModel):
     """工具执行结果。
 
     `content` 是喂回模型的文本；`value` 是给 UI / 后续步骤的结构化载荷。
     两者分开是因为模型需要的是可读摘要，而前端需要的是可渲染的数据——用同一份会两头不讨好。
+
+    `action` 是可选的动作级结论。只读工具（`read_file`）不需要它；
+    凡是有副作用、且"发出去了不等于生效了"的动作都应该填。
     """
 
     content: str
     is_error: bool = False
     code: str | None = None
     value: JsonValue = None
+    action: ActionResult | None = None
 
 
 @dataclass(slots=True)
@@ -92,6 +143,10 @@ class ToolDefinition:
     # 结果超长时是否落盘。默认可以；`read_file` 这类**本身可分页**的工具要关掉它——
     # 否则模型读一次落盘文件，读到的结果又被落盘一次，永远拿不到全文。
     spillable: bool = True
+    # 这个能力作用于哪类实体（"light" / "lock" / "sensor"）。None = 不针对具体实体。
+    # 它只用于校验与呈现：让"给灯调亮度"不会误伤到锁，也让 UI 知道该画哪种控件。
+    # 注意它是**类型**不是**实例**——实例通过参数里的 target 传，否则十个灯就要十个工具。
+    target_type: str | None = None
     # 归属的世界（"computer" / "home" / "mock"）。None = 与设备无关的内置工具。
     # 它只做分组与策略作用域，不改变执行方式（见 ARCHITECTURE_PROPOSAL §6）。
     world: str | None = None

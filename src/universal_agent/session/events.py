@@ -220,6 +220,10 @@ class ToolResultData(StrictModel):
     # （"列出 20 项"而不是"成功：.env"），不必反向解析 content 文本——后者是给模型看的，
     # 措辞随实现变动。见 D-025。旧日志没有该字段，读取时为 None，调用方需回退。
     value: JsonValue = None
+    # 有副作用动作的结论（`ToolOutcome.action`）。悬空最重要的一条信息是
+    # `status=unreachable`：`is_error=true` 只说"没成"，说不出"设备根本没收到命令"。
+    # 不落盘的话，刷新页面之后这条信息就没了，只剩下 `code=TOOL_FAILED`。
+    action: JsonValue = None
 
 
 class ApprovalAskedData(StrictModel):

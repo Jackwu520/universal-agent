@@ -507,3 +507,65 @@ policy/ kernel/    真正跨 World 的基础设施，不下沉
 **一个顺带纠正**：mock 工具的 `world` 字段从 `"mock"` 改成 `"home"`。名字说明**实现是模拟的**，
 归属说明**它操作哪个系统**——策略要按后者分组。将来真实 MQTT 工具叫 `home_*`，
 `world` 一个字不用改，策略也不用重写一遍。
+
+## D-036 Entity / Capability / Action / ActionResult：把"想做什么"和"怎么做到"分开
+
+Phase 0 的 Mock Home 用房间当设备身份（`lights["living_room"] = True`）。它有三个直接后果：
+
+- 客厅有两盏灯时**无处安放第二盏**——房间是唯一的键；
+- "客厅"既是寻址方式又是显示名，改叫"起居室"要动状态表的 key；
+- 加一台车库灯要改 `Room` 这个 `Literal`，而它在工具 schema 里，改类型等于改契约。
+
+所以这一版把四个概念立起来，并且**全部落在现有工具层里**，没有新增抽象：
+
+| 概念 | 落在哪 | 说明 |
+|---|---|---|
+| **Entity** | `worlds/home/model.py` 的 `Entity` | `entity_id` 是身份，`metadata.room` 是标签。标签可以随便改，不动状态 |
+| **Capability** | `ToolDefinition` + `target_type` | 一个 capability 是一个工具（`home_light_set_brightness`），作用于哪类实体由 `target_type` 声明 |
+| **Action** | **不是新类型**，是 `(工具名, 参数里的 target, 其余参数)` 的语义视图 | 见下 |
+| **ActionResult** | `tools/types.py`，挂在 `ToolOutcome.action` | 五态 + `observed` |
+
+### 为什么 Action 不做成一个新类型
+
+`{action, target, arguments}` 如果做成一个 `home_act(action, target, arguments)` 工具，就得到：
+
+- `arguments` 退化成自由 JSON，**失去 pydantic 校验**——回到"字段名写错要到运行期才发现"；
+- `action` 是字符串枚举，和 `arguments` 的匹配关系无法静态表达，模型只能靠描述猜；
+- 而这正是项目从第一天就在守的线：`args_model` 存在的理由就是不让模型手拼 JSON。
+
+所以 Action 保持"一次工具调用"的形态。`home_light_set_brightness(target="light.x", level=50)`
+在语义上就是那个 Action；给它单独造一个数据结构，只会多一个需要同步的真相。
+
+### ActionResult 为什么放通用层而不是 home 专属
+
+三个问题对**任何有副作用的动作**都成立：做了什么、成没成、现在什么样。
+`write_file` 也会"命令成功但内容没写进去"（磁盘满时先返回成功）。所以 `ActionStatus`
+放在 `tools/types.py`，只是电脑工具目前不填。
+
+五个状态不是错误分类，是**五种不同的下一步**：
+
+| status | 模型该做什么 |
+|---|---|
+| `succeeded` | 继续 |
+| `failed` | 换参数或换目标，重试同一次调用没用 |
+| `unreachable` | 设备离线，等一会儿或换目标 |
+| `timeout` | 结果未知，不能假设成功也不能假设失败 |
+| `mismatch` | 命令生效了但设备没动，**再发十次也一样** |
+
+`mismatch` 是最危险的一种：只报"失败"会让模型死循环重发，只报"成功"会让用户以为门开了。
+`observed` 是它成立的前提——没有动作后的实际状态，"成功"只是后端的自述。
+
+### 验证是怎么做的
+
+`caps.py` 里每个 handler 都过同一个 `act()`：**执行 → 校验期望状态 → 变成 ActionResult**。
+校验放在公共路径而不是各个 handler 里，因为"记得加验证"不能靠人；少加一个，
+那个动作就会永远报成功。
+
+期望校验让 `MISMATCH` 不依赖任何特殊构造：`mock.MockHomeStore.inject(target, "stuck")`
+让 unlock 返回"没变化"的状态，capability 层的 `expect` 立刻发现 `locked` 仍是 `true`。
+真实 MQTT 上这就是"命令发出去了、设备没动"。
+
+### action 为什么要落盘
+
+`is_error=true` 只说"没成"，说不出"设备根本没收到命令"。不落盘的话，刷新页面之后
+这条信息就没了，只剩 `code=TOOL_FAILED`——而这两件事的修复方式完全不同。

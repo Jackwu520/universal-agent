@@ -86,7 +86,8 @@ def tool_summary(
         case _:
             # 不带工具名：调用方（CLI 的 `✓ name summary`、导出的同名格式）左边已经写了名字。
             # 这里再拼一遍会得到 "mock_observe mock_observe 已读取..."。
-            head = _first_line(content)
+            # 去掉行尾冒号：首行常常是"共 6 个实体（revision=0）："，而摘要后面没有下文了。
+            head = _first_line(content).rstrip(":：").strip()
             return _clip(head, _CLIP) if head else name
 
 

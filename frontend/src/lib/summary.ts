@@ -88,9 +88,10 @@ export function toolSummary(
       // 与后端 `product/summary.py` 的兜底保持一致：用结果首行，而不是参数。
       // 参数只说明"调用了什么"，结果首行说明"发生了什么"——后者才是用户想看的。
       const first = content.split('\n').find((line) => line.trim())
-      // 不带工具名：调用方（工具卡 / 导出）左边已经写了名字，这里再写一遍就是
-      // "mock_observe mock_observe 已读取..."。摘要只回答"发生了什么"。
-      return first ? clip(first.trim(), 60) : name
+      // 不带工具名：调用方左边已经写了名字。行尾冒号也去掉——首行常是
+      // "共 6 个实体（revision=0）："，而摘要后面没有下文了。
+      const head = first?.trim().replace(/[:：]\s*$/, '') ?? ''
+      return head ? clip(head, 60) : name
     }
   }
 }

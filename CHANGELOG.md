@@ -5,6 +5,16 @@
 ## [Unreleased]
 
 ### Added
+- **Entity / Capability / Action / ActionResult 契约**（World Phase 1 第一步）。
+  家居设备改为实体寻址（`light.living_room_main`），房间降级为 `metadata.room`——同一房间的
+  两盏灯现在能分别控制。`ToolDefinition.target_type` 声明能力作用于哪类实体；
+  `ToolOutcome.action` 携带五态结论（succeeded / failed / unreachable / timeout / mismatch）
+  与动作后的实际状态，并随 `tool/result` 落盘（D-036）。
+- 家居能力改为按域划分：`home_observe` / `home_light_{turn_on,turn_off,set_brightness}` /
+  `home_lock_{lock,unlock}` / `home_scene`。**工具名不带 mock 前缀**——契约不该带实现名，
+  将来换 MQTT 时模型看到的工具、参数、描述完全不变。
+- 每个有副作用的动作在 capability 层统一做**期望状态校验**，于是 `mismatch`（命令成功但设备没动）
+  可被发现，而不是永远报成功。
 - **大输出落盘（spill）**。工具结果超过 6k 字符时写入 `.ua/spill/<session>/<call>__<tool>.txt`，
   回给模型的是"完整路径 + 前 40 行预览 + 分段读的指引"；落盘失败保留原文。
   `read_file` 这类可分页工具豁免（否则"读全文 → 又被落盘"会死循环，D-032）。
@@ -13,8 +23,9 @@
   `always_confirm`（高风险动作不复用授权）、`world`（归属分组）、`spillable`（是否参与落盘）。
 - **审批记忆**：同一 turn 内同名工具批准过一次就不再问；`always_confirm` 与 `Rule.remember=False`
   可以单独收紧；拒绝不进记忆（D-033）。`ToolExecutor.begin_turn` 是记忆的边界。
-- **Mock World**（`worlds/home/mock.py`）：内存家居设备（灯 / 亮度 / 门锁 / 温度 / 场景），
-  5 个能力，动作直接返回新状态。接入只改了装配处一行，`runtime/` 与 `session/` 零改动（D-034）。
+- **Mock World**（`worlds/home/mock.py`）：内存家居设备表（6 个实体：4 盏灯 / 门锁 / 温度计），
+  实现 `HomeStore` 的六个动作。capability 定义在 `caps.py`，与实现分离——
+  换实现只需换 store。接入只改了装配处一行，`runtime/` 与 `session/` 零改动（D-034）。
   `UA_MOCK_WORLD=0` 可关。
 - **子代理（`task` 工具）**。把会产生大量中间输出的子任务交给独立会话（`parent_session`
   指向父会话），只把结论带回主对话。子代理继承父的权限档位；它的审批请求会转发到父会话，

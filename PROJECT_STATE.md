@@ -9,14 +9,14 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 0 完成**（Home/MQTT 未开始） |
+| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 1 第一步（Action 契约）完成** |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 69 个 Python 模块 / 约 9.2k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
-| 测试 | **211 例**：默认跑 210，1 例真实网关冒烟需 `-m live` |
+| 源码 | 71 个 Python 模块 / 约 9.6k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
+| 测试 | **217 例**：默认跑 216，1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | World Phase 1：真实 Home/MQTT（本地 mosquitto + 虚拟设备，客户端库用 `aiomqtt`） |
+| 下一步 | World Phase 1 第二步：MQTT 实现同一个 `HomeStore`（`aiomqtt` + 本地 mosquitto） |
 
 ---
 
@@ -40,7 +40,8 @@
 | 18 计划 | `tools/builtin/todo.py` + `kernel/todo.py` + `todo/update` | 全量快照事件、READ 级、loop 落盘、计划条（进度 + 当前项） |
 | P10 压缩 | `runtime/compact.py` + `session/surface.py` | 摘要取代区间、代替者落在起点、失败即放弃、收益不足冷却、`agent/compacted` 注记 |
 | P19 子代理 | `tools/builtin/task.py` + `Runtime._make_spawner` | 独立子会话（`parent_session`）、服务注入代替深度计数、审批转发到父会话、取消前收尾 |
-| World P0 | `tools/spill.py` + `worlds/home/mock.py` + 工具契约 | 输出落盘、`output_model`/`world`/`always_confirm`/`spillable`、turn 内审批记忆、Mock World 验证 Core 零改动 |
+| World P0 | `tools/spill.py` + 工具契约 | 输出落盘、`output_model`/`world`/`always_confirm`/`spillable`、turn 内审批记忆 |
+| World P1a | `worlds/home/{model,caps,mock}.py` + `ActionStatus` | 实体寻址、`target_type`、`ActionResult` 五态 + `observed`、期望校验发现 mismatch、action 落盘 |
 
 **真实网关验证**（不是 mock）：
 `ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
@@ -53,7 +54,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest --basetemp=.ua/pytmp   # 210 例（+1 live）
+测试     .venv/Scripts/python.exe -m pytest --basetemp=.ua/pyrun   # 216 例（+1 live）
 前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
