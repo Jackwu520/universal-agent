@@ -9,14 +9,14 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理完成**（Fork、P21 生产加固未开始） |
+| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 0 完成**（Home/MQTT 未开始） |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 63 个 Python 模块 / 约 8.6k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
-| 测试 | **191 例**：默认跑 190，1 例真实网关冒烟需 `-m live` |
+| 源码 | 65 个 Python 模块 / 约 9.1k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
+| 测试 | **209 例**：默认跑 208，1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | 工具大输出落文件（spill）／P21 生产加固 |
+| 下一步 | World Phase 1：真实 Home/MQTT（本地 mosquitto + 虚拟设备） |
 
 ---
 
@@ -40,6 +40,7 @@
 | 18 计划 | `tools/builtin/todo.py` + `kernel/todo.py` + `todo/update` | 全量快照事件、READ 级、loop 落盘、计划条（进度 + 当前项） |
 | P10 压缩 | `runtime/compact.py` + `session/surface.py` | 摘要取代区间、代替者落在起点、失败即放弃、收益不足冷却、`agent/compacted` 注记 |
 | P19 子代理 | `tools/builtin/task.py` + `Runtime._make_spawner` | 独立子会话（`parent_session`）、服务注入代替深度计数、审批转发到父会话、取消前收尾 |
+| World P0 | `tools/spill.py` + `tools/builtin/mock_world.py` + 工具契约 | 输出落盘、`output_model`/`world`/`always_confirm`/`spillable`、turn 内审批记忆、Mock World 验证 Core 零改动 |
 
 **真实网关验证**（不是 mock）：
 `ua run "创建 .ua/e2e_probe.txt 并用 cat 确认" -y` → 3 step、2 次工具、文件真的写出来了；
@@ -52,7 +53,7 @@
 ```
 Python   3.13.14   .venv/Scripts/python.exe（最低 >=3.12，见 D-005）
 安装     .venv/Scripts/python.exe -m pip install -e ".[dev,api]"
-测试     .venv/Scripts/python.exe -m pytest              # 190 例（+1 live）
+测试     .venv/Scripts/python.exe -m pytest --basetemp=.ua/pytmp   # 208 例（+1 live）
 前端     cd frontend && npm run build                    # 产出 dist/，由 FastAPI 托管
 真实模型 .venv/Scripts/python.exe -m pytest -m live      # 需 .env
 静态     .venv/Scripts/python.exe -m ruff check src tests
@@ -97,8 +98,10 @@ frontend/          React 19 + Vite + TS
 
 ## 下一步（按价值排序）
 
-1. **大输出落文件**：工具结果目前中段截断（真丢内容），应改成"写临时文件 + 回一句指针"。
-2. **会话检索**：会话一多，侧栏只能靠标题找；需要按内容/工具名/文件路径检索（向量或关键词）。
+1. **World Phase 1（Home/MQTT）**：本地 mosquitto + 虚拟设备，把"状态持有者"从内存闭包换成
+   真实连接，验证连接生命周期、状态缓存、策略作用域三件事。
+2. **按 `output_model` 渲染工具卡**：现在只建立契约，前端仍按工具名分支；观察类结果应能
+   渲染成状态表/截图，而不是一段文本。
 3. **P21 生产加固**：容器化执行后端（当前 `LocalExecution` **不是安全边界**，T-01）、
    鉴权与配额（T-14）、`uvicorn` 部署示例。
 

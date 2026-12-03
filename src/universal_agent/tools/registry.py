@@ -9,6 +9,7 @@ MCP server 提供的工具名常常带 `.` 或中文，直接透传会在真实�
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Iterable, Sequence
 
@@ -38,16 +39,9 @@ class ToolRegistry:
     def register(self, definition: ToolDefinition, *, replace: bool = False) -> ToolDefinition:
         name = sanitize_tool_name(definition.name)
         if name != definition.name:
-            definition = ToolDefinition(
-                name=name,
-                description=definition.description,
-                args_model=definition.args_model,
-                handler=definition.handler,
-                danger=definition.danger,
-                concurrency_safe=definition.concurrency_safe,
-                timeout_s=definition.timeout_s,
-                source=definition.source,
-            )
+            # 用 replace 而不是手写一遍字段：`ToolDefinition` 每加一个字段，手写的复制
+            # 就会漏一个（漏的是默认值，不会报错，只会让新能力静默失效）。
+            definition = dataclasses.replace(definition, name=name)
         if name in self._tools and not replace:
             raise ToolNameError(f"tool already registered: {name}")
         self._tools[name] = definition

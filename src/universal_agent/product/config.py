@@ -54,6 +54,16 @@ class Settings(StrictModel):
     max_steps: int = 24
     max_prompt_chars: int = 160_000
     approval_timeout_s: float = 300.0
+    # 挂载 Mock World（内存家居设备）。Phase 0 的验证载体，接上真实 home 之后关掉。
+    mock_world: bool = True
+    # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
+    remember_approvals: bool = True
+    # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
+    spill_max_inline_chars: int = 6_000
+    # 执行层允许的最大输出。它比 spill 阈值大一个量级是刻意的：执行层要**保留**足够多的
+    # 内容供落盘使用，呈现层再决定进多少上下文。两个值都设成 6000，落盘的也只有 6000，
+    # 等于把"截断"换了个位置。
+    shell_max_output_chars: int = 120_000
     log_level: str = "INFO"
     json_logs: bool = False
     llm: dict[str, str] = Field(default_factory=dict)
@@ -91,6 +101,10 @@ class Settings(StrictModel):
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
             max_prompt_chars=int(merged.get("UA_MAX_PROMPT_CHARS") or 160_000),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            mock_world=(merged.get("UA_MOCK_WORLD", "1").lower() not in {"0", "false", "no"}),
+            remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
+            spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
+            shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
             llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},

@@ -210,6 +210,8 @@ class Agent:
 
         self._steps = 0
         turn = self._log.last_turn() + 1
+        # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
+        self._executor.begin_turn(turn)
         # 从执行器读，而不是从调用方再传一份：写进日志的档位必须就是真正生效的档位，
         # 两个来源迟早会不一致，而不一致时人只会相信日志。
         permission = str(self._executor.policy.mode)

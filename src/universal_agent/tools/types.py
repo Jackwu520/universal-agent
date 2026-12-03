@@ -82,6 +82,19 @@ class ToolDefinition:
     # 外部来源（MCP server / Connector）自带 JSON Schema，且往往比 pydantic 生成的更贴近服务端约束。
     # 有它就用它，没有才从 args_model 推导——两条路径只能有一条生效，否则模型看到的和校验用的不一致。
     parameters: dict[str, Any] | None = None
+    # 结果的**结构契约**（可选）。有它，`ToolOutcome.value` 会被校验并按它渲染；
+    # 没有就保持自由 JSON。这是"观察"能被结构化表达的落点：截图、UI 树、设备状态
+    # 都不该挤进 content 的一段文字里，否则前端只能按工具名硬编码。
+    output_model: type[BaseModel] | None = None
+    # 高风险动作：即使本 turn 内已经批准过同名工具，也要再问一次。
+    # 不是"更危险"的同义词——`danger` 描述后果强度，这个描述"能否复用一次授权"。
+    always_confirm: bool = False
+    # 结果超长时是否落盘。默认可以；`read_file` 这类**本身可分页**的工具要关掉它——
+    # 否则模型读一次落盘文件，读到的结果又被落盘一次，永远拿不到全文。
+    spillable: bool = True
+    # 归属的世界（"computer" / "home" / "mock"）。None = 与设备无关的内置工具。
+    # 它只做分组与策略作用域，不改变执行方式（见 ARCHITECTURE_PROPOSAL §6）。
+    world: str | None = None
 
     def schema(self) -> ToolSchema:
         return ToolSchema(

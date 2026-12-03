@@ -16,7 +16,6 @@
 | T-04 | 没有投影水位游标 | 每次全量 fold（正确但慢） | 上下文压力成为瓶颈时 |
 | T-05 | 没有 PTC（程序化工具调用） | 多轮 tool call | 不计划 |
 | T-06 | 没有 ACP / SDK / 远程协议 | HTTP API（P16） | 有外部宿主需求时 |
-| T-07 | 没有 Subagent / Team | 单 Agent | P19 |
 | T-08 | 没有 Fork | `session/end-seed` 事件类型已预留 | P19 |
 | T-09 | 没有向量记忆 / RAG | 文件式项目记忆 + 按需注入 | P11 之后按需 |
 | T-10 | 没有多模态输入（图/音） | 只处理文本；`ImageBlock` 类型已定义 | P18 之后 |
@@ -28,15 +27,17 @@
 | T-16 | 不支持插件热插拔 | entry-point 静态装配，重启生效 | 不做（见 D-010） |
 | T-20 | 改名不留事件 | `PATCH /sessions/{id}` 直接改写 `meta.json`，事件流里没有 `session/title`。标题不是对话事实，删改它不应污染 surface | 需要审计标题变更时再加事件 |
 | T-21 | 没有 `fork` | `parent_session` 字段已留，`session/end-seed` 未实现 | P19 |
-| T-22 | 事件类型闭集 = 16 个 | 压缩/任务/钩子事件未落地（任务只走运行时广播，不落盘） | 随对应 Phase |
+| T-22 | 事件类型闭集 = 19 个 | 钩子/后台任务事件未落地；`todo/update`、`compaction`、`task` 已落地 | 随对应 Phase |
 | T-23 | 真实 SIGKILL 恢复用例未写 | 当前用"构造崩溃后磁盘状态"覆盖同一批规则 | P4 出口补 `slow` 用例 |
 | T-24 | ~~没有 CLI~~ | `ua chat/run/sessions/show/export/tools/skills`（P7 已完成） | 已完成 |
-| T-25 | 没有摘要式压缩 | 只有预算裁剪（丢弃最旧消息组 + 省略说明）；长会话成本会上升 | 攒够真实长会话后 |
 | T-26 | Job 不持久化 | 进程退出即丢；`submit(factory)` 已为"从快照重建"留位 | 有跨重启需求时 |
-| T-27 | 没有 subagent | 单 Agent；子任务靠多 step 而非并行子会话 | P19 |
-| T-28 | 内置工具没有 `todo_write` / 补丁式编辑 | 用 `write_file` / `edit_file` 顶；大文件多次编辑会重复传输 | 按实际痛点加 |
+| T-28 | 没有补丁式编辑（`apply_patch`） | `edit_file` 要求 `old_string` 唯一匹配；大文件多处修改要传多次全文上下文 | 多文件重构成为日常操作时 |
 | T-29 | 图片输入未接通 | `ImageBlock` 类型已在 llm 层定义，工具与 provider 未处理 | P18 之后 |
 | T-30 | MCP 只支持 tools | resources / prompts / sampling 未实现；server→client 请求被忽略 | 有真实 server 需要时 |
+| T-32 | 没有真实 World（Home/MQTT） | Mock World（内存设备）顶着，只证明链路通，不证明连接/重连/订阅可用 | World Phase 1 |
+| T-33 | 工具卡不按 `output_model` 渲染 | 契约已建立，前端仍按工具名分支；观察类结果只能显示成文本 | World Phase 1 之后 |
+| T-34 | World 端口没有连接生命周期 | Mock World 的状态在闭包内存里，没有 connect/close/重连/断线降级 | 接真实 MQTT 时 |
+| T-35 | 截图等大对象未走附件存储 | 文本走 spill；图片若进事件流会让会话文件涨到几十 MB | 做 Mobile 时 |
 | T-31 | Windows Proactor 管道噪声 | 强杀子进程后 pytest 收尾打 1–2 条 `closed pipe` 警告；退出码正常 | CPython 修复或换 Selector 循环 |
 | T-32 | 审批只能"本次会话全允许" | CLI 的 `a` 是内存态；没有持久化的"永久允许"规则文件 | 与 T-18 一并定 |
 

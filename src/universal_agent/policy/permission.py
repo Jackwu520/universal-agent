@@ -52,6 +52,10 @@ class Decision(StrictModel):
     kind: DecisionKind
     reason: str
     rule: str | None = None
+    # 这次授权能否在本 turn 内复用给同名工具。默认可以——用户已经说过"允许控制灯光"，
+    # 就不该为第二盏灯再问一遍。高风险动作由 `Rule.remember=False` 或
+    # `ToolDefinition.always_confirm=True` 单独收紧，不是写死在某处判断。
+    remember: bool = True
 
 
 class Rule(StrictModel):
@@ -66,6 +70,7 @@ class Rule(StrictModel):
     value_pattern: str | None = None
     decision: DecisionKind = DecisionKind.ASK
     note: str | None = None
+    remember: bool = True
 
     def matches(self, tool: str, arguments: dict[str, Any]) -> bool:
         if not fnmatchcase(tool, self.tool):
@@ -125,6 +130,7 @@ class Policy:
                     kind=rule.decision,
                     reason=rule.note or f"matched rule {rule.tool}",
                     rule=rule.tool,
+                    remember=rule.remember,
                 )
         return self._by_mode(danger)
 

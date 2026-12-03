@@ -70,6 +70,8 @@ _MAX_PREVIEW_BYTES = 2_000_000
 _HIDDEN_DIRS = {
     ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache",
     ".pytest_cache", "dist", ".idea", ".DS_Store",
+    # 运行数据（会话 / 记忆 / spill）。文件面板是给人看项目内容的，不是浏览器的 F12。
+    ".ua",
 }
 
 

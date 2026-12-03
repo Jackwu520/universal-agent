@@ -17,7 +17,18 @@ from universal_agent.policy.permission import DangerLevel
 from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
 
 MAX_READ_LINES = 2000
-_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", "dist"}
+# `.ua` 是运行数据（会话、记忆、落盘的大输出）。它不是项目内容，被 grep 扫到只会
+# 让"搜一下这个符号"返回一堆工具自己的日志。
+_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    ".ua",
+}
 
 
 class ReadFileArgs(BaseModel):
@@ -138,6 +149,8 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             handler=read_file,
             danger=DangerLevel.READ,
             concurrency_safe=True,
+            # 它已经有 offset/limit：落盘只会让模型"读全文又被落盘"，见工具卡死循环。
+            spillable=False,
         ),
         ToolDefinition(
             name="write_file",

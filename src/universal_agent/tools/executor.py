@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from typing import Any
@@ -23,7 +24,7 @@ from pydantic import ValidationError
 from universal_agent.kernel.cancel import Cancelled, CancelToken
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.errors import AgentError, ErrorCode
-from universal_agent.llm.types import StrictModel, ToolCallBlock
+from universal_agent.llm.types import JsonValue, StrictModel, ToolCallBlock
 from universal_agent.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -33,7 +34,10 @@ from universal_agent.policy.permission import (
     Policy,
 )
 from universal_agent.tools.registry import ToolRegistry
+from universal_agent.tools.spill import SpillStore
 from universal_agent.tools.types import ToolContext, ToolDefinition, ToolError, ToolOutcome
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class ToolRun(StrictModel):
@@ -59,6 +63,8 @@ class ToolExecutor:
         clock: Clock | None = None,
         on_ask: Callable[[ApprovalRequest], Awaitable[None]] | None = None,
         on_decided: Callable[[ApprovalRequest, ApprovalOutcome], Awaitable[None]] | None = None,
+        spill: SpillStore | None = None,
+        remember_approvals: bool = True,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -67,6 +73,12 @@ class ToolExecutor:
         self._clock = clock or SystemClock()
         self._on_ask = on_ask
         self._on_decided = on_decided
+        self._spill = spill
+        # "本 turn 内已批准"的记忆。键是工具名而不是 (world, capability)：
+        # 工具名在注册表里已经唯一，这个阶段还没有世界维度的歧义。
+        self._remember = remember_approvals
+        self._turn = -1
+        self._approved: set[str] = set()
 
     @property
     def registry(self) -> ToolRegistry:
@@ -75,6 +87,15 @@ class ToolExecutor:
     @property
     def policy(self) -> Policy:
         return self._policy
+
+    def begin_turn(self, turn: int) -> None:
+        """新一轮开始：清空上一轮的授权记忆。
+
+        授权记忆的边界必须是 turn，不能是会话：跨 turn 复用等于"昨天允许过开灯，
+        今天开机就能开"，而用户对昨天那次授权的记忆是"那一次"。
+        """
+        self._turn = turn
+        self._approved.clear()
 
     # —— 单次执行 ——
 
@@ -116,11 +137,23 @@ class ToolExecutor:
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
             )
         if decision.kind is DecisionKind.ASK:
-            approval = await self._ask(call, definition, ctx, decision)
-            if approval is not None:
-                return self._finish(call, approval[0], approval[1], started)
+            reusable = self._remember and decision.remember and not definition.always_confirm
+            if reusable and definition.name in self._approved:
+                decision = Decision(
+                    kind=DecisionKind.ALLOW,
+                    reason=f"{definition.name} was approved earlier in this turn",
+                    rule=decision.rule,
+                )
+            else:
+                approval = await self._ask(call, definition, ctx, decision)
+                if approval is not None:
+                    return self._finish(call, approval[0], approval[1], started)
+                if reusable:
+                    self._approved.add(definition.name)
 
         outcome = await self._execute(definition, args, ctx)
+        outcome = self._validate_output(definition, outcome)
+        outcome = await self._maybe_spill(outcome, definition, call, ctx)
         return self._finish(call, outcome, decision, started)
 
     # —— 批量执行 ——
@@ -218,6 +251,66 @@ class ToolExecutor:
                 rule=decision.rule,
             ),
         )
+
+    async def _maybe_spill(
+        self,
+        outcome: ToolOutcome,
+        definition: ToolDefinition,
+        call: ToolCallBlock,
+        ctx: ToolContext,
+    ) -> ToolOutcome:
+        """超长结果落盘，回给模型的是"预览 + 去哪儿拿"。
+
+        放在 executor 而不是各个工具里：这是**所有工具共有的呈现策略**。
+        让每个工具自己判断"我要不要落盘"，等于让二十个实现各自决定一次阈值，
+        而漏掉的那一个恰好是输出最长的那个（`grep` 全仓）。
+        """
+        store = self._spill
+        if (
+            store is None
+            or not definition.spillable
+            or outcome.is_error
+            or not store.should_spill(outcome.content)
+        ):
+            return outcome
+        ref = await store.write(
+            outcome.content,
+            session_id=ctx.session_id,
+            call_id=call.id,
+            tool=call.name,
+        )
+        if ref is None:
+            # 落盘失败：保留原文。模型宁可看到被上下文截断的内容，也不能什么都拿不到。
+            return outcome
+        preview = store.preview(outcome.content)
+        value = outcome.value if isinstance(outcome.value, dict) else {}
+        # `$spill` 用 `$` 前缀：工具自己的字段不会这么命名，协议字段与业务字段不会撞。
+        merged: dict[str, JsonValue] = {
+            **value,
+            "$spill": {"path": ref.path, "chars": ref.chars, "bytes": ref.bytes},
+        }
+        return outcome.model_copy(
+            update={"content": store.render(ref, preview), "value": merged}
+        )
+
+    def _validate_output(self, definition: ToolDefinition, outcome: ToolOutcome) -> ToolOutcome:
+        """按 `output_model` 校验结果的结构化载荷。
+
+        校验失败**不把工具判成失败**：输出契约是给 UI 与后续步骤看的呈现约定，
+        不是工具正确性的判据。把"字段名写错"升级成"操作失败"，会诱导模型
+        重试一个其实已经生效的副作用——这在物理世界（开灯、开门）尤其糟。
+        """
+        model = definition.output_model
+        if model is None or outcome.is_error or outcome.value is None:
+            return outcome
+        try:
+            parsed = model.model_validate(outcome.value)
+        except ValidationError as exc:
+            _LOGGER.warning(
+                "tool %s output does not match %s: %s", definition.name, model.__name__, exc
+            )
+            return outcome
+        return outcome.model_copy(update={"value": parsed.model_dump(mode="json")})
 
     async def _notify_decided(
         self, request: ApprovalRequest, outcome: ApprovalOutcome

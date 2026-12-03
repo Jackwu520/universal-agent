@@ -5,6 +5,17 @@
 ## [Unreleased]
 
 ### Added
+- **大输出落盘（spill）**。工具结果超过 6k 字符时写入 `.ua/spill/<session>/<call>__<tool>.txt`，
+  回给模型的是"完整路径 + 前 40 行预览 + 分段读的指引"；落盘失败保留原文。
+  `read_file` 这类可分页工具豁免（否则"读全文 → 又被落盘"会死循环，D-032）。
+  执行层输出上限从 30k 提到 120k，让落盘能拿到完整内容。
+- **工具输出契约**：`ToolDefinition` 新增 `output_model`（结果结构化校验，校验失败降级不报错）、
+  `always_confirm`（高风险动作不复用授权）、`world`（归属分组）、`spillable`（是否参与落盘）。
+- **审批记忆**：同一 turn 内同名工具批准过一次就不再问；`always_confirm` 与 `Rule.remember=False`
+  可以单独收紧；拒绝不进记忆（D-033）。`ToolExecutor.begin_turn` 是记忆的边界。
+- **Mock World**（`tools/builtin/mock_world.py`）：内存家居设备（灯 / 亮度 / 门锁 / 温度 / 场景），
+  5 个能力，动作直接返回新状态。接入只改了装配处一行，`runtime/` 与 `session/` 零改动（D-034）。
+  `UA_MOCK_WORLD=0` 可关。
 - **子代理（`task` 工具）**。把会产生大量中间输出的子任务交给独立会话（`parent_session`
   指向父会话），只把结论带回主对话。子代理继承父的权限档位；它的审批请求会转发到父会话，
   否则前端看不到、只能等到超时；父取消时子代理会收尾并写下 `turn/end{aborted}`
@@ -48,6 +59,9 @@
   模型先读最近的事、再读更早的摘要。现在折叠时把代替者输出在区间起点（D-030）。
   这一条在本版之前没有写入方，所以是个潜伏的语义错误，不是回归。
 - 前端打开会话时会把会话 id 写进 URL（`?session=`），刷新或分享链接不再跳回最新会话。
+- `ToolRegistry.register` 改用 `dataclasses.replace` 改名：原先手写复制 8 个字段，
+  每加一个字段就漏一个（漏的是默认值，不会报错，只会让新能力静默失效）。
+- `.ua`（会话 / 记忆 / 落盘）加入 `grep`、`glob` 与文件面板的隐藏列表：运行数据不该污染项目搜索。
 - 工具摘要补上 `todo_write` 与 `task`：这两个工具没有 path/command 参数，之前走默认分支
   会显示成 `todo_write todo_write` / `task task`。
 - 导出 markdown 时工具结果退化为"content 首行"，`list_dir` 因此渲染成 `工具成功：.env`

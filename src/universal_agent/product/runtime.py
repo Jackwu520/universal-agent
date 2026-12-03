@@ -43,6 +43,7 @@ from universal_agent.runtime.prompt import ContextSource
 from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore, SessionMeta
 from universal_agent.tools.builtin import build_default_tools
+from universal_agent.tools.builtin.mock_world import build_mock_world_tools
 from universal_agent.tools.builtin.task import (
     SubagentRequest,
     SubagentResult,
@@ -50,6 +51,7 @@ from universal_agent.tools.builtin.task import (
 )
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
+from universal_agent.tools.spill import SpillStore
 
 
 class Runtime:
@@ -63,6 +65,7 @@ class Runtime:
         skills: SkillRegistry,
         memory: MemoryStore,
         execution: LocalExecution,
+        spill: SpillStore,
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
     ) -> None:
@@ -73,6 +76,7 @@ class Runtime:
         self.skills = skills
         self.memory = memory
         self.execution = execution
+        self.spill = spill
         self.clock = clock or SystemClock()
         self._connectors = list(connectors)
 
@@ -90,12 +94,25 @@ class Runtime:
         # `llm` 注入点：测试用假 provider，生产用环境变量装配。
         registry = llm or LlmRegistry.from_env(settings.llm, transport=transport)
         workspace = Workspace(settings.workspace)
-        execution = LocalExecution(workspace)
+        execution = LocalExecution(
+            workspace, max_output_chars=settings.shell_max_output_chars
+        )
+        # 落盘目录固定在工作区内的 `.ua/spill`：模型已经有 read_file，能直接读回全文。
+        # 放到数据目录会让模型读不到，那就得多一个读取工具，代价大于收益。
+        spill = SpillStore(
+            settings.workspace / ".ua" / "spill",
+            workspace_root=settings.workspace,
+            max_inline_chars=settings.spill_max_inline_chars,
+        )
 
         memory = MemoryStore(settings.memory_file)
         tools = ToolRegistry()
         tools.extend(build_default_tools(execution))
         tools.extend(build_memory_tools(memory))
+        # World 的装配只有这一行。这是 Phase 0 要验证的核心：接入第二个世界，
+        # 需要改的是"装哪个工具集"，不是"Agent 怎么跑"。
+        if settings.mock_world:
+            tools.extend(build_mock_world_tools())
 
         connectors: list[HttpConnector] = []
         for raw in _load_connectors(settings.connectors_file):
@@ -112,6 +129,7 @@ class Runtime:
             skills=skills,
             memory=memory,
             execution=execution,
+            spill=spill,
             clock=clock,
             connectors=connectors,
         )
@@ -176,6 +194,8 @@ class Runtime:
             clock=self.clock,
             on_ask=on_ask,
             on_decided=on_decided,
+            spill=self.spill,
+            remember_approvals=self.settings.remember_approvals,
         )
         services: dict[str, object] = {
             "execution": self.execution,
