@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Literal
 
@@ -188,6 +189,86 @@ Verification = Literal[
 
 KeyName = Literal["back", "home"]
 
+# —— 文本输入的字符域 ——
+#
+# 为什么这份定义在这里（而不是 `adb.py` 或 `caps.py`）：它是"手机世界"的共同词汇——
+# capability 层要在调设备**之前**就拒绝（否则一次越界输入要先等两次 observe），
+# 适配器层要在真正发送**之前**再拒一次（防御别的调用方）。两边都需要同一份事实，
+# 而两份复制的白名单必然会漂移，所以放在两边都已 import 的这里。
+#
+# 为什么是白名单而不是转义：`adb shell <args>` 会把 argv 用空格拼成一个字符串发给
+# 设备端，由**设备上的 sh** 执行。所以"我们没用本地 shell"只挡住了本机注入，
+# 挡不住 `a;reboot` 在设备端被拆成两条命令。而转义规则取决于对方是 mksh / toybox /
+# bash，各 ROM 并不统一；白名单的边界可以穷举、可以测试。
+#
+# 空格单独处理：Android `input text` 约定用 `%s` 表示空格（其余字符不做任何替换，
+# 静默改字比报错更坏）。
+TEXT_INPUT_SAFE_PUNCT = frozenset(" .,:@_-+=/")
+# 单次输入的字符上限。adb 的命令行本身有长度限制（Windows 上约 8k），
+# 而"一次输入 500 字"在真实任务里几乎总是模型在乱来——分成多次比一次超长更可控。
+TEXT_INPUT_MAX_CHARS = 200
+
+
+# 包名与 Activity 名的字符域。与文本输入同理：`am start -n pkg/act` 也要经过
+# 设备端 sh，所以字符集必须收窄到"不含任何 shell 元字符"。
+# 允许单段包名（`android` 这种系统包真实存在），但要求至少两个字符。
+PACKAGE_PATTERN = r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$"
+ACTIVITY_PATTERN = r"^[A-Za-z0-9_.$]+$"
+
+
+def launch_problem(package: str, activity: str | None) -> str | None:
+    """这个启动目标合不合规？合规返回 None，否则返回原因。
+
+    校验放在这里而不是只放在参数模型里：适配器层是最后一道门，它不认识
+    Pydantic，也不该假设所有调用方都从工具参数进来。
+    """
+    if not re.fullmatch(PACKAGE_PATTERN, package):
+        return (
+            f"包名 {package!r} 不合法：只允许字母开头的字母/数字/下划线/点，"
+            "如 com.android.settings。**不接受应用名**，也不接受含空格或符号的字符串"
+        )
+    if activity is not None and not re.fullmatch(ACTIVITY_PATTERN, activity):
+        return (
+            f"Activity 名 {activity!r} 不合法：只允许字母/数字/下划线/点/`$`，"
+            "如 .Settings 或 com.android.settings.Settings"
+        )
+    return None
+
+
+def input_text_problem(text: str) -> str | None:
+    """这段文本能不能用 `input text` 输入？能就返回 None，不能就返回原因。
+
+    只回答"能不能"，不负责转换：把空格换成 `%s` 是适配器的事，
+    因为那是**执行方式**的细节，不是"这串字符合不合规"的判断。
+    """
+    if text == "":
+        return "输入文本为空：没有要输入的内容"
+    if len(text) > TEXT_INPUT_MAX_CHARS:
+        return (
+            f"输入文本 {len(text)} 个字符，超过上限 {TEXT_INPUT_MAX_CHARS}。"
+            "请拆成多次输入"
+        )
+    bad: list[str] = []
+    for char in text:
+        if char in TEXT_INPUT_SAFE_PUNCT:
+            continue
+        # `isascii()` 必须先判：Python 的 `isalnum()` 对中文也返回 True，
+        # 单用它会把汉字当成"字母数字"放过去。
+        if char.isascii() and char.isalnum():
+            continue
+        if char not in bad:
+            bad.append(char)
+    if not bad:
+        return None
+    shown = "、".join(repr(char) for char in bad[:5])
+    more = f" 等 {len(bad)} 种" if len(bad) > 5 else ""
+    return (
+        f"输入文本含不支持的字符：{shown}{more}。"
+        "当前只支持 ASCII 字母、数字、空格以及 `.,:@_-+=/`。"
+        "中文等非 ASCII 文本需要设备端输入法的支持，本轮没有接入，"
+        "**不会**被静默丢弃或替换"
+    )
+
 
 class ContentMovement(BaseModel):
     """内容位移的**测量结果**，只陈述事实，不判断成败。
@@ -265,6 +346,7 @@ class MobileError(Exception):
 
 
 __all__ = [
+    "ACTIVITY_PATTERN",
     "ActionSnapshot",
     "ConnectionKind",
     "ContentMovement",
@@ -274,10 +356,15 @@ __all__ = [
     "KeyName",
     "MobileError",
     "MobileSnapshot",
+    "PACKAGE_PATTERN",
     "ScreenshotRef",
     "SwipeDelivery",
     "SwipeSnapshot",
+    "TEXT_INPUT_MAX_CHARS",
+    "TEXT_INPUT_SAFE_PUNCT",
     "UiDump",
     "UiNode",
     "Verification",
+    "input_text_problem",
+    "launch_problem",
 ]

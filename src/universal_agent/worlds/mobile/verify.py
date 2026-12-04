@@ -239,6 +239,132 @@ def verify_back(
     )
 
 
+def text_occurrences(snapshot: MobileSnapshot, needle: str) -> int:
+    """目标串在快照可见文本里出现了几次。
+
+    用**次数**而不是"有没有"：往一个已经有 `abc` 的框里再输入 `abc`，结果里
+    `abc` 依然"有"，但次数从 1 变成 2。只看布尔值会把这种成功判成失败。
+
+    只扫 `text` 与 `desc`：`resource_id` 与 `class_name` 是控件的身份，
+    不是界面上的文字，把目标串拿去匹配它们会凭空制造命中。
+    """
+    if not needle:
+        return 0
+    total = 0
+    for node in snapshot.nodes:
+        total += node.text.count(needle)
+        total += node.desc.count(needle)
+    return total
+
+
+def verify_text(before: MobileSnapshot, after: MobileSnapshot, text: str) -> Verdict:
+    """文本输入的判定：屏幕上必须**多出**这段文字。
+
+    `input text` 的效果落点非常具体——它只改某个输入框的 `text`，前台不动、
+    大部分节点也不动。所以判据既不能是"界面变了"（软键盘弹出也会变），
+    也不能是"前台变了"（几乎永远不变），只能是"这段文字出现了，而且是新增的"。
+    """
+    before_hits = text_occurrences(before, text)
+    after_hits = text_occurrences(after, text)
+
+    if after_hits > before_hits:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="text_appeared",
+            detail=f"屏幕上出现了「{text}」（出现次数 {before_hits} → {after_hits}）",
+        )
+
+    if after.truncated:
+        # 节点数超过上限被截断：目标可能正好落在没列出来的那部分里。
+        # 这是"测不出"，不是"没输入"——把这两件事混为一谈正是 M1 要治的病。
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient_evidence",
+            evidence="snapshot_truncated",
+            detail=(
+                f"界面节点超过上限被截断，**无法确认**「{text}」是否已输入。"
+                "请用 mobile_observe 看完整文本，不要直接重发同样的输入"
+            ),
+        )
+
+    if before_hits > 0:
+        # 动作前后都能找到：文字本来就在屏幕上（是提示语、标签或上一次的输入），
+        # 无法区分"这次输入进去了"与"只是页面上的同名文字"。
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="text_pre_existing",
+            detail=(
+                f"「{text}」在动作前后都出现在屏幕上（各 {before_hits} 次），"
+                "无法区分「这次真的输入了」与「那只是页面上原有的同名文字」"
+            ),
+        )
+
+    fg_changed, nodes_changed = _changed(before, after)
+    if fg_changed or nodes_changed:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="screen_changed_text_missing",
+            detail=(
+                f"界面发生了变化，但屏幕上找不到「{text}」：可能焦点不在输入框"
+                "（软键盘弹出也算界面变化），也可能应用拒收了这个输入"
+            ),
+        )
+    return Verdict(
+        status=ActionStatus.MISMATCH,
+        verification="no_effect",
+        evidence="no_text_no_change",
+        detail=(
+            f"命令已送达，但界面与文本都没有任何变化，也找不到「{text}」："
+            "最可能的原因是当前没有获得焦点的输入框。请先点一下输入框再输入"
+        ),
+    )
+
+
+def verify_launch(before: MobileSnapshot, after: MobileSnapshot, package: str) -> Verdict:
+    """启动 App 的判定：前台必须变成目标包名。
+
+    与 `verify_home` 同构，差别只在目标从"解析出的桌面组件"变成"调用方给的包名"。
+    只认**前台包名**：同一前台里节点变了（启动画面、骨架屏、加载动画）不代表 App 起来了。
+    """
+    after_pkg = package_of(after)
+    before_pkg = package_of(before)
+
+    if after_pkg == package:
+        if before_pkg == package:
+            return Verdict(
+                status=ActionStatus.SUCCEEDED,
+                verification="already_satisfied",
+                evidence="already_foreground",
+                detail=f"动作前 {package} 就已经在前台，界面无变化符合预期",
+            )
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="reached",
+            evidence="launch_reached",
+            detail=f"前台已切换到 {package}",
+        )
+    fg_changed, _ = _changed(before, after)
+    if fg_changed:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="unexpected_screen",
+            evidence="unexpected_screen",
+            detail=f"启动 {package} 之后前台是 {foreground_of(after)}，不是目标 App",
+        )
+    return Verdict(
+        status=ActionStatus.MISMATCH,
+        verification="insufficient",
+        evidence="insufficient",
+        detail=(
+            f"命令已执行，但**无法确认** {package} 是否已启动：前台没有变化。"
+            "冷启动可能还没完成，请用 mobile_observe 再看一次再决定"
+        ),
+    )
+
+
 class Shift(BaseModel):
     """两次快照之间"同一批节点"的位移统计。`matched` 是可信度的唯一来源。"""
 
@@ -536,8 +662,11 @@ __all__ = [
     "package_of",
     "scrollable_at",
     "shift_phrase",
+    "text_occurrences",
     "verify_back",
     "verify_home",
+    "verify_launch",
     "verify_swipe",
     "verify_tap",
+    "verify_text",
 ]

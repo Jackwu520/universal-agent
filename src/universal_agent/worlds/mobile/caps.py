@@ -34,6 +34,9 @@ from universal_agent.tools.types import (
     ToolOutcome,
 )
 from universal_agent.worlds.mobile.model import (
+    ACTIVITY_PATTERN,
+    PACKAGE_PATTERN,
+    TEXT_INPUT_MAX_CHARS,
     ActionSnapshot,
     DeviceInfo,
     KeyName,
@@ -43,6 +46,8 @@ from universal_agent.worlds.mobile.model import (
     SwipeDelivery,
     SwipeSnapshot,
     UiNode,
+    input_text_problem,
+    launch_problem,
 )
 from universal_agent.worlds.mobile.verify import (
     SwipeVerdict,
@@ -50,8 +55,10 @@ from universal_agent.worlds.mobile.verify import (
     shift_phrase,
     verify_back,
     verify_home,
+    verify_launch,
     verify_swipe,
     verify_tap,
+    verify_text,
 )
 
 # 一次观察喂给模型的字符上限。节点数上限在适配器里（默认 60），
@@ -61,14 +68,17 @@ _MAX_NODES_IN_TEXT = 40
 
 
 class MobileStore(Protocol):
-    """capability 层对手机世界的最低要求：三个观察 + 两个动作。
+    """capability 层对手机世界的最低要求：三个观察 + 五个动作。
 
     所有方法都是 async，因为它们**都真的在做 I/O**（adb 往返 100ms~3s）。
     这是与 HomeStore 最本质的区别：那里只有"动作"是 async，因为观察读的是缓存。
 
-    `tap` / `press_key` 只负责**送达**，不返回状态、不做判断——"成功"是屏幕说了算，
-    而屏幕由 capability 层在动作前后各抓一次来比对。store 不参与判定，也就没法
-    把"命令发出去了"伪装成"操作成功了"。
+    `tap` / `press_key` / `input_text` / `launch_app` 只负责**送达**，不返回状态、
+    不做判断——"成功"是屏幕说了算，而屏幕由 capability 层在动作前后各抓一次来比对。
+    store 不参与判定，也就没法把"命令发出去了"伪装成"操作成功了"。
+
+    `swipe` 是唯一的例外，它多返回一个 `SwipeDelivery`：手势有惯性，调用方必须知道
+    内容停没停，否则拿半路快照算位移会算错。它仍然不判断成败。
     """
 
     serial: str
@@ -82,6 +92,10 @@ class MobileStore(Protocol):
     async def tap(self, x: int, y: int) -> None: ...
 
     async def press_key(self, key: KeyName) -> None: ...
+
+    async def input_text(self, text: str) -> None: ...
+
+    async def launch_app(self, package: str, activity: str | None = None) -> None: ...
 
     async def swipe(
         self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int
@@ -109,6 +123,52 @@ class KeyArgs(BaseModel):
     """系统按键。是枚举而不是 keycode：模型没有「输入任意键值」的通道。"""
 
     key: KeyName = Field(description="back=返回上一屏；home=回到桌面")
+
+
+class TextArgs(BaseModel):
+    """往当前焦点控件输入文本。
+
+    **只支持 ASCII。** 中文需要设备端有一个能接收广播的输入法，本轮没有接入
+    （不装 APK、不改默认 IME）。所以这里的 `description` 必须把边界说清楚——
+    模型看到"只支持 ASCII"才不会去试中文，比它试完再收到一条拒绝更省事。
+
+    字符域的真正判定在 `model.input_text_problem`（handler 里先调它，store 里再调
+    一次）。这里只挡形状：空串与超长，这两个不必等一次 observe 才发现。
+    """
+
+    text: str = Field(
+        min_length=1,
+        max_length=TEXT_INPUT_MAX_CHARS,
+        description=(
+            "要输入的文字。只支持 ASCII 字母、数字、空格与 `.,:@_-+=/`；"
+            "中文等非 ASCII 字符会被**明确拒绝**，不会被静默丢弃或改写。"
+            "输入前先用 mobile_tap 点一下目标输入框，让它获得焦点"
+        ),
+    )
+
+
+class LaunchArgs(BaseModel):
+    """启动一个 App。
+
+    `package` 是**包名**不是应用名：应用名是多语言的人类标签，同一台机器上
+    可能有两个 App 都叫「设置」。包名在 `mobile_observe` 的前台字段里能直接读到。
+    """
+
+    package: str = Field(
+        min_length=2,
+        max_length=200,
+        pattern=PACKAGE_PATTERN,
+        description="Android 包名，如 com.android.settings（**不是**应用名「设置」）",
+    )
+    activity: str | None = Field(
+        default=None,
+        max_length=200,
+        pattern=ACTIVITY_PATTERN,
+        description=(
+            "可选的 Activity 名（如 .Settings）。一般留空：留空时由系统解析该包的 "
+            "launcher activity，解析不到再退 monkey"
+        ),
+    )
 
 
 class SwipeArgs(BaseModel):
@@ -526,6 +586,38 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         )
         return _action_outcome(target, f"已按下系统键「{args.key}」", verdict, after)
 
+    async def input_text(ctx: ToolContext, args: TextArgs) -> ToolOutcome:
+        target = f"mobile:{store.serial}"
+        # 字符域在**碰设备之前**就判：一次 observe 要 1~2 秒，为了报一句
+        # "不支持中文"先去观察两次屏幕没有意义。store 里还会再判一次，
+        # 那是给"不经过工具层"的调用方留的门。
+        problem = input_text_problem(args.text)
+        if problem is not None:
+            return _failure(target, MobileError(ActionStatus.FAILED, problem))
+        try:
+            before = await store.observe()
+            await store.input_text(args.text)
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = verify_text(before, after, args.text)
+        return _action_outcome(target, f"已输入「{args.text}」", verdict, after)
+
+    async def launch_app(ctx: ToolContext, args: LaunchArgs) -> ToolOutcome:
+        target = f"mobile:{store.serial}"
+        problem = launch_problem(args.package, args.activity)
+        if problem is not None:
+            return _failure(target, MobileError(ActionStatus.FAILED, problem))
+        try:
+            before = await store.observe()
+            await store.launch_app(args.package, args.activity)
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = verify_launch(before, after, args.package)
+        # header 只说"发出请求"，不说"已打开"：打开与否由 verdict 回答。
+        return _action_outcome(target, f"已请求启动 {args.package}", verdict, after)
+
     async def swipe(ctx: ToolContext, args: SwipeArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
@@ -619,6 +711,38 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             world="mobile",
         ),
         ToolDefinition(
+            name="mobile_input_text",
+            description=(
+                "往**当前获得焦点**的输入框输入文本（先 mobile_tap 点一下输入框）。"
+                "只支持 ASCII 字母、数字、空格与 `.,:@_-+=/`；中文等非 ASCII 字符会被"
+                "**明确拒绝**（本轮未接入设备端输入法），不会静默丢弃或改写。"
+                "判定看屏幕上这段文字的出现次数是否**增加**：增加 → 成功；"
+                "界面变了但找不到这段文字 → 多半是焦点不在输入框；"
+                "节点被截断导致测不出 → 用 mobile_observe 人工确认。" + note
+            ),
+            args_model=TextArgs,
+            handler=input_text,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_launch_app",
+            description=(
+                "按**包名**启动一个 App（不是应用名）。会等前台真的切过去再判定："
+                "前台变成该包 → 成功；前台换成了别的 → unexpected_screen；"
+                "前台没变 → 无法确认（冷启动可能还没完成，别急着重发）。"
+                "包不存在或没有可启动入口会明确报错，不会因为 adb 退出码是 0 就说成功。" + note
+            ),
+            args_model=LaunchArgs,
+            handler=launch_app,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
             name="mobile_swipe",
             description=(
                 "在屏幕上从起点滑到终点（像素），用于滚动列表、翻页。**先用 mobile_observe 拿分辨率与 bounds**。"
@@ -643,9 +767,11 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
 
 __all__ = [
     "KeyArgs",
+    "LaunchArgs",
     "MobileStore",
     "NoArgs",
     "SwipeArgs",
     "TapArgs",
+    "TextArgs",
     "build_mobile_tools",
 ]

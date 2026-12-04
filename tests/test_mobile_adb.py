@@ -113,6 +113,20 @@ if scenario == "fail":
 if rest[:4] == ["shell", "cmd", "package", "resolve-activity"]:
     if scenario == "nohome":
         out("")
+    elif scenario in ("launch_monkey", "no_package"):
+        # 解析不到 launcher activity → 调用方应退到 monkey。
+        out("")
+    elif scenario == "resolve_wrong_package":
+        # 系统把 intent 兜底到了别的包：不能拿它去启动。
+        out(
+            "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+            "com.android.launcher3/.Launcher\n"
+        )
+    elif scenario in ("launch_ok", "launch_error", "launch_slow", "launch_denied"):
+        out(
+            "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+            "com.android.settings/.Settings\n"
+        )
     else:
         out(
             "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
@@ -120,8 +134,33 @@ if rest[:4] == ["shell", "cmd", "package", "resolve-activity"]:
         )
     raise SystemExit(0)
 
+if rest[:2] == ["shell", "am"]:
+    if scenario == "launch_error":
+        # 真机上 activity 不存在时退出码是 0，错误只在 stdout：
+        # 只看退出码就会把这次失败报成"启动成功"。
+        out(
+            "Starting: Intent { act=android.intent.action.MAIN cmp=com.android.settings/.Settings }\n"
+            "Error type 3\n"
+            "Error: Activity class {com.android.settings/com.android.settings.Settings} does not exist.\n"
+        )
+    elif scenario == "launch_denied":
+        out("java.lang.SecurityException: Permission Denial: starting Intent\n")
+    else:
+        out(
+            "Starting: Intent { act=android.intent.action.MAIN cmp=com.android.settings/.Settings }\n"
+        )
+    raise SystemExit(0)
+
+if rest[:2] == ["shell", "monkey"]:
+    if scenario == "no_package":
+        # monkey 用这句话表达"没有可启动入口"，退出码常常是 0。
+        out("** No activities found to run, monkey aborted.\n")
+    else:
+        out("Events injected: 1\n")
+    raise SystemExit(0)
+
 if rest[:2] == ["shell", "input"]:
-    # input tap / keyevent 成功时本来就没有输出。
+    # input tap / keyevent / text 成功时本来就没有输出。
     out("")
     raise SystemExit(0)
 
@@ -152,6 +191,10 @@ if rest[:2] == ["shell", "dumpsys"]:
         if scenario in ("activity_only", "no_foreground"):
             # 定制 ROM：只打印锁屏/ dream 状态，没有 mCurrentFocus 与 mFocusedApp。
             out("  mDreamingLockscreen=true\n  mShowingDream=false\n")
+            raise SystemExit(0)
+        if scenario == "launch_no_effect":
+            # am start 返回成功，但前台确实没变：用来覆盖"等满仍没切过去"。
+            out("  mCurrentFocus=Window{1a2b3c u0 com.fake.launcher/.Home}\n")
             raise SystemExit(0)
         out("  mCurrentFocus=Window{1a2b3c u0 com.android.settings/com.android.settings.homepage.SettingsHomepageActivity}\n")
         raise SystemExit(0)
@@ -537,3 +580,182 @@ async def test_foreground_ignores_unrecognised_output_format(tmp_path: Path) -> 
     store = _store(tmp_path, "no_foreground")
     # 这一条同时覆盖"两个源都返回了内容，但内容里没有可解析的组件"。
     assert await store._foreground() is None
+
+
+# —— 文本输入 ——
+
+
+async def test_input_text_encodes_space_as_percent_s(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    await store.input_text("hello world")
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"])
+    # `adb shell` 会把 argv 用空格拼成一个字符串发给设备端，空格必须写成 %s，
+    # 否则会被设备端拆成两个参数，而 `input text` 只取第一个。
+    assert argv[-1] == "hello%sworld"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello",
+        "abc123",
+        "a.b,c:d@e_f-g+h=i/j",
+        "ok  ",
+        "x",
+    ],
+)
+async def test_input_text_accepts_ascii_letters_digits_and_safe_punct(
+    tmp_path: Path, text: str
+) -> None:
+    store = _store(tmp_path, "ok")
+    await store.input_text(text)  # 不抛就是接受
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"])
+    # 只做空格→%s 这一种转换，其余字符原样传下去，不静默改写。
+    assert argv[-1] == text.replace(" ", "%s")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",           # 空串
+        "你好",        # 中文
+        "café",       # 非 ASCII 拉丁字母
+        "a;reboot",   # 设备端 sh 会用 ; 拆命令
+        "a&&b",
+        "a|b",
+        "$(id)",
+        "a`id`",
+        "100%",       # % 在 input text 里有特殊含义
+    ],
+)
+async def test_input_text_rejects_unsupported_characters_without_sending_anything(
+    tmp_path: Path, text: str
+) -> None:
+    store = _store(tmp_path, "ok")
+    with pytest.raises(MobileError) as exc:
+        await store.input_text(text)
+
+    assert exc.value.status is ActionStatus.FAILED
+    # 一个字节都不该发出去：非法输入不能"先发一半再报错"。
+    assert not [
+        item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]
+    ]
+
+
+async def test_input_text_rejects_over_limit_text(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    with pytest.raises(MobileError) as exc:
+        await store.input_text("a" * 201)
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "上限" in exc.value.message
+
+
+async def test_input_text_maps_disconnect_to_unreachable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "fail")
+    with pytest.raises(MobileError) as exc:
+        await store.input_text("hello")
+
+    assert exc.value.status is ActionStatus.UNREACHABLE
+
+
+# —— 启动 App ——
+
+
+async def test_launch_app_resolves_activity_then_uses_am_start(tmp_path: Path) -> None:
+    store = _store(tmp_path, "launch_ok")
+    await store.launch_app("com.android.settings")
+
+    calls = _argv_log(tmp_path)
+    assert [
+        item for item in calls if item[3:7] == ["cmd", "package", "resolve-activity", "--brief"]
+    ], "必须先问系统要这个包的 launcher activity"
+    am = [item for item in calls if item[2:4] == ["shell", "am"]]
+    assert am and am[0][-2:] == ["-n", "com.android.settings/.Settings"]
+    # 已经解析出 activity 就不该再退 monkey。
+    assert not [item for item in calls if item[2:4] == ["shell", "monkey"]]
+
+
+async def test_launch_app_falls_back_to_monkey_when_resolution_fails(tmp_path: Path) -> None:
+    store = _store(tmp_path, "launch_monkey")
+    await store.launch_app("com.example.app")
+
+    calls = _argv_log(tmp_path)
+    monkey = [item for item in calls if item[2:4] == ["shell", "monkey"]]
+    assert monkey and monkey[0][5] == "com.example.app"
+    assert not [item for item in calls if item[2:4] == ["shell", "am"]]
+
+
+async def test_launch_app_ignores_resolution_pointing_at_another_package(
+    tmp_path: Path,
+) -> None:
+    """系统把 intent 兜底到别的包时，不能拿那个组件去 am start。"""
+    store = _store(tmp_path, "resolve_wrong_package")
+    await store.launch_app("com.example.app")
+
+    calls = _argv_log(tmp_path)
+    assert not [item for item in calls if item[2:4] == ["shell", "am"]]
+    assert [item for item in calls if item[2:4] == ["shell", "monkey"]]
+
+
+async def test_launch_app_reports_missing_package_although_exit_code_is_zero(
+    tmp_path: Path,
+) -> None:
+    """monkey 在包不存在时退出码可能是 0，只有 stdout 说了实话。"""
+    store = _store(tmp_path, "no_package")
+    with pytest.raises(MobileError) as exc:
+        await store.launch_app("com.example.missing")
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "No activities found" in exc.value.message
+
+
+async def test_launch_app_treats_am_start_error_text_as_failure(tmp_path: Path) -> None:
+    """`am start` 找不到 activity 时退出码是 0，错误只在 stdout——不能只看退出码。"""
+    store = _store(tmp_path, "launch_error")
+    with pytest.raises(MobileError) as exc:
+        await store.launch_app("com.android.settings")
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "does not exist" in exc.value.message
+
+
+async def test_launch_app_treats_permission_denial_as_failure(tmp_path: Path) -> None:
+    store = _store(tmp_path, "launch_denied")
+    with pytest.raises(MobileError) as exc:
+        await store.launch_app("com.android.settings")
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "Permission Denial" in exc.value.message
+
+
+async def test_launch_app_rejects_invalid_package_before_touching_the_device(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path, "launch_ok")
+    with pytest.raises(MobileError) as exc:
+        await store.launch_app("com.android.settings; reboot")
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "不合法" in exc.value.message
+    # 连 devices 都不该跑：参数不合规时不该先碰设备再报错。
+    assert _argv_log(tmp_path) == []
+
+
+async def test_launch_app_waits_repeatedly_but_never_raises_on_no_effect(
+    tmp_path: Path,
+) -> None:
+    """等满上限仍没切过去时 launch_app 不抛：把"没确认"留给验证层回答。"""
+    store = _store(tmp_path, "launch_no_effect", timeout_s=5.0)
+    await store.launch_app("com.android.settings")  # 不抛
+
+    dumps = [
+        item
+        for item in _argv_log(tmp_path)
+        if item[2:5] == ["shell", "dumpsys", "window"]
+    ]
+    # 期间反复问过前台，而不是问一次就下结论。
+    assert len(dumps) >= 3
+

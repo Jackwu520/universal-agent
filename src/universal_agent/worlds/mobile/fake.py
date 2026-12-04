@@ -32,11 +32,20 @@ from universal_agent.worlds.mobile.model import (
     ScreenshotRef,
     SwipeDelivery,
     UiNode,
+    input_text_problem,
+    launch_problem,
 )
 from universal_agent.worlds.mobile.verify import hit_test
 
 _LAUNCHER_FG = ForegroundApp(package="com.fake.launcher", activity=".Home")
 _SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")
+
+# 假设备"装了什么"。启动不在表里的包会失败——这是为了覆盖"包不存在"这条分支，
+# 而不是为了让假设备显得聪明。
+_KNOWN_PACKAGES = {
+    "com.fake.launcher": "home",
+    "com.android.settings": "settings",
+}
 
 _LAUNCHER_NODES = [
     UiNode(
@@ -308,6 +317,36 @@ class FakeMobileStore:
         self.calls.append("home_component")
         self._guard()
         return "com.fake.launcher/.Home"
+
+    async def input_text(self, text: str) -> None:
+        self.calls.append(f"input_text:{text}")
+        self._guard()
+        problem = input_text_problem(text)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+        # 真机上文字进的是**当前有焦点**的输入框；假设备没有焦点概念，
+        # 就用"当前屏上第一个可用的 EditText"代替。找不到就什么都不发生——
+        # 这正好对应真机上"没先点输入框就打字"的结果（文字丢了）。
+        for index, node in enumerate(self.nodes):
+            if node.class_name.endswith("EditText") and node.enabled:
+                self.nodes[index] = node.model_copy(update={"text": node.text + text})
+                return
+
+    async def launch_app(self, package: str, activity: str | None = None) -> None:
+        self.calls.append(f"launch_app:{package}")
+        self._guard()
+        problem = launch_problem(package, activity)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+        screen = _KNOWN_PACKAGES.get(package)
+        if screen is None:
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"设备上没有找到包 {package} 的可启动入口（monkey: No activities found）",
+            )
+        # 启动新 App 等于开一个新的任务栈：之前的返回栈不该继续存在。
+        self._stack.clear()
+        self._apply(screen)
 
     async def swipe(
         self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int

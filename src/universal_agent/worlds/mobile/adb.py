@@ -45,6 +45,8 @@ from universal_agent.worlds.mobile.model import (
     ScreenshotRef,
     SwipeDelivery,
     UiDump,
+    input_text_problem,
+    launch_problem,
 )
 
 # 设备端固定的中转文件。固定路径（而不是随机名）是为了让 argv 完全静态，
@@ -74,6 +76,16 @@ _RESUMED_RE = re.compile(
 _DEVICE_INFO_TTL_S = 60.0
 # 系统按键 → keycode。**没有接受任意 keycode 的参数**：那等于把"输入什么"交给模型。
 _KEYCODES = {"back": "4", "home": "3"}
+# 启动 App 之后最多等多久前台切过去。冷启动（尤其首次启动）在低端机上能到 3~4 秒，
+# 5 秒留一点余量；等满还没切过去就返回，由验证层如实说"无法确认"，
+# 而不是在这里编一个"启动成功"。
+_LAUNCH_WAIT_S = 5.0
+_LAUNCH_POLL_S = 0.3
+# `am start` 找不到 activity 时**退出码仍是 0**，错误只打在 stdout。
+# 这条正则就是为了不让"退出码 0"被当成"起来了"。
+_LAUNCH_ERROR_RE = re.compile(
+    r"Error type \d|does not exist|Permission Denial|SecurityException"
+)
 # 动作后的等待：先给动画一点起步时间，再连续两次看到同一前台才认为稳定。
 # 固定 sleep 在这台机器上要么太短（截图抓在动画中间）要么太长（白等 2 秒）。
 _SETTLE_MIN_S = 0.35
@@ -226,6 +238,26 @@ class AdbMobileStore:
         await self._run(["shell", "input", "keyevent", code])
         await self._settle()
 
+    async def input_text(self, text: str) -> None:
+        """往**当前焦点控件**输入一段 ASCII 文本。
+
+        **不装输入法、不改默认 IME。** 走的是 `input text`，所以只支持 ASCII。
+        中文需要设备端有一个能接收广播的输入法（uiautomator2 那个 MIT 的 APK 提供
+        `ADB_KEYBOARD_INPUT_TEXT`），那是另一档决策，本轮明确不做。
+
+        第 2 段是这一层唯一被允许的"转换"：空格 → `%s`。这是 Android `input text`
+        自己的约定，设备端会把它还原成空格，所以不算改字。除此之外**一个字符都不改**。
+
+        字符域由 `model.input_text_problem` 判定，不合规直接抛，**一个字节都不发**
+        ——在设备上输入一半再报错，比什么都不输入更难收拾。
+        """
+        problem = input_text_problem(text)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+        await self._probe()
+        await self._run(["shell", "input", "text", text.replace(" ", "%s")])
+        await self._settle()
+
     async def swipe(
         self,
         start_x: int,
@@ -287,6 +319,121 @@ class AdbMobileStore:
             return None
         self._home = _parse_component(raw.decode("utf-8", errors="replace"))
         return self._home
+
+    async def launch_app(self, package: str, activity: str | None = None) -> None:
+        """启动一个 App，并**等到前台真的切过去**（或等满上限）。
+
+        两条路径，都是"先问系统"：
+
+        1. `cmd package resolve-activity --brief` 拿到该包的 launcher activity，
+           再 `am start -n pkg/act`；
+        2. 问不到才退 `monkey -p pkg -c ... 1`。
+
+        为什么不直接 `monkey`：`monkey` 在包不存在时输出
+        `No activities found to run`，**退出码却可能是 0**；而 `resolve-activity`
+        在包不存在时返回空行，语义清楚得多。
+
+        **不看退出码，看输出内容**：`am start` 在 activity 不存在时同样返回 0，
+        只在 stdout 打 `Error type 3` / `does not exist`。这与本模块开头
+        "adb 很会撒谎"是同一条原则，也是"不能只凭退出码报告应用已打开"的落点。
+
+        参数已经过 `launch_problem` 校验，全部是"字母/数字/下划线/点/`$`"，
+        拼接后不可能含 shell 元字符。
+        """
+        problem = launch_problem(package, activity)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+
+        await self._probe()
+        component = (
+            f"{package}/{activity}" if activity else await self._resolve_launcher(package)
+        )
+        if component is not None:
+            raw = await self._run(
+                [
+                    "shell",
+                    "am",
+                    "start",
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "-n",
+                    component,
+                ]
+            )
+            text = raw.decode("utf-8", errors="replace")
+            if _LAUNCH_ERROR_RE.search(text):
+                raise MobileError(
+                    ActionStatus.FAILED,
+                    f"启动 {component} 被系统拒绝：{_tail(text)}。"
+                    "包存在但该 activity 不可由外部启动",
+                )
+        else:
+            raw = await self._run(
+                [
+                    "shell",
+                    "monkey",
+                    "-p",
+                    package,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ]
+            )
+            text = raw.decode("utf-8", errors="replace")
+            # 这一句是 `monkey` 表达"没这个包/没有可启动入口"的方式，退出码不可靠。
+            if "No activities found" in text:
+                raise MobileError(
+                    ActionStatus.FAILED,
+                    f"设备上没有找到包 {package} 的可启动入口（monkey: No activities found）。"
+                    "请确认包名正确、应用已安装；包名不是应用名，可用 mobile_observe 的"
+                    "前台字段确认",
+                )
+
+        await self._wait_foreground(package)
+
+    async def _resolve_launcher(self, package: str) -> str | None:
+        """问系统这个包的 launcher 组件；问不到（或答案不是这个包）返回 None。"""
+        try:
+            raw = await self._run(
+                [
+                    "shell",
+                    "cmd",
+                    "package",
+                    "resolve-activity",
+                    "--brief",
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    package,
+                ],
+                limit_s=self._timeout,
+            )
+        except MobileError:
+            return None
+        component = _parse_component(raw.decode("utf-8", errors="replace"))
+        if component is None:
+            return None
+        # 系统可能给出**别的**包（比如把 intent 兜底到桌面），那不是我们要启动的东西。
+        if component.split("/", 1)[0] != package:
+            return None
+        return component
+
+    async def _wait_foreground(self, package: str) -> None:
+        """等前台包名变成 `package`；等满就返回，**不抛**。
+
+        为什么不复用 `_settle()`：那套判据是"连续两次前台相同"。冷启动期间前台
+        一直还是**旧**的那个，两次相同会立刻认为"稳了"，随后抓的快照落在启动画面上，
+        验证层就会把一次成功的启动报成"无法确认"。
+        """
+        deadline = time.monotonic() + _LAUNCH_WAIT_S
+        while time.monotonic() < deadline:
+            current = await self._focused_safely()
+            if current is not None and current.split("/", 1)[0] == package:
+                return
+            await asyncio.sleep(_LAUNCH_POLL_S)
 
     # —— 内部：adb 调用 ——
 

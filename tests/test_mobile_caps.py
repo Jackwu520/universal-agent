@@ -22,9 +22,11 @@ from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinitio
 from universal_agent.worlds.mobile.attachments import AttachmentStore
 from universal_agent.worlds.mobile.caps import (
     KeyArgs,
+    LaunchArgs,
     NoArgs,
     SwipeArgs,
     TapArgs,
+    TextArgs,
     build_mobile_tools,
 )
 from universal_agent.worlds.mobile.fake import FakeMobileStore
@@ -58,6 +60,8 @@ def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
         "mobile_screenshot",
         "mobile_tap",
         "mobile_press_key",
+        "mobile_input_text",
+        "mobile_launch_app",
         "mobile_swipe",
     }
     read_only = {"mobile_device_info", "mobile_observe", "mobile_screenshot"}
@@ -180,7 +184,12 @@ async def test_every_tool_maps_faults_consistently(fault: str) -> None:
         fake.set_offline()
     else:
         fake.set_timeout()
-    outcomes = [await _call(tool) for tool in tools.values()]
+    # 每个工具都要有**合法参数**才能走到 store：参数不合法会在校验层就被拒，
+    # 那样验的是 Pydantic 而不是"设备故障如何映射"。
+    outcomes = [
+        await _invoke(tool, _VALID_ARGS.get(name, NoArgs()))
+        for name, tool in tools.items()
+    ]
     assert all(item.is_error for item in outcomes)
     assert all(item.action is not None and not item.action.ok for item in outcomes)
 
@@ -190,6 +199,16 @@ async def test_every_tool_maps_faults_consistently(fault: str) -> None:
 
 async def _invoke(tool: ToolDefinition, args: object) -> ToolOutcome:
     return await tool.handler(ToolContext(session_id="s_test", turn=0, step=0), args)
+
+
+# 每个写工具的最小合法参数。键缺失的（只读工具）用 NoArgs。
+_VALID_ARGS: dict[str, object] = {
+    "mobile_tap": TapArgs(x=180, y=520),
+    "mobile_press_key": KeyArgs(key="home"),
+    "mobile_input_text": TextArgs(text="hello"),
+    "mobile_launch_app": LaunchArgs(package="com.android.settings"),
+    "mobile_swipe": SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900),
+}
 
 
 async def test_tap_on_settings_icon_opens_settings() -> None:
