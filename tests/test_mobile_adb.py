@@ -142,7 +142,26 @@ if rest[:2] == ["shell", "wm"]:
     raise SystemExit(0)
 
 if rest[:2] == ["shell", "dumpsys"]:
-    out("  mCurrentFocus=Window{1a2b3c u0 com.android.settings/com.android.settings.homepage.SettingsHomepageActivity}\n")
+    is_window = rest[2:3] == ["window"]
+    is_activity = rest[2:4] == ["activity", "activities"]
+    if is_window:
+        if scenario == "window_fail":
+            # 第一信息源自己挂了：必须退到第二源，而不是让整次观察失败。
+            sys.stderr.write("error: closed\n")
+            raise SystemExit(1)
+        if scenario in ("activity_only", "no_foreground"):
+            # 定制 ROM：只打印锁屏/ dream 状态，没有 mCurrentFocus 与 mFocusedApp。
+            out("  mDreamingLockscreen=true\n  mShowingDream=false\n")
+            raise SystemExit(0)
+        out("  mCurrentFocus=Window{1a2b3c u0 com.android.settings/com.android.settings.homepage.SettingsHomepageActivity}\n")
+        raise SystemExit(0)
+    if is_activity:
+        if scenario == "no_foreground":
+            out("  mFocusedActivity: null\n")
+            raise SystemExit(0)
+        out("  mResumedActivity: ActivityRecord{422dee38 u0 com.android.settings/.Settings t14}\n")
+        raise SystemExit(0)
+    out("")
     raise SystemExit(0)
 
 if rest[:2] == ["shell", "uiautomator"]:
@@ -463,3 +482,58 @@ async def test_swipe_maps_disconnect_to_unreachable(tmp_path: Path) -> None:
 
     assert exc.value.status is ActionStatus.UNREACHABLE
     assert "断开" in exc.value.message
+
+
+# —— 前台组件：两个信息源 ——
+#
+# 这四条守的是"两个保险"到底是不是两个：以前两个正则跑在同一份 `dumpsys window`
+# 输出上，ROM 不打印 mCurrentFocus 时它们一起失效。
+
+
+async def test_foreground_prefers_dumpsys_window(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is not None
+    assert snapshot.foreground.activity.endswith("SettingsHomepageActivity")
+    # 第一源成功时**不应该**再去问第二源：多一次 dumpsys 是白花的 1~2 秒。
+    assert not [
+        item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "activity"]
+    ]
+
+
+async def test_foreground_falls_back_to_mresumed_activity(tmp_path: Path) -> None:
+    """第一源没有任何焦点字段时，必须用 `dumpsys activity activities` 补上。"""
+    store = _store(tmp_path, "activity_only")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is not None
+    assert snapshot.foreground.package == "com.android.settings"
+    assert snapshot.foreground.activity == ".Settings"
+    # 两个源都真的被问过，顺序是 window 先、activity 后。
+    asked = [item[4] for item in _argv_log(tmp_path) if item[3:4] == ["dumpsys"]]
+    assert asked == ["window", "activity"]
+
+
+async def test_foreground_is_unknown_when_both_sources_fail(tmp_path: Path) -> None:
+    """两个源都给不出有效组件：如实 None，**不猜一个包名**。"""
+    store = _store(tmp_path, "no_foreground")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is None
+
+
+async def test_foreground_falls_back_when_window_command_errors(tmp_path: Path) -> None:
+    """第一源命令本身失败（连接被关）时也要退到第二源，而不是整次观察报错。"""
+    store = _store(tmp_path, "window_fail")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is not None
+    assert snapshot.foreground.activity == ".Settings"
+
+
+async def test_foreground_ignores_unrecognised_output_format(tmp_path: Path) -> None:
+    """输出格式不认识（既无焦点窗也无 ActivityRecord）时返回 None，不抛、不猜。"""
+    store = _store(tmp_path, "no_foreground")
+    # 这一条同时覆盖"两个源都返回了内容，但内容里没有可解析的组件"。
+    assert await store._foreground() is None

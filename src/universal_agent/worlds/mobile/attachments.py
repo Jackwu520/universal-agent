@@ -11,6 +11,17 @@
 2. **落盘后校验父目录仍然等于目标目录。** 生成规则已经保证了这一点，
    但"生成规则没被后人改坏"不能靠记忆，要靠断言。
 3. **先写临时文件再原子替换。** 中途失败不会留下半张图——半张 PNG 比没有更难查。
+
+## PNG 签名不一定在第 0 个字节
+
+`screencap -p` 在多显示器设备上会在 PNG **前面**打一行警告文本再输出图像
+（adbutils 的 `__trim_png` 存在的唯一理由，见 `adbutils/screenshot.py:120`）。
+所以这里不能用 `data.startswith(PNG)` 判定"这是不是截图"：那会把一张**合法**的
+截图判成失败，而且是"设备端截屏失败"这种最容易误导人的说法。
+
+正确的做法是定位签名、把前缀裁掉，再校验裁剪后的数据。裁剪只丢诊断文本，
+不动 PNG 本身；裁剪之后仍然要求 IHDR 与尺寸合法，所以"伪造成功"的路没有被打开——
+没有签名就直接失败，有签名但结构坏了同样失败。
 """
 
 from __future__ import annotations
@@ -47,6 +58,10 @@ class AttachmentStore:
         return self._root
 
     def save_png(self, data: bytes) -> ScreenshotRef:
+        # 先裁掉 PNG 签名之前的字节：多显示器设备的 `screencap -p` 会先打印
+        # 一行警告。哈希、长度、落盘全部基于**裁剪后**的数据，
+        # 否则 sha256 会把诊断文本也算进去，同一张图在不同设备上哈希不同。
+        data = _trim_to_png(data)
         width, height = _png_size(data)
         if len(data) > self._max_bytes:
             raise MobileError(
@@ -79,12 +94,39 @@ class AttachmentStore:
         )
 
 
+def _trim_to_png(data: bytes) -> bytes:
+    """定位 PNG 签名并返回从签名开始的数据；找不到就明确失败。
+
+    用 `find` 而不是 `startswith`：签名之前可能有 `screencap` 的警告行。
+    裁剪掉的是设备端的诊断文本，不是图像内容——PNG 的完整性由紧随其后的
+    `_png_size`（IHDR + 尺寸）继续把关，所以这一层只负责"找到起点"，
+    **不负责"证明这一定是好图"**。
+    """
+    index = data.find(_PNG_SIGNATURE)
+    if index < 0:
+        if not data:
+            raise MobileError(
+                ActionStatus.FAILED,
+                "screencap 返回了空数据（0 字节），设备端截屏没有产出任何内容",
+            )
+        head = data[:16].hex()
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"screencap 返回的不是 PNG（{len(data)} 字节，前 16 字节：{head}），"
+            "可能设备端截屏失败",
+        )
+    return data[index:]
+
+
 def _png_size(data: bytes) -> tuple[int, int]:
     """从 PNG 头部读出宽高。
 
     只为读两个整数而引入 Pillow 不值得：这两个数在 IHDR 里是固定偏移的大端 uint32，
     而且顺手能验证"这确实是 PNG"——`screencap` 失败时可能返回一段错误文本，
     那种字节流必须在这里被拦住，而不是存成 `.png` 之后再由人发现打不开。
+
+    入参必须是 `_trim_to_png` 的产物。`startswith` 在这里是**内部不变式**的断言，
+    不是对外部数据的判据：外部数据里签名之前有没有垃圾，由 `_trim_to_png` 决定。
     """
     if len(data) < 24 or not data.startswith(_PNG_SIGNATURE):
         head = data[:16].hex()

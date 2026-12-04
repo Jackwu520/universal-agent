@@ -59,6 +59,17 @@ _FOCUS_RE = re.compile(
 _FOCUSED_APP_RE = re.compile(
     r"mFocusedApp=.*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
 )
+# 第二信息源：`dumpsys activity activities` 里的 `mResumedActivity`。
+# 它与 `dumpsys window` 是**另一套子系统、另一组字段**，所以才有互补价值；
+# 在同一份 `dumpsys window` 输出上再写一个正则不算第二个信息源。
+#
+# 典型行（字段顺序与数量在不同版本上并不固定，所以只锚定 ActivityRecord{ 之后
+# 最后一个 `pkg/act`，中间的用户 id、hash 一律用非贪婪跳过）：
+#   mResumedActivity: ActivityRecord{422dee38 u0 com.example/.UI.play.PlayActivity t14}
+_RESUMED_RE = re.compile(
+    r"mResumedActivity:\s*ActivityRecord\{[^}]*?\s"
+    r"(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
+)
 
 _DEVICE_INFO_TTL_S = 60.0
 # 系统按键 → keycode。**没有接受任意 keycode 的参数**：那等于把"输入什么"交给模型。
@@ -418,15 +429,50 @@ class AdbMobileStore:
         return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
 
     async def _foreground(self) -> ForegroundApp | None:
-        raw = await self._run(["shell", "dumpsys", "window"], limit_s=self._dump_timeout)
+        """当前前台组件：两个**互不相干**的信息源，第一个拿不到才问第二个。
+
+        以前两个正则都跑在同一份 `dumpsys window` 输出上——那不是"两个保险"，
+        是同一个信息源查了两遍。定制较深的 ROM 不打印 `mCurrentFocus` 时，
+        两个正则一起失效，而我们只能得到一个"前台未知"。
+
+        第二个源换成 `dumpsys activity activities` 的 `mResumedActivity`：
+        另一个子系统、另一组字段，才有互补价值。
+
+        **两者都拿不到仍然返回 None，不猜。** 编一个包名会让模型指着不存在的
+        App 推理，比"未知"坏得多；锁屏、系统对话框、部分 ROM 的输出都属于这种情况。
+        """
+        app = await self._foreground_from_window()
+        if app is not None:
+            return app
+        return await self._foreground_from_activity()
+
+    async def _foreground_from_window(self) -> ForegroundApp | None:
+        try:
+            raw = await self._run(
+                ["shell", "dumpsys", "window"], limit_s=self._dump_timeout
+            )
+        except MobileError:
+            # 这一源读不到不代表设备不可用（observe() 之前已经 probe 过）。
+            # 静默退到第二源，比让整次观察失败有用。
+            return None
         text = raw.decode("utf-8", errors="replace")
         for pattern in (_FOCUS_RE, _FOCUSED_APP_RE):
             match = pattern.search(text)
             if match is not None:
                 return ForegroundApp(package=match.group("pkg"), activity=match.group("act"))
-        # 拿不到就如实返回 None，不猜。有的 ROM 在这种时刻只打印锁屏信息，
-        # 编一个包名会让模型指着不存在的 App 说话。
         return None
+
+    async def _foreground_from_activity(self) -> ForegroundApp | None:
+        try:
+            raw = await self._run(
+                ["shell", "dumpsys", "activity", "activities"], limit_s=self._dump_timeout
+            )
+        except MobileError:
+            return None
+        match = _RESUMED_RE.search(raw.decode("utf-8", errors="replace"))
+        if match is None:
+            return None
+        return ForegroundApp(package=match.group("pkg"), activity=match.group("act"))
 
     async def _run(
         self,
