@@ -59,6 +59,10 @@ _FOCUSED_APP_RE = re.compile(
 )
 
 _DEVICE_INFO_TTL_S = 60.0
+# `authorizing` / `offline` 等会自己变好的状态，重试几次再下结论。
+# 真机上撞到过：adb server 刚起时第一次 `devices` 报 authorizing，一秒后就是 device。
+_PROBE_ATTEMPTS = 3
+_TRANSIENT_STATES = frozenset({"authorizing", "offline", "connecting", "recovery"})
 
 
 class AdbMobileStore:
@@ -182,16 +186,24 @@ class AdbMobileStore:
 
         只认 `-s <serial>` 命中的那一行。列表里没有它（或它是 offline/unauthorized）
         就是 `UNREACHABLE`——"设备不可达"与"命令写错了"的下一步完全不同。
+
+        **为什么要在几种状态下重试**：这不是理论上的防御，是真机上撞到的。
+        adb server 每次重启（或手机刚插上）后，第一次 `devices` 会短暂返回
+        `authorizing`——密钥交换还没完成。此时立刻报"用户没授权"是错的：
+        用户可能一秒前刚点过允许。所以对这几个**会自己变好**的状态重试几次，
+        仍然不行才如实报错。
         """
-        raw = await self._run(["devices", "-l"], limit_s=self._timeout)
-        rows = _parse_devices(raw)
+        rows = await self._device_rows()
         row = rows.get(self.serial)
-        if row is None and not rows:
-            # adb server 刚被拉起时，第一次 `devices` 可能还没扫完。重试一次，
-            # 但**只在列表为空时**重试：列表里有别的设备而没有我们这台，说明确实不在。
-            await asyncio.sleep(0.3)
-            raw = await self._run(["devices", "-l"], limit_s=self._timeout)
-            rows = _parse_devices(raw)
+        for _ in range(_PROBE_ATTEMPTS - 1):
+            if row == DeviceState.DEVICE.value:
+                return DeviceState.DEVICE
+            # `unauthorized` 不在这个集合里：它不会自己变好，必须人去点弹窗，
+            # 重试只是白白多等两秒。
+            if row is not None and row not in _TRANSIENT_STATES:
+                break
+            await asyncio.sleep(0.4)
+            rows = await self._device_rows()
             row = rows.get(self.serial)
 
         if row is None:
@@ -205,11 +217,16 @@ class AdbMobileStore:
             hint = {
                 DeviceState.UNAUTHORIZED.value: "手机屏幕上有一个「允许 USB 调试吗」的弹窗，需要点允许",
                 DeviceState.OFFLINE.value: "设备处于 offline：常见于线松了、刚重启完、或无线调试断线",
+                "authorizing": "密钥交换还没完成（刚插上或刚点允许），稍等再试",
             }.get(row, "设备当前不可用")
             raise MobileError(
                 ActionStatus.UNREACHABLE, f"设备 {self.serial} 状态为 {row}：{hint}"
             )
         return DeviceState.DEVICE
+
+    async def _device_rows(self) -> dict[str, str]:
+        raw = await self._run(["devices", "-l"], limit_s=self._timeout)
+        return _parse_devices(raw)
 
     async def _text(self, args: list[str]) -> str:
         raw = await self._run(args, limit_s=self._timeout)

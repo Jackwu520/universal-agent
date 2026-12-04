@@ -47,6 +47,10 @@ log.mkdir(parents=True, exist_ok=True)
 serial = argv[1] if len(argv) > 1 and argv[0] == "-s" else ""
 rest = argv[2:] if serial else argv
 
+counter = log.parent / "calls.count"
+count = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
+counter.write_text(str(count + 1), encoding="utf-8")
+
 XML = """<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node index="0" text="" class="android.widget.FrameLayout" package="com.android.settings" bounds="[0,0][720,1600]"><node index="0" text="设置" class="android.widget.TextView" bounds="[60,120][400,190]" /><node index="1" text="WLAN" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" clickable="true" bounds="[760,520][1020,610]" /><node index="2" text="" class="android.widget.FrameLayout" bounds="[0,0][10,10]" /></node></hierarchy>"""
 
 
@@ -86,6 +90,13 @@ if rest[:1] == ["devices"]:
         out("List of devices attached\nOTHER999\tdevice usb:2-1\n")
     elif scenario == "unauthorized":
         out("List of devices attached\n" + serial + "\tunauthorized\n")
+    elif scenario == "authorizing":
+        out("List of devices attached\n" + serial + "\tauthorizing\n")
+    elif scenario == "handshake":
+        # 真机上观测到的竞态：adb server 刚起，第一次 devices 是 authorizing，
+        # 一秒后同一个 serial 就变成 device。
+        state = "authorizing" if count == 0 else "device"
+        out("List of devices attached\n" + serial + "\t" + state + "\n")
     elif scenario == "offline":
         out("List of devices attached\n" + serial + "\toffline\n")
     else:
@@ -302,3 +313,28 @@ async def test_non_png_screencap_output_is_rejected(tmp_path: Path) -> None:
         await store.screenshot()
     assert exc.value.status is ActionStatus.FAILED
     assert "PNG" in exc.value.message
+
+
+async def test_transient_authorizing_is_retried_then_succeeds(tmp_path: Path) -> None:
+    """真机上撞到的竞态：daemon 刚起时第一次 devices 报 authorizing，随后才是 device。
+
+    这种情况立刻报"用户没授权"是错的——用户可能一秒前刚点过允许。
+    """
+    store = _store(tmp_path, "handshake")
+    info = await store.device_info()
+
+    assert info.model == "Pixel 7"
+    devices_calls = [argv for argv in _argv_log(tmp_path) if argv[2] == "devices"]
+    assert len(devices_calls) == 2
+
+
+async def test_persistent_authorizing_retries_are_bounded(tmp_path: Path) -> None:
+    store = _store(tmp_path, "authorizing")
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "允许" in exc.value.message
+    # 有界重试：3 次就停，不会无限等一下去。
+    devices_calls = [argv for argv in _argv_log(tmp_path) if argv[2] == "devices"]
+    assert len(devices_calls) == 3

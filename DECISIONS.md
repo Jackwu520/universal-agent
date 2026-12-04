@@ -924,3 +924,14 @@ Home 的 `observe()` 是同步的，因为 MQTT 推送一直在维护缓存，�
 `worlds/mobile/__init__.py` 原本写着"必须先有附件存储(T-35)与 scripted 动作"。M0 两条都绕过：
 截图只落盘给引用（`attachments.py` 一百多行够用），M0 没有写操作所以 scripted 无从谈起。
 提前设计一个 DSL 只会得到没人用的抽象——等 M1 真卡在"填长表单"再回来做。
+
+### 真机验证补的一条（D-043 续）
+
+`_probe()` 对 `authorizing` / `offline` / `connecting` / `recovery` 做 3 次有界重试，
+`unauthorized` 不重试。理由不是"多加一层保险"，是真机上撞到的：
+
+adb server 重启后（本机每条命令后都会重启）第一次 `devices` 会短暂返回 `authorizing`，
+一秒后同一个 serial 就是 `device`。此时立刻报"用户没授权"是**错误提示**，
+会把排查引向"手机没点允许"，而用户可能一秒前刚点过。
+
+`unauthorized` 不重试：它不会自己变好，必须人去点弹窗，重试只是白等两秒。
