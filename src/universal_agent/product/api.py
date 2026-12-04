@@ -17,9 +17,10 @@ import base64
 import contextlib
 import json
 import mimetypes
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -46,6 +47,8 @@ from universal_agent.runtime.events import (
     EVENT_TURN_START,
 )
 from universal_agent.session.projection import latest_todos
+from universal_agent.tools.types import ActionStatus
+from universal_agent.worlds.home.model import EntityType, HomeError
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -88,6 +91,18 @@ class SendMessage(BaseModel):
     # 每轮显式声明权限档位，而不是读服务端那份全局配置：同一进程里可以一个会话
     # 在只读分析、另一个在全自动重构，互不影响。非法值由 pydantic 拦成 422。
     permission: PermissionMode | None = None
+
+
+# 实体 id 必须形如 `light.living_room_main`：与 MqttHomeStore.topic_for 的要求一致，
+# 校验挡在路由层，坏输入到不了世界层。
+_ENTITY_ID_RE = re.compile(r"^[a-z]+\.[a-z0-9_]+$")
+
+
+class HomeAction(BaseModel):
+    """页面控制请求。动作名与世界层方法一一对应，不在 HTTP 层发明新动作。"""
+
+    action: Literal["turn_on", "turn_off", "set_brightness"]
+    parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 class ApprovalDecision(BaseModel):
@@ -406,6 +421,155 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 "mime": mime,
             }
         return {"kind": "binary", "size": size, "mime": mime}
+
+    # —— Virtual Home API（D-042）——
+    #
+    # 这组路由是 Home World 的**只读窗口 + 人工控制面**，不是第二套事实：
+    # 所有实体数据都来自 `home_store.observe()` 的缓存——与 Agent 的 home_* 工具
+    # 读的是同一个 MqttHomeStore 实例，所以 Agent 控制设备后页面自然同步。
+    # 控制直接调用 store 的既有动作（publish → 等设备回报 → 返回真实状态），
+    # 页面显示的是设备回报，不是命令回显。浏览器从头到尾不接触 MQTT。
+
+    def get_home_store() -> Any:
+        store = state.runtime.home_store if state.runtime else None
+        if store is None:
+            raise HTTPException(
+                status_code=503,
+                detail="home world 未启用（需 UA_HOME_WORLD=mqtt 且 broker 可达）",
+            )
+        return store
+
+    @api.get("/api/home/entities")
+    async def home_entities() -> dict[str, Any]:
+        store = get_home_store()
+        snapshot = store.observe()
+        data = cast(dict[str, Any], snapshot.model_dump(mode="json"))
+        # 最后回报时间：MqttHomeStore 有（D-042 批准的元数据），其他实现如实缺省。
+        updated_at = store.updated_at() if hasattr(store, "updated_at") else {}
+        data["updated_at"] = updated_at
+        return data
+
+    @api.get("/api/home/entities/{entity_id}")
+    async def home_entity(entity_id: str) -> dict[str, Any]:
+        if not _ENTITY_ID_RE.match(entity_id):
+            raise HTTPException(status_code=400, detail=f"非法 entity_id：{entity_id!r}")
+        store = get_home_store()
+        entity = store.observe().find(entity_id)
+        if entity is None:
+            raise HTTPException(status_code=404, detail=f"未知实体 {entity_id}")
+        data = cast(dict[str, Any], entity.model_dump(mode="json"))
+        if hasattr(store, "updated_at"):
+            data["updated_at"] = store.updated_at().get(entity_id)
+        return data
+
+    @api.get("/api/home/status")
+    async def home_status() -> dict[str, Any]:
+        rt = get_runtime()
+        store = rt.home_store
+        if store is None:
+            return {
+                "home_world": {"enabled": False, "kind": state.settings.home_world},
+                "mqtt_connected": None,  # 无法检测就报未知，绝不根据页面可打开来推断
+                "revision": 0,
+                "entities": [],
+            }
+        snapshot = store.observe()
+        counts: dict[str, int] = {}
+        online = 0
+        for entity in snapshot.entities:
+            counts[entity.type.value] = counts.get(entity.type.value, 0) + 1
+            if entity.state.available:
+                online += 1
+        return {
+            "home_world": {"enabled": True, "kind": state.settings.home_world},
+            # 只有 MqttHomeStore 能诚实报告 broker 连接；其他实现报 None（未知）。
+            "mqtt_connected": store.is_connected if hasattr(store, "is_connected") else None,
+            "revision": snapshot.revision,
+            "counts": counts,
+            "online": online,
+            "total": len(snapshot.entities),
+            "entities": [
+                {
+                    "entity_id": e.entity_id,
+                    "type": e.type.value,
+                    "name": e.name,
+                    "available": e.state.available,
+                }
+                for e in snapshot.entities
+            ],
+        }
+
+    @api.post("/api/home/entities/{entity_id}/actions")
+    async def home_action(entity_id: str, payload: HomeAction) -> dict[str, Any]:
+        if not _ENTITY_ID_RE.match(entity_id):
+            raise HTTPException(status_code=400, detail=f"非法 entity_id：{entity_id!r}")
+        store = get_home_store()
+        entity = store.observe().find(entity_id)
+        if entity is None:
+            raise HTTPException(status_code=404, detail=f"未知实体 {entity_id}")
+
+        # 动作白名单按实体类型判定——传感器天生只读，页面不提供伪造输入。
+        if entity.type is not EntityType.LIGHT:
+            raise HTTPException(
+                status_code=405,
+                detail=f"{entity.name}（{entity.type.value}）不接受控制动作",
+            )
+        if payload.action == "set_brightness":
+            level = payload.parameters.get("brightness")
+            # bool 是 int 的子类，必须先排除，否则 true 会变成亮度 1。
+            if not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 100:
+                raise HTTPException(
+                    status_code=422, detail="brightness 必须是 0-100 的整数"
+                )
+
+        try:
+            if payload.action == "turn_on":
+                result = await store.turn_on(entity_id)
+            elif payload.action == "turn_off":
+                result = await store.turn_off(entity_id)
+            else:
+                result = await store.set_brightness(entity_id, payload.parameters["brightness"])
+        except HomeError as exc:
+            # 世界层已经把失败分好类，HTTP 层只做翻译：TIMEOUT 是"结果未知"（504），
+            # UNREACHABLE 是"到不了"（502），FAILED 是"命令本身不被接受"（409）。
+            # 前端拿状态码就能给出正确的下一步提示，不用解析中文消息。
+            code = {
+                ActionStatus.TIMEOUT: 504,
+                ActionStatus.UNREACHABLE: 502,
+                ActionStatus.FAILED: 409,
+            }.get(exc.status, 500)
+            raise HTTPException(status_code=code, detail=f"{exc.status.value}: {exc.message}") from exc
+        return {
+            "action": payload.action,
+            "status": "succeeded",
+            "entity": result.model_dump(mode="json"),
+        }
+
+    @api.get("/api/home/stream")
+    async def home_stream(request: Request) -> StreamingResponse:
+        """SSE：revision 变化才推全量快照。数据源是内存缓存，轮询零网络开销。"""
+
+        async def generator() -> AsyncIterator[bytes]:
+            store = get_home_store()
+            last_revision: int | None = None
+            while True:
+                if await request.is_disconnected():
+                    break
+                snapshot = store.observe()
+                if snapshot.revision != last_revision:
+                    last_revision = snapshot.revision
+                    data = snapshot.model_dump(mode="json")
+                    if hasattr(store, "updated_at"):
+                        data["updated_at"] = store.updated_at()
+                    frame = json.dumps(
+                        {"type": "snapshot", "data": data}, ensure_ascii=False
+                    )
+                    yield f"data: {frame}\n\n".encode()
+                else:
+                    yield b": keepalive\n\n"
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(generator(), media_type="text/event-stream")
 
     _mount_ui(api, state.settings.ui_dir)
 

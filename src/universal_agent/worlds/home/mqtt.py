@@ -64,6 +64,9 @@ class _Slot:
     # 收到该实体 state 的次数。用它判断"设备回话了没有"，而不是判断"值变了没有"——
     # 设备卡住时会回报一份**内容不变**的状态，那正是我们要识别的 mismatch。
     seq: int
+    # 最后一次收到该实体 state 的墙钟时间。只服务于**观测**（UI 的"数据更新时间"），
+    # 不参与任何动作语义；动作判定依然只看 seq。
+    at: float = 0.0
 
 
 def topic_for(prefix: str, entity_id: str, suffix: str) -> str:
@@ -175,10 +178,27 @@ class MqttHomeStore:
         with self._cond:
             previous = self._cache.get(entity.entity_id)
             self._cache[entity.entity_id] = _Slot(
-                entity=entity, seq=(previous.seq + 1 if previous else 1)
+                entity=entity,
+                seq=(previous.seq + 1 if previous else 1),
+                at=time.time(),
             )
             self._revision += 1
             self._cond.notify_all()
+
+    # —— 观测元数据（只读，不触碰动作语义；Web API 用，D-042 批准） ——
+
+    @property
+    def is_connected(self) -> bool:
+        """broker 当前是否处于已连接状态。连接断开时页面必须能和"设备离线"区分开。"""
+        return self._started and self._client.is_connected()
+
+    def updated_at(self) -> dict[str, float]:
+        """entity_id → 最后一次收到 state 的墙钟时间（Unix 秒）。
+
+        返回的是快照副本；调用方拿到后缓存怎么用都影响不了内部状态。
+        """
+        with self._lock:
+            return {entity_id: slot.at for entity_id, slot in self._cache.items()}
 
     # —— HomeStore ——
 

@@ -843,3 +843,40 @@ I2C 读失败或 CRC 不符 → 发布 `available=false`，**不沿用旧值、�
 A–H 全部实跑： warmer/wetter 改的是**部件状态**，MQTT 帧随之从 22.5/45 变成 23.5/50；
 Agent 的回答来自 `home_observe` 的 `observed`。若哪天把部件换成真机，
 测试断言不需要改——这正是"Agent 不知道设备是什么"的验证方式。
+
+## D-042 Virtual Home 控制台：页面与 Agent 读同一份缓存
+
+目标不是"再做一套智能家居 UI"，而是给已有的 Universal Agent 装一个**可视化管理界面**。
+所以第一原则：**不重新实现 Home World**。页面读的是 `Runtime.home_store` 那个
+`MqttHomeStore` 实例的缓存 —— 与 Agent 的 `home_*` 工具同一个对象。
+
+### 为什么后端只加观测元数据
+
+页面要显示"数据更新时间"和"broker 是否连着"，而 store 原本只有 `seq`（回报次数）。
+于是加了 `_Slot.at`（最后回报墙钟时间）、`MqttHomeStore.is_connected`、
+`updated_at()` —— 三个都**只读、只服务观测**，不参与任何动作语义（动作判定仍只看 `seq`）。
+这是本项目里少见的"允许动世界层"，所以单独立项并请用户确认（D1/D2）。
+
+### 控制请求为什么直接调 store
+
+`store.turn_on / turn_off / set_brightness` 已经实现了
+"publish → 等设备回报 → 返回真实状态"，失败时抛带分类的 `HomeError`。
+网页控制再包一层 capability 只会重复这套语义。HTTP 层只做两件事：把 `HomeError.status`
+翻译成状态码（TIMEOUT→504、UNREACHABLE→502、FAILED→409），以及按实体类型做白名单。
+**页面显示的永远是设备回报，不是命令回显。**
+
+### 实时用 SSE + revision，不新增订阅机制
+
+`HomeSnapshot.revision` 每次状态变更 +1，天然就是"有新数据"的信号。
+后端 SSE 每 500ms 读一次内存缓存，revision 变了才推全量快照：
+不碰 store、不加回调钩子，多个标签页各开一条连接即可。
+前端断线自动退化为 2s 轮询，并把"轮询"状态显示出来，不假装实时。
+
+### 不做的事
+
+- 不做历史数据存储：后端没有历史，页面就只画"本次打开以来"的采样并写明来源；
+- 不做网页鉴权：安全模型仍是"仅本机"（uvicorn 只绑 127.0.0.1），不假装有鉴权；
+- 不把网页控制塞进 Agent 的 `PermissionMode` 审批流——那是给 LLM 的，
+  页面控制定位为"人按墙上的开关"这一人工操作；
+- 不给固件加 LWT：那会改变 ESP32 固件与 Topic 语义，超出本次范围，
+  因此"设备进程被杀"这种情况页面只能显示最后一次已知状态（已在报告中标为限制）。

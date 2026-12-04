@@ -7,6 +7,7 @@ import { Panel } from './components/Panel'
 import { Sidebar } from './components/Sidebar'
 import { TodoBar } from './components/TodoBar'
 import { ToolCard } from './components/ToolCard'
+import { HomeApp } from './home/HomeApp'
 import { api, streamTurn } from './lib/api'
 import { chatReducer, emptyChat } from './lib/chat'
 import { todosFromFrame } from './lib/todo'
@@ -21,6 +22,12 @@ import type {
 } from './lib/types'
 
 type Theme = 'light' | 'dark'
+type View = 'chat' | 'home'
+
+function readView(): View {
+  // ?view=home 让"打开就是控制台"有一个不依赖 JS 的入口；刷新后停在原视图。
+  return new URLSearchParams(window.location.search).get('view') === 'home' ? 'home' : 'chat'
+}
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionMeta[]>([])
@@ -36,6 +43,15 @@ export default function App() {
   )
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [permission, setPermission] = useState<PermissionMode>(readPermission)
+  const [view, setView] = useState<View>(readView)
+
+  const switchView = useCallback((next: View) => {
+    setView(next)
+    const url = new URL(window.location.href)
+    if (next === 'home') url.searchParams.set('view', 'home')
+    else url.searchParams.delete('view')
+    window.history.replaceState({}, '', url)
+  }, [])
 
   const abortRef = useRef<AbortController | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
@@ -271,20 +287,22 @@ export default function App() {
 
   return (
     <div className={`app${panelOpen ? ' with-panel' : ''}`}>
-      <Sidebar
-        sessions={sessions}
-        currentId={currentId}
-        onSelect={openSession}
-        onCreate={createSession}
-        onRename={rename}
-        onDelete={remove}
-      />
+      {view === 'chat' && (
+        <Sidebar
+          sessions={sessions}
+          currentId={currentId}
+          onSelect={openSession}
+          onCreate={createSession}
+          onRename={rename}
+          onDelete={remove}
+        />
+      )}
 
       <main className="main">
         <header className="topbar">
-          <span className="topbar__title">{title}</span>
+          <span className="topbar__title">{view === 'home' ? 'Virtual Home' : title}</span>
           <span className="topbar__spacer" />
-          {metrics && (
+          {view === 'chat' && metrics && (
             <div className="stats">
               <span>
                 <b>{metrics.steps}</b> 步
@@ -297,6 +315,14 @@ export default function App() {
               </span>
             </div>
           )}
+          <button
+            className="btn btn--ghost"
+            onClick={() => switchView(view === 'home' ? 'chat' : 'home')}
+            type="button"
+            title={view === 'home' ? '回到对话' : '打开 Virtual Home 控制台'}
+          >
+            {view === 'home' ? '💬' : '🏠'}
+          </button>
           <button
             className="btn btn--ghost"
             onClick={() => setPanelOpen((prev) => !prev)}
@@ -315,44 +341,50 @@ export default function App() {
           </button>
         </header>
 
-        {error && (
-          <div className="err" onClick={() => setError(null)} role="alert">
-            {error}
-          </div>
-        )}
-
-        <TodoBar todos={todos} />
-
-        <div className="chat" ref={chatRef} onScroll={onScroll}>
-          <div className="chat__inner">
-            {chat.items.length === 0 ? (
-              <div className="empty">
-                <h2>{currentId ? '这个会话还没有消息' : '选一个会话开始'}</h2>
-                <p className="small">
-                  {currentId
-                    ? '在下方输入任务，例如「列出 src 目录并统计 Python 文件数」'
-                    : '左侧可以新建会话；会话会落盘到 .ua/sessions，重启后仍可继续。'}
-                </p>
+        {view === 'home' ? (
+          <HomeApp />
+        ) : (
+          <>
+            {error && (
+              <div className="err" onClick={() => setError(null)} role="alert">
+                {error}
               </div>
-            ) : (
-              chat.items.map((item) => {
-                if (item.kind === 'user') return <UserMessage key={item.key} item={item} />
-                if (item.kind === 'tool') return <ToolCard key={item.key} item={item} />
-                if (item.kind === 'note') return <NoteMessage key={item.key} item={item} />
-                return <AssistantMessage key={item.key} item={item} />
-              })
             )}
-          </div>
-        </div>
 
-        <Composer
-          streaming={streaming}
-          disabled={!currentId}
-          permission={permission}
-          onPermissionChange={setPermission}
-          onSend={send}
-          onStop={stop}
-        />
+            <TodoBar todos={todos} />
+
+            <div className="chat" ref={chatRef} onScroll={onScroll}>
+              <div className="chat__inner">
+                {chat.items.length === 0 ? (
+                  <div className="empty">
+                    <h2>{currentId ? '这个会话还没有消息' : '选一个会话开始'}</h2>
+                    <p className="small">
+                      {currentId
+                        ? '在下方输入任务，例如「列出 src 目录并统计 Python 文件数」'
+                        : '左侧可以新建会话；会话会落盘到 .ua/sessions，重启后仍可继续。'}
+                    </p>
+                  </div>
+                ) : (
+                  chat.items.map((item) => {
+                    if (item.kind === 'user') return <UserMessage key={item.key} item={item} />
+                    if (item.kind === 'tool') return <ToolCard key={item.key} item={item} />
+                    if (item.kind === 'note') return <NoteMessage key={item.key} item={item} />
+                    return <AssistantMessage key={item.key} item={item} />
+                  })
+                )}
+              </div>
+            </div>
+
+            <Composer
+              streaming={streaming}
+              disabled={!currentId}
+              permission={permission}
+              onPermissionChange={setPermission}
+              onSend={send}
+              onStop={stop}
+            />
+          </>
+        )}
       </main>
 
       {panelOpen && <Panel onClose={() => setPanelOpen(false)} />}

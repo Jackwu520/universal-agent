@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **Virtual Home 可视化管理页面**（`frontend/src/home/` + `product/api.py` 的 `/api/home/*`）：
+  Dashboard / 设备列表 / 设备详情 / 环境监控 / 系统状态五个区块，深色主题复用既有 CSS 变量；
+  控制走后端并复用 Home World 既有动作语义（TIMEOUT→504 / UNREACHABLE→502 / FAILED→409），
+  实时状态用 SSE（revision 变化才推）并以 2s 轮询兜底；浏览器不接触 MQTT（D-042）。
 - **SHT31 虚拟温湿度传感器**（`iot/wokwi/esp32_light/src/main.cpp`）：C3 固件经 I2C 读
   esp-emu 的 SHT31 部件（0x44，0x2400，CRC-8），按数据手册换算温湿度，发布独立 Entity
   `sensor.living_room_environment`，每 5 秒上报一次 retained 状态；读失败如实报 `available=false`。
