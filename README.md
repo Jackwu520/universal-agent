@@ -94,6 +94,29 @@ cd .. && .venv/Scripts/python -m uvicorn universal_agent.product.api:create_app 
 </tr>
 </table>
 
+## 拆卸：把某个 World 整个摘掉
+
+World 是**可选装配件**，不是全局单例。装配点只有 `Runtime.create()` 里那十几行 if，
+每个 store 的生命周期都挂在 Runtime 上（`close()` 时一起关）。所以"摘掉"不是靠开关屏蔽，
+是**根本不会被创建**：
+
+| 配置 | 效果 |
+|---|---|
+| `UA_HOME_WORLD=off` | 不建 store、不注册 `home_*` 工具（实测工具数 18 → 11）、`/api/home/*` 返回 503 并说明原因、页面上的 🏠 入口不出现 |
+| `UA_HOME_WORLD=mock` | 内存里的假设备（**默认值**）。用来跑测试，没有真实链路 |
+| `UA_HOME_WORLD=mqtt` | 真实 MQTT 设备（本机 broker 或 esp-emu） |
+| `UA_HOME_WORLD=ha` | Home Assistant |
+
+注意两点：
+
+1. **默认是 `mock` 而不是 `off`。** 要让 Agent 真正回归"通用智能体"（只有 shell / 文件 / 记忆
+   这些工具），必须显式写 `UA_HOME_WORLD=off`。
+2. 摘掉 world 之后，`/healthz`、`/sessions`、`/tools` 等接口照常工作——API 不会因为缺少
+   某个 world 而不可用，Agent 会话能力完全不受影响。
+
+`worlds/mobile/` 目前是空目录（没有注册任何工具或 store），所以谈不上拆卸；将来接进来
+也是同样一条 `if settings.mobile_world == ...` 的并列分支，关掉就是 `None`。
+
 ## 已经能被验证的行为
 
 | 能力 | 怎么证明 |

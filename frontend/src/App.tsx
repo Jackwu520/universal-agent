@@ -44,6 +44,24 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [permission, setPermission] = useState<PermissionMode>(readPermission)
   const [view, setView] = useState<View>(readView)
+  // 这个进程装配了 home world 吗？没装就整个入口都不出现——
+  // "拆卸式"要连 UI 一起拆，不能只让按钮点进去看一个 503。
+  const [worldEnabled, setWorldEnabled] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/home/status')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { home_world?: { enabled?: boolean } } | null) => {
+        if (!cancelled) setWorldEnabled(Boolean(data?.home_world?.enabled))
+      })
+      .catch(() => {
+        if (!cancelled) setWorldEnabled(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const switchView = useCallback((next: View) => {
     setView(next)
@@ -315,14 +333,16 @@ export default function App() {
               </span>
             </div>
           )}
-          <button
-            className="btn btn--ghost"
-            onClick={() => switchView(view === 'home' ? 'chat' : 'home')}
-            type="button"
-            title={view === 'home' ? '回到对话' : '打开 Virtual Home 控制台'}
-          >
-            {view === 'home' ? '💬' : '🏠'}
-          </button>
+          {(worldEnabled === true || view === 'home') && (
+            <button
+              className="btn btn--ghost"
+              onClick={() => switchView(view === 'home' ? 'chat' : 'home')}
+              type="button"
+              title={view === 'home' ? '回到对话' : '打开 Virtual Home 控制台'}
+            >
+              {view === 'home' ? '💬' : '🏠'}
+            </button>
+          )}
           {view === 'chat' && (
             <button
               className="btn btn--ghost"
