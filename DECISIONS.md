@@ -812,3 +812,34 @@ B 的诱因是"接第三个品牌"，那时改的成本一样低，而且届时�
 `listener 1883 0.0.0.0` 与密码文件，烧固件时用 `-DMQTT_HOST="<局域网IP>"` 覆盖宏。
 逻辑代码一行不改。真机的价值不是"更快"，是**时序真实**：真实 WiFi 重连、真实丢包、
 真实掉电重启，比模拟器更容易暴露 `seq`/`timeout` 判定上的问题。
+
+## D-041 传感器接入：让虚拟硬件说话，契约只加一个字段
+
+目标不是"让 Agent 能回答温度数字"，而是验证它能读取**虚拟物理世界**的状态。所以第一条铁律：
+读数必须来自模拟器里的 SHT31 部件（I2C 0x44、数据手册换算、CRC-8），不能由固件
+`random()` 生成再包装成"传感器数据"。那样只能证明 Agent 会念数字，证明不了感知链路。
+
+### 为什么选 SHT31
+
+esp-emu 的 `examples/parts/sht31` 是官方 Rust 部件，完整实现了单次测量命令、状态寄存器、
+软复位与 CRC-8；内部 `temp_c/humidity` 只能通过 `warmer/cooler/wetter/drier` 或
+`set:temperature=` 改变。DHT22 次之（时序敏感），TMP123 / NTC 没有湿度。
+
+### 契约最小扩展
+
+`EntityState` 只加一个可选字段 `humidity`，`caps._format_state` 加一行输出。
+没有新事件、新工具、新 Capability、新 ActionResult 字段：`home_observe` 本来就是读状态的入口，
+传感器不该因为"是设备"就多一个专用工具。温湿度同属一次 I2C 测量，拆成两个 Entity
+会让同一次采样的时间对应关系丢失，所以放在一个 Entity 里。
+
+### 不可用时必须说实话
+
+I2C 读失败或 CRC 不符 → 发布 `available=false`，**不沿用旧值、不填随机数**。
+负向测试用"不加载 sht31.wasm"的页面变体（直接 `worker.terminate()` 不会让 cosim pump
+停止应答，那条路径测不到真实失败）。
+
+### 测试的含义
+
+A–H 全部实跑： warmer/wetter 改的是**部件状态**，MQTT 帧随之从 22.5/45 变成 23.5/50；
+Agent 的回答来自 `home_observe` 的 `observed`。若哪天把部件换成真机，
+测试断言不需要改——这正是"Agent 不知道设备是什么"的验证方式。

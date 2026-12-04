@@ -1,4 +1,4 @@
-// ESP32 虚拟客厅灯：Wokwi 模拟器里的"真设备"。
+// ESP32 虚拟客厅灯 + SHT31 温湿度传感器：esp-emu / 真机上的"真设备"。
 //
 // 它与 `iot/python/esp32_light.py`、以及仓库里已有的 `scripts/virtual_home.py`
 // 说**同一套 MQTT 语言**（见 iot/README.md 的契约表）。Agent 侧完全不知道
@@ -7,6 +7,11 @@
 // 契约：
 //   订阅 home/light/living_room_main/set    {"power":"on"} / {"power":"off"} / {"brightness":50}
 //   发布 home/light/living_room_main/state  **完整 Entity**，retained，qos1
+//
+// 传感器（独立 Entity，只有 state，没有 set）：
+//   发布 home/sensor/living_room_environment/state  完整 Entity，retained
+//   数据来源：I2C 0x44 上的 SHT31 虚拟部件（SCL=GPIO6, SDA=GPIO5），
+//   按 Sensirion 数据手册换算并校验 CRC-8；**不是代码生成的随机数**。
 //
 // 三条必须遵守的细节（否则上层会判错）：
 //   1. 收到命令后**一定发 state**，哪怕状态没变。MqttHomeStore 靠"收到次数"判设备回话，
@@ -25,6 +30,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <PubSubClient.h>
+#include <Wire.h>
 
 namespace {
 
@@ -41,6 +47,13 @@ constexpr char ENTITY_ID[] = "light.living_room_main";
 constexpr char TOPIC_SET[] = "home/light/living_room_main/set";
 constexpr char TOPIC_STATE[] = "home/light/living_room_main/state";
 
+constexpr char SENSOR_ENTITY_ID[] = "sensor.living_room_environment";
+constexpr char TOPIC_SENSOR_STATE[] = "home/sensor/living_room_environment/state";
+constexpr uint8_t SHT31_ADDR = 0x44;
+constexpr uint8_t SHT31_SDA = 5;
+constexpr uint8_t SHT31_SCL = 6;
+constexpr unsigned long SENSOR_PERIOD_MS = 5000;
+
 constexpr uint8_t LED_PIN = 2;   // DevKitC 上带板载 LED 的脚，接外部 LED 也方便
 constexpr int PWM_CHANNEL = 0;
 constexpr int PWM_FREQ = 5000;
@@ -55,6 +68,14 @@ DeviceState g_state;
 WiFiClient g_net;
 PubSubClient g_mqtt(g_net);
 unsigned long g_last_attempt = 0;
+unsigned long g_last_sensor = 0;
+
+struct SensorReading {
+  bool available = false;
+  float temperature = 0.0f;
+  float humidity = 0.0f;
+};
+SensorReading g_sensor;
 
 // —— 硬件 ——
 
@@ -93,6 +114,84 @@ void publishState() {
       ENTITY_ID, g_state.power ? "on" : "off", g_state.brightness);
   // retained=true：新订阅者（刚启动的 Agent）一上来就能看到当前状态。
   g_mqtt.publish(TOPIC_STATE, payload, true);
+}
+
+
+// —— SHT31（I2C）——
+//
+// 部件回答 0x44，支持 0x2400 单次测量，返回 温度/湿度 两个 16bit word + CRC8。
+// 读数完全来自 I2C 总线；读不到就如实报 available=false，不沿用旧值、不编数字。
+
+uint8_t sht31Crc8(const uint8_t *data, size_t len) {
+  uint8_t crc = 0xFF;  // 数据手册 §4.12：poly 0x31, init 0xFF, no final XOR
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; bit++) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+bool readSht31(float &temperature, float &humidity) {
+  Wire.beginTransmission(SHT31_ADDR);
+  Wire.write(0x24);  // single shot, high repeatability, no clock stretching
+  Wire.write(0x00);
+  if (Wire.endTransmission() != 0) {
+    return false;
+  }
+  delay(20);  // 真机最长 15ms；部件立即返回，等待不影响正确性
+  if (Wire.requestFrom((int)SHT31_ADDR, 6) != 6) {
+    return false;
+  }
+
+  uint8_t bytes[6];
+  for (int i = 0; i < 6; i++) {
+    bytes[i] = (uint8_t)Wire.read();
+  }
+  if (sht31Crc8(bytes, 2) != bytes[2] || sht31Crc8(bytes + 3, 2) != bytes[5]) {
+    return false;  // CRC 不对就宁可报不可用
+  }
+
+  const uint16_t raw_t = (uint16_t)((bytes[0] << 8) | bytes[1]);
+  const uint16_t raw_h = (uint16_t)((bytes[3] << 8) | bytes[4]);
+  temperature = -45.0f + 175.0f * (float)raw_t / 65535.0f;
+  humidity = 100.0f * (float)raw_h / 65535.0f;
+  return true;
+}
+
+void publishSensorState() {
+  char payload[384];
+  if (g_sensor.available) {
+    snprintf(
+        payload, sizeof(payload),
+        "{\"entity_id\":\"%s\",\"type\":\"sensor\",\"name\":\"客厅温湿度传感器\","
+        "\"metadata\":{\"room\":\"living_room\",\"source\":\"esp32c3\"},"
+        "\"state\":{\"temperature\":%.2f,\"humidity\":%.2f,\"available\":true}}",
+        SENSOR_ENTITY_ID, g_sensor.temperature, g_sensor.humidity);
+  } else {
+    snprintf(
+        payload, sizeof(payload),
+        "{\"entity_id\":\"%s\",\"type\":\"sensor\",\"name\":\"客厅温湿度传感器\","
+        "\"metadata\":{\"room\":\"living_room\",\"source\":\"esp32c3\"},"
+        "\"state\":{\"available\":false}}",
+        SENSOR_ENTITY_ID);
+  }
+  g_mqtt.publish(TOPIC_SENSOR_STATE, payload, true);
+}
+
+void sampleSensor() {
+  float temperature = 0.0f;
+  float humidity = 0.0f;
+  g_sensor.available = readSht31(temperature, humidity);
+  if (g_sensor.available) {
+    g_sensor.temperature = temperature;
+    g_sensor.humidity = humidity;
+    Serial.printf("SENSOR: t=%.2f rh=%.2f\n", temperature, humidity);
+  } else {
+    Serial.println("[sht31] read failed, publishing available=false");
+  }
+  publishSensorState();
 }
 
 // —— 命令解析 ——
@@ -184,6 +283,7 @@ void connectMqtt() {
     Serial.printf("[esp32-light] mqtt ok %s:%u\n", MQTT_HOST, MQTT_PORT);
     g_mqtt.subscribe(TOPIC_SET, 1);
     publishState();  // 立刻给一帧当前状态，别让 Agent 看到空世界
+    sampleSensor();  // 传感器首帧；Agent 一启动就能看到温湿度
   } else {
     Serial.printf("[esp32-light] mqtt failed rc=%d\n", g_mqtt.state());
   }
@@ -195,6 +295,7 @@ void setup() {
   Serial.begin(115200);
   pwmSetup();
   applyOutput();
+  Wire.begin(SHT31_SDA, SHT31_SCL);  // SHT31 虚拟部件：SCL=GPIO6, SDA=GPIO5
   connectWifi();
 }
 
@@ -207,5 +308,9 @@ void loop() {
     }
   } else {
     g_mqtt.loop();
+    if (millis() - g_last_sensor >= SENSOR_PERIOD_MS) {
+      g_last_sensor = millis();
+      sampleSensor();  // 周期上报；不占用 set 的 seq 判定
+    }
   }
 }

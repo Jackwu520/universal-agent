@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### Added
+- **SHT31 虚拟温湿度传感器**（`iot/wokwi/esp32_light/src/main.cpp`）：C3 固件经 I2C 读
+  esp-emu 的 SHT31 部件（0x44，0x2400，CRC-8），按数据手册换算温湿度，发布独立 Entity
+  `sensor.living_room_environment`，每 5 秒上报一次 retained 状态；读失败如实报 `available=false`。
+  `EntityState` 只加一个可选 `humidity` 字段，Agent Core / HomeStore / Topic 契约未动（D-041）。
 - **ESP32 灯设备**（`iot/`）：一个 ESP32 + LED 的 Wokwi 项目（`diagram.json` /
   `wokwi.toml` / `platformio.ini` / `src/main.cpp`，GPIO2 → 220Ω → LED，PWM 调光），
   外加一份**与固件逐字同契约**的 Python 等价设备（`iot/python/esp32_light.py`）。

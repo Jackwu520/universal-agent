@@ -108,6 +108,8 @@ def _format_state(state: EntityState) -> str:
         parts.append(f"locked={'true' if state.locked else 'false'}")
     if state.temperature is not None:
         parts.append(f"temperature={state.temperature}")
+    if state.humidity is not None:
+        parts.append(f"humidity={state.humidity}")
     return " ".join(parts) or "（无状态字段）"
 
 

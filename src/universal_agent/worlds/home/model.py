@@ -44,6 +44,10 @@ class EntityState(BaseModel):
     brightness: int | None = Field(default=None, ge=0, le=100)
     locked: bool | None = None
     temperature: float | None = None
+    # 相对湿度（%RH）。传感器实体用；非传感器设备为 None。
+    # 加它是为 ESP32-C3 的 SHT31 虚拟部件——温湿度本来就是一次 I2C 测量的两个值，
+    # 拆成两个实体会让"同一次采样"在时间上失去对应关系。
+    humidity: float | None = None
     # 设备是否可达。默认 True，所以内存实现与 MQTT 实现不需要任何改动。
     # 加这个字段的理由很具体：真实世界（HA 的 `unavailable`、MQTT 的 LWT）会把
     # "设备失联"表达成一种状态，而它与"设备关闭"在语义上完全相反——

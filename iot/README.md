@@ -131,6 +131,14 @@ Private IoT Gateway（`wokwigw`，并在 `wokwi.toml` 里加 `[net] gateway = "w
 固件能编译、契约与 Python 等价设备逐字一致、Agent 侧闭环跑通。
 真机到货后按上面"真机路径"走一遍，才能把最后一行改成"已做"。
 
+## 温湿度传感器（SHT31）
+
+C3 固件还挂了一个 SHT31 虚拟部件：I2C 0x44，SCL=GPIO6 / SDA=GPIO5，地址与接线由
+`esp-emu` 的部件配置给出。读数来自部件（不是固件随机数），5 秒周期上报到
+`home/sensor/living_room_environment/state`。通过自定义页面
+`.ua/sensor_net_demo.html`（基于官方 `sensor-demo.html`，加了 relay 与 WiFi 配置）
+上的 Warmer / Wetter 按钮改变虚拟环境，Agent 下一次 `home_observe` 就能读到新值。
+
 ## 已知的 QoS 差异
 
 `PubSubClient.publish()` 只支持 **QoS 0**（没有 qos 入参），而 Python 等价设备发的是 QoS 1。
