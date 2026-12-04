@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
-import type { ConnectionState } from '../lib/homeApi'
 import { homeApi, subscribeHome } from '../lib/homeApi'
-import type { HomeSnapshot } from '../lib/homeTypes'
+import type { ConnectionState } from '../lib/homeApi'
+import type { HomeSnapshot, HomeStatus } from '../lib/homeTypes'
 import { Dashboard } from './Dashboard'
 import { DeviceDetail } from './DeviceDetail'
 import { DeviceList } from './DeviceList'
 import { EnvironmentPanel } from './EnvironmentPanel'
 import { SystemStatus } from './SystemStatus'
+import { useSamples } from './useSamples'
 
 export type HomeTab = 'dashboard' | 'devices' | 'environment' | 'system'
 
@@ -29,16 +30,13 @@ const TABS: Array<{ key: HomeTab; label: string }> = [
 export function HomeApp() {
   const [tab, setTab] = useState<HomeTab>('dashboard')
   const [snapshot, setSnapshot] = useState<HomeSnapshot | null>(null)
+  const [status, setStatus] = useState<HomeStatus | null>(null)
+  const [statusError, setStatusError] = useState<string | null>(null)
   const [connection, setConnection] = useState<ConnectionState>('polling')
   const [fatal, setFatal] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
-  const [refreshTick, setRefreshTick] = useState(0)
-
-  const pollRef = useRef<number | null>(null)
-  const lastRevision = useRef<number>(-1)
 
   const applySnapshot = useCallback((next: HomeSnapshot) => {
-    lastRevision.current = next.revision
     setSnapshot(next)
     setFatal(null)
   }, [])
@@ -61,14 +59,15 @@ export function HomeApp() {
 
   // SSE 主通道；断开时启动轮询兜底，恢复时停掉。
   useEffect(() => {
+    let pollId: number | null = null
     const stop = subscribeHome(applySnapshot, (state) => {
       setConnection(state)
-      if (state === 'live' && pollRef.current !== null) {
-        window.clearInterval(pollRef.current)
-        pollRef.current = null
+      if (state === 'live' && pollId !== null) {
+        window.clearInterval(pollId)
+        pollId = null
       }
-      if (state === 'polling' && pollRef.current === null) {
-        pollRef.current = window.setInterval(() => {
+      if (state === 'polling' && pollId === null) {
+        pollId = window.setInterval(() => {
           homeApi
             .entities()
             .then(applySnapshot)
@@ -78,14 +77,33 @@ export function HomeApp() {
     })
     return () => {
       stop()
-      if (pollRef.current !== null) window.clearInterval(pollRef.current)
-      pollRef.current = null
+      if (pollId !== null) window.clearInterval(pollId)
     }
   }, [applySnapshot])
 
-  // "未知"与"离线"要能区分：快照停止更新但通道还在，也可能是设备静默。
-  // 用 refreshTick 让系统页可以手动刷新 status。
-  const refreshStatus = useCallback(() => setRefreshTick((t) => t + 1), [])
+  // 系统状态由这里统一探测：Dashboard 与系统页共用一份，不各拉各的。
+  const probeStatus = useCallback(() => {
+    homeApi
+      .status()
+      .then((data) => {
+        setStatus(data)
+        setStatusError(null)
+      })
+      .catch((err: unknown) => {
+        setStatus(null)
+        setStatusError(err instanceof Error ? err.message : String(err))
+      })
+  }, [])
+
+  useEffect(() => {
+    probeStatus()
+    const timer = window.setInterval(probeStatus, 5000)
+    return () => window.clearInterval(timer)
+  }, [probeStatus])
+
+  // 采样累积放在容器里：概览页与环境页画的是同一条曲线，不能各记一份。
+  // 必须在 early return 之前调用——hook 的调用顺序不能随渲染分支变化。
+  const samples = useSamples(snapshot)
 
   if (snapshot === null) {
     return (
@@ -143,10 +161,21 @@ export function HomeApp() {
       )}
 
       <div className="home__body">
-        {tab === 'dashboard' && <Dashboard snapshot={snapshot} onOpenDevice={setSelected} />}
+        {tab === 'dashboard' && (
+          <Dashboard
+            snapshot={snapshot}
+            status={status}
+            statusError={statusError}
+            samples={samples}
+            onOpenDevice={setSelected}
+            onOpenSystem={() => setTab('system')}
+          />
+        )}
         {tab === 'devices' && <DeviceList snapshot={snapshot} onOpenDevice={setSelected} />}
-        {tab === 'environment' && <EnvironmentPanel snapshot={snapshot} />}
-        {tab === 'system' && <SystemStatus refreshTick={refreshTick} onRefresh={refreshStatus} />}
+        {tab === 'environment' && <EnvironmentPanel snapshot={snapshot} samples={samples} />}
+        {tab === 'system' && (
+          <SystemStatus status={status} error={statusError} onRefresh={probeStatus} />
+        )}
       </div>
 
       {selectedEntity && (

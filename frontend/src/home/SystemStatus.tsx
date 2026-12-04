@@ -1,46 +1,20 @@
-import { useCallback, useEffect, useState } from 'react'
-
-import { homeApi } from '../lib/homeApi'
 import type { HomeStatus } from '../lib/homeTypes'
 
 /**
  * 系统状态：只报告真实能检测到的信息。
  * 检测不到的一律"未知"，绝不拿"页面能打开"来推断 broker 或设备在线。
+ *
+ * 探测由 HomeApp 统一做（5s 一次），这里只负责呈现——两处各拉一份会出现
+ * 两个不一致的"事实"。
  */
 
 interface Props {
-  /** 外部触发重查（父容器刷新快照时顺带刷新）。 */
-  refreshTick: number
+  status: HomeStatus | null
+  error: string | null
   onRefresh: () => void
 }
 
-export function SystemStatus({ refreshTick, onRefresh }: Props) {
-  const [status, setStatus] = useState<HomeStatus | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [checkedAt, setCheckedAt] = useState<number | null>(null)
-
-  const probe = useCallback(async () => {
-    setError(null)
-    try {
-      const data = await homeApi.status()
-      setStatus(data)
-      setCheckedAt(Date.now())
-    } catch (err) {
-      setStatus(null)
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [])
-
-  useEffect(() => {
-    void probe()
-  }, [probe, refreshTick])
-
-  // 低频探测（5s）：状态页的重点是"真实"，不是"实时"。
-  useEffect(() => {
-    const timer = window.setInterval(() => void probe(), 5000)
-    return () => window.clearInterval(timer)
-  }, [probe])
-
+export function SystemStatus({ status, error, onRefresh }: Props) {
   return (
     <div className="home__grid">
       <section className="card card--span3">
@@ -87,7 +61,6 @@ export function SystemStatus({ refreshTick, onRefresh }: Props) {
             </tbody>
           </table>
         )}
-        {checkedAt && <p className="small muted">检测时间：{new Date(checkedAt).toLocaleTimeString('zh-CN', { hour12: false })}</p>}
       </section>
 
       {status && status.entities.length > 0 && (

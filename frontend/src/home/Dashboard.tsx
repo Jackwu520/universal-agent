@@ -1,13 +1,27 @@
-import type { Entity, HomeSnapshot } from '../lib/homeTypes'
+import type { Entity, HomeSnapshot, HomeStatus } from '../lib/homeTypes'
+import { Sparkline } from './Sparkline'
+import type { Sample } from './useSamples'
 
-/** 首页概览：环境 + 设备统计 + 快捷设备卡。全部来自快照，不硬编码设备。 */
+/** 首页概览：环境 + 设备统计 + 设备卡 + 趋势 + 系统摘要。
+ * 全部来自快照与系统状态，不硬编码设备；两行两列配比，避免右侧留大片空白。 */
 
 interface Props {
   snapshot: HomeSnapshot
+  status: HomeStatus | null
+  statusError: string | null
+  samples: Sample[]
   onOpenDevice: (entityId: string) => void
+  onOpenSystem: () => void
 }
 
-export function Dashboard({ snapshot, onOpenDevice }: Props) {
+export function Dashboard({
+  snapshot,
+  status,
+  statusError,
+  samples,
+  onOpenDevice,
+  onOpenSystem,
+}: Props) {
   const entities = snapshot.entities
   const sensors = entities.filter((e) => e.type === 'sensor')
   const lights = entities.filter((e) => e.type === 'light')
@@ -56,7 +70,7 @@ export function Dashboard({ snapshot, onOpenDevice }: Props) {
         </div>
       </section>
 
-      <section className="card card--span3">
+      <section className="card card--span2">
         <h3 className="card__title">设备</h3>
         <div className="device-cards">
           {entities.map((entity) => (
@@ -78,6 +92,57 @@ export function Dashboard({ snapshot, onOpenDevice }: Props) {
             <p className="muted">还没有任何设备上报状态。请确认 ESP32 固件已启动。</p>
           )}
         </div>
+      </section>
+
+      <section className="card">
+        <h3 className="card__title">
+          <span>系统状态</span>
+          <button type="button" className="card__more" onClick={onOpenSystem}>
+            详情 →
+          </button>
+        </h3>
+        {statusError ? (
+          <p className="feedback feedback--bad">探测失败：{statusError}</p>
+        ) : status === null ? (
+          <p className="muted">正在检测…</p>
+        ) : (
+          <ul className="kv">
+            <li>
+              <span className="small muted">MQTT Broker</span>
+              {status.mqtt_connected === null ? (
+                <span className="badge badge--unknown">未知</span>
+              ) : (
+                <span className={`badge ${status.mqtt_connected ? 'badge--ok' : 'badge--off'}`}>
+                  {status.mqtt_connected ? '已连接' : '未连接'}
+                </span>
+              )}
+            </li>
+            <li>
+              <span className="small muted">Home World</span>
+              <span className="badge badge--ok">{status.home_world.kind}</span>
+            </li>
+            <li>
+              <span className="small muted">实体总数</span>
+              <b>{status.total}</b>
+            </li>
+            <li>
+              <span className="small muted">快照 revision</span>
+              <b>{status.revision}</b>
+            </li>
+          </ul>
+        )}
+      </section>
+
+      <section className="card card--span3">
+        <h3 className="card__title">
+          温湿度趋势
+          <span className="small muted">本次页面打开以来的采样（后端暂无历史数据存储）</span>
+        </h3>
+        {samples.length < 2 ? (
+          <p className="muted">采样不足两条，等待下一次快照…</p>
+        ) : (
+          <Sparkline samples={samples} />
+        )}
       </section>
     </div>
   )

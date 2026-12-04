@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
-
 import type { HomeSnapshot } from '../lib/homeTypes'
 import { formatTime } from './Dashboard'
+import { Sparkline } from './Sparkline'
+import { MAX_POINTS, type Sample } from './useSamples'
 
 /**
  * 环境监控：实时值 + 本次页面会话期间的采样曲线。
@@ -12,42 +12,11 @@ import { formatTime } from './Dashboard'
 
 interface Props {
   snapshot: HomeSnapshot
+  samples: Sample[]
 }
 
-interface Sample {
-  at: number
-  temperature: number
-  humidity: number
-}
-
-const MAX_POINTS = 240 // 5s 一帧也够画 20 分钟；超过后丢最旧的。
-
-export function EnvironmentPanel({ snapshot }: Props) {
+export function EnvironmentPanel({ snapshot, samples }: Props) {
   const sensor = snapshot.entities.find((e) => e.type === 'sensor') ?? null
-  const [samples, setSamples] = useState<Sample[]>([])
-  const lastRevision = useRef(-1)
-
-  useEffect(() => {
-    if (snapshot.revision === lastRevision.current) return
-    lastRevision.current = snapshot.revision
-    if (
-      sensor &&
-      sensor.state.available &&
-      sensor.state.temperature != null &&
-      sensor.state.humidity != null
-    ) {
-      setSamples((prev) =>
-        [
-          ...prev,
-          {
-            at: Date.now(),
-            temperature: sensor.state.temperature as number,
-            humidity: sensor.state.humidity as number,
-          },
-        ].slice(-MAX_POINTS),
-      )
-    }
-  }, [snapshot, sensor])
 
   if (!sensor) {
     return (
@@ -106,55 +75,5 @@ export function EnvironmentPanel({ snapshot }: Props) {
         )}
       </section>
     </div>
-  )
-}
-
-function Sparkline({ samples }: { samples: Sample[] }) {
-  const width = 720
-  const height = 180
-  const pad = 28
-
-  const temps = samples.map((s) => s.temperature)
-  const hums = samples.map((s) => s.humidity)
-  const tMin = Math.min(...temps) - 0.5
-  const tMax = Math.max(...temps) + 0.5
-  const hMin = Math.min(...hums) - 2
-  const hMax = Math.max(...hums) + 2
-
-  const x = (index: number, count: number) =>
-    pad + (index / Math.max(count - 1, 1)) * (width - pad * 2)
-  const y = (value: number, min: number, max: number) =>
-    height - pad - ((value - min) / Math.max(max - min, 0.001)) * (height - pad * 2)
-
-  const tPath = samples
-    .map((s, i) => `${i === 0 ? 'M' : 'L'}${x(i, samples.length)},${y(s.temperature, tMin, tMax)}`)
-    .join(' ')
-  const hPath = samples
-    .map((s, i) => `${i === 0 ? 'M' : 'L'}${x(i, samples.length)},${y(s.humidity, hMin, hMax)}`)
-    .join(' ')
-
-  return (
-    <svg viewBox={`0 0 ${width} ${height}`} className="sparkline" role="img">
-      <path d={tPath} fill="none" stroke="var(--accent)" strokeWidth="2" />
-      <path d={hPath} fill="none" stroke="var(--success)" strokeWidth="2" strokeDasharray="4 3" />
-      <text x={pad} y={14} className="sparkline__label" fill="var(--accent)">
-        温度 {temps[temps.length - 1].toFixed(1)}°C
-      </text>
-      <text x={pad + 140} y={14} className="sparkline__label" fill="var(--success)">
-        湿度 {hums[hums.length - 1].toFixed(1)}%RH
-      </text>
-      <text x={pad} y={height - 6} className="sparkline__label" fill="var(--text-faint)">
-        {new Date(samples[0].at).toLocaleTimeString('zh-CN', { hour12: false })}
-      </text>
-      <text
-        x={width - pad}
-        y={height - 6}
-        textAnchor="end"
-        className="sparkline__label"
-        fill="var(--text-faint)"
-      >
-        {new Date(samples[samples.length - 1].at).toLocaleTimeString('zh-CN', { hour12: false })}
-      </text>
-    </svg>
   )
 }

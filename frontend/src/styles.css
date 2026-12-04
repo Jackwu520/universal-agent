@@ -1289,11 +1289,19 @@ textarea {
 
 /* —— Virtual Home（D-042）—— */
 
+/* Home 视图不渲染侧边栏，所以这一列必须收回——否则 main 会挤进 264px 的第一列，
+   整个控制台被压扁（列宽塌成 40px、页签文字竖排）。 */
+.app--home {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .home {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  min-width: 0;
   height: 100%;
-  padding: 16px 20px;
+  padding: 16px 20px 24px;
   gap: 14px;
   overflow-y: auto;
 }
@@ -1366,12 +1374,17 @@ textarea {
 
 .home__body {
   flex: 1;
+  min-width: 0;
 }
 
 .home__grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  /* minmax(0,1fr) 而不是 1fr：内容过宽时不让 grid 项把轨道撑破，
+     否则长表格会把整页拉出横向滚动条。 */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+  /* 卡片按内容取高，不强制等高——否则"设备统计"会为了对齐环境卡片而空出大片空白。 */
+  align-items: start;
 }
 
 .card {
@@ -1401,7 +1414,8 @@ textarea {
 .env-row {
   display: flex;
   align-items: center;
-  gap: 28px;
+  gap: 32px;
+  flex-wrap: wrap;
 }
 
 .env-value__num {
@@ -1459,8 +1473,9 @@ textarea {
 }
 
 .device-cards {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  /* 卡片均分宽度，不再挤在左上角留出大片空白 */
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
   gap: 10px;
 }
 
@@ -1473,7 +1488,7 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 12px 16px;
-  min-width: 150px;
+  min-width: 0;
   text-align: left;
 }
 
@@ -1651,11 +1666,86 @@ textarea {
   color: var(--danger);
 }
 
+.chart {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chart__legend {
+  display: flex;
+  align-items: baseline;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.chart__key {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.chart__key--temp {
+  color: var(--accent);
+}
+
+.chart__key--hum {
+  color: var(--success);
+}
+
+.chart__range {
+  margin-left: auto;
+}
+
+.chart__axis {
+  display: flex;
+  justify-content: space-between;
+}
+
 .sparkline {
   width: 100%;
   height: auto;
+  display: block;
 }
 
-.sparkline__label {
+/* 窄屏降级：控制台在 1280 以下不该被挤成三列竖条。 */
+@media (max-width: 1100px) {
+  .home__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .card--span2,
+  .card--span3 {
+    grid-column: span 1;
+  }
+  .stat-grid--wide {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.kv {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kv li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.card__more {
+  margin-left: auto;
   font-size: 12px;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.card__more:hover {
+  color: var(--text);
+  background: var(--bg-hover);
 }

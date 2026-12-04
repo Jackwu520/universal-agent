@@ -301,3 +301,45 @@ curl -s -X POST http://127.0.0.1:8010/api/home/entities/light.living_room_main/a
 截图清单（本地 `.ua/`，不入库）：`shot_dashboard.png`、`shot_devices.png`、`shot_detail.png`、
 `shot_control_on.png`、`shot_env.png`、`shot_system.png`、`shot_env_changed.png`、
 `shot_e8_devices_offline.png`、`shot_e8_env_unavailable.png`、`shot_e9_connection_failed.png`。
+
+---
+
+## 10. 布局自查中发现并修复的缺陷（交付后复审）
+
+首次跑起来后人工看页面，发现两个**真实缺陷**——都不是"美化"，是坏掉的：
+
+### 10.1 Home 视图被挤进 264px（列宽塌成 40/40/116px）
+
+`.app` 是 `display: grid; grid-template-columns: 264px minmax(0,1fr)`，**侧边栏那一列无条件存在**。
+Home 视图不渲染 Sidebar，但网格仍给它留着 264px，于是 `<main>` 落进第一列：
+整个控制台被压到 264px 宽，三列塌成 40/40/116px，页签文字竖排，右边 1200px 全空。
+
+修法：Home 视图给 `.app` 加 `app--home` 类，改为单列 `minmax(0,1fr)`。
+顺带把 grid 轨道改成 `repeat(3, minmax(0,1fr))`（内容过宽时不撑破轨道）、
+卡片 `align-items: start`（不再为了对齐而留空白），并给 <1100px 加单列降级。
+
+复验：1440px → 三列各 457px；1920px → 各 617px。
+
+### 10.2 React hooks 调用顺序错误（页面直接白屏）
+
+把采样累积提到容器后，`useSamples(snapshot)` 被写在 `if (snapshot === null) return` **之后**——
+hook 的调用顺序不能随渲染分支变化，运行时报错、整页不渲染（`.home__title` 一直不出现）。
+
+修法：hook 提到 early return 之前，签名改为接受 `HomeSnapshot | null`，
+空值在 hook 内部处理。**这条是构建与 tsc 都拦不住的**——只有真跑页面才会暴露。
+
+### 10.3 顺带调整
+
+- 默认主题改为**深色**（原为跟随系统）。智能家居控制台的主场景是深色；
+  `?theme=light` 与右上角切换仍然可用。
+- 概览页从「两卡 + 两卡」改为 **环境(2)+统计(1) / 设备(2)+系统(1) / 趋势(3)**，
+  底部补了与「环境」页**共用同一份采样**的温湿度曲线（原设计下半屏大面积留白）。
+- 曲线图的图例与时间轴从 SVG 内 `<text>` 改为 HTML：SVG 按 viewBox 缩放时
+  文字会被放大约 2 倍，看着像标题；viewBox 宽度也固定为 1400 以保证 1:1 渲染。
+- 设备状态探测收敛到 HomeApp（5s 一次），概览页与系统页共用同一份状态，
+  不再两处各拉一份（避免出现两个不一致的"事实"）。
+
+### 10.4 修复后的复验
+
+页面无 JS 错误；开灯后详情弹窗显示「已执行 · 设备回报电源 开启」，
+概览页设备卡同步为「开启 · 100%」；聊天视图未受影响。

@@ -286,7 +286,7 @@ export default function App() {
   )
 
   return (
-    <div className={`app${panelOpen ? ' with-panel' : ''}`}>
+    <div className={`app${view === 'home' ? ' app--home' : ''}${panelOpen ? ' with-panel' : ''}`}>
       {view === 'chat' && (
         <Sidebar
           sessions={sessions}
@@ -300,7 +300,7 @@ export default function App() {
 
       <main className="main">
         <header className="topbar">
-          <span className="topbar__title">{view === 'home' ? 'Virtual Home' : title}</span>
+          {view === 'chat' && <span className="topbar__title">{title}</span>}
           <span className="topbar__spacer" />
           {view === 'chat' && metrics && (
             <div className="stats">
@@ -323,14 +323,16 @@ export default function App() {
           >
             {view === 'home' ? '💬' : '🏠'}
           </button>
-          <button
-            className="btn btn--ghost"
-            onClick={() => setPanelOpen((prev) => !prev)}
-            type="button"
-            title="文件 / 工具 / 技能"
-          >
-            ☰
-          </button>
+          {view === 'chat' && (
+            <button
+              className="btn btn--ghost"
+              onClick={() => setPanelOpen((prev) => !prev)}
+              type="button"
+              title="文件 / 工具 / 技能"
+            >
+              ☰
+            </button>
+          )}
           <button
             className="btn btn--ghost"
             onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
@@ -406,7 +408,8 @@ function readTheme(): Theme {
   if (fromUrl === 'light' || fromUrl === 'dark') return fromUrl
   const stored = localStorage.getItem('ua.theme')
   if (stored === 'light' || stored === 'dark') return stored
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  // 默认深色：这是智能家居控制台的主场景，浅色留给需要长时间读文档的时候。
+  return 'dark'
 }
 
 function readPermission(): PermissionMode {
