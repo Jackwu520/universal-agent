@@ -10,6 +10,10 @@ r.json
 __pycache__/
 *.py[cod]
 .venv/
+# 设备固件工具链（PlatformIO 独立 venv），不是项目依赖
+.iot/
+# PlatformIO 构建产物（firmware.bin / elf / map）
+.pio/
 
 # IDE
 .idea/

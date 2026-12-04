@@ -14,8 +14,13 @@
 //   2. brightness>0 必须同时把 power 置 on。capability 的期望校验查两个维度。
 //   3. 连上后立刻发一帧 retained 状态。否则 Agent 先启动时 observe 会看到空世界。
 //
-// 网络：Wokwi 模拟器没有真实网络出口，必须经 Wokwi IoT Gateway 桥接到本机 broker，
-// 所以地址是 host.wokwi.internal（见 wokwi.toml 的注释）。
+// 网络：
+//   - Wokwi 模拟器没有真实网络出口。要连**本机** broker 只能走 Private IoT Gateway
+//     （host.wokwi.internal），而私有网关只对付费账号开放；
+//   - 所以默认宏（host.wokwi.internal）只在"有私有网关"时成立；
+//   - 真机 / 局域网调试时用编译期宏覆盖：
+//         pio run -e esp32dev --build-flag='-DMQTT_HOST="192.168.1.10"'
+//     或改 platformio.ini 的 build_flags。逻辑代码一行不用动。
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -159,7 +164,8 @@ void onMqttMessage(char *topic, byte *payload, unsigned int length) {
 void connectWifi() {
   Serial.printf("[esp32-light] wifi connecting to %s\n", WIFI_SSID);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  // 第三参是信道。Wokwi 的虚拟 AP 固定在 6，指定它可以跳过扫描，约省 4 秒。
+  WiFi.begin(WIFI_SSID, WIFI_PASS, 6);
   while (WiFi.status() != WL_CONNECTED) {
     delay(200);
     Serial.print(".");
@@ -170,7 +176,9 @@ void connectWifi() {
 void connectMqtt() {
   g_mqtt.setServer(MQTT_HOST, MQTT_PORT);
   g_mqtt.setCallback(onMqttMessage);
-  g_mqtt.setBufferSize(512);  // state 有 200+ 字节，默认 256 不够
+  // state 实测 174 字节（含中文名），默认 256 勉强够用但没余量：以后加字段就会
+  // 静默发布失败（publish 返回 false，上层表现为 timeout）。这里给到 512。
+  g_mqtt.setBufferSize(512);
 
   if (g_mqtt.connect("wokwi-esp32-light")) {
     Serial.printf("[esp32-light] mqtt ok %s:%u\n", MQTT_HOST, MQTT_PORT);

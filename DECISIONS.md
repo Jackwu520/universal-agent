@@ -772,3 +772,43 @@ B 的诱因是"接第三个品牌"，那时改的成本一样低，而且届时�
 **"Wokwi 已跑通"这句话现在不成立**。等工具链与网关就位、`pio run` 通过、模拟器里
 看到 LED 随亮度变化之后，才能改口。固件里 `setBufferSize(512)` 这类细节只有真跑才会
 被检验——静态审查不能替代它。
+
+## D-040 Wokwi 路线封存：不买私有网关，也不开公网隧道
+
+事实先摆清楚（Wokwi 官方文档原文）：模拟 ESP32 没有真实网络出口；要连**本机** broker
+只能走 Private IoT Gateway，而它 **"is only available for paying users"**。
+结论不是"再想想办法"，而是三条路各自被否掉：
+
+| 路径 | 为什么不走 |
+|---|---|
+| 买私有网关 | 只为验证一个灯，不值；且它把一次性验证绑在订阅上 |
+| 公网 MQTT 隧道（ngrok / cloudflared / VPS） | 1883 要暴露到公网，mosquitto 默认无认证，等于把"开你家灯"的接口挂出去；Wokwi 公共网关还会监控流量 |
+| 换一个有公网 broker 的模拟器 | 同样的问题，只是换了个供应商 |
+
+所以 Wokwi 相关文件（`diagram.json` / `wokwi.toml` / `platformio.ini` / `main.cpp`）
+**保留并修正**，但不宣称跑通：它们是"等付费账号或真机时直接可用"的资产，不是已完成的功能。
+
+### 这一轮实际做了什么
+
+1. **固件编译**（不需要网关）：装 PlatformIO，`pio run` 出 `firmware.bin/.elf`。
+   这把"代码能不能过编译器"从风险变成事实——API 版本差异（Arduino core 2.x 的
+   `ledcSetup` vs 3.x 的 `ledcAttach`）、缺 include、缓冲区常量，只有编译能证明。
+2. **修 `diagram.json` 两处会白费时间的地方**：电阻属性名必须是 `value`（写 `resistance`
+   会被忽略，落回默认 1kΩ，LED 能亮但很暗）；补 `esp:TX/RX → $serialMonitor` 两条线，
+   否则串口日志看不到，而排障完全依赖 `[esp32-light] mqtt ok` 这一行。
+3. **固件两处小修**：`WiFi.begin(ssid, pass, 6)` 指定信道（官方说省约 4 秒）；
+   纠正缓冲区注释——实测 state 174 字节，默认 256 够用，512 是留余量而非必需。
+
+### 一条必须写下来的差异：固件发的是 QoS 0
+
+`PubSubClient.publish()` 没有 qos 入参，它只支持 QoS 0；Python 等价设备发 QoS 1。
+`MqttHomeStore` 以 QoS 1 订阅，实际投递取 `min(发布, 订阅)`，所以固件链路是 QoS 0。
+本机与局域网基本不丢包，不影响验证；要严格 QoS 1 必须换库（`AsyncMqttClient`），
+那属于依赖变更，不在"不动契约"的范围内，暂不做。
+
+### 下一步的真机路径（比模拟器更值）
+
+一块 ESP32（约 ¥30）+ 局域网 broker：接线与 `diagram.json` 一致，mosquitto 加
+`listener 1883 0.0.0.0` 与密码文件，烧固件时用 `-DMQTT_HOST="<局域网IP>"` 覆盖宏。
+逻辑代码一行不改。真机的价值不是"更快"，是**时序真实**：真实 WiFi 重连、真实丢包、
+真实掉电重启，比模拟器更容易暴露 `seq`/`timeout` 判定上的问题。

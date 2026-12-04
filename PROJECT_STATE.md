@@ -16,7 +16,7 @@
 | 测试 | **256 例**：默认跑 255（含 16 例需本地 mosquitto，缺 broker 时跳过），1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | Wokwi 实跑（需 PlatformIO + Wokwi 扩展 + IoT Gateway）；之后才是 Phase 2 |
+| 下一步 | 真机 ESP32（局域网 broker）；Wokwi 模拟器因私有网关需付费而封存（D-040） |
 
 ---
 

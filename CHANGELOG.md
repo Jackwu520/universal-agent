@@ -13,6 +13,9 @@
   状态：Python 等价设备已端到端验证；**固件编译与 Wokwi 模拟器实跑尚未进行**（本机无工具链/网关）。
 - 契约测试 `tests/test_esp32_light.py`（6 例）：钉住"`state` 必须是完整 Entity""下发的
   `set` 只带意图""`brightness` 必须同时打开 `power`"，将来换 Wokwi 真机时原样应通过。
+- **固件编译验证通过**：`pio run` 在 espressif32 9.0.0 / Arduino core 4.0.0 下产出
+  `firmware.bin`（976KB，RAM 15.3%、Flash 73.8%）。`ledcAttach`（core 3+ 分支）、
+  `snprintf` 拼装、`setBufferSize` 全部过编译——这是 Wokwi 封存后还能消掉的唯一固件风险。
 
 - **Profile 装配**（`product/profiles.py`）：`build_agent(log, profile="home_only")` 按名字造
   Agent 实例，`default` 与实验前完全等价。profile 用 **glob** 裁工具（`home_*`），
@@ -81,6 +84,13 @@
 - `product/export.py`：markdown / JSON 导出从 CLI 抽出为纯函数，只消费事件流，可离线重放。
 
 ### Changed
+- **Wokwi 路线封存（D-040）**：Wokwi 的私有 IoT 网关只对付费账号开放，而公网 MQTT 隧道
+  又会把 1883 暴露出去。因此不购买、不开隧道，模拟器实跑暂不做；相关文件保留并修正，
+  等真机或付费账号到位后直接可用。
+- `diagram.json` 修正两处会白费时间的问题：电阻属性 `resistance` → `value`（写错会被忽略，
+  落回默认 1kΩ）；补 `esp:TX/RX → $serialMonitor` 连线（否则看不到串口日志）。
+- `main.cpp`：`WiFi.begin(..., 6)` 指定信道（官方称省约 4 秒）；纠正缓冲区注释
+  （实测 state 174 字节，默认 256 够用，512 是余量）。
 - `HomeStore` 的动作改为 async（观察保持同步）：发命令要等回执，看一眼现在什么样只读缓存。
 - 场景（回家/离家/睡眠）从 `HomeStore` 移到 `caps.py`：它是编排，不是设备能力，
   否则每个实现都要复制一遍"回家开哪几盏灯"。

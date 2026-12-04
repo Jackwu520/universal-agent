@@ -6,14 +6,14 @@
 | 实现 | 位置 | 运行时 | 用途 |
 |---|---|---|---|
 | Virtual Home（多设备） | `scripts/virtual_home.py` | Python 进程 | 4 个实体：两盏灯 / 门锁 / 温度计，支持 `stuck`/`silent` 故障注入 |
-| **ESP32 灯（Python 等价）** | `iot/python/esp32_light.py` | Python 进程 | 与固件逐字同契约，用于在拿到模拟器前跑通链路 |
-| **ESP32 灯（Wokwi）** | `iot/wokwi/esp32_light/` | Wokwi 模拟器 | 真·虚拟 ESP32：GPIO2 → 220Ω → LED，PWM 调光 |
+| **ESP32 灯（Python 等价）** | `iot/python/esp32_light.py` | Python 进程 | 与固件逐字同契约，用于在拿到真机前跑通链路 |
+| **ESP32 灯（Wokwi）** | `iot/wokwi/esp32_light/` | Wokwi 模拟器 | 真·虚拟 ESP32：GPIO2 → 220Ω → LED，PWM 调光（**暂封存**，见下） |
 
 ## 契约（三者共用，改这里之前先改代码里的常量）
 
 ```text
 订阅   {prefix}/light/living_room_main/set
-发布   {prefix}/light/living_room_main/state    完整 Entity，retained，qos 1
+发布   {prefix}/light/living_room_main/state    完整 Entity，retained
 ```
 
 `set` 只带意图，是**增量**：
@@ -64,28 +64,75 @@ stdout 只有一行 `ready`（启动脚本靠它同步），日志走 stderr。
 ⚠️ 它和 `scripts/virtual_home.py` 都发布 `light.living_room_main`，**不要在同一 prefix 下
 同时运行**——两个设备抢一个实体，观察结果取决于谁后发。
 
-## 跑 Wokwi
+## 编译固件（不需要 Wokwi，也不需要网关）
 
 ```bash
-pip install platformio            # 只用来编译，不进项目依赖
-pio run -d iot/wokwi/esp32_light  # 产出 .pio/build/esp32dev/firmware.{bin,elf}
+python -m venv .iot/venv
+.iot/venv/Scripts/python.exe -m pip install platformio
+.iot/venv/Scripts/pio run -d iot/wokwi/esp32_light
 ```
 
-然后在 VS Code 里装 Wokwi 扩展，对 `diagram.json` 执行 "Wokwi: Start Simulator"。
+产物：`iot/wokwi/esp32_light/.pio/build/esp32dev/firmware.bin` 与 `firmware.elf`，
+`wokwi.toml` 指向的就是这两个文件。首次运行会下载 espressif32 平台与工具链（约 1GB），
+之后是增量编译。
 
-网络：Wokwi 的模拟 ESP32 **没有真实网络出口**，必须启动 Wokwi IoT Gateway
-（`wokwigw`）把虚拟网络桥到主机；固件里的 broker 写成 `host.wokwi.internal`。
-不需要改 mosquitto 的监听地址（保持 `127.0.0.1`），也不要把它暴露到公网。
+编译**只证明代码能过编译器**，不证明 PWM 真的输出、MQTT 真的连上——那需要模拟器或真机。
+
+## Wokwi 模拟器：当前不可用（已封存）
+
+Wokwi 的模拟 ESP32 没有真实网络出口。要连**本机** broker 只有一条路：
+Private IoT Gateway（`wokwigw`，并在 `wokwi.toml` 里加 `[net] gateway = "ws://localhost:9011"`），
+而官方文档明确写着 **"The Private Gateway is only available for paying users"**。
+
+当前决策（2026-12-04，D-040）：
+
+- 不购买 Wokwi 付费网关；
+- 不用公网 MQTT 隧道（ngrok / cloudflared / VPS）替代——1883 暴露公网、mosquitto 默认
+  无认证，等于把"开你家灯"的接口挂到互联网上；
+- 保留 `wokwi.toml` / `diagram.json`（已修：电阻属性用 `value`、补串口线），
+  将来有付费账号或改真机时直接可用，不需要再改代码；
+- 固件编译已跑通（见下表），"能不能编译"这个风险已经消掉。
+
+## 真机路径（推荐下一步）
+
+比模拟器更真实，且只需一块开发板（约 ¥30）：
+
+1. **接线**：GPIO2 → 220Ω → LED 正极，LED 负极 → GND（与 `diagram.json` 一致）
+2. **broker 监听局域网**：mosquitto 默认只听 `127.0.0.1`，另加一份配置：
+   ```conf
+   listener 1883 0.0.0.0
+   allow_anonymous false
+   password_file E:\Mosquitto\passwd
+   ```
+   `mosquitto_passwd -c passwd ua` 建账号后重启服务。
+   **只在可信局域网内这样做**，不要在路由器上做 1883 端口映射。
+3. **烧固件**（broker 地址走编译期宏，逻辑代码不动）：
+   ```bash
+   .iot/venv/Scripts/pio run -d iot/wokwi/esp32_light -t upload --build-flag=-DMQTT_HOST=\"192.168.1.10\"
+   ```
+   不想每次传 flag，就改 `platformio.ini` 的 `build_flags`。
+4. **验证顺序**：串口看到 `mqtt ok` → `mosquitto_sub` 看到 retained 首帧 → 再启动 Agent。
+
+真机的价值不在"更快"，在于**时序真实**：真实 WiFi 重连、真实丢包、真实掉电重启，
+比模拟器更容易暴露 `seq`/`timeout` 判定上的问题。
 
 ## 验证状态（诚实记录）
 
 | 项 | 状态 |
 |---|---|
-| 固件静态审查（契约、JSON 拼装、缓冲区大小、重连逻辑） | 已做 |
-| `diagram.json` / `wokwi.toml` 可解析 | 已做 |
-| 固件编译（`pio run`） | **未做**——本机无 ESP32 工具链 |
-| Wokwi 模拟器实跑（LED 亮灭） | **未做**——本机无 Wokwi 扩展与网关 |
-| Python 等价设备的端到端闭环 | 已做（见 CHANGELOG） |
+| 固件静态审查（契约、JSON 拼装、缓冲区、重连逻辑） | 已做 |
+| `diagram.json` / `wokwi.toml` / `platformio.ini` 可解析 | 已做 |
+| 固件编译（`pio run`） | **已做**：espressif32 9.0.0 / Arduino core 4.0.0 → `firmware.bin` 976KB，RAM 15.3%、Flash 73.8%（日志 `.ua/pio_build.log`） |
+| Wokwi 模拟器实跑（LED 亮灭） | **未做且暂不做**——私有网关需付费 |
+| 真机实跑 | **未做**——等硬件 |
+| Python 等价设备端到端（真实模型 + 真实 broker） | 已做 |
 
-所以「Wokwi 已跑通」这句话现在不成立。等工具链与网关就位、`pio run` 通过、
-模拟器里看到 LED 随 `set_brightness` 变化之后，再把上面两行改成"已做"。
+所以「Wokwi 已跑通」这句话现在不成立，也不打算在付费前成立。已成立的是：
+固件能编译、契约与 Python 等价设备逐字一致、Agent 侧闭环跑通。
+真机到货后按上面"真机路径"走一遍，才能把最后一行改成"已做"。
+
+## 已知的 QoS 差异
+
+`PubSubClient.publish()` 只支持 **QoS 0**（没有 qos 入参），而 Python 等价设备发的是 QoS 1。
+`MqttHomeStore` 以 QoS 1 订阅，实际投递取 `min(发布, 订阅)`，所以固件这条链路是 QoS 0。
+本机/局域网基本不丢包，不影响验证；要严格 QoS 1 得换 MQTT 库（属依赖变更，未做）。
