@@ -1,0 +1,195 @@
+"""Mobile World 的数据模型：设备、屏幕、UI 节点、截图引用。
+
+与 Home 的 Entity 模型**刻意不同**，这不是偷懒，是因为对象本身的形状不同：
+
+- 灯的"状态"是四五个字段，可以完整枚举；
+- 手机的"状态"是**一整块屏幕**——前台是哪个 App、屏幕上有什么可点的东西。
+  把屏幕硬塞进 `EntityState` 会得到 `state={power:..., text:"..."}` 这种谁都不认的东西。
+
+所以两边共享的不是数据模型，而是**下面三样东西**（都在 `tools/types.py` 里）：
+`ActionStatus` 五态、`ActionResult`、`ToolOutcome`。Agent 看到的失败语义与 Home 完全一致，
+只是 `observed` 里装的是屏幕快照而不是灯的开关。
+
+`MobileError` 也自成一体，不共用 `HomeError`：两个世界住在不同的包里，
+让 Mobile 去 import `worlds.home.model` 只为了异常类，会造出一条本不该存在的依赖边。
+形状相同（`status` + `message`）就够了——**结构一致比类型同一更重要**。
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+from universal_agent.tools.types import ActionStatus
+
+
+class ConnectionKind(StrEnum):
+    """设备是怎么连上来的。
+
+    它不只是"给人看的信息"：`TCP` 意味着断连是**网络抖动**（可以重试），
+    `USB` 意味着断连是**线被拔了**（重试没用，得叫人插回去）。
+    """
+
+    USB = "usb"
+    TCP = "tcp"
+    UNKNOWN = "unknown"
+
+
+class DeviceState(StrEnum):
+    """`adb devices` 报告的状态。只有 `DEVICE` 才代表"能执行命令"。
+
+    `UNAUTHORIZED` 是最常见的新手坑：线插好了、设备也在，但手机上那个
+    "允许 USB 调试吗"的对话框没点——此时任何命令都会失败，而错误信息很晦涩。
+    """
+
+    DEVICE = "device"
+    OFFLINE = "offline"
+    UNAUTHORIZED = "unauthorized"
+    UNKNOWN = "unknown"
+
+
+class DeviceInfo(BaseModel):
+    """一台手机的身份证 + 当前连接状况。
+
+    每个字段都允许 `None`：`getprop` 在不同厂商 ROM 上可能返回空字符串，
+    而"不知道型号"和"设备不在"是两件事，不能因为拿不到型号就报成不可达。
+    """
+
+    serial: str = Field(description="adb 设备序列号；USB 形如 R5CT30XXXXX，Wi-Fi 形如 192.168.1.23:5555")
+    model: str | None = None
+    android_version: str | None = None
+    sdk: int | None = None
+    width: int | None = None
+    height: int | None = None
+    density: int | None = None
+    connection: ConnectionKind = ConnectionKind.UNKNOWN
+    state: DeviceState = DeviceState.UNKNOWN
+    battery: int | None = None
+
+    @property
+    def resolution(self) -> str | None:
+        if self.width is None or self.height is None:
+            return None
+        return f"{self.width}x{self.height}"
+
+
+class UiNode(BaseModel):
+    """UI 树里的一个节点——只保留"模型看了有用"的部分。
+
+    uiautomator 的原始 dump 里 90% 是纯布局容器（FrameLayout/ViewGroup），
+    对"屏幕上有什么"这个问题毫无贡献，却要按节点数消耗上下文。
+    所以解析时就过滤掉（见 `dump.py`），这里只留可见文本与可交互元素。
+    """
+
+    index: int = Field(description="本次快照内的序号，从 0 开始；后续动作可以用它指代节点")
+    text: str = ""
+    desc: str = Field(default="", description="content-desc（无障碍描述），图标按钮往往只有它")
+    resource_id: str = ""
+    class_name: str = ""
+    clickable: bool = False
+    scrollable: bool = False
+    enabled: bool = True
+    bounds: tuple[int, int, int, int] | None = Field(
+        default=None, description="(x1, y1, x2, y2)，屏幕像素坐标"
+    )
+
+    def label(self) -> str:
+        """节点的一句话标签。优先可见文本，其次无障碍描述，最后类名。"""
+        if self.text:
+            return self.text
+        if self.desc:
+            return self.desc
+        short = self.class_name.rsplit(".", 1)[-1] if self.class_name else "节点"
+        return f"（无文字 {short}）"
+
+
+class ForegroundApp(BaseModel):
+    """前台是谁。Android 的"前台"永远是一个 Activity，不是一个 App 名。"""
+
+    package: str
+    activity: str
+
+    @property
+    def component(self) -> str:
+        return f"{self.package}/{self.activity}"
+
+
+class UiDump(BaseModel):
+    """一次 UI dump 的解析结果。
+
+    `total_nodes` 与 `len(nodes)` 故意分开：前者说明"这一屏有多复杂"，
+    后者是"过滤后剩下多少"。只有前者能让人判断"是不是界面太复杂被截断了"。
+    """
+
+    nodes: list[UiNode] = Field(default_factory=list)
+    total_nodes: int = 0
+    truncated: bool = False
+    width: int | None = None
+    height: int | None = None
+    rotation: int | None = None
+
+
+class MobileSnapshot(BaseModel):
+    """一次完整的现场观察：设备 + 前台 + 屏幕上的节点。
+
+    这里**没有 revision**，与 `HomeSnapshot` 的区别是本质的：Home 的状态由设备推送维护，
+    可以给"变了几次"计数；手机的屏幕没有推送，每次都是现场抓的一份新样本，
+    两次观察之间发生的变化无人知晓。冒充一个 revision 只会让模型误以为它能增量对比。
+    """
+
+    device: DeviceInfo
+    foreground: ForegroundApp | None = None
+    nodes: list[UiNode] = Field(default_factory=list)
+    total_nodes: int = 0
+    truncated: bool = False
+    captured_at: float = Field(default=0.0, description="抓取时刻（epoch 秒）")
+
+
+class ScreenshotRef(BaseModel):
+    """截图的**引用**，不是截图本身。
+
+    截图默认不进模型上下文（一张 1080p 截图编码后动辄上万 token，而 M0 要做的
+    只是"确认屏幕能抓到"）。所以工具返回这个引用：文件在哪、多大、什么尺寸、校验和。
+    要看内容的时候再由人或后续的 VLM 步骤按路径取。
+    """
+
+    path: str = Field(description="相对工作区的路径，如 .ua/attachments/shot-1a2b3c4d.png")
+    width: int
+    height: int
+    bytes: int
+    sha256: str
+
+    @property
+    def human_size(self) -> str:
+        if self.bytes < 1024:
+            return f"{self.bytes} B"
+        if self.bytes < 1024 * 1024:
+            return f"{self.bytes / 1024:.1f} KB"
+        return f"{self.bytes / (1024 * 1024):.1f} MB"
+
+
+class MobileError(Exception):
+    """Mobile World 的可归因失败。
+
+    与 `HomeError` 同样的用法：**分类放在抛出点**，因为只有适配器知道
+    "设备离线"和"adb 参数写错了"的区别；capability 层只负责把它翻译成 `ActionResult`。
+    """
+
+    def __init__(self, status: ActionStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+__all__ = [
+    "ConnectionKind",
+    "DeviceInfo",
+    "DeviceState",
+    "ForegroundApp",
+    "MobileError",
+    "MobileSnapshot",
+    "ScreenshotRef",
+    "UiDump",
+    "UiNode",
+]

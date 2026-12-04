@@ -1,0 +1,368 @@
+"""ADB 适配器：整个 Mobile World 里**唯一**接触 `subprocess` 的地方。
+
+## 为什么"防任意命令"不靠过滤
+
+一个 `shell(cmd: str)` 形状的接口，无论加多少黑名单都防不住——`;`、`&&`、反引号、
+`$(...)`、`--` 参数注入，每漏一个就是一条任意命令执行。所以这里**在表达能力上就没有那个形状**：
+对外只有 `device_info / observe / screenshot` 三个方法，每个方法内部写死一条 argv 数组，
+`create_subprocess_exec(*argv)` 从不经过 shell。模型能影响的只有 `serial` 与超时，
+而 `serial` 来自配置、不经模型。
+
+## 为什么不让"退出码 0"等于"设备正常"
+
+`adb` 是个很会撒谎的工具：`adb devices` 能列出设备而 `adb shell` 全部超时；
+`getprop` 能返回 0 但输出为空（ROM 异常）；`screencap` 能返回 0 而 stdout 是一段错误文本。
+所以每个方法的成功判据都是**内容**：设备列表里这一行必须是 `device` 状态、
+型号必须非空、截图的字节必须以 PNG magic 开头（见 `attachments.py`）。
+
+## 为什么 USB 和 Wi-Fi 共用一个适配器
+
+差别只有一个字符串：`R5CT30XXXXX`（USB）与 `192.168.1.23:5555`（TCP）。
+`adb -s <serial>` 本来就统一处理两者，分成两个类只会让上层多一个判断。
+`connection` 字段只是从 serial 的形状推断出来，方便模型理解"断线该重试还是该去插线"。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+from collections.abc import Sequence
+
+from universal_agent.kernel.errors import ConfigError
+from universal_agent.tools.types import ActionStatus
+from universal_agent.worlds.mobile.attachments import AttachmentStore
+from universal_agent.worlds.mobile.dump import parse_ui_dump
+from universal_agent.worlds.mobile.model import (
+    ConnectionKind,
+    DeviceInfo,
+    DeviceState,
+    ForegroundApp,
+    MobileError,
+    MobileSnapshot,
+    ScreenshotRef,
+    UiDump,
+)
+
+# 设备端固定的中转文件。固定路径（而不是随机名）是为了让 argv 完全静态，
+# 并发由进程内的锁保证——见 `_lock`。
+_DUMP_PATH = "/data/local/tmp/ua_mobile_dump.xml"
+
+_SIZE_RE = re.compile(r"(?P<kind>Physical|Override) size:\s*(?P<w>\d+)x(?P<h>\d+)")
+_DENSITY_RE = re.compile(r"(?P<kind>Physical|Override) density:\s*(?P<dpi>\d+)")
+_FOCUS_RE = re.compile(
+    r"mCurrentFocus=Window\{[^}]*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
+)
+_FOCUSED_APP_RE = re.compile(
+    r"mFocusedApp=.*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
+)
+
+_DEVICE_INFO_TTL_S = 60.0
+
+
+class AdbMobileStore:
+    """一台通过 adb 连接的 Android 设备。`serial` 必须显式给出。
+
+    **不做"自动选第一台"**。多设备场景下自动选择正是点错设备的原因：
+    `adb` 会给一个 `more than one device` 的错，而"聪明"的适配器会自己挑一台继续，
+    于是操作打到了别人的手机上。宁可报错让人配 serial。
+    """
+
+    def __init__(
+        self,
+        serial: str,
+        *,
+        adb_path: str | Sequence[str] = "adb",
+        timeout_s: float = 10.0,
+        attachments: AttachmentStore,
+        dump_max_nodes: int = 60,
+        dump_max_text: int = 120,
+    ) -> None:
+        serial = (serial or "").strip()
+        if not serial:
+            raise ConfigError(
+                "mobile world 需要显式配置设备序列号：UA_MOBILE_SERIAL（如 R5CT30XXXXX 或 192.168.1.23:5555）。"
+                "不提供自动选择设备，避免多台设备时操作打到错误的手机上。"
+            )
+        self.serial = serial
+        # 允许传 argv 前缀（测试用假 adb 需要 `[python, script.py]`）。
+        # 生产配置只传一个路径字符串；两条路都走"真实进程 + argv 数组"，不 mock subprocess。
+        self._adb: list[str] = [adb_path] if isinstance(adb_path, str) else list(adb_path)
+        if not self._adb:
+            raise ConfigError("UA_MOBILE_ADB_PATH 为空")
+        self._timeout = timeout_s
+        # uiautomator dump 本身就要几秒（它会等界面 idle），用控制命令的超时去卡它会误报。
+        self._dump_timeout = max(timeout_s, 20.0)
+        self._attachments = attachments
+        self._dump_max_nodes = dump_max_nodes
+        self._dump_max_text = dump_max_text
+        self._lock = asyncio.Lock()
+        self._cache: tuple[float, DeviceInfo] | None = None
+
+    # —— MobileStore ——
+
+    async def device_info(self, *, refresh: bool = False) -> DeviceInfo:
+        if not refresh and self._cache is not None:
+            cached_at, cached = self._cache
+            if time.time() - cached_at < _DEVICE_INFO_TTL_S:
+                return cached
+
+        state = await self._probe()
+        model, version, sdk_raw, size_raw, density_raw = await asyncio.gather(
+            self._text(["shell", "getprop", "ro.product.model"]),
+            self._text(["shell", "getprop", "ro.build.version.release"]),
+            self._text(["shell", "getprop", "ro.build.version.sdk"]),
+            self._text(["shell", "wm", "size"]),
+            self._text(["shell", "wm", "density"]),
+        )
+
+        # 退出码 0 但型号为空，说明连上的东西不像是正常设备（或 ROM 异常）。
+        # 这种情况报 FAILED 而不是返回一个"型号未知"的假成功。
+        if not model:
+            raise MobileError(
+                ActionStatus.FAILED,
+                "adb 返回了空的产品型号（getprop 输出为空），设备可能处于异常状态，命令结果不可信",
+            )
+
+        width, height = _parse_size(size_raw)
+        info = DeviceInfo(
+            serial=self.serial,
+            model=model,
+            android_version=version or None,
+            sdk=_int_or_none(sdk_raw),
+            width=width,
+            height=height,
+            density=_parse_density(density_raw),
+            connection=ConnectionKind.TCP if ":" in self.serial else ConnectionKind.USB,
+            state=state,
+        )
+        self._cache = (time.time(), info)
+        return info
+
+    async def observe(self) -> MobileSnapshot:
+        info = await self.device_info()
+        async with self._lock:
+            xml = await self._dump_xml()
+            foreground = await self._foreground()
+
+        dump: UiDump = parse_ui_dump(
+            xml, max_nodes=self._dump_max_nodes, max_text=self._dump_max_text
+        )
+        # `wm size` 拿不到时用 dump 根节点的 bounds 兜底：两者都是屏幕像素，
+        # 而"分辨率未知"会让模型无法判断坐标是否合理。
+        width = info.width if info.width is not None else dump.width
+        height = info.height if info.height is not None else dump.height
+        device = info.model_copy(update={"width": width, "height": height})
+
+        return MobileSnapshot(
+            device=device,
+            foreground=foreground,
+            nodes=dump.nodes,
+            total_nodes=dump.total_nodes,
+            truncated=dump.truncated,
+            captured_at=time.time(),
+        )
+
+    async def screenshot(self) -> ScreenshotRef:
+        # 先确认设备在，再抓屏：设备掉线时 screencap 会卡到超时，
+        # 报 TIMEOUT（"结果未知"）远不如报 UNREACHABLE（"去插线"）有用。
+        await self._probe()
+        async with self._lock:
+            data = await self._run(
+                ["exec-out", "screencap", "-p"],
+                limit_s=self._dump_timeout,
+            )
+        return self._attachments.save_png(data)
+
+    # —— 内部：adb 调用 ——
+
+    async def _probe(self) -> DeviceState:
+        """确认这一台设备**就在列表里且状态是 device**。
+
+        只认 `-s <serial>` 命中的那一行。列表里没有它（或它是 offline/unauthorized）
+        就是 `UNREACHABLE`——"设备不可达"与"命令写错了"的下一步完全不同。
+        """
+        raw = await self._run(["devices", "-l"], limit_s=self._timeout)
+        rows = _parse_devices(raw)
+        row = rows.get(self.serial)
+        if row is None and not rows:
+            # adb server 刚被拉起时，第一次 `devices` 可能还没扫完。重试一次，
+            # 但**只在列表为空时**重试：列表里有别的设备而没有我们这台，说明确实不在。
+            await asyncio.sleep(0.3)
+            raw = await self._run(["devices", "-l"], limit_s=self._timeout)
+            rows = _parse_devices(raw)
+            row = rows.get(self.serial)
+
+        if row is None:
+            known = "、".join(sorted(rows)) or "无"
+            raise MobileError(
+                ActionStatus.UNREACHABLE,
+                f"没有找到 serial={self.serial} 的设备（当前已连接的：{known}）。"
+                "请确认数据线/无线调试与开发者选项里的 USB 调试已开启",
+            )
+        if row != DeviceState.DEVICE.value:
+            hint = {
+                DeviceState.UNAUTHORIZED.value: "手机屏幕上有一个「允许 USB 调试吗」的弹窗，需要点允许",
+                DeviceState.OFFLINE.value: "设备处于 offline：常见于线松了、刚重启完、或无线调试断线",
+            }.get(row, "设备当前不可用")
+            raise MobileError(
+                ActionStatus.UNREACHABLE, f"设备 {self.serial} 状态为 {row}：{hint}"
+            )
+        return DeviceState.DEVICE
+
+    async def _text(self, args: list[str]) -> str:
+        raw = await self._run(args, limit_s=self._timeout)
+        return raw.decode("utf-8", errors="replace").strip()
+
+    async def _dump_xml(self) -> str:
+        await self._run(
+            ["shell", "uiautomator", "dump", _DUMP_PATH], limit_s=self._dump_timeout
+        )
+        # 用 `exec-out cat` 而不是 `shell cat`：后者会把 CRLF 塞进输出，
+        # 并且对非 ASCII 文本按设备端编码转换，XML 里的中文会变成乱码。
+        raw = await self._run(["exec-out", "cat", _DUMP_PATH], limit_s=self._timeout)
+        return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+
+    async def _foreground(self) -> ForegroundApp | None:
+        raw = await self._run(["shell", "dumpsys", "window"], limit_s=self._dump_timeout)
+        text = raw.decode("utf-8", errors="replace")
+        for pattern in (_FOCUS_RE, _FOCUSED_APP_RE):
+            match = pattern.search(text)
+            if match is not None:
+                return ForegroundApp(package=match.group("pkg"), activity=match.group("act"))
+        # 拿不到就如实返回 None，不猜。有的 ROM 在这种时刻只打印锁屏信息，
+        # 编一个包名会让模型指着不存在的 App 说话。
+        return None
+
+    async def _run(
+        self,
+        args: list[str],
+        *,
+        limit_s: float | None = None,
+    ) -> bytes:
+        argv = [*self._adb, "-s", self.serial, *args]
+        limit = limit_s or self._timeout
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"找不到 adb 可执行文件：{self._adb[0]}。"
+                "请安装 Android Platform-Tools，并用 UA_MOBILE_ADB_PATH 指定绝对路径",
+            ) from exc
+        except OSError as exc:
+            raise MobileError(ActionStatus.FAILED, f"无法启动 adb：{exc}") from exc
+
+        # 用 shield 包住 communicate：超时时被取消的是外层等待，读取任务继续跑到底，
+        # 由它把管道读到 EOF 并关闭 transport。直接 wait_for(communicate()) 会在
+        # Windows 上留下 "unclosed transport" 告警，而异常路径最需要干净。
+        reader = asyncio.ensure_future(proc.communicate())
+        try:
+            out, err = await asyncio.wait_for(asyncio.shield(reader), timeout=limit)
+        except TimeoutError as exc:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(reader, timeout=5)
+            detail = " ".join(args[:2])
+            raise MobileError(
+                ActionStatus.TIMEOUT,
+                f"adb {detail} 超过 {limit:.0f}s 未返回，设备可能卡顿或连接不稳定（结果未知）",
+            ) from exc
+
+        if proc.returncode != 0:
+            failure = _classify(args, err.decode("utf-8", errors="replace"))
+            raise failure
+        return out
+
+    def close(self) -> None:
+        """没有需要释放的进程或连接。
+
+        保留这个方法是为了与 Home 的 store 形状一致：将来如果产品层把 mobile
+        store 也挂到 Runtime 上，`close()` 不会变成"少一个方法"的意外。
+        """
+        self._cache = None
+
+
+def _classify(args: list[str], stderr: str) -> MobileError:
+    """把 adb 的失败映射成**下一步该做什么**，而不是照抄英文原文。"""
+    low = stderr.lower()
+    command = " ".join(args[:2])
+    if "unauthorized" in low:
+        return MobileError(
+            ActionStatus.UNREACHABLE,
+            f"设备未授权（{command}）：手机屏幕上的「允许 USB 调试」弹窗还没点",
+        )
+    if "offline" in low or "device still authorizing" in low:
+        return MobileError(ActionStatus.UNREACHABLE, f"设备 offline（{command}）：{_tail(stderr)}")
+    if "closed" in low or "connection reset" in low:
+        # `error: closed` 是 adb 的典型"连接断了"，不是命令写错。
+        return MobileError(ActionStatus.UNREACHABLE, f"与设备的连接已断开（{command}）：{_tail(stderr)}")
+    if "no devices" in low or "device not found" in low or "not found" in low:
+        return MobileError(
+            ActionStatus.UNREACHABLE, f"设备不在线（{command}）：{_tail(stderr)}"
+        )
+    if "more than one device" in low:
+        return MobileError(
+            ActionStatus.FAILED,
+            f"adb 匹配到多台设备（{command}）：本次调用已带 -s，说明配置的 serial 不唯一",
+        )
+    return MobileError(ActionStatus.FAILED, f"adb {command} 失败：{_tail(stderr)}")
+
+
+def _tail(text: str, limit: int = 200) -> str:
+    cleaned = " ".join(text.split())
+    return cleaned[-limit:] if len(cleaned) > limit else cleaned
+
+
+def _parse_devices(raw: bytes) -> dict[str, str]:
+    rows: dict[str, str] = {}
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        line = line.strip()
+        # 跳过表头与 "* daemon not running; starting now at tcp:5037" 这类提示。
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        rows[parts[0]] = parts[1]
+    return rows
+
+
+def _parse_size(raw: str) -> tuple[int | None, int | None]:
+    """`wm size` 的输出可能同时有 Physical 与 Override，**Override 才是实际生效的**。"""
+    if not raw:
+        return (None, None)
+    found: dict[str, tuple[int, int]] = {}
+    for match in _SIZE_RE.finditer(raw):
+        found[match.group("kind")] = (int(match.group("w")), int(match.group("h")))
+    if "Override" in found:
+        return found["Override"]
+    if "Physical" in found:
+        return found["Physical"]
+    return (None, None)
+
+
+def _parse_density(raw: str) -> int | None:
+    if not raw:
+        return None
+    found: dict[str, int] = {}
+    for match in _DENSITY_RE.finditer(raw):
+        found[match.group("kind")] = int(match.group("dpi"))
+    return found.get("Override") or found.get("Physical")
+
+
+def _int_or_none(raw: str) -> int | None:
+    try:
+        return int(raw.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+__all__ = ["AdbMobileStore"]

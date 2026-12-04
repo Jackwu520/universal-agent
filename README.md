@@ -114,8 +114,40 @@ World 是**可选装配件**，不是全局单例。装配点只有 `Runtime.cre
 2. 摘掉 world 之后，`/healthz`、`/sessions`、`/tools` 等接口照常工作——API 不会因为缺少
    某个 world 而不可用，Agent 会话能力完全不受影响。
 
-`worlds/mobile/` 目前是空目录（没有注册任何工具或 store），所以谈不上拆卸；将来接进来
-也是同样一条 `if settings.mobile_world == ...` 的并列分支，关掉就是 `None`。
+## 手机世界（Android，M0 只读）
+
+`UA_MOBILE_WORLD` 是同一个开关：`off`（默认）/ `adb`（真机）/ `fake`（内存假手机）。
+
+| 工具 | 作用 |
+|---|---|
+| `mobile_device_info` | 型号、Android 版本、分辨率、连接方式、在线状态 |
+| `mobile_observe` | 前台 App + 屏幕上的可见文本/可点控件（含坐标） |
+| `mobile_screenshot` | 截一张图存到 `.ua/attachments/`，只回引用（**不喂模型**） |
+
+M0 **没有任何写操作**（没有 tap / input / launch），所以这一版零风险。
+
+```bash
+# 真机：serial 必须显式给，不提供"自动选第一台"
+export UA_MOBILE_WORLD=adb
+export UA_MOBILE_SERIAL=R5CT30XXXXX      # 无线调试用 192.168.1.23:5555
+export UA_MOBILE_ADB_PATH=E:/platform-tools/adb.exe
+
+# 插上手机后不经过 Agent，直接自检三个只读能力
+.venv/Scripts/python.exe scripts/mobile_probe.py
+
+# 没有手机时用假设备验证链路（数据是样本，工具描述会自曝"模拟设备"）
+export UA_MOBILE_WORLD=fake
+```
+
+三条约束写在代码里，不是口号：
+
+1. **ADB 命令只在 `worlds/mobile/adb.py` 里构造**，全部是静态 argv + `create_subprocess_exec`，
+   没有 shell；模型能影响的只有配置好的 serial，不能传命令字符串。
+2. **设备不在列表里就是 `UNREACHABLE`**，不会自动换成列表里的另一台设备。
+3. **退出码 0 不等于设备正常**：型号为空、截图不是 PNG、设备列表里状态是 `offline`/`unauthorized`，
+   都按失败处理。
+
+Platform-Tools 不进仓库（`.iot/` 已 gitignore，二进制几十 MB 且平台相关）。
 
 ## 已经能被验证的行为
 

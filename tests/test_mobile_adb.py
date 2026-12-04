@@ -1,0 +1,304 @@
+"""`AdbMobileStore` 的适配器测试：用**真的假 adb**，不 mock `create_subprocess_exec`。
+
+为什么不用 mock：mock 掉 subprocess 只能证明"我调用了一个我想象中的接口"。
+放一个真可执行文件在 `tmp_path`，让它把自己的 argv 记下来、按场景输出预设内容，
+就能同时验证三件事：**参数传对了、输出解析对了、失败映射对了**。
+
+仍然要说清楚：这一组用例不需要手机，所以它证明的是"适配器逻辑对"，
+**不证明真机能连**。真机验收只能靠插线跑（报告里单列）。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from universal_agent.kernel.errors import ConfigError
+from universal_agent.tools.types import ActionStatus
+from universal_agent.worlds.mobile.adb import AdbMobileStore
+from universal_agent.worlds.mobile.attachments import AttachmentStore
+from universal_agent.worlds.mobile.model import ConnectionKind, DeviceState, MobileError
+
+# 一个可执行的"假 adb"：记录 argv，按 scenario 文件的内容输出。
+# 用 __LOG__ / __SCENARIO__ 两个占位符注入真实路径（Windows 路径里有反斜杠，
+# 直接拼进源码会踩转义）。
+_FAKE_ADB = r'''
+import json
+import os
+import pathlib
+import struct
+import sys
+import time
+import zlib
+
+log = pathlib.Path(__LOG__)
+scenario_file = pathlib.Path(__SCENARIO__)
+scenario = scenario_file.read_text(encoding="utf-8").strip()
+
+argv = sys.argv[1:]
+log.mkdir(parents=True, exist_ok=True)
+(log / (str(time.time_ns()) + "-" + str(os.getpid()) + ".json")).write_text(
+    json.dumps(argv, ensure_ascii=False), encoding="utf-8"
+)
+
+serial = argv[1] if len(argv) > 1 and argv[0] == "-s" else ""
+rest = argv[2:] if serial else argv
+
+XML = """<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node index="0" text="" class="android.widget.FrameLayout" package="com.android.settings" bounds="[0,0][720,1600]"><node index="0" text="设置" class="android.widget.TextView" bounds="[60,120][400,190]" /><node index="1" text="WLAN" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" clickable="true" bounds="[760,520][1020,610]" /><node index="2" text="" class="android.widget.FrameLayout" bounds="[0,0][10,10]" /></node></hierarchy>"""
+
+
+def out(text):
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def png(width, height):
+    row = b"\x00" + bytes((10, 20, 30)) * width
+    raw = row * height
+
+    def chunk(kind, payload):
+        return (
+            struct.pack(">I", len(payload))
+            + kind
+            + payload
+            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+if scenario == "slow":
+    time.sleep(5)
+    raise SystemExit(0)
+
+if rest[:1] == ["devices"]:
+    if scenario == "absent":
+        out("List of devices attached\n\n")
+    elif scenario == "other":
+        out("List of devices attached\nOTHER999\tdevice usb:2-1\n")
+    elif scenario == "unauthorized":
+        out("List of devices attached\n" + serial + "\tunauthorized\n")
+    elif scenario == "offline":
+        out("List of devices attached\n" + serial + "\toffline\n")
+    else:
+        out("List of devices attached\n" + serial + "\tdevice usb:1-1 product:test model:Pixel_7\n")
+    raise SystemExit(0)
+
+if scenario == "fail":
+    sys.stderr.write("error: closed\n")
+    raise SystemExit(1)
+
+if rest[:2] == ["shell", "getprop"]:
+    values = {
+        "ro.product.model": "Pixel 7",
+        "ro.build.version.release": "14",
+        "ro.build.version.sdk": "34",
+    }
+    out(values.get(rest[2], "") + "\n")
+    raise SystemExit(0)
+
+if rest[:2] == ["shell", "wm"]:
+    if rest[2] == "size":
+        out("Physical size: 1080x2400\nOverride size: 720x1600\n")
+    else:
+        out("Physical density: 420\n")
+    raise SystemExit(0)
+
+if rest[:2] == ["shell", "dumpsys"]:
+    out("  mCurrentFocus=Window{1a2b3c u0 com.android.settings/com.android.settings.homepage.SettingsHomepageActivity}\n")
+    raise SystemExit(0)
+
+if rest[:2] == ["shell", "uiautomator"]:
+    out("UI hierchary dumped to: /data/local/tmp/ua_mobile_dump.xml\n")
+    raise SystemExit(0)
+
+if rest[:2] == ["exec-out", "cat"]:
+    out(XML)
+    raise SystemExit(0)
+
+if rest[:2] == ["exec-out", "screencap"]:
+    if scenario == "badpng":
+        out("error: cannot take screenshot\n")
+    else:
+        sys.stdout.buffer.write(png(3, 2))
+        sys.stdout.buffer.flush()
+    raise SystemExit(0)
+
+sys.stderr.write("fake adb: unhandled argv " + " ".join(rest) + "\n")
+raise SystemExit(2)
+'''
+
+
+def _fake_adb(tmp_path: Path, scenario: str) -> list[str]:
+    script = tmp_path / "fake_adb.py"
+    log = tmp_path / "argv"
+    scenario_file = tmp_path / "scenario.txt"
+    scenario_file.write_text(scenario, encoding="utf-8")
+    script.write_text(
+        _FAKE_ADB.replace("__LOG__", repr(str(log))).replace("__SCENARIO__", repr(str(scenario_file))),
+        encoding="utf-8",
+    )
+    return [sys.executable, str(script)]
+
+
+def _store(tmp_path: Path, scenario: str, *, serial: str = "R5CT30TEST", timeout_s: float = 5.0) -> AdbMobileStore:
+    return AdbMobileStore(
+        serial,
+        adb_path=_fake_adb(tmp_path, scenario),
+        timeout_s=timeout_s,
+        attachments=AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path),
+    )
+
+
+def _argv_log(tmp_path: Path) -> list[list[str]]:
+    # 每个假 adb 进程写自己的文件（进程间共用一个 append 文件会互相覆盖），
+    # 文件名以 time_ns 开头，排序即调用顺序。
+    files = sorted((tmp_path / "argv").glob("*.json"), key=lambda item: item.name)
+    return [json.loads(item.read_text(encoding="utf-8")) for item in files]
+
+
+async def test_device_info_parses_props_and_prefers_override_size(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    info = await store.device_info()
+
+    assert info.model == "Pixel 7"
+    assert info.android_version == "14"
+    assert info.sdk == 34
+    # Override size 才是实际生效的分辨率；只看 Physical 会让坐标算错。
+    assert (info.width, info.height) == (720, 1600)
+    assert info.density == 420
+    assert info.connection is ConnectionKind.USB
+    assert info.state is DeviceState.DEVICE
+    # 第一条命令必须是带 -s 的设备列表：不先确认设备在，后面的输出都不可信。
+    assert _argv_log(tmp_path)[0] == ["-s", "R5CT30TEST", "devices", "-l"]
+
+
+async def test_wifi_serial_is_detected_as_tcp(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok", serial="192.168.1.23:5555")
+    info = await store.device_info()
+    assert info.connection is ConnectionKind.TCP
+
+
+async def test_adb_argv_is_static_so_shell_metacharacters_cannot_execute(tmp_path: Path) -> None:
+    """serial 里带 `;` 也必须原样作为**一个** argv 元素传下去，不能被 shell 解释。"""
+    hostile = "R5CT30; rm -rf /"
+    store = _store(tmp_path, "absent", serial=hostile)
+    with pytest.raises(MobileError):
+        await store.device_info()
+
+    first = _argv_log(tmp_path)[0]
+    assert first[1] == hostile
+    assert first == ["-s", hostile, "devices", "-l"]
+
+
+async def test_missing_serial_is_unreachable_and_names_the_target(tmp_path: Path) -> None:
+    store = _store(tmp_path, "absent")
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "R5CT30TEST" in exc.value.message
+
+
+async def test_another_device_does_not_get_picked_automatically(tmp_path: Path) -> None:
+    """列表里有别的设备时**必须报错**，绝不"顺手用那一台"。"""
+    store = _store(tmp_path, "other")
+    with pytest.raises(MobileError) as exc:
+        await store.observe()
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "OTHER999" in exc.value.message
+
+
+async def test_unauthorized_hints_at_the_phone_dialog(tmp_path: Path) -> None:
+    store = _store(tmp_path, "unauthorized")
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "允许" in exc.value.message
+
+
+async def test_offline_state_is_unreachable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "offline")
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "offline" in exc.value.message
+
+
+async def test_hung_command_becomes_timeout_not_failure(tmp_path: Path) -> None:
+    store = _store(tmp_path, "slow", timeout_s=0.4)
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.TIMEOUT
+
+
+async def test_closed_connection_maps_to_unreachable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "fail")
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "断开" in exc.value.message
+
+
+async def test_missing_adb_binary_is_an_actionable_failure(tmp_path: Path) -> None:
+    store = AdbMobileStore(
+        "R5CT30TEST",
+        adb_path=str(tmp_path / "no-such-adb"),
+        attachments=AttachmentStore(tmp_path / "a", workspace_root=tmp_path),
+    )
+    with pytest.raises(MobileError) as exc:
+        await store.device_info()
+    assert exc.value.status is ActionStatus.FAILED
+    assert "UA_MOBILE_ADB_PATH" in exc.value.message
+
+
+async def test_empty_serial_is_rejected_at_construction(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        AdbMobileStore(
+            "   ",
+            adb_path="adb",
+            attachments=AttachmentStore(tmp_path / "a", workspace_root=tmp_path),
+        )
+
+
+async def test_observe_parses_foreground_and_filters_layout_nodes(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is not None
+    assert snapshot.foreground.package == "com.android.settings"
+    assert "SettingsHomepageActivity" in snapshot.foreground.activity
+    assert [node.text for node in snapshot.nodes if node.text] == ["设置", "WLAN"]
+    # 4 个原始节点里有一个纯 FrameLayout 被过滤。
+    assert snapshot.total_nodes == 4
+    assert snapshot.device.width == 720
+    # 设备信息被缓存：observe 不应把 getprop 再跑一遍。
+    calls = [argv[2] for argv in _argv_log(tmp_path)]
+    assert calls.count("devices") == 1
+
+
+async def test_screenshot_saves_png_and_returns_reference(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    ref = await store.screenshot()
+
+    assert (ref.width, ref.height) == (3, 2)
+    assert len(ref.sha256) == 64
+    saved = tmp_path / ref.path
+    assert saved.is_file()
+    assert saved.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def test_non_png_screencap_output_is_rejected(tmp_path: Path) -> None:
+    """`screencap` 返回 0 但 stdout 是错误文本——这类"假成功"必须被内容校验拦住。"""
+    store = _store(tmp_path, "badpng")
+    with pytest.raises(MobileError) as exc:
+        await store.screenshot()
+    assert exc.value.status is ActionStatus.FAILED
+    assert "PNG" in exc.value.message

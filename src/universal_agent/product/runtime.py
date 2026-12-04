@@ -56,6 +56,12 @@ from universal_agent.tools.spill import SpillStore
 from universal_agent.worlds.home import build_home_tools, build_mock_home_tools
 from universal_agent.worlds.home.ha import HaHomeStore
 from universal_agent.worlds.home.mqtt import MqttHomeStore
+from universal_agent.worlds.mobile import (
+    AdbMobileStore,
+    AttachmentStore,
+    build_fake_mobile_tools,
+    build_mobile_tools,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -142,6 +148,30 @@ class Runtime:
             count = ha_store.probe()
             _LOGGER.info("home world: Home Assistant %s（%d 个实体）", settings.ha_url, count)
             tools.extend(build_home_tools(ha_store))
+
+        # 手机世界：与 Home 并列的装配件，装不装只由 `mobile_world` 决定。
+        # 这里**不在启动时探设备**：手机没插不该让整个 Agent 起不来——它是可选配件，
+        # 而不是像 MQTT 那样"配了就是要用"的主链路。首次调用返回 UNREACHABLE 更准确。
+        if settings.mobile_world == "adb":
+            tools.extend(
+                build_mobile_tools(
+                    AdbMobileStore(
+                        settings.mobile_serial,
+                        adb_path=settings.mobile_adb_path,
+                        timeout_s=settings.mobile_adb_timeout_s,
+                        attachments=AttachmentStore(
+                            settings.attachments_dir, workspace_root=settings.workspace
+                        ),
+                    )
+                )
+            )
+        elif settings.mobile_world == "fake":
+            # 假手机只用于离线验证：它的数据全是样本，会明确标注 `simulated`。
+            tools.extend(
+                build_fake_mobile_tools(
+                    AttachmentStore(settings.attachments_dir, workspace_root=settings.workspace)
+                )
+            )
 
         connectors: list[HttpConnector] = []
         for raw in _load_connectors(settings.connectors_file):

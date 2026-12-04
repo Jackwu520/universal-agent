@@ -5,6 +5,13 @@
 ## [Unreleased]
 
 ### Added
+- **Android Mobile World（M0，只读）**（`worlds/mobile/`）：三个只读工具
+  `mobile_device_info` / `mobile_observe` / `mobile_screenshot`，经 adb 读取真机；
+  `AdbMobileStore` 是唯一接触 subprocess 的地方，argv 全静态、禁 shell、serial 必填不自动选；
+  `dump.py` 把 uiautomator XML 过滤成可见文本/可点控件（密码框打码、数量与长度双上限）；
+  `attachments.py` 截图按内容哈希落盘、目录封闭、原子替换。截图默认不喂模型。
+  `MobileStore` Protocol 与 `HomeStore` 形状不同（观察是 async 现场抓），只共享
+  `ActionStatus`/`ActionResult`/`ToolOutcome`（D-043）。
 - **Virtual Home 可视化管理页面**（`frontend/src/home/` + `product/api.py` 的 `/api/home/*`）：
   Dashboard / 设备列表 / 设备详情 / 环境监控 / 系统状态五个区块，深色主题复用既有 CSS 变量；
   控制走后端并复用 Home World 既有动作语义（TIMEOUT→504 / UNREACHABLE→502 / FAILED→409），

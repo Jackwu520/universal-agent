@@ -67,6 +67,17 @@ class Settings(StrictModel):
     ha_token: str = ""
     # 单条 HA 命令的等待窗口（发服务调用 → 状态达到期望）。
     ha_timeout_s: float = 2.5
+    # 手机世界。`off`=不装配；`adb`=真机；`fake`=内存假手机（只用于离线验证）。
+    # 默认 off 而不是 fake：假手机若被误当成真机，模型会笃定地描述一个不存在的屏幕。
+    mobile_world: str = "off"
+    # 目标设备的 adb serial（USB 形如 R5CT30XXXXX，无线形如 192.168.1.23:5555）。
+    # **必填且不做自动选择**：多台设备时自动挑一台，正是操作打错手机的原因。
+    mobile_serial: str = ""
+    # adb 可执行文件路径。不硬编码：Platform-Tools 装在哪由用户决定，
+    # 二进制也不该进仓库（几十 MB 且平台相关）。
+    mobile_adb_path: str = "adb"
+    # 单条 adb 命令的超时（dump 与截屏会在此基础上放宽到至少 20s）。
+    mobile_adb_timeout_s: float = 10.0
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -82,6 +93,15 @@ class Settings(StrictModel):
     @property
     def session_dir(self) -> Path:
         return self.data_dir / "sessions"
+
+    @property
+    def attachments_dir(self) -> Path:
+        """截图等附件的落盘目录。
+
+        放在 `data_dir` 下（默认 `.ua/attachments`）而不是临时目录：引用要能被
+        人按相对工作区的路径找回来，重启后也还在。
+        """
+        return self.data_dir / "attachments"
 
     @property
     def skills_root(self) -> Path:
@@ -120,6 +140,10 @@ class Settings(StrictModel):
             ha_url=merged.get("UA_HA_URL", "http://127.0.0.1:8123"),
             ha_token=merged.get("UA_HA_TOKEN", ""),
             ha_timeout_s=float(merged.get("UA_HA_TIMEOUT") or 2.5),
+            mobile_world=_mobile_world(merged),
+            mobile_serial=(merged.get("UA_MOBILE_SERIAL") or "").strip(),
+            mobile_adb_path=(merged.get("UA_MOBILE_ADB_PATH") or "adb").strip(),
+            mobile_adb_timeout_s=float(merged.get("UA_MOBILE_TIMEOUT") or 10.0),
             remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
@@ -146,6 +170,20 @@ def _home_world(env: Mapping[str, str]) -> str:
     if env.get("UA_MOCK_WORLD", "1").lower() in {"0", "false", "no"}:
         return "off"
     return "mock"
+
+
+def _mobile_world(env: Mapping[str, str]) -> str:
+    """`UA_MOBILE_WORLD=off|adb|fake`。
+
+    非法值**启动即失败**，不静默降级到 off：写错成 `adb `（带空格）或 `android`
+    却得到"一切正常、只是没有手机工具"的结果，比启动失败难查得多。
+    """
+    raw = (env.get("UA_MOBILE_WORLD") or "off").strip().lower()
+    if raw not in {"off", "adb", "fake"}:
+        raise ConfigError(
+            f"invalid UA_MOBILE_WORLD={raw!r}; expected one of ['off', 'adb', 'fake']"
+        )
+    return raw
 
 
 def _resolve(base: Path, raw: str) -> Path:
