@@ -44,6 +44,11 @@ class EntityState(BaseModel):
     brightness: int | None = Field(default=None, ge=0, le=100)
     locked: bool | None = None
     temperature: float | None = None
+    # 设备是否可达。默认 True，所以内存实现与 MQTT 实现不需要任何改动。
+    # 加这个字段的理由很具体：真实世界（HA 的 `unavailable`、MQTT 的 LWT）会把
+    # "设备失联"表达成一种状态，而它与"设备关闭"在语义上完全相反——
+    # 少了这个字段，离线的灯看起来就是"关着的灯"，Agent 会据此做物理决策。
+    available: bool = True
 
 
 class Entity(BaseModel):

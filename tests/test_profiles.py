@@ -176,7 +176,7 @@ async def test_home_only_runs_mqtt_round_trip(
         action = results[-1].data.get("action")
         assert isinstance(action, dict)
         assert action["status"] == "succeeded"
-        assert action["observed"] == {"power": "on", "brightness": 30}
+        assert action["observed"] == {"power": "on", "brightness": 30, "available": True}
     finally:
         await runtime.close()
 

@@ -96,7 +96,7 @@ async def test_action_returns_observed_state() -> None:
     assert action is not None
     assert action.status is ActionStatus.SUCCEEDED
     assert action.target == "light.bedroom_main"
-    assert action.observed == {"power": "on", "brightness": 25}
+    assert action.observed == {"power": "on", "brightness": 25, "available": True}
     # 模型能从 content 里直接读到结构化状态，不必猜自然语言。
     assert "brightness=25" in outcome.content
 
@@ -156,7 +156,7 @@ async def test_command_accepted_but_no_effect_is_mismatch() -> None:
     assert outcome.action.status is ActionStatus.MISMATCH
     assert "重发同样的命令不会有用" in outcome.content
     # 门确实还锁着——这是观察到的结果，不是猜的。
-    assert outcome.action.observed == {"locked": True}
+    assert outcome.action.observed == {"locked": True, "available": True}
 
 
 # —— 能力边界 ——

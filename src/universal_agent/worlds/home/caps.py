@@ -97,6 +97,9 @@ def _format_state(state: EntityState) -> str:
     而自然语言描述每次措辞都可能不同，引用起来要靠猜。结构化的一行两者兼得。
     """
     parts: list[str] = []
+    if state.available is False:
+        # 放在最前面：它改变的是"这行状态能不能信"，而不是某个属性的值。
+        parts.append("available=false（离线）")
     if state.power is not None:
         parts.append(f"power={state.power}")
     if state.brightness is not None:
@@ -195,7 +198,28 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
 
         校验放在这里而不是各个 handler 里：**每个动作都应该被验证**，
         而"记得加验证"这件事不能靠人。少加一个，那个动作就会永远报成功。
+
+        执行前还要看两件事，缺一件就会在真实设备上出错：
+
+        1. **设备是否可达**。不可达时下发命令，得到的是超时或"命令生效但没动"，
+           而真实原因是设备根本收不到。直接报 `unreachable` 才是准确的说法。
+        2. **期望是否已经满足**。灯已经亮着，用户说"开灯"——HA 的 `last_updated`
+           不会变，轮询必然超时。真实语义是"已经达成"，不该报失败。
+           这也是真实设备最常见的交互（重复指令）。
         """
+        current = store.observe().find(target)
+        if current is not None:
+            if not current.state.available:
+                return _failure(
+                    target,
+                    HomeError(
+                        ActionStatus.UNREACHABLE,
+                        f"{current.name}（{target}）当前离线，命令没有下发",
+                    ),
+                )
+            if expect is not None and expect(current) is None:
+                return _success(current, store, f"{done}（已经是目标状态，未重复下发）")
+
         try:
             entity = await fn()
         except HomeError as exc:
@@ -236,9 +260,13 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
             只查 brightness 会漏掉最坏的一种"假成功"：亮度值本来就是目标值，
             但灯是灭的——设备卡住时收到 `brightness=30`、回报 `brightness=30, power=off`，
             校验通过、模型以为开好了。这个 bug 是真实跑出来的，不是想出来的。
+
+            亮度允许 ±1 的偏差：有些后端用 0-255 存亮度（HA 就是），百分比往返一次
+            会有取整误差。为 1% 判"没做到"会让模型去重试一个已经生效的动作。
             """
-            if entity.state.brightness != args.level:
-                return f"brightness 仍是 {entity.state.brightness}，期望 {args.level}"
+            brightness = entity.state.brightness
+            if brightness is None or abs(brightness - args.level) > 1:
+                return f"brightness 仍是 {brightness}，期望 {args.level}"
             if args.level > 0 and entity.state.power != "on":
                 return "亮度已是目标值，但灯没有点亮（power 仍是 off）"
             if args.level == 0 and entity.state.power != "off":
@@ -274,40 +302,45 @@ def build_home_tools(store: HomeStore, *, simulated: bool = False) -> list[ToolD
         所以它不放进 `HomeStore`：否则每个实现都要把"回家该开哪几盏灯"抄一遍，
         而抄的那一份一定会和另一份漂移。这里用 store 的原语组合，
         换实现（MQTT / Home Assistant）时场景一个字都不用改。
+
+        选择房间靠 `metadata["room"]`，**不靠 entity_id 的后缀**。后者只在 mock 里成立：
+        HA 的实体叫 `light.living_room`，姓什么完全由集成决定，按 id 猜房间必然漏。
+        房间信息缺的时候退化成"全部灯"，这比什么都不做要好——用户说"我要回家了"，
+        得到的是灯全亮，而不是"已切换场景"却一片漆黑。
         """
         snapshot = store.observe()
-        lights = [e.entity_id for e in snapshot.entities if e.type is EntityType.LIGHT]
+        lights = [e for e in snapshot.entities if e.type is EntityType.LIGHT]
+        locks = [e for e in snapshot.entities if e.type is EntityType.LOCK]
         failures: list[str] = []
 
-        async def fire(op: str, target: str) -> None:
-            try:
-                if op == "on":
-                    await store.turn_on(target)
-                elif op == "off":
-                    await store.turn_off(target)
-                elif op == "unlock":
-                    await store.unlock(target)
-                elif op == "lock":
-                    await store.lock(target)
-            except HomeError as exc:
-                failures.append(f"{target}: {exc.message}")
+        async def fire(op: str, entities: list[Entity]) -> None:
+            for entity in entities:
+                try:
+                    if op == "on":
+                        await store.turn_on(entity.entity_id)
+                    elif op == "off":
+                        await store.turn_off(entity.entity_id)
+                    elif op == "unlock":
+                        await store.unlock(entity.entity_id)
+                    else:
+                        await store.lock(entity.entity_id)
+                except HomeError as exc:
+                    failures.append(f"{entity.entity_id}: {exc.message}")
+
+        def in_rooms(entities: list[Entity], rooms: set[str]) -> list[Entity]:
+            matched = [e for e in entities if e.metadata.get("room") in rooms]
+            return matched
 
         if args.name == "home":
-            for entity_id in lights:
-                if entity_id.endswith(("living_room_main", "kitchen_main")):
-                    await fire("on", entity_id)
-            await fire("unlock", "lock.front_door")
+            await fire("on", in_rooms(lights, {"living_room", "kitchen"}) or lights)
+            await fire("unlock", locks)
         elif args.name == "away":
-            for entity_id in lights:
-                await fire("off", entity_id)
-            await fire("lock", "lock.front_door")
+            await fire("off", lights)
+            await fire("lock", locks)
         else:  # sleep
-            for entity_id in lights:
-                await fire("off", entity_id)
-            for entity_id in lights:
-                if entity_id.endswith("bedroom_main"):
-                    await fire("on", entity_id)
-            await fire("lock", "lock.front_door")
+            await fire("off", lights)
+            await fire("on", in_rooms(lights, {"bedroom"}))
+            await fire("lock", locks)
 
         label = {"home": "回家", "away": "离家", "sleep": "睡眠"}[args.name]
         after = store.observe()

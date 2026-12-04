@@ -62,6 +62,11 @@ class Settings(StrictModel):
     home_topic_prefix: str = "home"
     # 单条 MQTT 命令的等待窗口（发出 → 设备回报状态）。
     mqtt_timeout_s: float = 3.0
+    # Home Assistant（`home_world="ha"`）。token 放 .env，不进代码。
+    ha_url: str = "http://127.0.0.1:8123"
+    ha_token: str = ""
+    # 单条 HA 命令的等待窗口（发服务调用 → 状态达到期望）。
+    ha_timeout_s: float = 2.5
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -112,6 +117,9 @@ class Settings(StrictModel):
             mqtt_port=int(merged.get("UA_MQTT_PORT") or 1883),
             home_topic_prefix=merged.get("UA_HOME_TOPIC_PREFIX", "home"),
             mqtt_timeout_s=float(merged.get("UA_MQTT_TIMEOUT") or 3.0),
+            ha_url=merged.get("UA_HA_URL", "http://127.0.0.1:8123"),
+            ha_token=merged.get("UA_HA_TOKEN", ""),
+            ha_timeout_s=float(merged.get("UA_HA_TIMEOUT") or 2.5),
             remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
@@ -124,14 +132,17 @@ class Settings(StrictModel):
 
 
 def _home_world(env: Mapping[str, str]) -> str:
-    """`UA_HOME_WORLD=mock|mqtt|off`。
+    """`UA_HOME_WORLD=mock|mqtt|ha|off`。
 
     兼容旧的 `UA_MOCK_WORLD=0`（等价于 off）：配置名会变，但用户 `.env` 里已经写下的
     那一行不该因为升级而突然失效。
     """
     raw = (env.get("UA_HOME_WORLD") or "").strip().lower()
-    if raw in {"mock", "mqtt", "off"}:
+    if raw in {"mock", "mqtt", "ha", "off"}:
         return raw
+    if env.get("UA_HA_TOKEN") and not raw:
+        # 只配了 token 没写 UA_HOME_WORLD：意图很明显，不要让它悄悄跑在 mock 上。
+        return "ha"
     if env.get("UA_MOCK_WORLD", "1").lower() in {"0", "false", "no"}:
         return "off"
     return "mock"

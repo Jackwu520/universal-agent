@@ -126,7 +126,7 @@ async def test_turn_on_round_trip(store: MqttHomeStore) -> None:
     assert outcome.is_error is False
     assert outcome.action is not None
     assert outcome.action.status is ActionStatus.SUCCEEDED
-    assert outcome.action.observed == {"power": "on", "brightness": 60}
+    assert outcome.action.observed == {"power": "on", "brightness": 60, "available": True}
 
     # 读缓存也看到了：说明 state 是从设备回来的，不是本地改的。
     light = store.observe().find("light.living_room_main")
@@ -149,7 +149,7 @@ async def test_set_brightness_zero_turns_the_light_off(store: MqttHomeStore) -> 
 async def test_lock_unlock_round_trip(store: MqttHomeStore) -> None:
     outcome = await call(store, "home_lock_unlock", {"target": "lock.front_door"})
     assert outcome.action is not None and outcome.action.status is ActionStatus.SUCCEEDED
-    assert outcome.action.observed == {"locked": False}
+    assert outcome.action.observed == {"locked": False, "available": True}
     await call(store, "home_lock_lock", {"target": "lock.front_door"})
     door = store.observe().find("lock.front_door")
     assert door is not None and door.state.locked is True
@@ -168,7 +168,7 @@ async def test_stuck_device_yields_mismatch(store: MqttHomeStore) -> None:
         assert outcome.action.status is ActionStatus.MISMATCH
         assert "重发同样的命令不会有用" in outcome.content
         # 设备确实回话了（不是超时），只是状态没变。
-        assert outcome.action.observed == {"locked": True}
+        assert outcome.action.observed == {"locked": True, "available": True}
     finally:
         inject("lock.front_door", None)
 

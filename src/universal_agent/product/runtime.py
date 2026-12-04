@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,10 @@ from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
 from universal_agent.tools.spill import SpillStore
 from universal_agent.worlds.home import build_home_tools, build_mock_home_tools
+from universal_agent.worlds.home.ha import HaHomeStore
 from universal_agent.worlds.home.mqtt import MqttHomeStore
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class Runtime:
@@ -129,6 +133,15 @@ class Runtime:
             # 实际在操作内存里的假灯，是比启动失败严重得多的错误。
             home_store.start()
             tools.extend(build_home_tools(home_store))
+        elif settings.home_world == "ha":
+            ha_store = HaHomeStore(
+                settings.ha_url, settings.ha_token, timeout_s=settings.ha_timeout_s
+            )
+            # 与 MQTT 同样的原则：连不上就让启动失败。HA 尤其危险——它连不上时
+            # `/api/states` 直接报错，若静默降级成"0 个实体"，模型会回答"你家里没有设备"。
+            count = ha_store.probe()
+            _LOGGER.info("home world: Home Assistant %s（%d 个实体）", settings.ha_url, count)
+            tools.extend(build_home_tools(ha_store))
 
         connectors: list[HttpConnector] = []
         for raw in _load_connectors(settings.connectors_file):
