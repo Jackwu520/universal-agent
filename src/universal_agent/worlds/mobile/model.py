@@ -347,6 +347,9 @@ class MobileError(Exception):
 
 __all__ = [
     "ACTIVITY_PATTERN",
+    "PACKAGE_PATTERN",
+    "TEXT_INPUT_MAX_CHARS",
+    "TEXT_INPUT_SAFE_PUNCT",
     "ActionSnapshot",
     "ConnectionKind",
     "ContentMovement",
@@ -356,12 +359,9 @@ __all__ = [
     "KeyName",
     "MobileError",
     "MobileSnapshot",
-    "PACKAGE_PATTERN",
     "ScreenshotRef",
     "SwipeDelivery",
     "SwipeSnapshot",
-    "TEXT_INPUT_MAX_CHARS",
-    "TEXT_INPUT_SAFE_PUNCT",
     "UiDump",
     "UiNode",
     "Verification",
