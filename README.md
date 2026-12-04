@@ -123,8 +123,15 @@ World 是**可选装配件**，不是全局单例。装配点只有 `Runtime.cre
 | `mobile_device_info` | 型号、Android 版本、分辨率、连接方式、在线状态 |
 | `mobile_observe` | 前台 App + 屏幕上的可见文本/可点控件（含坐标） |
 | `mobile_screenshot` | 截一张图存到 `.ua/attachments/`，只回引用（**不喂模型**） |
+| `mobile_tap(x, y)` | 点一处坐标；动作前后各抓一次屏幕来验证 |
+| `mobile_press_key(back/home)` | 系统键；字段是枚举，不是 keycode |
 
-M0 **没有任何写操作**（没有 tap / input / launch），所以这一版零风险。
+写操作标 `WRITE`：只读档会被 Policy 拦下（实测 `TOOL_DENIED`）。
+**"成功"由屏幕说了算**：命中可点控件且界面变化才算 `confirmed`；命中控件却没变化报
+`MISMATCH/no_effect`（不要重发）；点空白处没变化是合法的 no-op；判不出来时报
+`MISMATCH/insufficient` 并明说"无法确认效果"，不谎报成功（D-044）。
+
+暂不支持 swipe / input_text / launch_app。
 
 ```bash
 # 真机：serial 必须显式给，不提供"自动选第一台"

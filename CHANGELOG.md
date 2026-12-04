@@ -5,6 +5,11 @@
 ## [Unreleased]
 
 ### Added
+- **Mobile M1 写操作**（`worlds/mobile/`）：`mobile_tap(x,y)` / `mobile_press_key(back|home)`，
+  坐标经"int → 0..20000 → 与 wm size 比对"三层校验；键名是枚举查表（back=4/home=3），
+  不存在传任意命令的通道。新增 `verify.py` 判定树：命中控件+界面变化→成功、命中控件无变化→
+  MISMATCH(no_effect)、点空白无变化→成功(inert_target)；home 用系统解析的桌面组件判定
+  reached/already_satisfied/unexpected_screen，拿不到组件时如实报 insufficient（D-044）。
 - **Android Mobile World（M0，只读）**（`worlds/mobile/`）：三个只读工具
   `mobile_device_info` / `mobile_observe` / `mobile_screenshot`，经 adb 读取真机；
   `AdbMobileStore` 是唯一接触 subprocess 的地方，argv 全静态、禁 shell、serial 必填不自动选；

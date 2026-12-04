@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -169,6 +170,34 @@ class ScreenshotRef(BaseModel):
         return f"{self.bytes / (1024 * 1024):.1f} MB"
 
 
+# 一次写操作的验证结论。它**不是** ActionStatus 的同义词，而是"凭什么这么判"：
+# 同一个 MISMATCH 既可能是"看到了明确的相反状态"，也可能是"命令执行了但无法确认"，
+# 这两件事对模型的意义完全不同——前者该换方法，后者该再观察一次或问人。
+Verification = Literal[
+    "confirmed",          # 有正向证据：目标控件 + 界面变化
+    "reached",            # 明确到达目标状态（如前台就是桌面）
+    "already_satisfied",  # 动作前就已经处于目标状态
+    "inert_target",       # 点在没有可交互控件的位置，未变化符合预期
+    "no_effect",          # 命中了可点控件，但界面没有任何变化
+    "unexpected_screen",  # 界面变了，但不是期望的那个（如按 home 到了别的 App）
+    "insufficient",       # 命令已执行，但无法确认效果
+]
+
+KeyName = Literal["back", "home"]
+
+
+class ActionSnapshot(BaseModel):
+    """写操作的输出：动作后的真实快照 + 验证结论。
+
+    `snapshot` 是**动作之后重新抓的**，不是命令回显。`verification` 让人和前端
+    能区分"确认成功"与"执行了但没法确认"——两者都可能是 `MISMATCH`。
+    """
+
+    snapshot: MobileSnapshot
+    verification: Verification
+    evidence: str
+
+
 class MobileError(Exception):
     """Mobile World 的可归因失败。
 
@@ -183,13 +212,16 @@ class MobileError(Exception):
 
 
 __all__ = [
+    "ActionSnapshot",
     "ConnectionKind",
     "DeviceInfo",
     "DeviceState",
     "ForegroundApp",
+    "KeyName",
     "MobileError",
     "MobileSnapshot",
     "ScreenshotRef",
     "UiDump",
     "UiNode",
+    "Verification",
 ]

@@ -935,3 +935,44 @@ adb server 重启后（本机每条命令后都会重启）第一次 `devices` �
 会把排查引向"手机没点允许"，而用户可能一秒前刚点过。
 
 `unauthorized` 不重试：它不会自己变好，必须人去点弹窗，重试只是白等两秒。
+
+## D-044 写操作怎么算成功：`ActionStatus` 不够用，再加一维证据
+
+M1 的核心不是"能点"，是**"点了之后凭什么说成了"**。五态里 `SUCCEEDED` 的原文是
+"做到并且确认了"，可 `tap` 有一半情况拿不到这种确认——所以不能只用五态。
+
+### 为什么加 `verification` 而不是加第六态
+
+`ActionStatus` 是**给 Agent Loop 判断下一步用的闭集**（重试/换目标/停下），
+新增一态要改所有下游（UI、恢复逻辑、重试策略）。而"我凭什么这么判"是**呈现层信息**，
+它不改变下一步的形态，只改变解释。所以放进 `ActionSnapshot.verification`，
+状态仍是五态之一。
+
+### 三种"不成功"必须分开
+
+| 场景 | status | verification | 模型该做什么 |
+|---|---|---|---|
+| 命中可点控件、界面没变 | MISMATCH | `no_effect` | 不要重发，先看屏幕 |
+| 按了 home，落到别的 App | MISMATCH | `unexpected_screen` | 换方法（比如 press back） |
+| 命令执行了，看不出来 | MISMATCH | `insufficient` | 再观察一次或问人 |
+
+三者对模型的意义完全不同，折叠成一句"失败了"会让它盲目重试。文案上强制区分：
+`insufficient` 的 detail **不许出现"失败"二字**，只说"命令已执行，但无法确认效果"。
+
+### tap 不能只看"界面变了没有"
+
+点空白处的 no-op 是**可验证的预期状态**，不是失败；而命中控件却没反应是**明确的异常**。
+两者都"界面没变"，区别只在"这一点上本来有没有可点的东西"——所以动作前要用
+`hit_test` 记下命中哪个控件（取面积最小的，即最内层），否则永远分不开这两件事。
+
+### home 为什么能判得这么肯定
+
+`cmd package resolve-activity … CATEGORY_HOME` 问系统要桌面组件，**不硬编码包名**
+（换台小米就失效）。真实设备上验证过 EMUI 10 返回 `com.huawei.android.launcher/.unihome.UniHomeLauncher`。
+拿不到时降级到 `insufficient`，而不是猜。
+
+### 写操作只做"送达"
+
+`store.tap()` / `press_key()` 不返回状态、不做判断，验证全部在 capability 层。
+理由与 Home 一致：store 不知道"成功"是什么意思；它若参与判定，就有机会把
+"命令发出去了"伪装成"操作成功了"。

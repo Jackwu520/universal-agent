@@ -91,11 +91,17 @@ async def test_off_mode_registers_no_mobile_tools(tmp_path: Path) -> None:
         await runtime.close()
 
 
-async def test_fake_mode_registers_exactly_three_read_only_tools(tmp_path: Path) -> None:
+async def test_fake_mode_registers_five_tools(tmp_path: Path) -> None:
     runtime = await Runtime.create(_settings(tmp_path, mobile_world="fake"), llm=_registry(tmp_path))
     try:
         mobile = [name for name in runtime.tools.names if name.startswith("mobile_")]
-        assert sorted(mobile) == ["mobile_device_info", "mobile_observe", "mobile_screenshot"]
+        assert sorted(mobile) == [
+            "mobile_device_info",
+            "mobile_observe",
+            "mobile_press_key",
+            "mobile_screenshot",
+            "mobile_tap",
+        ]
         # 工具描述必须自曝"这是模拟设备"。
         schema = runtime.tools.require("mobile_observe").schema()
         assert "模拟设备" in schema.description
@@ -163,8 +169,8 @@ async def test_agent_answers_what_is_on_screen(tmp_path: Path) -> None:
         assert values and values[0], "Agent 没有调用 mobile_observe"
         snapshot = MobileSnapshot.model_validate(values[0])
         assert snapshot.foreground is not None
-        assert snapshot.foreground.package == "com.android.settings"
-        assert any(node.text == "WLAN" for node in snapshot.nodes)
+        assert snapshot.foreground.package == "com.fake.launcher"
+        assert any(node.text == "设置" for node in snapshot.nodes)
         # 只读工具不该触发审批。
         assert not [e for e in log.events if e.type is SessionEventType.APPROVAL_ASKED]
     finally:
@@ -175,3 +181,35 @@ def _ctx():
     from universal_agent.tools.types import ToolContext
 
     return ToolContext(session_id="s", turn=1, step=1)
+
+
+async def test_readonly_mode_blocks_write_tools(tmp_path: Path) -> None:
+    """只读档必须拦住写操作——这是写操作标 WRITE 的唯一理由，必须真验一次。"""
+    settings = _settings(tmp_path, mobile_world="fake", permission=PermissionMode.READONLY)
+    runtime = await Runtime.create(settings, llm=_registry(tmp_path))
+    try:
+        log = await runtime.new_session(title="readonly")
+        agent = runtime.agent(log, permission=PermissionMode.READONLY)
+        outcome = await agent._executor.run(  # type: ignore[attr-defined]
+            ToolCallBlock(id="c1", name="mobile_tap", arguments={"x": 10, "y": 10}),
+            _ctx(),
+        )
+        assert outcome.outcome.is_error is True
+        assert outcome.outcome.code == str(ErrorCode.TOOL_DENIED)
+    finally:
+        await runtime.close()
+
+
+async def test_readonly_mode_still_allows_observe(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, mobile_world="fake", permission=PermissionMode.READONLY)
+    runtime = await Runtime.create(settings, llm=_registry(tmp_path))
+    try:
+        log = await runtime.new_session(title="readonly-read")
+        agent = runtime.agent(log, permission=PermissionMode.READONLY)
+        outcome = await agent._executor.run(  # type: ignore[attr-defined]
+            ToolCallBlock(id="c1", name="mobile_observe", arguments={}),
+            _ctx(),
+        )
+        assert outcome.outcome.is_error is False
+    finally:
+        await runtime.close()

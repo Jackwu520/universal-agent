@@ -47,9 +47,10 @@ log.mkdir(parents=True, exist_ok=True)
 serial = argv[1] if len(argv) > 1 and argv[0] == "-s" else ""
 rest = argv[2:] if serial else argv
 
-counter = log.parent / "calls.count"
-count = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
-counter.write_text(str(count + 1), encoding="utf-8")
+# 握手标志：用"文件是否存在"表达"已经调用过一次"。
+# 不用计数器——并发的假 adb 同时读写一个计数文件必然出现空读与覆盖，
+# 而"存在即已发生"是幂等的，多个进程同时判定为 false 也不影响结论。
+handshake_flag = log.parent / "first_call_done"
 
 XML = """<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node index="0" text="" class="android.widget.FrameLayout" package="com.android.settings" bounds="[0,0][720,1600]"><node index="0" text="设置" class="android.widget.TextView" bounds="[60,120][400,190]" /><node index="1" text="WLAN" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" clickable="true" bounds="[760,520][1020,610]" /><node index="2" text="" class="android.widget.FrameLayout" bounds="[0,0][10,10]" /></node></hierarchy>"""
 
@@ -95,7 +96,9 @@ if rest[:1] == ["devices"]:
     elif scenario == "handshake":
         # 真机上观测到的竞态：adb server 刚起，第一次 devices 是 authorizing，
         # 一秒后同一个 serial 就变成 device。
-        state = "authorizing" if count == 0 else "device"
+        first = not handshake_flag.exists()
+        handshake_flag.write_text("1", encoding="utf-8")
+        state = "authorizing" if first else "device"
         out("List of devices attached\n" + serial + "\t" + state + "\n")
     elif scenario == "offline":
         out("List of devices attached\n" + serial + "\toffline\n")
@@ -106,6 +109,21 @@ if rest[:1] == ["devices"]:
 if scenario == "fail":
     sys.stderr.write("error: closed\n")
     raise SystemExit(1)
+
+if rest[:4] == ["shell", "cmd", "package", "resolve-activity"]:
+    if scenario == "nohome":
+        out("")
+    else:
+        out(
+            "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
+            "com.huawei.android.launcher/.unihome.UniHomeLauncher\n"
+        )
+    raise SystemExit(0)
+
+if rest[:2] == ["shell", "input"]:
+    # input tap / keyevent 成功时本来就没有输出。
+    out("")
+    raise SystemExit(0)
 
 if rest[:2] == ["shell", "getprop"]:
     values = {
@@ -338,3 +356,58 @@ async def test_persistent_authorizing_retries_are_bounded(tmp_path: Path) -> Non
     # 有界重试：3 次就停，不会无限等一下去。
     devices_calls = [argv for argv in _argv_log(tmp_path) if argv[2] == "devices"]
     assert len(devices_calls) == 3
+
+
+# —— M1 写操作：argv 必须完全固定 ——
+
+
+async def test_tap_argv_is_fixed(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    await store.tap(540, 1200)
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "input"])
+    # 坐标只以**独立的 argv 元素**出现，不存在拼进一条命令的可能。
+    assert argv == ["-s", "R5CT30TEST", "shell", "input", "tap", "540", "1200"]
+
+
+async def test_press_key_maps_to_fixed_keycodes(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    await store.press_key("back")
+    await store.press_key("home")
+
+    keys = [
+        item
+        for item in _argv_log(tmp_path)
+        if item[2:4] == ["shell", "input"] and "keyevent" in item
+    ]
+    assert keys == [
+        ["-s", "R5CT30TEST", "shell", "input", "keyevent", "4"],
+        ["-s", "R5CT30TEST", "shell", "input", "keyevent", "3"],
+    ]
+
+
+async def test_unknown_key_is_rejected_without_touching_adb(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    with pytest.raises(MobileError) as exc:
+        await store.press_key("power")  # type: ignore[arg-type]
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "只支持 back / home" in exc.value.message
+    # 连 adb 都没被调用：键名校验发生在最前面。
+    assert not (tmp_path / "argv").exists()
+
+
+async def test_home_component_is_parsed_from_resolve_activity(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    assert await store.home_component() == "com.huawei.android.launcher/.unihome.UniHomeLauncher"
+    # 缓存：第二次不该再打一次 adb。
+    assert await store.home_component() == "com.huawei.android.launcher/.unihome.UniHomeLauncher"
+    calls = [item for item in _argv_log(tmp_path) if "resolve-activity" in item]
+    assert len(calls) == 1
+
+
+async def test_home_component_returns_none_when_unresolvable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    store._home = None
+    store._adb = _fake_adb(tmp_path, "nohome")
+    assert await store.home_component() is None

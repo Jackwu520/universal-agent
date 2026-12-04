@@ -39,6 +39,7 @@ from universal_agent.worlds.mobile.model import (
     DeviceInfo,
     DeviceState,
     ForegroundApp,
+    KeyName,
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
@@ -59,6 +60,13 @@ _FOCUSED_APP_RE = re.compile(
 )
 
 _DEVICE_INFO_TTL_S = 60.0
+# 系统按键 → keycode。**没有接受任意 keycode 的参数**：那等于把"输入什么"交给模型。
+_KEYCODES = {"back": "4", "home": "3"}
+# 动作后的等待：先给动画一点起步时间，再连续两次看到同一前台才认为稳定。
+# 固定 sleep 在这台机器上要么太短（截图抓在动画中间）要么太长（白等 2 秒）。
+_SETTLE_MIN_S = 0.35
+_SETTLE_STEP_S = 0.35
+_SETTLE_MAX_S = 2.5
 # `authorizing` / `offline` 等会自己变好的状态，重试几次再下结论。
 # 真机上撞到过：adb server 刚起时第一次 `devices` 报 authorizing，一秒后就是 device。
 _PROBE_ATTEMPTS = 3
@@ -103,6 +111,8 @@ class AdbMobileStore:
         self._dump_max_text = dump_max_text
         self._lock = asyncio.Lock()
         self._cache: tuple[float, DeviceInfo] | None = None
+        # 桌面组件只解析一次：它在一个会话里不会变，而每条 tap 都解析一次纯属浪费。
+        self._home: str | None = None
 
     # —— MobileStore ——
 
@@ -179,7 +189,83 @@ class AdbMobileStore:
             )
         return self._attachments.save_png(data)
 
+    async def tap(self, x: int, y: int) -> None:
+        """点一下 (x, y)。
+
+        参数是 int，格式化进**固定长度**的 argv；不存在把字符串拼进命令的路径。
+        返回前会让界面稳定下来，这样调用方紧接着抓的快照不会抓在动画中间。
+        """
+        await self._probe()
+        await self._run(["shell", "input", "tap", str(int(x)), str(int(y))])
+        await self._settle()
+
+    async def press_key(self, key: KeyName) -> None:
+        """按系统键。只接受 back / home，其它键名在类型层就被拒绝。"""
+        code = _KEYCODES.get(key)
+        if code is None:
+            raise MobileError(
+                ActionStatus.FAILED, f"不支持的系统按键 {key!r}；只支持 back / home"
+            )
+        await self._probe()
+        await self._run(["shell", "input", "keyevent", code])
+        await self._settle()
+
+    async def home_component(self) -> str | None:
+        """本机的桌面组件（`pkg/.Activity`）。
+
+        用 `resolve-activity` 问系统，**不硬编码** launcher 包名：华为是
+        `com.huawei.android.launcher`，小米是 `com.miui.home`，硬编码必然换机即废。
+        拿不到就返回 None——由验证层如实报"无法确认"，而不是猜一个。
+        """
+        if self._home is not None:
+            return self._home
+        try:
+            raw = await self._run(
+                [
+                    "shell",
+                    "cmd",
+                    "package",
+                    "resolve-activity",
+                    "--brief",
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.HOME",
+                ],
+                limit_s=self._timeout,
+            )
+        except MobileError:
+            return None
+        self._home = _parse_component(raw.decode("utf-8", errors="replace"))
+        return self._home
+
     # —— 内部：adb 调用 ——
+
+    async def _settle(self) -> None:
+        """等界面稳定：连续两次看到同一个前台就算稳了。
+
+        为什么不固定 sleep：这台机器上"点设置"的转场约 400ms，慢一点的 App 能到 1.5s。
+        固定 500ms 会在慢转场上抓到中间态，固定 2s 又让每次点击白等 1.5s。
+        """
+        await asyncio.sleep(_SETTLE_MIN_S)
+        previous = await self._focused_safely()
+        deadline = time.monotonic() + _SETTLE_MAX_S
+        while time.monotonic() < deadline:
+            await asyncio.sleep(_SETTLE_STEP_S)
+            current = await self._focused_safely()
+            if current == previous:
+                return
+            previous = current
+        # 到点也返回：命令已经送达，界面还没稳不代表操作失败——
+        # 后面的快照对比会给出真实结论。
+
+    async def _focused_safely(self) -> str | None:
+        """settle 期间读前台失败不算错：动作已经执行了，不该因为它反手报一个错。"""
+        try:
+            app = await self._foreground()
+        except MobileError:
+            return None
+        return app.component if app is not None else None
 
     async def _probe(self) -> DeviceState:
         """确认这一台设备**就在列表里且状态是 device**。
@@ -304,6 +390,7 @@ class AdbMobileStore:
         store 也挂到 Runtime 上，`close()` 不会变成"少一个方法"的意外。
         """
         self._cache = None
+        self._home = None
 
 
 def _classify(args: list[str], stderr: str) -> MobileError:
@@ -335,6 +422,21 @@ def _classify(args: list[str], stderr: str) -> MobileError:
 def _tail(text: str, limit: int = 200) -> str:
     cleaned = " ".join(text.split())
     return cleaned[-limit:] if len(cleaned) > limit else cleaned
+
+
+def _parse_component(raw: str) -> str | None:
+    """从 `resolve-activity --brief` 的输出里取最后一行 `pkg/act`。
+
+    前面几行是 `priority=0 preferredOrder=0 match=0x108000 ...` 这类元信息，
+    真正的结果永远是最后一行的组件名。
+    """
+    for line in reversed([item.strip() for item in raw.splitlines()]):
+        if not line or "/" not in line or " " in line:
+            continue
+        package, _, activity = line.partition("/")
+        if package and activity:
+            return f"{package}/{activity}"
+    return None
 
 
 def _parse_devices(raw: bytes) -> dict[str, str]:

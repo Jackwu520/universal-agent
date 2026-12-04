@@ -15,13 +15,20 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from universal_agent.policy.permission import DangerLevel
 from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
 from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.caps import NoArgs, build_mobile_tools
+from universal_agent.worlds.mobile.caps import (
+    KeyArgs,
+    NoArgs,
+    TapArgs,
+    build_mobile_tools,
+)
 from universal_agent.worlds.mobile.fake import FakeMobileStore
 from universal_agent.worlds.mobile.model import (
+    ActionSnapshot,
     DeviceInfo,
     ForegroundApp,
     MobileSnapshot,
@@ -41,13 +48,21 @@ async def _call(tool: ToolDefinition) -> ToolOutcome:
     return await tool.handler(ToolContext(session_id="s_test", turn=0, step=0), NoArgs())
 
 
-def test_tools_are_read_only_and_scoped_to_mobile_world() -> None:
+def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
     tools, _ = _tools()
-    assert set(tools) == {"mobile_device_info", "mobile_observe", "mobile_screenshot"}
-    for tool in tools.values():
-        # M0 没有任何写操作：三个工具都必须是 READ，否则会平白触发审批弹窗。
-        assert tool.danger is DangerLevel.READ
+    assert set(tools) == {
+        "mobile_device_info",
+        "mobile_observe",
+        "mobile_screenshot",
+        "mobile_tap",
+        "mobile_press_key",
+    }
+    read_only = {"mobile_device_info", "mobile_observe", "mobile_screenshot"}
+    for name, tool in tools.items():
         assert tool.world == "mobile"
+        # 写操作必须标 WRITE：只读模式靠这个等级拦人，不能靠工具名硬编码。
+        expected = DangerLevel.READ if name in read_only else DangerLevel.WRITE
+        assert tool.danger is expected
 
 
 async def test_device_info_reports_model_resolution_and_connection() -> None:
@@ -65,7 +80,8 @@ async def test_device_info_reports_model_resolution_and_connection() -> None:
 
 
 async def test_observe_reports_foreground_and_nodes_with_bounds() -> None:
-    tools, _ = _tools()
+    tools, fake = _tools()
+    fake.use_screen("settings")
     outcome = await _call(tools["mobile_observe"])
 
     assert "前台：com.android.settings/.Settings" in outcome.content
@@ -164,3 +180,160 @@ async def test_every_tool_maps_faults_consistently(fault: str) -> None:
     outcomes = [await _call(tool) for tool in tools.values()]
     assert all(item.is_error for item in outcomes)
     assert all(item.action is not None and not item.action.ok for item in outcomes)
+
+
+# —— M1 写操作：判定必须结合前后状态与目标控件 ——
+
+
+async def _invoke(tool: ToolDefinition, args: object) -> ToolOutcome:
+    return await tool.handler(ToolContext(session_id="s_test", turn=0, step=0), args)
+
+
+async def test_tap_on_settings_icon_opens_settings() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=180, y=520))
+
+    assert outcome.is_error is False
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.SUCCEEDED
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert value.verification == "confirmed"
+    # 关键：报的是**动作之后重新抓的**屏幕，不是命令回显。
+    assert value.snapshot.foreground is not None
+    assert value.snapshot.foreground.package == "com.android.settings"
+    assert "设置" in outcome.content
+
+
+async def test_tap_on_control_without_effect_is_mismatch() -> None:
+    """「相册」图标可点但没有跳转：这是明确的异常信号，不能报成功。"""
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=480, y=520))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.MISMATCH
+    assert outcome.action.observed is not None
+    assert outcome.action.observed["verification"] == "no_effect"
+    assert "相册" in outcome.content
+    assert "不要直接重发" in outcome.content
+
+
+async def test_tap_on_blank_area_succeeds_and_says_why() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=1000, y=2200))
+
+    assert outcome.is_error is False
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert value.verification == "inert_target"
+    assert "没有可交互控件" in outcome.content
+
+
+async def test_tap_out_of_bounds_is_rejected_with_real_resolution() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=2000, y=100))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "1080x2400" in outcome.content
+
+
+async def test_tap_without_known_resolution_refuses_to_guess() -> None:
+    tools, fake = _tools()
+    fake._info = fake._info.model_copy(update={"width": None, "height": None})
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=10, y=10))
+
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "无法确定屏幕分辨率" in outcome.content
+
+
+async def test_press_home_reaches_launcher() -> None:
+    tools, fake = _tools()
+    fake.use_screen("settings")
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="home"))
+
+    assert outcome.is_error is False
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert value.verification == "reached"
+    assert value.snapshot.foreground is not None
+    assert value.snapshot.foreground.package == "com.fake.launcher"
+
+
+async def test_press_home_when_already_home_is_already_satisfied() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="home"))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is False
+    assert value.verification == "already_satisfied"
+
+
+async def test_press_back_returns_to_launcher() -> None:
+    tools, fake = _tools()
+    # 用点击进入设置：返回栈里才有桌面可回。直接 use_screen 是"瞬移"，没有历史。
+    await fake.tap(180, 520)
+    assert fake.foreground is not None and fake.foreground.package == "com.android.settings"
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="back"))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is False
+    assert value.verification == "confirmed"
+    assert value.snapshot.foreground is not None
+    assert value.snapshot.foreground.package == "com.fake.launcher"
+
+
+async def test_press_back_on_launcher_is_already_satisfied() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="back"))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is False
+    assert value.verification == "already_satisfied"
+
+
+async def test_home_without_launcher_name_reports_insufficient_not_failure() -> None:
+    """拿不到桌面组件 + 界面没变化：只能说"无法确认"，不能说"失败"。"""
+
+    class _NoHome(FakeMobileStore):
+        async def home_component(self) -> str | None:
+            return None
+
+        async def press_key(self, key: object) -> None:  # type: ignore[override]
+            self.calls.append(f"key:{key}")  # 模拟"按了但界面没动"
+
+    store = _NoHome()
+    store.use_screen("settings")
+    tools = {tool.name: tool for tool in build_mobile_tools(store)}
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="home"))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.MISMATCH
+    assert outcome.action.observed is not None
+    assert outcome.action.observed["verification"] == "insufficient"
+    assert "无法确认" in outcome.content
+    assert "失败" not in outcome.content
+
+
+async def test_write_tools_map_disconnect_to_unreachable() -> None:
+    tools, fake = _tools()
+    fake.set_offline()
+    for name, args in (("mobile_tap", TapArgs(x=10, y=10)), ("mobile_press_key", KeyArgs(key="back"))):
+        outcome = await _invoke(tools[name], args)
+        assert outcome.action is not None
+        assert outcome.action.status is ActionStatus.UNREACHABLE
+
+
+async def test_write_tools_map_timeout() -> None:
+    tools, fake = _tools()
+    fake.set_timeout()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=180, y=520))
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.TIMEOUT
+
+
+def test_tap_arguments_reject_command_like_input() -> None:
+    """坐标是 int：`"540; reboot"` 在参数层就被拒绝，进不到执行层。"""
+    with pytest.raises(ValidationError):
+        TapArgs.model_validate({"x": "540; reboot", "y": 100})

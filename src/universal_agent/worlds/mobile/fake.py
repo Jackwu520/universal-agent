@@ -25,11 +25,49 @@ from universal_agent.worlds.mobile.model import (
     DeviceInfo,
     DeviceState,
     ForegroundApp,
+    KeyName,
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
     UiNode,
 )
+from universal_agent.worlds.mobile.verify import hit_test
+
+_LAUNCHER_FG = ForegroundApp(package="com.fake.launcher", activity=".Home")
+_SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")
+
+_LAUNCHER_NODES = [
+    UiNode(
+        index=0,
+        text="第 1 屏，共 2 屏",
+        class_name="android.widget.TextView",
+        bounds=(0, 60, 1080, 140),
+    ),
+    UiNode(
+        index=1,
+        text="设置",
+        resource_id="com.fake.launcher:id/icon",
+        class_name="android.widget.TextView",
+        clickable=True,
+        bounds=(60, 400, 300, 640),
+    ),
+    # 可点但没有配置跳转：用来覆盖"命中控件却毫无反应"这条分支（真实世界里
+    # 就是那种点了没反应的死按钮）。
+    UiNode(
+        index=2,
+        text="相册",
+        resource_id="com.fake.launcher:id/icon",
+        class_name="android.widget.TextView",
+        clickable=True,
+        bounds=(360, 400, 600, 640),
+    ),
+    UiNode(
+        index=3,
+        text="8:30",
+        class_name="android.widget.TextView",
+        bounds=(60, 160, 400, 260),
+    ),
+]
 
 _SETTINGS_NODES = [
     UiNode(
@@ -107,12 +145,21 @@ class FakeMobileStore:
             connection=ConnectionKind.USB,
             state=DeviceState.DEVICE,
         )
-        self.foreground: ForegroundApp | None = ForegroundApp(
-            package="com.android.settings", activity=".Settings"
-        )
-        self.nodes: list[UiNode] = list(_SETTINGS_NODES)
-        self.total_nodes = 143
+        # 两屏：桌面与设置。点击/按键会在这两屏之间迁移，让"动作后界面是否变化"
+        # 变成一个可测的事实，而不是需要人去点手机才能观察到的东西。
+        self._screens: dict[str, tuple[ForegroundApp, list[UiNode], int]] = {
+            "home": (_LAUNCHER_FG, list(_LAUNCHER_NODES), 42),
+            "settings": (_SETTINGS_FG, list(_SETTINGS_NODES), 143),
+        }
+        self._current = "home"
+        self._stack: list[str] = []
+        # 哪个可点文字的点击会跳到哪一屏。"相册"故意不在表里：点了应该什么都不发生。
+        self._links: dict[str, str] = {"设置": "settings"}
+        self.foreground: ForegroundApp | None = None
+        self.nodes: list[UiNode] = []
+        self.total_nodes = 0
         self.truncated = False
+        self._apply("home")
         self._offline = False
         self._timeout = False
         self._attachments = attachments
@@ -125,6 +172,13 @@ class FakeMobileStore:
 
     def set_timeout(self, value: bool = True) -> None:
         self._timeout = value
+
+    def use_screen(self, name: str) -> None:
+        """直接切到某一屏（测试/演示用，不经过点击）。"""
+        if name not in self._screens:
+            raise KeyError(f"未知屏幕 {name!r}，可用：{sorted(self._screens)}")
+        self._stack.clear()
+        self._apply(name)
 
     def set_screen(
         self,
@@ -156,6 +210,33 @@ class FakeMobileStore:
             captured_at=time.time(),
         )
 
+    async def tap(self, x: int, y: int) -> None:
+        self.calls.append(f"tap:{x},{y}")
+        self._guard()
+        node = hit_test(self.nodes, x, y)
+        if node is None:
+            # 点空白：合法 no-op，什么都不该发生。
+            return
+        target = self._links.get(node.text)
+        if target is not None and target != self._current:
+            self._stack.append(self._current)
+            self._apply(target)
+
+    async def press_key(self, key: KeyName) -> None:
+        self.calls.append(f"key:{key}")
+        self._guard()
+        if key == "home":
+            self._stack.clear()
+            self._apply("home")
+        elif self._stack:
+            self._apply(self._stack.pop())
+        # back 且没有可返回的屏：保持不动（真实设备上就是这么表现）。
+
+    async def home_component(self) -> str | None:
+        self.calls.append("home_component")
+        self._guard()
+        return "com.fake.launcher/.Home"
+
     async def screenshot(self) -> ScreenshotRef:
         self.calls.append("screenshot")
         self._guard()
@@ -167,6 +248,14 @@ class FakeMobileStore:
         return self._attachments.save_png(data)
 
     # —— 内部 ——
+
+    def _apply(self, name: str) -> None:
+        foreground, nodes, total = self._screens[name]
+        self._current = name
+        self.foreground = foreground
+        self.nodes = list(nodes)
+        self.total_nodes = total
+        self.truncated = False
 
     def _guard(self) -> None:
         if self._timeout:
