@@ -91,7 +91,7 @@ async def test_off_mode_registers_no_mobile_tools(tmp_path: Path) -> None:
         await runtime.close()
 
 
-async def test_fake_mode_registers_five_tools(tmp_path: Path) -> None:
+async def test_fake_mode_registers_mobile_tools(tmp_path: Path) -> None:
     runtime = await Runtime.create(_settings(tmp_path, mobile_world="fake"), llm=_registry(tmp_path))
     try:
         mobile = [name for name in runtime.tools.names if name.startswith("mobile_")]
@@ -100,6 +100,7 @@ async def test_fake_mode_registers_five_tools(tmp_path: Path) -> None:
             "mobile_observe",
             "mobile_press_key",
             "mobile_screenshot",
+            "mobile_swipe",
             "mobile_tap",
         ]
         # 工具描述必须自曝"这是模拟设备"。

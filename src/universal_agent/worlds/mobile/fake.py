@@ -16,6 +16,7 @@ from __future__ import annotations
 import struct
 import time
 import zlib
+from typing import Literal
 
 from universal_agent.tools.types import ActionStatus, ToolDefinition
 from universal_agent.worlds.mobile.attachments import AttachmentStore
@@ -29,6 +30,7 @@ from universal_agent.worlds.mobile.model import (
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
+    SwipeDelivery,
     UiNode,
 )
 from universal_agent.worlds.mobile.verify import hit_test
@@ -68,6 +70,38 @@ _LAUNCHER_NODES = [
         bounds=(60, 160, 400, 260),
     ),
 ]
+
+_SCROLL_CONTAINER_BOUNDS = (0, 240, 1080, 2100)
+_ROW_PITCH = 200
+_LIST_SCREEN = "list"
+# 列表屏的前台与设置页相同：滚动不会换 App，这正是"前台不变、内容在动"的真实形状。
+_SCROLL_FG = _SETTINGS_FG
+
+
+def _scroll_page(start: int, *, scrollable: bool = True) -> list[UiNode]:
+    """一页"长列表"：容器 + 6 行文字。
+
+    行号从 `start` 开始、行高固定，因此相邻两页必然共享 5 行、位移恒为一行高——
+    这是给位移测量准备的**可预测样本**：中位数应该正好等于 `-_ROW_PITCH`。
+    容器本身不动（bounds 两次相同），它的位移是 0，正好用来验证"中位数不被个别节点带偏"。
+    """
+    container = UiNode(
+        index=0,
+        class_name="androidx.recyclerview.widget.RecyclerView",
+        scrollable=scrollable,
+        bounds=_SCROLL_CONTAINER_BOUNDS,
+    )
+    rows = [
+        UiNode(
+            index=index + 1,
+            text=f"项目{start + index}",
+            class_name="android.widget.TextView",
+            bounds=(60, 300 + index * _ROW_PITCH, 1020, 300 + index * _ROW_PITCH + 180),
+        )
+        for index in range(6)
+    ]
+    return [container, *rows]
+
 
 _SETTINGS_NODES = [
     UiNode(
@@ -159,6 +193,13 @@ class FakeMobileStore:
         self.nodes: list[UiNode] = []
         self.total_nodes = 0
         self.truncated = False
+        # 滚动页：swipe 每次前进一页，最后一页再划就不动（= 到列表边界）。
+        # 三页起手，足够覆盖"滚动成功 / 到边界 / 反向"三种判定。
+        self._pages: list[list[UiNode]] = [_scroll_page(n) for n in (1, 2, 3)]
+        self._page = 0
+        self._scroll_mode: Literal["advance", "none", "reverse"] = "advance"
+        self._scrollable = True
+        self._unstable = False
         self._apply("home")
         self._offline = False
         self._timeout = False
@@ -173,10 +214,41 @@ class FakeMobileStore:
     def set_timeout(self, value: bool = True) -> None:
         self._timeout = value
 
+    def set_unstable(self, value: bool = True) -> None:
+        """模拟"等到上限界面还没停"：swipe 返回 stable=False，判定必须放弃结论。"""
+        self._unstable = value
+
+    def set_scroll_behavior(self, mode: Literal["advance", "none", "reverse"]) -> None:
+        self._scroll_mode = mode
+
+    def set_scrollable(self, value: bool) -> None:
+        """关掉容器的 scrollable 标记：模拟自绘列表（能滚但不上报）。"""
+        self._scrollable = value
+        if self._current == _LIST_SCREEN:
+            self._apply_page()
+
+    def set_scroll_pages(self, pages: list[list[UiNode]]) -> None:
+        self._pages = pages
+        self._page = 0
+        if self._current == _LIST_SCREEN:
+            self._apply_page()
+
+    def use_page(self, index: int) -> None:
+        """直接跳到某一页（测试用：覆盖"已经滚过一段再反向"这类前置状态）。"""
+        if not self._pages:
+            raise KeyError("当前没有滚动页")
+        self._page = max(0, min(index, len(self._pages) - 1))
+        self._apply_page()
+
     def use_screen(self, name: str) -> None:
         """直接切到某一屏（测试/演示用，不经过点击）。"""
+        if name == _LIST_SCREEN:
+            self._stack.clear()
+            self._page = 0
+            self._apply_page()
+            return
         if name not in self._screens:
-            raise KeyError(f"未知屏幕 {name!r}，可用：{sorted(self._screens)}")
+            raise KeyError(f"未知屏幕 {name!r}，可用：{sorted(self._screens)}｜{_LIST_SCREEN}")
         self._stack.clear()
         self._apply(name)
 
@@ -237,6 +309,29 @@ class FakeMobileStore:
         self._guard()
         return "com.fake.launcher/.Home"
 
+    async def swipe(
+        self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int
+    ) -> SwipeDelivery:
+        """滑一页。
+
+        它**不判断方向**：页码增减由 `_scroll_mode` 决定，跟手指往哪划无关。
+        这是刻意留的缺陷——真实设备上"反向滚动"就是这么来的（用户/应用行为与
+        手势方向相反），判定树必须能识别它，而不是让假设备提前把方向掰正。
+        """
+        self.calls.append(f"swipe:{start_x},{start_y},{end_x},{end_y},{duration_ms}")
+        self._guard()
+        if self._unstable:
+            return SwipeDelivery(stable=False, waited_ms=3000, samples=3)
+        if self._current != _LIST_SCREEN or not self._pages:
+            return SwipeDelivery(stable=True, waited_ms=20, samples=2)
+        if self._scroll_mode == "advance" and self._page + 1 < len(self._pages):
+            self._page += 1
+            self._apply_page()
+        elif self._scroll_mode == "reverse" and self._page > 0:
+            self._page -= 1
+            self._apply_page()
+        return SwipeDelivery(stable=True, waited_ms=350, samples=2)
+
     async def screenshot(self) -> ScreenshotRef:
         self.calls.append("screenshot")
         self._guard()
@@ -255,6 +350,22 @@ class FakeMobileStore:
         self.foreground = foreground
         self.nodes = list(nodes)
         self.total_nodes = total
+        self.truncated = False
+
+    def _apply_page(self) -> None:
+        """把当前页的节点装到"屏幕"上。容器是否标记 scrollable 由开关决定。"""
+        if not self._pages:
+            return
+        self._current = _LIST_SCREEN
+        self.foreground = _SCROLL_FG
+        nodes = self._pages[self._page]
+        if not self._scrollable:
+            nodes = [
+                node.model_copy(update={"scrollable": False}) if node.scrollable else node
+                for node in nodes
+            ]
+        self.nodes = list(nodes)
+        self.total_nodes = len(nodes)
         self.truncated = False
 
     def _guard(self) -> None:

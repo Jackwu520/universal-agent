@@ -177,13 +177,54 @@ Verification = Literal[
     "confirmed",          # 有正向证据：目标控件 + 界面变化
     "reached",            # 明确到达目标状态（如前台就是桌面）
     "already_satisfied",  # 动作前就已经处于目标状态
-    "inert_target",       # 点在没有可交互控件的位置，未变化符合预期
+    "inert_target",       # 点/滑在没有可交互、可滚动的位置，未变化符合预期
     "no_effect",          # 命中了可点控件，但界面没有任何变化
     "unexpected_screen",  # 界面变了，但不是期望的那个（如按 home 到了别的 App）
     "insufficient",       # 命令已执行，但无法确认效果
+    # —— 以下两个是 M1 第二阶段（swipe）新增，专治"零位移"与"测不出"的混淆 ——
+    "no_movement",          # **测过了**，位移小于阈值：确实没动（如已到列表边界）
+    "insufficient_evidence",  # **测不出**：可匹配节点不足 / 界面未静止，不能下任何结论
 ]
 
 KeyName = Literal["back", "home"]
+
+
+class ContentMovement(BaseModel):
+    """内容位移的**测量结果**，只陈述事实，不判断成败。
+
+    为什么单独一个结构而不是塞进 `evidence` 字符串：这是"三轴分离"里的第二轴
+    （Action Delivery / Content Movement / Task Achievement）。把它写成一句话，
+    前端和日志就只能靠正则去猜；而模型最需要判断的恰恰是
+    **"没动"与"测不出"**——两者都可能出现在 detail 里，但决策完全不同。
+    """
+
+    measurable: bool = Field(
+        description="本次快照里是否有足够可匹配的节点（≥2）来测量位移。False 时下面几个字段无意义"
+    )
+    moved: bool = Field(default=False, description="测得的位移是否超过阈值（measurable 为 False 时恒为 False）")
+    axis: Literal["x", "y"] | None = Field(default=None, description="手势的主轴：纵向滚动是 y，翻页是 x")
+    px: int = Field(default=0, description="带符号的位移中位数（像素）；正值表示朝屏幕右/下")
+    direction: Literal["up", "down", "left", "right"] | None = Field(
+        default=None, description="内容移动的方向；None 表示测量不出来"
+    )
+    matched: int = Field(default=0, description="参与配对的可匹配节点数；<2 视为测不出")
+    threshold_px: int = Field(
+        default=0, description="本次判定用的位移阈值（视口 5%，不低于 24px）；回弹/重排的残位移就卡在这条线以下"
+    )
+
+
+class SwipeDelivery(BaseModel):
+    """`store.swipe()` 的返回：只说"送达到没到、内容停没停"，不说成败。
+
+    为什么不能让 `swipe()` 返回 `None`：手势结束后内容可能还在惯性滚动，
+    而 capability 只拿到一个 `after` 快照，分辨不出"这是最终画面"还是"这是 fling 中途"。
+    `stable=False` 时唯一正确的做法是**放弃结论**（verification=insufficient_evidence），
+    而不是把中途快照当成最终状态——那会让位移量凭空变小或变大。
+    """
+
+    stable: bool = Field(description="连续两次 dump 内容一致（已静止）")
+    waited_ms: int = Field(default=0, description="实际等待了多久")
+    samples: int = Field(default=0, description="采了几次 dump")
 
 
 class ActionSnapshot(BaseModel):
@@ -196,6 +237,18 @@ class ActionSnapshot(BaseModel):
     snapshot: MobileSnapshot
     verification: Verification
     evidence: str
+
+
+class SwipeSnapshot(ActionSnapshot):
+    """滑动的输出：在 `ActionSnapshot` 之上补两轴（M1 第二阶段）。
+
+    `ActionSnapshot` 只有"快照 + 凭什么这么判"，对滑动不够：
+    模型需要分开知道"内容停没停"（这份快照可不可信）与"内容到底动没动、动了多少"。
+    tap/press_key 继续用 `ActionSnapshot`，不被迫背上这两个字段。
+    """
+
+    stable: bool = Field(description="抓 `snapshot` 时界面是否已静止；False 表示快照可能仍在动")
+    movement: ContentMovement = Field(description="内容位移的测量结果")
 
 
 class MobileError(Exception):
@@ -214,6 +267,7 @@ class MobileError(Exception):
 __all__ = [
     "ActionSnapshot",
     "ConnectionKind",
+    "ContentMovement",
     "DeviceInfo",
     "DeviceState",
     "ForegroundApp",
@@ -221,6 +275,8 @@ __all__ = [
     "MobileError",
     "MobileSnapshot",
     "ScreenshotRef",
+    "SwipeDelivery",
+    "SwipeSnapshot",
     "UiDump",
     "UiNode",
     "Verification",

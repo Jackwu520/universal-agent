@@ -23,10 +23,24 @@ from pydantic import BaseModel
 
 from universal_agent.tools.types import ActionStatus
 from universal_agent.worlds.mobile.model import (
+    ContentMovement,
     MobileSnapshot,
     UiNode,
     Verification,
 )
+
+# 内容位移阈值。**与手势最小距离是两件事**：手势 60px 管"能不能算一次滑动"，
+# 位移阈值管"内容到底动没动"。混用会让"手指划了 200px、内容只动 10px"被误判成手势无效。
+#
+# 两层阈值，来自真机数据（SEA-AL10 / 设置页 / 容器高 1970px）：
+# - 边界橡皮筋与局部重排产生 **41~71px** 的残位移（连着划会来回抵消，净位移 0）；
+# - 真实滚动是 **122 / 129 / 169 / 235 / 416 / 1621px**。
+# 只用一个 24px 的地板会把 41~71px 判成"滚动成功"——那是假阳性。
+# 所以地板之上再加一条**相对视口**的门槛：橡皮筋是随视口缩放的，固定像素不随屏幕走。
+_MIN_CONTENT_SHIFT_PX = 24
+_MIN_CONTENT_SHIFT_RATIO = 0.05
+# 少于两个可匹配节点就不叫"测量"：单个节点的位移可能只是它自己重排了。
+_MIN_MATCHED_NODES = 2
 
 
 class Verdict(BaseModel):
@@ -225,13 +239,305 @@ def verify_back(
     )
 
 
+class Shift(BaseModel):
+    """两次快照之间"同一批节点"的位移统计。`matched` 是可信度的唯一来源。"""
+
+    matched: int = 0
+    dx: int = 0
+    dy: int = 0
+
+
+class SwipeVerdict(Verdict):
+    """滑动判定 = 结论 + **测量结果**。
+
+    两者分开是因为它们回答不同的问题：`verdict` 说"这次划动达到目的了吗"，
+    `movement` 说"我到底测到了什么"。把它们揉成一句话，就会出现
+    "没动"和"测不出"被写成同一个结论——这正是本阶段要杜绝的混淆。
+    """
+
+    movement: ContentMovement
+
+
+def _identity(node: UiNode) -> tuple[str, str, str]:
+    """节点的跨快照身份。
+
+    **不含 bounds**（滚动时它一定变）**也不含 index**（过滤后序号会整体后移）。
+    用 `desc or class_name` 兜底：纯图标按钮往往只有 content-desc，
+    而没有 desc 的容器只有类名可用——两者都比"空字符串"更能区分不同节点。
+    """
+    return (node.resource_id, node.text, node.desc or node.class_name)
+
+
+def _median(values: list[int]) -> int:
+    """上中位数：结果一定是**真实观测到的**某个位移量，不会凭空造出中间值。
+
+    偶数个配对时取偏上的那个，而不是取平均。理由：位移是离散的整数像素，
+    平均出来的 150.5 对谁都不成立；取真值至少能说"有一批节点确实移了这么多"。
+    """
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
+    """把前后快照里"还是同一个东西"的节点配对，求位移中位数。
+
+    三个刻意的选择，每个都有代价，都写在注释里：
+
+    1. **用中位数不用均值**：列表顶部进来一个新行时配对会整体错位一位，
+       均值会被一两个离谱值带偏，中位数不会；
+    2. **同名节点数量不等就整组放弃**：两个"WLAN"一进一出时，按 y 排序配对会
+       得到方向相反的两个位移，这种"证据"不如不要；
+    3. **不设匹配比例门槛**：一个长列表滚了很远时，能对上的节点本来就少，
+       设"必须匹配 50%"会让真实滚动反而测不出。
+
+    返回的 `matched` 决定这次测量算不算数（见 `verify_swipe` 的 `measurable`）。
+    """
+    before_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    after_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    for node in before.nodes:
+        if node.bounds is not None:
+            before_map.setdefault(_identity(node), []).append((node.bounds[0], node.bounds[1]))
+    for node in after.nodes:
+        if node.bounds is not None:
+            after_map.setdefault(_identity(node), []).append((node.bounds[0], node.bounds[1]))
+
+    dxs: list[int] = []
+    dys: list[int] = []
+    for key, before_points in before_map.items():
+        after_points = after_map.get(key)
+        if after_points is None or len(after_points) != len(before_points):
+            continue
+        for (bx, by), (ax, ay) in zip(sorted(before_points), sorted(after_points)):
+            dxs.append(ax - bx)
+            dys.append(ay - by)
+
+    if not dxs:
+        return Shift()
+    return Shift(matched=len(dxs), dx=_median(dxs), dy=_median(dys))
+
+
+def scrollable_at(nodes: list[UiNode], x: int, y: int) -> UiNode | None:
+    """起点落在哪个**可滚动**容器里。
+
+    用"起点包含"而不是"手势包围盒相交"：触摸事件派发给按下位置的那个 view，
+    用包围盒会让"整屏铺满一个 RecyclerView"变成永远为真，判断就失去意义。
+    取面积最小的那个，理由与 `hit_test` 相同——列表项容器和被它包住的滚动区
+    都会被报成 scrollable，取最外层得到的是"整屏都能滚"这种没用的结论。
+    """
+    best: UiNode | None = None
+    best_area: int | None = None
+    for node in nodes:
+        if not node.scrollable or node.bounds is None:
+            continue
+        x1, y1, x2, y2 = node.bounds
+        if not (x1 <= x <= x2 and y1 <= y <= y2):
+            continue
+        area = max(0, x2 - x1) * max(0, y2 - y1)
+        if best_area is None or area < best_area:
+            best, best_area = node, area
+    return best
+
+
+def _direction(axis: str, px: int) -> str:
+    if axis == "x":
+        return "right" if px > 0 else "left"
+    return "down" if px > 0 else "up"
+
+
+def shift_phrase(axis: str, px: int) -> str:
+    """把"带符号的位移"翻成一句人话。纵向时说"往上/下"，并点出列表往哪翻。"""
+    if axis == "x":
+        return f"内容{'右' if px > 0 else '左'}移 {abs(px)}px"
+    if px < 0:
+        return f"内容上移 {abs(px)}px（列表往下翻）"
+    return f"内容下移 {abs(px)}px（列表往回滚）"
+
+
+def _swipe_verdict(
+    status: ActionStatus,
+    verification: Verification,
+    evidence: str,
+    detail: str,
+    movement: ContentMovement,
+) -> SwipeVerdict:
+    return SwipeVerdict(
+        status=status,
+        verification=verification,
+        evidence=evidence,
+        detail=detail,
+        movement=movement,
+    )
+
+
+def _viewport_span(
+    before: MobileSnapshot, axis: str, x: int, y: int
+) -> int:
+    """视口在该轴上的长度：优先用起点所在的可滚动容器，退化为整屏。"""
+    container = scrollable_at(before.nodes, x, y)
+    if container is not None and container.bounds is not None:
+        x1, y1, x2, y2 = container.bounds
+        span = (y2 - y1) if axis == "y" else (x2 - x1)
+        if span > 0:
+            return span
+    span = (before.device.height if axis == "y" else before.device.width) or 0
+    return int(span)
+
+
+def verify_swipe(
+    before: MobileSnapshot,
+    after: MobileSnapshot,
+    start: tuple[int, int],
+    end: tuple[int, int],
+    *,
+    stable: bool = True,
+) -> SwipeVerdict:
+    """滑动的判定树（M1 第二阶段）。
+
+    与 tap 最本质的区别：**"界面变了"不能算成功**。通知栏下拉、Toast、
+    页面自身刷新都会让 UI 树变化，但都不是滚动。所以要测"内容整体位移了多少"。
+
+    方向约定（最容易写反的一处）：手指上划 → 内容**跟着**上移 → 节点 y 变小。
+    位移与手势**同号**，是直接操纵的必然结果。（滚动偏移量与它符号相反，我们不测偏移量。）
+
+    `stable=False` 表示 store 等到上限界面还没静止：此时任何位移数字都不可信，
+    必须放弃结论而不是把中途快照当成最终状态。
+    """
+    sx, sy = start
+    ex, ey = end
+    finger_dx, finger_dy = ex - sx, ey - sy
+    axis = "x" if abs(finger_dx) > abs(finger_dy) else "y"
+    finger = finger_dx if axis == "x" else finger_dy
+    expected_sign = 1 if finger > 0 else -1
+
+    shift = content_shift(before, after)
+    raw = shift.dx if axis == "x" else shift.dy
+    measurable = shift.matched >= _MIN_MATCHED_NODES
+    # 阈值随视口缩放：同一块橡皮筋在小屏上是 30px，在大屏上是 70px，固定像素挡不住。
+    threshold = max(_MIN_CONTENT_SHIFT_PX, int(round(_MIN_CONTENT_SHIFT_RATIO * _viewport_span(before, axis, sx, sy))))
+    big_enough = abs(raw) >= threshold
+    movement = ContentMovement(
+        measurable=measurable,
+        # 测不出时 moved 必须是 False：把"没测成"写成"没动"正是 D1 禁止的事。
+        moved=measurable and big_enough,
+        axis=axis,
+        px=raw,
+        direction=_direction(axis, raw) if measurable and big_enough else None,
+        matched=shift.matched,
+        threshold_px=threshold,
+    )
+
+    fg_changed, nodes_changed = _changed(before, after)
+
+    # ① 前台变了：这一划不是滚动，是被系统当成了返回/切页手势。
+    #    必须排在位移之前——页面都换了，位移数字毫无意义。
+    if fg_changed:
+        return _swipe_verdict(
+            ActionStatus.MISMATCH,
+            "unexpected_screen",
+            "unexpected_screen",
+            f"滑动后前台变成了 {foreground_of(after)}：这一划被系统当成了返回/切页手势，不是滚动。"
+            "可能是起点太靠近屏幕边缘，也可能是这个界面本身就用横划翻页。",
+            movement,
+        )
+
+    # ② 画面还在动：位移量可能被中途截断，宁可说"测不准"。
+    if not stable:
+        return _swipe_verdict(
+            ActionStatus.MISMATCH,
+            "insufficient_evidence",
+            "unstable",
+            "界面在等待上限内没有静止（仍在惯性滚动），这份快照不能当作最终状态："
+            f"即便测到 {abs(raw)}px 的位移也不作结论。请用 mobile_observe 再看一次当前屏幕。",
+            movement,
+        )
+
+    # ③ 测得出位移：先看幅度，再看方向。
+    if measurable:
+        if big_enough and (1 if raw > 0 else -1) == expected_sign:
+            return _swipe_verdict(
+                ActionStatus.SUCCEEDED,
+                "confirmed",
+                "content_shift",
+                f"{shift_phrase(axis, raw)}，方向与手势一致；{shift.matched} 个可匹配节点参与测量。",
+                movement,
+            )
+        if big_enough:
+            return _swipe_verdict(
+                ActionStatus.MISMATCH,
+                "insufficient_evidence",
+                "reverse_shift",
+                f"{shift_phrase(axis, raw)}，方向与手势相反：通常是滑动结束时的回弹，"
+                "或页面自己在刷新。这不构成「滚动成功」的证据；如果确实要往反方向翻，请按内容当前的"
+                "朝向重新发起一次滑动。",
+                movement,
+            )
+        return _swipe_verdict(
+            ActionStatus.MISMATCH,
+            "no_movement",
+            "no_movement",
+            f"内容测过了，没有位移：{shift.matched} 个可匹配节点，位移 {raw}px（阈值 {threshold}px）。"
+            "两种可能：① 已经到列表边界——这是正常结果，不用重试；"
+            "② 手势没被识别（太短，或被内层控件吃掉）。"
+            "不要连续重发同方向的滑动，先用 mobile_observe 看列表首尾项再决定。",
+            movement,
+        )
+
+    # ④ 测不出：这里只能陈述"测不出"，绝不能写成"没动"。
+    if nodes_changed:
+        if shift.matched == 0 and before.nodes and after.nodes:
+            return _swipe_verdict(
+                ActionStatus.SUCCEEDED,
+                "confirmed",
+                "content_replaced",
+                "整屏内容被替换（翻页或大跨度滚动）：前后几乎没有共同节点，位移量测不出，"
+                "但变化量级是「整屏」——这已经超出了普通刷新的范围。",
+                movement,
+            )
+        return _swipe_verdict(
+            ActionStatus.MISMATCH,
+            "insufficient_evidence",
+            "inconclusive_change",
+            f"界面有变化，但既测不出整体位移、也不是整屏替换（可匹配节点 {shift.matched} 个）："
+            "变化可能来自 Toast、输入法或页面自身刷新，不能算作滚动。",
+            movement,
+        )
+
+    container = scrollable_at(before.nodes, sx, sy)
+    if container is None:
+        return _swipe_verdict(
+            ActionStatus.SUCCEEDED,
+            "inert_target",
+            "inert_target",
+            f"起点 ({sx}, {sy}) 所在的区域在 UI 树里没有标记为可滚动的容器，界面也没有变化——"
+            "与「这里本来就滚不动」一致。若你认为这里应该能滚（自绘列表可能不上报 scrollable），"
+            "请用 mobile_observe 复核这一屏的节点。",
+            movement,
+        )
+    return _swipe_verdict(
+        ActionStatus.MISMATCH,
+        "insufficient_evidence",
+        "insufficient_evidence",
+        f"**无法测量**：本次快照里只有 {shift.matched} 个可匹配节点，至少要 {_MIN_MATCHED_NODES} 个才能测出位移，"
+        "所以判断不了内容有没有移动。注意这不是「没动」，是「测不出」——命令确实送达了。"
+        "常见于图片网格、视频、纯自绘界面。用 mobile_screenshot 存一张图人工确认，"
+        "或换到一个有文字的列表上再试。",
+        movement,
+    )
+
+
 __all__ = [
+    "Shift",
+    "SwipeVerdict",
     "Verdict",
+    "content_shift",
     "foreground_of",
     "hit_test",
     "node_fingerprint",
     "package_of",
+    "scrollable_at",
+    "shift_phrase",
     "verify_back",
     "verify_home",
+    "verify_swipe",
     "verify_tap",
 ]

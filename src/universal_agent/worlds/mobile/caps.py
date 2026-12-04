@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+from math import hypot
 from typing import Protocol
 
 from pydantic import BaseModel, Field
@@ -39,12 +40,17 @@ from universal_agent.worlds.mobile.model import (
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
+    SwipeDelivery,
+    SwipeSnapshot,
     UiNode,
 )
 from universal_agent.worlds.mobile.verify import (
+    SwipeVerdict,
     Verdict,
+    shift_phrase,
     verify_back,
     verify_home,
+    verify_swipe,
     verify_tap,
 )
 
@@ -77,6 +83,10 @@ class MobileStore(Protocol):
 
     async def press_key(self, key: KeyName) -> None: ...
 
+    async def swipe(
+        self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int
+    ) -> SwipeDelivery: ...
+
     async def home_component(self) -> str | None: ...
 
 
@@ -99,6 +109,121 @@ class KeyArgs(BaseModel):
     """系统按键。是枚举而不是 keycode：模型没有「输入任意键值」的通道。"""
 
     key: KeyName = Field(description="back=返回上一屏；home=回到桌面")
+
+
+class SwipeArgs(BaseModel):
+    """滑动手势。
+
+    四个绝对坐标而不是 `(x, y, dx, dy)` 或方向枚举：**落点决定这一划落在哪个容器里**，
+    验证必须知道它；方向枚举会逼代码自己猜起点（从容器中心？屏幕中心？），
+    模型反而失去"从这一行的位置往上划"的能力。
+
+    `duration_ms` 不让它省：Android 的 `input swipe` 省略时长等于 0ms，就是一次高速 fling，
+    位移由惯性决定、模型无法预测。所以这里给死默认值并卡上下限。
+    """
+
+    start_x: int = Field(ge=0, le=20_000, description="滑动起点 x（像素）；先 mobile_observe 拿分辨率与 bounds")
+    start_y: int = Field(ge=0, le=20_000, description="滑动起点 y（像素）；不要落在状态栏/底部导航/左右边缘")
+    end_x: int = Field(ge=0, le=20_000, description="滑动终点 x（像素）")
+    end_y: int = Field(ge=0, le=20_000, description="滑动终点 y（像素）")
+    duration_ms: int = Field(
+        default=300,
+        ge=100,
+        le=1500,
+        description="手势时长（毫秒），100–1500，默认 300。太短会变成一次高速 fling",
+    )
+
+
+# —— 滑动的几何约束 ——
+
+# **手指**移动距离下限：低于它就更接近一次点击（touch slop ≈ 8dp），可能误触界面元素。
+# 它和内容位移阈值（verify._MIN_CONTENT_SHIFT_PX = 24）是**两个不同指标**：
+# 手势 60px 管"算不算一次滑动"，内容 24px 管"内容动没动"。混用会让
+# "手指划了 200px、内容只动 10px"（阻尼/到边界）被误判成手势无效。
+_MIN_GESTURE_DISTANCE_PX = 60
+
+# 系统手势带（dp）。起点落在带内会被系统当成长按/下拉/返回，而不是滚动。
+# 底部取 48 而不是 24：三键导航栏本身就有 48dp 高，手势导航的"上滑回家"热区也在最底部。
+# 误拦的代价是一次 FAILED（模型改参数重试），漏拦的代价是页面被系统带走且不可逆。
+_EDGE_TOP_DP = 24
+_EDGE_BOTTOM_DP = 48
+_EDGE_SIDE_DP = 20
+# density 拿不到时**不能按 1x 折算**——那会把带算小，等于漏拦。
+# 按 4x（640dpi）折算，带最宽、拒绝最多，属于保守方向的错。
+_UNKNOWN_DENSITY_ASSUMPTION = 4.0
+
+
+def _px_per_dp(density: int | None) -> float:
+    if density is None or density <= 0:
+        return _UNKNOWN_DENSITY_ASSUMPTION
+    return density / 160.0
+
+
+def _check_point(info: DeviceInfo, x: int, y: int, role: str) -> None:
+    """坐标必须落在**这台设备**的屏幕内（起点与终点各查一次）。"""
+    if info.width is None or info.height is None:
+        raise MobileError(
+            ActionStatus.FAILED,
+            "无法确定屏幕分辨率（wm size 没有返回），不敢滑动：坐标可能落在屏幕外",
+        )
+    if not (0 <= x < info.width and 0 <= y < info.height):
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"{role} ({x}, {y}) 超出屏幕范围 {info.width}x{info.height}。"
+            "请先用 mobile_observe 确认分辨率与控件 bounds",
+        )
+
+
+def _check_swipe(info: DeviceInfo, args: SwipeArgs) -> None:
+    """滑动的三道门：屏幕内 → 手势够长 → 起点不在系统手势带里。"""
+    _check_point(info, args.start_x, args.start_y, "起点")
+    _check_point(info, args.end_x, args.end_y, "终点")
+
+    distance = hypot(args.end_x - args.start_x, args.end_y - args.start_y)
+    if distance < _MIN_GESTURE_DISTANCE_PX:
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"滑动距离只有 {distance:.0f}px（下限 {_MIN_GESTURE_DISTANCE_PX}px）："
+            "这么短的手势更接近一次点击或长按，可能误触界面元素。"
+            "请把终点挪远一些；如果本来就只是想点一下，用 mobile_tap",
+        )
+
+    assert info.width is not None and info.height is not None  # _check_point 已保证
+    width, height = info.width, info.height
+    assumed = info.density is None or info.density <= 0
+    per_dp = _px_per_dp(info.density)
+    top = int(round(_EDGE_TOP_DP * per_dp))
+    bottom = int(round(_EDGE_BOTTOM_DP * per_dp))
+    side = int(round(_EDGE_SIDE_DP * per_dp))
+
+    safe_top, safe_bottom = top, height - 1 - bottom
+    safe_left, safe_right = side, width - 1 - side
+    if safe_bottom <= safe_top or safe_right <= safe_left:
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"这块屏幕去掉系统手势带后没有可滑动的区域（{width}x{height}，"
+            f"上下各留 {top}/{bottom}px、左右各留 {side}px）。不做这次滑动",
+        )
+
+    band: tuple[str, int, int, str] | None = None
+    if args.start_y < top:
+        band = ("顶部状态栏/通知区", 0, top - 1, "拉下通知栏")
+    elif args.start_y > safe_bottom:
+        band = ("底部导航/手势区", height - bottom, height - 1, "回到桌面或打开最近任务")
+    elif args.start_x < side:
+        band = ("左侧边缘返回区", 0, side - 1, "触发返回手势")
+    elif args.start_x > safe_right:
+        band = ("右侧边缘返回区", width - side, width - 1, "触发返回手势")
+
+    if band is not None:
+        name, lo, hi, what = band
+        note = "（density 未知，按 4x 保守折算）" if assumed else ""
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"滑动起点 ({args.start_x}, {args.start_y}) 落在{name}（{lo}–{hi}px）："
+            f"从这里起手会被系统当成{what}，而不是滚动内容。"
+            f"请从内容区开始，例如 x 在 {safe_left}–{safe_right}、y 在 {safe_top}–{safe_bottom} 之间{note}",
+        )
 
 
 def _failure(target: str, exc: MobileError) -> ToolOutcome:
@@ -246,6 +371,84 @@ def _action_outcome(
     )
 
 
+def _swipe_outcome(
+    target: str,
+    args: SwipeArgs,
+    verdict: SwipeVerdict,
+    delivery: SwipeDelivery,
+    after: MobileSnapshot,
+) -> ToolOutcome:
+    """滑动的输出：**三轴分行写**，而不是揉成一句"成功/失败"。
+
+    | 行 | 轴 | 回答 |
+    |---|---|---|
+    | ① | Action Delivery | 命令送达到了吗 |
+    | ② | Content Movement | 测到内容位移了吗、多少、方向 |
+    | ③ | Task Achievement | 这次滑动达到目的了吗 |
+
+    三行缺一不可：只有 ③ 时，模型分不清"没动"与"测不出"；只有 ② 时，
+    它会把"内容动了"当成"滚到位了"。
+    """
+    movement = verdict.movement
+    if not movement.measurable:
+        move_line = (
+            f"② 位移：**无法测量**（可匹配节点 {movement.matched} 个，至少要 2 个）——"
+            "这不是「没动」，是「测不出」"
+        )
+    elif movement.moved:
+        move_line = (
+            f"② 位移：测得{shift_phrase(movement.axis or 'y', movement.px)}；"
+            f"{movement.matched} 个可匹配节点参与测量"
+        )
+    else:
+        move_line = (
+            f"② 位移：测过了，位移 {movement.px}px，低于阈值 {movement.threshold_px}px（等于没动）；"
+            f"{movement.matched} 个可匹配节点参与测量"
+        )
+
+    lines = [
+        f"已从 ({args.start_x}, {args.start_y}) 滑到 ({args.end_x}, {args.end_y})，"
+        f"手势 {args.duration_ms}ms（距离 {hypot(args.end_x - args.start_x, args.end_y - args.start_y):.0f}px）。",
+        "① 送达：已送达（adb 接受了命令，未报错）",
+        move_line,
+        f"③ 结论：{verdict.detail}",
+        "",
+        _describe_frame(after)
+        + ("；界面已静止" if delivery.stable else "；**界面未静止，快照可能仍在滚动**"),
+    ]
+    if not verdict.ok:
+        lines.append("（这次调用没有得到可验证的结果，先看当前屏幕再决定下一步，不要直接重发同样的动作）")
+
+    return ToolOutcome(
+        content="\n".join(lines),
+        is_error=not verdict.ok,
+        code=None if verdict.ok else str(ErrorCode.TOOL_FAILED),
+        value=SwipeSnapshot(
+            snapshot=after,
+            verification=verdict.verification,
+            evidence=verdict.evidence,
+            stable=delivery.stable,
+            movement=movement,
+        ).model_dump(mode="json"),
+        action=ActionResult(
+            status=verdict.status,
+            target=target,
+            observed={
+                "foreground": after.foreground.component if after.foreground else None,
+                "nodes": len(after.nodes),
+                "verification": verdict.verification,
+                "stable": delivery.stable,
+                "measurable": movement.measurable,
+                "moved": movement.moved,
+                "shift_px": movement.px,
+                "threshold_px": movement.threshold_px,
+                "matched": movement.matched,
+            },
+            detail=verdict.detail,
+        ),
+    )
+
+
 def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[ToolDefinition]:
     """造出 Mobile World 的 M0 capability。
 
@@ -323,6 +526,28 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         )
         return _action_outcome(target, f"已按下系统键「{args.key}」", verdict, after)
 
+    async def swipe(ctx: ToolContext, args: SwipeArgs) -> ToolOutcome:
+        target = f"mobile:{store.serial}"
+        try:
+            before = await store.observe()
+            # 几何校验放在动作**之前**：坐标不对就不该碰设备（越界/太短/落在手势带里，
+            # 这三件事都在服务端就能判定，让设备去执行一次错的滑动没有任何收益）。
+            _check_swipe(before.device, args)
+            delivery = await store.swipe(
+                args.start_x, args.start_y, args.end_x, args.end_y, args.duration_ms
+            )
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = verify_swipe(
+            before,
+            after,
+            (args.start_x, args.start_y),
+            (args.end_x, args.end_y),
+            stable=delivery.stable,
+        )
+        return _swipe_outcome(target, args, verdict, delivery, after)
+
     return [
         ToolDefinition(
             name="mobile_device_info",
@@ -393,8 +618,34 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             output_model=ActionSnapshot,
             world="mobile",
         ),
+        ToolDefinition(
+            name="mobile_swipe",
+            description=(
+                "在屏幕上从起点滑到终点（像素），用于滚动列表、翻页。**先用 mobile_observe 拿分辨率与 bounds**。"
+                "四个坐标都要落在屏幕内，距离至少 60px，起点不能落在系统手势区"
+                "（顶部状态栏 / 底部导航 / 左右边缘），否则会被当成拉通知栏或返回，直接拒绝。"
+                "滑动比较慢（约 5 秒）：会等惯性停下再抓屏，所以一次划到位，别小步快滑。"
+                "判定不看「界面变没变」，而看**内容有没有整体位移、方向与手势是否一致**："
+                "位移方向对 → 成功；测过但没动 → no_movement（可能已到列表边界，正常结果，不要重发）；"
+                "可比较的节点太少、或界面一直没静止 → insufficient_evidence（测不出，不是失败，"
+                "用 mobile_screenshot 存图人工看）。" + note
+            ),
+            args_model=SwipeArgs,
+            handler=swipe,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=SwipeSnapshot,
+            world="mobile",
+        ),
     ]
 
 
 
-__all__ = ["KeyArgs", "MobileStore", "NoArgs", "TapArgs", "build_mobile_tools"]
+__all__ = [
+    "KeyArgs",
+    "MobileStore",
+    "NoArgs",
+    "SwipeArgs",
+    "TapArgs",
+    "build_mobile_tools",
+]

@@ -411,3 +411,55 @@ async def test_home_component_returns_none_when_unresolvable(tmp_path: Path) -> 
     store._home = None
     store._adb = _fake_adb(tmp_path, "nohome")
     assert await store.home_component() is None
+
+
+# —— M1 第二阶段：swipe ——
+
+
+async def test_swipe_argv_is_fixed(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+    await store.swipe(540, 1800, 540, 900, 300)
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "input"])
+    assert argv == [
+        "-s",
+        "R5CT30TEST",
+        "shell",
+        "input",
+        "swipe",
+        "540",
+        "1800",
+        "540",
+        "900",
+        "300",
+    ]
+
+
+async def test_swipe_formats_every_number_as_an_int(tmp_path: Path) -> None:
+    """`input swipe` 不认 "300.0"。类型提示在运行时不存在，所以 store 里必须自己 int()。"""
+    store = _store(tmp_path, "ok")
+    await store.swipe(540.0, 1800.0, 540.0, 900.0, 300.0)  # type: ignore[arg-type]
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "input"])
+    assert argv[-5:] == ["540", "1800", "540", "900", "300"]
+
+
+async def test_swipe_waits_until_two_dumps_agree(tmp_path: Path) -> None:
+    """判据是"连续两次内容一致"，所以最小代价就是两次 dump；一次都不够。"""
+    store = _store(tmp_path, "ok")
+    delivery = await store.swipe(540, 1800, 540, 900, 300)
+
+    assert delivery.stable is True
+    assert delivery.samples == 2
+    assert delivery.waited_ms >= 0
+    dumps = [item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "uiautomator"]]
+    assert len(dumps) == 2
+
+
+async def test_swipe_maps_disconnect_to_unreachable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "fail")
+    with pytest.raises(MobileError) as exc:
+        await store.swipe(540, 1800, 540, 900, 300)
+
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "断开" in exc.value.message

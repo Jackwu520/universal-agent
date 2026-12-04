@@ -43,6 +43,7 @@ from universal_agent.worlds.mobile.model import (
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
+    SwipeDelivery,
     UiDump,
 )
 
@@ -67,6 +68,10 @@ _KEYCODES = {"back": "4", "home": "3"}
 _SETTLE_MIN_S = 0.35
 _SETTLE_STEP_S = 0.35
 _SETTLE_MAX_S = 2.5
+# 滑动之后的等待是**另一套**：上面那套看的是前台，而滚动列表时前台一次都不会变，
+# 它会立刻返回、把 after 抓在 fling 中途。这里改成"连续两次 dump 内容一致"才算静止。
+_SCROLL_SETTLE_STEP_S = 0.25
+_SCROLL_SETTLE_MAX_S = 3.0
 # `authorizing` / `offline` 等会自己变好的状态，重试几次再下结论。
 # 真机上撞到过：adb server 刚起时第一次 `devices` 报 authorizing，一秒后就是 device。
 _PROBE_ATTEMPTS = 3
@@ -210,6 +215,39 @@ class AdbMobileStore:
         await self._run(["shell", "input", "keyevent", code])
         await self._settle()
 
+    async def swipe(
+        self,
+        start_x: int,
+        start_y: int,
+        end_x: int,
+        end_y: int,
+        duration_ms: int,
+    ) -> SwipeDelivery:
+        """从 (start_x, start_y) 划到 (end_x, end_y)，然后**等内容停住**。
+
+        参数只是四个 int 加一个 int，全部格式化进固定长度 argv；不存在拼接命令的路径。
+        `int()` 是第二道保险：即便调用方传了 `300.0`，也不会出现 `"300.0"` 这种
+        adb 解析不了的字符串（这是一个只有到真机才暴露的坑）。
+
+        返回 `SwipeDelivery` 而不是 `None`：手势结束后内容可能还在惯性滚动，
+        "有没有等到静止"是调用方判断"这份快照能不能当最终状态"的唯一依据。
+        它仍然**不判断成败**——那是 capability 层的事。
+        """
+        await self._probe()
+        await self._run(
+            [
+                "shell",
+                "input",
+                "swipe",
+                str(int(start_x)),
+                str(int(start_y)),
+                str(int(end_x)),
+                str(int(end_y)),
+                str(int(duration_ms)),
+            ]
+        )
+        return await self._settle_content()
+
     async def home_component(self) -> str | None:
         """本机的桌面组件（`pkg/.Activity`）。
 
@@ -266,6 +304,58 @@ class AdbMobileStore:
         except MobileError:
             return None
         return app.component if app is not None else None
+
+    async def _settle_content(self) -> SwipeDelivery:
+        """等**内容**停住：连续两次 dump 完全一致才算静止。
+
+        为什么不能复用 `_settle()`：那套的判据是"前台连续两次相同"，而滚动列表时
+        前台一次都不会变，它会在 0.7s 后直接返回——`input swipe` 的惯性可以再滚 1~2s，
+        于是 `after` 抓在半路，位移量测出来是半截，紧接的下一次 observe 又变了个样。
+
+        为什么比的是原始 XML 而不是解析后的节点：滚动一定会改变 `bounds`，
+        XML 里必然体现；而解析 60 个节点纯属浪费（dump 本身就要 1~2s）。
+
+        **超时不等于静止**：到点还不一致就返回 `stable=False`，让上层放弃结论。
+        连续两次 dump 失败也按未静止处理（设备可能正在掉线）——这时报错没有意义，
+        紧接着的 `observe()` 会把真实的错误抛出来。
+        """
+        started = time.monotonic()
+        deadline = started + _SCROLL_SETTLE_MAX_S
+        previous: str | None = None
+        samples = 0
+        misses = 0
+        while True:
+            xml = await self._dump_xml_safely()
+            if xml is None:
+                misses += 1
+                if misses >= 2:
+                    break
+            else:
+                misses = 0
+                samples += 1
+                if previous is not None and xml == previous:
+                    return SwipeDelivery(
+                        stable=True,
+                        waited_ms=int((time.monotonic() - started) * 1000),
+                        samples=samples,
+                    )
+                previous = xml
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(_SCROLL_SETTLE_STEP_S)
+        return SwipeDelivery(
+            stable=False,
+            waited_ms=int((time.monotonic() - started) * 1000),
+            samples=samples,
+        )
+
+    async def _dump_xml_safely(self) -> str | None:
+        """settle 期间 dump 失败可以接受：界面在动时 uiautomator 本来就可能拿不到根节点。"""
+        try:
+            async with self._lock:
+                return await self._dump_xml()
+        except MobileError:
+            return None
 
     async def _probe(self) -> DeviceState:
         """确认这一台设备**就在列表里且状态是 device**。

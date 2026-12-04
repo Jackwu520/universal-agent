@@ -23,6 +23,7 @@ from universal_agent.worlds.mobile.attachments import AttachmentStore
 from universal_agent.worlds.mobile.caps import (
     KeyArgs,
     NoArgs,
+    SwipeArgs,
     TapArgs,
     build_mobile_tools,
 )
@@ -33,6 +34,7 @@ from universal_agent.worlds.mobile.model import (
     ForegroundApp,
     MobileSnapshot,
     ScreenshotRef,
+    SwipeSnapshot,
     UiNode,
 )
 
@@ -56,6 +58,7 @@ def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
         "mobile_screenshot",
         "mobile_tap",
         "mobile_press_key",
+        "mobile_swipe",
     }
     read_only = {"mobile_device_info", "mobile_observe", "mobile_screenshot"}
     for name, tool in tools.items():
@@ -337,3 +340,193 @@ def test_tap_arguments_reject_command_like_input() -> None:
     """坐标是 int：`"540; reboot"` 在参数层就被拒绝，进不到执行层。"""
     with pytest.raises(ValidationError):
         TapArgs.model_validate({"x": "540; reboot", "y": 100})
+
+
+# —— M1 第二阶段：swipe 的三轴 ——
+
+
+async def test_swipe_up_reports_three_separate_axes() -> None:
+    """送达 / 位移 / 结论必须分开写：揉成一句"成功"，模型就分不清"没动"与"测不出"。"""
+    tools, fake = _tools()
+    fake.use_screen("list")
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+
+    assert outcome.is_error is False
+    assert outcome.action is not None and outcome.action.status is ActionStatus.SUCCEEDED
+    value = SwipeSnapshot.model_validate(outcome.value)
+    assert value.verification == "confirmed"
+    assert value.stable is True
+    assert value.movement.measurable is True
+    assert value.movement.moved is True
+    assert value.movement.px == -200
+    assert value.movement.direction == "up"
+    # 快照必须是**动作之后**的屏幕：滚过一页，第一行应该是"项目2"。
+    assert value.snapshot.nodes[1].text == "项目2"
+    assert "① 送达：已送达" in outcome.content
+    assert "② 位移：测得内容上移 200px" in outcome.content
+    assert "③ 结论：" in outcome.content
+    assert "界面已静止" in outcome.content
+
+
+async def test_swipe_at_list_end_is_no_movement_but_not_failure() -> None:
+    tools, fake = _tools()
+    fake.use_screen("list")
+    fake.set_scroll_behavior("none")
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+
+    assert outcome.is_error is True
+    assert outcome.action is not None and outcome.action.status is ActionStatus.MISMATCH
+    value = SwipeSnapshot.model_validate(outcome.value)
+    assert value.verification == "no_movement"
+    # 关键区分：这次**测过**（可匹配节点够），所以 px 是 0 而不是"未知"。
+    assert value.movement.measurable is True
+    assert value.movement.px == 0
+    assert "边界" in outcome.content
+    assert "失败" not in outcome.content
+
+
+async def test_swipe_on_image_grid_says_unmeasurable_not_zero_movement() -> None:
+    """图片网格：整屏只有容器，没有可比较的文字节点 → 只能说"测不出"。"""
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=ForegroundApp(package="com.android.gallery3d", activity=".Gallery"),
+        nodes=[
+            UiNode(
+                index=0,
+                class_name="androidx.recyclerview.widget.RecyclerView",
+                scrollable=True,
+                bounds=(0, 240, 1080, 2100),
+            )
+        ],
+    )
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+
+    assert outcome.is_error is True
+    value = SwipeSnapshot.model_validate(outcome.value)
+    assert value.verification == "insufficient_evidence"
+    assert value.movement.measurable is False
+    assert value.movement.moved is False
+    assert "无法测量" in outcome.content
+    assert "mobile_screenshot" in outcome.content
+    assert "失败" not in outcome.content
+
+
+async def test_swipe_with_unsettled_screen_gives_up_the_conclusion() -> None:
+    tools, fake = _tools()
+    fake.use_screen("list")
+    fake.set_unstable()
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+
+    value = SwipeSnapshot.model_validate(outcome.value)
+    assert value.stable is False
+    assert value.verification == "insufficient_evidence"
+    assert "未静止" in outcome.content
+
+
+async def test_swipe_too_short_never_reaches_the_device() -> None:
+    """10px 的一划更接近点击，可能误触控件：拦在服务端，设备一次都不碰。"""
+    tools, fake = _tools()
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=1790)
+    )
+
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert "60px" in outcome.content
+    assert not any(call.startswith("swipe:") for call in fake.calls)
+
+
+async def test_swipe_endpoint_out_of_bounds_names_the_resolution() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=3000)
+    )
+
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert "1080x2400" in outcome.content
+    assert "终点" in outcome.content
+
+
+async def test_swipe_without_known_resolution_refuses_to_guess() -> None:
+    tools, fake = _tools()
+    fake._info = fake._info.model_copy(update={"width": None, "height": None})
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert "无法确定屏幕分辨率" in outcome.content
+
+
+@pytest.mark.parametrize(
+    ("start", "band"),
+    [
+        ((540, 10), "顶部状态栏"),
+        ((540, 2395), "底部导航"),
+        ((5, 1200), "左侧边缘"),
+        ((1075, 1200), "右侧边缘"),
+    ],
+)
+async def test_swipe_starting_in_system_gesture_zone_is_rejected(
+    start: tuple[int, int], band: str
+) -> None:
+    """四边都要查。漏掉底部的话，一次上划会直接把用户带回桌面，而且不可逆。"""
+    tools, fake = _tools()
+    outcome = await _invoke(
+        tools["mobile_swipe"],
+        SwipeArgs(start_x=start[0], start_y=start[1], end_x=540, end_y=900),
+    )
+
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert band in outcome.content
+    assert "内容区" in outcome.content
+    assert not any(call.startswith("swipe:") for call in fake.calls)
+
+
+async def test_unknown_density_uses_a_conservative_band() -> None:
+    """density 拿不到时按 4x 折算：y=80 在 420dpi 下本来能过，保守策略必须拒。"""
+    tools, fake = _tools()
+    fake._info = fake._info.model_copy(update={"density": None})
+    outcome = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=80, end_x=540, end_y=1200)
+    )
+
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert "4x" in outcome.content
+
+
+async def test_swipe_maps_disconnect_and_timeout() -> None:
+    tools, fake = _tools()
+    fake.set_offline()
+    offline = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+    assert offline.action is not None and offline.action.status is ActionStatus.UNREACHABLE
+
+    fake.set_offline(False)
+    fake.set_timeout()
+    timeout = await _invoke(
+        tools["mobile_swipe"], SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)
+    )
+    assert timeout.action is not None and timeout.action.status is ActionStatus.TIMEOUT
+
+
+def test_swipe_arguments_reject_bad_values() -> None:
+    with pytest.raises(ValidationError):
+        SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900, duration_ms=50)
+    with pytest.raises(ValidationError):
+        SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900, duration_ms=5000)
+    with pytest.raises(ValidationError):
+        SwipeArgs.model_validate({"start_x": "540; reboot", "start_y": 1800, "end_x": 540, "end_y": 900})
+    # 浮点坐标也不行：input swipe 只接受整数像素。
+    with pytest.raises(ValidationError):
+        SwipeArgs.model_validate(
+            {"start_x": 540.5, "start_y": 1800, "end_x": 540, "end_y": 900}
+        )
