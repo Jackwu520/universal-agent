@@ -9,14 +9,14 @@
 
 | 项 | 值 |
 |---|---|
-| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 1（Action 契约 + MQTT 闭环）完成** |
+| 阶段 | **Phase 0–18 + P10 压缩 + P19 子代理 + World Phase 1（Action 契约 + MQTT 闭环 + ESP32 设备）完成** |
 | 里程碑 | M0 ✅ ｜ M1 ✅ ｜ M2 ✅ ｜ M3 ✅ ｜ M4 ✅ ｜ M5 ✅（HTTP API + Web UI） |
 | 版本 | `0.1.0.dev1` |
-| 源码 | 73 个 Python 模块 / 约 10.4k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行 |
-| 测试 | **234 例**：默认跑 233（含 10 例需本地 mosquitto，缺 broker 时跳过），1 例真实网关冒烟需 `-m live` |
+| 源码 | 74 个 Python 模块 / 约 10.6k 行；前端 16 个 tsx/ts 文件 / 约 2.2k 行；设备侧 `iot/` 约 400 行（C++ + Python） |
+| 测试 | **256 例**：默认跑 255（含 16 例需本地 mosquitto，缺 broker 时跳过），1 例真实网关冒烟需 `-m live` |
 | 静态检查 | `ruff check` 0 ｜ `mypy --strict` 0 ｜ `tsc -b` 0（oxlint 3 warning） |
 | 阻塞项 | 无 |
-| 下一步 | World Phase 2：按 `output_model` 渲染状态卡 / `form=scripted` 形态 / 第二个真实世界 |
+| 下一步 | Wokwi 实跑（需 PlatformIO + Wokwi 扩展 + IoT Gateway）；之后才是 Phase 2 |
 
 ---
 
@@ -42,6 +42,7 @@
 | P19 子代理 | `tools/builtin/task.py` + `Runtime._make_spawner` | 独立子会话（`parent_session`）、服务注入代替深度计数、审批转发到父会话、取消前收尾 |
 | World P0 | `tools/spill.py` + 工具契约 | 输出落盘、`output_model`/`world`/`always_confirm`/`spillable`、turn 内审批记忆 |
 | World P1a | `worlds/home/{model,caps,mock}.py` + `ActionStatus` | 实体寻址、`target_type`、`ActionResult` 五态 + `observed`、期望校验发现 mismatch、action 落盘 |
+| ESP32 设备 | `iot/wokwi/esp32_light/` + `iot/python/esp32_light.py` | Wokwi 固件（GPIO2 PWM）、同契约 Python 等价设备、`tests/test_esp32_light.py` 钉住载荷形状 |
 | World P1b | `worlds/home/mqtt.py` + `scripts/virtual_home.py` | paho 后台线程 + 线程安全缓存、retained state、publish≠成功、timeout 与 mismatch 分离、caps 零改动 |
 | Profile 实验 | `product/profiles.py` + `Runtime.build_agent` | glob 裁工具、prompt 片段、子代理继承父限制、Core 与 session 零改动 |
 

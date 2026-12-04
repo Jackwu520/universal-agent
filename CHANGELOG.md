@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### Added
+- **ESP32 灯设备**（`iot/`）：一个 ESP32 + LED 的 Wokwi 项目（`diagram.json` /
+  `wokwi.toml` / `platformio.ini` / `src/main.cpp`，GPIO2 → 220Ω → LED，PWM 调光），
+  外加一份**与固件逐字同契约**的 Python 等价设备（`iot/python/esp32_light.py`）。
+  两者都订阅 `home/light/living_room_main/set`，发布完整 Entity 到 `.../state`（retained，qos1）。
+  Agent 侧零改动——`MqttHomeStore` 与 `caps.py` 一行没动（D-039）。
+  状态：Python 等价设备已端到端验证；**固件编译与 Wokwi 模拟器实跑尚未进行**（本机无工具链/网关）。
+- 契约测试 `tests/test_esp32_light.py`（6 例）：钉住"`state` 必须是完整 Entity""下发的
+  `set` 只带意图""`brightness` 必须同时打开 `power`"，将来换 Wokwi 真机时原样应通过。
+
 - **Profile 装配**（`product/profiles.py`）：`build_agent(log, profile="home_only")` 按名字造
   Agent 实例，`default` 与实验前完全等价。profile 用 **glob** 裁工具（`home_*`），
   加新工具不需要改 profile；选不到任何工具时报错而不是静默变成空壳（D-038）。

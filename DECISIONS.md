@@ -702,3 +702,73 @@ capabilities，子仍然不能 write_file。
 再做选择：把 `ContextSource` 下沉到 `kernel`/`tools`，或者允许 `worlds → runtime.prompt`
 （照 `memory`/`extensions` 的先例）。**现在不改**——一个 world 的 prompt 放在装配层
 完全够用，改分层是为了第二个 world。
+
+## D-039 ESP32 灯：契约由设备侧遵守，Agent 侧零改动
+
+目标不是"接一个模拟器"，而是验证一句话：**Agent 不知道对面是内存、Python 进程还是
+Wokwi 里的 ESP32**。所以这一版的原则是：设备迁就契约，契约不为设备让路。
+
+### 为什么固件要发完整 Entity
+
+`MqttHomeStore._on_message` 用 `Entity.model_validate(payload)` 直接校验，`entity_id` /
+`type` / `name` / `state` 缺一不可。于是固件里出现了 `"name":"客厅灯（ESP32）"` 这种
+"设备不该知道人类给它起的名字"的字段。
+
+三条候选路径：
+
+| 方案 | 代价 |
+|---|---|
+| A 固件发完整 Entity（**采纳**） | 固件硬编码 name/room；Agent 侧零改动 |
+| B store 支持增量合并 | 改 `mqtt.py`；name 退化成 object_id 机器名；实体发现要靠 topic 猜类型 |
+| C 每设备一份 profile（topic 模板 + 字段映射） | 重；等有 5 类设备再谈 |
+
+选 A 的理由不是"省事"，是**验证目标**：这一阶段要证的是"上层不认识设备"，
+不是"固件优雅"。如果先改 store 去迁就固件，就永远不知道上层是不是真的独立。
+B 的诱因是"接第三个品牌"，那时改的成本一样低，而且届时有真实样例可依。
+
+### 三条设备侧铁律（都不是风格问题，违反就会被判错）
+
+1. **收到命令后一定发 state，哪怕状态没变**。store 用"收到次数 seq"判断设备回话；
+   沉默会被判 `TIMEOUT`，而这种情况本该是 `MISMATCH`（"命令到了但设备没动"）。
+   两者对模型的意义相反：前者"等会儿再试"，后者"再发十次也一样"。
+2. **`brightness > 0` 必须同时把 `power` 置 on**。capability 的期望校验查两个维度
+   （值 + 开关），只改占空比会被判 `mismatch`。这个坑在 MQTT 阶段真踩过。
+3. **连上后立刻发一帧 retained 状态**。否则 Agent 先启动时 `home_observe` 返回空世界，
+   模型会说"你家里没有设备"，然后拒绝执行任何操作。
+
+### Python 等价设备不是"又一个 mock"
+
+`iot/python/esp32_light.py` 与 `src/main.cpp` 逐字同 topic、同 payload、同设备规则，
+区别只有 GPIO/PWM 换成内存里的一对变量。它的价值是**切分故障域**：
+
+- 它在，链路通 → 问题（如果有）在固件或 Wokwi 网络；
+- 它不在，链路不通 → 问题在 Agent 侧。
+
+没有它，"Wokwi 跑不通"和"MqttHomeStore 有 bug"是同一个现象。这也是为什么它和
+`scripts/virtual_home.py` 分开写：后者是多设备 + 故障注入的量产件，前者是单设备契约参照。
+
+### Wokwi 的网络现实
+
+模拟 ESP32 没有真实网络出口，必须经 Wokwi IoT Gateway 桥接，固件里 broker 写
+`host.wokwi.internal`。因此：**不动 mosquitto 的监听地址**（保持 `127.0.0.1`），
+也不为模拟器把 1883 暴露到公网。Python 等价设备与 broker 同机，所以用 `127.0.0.1`。
+
+### 固件不引 ArduinoJson
+
+命令只有两种形状（`{"power":"on|off"}`、`{"brightness":N}`），用 `indexOf` 解析两行就够。
+引入一个 80KB 的库去解析 20 字节的报文，换不来任何正确性——等命令变复杂（多字段、
+嵌套）再换，那时也应该同时重新考虑契约。
+
+### 验证边界（必须说清楚）
+
+| 项 | 结论 |
+|---|---|
+| 固件静态审查 | 已做：契约、JSON 拼装、`snprintf` 缓冲区 384 字节、重连退避、`setBufferSize(512)` |
+| `diagram.json` / `wokwi.toml` / `platformio.ini` 可解析 | 已做 |
+| 固件编译 `pio run` | **未做**：本机无 ESP32 工具链 |
+| Wokwi 模拟器实跑（LED 亮灭） | **未做**：本机无 Wokwi 扩展与 IoT Gateway |
+| Python 等价设备端到端（真实模型） | 已做：observe → turn_on → set_brightness(50) → 状态回读 |
+
+**"Wokwi 已跑通"这句话现在不成立**。等工具链与网关就位、`pio run` 通过、模拟器里
+看到 LED 随亮度变化之后，才能改口。固件里 `setBufferSize(512)` 这类细节只有真跑才会
+被检验——静态审查不能替代它。
