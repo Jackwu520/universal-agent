@@ -404,16 +404,43 @@ def _median(values: list[int]) -> int:
     return ordered[len(ordered) // 2]
 
 
+def _pair_point(node: UiNode) -> tuple[int, int] | None:
+    """这个节点能不能参与位移配对；能则返回它的左上角坐标。
+
+    三种"不能"都来自真机误判（`MOBILE_M1_SWIPE_AGENT_E2E_REPORT.md` §4.2）：
+
+    - `bounds` 退化：uiautomator 给"在树上但不在屏上"的节点报 `(0,0,0,0)`，
+      那是占位不是坐标，拿它做差会凭空造出上千像素的位移；
+    - `scrollable`：它的 bounds 描述的是**视口**，内容滚了它不动，留在样本里
+      会把中位数往 0 拖；
+    - 身份全空：无 `resource_id` / `text` / `desc` 的容器彼此同名，配对得到的
+      是 ±一行高的**别名**——设置页 13 行同名的 LinearLayout 就能把中位数压到反方向。
+    """
+    bounds = node.bounds
+    if bounds is None:
+        return None
+    x1, y1, x2, y2 = bounds
+    if x2 <= x1 or y2 <= y1:
+        return None
+    if node.scrollable:
+        return None
+    if not (node.resource_id or node.text or node.desc):
+        return None
+    return (x1, y1)
+
+
 def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
     """把前后快照里"还是同一个东西"的节点配对，求位移中位数。
 
-    三个刻意的选择，每个都有代价，都写在注释里：
+    四个刻意的选择，每个都有代价，都写在注释里：
 
-    1. **用中位数不用均值**：列表顶部进来一个新行时配对会整体错位一位，
+    1. **只配 `_pair_point` 放行的节点**：退化 bounds、可滚动容器、匿名容器都不参与
+       （理由见 `_pair_point`）。真机上不这么过滤，8 次滑动里 4 次判定与事实相反；
+    2. **用中位数不用均值**：列表顶部进来一个新行时配对会整体错位一位，
        均值会被一两个离谱值带偏，中位数不会；
-    2. **同名节点数量不等就整组放弃**：两个"WLAN"一进一出时，按 y 排序配对会
+    3. **同名节点数量不等就整组放弃**：两个"WLAN"一进一出时，按 y 排序配对会
        得到方向相反的两个位移，这种"证据"不如不要；
-    3. **不设匹配比例门槛**：一个长列表滚了很远时，能对上的节点本来就少，
+    4. **不设匹配比例门槛**：一个长列表滚了很远时，能对上的节点本来就少，
        设"必须匹配 50%"会让真实滚动反而测不出。
 
     返回的 `matched` 决定这次测量算不算数（见 `verify_swipe` 的 `measurable`）。
@@ -421,11 +448,13 @@ def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
     before_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     after_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     for node in before.nodes:
-        if node.bounds is not None:
-            before_map.setdefault(_identity(node), []).append((node.bounds[0], node.bounds[1]))
+        point = _pair_point(node)
+        if point is not None:
+            before_map.setdefault(_identity(node), []).append(point)
     for node in after.nodes:
-        if node.bounds is not None:
-            after_map.setdefault(_identity(node), []).append((node.bounds[0], node.bounds[1]))
+        point = _pair_point(node)
+        if point is not None:
+            after_map.setdefault(_identity(node), []).append(point)
 
     dxs: list[int] = []
     dys: list[int] = []
@@ -610,13 +639,16 @@ def verify_swipe(
 
     # ④ 测不出：这里只能陈述"测不出"，绝不能写成"没动"。
     if nodes_changed:
-        if shift.matched == 0 and before.nodes and after.nodes:
+        # 门槛是"可配对节点不足 2 个"而不是"一个都对不上"：整屏替换时往往还剩
+        # 一两个固定 chrome 配得上，只认 0 会让这次测量算作"测过、没动"。
+        if shift.matched < _MIN_MATCHED_NODES and before.nodes and after.nodes:
             return _swipe_verdict(
                 ActionStatus.SUCCEEDED,
                 "confirmed",
                 "content_replaced",
-                "整屏内容被替换（翻页或大跨度滚动）：前后几乎没有共同节点，位移量测不出，"
-                "但变化量级是「整屏」——这已经超出了普通刷新的范围。",
+                "整屏内容被替换（翻页或大跨度滚动）：前后可配对的节点不足 "
+                f"{_MIN_MATCHED_NODES} 个，位移量测不出，但变化量级是「整屏」——"
+                "这已经超出了普通刷新的范围。",
                 movement,
             )
         return _swipe_verdict(
