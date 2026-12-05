@@ -1,0 +1,19 @@
+{
+  "size": [
+    2560,
+    1600
+  ],
+  "channels": 4,
+  "total_pixels": 4096000,
+  "changed_pixels": 62289,
+  "pixel_diff_percent": 1.5207,
+  "changed_bbox": [
+    104,
+    17,
+    2431,
+    906
+  ],
+  "identical": false,
+  "a": "m15_evidence/I-02_numeric/01_pre.png",
+  "b": "m15_evidence/I-02_numeric/03_post.png"
+}

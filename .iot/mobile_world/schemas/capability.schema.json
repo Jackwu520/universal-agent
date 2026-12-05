@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://industry-agent.local/mobile_world/schemas/capability.schema.json",
+  "title": "MobileWorld Capability",
+  "description": "单个应用能力的结构。status 必须取自统一八态词表（discovered/explored/verified/unknown/stale/invalid/unsupported/failed）；未实测项只能是 unknown 或 discovered，unsupported/failed 同样必须由实测证据支撑。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "capability_id",
+    "capability_name",
+    "description",
+    "status",
+    "evidence",
+    "preconditions",
+    "last_verified_at"
+  ],
+  "properties": {
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{2,47}$",
+      "description": "应用内唯一，小写下划线"
+    },
+    "capability_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "人类可读的能力名"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": ["discovered", "explored", "verified", "unknown", "stale", "invalid", "unsupported", "failed"]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "value", "source"],
+        "properties": {
+          "type": {
+            "enum": [
+              "manifest_component",
+              "pm_resolution",
+              "m0_inventory",
+              "m0_launcher",
+              "device_capability",
+              "screenshot",
+              "pixel_diff",
+              "ui_dump",
+              "file_compare"
+            ]
+          },
+          "value": {"type": "string", "minLength": 1},
+          "source": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "preconditions": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "last_verified_at": {
+      "type": ["string", "null"],
+      "description": "从未验证必须为 null，不得填生成时间"
+    },
+    "notes": {"type": "string"}
+  }
+}

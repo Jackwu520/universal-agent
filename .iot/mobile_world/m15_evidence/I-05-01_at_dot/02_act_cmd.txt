@@ -1,0 +1,9 @@
+# I-05-01  test@example.com
+# 载荷: test@example.com
+# 四层转义:
+#   ① 本地 bash: 双引号包住整条远端命令，内部单引号包住载荷
+#   ② adb:       argv 只有一项 "input text 'test@example.com'"，原样下发
+#   ③ 远端 sh:   去掉单引号，input 收到单个参数 test@example.com
+#   ④ input:     @ . 均为 ASCII 可映射字符，无特殊语义
+# 特殊字符分析: @ 和 . 在 bash / sh / input 三层均无特殊含义
+adb -s 192.168.191.2:5555 shell "input text 'test@example.com'"

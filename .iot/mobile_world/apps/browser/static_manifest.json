@@ -1,0 +1,160 @@
+{
+  "_source": {
+    "identity": "device_profile.json (M0)",
+    "launch_activity": "device_profile/raw/launcher.txt (M0 原始证据)",
+    "apk_path": "labels.json[com.android.browser].apk (M0)",
+    "manifest": "adb exec-out unzip -p <apk> AndroidManifest.xml（只读静态解包，未启动应用）"
+  },
+  "app_id": "browser",
+  "package": "com.android.browser",
+  "display_name": "浏览器",
+  "name_source": "arsc:resolve",
+  "version_name": "14.6.74",
+  "version_code": 200610600,
+  "launchable": true,
+  "apk_path": "/data/app/~~CS-oRV0gZqXiuyzrPe_7uw==/com.android.browser-7OPhFGyEtGdhp8cVJxJGvQ==/base.apk",
+  "apk_size_bytes": null,
+  "launch_activities": [
+    ".launch.SplashActivity"
+  ],
+  "manifest": {
+    "manifest_package": "com.android.browser",
+    "version_name_in_apk": "20.6.1061104",
+    "version_code_in_apk": 200610600,
+    "uses_sdk": {
+      "minSdkVersion": 28,
+      "targetSdkVersion": 34
+    },
+    "application": {
+      "label_present": true,
+      "label_raw": "res:0x7f140163",
+      "name": "com.android.browser.Browser",
+      "debuggable": null,
+      "allowBackup": true
+    },
+    "component_counts": {
+      "activity": 178,
+      "activity-alias": 1,
+      "service": 29,
+      "receiver": 18,
+      "provider": 30
+    },
+    "exported_component_counts": {
+      "activity": 26,
+      "activity-alias": 1,
+      "service": 11,
+      "receiver": 10,
+      "provider": 12
+    },
+    "permissions_requested_count": 86,
+    "permissions_requested_sample": [
+      "com.xiaomi.security.xsof.permission.ACCESS_XSOF_FRAUD_DETECTION",
+      "android.permission.QUERY_ALL_PACKAGES",
+      "android.permission.EXPAND_STATUS_BAR",
+      "android.permission.ACCESS_COARSE_LOCATION",
+      "android.permission.ACCESS_DOWNLOAD_MANAGER",
+      "android.permission.ACCESS_FINE_LOCATION",
+      "android.permission.ACCESS_NETWORK_STATE",
+      "android.permission.ACCESS_WIFI_STATE",
+      "android.permission.CHANGE_WIFI_STATE",
+      "android.permission.GET_ACCOUNTS",
+      "android.permission.GET_ACCOUNTS_PRIVILEGED",
+      "android.permission.AUTHENTICATE_ACCOUNTS",
+      "android.permission.USE_CREDENTIALS",
+      "android.permission.INTERNET",
+      "android.permission.NFC",
+      "android.permission.SEND_DOWNLOAD_COMPLETED_INTENTS",
+      "android.permission.SET_WALLPAPER",
+      "android.permission.WAKE_LOCK",
+      "android.permission.WRITE_EXTERNAL_STORAGE",
+      "android.permission.READ_MEDIA_VIDEO",
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.READ_MEDIA_AUDIO",
+      "android.permission.READ_SYNC_SETTINGS",
+      "android.permission.READ_SYNC_STATS",
+      "android.permission.WRITE_SYNC_SETTINGS"
+    ],
+    "permissions_declared": [
+      "com.android.browser.permission.MIPUSH_RECEIVE",
+      "com.android.browser.permission.ACCESS_MICT_HISTORY",
+      "com.android.browser.permission.RECEIVE_ACCOUNT_CHANGED",
+      "com.android.browser.customtabs.permission.READ_CTA",
+      "com.android.browser.customtabs.permission.WRITE_CTA",
+      "com.miui.webview.permission.MIGRATION_EXPORTER_DATA",
+      "com.android.browser.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+      "com.android.browser.permission.CHILD_SERVICE"
+    ],
+    "uses_features": [
+      "android.hardware.camera",
+      "android.hardware.camera.front",
+      "android.hardware.camera.autofocus",
+      "android.hardware.camera.flash",
+      "android.hardware.screen.landscape",
+      "android.hardware.wifi"
+    ],
+    "manifest_bytes": 152640
+  },
+  "candidate_entry_components": {
+    "search": [
+      "com.android.browser.SearchActivity",
+      "com.android.browser.fullsearch.FullSearchActivity",
+      "com.android.browser.fullsearch.ai.FullSearchAiActivity",
+      "com.android.browser.bookmark.activity.BookmarkSearchActivity",
+      "com.android.browser.search.CustomizeSearchEngineActivity",
+      "com.android.browser.quicksearch.preferences.SearchItemsActivity",
+      "com.android.browser.quicksearch.applications.ApplicationLauncher",
+      "com.android.browser.quicksearch.settings.SettingsSourceActivity"
+    ],
+    "login": [
+      "com.xunlei.xcloud.xpan.login.LoginActivity",
+      "com.xunlei.xcloud.xpan.main.XLLoginActivity",
+      "com.android.captiveportallogin.CaptivePortalLoginActivity",
+      "com.xiaomi.passport.ui.page.AccountLoginActivity"
+    ],
+    "webview": [
+      "com.android.browser.webapps.WebViewActivity",
+      "com.android.browser.base.web.SimpleWebViewActivity",
+      "com.android.browser.base.web.CommerceWebViewActivity",
+      "com.android.browser.base.web.StandardWebViewActivity",
+      "com.android.browser.homepage.mypage.AiToolsWebViewActivity",
+      "com.android.browser.homepage.infoflow.TopicBannerWebViewActivity",
+      "com.xunlei.xcloud.xpan.pan.activity.XPanWebViewActivity",
+      "com.xunlei.xcloud.web.base.CustomWebViewActivity"
+    ],
+    "scan": [
+      "miui.browser.qrcode.ScannerActivity",
+      "com.journeyapps.barcodescanner.CaptureActivity"
+    ],
+    "message": [
+      "com.android.browser.messagecenter.MessageCenterActivity"
+    ],
+    "setting": [
+      "com.android.browser.BrowserSettingsActivity",
+      "com.android.browser.quicksearch.settings.SettingsSourceActivity",
+      "com.android.browser.basicmode.BasicModeSettingActivity"
+    ],
+    "main": [
+      "com.xunlei.xcloud.xpan.main.XPanHomePageActivity",
+      "com.xunlei.xcloud.xpan.main.XLLoginActivity",
+      "com.byted.live.lite.Activity_main_standard",
+      "com.byted.live.lite.Activity_main_singleTask1",
+      "com.byted.live.lite.Activity_main_singleTask2",
+      "com.byted.live.lite.Activity_main_singleTask3",
+      "com.byted.live.lite.Activity_main_singleTask4",
+      "com.byted.live.lite.Activity_main_standard"
+    ],
+    "home": [
+      "com.android.browser.homepage.infoflow.InfoFlowWebActivity",
+      "com.android.browser.homepage.premium.PremiumWebActivity",
+      "com.android.browser.homepage.premium.hotsList.PremiumHotListDetailActivity",
+      "com.android.browser.homepage.wallpaper.CustomWallpaperActivity",
+      "com.android.browser.homepage.mypage.AiToolsWebViewActivity",
+      "com.xunlei.xcloud.xpan.main.XPanHomePageActivity",
+      "com.android.browser.homepage.infoflow.TopicBannerWebViewActivity",
+      "com.android.browser.homepage.infoflow.FloatInfoFlowNewsActivity"
+    ],
+    "splash": [
+      "com.android.browser.launch.SplashActivity"
+    ]
+  }
+}

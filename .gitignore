@@ -11,7 +11,14 @@ __pycache__/
 *.py[cod]
 .venv/
 # 设备固件工具链（PlatformIO 独立 venv），不是项目依赖
-.iot/
+# 注意：这里用 .iot/* 而非 .iot/，因为 git 不会进入被整体排除的目录，
+# 那样下面的 ! 否定规则永远不生效。.iot/* 只匹配直接子项（* 不跨 /），
+# 因此 git 仍会遍历 .iot/，使手机 World 与手机 Runtime 可被版本管理。
+.iot/*
+# 手机 World（知识库 + 工具 + 证据）与手机 Runtime（审计文档）必须入库：
+# 这些是长期资产，丢失不可恢复。.iot/ 下其余固件工具链保持忽略。
+!.iot/mobile_world/
+!.iot/mobile_runtime/
 # PlatformIO 构建产物（firmware.bin / elf / map）
 .pio/
 

@@ -1,0 +1,59 @@
+==============================================================================
+PASS schema:app_registry/apps.json                        app_registry\apps.json
+PASS devices.device_id 与 M0 一致                            xiaomi-nabu-c484ae7
+PASS devices.coordinate_space 取自 M0 当前尺寸                  2560x1600
+PASS files:taobao 五个知识文件 + 2 个支撑文件齐备                      7 个
+PASS schema:profile:taobao                                
+PASS schema:capabilities:taobao（8 条）                      
+PASS schema:workflows:taobao（2 条）                         
+PASS schema:verification:taobao                           apps\taobao\verification.json
+PASS m0.name:taobao 与 M0 逐字一致                             淘宝
+PASS launch_activity:taobao 可在 M0 raw/launcher.txt 命中     com.taobao.tao.welcome.Welcome
+PASS m1-04:taobao 无任何 verified 能力/流程                      8 caps / 2 workflows
+PASS time-consistency:taobao 未验证项的时间戳均为 null              
+PASS unique:taobao capability_id 无重复                      8 个
+PASS align:taobao verification 与 capabilities 一一对应        
+PASS evidence-traceable:taobao 全部证据 source 可解析            
+PASS files:wechat 五个知识文件 + 2 个支撑文件齐备                      7 个
+PASS schema:profile:wechat                                
+PASS schema:capabilities:wechat（7 条）                      
+PASS schema:workflows:wechat（2 条）                         
+PASS schema:verification:wechat                           apps\wechat\verification.json
+PASS m0.name:wechat 与 M0 逐字一致                             微信
+PASS launch_activity:wechat 可在 M0 raw/launcher.txt 命中     com.tencent.mm.ui.LauncherUI
+PASS m1-04:wechat 无任何 verified 能力/流程                      7 caps / 2 workflows
+PASS time-consistency:wechat 未验证项的时间戳均为 null              
+PASS unique:wechat capability_id 无重复                      7 个
+PASS align:wechat verification 与 capabilities 一一对应        
+PASS evidence-traceable:wechat 全部证据 source 可解析            
+PASS files:browser 五个知识文件 + 2 个支撑文件齐备                     7 个
+PASS schema:profile:browser                               
+PASS schema:capabilities:browser（6 条）                     
+PASS schema:workflows:browser（2 条）                        
+PASS schema:verification:browser                          apps\browser\verification.json
+PASS m0.name:browser 与 M0 逐字一致                            浏览器
+PASS launch_activity:browser 可在 M0 raw/launcher.txt 命中    com.android.browser.launch.SplashActivity
+PASS m1-04:browser 无任何 verified 能力/流程                     6 caps / 2 workflows
+PASS time-consistency:browser 未验证项的时间戳均为 null             
+PASS unique:browser capability_id 无重复                     6 个
+PASS align:browser verification 与 capabilities 一一对应       
+PASS evidence-traceable:browser 全部证据 source 可解析           
+PASS registry 汇总与知识目录一致                                   3 个应用
+PASS registry.scope 指向 M0 全量清单且数量一致                       350
+PASS m1-01:M0 关键文件全部在位                                    6 个
+PASS schema:device_capabilities(容器)                       7 条
+PASS schema:device_capability(逐项) 全部通过                    7 条
+PASS device-caps:unique capability_id 无重复                 7 个
+PASS device-caps:device_id 与 M0 一致                        xiaomi-nabu-c484ae7
+PASS device-caps:路径隔离 adb 原生输入与 Open-AutoGLM type_text 分开建模 
+PASS device-caps:oag-not-verified open_auto_glm_type_text 未被标为 verified unknown
+PASS device-caps:space-pct-s 空格能力已声明 %s 转义前置条件            
+PASS device-caps:time 非 verified 项时间戳均为 null              
+PASS device-caps:time2 verified 项均有验证时间                   
+PASS device-caps:evidence verified 项均有证据                  
+PASS device-caps:evidence-path 全部证据 source 可解析            
+PASS device-caps:derived 派生 md 已生成且不旧于手写源                 
+PASS device-caps:limitations system_knowledge/limitations.md 在位 
+PASS m15:app-level-untouched 应用级 verified 仍为 0            
+==============================================================================
+检查项 56，通过 56，失败 0

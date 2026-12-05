@@ -1,0 +1,231 @@
+{
+  "_source": {
+    "identity": "device_profile.json (M0)",
+    "launch_activity": "device_profile/raw/launcher.txt (M0 原始证据)",
+    "apk_path": "labels.json[com.tencent.mm].apk (M0)",
+    "manifest": "adb exec-out unzip -p <apk> AndroidManifest.xml（只读静态解包，未启动应用）"
+  },
+  "app_id": "wechat",
+  "package": "com.tencent.mm",
+  "display_name": "微信",
+  "name_source": "arsc:resolve",
+  "version_name": "8.0.66",
+  "version_code": 2980,
+  "launchable": true,
+  "apk_path": "/data/app/~~kFeC0flkxCzTCDzUAGArmA==/com.tencent.mm-XEVtwxlMfeFOGszXVqmWCg==/base.apk",
+  "apk_size_bytes": null,
+  "launch_activities": [
+    ".ui.LauncherUI"
+  ],
+  "manifest": {
+    "manifest_package": "com.tencent.mm",
+    "version_name_in_apk": "8.0.66",
+    "version_code_in_apk": 2980,
+    "uses_sdk": {
+      "minSdkVersion": 24,
+      "targetSdkVersion": 34
+    },
+    "application": {
+      "label_present": true,
+      "label_raw": "res:0x7f100fe4",
+      "name": "com.tencent.mm.app.Application",
+      "debuggable": null,
+      "allowBackup": false
+    },
+    "component_counts": {
+      "activity": 1999,
+      "activity-alias": 0,
+      "service": 120,
+      "receiver": 45,
+      "provider": 28
+    },
+    "exported_component_counts": {
+      "activity": 25,
+      "activity-alias": 0,
+      "service": 9,
+      "receiver": 7,
+      "provider": 13
+    },
+    "permissions_requested_count": 97,
+    "permissions_requested_sample": [
+      "android.permission.INTERACT_ACROSS_USERS",
+      "android.bluetooth.permissions.SHORTCUT_ACTION",
+      "com.tencent.bluetooth.permissions.SHORTCUT_ACTION",
+      "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+      "com.tencent.mm.plugin.permission.READ",
+      "com.tencent.mm.plugin.permission.WRITE",
+      "com.tencent.mm.permission.MM_MESSAGE",
+      "com.huawei.authentication.HW_ACCESS_AUTH_SERVICE",
+      "com.google.android.providers.gsf.permission.READ_GSERVICES",
+      "android.permission.CHANGE_NETWORK_STATE",
+      "android.permission.FOREGROUND_SERVICE_HEALTH",
+      "android.permission.FOREGROUND_SERVICE_LOCATION",
+      "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+      "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+      "android.permission.ACCESS_NETWORK_STATE",
+      "android.permission.ACCESS_COARSE_LOCATION",
+      "android.permission.ACCESS_FINE_LOCATION",
+      "android.permission.CAMERA",
+      "android.permission.GET_TASKS",
+      "android.permission.INTERNET",
+      "android.permission.MODIFY_AUDIO_SETTINGS",
+      "android.permission.RECEIVE_BOOT_COMPLETED",
+      "android.permission.RECORD_AUDIO",
+      "android.permission.READ_CONTACTS",
+      "android.permission.VIBRATE"
+    ],
+    "permissions_declared": [
+      "com.tencent.mm.plugin.permission.WRITE",
+      "com.tencent.mm.plugin.permission.READ",
+      "com.tencent.mm.permission.MM_MESSAGE",
+      "com.tencent.mm.permission.MOVE_XLOG",
+      "com.tencent.mm.ext.permission.READ",
+      "com.tencent.mm.ext.permission.WRITE",
+      "com.tencent.mm.ext.permission.SPORT",
+      "com.tencent.mm.wear.message",
+      "com.tencent.mm.WAID_PROVIDER_WRITE",
+      "com.tencent.mm.permission.EXT_OPEN_APPBRAND_LAUNCHER_UI",
+      "com.tencent.mm.permission.EXT_OPEN_APPBRAND_MY_COLLECTIONS",
+      "com.tencent.mm.matrix.strategynotify",
+      "com.tencent.mm.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+      "com.tencent.mm.manual.dump",
+      "com.tencent.mm.backtrace.warmed_up"
+    ],
+    "uses_features": [
+      "android.hardware.camera",
+      "android.hardware.camera.autofocus",
+      "android.hardware.bluetooth",
+      "android.hardware.location",
+      "android.hardware.location.gps",
+      "android.hardware.location.network",
+      "android.hardware.microphone",
+      "android.hardware.telephony",
+      "android.hardware.touchscreen",
+      "android.hardware.wifi",
+      "android.hardware.usb.host",
+      "android.hardware.usb.accessory",
+      "android.hardware.bluetooth_le"
+    ],
+    "manifest_bytes": 607052
+  },
+  "candidate_entry_components": {
+    "search": [
+      "com.tencent.mm.ui.bizchat.BizChatSearchUI",
+      "com.tencent.mm.ui.voicesearch.VoiceSearchResultUI",
+      "com.tencent.mm.ui.voicesearch.SearchConversationResultUI",
+      "com.tencent.mm.ui.chatting.search.multi.FTSChattingConvMultiTabUI",
+      "com.tencent.mm.ui.websearch.WebSearchVoiceUI",
+      "com.tencent.mm.plugin.label.ui.searchContact.ContactManagerUI",
+      "com.tencent.mm.plugin.label.ui.searchLabel.LabelSearchUI",
+      "com.tencent.mm.plugin.search.ui.FTSInfoUI"
+    ],
+    "login": [
+      "com.tencent.mm.plugin.login_exdevice.ui.LoginAsExDeviceUI",
+      "com.tencent.mm.plugin.voiceprint.ui.VoiceLoginUI",
+      "com.tencent.mm.plugin.webwx.ui.ExtDeviceWXLoginUI",
+      "com.tencent.mm.plugin.rtos.ui.RtosWatchLoginUI",
+      "com.tencent.mm.plugin.account.ui.LoginHistoryUI",
+      "com.tencent.mm.plugin.account.ui.LoginPasswordUI",
+      "com.tencent.mm.plugin.account.ui.LoginSmsUI",
+      "com.tencent.mm.plugin.account.ui.LoginVoiceUI"
+    ],
+    "webview": [
+      "com.tencent.mm.plugin.nfc_open.ui.NfcWebViewUI",
+      "com.tencent.mm.plugin.fav.offline.ui.FavOfflineWebViewUI",
+      "com.tencent.mm.plugin.qqmail.ui.MailWebViewUI",
+      "com.tencent.mm.plugin.webview.luggage.ipc.GaussianBlurProxyUI",
+      "com.tencent.mm.plugin.brandservice.ui.timeline.preload.ui.TmplWebViewToolUI",
+      "com.tencent.mm.plugin.brandservice.ui.timeline.preload.ui.TmplWebViewMMUI",
+      "com.tencent.mm.plugin.game.gamewebview.ui.GameIpcProxyUI",
+      "com.tencent.mm.plugin.webview.ui.tools.game.GameWebViewUI"
+    ],
+    "share": [
+      "com.tencent.mm.ui.transmit.ShareImageSelectorUI",
+      "com.tencent.mm.ui.tools.ShareImgUI",
+      "com.tencent.mm.ui.tools.ShareToStatusUI",
+      "com.tencent.mm.ui.tools.ShareToTimeLineUI",
+      "com.tencent.mm.ui.tools.ShareScreenImgUI",
+      "com.tencent.mm.ui.tools.ShareScreenToTimeLineUI",
+      "com.tencent.mm.ui.tools.ShareImageRedirectUI",
+      "com.tencent.mm.plugin.ipcall.ui.IPCallShareCouponUI"
+    ],
+    "scan": [
+      "com.tencent.mm.ui.CheckSmsCanAddCardUI",
+      "com.tencent.mm.plugin.webview.stub.WebviewScanImageActivity",
+      "com.tencent.mm.plugin.scanner.ui.BaseScanUI",
+      "com.tencent.mm.plugin.scanner.ui.ProductUI",
+      "com.tencent.mm.plugin.scanner.ui.ProductFurtherInfoUI",
+      "com.tencent.mm.plugin.scanner.ui.ProductPurchaseAreaUI",
+      "com.tencent.mm.plugin.scanner.ui.VcardContactUI",
+      "com.tencent.mm.plugin.scanner.history.ui.ScannerHistoryUI"
+    ],
+    "pay": [
+      "com.tencent.mm.plugin.base.stub.WXPayEntryActivity",
+      "com.tencent.mm.plugin.nfc.biz.idpay.NfcIdPayOpenUI",
+      "com.tencent.mm.framework.app.ThirdPayCallbackActivity",
+      "com.tencent.mm.plugin.fts.ui.FTSWXPayNotifyUI",
+      "com.tencent.mm.plugin.repairer.ui.RepairerPayDebugUI",
+      "com.tencent.mm.plugin.aa.ui.PaylistAAUI",
+      "com.tencent.mm.plugin.fingerprint.ui.SoterPayTestUI",
+      "com.tencent.mm.plugin.fingerprint.ui.WalletOpenTouchPayApi31UI"
+    ],
+    "message": [
+      "com.tencent.mm.ui.transmit.SendAppMessageWrapperUI",
+      "com.tencent.mm.plugin.clean.ui.fileindexui.CleanAllMessagesUI",
+      "com.tencent.mm.plugin.subapp.ui.friend.FMessageConversationUI",
+      "com.tencent.mm.plugin.subapp.ui.friend.FMessageTransferUI",
+      "com.tencent.mm.plugin.setting.ui.setting.SettingMessageRingtoneUI",
+      "com.tencent.mm.plugin.setting.ui.setting.SettingsMessageNotificationUI2",
+      "com.tencent.mm.plugin.fts.ui.FTSTalkerMessageUI",
+      "com.tencent.mm.plugin.fts.ui.FTSConvTalkerMessageUI"
+    ],
+    "contact": [
+      "com.tencent.mm.ui.contact.AddressUI",
+      "com.tencent.mm.ui.contact.SelectContactUI",
+      "com.tencent.mm.ui.contact.OpenIMSelectContactUI",
+      "com.tencent.mm.ui.contact.SelectSpecialContactUI",
+      "com.tencent.mm.ui.contact.SelectLabelContactUI",
+      "com.tencent.mm.ui.contact.GroupCardSelectUI",
+      "com.tencent.mm.ui.contact.SendContactCardUI",
+      "com.tencent.mm.ui.contact.OpenIMAddressUI"
+    ],
+    "setting": [
+      "com.tencent.mm.ui.matrix.MatrixSettingUI",
+      "com.tencent.mm.ui.contact.privacy.TopStorySettingVisibilityDetailUI",
+      "com.tencent.mm.ui.setting.SettingDeleteAccountAgreementUI",
+      "com.tencent.mm.ui.setting.SettingDeleteAccountInputPassUI",
+      "com.tencent.mm.ui.setting.SettingDeleteAccountUI",
+      "com.tencent.mm.ui.ServiceNotifySettingsUI",
+      "com.tencent.mm.ui.AppBrandNotifySettingsUI",
+      "com.tencent.mm.ui.brandservice.BrandServiceNotifySettingUI"
+    ],
+    "main": [
+      "com.tencent.mm.ui.chatting.variants.ChattingMainUI",
+      "com.tencent.mm.plugin.profile.ui.newbizinfo.auth.NewBizInfoAuthMainUI",
+      "com.tencent.mm.plugin.subapp.ui.player.MainMusicPlayerUI",
+      "com.tencent.mm.view.activity.ImageQueryMainUI",
+      "com.tencent.mm.plugin.welab.ui.WelabMainUI",
+      "com.tencent.mm.plugin.downloader_app.ui.DownloadMainUI",
+      "com.tencent.mm.plugin.setting.ui.setting_new.MainSettingsUI",
+      "com.tencent.mm.plugin.teenmode.ui.SettingsTeenModeMain"
+    ],
+    "home": [
+      "com.tencent.mm.plugin.emoji.ui.v3.EmojiStoreV3HomeUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStoryHomeUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStoryHomeAffinityUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStoryTabHomeUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStoryTabSettingAffinityUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStorySettingUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStorySettingVisibilityDetailUI",
+      "com.tencent.mm.plugin.topstory.ui.home.TopStoryUploadUI"
+    ],
+    "splash": [
+      "com.tencent.mm.app.WeChatSplashActivity",
+      "com.tencent.mm.app.WeChatSplashFallbackActivity"
+    ],
+    "welcome": [
+      "com.tencent.mm.plugin.account.ui.WelcomeActivity",
+      "com.tencent.mm.plugin.remittance.mobile.ui.MobileRemitWelcomeUI"
+    ]
+  }
+}

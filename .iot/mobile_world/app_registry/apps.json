@@ -1,0 +1,125 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-05T10:06:22+08:00",
+  "scope": {
+    "note": "App Registry 只收录已建立知识目录的应用。350 个已安装应用的完整清单以 M0 device_profile.json 为唯一真源，此处不重复存储（审计发现 F5）",
+    "full_inventory_source": ".iot/device_profile/device_profile.json#/apps/items",
+    "full_inventory_count": 350,
+    "full_inventory_launchable": 58,
+    "registered_count": 3
+  },
+  "knowledge_status_enum": [
+    "not_started",
+    "static_only",
+    "partially_verified",
+    "verified",
+    "stale"
+  ],
+  "apps": [
+    {
+      "app_id": "taobao",
+      "display_name": "淘宝",
+      "name_source": "manifest:literal",
+      "package_name": "com.taobao.taobao",
+      "version_name": "10.50.0",
+      "version_code": 731,
+      "installed": true,
+      "launchable": true,
+      "launch_activity": "com.taobao.tao.welcome.Welcome",
+      "app_type": "电商购物",
+      "knowledge_path": "apps/taobao/",
+      "knowledge_status": "static_only",
+      "evidence_sources": [
+        ".iot/device_profile/device_profile.json#/apps/items",
+        ".iot/device_profile/raw/launcher.txt",
+        "apps/taobao/static_manifest.json"
+      ],
+      "capability_summary": {
+        "total": 8,
+        "by_status": {
+          "discovered": 6,
+          "unknown": 2
+        },
+        "verified": 0
+      },
+      "workflow_summary": {
+        "total": 2,
+        "by_status": {
+          "unknown": 1
+        },
+        "verified": 0
+      },
+      "last_verified_at": null
+    },
+    {
+      "app_id": "wechat",
+      "display_name": "微信",
+      "name_source": "arsc:resolve",
+      "package_name": "com.tencent.mm",
+      "version_name": "8.0.66",
+      "version_code": 2980,
+      "installed": true,
+      "launchable": true,
+      "launch_activity": "com.tencent.mm.ui.LauncherUI",
+      "app_type": "即时通讯",
+      "knowledge_path": "apps/wechat/",
+      "knowledge_status": "static_only",
+      "evidence_sources": [
+        ".iot/device_profile/device_profile.json#/apps/items",
+        ".iot/device_profile/raw/launcher.txt",
+        "apps/wechat/static_manifest.json"
+      ],
+      "capability_summary": {
+        "total": 7,
+        "by_status": {
+          "discovered": 6,
+          "unknown": 1
+        },
+        "verified": 0
+      },
+      "workflow_summary": {
+        "total": 2,
+        "by_status": {
+          "unknown": 1
+        },
+        "verified": 0
+      },
+      "last_verified_at": null
+    },
+    {
+      "app_id": "browser",
+      "display_name": "浏览器",
+      "name_source": "arsc:resolve",
+      "package_name": "com.android.browser",
+      "version_name": "14.6.74",
+      "version_code": 200610600,
+      "installed": true,
+      "launchable": true,
+      "launch_activity": "com.android.browser.launch.SplashActivity",
+      "app_type": "浏览器",
+      "knowledge_path": "apps/browser/",
+      "knowledge_status": "static_only",
+      "evidence_sources": [
+        ".iot/device_profile/device_profile.json#/apps/items",
+        ".iot/device_profile/raw/launcher.txt",
+        "apps/browser/static_manifest.json"
+      ],
+      "capability_summary": {
+        "total": 6,
+        "by_status": {
+          "discovered": 4,
+          "unknown": 2
+        },
+        "verified": 0
+      },
+      "workflow_summary": {
+        "total": 2,
+        "by_status": {
+          "unknown": 1
+        },
+        "verified": 0
+      },
+      "last_verified_at": null
+    }
+  ]
+}

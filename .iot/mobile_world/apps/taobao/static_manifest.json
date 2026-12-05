@@ -1,0 +1,204 @@
+{
+  "_source": {
+    "identity": "device_profile.json (M0)",
+    "launch_activity": "device_profile/raw/launcher.txt (M0 原始证据)",
+    "apk_path": "labels.json[com.taobao.taobao].apk (M0)",
+    "manifest": "adb exec-out unzip -p <apk> AndroidManifest.xml（只读静态解包，未启动应用）"
+  },
+  "app_id": "taobao",
+  "package": "com.taobao.taobao",
+  "display_name": "淘宝",
+  "name_source": "manifest:literal",
+  "version_name": "10.50.0",
+  "version_code": 731,
+  "launchable": true,
+  "apk_path": "/data/app/~~9jvXyV3JQuUsX_jNb6u-aA==/com.taobao.taobao-7ljVXx6xzoGYePCBKzOLcA==/base.apk",
+  "apk_size_bytes": null,
+  "launch_activities": [
+    "com.taobao.tao.welcome.Welcome"
+  ],
+  "manifest": {
+    "manifest_package": "com.taobao.taobao",
+    "version_name_in_apk": "10.50.0",
+    "version_code_in_apk": 731,
+    "uses_sdk": {
+      "minSdkVersion": 21,
+      "targetSdkVersion": 33
+    },
+    "application": {
+      "label_present": true,
+      "label_raw": "淘宝",
+      "name": "com.taobao.tao.TaobaoApplication",
+      "debuggable": false,
+      "allowBackup": false
+    },
+    "component_counts": {
+      "activity": 465,
+      "activity-alias": 1,
+      "service": 170,
+      "receiver": 62,
+      "provider": 13
+    },
+    "exported_component_counts": {
+      "activity": 64,
+      "activity-alias": 1,
+      "service": 30,
+      "receiver": 33,
+      "provider": 1
+    },
+    "permissions_requested_count": 96,
+    "permissions_requested_sample": [
+      "com.coloros.mcs.permission.RECIEVE_MCS_MESSAGE",
+      "android.permission.READ_CONTACTS",
+      "android.permission.CAMERA",
+      "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE",
+      "android.permission.GET_TASKS",
+      "android.permission.ACCESS_WIFI_STATE",
+      "android.permission.WRITE_EXTERNAL_STORAGE",
+      "android.permission.READ_EXTERNAL_STORAGE",
+      "com.android.launcher.permission.INSTALL_SHORTCUT",
+      "com.android.launcher.permission.READ_SETTINGS",
+      "com.android.launcher2.permission.READ_SETTINGS",
+      "android.permission.ACCESS_COARSE_LOCATION",
+      "android.permission.ACCESS_FINE_LOCATION",
+      "android.permission.VIBRATE",
+      "android.permission.RECEIVE_BOOT_COMPLETED",
+      "android.permission.CHANGE_WIFI_STATE",
+      "android.permission.SYSTEM_ALERT_WINDOW",
+      "android.permission.WAKE_LOCK",
+      "android.permission.RECORD_AUDIO",
+      "android.permission.MODIFY_AUDIO_SETTINGS",
+      "android.permission.GET_INTENT_SENDER_INTENT",
+      "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.READ_MEDIA_AUDIO"
+    ],
+    "permissions_declared": [
+      "com.taobao.taobao.permission.MIPUSH_RECEIVE",
+      "com.taobao.taobao.push.permission.MESSAGE",
+      "com.taobao.taobao.permission.C2D_MESSAGE"
+    ],
+    "uses_features": [
+      "android.hardware.camera",
+      "android.hardware.camera.autofocus",
+      "android.hardware.location",
+      "android.hardware.location.gps",
+      "android.hardware.location.network",
+      "android.hardware.wifi",
+      "android.hardware.microphone",
+      "android.hardware.bluetooth_le",
+      "android.hardware.camera.front"
+    ],
+    "manifest_bytes": 622344
+  },
+  "candidate_entry_components": {
+    "search": [
+      "com.taobao.android.order.bundle.TBOrderSearchOrFilterActivity",
+      "com.etao.feimagesearch.capture.CaptureActivity",
+      "com.etao.feimagesearch.quicksearch.ScreenRecordActivity",
+      "com.etao.feimagesearch.IrpActivity",
+      "com.etao.feimagesearch.SingleIrpActivity",
+      "com.etao.feimagesearch.PltPermissionGuideActivity",
+      "com.etao.feimagesearch.ImmerseIrpActivity",
+      "com.etao.feimagesearch.circlesearch.CSGestureActivity"
+    ],
+    "login": [
+      "com.taobao.login4android.activity.LoginProxyActivity",
+      "com.taobao.login4android.membercenter.account.MultiAccountActivity",
+      "com.taobao.login4android.membercenter.security.SecurityEntranceActivity",
+      "com.taobao.login4android.membercenter.account.LogoutPanelActivity",
+      "com.taobao.login4android.membercenter.bind.NewAccountBindActivity",
+      "com.ali.user.mobile.login.ui.UserLoginActivity",
+      "com.ali.user.mobile.login.ui.AliUserCodeActivity",
+      "com.ali.user.mobile.login.ui.AliUserContainer"
+    ],
+    "webview": [
+      "com.ali.user.mobile.webview.WebViewActivity",
+      "com.ali.user.mobile.webview.TransparentWebViewActivity",
+      "com.taobao.android.lightvane.activity.LVWebViewActivity",
+      "com.alibaba.security.realidentity.ui.activity.RPWebViewActivity",
+      "com.alipay.mobile.verifyidentity.module.dynamic.ui.ViWebViewActivity",
+      "com.ali.user.open.core.webview.BaseWebViewActivity",
+      "com.ali.user.open.ucc.webview.UccWebViewActivity",
+      "com.ali.user.open.ucc.webview.WebViewDialogActivity"
+    ],
+    "share": [
+      "com.taobao.taobao.weibo.WeiboShareActivity",
+      "com.taobao.taobao.apshare.ShareEntryActivity",
+      "com.taobao.taobao.ddshare.DDShareActivity",
+      "com.taobao.tao.adapter.biz.nav.TBShareTransitActivity",
+      "com.sina.weibo.sdk.share.ShareTransActivity",
+      "com.taobao.tblive_opensdk.widget.msgcenter.activity.MsgCenterShareGoodsActivity",
+      "com.taobao.umipublish.tnode.LiteCreatorShareActivity",
+      "com.taobao.taopai.business.ShareVideoCoverActivity"
+    ],
+    "scan": [
+      "com.taobao.taobao.scancode.barcode.util.ScancodeBrowserActivity",
+      "com.taobao.taobao.scancode.express.activity.ScancodeExpressActivity",
+      "com.taobao.login4android.scan.QrScanActivity",
+      "com.taobao.message.groupchat.activity.GroupScanCodeResultActivity",
+      "com.taobao.message.activity.MyTaoFriendScanCodeResultActivity"
+    ],
+    "cart": [
+      "com.taobao.android.trade.cart.CartActivity"
+    ],
+    "pay": [
+      "com.taobao.android.waitpay.TBWaitPayActivity",
+      "com.taobao.tao.alipay.cashdesk.CashDeskActivity",
+      "com.taobao.taobao.setting.NewPaySettingsActivity",
+      "com.taobao.tao.alipay.callservice.AlipayCallServiceActivity",
+      "com.taobao.taobao.wxapi.WXPayEntryActivity",
+      "com.taobao.android.sns4android.alipay2.AlipaySSOResultActivity",
+      "com.taobao.android.sns4android.alipay2.AlipayHKResultActivity",
+      "com.taobao.mytaobao.newsetting.NewPaySettingsActivity"
+    ],
+    "message": [
+      "com.taobao.message.sp.chat.widget.SimpleChatActivity",
+      "com.taobao.message.activity.LoadingChatActivity",
+      "com.taobao.message.notification.NotifyJumpActivity",
+      "com.taobao.message.chat.page.chat.ChatActivity",
+      "com.taobao.message.chat.notification.OpenNotifyJumpActivity",
+      "com.taobao.message.chat.interactive.InteractiveDetailActivity",
+      "com.taobao.message.chat.interactive.ImageViewerActivity",
+      "com.taobao.message.ui.biz.redpackage.activity.WeexAlphaBgActivity"
+    ],
+    "contact": [
+      "com.taobao.message.activity.IMContactsListActivity"
+    ],
+    "setting": [
+      "com.taobao.taobao.setting.WeexSettingContainerActivity",
+      "com.taobao.taobao.setting.NewPaySettingsActivity",
+      "com.taobao.mytaobao.newsetting.NewTaobaoSettingActivity",
+      "com.taobao.mytaobao.newsetting.dx.DxSettingCommonActivity",
+      "com.taobao.mytaobao.newSettingV2.NewGeneralSettingV2Activity",
+      "com.taobao.mytaobao.newsetting.NewAboutTaobaoActivity",
+      "com.taobao.mytaobao.newsetting.NewFontSettingActivity",
+      "com.taobao.mytaobao.newsetting.NewGeneralSecondaryActivity"
+    ],
+    "main": [
+      "com.taobao.search.sf.MainSearchTransparentActivity",
+      "com.taobao.search.sf.MainSearchResultActivity",
+      "com.taobao.search.MainSearchRouteActivity",
+      "com.taobao.tao.rate.ui.commit.MainRateLoadingActivity",
+      "com.taobao.tao.TBMainActivity",
+      "com.taobao.android.tucaoba.MainActivity",
+      "com.taobao.tao.sku.view.MainSkuActivity",
+      "com.taobao.android.tb3dspace.BlackBoxMainActivity"
+    ],
+    "home": [
+      "com.taobao.homepage.page.HomepageProxyActivity",
+      "com.taobao.homepage.page.MagicWindowActivity",
+      "com.taobao.taolivehome.TaoLiveHomepageActivity",
+      "com.taobao.taolivehome.MixLiveRouterActivity",
+      "com.taobao.oversea.live.TmgLiveHomepageActivity",
+      "com.taobao.android.dinamicx.subscribe.biz.home.SubscribeHomeActivity"
+    ],
+    "welcome": [
+      "com.taobao.tao.welcome.Welcome",
+      "com.taobao.tao.welcome.Welcome_1",
+      "com.taobao.tao.welcome.LinkWelcome",
+      "com.taobao.tao.welcome.Alias1Welcome88VIP"
+    ]
+  }
+}

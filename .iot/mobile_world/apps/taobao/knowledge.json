@@ -1,0 +1,183 @@
+{
+  "app_id": "taobao",
+  "package": "com.taobao.taobao",
+  "display_name": "淘宝",
+  "version_name": "10.50.0",
+  "version_code": 731,
+  "launchable": true,
+  "launch_activity": "com.taobao.tao.welcome.Welcome",
+  "app_type": "电商购物",
+  "primary_purpose": "商品浏览、搜索、下单与订单管理",
+  "platform_support": {
+    "device_id": "xiaomi-nabu-c484ae7",
+    "android": "11",
+    "api_level": 30,
+    "min_sdk_declared": 21,
+    "target_sdk_declared": 33,
+    "form_factor": "tablet"
+  },
+  "source_of_truth": {
+    "inventory": ".iot/device_profile/device_profile.json -> apps.items[package=com.taobao.taobao]",
+    "launch_activity": ".iot/device_profile/raw/launcher.txt",
+    "manifest": "apps/taobao/static_manifest.json（由 APK 静态解包得出，未启动应用）",
+    "no_inference": "本文件不含任何未经静态证据或实测支撑的结论"
+  },
+  "capabilities": [
+    {
+      "capability_id": "search_product",
+      "capability_name": "商品搜索",
+      "description": "输入关键词并提交，进入搜索结果页",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.search.MainSearchRouteActivity", "source": "apps/taobao/static_manifest.json"},
+        {"type": "manifest_component", "value": "com.taobao.search.sf.MainSearchResultActivity", "source": "apps/taobao/static_manifest.json"},
+        {"type": "manifest_component", "value": "com.taobao.search.sf.MainSearchTransparentActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": [
+        "淘宝已安装且可启动（M0 launchable=true）",
+        "设备 mWakefulness=Awake，否则截图/UI dump 会返回近空结果（known_traps C1）",
+        "坐标空间按 2560x1600 计算（known_traps C3）"
+      ],
+      "last_verified_at": null,
+      "notes": "只证明 manifest 声明了搜索路由与结果页组件，不证明搜索一定成功。搜索框在哪个页面、是否需要登录后才能搜索，均未确认。"
+    },
+    {
+      "capability_id": "cart_view",
+      "capability_name": "购物车查看",
+      "description": "进入购物车页面查看已加入商品",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.android.trade.cart.CartActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": ["淘宝已安装且可启动"],
+      "last_verified_at": null,
+      "notes": "组件存在只说明有购物车页，不代表未登录也能进入，也不代表能加购。"
+    },
+    {
+      "capability_id": "add_to_cart",
+      "capability_name": "加入购物车",
+      "description": "在商品详情页执行加购操作",
+      "status": "unknown",
+      "evidence": [],
+      "preconditions": ["需要先进入商品详情页", "大概率需要登录", "可能需要选择规格"],
+      "last_verified_at": null,
+      "notes": "加购动作发生在商品详情页内部，静态 manifest 无法定位操作控件，故不标 discovered。"
+    },
+    {
+      "capability_id": "view_product_detail",
+      "capability_name": "商品详情查看",
+      "description": "从搜索结果或首页进入单个商品详情",
+      "status": "unknown",
+      "evidence": [],
+      "preconditions": ["需要先有搜索或推荐入口"],
+      "last_verified_at": null,
+      "notes": "APK 声明 465 个 activity，未命中语义明确的 detail 组件名，不能凭类名猜测。"
+    },
+    {
+      "capability_id": "order_search",
+      "capability_name": "订单查询",
+      "description": "在订单页搜索或筛选订单",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.android.order.bundle.TBOrderSearchOrFilterActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": ["已登录账号且存在订单"],
+      "last_verified_at": null,
+      "notes": "有订单搜索/筛选页，不代表能读到订单内容（需要登录态）。"
+    },
+    {
+      "capability_id": "login",
+      "capability_name": "登录",
+      "description": "账号登录入口",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.login4android.activity.LoginProxyActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": ["用户主动提供账号", "本阶段禁止执行登录（任务书第十节）"],
+      "last_verified_at": null,
+      "notes": "本阶段明确禁止执行登录操作，因此该能力不可能在本轮变为 verified。"
+    },
+    {
+      "capability_id": "share_product",
+      "capability_name": "商品分享",
+      "description": "把商品分享到站外或好友",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.taobao.apshare.ShareEntryActivity", "source": "apps/taobao/static_manifest.json"},
+        {"type": "manifest_component", "value": "com.taobao.tao.adapter.biz.nav.TBShareTransitActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": ["需要拿到商品链接或商品上下文"],
+      "last_verified_at": null,
+      "notes": "这是任务书示例场景（把商品链接发到微信）里最关键的一环，但分享结果是否可被其他应用接收，未验证。"
+    },
+    {
+      "capability_id": "scan_code",
+      "capability_name": "扫码",
+      "description": "扫一扫识别二维码/条码",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.taobao.login4android.scan.QrScanActivity", "source": "apps/taobao/static_manifest.json"},
+        {"type": "manifest_component", "value": "com.etao.feimagesearch.capture.CaptureActivity", "source": "apps/taobao/static_manifest.json"}
+      ],
+      "preconditions": ["需要相机权限"],
+      "last_verified_at": null,
+      "notes": "需要相机权限，可能与设备权限策略冲突。"
+    }
+  ],
+  "workflows": [
+    {
+      "workflow_id": "taobao.search_product",
+      "app_id": "taobao",
+      "goal": "在淘宝中搜索指定关键词的商品",
+      "status": "unknown",
+      "preconditions": [
+        "淘宝已安装且可启动",
+        "设备 mWakefulness=Awake（C1）",
+        "用户已允许打开淘宝",
+        "当前设备处于可交互状态"
+      ],
+      "steps": [
+        {"step": 1, "action": "launch_app", "target": "com.taobao.taobao/com.taobao.tao.welcome.Welcome", "note": "启动入口取自 M0 raw/launcher.txt"},
+        {"step": 2, "action": "capture_state", "note": "截图 + uiautomator dump；先判 mWakefulness，避免 19838B 黑图（C1）"},
+        {"step": 3, "action": "locate_search_entry", "note": "搜索入口在欢迎页还是首页未确认；候选组件 com.taobao.search.MainSearchRouteActivity"},
+        {"step": 4, "action": "input_keyword", "note": "需点击搜索框使输入法就绪；input text 在设备侧仍为 unknown（M0 capabilities）"},
+        {"step": 5, "action": "submit_search", "note": "回车或点击搜索按钮"},
+        {"step": 6, "action": "verify_result", "note": "判定依据必须是页面出现预期结果，不得用 exit=0（C2）"}
+      ],
+      "success_criteria": [
+        "结果页出现与关键词相关的商品列表",
+        "截图与提交前相比有可解释的变化（不是 0.000%）"
+      ],
+      "failure_modes": [
+        "登录弹窗拦截",
+        "网络错误或离线",
+        "搜索结果页改版导致结构变化",
+        "搜索入口无法识别",
+        "输入法未就绪导致关键词未输入"
+      ],
+      "evidence": [],
+      "verified_at": null,
+      "coordinate_space": "2560x1600 (landscape, mRotation=1)",
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    },
+    {
+      "workflow_id": "taobao.open_cart",
+      "app_id": "taobao",
+      "goal": "进入淘宝购物车页面",
+      "status": "unknown",
+      "preconditions": ["淘宝已安装且可启动", "可能要求已登录"],
+      "steps": [
+        {"step": 1, "action": "launch_app", "target": "com.taobao.taobao/com.taobao.tao.welcome.Welcome"},
+        {"step": 2, "action": "capture_state"},
+        {"step": 3, "action": "locate_cart_tab", "note": "购物车通常为底部 Tab，但底部栏坐标未实测"},
+        {"step": 4, "action": "verify_result", "note": "页面出现购物车内容或空车提示"}
+      ],
+      "success_criteria": ["页面标题或内容符合购物车"],
+      "failure_modes": ["未登录被重定向", "首次启动引导页", "底部 Tab 被折叠"],
+      "evidence": [],
+      "verified_at": null,
+      "coordinate_space": "2560x1600 (landscape, mRotation=1)",
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    }
+  ]
+}

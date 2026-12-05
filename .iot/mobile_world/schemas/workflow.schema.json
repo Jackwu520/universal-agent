@@ -1,0 +1,50 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://industry-agent.local/mobile_world/schemas/workflow.schema.json",
+  "title": "MobileWorld Workflow",
+  "description": "待验证操作流程。steps 只描述意图与目标，不写死坐标；坐标系单独声明，避免把 M0 的 wm size 原值当坐标空间。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "workflow_id",
+    "app_id",
+    "goal",
+    "status",
+    "preconditions",
+    "steps",
+    "success_criteria",
+    "failure_modes",
+    "evidence",
+    "verified_at",
+    "coordinate_space"
+  ],
+  "properties": {
+    "workflow_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"},
+    "app_id": {"type": "string"},
+    "goal": {"type": "string", "minLength": 1},
+    "status": {"enum": ["discovered", "explored", "verified", "unknown", "stale", "invalid"]},
+    "preconditions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "steps": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step", "action"],
+        "properties": {
+          "step": {"type": "integer", "minimum": 1},
+          "action": {"type": "string", "minLength": 1},
+          "target": {"type": "string"},
+          "note": {"type": "string"}
+        }
+      }
+    },
+    "success_criteria": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "failure_modes": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "evidence": {"type": "array"},
+    "verified_at": {"type": ["string", "null"]},
+    "coordinate_space": {"type": "string", "pattern": "^[0-9]+x[0-9]+"},
+    "blocked_by": {"type": ["string", "null"]},
+    "note": {"type": "string"}
+  }
+}

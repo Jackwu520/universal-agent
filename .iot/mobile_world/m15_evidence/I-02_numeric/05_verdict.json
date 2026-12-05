@@ -1,0 +1,76 @@
+{
+  "test_id": "I-02",
+  "capability": "input_text_numeric",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "input_method_used": "A: adb shell input text",
+  "command": "adb -s c484ae7 shell input text \"123456\"",
+  "expected": "123456",
+  "observed": "123456",
+  "observed_len": 6,
+  "codepoints": [
+    "0x31",
+    "0x32",
+    "0x33",
+    "0x34",
+    "0x35",
+    "0x36"
+  ],
+  "pre_state": {
+    "edittext_text": "搜索…",
+    "focused": "true"
+  },
+  "post_state": {
+    "edittext_text": "123456",
+    "focused": "true",
+    "bounds": "[180,91][2325,172]"
+  },
+  "default_ime_pre": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "default_ime_post": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "ime_changed": false,
+  "pixel_diff_percent": 1.5207,
+  "criteria": [
+    {
+      "name": "dump_EditText_text_exact_match",
+      "hit": true,
+      "expected": "123456",
+      "observed": "123456"
+    },
+    {
+      "name": "pre_field_not_contaminated",
+      "hit": true,
+      "observed": "搜索…"
+    },
+    {
+      "name": "ui_content_changed",
+      "hit": true,
+      "observed": [
+        "搜索…",
+        "123456"
+      ]
+    },
+    {
+      "name": "pixel_diff_gt_0",
+      "hit": true,
+      "value": 1.5207
+    },
+    {
+      "name": "exit_code_0",
+      "hit": true,
+      "note": "仅作辅助，不单独构成 PASS 证据"
+    }
+  ],
+  "verdict": "PASS",
+  "status_after": "verified",
+  "notes": "全新 SearchActivity 实例，输入框独立",
+  "evidence_files": [
+    "01_pre.png",
+    "01_pre.xml",
+    "02_act_cmd.txt",
+    "03_post.png",
+    "03_post.xml",
+    "04_diff.json"
+  ],
+  "knowledge_base_updated": false,
+  "proposal_only": true,
+  "scope_note": "本判决仅为测试证据；mobile_world/apps/*/knowledge.json 未修改，待下一轮批准后再落库"
+}

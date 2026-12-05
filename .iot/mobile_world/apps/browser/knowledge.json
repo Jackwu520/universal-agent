@@ -1,0 +1,162 @@
+{
+  "app_id": "browser",
+  "package": "com.android.browser",
+  "display_name": "浏览器",
+  "version_name": "14.6.74",
+  "version_code": 200610600,
+  "launchable": true,
+  "launch_activity": "com.android.browser.launch.SplashActivity",
+  "app_type": "浏览器",
+  "primary_purpose": "网页浏览、网页搜索、书签与下载",
+  "platform_support": {
+    "device_id": "xiaomi-nabu-c484ae7",
+    "android": "11",
+    "api_level": 30,
+    "min_sdk_declared": 28,
+    "target_sdk_declared": 34,
+    "form_factor": "tablet"
+  },
+  "source_of_truth": {
+    "inventory": ".iot/device_profile/device_profile.json -> apps.items[package=com.android.browser]",
+    "launch_activity": ".iot/device_profile/raw/launcher.txt",
+    "manifest": "apps/browser/static_manifest.json（由 APK 静态解包得出，未启动应用）",
+    "default_browser_evidence": "cmd package resolve-activity -a VIEW -c BROWSABLE -d https://example.com -> com.android.browser/.BrowserActivity, isDefault=true（只读意图解析）",
+    "no_inference": "本文件不含任何未经静态证据或实测支撑的结论"
+  },
+  "default_browser": {
+    "is_default": true,
+    "handler_component": "com.android.browser/.BrowserActivity",
+    "resolution_evidence": "cmd package resolve-activity -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d 'https://example.com' 返回 isDefault=true；同一查询只返回 1 个 activity",
+    "note": "该机未安装 Chrome（com.android.chrome 不在 M0 应用清单中），默认浏览器是系统自带的 com.android.browser，不是 Chrome"
+  },
+  "capabilities": [
+    {
+      "capability_id": "open_url",
+      "capability_name": "打开网址",
+      "description": "以默认浏览器打开指定 http/https 链接",
+      "status": "discovered",
+      "evidence": [
+        {"type": "pm_resolution", "value": "com.android.browser/.BrowserActivity 回应 VIEW + http scheme，isDefault=true", "source": "cmd package resolve-activity（只读查询）"},
+        {"type": "manifest_component", "value": "com.android.browser.BrowserActivity exported=true", "source": "apps/browser/static_manifest.json"}
+      ],
+      "preconditions": ["存在可用网络", "设备 mWakefulness=Awake（C1）"],
+      "last_verified_at": null,
+      "notes": "这是本轮唯一有系统级证据（PM 解析 + isDefault）的能力，但依然没有真机执行记录，因此只能是 discovered。"
+    },
+    {
+      "capability_id": "web_search",
+      "capability_name": "网页搜索",
+      "description": "在浏览器内输入关键词进行网页搜索",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.android.browser.SearchActivity", "source": "apps/browser/static_manifest.json"},
+        {"type": "manifest_component", "value": "com.android.browser.fullsearch.FullSearchActivity", "source": "apps/browser/static_manifest.json"}
+      ],
+      "preconditions": ["存在可用网络", "搜索引擎已配置"],
+      "last_verified_at": null,
+      "notes": "有搜索 Activity，不证明默认搜索引擎、也不证明搜索结果页结构稳定。"
+    },
+    {
+      "capability_id": "bookmark",
+      "capability_name": "书签",
+      "description": "查看与搜索书签",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "com.android.browser.bookmark.activity.BookmarkSearchActivity", "source": "apps/browser/static_manifest.json"}
+      ],
+      "preconditions": ["存在已保存书签"],
+      "last_verified_at": null,
+      "notes": ""
+    },
+    {
+      "capability_id": "scan_qr",
+      "capability_name": "扫码",
+      "description": "扫描二维码并跳转",
+      "status": "discovered",
+      "evidence": [
+        {"type": "manifest_component", "value": "miui.browser.qrcode.ScannerActivity", "source": "apps/browser/static_manifest.json"}
+      ],
+      "preconditions": ["相机权限"],
+      "last_verified_at": null,
+      "notes": ""
+    },
+    {
+      "capability_id": "tab_manage",
+      "capability_name": "多标签管理",
+      "description": "新建、切换、关闭标签页",
+      "status": "unknown",
+      "evidence": [],
+      "preconditions": [],
+      "last_verified_at": null,
+      "notes": "静态未定位到语义明确的标签管理组件。"
+    },
+    {
+      "capability_id": "download",
+      "capability_name": "下载文件",
+      "description": "下载网页文件并管理下载列表",
+      "status": "unknown",
+      "evidence": [],
+      "preconditions": ["存储权限", "存在可用网络"],
+      "last_verified_at": null,
+      "notes": "未验证。下载会写入存储，属有副作用操作，需单独获批。"
+    }
+  ],
+  "workflows": [
+    {
+      "workflow_id": "browser.open_url",
+      "app_id": "browser",
+      "goal": "用默认浏览器打开一个指定 URL 并确认页面加载",
+      "status": "unknown",
+      "preconditions": [
+        "com.android.browser 为默认浏览器（已通过 PM 解析确认）",
+        "设备 mWakefulness=Awake（C1）",
+        "存在可用网络"
+      ],
+      "steps": [
+        {"step": 1, "action": "resolve_default_browser", "note": "cmd package resolve-activity -a VIEW -d <url>，确认 handler 仍是 com.android.browser"},
+        {"step": 2, "action": "launch_app", "target": "com.android.browser/com.android.browser.launch.SplashActivity"},
+        {"step": 3, "action": "capture_state", "note": "先判 mWakefulness（C1）"},
+        {"step": 4, "action": "locate_address_bar", "note": "地址栏坐标未实测；横屏 2560x1600 下位置需现场确认"},
+        {"step": 5, "action": "input_url", "note": "input text 在设备侧仍为 unknown"},
+        {"step": 6, "action": "submit", "note": "回车"},
+        {"step": 7, "action": "verify_result", "note": "页面标题或可见文本包含目标站点特征，且与提交前截图有非零差异（C2）"}
+      ],
+      "success_criteria": [
+        "页面加载完成且 URL 与目标一致",
+        "截图显示目标站点内容而非错误页"
+      ],
+      "failure_modes": [
+        "网络不可用",
+        "首次启动引导/隐私弹窗",
+        "地址栏未识别",
+        "默认浏览器被其他应用抢占导致 handler 变化",
+        "页面重定向到 App 唤起页"
+      ],
+      "evidence": [],
+      "verified_at": null,
+      "coordinate_space": "2560x1600 (landscape, mRotation=1)",
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    },
+    {
+      "workflow_id": "browser.web_search",
+      "app_id": "browser",
+      "goal": "在浏览器内搜索关键词",
+      "status": "unknown",
+      "preconditions": ["默认浏览器已确认", "存在可用网络"],
+      "steps": [
+        {"step": 1, "action": "launch_app", "target": "com.android.browser/com.android.browser.launch.SplashActivity"},
+        {"step": 2, "action": "capture_state"},
+        {"step": 3, "action": "locate_search_entry", "note": "候选组件 com.android.browser.SearchActivity / fullsearch.FullSearchActivity"},
+        {"step": 4, "action": "input_keyword"},
+        {"step": 5, "action": "submit"},
+        {"step": 6, "action": "verify_result", "note": "结果页出现关键词相关条目"}
+      ],
+      "success_criteria": ["搜索结果页正常渲染且包含关键词"],
+      "failure_modes": ["搜索引擎未配置", "引导页拦截", "结果页广告/推荐干扰判定"],
+      "evidence": [],
+      "verified_at": null,
+      "coordinate_space": "2560x1600 (landscape, mRotation=1)",
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://industry-agent.local/mobile_world/schemas/verification.schema.json",
+  "title": "MobileWorld Verification Records",
+  "description": "应用知识可信度记录。verified 必须有真实设备执行证据；本轮 M1 全部为 null / 非 verified。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "app_id",
+    "package_name",
+    "app_version",
+    "device_id",
+    "verification_records",
+    "summary"
+  ],
+  "properties": {
+    "app_id": {"type": "string"},
+    "package_name": {"type": "string"},
+    "app_version": {"type": "string"},
+    "device_id": {"type": ["string", "null"]},
+    "generated_at": {"type": "string"},
+    "generator": {"type": "string"},
+    "rules": {"type": "array", "items": {"type": "string"}},
+    "verification_records": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["capability_id", "capability_name", "status", "verified_at", "device_id", "evidence"],
+        "properties": {
+          "capability_id": {"type": "string"},
+          "capability_name": {"type": "string"},
+          "description": {"type": "string"},
+          "status": {"enum": ["discovered", "explored", "verified", "unknown", "stale", "invalid"]},
+          "verified_at": {"type": ["string", "null"]},
+          "device_id": {"type": ["string", "null"]},
+          "evidence": {"type": "array"},
+          "preconditions": {"type": "array", "items": {"type": "string"}},
+          "notes": {"type": "string"}
+        }
+      }
+    },
+    "workflow_records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["workflow_id", "status", "verified_at"],
+        "properties": {
+          "workflow_id": {"type": "string"},
+          "goal": {"type": "string"},
+          "status": {"enum": ["discovered", "explored", "verified", "unknown", "stale", "invalid"]},
+          "verified_at": {"type": ["string", "null"]},
+          "evidence": {"type": "array"},
+          "blocked_by": {"type": ["string", "null"]}
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["capability_total", "capability_by_status", "verified_capabilities"],
+      "properties": {
+        "capability_total": {"type": "integer", "minimum": 0},
+        "capability_by_status": {"type": "object"},
+        "verified_capabilities": {"type": "integer", "minimum": 0},
+        "workflow_total": {"type": "integer", "minimum": 0},
+        "verified_workflows": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

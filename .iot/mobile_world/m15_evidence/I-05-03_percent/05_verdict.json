@@ -1,0 +1,69 @@
+{
+  "test_id": "I-05-03",
+  "capability": "input_text_special_characters",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "channel": "192.168.191.2:5555",
+  "input_method": "adb shell input text（远端命令整体单引号包裹载荷）",
+  "command": "adb -s 192.168.191.2:5555 shell \"input text '100%test'\"",
+  "chars_under_test": "% ",
+  "expected": "100%test",
+  "observed": "100%test",
+  "observed_len": 8,
+  "codepoints": "31 30 30 25 74 65 73 74",
+  "pre_state": {
+    "edittext_text": "搜索…",
+    "focused": "true",
+    "is_hint": true
+  },
+  "post_state": {
+    "edittext_text": "100%test",
+    "focused": "true"
+  },
+  "default_ime_pre": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "default_ime_post": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "ime_changed": false,
+  "pixel_diff_percent": 1.1493,
+  "criteria": [
+    {
+      "name": "EditText_text_exact_match",
+      "hit": true,
+      "expected": "100%test",
+      "observed": "100%test"
+    },
+    {
+      "name": "no_text_pollution",
+      "hit": true,
+      "pre_text": "搜索…",
+      "pre_is_hint": true
+    },
+    {
+      "name": "ui_content_changed",
+      "hit": true,
+      "from": "搜索…",
+      "to": "100%test"
+    },
+    {
+      "name": "pixel_diff_gt_0",
+      "hit": true,
+      "value": 1.1493
+    },
+    {
+      "name": "exit_code_0",
+      "hit": true,
+      "auxiliary_only": true,
+      "note": "仅辅助，不单独构成 PASS 证据"
+    }
+  ],
+  "verdict": "PASS",
+  "knowledge_base_updated": false,
+  "proposal_only": true,
+  "notes": "% 后跟非 s 字符时字面通过。已证实 %s 是唯一转义序列，%t 不被解释。",
+  "evidence_files": [
+    "01_pre.png",
+    "01_pre.xml",
+    "02_act_cmd.txt",
+    "03_post.png",
+    "03_post.xml",
+    "04_diff.json"
+  ]
+}

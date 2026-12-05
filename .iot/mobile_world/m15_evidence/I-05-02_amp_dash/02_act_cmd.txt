@@ -1,0 +1,11 @@
+# I-05-02  A&B-123
+# 载荷: A&B-123
+# 四层转义:
+#   ① 本地 bash: 双引号包住整条远端命令（& 在双引号内是字面量，不会被本地当后台运算符）
+#   ② adb:       argv 只有一项 "input text 'A&B-123'"，原样下发
+#   ③ 远端 sh:   必须靠单引号保护 &，否则 & 会把命令切成后台任务
+#                —— 若写成 adb shell input text "A&B-123"，本地去引号后远端收到
+#                   input text A&B-123，即「input text A 后台」+「执行 B-123」，属错误构造
+#   ④ input:     A B - 1 2 3 均为 ASCII 可映射字符，无特殊语义
+# 预验证: adb shell "echo 'A&B-123'" -> A&B-123（已完成，字面通过）
+adb -s 192.168.191.2:5555 shell "input text 'A&B-123'"

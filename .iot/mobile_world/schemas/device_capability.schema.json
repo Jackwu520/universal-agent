@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://industry-agent.local/mobile_world/schemas/device_capability.schema.json",
+  "title": "MobileWorld Device Capability",
+  "description": "设备级能力（不是应用能力）。必须带 execution_path，用以区分 adb 原生输入与 Open-AutoGLM 封装输入，二者不可互相继承验证结果。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "capability_id",
+    "capability_name",
+    "layer",
+    "execution_path",
+    "description",
+    "status",
+    "evidence",
+    "preconditions",
+    "last_verified_at"
+  ],
+  "properties": {
+    "capability_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{2,63}$"
+    },
+    "capability_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "layer": {
+      "enum": ["device"],
+      "description": "固定为 device，用于和应用级 capabilities 区分"
+    },
+    "execution_path": {
+      "type": "string",
+      "minLength": 1,
+      "description": "实际执行路径。不同路径必须建模为不同 capability，不得共用 status。"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": ["discovered", "explored", "verified", "unknown", "stale", "invalid", "unsupported", "failed"]
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "value", "source"],
+        "properties": {
+          "type": {
+            "enum": [
+              "ui_dump",
+              "pixel_diff",
+              "screenshot",
+              "file_compare",
+              "device_capability",
+              "source_code_review",
+              "m0_inventory"
+            ]
+          },
+          "value": {"type": "string", "minLength": 1},
+          "source": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "preconditions": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "last_verified_at": {
+      "type": ["string", "null"],
+      "description": "从未验证必须为 null，不得填生成时间"
+    },
+    "notes": {"type": "string"}
+  }
+}

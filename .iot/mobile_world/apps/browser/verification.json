@@ -1,0 +1,159 @@
+{
+  "app_id": "browser",
+  "package_name": "com.android.browser",
+  "app_version": "14.6.74",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "generated_at": "2026-12-05T10:06:22+08:00",
+  "generator": "mobile_world/tools/build_knowledge.py",
+  "rules": [
+    "不能因为 APK 存在就认定功能可用",
+    "不能因为按钮存在就认定工作流成功",
+    "不能因为 ADB exit code=0 就认定操作成功",
+    "不允许 LLM 自行把 unknown 改成 verified",
+    "verified 必须有真实设备执行证据（截图/像素差/前台变化）",
+    "应用升级后 status 应重新评估为 stale"
+  ],
+  "verification_records": [
+    {
+      "capability_id": "open_url",
+      "capability_name": "打开网址",
+      "description": "以默认浏览器打开指定 http/https 链接",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "pm_resolution",
+          "value": "com.android.browser/.BrowserActivity 回应 VIEW + http scheme，isDefault=true",
+          "source": "cmd package resolve-activity（只读查询）"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.android.browser.BrowserActivity exported=true",
+          "source": "apps/browser/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "存在可用网络",
+        "设备 mWakefulness=Awake（C1）"
+      ],
+      "notes": "这是本轮唯一有系统级证据（PM 解析 + isDefault）的能力，但依然没有真机执行记录，因此只能是 discovered。"
+    },
+    {
+      "capability_id": "web_search",
+      "capability_name": "网页搜索",
+      "description": "在浏览器内输入关键词进行网页搜索",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.android.browser.SearchActivity",
+          "source": "apps/browser/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.android.browser.fullsearch.FullSearchActivity",
+          "source": "apps/browser/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "存在可用网络",
+        "搜索引擎已配置"
+      ],
+      "notes": "有搜索 Activity，不证明默认搜索引擎、也不证明搜索结果页结构稳定。"
+    },
+    {
+      "capability_id": "bookmark",
+      "capability_name": "书签",
+      "description": "查看与搜索书签",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.android.browser.bookmark.activity.BookmarkSearchActivity",
+          "source": "apps/browser/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "存在已保存书签"
+      ],
+      "notes": ""
+    },
+    {
+      "capability_id": "scan_qr",
+      "capability_name": "扫码",
+      "description": "扫描二维码并跳转",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "miui.browser.qrcode.ScannerActivity",
+          "source": "apps/browser/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "相机权限"
+      ],
+      "notes": ""
+    },
+    {
+      "capability_id": "tab_manage",
+      "capability_name": "多标签管理",
+      "description": "新建、切换、关闭标签页",
+      "status": "unknown",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [],
+      "preconditions": [],
+      "notes": "静态未定位到语义明确的标签管理组件。"
+    },
+    {
+      "capability_id": "download",
+      "capability_name": "下载文件",
+      "description": "下载网页文件并管理下载列表",
+      "status": "unknown",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [],
+      "preconditions": [
+        "存储权限",
+        "存在可用网络"
+      ],
+      "notes": "未验证。下载会写入存储，属有副作用操作，需单独获批。"
+    }
+  ],
+  "workflow_records": [
+    {
+      "workflow_id": "browser.open_url",
+      "goal": "用默认浏览器打开一个指定 URL 并确认页面加载",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    },
+    {
+      "workflow_id": "browser.web_search",
+      "goal": "在浏览器内搜索关键词",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    }
+  ],
+  "summary": {
+    "capability_total": 6,
+    "capability_by_status": {
+      "discovered": 4,
+      "unknown": 2
+    },
+    "verified_capabilities": 0,
+    "workflow_total": 2,
+    "verified_workflows": 0
+  }
+}

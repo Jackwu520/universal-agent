@@ -1,0 +1,51 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://industry-agent.local/mobile_world/schemas/app_profile.schema.json",
+  "title": "MobileWorld App Profile",
+  "description": "应用档案的应用级字段（knowledge.json 去掉 capabilities / workflows 后的投影）。名称与包名必须能追溯到 M0 清单或 APK 本体。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "app_id",
+    "package",
+    "display_name",
+    "version_name",
+    "version_code",
+    "launchable",
+    "launch_activity",
+    "app_type",
+    "primary_purpose",
+    "platform_support",
+    "source_of_truth"
+  ],
+  "properties": {
+    "app_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{2,31}$"},
+    "package": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$"},
+    "display_name": {"type": "string", "minLength": 1},
+    "version_name": {"type": "string", "minLength": 1},
+    "version_code": {"type": "integer", "minimum": 1},
+    "launchable": {"type": "boolean"},
+    "launch_activity": {"type": "string", "minLength": 3},
+    "app_type": {"type": "string", "minLength": 1},
+    "primary_purpose": {"type": "string", "minLength": 1},
+    "platform_support": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device_id", "android", "api_level"],
+      "properties": {
+        "device_id": {"type": "string", "minLength": 3},
+        "android": {"type": "string"},
+        "api_level": {"type": "integer", "minimum": 1},
+        "min_sdk_declared": {"type": "integer", "minimum": 1},
+        "target_sdk_declared": {"type": "integer", "minimum": 1},
+        "form_factor": {"type": "string"}
+      }
+    },
+    "source_of_truth": {
+      "type": "object",
+      "required": ["inventory", "manifest"],
+      "additionalProperties": {"type": "string"}
+    },
+    "default_browser": {"type": "object"}
+  }
+}

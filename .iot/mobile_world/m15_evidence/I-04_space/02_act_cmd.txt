@@ -1,0 +1,2 @@
+adb -s c484ae7 shell input text "hello world"   # 字面形式，空格未转义
+adb -s c484ae7 shell input text "hello%sworld"   # %s = input 命令的空格转义

@@ -1,0 +1,200 @@
+{
+  "app_id": "wechat",
+  "package_name": "com.tencent.mm",
+  "app_version": "8.0.66",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "generated_at": "2026-12-05T10:06:22+08:00",
+  "generator": "mobile_world/tools/build_knowledge.py",
+  "rules": [
+    "不能因为 APK 存在就认定功能可用",
+    "不能因为按钮存在就认定工作流成功",
+    "不能因为 ADB exit code=0 就认定操作成功",
+    "不允许 LLM 自行把 unknown 改成 verified",
+    "verified 必须有真实设备执行证据（截图/像素差/前台变化）",
+    "应用升级后 status 应重新评估为 stale"
+  ],
+  "verification_records": [
+    {
+      "capability_id": "search_contact",
+      "capability_name": "联系人搜索",
+      "description": "在通讯录或全局搜索中按名称找到联系人",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.contact.AddressUI",
+          "source": "apps/wechat/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.voicesearch.SearchConversationResultUI",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "微信已安装且可启动",
+        "已登录且通讯录中存在目标联系人",
+        "设备 mWakefulness=Awake（C1）"
+      ],
+      "notes": "有通讯录页与会话搜索结果页，但不证明搜索框位置、也不证明搜索结果第一项就是目标联系人。"
+    },
+    {
+      "capability_id": "send_message",
+      "capability_name": "发送消息",
+      "description": "在单聊窗口输入并发送文本消息",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.chatting.variants.ChattingMainUI",
+          "source": "apps/wechat/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.transmit.SendAppMessageWrapperUI",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "已登录",
+        "已打开与目标联系人的会话",
+        "输入法可用；input text 在设备侧仍为 unknown（M0 capabilities.unknown）"
+      ],
+      "notes": "有聊天主界面组件，不代表能可靠定位输入框与发送按钮；发送属于不可逆外发操作，本阶段严禁执行。"
+    },
+    {
+      "capability_id": "accept_incoming_share",
+      "capability_name": "接收外部分享",
+      "description": "接收来自其他应用的图片/链接分享并进入分享面板",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.tools.ShareImgUI",
+          "source": "apps/wechat/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.tools.ShareToTimeLineUI",
+          "source": "apps/wechat/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.transmit.ShareImageSelectorUI",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "已在系统中注册对应 intent-filter",
+        "目标应用发起标准 ACTION_SEND"
+      ],
+      "notes": "这是任务书示例场景（淘宝商品链接 -> 微信联系人）的接收侧。已确认存在 Share* 组件，但接收 URL 分享的具体组件与流程未确认。"
+    },
+    {
+      "capability_id": "scan_qr",
+      "capability_name": "扫一扫",
+      "description": "相机扫码识别二维码",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.plugin.scanner.ui.BaseScanUI",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "相机权限"
+      ],
+      "notes": "需要相机权限。"
+    },
+    {
+      "capability_id": "publish_moments",
+      "capability_name": "发朋友圈",
+      "description": "发布图文到朋友圈",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.ui.tools.ShareToTimeLineUI",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "已登录",
+        "相机/存储权限"
+      ],
+      "notes": "外发内容，本阶段严禁执行。"
+    },
+    {
+      "capability_id": "pay",
+      "capability_name": "支付",
+      "description": "微信支付收银台入口",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.tencent.mm.plugin.base.stub.WXPayEntryActivity",
+          "source": "apps/wechat/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "已登录",
+        "已绑定支付方式"
+      ],
+      "notes": "该组件是第三方 App 拉起微信支付的入口，不等于用户可主动发起支付。支付属任务书明令禁止操作，永不进入本阶段验证范围。"
+    },
+    {
+      "capability_id": "mini_program",
+      "capability_name": "小程序",
+      "description": "打开并运行小程序",
+      "status": "unknown",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [],
+      "preconditions": [
+        "已登录"
+      ],
+      "notes": "manifest 中未定位到语义明确的小程序入口组件，未标 discovered。"
+    }
+  ],
+  "workflow_records": [
+    {
+      "workflow_id": "wechat.send_message_to_contact",
+      "goal": "给指定联系人发送一条文本消息",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止执行登录/发送消息，且发送不可撤回，本阶段无法执行"
+    },
+    {
+      "workflow_id": "wechat.search_contact",
+      "goal": "在不发送任何消息的前提下，定位到某联系人的会话入口",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    }
+  ],
+  "summary": {
+    "capability_total": 7,
+    "capability_by_status": {
+      "discovered": 6,
+      "unknown": 1
+    },
+    "verified_capabilities": 0,
+    "workflow_total": 2,
+    "verified_workflows": 0
+  }
+}

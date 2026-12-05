@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-05T10:06:22+08:00",
+  "source_of_truth": ".iot/device_profile/device_profile.json (M0 Device Intelligence)",
+  "generator": "mobile_world/tools/build_knowledge.py",
+  "devices": [
+    {
+      "device_id": "xiaomi-nabu-c484ae7",
+      "display_name": "小米平板 5",
+      "model": "21051182C",
+      "brand": "Xiaomi",
+      "codename": "nabu",
+      "form_factor": "tablet",
+      "android_version": "11",
+      "api_level": 30,
+      "miui_version": "V130",
+      "build_incremental": "V13.0.9.0.RKXCNXM",
+      "cpu_abi": "arm64-v8a",
+      "transports": {
+        "usb": {
+          "serial": "c484ae7",
+          "state": "device"
+        },
+        "wifi": {
+          "serial": "192.168.191.2:5555",
+          "state": "device",
+          "host_ip": "192.168.191.2",
+          "iface": "wlan0",
+          "survives_cable_pull": true
+        }
+      },
+      "display": {
+        "physical_size_px": [
+          1600,
+          2560
+        ],
+        "current_size_px": [
+          2560,
+          1600
+        ],
+        "app_area_px": [
+          2560,
+          1564
+        ],
+        "density_dpi": 360,
+        "rotation": 1,
+        "orientation": "landscape",
+        "rotation_locked": true,
+        "coordinate_space": "2560x1600",
+        "note": "点击/滑动坐标必须落在当前坐标系 2560x1600 内，而不是 wm size 返回的 1600x2560"
+      },
+      "default_browser": {
+        "app_id": "browser",
+        "package": "com.android.browser",
+        "handler_component": "com.android.browser/.BrowserActivity",
+        "is_default": true,
+        "evidence": "cmd package resolve-activity -a VIEW -c BROWSABLE -d https://example.com -> isDefault=true，结果仅 1 个 activity",
+        "chrome_installed": false
+      },
+      "browsers_detected": [
+        {
+          "package": "com.android.browser",
+          "display_name": "浏览器",
+          "version_name": "14.6.74",
+          "handles_http_view": true,
+          "is_default": true,
+          "evidence": "PM 意图解析返回该组件且 isDefault=true"
+        },
+        {
+          "package": "com.tencent.mtt",
+          "display_name": "QQ浏览器",
+          "version_name": "19.1.5.5085",
+          "handles_http_view": false,
+          "is_default": false,
+          "evidence": "cmd package query-activities -a VIEW -c BROWSABLE -d http://example.com 结果中未出现该包",
+          "note": "查询结果只说明它没有在系统里注册为 http VIEW 处理器，不代表它自身不能浏览网页"
+        }
+      ],
+      "device_capabilities_ref": ".iot/device_profile/device_profile.json#/capabilities",
+      "known_traps_ref": ".iot/device_profile/device_profile.json#/known_traps",
+      "profiled_at": "2026-12-05T09:28:21+08:00",
+      "status": "active"
+    }
+  ]
+}

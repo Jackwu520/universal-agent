@@ -1,0 +1,70 @@
+{
+  "test_id": "I-05-01",
+  "capability": "input_text_special_characters",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "channel": "192.168.191.2:5555",
+  "input_method": "adb shell input text（远端命令整体单引号包裹载荷）",
+  "command": "adb -s 192.168.191.2:5555 shell \"input text 'test@example.com'\"",
+  "chars_under_test": "( / . ",
+  "expected": "test@example.com",
+  "observed": "test@example.com",
+  "observed_len": 16,
+  "codepoints": "74 65 73 74 40 65 78 61 6d 70 6c 65 2e 63 6f 6d",
+  "pre_state": {
+    "edittext_text": "搜索…",
+    "focused": "true",
+    "is_hint": true
+  },
+  "post_state": {
+    "edittext_text": "test@example.com",
+    "focused": "true"
+  },
+  "default_ime_pre": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "default_ime_post": "com.sohu.inputmethod.sogou.xiaomi/.SogouIME",
+  "ime_changed": false,
+  "pixel_diff_percent": 1.3222,
+  "criteria": [
+    {
+      "name": "EditText_text_exact_match",
+      "hit": true,
+      "expected": "test@example.com",
+      "observed": "test@example.com"
+    },
+    {
+      "name": "no_text_pollution",
+      "hit": true,
+      "pre_text": "搜索…",
+      "pre_is_hint": true
+    },
+    {
+      "name": "ui_content_changed",
+      "hit": true,
+      "from": "搜索…",
+      "to": "test@example.com"
+    },
+    {
+      "name": "pixel_diff_gt_0",
+      "hit": true,
+      "value": 1.3222
+    },
+    {
+      "name": "exit_code_0",
+      "hit": true,
+      "auxiliary_only": true,
+      "note": "仅辅助，不单独构成 PASS 证据"
+    }
+  ],
+  "verdict": "PASS",
+  "knowledge_base_updated": false,
+  "proposal_only": true,
+  "notes": "首次采集撞上小米充电动画全屏覆盖层（dump 只有 SystemUI 的『快速充电』，像素差 99.67%）。覆盖层与输入无因果关系：等待 6 秒后重采，文本精确命中。污染 dump 仍保留为 03_post.xml 作为 C8 证据。",
+  "evidence_files": [
+    "01_pre.png",
+    "01_pre.xml",
+    "02_act_cmd.txt",
+    "03_post.png",
+    "03_post.xml",
+    "03_post_retry.xml",
+    "04_diff.json"
+  ]
+}

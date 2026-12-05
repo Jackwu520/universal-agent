@@ -1,0 +1,211 @@
+{
+  "app_id": "taobao",
+  "package_name": "com.taobao.taobao",
+  "app_version": "10.50.0",
+  "device_id": "xiaomi-nabu-c484ae7",
+  "generated_at": "2026-12-05T10:06:22+08:00",
+  "generator": "mobile_world/tools/build_knowledge.py",
+  "rules": [
+    "不能因为 APK 存在就认定功能可用",
+    "不能因为按钮存在就认定工作流成功",
+    "不能因为 ADB exit code=0 就认定操作成功",
+    "不允许 LLM 自行把 unknown 改成 verified",
+    "verified 必须有真实设备执行证据（截图/像素差/前台变化）",
+    "应用升级后 status 应重新评估为 stale"
+  ],
+  "verification_records": [
+    {
+      "capability_id": "search_product",
+      "capability_name": "商品搜索",
+      "description": "输入关键词并提交，进入搜索结果页",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.search.MainSearchRouteActivity",
+          "source": "apps/taobao/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.search.sf.MainSearchResultActivity",
+          "source": "apps/taobao/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.search.sf.MainSearchTransparentActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "淘宝已安装且可启动（M0 launchable=true）",
+        "设备 mWakefulness=Awake，否则截图/UI dump 会返回近空结果（known_traps C1）",
+        "坐标空间按 2560x1600 计算（known_traps C3）"
+      ],
+      "notes": "只证明 manifest 声明了搜索路由与结果页组件，不证明搜索一定成功。搜索框在哪个页面、是否需要登录后才能搜索，均未确认。"
+    },
+    {
+      "capability_id": "cart_view",
+      "capability_name": "购物车查看",
+      "description": "进入购物车页面查看已加入商品",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.android.trade.cart.CartActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "淘宝已安装且可启动"
+      ],
+      "notes": "组件存在只说明有购物车页，不代表未登录也能进入，也不代表能加购。"
+    },
+    {
+      "capability_id": "add_to_cart",
+      "capability_name": "加入购物车",
+      "description": "在商品详情页执行加购操作",
+      "status": "unknown",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [],
+      "preconditions": [
+        "需要先进入商品详情页",
+        "大概率需要登录",
+        "可能需要选择规格"
+      ],
+      "notes": "加购动作发生在商品详情页内部，静态 manifest 无法定位操作控件，故不标 discovered。"
+    },
+    {
+      "capability_id": "view_product_detail",
+      "capability_name": "商品详情查看",
+      "description": "从搜索结果或首页进入单个商品详情",
+      "status": "unknown",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [],
+      "preconditions": [
+        "需要先有搜索或推荐入口"
+      ],
+      "notes": "APK 声明 465 个 activity，未命中语义明确的 detail 组件名，不能凭类名猜测。"
+    },
+    {
+      "capability_id": "order_search",
+      "capability_name": "订单查询",
+      "description": "在订单页搜索或筛选订单",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.android.order.bundle.TBOrderSearchOrFilterActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "已登录账号且存在订单"
+      ],
+      "notes": "有订单搜索/筛选页，不代表能读到订单内容（需要登录态）。"
+    },
+    {
+      "capability_id": "login",
+      "capability_name": "登录",
+      "description": "账号登录入口",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.login4android.activity.LoginProxyActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "用户主动提供账号",
+        "本阶段禁止执行登录（任务书第十节）"
+      ],
+      "notes": "本阶段明确禁止执行登录操作，因此该能力不可能在本轮变为 verified。"
+    },
+    {
+      "capability_id": "share_product",
+      "capability_name": "商品分享",
+      "description": "把商品分享到站外或好友",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.taobao.apshare.ShareEntryActivity",
+          "source": "apps/taobao/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.tao.adapter.biz.nav.TBShareTransitActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "需要拿到商品链接或商品上下文"
+      ],
+      "notes": "这是任务书示例场景（把商品链接发到微信）里最关键的一环，但分享结果是否可被其他应用接收，未验证。"
+    },
+    {
+      "capability_id": "scan_code",
+      "capability_name": "扫码",
+      "description": "扫一扫识别二维码/条码",
+      "status": "discovered",
+      "verified_at": null,
+      "device_id": null,
+      "evidence": [
+        {
+          "type": "manifest_component",
+          "value": "com.taobao.login4android.scan.QrScanActivity",
+          "source": "apps/taobao/static_manifest.json"
+        },
+        {
+          "type": "manifest_component",
+          "value": "com.etao.feimagesearch.capture.CaptureActivity",
+          "source": "apps/taobao/static_manifest.json"
+        }
+      ],
+      "preconditions": [
+        "需要相机权限"
+      ],
+      "notes": "需要相机权限，可能与设备权限策略冲突。"
+    }
+  ],
+  "workflow_records": [
+    {
+      "workflow_id": "taobao.search_product",
+      "goal": "在淘宝中搜索指定关键词的商品",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    },
+    {
+      "workflow_id": "taobao.open_cart",
+      "goal": "进入淘宝购物车页面",
+      "status": "unknown",
+      "verified_at": null,
+      "evidence": [],
+      "blocked_by": "任务书第十节禁止启动或点击真实应用，本阶段无法执行"
+    }
+  ],
+  "summary": {
+    "capability_total": 8,
+    "capability_by_status": {
+      "discovered": 6,
+      "unknown": 2
+    },
+    "verified_capabilities": 0,
+    "workflow_total": 2,
+    "verified_workflows": 0
+  }
+}
