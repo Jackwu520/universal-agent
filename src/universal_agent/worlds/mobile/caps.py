@@ -50,9 +50,15 @@ from universal_agent.worlds.mobile.model import (
     input_text_problem,
     launch_problem,
 )
+from universal_agent.worlds.mobile.sensitive import (
+    SensitiveHit,
+    assess_action,
+    assess_typing,
+)
 from universal_agent.worlds.mobile.verify import (
     SwipeVerdict,
     Verdict,
+    hit_test,
     shift_phrase,
     verify_back,
     verify_home,
@@ -295,6 +301,38 @@ def _failure(target: str, exc: MobileError) -> ToolOutcome:
         # 细分在 action.status 里——那是给模型判断下一步用的。
         code=str(ErrorCode.TOOL_FAILED),
         action=ActionResult(status=exc.status, target=target, detail=exc.message),
+    )
+
+
+_SENSITIVE_WHY = {
+    "sensitive_target": "动作落点命中敏感特征",
+    "sensitive_page": "当前屏幕存在敏感操作入口",
+    "sensitive_password_field": "当前屏幕有密码输入框",
+}
+
+
+def _sensitive_refusal(
+    target: str, header: str, hit: SensitiveHit, before: MobileSnapshot
+) -> ToolOutcome:
+    """命中敏感特征的拒绝：**动作没有发出**，手机保持原样。
+
+    `snapshot` 放的是动作**前**那一屏——拒绝之后它就是当前屏幕，模型要靠它向人
+    解释"我停在了哪"。`status` 用 FAILED：命令没被接受，重发同样的调用没有用。
+    """
+    why = _SENSITIVE_WHY.get(hit.evidence, hit.evidence)
+    detail = (
+        f"已拒绝执行（{why}：命中「{hit.feature}」，相关控件「{hit.label}」）。"
+        "手机没有被触碰，屏幕保持原样。这一步必须由人在手机上完成；"
+        "请把当前界面告诉用户并停下，**不要重发同样的动作**——同一屏上它还会被拒绝。"
+    )
+    return ToolOutcome(
+        content=f"{target}：{detail}\n\n{_describe_frame(before)}",
+        is_error=True,
+        code=str(ErrorCode.TOOL_FAILED),
+        value=ActionSnapshot(
+            snapshot=before, verification="permission_denied", evidence=hit.evidence
+        ).model_dump(mode="json"),
+        action=ActionResult(status=ActionStatus.FAILED, target=target, detail=detail),
     )
 
 
@@ -560,6 +598,10 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         try:
             before = await store.observe()
             _check_bounds(before.device, args.x, args.y)
+            # 敏感判定在**碰设备之前**：先看这一下落在哪，再决定发不发。
+            hit = assess_action(before, hit_test(before.nodes, args.x, args.y))
+            if hit is not None:
+                return _sensitive_refusal(target, f"点击 ({args.x}, {args.y})", hit, before)
             await store.tap(args.x, args.y)
             after = await store.observe()
         except MobileError as exc:
@@ -597,6 +639,9 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             return _failure(target, MobileError(ActionStatus.FAILED, problem))
         try:
             before = await store.observe()
+            hit = assess_typing(before)
+            if hit is not None:
+                return _sensitive_refusal(target, f"输入「{args.text}」", hit, before)
             await store.input_text(args.text)
             after = await store.observe()
         except MobileError as exc:
@@ -688,7 +733,9 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
                 "点击屏幕上的一个坐标（像素）。**先用 mobile_observe 拿分辨率与控件 bounds**，"
                 "坐标越界会被拒绝。点击后会重新抓屏验证：命中可点控件且界面变化 → 成功；"
                 "命中可点控件但没有变化 → 视为异常（不要重发，先观察）；"
-                "点在空白处没有变化 → 正常（那里本来就没有可点的东西）。" + note
+                "点在空白处没有变化 → 正常（那里本来就没有可点的东西）。"
+                "落点或当前屏幕命中敏感特征（支付/删除/发送/授权/密码等）时会被**拒绝**，"
+                "手机不会被触碰——那一步要由人在手机上完成，不要重发。" + note
             ),
             args_model=TapArgs,
             handler=tap,
@@ -719,7 +766,9 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
                 "**明确拒绝**（本轮未接入设备端输入法），不会静默丢弃或改写。"
                 "判定看屏幕上这段文字的出现次数是否**增加**：增加 → 成功；"
                 "界面变了但找不到这段文字 → 多半是焦点不在输入框；"
-                "节点被截断导致测不出 → 用 mobile_observe 人工确认。" + note
+                "节点被截断导致测不出 → 用 mobile_observe 人工确认。"
+                "当前屏幕有交易入口（确认支付/立即购买等）或密码框时会被**拒绝**，"
+                "手机不会被触碰——那一步要由人在手机上完成，不要重发。" + note
             ),
             args_model=TextArgs,
             handler=input_text,

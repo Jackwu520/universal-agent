@@ -140,6 +140,7 @@ def _to_node(element: ET.Element, *, index: int, max_text: int) -> UiNode | None
         clickable=clickable,
         scrollable=scrollable,
         enabled=_bool(element.get("enabled"), default=True),
+        password=password,
         bounds=_bounds(element.get("bounds")),
     )
 

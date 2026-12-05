@@ -92,6 +92,9 @@ class UiNode(BaseModel):
     clickable: bool = False
     scrollable: bool = False
     enabled: bool = True
+    # 密码框。`text` 已经被掩码成圆点（见 `dump.py`），但"这是个密码框"这件事本身
+    # 必须让 World 知道——往里输入是 T2 要拦的动作，而靠文字猜是猜不出来的。
+    password: bool = False
     bounds: tuple[int, int, int, int] | None = Field(
         default=None, description="(x1, y1, x2, y2)，屏幕像素坐标"
     )
@@ -185,6 +188,8 @@ Verification = Literal[
     # —— 以下两个是 M1 第二阶段（swipe）新增，专治"零位移"与"测不出"的混淆 ——
     "no_movement",          # **测过了**，位移小于阈值：确实没动（如已到列表边界）
     "insufficient_evidence",  # **测不出**：可匹配节点不足 / 界面未静止，不能下任何结论
+    # —— T2 新增：动作**没有发出**，因为它会落在敏感位置 ——
+    "permission_denied",    # 被 World 内的敏感特征判定拒绝，设备未被触碰
 ]
 
 KeyName = Literal["back", "home"]

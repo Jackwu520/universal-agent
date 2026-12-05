@@ -93,12 +93,16 @@ def classify(outcome: ToolOutcome) -> FailureKind | None:
     if status is ActionStatus.SUCCEEDED:
         # is_error 为真但结论是成功，属于实现矛盾。记为未分类，让它显形。
         return FailureKind.UNCLASSIFIED
+    verification, _ = _snapshot_fields(outcome)
+    if verification == "permission_denied":
+        # T2 的拒绝落在 FAILED 上（命令没被接受，重发同样的调用没用），从 status
+        # 上推不出"这是被拦下的"。靠这个契约字段认——它与 `no_effect` 一样是枚举。
+        return FailureKind.PERMISSION_DENIED
     if status is ActionStatus.UNREACHABLE:
         return FailureKind.DEVICE_UNAVAILABLE
     if status is ActionStatus.TIMEOUT:
         return FailureKind.TIMEOUT
     if status is ActionStatus.MISMATCH:
-        verification, _ = _snapshot_fields(outcome)
         # 只有明确测到「控件的确没响」才算 action_no_effect。
         # unexpected_screen 之类是「走到了别的地方」，语义不同，不合并。
         if verification == "no_effect":
