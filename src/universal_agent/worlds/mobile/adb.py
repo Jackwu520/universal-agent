@@ -696,7 +696,11 @@ class AdbMobileStore:
             if self._auto_resolved:
                 return
             # `devices` 子命令会忽略 -s，所以这里即便拼着 `-s auto` 也能列出全部设备。
-            rows = await self._device_rows()
+            # 必须走 _skip_resolve，否则会递归回自己。
+            raw = await self._run(
+                ["devices", "-l"], limit_s=self._timeout, _skip_resolve=True
+            )
+            rows = _parse_devices(raw)
             ready = sorted(
                 serial for serial, state in rows.items()
                 if state == DeviceState.DEVICE.value
@@ -900,7 +904,14 @@ class AdbMobileStore:
         args: list[str],
         *,
         limit_s: float | None = None,
+        _skip_resolve: bool = False,
     ) -> bytes:
+        # 所有 adb 调用都必须先确保 serial 已解析。只在 _probe() 里解析是不够的：
+        # list_packages / input_text 等路径直接走 _text() -> _run()，不经过 probe，
+        # 它们会把字面量 "auto" 当设备号传给 shell，报 device 'auto' not found。
+        # devices 子命令本身忽略 -s，所以解析过程要跳过这一步，避免递归。
+        if not _skip_resolve:
+            await self._resolve_auto()
         argv = [*self._adb, "-s", self.serial, *args]
         limit = limit_s or self._timeout
         started = time.perf_counter()

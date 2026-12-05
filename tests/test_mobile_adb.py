@@ -1180,3 +1180,19 @@ async def test_auto_serial_reports_no_device(tmp_path: Path) -> None:
 async def test_empty_serial_still_fails_fast(tmp_path: Path) -> None:
     with pytest.raises(ConfigError):
         _store(tmp_path, "device", serial="")
+
+
+async def test_auto_serial_applies_to_paths_that_skip_probe(tmp_path: Path) -> None:
+    """list_packages 走 _text -> _run，**不经过 _probe**，仍必须拿到真实 serial。
+
+    否则会把字面量 auto 传给 shell，报 device 'auto' not found。
+    """
+    store = _store(tmp_path, "device", serial="auto")
+    packages = await store.list_packages()
+
+    assert "com.android.settings" in packages
+    assert store.serial == "AUTO999"
+    shell_calls = [item for item in _argv_log(tmp_path) if "shell" in item]
+    assert shell_calls
+    assert all(item[:2] == ["-s", "AUTO999"] for item in shell_calls)
+    assert not any(item[:2] == ["-s", "auto"] and "shell" in item for item in _argv_log(tmp_path))
