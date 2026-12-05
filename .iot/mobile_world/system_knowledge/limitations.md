@@ -16,6 +16,13 @@
 | C6 | M1.5 实测 | 空 EditText 的 `text` 返回 hint |
 | C7 | M1.5 实测 | MIUI `com.android.settings/.Settings` 落到锁屏设置子页 |
 | C8 | M1.5 实测 | 充电动画全屏覆盖层劫持 `uiautomator dump` 与截图 |
+| A1 | `.ua/autoglm/run_agent.py` 实测 | 截图原样上传 → 端点 500 / 空流 |
+| A2 | 上游源码 + 实测 | `</answer>` 被算进动作 → 解析失败 → 假成功 |
+| A3 | 上游源码 + 实测 | `reasoning_content` 被丢弃 → 空响应 → 假成功 |
+| A4 | 实测（`gui-plus`） | 带标签的 assistant 历史 → 500，或模型原样复读 |
+| A5 | 实测 | 应用名映射缺中文键 → App not found |
+
+> **编号分层**：`C*` 是**设备与 ADB 层**的事实；`A*` 是**上游 Open-AutoGLM 与模型端点层**的事实。两层不得互相外推。
 
 > **编号校正**：`M15_EXECUTION_REPORT.md` 曾把「空格必须写 `%s`」单独记为 C5。它与 C2 是同一个根因（命令返回成功但结果不符预期）在同一场景下的具体形态，本文件将其统一收进 **C2**，不再保留 C5 编号，避免两套编号并存。
 
@@ -170,6 +177,109 @@ I-05-01 输入 `test@example.com` 后立即采集，得到：
 - 项目内 adb（37.0.3）与雷电 adb（34.0.4）共用 5037 端口，任一方启动会 kill 对方 server。
 - 累计发生：M0 3 次、M1 1 次、M1.5 2 次（合计 **6 次**）。
 - **规则**：每次真机任务前必须 `adb devices` 双通道自检；掉线只需 `adb connect <ip>:5555` 恢复，不要重启设备。
+
+---
+
+## A 系列：上游 Open-AutoGLM 与模型端点
+
+> 来源：`.ua/autoglm/run_agent.py`（439 行；不改上游源码，全部补丁只在本进程内生效）的实测记录。
+> `C*` 讲的是**这台设备**；`A*` 讲的是**上游代码与模型端点**。两者不得互相外推。
+> 交叉实证：`OPEN_AUTOGLM_REAL_DEVICE_EVALUATION.md`（真机评测）、`OPEN_AUTOGLM_MODEL_INTEGRATION.md`（模型适配）。
+
+### A0 先解开两处此前的记录冲突
+
+| 冲突 | 曾有 A 说 | 曾有 B 说 | 用证据得到的结论 |
+|---|---|---|---|
+| 6 次真机成功用的是哪个模型 | `qwen3.5-omni-plus` | `run_agent.py` 注释提到 DashScope `gui-plus` | **6 次全部是 `qwen3.5-omni-plus`**。脚本默认值 `MODEL="gui-plus"`，正式运行时由 `AUTOGLM_MODEL` 环境变量覆盖；`last_run.json` 的 `model` 字段即 `qwen3.5-omni-plus`。`gui-plus` 只出现在**候选模型筛选**与**补丁开发阶段**。 |
+| 通用模型 + 官方提示词会不会空输出 | 会，且等于静默假成功 | 7 步 29s / 5 步 16s 正常跑完 | **两者都成立，但属于「不同模型 × 不同补丁集」**。`qwen3-vl-plus` 对官方 `<think/><answer/>` 格式 prompt **一律空输出**（截到前 100 字仍空，而空 prompt 有输出）→ `agent.py:190-195` 兜底 `finish("")` → 假成功。`qwen3.5-omni-plus` 配 P1/P2/P5 则 6 次全通过。 |
+
+**外推边界**：`gui-plus` / `qwen3-vl-plus` 上的失败结论，不得用于推断 `qwen3.5-omni-plus` 的行为，反之亦然。
+
+> **设备身份提醒（重要）**：以上 Open-AutoGLM 验证全部在**华为 nova 5 Pro / SEA-AL10 / `6HJ4C19925002902` / Android 10 / 1080x2340** 上完成（`OPEN_AUTOGLM_REAL_DEVICE_EVALUATION.md:4`）。本知识库 `C1`/`C3`/`C7` 的真机证据来自**另一台 MIUI 机型、2560x1600**。两台的包名体系（`com.huawei.*` vs MIUI）、分辨率、坐标系都不同，**任何一条实测结论都不可跨设备直接复用**。
+
+### A1：截图原样上传 → 端点 500 或空流
+
+**实测事实**：上游 `screenshot.py` 把设备原始 PNG 原样 base64（1080x2340，约 3.8 MB）发给模型；DashScope compatible-mode 端点返回 **HTTP 500 或空流**。缩到宽 540 / JPEG q75 后恢复正常。
+
+**陷阱**：缩图会破坏坐标换算。上游用 `element/1000 * screen_width` 算真实坐标，若把 `Screenshot.width` 改成 540，坐标会整体缩小一倍，点哪都偏。`run_agent.py:107-112` 的写法是 `width=w, height=h`（**缩放前**的值）配缩放后的 base64。
+
+**规则**
+
+1. 「送给模型的像素尺寸」与「用于坐标换算的逻辑尺寸」必须分开传递，不得共用一个字段。
+2. 截图降采样后，逻辑尺寸必须保留原图值。
+3. 端点返回 500 或空流时，先怀疑请求体积，再怀疑模型能力。
+
+**证据**：`run_agent.py:5-7`、`:98-115`；`last_run.json` 的 `shot_max_w=540`。
+
+### A2：闭合标签被算进动作 → SyntaxError → 假成功
+
+**实测事实**：模型把推理放 `reasoning_content`，`content` 只有 `<answer>do(...)</answer>`。上游 `_parse_response` 规则 2 在 `do(action=` 处切开，把结尾的 `</answer>` 一并算进动作字符串 → `ast.parse` 抛 `SyntaxError` → 落到 `agent.py:190-195` 的兜底 `finish(message=response.action)` → **「我不理解」变成「我做完了」**。
+
+**规则**
+
+1. 解析动作前先剥掉 `<think/>` `<answer/>` 标签，再按动作标记切分。
+2. `finish` 的消息必须非空；**空消息的 `finish` 一律判失败**（`run_agent.py:394-398` 的 `aborted="empty_response_finish"`）。
+
+**性质**：**结构性缺陷，与模型无关**。任何在动作表达式外包一层标签的模型都会触发。
+
+**证据**：`run_agent.py:9-12`、`:122-131`、`:134-147`。
+
+### A3：`reasoning_content` 被丢弃 → 空响应 → 假成功
+
+**实测事实**：上游 `ModelClient` 只取 `delta.content`，`reasoning_content` 全部丢弃。对把答案放推理通道的模型，`content` 为空 → 空响应 → 兜底 `finish` → 假成功。
+
+**规则**
+
+1. 流式解析必须同时收集 `content` 与 `reasoning_content`，后者还要兼容 `delta.model_extra` 通道（`run_agent.py:175-179`）。
+2. **空 `content` 必须重试**，不能直接返回空响应；`run_agent.py` 的 `EMPTY_RETRY` 默认 2。
+3. 重试耗尽仍空 → 明确报「模型空响应」，不得转成任何形式的成功。
+
+**性质**：上游客户端结构性缺陷，但**只在「把答案放推理通道」的模型上显现**。
+
+**证据**：`run_agent.py:14-16`、`:150-219`。
+
+### A4：带标签的 assistant 历史 → 端点 500，或模型原样复读
+
+**实测事实（`gui-plus`）**：`agent.py:222` 把 assistant 历史拼成 `<think/>{thinking}<answer>{action}</answer>`。DashScope `gui-plus` **只要 `</think` 与 `<answer>do(..)` 同时出现就稳定 HTTP 500**（复现 2 次），单独出现任一都是 200。因此**从第 2 轮起必然失败**，流式下表现为「静默空响应」。
+
+反过来，只发动作表达式的 assistant 历史，模型会**原样复读**（实测连续 15 步一字不差）。
+
+**当时的解法**：不发任何 assistant 消息，把已执行动作以**文本**记入最后一条 user 消息（`run_agent.py:249-287`），既保记忆又不触发复读。
+
+**适用边界（重要）**：任务一 #4 用「最小补丁集（仅解析+别名）」在 omni 上 7 步 30.6 s 通过（`OPEN_AUTOGLM_REAL_DEVICE_EVALUATION.md:214`）→ **A4 是 `gui-plus` 特有，`qwen3.5-omni-plus` 不需要**。
+
+**unknown（不作规则使用）**
+
+- 「最小补丁集」的确切构成文档未定义。`run_agent.py` 中 P1（截图缩放）与 P3（追踪客户端）是模块级无条件生效，该次运行是否真的关掉了它们，**现有证据无法确认**。
+- 「标签即使只出现在 **user** 文本里也会让端点返回空」（`run_agent.py:290-295` 注释）只有单点观察，未做分组对照。
+
+**证据**：`run_agent.py:18-26`、`:249-308`；`OPEN_AUTOGLM_REAL_DEVICE_EVALUATION.md:209-216`。
+
+### A5：应用名映射缺中文键 → App not found
+
+**实测事实**：上游 `config/apps.py` 共 168 条映射，其中 118 条是英文键；系统应用只注册英文名（`"Settings"`），没有「设置」。中文 prompt 下模型输出 `app="设置"` → 直接 `App not found`。
+
+**规则**
+
+1. 中文 prompt 必须配中文别名表；别名**只应在内存里补**（`APP_PACKAGES.setdefault`），不改上游文件。
+2. 别名表必须与本机实际包名一致，**不能照抄**。`run_agent.py:224-244` 的 18 条别名几乎全是 `com.huawei.*`（华为机型）；本知识库的设备是 MIUI，同名应用包名不同，直接复用会启动失败或启错应用。
+3. 应用启动的**唯一可信输入是包名**（`worlds/mobile` 侧用 `PACKAGE_PATTERN` 校验）；中文名只能作为「模型输出 → 包名」的映射结果，不能直接当参数传。
+
+**性质**：结构性缺陷，与模型无关（只是中文 prompt 让它更容易暴露）。
+
+**证据**：`run_agent.py:27-30`、`:224-246`。
+
+### A 系列性质速查
+
+| 编号 | 性质 | 是否随模型变化 |
+|---|---|---|
+| A1 | 端点请求体积限制 | 是，端点侧策略 |
+| A2 | 上游解析缺陷 | 否，结构性 |
+| A3 | 上游客户端缺陷 | 是，仅对走 reasoning 通道的模型显现 |
+| A4 | 端点对请求格式的约束 | 是，`gui-plus` 特有 |
+| A5 | 上游映射表缺失 | 否，结构性 |
+
+**一句话**：A2、A5 换任何模型都要处理；A1、A3、A4 只在特定端点或特定模型上出现，**不得当作通用结论**。
 
 ---
 
