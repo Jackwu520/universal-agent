@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 import time
 from collections.abc import Sequence
@@ -99,6 +100,47 @@ _SCROLL_SETTLE_MAX_S = 3.0
 # 真机上撞到过：adb server 刚起时第一次 `devices` 报 authorizing，一秒后就是 device。
 _PROBE_ATTEMPTS = 3
 _TRANSIENT_STATES = frozenset({"authorizing", "offline", "connecting", "recovery"})
+
+
+logger = logging.getLogger(__name__)
+
+# argv 里单个参数的保留长度。`input text` 的文本、坐标、路径都可能很长，
+# 但日志要能一行读完；更长的部分对定位问题没有增量价值。
+_ARG_CLIP = 60
+
+
+def _clip_arg(value: object) -> str:
+    text = value if isinstance(value, str) else str(value)
+    return text if len(text) <= _ARG_CLIP else text[: _ARG_CLIP - 1] + "…"
+
+
+def _trace_call(
+    argv: list[str],
+    *,
+    returncode: int | None,
+    out: bytes,
+    err: bytes,
+    started: float,
+) -> None:
+    """adb 调用的原始痕迹：argv、返回码、耗时、输出长度与 stderr 摘要。
+
+    **绝不记录 stdout 内容**：`screencap` 的 stdout 是整张 PNG，
+    `uiautomator dump` 是几十 KB XML，两者都会把日志撑爆且没有检索价值。
+    只记字节数，需要内容时按长度去对应工具的结构化输出。
+    """
+    logger.debug(
+        "adb run",
+        extra={
+            "extra_fields": {
+                "kind": "adb_call",
+                "argv": [_clip_arg(a) for a in argv],
+                "returncode": returncode,
+                "stdout_bytes": len(out),
+                "stderr_tail": err.decode("utf-8", errors="replace")[-200:],
+                "duration_ms": int((time.perf_counter() - started) * 1000),
+            }
+        },
+    )
 
 
 class AdbMobileStore:
@@ -629,6 +671,7 @@ class AdbMobileStore:
     ) -> bytes:
         argv = [*self._adb, "-s", self.serial, *args]
         limit = limit_s or self._timeout
+        started = time.perf_counter()
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -656,14 +699,17 @@ class AdbMobileStore:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(reader, timeout=5)
             detail = " ".join(args[:2])
+            _trace_call(argv, returncode=None, out=b"", err=b"", started=started)
             raise MobileError(
                 ActionStatus.TIMEOUT,
                 f"adb {detail} 超过 {limit:.0f}s 未返回，设备可能卡顿或连接不稳定（结果未知）",
             ) from exc
 
         if proc.returncode != 0:
+            _trace_call(argv, returncode=proc.returncode, out=out, err=err, started=started)
             failure = _classify(args, err.decode("utf-8", errors="replace"))
             raise failure
+        _trace_call(argv, returncode=0, out=out, err=err, started=started)
         return out
 
     def close(self) -> None:

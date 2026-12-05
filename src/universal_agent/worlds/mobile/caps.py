@@ -33,6 +33,7 @@ from universal_agent.tools.types import (
     ToolDefinition,
     ToolOutcome,
 )
+from universal_agent.worlds.mobile.attribution import instrument
 from universal_agent.worlds.mobile.model import (
     ACTIVITY_PATTERN,
     PACKAGE_PATTERN,
@@ -640,7 +641,7 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         )
         return _swipe_outcome(target, args, verdict, delivery, after)
 
-    return [
+    tools = [
         ToolDefinition(
             name="mobile_device_info",
             description=(
@@ -763,6 +764,9 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         ),
     ]
 
+    # 统一套一层归因记录：只采集工具名/入参/耗时/结论，不改任何判定逻辑。
+    # 放在这里而不是散进 8 个 handler，是为了保证"新增工具不会漏记"。
+    return [instrument(td) for td in tools]
 
 
 __all__ = [
