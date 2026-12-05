@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import re
@@ -44,6 +45,7 @@ from universal_agent.worlds.mobile.model import (
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
+    ScreenState,
     SwipeDelivery,
     UiDump,
     input_text_problem,
@@ -56,27 +58,52 @@ _DUMP_PATH = "/data/local/tmp/ua_mobile_dump.xml"
 
 _SIZE_RE = re.compile(r"(?P<kind>Physical|Override) size:\s*(?P<w>\d+)x(?P<h>\d+)")
 _DENSITY_RE = re.compile(r"(?P<kind>Physical|Override) density:\s*(?P<dpi>\d+)")
+# `dumpsys window displays` 里默认显示屏的一行摘要：
+#   init=1600x2560 360dpi cur=2560x1600 app=2560x1564 rng=1600x1504-2560x2464
+#   mRotation=1 mDeferredRotationPauseCount=0
+# `init` 是自然朝向（与 `wm size` 同口径），`cur` 是**当前朝向**下的逻辑显示尺寸，
+# 也就是 `input tap` 与 `screencap` 用的坐标系。
+_DISPLAY_CUR_RE = re.compile(r"\bcur=(\d+)x(\d+)")
+_DISPLAY_ROTATION_RE = re.compile(r"\bmRotation=(\d+)")
+# 屏幕状态（`dumpsys power`）。三个字段会互相矛盾，判定顺序见 `_parse_screen_state`。
+_WAKEFULNESS_RE = re.compile(r"\bmWakefulness=(\w+)")
+_DISPLAY_POWER_RE = re.compile(r"Display Power: state=(\w+)")
+_USER_ACTIVITY_RE = re.compile(r"\bmUserActivitySummary=0x([0-9a-fA-F]+)")
+# 锁屏是否在显示（`dumpsys window policy`）。只认 KeyguardServiceDelegate 之后的那一个
+# `showing=`：整份输出里大小写相近的字段不少（mShowingDream、mKeyguardOccluded…）。
+_KEYGUARD_SHOWING_RE = re.compile(r"\bshowing=(true|false)")
+# `mUserActivitySummary` 的"变暗"位（PowerManager.USER_ACTIVITY_SCREEN_DIM）。
+_USER_ACTIVITY_DIM = 0x2
 _FOCUS_RE = re.compile(
     r"mCurrentFocus=Window\{[^}]*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
 )
 _FOCUSED_APP_RE = re.compile(
     r"mFocusedApp=.*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
 )
-# 第二信息源：`dumpsys activity activities` 里的 `mResumedActivity`。
+# 第二信息源：`dumpsys activity activities` 里"当前 resumed 的 Activity"。
 # 它与 `dumpsys window` 是**另一套子系统、另一组字段**，所以才有互补价值；
 # 在同一份 `dumpsys window` 输出上再写一个正则不算第二个信息源。
 #
-# 典型行（字段顺序与数量在不同版本上并不固定，所以只锚定 ActivityRecord{ 之后
-# 最后一个 `pkg/act`，中间的用户 id、hash 一律用非贪婪跳过）：
-#   mResumedActivity: ActivityRecord{422dee38 u0 com.example/.UI.play.PlayActivity t14}
+# 同一件事在 Android 10 与 11 上的字段名不同，两种都要认（都是真机输出）：
+#   Android 10：  mResumedActivity: ActivityRecord{422dee38 u0 com.example/.UI.play.PlayActivity t14}
+#   Android 11：    Resumed: ActivityRecord{74f29fc u0 com.miui.home/.launcher.Launcher t2}
+#                 ResumedActivity: ActivityRecord{74f29fc u0 com.miui.home/.launcher.Launcher t2}
+# 只认第一种时，Android 11 起这个"第二信息源"会静默失效——小米平板 5 上实测如此。
+# 锚定 ActivityRecord{ 之后最后一个 `pkg/act`，中间的用户 id、hash 一律用非贪婪跳过。
 _RESUMED_RE = re.compile(
-    r"mResumedActivity:\s*ActivityRecord\{[^}]*?\s"
+    r"(?:mResumedActivity|\bResumedActivity|\bResumed):\s*ActivityRecord\{[^}]*?\s"
     r"(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
 )
 
 _DEVICE_INFO_TTL_S = 60.0
+# uiautomator dump 的瞬时失败重试：最多 3 次、间隔 0.6 秒（理由见 `_dump_xml`）。
+_DUMP_ATTEMPTS = 3
+_DUMP_RETRY_S = 0.6
 # 系统按键 → keycode。**没有接受任意 keycode 的参数**：那等于把"输入什么"交给模型。
 _KEYCODES = {"back": "4", "home": "3"}
+# 唯一被认作"能打非 ASCII"的输入法：ADB Keyboard，一个靠广播提交文字的空壳 IME。
+# 认组件名而不是包名——同一个包可能被装成别的组件，判错了就会把中文发进一个收不到的广播。
+_ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
 # 启动 App 之后最多等多久前台切过去。冷启动（尤其首次启动）在低端机上能到 3~4 秒，
 # 5 秒留一点余量；等满还没切过去就返回，由验证层如实说"无法确认"，
 # 而不是在这里编一个"启动成功"。
@@ -144,11 +171,13 @@ def _trace_call(
 
 
 class AdbMobileStore:
-    """一台通过 adb 连接的 Android 设备。`serial` 必须显式给出。
+    """一台通过 adb 连接的 Android 设备。
 
-    **不做"自动选第一台"**。多设备场景下自动选择正是点错设备的原因：
-    `adb` 会给一个 `more than one device` 的错，而"聪明"的适配器会自己挑一台继续，
-    于是操作打到了别人的手机上。宁可报错让人配 serial。
+    `serial` 可以是具体设备号，也可以是 `auto`。
+    **`auto` 只在恰好一台可用设备时选中它，多台时拒绝**。
+    多设备场景下"自动选第一台"正是点错设备的原因：`adb` 会给
+    `more than one device` 的错，而"聪明"的适配器会自己挑一台继续，
+    于是操作打到了别人的手机上。宁可报错让人明确指定。
     """
 
     def __init__(
@@ -164,9 +193,17 @@ class AdbMobileStore:
         serial = (serial or "").strip()
         if not serial:
             raise ConfigError(
-                "mobile world 需要显式配置设备序列号：UA_MOBILE_SERIAL（如 R5CT30XXXXX 或 192.168.1.23:5555）。"
-                "不提供自动选择设备，避免多台设备时操作打到错误的手机上。"
+                "mobile world 需要配置设备序列号：UA_MOBILE_SERIAL"
+                "（如 R5CT30XXXXX、192.168.1.23:5555，或 auto）。"
+                "auto 只在恰好一台可用设备时自动选中；多台时仍要求明确指定，"
+                "避免操作打到错误的手机上。"
             )
+        # `auto` 不是设备 serial，是一条解析指令：首次 probe 时从 adb devices
+        # 里挑唯一一台状态为 device 的设备，之后固定下来。
+        # 多台时拒绝而不是"聪明地选第一台"——这正是原设计要防的点。
+        self._auto = serial == "auto"
+        self._auto_resolved = not self._auto
+        self._auto_lock = asyncio.Lock()
         self.serial = serial
         # 允许传 argv 前缀（测试用假 adb 需要 `[python, script.py]`）。
         # 生产配置只传一个路径字符串；两条路都走"真实进程 + argv 数组"，不 mock subprocess。
@@ -193,12 +230,15 @@ class AdbMobileStore:
                 return cached
 
         state = await self._probe()
-        model, version, sdk_raw, size_raw, density_raw = await asyncio.gather(
-            self._text(["shell", "getprop", "ro.product.model"]),
-            self._text(["shell", "getprop", "ro.build.version.release"]),
-            self._text(["shell", "getprop", "ro.build.version.sdk"]),
-            self._text(["shell", "wm", "size"]),
-            self._text(["shell", "wm", "density"]),
+        model, version, sdk_raw, size_raw, density_raw, (current, rotation) = (
+            await asyncio.gather(
+                self._text(["shell", "getprop", "ro.product.model"]),
+                self._text(["shell", "getprop", "ro.build.version.release"]),
+                self._text(["shell", "getprop", "ro.build.version.sdk"]),
+                self._text(["shell", "wm", "size"]),
+                self._text(["shell", "wm", "density"]),
+                self._display_geometry(),
+            )
         )
 
         # 退出码 0 但型号为空，说明连上的东西不像是正常设备（或 ROM 异常）。
@@ -209,7 +249,10 @@ class AdbMobileStore:
                 "adb 返回了空的产品型号（getprop 输出为空），设备可能处于异常状态，命令结果不可信",
             )
 
-        width, height = _parse_size(size_raw)
+        # `wm size` 报的是面板的自然（竖屏）尺寸，横屏时它和点击坐标系正好宽高互换。
+        # 所以这里报出去的 width/height 必须是**当前朝向**的，与 observe 同一个口径。
+        panel = _parse_size(size_raw)
+        width, height = current if current is not None else _oriented(panel, rotation)
         info = DeviceInfo(
             serial=self.serial,
             model=model,
@@ -217,6 +260,9 @@ class AdbMobileStore:
             sdk=_int_or_none(sdk_raw),
             width=width,
             height=height,
+            panel_width=panel[0],
+            panel_height=panel[1],
+            rotation=rotation,
             density=_parse_density(density_raw),
             connection=ConnectionKind.TCP if ":" in self.serial else ConnectionKind.USB,
             state=state,
@@ -233,31 +279,51 @@ class AdbMobileStore:
         dump: UiDump = parse_ui_dump(
             xml, max_nodes=self._dump_max_nodes, max_text=self._dump_max_text
         )
-        # `wm size` 拿不到时用 dump 根节点的 bounds 兜底：两者都是屏幕像素，
-        # 而"分辨率未知"会让模型无法判断坐标是否合理。
-        width = info.width if info.width is not None else dump.width
-        height = info.height if info.height is not None else dump.height
-        device = info.model_copy(update={"width": width, "height": height})
+        # 坐标空间是**当前朝向下的屏幕**，不是 `wm size` 的自然（竖屏）尺寸。
+        # 实测小米平板 5 横屏：`wm size` 报 1600x2560，而 `screencap` 与 `input tap`
+        # 都是 2560x1600——拿 `wm size` 当边界会把右侧 37% 的点击判成越界。
+        #
+        # 旋转角取**这一次 dump** 自带的，而不是 device_info 缓存里的：缓存最多过期 60 秒，
+        # 中间用户把平板转个方向，缓存的宽高就反了。dump 根节点没有旋转角时才退回缓存。
+        # dump 根节点的 bounds 只能当最后的兜底：它是**应用窗口**，可能比屏幕小一圈
+        # （华为 SEA-AL10 竖屏实测 dump 报 1080x2239，而 `screencap` 与 `wm size` 都是
+        # 1080x2340，差的是底部 101px 导航栏）。拿它当屏幕会让视觉定位的 y 系统性偏小
+        # ——屏幕最下方那排图标能偏出 100px，正好点不中。
+        rotation = dump.rotation if dump.rotation is not None else info.rotation
+        width, height = _oriented((info.panel_width, info.panel_height), rotation)
+        if width is None or height is None:
+            width, height = dump.width, dump.height
+        device = info.model_copy(update={"width": width, "height": height, "rotation": rotation})
+        screen, keyguard = await self._screen_state()
 
         return MobileSnapshot(
             device=device,
             foreground=foreground,
+            screen=screen,
+            keyguard=keyguard,
             nodes=dump.nodes,
             total_nodes=dump.total_nodes,
             truncated=dump.truncated,
             captured_at=time.time(),
         )
 
-    async def screenshot(self) -> ScreenshotRef:
+    async def capture_png(self) -> bytes:
+        """抓一张屏，返回**原始字节**（不落盘）。
+
+        与 `screenshot()` 分开是因为视觉定位器要的是字节本身：先落盘再读回来，
+        只是为了拿一份内存里已有的数据多绕一圈，还要多解一次"相对路径相对谁"。
+        """
         # 先确认设备在，再抓屏：设备掉线时 screencap 会卡到超时，
         # 报 TIMEOUT（"结果未知"）远不如报 UNREACHABLE（"去插线"）有用。
         await self._probe()
         async with self._lock:
-            data = await self._run(
+            return await self._run(
                 ["exec-out", "screencap", "-p"],
                 limit_s=self._dump_timeout,
             )
-        return self._attachments.save_png(data)
+
+    async def screenshot(self) -> ScreenshotRef:
+        return self._attachments.save_png(await self.capture_png())
 
     async def tap(self, x: int, y: int) -> None:
         """点一下 (x, y)。
@@ -280,25 +346,85 @@ class AdbMobileStore:
         await self._run(["shell", "input", "keyevent", code])
         await self._settle()
 
+    async def unicode_text_supported(self) -> bool:
+        """设备端当前输入法能不能收非 ASCII。
+
+        ADB Keyboard（`com.android.adbkeyboard/.AdbIME`）是个空壳输入法，靠广播把文字
+        提交给当前焦点控件，所以中文、emoji 都能打。装没装、是不是当前默认输入法，
+        都要**问设备**，不能靠配置猜——用户随时可能换回自己的输入法。
+        """
+        current = (
+            await self._text(["shell", "settings", "get", "secure", "default_input_method"])
+        ).strip()
+        return current == _ADB_KEYBOARD_IME
+
     async def input_text(self, text: str) -> None:
-        """往**当前焦点控件**输入一段 ASCII 文本。
+        """往**当前焦点控件**输入一段文本。
 
-        **不装输入法、不改默认 IME。** 走的是 `input text`，所以只支持 ASCII。
-        中文需要设备端有一个能接收广播的输入法（uiautomator2 那个 MIT 的 APK 提供
-        `ADB_KEYBOARD_INPUT_TEXT`），那是另一档决策，本轮明确不做。
+        两条路：当前输入法是 ADB Keyboard 时走广播（`ADB_INPUT_B64`，UTF-8 解码，
+        中文与任意 Unicode 都能打）；否则走 `input text`，只支持 ASCII。
 
-        第 2 段是这一层唯一被允许的"转换"：空格 → `%s`。这是 Android `input text`
-        自己的约定，设备端会把它还原成空格，所以不算改字。除此之外**一个字符都不改**。
+        装不装输入法、设不设为默认**由用户决定**，这里只负责"设备支持就用车道"。
+
+        ASCII 那条路上，第 2 段是这一层唯一被允许的"转换"：空格 → `%s`。这是 Android
+        `input text` 自己的约定，设备端会把它还原成空格，所以不算改字。除此之外**一个
+        字符都不改**。
 
         字符域由 `model.input_text_problem` 判定，不合规直接抛，**一个字节都不发**
         ——在设备上输入一半再报错，比什么都不输入更难收拾。
         """
-        problem = input_text_problem(text)
+        unicode_ok = await self.unicode_text_supported()
+        problem = input_text_problem(text, unicode_ok=unicode_ok)
         if problem is not None:
             raise MobileError(ActionStatus.FAILED, problem)
         await self._probe()
-        await self._run(["shell", "input", "text", text.replace(" ", "%s")])
+        if unicode_ok:
+            payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            await self._run(
+                ["shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", payload]
+            )
+        else:
+            await self._run(["shell", "input", "text", text.replace(" ", "%s")])
         await self._settle()
+
+    async def clear_text(self) -> None:
+        """清空**当前焦点控件**里的文字。
+
+        走 ADB Keyboard 的 `ADB_CLEAR_TEXT` 广播：它拿输入连接删掉光标前后的全部文字。
+        没有这个输入法就没有可靠的办法（`input keyevent` 得先知道要按多少下删除），
+        所以直接报错，**不假装清空**。
+
+        广播在"没有输入连接"时是静默无效的——那正是 capability 层要在动作前后各抓一次屏
+        来判定的原因，这里只负责把命令送到。
+        """
+        if not await self.unicode_text_supported():
+            raise MobileError(
+                ActionStatus.FAILED,
+                "清空输入框需要设备端输入法支持（ADB Keyboard）。"
+                f"当前默认输入法不是 {_ADB_KEYBOARD_IME}，无法可靠清空",
+            )
+        await self._probe()
+        await self._run(["shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT"])
+        await self._settle()
+
+    async def list_packages(self, query: str = "") -> list[str]:
+        """设备上已安装的包名（升序、去重），可按子串过滤。
+
+        `query` 只在**本机**做字符串过滤，不进 argv：包名列表是从设备读回来的数据，
+        拿用户给的词去拼命令等于把注入面从"参数"扩大到"参数 + 设备输出"。
+        """
+        out = await self._text(["shell", "cmd", "package", "list", "packages"])
+        packages = sorted(
+            {
+                line.split(":", 1)[1].strip()
+                for line in out.splitlines()
+                if line.startswith("package:") and ":" in line
+            }
+        )
+        needle = query.strip().lower()
+        if not needle:
+            return packages
+        return [name for name in packages if needle in name.lower()]
 
     async def swipe(
         self,
@@ -557,6 +683,52 @@ class AdbMobileStore:
         except MobileError:
             return None
 
+    async def _resolve_auto(self) -> None:
+        """把 `serial="auto"` 解析成实际设备。**只解析一次**，之后固定。
+
+    放在这里而不是 `__init__`：设备发现必须走真实的 adb 进程，是异步的；
+    而且不能拖慢启动（runtime 装配时不探设备是有意的）。
+    并发安全：多个工具同时首次调用时，只有一个解析，其余等待后直接用结果。
+    """
+        if not self._auto:
+            return
+        async with self._auto_lock:
+            if self._auto_resolved:
+                return
+            # `devices` 子命令会忽略 -s，所以这里即便拼着 `-s auto` 也能列出全部设备。
+            rows = await self._device_rows()
+            ready = sorted(
+                serial for serial, state in rows.items()
+                if state == DeviceState.DEVICE.value
+            )
+            if not ready:
+                known = "、".join(
+                    f"{serial}({state})" for serial, state in sorted(rows.items())
+                ) or "无"
+                raise MobileError(
+                    ActionStatus.UNREACHABLE,
+                    f"auto 模式没有找到可用的 Android 设备（当前 adb devices：{known}）。"
+                    "请连接设备，并确认开发者选项里的 USB 调试已开启",
+                )
+            if len(ready) > 1:
+                raise MobileError(
+                    ActionStatus.FAILED,
+                    f"auto 模式检测到多台可用设备（{'、'.join(ready)}），"
+                    "无法替你挑一台；请设置 UA_MOBILE_SERIAL 明确指定",
+                )
+            self.serial = ready[0]
+            self._auto_resolved = True
+            logger.info(
+                "mobile serial auto-resolved",
+                extra={
+                    "extra_fields": {
+                        "kind": "serial_resolved",
+                        "serial": self.serial,
+                        "candidates": len(ready),
+                    }
+                },
+            )
+
     async def _probe(self) -> DeviceState:
         """确认这一台设备**就在列表里且状态是 device**。
 
@@ -569,6 +741,7 @@ class AdbMobileStore:
         用户可能一秒前刚点过允许。所以对这几个**会自己变好**的状态重试几次，
         仍然不行才如实报错。
         """
+        await self._resolve_auto()
         rows = await self._device_rows()
         row = rows.get(self.serial)
         for _ in range(_PROBE_ATTEMPTS - 1):
@@ -609,9 +782,33 @@ class AdbMobileStore:
         return raw.decode("utf-8", errors="replace").strip()
 
     async def _dump_xml(self) -> str:
-        await self._run(
-            ["shell", "uiautomator", "dump", _DUMP_PATH], limit_s=self._dump_timeout
-        )
+        """导出一次界面。**瞬时失败要重试**——这不是防御性编程，是真机上撞到的：
+
+        在小米笔记的 WebView 编辑器里，同一屏连着两次 `uiautomator dump` 以退出码 1
+        失败（stderr 只有一条与主题资源有关的堆栈噪声），几分钟后同样的屏连续成功。
+        不重试的后果实测到了：中文已经输进输入框，而紧接着的 `after` 观察撞上这个失败，
+        整次调用被报成"输入失败"——模型会重发，于是重复输入。
+
+        只重试**瞬时**失败：超时（命令已经等满 20 秒）、设备不可达（要去插线/重连）
+        都不重试，重试它们只是让错误更晚出现。
+        """
+        for attempt in range(1, _DUMP_ATTEMPTS + 1):
+            try:
+                await self._run(
+                    ["shell", "uiautomator", "dump", _DUMP_PATH], limit_s=self._dump_timeout
+                )
+                break
+            except MobileError as exc:
+                if exc.status is not ActionStatus.FAILED or attempt == _DUMP_ATTEMPTS:
+                    if attempt > 1 and exc.status is ActionStatus.FAILED:
+                        raise MobileError(
+                            ActionStatus.FAILED,
+                            f"uiautomator 连续 {attempt} 次没能导出界面。"
+                            "常见于界面持续动画、视频或 WebView 正在加载（小米机型上实测偶发）；"
+                            "隔一两秒再 mobile_observe，不要据此判断界面上有什么，也不要连着重发动作",
+                        ) from exc
+                    raise
+                await asyncio.sleep(_DUMP_RETRY_S)
         # 用 `exec-out cat` 而不是 `shell cat`：后者会把 CRLF 塞进输出，
         # 并且对非 ASCII 文本按设备端编码转换，XML 里的中文会变成乱码。
         raw = await self._run(["exec-out", "cat", _DUMP_PATH], limit_s=self._timeout)
@@ -662,6 +859,41 @@ class AdbMobileStore:
         if match is None:
             return None
         return ForegroundApp(package=match.group("pkg"), activity=match.group("act"))
+
+    async def _display_geometry(self) -> tuple[tuple[int, int] | None, int | None]:
+        """问 WindowManager 当前朝向下的屏幕尺寸与旋转角；问不到返回 `(None, None)`。
+
+        `dumpsys window displays` 的 `cur=` 就是 `input tap` 用的坐标系，比
+        "拿 `wm size` 自己按旋转角换算"少一个假设（换算只在 `cur=` 缺失时才用）。
+
+        这一条失败**不拖垮 device_info**：读不到还能退回 `wm size` 的自然尺寸——
+        也就是修复之前的行为——只是此时报不出朝向，文案会如实说不知道。
+        """
+        try:
+            raw = await self._run(
+                ["shell", "dumpsys", "window", "displays"], limit_s=self._dump_timeout
+            )
+        except MobileError:
+            return (None, None)
+        return _parse_display(raw.decode("utf-8", errors="replace"))
+
+    async def _screen_state(self) -> tuple[ScreenState, bool | None]:
+        """屏幕亮不亮、是不是锁屏。两者都来自系统状态，与控件树互不相干。
+
+        为什么每次观察都要读：控件树自己解释不了"为什么是空的"，而空树恰恰是熄屏/
+        变暗时 uiautomator 的正常输出（见 `model.ScreenState` 的实测记录）。
+        两次读取各自失败都只让**它自己**变成"没问到"，不影响另一个，也不让观察失败——
+        设备在不在这个问题 observe 开头的 probe 已经答过了。
+        """
+        power, policy = await asyncio.gather(
+            self._run(["shell", "dumpsys", "power"], limit_s=self._dump_timeout),
+            self._run(["shell", "dumpsys", "window", "policy"], limit_s=self._dump_timeout),
+            return_exceptions=True,
+        )
+        return (
+            _parse_screen_state(_decode_or_empty(power)),
+            _parse_keyguard(_decode_or_empty(policy)),
+        )
 
     async def _run(
         self,
@@ -748,6 +980,15 @@ def _classify(args: list[str], stderr: str) -> MobileError:
     return MobileError(ActionStatus.FAILED, f"adb {command} 失败：{_tail(stderr)}")
 
 
+def _decode_or_empty(raw: bytes | BaseException) -> str:
+    """gather(return_exceptions=True) 的产物：成功就解码，失败就当空输出。
+
+    调用方拿到空串会判成"没问到"，这正是命令失败时该有的结论——不是"亮屏"，
+    也不是让整次观察失败（设备在不在，observe 开头的 probe 已经答过了）。
+    """
+    return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else ""
+
+
 def _tail(text: str, limit: int = 200) -> str:
     cleaned = " ".join(text.split())
     return cleaned[-limit:] if len(cleaned) > limit else cleaned
@@ -804,6 +1045,78 @@ def _parse_density(raw: str) -> int | None:
     for match in _DENSITY_RE.finditer(raw):
         found[match.group("kind")] = int(match.group("dpi"))
     return found.get("Override") or found.get("Physical")
+
+
+def _oriented(
+    panel: tuple[int | None, int | None], rotation: int | None
+) -> tuple[int | None, int | None]:
+    """面板自然尺寸 → `rotation` 朝向下的 (宽, 高)。横屏（1 / 3）时宽高互换。"""
+    width, height = panel
+    if width is None or height is None:
+        return (None, None)
+    if rotation in (1, 3):
+        return (height, width)
+    return (width, height)
+
+
+def _parse_display(raw: str) -> tuple[tuple[int, int] | None, int | None]:
+    """`dumpsys window displays` → 默认显示屏的 (当前朝向尺寸, 旋转角)。"""
+    current = _DISPLAY_CUR_RE.search(raw)
+    rotation = _DISPLAY_ROTATION_RE.search(raw)
+    return (
+        (int(current.group(1)), int(current.group(2))) if current else None,
+        int(rotation.group(1)) if rotation else None,
+    )
+
+
+def _parse_screen_state(power_dump: str) -> ScreenState:
+    """`dumpsys power` → 屏幕状态。
+
+    三个字段按"最确定"的顺序判，因为它们**会互相矛盾**（小米平板 5 / MIUI 实测）：
+    锁屏唤醒后不碰它，约 7 秒屏幕开始变暗——此时 `mWakefulness` 仍是 Awake、
+    `Display Power` 仍是 ON，只有 `mUserActivitySummary` 变成 0x2；再过约 3 秒才
+    Asleep / OFF。而变暗的那 3 秒里，uiautomator dump 已经只剩 SystemUI 的两个遮罩
+    节点、screencap 已经是全黑图。所以：
+
+    1. 休眠 / 息屏显示 / 屏保是终态，先判；
+    2. 显示屏自己报 OFF / DOZE 时，就算 wakefulness 还没跟上，也按熄灭算；
+    3. 亮着但已进入"变暗"，要单独报出来——它马上就要灭了；
+    4. 其余 Awake / ON 算亮屏；字段都不认识就如实 unknown，**不默认亮屏**。
+    """
+    if not power_dump:
+        return "unknown"
+    wakefulness = _WAKEFULNESS_RE.search(power_dump)
+    display_power = _DISPLAY_POWER_RE.search(power_dump)
+    activity = _USER_ACTIVITY_RE.search(power_dump)
+
+    terminal = wakefulness.group(1) if wakefulness else ""
+    if terminal == "Asleep":
+        return "off"
+    if terminal == "Dozing":
+        return "dozing"
+    if terminal == "Dreaming":
+        return "dreaming"
+
+    power_state = display_power.group(1) if display_power else ""
+    if power_state == "OFF":
+        return "off"
+    if power_state in ("DOZE", "DOZE_SUSPEND"):
+        return "dozing"
+
+    if activity is not None and int(activity.group(1), 16) & _USER_ACTIVITY_DIM:
+        return "dim"
+    if terminal == "Awake" or power_state == "ON":
+        return "on"
+    return "unknown"
+
+
+def _parse_keyguard(policy_dump: str) -> bool | None:
+    """`dumpsys window policy` → 锁屏是否正在显示。没有这个字段就返回 None，不猜。"""
+    marker = policy_dump.find("KeyguardServiceDelegate")
+    match = _KEYGUARD_SHOWING_RE.search(policy_dump[marker:] if marker >= 0 else policy_dump)
+    if match is None:
+        return None
+    return match.group(1) == "true"
 
 
 def _int_or_none(raw: str) -> int | None:

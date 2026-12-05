@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import sys
 from pathlib import Path
@@ -52,7 +54,72 @@ rest = argv[2:] if serial else argv
 # 而"存在即已发生"是幂等的，多个进程同时判定为 false 也不影响结论。
 handshake_flag = log.parent / "first_call_done"
 
-XML = """<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node index="0" text="" class="android.widget.FrameLayout" package="com.android.settings" bounds="[0,0][720,1600]"><node index="0" text="设置" class="android.widget.TextView" bounds="[60,120][400,190]" /><node index="1" text="WLAN" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" clickable="true" bounds="[760,520][1020,610]" /><node index="2" text="" class="android.widget.FrameLayout" bounds="[0,0][10,10]" /></node></hierarchy>"""
+XML = """<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="__ROTATION__"><node index="0" text="" class="android.widget.FrameLayout" package="com.android.settings" bounds="[0,0][__W__][__H__]"><node index="0" text="设置" class="android.widget.TextView" bounds="[60,120][400,190]" /><node index="1" text="WLAN" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" clickable="true" bounds="[760,520][1020,610]" /><node index="2" text="" class="android.widget.FrameLayout" bounds="[0,0][10,10]" /></node></hierarchy>"""
+
+# —— 以下三段都是真机输出（小米平板 5 / MIUI V130 / Android 11）的节选 ——
+# `dumpsys window displays`：横屏平板。`cur` 才是 input tap 用的坐标系。
+DISPLAYS_LANDSCAPE = (
+    "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n"
+    "  Display: mDisplayId=0 stacks=5\n"
+    "    init=1600x2560 360dpi cur=2560x1600 app=2560x1564 rng=1600x1504-2560x2464\n"
+    "    mRotation=1 mDeferredRotationPauseCount=0\n"
+)
+DISPLAYS_PORTRAIT = (
+    "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n"
+    "  Display: mDisplayId=0 stacks=5\n"
+    "    init=720x1600 420dpi cur=720x1600 app=720x1536 rng=540x960-720x1440\n"
+    "    mRotation=0 mDeferredRotationPauseCount=0\n"
+)
+# 锁屏唤醒后不碰它，第 7~10 秒：wakefulness 还是 Awake，但已经进入变暗。
+POWER_ON = (
+    "  mWakefulness=Awake\n  mWakefulnessChanging=false\n  mStayOn=false\n"
+    "  mWakeLockSummary=0x0\n  mUserActivitySummary=0x1\n"
+    "Display Power: state=ON\n"
+)
+POWER_DIM = POWER_ON.replace("mUserActivitySummary=0x1", "mUserActivitySummary=0x2")
+POWER_OFF = (
+    "  mWakefulness=Asleep\n  mWakefulnessChanging=false\n  mStayOn=false\n"
+    "  mWakeLockSummary=0x0\n  mUserActivitySummary=0x0\n"
+    "Display Power: state=OFF\n"
+)
+POWER_DOZING = POWER_OFF.replace("mWakefulness=Asleep", "mWakefulness=Dozing").replace(
+    "state=OFF", "state=DOZE"
+)
+POWER_DREAMING = (
+    "  mWakefulness=Dreaming\n  mWakefulnessChanging=false\n  mStayOn=false\n"
+    "  mWakeLockSummary=0x16\n  mUserActivitySummary=0x4\n"
+    "Display Power: state=ON\n"
+)
+POWER_STATES = {
+    "screen_dim": POWER_DIM,
+    "screen_off": POWER_OFF,
+    "screen_doze": POWER_DOZING,
+    "screen_dream": POWER_DREAMING,
+    # 定制 ROM 的字段不认识：必须判成"没问到"，不能默认亮屏。
+    "screen_garbage": "  mPowerState=SOMETHING_ELSE\n",
+}
+POLICY_UNLOCKED = (
+    "WINDOW MANAGER POLICY STATE (dumpsys window policy)\n"
+    "    mSafeMode=false mSystemReady=true mSystemBooted=true\n"
+    "    mShowingDream=false\n"
+    "    KeyguardServiceDelegate\n"
+    "      showing=false\n"
+    "      showingAndNotOccluded=true\n"
+    "      inputRestricted=false\n"
+    "      secure=true\n"
+    "      KeyguardStateMonitor\n"
+    "        mIsShowing=false\n"
+)
+POLICY_KEYGUARD = POLICY_UNLOCKED.replace("showing=false", "showing=true").replace(
+    "mIsShowing=false", "mIsShowing=true"
+)
+# Android 11 起没有 mResumedActivity: 这一行了（Android 10 才有）。
+RESUMED_ANDROID11 = (
+    "    mLastPausedActivity: ActivityRecord{c00645e u0 com.android.settings/.Settings$WifiSettingsActivity t134}\n"
+    "  Resumed activities in task display areas (from top to bottom):\n"
+    "    Resumed: ActivityRecord{74f29fc u0 com.miui.home/.launcher.Launcher t2}\n"
+    "  ResumedActivity: ActivityRecord{74f29fc u0 com.miui.home/.launcher.Launcher t2}\n"
+)
 
 
 def out(text):
@@ -85,25 +152,30 @@ if scenario == "slow":
     raise SystemExit(0)
 
 if rest[:1] == ["devices"]:
+    # `auto` 是解析指令，不是设备号。真机的 adb devices 会列出真实 serial，
+    # 假 adb 这里用一个固定值代替，才能验证"选中了谁"。
+    shown = "AUTO999" if serial == "auto" else serial
     if scenario == "absent":
         out("List of devices attached\n\n")
     elif scenario == "other":
         out("List of devices attached\nOTHER999\tdevice usb:2-1\n")
+    elif scenario == "multi":
+        out("List of devices attached\nAUTO999\tdevice usb:1-1\nOTHER999\tdevice usb:2-1\n")
     elif scenario == "unauthorized":
-        out("List of devices attached\n" + serial + "\tunauthorized\n")
+        out("List of devices attached\n" + shown + "\tunauthorized\n")
     elif scenario == "authorizing":
-        out("List of devices attached\n" + serial + "\tauthorizing\n")
+        out("List of devices attached\n" + shown + "\tauthorizing\n")
     elif scenario == "handshake":
         # 真机上观测到的竞态：adb server 刚起，第一次 devices 是 authorizing，
         # 一秒后同一个 serial 就变成 device。
         first = not handshake_flag.exists()
         handshake_flag.write_text("1", encoding="utf-8")
         state = "authorizing" if first else "device"
-        out("List of devices attached\n" + serial + "\t" + state + "\n")
+        out("List of devices attached\n" + shown + "\t" + state + "\n")
     elif scenario == "offline":
-        out("List of devices attached\n" + serial + "\toffline\n")
+        out("List of devices attached\n" + shown + "\toffline\n")
     else:
-        out("List of devices attached\n" + serial + "\tdevice usb:1-1 product:test model:Pixel_7\n")
+        out("List of devices attached\n" + shown + "\tdevice usb:1-1 product:test model:Pixel_7\n")
     raise SystemExit(0)
 
 if scenario == "fail":
@@ -132,6 +204,20 @@ if rest[:4] == ["shell", "cmd", "package", "resolve-activity"]:
             "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\n"
             "com.huawei.android.launcher/.unihome.UniHomeLauncher\n"
         )
+    raise SystemExit(0)
+
+if rest[:4] == ["shell", "cmd", "package", "list"]:
+    # `cmd package list packages`：每行一个 `package:<name>`。
+    out(
+        "package:com.android.settings\n"
+        "package:com.huawei.browser\n"
+        "package:com.tencent.mm\n"
+    )
+    raise SystemExit(0)
+
+if rest[:3] == ["shell", "am", "broadcast"]:
+    # 广播成功时设备只回这两行，没有别的输出。
+    out("Broadcasting: Intent { act=" + rest[4] + " }\nBroadcast completed: result=0\n")
     raise SystemExit(0)
 
 if rest[:2] == ["shell", "am"]:
@@ -173,11 +259,57 @@ if rest[:2] == ["shell", "getprop"]:
     out(values.get(rest[2], "") + "\n")
     raise SystemExit(0)
 
+if rest[:5] == ["shell", "settings", "get", "secure", "default_input_method"]:
+    # 设备端当前输入法。只有 adbkeyboard 这个场景才代表"能打非 ASCII"。
+    if scenario == "adbkeyboard":
+        out("com.android.adbkeyboard/.AdbIME\n")
+    else:
+        out("com.baidu.input_huawei/.ImeService\n")
+    raise SystemExit(0)
+
 if rest[:2] == ["shell", "wm"]:
     if rest[2] == "size":
-        out("Physical size: 1080x2400\nOverride size: 720x1600\n")
+        if scenario == "landscape":
+            # 小米平板 5：wm size 只报自然（竖屏）尺寸，没有 Override。
+            out("Physical size: 1600x2560\n")
+        else:
+            out("Physical size: 1080x2400\nOverride size: 720x1600\n")
+    elif scenario == "landscape":
+        out("Physical density: 360\n")
     else:
         out("Physical density: 420\n")
+    raise SystemExit(0)
+
+if rest[:4] == ["shell", "dumpsys", "window", "displays"]:
+    if scenario == "displays_fail":
+        sys.stderr.write("error: closed\n")
+        raise SystemExit(1)
+    if scenario == "no_display_info":
+        out("WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n  (no display)\n")
+    elif scenario == "landscape":
+        out(DISPLAYS_LANDSCAPE)
+    else:
+        out(DISPLAYS_PORTRAIT)
+    raise SystemExit(0)
+
+if rest[:3] == ["shell", "dumpsys", "power"]:
+    if scenario == "power_fail":
+        sys.stderr.write("error: closed\n")
+        raise SystemExit(1)
+    out(POWER_STATES.get(scenario, POWER_ON))
+    raise SystemExit(0)
+
+if rest[:4] == ["shell", "dumpsys", "window", "policy"]:
+    if scenario == "policy_fail":
+        sys.stderr.write("error: closed\n")
+        raise SystemExit(1)
+    if scenario == "no_keyguard_field":
+        # 没有 KeyguardServiceDelegate、也没有 showing= 的 ROM。
+        out("WINDOW MANAGER POLICY STATE (dumpsys window policy)\n    mSafeMode=false\n")
+    elif scenario == "keyguard":
+        out(POLICY_KEYGUARD)
+    else:
+        out(POLICY_UNLOCKED)
     raise SystemExit(0)
 
 if rest[:2] == ["shell", "dumpsys"]:
@@ -188,7 +320,7 @@ if rest[:2] == ["shell", "dumpsys"]:
             # 第一信息源自己挂了：必须退到第二源，而不是让整次观察失败。
             sys.stderr.write("error: closed\n")
             raise SystemExit(1)
-        if scenario in ("activity_only", "no_foreground"):
+        if scenario in ("activity_only", "no_foreground", "resumed_android11"):
             # 定制 ROM：只打印锁屏/ dream 状态，没有 mCurrentFocus 与 mFocusedApp。
             out("  mDreamingLockscreen=true\n  mShowingDream=false\n")
             raise SystemExit(0)
@@ -202,17 +334,32 @@ if rest[:2] == ["shell", "dumpsys"]:
         if scenario == "no_foreground":
             out("  mFocusedActivity: null\n")
             raise SystemExit(0)
+        if scenario == "resumed_android11":
+            out(RESUMED_ANDROID11)
+            raise SystemExit(0)
         out("  mResumedActivity: ActivityRecord{422dee38 u0 com.android.settings/.Settings t14}\n")
         raise SystemExit(0)
     out("")
     raise SystemExit(0)
 
 if rest[:2] == ["shell", "uiautomator"]:
+    if scenario in ("dump_flaky", "dump_always_fails"):
+        flag = log.parent / "dump_failed_once"
+        if scenario == "dump_always_fails" or not flag.exists():
+            flag.write_text("1", encoding="utf-8")
+            # 真机上的表现：退出码 1，stdout 为空，stderr 只有与主题资源有关的噪声。
+            sys.stderr.write("ERROR: could not get idle state.\n")
+            raise SystemExit(1)
     out("UI hierchary dumped to: /data/local/tmp/ua_mobile_dump.xml\n")
     raise SystemExit(0)
 
 if rest[:2] == ["exec-out", "cat"]:
-    out(XML)
+    if scenario == "landscape":
+        # 设备在这 60 秒缓存期内被转成了横屏：这一次 dump 自带的旋转角是 1。
+        xml = XML.replace("__ROTATION__", "1").replace("__W__", "2560").replace("__H__", "1564")
+    else:
+        xml = XML.replace("__ROTATION__", "0").replace("__W__", "720").replace("__H__", "1600")
+    out(xml)
     raise SystemExit(0)
 
 if rest[:2] == ["exec-out", "screencap"]:
@@ -241,6 +388,8 @@ def _fake_adb(tmp_path: Path, scenario: str) -> list[str]:
 
 
 def _store(tmp_path: Path, scenario: str, *, serial: str = "R5CT30TEST", timeout_s: float = 5.0) -> AdbMobileStore:
+    # 同一个用例里要跑多个场景时，调用方会传 `tmp_path / 场景名`：这里负责把目录建出来。
+    tmp_path.mkdir(parents=True, exist_ok=True)
     return AdbMobileStore(
         serial,
         adb_path=_fake_adb(tmp_path, scenario),
@@ -553,9 +702,31 @@ async def test_foreground_falls_back_to_mresumed_activity(tmp_path: Path) -> Non
     assert snapshot.foreground is not None
     assert snapshot.foreground.package == "com.android.settings"
     assert snapshot.foreground.activity == ".Settings"
-    # 两个源都真的被问过，顺序是 window 先、activity 后。
-    asked = [item[4] for item in _argv_log(tmp_path) if item[3:4] == ["dumpsys"]]
+    # 两个源都真的被问过，顺序是 window 先、activity 后
+    # （observe 里另外读屏幕状态与显示几何的 dumpsys 不在此列）。
+    asked = [
+        item[4]
+        for item in _argv_log(tmp_path)
+        if (
+            item[3:5] == ["dumpsys", "window"]
+            and item[5:6] not in (["policy"], ["displays"])
+        )
+        or item[3:5] == ["dumpsys", "activity"]
+    ]
     assert asked == ["window", "activity"]
+
+
+async def test_foreground_falls_back_on_android11_resumed_format(tmp_path: Path) -> None:
+    """Android 11 没有 `mResumedActivity:` 这一行了，第二信息源必须认新的写法。
+
+    小米平板 5 真机输出：只认 Android 10 的 `mResumedActivity:` 时，这台设备上
+    第二信息源是静默失效的——第一源拿不到焦点就只剩"前台未知"。
+    """
+    store = _store(tmp_path, "resumed_android11")
+    snapshot = await store.observe()
+
+    assert snapshot.foreground is not None
+    assert snapshot.foreground.component == "com.miui.home/.launcher.Launcher"
 
 
 async def test_foreground_is_unknown_when_both_sources_fail(tmp_path: Path) -> None:
@@ -661,6 +832,65 @@ async def test_input_text_maps_disconnect_to_unreachable(tmp_path: Path) -> None
     assert exc.value.status is ActionStatus.UNREACHABLE
 
 
+async def test_input_text_uses_adb_keyboard_broadcast_when_the_ime_supports_unicode(
+    tmp_path: Path,
+) -> None:
+    """装了 ADB Keyboard 就走广播：中文原样提交，不经过 `input text` 的 ASCII 限制。"""
+    store = _store(tmp_path, "adbkeyboard")
+    await store.input_text("美国总统")
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "am"])
+    assert argv[2:] == [
+        "shell",
+        "am",
+        "broadcast",
+        "-a",
+        "ADB_INPUT_B64",
+        "--es",
+        "msg",
+        base64.b64encode("美国总统".encode()).decode("ascii"),
+    ]
+    # 两条路只走一条：走了广播就不该再发 `input text`。
+    assert not [
+        item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]
+    ]
+
+
+async def test_clear_text_broadcasts_the_ime_action(tmp_path: Path) -> None:
+    store = _store(tmp_path, "adbkeyboard")
+    await store.clear_text()
+
+    argv = next(item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "am"])
+    assert argv[2:] == ["shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT"]
+
+
+async def test_clear_text_refuses_without_a_capable_ime(tmp_path: Path) -> None:
+    """没有 ADB Keyboard 就没有可靠办法清空：必须报错，而不是假装清了。"""
+    store = _store(tmp_path, "ok")
+    with pytest.raises(MobileError) as exc:
+        await store.clear_text()
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "ADB Keyboard" in exc.value.message
+    assert not [item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "am"]]
+
+
+async def test_list_packages_parses_and_filters_locally(tmp_path: Path) -> None:
+    store = _store(tmp_path, "ok")
+
+    assert await store.list_packages() == [
+        "com.android.settings",
+        "com.huawei.browser",
+        "com.tencent.mm",
+    ]
+    assert await store.list_packages("BROWSER") == ["com.huawei.browser"]
+    assert await store.list_packages("nope") == []
+
+    # query 只在本机过滤：它不能出现在 argv 里，否则设备输出就成了注入面。
+    for item in _argv_log(tmp_path):
+        assert "BROWSER" not in item and "nope" not in item
+
+
 # —— 启动 App ——
 
 
@@ -759,3 +989,194 @@ async def test_launch_app_waits_repeatedly_but_never_raises_on_no_effect(
     # 期间反复问过前台，而不是问一次就下结论。
     assert len(dumps) >= 3
 
+
+# —— 分辨率口径：当前朝向，而不是 `wm size` 的自然尺寸 ——
+#
+# 这一组守的是一个真机上量到的矛盾（小米平板 5 横屏）：`wm size` 报 1600x2560，
+# 而 `input tap` / `screencap` 都是 2560x1600。以前 device_info 报前者、observe 报后者，
+# 模型先读 device_info 就会认定屏幕宽 1600，再看到右半屏的坐标就不敢点了。
+
+
+async def test_device_info_reports_the_current_orientation_not_the_panel(tmp_path: Path) -> None:
+    store = _store(tmp_path, "landscape")
+    info = await store.device_info()
+
+    assert (info.width, info.height) == (2560, 1600)
+    assert (info.panel_width, info.panel_height) == (1600, 2560)
+    assert info.rotation == 1
+    assert info.orientation == "横屏"
+    assert info.resolution == "2560x1600"
+
+
+async def test_device_info_and_observe_agree_on_the_resolution(tmp_path: Path) -> None:
+    """两个工具必须报同一个数：模型先读 device_info，再按 observe 的坐标去点。"""
+    store = _store(tmp_path, "landscape")
+    info = await store.device_info()
+    snapshot = await store.observe()
+
+    assert snapshot.device.resolution == info.resolution == "2560x1600"
+    assert snapshot.device.rotation == 1
+    assert snapshot.device.orientation == "横屏"
+
+
+async def test_observe_follows_a_rotation_change_within_the_cache_ttl(tmp_path: Path) -> None:
+    """device_info 缓存 60 秒；期间平板转了方向，observe 要按**这一次 dump** 的旋转角重算。"""
+    store = _store(tmp_path, "ok")
+    assert (await store.device_info()).resolution == "720x1600"
+
+    store._adb = _fake_adb(tmp_path, "landscape")  # 设备被转成了横屏
+    snapshot = await store.observe()
+
+    assert (snapshot.device.width, snapshot.device.height) == (1600, 720)
+    assert snapshot.device.rotation == 1
+    # 面板自然尺寸不随转屏变。
+    assert (snapshot.device.panel_width, snapshot.device.panel_height) == (720, 1600)
+
+
+@pytest.mark.parametrize("scenario", ["no_display_info", "displays_fail"])
+async def test_device_info_falls_back_to_the_panel_size_without_display_info(
+    tmp_path: Path, scenario: str
+) -> None:
+    """`cur=` / `mRotation=` 都没有，或这条命令自己失败：退回 `wm size` 的自然尺寸
+    （也就是修复之前的行为），朝向如实说不知道，不让 device_info 整个失败。"""
+    store = _store(tmp_path / scenario, scenario)
+    info = await store.device_info()
+
+    assert (info.width, info.height) == (720, 1600)
+    assert info.rotation is None
+    assert info.orientation is None
+
+
+# —— 屏幕状态与锁屏 ——
+#
+# 输出都是小米平板 5 的真机节选。核心事实：锁屏唤醒后不碰它，第 7~10 秒
+# `mWakefulness` 还是 Awake、`Display Power` 还是 ON，但屏幕已经在变暗，
+# 这时 uiautomator 只剩 SystemUI 的两个遮罩节点。只看 wakefulness 会把它当成亮屏。
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("ok", "on"),
+        ("screen_dim", "dim"),
+        ("screen_off", "off"),
+        ("screen_doze", "dozing"),
+        ("screen_dream", "dreaming"),
+        ("screen_garbage", "unknown"),
+    ],
+)
+async def test_observe_reports_the_screen_state_from_the_power_manager(
+    tmp_path: Path, scenario: str, expected: str
+) -> None:
+    store = _store(tmp_path / scenario, scenario)
+    snapshot = await store.observe()
+
+    assert snapshot.screen == expected
+
+
+async def test_observe_reports_keyguard_from_the_window_policy(tmp_path: Path) -> None:
+    store = _store(tmp_path, "keyguard")
+    snapshot = await store.observe()
+
+    assert snapshot.keyguard is True
+    assert snapshot.screen == "on"
+    assert snapshot.unseen == "锁屏显示中"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "screen", "keyguard"),
+    [
+        ("power_fail", "unknown", False),  # 电源状态读不到 → 没问到，不冒充亮屏
+        ("policy_fail", "on", None),  # 锁屏读不到 → 不知道，不拒绝动作
+        ("no_keyguard_field", "on", None),  # ROM 不打印这个字段
+    ],
+)
+async def test_a_failed_screen_read_never_fails_the_observation(
+    tmp_path: Path, scenario: str, screen: str, keyguard: bool | None
+) -> None:
+    store = _store(tmp_path / scenario, scenario)
+    snapshot = await store.observe()
+
+    assert snapshot.screen == screen
+    assert snapshot.keyguard is keyguard
+    # "没问到"不等于"看不见"：没有证据说看不见，就不能拒绝动作。
+    assert snapshot.unseen is None
+
+
+# —— uiautomator 的瞬时失败 ——
+#
+# 真机上撞到（小米笔记的 WebView 编辑器）：同一屏连着两次 dump 以退出码 1 失败，
+# 几分钟后同样的屏连续成功。不重试的后果实测到了——中文已经输进输入框，
+# 而紧接着的 after 观察撞上这个失败，整次调用被报成"输入失败"，模型会重发。
+
+
+async def test_a_transient_dump_failure_is_retried(tmp_path: Path) -> None:
+    store = _store(tmp_path, "dump_flaky")
+    snapshot = await store.observe()
+
+    assert snapshot.total_nodes == 4
+    dumps = [item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "uiautomator"]]
+    assert len(dumps) == 2
+
+
+async def test_persistent_dump_failures_are_bounded_and_actionable(tmp_path: Path) -> None:
+    store = _store(tmp_path, "dump_always_fails")
+    with pytest.raises(MobileError) as exc:
+        await store.observe()
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "连续 3 次" in exc.value.message
+    assert "mobile_observe" in exc.value.message
+    dumps = [item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "uiautomator"]]
+    assert len(dumps) == 3
+
+
+# ------------------------------------------------------------------ auto serial
+
+
+async def test_auto_serial_picks_the_only_device(tmp_path: Path) -> None:
+    store = _store(tmp_path, "device", serial="auto")
+    await store._probe()
+
+    assert store.serial == "AUTO999"
+    assert store._auto_resolved is True
+    calls = _argv_log(tmp_path)
+    # 发现阶段带的是 `-s auto`（adb 的 devices 子命令忽略它）；
+    # 之后所有调用必须换成真实 serial，不能再带着 auto 到处跑。
+    assert any(item[:2] == ["-s", "auto"] for item in calls)
+    assert calls[-1] == ["-s", "AUTO999", "devices", "-l"]
+
+
+async def test_auto_serial_is_resolved_once_under_concurrency(tmp_path: Path) -> None:
+    store = _store(tmp_path, "device", serial="auto")
+    await asyncio.gather(store._probe(), store._probe(), store._probe())
+
+    discovery = [item for item in _argv_log(tmp_path) if item[:2] == ["-s", "auto"]]
+    assert len(discovery) == 1
+    assert store.serial == "AUTO999"
+
+
+async def test_auto_serial_refuses_multiple_devices(tmp_path: Path) -> None:
+    """多台时宁可拒绝，也不替用户挑一台——这是 auto 的硬边界。"""
+    store = _store(tmp_path / "multi", "multi", serial="auto")
+    with pytest.raises(MobileError) as exc:
+        await store._probe()
+
+    assert exc.value.status is ActionStatus.FAILED
+    assert "多台" in exc.value.message
+    assert "OTHER999" in exc.value.message
+    assert store.serial == "auto"  # 解析失败不能悄悄固定成某个设备
+
+
+async def test_auto_serial_reports_no_device(tmp_path: Path) -> None:
+    store = _store(tmp_path / "absent", "absent", serial="auto")
+    with pytest.raises(MobileError) as exc:
+        await store._probe()
+
+    assert exc.value.status is ActionStatus.UNREACHABLE
+    assert "auto 模式" in exc.value.message
+
+
+async def test_empty_serial_still_fails_fast(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        _store(tmp_path, "device", serial="")
