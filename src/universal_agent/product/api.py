@@ -244,11 +244,14 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         if lock.locked():
             raise HTTPException(status_code=409, detail="session is already running a turn")
 
-        log = await _open(rt, session_id)
         bus = TypedEventBus()
 
         async def run_turn() -> Any:
             async with lock:
+                # 必须在锁内加载事件流。若在锁外加载，两个并发请求会各自
+                # 拿到同一份旧快照；前一个 turn 写完后，后一个仍从旧 seq
+                # 继续追加，事件流出现重复 seq，整个会话再也无法读取。
+                log = await _open(rt, session_id)
                 agent = rt.agent(
                     log, approver=state.broker, bus=bus, permission=payload.permission
                 )

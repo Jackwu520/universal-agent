@@ -208,3 +208,61 @@ def test_unknown_permission_is_rejected(tmp_path: Path) -> None:
             f"/sessions/{session_id}/stream", json={"text": "hi", "permission": "yolo"}
         )
         assert response.status_code == 422
+
+
+def test_concurrent_streams_keep_event_sequence_contiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两个请求同时进来，不能各自拿同一份旧事件快照写。
+
+    修复前 `_open()` 在锁外：两个 turn 都从 seq N 开始写，事件流出现重复
+    seq，之后连会话都读不出来（`event sequence gap`）。用户看到的现象就是
+    "执行了怎么又重复执行"。
+    """
+    import asyncio
+
+    import httpx
+
+    import universal_agent.product.api as api
+
+    runtime = asyncio_run(
+        runtime_for(tmp_path, [text_stream("one"), text_stream("two")])
+    )
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    real_open = api._open
+
+    async def slow_open(rt: object, sid: str) -> object:
+        # 放大"检查锁"到"拿到锁"之间的窗口，让竞态稳定可复现。
+        await asyncio.sleep(0.2)
+        return await real_open(rt, sid)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(api, "_open", slow_open)
+
+    async def run() -> tuple[str, list[int]]:
+        # 用真正的异步客户端：同步 TestClient 会把两个请求串行化，测不出竞态。
+        # ASGITransport 不触发 lifespan，这里手动进去，否则 runtime 没初始化。
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test", timeout=20
+            ) as client:
+                created = await client.post("/sessions", json={"title": "并发"})
+                assert created.status_code == 200, created.text
+                sid = created.json()["session_id"]
+                responses = await asyncio.gather(
+                    client.post(f"/sessions/{sid}/stream", json={"text": "hi"}),
+                    client.post(f"/sessions/{sid}/stream", json={"text": "hi"}),
+                )
+                return sid, [response.status_code for response in responses]
+
+    sid, codes = asyncio_run(run())
+
+    # 要么第二个被 409 拒绝，要么排队后加载最新快照；两种都不能重复 seq。
+    assert all(code in (200, 409) for code in codes)
+    log = tmp_path / ".ua" / "sessions" / sid / "session.jsonl"
+    seqs = [
+        json.loads(line)["seq"]
+        for line in log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert seqs == list(range(len(seqs))), f"事件 seq 重复或缺口: {seqs}"
