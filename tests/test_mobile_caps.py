@@ -23,6 +23,7 @@ from universal_agent.worlds.mobile.attachments import AttachmentStore
 from universal_agent.worlds.mobile.caps import (
     KeyArgs,
     LaunchArgs,
+    ListAppsArgs,
     NoArgs,
     SwipeArgs,
     TapArgs,
@@ -61,10 +62,17 @@ def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
         "mobile_tap",
         "mobile_press_key",
         "mobile_input_text",
+        "mobile_clear_text",
+        "mobile_list_apps",
         "mobile_launch_app",
         "mobile_swipe",
     }
-    read_only = {"mobile_device_info", "mobile_observe", "mobile_screenshot"}
+    read_only = {
+        "mobile_device_info",
+        "mobile_observe",
+        "mobile_screenshot",
+        "mobile_list_apps",
+    }
     for name, tool in tools.items():
         assert tool.world == "mobile"
         # 写操作必须标 WRITE：只读模式靠这个等级拦人，不能靠工具名硬编码。
@@ -162,7 +170,8 @@ async def test_screenshot_saves_file_and_returns_reference_only(tmp_path: Path) 
     assert saved.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     # 关键：不能让模型以为自己看到了画面。
     assert "没有" in outcome.content and "发送给模型" in outcome.content
-    assert fake.calls == ["screenshot"]
+    # `screenshot` 现在复用 `capture_png`（视觉定位与落盘截图共用一条抓屏路径）。
+    assert fake.calls == ["screenshot", "capture_png"]
 
 
 async def test_screenshot_is_content_addressed(tmp_path: Path) -> None:
@@ -206,6 +215,7 @@ _VALID_ARGS: dict[str, object] = {
     "mobile_tap": TapArgs(x=180, y=520),
     "mobile_press_key": KeyArgs(key="home"),
     "mobile_input_text": TextArgs(text="hello"),
+    "mobile_list_apps": ListAppsArgs(),
     "mobile_launch_app": LaunchArgs(package="com.android.settings"),
     "mobile_swipe": SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900),
 }
@@ -224,6 +234,83 @@ async def test_tap_on_settings_icon_opens_settings() -> None:
     assert value.snapshot.foreground is not None
     assert value.snapshot.foreground.package == "com.android.settings"
     assert "设置" in outcome.content
+
+
+async def test_tap_by_node_matches_tap_by_center_coordinate() -> None:
+    """按 [n] 编号点击，必须与直接点 bounds 中心得到同一个结论。
+
+    编号 1 是「设置」，bounds=(60,400,300,640)，中心正好是 (180,520)。
+    """
+    tools, _ = _tools()
+    by_node = await _invoke(tools["mobile_tap"], TapArgs(node=1))
+    by_coord = await _invoke(tools["mobile_tap"], TapArgs(x=180, y=520))
+
+    assert by_node.is_error is by_coord.is_error
+    assert by_node.action is not None and by_coord.action is not None
+    assert by_node.action.status == by_coord.action.status
+    assert by_node.action.status is ActionStatus.SUCCEEDED
+    # 回报里要说清点的是哪个节点，方便人回看日志。
+    assert "节点 [1]" in by_node.content
+    assert "设置" in by_node.content
+    value = ActionSnapshot.model_validate(by_node.value)
+    assert value.verification == "confirmed"
+    assert value.snapshot.foreground is not None
+    assert value.snapshot.foreground.package == "com.android.settings"
+
+
+async def test_tap_by_node_uses_node_center_not_raw_coordinate() -> None:
+    """给了 node 就忽略 x/y 之外的一切换算，中心点由 World 算。"""
+    tools, fake = _tools()
+    before = await fake.observe()
+    node = before.nodes[1]
+    assert node.bounds is not None
+    x1, y1, x2, y2 = node.bounds
+    expected = ((x1 + x2) // 2, (y1 + y2) // 2)
+
+    await _invoke(tools["mobile_tap"], TapArgs(node=1))
+    last_tap = [call for call in fake.calls if call.startswith("tap:")]
+    assert last_tap, f"没有记录 tap 调用：{fake.calls}"
+    assert last_tap[-1] == f"tap:{expected[0]},{expected[1]}"
+
+
+async def test_tap_by_node_out_of_range_is_actionable() -> None:
+    """编号来自上一次 observe；界面变了要重新看，不能静默点别处。"""
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(node=99))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "节点 [99] 不存在" in outcome.content
+    assert "重新观察" in outcome.content
+
+
+async def test_tap_by_node_without_bounds_is_refused() -> None:
+    """没有 bounds 的节点算不出落点，宁可拒绝也不猜。"""
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=fake.foreground,
+        nodes=[
+            UiNode(index=0, text="无边界", clickable=True, bounds=None),
+        ],
+    )
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(node=0))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "没有 bounds" in outcome.content
+
+
+async def test_tap_requires_node_or_both_coordinates() -> None:
+    """参数层就挡住半截坐标，别让模型传 x 不传 y。"""
+    with pytest.raises(ValidationError):
+        TapArgs(x=10)
+    with pytest.raises(ValidationError):
+        TapArgs()
+    # 两种合法形态都要能构造。
+    assert TapArgs(node=0).node == 0
+    assert TapArgs(x=10, y=20).x == 10
 
 
 async def test_tap_on_control_without_effect_is_mismatch() -> None:
@@ -549,3 +636,164 @@ def test_swipe_arguments_reject_bad_values() -> None:
         SwipeArgs.model_validate(
             {"start_x": 540.5, "start_y": 1800, "end_x": 540, "end_y": 900}
         )
+
+
+# —— 看不见就不点：熄屏 / 变暗 / 停在锁屏 ——
+#
+# 这一组的来源是真机实测（小米平板 5 / MIUI）：锁屏唤醒后不碰它，约第 7 秒屏幕开始
+# 变暗，uiautomator 立刻只剩 SystemUI 的两个遮罩节点——退出码还是 0。以前的文案把这种
+# 空树猜成"可能是纯图形界面、视频、或锁屏"，而那一刻屏幕其实是锁屏/正在熄灭。
+
+
+def _dark(fake: FakeMobileStore, *, keyguard: bool = False) -> None:
+    """把假手机按真机熄屏时的样子摆好：节点只剩遮罩壳，屏幕报熄灭。"""
+    fake.set_screen(foreground=None, nodes=[], total_nodes=3)
+    fake.set_screen_state(screen="off", keyguard=keyguard)
+
+
+async def test_observe_on_a_dark_screen_names_the_screen_not_the_content() -> None:
+    tools, fake = _tools()
+    _dark(fake, keyguard=True)
+    outcome = await _call(tools["mobile_observe"])
+
+    assert "锁屏显示中，屏幕已熄灭" in outcome.content
+    assert "不代表屏幕上没有内容" in outcome.content
+    # 旧文案里的三个猜测不能再出现：它们都不是量出来的。
+    assert "纯图形界面" not in outcome.content
+    assert "视频" not in outcome.content
+
+
+async def test_observe_on_a_lit_empty_screen_does_not_pretend_the_screen_is_off() -> None:
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=ForegroundApp(package="com.netflix.mediaclient", activity=".Main"), nodes=[]
+    )
+    outcome = await _call(tools["mobile_observe"])
+
+    assert "屏幕亮着" in outcome.content
+    assert "自绘界面" in outcome.content
+    assert "mobile_locate" in outcome.content
+    assert "熄" not in outcome.content
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("mobile_tap", TapArgs(x=180, y=520)),
+        ("mobile_swipe", SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900)),
+        ("mobile_input_text", TextArgs(text="hello")),
+        ("mobile_clear_text", NoArgs()),
+    ],
+)
+async def test_actions_that_need_the_screen_refuse_while_it_is_dark(
+    name: str, args: object
+) -> None:
+    """熄屏时点击/滑动/输入要么点错位置、要么无从验证——一律不发，设备不被触碰。
+
+    输入这一类还多一层：锁屏的密码框也是输入框，而空树让敏感特征无从匹配。
+    """
+    tools, fake = _tools()
+    _dark(fake)
+
+    outcome = await _invoke(tools[name], args)
+
+    assert outcome.is_error is True
+    assert outcome.action is not None and outcome.action.status is ActionStatus.FAILED
+    assert "没有执行" in outcome.content
+    assert "屏幕已熄灭" in outcome.content
+    assert "不要重发" in outcome.content
+    # 除了观察（以及输入前那一次"设备支不支持中文"的询问），没有任何写动作。
+    assert all(call in {"observe", "unicode_text_supported"} for call in fake.calls)
+
+
+async def test_tap_refuses_on_a_locked_screen_even_though_it_is_lit() -> None:
+    """亮着但停在锁屏：控件树里是锁屏而不是应用，同样看不见要点的东西。"""
+    tools, fake = _tools()
+    fake.set_screen_state(screen="on", keyguard=True)
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=180, y=520))
+
+    assert outcome.is_error is True
+    assert "锁屏显示中" in outcome.content
+    assert fake.calls == ["observe"]
+
+
+async def test_home_key_still_runs_on_a_dark_screen_and_reports_what_the_user_sees() -> None:
+    """按键是发给系统的，不依赖看见界面；动作照做，但结论里要带上屏幕状态。"""
+    tools, fake = _tools()
+    fake.use_screen("home")
+    fake.set_screen(foreground=fake.foreground, nodes=[], total_nodes=3)
+    fake.set_screen_state(screen="off", keyguard=True)
+
+    outcome = await _invoke(tools["mobile_press_key"], KeyArgs(key="home"))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is False
+    # 前台来自 dumpsys，熄屏不影响它的可信度。
+    assert value.verification == "already_satisfied"
+    assert "锁屏显示中，屏幕已熄灭" in outcome.content
+
+
+class _ScreenGoesDarkAfterAction(FakeMobileStore):
+    """动作做完了屏幕才熄灭：熄屏前最后一下操作的真实后果。"""
+
+    async def _go_dark(self) -> None:
+        self.set_screen(foreground=None, nodes=[], total_nodes=3)
+        self.set_screen_state(screen="off")
+
+    async def tap(self, x: int, y: int) -> None:
+        await super().tap(x, y)
+        await self._go_dark()
+
+    async def clear_text(self) -> None:
+        await super().clear_text()
+        await self._go_dark()
+
+    async def input_text(self, text: str) -> None:
+        await super().input_text(text)
+        await self._go_dark()
+
+
+async def test_tap_is_not_confirmed_by_the_screen_turning_off() -> None:
+    """满树变空壳不是"页面内容发生变化"，是屏幕灭了。"""
+    store = _ScreenGoesDarkAfterAction()
+    tools = {tool.name: tool for tool in build_mobile_tools(store)}
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(x=180, y=520))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is True
+    assert value.verification == "insufficient"
+    assert value.evidence == "screen_not_visible"
+    assert "屏幕已熄灭" in outcome.content
+    assert "无法确认" in outcome.content
+
+
+async def test_clear_text_is_not_confirmed_by_the_screen_turning_off() -> None:
+    """不做这道门，会得到一个假成功：熄屏时输入框读出来是空的，判据以为"已清空"。"""
+    store = _ScreenGoesDarkAfterAction(unicode_text=True)
+    store.use_screen("settings")
+    tools = {tool.name: tool for tool in build_mobile_tools(store)}
+
+    outcome = await _invoke(tools["mobile_clear_text"], NoArgs())
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is True
+    assert value.verification == "insufficient"
+    assert "已清空" not in outcome.content
+    assert "屏幕已熄灭" in outcome.content
+
+
+async def test_input_text_is_not_judged_by_occurrences_once_the_screen_is_dark() -> None:
+    store = _ScreenGoesDarkAfterAction(unicode_text=True)
+    store.use_screen("settings")
+    tools = {tool.name: tool for tool in build_mobile_tools(store)}
+
+    outcome = await _invoke(tools["mobile_input_text"], TextArgs(text="hello"))
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is True
+    assert value.verification == "insufficient"
+    # 不是"焦点不在输入框"，也不是"没输入"——是看不见。
+    assert "焦点" not in outcome.content
+    assert "屏幕已熄灭" in outcome.content

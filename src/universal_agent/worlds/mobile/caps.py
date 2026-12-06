@@ -20,9 +20,9 @@
 from __future__ import annotations
 
 from math import hypot
-from typing import Protocol
+from typing import Any, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.policy.permission import DangerLevel
@@ -33,20 +33,25 @@ from universal_agent.tools.types import (
     ToolDefinition,
     ToolOutcome,
 )
+from universal_agent.worlds.mobile.attachments import AttachmentStore, png_size, trim_to_png
 from universal_agent.worlds.mobile.attribution import instrument
 from universal_agent.worlds.mobile.model import (
     ACTIVITY_PATTERN,
     PACKAGE_PATTERN,
     TEXT_INPUT_MAX_CHARS,
     ActionSnapshot,
+    ContentMovement,
     DeviceInfo,
     KeyName,
+    LocateConfidence,
+    LocateResult,
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
     SwipeDelivery,
     SwipeSnapshot,
     UiNode,
+    Verification,
     input_text_problem,
     launch_problem,
 )
@@ -61,17 +66,31 @@ from universal_agent.worlds.mobile.verify import (
     hit_test,
     shift_phrase,
     verify_back,
+    verify_cleared,
     verify_home,
     verify_launch,
     verify_swipe,
     verify_tap,
     verify_text,
 )
+from universal_agent.worlds.mobile.vision import (
+    VisionLocator,
+    find_in_tree,
+    is_abstention,
+    label_at_point,
+    labels_agree,
+    parse_coordinates,
+    to_screen_px,
+    visible_label,
+    weak_label_match,
+)
 
 # 一次观察喂给模型的字符上限。节点数上限在适配器里（默认 60），
 # 但"60 个节点每个 120 字"仍可能上万字，所以这里再加一道按字符的闸。
 _MAX_CONTENT_CHARS = 3_600
 _MAX_NODES_IN_TEXT = 40
+# 一台手机装 300 个包很常见，全量塞进上下文只是烧 token；超出的部分让模型用 query 缩小。
+_MAX_LISTED_PACKAGES = 120
 
 
 class MobileStore(Protocol):
@@ -86,6 +105,10 @@ class MobileStore(Protocol):
 
     `swipe` 是唯一的例外，它多返回一个 `SwipeDelivery`：手势有惯性，调用方必须知道
     内容停没停，否则拿半路快照算位移会算错。它仍然不判断成败。
+
+    `capture_png()` 与 `screenshot()` 拍的是同一张图，区别只在**给什么**：前者给字节
+    （视觉定位器要把图发给模型），后者落盘并给引用。合成一个方法就得让定位器先落盘
+    再读回来，只为拿一份内存里已有的数据。
     """
 
     serial: str
@@ -96,11 +119,19 @@ class MobileStore(Protocol):
 
     async def screenshot(self) -> ScreenshotRef: ...
 
+    async def capture_png(self) -> bytes: ...
+
     async def tap(self, x: int, y: int) -> None: ...
 
     async def press_key(self, key: KeyName) -> None: ...
 
     async def input_text(self, text: str) -> None: ...
+
+    async def clear_text(self) -> None: ...
+
+    async def unicode_text_supported(self) -> bool: ...
+
+    async def list_packages(self, query: str = "") -> list[str]: ...
 
     async def launch_app(self, package: str, activity: str | None = None) -> None: ...
 
@@ -116,14 +147,31 @@ class NoArgs(BaseModel):
 
 
 class TapArgs(BaseModel):
-    """点击坐标。
+    """点击目标：优先用 `node` 编号，也可以直接给坐标。
+
+    `node` 来自 `mobile_observe` 文本里的 `[n]`。用它而不是让模型自己算坐标，
+    是为了消掉两处漂移：控件树坐标与输入坐标空间不同源，以及模型读 bounds
+    时把中心点算错。给 node 时坐标由 World 从快照里取，模型不参与换算。
 
     上界 20000 只是挡住离谱输入（负值、天文学数字），**真正的边界校验在设备层**：
     必须与 `mobile_observe` 拿到的分辨率比对，否则 4K 屏和 720p 屏要用两套常量。
     """
 
-    x: int = Field(ge=0, le=20_000, description="屏幕像素 x（先 mobile_observe 拿分辨率和 bounds）")
-    y: int = Field(ge=0, le=20_000, description="屏幕像素 y")
+    node: int | None = Field(
+        default=None,
+        ge=0,
+        description="mobile_observe 里的 [n] 编号；给了就按节点 bounds 中心点点击",
+    )
+    x: int | None = Field(default=None, ge=0, le=20_000, description="屏幕像素 x")
+    y: int | None = Field(default=None, ge=0, le=20_000, description="屏幕像素 y")
+
+    @model_validator(mode="after")
+    def _require_target(self) -> TapArgs:
+        if self.node is not None:
+            return self
+        if self.x is None or self.y is None:
+            raise ValueError("必须给 node，或者同时给 x 和 y")
+        return self
 
 
 class KeyArgs(BaseModel):
@@ -135,9 +183,9 @@ class KeyArgs(BaseModel):
 class TextArgs(BaseModel):
     """往当前焦点控件输入文本。
 
-    **只支持 ASCII。** 中文需要设备端有一个能接收广播的输入法，本轮没有接入
-    （不装 APK、不改默认 IME）。所以这里的 `description` 必须把边界说清楚——
-    模型看到"只支持 ASCII"才不会去试中文，比它试完再收到一条拒绝更省事。
+    ASCII 一定能打；中文等非 ASCII 取决于设备端输入法——装了 ADB Keyboard 并设为默认
+    时可用，否则会被**明确拒绝**。所以这里的 `description` 必须把边界说清楚：
+    模型看到边界才不会去试中文，比它试完再收到一条拒绝更省事。
 
     字符域的真正判定在 `model.input_text_problem`（handler 里先调它，store 里再调
     一次）。这里只挡形状：空串与超长，这两个不必等一次 observe 才发现。
@@ -147,10 +195,25 @@ class TextArgs(BaseModel):
         min_length=1,
         max_length=TEXT_INPUT_MAX_CHARS,
         description=(
-            "要输入的文字。只支持 ASCII 字母、数字、空格与 `.,:@_-+=/`；"
-            "中文等非 ASCII 字符会被**明确拒绝**，不会被静默丢弃或改写。"
+            "要输入的文字。ASCII 字母、数字、空格与 `.,:@_-+=/` 一定能打；"
+            "中文等非 ASCII 字符在设备装了 ADB Keyboard 并设为默认输入法时也能打，"
+            "否则会被**明确拒绝**（不会静默丢弃或改写）。"
             "输入前先用 mobile_tap 点一下目标输入框，让它获得焦点"
         ),
+    )
+
+
+class ListAppsArgs(BaseModel):
+    """列出设备上已安装的包名。
+
+    包名里**没有中文名**：adb 给不出应用标签。所以过滤只能按包名里的词
+    （`browser` / `settings` / `wechat`），不能按「浏览器」这种应用名。
+    """
+
+    query: str = Field(
+        default="",
+        max_length=60,
+        description="按包名里的子串过滤（不区分大小写），如 browser、settings；留空返回全部",
     )
 
 
@@ -175,6 +238,20 @@ class LaunchArgs(BaseModel):
             "可选的 Activity 名（如 .Settings）。一般留空：留空时由系统解析该包的 "
             "launcher activity，解析不到再退 monkey"
         ),
+    )
+
+
+class LocateArgs(BaseModel):
+    """按文字描述找一个控件的坐标（**只定位，不点击**）。
+
+    描述要写**屏幕上能看到的文字**（"蓝牙"、"齿轮"、"45秒"），不是控件类型：
+    定位器最后要拿落点控件上的文字与它比对，写"那个开关"这种描述就没法核对。
+    """
+
+    description: str = Field(
+        min_length=1,
+        max_length=120,
+        description="目标控件上人眼看到的文字，如「蓝牙」「设置」「齿轮」；越具体越好",
     )
 
 
@@ -343,8 +420,24 @@ def _describe_device(info: DeviceInfo) -> str:
         lines.append(f"android={info.android_version}（SDK {info.sdk}）" if info.sdk else f"android={info.android_version}")
     else:
         lines.append("android=未知")
+    # 与 mobile_observe 报同一个口径（当前朝向）。朝向和面板自然尺寸写出来，是为了让模型
+    # 知道这个宽高**转屏后会互换**，而不是把 1600x2560 当成这台设备永远不变的边界。
+    notes = []
+    if info.density:
+        notes.append(f"{info.density}dpi")
+    if info.orientation:
+        notes.append(info.orientation)
+    panel = (info.panel_width, info.panel_height)
+    if None not in panel and panel != (info.width, info.height):
+        notes.append(f"面板自然尺寸 {info.panel_width}x{info.panel_height}")
     resolution = info.resolution
-    lines.append(f"resolution={resolution or '未知'}" + (f"（{info.density}dpi）" if info.density else ""))
+    lines.append(
+        f"resolution={resolution or '未知'}" + (f"（{'，'.join(notes)}）" if notes else "")
+    )
+    lines.append(
+        "坐标系：resolution 是**当前朝向**下的屏幕尺寸，mobile_observe / mobile_tap / "
+        "mobile_swipe 都用它；转屏后宽高互换"
+    )
     lines.append(f"connection={info.connection.value}")
     lines.append(f"state={info.state.value}")
     return "\n".join(lines)
@@ -372,10 +465,14 @@ def _describe_node(node: UiNode) -> str:
 def _describe_snapshot(snapshot: MobileSnapshot) -> str:
     info = snapshot.device
     resolution = info.resolution or "未知"
+    orientation = f"，{info.orientation}" if info.orientation else ""
     header = [
         f"设备：{info.model or '未知型号'}（Android {info.android_version or '未知'}，"
-        f"{resolution}，{info.connection.value}，{info.state.value}）",
+        f"{resolution}{orientation}，{info.connection.value}，{info.state.value}）",
     ]
+    # 屏幕熄灭 / 变暗 / 停在锁屏时单独说一行：它决定了下面这份节点列表能不能当界面看。
+    if snapshot.unseen is not None:
+        header.append(f"{snapshot.unseen}。")
     if snapshot.foreground is not None:
         header.append(f"前台：{snapshot.foreground.component}")
     else:
@@ -410,8 +507,27 @@ def _describe_snapshot(snapshot: MobileSnapshot) -> str:
             reason.append(f"另有 {hidden} 个节点因长度限制未列出")
         lines.append(f"（已截断：{'；'.join(reason)}）")
     if kept == 0:
-        lines.append("（这一屏没有可读文本或可交互节点：可能是纯图形界面、视频、或锁屏）")
+        lines.append(_empty_tree_note(snapshot))
     return "\n".join(lines)
+
+
+def _empty_tree_note(snapshot: MobileSnapshot) -> str:
+    """空树的解释：只说量到的事实。
+
+    空树本身没有含义——小米平板 5 实测，熄屏前后的那几秒里 uiautomator 稳定只给出
+    SystemUI 的两个遮罩节点，退出码还是 0；而同一块桌面在亮屏解锁时连续 8 次 dump
+    逐字节相同。所以先看屏幕状态：看不见界面时，空树说明的是屏幕，不是界面内容。
+    """
+    if snapshot.unseen is not None:
+        return (
+            "（控件树此时读不到应用界面，**这不代表屏幕上没有内容**。"
+            "需要用户点亮屏幕并解锁后再重新 mobile_observe；不要据此判断界面上有什么）"
+        )
+    return (
+        "（屏幕亮着，但这一屏没有可读文本或可交互节点：可能是自绘界面（游戏、视频、相机取景），"
+        "也可能是界面正在切换、这次没读到。隔一两秒再 mobile_observe 一次，"
+        "仍然为空就用 mobile_locate 看图定位）"
+    )
 
 
 
@@ -436,7 +552,54 @@ def _check_bounds(info: DeviceInfo, x: int, y: int) -> None:
 
 def _describe_frame(snapshot: MobileSnapshot) -> str:
     where = snapshot.foreground.component if snapshot.foreground is not None else "未知"
-    return f"当前界面：前台 {where}，可见节点 {len(snapshot.nodes)} 个"
+    frame = f"当前界面：前台 {where}，可见节点 {len(snapshot.nodes)} 个"
+    if snapshot.unseen is not None:
+        frame += f"；{snapshot.unseen}"
+    return frame
+
+
+def _unseen_refusal(target: str, action: str, before: MobileSnapshot) -> ToolOutcome:
+    """屏幕看不见界面时拒绝动作：**设备没有被触碰**。
+
+    与敏感页面的拒绝是同一个道理——看不见就既不知道会碰到哪里，事后也验证不了。
+    实测里最要紧的一种：锁屏的密码框也是输入框，而熄屏时控件树是空的，
+    敏感特征无从匹配；不在这一步拦住，下一段文字就会被打进一个看不见的框里。
+    """
+    detail = (
+        f"没有执行{action}：{before.unseen}，控件树里读到的不是应用界面——"
+        "既看不见该操作哪里，操作之后也无法验证结果。"
+        "需要用户点亮屏幕并解锁，再重新 mobile_observe；"
+        "**不要重发这个动作**，也不要尝试滑动或输入密码去解锁"
+    )
+    return ToolOutcome(
+        content=f"{target}：{detail}\n\n{_describe_frame(before)}",
+        is_error=True,
+        code=str(ErrorCode.TOOL_FAILED),
+        action=ActionResult(status=ActionStatus.FAILED, target=target, detail=detail),
+    )
+
+
+def _after_unseen(
+    after: MobileSnapshot, action: str, *, verification: Verification = "insufficient"
+) -> SwipeVerdict | None:
+    """动作之后屏幕看不见了：放弃结论，返回一条"无法确认"；看得见返回 None。
+
+    为什么必须在判定之前拦：熄屏时输入框读出来是空的，`verify_cleared` 会把它判成
+    "已清空"；前后节点从满树变成空壳，`verify_tap` 会把它判成"界面发生了变化"。
+    两者都是屏幕状态造成的，不是动作的效果。前台那一类判定不受影响（它来自 dumpsys）。
+    """
+    if after.unseen is None:
+        return None
+    return SwipeVerdict(
+        status=ActionStatus.MISMATCH,
+        verification=verification,
+        evidence="screen_not_visible",
+        detail=(
+            f"命令已送达，但动作之后{after.unseen}：看不到界面，无法确认{action}的效果。"
+            "需要用户点亮屏幕并解锁后用 mobile_observe 再看一次，不要直接重发"
+        ),
+        movement=ContentMovement(measurable=False),
+    )
 
 
 def _action_outcome(
@@ -548,7 +711,104 @@ def _swipe_outcome(
     )
 
 
-def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[ToolDefinition]:
+# 模型原文保留多少字符。定位器的输出只有一行 JSON，160 字足够看清它到底写了什么；
+# 不设上限的话，一段跑偏的思维链会把工具结果撑到几千字。
+_RAW_CLIP = 160
+
+
+def _locate_outcome(result: LocateResult, lines: list[str]) -> ToolOutcome:
+    """定位结果的统一出口。
+
+    `is_error` 只在**没有可用坐标**时为真：没找到、解析不出、落点与目标对不上。
+    "找到了但控件树无法确认"（自绘界面）不算错——那是这一层的能力边界，
+    把它标成错误会让模型以为工具坏了，从而放弃一条本来能走通的路。
+    """
+    usable = result.found and result.confidence != "mismatch"
+    return ToolOutcome(
+        content="\n".join([f"定位「{result.description}」：", *lines]),
+        is_error=not usable,
+        code=None if usable else str(ErrorCode.TOOL_FAILED),
+        value=result.model_dump(mode="json"),
+    )
+
+
+def _tree_locate(
+    description: str, node: UiNode, nodes: list[UiNode]
+) -> ToolOutcome:
+    """控件树命中：不需要截图，也不需要模型。"""
+    x1, y1, x2, y2 = node.bounds or (0, 0, 0, 0)
+    x, y = (x1 + x2) // 2, (y1 + y2) // 2
+    label = visible_label(node, nodes)
+    clickable = node.clickable and node.enabled
+    weak = weak_label_match(description, label)
+    result = LocateResult(
+        description=description,
+        found=True,
+        source="tree",
+        x=x,
+        y=y,
+        bounds=node.bounds,
+        clickable=clickable,
+        confidence="unverified" if weak else "confirmed",
+        landed_label=label,
+    )
+    if weak:
+        lines = [
+            f"控件树里只有一个**更长的文字**包含「{description}」：「{label}」，"
+            f"中心 ({x}, {y})，bounds ({x1},{y1})-({x2},{y2})。",
+            "依据：控件树文本匹配，**没有调用视觉模型**。",
+            "这多半是提示语、说明文字或聚合页，而不是目标控件本身"
+            "（真机上查「浏览器」命中过桌面提示「浏览器双指上滑即可展示服务卡片」）。"
+            "先用 mobile_observe 看清楚这一屏，确认它就是目标再 mobile_tap；"
+            "否则换一个更具体的描述重试。",
+        ]
+    else:
+        lines = [
+            f"在控件树里找到了「{label}」：中心 ({x}, {y})，bounds ({x1},{y1})-({x2},{y2})。",
+            "依据：控件树文本匹配，**没有调用视觉模型**（控件树优先，视觉只是兜底）。",
+        ]
+    if not clickable:
+        lines.append(
+            "注意：这个节点本身不可点，点它的中心通常会落在包住它的那一行上。"
+        )
+    lines.append(f"要点击就调用 mobile_tap(x={x}, y={y})。")
+    return _locate_outcome(result, lines)
+
+
+def _vision_miss(
+    description: str,
+    *,
+    why: str,
+    raw: str,
+    parse_error: bool,
+    screenshot: ScreenshotRef | None,
+) -> ToolOutcome:
+    result = LocateResult(
+        description=description,
+        found=False,
+        source="vision",
+        parse_error=parse_error,
+        screenshot=screenshot,
+        raw=raw,
+    )
+    lines = [
+        f"**没有找到**。{why}。",
+        "依据：控件树里没有能对上名字的节点；"
+        + ("模型原文：" + raw if raw else "模型没有返回内容"),
+    ]
+    if screenshot is not None:
+        lines.append(f"截图：{screenshot.path}（供人复核这一屏到底有没有它）。")
+    lines.append("不要凭印象编一个坐标去点；换个更具体的描述，或先让用户看这一屏。")
+    return _locate_outcome(result, lines)
+
+
+def build_mobile_tools(
+    store: MobileStore,
+    *,
+    simulated: bool = False,
+    vision: VisionLocator | None = None,
+    attachments: AttachmentStore | None = None,
+) -> list[ToolDefinition]:
     """造出 Mobile World 的 M0 capability。
 
     `simulated` 只影响描述文案：模型必须知道"这是假设备"，
@@ -593,21 +853,169 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             value=ref.model_dump(mode="json"),
         )
 
+    async def locate(ctx: ToolContext, args: LocateArgs) -> ToolOutcome:
+        """先查控件树，查不到才看图；看图之后还要用控件树核对落点。"""
+        target = f"mobile:{store.serial}"
+        try:
+            before = await store.observe()
+            if before.unseen is not None:
+                return _unseen_refusal(target, f"定位「{args.description}」", before)
+            node = find_in_tree(before.nodes, args.description)
+            if node is not None:
+                return _tree_locate(args.description, node, before.nodes)
+            image = trim_to_png(await store.capture_png())
+            image_size = png_size(image)
+            saved = attachments.save_png(image) if attachments is not None else None
+        except MobileError as exc:
+            return _failure(target, exc)
+
+        if vision is None:
+            # 没装配视觉定位器时这个工具根本不会注册；这里是给"外部自行拼了工具表"的兜底。
+            return _failure(
+                target,
+                MobileError(ActionStatus.FAILED, "没有装配视觉定位器，无法看图定位"),
+            )
+        locator = vision
+        try:
+            raw_text = await locator.locate(
+                image_png=image, image_size=image_size, description=args.description
+            )
+        except MobileError as exc:
+            return _failure(target, exc)
+
+        raw_clip = raw_text.strip()[:_RAW_CLIP]
+        raw = parse_coordinates(raw_text)
+        if raw is None:
+            return _vision_miss(
+                args.description,
+                why="视觉模型有输出，但里面解析不出坐标",
+                raw=raw_clip,
+                parse_error=True,
+                screenshot=saved,
+            )
+        if is_abstention(raw):
+            return _vision_miss(
+                args.description,
+                why="视觉模型弃答：这一屏上没有这个控件",
+                raw=raw_clip,
+                parse_error=False,
+                screenshot=saved,
+            )
+        if before.device.width is None or before.device.height is None:
+            return _failure(
+                target,
+                MobileError(
+                    ActionStatus.FAILED,
+                    "无法确定屏幕分辨率（wm size 没有返回），视觉给的千分比换算不出像素",
+                ),
+            )
+
+        x, y = to_screen_px(raw, (before.device.width, before.device.height))
+        hit = hit_test(before.nodes, x, y)
+        # 标签要读**落点这个点**上的文字，不是 hit 那个节点整体的文字（见 vision.py）。
+        landed = label_at_point(before.nodes, x, y) if hit is not None else None
+        confidence: LocateConfidence
+        if landed is None:
+            confidence = "unverified"
+        elif labels_agree(args.description, landed):
+            confidence = "confirmed"
+        else:
+            confidence = "mismatch"
+
+        result = LocateResult(
+            description=args.description,
+            found=True,
+            source="vision",
+            x=x,
+            y=y,
+            bounds=hit.bounds if hit is not None else None,
+            clickable=hit is not None,
+            confidence=confidence,
+            landed_label=landed,
+            screenshot=saved,
+            raw=raw_clip,
+        )
+        given = f"模型给出千分比 ({raw[0]:.0f}, {raw[1]:.0f})，按屏幕 {before.device.width}x{before.device.height} 换算"
+        if confidence == "confirmed":
+            lines = [
+                f"视觉定位到 ({x}, {y})。",
+                f"依据：{given}；落点控件是「{landed}」，与目标一致（已用控件树核对）。",
+            ]
+        elif confidence == "unverified":
+            clickable_count = sum(1 for item in before.nodes if item.clickable and item.enabled)
+            why = (
+                "这个位置上控件树没有可点节点"
+                f"（这一屏可见节点 {len(before.nodes)} 个、可点 {clickable_count} 个），"
+                "所以核对不了落点是不是目标。"
+                if hit is None
+                else f"落点落在 {hit.class_name} {hit.bounds} 里，这个位置上没有带文字的节点，"
+                "所以核对不了它是不是目标。"
+            )
+            lines = [
+                f"视觉定位到 ({x}, {y})，但**控件树无法确认**。",
+                f"依据：{given}；{why}",
+                "状态栏、自绘界面、游戏画面这类控件树看不到的东西属于这种情况。若你确认这就是目标，"
+                f"可以调用 mobile_tap(x={x}, y={y})；否则先让用户看截图。",
+            ]
+        else:
+            lines = [
+                f"视觉定位到 ({x}, {y})，但**落点与目标对不上**。",
+                f"依据：{given}；落点控件是「{landed}」，不是「{args.description}」。",
+                "不要用这个坐标点击。先用 mobile_observe 看这一屏，或换一个更具体的描述重试。",
+            ]
+        if saved is not None:
+            lines.append(f"截图：{saved.path}（{saved.width}x{saved.height}，供人复核）。")
+        lines.append("控件树与截图是先后抓的（不是同一瞬间），界面若正在动，两者可能对不上。")
+        # 敏感位置在这里只**提示**，不拒绝：定位器不碰设备，真正的门在 mobile_tap。
+        # 提前说出来是为了让模型别把"能定位"当成"能点"。
+        sensitive = assess_action(before, hit)
+        if sensitive is not None:
+            lines.append(
+                f"注意：这个位置命中敏感特征「{sensitive.feature}」（相关控件「{sensitive.label}」）——"
+                "mobile_tap 会拒绝执行，那一步要由人在手机上完成。"
+            )
+        return _locate_outcome(result, lines)
+
     async def tap(ctx: ToolContext, args: TapArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
             before = await store.observe()
-            _check_bounds(before.device, args.x, args.y)
+            # node 优先：坐标由 World 从快照取，不让模型自己读 bounds 换算。
+            if args.node is not None:
+                if args.node >= len(before.nodes):
+                    raise MobileError(
+                        ActionStatus.FAILED,
+                        f"节点 [{args.node}] 不存在：本次快照只有 {len(before.nodes)} 个可交互节点。"
+                        "编号来自最近一次 mobile_observe，界面变了要重新观察",
+                    )
+                node = before.nodes[args.node]
+                if node.bounds is None:
+                    raise MobileError(
+                        ActionStatus.FAILED,
+                        f"节点 [{args.node}]「{node.label()}」没有 bounds，无法算出点击位置",
+                    )
+                x1, y1, x2, y2 = node.bounds
+                x, y = (x1 + x2) // 2, (y1 + y2) // 2
+                what = f"节点 [{args.node}]「{node.label()}」({x}, {y})"
+            else:
+                # args.x / args.y 的非空性由 TapArgs 的 validator 保证。
+                x, y = int(args.x), int(args.y)  # type: ignore[arg-type]
+                what = f"({x}, {y})"
+
+            # 看不见就不点：熄屏、变暗、锁屏时控件树里不是应用界面，落点和验证都无从谈起。
+            if before.unseen is not None:
+                return _unseen_refusal(target, f"点击 {what}", before)
+            _check_bounds(before.device, x, y)
             # 敏感判定在**碰设备之前**：先看这一下落在哪，再决定发不发。
-            hit = assess_action(before, hit_test(before.nodes, args.x, args.y))
+            hit = assess_action(before, hit_test(before.nodes, x, y))
             if hit is not None:
-                return _sensitive_refusal(target, f"点击 ({args.x}, {args.y})", hit, before)
-            await store.tap(args.x, args.y)
+                return _sensitive_refusal(target, f"点击 {what}", hit, before)
+            await store.tap(x, y)
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
-        verdict = verify_tap(before, after, args.x, args.y)
-        return _action_outcome(target, f"已点击 ({args.x}, {args.y})", verdict, after)
+        verdict = _after_unseen(after, "点击") or verify_tap(before, after, x, y)
+        return _action_outcome(target, f"已点击 {what}", verdict, after)
 
     async def press_key(ctx: ToolContext, args: KeyArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
@@ -631,14 +1039,21 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
 
     async def input_text(ctx: ToolContext, args: TextArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
-        # 字符域在**碰设备之前**就判：一次 observe 要 1~2 秒，为了报一句
-        # "不支持中文"先去观察两次屏幕没有意义。store 里还会再判一次，
+        # 字符域要在**碰设备之前**判：一次 observe 要 1~2 秒，为了报一句"不支持中文"
+        # 先去观察两次屏幕没有意义。但"设备能不能打中文"必须问设备（用户随时可能换输入法），
+        # 所以先花一次 adb 往返拿这个能力，再判字符域。store 里还会再判一次，
         # 那是给"不经过工具层"的调用方留的门。
-        problem = input_text_problem(args.text)
+        try:
+            unicode_ok = await store.unicode_text_supported()
+        except MobileError as exc:
+            return _failure(target, exc)
+        problem = input_text_problem(args.text, unicode_ok=unicode_ok)
         if problem is not None:
             return _failure(target, MobileError(ActionStatus.FAILED, problem))
         try:
             before = await store.observe()
+            if before.unseen is not None:
+                return _unseen_refusal(target, f"输入「{args.text}」", before)
             hit = assess_typing(before)
             if hit is not None:
                 return _sensitive_refusal(target, f"输入「{args.text}」", hit, before)
@@ -646,8 +1061,54 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
-        verdict = verify_text(before, after, args.text)
+        verdict = _after_unseen(after, "输入") or verify_text(before, after, args.text)
         return _action_outcome(target, f"已输入「{args.text}」", verdict, after)
+
+    async def clear_text(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
+        target = f"mobile:{store.serial}"
+        try:
+            before = await store.observe()
+            if before.unseen is not None:
+                return _unseen_refusal(target, "清空输入框", before)
+            # 与 input_text 同一道门：清空也是往别人的输入框里写，支付页与密码框上不做。
+            hit = assess_typing(before)
+            if hit is not None:
+                return _sensitive_refusal(target, "清空输入框", hit, before)
+            await store.clear_text()
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = _after_unseen(after, "清空") or verify_cleared(before, after)
+        return _action_outcome(target, "已请求清空输入框", verdict, after)
+
+    async def list_apps(ctx: ToolContext, args: ListAppsArgs) -> ToolOutcome:
+        try:
+            packages = await store.list_packages(args.query)
+        except MobileError as exc:
+            return _failure("mobile", exc)
+        shown = packages[:_MAX_LISTED_PACKAGES]
+        lines = [
+            f"设备上已安装 {len(packages)} 个包"
+            + (f"（按「{args.query}」过滤）" if args.query else "")
+            + "。包名里没有中文应用名，按包名里的词判断该用哪个：",
+            *shown,
+        ]
+        if len(packages) > len(shown):
+            lines.append(
+                f"（共 {len(packages)} 个，只列出前 {_MAX_LISTED_PACKAGES} 个；"
+                "用 query 缩小范围，例如 browser / settings / wechat）"
+            )
+        if not packages:
+            lines.append("（没有匹配的包名。换个词再试，或留空 query 看全部）")
+        # 列表里的包名是纯字符串，但 `JsonValue` 是递归联合，`list[str]` 在严格模式下
+        # 不能直接赋给它（列表不协变）；这里收窄成"任意 JSON 值"的字典。
+        value: dict[str, Any] = {
+            "query": args.query,
+            "total": len(packages),
+            "truncated": len(packages) > len(shown),
+            "packages": shown,
+        }
+        return ToolOutcome(content="\n".join(lines) + note, value=value)
 
     async def launch_app(ctx: ToolContext, args: LaunchArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
@@ -668,6 +1129,8 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         target = f"mobile:{store.serial}"
         try:
             before = await store.observe()
+            if before.unseen is not None:
+                return _unseen_refusal(target, "滑动", before)
             # 几何校验放在动作**之前**：坐标不对就不该碰设备（越界/太短/落在手势带里，
             # 这三件事都在服务端就能判定，让设备去执行一次错的滑动没有任何收益）。
             _check_swipe(before.device, args)
@@ -677,12 +1140,15 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
-        verdict = verify_swipe(
-            before,
-            after,
-            (args.start_x, args.start_y),
-            (args.end_x, args.end_y),
-            stable=delivery.stable,
+        verdict = (
+            _after_unseen(after, "滑动", verification="insufficient_evidence")
+            or verify_swipe(
+                before,
+                after,
+                (args.start_x, args.start_y),
+                (args.end_x, args.end_y),
+                stable=delivery.stable,
+            )
         )
         return _swipe_outcome(target, args, verdict, delivery, after)
 
@@ -705,7 +1171,9 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             name="mobile_observe",
             description=(
                 "读取手机当前的屏幕：前台是哪个 App、屏幕上有哪些可见文本与可点控件"
-                "（含坐标）。这是「手机现在是什么样」的唯一入口。" + note
+                "（含坐标）。这是「手机现在是什么样」的唯一入口。"
+                "屏幕熄灭、变暗或停在锁屏时会直接说明——这时节点为空**不代表界面上没有东西**，"
+                "需要用户点亮并解锁。" + note
             ),
             args_model=NoArgs,
             handler=observe,
@@ -730,12 +1198,15 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         ToolDefinition(
             name="mobile_tap",
             description=(
-                "点击屏幕上的一个坐标（像素）。**先用 mobile_observe 拿分辨率与控件 bounds**，"
-                "坐标越界会被拒绝。点击后会重新抓屏验证：命中可点控件且界面变化 → 成功；"
+                "点击屏幕上的目标。**优先用 mobile_observe 文本里的 [n] 编号传 node**，"
+                "由 World 按节点 bounds 算中心点，不要自己读坐标换算——那样容易点偏。"
+                "只有点空白处（没有编号）时才传 x/y 坐标。"
+                "点击后会重新抓屏验证：命中可点控件且界面变化 → 成功；"
                 "命中可点控件但没有变化 → 视为异常（不要重发，先观察）；"
                 "点在空白处没有变化 → 正常（那里本来就没有可点的东西）。"
                 "落点或当前屏幕命中敏感特征（支付/删除/发送/授权/密码等）时会被**拒绝**，"
-                "手机不会被触碰——那一步要由人在手机上完成，不要重发。" + note
+                "手机不会被触碰——那一步要由人在手机上完成，不要重发。"
+                "屏幕熄灭或停在锁屏时同样会被拒绝（看不见就不点），需要用户点亮并解锁。" + note
             ),
             args_model=TapArgs,
             handler=tap,
@@ -762,19 +1233,58 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
             name="mobile_input_text",
             description=(
                 "往**当前获得焦点**的输入框输入文本（先 mobile_tap 点一下输入框）。"
-                "只支持 ASCII 字母、数字、空格与 `.,:@_-+=/`；中文等非 ASCII 字符会被"
-                "**明确拒绝**（本轮未接入设备端输入法），不会静默丢弃或改写。"
+                "ASCII 字母、数字、空格与 `.,:@_-+=/` 一定能打；中文等非 ASCII 取决于设备端"
+                "输入法——装了 ADB Keyboard 并设为默认时可用，不确定就直接试，"
+                "失败会**明确报错**，不会静默丢弃或改写。"
+                "被打回时**不要自己把中文换成英文或拼音**：那是改了用户要做的事，"
+                "先停下来问用户。"
                 "判定看屏幕上这段文字的出现次数是否**增加**：增加 → 成功；"
                 "界面变了但找不到这段文字 → 多半是焦点不在输入框；"
                 "节点被截断导致测不出 → 用 mobile_observe 人工确认。"
                 "当前屏幕有交易入口（确认支付/立即购买等）或密码框时会被**拒绝**，"
-                "手机不会被触碰——那一步要由人在手机上完成，不要重发。" + note
+                "手机不会被触碰——那一步要由人在手机上完成，不要重发。"
+                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。" + note
             ),
             args_model=TextArgs,
             handler=input_text,
             danger=DangerLevel.WRITE,
             timeout_s=120.0,
             output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_clear_text",
+            description=(
+                "清空**当前获得焦点**的输入框里的全部文字（先 mobile_tap 点一下输入框）。"
+                "需要设备端输入法支持（ADB Keyboard），不支持会明确报错。"
+                "判定看输入框里的字数是否真的变少：清空 → 成功；只清掉一部分 → 光标不在末尾，"
+                "先点输入框末尾再清；完全没变 → 没有焦点或命令没被接收，不要重发同样的动作。"
+                "**空着的输入框可能把提示语（如「搜索…」）当文字读出来**——"
+                "那说明已经清空，不是没清干净。"
+                "当前屏幕有交易入口或密码框时会被**拒绝**，手机不会被触碰；"
+                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。" + note
+            ),
+            args_model=NoArgs,
+            handler=clear_text,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_list_apps",
+            description=(
+                "列出手机上已安装的 App **包名**（可按 query 过滤）。"
+                "不知道该启动哪个包时先调它，别一个个猜——猜错一次就是白跑一步。"
+                "包名里没有中文应用名：按包名里的词判断（浏览器 → browser/chrome，"
+                "设置 → settings，微信 → wechat/tencent.mm）。拿到包名后用 mobile_launch_app 启动。"
+                "这只是读设备上装了什么，不会启动任何东西。" + note
+            ),
+            args_model=ListAppsArgs,
+            handler=list_apps,
+            danger=DangerLevel.READ,
+            concurrency_safe=True,
+            timeout_s=60.0,
             world="mobile",
         ),
         ToolDefinition(
@@ -802,7 +1312,8 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
                 "判定不看「界面变没变」，而看**内容有没有整体位移、方向与手势是否一致**："
                 "位移方向对 → 成功；测过但没动 → no_movement（可能已到列表边界，正常结果，不要重发）；"
                 "可比较的节点太少、或界面一直没静止 → insufficient_evidence（测不出，不是失败，"
-                "用 mobile_screenshot 存图人工看）。" + note
+                "用 mobile_screenshot 存图人工看）。"
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + note
             ),
             args_model=SwipeArgs,
             handler=swipe,
@@ -813,6 +1324,35 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
         ),
     ]
 
+    # 视觉定位器是**可选配件**：没配就不注册这个工具，而不是注册一个必然失败的工具。
+    # 模型看不到 mobile_locate，就不会声称自己"能看图找按钮"——这正是 P5 要的如实。
+    if vision is not None:
+        tools.append(
+            ToolDefinition(
+                name="mobile_locate",
+                description=(
+                    "按文字描述找一个控件的坐标，**只定位、不点击**（要点击再调 mobile_tap）。"
+                    "先用 mobile_observe：控件树里有能对上名字的节点时，这个工具会直接用控件树的坐标，"
+                    "不会看图；只有控件树里找不到（自绘界面、游戏画面、纯图标）才真的去问视觉模型"
+                    f"（{vision.model}）。"
+                    "返回三种结论：落点控件的文字与目标一致（confirmed）、"
+                    "控件树在这个位置没有可点节点所以核对不了（unverified，自绘界面常见）、"
+                    "落点控件是别的东西（mismatch，**不要点**）。"
+                    "控件树里只找到一句**更长的文字**恰好包含目标时（提示语、说明文字）"
+                    "也算 unverified：坐标仍然给，但先看清楚它是不是目标再点。"
+                    "找不到时会明确说找不到——不要自己编坐标。"
+                    "描述要写屏幕上能看到的文字（如「蓝牙」「齿轮」），不要写「那个开关」。"
+                    "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + note
+                ),
+                args_model=LocateArgs,
+                handler=locate,
+                danger=DangerLevel.READ,
+                timeout_s=120.0,
+                output_model=LocateResult,
+                world="mobile",
+            )
+        )
+
     # 统一套一层归因记录：只采集工具名/入参/耗时/结论，不改任何判定逻辑。
     # 放在这里而不是散进 8 个 handler，是为了保证"新增工具不会漏记"。
     return [instrument(td) for td in tools]
@@ -821,6 +1361,8 @@ def build_mobile_tools(store: MobileStore, *, simulated: bool = False) -> list[T
 __all__ = [
     "KeyArgs",
     "LaunchArgs",
+    "ListAppsArgs",
+    "LocateArgs",
     "MobileStore",
     "NoArgs",
     "SwipeArgs",
