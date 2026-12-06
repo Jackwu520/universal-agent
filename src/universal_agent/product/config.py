@@ -78,6 +78,20 @@ class Settings(StrictModel):
     mobile_adb_path: str = "adb"
     # 单条 adb 命令的超时（dump 与截屏会在此基础上放宽到至少 20s）。
     mobile_adb_timeout_s: float = 10.0
+    # 视觉定位器（T3）。三项**齐备**才装配 `mobile_locate`；缺任何一项就不注册这个工具，
+    # 而不是注册一个必然失败的工具——模型看不到它，就不会声称自己"能看图找按钮"。
+    mobile_vision_base_url: str = ""
+    mobile_vision_api_key: str = ""
+    mobile_vision_model: str = ""
+    # 发给视觉端点的 `reasoning_effort`。默认空 = 不发这个字段：云端网关会 400 拒绝
+    # 不认识的字段。Ollama 的 /v1 认 `none`（实测 qwen3.5:9b 不关思考会把 512 token
+    # 全花在思维链上、正文为空），本地跑就设成 none。
+    mobile_vision_reasoning_effort: str = ""
+    # 单次定位允许的输出 token。定位只要一行 JSON，默认给得宽一点以免截断。
+    mobile_vision_max_tokens: int = 512
+    # 控件树客观不可用时（空树 / 全是没文字的图标）是否在 observe() 里自动看图。
+    # 默认关：先靠 mobile_locate 显式兜底，验证有效再打开自动模式。
+    mobile_vision_auto: bool = False
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -144,6 +158,14 @@ class Settings(StrictModel):
             mobile_serial=(merged.get("UA_MOBILE_SERIAL") or "").strip(),
             mobile_adb_path=(merged.get("UA_MOBILE_ADB_PATH") or "adb").strip(),
             mobile_adb_timeout_s=float(merged.get("UA_MOBILE_TIMEOUT") or 10.0),
+            mobile_vision_base_url=(merged.get("UA_MOBILE_VISION_BASE_URL") or "").strip(),
+            mobile_vision_api_key=(merged.get("UA_MOBILE_VISION_API_KEY") or "").strip(),
+            mobile_vision_model=(merged.get("UA_MOBILE_VISION_MODEL") or "").strip(),
+            mobile_vision_reasoning_effort=(
+                merged.get("UA_MOBILE_VISION_REASONING_EFFORT") or ""
+            ).strip(),
+            mobile_vision_max_tokens=int(merged.get("UA_MOBILE_VISION_MAX_TOKENS") or 512),
+            mobile_vision_auto=(merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}),
             remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),

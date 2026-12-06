@@ -1,0 +1,218 @@
+"""范式 B 的 observe 汇流测试：控件树客观不可用时自动看图，结果并进同一套编号。
+
+守的是四件事：
+
+1. **触发条件客观可算**：只有空树、或全是没文字的图标才看图；熄屏/锁屏绝不看图
+   （那时树为空说明的是屏幕，不是界面内容，C1）；
+2. **树可用时一次视觉调用都不发生**——视觉慢、贵、会编（P3）；
+3. **编号统一**：视觉候选接在树节点编号之后，`tap(node=n)` 不必知道来自哪条通道；
+4. **失败不影响主链路**：视觉报错或输出解析不出时，observe 仍成功，树照常返回。
+
+全部离线，不证明真机命中率。
+"""
+
+from __future__ import annotations
+
+from universal_agent.tools.types import ActionStatus, ToolContext
+from universal_agent.worlds.mobile.caps import TapArgs, build_mobile_tools, visual_trigger
+from universal_agent.worlds.mobile.fake import FakeMobileStore
+from universal_agent.worlds.mobile.model import MobileError, UiNode
+from universal_agent.worlds.mobile.vision import (
+    parse_enumeration,
+)
+
+_CTX = ToolContext(session_id="s_merge", turn=0, step=0)
+
+_ENUM_REPLY = (
+    '```json\n{"summary": "浏览器首页，顶部是搜索框", "items": ['
+    '{"label": "搜索框", "x": 500, "y": 120},'
+    '{"label": "刷新", "x": 920, "y": 120}'
+    "]}\n```"
+)
+
+
+class FakeEnumerator:
+    """只实现 enumerate 的最小假视觉；model 名用于归因记录。"""
+
+    model = "fake-vision"
+
+    def __init__(self, reply: str = _ENUM_REPLY, *, fail: bool = False) -> None:
+        self.reply = reply
+        self.fail = fail
+        self.calls = 0
+
+    async def enumerate(self, *, image_png: bytes, image_size: tuple[int, int]) -> str:
+        self.calls += 1
+        if self.fail:
+            raise MobileError(ActionStatus.FAILED, "视觉端点不可用")
+        return self.reply
+
+
+class CapturingStore(FakeMobileStore):
+    """记录 capture_png 调用次数，用来证明"树可用时没看图"。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.capture_calls = 0
+
+    async def capture_png(self) -> bytes:
+        self.capture_calls += 1
+        return await super().capture_png()
+
+
+def _tools(store: FakeMobileStore, vision: object, **kwargs: object):
+    return {t.name: t for t in build_mobile_tools(store, vision=vision, **kwargs)}  # type: ignore[arg-type]
+
+
+# —————————————————————————— 触发条件是纯函数 ——————————————————————————
+
+
+def test_trigger_on_empty_tree_when_awake() -> None:
+    store = FakeMobileStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    snap = __import__("asyncio").run(store.observe())
+    assert visual_trigger(snap) == "tree_empty"
+
+
+def test_trigger_on_nodes_without_any_label() -> None:
+    store = FakeMobileStore()
+    store.set_screen(
+        foreground=store.foreground,
+        nodes=[UiNode(index=0, clickable=True, bounds=(0, 0, 10, 10))],
+    )
+    snap = __import__("asyncio").run(store.observe())
+    assert visual_trigger(snap) == "no_labels"
+
+
+def test_no_trigger_when_tree_has_labels() -> None:
+    store = FakeMobileStore()
+    snap = __import__("asyncio").run(store.observe())
+    assert visual_trigger(snap) is None
+
+
+def test_no_trigger_when_screen_unseen() -> None:
+    """熄屏时树为空是屏幕造成的，看图也看不到应用界面（C1）。"""
+    store = FakeMobileStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    store.screen = "off"
+    snap = __import__("asyncio").run(store.observe())
+    assert snap.unseen is not None
+    assert visual_trigger(snap) is None
+
+
+# —————————————————————————— observe 汇流 ——————————————————————————
+
+
+async def test_empty_tree_gets_vision_candidates_with_continuous_index() -> None:
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    outcome = await tools["mobile_observe"].handler(_CTX, object())
+
+    assert outcome.is_error is False
+    assert vision.calls == 1
+    assert store.capture_calls == 1
+    assert "已自动看图补充 2 个节点" in outcome.content
+    assert "[0] Node 「搜索框」" in outcome.content
+    assert "[1] Node 「刷新」" in outcome.content
+    assert "来源 vision" in outcome.content
+
+
+async def test_tree_available_never_calls_vision() -> None:
+    """树里有带文字的节点时，一次视觉都不该发生。"""
+    store = CapturingStore()
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    outcome = await tools["mobile_observe"].handler(_CTX, object())
+
+    assert outcome.is_error is False
+    assert vision.calls == 0
+    assert store.capture_calls == 0
+    assert "已自动看图" not in outcome.content
+
+
+async def test_vision_candidates_can_be_tapped_by_node() -> None:
+    """编号统一：视觉节点的 [n] 能直接给 tap 用。"""
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    observed = await tools["mobile_observe"].handler(_CTX, object())
+    assert "[0] Node 「搜索框」" in observed.content
+
+    # 视觉节点 bounds 是 (x,y,x,y) 的点，tap 取中心仍是该点。
+    tapped = await tools["mobile_tap"].handler(_CTX, TapArgs(node=0))
+    assert tapped.is_error is False
+    assert "节点 [0]" in tapped.content
+    assert "搜索框" in tapped.content
+
+
+async def test_vision_failure_does_not_break_observe() -> None:
+    """视觉是兜底不是主链路：它挂了，observe 仍要成功返回树。"""
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator(fail=True)
+    tools = _tools(store, vision, auto_vision=True)
+
+    outcome = await tools["mobile_observe"].handler(_CTX, object())
+
+    assert outcome.is_error is False
+    assert vision.calls == 1
+    assert "已自动看图" not in outcome.content
+
+
+async def test_auto_vision_off_by_default() -> None:
+    """默认关：没显式打开就绝不自动看图。"""
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision)
+
+    outcome = await tools["mobile_observe"].handler(_CTX, object())
+
+    assert outcome.is_error is False
+    assert vision.calls == 0
+    assert store.capture_calls == 0
+
+
+async def test_same_screen_reuses_cache_within_ttl() -> None:
+    """连续 observe 不该每次都花 2~5 秒看图。"""
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    await tools["mobile_observe"].handler(_CTX, object())
+    second = await tools["mobile_observe"].handler(_CTX, object())
+
+    assert vision.calls == 1
+    assert store.capture_calls == 1
+    assert "已自动看图补充 2 个节点" in second.content
+
+
+# —————————————————————————— 解析容错 ——————————————————————————
+
+
+def test_parse_enumeration_handles_code_fence() -> None:
+    parsed = parse_enumeration(_ENUM_REPLY)
+    assert parsed is not None
+    summary, items = parsed
+    assert summary == "浏览器首页，顶部是搜索框"
+    assert items == [("搜索框", 500.0, 120.0), ("刷新", 920.0, 120.0)]
+
+
+def test_parse_enumeration_caps_at_twelve() -> None:
+    items = ",".join(f'{{"label": "n{i}", "x": {i}, "y": 1}}' for i in range(20))
+    parsed = parse_enumeration('{"summary":"x","items":[' + items + "]}")
+    assert parsed is not None
+    assert len(parsed[1]) == 12
+
+
+def test_parse_enumeration_returns_none_on_garbage() -> None:
+    assert parse_enumeration("模型说它看不到") is None
+    assert parse_enumeration('{"summary":"x"}') is None
+    assert parse_enumeration("") is None

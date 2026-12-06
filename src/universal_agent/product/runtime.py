@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from pydantic import SecretStr
 
 from universal_agent.execution.local import LocalExecution, Workspace
 from universal_agent.extensions.connector import HttpConnector, load_connector
@@ -29,6 +30,7 @@ from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.events import TypedEventBus
 from universal_agent.kernel.ids import SessionId, new_session_id
+from universal_agent.llm.openai_compat import OpenAiCompatAdapter, OpenAiCompatConfig
 from universal_agent.llm.registry import LlmRegistry
 from universal_agent.memory.store import MemorySource, MemoryStore, build_memory_tools
 from universal_agent.policy.permission import (
@@ -62,6 +64,7 @@ from universal_agent.worlds.mobile import (
     build_fake_mobile_tools,
     build_mobile_tools,
 )
+from universal_agent.worlds.mobile.vision import OpenAiVisionLocator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +84,7 @@ class Runtime:
         home_store: MqttHomeStore | None = None,
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
+        vision: OpenAiVisionLocator | None = None,
     ) -> None:
         self.settings = settings
         self.llm = llm
@@ -93,6 +97,7 @@ class Runtime:
         self.home_store = home_store
         self.clock = clock or SystemClock()
         self._connectors = list(connectors)
+        self._vision = vision
 
     # —— 装配 ——
 
@@ -152,17 +157,23 @@ class Runtime:
         # 手机世界：与 Home 并列的装配件，装不装只由 `mobile_world` 决定。
         # 这里**不在启动时探设备**：手机没插不该让整个 Agent 起不来——它是可选配件，
         # 而不是像 MQTT 那样"配了就是要用"的主链路。首次调用返回 UNREACHABLE 更准确。
+        vision: OpenAiVisionLocator | None = None
         if settings.mobile_world == "adb":
+            attachments = AttachmentStore(
+                settings.attachments_dir, workspace_root=settings.workspace
+            )
+            vision = _build_vision_locator(settings)
             tools.extend(
                 build_mobile_tools(
                     AdbMobileStore(
                         settings.mobile_serial,
                         adb_path=settings.mobile_adb_path,
                         timeout_s=settings.mobile_adb_timeout_s,
-                        attachments=AttachmentStore(
-                            settings.attachments_dir, workspace_root=settings.workspace
-                        ),
-                    )
+                        attachments=attachments,
+                    ),
+                    vision=vision,
+                    attachments=attachments,
+                    auto_vision=settings.mobile_vision_auto,
                 )
             )
         elif settings.mobile_world == "fake":
@@ -192,6 +203,7 @@ class Runtime:
             home_store=home_store,
             clock=clock,
             connectors=connectors,
+            vision=vision,
         )
 
     # —— 会话 ——
@@ -397,6 +409,8 @@ class Runtime:
             self.home_store.close()
         for connector in self._connectors:
             await connector.aclose()
+        if self._vision is not None:
+            await self._vision.aclose()
         await self.llm.aclose()
         await self.store.close()
 
@@ -454,6 +468,40 @@ def _error_message(error: dict[str, Any] | None) -> str | None:
     if isinstance(message, str) and message:
         return f"{code}: {message}" if code else message
     return str(code) if code else None
+
+
+def _build_vision_locator(settings: Settings) -> OpenAiVisionLocator | None:
+    """三项配置齐备才造视觉定位器，缺任何一项就返回 None（`mobile_locate` 随之不注册）。
+
+    不在这里探活：视觉端点不可达不该让 Agent 起不来——它是可选兜底，不是主链路。
+    真调不通时 `mobile_locate` 会如实报错，比启动时"悄悄不装"更容易查。
+    """
+    if not (
+        settings.mobile_vision_base_url
+        and settings.mobile_vision_api_key
+        and settings.mobile_vision_model
+    ):
+        _LOGGER.info("mobile vision: 未配齐 UA_MOBILE_VISION_*，不注册 mobile_locate")
+        return None
+    extra_body = (
+        {"reasoning_effort": settings.mobile_vision_reasoning_effort}
+        if settings.mobile_vision_reasoning_effort
+        else {}
+    )
+    adapter = OpenAiCompatAdapter(
+        OpenAiCompatConfig(
+            base_url=settings.mobile_vision_base_url,
+            api_key=SecretStr(settings.mobile_vision_api_key),
+            include_usage=False,
+            timeout=120.0,
+            extra_body=extra_body,
+        )
+    )
+    return OpenAiVisionLocator(
+        adapter,
+        settings.mobile_vision_model,
+        max_tokens=settings.mobile_vision_max_tokens,
+    )
 
 
 def _load_connectors(path: Path | None) -> list[dict[str, Any]]:

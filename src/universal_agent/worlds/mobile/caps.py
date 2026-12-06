@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from math import hypot
+from time import monotonic
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field, model_validator
@@ -52,6 +53,7 @@ from universal_agent.worlds.mobile.model import (
     SwipeSnapshot,
     UiNode,
     Verification,
+    VisualObservation,
     input_text_problem,
     launch_problem,
 )
@@ -80,6 +82,7 @@ from universal_agent.worlds.mobile.vision import (
     label_at_point,
     labels_agree,
     parse_coordinates,
+    parse_enumeration,
     to_screen_px,
     visible_label,
     weak_label_match,
@@ -486,12 +489,23 @@ def _describe_snapshot(snapshot: MobileSnapshot) -> str:
     )
 
     lines = list(header)
+    if snapshot.visual is not None:
+        lines.append(
+            f"控件树不可用（{snapshot.visual.reason}），已自动看图补充 "
+            f"{len(snapshot.visual.candidates)} 个节点（来源 vision，"
+            f"耗时 {snapshot.visual.elapsed_ms}ms）：{snapshot.visual.summary}"
+        )
     used = sum(len(line) + 1 for line in lines)
     shown = 0
+    tree_count = len(snapshot.nodes) - (
+        len(snapshot.visual.candidates) if snapshot.visual is not None else 0
+    )
     for node in snapshot.nodes:
         if shown >= _MAX_NODES_IN_TEXT:
             break
         line = _describe_node(node)
+        if node.index >= tree_count:
+            line += " ·来源 vision，落点未经控件树核对"
         if used + len(line) + 1 > _MAX_CONTENT_CHARS:
             break
         lines.append(line)
@@ -529,6 +543,97 @@ def _empty_tree_note(snapshot: MobileSnapshot) -> str:
         "仍然为空就用 mobile_locate 看图定位）"
     )
 
+
+
+def visual_trigger(snapshot: MobileSnapshot) -> str | None:
+    """客观判断这次 observe 是否该自动看图。**纯函数**，便于穷举测试。
+
+    绝不引入"模型觉得该看屏"这类主观条件：模型看不见的东西不能靠它自己判断。
+    熄屏 / 锁屏时返回 None——那时树为空说明的是屏幕，看图也看不到应用界面（C1）。
+    """
+    if snapshot.unseen is not None:
+        return None
+    if not snapshot.nodes:
+        return "tree_empty"
+    # 全是没文字的图标：树里有节点但模型无从知道它们是什么。
+    if all(not node.text and not node.desc for node in snapshot.nodes):
+        return "no_labels"
+    return None
+
+
+async def augment_with_vision(
+    snapshot: MobileSnapshot,
+    *,
+    locator: Any,
+    store: MobileStore,
+    reason: str,
+    attachments: AttachmentStore | None,
+    cache: dict[str, tuple[float, VisualObservation]],
+    cache_key: str,
+    cache_ttl_s: float = 3.0,
+) -> MobileSnapshot | None:
+    """调一次视觉枚举，把结果并进快照。失败返回 None——树仍可用，不能拖垮 observe。
+
+    同屏 3 秒内复用缓存：模型常连续 observe 好几次，不该每次都花 2~5 秒看图。
+    """
+    hit = cache.get(cache_key)
+    now = monotonic()
+    if hit is not None and now - hit[0] < cache_ttl_s:
+        # 缓存的是整份 VisualObservation，命中时同样要把候选节点并进当前快照。
+        # 漏掉这步会让 observe 看得到 [n]、紧接着的 tap 却说节点不存在。
+        return snapshot.model_copy(
+            update={
+                "nodes": [*snapshot.nodes, *hit[1].candidates],
+                "visual": hit[1],
+            }
+        )
+
+    started = monotonic()
+    try:
+        image = trim_to_png(await store.capture_png())
+        width, height = png_size(image)
+        raw = await locator.enumerate(image_png=image, image_size=(width, height))
+    except MobileError:
+        # 视觉是兜底，不是主链路：它失败要如实记录，但 observe 本身仍成功。
+        return None
+    except Exception:
+        return None
+
+    parsed = parse_enumeration(raw)
+    if parsed is None:
+        return None
+    summary, items = parsed
+    if not items:
+        return None
+
+    offset = len(snapshot.nodes)
+    screen_w = snapshot.device.width or width
+    screen_h = snapshot.device.height or height
+    candidates: list[UiNode] = []
+    for i, (label, rx, ry) in enumerate(items):
+        x = max(0, min(round(rx / 1000 * screen_w), screen_w - 1))
+        y = max(0, min(round(ry / 1000 * screen_h), screen_h - 1))
+        candidates.append(
+            UiNode(
+                index=offset + i,
+                text=label,
+                clickable=True,
+                bounds=(x, y, x, y),
+            )
+        )
+
+    saved = attachments.save_png(image) if attachments is not None else None
+    visual = VisualObservation(
+        reason=reason,
+        model=getattr(locator, "model", ""),
+        summary=summary,
+        candidates=candidates,
+        elapsed_ms=int((monotonic() - started) * 1000),
+        screenshot_path=str(saved.path) if saved is not None else None,
+    )
+    cache[cache_key] = (now, visual)
+    # 编号接在树节点之后，tap(node=n) 不需要知道它来自哪条通道。
+    return snapshot.model_copy(update={"nodes": [*snapshot.nodes, *candidates], "visual": visual})
 
 
 def _check_bounds(info: DeviceInfo, x: int, y: int) -> None:
@@ -808,6 +913,7 @@ def build_mobile_tools(
     simulated: bool = False,
     vision: VisionLocator | None = None,
     attachments: AttachmentStore | None = None,
+    auto_vision: bool = False,
 ) -> list[ToolDefinition]:
     """造出 Mobile World 的 M0 capability。
 
@@ -815,6 +921,42 @@ def build_mobile_tools(
     否则它会跟用户说"你的手机现在在设置页"，而真机可能根本没连。
     """
     note = "（当前连接的是模拟设备，数据是预设样本，不是真机）" if simulated else ""
+
+    # 只有装了视觉、且显式打开自动模式时才参与汇流。
+    # 用 getattr 探测 enumerate：老的 VisionLocator 实现只有 locate，不该被强制扩展。
+    enumerator = (
+        vision
+        if auto_vision and vision is not None and hasattr(vision, "enumerate")
+        else None
+    )
+    vision_cache: dict[str, tuple[float, VisualObservation]] = {}
+
+    async def _observed() -> MobileSnapshot:
+        """动作前观察：树客观不可用时自动看图，编号与树节点连续。
+
+        observe 工具和每个写动作的 before 都走这里——否则模型在 observe 里看到
+        [n] 视觉节点，转头 tap 时重新观察却拿不到那个编号。
+        """
+        snapshot = await store.observe()
+        if enumerator is None:
+            return snapshot
+        reason = visual_trigger(snapshot)
+        if reason is None:
+            return snapshot
+        cache_key = (
+            f"{store.serial}:"
+            f"{snapshot.foreground.component if snapshot.foreground else '-'}"
+        )
+        augmented = await augment_with_vision(
+            snapshot,
+            locator=enumerator,
+            store=store,
+            reason=reason,
+            attachments=attachments,
+            cache=vision_cache,
+            cache_key=cache_key,
+        )
+        return augmented if augmented is not None else snapshot
 
     async def device_info(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
         try:
@@ -828,7 +970,7 @@ def build_mobile_tools(
 
     async def observe(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
         try:
-            snapshot = await store.observe()
+            snapshot = await _observed()
         except MobileError as exc:
             return _failure("mobile", exc)
         return ToolOutcome(
@@ -857,6 +999,8 @@ def build_mobile_tools(
         """先查控件树，查不到才看图；看图之后还要用控件树核对落点。"""
         target = f"mobile:{store.serial}"
         try:
+            # 这里必须用原始树：locate 自己就是视觉兜底，若先被 observe 自动汇流
+            # 塞进视觉节点，find_in_tree 会把刚编出来的标签当成"树里有"。
             before = await store.observe()
             if before.unseen is not None:
                 return _unseen_refusal(target, f"定位「{args.description}」", before)
@@ -979,7 +1123,7 @@ def build_mobile_tools(
     async def tap(ctx: ToolContext, args: TapArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
-            before = await store.observe()
+            before = await _observed()
             # node 优先：坐标由 World 从快照取，不让模型自己读 bounds 换算。
             if args.node is not None:
                 if args.node >= len(before.nodes):
@@ -1020,7 +1164,7 @@ def build_mobile_tools(
     async def press_key(ctx: ToolContext, args: KeyArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
-            before = await store.observe()
+            before = await _observed()
             # 桌面组件在动作前取：它不随本次按键改变，而且失败也不该拦住按键本身。
             # 只取包名比对：同一台机器上桌面的 Activity 可能因主题/模式不同而变
             # （华为就有 .unihome.UniHomeLauncher 与别的入口），比组件名会误判。
@@ -1051,7 +1195,7 @@ def build_mobile_tools(
         if problem is not None:
             return _failure(target, MobileError(ActionStatus.FAILED, problem))
         try:
-            before = await store.observe()
+            before = await _observed()
             if before.unseen is not None:
                 return _unseen_refusal(target, f"输入「{args.text}」", before)
             hit = assess_typing(before)
@@ -1067,7 +1211,7 @@ def build_mobile_tools(
     async def clear_text(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
-            before = await store.observe()
+            before = await _observed()
             if before.unseen is not None:
                 return _unseen_refusal(target, "清空输入框", before)
             # 与 input_text 同一道门：清空也是往别人的输入框里写，支付页与密码框上不做。
@@ -1116,7 +1260,7 @@ def build_mobile_tools(
         if problem is not None:
             return _failure(target, MobileError(ActionStatus.FAILED, problem))
         try:
-            before = await store.observe()
+            before = await _observed()
             await store.launch_app(args.package, args.activity)
             after = await store.observe()
         except MobileError as exc:
@@ -1128,7 +1272,7 @@ def build_mobile_tools(
     async def swipe(ctx: ToolContext, args: SwipeArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
         try:
-            before = await store.observe()
+            before = await _observed()
             if before.unseen is not None:
                 return _unseen_refusal(target, "滑动", before)
             # 几何校验放在动作**之前**：坐标不对就不该碰设备（越界/太短/落在手势带里，

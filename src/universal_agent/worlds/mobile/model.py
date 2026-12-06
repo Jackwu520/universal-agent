@@ -19,9 +19,9 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from universal_agent.tools.types import ActionStatus
 
@@ -62,18 +62,49 @@ class DeviceInfo(BaseModel):
     model: str | None = None
     android_version: str | None = None
     sdk: int | None = None
+    # 屏幕宽高，**当前朝向下的像素**：与 observe / tap / swipe 用的是同一个坐标系。
+    # 以前这里是 `wm size` 的自然（竖屏）尺寸，而 observe 按当前朝向换算——同一台横屏的
+    # 平板，device_info 报 1600x2560、observe 报 2560x1600。模型被要求"操作前先读
+    # device_info"，于是它先认定屏幕宽 1600，再看到 observe 里的 (2000, 300) 就不敢点了。
     width: int | None = None
     height: int | None = None
+    # 面板的自然尺寸（竖屏），即 `wm size` 的口径。转屏时 observe 用它加当前旋转角重新换算，
+    # 不必依赖最多可能过期 60 秒的缓存。
+    panel_width: int | None = None
+    panel_height: int | None = None
+    # 0 / 2 = 竖屏，1 / 3 = 横屏（Android 的 Surface.ROTATION_0 / 90 / 180 / 270）。
+    # None 表示没问到——此时 width/height 只能按自然朝向报，文案里不会冒充知道朝向。
+    rotation: int | None = None
     density: int | None = None
     connection: ConnectionKind = ConnectionKind.UNKNOWN
     state: DeviceState = DeviceState.UNKNOWN
     battery: int | None = None
 
+    @model_validator(mode="after")
+    def _fill_panel_from_current(self) -> Self:
+        """没单独给面板尺寸时，按当前朝向反推：横屏下当前尺寸是面板尺寸转了 90°。
+
+        保证"width/height 已知则 panel 已知"——observe 换算坐标空间时依赖这一点。
+        """
+        if self.panel_width is None and self.width is not None:
+            self.panel_width = self.height if self.rotation in (1, 3) else self.width
+        if self.panel_height is None and self.height is not None:
+            self.panel_height = self.width if self.rotation in (1, 3) else self.height
+        return self
+
     @property
     def resolution(self) -> str | None:
+        """`宽x高`，当前朝向。"""
         if self.width is None or self.height is None:
             return None
         return f"{self.width}x{self.height}"
+
+    @property
+    def orientation(self) -> str | None:
+        """「横屏」/「竖屏」；没问到旋转角时为 None，不猜。"""
+        if self.rotation is None:
+            return None
+        return "横屏" if self.rotation in (1, 3) else "竖屏"
 
 
 class UiNode(BaseModel):
@@ -135,8 +166,27 @@ class UiDump(BaseModel):
     rotation: int | None = None
 
 
+# 屏幕状态，来自电源管理（`dumpsys power`），与控件树**互不相干**。
+#
+# 为什么需要它：控件树读不到内容时，树自己解释不了原因。小米平板 5（MIUI / Android 11）
+# 实测——锁屏唤醒后不碰它，约 7 秒屏幕开始变暗，此时 uiautomator dump 只剩 SystemUI 的
+# 两个遮罩节点、screencap 是全黑图，而 `mWakefulness` 还是 Awake、Display Power 还是 ON，
+# 再过约 3 秒才变成 Asleep。也就是说"空树"是屏幕状态造成的，不是界面上没有东西；
+# 只看控件树（甚至只看 mWakefulness）都会把这读成"亮着屏的空白页面"。
+ScreenState = Literal["on", "dim", "off", "dozing", "dreaming", "unknown"]
+
+# 各状态的陈述。只说**量到了什么**，不猜界面内容（以前这里是"可能是纯图形界面、视频、
+# 或锁屏"——三个猜测里没有一个是量出来的）。
+_SCREEN_PHRASES = {
+    "dim": "屏幕正在变暗，马上要自动熄屏",
+    "off": "屏幕已熄灭",
+    "dozing": "屏幕处于息屏显示状态",
+    "dreaming": "屏幕上正在显示屏保",
+}
+
+
 class MobileSnapshot(BaseModel):
-    """一次完整的现场观察：设备 + 前台 + 屏幕上的节点。
+    """一次完整的现场观察：设备 + 屏幕 + 前台 + 屏幕上的节点。
 
     这里**没有 revision**，与 `HomeSnapshot` 的区别是本质的：Home 的状态由设备推送维护，
     可以给"变了几次"计数；手机的屏幕没有推送，每次都是现场抓的一份新样本，
@@ -145,10 +195,50 @@ class MobileSnapshot(BaseModel):
 
     device: DeviceInfo
     foreground: ForegroundApp | None = None
+    screen: ScreenState = Field(
+        default="unknown",
+        description="屏幕亮着 / 正在变暗 / 已熄灭 / 息屏显示 / 屏保；unknown=没问到，不等于看不见",
+    )
+    keyguard: bool | None = Field(
+        default=None, description="锁屏是否正在显示；None=没问到。锁屏显示时控件树里是锁屏，不是应用"
+    )
     nodes: list[UiNode] = Field(default_factory=list)
     total_nodes: int = 0
     truncated: bool = False
     captured_at: float = Field(default=0.0, description="抓取时刻（epoch 秒）")
+    visual: VisualObservation | None = Field(
+        default=None,
+        description="视觉兜底补出的界面描述；树可用时必须是 None（P3）",
+    )
+
+    @property
+    def unseen(self) -> str | None:
+        """这份快照**代表不了用户眼前的界面**时返回原因，否则返回 None。
+
+        "没问到"（unknown / None）一律按看得见处理：没有证据说看不见，就不能拒绝动作。
+        """
+        phrase = _SCREEN_PHRASES.get(self.screen)
+        if self.keyguard:
+            return f"锁屏显示中，{phrase}" if phrase else "锁屏显示中"
+        return phrase
+
+
+class VisualObservation(BaseModel):
+    """视觉兜底补出来的界面描述。
+
+    只有在控件树**客观不可用**时才产生（树空、或全是没文字的图标）。
+    它与树节点共用一套编号空间：`candidates` 里的 index 已经接在树节点之后，
+    所以 `mobile_tap(node=n)` 不需要知道这个节点来自树还是图。
+
+    `reason` 必须说明为什么触发——"为什么这次看了图"要能被回溯，P3 要求调用次数可统计。
+    """
+
+    reason: str = Field(description="触发视觉的客观原因，如 tree_empty / no_labels")
+    model: str = Field(default="", description="用的视觉模型名")
+    summary: str = Field(default="", description="模型对这一屏的文字描述")
+    candidates: list[UiNode] = Field(default_factory=list)
+    elapsed_ms: int = Field(default=0, description="视觉调用耗时")
+    screenshot_path: str | None = Field(default=None, description="存档的截图路径，供人复核")
 
 
 class ScreenshotRef(BaseModel):
@@ -240,11 +330,14 @@ def launch_problem(package: str, activity: str | None) -> str | None:
     return None
 
 
-def input_text_problem(text: str) -> str | None:
-    """这段文本能不能用 `input text` 输入？能就返回 None，不能就返回原因。
+def input_text_problem(text: str, *, unicode_ok: bool = False) -> str | None:
+    """这段文本能不能输入？能就返回 None，不能就返回原因。
 
     只回答"能不能"，不负责转换：把空格换成 `%s` 是适配器的事，
     因为那是**执行方式**的细节，不是"这串字符合不合规"的判断。
+
+    `unicode_ok=True` 表示设备端输入法能收非 ASCII（ADB Keyboard 之类），此时只查空与长度；
+    默认 False 对应 `adb input text`，只吃 ASCII。
     """
     if text == "":
         return "输入文本为空：没有要输入的内容"
@@ -253,6 +346,8 @@ def input_text_problem(text: str) -> str | None:
             f"输入文本 {len(text)} 个字符，超过上限 {TEXT_INPUT_MAX_CHARS}。"
             "请拆成多次输入"
         )
+    if unicode_ok:
+        return None
     bad: list[str] = []
     for char in text:
         if char in TEXT_INPUT_SAFE_PUNCT:
@@ -270,8 +365,10 @@ def input_text_problem(text: str) -> str | None:
     return (
         f"输入文本含不支持的字符：{shown}{more}。"
         "当前只支持 ASCII 字母、数字、空格以及 `.,:@_-+=/`。"
-        "中文等非 ASCII 文本需要设备端输入法的支持，本轮没有接入，"
-        "**不会**被静默丢弃或替换"
+        "中文等非 ASCII 文本需要设备端输入法（ADB Keyboard）的支持，本机没有接入，"
+        "**不会**被静默丢弃或替换。"
+        "**不要自己把中文换成英文或拼音**：改用别的词就是改了用户要做的事，"
+        "遇到这种情况先停下来问用户，由用户决定怎么继续"
     )
 
 
@@ -337,6 +434,39 @@ class SwipeSnapshot(ActionSnapshot):
     movement: ContentMovement = Field(description="内容位移的测量结果")
 
 
+# 定位结论。`confidence` 是这一层最重要的字段：它把"找到了"拆成三种，
+# 因为"模型给了坐标"与"这个坐标确实是目标"是两件事（实测阴性对照里编出来的坐标
+# 照样能过 hit_test）。
+LocateConfidence = Literal["confirmed", "unverified", "mismatch"]
+
+
+class LocateResult(BaseModel):
+    """一次定位的结论：坐标 + 凭什么信它。"""
+
+    description: str = Field(description="调用方给的目标描述")
+    found: bool = Field(description="有没有给出可用坐标")
+    source: Literal["tree", "vision"] | None = Field(
+        default=None, description="tree=控件树文本匹配（没有调用视觉模型）；vision=看图定位"
+    )
+    x: int | None = None
+    y: int | None = None
+    bounds: tuple[int, int, int, int] | None = Field(
+        default=None, description="命中节点的 bounds；视觉定位且落点无节点时为 None"
+    )
+    clickable: bool = Field(default=False, description="命中的节点本身是否可点")
+    confidence: LocateConfidence | None = None
+    landed_label: str | None = Field(
+        default=None, description="落点控件上人眼看到的文字；用于核对是否就是目标"
+    )
+    parse_error: bool = Field(
+        default=False, description="模型有输出但解析不出坐标（与「模型弃答」是两件事）"
+    )
+    screenshot: ScreenshotRef | None = Field(
+        default=None, description="视觉定位时用的那张截图，供人复核"
+    )
+    raw: str | None = Field(default=None, description="模型原文（截断），解析失败时用来查原因")
+
+
 class MobileError(Exception):
     """Mobile World 的可归因失败。
 
@@ -362,14 +492,18 @@ __all__ = [
     "DeviceState",
     "ForegroundApp",
     "KeyName",
+    "LocateConfidence",
+    "LocateResult",
     "MobileError",
     "MobileSnapshot",
+    "ScreenState",
     "ScreenshotRef",
     "SwipeDelivery",
     "SwipeSnapshot",
     "UiDump",
     "UiNode",
     "Verification",
+    "VisualObservation",
     "input_text_problem",
     "launch_problem",
 ]
