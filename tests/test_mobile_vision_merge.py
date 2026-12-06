@@ -216,3 +216,42 @@ def test_parse_enumeration_returns_none_on_garbage() -> None:
     assert parse_enumeration("模型说它看不到") is None
     assert parse_enumeration('{"summary":"x"}') is None
     assert parse_enumeration("") is None
+
+
+def test_parse_enumeration_salvages_items_from_truncated_json() -> None:
+    """max_tokens 掐断的回复必须救回已完整的 item，不能整体判失败。
+
+    真机原样：2560x1600 平板桌面，模型列了 20 个元素，回复断在第 21 个
+    `{"label": "便签", ` 中间。整体 `json.loads` 必失败——旧实现直接返回 None，
+    于是"空树 → 自动看图"这条兜底在真机上静默失效，一个节点都补不出来。
+    """
+    truncated = (
+        '{"summary": "手机主屏幕，显示应用图标和底部Dock栏", "items": ['
+        '{"label": "天气", "x": 139, "y": 180}, '
+        '{"label": "日历", "x": 283, "y": 180}, '
+        '{"label": "相机", "x": 426, "y": 180}, '
+        '{"label": "便签", '
+    )
+    parsed = parse_enumeration(truncated)
+    assert parsed is not None
+    summary, items = parsed
+    assert summary == "手机主屏幕，显示应用图标和底部Dock栏"
+    assert items == [("天气", 139.0, 180.0), ("日历", 283.0, 180.0), ("相机", 426.0, 180.0)]
+
+
+def test_parse_enumeration_truncated_still_honours_limit() -> None:
+    """截断兜底不能绕开 12 个上限：捞回来多少都得截到 limit。"""
+    head = '{"summary":"x","items":['
+    full = ",".join(f'{{"label": "n{i}", "x": {i}, "y": 1}}' for i in range(20))
+    parsed = parse_enumeration(head + full + ', {"label": "tail", ')
+    assert parsed is not None
+    assert len(parsed[1]) == 12
+
+
+def test_parse_enumeration_truncated_without_summary_keeps_items() -> None:
+    """summary 本身也被掐断时，item 仍然可用；summary 留空而不是编一个。"""
+    parsed = parse_enumeration('{"items": [{"label": "确定", "x": 500, "y": 900}, {"label": "取')
+    assert parsed is not None
+    summary, items = parsed
+    assert summary == ""
+    assert items == [("确定", 500.0, 900.0)]

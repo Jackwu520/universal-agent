@@ -132,40 +132,66 @@ def parse_coordinates(text: str) -> tuple[float, float] | None:
     return None
 
 
-def parse_enumeration(text: str) -> tuple[str, list[tuple[str, float, float]]] | None:
+def _enumeration_items(raw: object) -> list[tuple[str, float, float]]:
+    """把 `items` 数组过滤成 (label, x‰, y‰)。坐标可以是 int 或 float。"""
+    if not isinstance(raw, list):
+        return []
+    out: list[tuple[str, float, float]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label")
+        x, y = item.get("x"), item.get("y")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        if not isinstance(x, int | float) or not isinstance(y, int | float):
+            continue
+        out.append((label.strip(), float(x), float(y)))
+    return out
+
+
+def parse_enumeration(
+    text: str, *, limit: int = 12
+) -> tuple[str, list[tuple[str, float, float]]] | None:
     """解析枚举输出：返回 (summary, [(label, x‰, y‰), ...])。
 
-    和 `parse_coordinates` 一样宽容：模型常把 JSON 包在代码块里、或在前后加一句解释。
-    捞不到 JSON 就返回 None，由调用方如实报"视觉没给出可用结果"，不编元素。
+    三层宽容，对应真机上真实发生过的三种坏输出：
+    1. 完整 JSON（模型最爱包在代码块里，或前后加一句解释）；
+    2. **被 max_tokens 掐断的 JSON**——真机上 20 个元素的回复断在
+       `{"label": "便签", ` 中间，整体 `json.loads` 必失败。截断的只是尾部，
+       前面十几个 item 是完好的，逐个捞出来比整体放弃划算得多；
+    3. 一个都捞不到 → None，由调用方如实报"视觉没给出可用结果"，绝不编元素。
     """
     if not text:
         return None
     cleaned = re.sub(r"```(?:json)?", " ", text, flags=re.IGNORECASE)
+
+    # —— 1. 完整 JSON ——
     for match in re.finditer(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", cleaned):
         try:
             obj = json.loads(match.group(0))
         except json.JSONDecodeError:
             continue
-        if not isinstance(obj, dict):
-            continue
-        items = obj.get("items")
-        if not isinstance(items, list):
+        if not isinstance(obj, dict) or not isinstance(obj.get("items"), list):
             continue
         summary = obj.get("summary")
         summary = summary.strip() if isinstance(summary, str) else ""
-        parsed: list[tuple[str, float, float]] = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            label = item.get("label")
-            x, y = item.get("x"), item.get("y")
-            if not isinstance(label, str) or not label.strip():
-                continue
-            if not isinstance(x, int | float) or not isinstance(y, int | float):
-                continue
-            parsed.append((label.strip(), float(x), float(y)))
-        return summary, parsed[:12]
-    return None
+        return summary, _enumeration_items(obj["items"])[:limit]
+
+    # —— 2. 截断兜底：外层对象没闭合，就逐个捞已经完整的 item 对象 ——
+    salvaged: list[tuple[str, float, float]] = []
+    for match in re.finditer(r"\{[^{}]*\}", cleaned):
+        try:
+            obj = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            salvaged.extend(_enumeration_items([obj]))
+    if not salvaged:
+        return None
+    found = re.search(r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)"', cleaned)
+    summary = found.group(1).strip() if found else ""
+    return summary, salvaged[:limit]
 
 
 def is_abstention(raw: tuple[float, float]) -> bool:
@@ -369,7 +395,9 @@ ENUMERATE_SYSTEM = """你是一个手机界面元素枚举器。
 - 只输出一行 JSON：{"summary": "<这一屏是什么，一句话>", "items": [{"label": "<元素上看到的文字>", "x": <整数>, "y": <整数>}, ...]}
 - x/y 按**千分比**：0-1000 表示从左到右、从上到下。正中央是 {"x": 500, "y": 500}。
 - 取每个元素的**中心点**，不要取边缘。
-- 只列看得见文字或图标含义的元素，最多 12 个。看不清就少列，不要猜。
+- **最多 12 个**，这是硬上限，超出部分会被丢弃。按重要程度从上到下挑，宁可少列也不要超。
+- 不要列状态栏信息（时间、日期、电量、信号）和标题文字这类**点了没反应**的东西，它们占满了额度就没有位置给真正的按钮。
+- 看不清就少列，不要猜。
 - 图上没有可点元素时输出 {"summary": "<描述>", "items": []}。
 - 不要解释、不要代码块、不要任何标签。"""
 
@@ -390,12 +418,17 @@ class OpenAiVisionLocator:
         attempts: int = 4,
         backoff_s: tuple[float, ...] = (2.0, 6.0, 15.0),
         max_tokens: int = 512,
+        enumerate_max_tokens: int = 1536,
     ) -> None:
         self._adapter = adapter
         self.model = model
         self._attempts = max(1, attempts)
         self._backoff = backoff_s
         self._max_tokens = max_tokens
+        # 枚举的输出量是定位的十几倍：定位只回一个坐标，枚举要回一屏元素。
+        # 真机上两者共用 512 时，20 个元素的回复会断在 JSON 中间，
+        # 于是 `json.loads` 整体失败、兜底静默失效（见 parse_enumeration 第 2 层）。
+        self._enumerate_max_tokens = max(max_tokens, enumerate_max_tokens)
 
     async def locate(
         self, *, image_png: bytes, image_size: tuple[int, int], description: str
@@ -417,6 +450,7 @@ class OpenAiVisionLocator:
             image_size=image_size,
             extra_text="列出这一屏上可见且可点的元素。",
             action="视觉枚举",
+            max_tokens=self._enumerate_max_tokens,
         )
 
     async def _ask(
@@ -427,7 +461,9 @@ class OpenAiVisionLocator:
         image_size: tuple[int, int],
         extra_text: str,
         action: str,
+        max_tokens: int | None = None,
     ) -> str:
+        budget = self._max_tokens if max_tokens is None else max_tokens
         request = LlmRequest(
             model=self.model,
             messages=[
@@ -445,7 +481,7 @@ class OpenAiVisionLocator:
                 ),
             ],
             temperature=0.0,
-            max_tokens=self._max_tokens,
+            max_tokens=budget,
         )
 
         last: LlmError | None = None
@@ -483,7 +519,7 @@ class OpenAiVisionLocator:
                 # 等于把"模型在自言自语"当成坐标，会得到一个看起来合理其实瞎编的落点。
                 raise MobileError(
                     ActionStatus.FAILED,
-                    f"视觉模型把 {self._max_tokens} token 全用在思考上、正文为空（思维链 "
+                    f"视觉模型把 {budget} token 全用在思考上、正文为空（思维链 "
                     f"{len(reasoning)} 字）。本地 Ollama 模型请把 "
                     "UA_MOBILE_VISION_REASONING_EFFORT 设为 none，或调大 "
                     "UA_MOBILE_VISION_MAX_TOKENS",
