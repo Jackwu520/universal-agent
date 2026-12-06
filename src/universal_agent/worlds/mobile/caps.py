@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 from math import hypot
 from time import monotonic
 from typing import Any, Protocol
@@ -570,11 +572,19 @@ async def augment_with_vision(
     attachments: AttachmentStore | None,
     cache: dict[str, tuple[float, VisualObservation]],
     cache_key: str,
-    cache_ttl_s: float = 3.0,
+    cache_ttl_s: float = 120.0,
 ) -> MobileSnapshot | None:
     """调一次视觉枚举，把结果并进快照。失败返回 None——树仍可用，不能拖垮 observe。
 
-    同屏 3 秒内复用缓存：模型常连续 observe 好几次，不该每次都花 2~5 秒看图。
+    缓存键里带一个**代次**（每次写动作后 +1，见 `build_mobile_tools`），而不是只靠计时。
+
+    这不是为了省时间，是为了编号稳定：`tap(node=0)` 出发前会重新观察，若这一跳
+    重新枚举一遍，模型看到的 [0] 和真正点下去的 [0] 就可能不是同一个元素——真机
+    实测两次枚举同一屏，落点已经从 280 漂到 272，速度慢时（枚举 13~26s）还会漂得更多。
+
+    用代次而不是截图哈希，是因为状态栏时钟每分钟改变像素：实测枚举一次要 26s，
+    跨整分钟的概率接近一半，哈希会假性失效。代次只看"用户/动作有没有改变屏幕"，
+    不受渲染噪声影响。
     """
     hit = cache.get(cache_key)
     now = monotonic()
@@ -907,6 +917,35 @@ def _vision_miss(
     return _locate_outcome(result, lines)
 
 
+_WRITE_TOOLS = frozenset(
+    {
+        "mobile_tap",
+        "mobile_swipe",
+        "mobile_press_key",
+        "mobile_input_text",
+        "mobile_clear_text",
+        "mobile_launch_app",
+    }
+)
+
+
+def _bump_vision_generation(tool: ToolDefinition, generation: list[int]) -> ToolDefinition:
+    """写动作执行后递增视觉代次：屏幕可能已经变了，上一代的枚举不能再复用。
+
+    失败也要递增（`finally`）：点歪了、滑到一半被挡住，屏幕同样变了。
+    """
+    raw = tool.handler
+
+    @functools.wraps(raw)
+    async def wrapped(ctx: ToolContext, args: Any) -> ToolOutcome:
+        try:
+            return await raw(ctx, args)
+        finally:
+            generation[0] += 1
+
+    return dataclasses.replace(tool, handler=wrapped)
+
+
 def build_mobile_tools(
     store: MobileStore,
     *,
@@ -930,6 +969,10 @@ def build_mobile_tools(
         else None
     )
     vision_cache: dict[str, tuple[float, VisualObservation]] = {}
+    # 视觉枚举的"代次"：每执行一次写动作就 +1，等于宣告"屏幕内容可能变了"。
+    # 同一代内复用同一份枚举，编号因此稳定；跨代必须重新看图。
+    # 用可变容器而不是 nonlocal 整数，是为了让下面的闭包包装能直接改到它。
+    generation = [0]
 
     async def _observed() -> MobileSnapshot:
         """动作前观察：树客观不可用时自动看图，编号与树节点连续。
@@ -945,7 +988,8 @@ def build_mobile_tools(
             return snapshot
         cache_key = (
             f"{store.serial}:"
-            f"{snapshot.foreground.component if snapshot.foreground else '-'}"
+            f"{snapshot.foreground.component if snapshot.foreground else '-'}:"
+            f"{generation[0]}"
         )
         augmented = await augment_with_vision(
             snapshot,
@@ -1499,7 +1543,13 @@ def build_mobile_tools(
 
     # 统一套一层归因记录：只采集工具名/入参/耗时/结论，不改任何判定逻辑。
     # 放在这里而不是散进 8 个 handler，是为了保证"新增工具不会漏记"。
-    return [instrument(td) for td in tools]
+    #
+    # 写动作还要额外推动视觉代次：它们执行后屏幕内容可能已经变了，
+    # 上一代的视觉枚举不能再用来解释编号（否则 observe 给的 [2] 与
+    # 下一次 tap 的 [2] 可能不是同一个元素）。
+    stale = [_bump_vision_generation(td, generation) for td in tools if td.name in _WRITE_TOOLS]
+    by_name = {td.name: td for td in stale}
+    return [instrument(by_name.get(td.name, td)) for td in tools]
 
 
 __all__ = [

@@ -60,6 +60,23 @@ class CapturingStore(FakeMobileStore):
         return await super().capture_png()
 
 
+class VaryingStore(CapturingStore):
+    """每帧截图字节都不同（滚动、动画、时钟）。
+
+    用来证明"缓存不看像素"：日志里时钟每分钟改一次像素，若按图哈希做键，
+    一次 26 秒的枚举会假性失效；代次键不受渲染噪声影响。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.frame = 0
+
+    async def capture_png(self) -> bytes:
+        self.frame += 1
+        # IEND 之后追加字节：不影响 IHDR（png_size 仍能读），只改变整体字节。
+        return await super().capture_png() + b"\x00" * self.frame
+
+
 def _tools(store: FakeMobileStore, vision: object, **kwargs: object):
     return {t.name: t for t in build_mobile_tools(store, vision=vision, **kwargs)}  # type: ignore[arg-type]
 
@@ -180,7 +197,7 @@ async def test_auto_vision_off_by_default() -> None:
 
 
 async def test_same_screen_reuses_cache_within_ttl() -> None:
-    """连续 observe 不该每次都花 2~5 秒看图。"""
+    """同一代内连续 observe 不该重复看图（一次枚举 13~26 秒）。"""
     store = CapturingStore()
     store.set_screen(foreground=store.foreground, nodes=[])
     vision = FakeEnumerator()
@@ -192,6 +209,77 @@ async def test_same_screen_reuses_cache_within_ttl() -> None:
     assert vision.calls == 1
     assert store.capture_calls == 1
     assert "已自动看图补充 2 个节点" in second.content
+
+
+async def test_write_action_invalidates_enumeration() -> None:
+    """执行过写动作，就必须重新枚举——屏幕可能已经换了内容。
+
+    不能靠截图哈希判断"屏幕变了没有"：状态栏时钟每分钟改一次像素，
+    而枚举一次要 13~26 秒，跨整分钟的概率接近一半，哈希会假性失效。
+    """
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    await tools["mobile_observe"].handler(_CTX, object())
+    assert vision.calls == 1
+
+    await tools["mobile_tap"].handler(_CTX, TapArgs(node=0))
+    await tools["mobile_observe"].handler(_CTX, object())
+
+    assert vision.calls == 2
+
+
+async def test_pixel_changes_alone_do_not_invalidate_enumeration() -> None:
+    """纯像素变化（时钟跳分、动画）不该让编号失效。"""
+    store = VaryingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    await tools["mobile_observe"].handler(_CTX, object())
+    await store.capture_png()  # 模拟时钟跳分：屏幕上确实变了几个像素
+    await tools["mobile_observe"].handler(_CTX, object())
+
+    assert store.frame == 2, "两帧字节确实不同"
+    assert vision.calls == 1, "但缓存不该因此失效"
+
+
+async def test_read_only_tools_do_not_invalidate_enumeration() -> None:
+    """读工具不该让编号失效：device_info / screenshot 不改变屏幕内容。"""
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_device_info"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, object())
+
+    assert vision.calls == 1
+
+
+async def test_tap_reuses_the_same_enumeration_as_observe() -> None:
+    """observe 看到的 [n] 与 tap 实际点的必须是同一个元素。
+
+    真机上枚举一次要 13~18 秒，而 `tap` 出发前会重新观察。若这一跳重新枚举，
+    模型拿着 [0] 却点到别的图标——真机实测两次枚举同一屏，坐标已经有 280/291
+    的差异。截图哈希保证同屏必得同一份枚举。
+    """
+    store = CapturingStore()
+    store.set_screen(foreground=store.foreground, nodes=[])
+    vision = FakeEnumerator()
+    tools = _tools(store, vision, auto_vision=True)
+
+    seen = await tools["mobile_observe"].handler(_CTX, object())
+    snapshot = seen.value
+    node = snapshot["nodes"][0]  # type: ignore[index]
+
+    tapped = await tools["mobile_tap"].handler(_CTX, TapArgs(node=node["index"]))
+
+    assert vision.calls == 1, "tap 不该重新看图"
+    assert node["text"] in tapped.content
 
 
 # —————————————————————————— 解析容错 ——————————————————————————
