@@ -14,10 +14,7 @@
 | 文档 | 职责 |
 |---|---|
 | `ARCHITECTURE.md`（本文） | 系统形状：分层、契约、时序、不变量 |
-| `ROADMAP.md` | 交付顺序与每阶段验收门 |
-| `PROJECT_STATE.md` | 当前做到哪、下一步做什么、如何恢复上下文 |
-| `DECISIONS.md` | 已决 ADR + 待你确认的 P 项 |
-| `TODO.md` | 刻意未实现的东西与临时方案 |
+| `DECISIONS.md` | 已决 ADR + 待你确认的 P 项 + 刻意未实现的东西与临时方案 |
 | `docs/research/` | 对 DSH 的源码级研究（只读资料，改代码前先改这里） |
 
 ---
@@ -541,7 +538,7 @@ class ExecutionBackend(Protocol):
 
 V1 只有 `LocalBackend`（路径白名单 + 超时 + 输出截断 + 凭据过滤）。
 `DockerBackend` 留接口，Phase 20 再落地。**不假装做了隔离**：`LocalBackend` 明确标注"非安全边界"，
-真正的隔离要么容器要么 VM，写在 `TODO.md`。
+真正的隔离要么容器要么 VM，写在 `DECISIONS.md`。
 
 ---
 
@@ -562,11 +559,37 @@ Skill **不新增执行能力**，只改变"模型知道什么 + 能用哪些工
 ### 9.2 MCP（一等公民，但只在 extensions 层）
 
 ```
-Agent → ExtensionHub → McpClient(stdio | http) → Server(tools/resources/prompts)
+Runtime.create() → extensions/mcp.load_mcp_server() → McpStdioClient → 子进程
 ```
 
-工具命名 `mcp__<server>__<tool>`。两阶段 generation swap：新 server 的 `tools/list` 成功后才替换，
-失败保留上一代（"刷新失败不能让工具集凭空消失"）。MCP 工具走**同一条** pipeline，不旁路审批。
+**已实现**（stdio 传输，只做 tools）：
+
+- 声明式配置：`.ua/mcp.json`（`UA_MCP_SERVERS_FILE`）里写 `name` / `command` / `env` /
+  `prefix` / `timeout_s` / `danger` / `danger_by_tool` / `world` / `include` / `exclude` /
+  `required`。文件不存在 = 一个进程都不起；**单个 server 起不来默认不阻断启动**
+  （MCP 是可选配件），但 `required: true` 时启动失败。
+- 工具名 `"<prefix>_<tool>"`，经 `ToolRegistry.sanitize_tool_name` 压成网关能接受的形状
+  （MCP server 的工具名常带 `.` 或中文）。
+- 参数直接用 server 给的 `inputSchema`（`ToolDefinition.parameters`），handler 只做透传；
+  校验发生在 server 侧，客户端不复制一份会过期的 schema。
+- `tools/call` 的 `content` 是块数组：`text` 原样收，`image` 解 base64 → `ImageSink`
+  → 落盘 → `ToolOutcome.images`（下游 `openai_compat` 会真的把它发出去）。
+  **任何块都不许变成空**：落不了盘也要在结果里写明"本来有图，你看不到"。
+- 失败可归因：启动失败 `MCP_ERROR`、调用超时 `MCP_TIMEOUT`（带 method）、
+  server 返回 error `MCP_ERROR`。客户端自己的等待窗口比执行器看门狗小 5s，
+  让"超时"由 `McpTimeout` 报出来，而不是被执行器一刀切成"工具超时"。
+- 按工具覆盖 `danger` 是**必需的**：手机任务动辄十步，只读工具（`get_screenshot` /
+  `get_ui_elements`）也按 EXEC 算的话，ASK 模式下每步都要点一次同意，通道等于不可用。
+  但不能靠猜名字，只能由配置逐个点名。
+
+**MCP 没有"效果断言"的位置**：`isError=false` 只表示服务端没报错。PhoneMCP 的
+`tap_element` 点错地方照样返回 `{"status":"success"}`，屏幕熄着时 `get_screenshot`
+会返回一张全黑的图并报成功。所以这里**不编造** `ActionResult`，而是在每个工具描述后面
+固定跟一句"返回成功不代表副作用生效了，需要确认请用观察类工具复核"（`DEFAULT_NOTE`）。
+缺的验证只能由 Agent Loop 用观察工具补，客户端没法代劳。
+
+**未实现**（有真实需求再补，见 `DECISIONS.md`）：http/sse 传输、resources / prompts、
+两阶段 generation swap、`~/.universal-agent/credentials.json` 凭据库。
 
 ### 9.3 Connector
 
@@ -679,7 +702,7 @@ Home / Mobile / Car 全部实现这个协议，**Agent Core 一行不改**。V1 
 | 真沙箱（bwrap/容器） | 本机无 Docker 时不可用 | Phase 20 |
 | Subagent 并行团队 | 需要稳定单 agent 后再加 | Phase 19 |
 | 向量记忆 / RAG | 先做文件式项目记忆 | Phase 13 |
-| 多模态输入（图/音） | 先打通文本闭环 | Phase 18 |
+| 音频输入；对话里上传图片 | 图片链路已通（手机截图 / MCP 附图 → `ImageBlock` → 请求，D-045），但没有入口让用户在对话里传图，音频完全没有 | 有真实需求时 |
 | Web UI 精细交互 | API 稳定后再做 | Phase 17 |
 
 ---
@@ -777,7 +800,7 @@ ToolRun(tool_call_id, name, outcome, decision, duration_ms)   # 一次执行的�
 ### 15.5 明确未实现（不是遗漏）
 
 `world/`（World Adapter）、subagent、fork、MCP resources/prompts、容器沙箱、
-鉴权与配额、摘要压缩。逐条在 `TODO.md`，含临时方案。
+鉴权与配额、摘要压缩。逐条在 `DECISIONS.md`，含临时方案。
 
 **`LocalExecution` 不是安全边界**：它只做路径监狱 + 超时 + 截断。把不可信的模型放进
 真实机器上跑命令，靠的是 Permission（人看一眼），不是这一层。生产部署必须换容器后端（T-01）。

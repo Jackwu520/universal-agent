@@ -15,8 +15,8 @@
 有 CLI、HTTP API 和 **Web UI**（React，浅/深双主题）。已用**真实网关**跑通多步工具任务、
 会话续聊、以及网页端的流式对话与审批。
 
-未完成的部分（subagent/fork、摘要压缩、容器沙箱）全部记在 [`TODO.md`](TODO.md)，
-每条都写了"为什么没做 / 现在用什么顶着"。进度以 [`PROJECT_STATE.md`](PROJECT_STATE.md) 为准。
+未完成的部分（subagent/fork、摘要压缩、容器沙箱）与"为什么没做 / 现在用什么顶着"一起记在
+[`DECISIONS.md`](DECISIONS.md)；当前进度以本节为准。
 
 ```
 kernel/        错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
@@ -114,15 +114,15 @@ World 是**可选装配件**，不是全局单例。装配点只有 `Runtime.cre
 2. 摘掉 world 之后，`/healthz`、`/sessions`、`/tools` 等接口照常工作——API 不会因为缺少
    某个 world 而不可用，Agent 会话能力完全不受影响。
 
-## 手机世界（Android，M0 只读）
+## 手机世界（Android）
 
 `UA_MOBILE_WORLD` 是同一个开关：`off`（默认）/ `adb`（真机）/ `fake`（内存假手机）。
 
 | 工具 | 作用 |
 |---|---|
 | `mobile_device_info` | 型号、Android 版本、分辨率、连接方式、在线状态 |
-| `mobile_observe` | 前台 App + 屏幕上的可见文本/可点控件（含坐标） |
-| `mobile_screenshot` | 截一张图存到 `.ua/attachments/`，只回引用（**不喂模型**） |
+| `mobile_observe` | 前台 App + 屏幕上的可见文本/可点控件（含坐标）；`UA_LLM_IMAGES=1` 时同时附一张压缩截图 |
+| `mobile_screenshot` | 截一张图存到 `.ua/attachments/`，默认只回引用；`attach=true` 时同时把压缩图给模型看 |
 | `mobile_tap(x, y)` | 点一处坐标；动作前后各抓一次屏幕来验证 |
 | `mobile_press_key(back/home)` | 系统键；字段是枚举，不是 keycode |
 
@@ -131,7 +131,9 @@ World 是**可选装配件**，不是全局单例。装配点只有 `Runtime.cre
 `MISMATCH/no_effect`（不要重发）；点空白处没变化是合法的 no-op；判不出来时报
 `MISMATCH/insufficient` 并明说"无法确认效果"，不谎报成功（D-044）。
 
-暂不支持 swipe / input_text / launch_app。
+`UA_LLM_IMAGES=1`（默认关）让主模型**直接看截图**：每次观察同时拿到控件树和一张长边 1600 的
+JPEG，动作判定没能确认时再附一张"动作后的屏幕"；坐标仍然只用节点编号或文字（D-045）。
+需要装可选依赖：`pip install -e ".[image]"`。
 
 ```bash
 # 真机：serial 必须显式给，不提供"自动选第一台"
@@ -184,7 +186,7 @@ Platform-Tools 不进仓库（`.iot/` 已 gitignore，二进制几十 MB 且平�
 1. 不用一个 `while True: llm(...)` 冒充 Agent Runtime。
 2. 不用 `messages: list` 冒充 Session。
 3. 不允许工具内部自己判断"要不要问用户"——审批只在 `policy/` 一处。
-4. 不允许 `pass` / `TODO` / `NotImplementedError` 混进交付代码；做不到就写进 `TODO.md` 并说明临时方案。
+4. 不允许 `pass` / `TODO` / `NotImplementedError` 混进交付代码；做不到就写进 `DECISIONS.md` 的"未实现"小节并说明临时方案。
 5. 换模型、换沙箱、接 MCP、接设备，都不改 Agent Core。
 
 ## 文档地图
@@ -192,9 +194,5 @@ Platform-Tools 不进仓库（`.iot/` 已 gitignore，二进制几十 MB 且平�
 | 文件 | 内容 |
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 系统形状：第一性原理、契约、时序、不变量、实现现状 |
-| [`ROADMAP.md`](ROADMAP.md) | 22 个 Phase 与每阶段的验收门 |
-| [`PROJECT_STATE.md`](PROJECT_STATE.md) | 做到哪了、下一步、如何恢复上下文 |
-| [`DECISIONS.md`](DECISIONS.md) | 已确认决策 + 已决 ADR（每条都写"否决了什么"） |
-| [`TODO.md`](TODO.md) | 刻意未实现的东西与临时方案 |
-| [`CHANGELOG.md`](CHANGELOG.md) | 变更记录 |
+| [`DECISIONS.md`](DECISIONS.md) | 已确认决策 + 已决 ADR（每条都写"否决了什么"）+ 刻意未实现清单 |
 | `docs/research/` | 对 DSH 的源码级研究 |
