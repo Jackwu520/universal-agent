@@ -136,12 +136,17 @@ class LlmRegistry:
             raise ConfigError(f"missing llm env: {', '.join(missing)}")
 
         provider = env.get("UA_LLM_PROVIDER") or "openai_compat"
+        reasoning_effort = (env.get("UA_LLM_REASONING_EFFORT") or "").strip()
         config = OpenAiCompatConfig(
             base_url=env["UA_LLM_BASE_URL"],
             api_key=SecretStr(env["UA_LLM_API_KEY"]),
             usage_schema="anthropic" if env.get("UA_LLM_USAGE_SCHEMA") == "anthropic" else "openai",
             timeout=float(env.get("UA_LLM_TIMEOUT") or 120),
             session_header=env.get("UA_LLM_SESSION_HEADER") or None,
+            # 默认不发这个字段：云端网关会 400 拒绝不认识的字段。本地 Ollama 的 /v1 只认
+            # `reasoning_effort`（`think: false` 与 `/no_think` 都被忽略），不关思考的话
+            # qwen3.5:9b 会把 max_tokens 全花在思维链上、正文为空。
+            extra_body={"reasoning_effort": reasoning_effort} if reasoning_effort else {},
         )
         registry = cls()
         registry.register(

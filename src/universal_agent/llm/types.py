@@ -62,8 +62,22 @@ class ImageBlock(StrictModel):
     url: str | None = None
 
 
+class WidgetBlock(StrictModel):
+    """**只给 UI 看**的内联图表。
+
+    与 `ImageBlock` 的区别：图片要编码后发给模型（"看这一屏"），widget 是给人看的
+    成品图表——模型看不到 markup，也不会为它付 token。`openai_compat` 只序列化
+    `ToolResultMessage.text` 与 `.images`，所以 widget 天然不会进请求。
+    """
+
+    type: Literal["widget"] = "widget"
+    format: Literal["svg", "html"] = "svg"
+    title: str = ""
+    markup: str
+
+
 type ContentBlock = Annotated[
-    TextBlock | ReasoningBlock | ToolCallBlock | ImageBlock,
+    TextBlock | ReasoningBlock | ToolCallBlock | ImageBlock | WidgetBlock,
     Field(discriminator="type"),
 ]
 
@@ -143,14 +157,32 @@ class AssistantMessage(StrictModel):
 
 
 class ToolResultMessage(StrictModel):
+    """工具结果。
+
+    `content` 允许带 `ImageBlock`（给模型看的截图）和 `WidgetBlock`（只给人看的图表）。
+    手机世界的一次 observe 常常"文字说不清，一张图就清楚"（自绘界面、WebView、
+    视频、纯图标网格）。但 **OpenAI 协议的 `tool` 角色只接受字符串**，图片不能塞在
+    tool 消息里——所以适配器会把它拆成 `tool(文本)` 紧跟一条 `user(文本 + 图)`
+    两条消息（见 `openai_compat`）。`WidgetBlock` 更干脆：只走 UI，不发 provider。
+    拆分与过滤都发生在序列化层，消息模型只描述"这次工具返回了什么"。
+    """
+
     role: Literal["tool"] = "tool"
     tool_call_id: str
-    content: list[TextBlock] = Field(default_factory=list)
+    content: list[TextBlock | ImageBlock | WidgetBlock] = Field(default_factory=list)
     is_error: bool = False
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content)
+        return "".join(block.text for block in self.content if isinstance(block, TextBlock))
+
+    @property
+    def images(self) -> list[ImageBlock]:
+        return [block for block in self.content if isinstance(block, ImageBlock)]
+
+    @property
+    def widgets(self) -> list[WidgetBlock]:
+        return [block for block in self.content if isinstance(block, WidgetBlock)]
 
 
 type Message = Annotated[

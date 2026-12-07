@@ -140,6 +140,11 @@ def _to_node(element: ET.Element, *, index: int, max_text: int) -> UiNode | None
         clickable=clickable,
         scrollable=scrollable,
         enabled=_bool(element.get("enabled"), default=True),
+        # 状态三件套必须解析：`_is_worth_keeping` 保留的节点里，有一整类是
+        # "只有状态没有文字"的（匿名 Switch、时间盘当前行），不读它们等于没保留。
+        selected=_bool(element.get("selected")),
+        checked=_bool(element.get("checked")),
+        focused=_bool(element.get("focused")),
         password=password,
         bounds=_bounds(element.get("bounds")),
     )
@@ -149,6 +154,10 @@ def _is_worth_keeping(element: ET.Element, node: UiNode) -> bool:
     if node.text or node.desc:
         return True
     if node.clickable or node.scrollable:
+        return True
+    # 状态本身也是信息：一个没有文字、不可点的节点，如果它是勾选的，
+    # 那它多半是开关的视觉部分（真机上 Switch 的文字在兄弟节点里）。
+    if node.checked or node.selected or node.focused:
         return True
     short = node.class_name.rsplit(".", 1)[-1]
     return short in _INTERACTIVE_CLASSES

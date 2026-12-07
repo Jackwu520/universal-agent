@@ -2,8 +2,9 @@
 
 这两个能力是 Mobile World 里**唯一没有现成外部实现可抄**的写动作：
 
-- `input_text`：`adb shell input text` 只吃 ASCII，中文需要设备端输入法（本轮不装）。
-  所以判定的重点不是"字符进去了没有"，而是**"没进去时要分清是没焦点、测不出、还是真失败"**。
+- `input_text`：`adb shell input text` 只吃 ASCII；设备端默认输入法是 ADB Keyboard 时
+  改走广播，中文原样提交。所以判定的重点不是"字符进去了没有"，而是**"没进去时要分清
+  是没焦点、测不出、还是真失败"**。
 - `launch_app`：`am start` / `monkey` 在失败时退出码常常是 0，只有 stdout 说实话。
   所以判定的重点是**前台包名**，而不是命令有没有报错。
 
@@ -22,8 +23,11 @@ from universal_agent.policy.permission import (
     Policy,
 )
 from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.worlds.mobile import apps as mobile_apps
 from universal_agent.worlds.mobile.caps import (
     LaunchArgs,
+    ListAppsArgs,
+    NoArgs,
     TextArgs,
     build_mobile_tools,
 )
@@ -199,8 +203,10 @@ def test_launch_ignores_content_change_within_the_same_foreground() -> None:
 # —— capability 层：参数、Policy、端到端 ——
 
 
-def _tools() -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
-    fake = FakeMobileStore()
+def _tools(
+    *, unicode_text: bool = False
+) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+    fake = FakeMobileStore(unicode_text=unicode_text)
     return {tool.name: tool for tool in build_mobile_tools(fake, simulated=True)}, fake
 
 
@@ -257,7 +263,7 @@ async def test_input_text_without_a_field_reports_no_effect() -> None:
 
 
 async def test_input_text_rejects_chinese_before_touching_the_store() -> None:
-    """中文被明确拒绝：不能静默丢弃，也不能先发一半再报错。"""
+    """设备端输入法不支持中文时，中文被明确拒绝：不能静默丢弃，也不能先发一半再报错。"""
     tools, fake = _tools()
     fake.use_screen("settings")
 
@@ -265,8 +271,90 @@ async def test_input_text_rejects_chinese_before_touching_the_store() -> None:
 
     assert outcome.is_error is True
     assert "不支持" in outcome.content
-    # 一次 store 调用都不该发生（连 observe 都不该有）。
-    assert fake.calls == []
+    # 只问一次"设备能不能打中文"，然后就停手：连 observe 都不该有。
+    assert fake.calls == ["unicode_text_supported"]
+
+
+async def test_input_text_accepts_chinese_when_the_device_ime_supports_unicode() -> None:
+    """设备端默认输入法能收非 ASCII 时，中文原样进去，一个字都不该被改。"""
+    tools, fake = _tools(unicode_text=True)
+    fake.use_screen("settings")
+
+    outcome = await _invoke(tools["mobile_input_text"], TextArgs(text="你好"))
+
+    assert outcome.is_error is False
+    assert outcome.action is not None and outcome.action.status is ActionStatus.SUCCEEDED
+    assert any("你好" in node.text for node in fake.nodes)
+
+
+async def test_clear_text_empties_the_focused_field() -> None:
+    tools, fake = _tools(unicode_text=True)
+    fake.use_screen("settings")
+    await _invoke(tools["mobile_input_text"], TextArgs(text="hello"))
+
+    outcome = await _invoke(tools["mobile_clear_text"], NoArgs())
+
+    assert outcome.is_error is False
+    assert outcome.action is not None and outcome.action.status is ActionStatus.SUCCEEDED
+    assert not any(node.text for node in fake.nodes if node.class_name.endswith("EditText"))
+
+
+async def test_clear_text_without_a_capable_ime_is_refused() -> None:
+    """没装 ADB Keyboard 就没法可靠清空：必须拒绝，而不是让模型以为清干净了。"""
+    tools, fake = _tools()
+    fake.use_screen("settings")
+
+    outcome = await _invoke(tools["mobile_clear_text"], NoArgs())
+
+    assert outcome.is_error is True
+    assert "ADB Keyboard" in outcome.content
+
+
+async def test_clear_text_on_a_screen_without_fields_reports_no_effect() -> None:
+    tools, fake = _tools(unicode_text=True)
+    fake.set_screen(foreground=LAUNCHER, nodes=[button("相册")])
+
+    outcome = await _invoke(tools["mobile_clear_text"], NoArgs())
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.observed is not None
+    assert outcome.action.observed["verification"] == "insufficient"
+
+
+async def test_list_apps_returns_package_names_not_app_names() -> None:
+    """包名里没有中文名：工具必须把这一点说给模型，否则它会去找「浏览器」这四个字。"""
+    tools, _ = _tools()
+
+    outcome = await _invoke(tools["mobile_list_apps"], ListAppsArgs())
+
+    assert outcome.is_error is False
+    assert "com.android.settings" in outcome.content
+    assert "没有中文应用名" in outcome.content
+    assert outcome.value == {
+        "query": "",
+        "total": 2,
+        "truncated": False,
+        "packages": ["com.android.settings", "com.fake.launcher"],
+    }
+
+
+async def test_list_apps_filters_by_query() -> None:
+    tools, _ = _tools()
+
+    outcome = await _invoke(tools["mobile_list_apps"], ListAppsArgs(query="SETTINGS"))
+
+    assert outcome.value["packages"] == ["com.android.settings"]
+    assert outcome.value["total"] == 1
+
+
+async def test_list_apps_says_so_when_nothing_matches() -> None:
+    tools, _ = _tools()
+
+    outcome = await _invoke(tools["mobile_list_apps"], ListAppsArgs(query="browser"))
+
+    assert "没有匹配的包名" in outcome.content
+    assert outcome.value["packages"] == []
 
 
 async def test_launch_app_reaching_the_package_is_confirmed() -> None:
@@ -290,3 +378,13 @@ async def test_launch_app_missing_package_is_reported_as_failure() -> None:
     assert outcome.is_error is True
     assert outcome.action is not None and not outcome.action.ok
     assert "没有找到" in outcome.content
+
+
+def test_baicizhan_resolves_to_the_package_its_launcher_icon_opens() -> None:
+    """表里的包名以桌面图标点开后的前台为准（2026-12-06 真机核对，小米平板 5）。
+
+    这一行曾经写成 `cn.com.langeasy.LangEasyLexis`——同一台平板上的另一个 App。
+    写错的后果不是"打不开"，而是打开了错的还报成功：用户读到「百词斩已成功打开」。
+    """
+    assert mobile_apps.resolve("百词斩") == "com.jiongji.andriod.card"
+    assert "cn.com.langeasy.LangEasyLexis" not in mobile_apps.THIRD_PARTY.values()

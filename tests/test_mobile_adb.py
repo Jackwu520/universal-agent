@@ -598,12 +598,17 @@ async def test_press_key_maps_to_fixed_keycodes(tmp_path: Path) -> None:
 
 
 async def test_unknown_key_is_rejected_without_touching_adb(tmp_path: Path) -> None:
+    """键名是闭集：`volume_mute` 是真实存在的 Android 键，但我们没开这个口子。
+
+    刻意用一个**合法但不在白名单里**的键名，而不是一个瞎编的字符串——
+    要证明的是"闭集拒绝"，不是"拼错了"。
+    """
     store = _store(tmp_path, "ok")
     with pytest.raises(MobileError) as exc:
-        await store.press_key("power")  # type: ignore[arg-type]
+        await store.press_key("volume_mute")  # type: ignore[arg-type]
 
     assert exc.value.status is ActionStatus.FAILED
-    assert "只支持 back / home" in exc.value.message
+    assert "不支持的系统按键" in exc.value.message
     # 连 adb 都没被调用：键名校验发生在最前面。
     assert not (tmp_path / "argv").exists()
 

@@ -1,4 +1,5 @@
 import type { ApprovalRequest } from '../lib/types'
+import { Icon } from './Icon'
 
 interface ApprovalDialogProps {
   request: ApprovalRequest
@@ -26,7 +27,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
       <div className="dialog" role="dialog" aria-modal="true">
         <div className="dialog__head">
           <div className="dialog__title">
-            <span>⚠</span>
+            <Icon name="alert" size={16} />
             <span>需要确认工具调用</span>
           </div>
           <div className="small faint" style={{ marginTop: 4 }}>

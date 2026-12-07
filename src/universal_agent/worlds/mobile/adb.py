@@ -100,7 +100,19 @@ _DEVICE_INFO_TTL_S = 60.0
 _DUMP_ATTEMPTS = 3
 _DUMP_RETRY_S = 0.6
 # 系统按键 → keycode。**没有接受任意 keycode 的参数**：那等于把"输入什么"交给模型。
-_KEYCODES = {"back": "4", "home": "3"}
+_KEYCODES = {
+    "back": "4",
+    "home": "3",
+    # enter 66 = KEYCODE_ENTER。多数输入法的"搜索/发送"按钮就是它：
+    # 输完文字按一下，联想词列表才会变成搜索结果或把消息发出去。
+    "enter": "66",
+    "delete": "67",  # KEYCODE_DEL，退格
+    "tab": "61",
+    "space": "62",
+    "volume_up": "24",
+    "volume_down": "25",
+    "power": "26",
+}
 # 唯一被认作"能打非 ASCII"的输入法：ADB Keyboard，一个靠广播提交文字的空壳 IME。
 # 认组件名而不是包名——同一个包可能被装成别的组件，判错了就会把中文发进一个收不到的广播。
 _ADB_KEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
@@ -336,11 +348,12 @@ class AdbMobileStore:
         await self._settle()
 
     async def press_key(self, key: KeyName) -> None:
-        """按系统键。只接受 back / home，其它键名在类型层就被拒绝。"""
+        """按系统键。键名是闭集，认不出来的在类型层就被拒绝。"""
         code = _KEYCODES.get(key)
         if code is None:
             raise MobileError(
-                ActionStatus.FAILED, f"不支持的系统按键 {key!r}；只支持 back / home"
+                ActionStatus.FAILED,
+                f"不支持的系统按键 {key!r}；支持的是 {', '.join(sorted(_KEYCODES))}",
             )
         await self._probe()
         await self._run(["shell", "input", "keyevent", code])

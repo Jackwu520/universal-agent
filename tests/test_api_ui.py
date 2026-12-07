@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.llm.types import Usage
 from universal_agent.policy.permission import PermissionMode
 from universal_agent.product.api import create_app
 from universal_agent.product.config import Settings
@@ -27,6 +28,7 @@ def settings_for(tmp_path: Path) -> Settings:
     data = tmp_path / ".ua"
     return Settings(
         workspace=tmp_path,
+        env_file=tmp_path / ".env",
         data_dir=data,
         skills_dir=data / "skills",
         memory_file=data / "memory.jsonl",
@@ -266,3 +268,138 @@ def test_concurrent_streams_keep_event_sequence_contiguous(
         if line.strip()
     ]
     assert seqs == list(range(len(seqs))), f"事件 seq 重复或缺口: {seqs}"
+
+
+def test_worlds_endpoints_toggle_tools(client) -> None:
+    """前端"能力"面板的契约：列出、开关、/tools 反映结果。"""
+    listed = client.get("/worlds").json()
+    names = {item["name"] for item in listed}
+    assert "home" in names
+    assert all("available" in item for item in listed)
+
+    def tools() -> set[str]:
+        return {item["name"] for item in client.get("/tools").json()}
+
+    home_tools = {name for name in tools() if name.startswith("home_")}
+    assert home_tools
+
+    off = client.post("/worlds/home", json={"enabled": False})
+    assert off.status_code == 200
+    assert off.json()["enabled"] is False
+    assert {name for name in tools() if name.startswith("home_")} == set()
+
+    on = client.post("/worlds/home", json={"enabled": True})
+    assert on.status_code == 200
+    assert {name for name in tools() if name.startswith("home_")} == home_tools
+
+
+def test_unknown_world_returns_404(client) -> None:
+    response = client.post("/worlds/nope", json={"enabled": True})
+    assert response.status_code == 404
+
+
+def test_settings_masks_key_and_patch_preserves_comments(client, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# 这是一条要保留的注释\nUA_LLM_MODEL=old\nOTHER=keep\n", encoding="utf-8"
+    )
+
+    view = client.get("/settings").json()
+    assert view["api_key_set"] is False
+
+    patched = client.patch(
+        "/settings",
+        json={
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "api_key": "oc_sk_1234567890abcdefghij",
+            "model": "new-model",
+            "provider": "opencode-go",
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    body = patched.json()
+    assert body["model"] == "new-model"
+    assert "oc_sk_1234567890abcdefghij" not in json.dumps(body, ensure_ascii=False)
+    assert body["api_key_masked"].startswith("oc_sk_12")
+
+    raw = env_file.read_text(encoding="utf-8")
+    assert "# 这是一条要保留的注释" in raw
+    assert "OTHER=keep" in raw
+    assert "UA_LLM_MODEL=new-model" in raw
+
+
+def test_settings_rejects_incomplete_config_without_writing(client, tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("UA_LLM_MODEL=keep\n", encoding="utf-8")
+
+    response = client.patch("/settings", json={"base_url": "https://example.com/v1"})
+    assert response.status_code == 400
+    assert "UA_LLM_API_KEY" in response.json()["detail"]
+    assert env_file.read_text(encoding="utf-8") == "UA_LLM_MODEL=keep\n"
+
+
+def test_usage_reports_unsupported_provider(client) -> None:
+    body = client.get("/usage").json()
+    assert body["remote"]["available"] is False
+    assert "接口" in body["remote"]["reason"]
+    assert body["local"]["total_tokens"] == 0
+    assert body["local"]["sessions"] == 0
+
+
+def test_usage_counts_sessions_and_tokens(tmp_path: Path) -> None:
+    """有会话时 `/usage` 必须真的数出来——这是"统计恒为 0"的回归用例。
+
+    `SessionLog.events` 是 property，曾经写成 `log.events()`，TypeError 被
+    `except Exception: continue` 当成"会话坏了"吞掉，于是永远零。
+    当时这里只断言 `total_tokens == 0`，正好把 bug 写成了预期；所以这条用例
+    必须造真实会话并断言**大于零**，否则它测不到任何东西。
+    """
+
+    async def run() -> dict[str, object]:
+        runtime = await runtime_for(
+            tmp_path, [text_stream("你好", usage=Usage(input_tokens=10, output_tokens=2))]
+        )
+        try:
+            log = await runtime.new_session()
+            agent = runtime.agent(log)
+            agent.send("在吗")
+            await agent.run_turn()
+            return await runtime.usage_view()
+        finally:
+            await runtime.close()
+
+    local = asyncio_run(run())["local"]
+    assert isinstance(local, dict)
+    assert local["sessions"] == 1
+    assert local["turns"] == 1
+    assert local["input_tokens"] == 10
+    assert local["output_tokens"] == 2
+    assert local["total_tokens"] == 12
+
+
+def test_session_detail_exposes_goal(tmp_path: Path) -> None:
+    """目标要能随会话详情一起取到，否则前端只能去解析整条事件流。"""
+    runtime = asyncio_run(
+        runtime_for(
+            tmp_path,
+            [
+                tool_stream(
+                    [("c1", "update_goal", {"action": "create", "objective": "把登录页改好"})]
+                ),
+                text_stream("好"),
+            ],
+        )
+    )
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
+        with client.stream(
+            "POST", f"/sessions/{session_id}/stream", json={"text": "改登录页"}
+        ) as response:
+            for _ in response.iter_lines():
+                pass
+        detail = client.get(f"/sessions/{session_id}").json()
+
+    assert detail["goal"]["objective"] == "把登录页改好"
+    assert detail["goal"]["phase"] == "active"
+

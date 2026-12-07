@@ -49,6 +49,7 @@ class SessionEventType(StrEnum):
     APPROVAL_ASKED = "approval/asked"
     APPROVAL_DECIDED = "approval/decided"
     TODO_UPDATE = "todo/update"
+    GOAL_CHANGE = "goal/change"
     COMPACTION = "compaction"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
@@ -259,6 +260,21 @@ class TodoUpdateData(StrictModel):
     """
 
     todos: list[TodoItem]
+    turn: int
+    step: int
+
+
+class GoalChangeData(StrictModel):
+    """一次目标变更。
+
+    `operation` 是 `GoalAction` 的字符串值，`goal` 是变更后的**全量快照**。
+    `clear` 是唯一例外：`goal` 放的是**被清掉的那一个**（墓碑），
+    因为"我清掉过什么"和"我现在有什么"同样需要能回答——只写一句"已清空"，
+    事后就再也说不清被清掉的目标长什么样了。
+    """
+
+    operation: str
+    goal: dict[str, JsonValue] | None = None
     turn: int
     step: int
 

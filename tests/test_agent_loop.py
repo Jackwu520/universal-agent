@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from universal_agent.kernel.errors import ErrorCode, LlmError
 from universal_agent.kernel.events import TypedEventBus
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import FinishReason, Usage
+from universal_agent.llm.types import FinishReason, ToolResultMessage, Usage
 from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
 from universal_agent.runtime.agent import Agent, AgentConfig
 from universal_agent.runtime.events import EVENT_TOOL_FINISH
@@ -31,7 +32,7 @@ from universal_agent.session.store import JsonlStore
 from universal_agent.tools.builtin import build_default_tools
 from universal_agent.tools.executor import ToolExecutor
 from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.tools.types import ToolContext, ToolDefinition, ToolImage, ToolOutcome
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
@@ -176,6 +177,46 @@ async def test_tool_call_round_trip(tmp_path: Path) -> None:
     assert len(tool_messages) == 1
     assert tool_messages[0].text == "hello"
     assert tool_messages[0].tool_call_id == "c1"
+
+
+class _PictureHarness(Harness):
+    """`echo` 之外再附一张图：`text` 当成图片的绝对路径。"""
+
+    async def _echo(self, ctx: ToolContext, args: EchoArgs) -> ToolOutcome:
+        self.calls.append(args.text)
+        return ToolOutcome(
+            content="已截图", images=[ToolImage(path=args.text, caption="当前屏幕")]
+        )
+
+
+async def test_tool_picture_reaches_the_next_request_as_a_path(tmp_path: Path) -> None:
+    """工具交上来的附图要进到下一次请求里，而且只带**路径**（file://）：
+    base64 进日志会让一行变成几 MB。编码发生在发请求那一刻（openai_compat）。"""
+    picture = tmp_path / "view.jpg"
+    picture.write_bytes(b"\xff\xd8\xff\xd9")
+    script = [
+        tool_stream([("c1", "echo", {"text": str(picture)})]),
+        text_stream("看到了"),
+    ]
+    harness = _PictureHarness(tmp_path, script, mode=PermissionMode.ALLOW)
+    agent, fake, log = await harness.build()
+    agent.send("看一眼")
+    result = await agent.run_turn()
+
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    results = [
+        m for m in fake.requests[1].messages if isinstance(m, ToolResultMessage)
+    ]
+    assert len(results) == 1
+    assert [type(block).__name__ for block in results[0].content] == ["TextBlock", "ImageBlock"]
+    image = results[0].images[0]
+    assert image.url is not None
+    assert image.url.startswith("file://") and image.url.endswith("view.jpg")
+    # 日志里存的同样是路径。
+    stored = [e for e in log.events if e.type is SessionEventType.TOOL_RESULT]
+    assert len(stored) == 1
+    dumped = json.dumps(stored[0].data, ensure_ascii=False)
+    assert "view.jpg" in dumped and "base64" not in dumped
 
 
 async def test_denied_tool_is_not_executed(tmp_path: Path) -> None:

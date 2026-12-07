@@ -23,7 +23,7 @@ from universal_agent.worlds.mobile.attribution import FailureKind, classify
 from universal_agent.worlds.mobile.caps import (
     KeyArgs,
     LaunchArgs,
-    NoArgs,
+    ObserveArgs,
     SwipeArgs,
     TapArgs,
     TextArgs,
@@ -287,7 +287,7 @@ async def test_observe_is_still_allowed_on_a_sensitive_screen() -> None:
     """只读永远不拦：看清屏幕是撤出敏感页的前提。"""
     tools, _ = _tools(_payment_nodes(), _PAY_FG)
 
-    outcome = await _run(tools["mobile_observe"], NoArgs())
+    outcome = await _run(tools["mobile_observe"], ObserveArgs())
 
     assert outcome.is_error is False
     assert "确认支付" in outcome.content

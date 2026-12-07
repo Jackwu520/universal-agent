@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -42,12 +43,51 @@ def load_dotenv(path: Path) -> dict[str, str]:
     return values
 
 
+_ENV_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
+    """就地更新 `.env`，**保留注释与未涉及的键**。
+
+    不能整份重写：用户的 `.env` 里注释本身就是记录（"2026-12-05 改为本机 qwen"），
+    抹掉等于悄悄删除他的决策记录。重复键只保留最后一个有效值的位置，其余删掉。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    remaining = dict(updates)
+    seen: set[str] = set()
+    lines: list[str] = []
+    for line in original:
+        match = _ENV_LINE.match(line)
+        if match and match.group(1) in remaining:
+            key = match.group(1)
+            if key not in seen:
+                lines.append(f"{key}={remaining[key]}")
+                seen.add(key)
+            continue
+        lines.append(line)
+    for key, value in remaining.items():
+        if key not in seen:
+            lines.append(f"{key}={value}")
+
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 class Settings(StrictModel):
     workspace: Path
+    # 实际生效的 .env 路径。Settings.load() 从 workspace/.env 读；桌面版会覆盖成
+    # app_home()/.env（机器级配置）。前端要改配置时必须写回**同一份**，否则用户会
+    # 改完发现"没生效"——那是配置系统最难查的一类 bug。
+    env_file: Path | None = None
     data_dir: Path
     skills_dir: Path
     memory_file: Path
     connectors_file: Path | None = None
+    # MCP server 的声明文件（JSON）。**文件不存在不是错误**：MCP 是可选配件，
+    # 没配就一个进程都不起。配了但起不来才是错误（见 `McpServerSpec.required`）。
+    mcp_servers_file: Path | None = None
     # 前端构建产物目录。None = 未构建（API 照常可用，只是没有页面）。
     ui_dir: Path | None = None
     permission: PermissionMode = PermissionMode.ASK
@@ -88,10 +128,23 @@ class Settings(StrictModel):
     # 全花在思维链上、正文为空），本地跑就设成 none。
     mobile_vision_reasoning_effort: str = ""
     # 单次定位允许的输出 token。定位只要一行 JSON，默认给得宽一点以免截断。
+    # **这是输出上限，不是上下文窗口**：调大它不会让模型"看得更多"，只会放宽它一次能写多长。
+    # 真机上"回复被截断"的根因是思维链吃满额度（reasoning_effort 没关），不是这里给少了。
     mobile_vision_max_tokens: int = 512
+    # 枚举单独的输出额度。枚举一屏要回十几个元素，输出量是定位的十几倍：两者共用 512 时
+    # 回复会断在 JSON 中间，`json.loads` 整体失败、兜底静默失效。
+    mobile_vision_enumerate_max_tokens: int = 1536
+    # 网关强制要求的会话黏性头名（opencode 缺了直接 400 MissingSessionID）。
+    # 空 = 不发这个头；本地 Ollama 不需要。
+    mobile_vision_session_header: str = ""
     # 控件树客观不可用时（空树 / 全是没文字的图标）是否在 observe() 里自动看图。
     # 默认关：先靠 mobile_locate 显式兜底，验证有效再打开自动模式。
     mobile_vision_auto: bool = False
+    # 主模型是否**直接看截图**。打开后手机世界的 mobile_observe 每次都带一张压缩截图，
+    # 动作判定没能确认时再附一张"动作后的屏幕"；坐标仍然只从控件树来。
+    # 默认关：它让每次观察多一次截屏、多约 100KB 上下文，还要求装了可选依赖 Pillow。
+    # 开关不交给模型自己决定，是因为真机实测过：交给模型，一个会话 31 次工具调用它一次都没开。
+    llm_images: bool = False
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -100,6 +153,19 @@ class Settings(StrictModel):
     # 内容供落盘使用，呈现层再决定进多少上下文。两个值都设成 6000，落盘的也只有 6000，
     # 等于把"截断"换了个位置。
     shell_max_output_chars: int = 120_000
+    # 同时保留的后台命令数上限。超了就让 `shell` 明确报 TOOL_BLOCKED 并杀掉新命令，
+    # 而不是静默地把最老的一条挤出去——挤出去之后模型手里那个 job_id 就成了悬空引用。
+    shell_max_jobs: int = 8
+    # —— Web 世界（W0 只读抓取）——
+    # 用哪个 provider。当前只有 `http`（httpx 匿名抓取）；没有 provider 时 web 工具
+    # 根本不注册，模型不会声称自己能上网。
+    web_provider: str = "http"
+    web_timeout_s: float = 8.0
+    web_max_chars: int = 8_000
+    web_user_agent: str = "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+    # 默认拒绝私网地址：模型不该能随手抓 127.0.0.1 的本机服务。
+    # 打开只影响字面量私网地址与 localhost，不做 DNS rebinding 防护。
+    web_allow_private: bool = False
     log_level: str = "INFO"
     json_logs: bool = False
     llm: dict[str, str] = Field(default_factory=dict)
@@ -141,6 +207,9 @@ class Settings(StrictModel):
             skills_dir=_resolve(base, merged.get("UA_SKILLS_DIR", f"{DEFAULT_DATA_DIR}/skills")),
             memory_file=_resolve(base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")),
             connectors_file=_optional_path(base, merged.get("UA_CONNECTORS_FILE")),
+            mcp_servers_file=_optional_path(
+                base, merged.get("UA_MCP_SERVERS_FILE") or f"{DEFAULT_DATA_DIR}/mcp.json"
+            ),
             ui_dir=_optional_path(base, merged.get("UA_UI_DIR")) or _default_ui_dir(),
             permission=_permission(merged.get("UA_PERMISSION")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
@@ -165,12 +234,33 @@ class Settings(StrictModel):
                 merged.get("UA_MOBILE_VISION_REASONING_EFFORT") or ""
             ).strip(),
             mobile_vision_max_tokens=int(merged.get("UA_MOBILE_VISION_MAX_TOKENS") or 512),
+            mobile_vision_enumerate_max_tokens=int(
+                merged.get("UA_MOBILE_VISION_ENUMERATE_MAX_TOKENS")
+                or merged.get("UA_MOBILE_VISION_MAX_TOKENS")
+                or 1536
+            ),
+            mobile_vision_session_header=(
+                merged.get("UA_MOBILE_VISION_SESSION_HEADER") or ""
+            ).strip(),
             mobile_vision_auto=(merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}),
+            llm_images=(merged.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"}),
             remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
+            shell_max_jobs=int(merged.get("UA_SHELL_MAX_JOBS") or 8),
+            web_provider=(merged.get("UA_WEB_PROVIDER") or "http").strip(),
+            web_timeout_s=float(merged.get("UA_WEB_TIMEOUT") or 8.0),
+            web_max_chars=int(merged.get("UA_WEB_MAX_CHARS") or 8_000),
+            web_user_agent=(
+                merged.get("UA_WEB_USER_AGENT")
+                or "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+            ).strip(),
+            web_allow_private=(
+                merged.get("UA_WEB_ALLOW_PRIVATE", "0").lower() in {"1", "true", "yes"}
+            ),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
+            env_file=base / ".env",
             llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},
         )
         settings.data_dir.mkdir(parents=True, exist_ok=True)

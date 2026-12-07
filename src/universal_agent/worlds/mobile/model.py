@@ -123,11 +123,40 @@ class UiNode(BaseModel):
     clickable: bool = False
     scrollable: bool = False
     enabled: bool = True
+    # —— 状态三件套 ——
+    #
+    # 这三个属性描述的不是"这一屏有什么"，而是"这些东西现在是什么状态"。
+    # 缺了它们，**所有靠状态变化的交互都不可见**：闹钟时间盘上点一下只是换了
+    # `selected`，复选框只是换了 `checked`，输入框只是换了 `focused`——而
+    # `(text, desc, resource_id, class_name, bounds)` 这五个属性一个都不动。
+    # 真机实测：32 次滑动里 26 次被判"没动"，其中 19 次在时间盘上；
+    # 48 次点击里 15 次"命中控件但界面没变"，其中 11 次点的是时间盘。
+    # 那些"没反应"的点击其实是生效的，只是生效在没人读的属性里。
+    #
+    # `checked` 与 `selected` 分开而不是合并：Switch/CheckBox 用 checked，
+    # Tab/列表项用 selected，同一个 ROM 上两者可以同时为真且含义不同。
+    selected: bool = Field(default=False, description="是否被选中（Tab、列表项、时间盘当前行）")
+    checked: bool = Field(default=False, description="是否勾选（Switch、CheckBox、RadioButton）")
+    focused: bool = Field(default=False, description="是否持有输入焦点")
     # 密码框。`text` 已经被掩码成圆点（见 `dump.py`），但"这是个密码框"这件事本身
     # 必须让 World 知道——往里输入是 T2 要拦的动作，而靠文字猜是猜不出来的。
     password: bool = False
     bounds: tuple[int, int, int, int] | None = Field(
         default=None, description="(x1, y1, x2, y2)，屏幕像素坐标"
+    )
+    # 这个节点**是怎么来的**。视觉枚举出来的候选节点被并进同一份 `nodes` 列表
+    # （编号统一，`tap(node=n)` 不必知道来源），但两者的证据强度根本不是一回事：
+    #
+    # - `tree`：uiautomator 报的，`clickable` / `enabled` / `selected` 都是设备说的**事实**；
+    # - `vision`：小模型看着图说"这里有个东西"，`clickable=True` 是我们**假设**的，
+    #   `bounds` 是一个**单点** (x, y, x, y)（它只知道大概在哪，不知道边界）。
+    #
+    # 混为一谈的后果在真机上出现过：`tap` 命中一个视觉节点后报
+    # "命中可点控件，但界面没变化"，把一个"猜的位置可能不准"包装成了"控件无响应"；
+    # 更糟的是视觉节点被算进界面指纹，导致**每次**带视觉的观测都判成"界面变了"
+    # （before 有视觉节点、after 没有，两边永远不同）。
+    source: Literal["tree", "vision"] = Field(
+        default="tree", description="tree=控件树实测；vision=看图猜的落点"
     )
 
     def label(self) -> str:
@@ -244,9 +273,10 @@ class VisualObservation(BaseModel):
 class ScreenshotRef(BaseModel):
     """截图的**引用**，不是截图本身。
 
-    截图默认不进模型上下文（一张 1080p 截图编码后动辄上万 token，而 M0 要做的
-    只是"确认屏幕能抓到"）。所以工具返回这个引用：文件在哪、多大、什么尺寸、校验和。
-    要看内容的时候再由人或后续的 VLM 步骤按路径取。
+    工具返回这个引用：文件在哪、多大、什么尺寸、校验和。会话日志里存的也只是它。
+    模型要看画面时，走的是另一条路：截图先压成长边 `MODEL_IMAGE_MAX_SIDE` 的 JPEG
+    （原图 1080p 编码后动辄上万 token），再作为 `ToolOutcome.images` 附在结果里；
+    `UA_LLM_IMAGES=1` 时每次观察都附（D-045）。不附图的时候，工具的文字里会明说没附。
     """
 
     path: str = Field(description="相对工作区的路径，如 .ua/attachments/shot-1a2b3c4d.png")
@@ -282,7 +312,24 @@ Verification = Literal[
     "permission_denied",    # 被 World 内的敏感特征判定拒绝，设备未被触碰
 ]
 
-KeyName = Literal["back", "home"]
+# 允许按的键，闭集而不是"任意 keycode"：模型没有"输入任意键值"的通道。
+#
+# `enter` 是这一组里最关键的一个：搜索框输完字**必须提交**，否则界面停在联想词列表上，
+# 而"已经输进去了"看起来像"已经搜索了"。真机实测过一次：模型输完 "US President"
+# 看到满屏联想词，直接回报"搜索已完成…任务完成"，其实一次搜索都没发出去。
+# `delete` 补的是"输入错了要能改"，否则只能整段重打。
+# `power` 只在需要人配合点亮屏幕时用，判定一律报"无法确认"——熄屏后没有界面可依据。
+KeyName = Literal[
+    "back",
+    "home",
+    "enter",
+    "delete",
+    "tab",
+    "space",
+    "volume_up",
+    "volume_down",
+    "power",
+]
 
 # —— 文本输入的字符域 ——
 #

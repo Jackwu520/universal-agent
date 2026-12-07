@@ -12,6 +12,8 @@ from universal_agent.kernel.events import TypedEventBus
 from universal_agent.llm.types import (
     AssistantMessage,
     FinishReason,
+    ImageBlock,
+    Message,
     SystemMessage,
     TextBlock,
     ToolCallBlock,
@@ -20,7 +22,14 @@ from universal_agent.llm.types import (
     UserMessage,
 )
 from universal_agent.observability.metrics import SessionMetrics
-from universal_agent.runtime.context import ContextBuilder, estimate_chars, group_units
+from universal_agent.runtime.context import (
+    IMAGE_CHARS,
+    KEEP_IMAGES,
+    ContextBuilder,
+    count_images,
+    estimate_chars,
+    group_units,
+)
 from universal_agent.runtime.jobs import EVENT_JOB_FINISHED, JobManager, JobState
 from universal_agent.session.events import SessionEvent, SessionEventType
 
@@ -71,6 +80,121 @@ def test_estimate_chars_counts_tool_arguments() -> None:
     plain = estimate_chars([_assistant("x")])
     with_call = estimate_chars([_assistant("x", "c1")])
     assert with_call > plain
+
+
+# ——— 图片：按张数收窄，再按字符预算裁剪 ———
+#
+# 手机世界每次观察都带图之后，图是会话里长得最快的东西。两条规则：
+# 图片在预算里有分量（否则预算对它毫无察觉）；请求里只留最近 KEEP_IMAGES 张，
+# 更早的换成一句占位——而且只能换在**副本**上，日志里的消息不动。
+
+
+def _observed(call_id: str, picture: str | None = "file:///E:/shots/view.jpg") -> ToolResultMessage:
+    """一次带截图的观察：文字 + 图。`picture=None` 是同一条观察不带图的版本。"""
+    return ToolResultMessage(
+        tool_call_id=call_id,
+        content=[
+            TextBlock(text="前台：桌面"),
+            *([ImageBlock(media_type="image/jpeg", url=picture)] if picture else []),
+        ],
+    )
+
+
+def _looks(count: int, *, picture: str | None = "file:///E:/shots/view.jpg") -> list[Message]:
+    """`count` 次"调用 → 带图的观察结果"。`picture=None` 是不带图的同一串消息。"""
+    surface: list[Message] = []
+    for index in range(count):
+        surface += [_assistant("看一下", f"c{index}"), _observed(f"c{index}", picture)]
+    return surface
+
+
+def test_estimate_chars_counts_pictures() -> None:
+    """图片记 0 字符等于告诉预算"图片不要钱"。"""
+    plain = estimate_chars([_observed("c1", None)])
+    with_picture = estimate_chars([_observed("c1")])
+    assert with_picture - plain == IMAGE_CHARS
+
+
+def test_context_keeps_only_the_latest_two_pictures() -> None:
+    built = ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), _looks(4))
+
+    results = [message for message in built if isinstance(message, ToolResultMessage)]
+    assert [len(result.images) for result in results] == [0, 0, 1, 1]
+    assert "前台：桌面" in results[0].text, "文字照常保留"
+    assert "更早的截图已省略" in results[0].text
+    assert "更早的截图已省略" not in results[2].text
+
+
+def test_thinning_pictures_never_touches_the_logged_messages() -> None:
+    """surface 里的消息就是会话日志里的对象：裁剪只能产出副本，改它等于篡改历史。"""
+    logged = _looks(3)
+
+    ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), logged)
+
+    assert [len(message.images) for message in logged if isinstance(message, ToolResultMessage)] == [
+        1,
+        1,
+        1,
+    ]
+
+
+def test_thinned_pictures_do_not_reserve_budget() -> None:
+    """先收窄图片再算预算：被占位替换的图不能再占字符，否则会多裁掉几组本来放得下的消息。"""
+    system = SystemMessage(content=[TextBlock(text="sys")])
+    surface = _looks(6)
+    # 预算刚好放得下"全部文字 + 保留的那两张图 + 四句占位"。图要是还按原样计入，
+    # 会多出四张图的分量，最老的几组就会被裁掉。
+    text_only = sum(estimate_chars([message]) for message in _looks(6, picture=None))
+    builder = ContextBuilder(
+        max_chars=estimate_chars([system]) + text_only + KEEP_IMAGES * IMAGE_CHARS + 200
+    )
+
+    built = builder.build(system, surface)
+
+    assert "已省略" not in built[0].text
+    assert len([message for message in built if isinstance(message, ToolResultMessage)]) == 6
+
+
+def test_one_result_with_three_pictures_keeps_the_last_two() -> None:
+    message = ToolResultMessage(
+        tool_call_id="c1",
+        content=[
+            TextBlock(text="三张图"),
+            *[ImageBlock(media_type="image/jpeg", url=f"file:///E:/shots/{name}.jpg") for name in "abc"],
+        ],
+    )
+
+    built = ContextBuilder().build(
+        SystemMessage(content=[TextBlock(text="sys")]),
+        [_assistant("看", "c1"), message],
+    )
+
+    result = built[-1]
+    assert [type(block).__name__ for block in result.content] == [
+        "TextBlock",
+        "TextBlock",
+        "ImageBlock",
+        "ImageBlock",
+    ]
+    assert result.images[0].url == "file:///E:/shots/b.jpg"
+    assert len(message.images) == 3, "原消息不动"
+
+
+def test_a_picture_sent_by_the_user_counts_toward_the_same_limit() -> None:
+    """额度是"一次请求留几张图"，不区分图是谁附的。"""
+    mine = UserMessage(
+        content=[
+            TextBlock(text="这是不是刚才那个界面"),
+            ImageBlock(media_type="image/png", url="file:///E:/shots/mine.png"),
+        ]
+    )
+    surface: list[Message] = [*_looks(2), mine]
+
+    built = ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), surface)
+
+    results = [message for message in built if isinstance(message, ToolResultMessage)]
+    assert [len(result.images) for result in results] == [0, 1]
+    assert isinstance(built[-1], UserMessage) and count_images(built[-1]) == 1
 
 
 async def test_jobs_success_failure_cancel() -> None:

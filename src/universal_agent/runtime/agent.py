@@ -30,6 +30,7 @@ import secrets
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from pydantic import Field
 
@@ -44,6 +45,7 @@ from universal_agent.llm.retry import RetryPolicy, RetryRecord, stream_with_retr
 from universal_agent.llm.types import (
     FinishChunk,
     FinishReason,
+    ImageBlock,
     JsonValue,
     Message,
     StreamChunk,
@@ -56,10 +58,12 @@ from universal_agent.llm.types import (
 )
 from universal_agent.runtime.compact import Compactor
 from universal_agent.runtime.context import ContextBuilder
+from universal_agent.runtime.drift import DriftDetector
 from universal_agent.runtime.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,
+    EVENT_DRIFT,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
@@ -68,6 +72,7 @@ from universal_agent.runtime.events import (
     AssistantEmitted,
     ChunkEmitted,
     Compacted,
+    DriftNoticed,
     StepStarted,
     ToolFinished,
     ToolStarted,
@@ -77,10 +82,12 @@ from universal_agent.runtime.events import (
 from universal_agent.runtime.inbox import InboxItem, InboxKind, SteeringInbox
 from universal_agent.runtime.prompt import ContextSource, PromptBuilder, PromptContext
 from universal_agent.session.events import TurnEndReason
+from universal_agent.session.goal import SessionGoalService
 from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import latest_todos
 from universal_agent.session.surface import fold_surface_nodes
 from universal_agent.tools.executor import ToolExecutor, ToolRun
-from universal_agent.tools.types import ToolContext
+from universal_agent.tools.types import ToolContext, ToolOutcome
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -132,6 +139,7 @@ class Agent:
         cancel: CancelToken | None = None,
         clock: Clock | None = None,
         config: AgentConfig | None = None,
+        extra_rules: tuple[str, ...] = (),
     ) -> None:
         self._log = log
         self._llm = llm
@@ -142,11 +150,24 @@ class Agent:
         self._bus = bus or TypedEventBus()
         self._selection = selection
         self._sources = tuple(sources)
+        # 由装配层给出的"这一轮要额外遵守的硬规则"。PromptContext 里那个字段从建好
+        # 起一直没人传，于是所有世界级约束都被抄进工具描述了——这里终于接上。
+        self._extra_rules = extra_rules
         self._services: dict[str, object] = dict(services or {})
         self._cancel = cancel or CancelToken()
         self._clock = clock or SystemClock()
+        # 目标服务由 Agent 自己造，而不是让装配处传：它和 `_log` 一对一，
+        # 装配处再传一份只会多出"两个服务读同一个日志"的可能。
+        # 子代理各持自己的 log，于是目标天然隔离——父代理的目标不会漏进子代理。
+        self._goal = SessionGoalService(log, clock=self._clock)
+        self._services.setdefault("goal", self._goal)
         self._inbox = SteeringInbox()
         self._steps = 0
+        # 漂移检测只在**一个 turn 内**成立：跨 turn 的"同一错误重复"含着用户没
+        # 改主意的正常重试，按 turn 重置才不会把"我又问了一遍"当成打转。
+        self._drift = DriftDetector()
+        # 下一步要带的提醒。None 表示没漂移——每步都重算，所以它天然只活一步。
+        self._drift_note: str | None = None
         # 压缩冷却：失败或收益不足时跳过若干轮。没有它，一次配置错误会让每个 turn
         # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
         self._compact_resume_turn = 0
@@ -209,6 +230,9 @@ class Agent:
             raise
 
         self._steps = 0
+        # 每个 turn 换一个检测器：计数、计划快照、停滞计时都不该跨 turn 存活。
+        self._drift = DriftDetector()
+        self._drift_note = None
         turn = self._log.last_turn() + 1
         # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
         self._executor.begin_turn(turn)
@@ -510,7 +534,11 @@ class Agent:
         for run, call in zip(runs, calls, strict=True):
             message = ToolResultMessage(
                 tool_call_id=call.id,
-                content=[TextBlock(text=run.outcome.content)],
+                content=[
+                    TextBlock(text=run.outcome.content),
+                    *_image_blocks(run.outcome),
+                    *run.outcome.widgets,
+                ],
                 is_error=run.outcome.is_error,
             )
             self._log.tool_result(
@@ -525,6 +553,16 @@ class Agent:
                 ),
             )
             self._persist_state_change(run, turn=turn, step=step)
+            # 漂移检测吃的是"模型看到的东西"：工具名 + 参数 + 是否报错 + 报错正文。
+            # 用 call.arguments 而不是 run 里的解析结果——模型改了一个空格参数也算
+            # 一次新尝试，用解析后的对象反而会把两次不同的调用合成一次。
+            self._drift.record_call(
+                run.name,
+                call.arguments,
+                is_error=run.outcome.is_error,
+                code=run.outcome.code,
+                content=run.outcome.content,
+            )
             await self._bus.emit(
                 EVENT_TOOL_FINISH,
                 ToolFinished(
@@ -538,8 +576,38 @@ class Agent:
                 ),
             )
         self._log.step_end(turn, step, finish="tool_calls")
+        # 计划快照在整批跑完之后取一次：同一批里假如先 todo_write 又改回来，
+        # 逐条取会把中间态当成"推进过"，停滞计时被无意义地重置。
+        self._drift.record_plan(self._todos_snapshot(), step=step)
+        await self._raise_drift(turn=turn, step=step)
 
     # —— 组装 ——
+
+    async def _raise_drift(self, *, turn: int, step: int) -> None:
+        """算一次漂移，落进下一步的 prompt，同时广播给 UI。
+
+        两处都要给：模型需要被纠正，用户需要知道"它刚才在打转、我已经干预"。
+        只做前者的话，界面看起来一切正常，而实际上这一轮刚被救回来一次。
+        """
+        drifts = self._drift.detect(step)
+        self._drift_note = "\n".join(item.text for item in drifts) or None
+        for item in drifts:
+            await self._bus.emit(
+                EVENT_DRIFT,
+                DriftNoticed(turn=turn, step=step, code=item.code, text=item.text),
+            )
+
+    def _todos_snapshot(self) -> list[tuple[str, str]]:
+        """当前计划的 (内容, 状态) 快照，喂给漂移检测。
+
+        从日志投影读，不从工具返回值读：同一批里可能有两次 todo_write，
+        只有最后落盘的那一份是事实。
+        """
+        return [
+            (str(item.get("content", "")), str(item.get("status", "")))
+            for item in latest_todos(self._log.events)
+            if isinstance(item, dict)
+        ]
 
     def _persist_state_change(self, run: ToolRun, *, turn: int, step: int) -> None:
         """有些工具的产出是**状态**而不是数据，必须单独落一条事件。
@@ -578,7 +646,26 @@ class Agent:
                 now=self._clock.now().strftime("%Y-%m-%d %H:%M %Z"),
                 platform=f"{platform_module.system()} {platform_module.release()}",
                 sources=tuple(blocks),
+                extra_rules=self._extra_rules,
+                goal_note=self._goal_note(),
+                drift_note=self._drift_note,
             )
+        )
+
+    def _goal_note(self) -> str | None:
+        """只报"有个目标、它什么状态"，**不报原文**。
+
+        报原文的版本试过一次就知道问题在哪：用户换话题之后，那句旧目标每轮都
+        重新出现一次，模型于是继续按旧目标回答，而它甚至不知道这是残留。
+        内容让模型自己 `get_goal` 读——需要时读一次，不需要时看不见。
+        """
+        goal = self._goal.get()
+        if goal is None or goal.finished:
+            return None
+        return (
+            f"有一个未完成的目标（{goal.phase}，修订 {goal.revision}，"
+            f"goal_id {goal.id}）。内容用 get_goal 读。"
+            "用户换了话题、或目标已作废时，用 update_goal 的 clear 结束它。"
         )
 
     async def _on_retry(self, record: RetryRecord, turn: int, step: int) -> None:
@@ -601,6 +688,23 @@ class Agent:
 
 def new_call_id() -> str:
     return f"call_{secrets.token_hex(6)}"
+
+
+def _image_blocks(outcome: ToolOutcome) -> list[ImageBlock]:
+    """把工具交上来的附图变成消息里的图片块。
+
+    这里只做"路径 → file:// URL"，**不做编码**：编码放在发请求那一刻
+    （`openai_compat._image_url`）。理由是历史与日志要能存得住——
+    base64 进 JSONL 会让一行变成几 MB，而模型重放历史时又要再读一遍。
+
+    绝对路径统一转成 file://：`ImageBlock` 只有一个 `url` 字段，
+    留一个裸路径在 Windows 上会被当成相对 URL 拼到 base_url 后面。
+    """
+    blocks: list[ImageBlock] = []
+    for image in outcome.images:
+        url = image.path if image.path.startswith("file://") else Path(image.path).absolute().as_uri()
+        blocks.append(ImageBlock(media_type=image.media_type, url=url))
+    return blocks
 
 
 def _failure_detail(exc: BaseException | None) -> str:

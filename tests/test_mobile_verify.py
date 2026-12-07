@@ -21,13 +21,23 @@ from universal_agent.worlds.mobile.model import (
     UiNode,
 )
 from universal_agent.worlds.mobile.verify import (
+    ValueChange,
     content_shift,
+    field_text,
     hit_test,
     node_fingerprint,
+    normalize_wheel_value,
+    same_node,
+    text_occurrences,
+    value_change_phrase,
+    value_changes,
     verify_back,
+    verify_cleared,
     verify_home,
     verify_swipe,
     verify_tap,
+    wheel_value,
+    wheel_value_number,
 )
 
 DEVICE = DeviceInfo(serial="TEST", model="Fake", width=1080, height=2400)
@@ -118,6 +128,20 @@ def test_tap_on_blank_area_is_a_legitimate_noop() -> None:
     assert verdict.status is ActionStatus.SUCCEEDED
     assert verdict.verification == "inert_target"
     assert "没有可交互控件" in verdict.detail
+
+
+def test_tap_on_empty_tree_is_not_a_legitimate_noop() -> None:
+    """树为空时不能说"点空白符合预期"：那是把"我不知道"包装成"我确认了"。
+
+    真机复现：亮屏但树为空（自绘界面 / dump 没读到）时盲点一下，屏幕毫无变化，
+    旧逻辑返回 succeeded「点空白本来就是 no-op」。空树的语义是"这一屏我读不出来"，
+    不是"这一屏确实没东西"——所以只能报"测不出"。
+    """
+    verdict = verify_tap(snap(LAUNCHER), snap(LAUNCHER), 1000, 2000)
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "empty_tree"
 
 
 def test_tap_on_blank_area_that_still_changes_screen_is_not_attributed_to_a_control() -> None:
@@ -309,8 +333,184 @@ def test_swipe_at_bottom_says_no_movement_without_calling_it_failure() -> None:
     assert verdict.status is ActionStatus.MISMATCH
     assert verdict.verification == "no_movement"
     assert "边界" in verdict.detail
-    assert "不要连续重发" in verdict.detail
+    # 这句建议在真机上误导过模型：滚轮的值明明变了，却被它劝住不敢再滑。
+    assert "不要连续重发" not in verdict.detail
     assert "失败" not in verdict.detail
+
+
+# —— 滑动改的是值，不是位置 ——
+#
+# 真机（小米平板 5 / com.android.deskclock 的「添加闹钟」页）：三个时间轮是三个
+# NumberPicker，text 就是当前值。拨动小时轮，节点位置一动不动，只有文字从「07时」
+# 变成「05时」。下面的坐标照抄真机 dump（竖屏）。
+
+
+def wheel(text: str, name: str, bounds: tuple[int, int, int, int]) -> UiNode:
+    return UiNode(
+        index=0,
+        text=text,
+        resource_id=f"com.android.deskclock:id/{name}",
+        class_name="android.widget.NumberPicker",
+        clickable=True,
+        scrollable=True,
+        bounds=bounds,
+    )
+
+
+CANCEL = button("取消", (276, 686, 359, 769))
+OK = button("确定", (700, 686, 800, 769))
+TITLE = button("添加闹钟", (721, 679, 885, 734), clickable=False)
+AMPM = wheel("上午", "amPm", (100, 782, 400, 1324))
+HOUR = wheel("07时", "hour", (400, 782, 680, 1324))
+MINUTE = wheel("26分", "minute", (680, 782, 960, 1324))
+
+
+def alarm_page(hour: UiNode, remaining: str = "8小时56分钟后响铃") -> MobileSnapshot:
+    future = UiNode(
+        index=0,
+        text=remaining,
+        resource_id="com.android.deskclock:id/alarm_in_future",
+        bounds=(400, 734, 690, 776),
+    )
+    return snap(SETTINGS, CANCEL, OK, TITLE, future, AMPM, hour, MINUTE)
+
+
+def test_swipe_on_a_wheel_reports_the_value_change_not_no_movement() -> None:
+    """滚轮滑动生效时位移是 0：必须报"值变了"，绝不能报"没动"。"""
+    before = alarm_page(HOUR)
+    after = alarm_page(wheel("05时", "hour", HOUR.bounds or (0, 0, 0, 0)), "6小时56分钟后响铃")
+    verdict = verify_swipe(before, after, (540, 900), (540, 1300))
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.verification == "confirmed"
+    assert verdict.evidence == "value_changed"
+    assert verdict.movement.measurable is True
+    assert verdict.movement.moved is False
+    assert verdict.movement.px == 0
+    assert "「07时」→「05时」" in verdict.detail
+    assert "滚轮" in verdict.detail
+
+
+def test_swipe_that_changes_nothing_on_a_wheel_is_still_no_movement() -> None:
+    """只加了"值变了"这一条路，不代表滚轮上的滑动永远成功：值和位置都没变就是没动。"""
+    before = alarm_page(HOUR)
+    verdict = verify_swipe(before, alarm_page(HOUR), (540, 900), (540, 1300))
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "no_movement"
+    assert "没有任何控件的值变化" in verdict.detail
+
+
+def test_wheel_change_with_almost_no_static_nodes_is_still_a_value_change() -> None:
+    """整屏只剩一个不动的节点，位移测不出：一两个值变了，比"整屏替换"说得准。"""
+    before = snap(SETTINGS, OK, HOUR)
+    after = snap(SETTINGS, OK, wheel("05时", "hour", HOUR.bounds or (0, 0, 0, 0)))
+    verdict = verify_swipe(before, after, (540, 900), (540, 1300))
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.evidence == "value_changed"
+    assert verdict.movement.measurable is False
+
+
+def test_tap_on_a_wheel_without_change_says_to_swipe() -> None:
+    """时间盘点多少次都没反应：文案要直接告诉模型这是滚轮、得滑。"""
+    verdict = verify_tap(alarm_page(HOUR), alarm_page(HOUR), 540, 1000)
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "no_effect"
+    assert "滚轮" in verdict.detail
+    assert "滑动" in verdict.detail
+
+
+def test_value_changes_need_a_slot_that_is_unique_on_both_sides() -> None:
+    """列表里十几行共用一个 id：按 id 配对会把这一行和那一行凑成一对，凭空造出"值变了"。"""
+    first = UiNode(index=0, text="蓝牙", resource_id="android:id/title", bounds=(0, 0, 500, 100))
+    second = UiNode(index=1, text=" WLAN", resource_id="android:id/title", bounds=(0, 100, 500, 200))
+    before = snap(LAUNCHER, first, second)
+    after = snap(LAUNCHER, second, first)
+
+    assert value_changes(before, after) == []
+
+
+def test_value_changes_fall_back_to_class_and_place_when_there_is_no_id() -> None:
+    """没有 id 的控件退到"类名 + 位置"：自绘滚轮、第三方控件常常不给 resource_id。"""
+    before = snap(
+        LAUNCHER, UiNode(index=0, text="07", class_name="android.widget.TextView", bounds=(0, 0, 100, 100))
+    )
+    after = snap(
+        LAUNCHER, UiNode(index=0, text="05", class_name="android.widget.TextView", bounds=(0, 0, 100, 100))
+    )
+
+    changes = value_changes(before, after)
+    assert [(change.label, change.before, change.after) for change in changes] == [("TextView", "07", "05")]
+
+
+def test_value_changes_ignore_vision_candidates_and_untouched_controls() -> None:
+    guessed = UiNode(index=0, text="播放", source="vision", bounds=(10, 10, 10, 10))
+    same = button("确定", (700, 686, 800, 769))
+    before = snap(LAUNCHER, guessed, same)
+    after = snap(LAUNCHER, button("暂停", (10, 10, 10, 10)), same)
+
+    assert value_changes(before, after) == []
+
+
+def test_wheel_value_helpers_judge_by_text_not_by_pixels() -> None:
+    """滚轮值的判等与瞄准：「09时」=「9时」，「12时」≠「12分」；数字只用于瞄准。"""
+    assert normalize_wheel_value("09时") == normalize_wheel_value("9时")
+    assert normalize_wheel_value("12时") != normalize_wheel_value("12分")
+    assert normalize_wheel_value(" 上午 ") == "上午"
+    assert normalize_wheel_value("00分") == "0分"
+    assert wheel_value_number("03时") == 3
+    assert wheel_value_number("35分") == 35
+    assert wheel_value_number("上午") is None
+    assert wheel_value(UiNode(index=0, desc="下午")) == "下午"
+
+
+def test_same_node_matches_by_bounds_then_by_resource_id() -> None:
+    """拨动期间重抓的快照要能找回同一个滚轮：先按（bounds, 类名），退到 resource_id。"""
+    before = wheel("03时", "hour", (400, 782, 680, 1324))
+    stayed = snap(SETTINGS, wheel("09时", "hour", (400, 782, 680, 1324)))
+    found = same_node(stayed, before)
+    assert found is not None and found.text == "09时"
+
+    # bounds 变了但 id 相同：树重排后的同一个轮子，退到 id 找回。
+    shifted = snap(SETTINGS, wheel("09时", "hour", (400, 700, 680, 1240)))
+    found = same_node(shifted, before)
+    assert found is not None and found.text == "09时"
+
+    # id 也不同、bounds 也不同：那就是别的东西，不能假装是它。
+    minute = snap(
+        SETTINGS,
+        wheel("09分", "minute", (400, 700, 680, 1240)),
+    )
+    assert same_node(minute, before) is None
+
+
+def test_value_change_phrase_only_calls_them_wheels_when_the_class_says_so() -> None:
+    """类名是 NumberPicker，"这是滚轮"就是量出来的；不是，那只是推测，措辞要留余地。"""
+    measured = value_change_phrase(
+        [ValueChange(label="hour", before="07时", after="05时", wheel=True)]
+    )
+    guessed = value_change_phrase([ValueChange(label="n", before="开", after="关")])
+
+    assert "这些是滚轮（NumberPicker）" in measured
+    assert "通常是滚轮、计数器、开关一类的控件" in guessed
+    assert "NumberPicker" not in guessed
+    assert "这一下滑动生效了" in measured and "这一下滑动生效了" in guessed
+
+
+def test_value_change_phrase_keeps_the_total_when_there_are_many_changes() -> None:
+    """例子只列前三个，但总数不能丢：模型靠它判断是"调了一个值"还是"整屏都换了"。"""
+    changes = [ValueChange(label="n", before=f"旧{index}", after=f"新{index}") for index in range(5)]
+    phrase = value_change_phrase(changes)
+
+    assert "同一位置上有 5 处文字变了" in phrase
+    assert "「旧2」→「新2」" in phrase
+    assert "旧3" not in phrase
+    assert "等 5 处" in phrase
+    assert "这一下滑动生效了" in phrase
+    # 整批文字换了就不是"滚轮改了一个值"，不能把模型往"继续滑就能调"上带。
+    assert "滚轮" not in phrase
 
 
 def test_unmeasurable_screen_is_not_reported_as_no_movement() -> None:
@@ -441,29 +641,241 @@ def test_real_scroll_still_clears_the_relative_threshold() -> None:
         assert verdict.verification == "confirmed", px
 
 
-def test_boundary_residual_movement_is_not_confirmed() -> None:
-    """真机实测：在列表边界上每次滑动都会留下 41~71px 的残位移（橡皮筋/局部重排），
-    而且连着划会来回抵消、净位移为 0。24px 的绝对地板拦不住它，所以阈值要随视口缩放。
+# —— 清空输入框 ——
 
-    这条用例锁的是**真机数据**，不是想象：容器高 1860px → 阈值 93px → 60px 判 no_movement。
+
+def field(text: str, *, bounds: tuple[int, int, int, int] = (0, 100, 1000, 200)) -> UiNode:
+    return UiNode(index=0, text=text, class_name="android.widget.EditText", bounds=bounds)
+
+
+def test_field_text_only_looks_at_input_fields() -> None:
+    """页面上的标题、提示语不会因为清空而变化，算进来会把"没变"和"清了"混起来。"""
+    assert field_text(snap(SETTINGS, field("abc"), button("标题", (0, 0, 100, 50)))) == "abc"
+
+
+def test_clearing_the_field_is_confirmed() -> None:
+    verdict = verify_cleared(snap(SETTINGS, field("美国总统")), snap(SETTINGS, field("")))
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.verification == "confirmed"
+    assert verdict.evidence == "field_emptied"
+
+
+def test_nothing_to_clear_is_not_a_success() -> None:
+    verdict = verify_cleared(snap(SETTINGS, field("")), snap(SETTINGS, field("")))
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "field_already_empty"
+
+
+def test_partial_clear_is_insufficient_not_success() -> None:
+    """光标不在末尾时只删掉一部分：模型要知道还得再清一次，而不是以为干净了。"""
+    verdict = verify_cleared(snap(SETTINGS, field("abcdef")), snap(SETTINGS, field("abc")))
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "field_partially_cleared"
+
+
+def test_cleared_field_showing_its_hint_is_confirmed_not_partial() -> None:
+    """空着的 EditText 会把提示语当 text 读出来（手机知识库 C6，MIUI 实测）。
+
+    「hello」→「搜索…」：剩下的不是原内容的一部分，说明原内容清掉了；
+    按"变短就算只清了一部分"会得到一个假阴性。
     """
-    verdict = verify_swipe(
-        list_snap(container(), *rows(1)),
-        list_snap(container(), *rows(1, offset=-60)),
-        *UP,
+    verdict = verify_cleared(snap(SETTINGS, field("hello")), snap(SETTINGS, field("搜索…")))
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.verification == "confirmed"
+    assert verdict.evidence == "field_shows_hint"
+    assert "提示语" in verdict.detail
+
+
+def test_cleared_after_the_foreground_changed_is_not_confirmed() -> None:
+    """前台都换了：那个空输入框已经不是原来那个，不能据此宣布"清空成功"。"""
+    verdict = verify_cleared(snap(SETTINGS, field("hello")), snap(LAUNCHER, field("")))
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "unexpected_screen"
+    assert "前台" in verdict.detail
+
+
+def test_unchanged_field_is_no_effect_and_points_at_focus() -> None:
+    verdict = verify_cleared(snap(SETTINGS, field("abc")), snap(SETTINGS, field("abc")))
+    assert verdict.verification == "no_effect"
+    assert "焦点" in verdict.detail
+
+
+def test_truncated_snapshot_gives_up_instead_of_claiming_failure() -> None:
+    after = snap(SETTINGS, field("abc"))
+    after = after.model_copy(update={"truncated": True})
+    verdict = verify_cleared(snap(SETTINGS, field("abc")), after)
+    assert verdict.verification == "insufficient_evidence"
+
+
+# —— 停屏 / 锁屏时的判定 ——
+#
+# 实测背景（小米平板 5）：屏幕变暗或熄灭时 uiautomator 只剩 SystemUI 的两个遮罩节点，
+# 退出码还是 0。于是"满树 → 空壳"会在指纹上表现为"界面变了"——这不是动作的效果。
+
+
+def _dark(foreground: ForegroundApp | None = None) -> MobileSnapshot:
+    return MobileSnapshot(
+        device=DEVICE, foreground=foreground, screen="off", keyguard=True, nodes=[]
     )
 
-    assert verdict.verification == "no_movement"
-    assert verdict.movement.threshold_px > 60
-    assert verdict.movement.moved is False
+
+def test_back_is_not_confirmed_by_the_screen_turning_off() -> None:
+    before = snap(SETTINGS, button("WLAN", (0, 0, 100, 100)))
+    verdict = verify_back(before, _dark(SETTINGS), "com.fake.launcher")
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "screen_not_visible"
+    assert "屏幕已熄灭" in verdict.detail
 
 
-def test_real_scroll_still_clears_the_relative_threshold() -> None:
-    """阈值抬高之后，真机上的真实滚动（122/129/169/235/416/1621px）必须仍然通过。"""
-    for px in (122, 235, 416):
-        verdict = verify_swipe(
-            list_snap(container(), *rows(1)),
-            list_snap(container(), *rows(1, offset=-px)),
-            *UP,
-        )
-        assert verdict.verification == "confirmed", px
+def test_back_on_a_dark_screen_with_unknown_foreground_is_not_a_failure_claim() -> None:
+    """连前台都读不到时只能说"无法确认"，不能把看不见当成"没生效"。"""
+    verdict = verify_back(_dark(SETTINGS), _dark(SETTINGS), "com.fake.launcher")
+
+    assert verdict.verification == "insufficient"
+    assert "无法确认" in verdict.detail
+
+
+def test_back_with_a_real_foreground_change_still_counts_on_a_dark_screen() -> None:
+    """前台来自 dumpsys，熄屏不影响它的可信度：确实换了前台就是离开了原界面。"""
+    verdict = verify_back(_dark(SETTINGS), _dark(LAUNCHER), "com.huawei.android.launcher")
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.verification == "confirmed"
+    assert "com.huawei.android.launcher" in verdict.detail
+
+
+def test_tap_verification_still_uses_the_foreground_when_the_screen_is_dark() -> None:
+    """verify_tap 本身不判"看不见"（那道门在 capability 层），但把它接到这里的是
+    `_after_unseen`。这条只守一个事实：前台变化仍然能作为独立的证据。"""
+    before = snap(SETTINGS, ICON)
+    after = MobileSnapshot(device=DEVICE, foreground=LAUNCHER, screen="off", nodes=[])
+    verdict = verify_tap(before, after, 180, 520)
+
+    assert verdict.verification == "confirmed"
+    assert "前台切换到" in verdict.detail
+
+
+def test_home_on_a_locked_screen_says_the_system_blocks_it() -> None:
+    """真机实测：锁屏时按 home 被系统吞掉，前台仍是锁屏后面那个 App。
+
+    旧文案说"可能 home 被应用拦截，也可能界面变化在抓取时已经结束"——两个都是猜；
+    现在直接说屏幕状态，并指出这一步要人解锁后重来。
+    """
+    verdict = verify_home(_dark(SETTINGS), _dark(SETTINGS), "com.miui.home")
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "screen_not_visible"
+    assert "锁屏" in verdict.detail
+    assert "被系统拦下" in verdict.detail
+
+
+def test_fingerprint_sees_state_changes() -> None:
+    """状态变了就是界面变了——即使文字、位置、类名一个字都没动。
+
+    真机上时间盘上滑一格、开关拨一下，改的全是 `selected` / `checked`。
+    指纹不含它们时，这些动作全被判成"界面没有任何变化"（26/32 次滑动、
+    15/48 次点击），模型于是重试、重试、再重试，最后耗尽 24 步预算。
+    """
+    base = {"index": 0, "text": "10时", "bounds": (0, 0, 100, 100)}
+
+    off = node_fingerprint(snap(SETTINGS, UiNode(**base)))
+    on = node_fingerprint(snap(SETTINGS, UiNode(**base, selected=True)))
+    assert off != on, "selected 变化没有被指纹看见"
+
+    assert on != node_fingerprint(snap(SETTINGS, UiNode(**base, checked=True))), (
+        "checked 与 selected 必须可区分"
+    )
+    assert on != node_fingerprint(snap(SETTINGS, UiNode(**base, focused=True))), (
+        "focused 变化没有被指纹看见"
+    )
+    assert on != node_fingerprint(snap(SETTINGS, UiNode(**base, enabled=False))), (
+        "按钮变灰是可看见的变化，漏掉它会把'点完按钮禁用'判成没反应"
+    )
+
+
+def test_fingerprint_unchanged_when_nothing_changes() -> None:
+    """加了状态维度之后，真正的"没变"仍要判没变，否则反向误判。"""
+    base = {"index": 0, "text": "10时", "bounds": (0, 0, 100, 100)}
+    same = UiNode(**base, selected=True, enabled=True)
+    assert node_fingerprint(snap(SETTINGS, same)) == node_fingerprint(snap(SETTINGS, same))
+
+
+# —— 视觉候选不是证据（P3 的另一半）——
+#
+# 视觉只在"树不可用"时补充，所以它**只出现在 observe 的快照里**：写动作后的快照
+# 是原始树，没有候选。于是"before 有视觉节点、after 没有"这件事本身会让任何
+# 只看节点集合的判据都说"变了"——不管这次点击到底有没有生效。这是结构性必错，
+# 不是概率问题。下面四条锁的是同一条边界：**猜出来的东西不能当证据用**。
+
+
+def vision_node(label: str, x: int, y: int, index: int = 0) -> UiNode:
+    """视觉候选长这样：单点 bounds、clickable 是靠假设、没有类名与 id。"""
+    return UiNode(index=index, text=label, clickable=True, bounds=(x, y, x, y), source="vision")
+
+
+def test_vision_candidates_do_not_change_the_fingerprint() -> None:
+    """带视觉的 before 与不带视觉的 after，只要树没变就必须判"没变"。"""
+    plain = snap(SETTINGS, button("确定", (0, 0, 200, 100)))
+    augmented = snap(
+        SETTINGS,
+        button("确定", (0, 0, 200, 100)),
+        vision_node("搜索框", 540, 288, index=1),
+    )
+    assert node_fingerprint(plain) == node_fingerprint(augmented)
+
+
+def test_tap_on_vision_candidate_is_not_reported_as_a_dead_control() -> None:
+    """视觉落点没反应时不能说"控件无响应"：它连"那里有控件"都只是猜的。"""
+    before = snap(SETTINGS, vision_node("搜索框", 540, 288))
+    after = snap(SETTINGS, vision_node("搜索框", 540, 288))
+
+    verdict = verify_tap(before, after, 540, 288)
+
+    assert verdict.evidence == "vision_target_no_effect"
+    assert verdict.verification == "insufficient"
+    assert "视觉落点" in verdict.detail
+    assert "mobile_tap(text=" in verdict.detail, "必须给出更可靠的替代路径"
+
+
+def test_tap_on_vision_candidate_never_claims_the_target_worked() -> None:
+    """界面确实变了，也不能归因给这个猜出来的落点。"""
+    before = snap(SETTINGS, vision_node("搜索框", 540, 288))
+    after = snap(SETTINGS, button("搜索结果", (0, 0, 1080, 400)))
+
+    verdict = verify_tap(before, after, 540, 288)
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.evidence == "screen_changed_after_visual_tap"
+    assert "无法归因" in verdict.detail
+
+
+def test_vision_candidates_do_not_count_as_typed_text() -> None:
+    """小模型写的一句话不能冒充"输入法真的把这个词输进去了"。"""
+    before = snap(SETTINGS, button("搜索", (0, 0, 200, 100)))
+    after = snap(SETTINGS, vision_node("天气预报", 540, 288))
+
+    assert text_occurrences(before, "天气预报") == 0
+    assert text_occurrences(after, "天气预报") == 0
+
+
+def test_swipe_on_an_empty_tree_is_not_reported_as_unscrollable() -> None:
+    """空树时"没有可滚动容器"与"这一屏真的滚不动"是两件事。
+
+    只有视觉候选、没有树节点，正是"树没读到内容"的典型形状；此时说
+    "这里本来就滚不动"就把"我不知道"包装成了"我确认了"。
+    """
+    before = snap(SETTINGS, vision_node("列表", 540, 288))
+    after = snap(SETTINGS, vision_node("列表", 540, 288))
+
+    verdict = verify_swipe(before, after, *UP)
+
+    assert verdict.evidence == "empty_tree"
+    assert verdict.verification == "insufficient_evidence"
+    assert verdict.status is not ActionStatus.SUCCEEDED

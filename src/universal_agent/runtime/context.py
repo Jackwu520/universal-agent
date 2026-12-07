@@ -9,6 +9,9 @@
 
 所以裁剪单位是"消息组"，不是"消息"。被裁掉的部分在 system prompt 里留一行说明，
 让模型知道自己看到的不是全部历史，而不是以为自己记忆力出了问题。
+
+图片另有一条规则（见 `KEEP_IMAGES`）：它比文字贵得多，而且会话里真正用得上的
+只有最近几张，所以**先按张数收窄，再按字符预算裁剪**。
 """
 
 from __future__ import annotations
@@ -17,11 +20,21 @@ from collections.abc import Sequence
 
 from universal_agent.llm.types import (
     AssistantMessage,
+    ImageBlock,
     Message,
     SystemMessage,
     TextBlock,
     ToolResultMessage,
 )
+
+# 一张图在请求里折算成多少字符。长边 1600 的 JPEG 约 110KB，本地 9B 模型看一张图
+# 要花上千个视觉 token。原先图片记 0 字符，等于告诉预算"图片不要钱"：
+# 每次观察都带图之后，图是会话里长得最快的东西，而预算对此毫无察觉。
+IMAGE_CHARS = 8_000
+# 一次请求里最多保留几张图。模型真正用得上的只有最近这几张（当前屏幕、上一步没成功时
+# 的"动作后的屏幕"）；更早的画面既贵又不再指导下一步。
+KEEP_IMAGES = 2
+_IMAGE_PLACEHOLDER = "（更早的截图已省略：请求里只保留最近两张画面）"
 
 
 def group_units(messages: Sequence[Message]) -> list[list[Message]]:
@@ -40,11 +53,42 @@ def is_tool_call_message(message: Message) -> bool:
     return isinstance(message, AssistantMessage) and bool(message.tool_calls)
 
 
+def count_images(message: Message) -> int:
+    return sum(1 for block in message.content if isinstance(block, ImageBlock))
+
+
+def keep_last_images(message: Message, keep: int) -> Message:
+    """只保留这条消息里**最后** `keep` 张图，其余换成一句文字占位；返回**副本**。
+
+    原消息是会话日志里的对象，不能改：改了它，回放时人会以为模型当时没收到过图。
+    """
+    images = count_images(message)
+    if images <= max(keep, 0):
+        return message
+    spare = images - max(keep, 0)
+    # 类型标成 list[object]：五种消息的 content 元素类型各不相同，而 model_copy 不做校验，
+    # 这里只需要保证"非图片块原样保留、图片块换成 TextBlock"。
+    blocks: list[object] = []
+    after_placeholder = False
+    for block in message.content:
+        if spare > 0 and isinstance(block, ImageBlock):
+            spare -= 1
+            # 相邻的几张图换成同一句占位，不必一张一句。
+            if not after_placeholder:
+                blocks.append(TextBlock(text=_IMAGE_PLACEHOLDER))
+            after_placeholder = True
+        else:
+            blocks.append(block)
+            after_placeholder = False
+    return message.model_copy(update={"content": blocks})
+
+
 def estimate_chars(messages: Sequence[Message]) -> int:
     total = 0
     for message in messages:
         total += 24  # 角色/结构的固定开销，低估会让长会话反复超限
         total += len(message.text)
+        total += IMAGE_CHARS * count_images(message)
         if isinstance(message, AssistantMessage):
             for call in message.tool_calls:
                 total += len(call.name) + len(str(call.arguments))
@@ -62,6 +106,14 @@ class ContextBuilder:
 
     def build(self, system: SystemMessage, surface: Sequence[Message]) -> list[Message]:
         units = group_units(surface)
+        # 图从最新的往前数，留满 `KEEP_IMAGES` 张为止。必须排在预算计算**之前**：
+        # 先裁剪再收窄，会让已经被占位替换的图还占着预算，多裁掉几组本来放得下的消息。
+        remaining = KEEP_IMAGES
+        for unit in reversed(units):
+            for position in range(len(unit) - 1, -1, -1):
+                images = count_images(unit[position])
+                unit[position] = keep_last_images(unit[position], remaining)
+                remaining = max(0, remaining - images)
         budget = self._max_chars - estimate_chars([system])
         total = sum(estimate_chars(unit) for unit in units)
         dropped = 0

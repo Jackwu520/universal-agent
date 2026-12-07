@@ -30,12 +30,14 @@ from universal_agent.worlds.mobile.model import (
     MobileError,
     MobileSnapshot,
     ScreenshotRef,
+    ScreenState,
     SwipeDelivery,
     UiNode,
     input_text_problem,
     launch_problem,
 )
 from universal_agent.worlds.mobile.verify import hit_test
+from universal_agent.worlds.mobile.vision import VisionLocator
 
 _LAUNCHER_FG = ForegroundApp(package="com.fake.launcher", activity=".Home")
 _SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")
@@ -162,6 +164,51 @@ _SETTINGS_NODES = [
 ]
 
 
+class _FakeWheel:
+    """一张"纸糊的滚轮"：值在一张表里循环，拖动按**确定的格数**移动。
+
+    真滚轮的物理（惯性、吸附）随 App 与手势速度而变，假设备不模拟它——
+    它要验证的是 capability 层的闭环逻辑（探一步、学刻度、修正、终判值相等），
+    所以"一格多少像素"必须是测试写死的确定值，而不是又一层需要猜的物理。
+    """
+
+    def __init__(
+        self,
+        node: UiNode,
+        values: list[str],
+        index: int,
+        *,
+        pitch_px: int,
+        wrap: bool,
+        inverted: bool,
+    ) -> None:
+        self.node = node
+        self.values = values
+        self.index = index
+        self.pitch_px = pitch_px
+        self.wrap = wrap
+        self.inverted = inverted
+
+    def handles(self, start_x: int, start_y: int, end_x: int, end_y: int) -> bool:
+        """这次滑动打在滚轮上吗：竖直方向、起点落在滚轮的横向范围与纵向邻域内。"""
+        x1, y1, x2, y2 = self.node.bounds or (0, 0, 0, 0)
+        vertical = abs(end_y - start_y) >= abs(end_x - start_x)
+        return vertical and x1 <= start_x <= x2 and (y1 - 80) <= start_y <= (y2 + 80)
+
+    def drag(self, start_y: int, end_y: int) -> str | None:
+        """按拖动距离移动 index，返回新值；低于 touch slop 视为没动（返回 None）。"""
+        dy = start_y - end_y  # >0 = 手指上滑
+        if abs(dy) < 40:
+            return None
+        items = max(1, abs(dy) // self.pitch_px)
+        step = items if (dy > 0) != self.inverted else -items
+        if self.wrap:
+            self.index = (self.index + step) % len(self.values)
+        else:
+            self.index = max(0, min(self.index + step, len(self.values) - 1))
+        return self.values[self.index]
+
+
 class FakeMobileStore:
     """实现 `MobileStore`，数据全在内存。"""
 
@@ -175,8 +222,12 @@ class FakeMobileStore:
         width: int = 1080,
         height: int = 2400,
         attachments: AttachmentStore | None = None,
+        unicode_text: bool = False,
     ) -> None:
         self.serial = serial
+        # 设备端输入法能不能收非 ASCII。默认 False：对应"没装 ADB Keyboard"的手机，
+        # 中文必须被明确拒绝，而不是被假设备悄悄吞掉。
+        self.unicode_text = unicode_text
         self._info = DeviceInfo(
             serial=serial,
             model=model,
@@ -184,10 +235,16 @@ class FakeMobileStore:
             sdk=sdk,
             width=width,
             height=height,
+            # 假手机默认竖屏；横屏样本由测试自己用 model_copy 构造。
+            rotation=0,
             density=420,
             connection=ConnectionKind.USB,
             state=DeviceState.DEVICE,
         )
+        # 屏幕与锁屏状态：默认"亮屏、未锁屏"，也就是看得见界面。
+        # 测试用 set_screen_state() 模拟熄屏 / 变暗 / 停在锁屏。
+        self.screen: ScreenState = "on"
+        self.keyguard: bool | None = False
         # 两屏：桌面与设置。点击/按键会在这两屏之间迁移，让"动作后界面是否变化"
         # 变成一个可测的事实，而不是需要人去点手机才能观察到的东西。
         self._screens: dict[str, tuple[ForegroundApp, list[UiNode], int]] = {
@@ -209,6 +266,8 @@ class FakeMobileStore:
         self._scroll_mode: Literal["advance", "none", "reverse"] = "advance"
         self._scrollable = True
         self._unstable = False
+        # 纸糊的滚轮：install_wheel() 装上，_apply() 换屏时拆掉。
+        self._wheel: _FakeWheel | None = None
         self._apply("home")
         self._offline = False
         self._timeout = False
@@ -222,6 +281,16 @@ class FakeMobileStore:
 
     def set_timeout(self, value: bool = True) -> None:
         self._timeout = value
+
+    def set_screen_state(self, *, screen: ScreenState, keyguard: bool | None = False) -> None:
+        """让接下来的观察"看不见界面"：熄屏 / 变暗 / 息屏显示，或亮着但停在锁屏。
+
+        只改快照里报告的状态，不动节点：真机上熄屏时 uiautomator 给的是另一棵树，
+        而这里要验的是 capability 层**会不会被空树（或锁屏自己的树）带偏**，
+        所以由测试自己决定这时屏幕上留什么节点。
+        """
+        self.screen = screen
+        self.keyguard = keyguard
 
     def set_unstable(self, value: bool = True) -> None:
         """模拟"等到上限界面还没停"：swipe 返回 stable=False，判定必须放弃结论。"""
@@ -261,6 +330,44 @@ class FakeMobileStore:
         self._stack.clear()
         self._apply(name)
 
+    def install_wheel(
+        self,
+        *,
+        values: list[str],
+        index: int = 0,
+        resource_id: str = "com.fake.wheel:id/picker",
+        bounds: tuple[int, int, int, int] = (600, 700, 1000, 1300),
+        pitch_px: int = 150,
+        wrap: bool = True,
+        inverted: bool = False,
+    ) -> None:
+        """把当前屏换成"带一个滚轮的一屏"，之后的竖直滑动会按格拨动这个轮子。
+
+        `values` 是滚轮的完整取值表（按显示顺序），`index` 是起始位置；
+        `pitch_px` 是"拖多少像素走一格"——真机这个数随 App 而变，这里由测试写死，
+        正是为了让"现场标定"这件事可以被断言。
+        """
+        node = UiNode(
+            index=0,
+            text=values[index],
+            resource_id=resource_id,
+            class_name="android.widget.NumberPicker",
+            clickable=True,
+            scrollable=True,
+            bounds=bounds,
+        )
+        self.set_screen(
+            foreground=_SETTINGS_FG, nodes=[node], total_nodes=1
+        )
+        self._wheel = _FakeWheel(
+            node,
+            list(values),
+            index,
+            pitch_px=pitch_px,
+            wrap=wrap,
+            inverted=inverted,
+        )
+
     def set_screen(
         self,
         *,
@@ -285,6 +392,8 @@ class FakeMobileStore:
         return MobileSnapshot(
             device=self._info,
             foreground=self.foreground,
+            screen=self.screen,
+            keyguard=self.keyguard,
             nodes=list(self.nodes),
             total_nodes=self.total_nodes,
             truncated=self.truncated,
@@ -318,10 +427,14 @@ class FakeMobileStore:
         self._guard()
         return "com.fake.launcher/.Home"
 
+    async def unicode_text_supported(self) -> bool:
+        self.calls.append("unicode_text_supported")
+        return self.unicode_text
+
     async def input_text(self, text: str) -> None:
         self.calls.append(f"input_text:{text}")
         self._guard()
-        problem = input_text_problem(text)
+        problem = input_text_problem(text, unicode_ok=self.unicode_text)
         if problem is not None:
             raise MobileError(ActionStatus.FAILED, problem)
         # 真机上文字进的是**当前有焦点**的输入框；假设备没有焦点概念，
@@ -331,6 +444,29 @@ class FakeMobileStore:
             if node.class_name.endswith("EditText") and node.enabled:
                 self.nodes[index] = node.model_copy(update={"text": node.text + text})
                 return
+
+    async def clear_text(self) -> None:
+        self.calls.append("clear_text")
+        self._guard()
+        if not self.unicode_text:
+            raise MobileError(
+                ActionStatus.FAILED,
+                "清空输入框需要设备端输入法支持（ADB Keyboard）",
+            )
+        # 与 input_text 同一套"焦点"约定：当前屏上第一个可用的 EditText。
+        for index, node in enumerate(self.nodes):
+            if node.class_name.endswith("EditText") and node.enabled:
+                self.nodes[index] = node.model_copy(update={"text": ""})
+                return
+
+    async def list_packages(self, query: str = "") -> list[str]:
+        self.calls.append(f"list_packages:{query}")
+        self._guard()
+        packages = sorted(_KNOWN_PACKAGES)
+        needle = query.strip().lower()
+        if not needle:
+            return packages
+        return [name for name in packages if needle in name.lower()]
 
     async def launch_app(self, package: str, activity: str | None = None) -> None:
         self.calls.append(f"launch_app:{package}")
@@ -359,6 +495,15 @@ class FakeMobileStore:
         """
         self.calls.append(f"swipe:{start_x},{start_y},{end_x},{end_y},{duration_ms}")
         self._guard()
+        wheel = self._wheel
+        if wheel is not None and wheel.handles(start_x, start_y, end_x, end_y):
+            new_text = wheel.drag(start_y, end_y)
+            if new_text is not None:
+                for position, node in enumerate(self.nodes):
+                    if node.resource_id == wheel.node.resource_id:
+                        self.nodes[position] = node.model_copy(update={"text": new_text})
+                        break
+            return SwipeDelivery(stable=True, waited_ms=250, samples=2)
         if self._unstable:
             return SwipeDelivery(stable=False, waited_ms=3000, samples=3)
         if self._current != _LIST_SCREEN or not self._pages:
@@ -371,6 +516,11 @@ class FakeMobileStore:
             self._apply_page()
         return SwipeDelivery(stable=True, waited_ms=350, samples=2)
 
+    async def capture_png(self) -> bytes:
+        self.calls.append("capture_png")
+        self._guard()
+        return _solid_png(self._info.width or 1080, self._info.height or 2400)
+
     async def screenshot(self) -> ScreenshotRef:
         self.calls.append("screenshot")
         self._guard()
@@ -378,8 +528,7 @@ class FakeMobileStore:
             raise MobileError(
                 ActionStatus.FAILED, "FakeMobileStore 未配置 AttachmentStore，无法保存截图"
             )
-        data = _solid_png(self._info.width or 1080, self._info.height or 2400)
-        return self._attachments.save_png(data)
+        return self._attachments.save_png(await self.capture_png())
 
     # —— 内部 ——
 
@@ -390,6 +539,7 @@ class FakeMobileStore:
         self.nodes = list(nodes)
         self.total_nodes = total
         self.truncated = False
+        self._wheel = None  # 换屏了，装在这个屏上的滚轮自然不在了
 
     def _apply_page(self) -> None:
         """把当前页的节点装到"屏幕"上。容器是否标记 scrollable 由开关决定。"""
@@ -445,13 +595,24 @@ def _solid_png(width: int, height: int) -> bytes:
     )
 
 
-def build_fake_mobile_tools(attachments: AttachmentStore | None = None) -> list[ToolDefinition]:
+def build_fake_mobile_tools(
+    attachments: AttachmentStore | None = None,
+    *,
+    vision: VisionLocator | None = None,
+    view_by_default: bool = False,
+) -> list[ToolDefinition]:
     """装配入口：一组挂在假手机上的 capability。
 
     与 `build_mock_home_tools` 一样只返回 tools：产品层只关心"装哪些工具"，
     需要拿到 store 注入故障的调用方自己构造。
     """
-    return build_mobile_tools(FakeMobileStore(attachments=attachments), simulated=True)
+    return build_mobile_tools(
+        FakeMobileStore(attachments=attachments),
+        simulated=True,
+        vision=vision,
+        attachments=attachments,
+        view_by_default=view_by_default,
+    )
 
 
 __all__ = ["FakeMobileStore", "build_fake_mobile_tools"]

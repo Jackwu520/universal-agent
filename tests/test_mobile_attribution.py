@@ -32,7 +32,7 @@ from universal_agent.worlds.mobile.attribution import (
     record,
     summarize_args,
 )
-from universal_agent.worlds.mobile.caps import NoArgs, TapArgs, build_mobile_tools
+from universal_agent.worlds.mobile.caps import NoArgs, ObserveArgs, TapArgs, build_mobile_tools
 from universal_agent.worlds.mobile.fake import FakeMobileStore
 
 LOGGER = "universal_agent.worlds.mobile.attribution"
@@ -239,7 +239,7 @@ def test_instrument_reraises_original_exception() -> None:
 def test_every_mobile_tool_is_instrumented() -> None:
     """新增工具不会漏记：包装放在 build_mobile_tools 的返回处，不是逐个 handler。"""
     tools = build_mobile_tools(FakeMobileStore(), simulated=True)
-    assert len(tools) == 8
+    assert len(tools) == 12  # M1 起：11 个基础工具 + mobile_set_wheel
     assert all(hasattr(tool.handler, "__wrapped__") for tool in tools)
 
 
@@ -254,7 +254,7 @@ def test_offline_device_is_recorded_as_device_unavailable(
     tools = {t.name: t for t in build_mobile_tools(fake, simulated=True)}
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        outcome = asyncio.run(tools["mobile_observe"].handler(_ctx(), NoArgs()))
+        outcome = asyncio.run(tools["mobile_observe"].handler(_ctx(), ObserveArgs()))
 
     assert outcome.is_error
     assert outcome.action is not None
@@ -270,7 +270,7 @@ def test_timeout_device_is_recorded_as_timeout(caplog: pytest.LogCaptureFixture)
     tools = {t.name: t for t in build_mobile_tools(fake, simulated=True)}
 
     with caplog.at_level(logging.INFO, logger=LOGGER):
-        outcome = asyncio.run(tools["mobile_observe"].handler(_ctx(), NoArgs()))
+        outcome = asyncio.run(tools["mobile_observe"].handler(_ctx(), ObserveArgs()))
 
     assert outcome.action is not None
     assert outcome.action.status is ActionStatus.TIMEOUT

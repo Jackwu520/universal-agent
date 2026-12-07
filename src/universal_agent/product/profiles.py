@@ -54,7 +54,9 @@ PROFILES: dict[str, Profile] = {
     # （见 Runtime._make_spawner），所以不会成为绕开限制的后门。
     "home_only": Profile(
         name="home_only",
-        tools=("home_*", "task", "todo_write"),
+        # 目标也一起保留：受限 Agent 一样会跑偏（"把客厅调到适合看书的亮度"跨十几轮），
+        # 而且它更依赖外部状态——没有文件可翻，忘了目标就真的想不起来了。
+        tools=("home_*", "task", "todo_write", "get_goal", "update_goal"),
         prompt=HOME_PROMPT,
         title="住宅设备",
     ),

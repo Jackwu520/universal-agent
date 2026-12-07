@@ -120,3 +120,46 @@ def test_truncated_xml_raises_with_reason() -> None:
 
 def test_rotation_is_reported() -> None:
     assert parse_ui_dump(_xml(_node(text="横屏"), rotation=1)).rotation == 1
+
+
+def test_state_attributes_are_parsed() -> None:
+    """selected/checked/focused 必须读出来。
+
+    时间盘点一下只改 selected，复选框只改 checked，输入框只改 focused——
+    这三个属性是"点了到底有没有生效"的唯一证据来源。不解析它们，
+    所有靠状态变化的交互在数据上都等于"什么都没发生"（真机 26/32 次误判的根因）。
+    """
+    xml = _xml(
+        _node(text="10时", selected="true", bounds="[0,0][200,80]")
+        + _node(text="蓝牙", checked="true", bounds="[0,100][200,180]")
+        + _node(text="搜索", focused="true", bounds="[0,200][200,280]")
+    )
+    dump = parse_ui_dump(xml)
+
+    assert dump.nodes[0].selected is True
+    assert dump.nodes[0].checked is False
+    assert dump.nodes[1].checked is True
+    assert dump.nodes[2].focused is True
+
+
+def test_state_only_node_is_kept_even_without_text_or_click() -> None:
+    """没有文字、不可点、但勾选着的节点必须保留。
+
+    真机上 Switch 的可点容器与它的文字常是兄弟节点，光看 text/clickable
+    会把"已经勾选了"这件事整个过滤掉，模型就只能看到一行没有状态的标签。
+    """
+    xml = _xml(
+        _node(**{"class": "android.widget.Switch", "checked": "true", "bounds": "[0,0][200,80]"})
+        + _node(**{"class": "android.widget.FrameLayout", "bounds": "[0,100][200,180]"})
+    )
+    nodes = parse_ui_dump(xml).nodes
+
+    assert len(nodes) == 1
+    assert nodes[0].class_name == "android.widget.Switch"
+    assert nodes[0].checked is True
+
+
+def test_disabled_flag_is_still_read() -> None:
+    """enabled 也进指纹，解析这一侧不能漏。"""
+    dump = parse_ui_dump(_xml(_node(text="下一步", enabled="false")))
+    assert dump.nodes[0].enabled is False

@@ -13,12 +13,7 @@ import { useState } from 'react'
 
 import { progress } from '../lib/todo'
 import type { Todo, TodoStatus } from '../lib/types'
-
-const MARK: Record<TodoStatus, string> = {
-  completed: '✓',
-  in_progress: '▸',
-  pending: '○',
-}
+import { Icon } from './Icon'
 
 export function TodoBar({ todos }: { todos: Todo[] }) {
   const [open, setOpen] = useState(true)
@@ -31,14 +26,23 @@ export function TodoBar({ todos }: { todos: Todo[] }) {
   return (
     <section className={`todo${allDone ? ' todo--done' : ''}`} aria-label="任务计划">
       <div className="todo__box">
-        <button className="todo__head" type="button" onClick={() => setOpen((prev) => !prev)}>
+        <button
+          className="todo__head"
+          type="button"
+          onClick={() => setOpen((prev) => !prev)}
+          aria-expanded={open}
+        >
           <span className="todo__count">
             {done}/{total}
           </span>
           <span className="todo__now">
             {allDone ? '计划已完成' : current ? `正在做：${current.content}` : '尚未开始'}
           </span>
-          <span className="todo__chev">{open ? '▴' : '▾'}</span>
+          <Icon
+            name={open ? 'chevronDown' : 'chevronRight'}
+            size={14}
+            className="todo__chev"
+          />
         </button>
 
         {/* 进度条用宽度表达"还剩多少"，比再写一句"还有 2 项"更快被读到。 */}
@@ -53,7 +57,7 @@ export function TodoBar({ todos }: { todos: Todo[] }) {
                 key={`${index}-${item.content}`}
                 className={`todo__item todo__item--${item.status}`}
               >
-                <span className="todo__mark">{MARK[item.status]}</span>
+                <Mark status={item.status} />
                 <span className="todo__text">{item.content}</span>
               </li>
             ))}
@@ -61,5 +65,27 @@ export function TodoBar({ todos }: { todos: Todo[] }) {
         )}
       </div>
     </section>
+  )
+}
+
+function Mark({ status }: { status: TodoStatus }) {
+  if (status === 'completed') {
+    return (
+      <span className="todo__mark">
+        <Icon name="check" size={12} />
+      </span>
+    )
+  }
+  if (status === 'in_progress') {
+    return (
+      <span className="todo__mark">
+        <span className="todo__pulse" />
+      </span>
+    )
+  }
+  return (
+    <span className="todo__mark">
+      <span className="todo__ring" />
+    </span>
   )
 }

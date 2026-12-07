@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Any
 
 from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.goal import Goal
 from universal_agent.kernel.ids import SessionId
 from universal_agent.kernel.todo import TodoItem
 from universal_agent.llm.types import (
@@ -33,6 +34,7 @@ from universal_agent.session.events import (
     ApprovalAskedData,
     ApprovalDecidedData,
     CompactionData,
+    GoalChangeData,
     LlmRetryData,
     SessionCreatedData,
     SessionEvent,
@@ -269,6 +271,22 @@ class SessionLog:
             todos=list(todos), turn=turn, step=step
         ).model_dump(mode="json")
         return self.append(SessionEventType.TODO_UPDATE, payload)
+
+    def goal_change(
+        self, goal: Goal | None, *, operation: str, turn: int, step: int
+    ) -> SessionEvent:
+        """目标变更落盘。
+
+        `clear` 时 `goal` 传的是**被清掉的那一个**：墓碑要能回答"清掉的是什么"，
+        否则"我说过换个话题"这件事在日志里只剩一个空动作。
+        """
+        payload = GoalChangeData(
+            operation=operation,
+            goal=goal.model_dump(mode="json") if goal is not None else None,
+            turn=turn,
+            step=step,
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.GOAL_CHANGE, payload)
 
     def compaction(
         self,

@@ -23,7 +23,7 @@ from test_product import SELECTION, runtime_for, settings_for
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.llm.registry import LlmRegistry
 from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.profiles import PROFILES, select
+from universal_agent.product.profiles import PROFILES, Profile, select
 from universal_agent.product.runtime import Runtime
 from universal_agent.session.events import SessionEventType, TurnEndReason
 from universal_agent.tools.registry import ToolRegistry
@@ -83,6 +83,24 @@ async def test_profile_select_is_glob_based() -> None:
     assert select(names, ("home_*",)) == ("home_observe", "home_light_turn_on", "home_lock_unlock")
     assert select(names, None) == tuple(names)
     assert PROFILES["home_only"].prompt is not None
+
+
+async def test_shell_family_cannot_be_split(tmp_path: Path) -> None:
+    """选了 `shell` 就必须带上 `shell_output` / `shell_kill`。
+
+    拆开的后果不是"少一个工具"：模型超时被转后台，却读不到输出也杀不掉进程，于是退回重跑
+    ——正是 C0 要消灭的行为。现象离"profile glob 写错"很远，所以宁可启动就失败。
+    """
+    runtime, _ = await runtime_for(tmp_path, [text_stream("hi")], permission=PermissionMode.ALLOW)
+    try:
+        broken = Profile(name="broken", tools=("shell", "read_file"))
+        patched = {**PROFILES, "broken": broken}
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("universal_agent.product.profiles.PROFILES", patched)
+            with pytest.raises(ValueError, match="shell_output"):
+                runtime.build_agent(await runtime.new_session(title="p"), profile="broken")
+    finally:
+        await runtime.close()
 
 
 # —— Test B：Home + Mock ——

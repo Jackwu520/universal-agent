@@ -1,13 +1,19 @@
 import { useEffect, useState } from 'react'
 
+import { requestOpenFile } from '../lib/bus'
 import type { ToolItem } from '../lib/chat'
 import { failureReason, toolSummary } from '../lib/summary'
+import { Icon, type IconName } from './Icon'
+import { WidgetView } from './WidgetView'
 
-const ICON: Record<ToolItem['status'], string> = {
-  running: '◌',
-  ok: '✓',
-  error: '✕',
+const ICON: Record<ToolItem['status'], IconName> = {
+  running: 'loader',
+  ok: 'check',
+  error: 'alert',
 }
+
+/** 只有"对一个文件动手"的工具才值得给"打开"入口；list_dir 的 path 是目录。 */
+const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file'])
 
 /**
  * 一次工具调用。默认折叠——对话里工具输出往往比回答长得多，
@@ -32,17 +38,56 @@ export function ToolCard({ item }: { item: ToolItem }) {
   const hasArgs = Object.keys(item.args).length > 0
   const hasResult = item.content.trim().length > 0
 
+  // 参数里的路径：模型改了这个文件，用户十有八九想看一眼——原来只能自己记住路径，
+  // 再去工作区里一层层点开。
+  const targetPath = typeof item.args.path === 'string' ? item.args.path : ''
+  const canOpen =
+    targetPath.length > 0 &&
+    !targetPath.startsWith('/') &&
+    !targetPath.includes('..') &&
+    FILE_TOOLS.has(item.name)
+
   return (
     <div className={`tool tool--${item.status}`}>
-      <button className="tool__head" onClick={() => setOpen((prev) => !prev)} type="button">
-        <span className="tool__icon">{ICON[item.status]}</span>
-        <span className="tool__name">{item.name}</span>
-        {showSummary && <span className="tool__summary">{summary}</span>}
-        <span className="tool__meta">
-          {item.status === 'running' ? '运行中' : `${item.durationMs} ms`}
-        </span>
-        <span className="tool__meta">{open ? '▾' : '▸'}</span>
-      </button>
+      <div className="tool__row">
+        <button
+          className="tool__head"
+          onClick={() => setOpen((prev) => !prev)}
+          type="button"
+          aria-expanded={open}
+        >
+          <span className="tool__icon">
+            <Icon name={ICON[item.status]} size={14} />
+          </span>
+          <span className="tool__name">{item.name}</span>
+          {showSummary && <span className="tool__summary">{summary}</span>}
+          <span className="tool__meta">
+            {item.status === 'running' ? '运行中' : `${item.durationMs} ms`}
+          </span>
+        </button>
+        {canOpen && (
+          <button
+            className="tool__open"
+            type="button"
+            title={`在代码视图中打开 ${targetPath}`}
+            aria-label={`在代码视图中打开 ${targetPath}`}
+            onClick={() => requestOpenFile(targetPath)}
+          >
+            <Icon name="file" size={12} />
+            <span className="tool__open-text">打开</span>
+          </button>
+        )}
+        {/* 折叠箭头留在最右边：它是"这行能展开"的信号，被「打开」挡住就失效了。 */}
+        <Icon
+          name={open ? 'chevronDown' : 'chevronRight'}
+          size={14}
+          className="tool__chev"
+        />
+      </div>
+
+      {item.widgets.map((widget, index) => (
+        <WidgetView key={index} widget={widget} />
+      ))}
 
       {open && (
         <div className="tool__body">

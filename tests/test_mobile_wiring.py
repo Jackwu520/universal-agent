@@ -20,7 +20,7 @@ import pytest
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.kernel.errors import ConfigError, ErrorCode
 from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import ToolCallBlock
+from universal_agent.llm.types import ToolCallBlock, ToolResultMessage
 from universal_agent.policy.permission import PermissionMode
 from universal_agent.product.config import Settings
 from universal_agent.product.runtime import Runtime
@@ -75,6 +75,85 @@ def test_mobile_env_is_parsed(tmp_path: Path) -> None:
     assert settings.mobile_adb_timeout_s == 4.5
 
 
+def test_llm_images_switch_is_parsed(tmp_path: Path) -> None:
+    """主模型直接看截图的开关。默认关：它让每次观察多一次截屏、多约 100KB 上下文。"""
+    assert Settings.load(workspace=tmp_path, env={}, dotenv=False).llm_images is False
+    for raw in ("1", "true", "YES"):
+        settings = Settings.load(workspace=tmp_path, env={"UA_LLM_IMAGES": raw}, dotenv=False)
+        assert settings.llm_images is True, raw
+    settings = Settings.load(workspace=tmp_path, env={"UA_LLM_IMAGES": "0"}, dotenv=False)
+    assert settings.llm_images is False
+
+
+@pytest.mark.parametrize(
+    ("llm_images", "expected", "absent"),
+    [
+        (True, "一律用节点编号或文字", "attach_image=true"),
+        (False, "attach_image=true", "一律用节点编号或文字"),
+    ],
+)
+async def test_llm_images_switch_reaches_the_mobile_tools(
+    tmp_path: Path, llm_images: bool, expected: str, absent: str
+) -> None:
+    """描述随开关变：开关打开后不该再叫模型"自己加 attach_image"。"""
+    settings = _settings(
+        tmp_path,
+        mobile_world="adb",
+        mobile_serial="R5CT30TEST",
+        mobile_adb_path=str(tmp_path / "missing-adb"),
+        llm_images=llm_images,
+    )
+    runtime = await Runtime.create(settings, llm=_registry(tmp_path))
+    try:
+        description = runtime.tools.require("mobile_observe").schema().description
+        assert expected in description
+        assert absent not in description
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(("llm_images", "pictures"), [(True, 1), (False, 0)])
+async def test_observe_picture_reaches_the_model_request_only_when_the_switch_is_on(
+    tmp_path: Path, llm_images: bool, pictures: int
+) -> None:
+    """配置 → 装配 → 工具 → 请求：模型没传 attach_image 时，带不带图只由开关决定。"""
+    pytest.importorskip("PIL", reason="附图需要 Pillow 压缩截图")
+    fake = FakeLlm(
+        [
+            tool_stream([("c1", "mobile_observe", {})]),
+            text_stream("桌面上有「设置」「相册」。"),
+        ]
+    )
+    registry = LlmRegistry()
+    registry.register(fake, name="fake", make_default=_SELECTION)
+
+    runtime = await Runtime.create(
+        _settings(tmp_path, mobile_world="fake", llm_images=llm_images), llm=registry
+    )
+    try:
+        log = await runtime.new_session(title="mobile view")
+        agent = runtime.agent(log, permission=PermissionMode.ALLOW)
+        agent.send("我手机现在是什么屏幕？")
+        result = await agent.run_turn()
+
+        assert result is not None
+        assert result.reason is TurnEndReason.COMPLETED
+        results = [
+            message
+            for message in fake.requests[1].messages
+            if isinstance(message, ToolResultMessage)
+        ]
+        assert len(results) == 1
+        images = results[0].images
+        assert len(images) == pictures
+        assert all(
+            image.media_type == "image/jpeg" and (image.url or "").startswith("file://")
+            for image in images
+        ), "历史里只存路径：编码发生在发请求那一刻"
+    finally:
+        await runtime.close()
+
+
 def test_invalid_mobile_world_fails_fast(tmp_path: Path) -> None:
     """写错成 `android` 却得到"一切正常、只是没有手机工具"，比启动失败难查得多。"""
     with pytest.raises(ConfigError) as exc:
@@ -96,14 +175,18 @@ async def test_fake_mode_registers_mobile_tools(tmp_path: Path) -> None:
     try:
         mobile = [name for name in runtime.tools.names if name.startswith("mobile_")]
         assert sorted(mobile) == [
+            "mobile_clear_text",
             "mobile_device_info",
             "mobile_input_text",
             "mobile_launch_app",
+            "mobile_list_apps",
             "mobile_observe",
             "mobile_press_key",
             "mobile_screenshot",
+            "mobile_set_wheel",
             "mobile_swipe",
             "mobile_tap",
+            "mobile_wait",
         ]
         # 工具描述必须自曝"这是模拟设备"。
         schema = runtime.tools.require("mobile_observe").schema()

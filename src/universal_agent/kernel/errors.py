@@ -37,6 +37,12 @@ class ErrorCode(StrEnum):
     # —— 上下文压缩 ——
     COMPACT_FAILED = "COMPACT_FAILED"
 
+    # —— 目标 ——
+    # `GOAL_STALE` 单独一类：它不是"参数写错了"，而是"你手里的视图过期了"，
+    # 两者的下一步不同（一个要改参数，一个要重新读），合成一个码模型就会一直重试。
+    GOAL_INVALID = "GOAL_INVALID"
+    GOAL_STALE = "GOAL_STALE"
+
     # —— Tool Runtime ——
     TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
     TOOL_INVALID_ARGUMENTS = "TOOL_INVALID_ARGUMENTS"

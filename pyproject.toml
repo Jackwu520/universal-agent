@@ -20,11 +20,22 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115", "uvicorn>=0.30"]
+# 桌面端窗口。只有 `python -m universal_agent.product.desktop` 需要它；
+# 它拉进来的是 pythonnet（Windows 上驱动 WebView2 的那层），不是浏览器内核。
+desktop = ["pywebview>=5"]
+# 截图压缩。只有"把画面给模型看"（mobile_observe(attach_image=true) /
+# mobile_screenshot(attach=true)）才需要它：1080p 的 PNG 编码后 3~4MB，
+# 不压就把本地 9B 的首 token 拖到几十秒。没装 Pillow 时附图会**明确失败**，
+# 不会静默退回发送原图（那等于没压），也不会静默不附图（模型会以为自己看过了）。
+image = ["Pillow>=10"]
 # MQTT 家居世界。用 paho 的同步客户端 + 后台线程，不用 aiomqtt：
 # aiomqtt 依赖 `loop.add_reader`，而 Windows 默认的 ProactorEventLoop 不支持它；
 # 换成 SelectorEventLoop 又会让 shell 工具的 `create_subprocess_shell` 失效。
 # 两个都不能牺牲，所以选一个不依赖事件循环的客户端。
 mqtt = ["paho-mqtt>=2.1"]
+# 网页正文提取的精度升级。不装也能用（stdlib HTMLParser），装了 extract() 自动改走它。
+# 不设为必装依赖：通用 Agent 的只读抓取不该为一个采集库付出安装成本。
+web = ["trafilatura>=1.12"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 from pydantic import SecretStr
@@ -56,3 +58,35 @@ def test_generation_increments_so_steps_can_freeze_config() -> None:
     request = registry.build_request(second, [user_text("hi")], session_id="s1")
     assert request.model == "m2"
     assert request.session_id == "s1"
+
+
+_SSE_DONE = (
+    b'data: {"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+async def _sent_payload(env: dict[str, str]) -> dict:
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=_SSE_DONE
+        )
+
+    registry = LlmRegistry.from_env(env, transport=httpx.MockTransport(handler))
+    spec = registry.prepare()
+    request = registry.build_request(spec, [user_text("hi")])
+    async for _ in registry.adapter_for(spec.provider).stream(request):
+        pass
+    return seen[0]
+
+
+async def test_reasoning_effort_is_sent_only_when_configured() -> None:
+    """本地 Ollama 的 /v1 只认 `reasoning_effort`；云端网关会 400 拒绝不认识的字段。"""
+    with_effort = await _sent_payload({**ENV, "UA_LLM_REASONING_EFFORT": "none"})
+    assert with_effort["reasoning_effort"] == "none"
+
+    without = await _sent_payload(ENV)
+    assert "reasoning_effort" not in without

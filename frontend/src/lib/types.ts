@@ -46,7 +46,15 @@ export interface ImageBlock {
   url?: string | null
 }
 
-export type ContentBlock = TextBlock | ReasoningBlock | ToolCallBlock | ImageBlock
+/** 只给 UI 的内联图表：markup 由服务端生成并校验，前端仍需二次净化。 */
+export interface WidgetBlock {
+  type: 'widget'
+  format: 'svg' | 'html'
+  title: string
+  markup: string
+}
+
+export type ContentBlock = TextBlock | ReasoningBlock | ToolCallBlock | ImageBlock | WidgetBlock
 
 export interface Message {
   role: string
@@ -94,6 +102,29 @@ export interface SessionDetail {
   metrics: Metrics
   /** 当前计划（最后一条 `todo/update` 的快照）。旧会话没有该字段时为 undefined。 */
   todos?: Todo[]
+  /** 当前目标（最后一条 `goal/change` 的快照）。没有目标时为 null。 */
+  goal?: Goal | null
+}
+
+/**
+ * 目标的四种相位。
+ *
+ * 和 todo 的三种状态不重复：todo 说"这一步做完了吗"，phase 说"整件事还成不成立"。
+ * `blocked` 是外部条件卡住（等授权、等数据），不是失败，所以不能并进 paused。
+ */
+export type GoalPhase = 'active' | 'paused' | 'blocked' | 'complete'
+
+export interface Goal {
+  id: string
+  objective: string
+  phase: GoalPhase
+  /** CAS 修订号：后端改目标要带它，前端只读，但出问题时它是唯一的定位线索。 */
+  revision: number
+  rounds_started: number
+  max_rounds: number
+  blocker: string | null
+  created_at: string
+  updated_at: string
 }
 
 export type TodoStatus = 'pending' | 'in_progress' | 'completed'
@@ -108,6 +139,22 @@ export interface ToolInfo {
   danger: string
   description: string
   source: string
+}
+
+/**
+ * 一组可以整体开关的工具（手机 / 家居 / 某个 MCP server）。
+ *
+ * `tool_count` 是这组**有多少个**，不是"关掉能省多少 token"——那需要看 schema
+ * 大小，服务端没有算，前端也就不假装知道。
+ */
+export interface WorldInfo {
+  name: string
+  label: string
+  detail: string
+  enabled: boolean
+  /** false = 缺配置装不起来，开关置灰。`detail` 里写着原因。 */
+  available: boolean
+  tool_count: number
 }
 
 export interface SkillInfo {
@@ -149,6 +196,7 @@ export interface ToolOutcome {
   is_error: boolean
   code: string | null
   value: JsonValue
+  widgets?: WidgetBlock[]
 }
 
 // —— 流式 chunk（与 llm/types.py 的 7 种一一对应） ——
@@ -193,13 +241,21 @@ export interface ToolStartedPayload {
   arguments: Record<string, JsonValue>
 }
 
+/** 权限判定。后端发的是完整对象（kind/reason/rule/remember），不是字符串。 */
+export interface ToolDecision {
+  kind: string
+  reason: string
+  rule?: string | null
+  remember?: boolean
+}
+
 export interface ToolFinishedPayload {
   turn: number
   step: number
   tool_call_id: string
   name: string
   outcome: ToolOutcome
-  decision: string
+  decision: ToolDecision
   duration_ms: number
 }
 
@@ -211,6 +267,25 @@ export interface CompactedPayload {
   after_chars: number
 }
 
+/**
+ * 运行时检测到的漂移。
+ *
+ * `code` 是 `repeat_failure` 或 `todo_stall`——同一段文案以后要改样式或加链接时，
+ * 靠匹配中文是在自找麻烦。
+ */
+export interface DriftPayload {
+  turn: number
+  step: number
+  code: 'repeat_failure' | 'todo_stall' | string
+  text: string
+}
+
+/** 命令（或别的非对话来源）产出的一句话。只用于展示，不进对话历史。 */
+export interface NoticePayload {
+  text: string
+  source?: string
+}
+
 export interface TurnFinishedPayload {
   turn: number
   reason: string
@@ -220,4 +295,60 @@ export interface TurnFinishedPayload {
   error: Record<string, JsonValue> | null
   cancel_cause: string | null
   interrupted: boolean
+}
+
+
+export interface SettingsView {
+  base_url: string
+  api_key_masked: string
+  api_key_set: boolean
+  api_key_len: number
+  model: string
+  provider: string
+  session_header: string
+  usage_schema: string
+  timeout: number
+  max_tokens: number
+  images: boolean
+  config_path: string
+}
+
+export interface SettingsPatch {
+  base_url?: string
+  api_key?: string
+  model?: string
+  provider?: string
+  session_header?: string
+  usage_schema?: string
+  timeout?: number
+  max_tokens?: number
+  images?: boolean
+}
+
+export interface QuotaWindow {
+  name: string
+  status: string
+  used_percent: number
+  resets_at: string | null
+}
+
+export interface UsageView {
+  remote: {
+    available: boolean
+    reason: string
+    windows: QuotaWindow[]
+    stale?: boolean
+    error?: string
+    read_at?: string
+  }
+  local: {
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_write_tokens: number
+    total_tokens: number
+    sessions: number
+    turns: number
+  }
+  read_at: string
 }

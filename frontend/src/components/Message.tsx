@@ -1,6 +1,7 @@
 import { useState } from 'react'
 
 import type { AssistantItem, NoteItem, UserItem } from '../lib/chat'
+import { Icon } from './Icon'
 import { Markdown } from './Markdown'
 
 export function UserMessage({ item }: { item: UserItem }) {
@@ -15,33 +16,56 @@ export function UserMessage({ item }: { item: UserItem }) {
 
 export function AssistantMessage({ item }: { item: AssistantItem }) {
   const [showReasoning, setShowReasoning] = useState(false)
-  const empty = !item.text && !item.reasoning
 
   return (
     <div className="msg">
-      <div className="msg__avatar">AI</div>
+      <div className="msg__avatar" aria-hidden="true">
+        AI
+      </div>
       <div className="msg__body">
         {/* 思维链默认折叠：它是过程，不是结论。但保留入口，出问题时要能回看。 */}
         {item.reasoning && (
-          <div className="row small" style={{ marginBottom: 4 }}>
-            <button
-              className="btn btn--ghost"
-              style={{ height: 22, padding: '0 6px', fontSize: 12 }}
-              onClick={() => setShowReasoning((prev) => !prev)}
-              type="button"
-            >
-              {showReasoning ? '▾' : '▸'} 思考过程
-            </button>
-          </div>
+          <button
+            className={`reasoning-toggle${showReasoning ? ' is-open' : ''}`}
+            onClick={() => setShowReasoning((prev) => !prev)}
+            type="button"
+            aria-expanded={showReasoning}
+          >
+            <Icon name={showReasoning ? 'chevronDown' : 'chevronRight'} size={13} />
+            思考过程
+          </button>
         )}
         {showReasoning && item.reasoning && (
-          <div className="bubble" style={{ whiteSpace: 'pre-wrap', opacity: 0.85 }}>
-            {item.reasoning}
-          </div>
+          <div className="bubble bubble--reasoning">{item.reasoning}</div>
         )}
         {item.text && <Markdown text={item.text} />}
-        {item.streaming && <span className={empty ? 'cursor' : 'cursor'} />}
+        {item.streaming && <span className="cursor" aria-hidden="true" />}
+        {item.text && !item.streaming && <CopyAction text={item.text} />}
       </div>
+    </div>
+  )
+}
+
+/** 复制回答。悬停才出现：常驻一排按钮会让每段回答都多一条尾巴。 */
+function CopyAction({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // 非 HTTPS / 无权限时静默失败，不打断阅读。
+    }
+  }
+
+  return (
+    <div className="msg__actions">
+      <button className="msg__action" type="button" onClick={() => void copy()}>
+        <Icon name={copied ? 'check' : 'copy'} size={13} />
+        {copied ? '已复制' : '复制'}
+      </button>
     </div>
   )
 }

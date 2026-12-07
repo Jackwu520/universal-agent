@@ -1,0 +1,21 @@
+== mobile_device_info ==
+serial=192.168.191.2:5555
+model=21051182C
+android=11（SDK 30）
+resolution=2560x1600（360dpi，横屏，面板自然尺寸 1600x2560）
+坐标系：resolution 是**当前朝向**下的屏幕尺寸，mobile_observe / mobile_tap / mobile_swipe 都用它；转屏后宽高互换
+connection=tcp
+state=device
+
+== mobile_observe（前 4 行）==
+设备：21051182C（Android 11，2560x1600，横屏，tcp，device）
+锁屏显示中，屏幕正在变暗，马上要自动熄屏。
+前台：com.android.settings/.SubSettings
+可见节点 10 个（原始 38 个节点，纯布局容器已省略）
+
+== 数值对比 ==
+device_info  width/height/rotation/panel = 2560 1600 1 1600 2560
+observe.dev   width/height/rotation/panel = 2560 1600 1 1600 2560
+screen/keyguard = dim True
+
+PASS：两个工具报同一个分辨率 2560x1600（横屏），面板自然尺寸 1600x2560

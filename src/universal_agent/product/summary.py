@@ -58,8 +58,17 @@ def tool_summary(
             return f"搜索 {pattern}{scope}" + (f"（{count} 处命中）" if count is not None else "")
         case "shell":
             command = _clip(_text(args.get("command")).replace("\n", " "), _CMD_CLIP)
+            # 转后台的调用没有 exit_code（进程还在跑）。不区分的话终端会把它显示成
+            # "执行 xxx"，看起来像已经跑完了——而它其实还在写。
+            if _text(val.get("status")) == "running":
+                return f"后台运行 {command}（{_text(val.get('job_id'))}）"
             code = _int(val.get("exit_code"))
             return f"执行 {command}" + (f"（exit={code}）" if code is not None else "")
+        case "shell_output":
+            job = _text(val.get("job_id"))
+            return f"读取 {job} 的输出（{_text(val.get('status'))}）"
+        case "shell_kill":
+            return f"终止后台命令 {_text(val.get('job_id'))}"
         case "memory_write":
             return "写入一条长期记忆"
         case "memory_search":
@@ -75,6 +84,26 @@ def tool_summary(
                 1 for item in todos if isinstance(item, dict) and item.get("status") == "completed"
             )
             return f"更新计划（{done}/{len(todos)} 项完成）"
+        case "get_goal":
+            goal = val.get("goal")
+            if not isinstance(goal, dict):
+                return "读目标（当前没有）"
+            return f"读目标（{_text(goal.get('phase'))}）"
+        case "update_goal":
+            action = _text(args.get("action"))
+            label = {
+                "create": "建立目标",
+                "edit": "修改目标",
+                "pause": "暂停目标",
+                "resume": "恢复目标",
+                "complete": "完成目标",
+                "block": "目标受阻",
+                "clear": "清除目标",
+            }.get(action, "更新目标")
+            goal = val.get("goal")
+            if isinstance(goal, dict):
+                return f"{label}「{_clip(_text(goal.get('objective')), 28)}」"
+            return label
         case "task":
             title = _text(args.get("description"))
             steps = _int(val.get("steps"))

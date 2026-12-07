@@ -28,6 +28,8 @@ RULES = """工作规则：
 1. 先看再改。修改文件前先读它；不确定项目结构时先 list_dir / glob / grep，不要猜路径。
 2. 先立计划。任务要 3 步以上、或用户一次给了多条要求时，先用 todo_write 写下计划；
    每完成一步就更新状态，不要等全部做完才回头改。一两步能做完的事不要立计划。
+   跨多轮的长任务（有明确"做完"的标志）另用 update_goal 立目标；用户换了话题、
+   说不做了、或目标作废时立刻 clear——旧目标留着会把后面的对话拖回去。
 3. 工具报错就换方法，不要把同样的调用重发一遍。参数错误时先读 schema 再改。
 4. 不做没做的事。没有验证过的结论要明确说"未验证"；失败的测试要如实报告，不许说"应该没问题"。
 5. 需要用户决策时停下来问，不要替用户做不可逆的决定（删除、覆盖、发布、花钱）。
@@ -69,6 +71,12 @@ class PromptContext:
     now: str
     platform: str
     tools_note: str | None = None
+    # **刻意不含目标原文**：把目标每轮写进 prompt，就是"用户换了话题、模型还在
+    # 讲老主题"的成因。这里只说"有一个目标、它是什么状态"，要内容请调 `get_goal`。
+    goal_note: str | None = None
+    # 漂移提醒：只在检测到"原地打转"的那一步出现，下一步就自动消失。
+    # 单独成节而不是塞进运行环境——它是**当下的指令**，和环境事实不是一类东西。
+    drift_note: str | None = None
     sources: tuple[SourceBlock, ...] = ()
     extra_rules: tuple[str, ...] = field(default_factory=tuple)
 
@@ -89,7 +97,14 @@ class PromptBuilder:
         ]
         if ctx.tools_note:
             env.append(ctx.tools_note)
+        if ctx.goal_note:
+            env.append(ctx.goal_note)
         sections.append("运行环境：\n" + "\n".join(env))
+
+        # 放在环境之后、来源之前：它是"对当前动作的纠正"，比背景资料更急，
+        # 但又不能插到规则前面——规则是恒定的，它是一次性的。
+        if ctx.drift_note:
+            sections.append(f"⚠ 运行时提醒（这一步优先处理）：\n{ctx.drift_note}")
 
         for source in ctx.sources:
             sections.append(f"{source.title}：\n{source.body}")

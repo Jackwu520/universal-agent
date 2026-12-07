@@ -29,24 +29,30 @@ from pydantic import BaseModel, Field
 
 from universal_agent.execution.local import ExecError, Workspace
 from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.errors import ConfigError, SessionError
 from universal_agent.kernel.events import TypedEventBus
 from universal_agent.kernel.ids import SessionId
+from universal_agent.llm.registry import LlmRegistry
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
-from universal_agent.product.config import Settings
+from universal_agent.product.config import Settings, update_env_file
 from universal_agent.product.runtime import Runtime
 from universal_agent.runtime.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,
+    EVENT_DRIFT,
+    EVENT_NOTICE,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
     EVENT_TURN_END,
     EVENT_TURN_START,
+    NoticeRaised,
 )
-from universal_agent.session.projection import latest_todos
+from universal_agent.session import commands
+from universal_agent.session.goal import fold_goal
+from universal_agent.session.projection import goal_of, latest_todos
 from universal_agent.tools.types import ActionStatus
 from universal_agent.worlds.home.model import EntityType, HomeError
 
@@ -59,6 +65,10 @@ _STREAM_EVENTS = (
     EVENT_ASSISTANT,
     EVENT_TOOL_START,
     EVENT_TOOL_FINISH,
+    # 漂移提醒要推给前端：模型被纠正了，人得知道它刚才跑偏过。
+    EVENT_DRIFT,
+    # 命令结果是"给人看的一句话"，不落盘，只能靠这条广播抵达界面。
+    EVENT_NOTICE,
     EVENT_TURN_END,
 )
 
@@ -108,6 +118,26 @@ class HomeAction(BaseModel):
 class ApprovalDecision(BaseModel):
     approved: bool
     note: str | None = None
+
+
+class WorldToggle(BaseModel):
+    """切换一组能力的开关（手机 / 家居 / 某个 MCP server）。"""
+
+    enabled: bool
+
+
+class SettingsPatch(BaseModel):
+    """前端设置页可改的字段。`api_key` 留空表示不改——掩码回显不能当新值写回去。"""
+
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    session_header: str | None = None
+    usage_schema: str | None = None
+    timeout: float | None = None
+    max_tokens: int | None = None
+    images: bool | None = None
 
 
 class ApprovalBroker:
@@ -195,6 +225,76 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             for name in rt.tools.names
         ]
 
+    @api.get("/usage")
+    async def usage() -> dict[str, Any]:
+        """provider 额度（拉取）+ 本地实际消耗（会话事件汇总）。"""
+        return await get_runtime().usage_view()
+
+    @api.get("/settings")
+    async def get_settings() -> dict[str, Any]:
+        """当前生效的 LLM 配置。密钥只回掩码，完整值不进响应与日志。
+
+        函数名不叫 `settings`：那会遮住 `create_app(settings)` 的参数，
+        于是所有用到参数的闭包都拿到一个函数——mypy 也会报 no-redef。
+        """
+        return get_runtime().settings_view()
+
+    @api.patch("/settings")
+    async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
+        """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
+        rt = get_runtime()
+        path = rt.settings.env_file
+        if path is None:
+            raise HTTPException(status_code=400, detail="这个实例没有可写的 .env")
+
+        mapping = {
+            "base_url": "UA_LLM_BASE_URL",
+            "api_key": "UA_LLM_API_KEY",
+            "model": "UA_LLM_MODEL",
+            "provider": "UA_LLM_PROVIDER",
+            "session_header": "UA_LLM_SESSION_HEADER",
+            "usage_schema": "UA_LLM_USAGE_SCHEMA",
+            "timeout": "UA_LLM_TIMEOUT",
+            "max_tokens": "UA_LLM_MAX_TOKENS",
+            "images": "UA_LLM_IMAGES",
+        }
+        updates: dict[str, str] = {}
+        for field, env_key in mapping.items():
+            value = getattr(payload, field)
+            if value is None:
+                continue
+            if field == "images":
+                updates[env_key] = "1" if value else "0"
+            else:
+                updates[env_key] = str(value)
+
+        # 先拿合并后的 env 试装一次，失败就不写盘——避免把一份坏配置存下来。
+        candidate = {**rt._llm_env(), **updates}
+        try:
+            LlmRegistry.from_env(candidate)
+        except (ConfigError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        update_env_file(path, updates)
+        rt.reload_llm(candidate)
+        return rt.settings_view()
+
+    @api.get("/worlds")
+    async def worlds() -> list[dict[str, Any]]:
+        """可开关的能力组。前端用它画开关，不自己拼工具清单。"""
+        return get_runtime().world_status()
+
+    @api.post("/worlds/{name}")
+    async def set_world(name: str, payload: WorldToggle) -> dict[str, Any]:
+        """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。"""
+        try:
+            return get_runtime().set_world_enabled(name, payload.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            # 缺配置导致这一组装不起来：409 而不是 400——请求本身没问题，是环境不满足。
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @api.get("/sessions")
     async def list_sessions() -> list[dict[str, Any]]:
         metas = await get_runtime().list_sessions()
@@ -216,6 +316,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             # 计划单独给一份：让前端不必为了显示"做到第几步"而解析整条事件流。
             # 事件流里仍然有 `todo/update`，这份是投影，不是第二份事实。
             "todos": latest_todos(log.events),
+            # 目标同理：前端要显示"这次到底在做什么"，不该去解析事件流。
+            # 这里只给投影，写操作一律走模型工具，界面不提供改目标的入口。
+            "goal": goal_of(log.events),
         }
 
     @api.post("/sessions/{session_id}/messages")
@@ -226,6 +329,10 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             raise HTTPException(status_code=409, detail="session is already running a turn")
         async with lock:
             log = await _open(rt, session_id)
+            command = commands.parse(payload.text)
+            if command is not None:
+                # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
+                return await _run_command(log, command)
             agent = rt.agent(log, approver=state.broker, permission=payload.permission)
             state.runners[session_id] = agent
             try:
@@ -252,6 +359,12 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 # 拿到同一份旧快照；前一个 turn 写完后，后一个仍从旧 seq
                 # 继续追加，事件流出现重复 seq，整个会话再也无法读取。
                 log = await _open(rt, session_id)
+                command = commands.parse(payload.text)
+                if command is not None:
+                    # 命令不经过模型：省一次调用，而且结果可预测——`/goal clear`
+                    # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
+                    await _run_command(log, command, bus=bus)
+                    return "command"
                 agent = rt.agent(
                     log, approver=state.broker, bus=bus, permission=payload.permission
                 )
@@ -285,19 +398,35 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             task = asyncio.create_task(run_turn())
             try:
                 while True:
-                    if await request.is_disconnected():
-                        task.cancel()
-                        break
                     try:
                         chunk = await asyncio.wait_for(queue.get(), timeout=0.2)
                     except TimeoutError:
-                        if task.done() and queue.empty():
+                        # 先看"还有没有东西要发"，再看"对面还在不在"。
+                        # 顺序反过来的话，一个**很快**的请求（斜杠命令、命中缓存的回答）
+                        # 会在第一条帧入队之前就被断开检查判死：任务取消、队列作废、
+                        # 用户看到一个 200 的空响应，而他明明发了话。
+                        if queue.empty() and task.done():
+                            break
+                        if queue.empty() and await request.is_disconnected():
+                            task.cancel()
                             break
                         yield b": keepalive\n\n"
                         continue
                     yield chunk.encode("utf-8")
                 with contextlib.suppress(BaseException):
                     await task
+                # 任务抛异常时以前是静默的：帧队列空、状态码 200、用户看到一条空回复，
+                # 而屏幕上连"失败了"都不会出现。宁可多一条提示帧，也不要让人对着空白猜。
+                if not task.cancelled() and (exc := task.exception()) is not None:
+                    frame = json.dumps(
+                        {
+                            "type": "agent/notice",
+                            "data": {"text": f"这一轮没跑起来：{exc}", "source": "error"},
+                        },
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    yield f"data: {frame}\n\n".encode()
             finally:
                 for unsubscribe in unsubscribers:
                     unsubscribe()
@@ -615,6 +744,32 @@ async def _open(runtime: Runtime, session_id: str) -> Any:
         return await runtime.open_session(session_id)
     except (FileNotFoundError, SessionError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+async def _run_command(log: Any, command: commands.Command, *, bus: Any = None) -> dict[str, Any]:
+    """执行一条斜杠命令：落盘 → （可选）广播 → 返回给调用方的结果。
+
+    用户的输入仍然作为 `user_message` 落盘（他确实打了这句话），
+    而命令的**输出**不落盘、只广播：它不是模型说的话，进对话历史会污染上下文，
+    也会让下一轮的多模态消息里出现一条"凭空出现的助手发言"。
+
+    `turn` 用"最后一条 turn"而不是新开一个：命令不属于任何 turn，硬造一个
+    会让日志里出现有 `turn/end` 却没有 `turn/start` 的残轮。
+    """
+    current = fold_goal(log.events)
+    result = commands.run(command, current)
+    log.user_message(command.text)
+    if result.operation is not None:
+        log.goal_change(current, operation=result.operation, turn=log.last_turn(), step=0)
+    await log.flush(durable=True)
+    if bus is not None:
+        await bus.emit(EVENT_NOTICE, NoticeRaised(text=result.text, source="command"))
+    return {
+        "command": command.text,
+        "text": result.text,
+        "operation": result.operation,
+        "goal": result.goal.model_dump(mode="json") if result.goal is not None else None,
+    }
 
 
 __all__ = ["ApprovalBroker", "create_app"]

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable
 from typing import Any
@@ -281,3 +282,276 @@ def test_usage_schema_anthropic_does_not_subtract() -> None:
     assert usage == Usage(
         input_tokens=100, output_tokens=5, cache_read_tokens=30, cache_write_tokens=7
     )
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("http://127.0.0.1:11434/v1", True),
+        ("http://localhost:11434/v1", True),
+        ("http://[::1]:11434/v1", True),
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", False),
+        ("not a url", False),
+    ],
+)
+def test_loopback_endpoints_are_recognised(base_url: str, expected: bool) -> None:
+    """环回地址不能走代理：系统代理转发不了它，本地 Ollama 会返回 **502 且响应体为空**。
+
+    这条是实测出来的：同一请求 `trust_env=False` 200（0.7s），`trust_env=True` 502（0.1s）。
+    """
+    from universal_agent.llm.openai_compat import _is_loopback
+
+    assert _is_loopback(base_url) is expected
+
+
+# ——— 附图：tool 消息带图时的协议转换 ———
+#
+# OpenAI 协议的 `tool` 角色**只接受字符串**，图片塞不进去。所以要拆成两条消息：
+# `tool(文本)` 紧跟 `user(说明 + 图)`。这不是我们的发明，是协议约束下的唯一走法；
+# 实测 ollama /v1 接受这个顺序并能正确识别图里的内容。
+#
+# 另一条纪律：历史里只存 `file://` 路径，**编码发生在发请求这一刻**。
+# 一张 1080p 截图 base64 之后 3~4MB，进 JSONL 会让日志按 GB 增长。
+
+
+def test_tool_result_with_an_image_becomes_two_messages(tmp_path) -> None:
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    picture = tmp_path / "view.jpg"
+    picture.write_bytes(b"\xff\xd8\xff\xd9")
+
+    messages = [
+        user_text("看一眼屏幕"),
+        AssistantMessage(
+            content=[TextBlock(text=""), ToolCallBlock(id="c1", name="mobile_observe", arguments={})]
+        ),
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[
+                TextBlock(text="前台：com.android.settings"),
+                ImageBlock(media_type="image/jpeg", url=picture.as_uri()),
+            ],
+        ),
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert len(converted) == 4, "tool + 附图 user 是两条消息，不能被合并"
+    assert converted[2]["role"] == "tool"
+    assert converted[2]["content"] == "前台：com.android.settings"
+    assert converted[3]["role"] == "user"
+    parts = converted[3]["content"]
+    assert parts[0]["type"] == "text" and "截图" in parts[0]["text"]
+    assert parts[1]["type"] == "image_url"
+    assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_missing_image_file_does_not_break_the_request(tmp_path) -> None:
+    """图丢了只是少一份证据，不该让整次请求失败。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    gone = tmp_path / "nope.jpg"
+    messages = [
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[TextBlock(text="已截图"), ImageBlock(media_type="image/jpeg", url=gone.as_uri())],
+        )
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert [entry["role"] for entry in converted] == ["tool"], "读不到图就不该硬塞一条空的 user 消息"
+    # 但"没给成"必须说出来：工具的文字里还写着"已附图"，不说模型会以为自己看过画面。
+    assert "附图读取失败" in converted[0]["content"]
+    assert "你没有看到画面" in converted[0]["content"]
+    assert converted[0]["content"].startswith("已截图"), "原来的文字照常保留"
+
+
+def _picture(tmp_path, name: str, payload: bytes) -> str:
+    path = tmp_path / name
+    path.write_bytes(payload)
+    return path.as_uri()
+
+
+def _two_calls() -> AssistantMessage:
+    return AssistantMessage(
+        content=[
+            ToolCallBlock(id="c1", name="mobile_observe", arguments={}),
+            ToolCallBlock(id="c2", name="mobile_tap", arguments={}),
+        ]
+    )
+
+
+def test_consecutive_tool_results_put_all_pictures_in_one_user_message(tmp_path) -> None:
+    """两条结果都带图时不能"tool、图、tool、图"地插：严格的网关要求同一次
+    assistant(tool_calls) 的 tool 结果连在一起，中间插一条 user 会被拒。
+    正确的形状是全部 tool 在前，图合成一条 user 在后，并说明每张图属于哪次调用。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    messages = [
+        user_text("看一眼"),
+        _two_calls(),
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[
+                TextBlock(text="前台：桌面"),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "a.jpg", b"\xff\xd8\xa0")),
+            ],
+        ),
+        ToolResultMessage(
+            tool_call_id="c2",
+            content=[
+                TextBlock(text="已点击"),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "b.jpg", b"\xff\xd8\xb0")),
+            ],
+        ),
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert [entry["role"] for entry in converted] == [
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+    ]
+    assert [entry["tool_call_id"] for entry in converted[2:4]] == ["c1", "c2"]
+    assert converted[2]["content"] == "前台：桌面"
+    parts = converted[4]["content"]
+    assert parts[0]["type"] == "text"
+    assert "第 1 张来自 mobile_observe" in parts[0]["text"]
+    assert "第 2 张来自 mobile_tap" in parts[0]["text"]
+    pictures = parts[1:]
+    assert [part["type"] for part in pictures] == ["image_url", "image_url"]
+    # 顺序不能反：说明里说第 1 张是 observe 的，它就必须真是 observe 的。
+    assert pictures[0]["image_url"]["url"].endswith(base64.b64encode(b"\xff\xd8\xa0").decode())
+    assert pictures[1]["image_url"]["url"].endswith(base64.b64encode(b"\xff\xd8\xb0").decode())
+
+
+def test_two_pictures_from_one_result_say_they_come_from_one_result(tmp_path) -> None:
+    """说明要讲清是"一条结果的两张"，不是"两条结果各一张"。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    messages = [
+        AssistantMessage(content=[ToolCallBlock(id="c1", name="mobile_screenshot", arguments={})]),
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[
+                TextBlock(text="已截图"),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "a.jpg", b"\xff\xd8")),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "b.jpg", b"\xff\xd9")),
+            ],
+        ),
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert [entry["role"] for entry in converted] == ["assistant", "tool", "user"]
+    parts = converted[2]["content"]
+    assert parts[0] == {
+        "type": "text",
+        "text": "上面那条工具结果附带了 2 张截图，按先后顺序给你看。",
+    }
+    assert [part["type"] for part in parts[1:]] == ["image_url", "image_url"]
+
+
+def test_one_missing_picture_keeps_the_other_and_says_which_one_is_gone(tmp_path) -> None:
+    """一张读不到只影响它自己那条结果：另一张照发，说明里的序号按实际发出的算。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    messages = [
+        _two_calls(),
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[
+                TextBlock(text="甲"),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "kept.jpg", b"\xff\xd8")),
+            ],
+        ),
+        ToolResultMessage(
+            tool_call_id="c2",
+            content=[
+                TextBlock(text="乙"),
+                ImageBlock(media_type="image/jpeg", url=(tmp_path / "gone.jpg").as_uri()),
+            ],
+        ),
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert [entry["role"] for entry in converted] == ["assistant", "tool", "tool", "user"]
+    assert converted[1]["content"] == "甲", "读得到图的那条结果，文字不变"
+    assert "附图读取失败" in converted[2]["content"]
+    assert converted[2]["content"].startswith("乙")
+    parts = converted[3]["content"]
+    assert [part["type"] for part in parts] == ["text", "image_url"]
+    assert "第 1 张来自 mobile_observe" in parts[0]["text"]
+    assert "mobile_tap" not in parts[0]["text"], "没发出去的图不该出现在说明里"
+
+
+def test_pictures_are_sent_before_the_next_user_message(tmp_path) -> None:
+    """一串工具结果后面还有 user 消息：图的 user 消息必须紧跟 tool 结果，不能越过它。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    messages = [
+        AssistantMessage(content=[ToolCallBlock(id="c1", name="mobile_observe", arguments={})]),
+        ToolResultMessage(
+            tool_call_id="c1",
+            content=[
+                TextBlock(text="前台：桌面"),
+                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "a.jpg", b"\xff\xd8")),
+            ],
+        ),
+        user_text("继续"),
+    ]
+
+    converted = to_openai_messages(messages)
+
+    assert [entry["role"] for entry in converted] == ["assistant", "tool", "user", "user"]
+    assert converted[2]["content"][0]["text"] == "上面那条工具结果附带了截图，现在给你看。"
+    assert converted[3]["content"] == "继续"
+
+
+def test_unreadable_picture_in_a_user_message_is_announced(tmp_path) -> None:
+    """用户自己附的图读不到，同样要说出来。"""
+    from universal_agent.llm.openai_compat import to_openai_messages
+    from universal_agent.llm.types import ImageBlock, UserMessage
+
+    message = UserMessage(
+        content=[
+            TextBlock(text="这是什么"),
+            ImageBlock(media_type="image/png", url=(tmp_path / "gone.png").as_uri()),
+        ]
+    )
+
+    converted = to_openai_messages([message])
+
+    parts = converted[0]["content"]
+    assert parts[0] == {"type": "text", "text": "这是什么"}
+    assert "附图读取失败" in parts[-1]["text"]
+    assert not [part for part in parts if part["type"] == "image_url"]
+
+
+def test_history_keeps_the_path_not_the_bytes(tmp_path) -> None:
+    """会话里存的是路径：base64 进历史会让每条日志变成几 MB。"""
+    from universal_agent.llm.types import ImageBlock, ToolResultMessage
+
+    picture = tmp_path / "view.jpg"
+    picture.write_bytes(b"\xff\xd8\xff\xd9")
+    message = ToolResultMessage(
+        tool_call_id="c1",
+        content=[ImageBlock(media_type="image/jpeg", url=picture.as_uri())],
+    )
+
+    dumped = json.dumps(message.model_dump(mode="json"))
+
+    assert picture.as_uri() in dumped
+    assert "base64," not in dumped
+    assert len(dumped) < 500

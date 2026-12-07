@@ -319,9 +319,42 @@ def find_in_tree(nodes: list[UiNode], description: str) -> UiNode | None:
     return best
 
 
+def find_by_resource_id(nodes: list[UiNode], wanted: str) -> UiNode | None:
+    """按资源 id 找节点；可以只给后半段（`send_btn` 而不是 `com.x:id/send_btn`）。
+
+    为什么单独一路而不并进 `find_in_tree`：图标按钮常常 text 与 content-desc 都是空的，
+    文字那条路必然落空；而 resource-id 是开发时写进布局的，改版也很少动——它是三条
+    语义定位里最稳的一条。子串匹配是刻意的：完整 id 带包名前缀，让模型抄全等于逼它
+    复制一长串无关字符，抄错一个字符就找不到。
+
+    排序与 `find_in_tree` 一致（精确 > 可点可用 > 面积小），理由也一样：一个列表项和
+    它内部的按钮常常共用前缀，取最外层会得到"点在整个列表上"这种没用的结论。
+    """
+    want = wanted.strip()
+    if not want:
+        return None
+    best: UiNode | None = None
+    best_key: tuple[bool, bool, int] | None = None
+    for node in nodes:
+        if node.bounds is None or not node.resource_id:
+            continue
+        x1, y1, x2, y2 = node.bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+        if want not in node.resource_id:
+            continue
+        key = (
+            node.resource_id != want,
+            not (node.clickable and node.enabled),
+            (x2 - x1) * (y2 - y1),
+        )
+        if best_key is None or key < best_key:
+            best, best_key = node, key
+    return best
+
+
 def label_at_point(nodes: list[UiNode], x: int, y: int) -> str | None:
     """(x, y) 这个点上人眼看到的文字；这个点上读不出文字时返回 None。
-
     落点校验必须问"这个点上有什么"，不能问"盖住这个点的某个节点写着什么"：桌面这类
     界面里，盖住一点的往往是一层套一层的整屏容器，它们自己还带着文字（「第 1 屏，共 3 屏」）
     或左上角第一个子节点的文字（「天气」），与落点毫无关系。真机两次实测：模型指对了状态栏
@@ -419,6 +452,7 @@ class OpenAiVisionLocator:
         backoff_s: tuple[float, ...] = (2.0, 6.0, 15.0),
         max_tokens: int = 512,
         enumerate_max_tokens: int = 1536,
+        session_id: str = "ua-mobile-vision",
     ) -> None:
         self._adapter = adapter
         self.model = model
@@ -429,6 +463,10 @@ class OpenAiVisionLocator:
         # 真机上两者共用 512 时，20 个元素的回复会断在 JSON 中间，
         # 于是 `json.loads` 整体失败、兜底静默失效（见 parse_enumeration 第 2 层）。
         self._enumerate_max_tokens = max(max_tokens, enumerate_max_tokens)
+        # 网关的会话黏性头（opencode 缺了直接 400 MissingSessionID）取自 `LlmRequest`。
+        # 这里给固定值而不是每个请求新生成：视觉请求无状态，黏在同一个后端上反而少一次
+        # 冷启动；适配器只在配了 `session_header` 时才真正把它发出去，本地 Ollama 无感。
+        self._session_id = session_id
 
     async def locate(
         self, *, image_png: bytes, image_size: tuple[int, int], description: str
@@ -482,6 +520,7 @@ class OpenAiVisionLocator:
             ],
             temperature=0.0,
             max_tokens=budget,
+            session_id=self._session_id,
         )
 
         last: LlmError | None = None
@@ -543,6 +582,7 @@ __all__ = [
     "OpenAiVisionLocator",
     "VisionEnumerator",
     "VisionLocator",
+    "find_by_resource_id",
     "find_in_tree",
     "is_abstention",
     "label_at_point",

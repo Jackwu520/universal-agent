@@ -80,6 +80,30 @@ class Compacted(StrictModel):
     after_chars: int
 
 
+class DriftNoticed(StrictModel):
+    """检测到"在原地打转"，并已经把提醒塞进了下一步的 prompt。
+
+    只广播：这是运行时观察，不落盘。用户需要看到它——否则模型被纠正了，
+    而人不知道它刚才跑偏过，也就无从判断该不该接手。
+    """
+
+    turn: int
+    step: int
+    code: str
+    text: str
+
+
+class NoticeRaised(StrictModel):
+    """一条命令的执行结果，或任何"不属于对话、但用户该看到"的一句话。
+
+    只广播。命令本身已经作为 user 消息落盘（用户确实打了那句话），
+    结果不落盘的理由和漂移提醒一样：它不是模型说的话，进对话历史会污染上下文。
+    """
+
+    text: str
+    source: str = "command"
+
+
 # 事件名常量：字符串散落在各处时，改名字等于全仓 grep。
 EVENT_TURN_START = "agent/turn-start"
 EVENT_STEP_START = "agent/step-start"
@@ -88,4 +112,6 @@ EVENT_ASSISTANT = "agent/assistant"
 EVENT_TOOL_START = "agent/tool-start"
 EVENT_TOOL_FINISH = "agent/tool-finish"
 EVENT_COMPACTED = "agent/compacted"
+EVENT_DRIFT = "agent/drift"
+EVENT_NOTICE = "agent/notice"
 EVENT_TURN_END = "agent/turn-end"

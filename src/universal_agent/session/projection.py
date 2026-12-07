@@ -62,6 +62,8 @@ def default_registry() -> ProjectionRegistry:
     registry.register("model", _model)
     registry.register("preview", _preview)
     registry.register("todos", latest_todos)
+    # 目标和计划一样属于"外部状态"：刷新、重启、导出，看到的必须是同一个。
+    registry.register("goal", goal_of)
     return registry
 
 
@@ -157,3 +159,24 @@ def latest_todos(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
         if isinstance(raw, list):
             todos = [item for item in raw if isinstance(item, dict)]
     return todos
+
+
+def goal_of(events: Sequence[SessionEvent]) -> dict[str, Any] | None:
+    """当前目标。返回 JSON 形态而不是 `Goal`：投影是给接口与前端用的，
+    它们不该为了一个字段去 import session 的模型（也不该知道 model_copy 怎么用）。
+
+    折叠规则与 `session.goal.fold_goal` 同源，这里只是把它序列化一次。
+    两处重复了那三行循环，但换来的是"投影不依赖服务层"——服务层要写日志，
+    投影只读日志，合成一个会让只读视图拥有写入能力。
+    """
+    current: dict[str, Any] | None = None
+    for event in events:
+        if event.type is not SessionEventType.GOAL_CHANGE:
+            continue
+        if event.data.get("operation") == "clear":
+            current = None
+            continue
+        raw = event.data.get("goal")
+        if isinstance(raw, dict):
+            current = dict(raw)
+    return current

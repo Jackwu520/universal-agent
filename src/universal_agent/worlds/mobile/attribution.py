@@ -74,6 +74,22 @@ def _snapshot_fields(outcome: ToolOutcome) -> tuple[str | None, str | None]:
     )
 
 
+def _locate_failure(outcome: ToolOutcome) -> FailureKind | None:
+    """定位器的失败从 `value` 的结构里认，不靠文本。
+
+    定位器是只读工具，没有 `ActionResult`，所以上面那套按 status 分类的路走不通；
+    但它的结论本身是结构化的（`found` / `parse_error` / `confidence`），照着认即可。
+    """
+    value = outcome.value
+    if not isinstance(value, dict) or "found" not in value:
+        return None
+    if value.get("parse_error"):
+        return FailureKind.MODEL_OUTPUT_INVALID
+    if value.get("found") is False or value.get("confidence") == "mismatch":
+        return FailureKind.LOCATE_MISS
+    return None
+
+
 def classify(outcome: ToolOutcome) -> FailureKind | None:
     """把一次调用结果归到一类。成功返回 `None`。
 
@@ -82,6 +98,10 @@ def classify(outcome: ToolOutcome) -> FailureKind | None:
     """
     if not outcome.is_error:
         return None
+
+    located = _locate_failure(outcome)
+    if located is not None:
+        return located
 
     action = outcome.action
     if action is None:

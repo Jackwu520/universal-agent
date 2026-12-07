@@ -16,11 +16,11 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.llm.types import JsonValue, StrictModel, ToolSchema
+from universal_agent.llm.types import JsonValue, StrictModel, ToolSchema, WidgetBlock
 from universal_agent.policy.permission import DangerLevel
 
 T = TypeVar("T")
@@ -72,6 +72,22 @@ class ActionResult(StrictModel):
         return self.status is ActionStatus.SUCCEEDED
 
 
+class ToolImage(StrictModel):
+    """工具要**给模型看**的一张图。
+
+    **只存路径，不存字节**：一张 1080p 截图 base64 之后是 3~4MB，一旦进 JSONL
+    就会让日志按 GB 增长，而且每次会话重放都要把它重新塞进上下文。
+    真正的编码发生在发请求那一刻（`openai_compat` 读到 `file://` 再转 data URL）。
+
+    为什么要有这个东西：手机世界里"这一屏是什么"没法完全用文字表达——自绘界面、
+    WebView、视频、纯图标网格在控件树里都是空的。工具能返回图，模型才有第二种证据。
+    """
+
+    path: str = Field(description="图片的绝对路径；也接受 file:// URL")
+    media_type: str = "image/jpeg"
+    caption: str = Field(default="", description="一句话说明这张图是什么，会跟在图片前面")
+
+
 class ToolOutcome(StrictModel):
     """工具执行结果。
 
@@ -80,6 +96,11 @@ class ToolOutcome(StrictModel):
 
     `action` 是可选的动作级结论。只读工具（`read_file`）不需要它；
     凡是有副作用、且"发出去了不等于生效了"的动作都应该填。
+
+    `images` 是**给模型看**的附图，与 `content` 一起构成这一次调用的完整结果。
+    空列表是常态：绝大多数工具的输出本来就是文字。
+
+    `widgets` 正相反——是**只给人看**的内联图表，不进模型上下文。
     """
 
     content: str
@@ -87,6 +108,9 @@ class ToolOutcome(StrictModel):
     code: str | None = None
     value: JsonValue = None
     action: ActionResult | None = None
+    images: list[ToolImage] = Field(default_factory=list)
+    # 只给 UI 的内联图表。与 images 分开：图片要发给模型看，图表只给人看。
+    widgets: list[WidgetBlock] = Field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -116,6 +140,16 @@ class ToolContext:
 
 
 ToolHandler = Callable[[ToolContext, Any], Awaitable[ToolOutcome]]
+
+
+def _drop_root_docstring(schema: dict[str, Any]) -> dict[str, Any]:
+    """去掉 pydantic 从类 docstring 生成的根 `description`。
+
+    只动根，不动 `properties` 里各字段的 description——那些是参数说明，模型要用；
+    根上那一份是类注释，讲的是"为什么这么设计"，属于维护者文档。
+    """
+    schema.pop("description", None)
+    return schema
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,10 +186,20 @@ class ToolDefinition:
     world: str | None = None
 
     def schema(self) -> ToolSchema:
+        # `parameters` 有值（MCP / Connector 自带）就用它，原样透传：那是服务端的契约，
+        # 我们不做裁剪。没有才从 args_model 推导，而推导出来的 schema 必须**去掉根
+        # description**——pydantic 会把类的 docstring 塞到那里，而那里是写给维护者的
+        # （"为什么不再要求模型算中心点""9B 模型实测会算错"），模型读了只有 token 成本。
+        # 实测 33 个工具里 14 个中招，合计 2,632 字符；同一批事实在工具 `description`
+        # 里已经说过了，那是模型真正读的地方。
+        if self.parameters is not None:
+            return ToolSchema(
+                name=self.name, description=self.description, parameters=self.parameters
+            )
         return ToolSchema(
             name=self.name,
             description=self.description,
-            parameters=self.parameters or self.args_model.model_json_schema(),
+            parameters=_drop_root_docstring(self.args_model.model_json_schema()),
         )
 
 

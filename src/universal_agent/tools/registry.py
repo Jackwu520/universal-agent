@@ -50,6 +50,15 @@ class ToolRegistry:
     def extend(self, definitions: Iterable[ToolDefinition], *, replace: bool = False) -> list[str]:
         return [self.register(d, replace=replace).name for d in definitions]
 
+    def unregister(self, name: str) -> bool:
+        """摘掉一个工具，返回是否真的摘掉了。
+
+        只用于**运行时收起一组能力**（例如用户在前端点掉了"手机"）：它不改任何已有
+        调用方持有的引用，只影响下一次 `schemas()`。正在跑的一轮不受影响——那一轮
+        的 `tool_specs` 在 turn 开始时已经取走（`agent._drive`），中途变集合正是要避免的。
+        """
+        return self._tools.pop(name, None) is not None
+
     def get(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 
 import type { PermissionMode } from '../lib/types'
+import { Icon } from './Icon'
 import { PermissionPicker } from './PermissionPicker'
 
 interface ComposerProps {
@@ -48,7 +49,8 @@ export function Composer({
             className="composer__input"
             value={text}
             rows={1}
-            placeholder={disabled ? '先选择一个会话' : '输入消息，Enter 发送，Shift+Enter 换行'}
+            aria-label="输入消息"
+            placeholder={disabled ? '先选择一个会话' : '输入消息，Enter 发送'}
             disabled={disabled}
             onChange={(event) => setText(event.target.value)}
             onKeyDown={(event) => {
@@ -59,23 +61,31 @@ export function Composer({
             }}
           />
           {streaming ? (
-            <button className="btn btn--danger" onClick={onStop} type="button">
+            <button className="composer__stop" onClick={onStop} type="button" aria-label="停止生成">
+              <Icon name="stop" size={13} />
               停止
             </button>
           ) : (
             <button
-              className="btn btn--primary"
+              className="composer__send"
               onClick={submit}
               disabled={!text.trim() || disabled}
               type="button"
+              aria-label="发送"
+              title="发送（Enter）"
             >
-              发送
+              <Icon name="arrowUp" size={18} />
             </button>
           )}
         </div>
         <div className="composer__footer">
           <PermissionPicker value={permission} onChange={onPermissionChange} />
-          <span className="composer__count">{text.length > 0 ? `${text.length} 字` : ''}</span>
+          <span className="composer__meta">
+            <span className="composer__kbd">
+              <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+            </span>
+            {text.length > 0 && <span className="composer__count">{text.length} 字</span>}
+          </span>
         </div>
       </div>
     </div>

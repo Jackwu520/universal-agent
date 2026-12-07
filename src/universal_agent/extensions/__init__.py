@@ -4,10 +4,13 @@ from universal_agent.extensions.connector import ConnectorSpec, HttpConnector, l
 from universal_agent.extensions.mcp import (
     McpCallResult,
     McpError,
+    McpImagePayload,
+    McpServerSpec,
     McpStdioClient,
     McpTimeout,
     McpToolInfo,
     build_tool_definitions,
+    load_mcp_server,
 )
 from universal_agent.extensions.skill import (
     Skill,
@@ -22,6 +25,8 @@ __all__ = [
     "HttpConnector",
     "McpCallResult",
     "McpError",
+    "McpImagePayload",
+    "McpServerSpec",
     "McpStdioClient",
     "McpTimeout",
     "McpToolInfo",
@@ -31,5 +36,7 @@ __all__ = [
     "SkillSource",
     "build_tool_definitions",
     "load_connector",
+    "load_mcp_server",
     "parse_skill_markdown",
 ]
+

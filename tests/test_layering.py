@@ -29,6 +29,7 @@ ALL_LAYERS = {
     "memory",
     "observability",
     "worlds",
+    "visual",
     "runtime",
     "product",
 }
@@ -48,6 +49,9 @@ ALLOWED: dict[str, set[str]] = {
     # 一个 world 只向下依赖"怎么定义工具、怎么判权限、怎么落副作用"，
     # 不知道 Agent 怎么跑（runtime）、对话怎么记（session）、产品怎么装（product）。
     "worlds": {"kernel", "llm", "policy", "execution", "tools", "worlds"},
+    # visual 与 worlds 是兄弟：一个往 registry 里塞工具、一个塞图表的渲染契约。
+    # 两者都只向下依赖，不许知道 runtime / session / product。
+    "visual": {"kernel", "llm", "policy", "execution", "tools", "visual"},
     "runtime": {
         "kernel",
         "llm",
@@ -74,6 +78,9 @@ FORBIDDEN_EXAMPLES = [
     ("worlds", "runtime"),
     ("worlds", "session"),
     ("worlds", "product"),
+    ("visual", "runtime"),
+    ("visual", "session"),
+    ("visual", "product"),
 ]
 
 ROOT = "universal_agent"

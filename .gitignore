@@ -35,8 +35,15 @@ runs/
 _reference/
 deepseek-harness-master/
 home-generative-agent-main/
+xiaozhi-esp32-server-main/
+phoneMcp-main/
 mqtt-master/
 *.zip
+
+# 本地临时产物：截图、一次性分析脚本
+.ua-shots/
+.zcode/
+*.lnk
 
 # 归档的旧实现（只读资料）
 _archive/

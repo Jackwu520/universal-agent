@@ -18,6 +18,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -64,15 +66,53 @@ def package_of(snapshot: MobileSnapshot) -> str | None:
     return snapshot.foreground.package if snapshot.foreground is not None else None
 
 
+def tree_nodes(snapshot: MobileSnapshot) -> list[UiNode]:
+    """只留**控件树实测**的节点，把视觉猜出来的候选剔掉。
+
+    视觉候选的 `bounds` 是单点、`clickable` 是假设值、`text` 是小模型看图写的一句话。
+    它们适合让模型知道"屏幕上大概有什么"，但**不能作为判定成败的依据**——
+    拿一个猜出来的落点去证明"点了有反应/没反应"，等于把猜测当成了事实。
+    """
+    return [node for node in snapshot.nodes if node.source == "tree"]
+
+
 def node_fingerprint(snapshot: MobileSnapshot) -> str:
     """节点集合的稳定指纹。
 
-    只取"人能看见或能点"的四个属性，**不含 index**：index 是过滤后的序号，
+    取"人能看见或能点"的属性，**不含 index**：index 是过滤后的序号，
     界面多一个节点就会整体后移，用它做指纹会把"完全没变"误判成"变了"。
+
+    ## 状态必须进指纹，这是修一个真机上的硬 bug
+
+    只取 `(text, desc, resource_id, class_name, bounds)` 时，"点了没反应"和
+    "点了选中了"在数据上完全一样——时间盘上点一下只改 `selected`，复选框只改
+    `checked`，输入框只改 `focused`，这五个属性一个都不动。真机实测 32 次滑动里
+    26 次被判"没动"（19 次在时间盘），48 次点击里 15 次"命中控件但界面没变"
+    （11 次在时间盘）——那些点击其实都生效了。
+
+    `enabled` 同样纳入：按钮从可用变禁用是**可见**的变化，漏掉它会让
+    "点了之后按钮灰了"被判成没反应。
+
+    ## 视觉节点必须排除，这是修第二个硬 bug
+
+    视觉补充出来的候选节点只在 `observe` 时并进快照，**写动作后的快照里没有**
+    （动作路径不调视觉）。所以只要指纹算上它们，任何一次"带视觉的 before + 原始树
+    的 after"都必然得出"界面变了"——不管这次点击到底有没有生效。这不是概率问题，
+    是**结构性的必错**：判定函数在最需要它说真话的那条路径上永远说"变了"。
     """
     items = sorted(
-        (node.text, node.desc, node.resource_id, node.class_name, node.bounds or (0, 0, 0, 0))
-        for node in snapshot.nodes
+        (
+            node.text,
+            node.desc,
+            node.resource_id,
+            node.class_name,
+            node.bounds or (0, 0, 0, 0),
+            node.enabled,
+            node.selected,
+            node.checked,
+            node.focused,
+        )
+        for node in tree_nodes(snapshot)
     )
     digest = hashlib.sha1(repr(items).encode("utf-8")).hexdigest()
     return digest[:16]
@@ -111,8 +151,14 @@ def verify_tap(before: MobileSnapshot, after: MobileSnapshot, x: int, y: int) ->
     fg_changed, nodes_changed = _changed(before, after)
     changed = fg_changed or nodes_changed
     hit = hit_test(before.nodes, x, y)
+    # 落点是**看图猜的**，不是控件树指的。
+    #
+    # 这个区别决定了敢不敢说两句话："命中了控件"（不知道，图上说是就是）与
+    # "控件无响应"（更不知道，可能是猜歪了几个像素）。所以猜出来的落点
+    # 一律退到"界面变了/没变"这种最弱的证据上，绝不进 target_effect / no_effect 分支。
+    guessed = hit is not None and hit.source == "vision"
 
-    if hit is not None and changed:
+    if hit is not None and not guessed and changed:
         what = "前台切换到 " + str(foreground_of(after)) if fg_changed else "页面内容发生变化"
         return Verdict(
             status=ActionStatus.SUCCEEDED,
@@ -120,18 +166,47 @@ def verify_tap(before: MobileSnapshot, after: MobileSnapshot, x: int, y: int) ->
             evidence="target_effect",
             detail=f"命中可点控件「{hit.label()}」，{what}",
         )
-    if hit is not None:
+    if hit is not None and not guessed:
         # 命中了控件却没有反应：这是**明确的**异常信号，不是"无法判断"。
+        detail = (
+            f"命中可点控件「{hit.label()}」，但界面没有任何变化"
+            "（控件无响应，或变化是瞬时的 Toast/涟漪）。重发同样的点击不会有用"
+        )
+        if is_wheel(hit):
+            # 真机实测：时间盘上的三个 NumberPicker 点多少次都是"没有变化"，滑动才改值。
+            # 不说这句话，模型会一直点，或者以为这个控件坏了。
+            detail += "。注意这是一个滚轮（NumberPicker）：点击不会改变它的值，要在它上面滑动"
         return Verdict(
             status=ActionStatus.MISMATCH,
             verification="no_effect",
             evidence="target_no_effect",
+            detail=detail,
+        )
+    if hit is not None and guessed and not changed:
+        # 图上说这里有个控件，点下去什么都没发生。**不能说"控件无响应"**：
+        # 视觉给的是千分比坐标换算出来的一个点，差几像素就落在按钮外面。
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="vision_target_no_effect",
             detail=(
-                f"命中可点控件「{hit.label()}」，但界面没有任何变化"
-                "（控件无响应，或变化是瞬时的 Toast/涟漪）。重发同样的点击不会有用"
+                f"这个位置是按图上的「{hit.label()}」推出来的（视觉落点，未经控件树核对），"
+                "点下去界面没有任何变化：可能猜歪了，也可能它真的不响应点击。"
+                "不要连着重发同一个坐标——先用 mobile_screenshot 看图确认它在哪，"
+                "或改用 mobile_tap(text=...) 走控件树定位"
             ),
         )
     if changed:
+        if hit is not None and guessed:
+            return Verdict(
+                status=ActionStatus.SUCCEEDED,
+                verification="confirmed",
+                evidence="screen_changed_after_visual_tap",
+                detail=(
+                    f"界面确实发生了变化（点的是图上猜的位置「{hit.label()}」）。"
+                    "变化是不是被这次点击引起的**无法归因**——猜的位置不算可命名的前提"
+                ),
+            )
         # 点在空白处却变了：变化不能归因于某个控件（可能是列表滚动、画布类区域）。
         # 仍然算成功，但证据只到"界面变化"为止，不假装知道是谁引起的。
         return Verdict(
@@ -140,7 +215,27 @@ def verify_tap(before: MobileSnapshot, after: MobileSnapshot, x: int, y: int) ->
             evidence="screen_changed_without_target",
             detail="该位置没有可交互控件，但界面确实发生了变化（可能是滚动或画布区域）",
         )
-    # 点在空白处且没变化：这是**可验证的预期状态**，不是失败。
+    # 点在空白处且没变化：只有在**树里确实有东西**时才是"可验证的 no-op"。
+    #
+    # 树为空时，"这一屏真的没有可点控件"与"dump 什么都没读到"在快照里长得一模一样
+    # （自绘界面、WebView、正在动画、休眠空壳树都会给出空树）。这时说"点空白符合预期"
+    # 是把"我不知道"包装成"我确认了"——真机上复现过：亮屏但树为空时盲点一下，
+    # 屏幕毫无变化，工具报 succeeded「点空白本来就是 no-op」。
+    #
+    # 判空看的是**树节点**而不是 `snapshot.nodes`：视觉补充会往 `nodes` 里塞候选，
+    # 而"有视觉候选"恰恰说明树当时不可用，不能让它们把空树洗成"树里有东西"。
+    if not tree_nodes(before):
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="empty_tree",
+            detail=(
+                "这次快照里**没有任何节点**，无法判断点击是否生效：树为空可能是这一屏"
+                "真的是自绘界面，也可能是 dump 没读到内容。请先用 mobile_screenshot "
+                "存一张图人工确认，或重新 mobile_observe 再决定要不要重试"
+            ),
+        )
+    # 树里有内容、这个位置确实没有可交互控件：这才是可验证的 no-op。
     return Verdict(
         status=ActionStatus.SUCCEEDED,
         verification="inert_target",
@@ -183,6 +278,19 @@ def verify_home(
             evidence="unexpected_screen",
             detail=f"按了 home，但前台是 {foreground_of(after)}，不是桌面",
         )
+    # 实测：锁屏/熄屏时按 home，系统会把 home 吞掉，前台仍是锁屏后面那个 App。
+    # 这时的"界面没有变化"说明不了 home 有没有生效，只能说看不见。
+    unseen = before.unseen or after.unseen
+    if unseen is not None:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="screen_not_visible",
+            detail=(
+                f"命令已执行，但**无法确认效果**：{unseen}——锁屏/熄屏时 home 会被系统拦下，"
+                "看不到界面也判断不了有没有回到桌面。需要用户点亮屏幕并解锁后用 mobile_observe 再看"
+            ),
+        )
     if home_package is None:
         return Verdict(
             status=ActionStatus.MISMATCH,
@@ -212,13 +320,33 @@ def verify_back(
     fg_changed, nodes_changed = _changed(before, after)
     before_pkg = package_of(before)
 
-    if fg_changed or nodes_changed:
-        where = f"前台切换到 {foreground_of(after)}" if fg_changed else "页面内容发生变化"
+    # 前台来自 dumpsys，是独立于控件树的事实：熄屏、锁屏时照样读得到，所以先判它。
+    if fg_changed:
         return Verdict(
             status=ActionStatus.SUCCEEDED,
             verification="confirmed",
             evidence="screen_changed",
-            detail=f"已离开原界面，{where}",
+            detail=f"已离开原界面，前台切换到 {foreground_of(after)}",
+        )
+    # 熄屏 / 变暗 / 锁屏时 uiautomator 给的不是应用界面，节点没变说明不了任何事——
+    # 这时既不能说"返回生效了"，也不能说"没生效"。
+    unseen = before.unseen or after.unseen
+    if unseen is not None:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="screen_not_visible",
+            detail=(
+                f"命令已执行，但**无法确认效果**：{unseen}，看不到界面内容，"
+                "判断不了返回有没有生效。需要用户点亮屏幕并解锁后用 mobile_observe 再看一次"
+            ),
+        )
+    if nodes_changed:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="screen_changed",
+            detail="已离开原界面，页面内容发生变化",
         )
     if home_package is not None and before_pkg == home_package:
         return Verdict(
@@ -239,6 +367,58 @@ def verify_back(
     )
 
 
+def verify_key(before: MobileSnapshot, after: MobileSnapshot, key: str) -> Verdict:
+    """back/home 之外的**通用按键**判定：只回答"这个键有没有造成可见变化"。
+
+    为什么不能套用 `verify_back`：enter 的语义是"提交"，而提交后的界面可能**看起来
+    还是同一个页面**——搜索框从"联想词列表"变成"结果列表"，前台组件没变。所以这里
+    前台与节点任一变化都算有证据。
+
+    也不能要求"必须变"：在空输入框里按 enter、在已经是根界面按 back，本来就没有
+    变化。没变化只能说**无法确认**，不能说失败——命令确实被设备接受了。
+
+    判定强度刻意比 tap 弱：tap 有"落点上本来是什么控件"这个可命名的前提，enter 没有。
+    所以这里最高只给 `confirmed`（有变化），绝不给"成功"之外的解释。
+    """
+    unseen = before.unseen or after.unseen
+    if unseen is not None:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="screen_not_visible",
+            detail=(
+                f"命令已送达，但**无法确认效果**：{unseen}——看不到界面就判断不了"
+                f"「{key}」有没有生效。需要用户点亮屏幕并解锁后用 mobile_observe 再看"
+            ),
+        )
+
+    fg_changed, nodes_changed = _changed(before, after)
+    if fg_changed:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="screen_changed",
+            detail=f"界面已切换，前台是 {foreground_of(after)}",
+        )
+    if nodes_changed:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="content_changed",
+            detail=f"按下「{key}」后界面内容发生了变化",
+        )
+    return Verdict(
+        status=ActionStatus.MISMATCH,
+        verification="insufficient",
+        evidence="insufficient",
+        detail=(
+            f"命令已执行，但**无法确认效果**：界面没有任何变化。"
+            f"「{key}」可能没有生效（例如焦点不在输入框上），"
+            "也可能这一屏本来就不需要变化。用 mobile_observe 看当前屏幕再决定下一步"
+        ),
+    )
+
+
 def text_occurrences(snapshot: MobileSnapshot, needle: str) -> int:
     """目标串在快照可见文本里出现了几次。
 
@@ -247,11 +427,14 @@ def text_occurrences(snapshot: MobileSnapshot, needle: str) -> int:
 
     只扫 `text` 与 `desc`：`resource_id` 与 `class_name` 是控件的身份，
     不是界面上的文字，把目标串拿去匹配它们会凭空制造命中。
+
+    同样只看**树节点**：视觉候选的 `text` 是小模型看图写的一句话，不是这一屏的原文。
+    拿它当"文字出现了"的证据，等于让小模型的一句话冒充输入法真的输进去了。
     """
     if not needle:
         return 0
     total = 0
-    for node in snapshot.nodes:
+    for node in tree_nodes(snapshot):
         total += node.text.count(needle)
         total += node.desc.count(needle)
     return total
@@ -462,13 +645,179 @@ def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
         after_points = after_map.get(key)
         if after_points is None or len(after_points) != len(before_points):
             continue
-        for (bx, by), (ax, ay) in zip(sorted(before_points), sorted(after_points)):
+        # 长度上面刚比过，strict=True 只是把这条不变式写成断言，不改变行为。
+        for (bx, by), (ax, ay) in zip(
+            sorted(before_points), sorted(after_points), strict=True
+        ):
             dxs.append(ax - bx)
             dys.append(ay - by)
 
     if not dxs:
         return Shift()
     return Shift(matched=len(dxs), dx=_median(dxs), dy=_median(dys))
+
+
+class ValueChange(BaseModel):
+    """同一个控件、同一个位置，文字（或无障碍描述）变了。"""
+
+    label: str
+    before: str
+    after: str
+    # 这个控件的类名是不是 NumberPicker。是，"滑动改的是值"就是量出来的；
+    # 不是，那只是按"位置没动、文字变了"推的，措辞要留有余地。
+    wheel: bool = False
+
+
+# "还是它"的槽位：`("id", resource_id)`，或者没有 id 时的 `("place", 类名, x1, y1, x2, y2)`。
+type _ValueSlot = tuple[str | int, ...]
+
+# 值变化的例子最多列这么多个：滚轮一次只改一两个值，列表整行滚动会改十几处。
+_VALUE_EXAMPLES = 3
+# 不超过这个数才算"滚轮/计数器改了值"；再多半是整批内容换了位置上的文字。
+_VALUE_CHANGES_MAX = 3
+
+
+def _value_slot(node: UiNode) -> _ValueSlot | None:
+    """这个控件在"值"这个维度上的槽位：跨快照认出"还是它"的最小身份。
+
+    有 `resource_id` 就用它；没有的（不少自绘滚轮、第三方控件）退到"类名 + 位置"。
+    **不含文字**——文字正是要比较的东西。
+    """
+    if node.resource_id:
+        return ("id", node.resource_id)
+    bounds = node.bounds
+    if bounds is None:
+        return None
+    x1, y1, x2, y2 = bounds
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return ("place", node.class_name, x1, y1, x2, y2)
+
+
+def _value_slots(snapshot: MobileSnapshot) -> dict[_ValueSlot, list[UiNode]]:
+    found: dict[_ValueSlot, list[UiNode]] = {}
+    for node in tree_nodes(snapshot):
+        slot = _value_slot(node)
+        if slot is not None:
+            found.setdefault(slot, []).append(node)
+    return found
+
+
+def value_changes(before: MobileSnapshot, after: MobileSnapshot) -> list[ValueChange]:
+    """前后两份快照里，**同一个控件**的文字变了的地方。
+
+    滑动验证原本只量"节点位置移了多少"，于是滚轮、计数器、开关这类控件（滑动改的是值，
+    位置一动不动）全被判成"没动"。真机上最惨的一次：小时从 10 时一格一格拨到 07 时，
+    连续 5 次滑动都生效，每一次都被报成"位移 0px，等于没动，不要连续重发"。
+
+    两条纪律：
+
+    - **槽位必须两边都唯一**。列表里十几行共用同一个 `resource_id`，按 id 认"同一个控件"
+      会把这一行和那一行配对，凭空造出"值变了"。不唯一的槽位整组跳过。
+    - **只认控件树节点**。看图猜出来的候选连文字都不可靠，不能拿来当证据。
+    """
+    before_slots = _value_slots(before)
+    after_slots = _value_slots(after)
+    changes: list[ValueChange] = []
+    for slot, old_nodes in before_slots.items():
+        new_nodes = after_slots.get(slot)
+        if new_nodes is None or len(old_nodes) != 1 or len(new_nodes) != 1:
+            continue
+        old, new = old_nodes[0], new_nodes[0]
+        if (old.text, old.desc) == (new.text, new.desc):
+            continue
+        # 名字取控件的身份而不是它现在的文字：文字一会儿是「07时」一会儿是「05时」，当不了名字。
+        name = new.resource_id.rsplit("/", 1)[-1] or new.class_name.rsplit(".", 1)[-1]
+        changes.append(
+            ValueChange(
+                label=name,
+                before=old.text or old.desc or "（空）",
+                after=new.text or new.desc or "（空）",
+                wheel=is_wheel(new),
+            )
+        )
+    return changes
+
+
+def value_change_phrase(changes: list[ValueChange]) -> str:
+    """把"值变了"说成一句模型能照着做的话。
+
+    两类要说开：滚轮/计数器改了一两个值（继续滑就能继续调），和同一位置上的文字
+    整批换了（内容正好滚过一行的高度，或者翻了页——位置一样，按位置比不出位移）。
+    """
+    shown = "；".join(f"「{c.before}」→「{c.after}」" for c in changes[:_VALUE_EXAMPLES])
+    more = f" 等 {len(changes)} 处" if len(changes) > _VALUE_EXAMPLES else ""
+    if len(changes) <= _VALUE_CHANGES_MAX:
+        if all(change.wheel for change in changes):
+            # 类名是量出来的：NumberPicker 就是滚轮，不用猜。
+            kind = "这些是滚轮（NumberPicker）"
+        else:
+            kind = "这通常是滚轮、计数器、开关一类的控件"
+        return (
+            f"内容没有位移，但有 {len(changes)} 个控件的值变了（{shown}{more}）。"
+            f"{kind}：滑动改的是它们的值，不是它们的位置，"
+            "这一下滑动生效了。要继续调这个值，按同样的方式再滑。"
+        )
+    return (
+        f"内容没有位移，但同一位置上有 {len(changes)} 处文字变了（{shown}{more}）："
+        "内容滚过的高度正好等于行高，或者这一划翻了页，按位置比不出位移。"
+        "这一下滑动生效了。"
+    )
+
+
+def is_wheel(node: UiNode) -> bool:
+    """时间盘、日期盘这类 `NumberPicker`：它的文字是**当前值**，滑动才改，点击不变。"""
+    return node.class_name.rsplit(".", 1)[-1] == "NumberPicker"
+
+
+_DIGIT_RUN = re.compile(r"\d+")
+
+
+def wheel_value(node: UiNode) -> str:
+    """滚轮的**当前值**。文字优先；图标滚轮的值常在无障碍描述里。"""
+    return node.text or node.desc or ""
+
+
+def normalize_wheel_value(text: str) -> str:
+    """滚轮值的**可比较**形式：去空白，数字部分去前导零，其余原样。
+
+    "09时"和"9时"是同一个值，必须判等；"12时"和"12分"不是——**单位必须保留**，
+    否则给分钟轮传「12时」会被误判成已经到位。
+    """
+    stripped = "".join(text.split())
+
+    def strip_zeros(match: re.Match[str]) -> str:
+        return match.group(0).lstrip("0") or "0"
+
+    return _DIGIT_RUN.sub(strip_zeros, stripped)
+
+
+def wheel_value_number(text: str) -> int | None:
+    """滚轮值里的第一个整数（"03时"→3、"35分"→35）；不是数值型滚轮返回 None。
+
+    只用来**瞄准**（离目标还差多少、该往哪边拨），不用于判定——判定只认
+    `normalize_wheel_value` 的全文相等，所以"23小时59分钟后响铃"这种混排文本
+    取 23 也不会造成假成功。
+    """
+    match = _DIGIT_RUN.search("".join(text.split()))
+    return int(match.group(0)) if match else None
+
+
+def same_node(snapshot: MobileSnapshot, node: UiNode) -> UiNode | None:
+    """在一份新快照里找回**同一个**节点：先按（bounds, 类名），退到 resource_id。
+
+    滚轮拨动期间页面不该变，但弹窗被误触、页签被划走都会让树重排——
+    找不回来就不能假装拨成功了，必须如实失败。
+    """
+    for candidate in snapshot.nodes:
+        if candidate.bounds is not None and candidate.bounds == node.bounds:
+            if candidate.class_name == node.class_name:
+                return candidate
+    if node.resource_id:
+        for candidate in snapshot.nodes:
+            if candidate.resource_id == node.resource_id:
+                return candidate
+    return None
 
 
 def scrollable_at(nodes: list[UiNode], x: int, y: int) -> UiNode | None:
@@ -493,7 +842,7 @@ def scrollable_at(nodes: list[UiNode], x: int, y: int) -> UiNode | None:
     return best
 
 
-def _direction(axis: str, px: int) -> str:
+def _direction(axis: str, px: int) -> Literal["up", "down", "left", "right"]:
     if axis == "x":
         return "right" if px > 0 else "left"
     return "down" if px > 0 else "up"
@@ -560,15 +909,21 @@ def verify_swipe(
     sx, sy = start
     ex, ey = end
     finger_dx, finger_dy = ex - sx, ey - sy
-    axis = "x" if abs(finger_dx) > abs(finger_dy) else "y"
+    axis: Literal["x", "y"] = "x" if abs(finger_dx) > abs(finger_dy) else "y"
     finger = finger_dx if axis == "x" else finger_dy
     expected_sign = 1 if finger > 0 else -1
 
     shift = content_shift(before, after)
     raw = shift.dx if axis == "x" else shift.dy
     measurable = shift.matched >= _MIN_MATCHED_NODES
+    # 位移只是滑动的一种效果。滚轮、计数器改的是值，位置纹丝不动——先把它量出来，
+    # 免得"没有位移"被直接说成"没动"。
+    changed_values = value_changes(before, after)
     # 阈值随视口缩放：同一块橡皮筋在小屏上是 30px，在大屏上是 70px，固定像素挡不住。
-    threshold = max(_MIN_CONTENT_SHIFT_PX, int(round(_MIN_CONTENT_SHIFT_RATIO * _viewport_span(before, axis, sx, sy))))
+    threshold = max(
+        _MIN_CONTENT_SHIFT_PX,
+        round(_MIN_CONTENT_SHIFT_RATIO * _viewport_span(before, axis, sx, sy)),
+    )
     big_enough = abs(raw) >= threshold
     movement = ContentMovement(
         measurable=measurable,
@@ -626,22 +981,41 @@ def verify_swipe(
                 "朝向重新发起一次滑动。",
                 movement,
             )
+        if changed_values:
+            return _swipe_verdict(
+                ActionStatus.SUCCEEDED,
+                "confirmed",
+                "value_changed",
+                value_change_phrase(changed_values),
+                movement,
+            )
         return _swipe_verdict(
             ActionStatus.MISMATCH,
             "no_movement",
             "no_movement",
-            f"内容测过了，没有位移：{shift.matched} 个可匹配节点，位移 {raw}px（阈值 {threshold}px）。"
-            "两种可能：① 已经到列表边界——这是正常结果，不用重试；"
-            "② 手势没被识别（太短，或被内层控件吃掉）。"
-            "不要连续重发同方向的滑动，先用 mobile_observe 看列表首尾项再决定。",
+            f"内容测过了，没有位移，也没有任何控件的值变化：{shift.matched} 个可匹配节点，"
+            f"位移 {raw}px（阈值 {threshold}px）。"
+            "两种可能：① 已经到列表边界——这是正常结果；"
+            "② 手势没被识别（起点不在这块内容上，或距离太短）。"
+            "先看这一屏现在的样子再决定：是边界就换个方向或换一块内容，没被识别就换个起点重试。",
             movement,
         )
 
     # ④ 测不出：这里只能陈述"测不出"，绝不能写成"没动"。
     if nodes_changed:
+        # 只改了一两个值的，"值变了"比下面的"整屏替换"说得准；整批文字都换了的，
+        # 交给"整屏替换"——那是更具体的结论。
+        if changed_values and len(changed_values) <= _VALUE_CHANGES_MAX:
+            return _swipe_verdict(
+                ActionStatus.SUCCEEDED,
+                "confirmed",
+                "value_changed",
+                value_change_phrase(changed_values),
+                movement,
+            )
         # 门槛是"可配对节点不足 2 个"而不是"一个都对不上"：整屏替换时往往还剩
         # 一两个固定 chrome 配得上，只认 0 会让这次测量算作"测过、没动"。
-        if shift.matched < _MIN_MATCHED_NODES and before.nodes and after.nodes:
+        if shift.matched < _MIN_MATCHED_NODES and tree_nodes(before) and tree_nodes(after):
             return _swipe_verdict(
                 ActionStatus.SUCCEEDED,
                 "confirmed",
@@ -662,6 +1036,19 @@ def verify_swipe(
 
     container = scrollable_at(before.nodes, sx, sy)
     if container is None:
+        # 与 `verify_tap` 同一条纪律：树为空时"没有可滚动容器"与"没读到树"是两件事。
+        # 这时说"这里本来就滚不动"是把"我不知道"包装成"我确认了"。
+        if not tree_nodes(before):
+            return _swipe_verdict(
+                ActionStatus.MISMATCH,
+                "insufficient_evidence",
+                "empty_tree",
+                "这一屏的控件树里**没有任何节点**：可能是自绘界面/视频/正在动画，"
+                "也可能是 dump 没读到内容。两种情况都测不出内容动没动，"
+                "所以既不能说滚动了、也不能说滚不动。请先 mobile_observe 再看一次，"
+                "或用 mobile_screenshot 存图人工确认。",
+                movement,
+            )
         return _swipe_verdict(
             ActionStatus.SUCCEEDED,
             "inert_target",
@@ -683,22 +1070,130 @@ def verify_swipe(
     )
 
 
+def field_text(snapshot: MobileSnapshot) -> str:
+    """这一屏所有输入框里的文字拼起来。
+
+    只看 `EditText`：清空动作只改输入框的内容，而页面上的标题、提示语不会因为
+    清空而变化，把它们算进来会把"什么都没变"和"清空了"混成一谈。
+
+    **注意**：空着的 EditText 可能把提示语（hint）当 `text` 读出来——MIUI 的设置搜索页
+    空着时读到的是「搜索…」而不是空串（手机知识库 C6）。所以这里拿到的不一定是
+    "用户输入的内容"，判空时见 `verify_cleared` 的处理。
+    """
+    return "".join(
+        node.text for node in snapshot.nodes if node.class_name.endswith("EditText")
+    )
+
+
+def verify_cleared(before: MobileSnapshot, after: MobileSnapshot) -> Verdict:
+    """清空输入框的判定：输入框里的文字必须**真的变少**。
+
+    与 `verify_text` 同构但方向相反，所以判据是字数而不是出现次数。
+    只清掉一部分（光标不在末尾时 `deleteSurroundingText` 的常见结果）算"测不准"，
+    不算成功——模型需要知道还得再清一次，而不是以为干净了。
+
+    三种"变短"要分开：剩下的文字是原内容的**开头** → 只删了一部分；剩下的文字与原内容
+    **无关** → 那是输入框的提示语（占位符），原来的内容已经清空；前台变了 → 已经不是
+    同一个输入框，不下结论。
+    """
+    before_text, after_text = field_text(before), field_text(after)
+
+    if not before_text:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="field_already_empty",
+            detail="动作前这一屏的输入框里就没有文字，没有东西可清（或者焦点不在输入框上）",
+        )
+    if after.truncated:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient_evidence",
+            evidence="snapshot_truncated",
+            detail=(
+                "界面节点超过上限被截断，**无法确认**输入框是否清空。"
+                "请用 mobile_observe 看完整文本，不要直接重发"
+            ),
+        )
+    if foreground_of(before) != foreground_of(after):
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="unexpected_screen",
+            detail=(
+                f"动作之后前台变成了 {foreground_of(after)}：已经不是原来那个输入框，"
+                "无法确认清空有没有生效。请用 mobile_observe 看当前屏幕"
+            ),
+        )
+    if not after_text:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="field_emptied",
+            detail=f"输入框里的文字已清空（原 {len(before_text)} 字 → 0 字）",
+        )
+    if after_text == before_text:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="no_effect",
+            evidence="field_unchanged",
+            detail=(
+                f"命令已送达，但输入框里的文字没有变化（仍是 {len(before_text)} 字）："
+                "最可能是当前没有获得焦点的输入框，或者清空命令没有被输入法接收。"
+                "请先点一下输入框再试"
+            ),
+        )
+    if before_text.startswith(after_text):
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="field_partially_cleared",
+            detail=(
+                f"输入框里的文字从 {len(before_text)} 字变成 {len(after_text)} 字，"
+                "而且剩下的正是原文开头——只清掉了一部分：多半是光标不在末尾。"
+                "请先点一下输入框末尾再清一次"
+            ),
+        )
+    # 剩下的文字不是原内容的一部分：那是输入框自带的提示语（占位符），不是没清干净。
+    return Verdict(
+        status=ActionStatus.SUCCEEDED,
+        verification="confirmed",
+        evidence="field_shows_hint",
+        detail=(
+            f"输入框里的文字从「{before_text}」变成「{after_text}」："
+            f"剩下的「{after_text}」不是原内容的一部分，判断为输入框的提示语（占位符，"
+            "如「搜索…」），原内容已清空"
+        ),
+    )
+
+
 __all__ = [
     "Shift",
     "SwipeVerdict",
+    "ValueChange",
     "Verdict",
     "content_shift",
+    "field_text",
     "foreground_of",
     "hit_test",
+    "is_wheel",
     "node_fingerprint",
+    "normalize_wheel_value",
     "package_of",
+    "same_node",
     "scrollable_at",
     "shift_phrase",
     "text_occurrences",
+    "tree_nodes",
+    "value_change_phrase",
+    "value_changes",
     "verify_back",
+    "verify_cleared",
     "verify_home",
     "verify_launch",
     "verify_swipe",
     "verify_tap",
     "verify_text",
+    "wheel_value",
+    "wheel_value_number",
 ]

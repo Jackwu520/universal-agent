@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import errno
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,15 +21,18 @@ from pydantic import ValidationError
 
 from universal_agent.policy.permission import DangerLevel
 from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
-from universal_agent.worlds.mobile.attachments import AttachmentStore
+from universal_agent.worlds.mobile.attachments import MODEL_IMAGE_MAX_SIDE, AttachmentStore
 from universal_agent.worlds.mobile.caps import (
     KeyArgs,
     LaunchArgs,
     ListAppsArgs,
     NoArgs,
+    ObserveArgs,
+    ScreenshotArgs,
     SwipeArgs,
     TapArgs,
     TextArgs,
+    WaitArgs,
     build_mobile_tools,
 )
 from universal_agent.worlds.mobile.fake import FakeMobileStore
@@ -49,8 +54,17 @@ def _tools(store: FakeMobileStore | None = None, tmp_path: Path | None = None) -
     return {tool.name: tool for tool in tools}, fake
 
 
+# 只读工具里有两个带参数了（observe 可以附图、screenshot 可以附图），
+# 所以"空参数调用"要按工具名挑模型，而不是一律 NoArgs。
+_EMPTY_ARGS: dict[str, type] = {
+    "mobile_observe": ObserveArgs,
+    "mobile_screenshot": ScreenshotArgs,
+}
+
+
 async def _call(tool: ToolDefinition) -> ToolOutcome:
-    return await tool.handler(ToolContext(session_id="s_test", turn=0, step=0), NoArgs())
+    empty = _EMPTY_ARGS.get(tool.name, NoArgs)()
+    return await tool.handler(ToolContext(session_id="s_test", turn=0, step=0), empty)
 
 
 def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
@@ -66,12 +80,16 @@ def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
         "mobile_list_apps",
         "mobile_launch_app",
         "mobile_swipe",
+        "mobile_set_wheel",
+        "mobile_wait",
     }
     read_only = {
         "mobile_device_info",
         "mobile_observe",
         "mobile_screenshot",
         "mobile_list_apps",
+        # 等待不改设备状态：它只是轮询观察，用户可以随便等。
+        "mobile_wait",
     }
     for name, tool in tools.items():
         assert tool.world == "mobile"
@@ -218,6 +236,10 @@ _VALID_ARGS: dict[str, object] = {
     "mobile_list_apps": ListAppsArgs(),
     "mobile_launch_app": LaunchArgs(package="com.android.settings"),
     "mobile_swipe": SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900),
+    # seconds=0 + 有 text：走"轮询等元素"那条路，一次 observe 就会拿到离线/超时故障。
+    "mobile_wait": WaitArgs(text="设置", seconds=0.0),
+    "mobile_observe": ObserveArgs(),
+    "mobile_screenshot": ScreenshotArgs(),
 }
 
 
@@ -672,7 +694,8 @@ async def test_observe_on_a_lit_empty_screen_does_not_pretend_the_screen_is_off(
 
     assert "屏幕亮着" in outcome.content
     assert "自绘界面" in outcome.content
-    assert "mobile_locate" in outcome.content
+    # 空树时最直接的办法是把画面给模型看，而不是让它去猜或者去盲点。
+    assert "attach_image=true" in outcome.content
     assert "熄" not in outcome.content
 
 
@@ -797,3 +820,457 @@ async def test_input_text_is_not_judged_by_occurrences_once_the_screen_is_dark()
     # 不是"焦点不在输入框"，也不是"没输入"——是看不见。
     assert "焦点" not in outcome.content
     assert "屏幕已熄灭" in outcome.content
+
+
+# —————————————————————————— 语义定位（tap by text / resource_id） ——————————————————————————
+
+
+async def test_tap_by_text_lands_on_the_same_point_as_by_node() -> None:
+    """按文字点必须落到与按编号点相同的中心点。
+
+    这是 tap 的主路：编号来自最近一次 observe，界面一变就整体后移；而「设置」「添加」
+    这些字是模型真正记得住的东西。定位由 World 在树里做，模型不参与算坐标。
+    """
+    tools, fake = _tools()
+    before = await fake.observe()
+    node = before.nodes[1]
+    assert node.bounds is not None
+    x1, y1, x2, y2 = node.bounds
+    expected = ((x1 + x2) // 2, (y1 + y2) // 2)
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text=node.text))
+
+    last_tap = [call for call in fake.calls if call.startswith("tap:")]
+    assert last_tap[-1] == f"tap:{expected[0]},{expected[1]}"
+    assert node.text in outcome.content
+
+
+async def test_tap_by_resource_id_finds_an_icon_without_text() -> None:
+    """图标按钮 text 与 desc 都是空的，只有 resource_id——文字那条路必然落空。
+
+    id 是开发时写进布局的，改版也很少动，是三条语义定位里最稳的一条。
+    """
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=fake.foreground,
+        nodes=[
+            UiNode(
+                index=0,
+                resource_id="com.example:id/send_btn",
+                clickable=True,
+                bounds=(800, 2000, 1000, 2100),
+            ),
+        ],
+    )
+
+    await _invoke(tools["mobile_tap"], TapArgs(resource_id="send_btn"))
+
+    last_tap = [call for call in fake.calls if call.startswith("tap:")]
+    assert last_tap[-1] == "tap:900,2050"
+
+
+async def test_tap_by_missing_text_refuses_instead_of_aiming_at_coordinates() -> None:
+    """找不到就如实说找不到，并明确禁止"改成坐标盲点"。
+
+    这正是上一轮那个 (1080,600) 盲点的起点：模型猜了个坐标，于是点在一个
+    自己完全不知道的地方，然后把"屏幕变了"当成成功。
+    """
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="不存在的按钮"))
+
+    assert outcome.is_error is True
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.FAILED
+    assert "没有能对上" in outcome.content
+    assert "不要" in outcome.content and "坐标" in outcome.content
+
+
+async def test_tap_by_missing_resource_id_reports_the_id_it_looked_for() -> None:
+    tools, _ = _tools()
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(resource_id="nope_btn"))
+
+    assert outcome.is_error is True
+    assert "nope_btn" in outcome.content
+
+
+async def test_tap_weak_match_is_downgraded_in_the_report() -> None:
+    """查「浏览器」，树里唯一含这三个字的是桌面提示语。
+
+    坐标仍然给（它可能就是目标），但**结论必须降级**：真机上不降级时，模型会把
+    「浏览器双指上滑即可展示服务卡片」当成浏览器图标，还回报 confirmed。
+    """
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=fake.foreground,
+        nodes=[
+            UiNode(
+                index=0,
+                text="浏览器双指上滑即可展示服务卡片",
+                clickable=True,
+                bounds=(100, 300, 900, 400),
+            ),
+        ],
+    )
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="浏览器"))
+
+    assert "弱命中" in outcome.content
+    assert "提示语" in outcome.content
+
+
+async def test_tap_args_accept_semantic_targets_without_coordinates() -> None:
+    """参数层要允许纯语义目标；旧的"必须 node 或 x+y"规则会把它挡在门外。"""
+    assert TapArgs(text="添加").text == "添加"
+    assert TapArgs(resource_id="send_btn").resource_id == "send_btn"
+    # 一个目标都不给仍然要报错。
+    with pytest.raises(ValidationError):
+        TapArgs()
+
+
+# ——— 附图：把画面本身给模型看（P3 的另一半）———
+#
+# 控件树能说清"有什么"，说不清"长什么样"。自绘界面、WebView、弹窗、纯图标网格
+# 这些场景里，模型需要的恰恰是后者——所以 observe/screenshot 要能把截图**发给模型**，
+# 而不是只存一个路径（旧行为）或让另一个小模型转述（自动汇流）。
+#
+# 三个必须守住的点：开关关着时不发（一张图 100~200KB，9B 本地模型首 token 会明显变慢；
+# 开关打开后的默认见下面"默认带图"一节）；发了必须说清缩放比（否则模型拿图上的像素当屏幕
+# 坐标点下去）；发不了必须说明原因（模型以为自己看过画面时会描述一个它没见过的界面）。
+
+
+def _pillow_or_skip() -> None:
+    pytest.importorskip("PIL", reason="附图需要 Pillow 压缩截图")
+
+
+def _tools_with_attachments(tmp_path: Path) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+    attachments = AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path)
+    fake = FakeMobileStore(attachments=attachments)
+    tools = build_mobile_tools(fake, simulated=True, attachments=attachments)
+    return {tool.name: tool for tool in tools}, fake
+
+
+async def test_observe_sends_no_picture_by_default(tmp_path: Path) -> None:
+    tools, _ = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs())
+
+    assert outcome.images == []
+    assert "附图" not in outcome.content
+
+
+async def test_observe_can_attach_the_screen(tmp_path: Path) -> None:
+    _pillow_or_skip()
+    tools, _ = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs(attach_image=True))
+
+    assert len(outcome.images) == 1
+    image = outcome.images[0]
+    assert image.media_type == "image/jpeg"
+    saved = Path(image.path)
+    # 测试里的一次 stat，不值得为它套 to_thread。
+    assert saved.is_file(), "附图必须真的落盘，否则适配器读不到"  # noqa: ASYNC240
+    assert saved.suffix == ".jpg"
+    # 压缩真的发生了：1080x2400 的 PNG 压成长边 MODEL_IMAGE_MAX_SIDE 的 JPEG。
+    assert saved.stat().st_size < 200 * 1024  # noqa: ASYNC240
+
+
+async def test_attached_picture_warns_about_the_scale(tmp_path: Path) -> None:
+    """图上像素 ≠ 屏幕像素。不写这句，模型会把缩略图坐标直接喂给 tap。"""
+    _pillow_or_skip()
+    tools, _ = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs(attach_image=True))
+
+    assert "不要把图上的像素当屏幕坐标" in outcome.content
+    assert "1080x2400" in outcome.content
+
+
+async def test_observe_without_attachment_store_says_why_there_is_no_picture() -> None:
+    """发不了图要**说出来**：静默不发，模型会以为自己已经看过这一屏。"""
+    tools, _ = _tools()
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs(attach_image=True))
+
+    assert outcome.images == []
+    assert "没有附图" in outcome.content
+
+
+async def test_screenshot_attach_keeps_the_png_archive_and_sends_a_smaller_copy(
+    tmp_path: Path,
+) -> None:
+    _pillow_or_skip()
+    tools, _ = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_screenshot"], ScreenshotArgs(attach=True))
+
+    assert len(outcome.images) == 1
+    archive = Path(outcome.value["path"])  # type: ignore[index]
+    assert str(archive).endswith(".png"), "存档必须是原图：人要能看清每个像素"
+    assert Path(outcome.images[0].path).suffix == ".jpg"
+
+
+async def test_screenshot_without_attach_still_says_the_picture_was_not_sent(
+    tmp_path: Path,
+) -> None:
+    tools, _ = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_screenshot"], ScreenshotArgs())
+
+    assert outcome.images == []
+    assert "没有**发送给模型" in outcome.content
+
+
+# ——— 默认带图：开关打开（`UA_LLM_IMAGES=1`）时，画面与控件树并行 ———
+#
+# 开关交给模型的时候它从来不开：真机一个会话 31 次工具调用，attach_image 用了 0 次；
+# 而没有图的同一个模型会**编**出屏幕上的时间和电量。所以改成由配置决定——
+# 打开时每次观察都带图，动作判定没能确认时再附一张"动作后的屏幕"。
+#
+# 四条边界：看不见界面时不附（黑图没有信息量）；判定成功时不附（文字已经说清）；
+# 显式 attach_image=false 永远优先于默认；附不了必须说出来。
+
+
+def _view_tools(tmp_path: Path) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+    """开关打开时的装配（对应 `UA_LLM_IMAGES=1`）。"""
+    attachments = AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path)
+    fake = FakeMobileStore(attachments=attachments)
+    tools = build_mobile_tools(
+        fake, simulated=True, attachments=attachments, view_by_default=True
+    )
+    return {tool.name: tool for tool in tools}, fake
+
+
+async def test_observe_attaches_the_screen_by_default_when_the_switch_is_on(
+    tmp_path: Path,
+) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs())
+
+    assert len(outcome.images) == 1
+    assert Path(outcome.images[0].path).suffix == ".jpg"
+    assert "附图" in outcome.content
+    # 长边压到 MODEL_IMAGE_MAX_SIDE：假设备是 1080x2400，等比缩小后是 720x1600。
+    assert f"图是 {1080 * MODEL_IMAGE_MAX_SIDE // 2400}x{MODEL_IMAGE_MAX_SIDE}" in outcome.content
+    assert "不要把图上的像素当屏幕坐标" in outcome.content
+    # 控件树照常在：图是第二条通道，不是替代。
+    assert "设置" in outcome.content
+    assert "capture_png" in fake.calls
+
+
+async def test_observe_description_tells_the_model_to_tap_by_tree_not_by_picture() -> None:
+    """开关打开后，描述不能再叫模型"自己加 attach_image"，也不能让它照图算坐标。"""
+    tools = build_mobile_tools(FakeMobileStore(), simulated=True, view_by_default=True)
+    description = {tool.name: tool for tool in tools}["mobile_observe"].description
+
+    assert "attach_image=true" not in description
+    assert "attach_image=false" in description, "只要文字时得知道怎么关"
+    assert "一律用节点编号或文字" in description
+
+
+async def test_observe_does_not_attach_a_screen_that_is_off(tmp_path: Path) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+    fake.set_screen_state(screen="off")
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs())
+
+    assert outcome.images == []
+    assert "capture_png" not in fake.calls, "熄屏时连截屏都不该发：那张图和空树一样"
+    assert "没有附图" in outcome.content
+
+
+async def test_attach_image_false_beats_the_default(tmp_path: Path) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs(attach_image=False))
+
+    assert outcome.images == []
+    assert "capture_png" not in fake.calls
+    assert "设置" in outcome.content, "关的只是图，控件树照常给"
+
+
+async def test_failed_action_attaches_the_screen_after_it(tmp_path: Path) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+
+    # 「相册」可点但点了没反应：判定落不到成功。
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="相册"))
+
+    assert outcome.is_error
+    assert len(outcome.images) == 1
+    assert outcome.images[0].caption == "动作后的屏幕"
+    assert "动作后的屏幕" in outcome.content
+    assert "先看附图再决定下一步" in outcome.content
+    assert fake.calls.index("capture_png") > fake.calls.index("tap:480,520"), (
+        "附的必须是动作**之后**的那一屏"
+    )
+
+
+async def test_successful_action_does_not_attach_a_screen(tmp_path: Path) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="设置"))
+
+    assert not outcome.is_error
+    assert outcome.images == []
+    assert "capture_png" not in fake.calls, "判定成功时文字已经说清了发生了什么"
+
+
+async def test_failed_action_attaches_nothing_when_the_switch_is_off(tmp_path: Path) -> None:
+    tools, fake = _tools_with_attachments(tmp_path)
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="相册"))
+
+    assert outcome.is_error
+    assert outcome.images == []
+    assert "capture_png" not in fake.calls
+    assert "先看当前屏幕再决定下一步" in outcome.content
+
+
+# 每个会附图的写工具各给一条"判定不成功"的用例：漏接一个 handler，
+# 那个工具失败时模型就只能读到一句"没有可验证的结果"。
+_NOT_OK_CASES: list[tuple[str, object, str]] = [
+    # 可点但点了没反应。
+    ("mobile_tap", TapArgs(text="相册"), "home"),
+    # 已经在最后一页，再滑不动（列表边界）。
+    ("mobile_swipe", SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900), "list:last"),
+    # 屏幕上没有输入框，文字丢了。
+    ("mobile_input_text", TextArgs(text="hello"), "home"),
+    ("mobile_clear_text", NoArgs(), "home"),
+    # 按下回车，界面没有任何可见变化。
+    ("mobile_press_key", KeyArgs(key="enter"), "home"),
+    # 冷启动还没完成：命令送达了，前台没变。
+    ("mobile_launch_app", LaunchArgs(package="com.android.settings"), "launch:cold"),
+]
+
+
+@pytest.mark.parametrize(("tool_name", "args", "screen"), _NOT_OK_CASES)
+async def test_every_write_tool_attaches_the_screen_when_its_verdict_is_not_ok(
+    tmp_path: Path,
+    tool_name: str,
+    args: object,
+    screen: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+    # 让"清空输入框"能真的发到设备上，而不是在输入法这一步就被拒（被拒时没有动作后的屏幕）。
+    fake.unicode_text = True
+    if screen == "list:last":
+        fake.use_screen("list")
+        fake.use_page(2)
+    elif screen == "launch:cold":
+
+        async def launch_is_still_starting(
+            package: str, activity: str | None = None
+        ) -> None:
+            return None
+
+        monkeypatch.setattr(fake, "launch_app", launch_is_still_starting)
+    else:
+        fake.use_screen(screen)
+
+    outcome = await _invoke(tools[tool_name], args)
+
+    assert outcome.is_error, f"{tool_name} 这条用例要的是判定不成功，实际：{outcome.content[:200]}"
+    assert len(outcome.images) == 1
+    assert outcome.images[0].caption == "动作后的屏幕"
+    assert "动作后的屏幕" in outcome.content
+
+
+async def test_failed_action_does_not_attach_when_the_screen_went_dark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """动作之后熄屏了：那时的截图里没有应用界面，附了只会误导。"""
+    _pillow_or_skip()
+    tools, fake = _view_tools(tmp_path)
+    real_tap = fake.tap
+
+    async def tap_then_screen_off(x: int, y: int) -> None:
+        await real_tap(x, y)
+        fake.set_screen_state(screen="off")
+
+    monkeypatch.setattr(fake, "tap", tap_then_screen_off)
+
+    outcome = await _invoke(tools["mobile_tap"], TapArgs(text="相册"))
+
+    assert outcome.is_error
+    assert outcome.images == []
+    assert "capture_png" not in fake.calls
+
+
+async def test_attach_failure_without_pillow_is_stated_not_hidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没装 Pillow：文字里还写着"附图"，模型就会以为自己看过画面。必须明说没附上。"""
+    tools, _ = _view_tools(tmp_path)
+    # 让 `from PIL import Image` 真的失败（None 在 sys.modules 里 = 导入被中止），
+    # 走的是 compress_for_model 里真实的那条分支。
+    monkeypatch.setitem(sys.modules, "PIL", None)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs())
+
+    assert outcome.images == []
+    assert "附图失败" in outcome.content
+    assert "Pillow" in outcome.content
+    assert "设置" in outcome.content, "图附不了，控件树照常给"
+
+
+async def test_attach_failure_that_cannot_write_to_disk_is_stated_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """截图写不进附件目录是 OSError，不是 MobileError：它不能把整次工具调用炸掉。"""
+    tools, fake = _view_tools(tmp_path)
+
+    async def capture_fails() -> bytes:
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(fake, "capture_png", capture_fails)
+
+    outcome = await _invoke(tools["mobile_observe"], ObserveArgs())
+
+    assert outcome.images == []
+    assert "附图失败" in outcome.content
+    assert "Permission denied" in outcome.content
+    assert "设置" in outcome.content
+
+
+async def test_observe_marks_wheels_as_swipe_only() -> None:
+    """滚轮只显示**当前值**：想选「上午」时，树上只有「下午」。标成"可点 可滚动"，
+    模型会去找「上午」、找不到就盲点——真机上把整个设置页点没了，连着循环了三轮。"""
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=ForegroundApp(package="com.android.deskclock", activity=".SetAlarmActivity"),
+        nodes=[
+            UiNode(
+                index=0,
+                text="下午",
+                resource_id="com.android.deskclock:id/amPm",
+                class_name="android.widget.NumberPicker",
+                clickable=True,
+                scrollable=True,
+                bounds=(235, 782, 610, 1324),
+            ),
+            UiNode(
+                index=1,
+                text="确定",
+                resource_id="android:id/button2",
+                class_name="android.widget.Button",
+                clickable=True,
+                bounds=(1248, 686, 1331, 769),
+            ),
+        ],
+    )
+
+    content = (await _invoke(tools["mobile_observe"], ObserveArgs())).content
+
+    wheel = next(item for item in content.splitlines() if "amPm" in item)
+    assert "滚轮" in wheel and "点击无效" in wheel and "mobile_set_wheel" in wheel
+    assert "可点" not in wheel
+    button = next(item for item in content.splitlines() if "button2" in item)
+    assert "可点" in button, "普通按钮照常标可点"

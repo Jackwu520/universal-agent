@@ -14,7 +14,12 @@
 from __future__ import annotations
 
 from universal_agent.tools.types import ActionStatus, ToolContext
-from universal_agent.worlds.mobile.caps import TapArgs, build_mobile_tools, visual_trigger
+from universal_agent.worlds.mobile.caps import (
+    ObserveArgs,
+    TapArgs,
+    build_mobile_tools,
+    visual_trigger,
+)
 from universal_agent.worlds.mobile.fake import FakeMobileStore
 from universal_agent.worlds.mobile.model import MobileError, UiNode
 from universal_agent.worlds.mobile.vision import (
@@ -126,7 +131,7 @@ async def test_empty_tree_gets_vision_candidates_with_continuous_index() -> None
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    outcome = await tools["mobile_observe"].handler(_CTX, object())
+    outcome = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert outcome.is_error is False
     assert vision.calls == 1
@@ -143,7 +148,7 @@ async def test_tree_available_never_calls_vision() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    outcome = await tools["mobile_observe"].handler(_CTX, object())
+    outcome = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert outcome.is_error is False
     assert vision.calls == 0
@@ -152,20 +157,26 @@ async def test_tree_available_never_calls_vision() -> None:
 
 
 async def test_vision_candidates_can_be_tapped_by_node() -> None:
-    """编号统一：视觉节点的 [n] 能直接给 tap 用。"""
+    """编号统一：视觉节点的 [n] 能直接给 tap 用。
+
+    但**判定只到"猜的位置"为止**：这里曾经靠一个误判才通过——视觉候选被算进界面
+    指纹，而动作后的快照没有候选，于是"界面变了"永远成立，点击被报成
+    "命中可点控件，界面发生变化"。真实情况是：落点未经控件树核对，
+    它到底有没有被点上、点在按钮里还是外面，谁都不知道。
+    """
     store = CapturingStore()
     store.set_screen(foreground=store.foreground, nodes=[])
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    observed = await tools["mobile_observe"].handler(_CTX, object())
+    observed = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
     assert "[0] Node 「搜索框」" in observed.content
 
     # 视觉节点 bounds 是 (x,y,x,y) 的点，tap 取中心仍是该点。
     tapped = await tools["mobile_tap"].handler(_CTX, TapArgs(node=0))
-    assert tapped.is_error is False
-    assert "节点 [0]" in tapped.content
+    assert "已点击 节点 [0]" in tapped.content
     assert "搜索框" in tapped.content
+    assert "视觉落点" in tapped.content, "猜出来的落点必须自报家门，不能说成命中了控件"
 
 
 async def test_vision_failure_does_not_break_observe() -> None:
@@ -175,7 +186,7 @@ async def test_vision_failure_does_not_break_observe() -> None:
     vision = FakeEnumerator(fail=True)
     tools = _tools(store, vision, auto_vision=True)
 
-    outcome = await tools["mobile_observe"].handler(_CTX, object())
+    outcome = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert outcome.is_error is False
     assert vision.calls == 1
@@ -189,7 +200,7 @@ async def test_auto_vision_off_by_default() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision)
 
-    outcome = await tools["mobile_observe"].handler(_CTX, object())
+    outcome = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert outcome.is_error is False
     assert vision.calls == 0
@@ -203,8 +214,8 @@ async def test_same_screen_reuses_cache_within_ttl() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    await tools["mobile_observe"].handler(_CTX, object())
-    second = await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
+    second = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert vision.calls == 1
     assert store.capture_calls == 1
@@ -222,11 +233,11 @@ async def test_write_action_invalidates_enumeration() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
     assert vision.calls == 1
 
     await tools["mobile_tap"].handler(_CTX, TapArgs(node=0))
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert vision.calls == 2
 
@@ -238,9 +249,9 @@ async def test_pixel_changes_alone_do_not_invalidate_enumeration() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
     await store.capture_png()  # 模拟时钟跳分：屏幕上确实变了几个像素
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert store.frame == 2, "两帧字节确实不同"
     assert vision.calls == 1, "但缓存不该因此失效"
@@ -253,9 +264,9 @@ async def test_read_only_tools_do_not_invalidate_enumeration() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
     await tools["mobile_device_info"].handler(_CTX, object())
-    await tools["mobile_observe"].handler(_CTX, object())
+    await tools["mobile_observe"].handler(_CTX, ObserveArgs())
 
     assert vision.calls == 1
 
@@ -272,7 +283,7 @@ async def test_tap_reuses_the_same_enumeration_as_observe() -> None:
     vision = FakeEnumerator()
     tools = _tools(store, vision, auto_vision=True)
 
-    seen = await tools["mobile_observe"].handler(_CTX, object())
+    seen = await tools["mobile_observe"].handler(_CTX, ObserveArgs())
     snapshot = seen.value
     node = snapshot["nodes"][0]  # type: ignore[index]
 

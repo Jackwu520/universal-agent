@@ -5,35 +5,30 @@
 1. **路径监狱。** 所有路径先 `resolve()` 再判 `is_relative_to(root)`。只做字符串前缀判断会被
    `../` 和符号链接绕过——这是最经典的沙箱逃逸。
 2. **子进程树。** 只 kill 直接子进程，`sh -c "npm test"` 的孙进程会变成孤儿继续跑，
-   于是"取消"看起来生效了但机器仍在满载。必须按进程组杀。
+   于是"取消"看起来生效了但机器仍在满载。必须按进程组杀（实现在 `process.py`）。
 3. **输出上限。** 一个 `cat` 大文件就能把整个上下文窗口吃掉。截断时明确写出被截掉多少字节，
    而不是静默切掉——模型需要知道它看到的是不完整的。
+
+`run()` 是"启动 + 等到结束"，`start()` 是"只启动，把等待权交给调用方"。后者存在的理由见
+`handles.py`：有些命令注定跑不完一个 `timeout_s`，杀掉重跑永远不会更快。
+两条路径共用同一份 `process` / `output` 实现，所以口径不会漂移。
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
-from typing import Any
 
 from universal_agent.execution.base import ExecResult
-from universal_agent.kernel.cancel import Cancelled, CancelToken
+from universal_agent.execution.handles import ExecHandle
+from universal_agent.execution.output import truncate_middle
+from universal_agent.execution.process import spawn
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.errors import AgentError, ErrorCode
 
 
 class ExecError(AgentError):
     code = ErrorCode.EXEC_FAILED
-
-
-def truncate_middle(text: str, limit: int) -> tuple[str, bool]:
-    """保留头尾、切掉中间：报错信息通常在尾部，进度信息通常在中部。"""
-    if len(text) <= limit:
-        return text, False
-    head = limit // 2
-    tail = limit - head
-    omitted = len(text) - limit
-    return f"{text[:head]}\n…[{omitted} chars omitted]…\n{text[-tail:]}", True
 
 
 class Workspace:
@@ -82,6 +77,10 @@ class LocalExecution:
     def workspace(self) -> Workspace:
         return self._workspace
 
+    @property
+    def max_output_chars(self) -> int:
+        return self._max_output
+
     # —— 文件 ——
 
     async def read_text(self, path: str, *, limit: int = 200_000) -> tuple[str, bool]:
@@ -120,6 +119,23 @@ class LocalExecution:
 
     # —— 进程 ——
 
+    async def start(self, command: str, *, cwd: str | None = None) -> ExecHandle:
+        """起一条命令，立刻返回句柄。
+
+        注意 `cwd` 仍然受工作区监狱约束——但**命令字符串不受**：想扫 C 盘就在命令里写绝对路径
+        （`dir C:\\ /s`），不需要把 `cwd` 设到 `C:\\`。这是刻意的：cwd 是 Agent 的"落点"，
+        越界会让 `read_file` 这类相对路径工具失去意义；而绝对路径出现在命令行里，是模型
+        明确表达的目标，审批时人看到的就是它。
+        """
+        workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
+        proc = await spawn(command, workdir)
+        return ExecHandle(
+            command,
+            self._workspace.display(workdir),
+            proc,
+            max_output_chars=self._max_output,
+        )
+
     async def run(
         self,
         command: str,
@@ -128,119 +144,20 @@ class LocalExecution:
         timeout_s: float | None = None,
         cancel: CancelToken | None = None,
     ) -> ExecResult:
-        workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
-        started = asyncio.get_running_loop().time()
-        if cancel is not None:
-            cancel.raise_if_cancelled()
+        """启动并等到结束；超时就把进程树杀掉并如实报告 `timed_out`。
 
-        proc = await _spawn(command, workdir)
-        communicate = asyncio.ensure_future(proc.communicate())
-        waiters: set[asyncio.Future[Any]] = {communicate}
-        cancel_wait: asyncio.Future[None] | None = None
-        if cancel is not None:
-            cancel_wait = asyncio.ensure_future(cancel.wait())
-            waiters.add(cancel_wait)
+        需要"超时不杀"的调用方用 `start()` 自己决定——那是 `shell` 工具的路径。
+        """
+        handle = await self.start(command, cwd=cwd)
         try:
-            done, _ = await asyncio.wait(waiters, timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
-            timed_out = not done
-            if cancel_wait is not None and cancel_wait in done:
-                await _terminate(proc)
-                await _drain(communicate)
-                if cancel is None:  # pragma: no cover - 只有传了 token 才会走到这里
-                    raise ExecError("process cancelled without token")
-                raise Cancelled(cancel)
-            if timed_out:
-                await _terminate(proc)
-                stdout_b, stderr_b = await _drain(communicate)
-                return self._result(stdout_b, stderr_b, -1, started, timed_out=True)
-            stdout_b, stderr_b = communicate.result()
-            return self._result(stdout_b, stderr_b, proc.returncode or 0, started, timed_out=False)
-        finally:
-            if cancel_wait is not None and not cancel_wait.done():
-                cancel_wait.cancel()
-            if not communicate.done():  # pragma: no cover - 只在异常路径命中
-                communicate.cancel()
-
-    def _result(
-        self,
-        stdout_b: bytes,
-        stderr_b: bytes,
-        exit_code: int,
-        started: float,
-        *,
-        timed_out: bool,
-    ) -> ExecResult:
-        loop = asyncio.get_running_loop()
-        stdout, t1 = truncate_middle(
-            stdout_b.decode("utf-8", errors="replace"), self._max_output
-        )
-        stderr, t2 = truncate_middle(
-            stderr_b.decode("utf-8", errors="replace"), self._max_output // 2
-        )
-        return ExecResult(
-            stdout=stdout,
-            stderr=stderr,
-            exit_code=exit_code,
-            timed_out=timed_out,
-            duration_ms=int((loop.time() - started) * 1000),
-            truncated=t1 or t2,
-        )
-
-
-async def _spawn(command: str, workdir: Path) -> asyncio.subprocess.Process:
-    """两个平台的开场参数不同，所以只能分支，不能拼 dict 再展开（类型会塌成 object）。"""
-    if os.name == "nt":
-        # CREATE_NEW_PROCESS_GROUP：取消时能整组杀掉，而不是留下孙进程。
-        return await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(workdir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            creationflags=0x00000200,
-        )
-    return await asyncio.create_subprocess_shell(
-        command,
-        cwd=str(workdir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-
-
-async def _terminate(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-    if os.name == "nt":
-        # Windows 没有进程组信号；taskkill /T 是唯一可靠的整树终止方式。
-        killer = await asyncio.create_subprocess_exec(
-            "taskkill", "/F", "/T", "/PID", str(proc.pid),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await killer.wait()
-    else:
-        killpg = getattr(os, "killpg", None)
-        getpgid = getattr(os, "getpgid", None)
-        if killpg is None or getpgid is None:  # pragma: no cover - 非 POSIX
-            proc.kill()
-        else:
-            try:
-                killpg(getpgid(proc.pid), 9)
-            except (ProcessLookupError, PermissionError):  # pragma: no cover - 进程已退出
-                proc.kill()
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=5)
-    except TimeoutError:  # pragma: no cover - 极端情况
-        proc.kill()
-
-
-
-
-async def _drain(task: asyncio.Future[tuple[bytes, bytes]]) -> tuple[bytes, bytes]:
-    try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=5)
-    except (TimeoutError, asyncio.CancelledError):  # pragma: no cover - 孙进程仍持有管道
-        return b"", b""
+            finished = await handle.wait(timeout_s=timeout_s, cancel=cancel)
+        except BaseException:  # 取消或异常：收尸后原样抛出，不留孤儿进程
+            await handle.close()
+            raise
+        # 结束时也走 close()：读协程要收干净，否则每次调用漏三个 Task。
+        # 输出缓冲不清空，所以 `result()` 仍然拿得到全量。
+        await handle.close()
+        return handle.result(timed_out=not finished)
 
 
 __all__ = ["ExecError", "LocalExecution", "Workspace", "truncate_middle"]

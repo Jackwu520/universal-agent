@@ -4,10 +4,14 @@ import type {
   PermissionMode,
   SessionDetail,
   SessionMeta,
+  SettingsPatch,
+  SettingsView,
   SkillInfo,
   StreamFrame,
   ToolInfo,
   TreeResponse,
+  UsageView,
+  WorldInfo,
 } from './types'
 
 /** 后端返回的错误体形如 `{"detail": "..."}`，统一包一层带上状态码。 */
@@ -21,11 +25,23 @@ export class ApiError extends Error {
   }
 }
 
+/** 连不上后端时给用户的唯一一句话。`fetch` 自己的 "Failed to fetch" 什么也没说。 */
+const OFFLINE_HINT =
+  '连不上后端：桌面端可能已退出，或重启后换了端口。刷新页面；还是不行就关掉这个窗口重新打开。'
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
-  })
+  let response: Response
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init.headers ?? {}) },
+    })
+  } catch {
+    // `fetch` 只在**连都没连上**时抛 TypeError。桌面端每次启动端口不同，
+    // 页面还停在上一轮的地址上就会这样——浏览器那句 "Failed to fetch"
+    // 既没说连的哪儿，也没说该怎么办，对使用者等于零信息。
+    throw new ApiError(0, OFFLINE_HINT)
+  }
   if (!response.ok) {
     const body = await response.text()
     let detail = body
@@ -77,6 +93,25 @@ export const api = {
 
   tools: () => request<ToolInfo[]>('/tools'),
 
+  worlds: () => request<WorldInfo[]>('/worlds'),
+
+  settings: () => request<SettingsView>('/settings'),
+
+  patchSettings: (patch: SettingsPatch) =>
+    request<SettingsView>('/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+
+  usage: () => request<UsageView>('/usage'),
+
+  setWorld: (name: string, enabled: boolean) =>
+    request<WorldInfo>(`/worlds/${encodeURIComponent(name)}`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
   skills: () => request<SkillInfo[]>('/skills'),
 
   tree: (path = '.') => request<TreeResponse>(`/workspace/tree?path=${encodeURIComponent(path)}`),
@@ -107,12 +142,19 @@ export async function streamTurn(
     signal?: AbortSignal
   },
 ): Promise<void> {
-  const response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, permission: permission ?? null }),
-    signal,
-  })
+  let response: Response
+  try {
+    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, permission: permission ?? null }),
+      signal,
+    })
+  } catch (exc) {
+    // 用户自己按了停止 → AbortError，这条不算故障，原样往上抛。
+    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
+    throw new ApiError(0, OFFLINE_HINT)
+  }
 
   if (!response.ok) {
     const body = await response.text()

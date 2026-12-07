@@ -8,13 +8,16 @@
 import type {
   ChunkPayload,
   CompactedPayload,
+  DriftPayload,
   JsonValue,
   Message,
+  NoticePayload,
   SessionEvent,
   StreamFrame,
   ToolFinishedPayload,
   ToolStartedPayload,
   TurnFinishedPayload,
+  WidgetBlock,
 } from './types'
 
 export interface UserItem {
@@ -39,6 +42,7 @@ export interface ToolItem {
   args: Record<string, JsonValue>
   status: 'running' | 'ok' | 'error'
   content: string
+  widgets: WidgetBlock[]
   value: JsonValue
   durationMs: number
   decision: string
@@ -148,6 +152,7 @@ export function rebuild(events: SessionEvent[]): ChatItem[] {
           args: meta?.args ?? {},
           status: code ? 'error' : 'ok',
           content: messageText(event),
+          widgets: messageWidgets(event),
           value: (event.data.value ?? null) as JsonValue,
           durationMs: asNumber(event.data.duration_ms) ?? 0,
           decision: '',
@@ -226,6 +231,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
             args: payload.arguments ?? {},
             status: 'running',
             content: '',
+            widgets: [],
             value: null,
             durationMs: 0,
             decision: '',
@@ -249,6 +255,34 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
             kind: 'note',
             ...compactionText(payload.before_chars, payload.after_chars),
           },
+        ],
+        finished: false,
+      }
+    }
+    case 'agent/drift': {
+      const payload = frame.data as DriftPayload
+      // 和压缩注记同一个理由：漂移提醒插在 assistant 流中间会让后续 delta
+      // 追到注记后面，所以先把当前这条流关掉。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          {
+            key: uuid(),
+            kind: 'note',
+            text: payload.text,
+            hint: '这是运行时检测到的「原地打转」，已经同时提醒模型调整做法；不影响下面的记录。',
+          },
+        ],
+        finished: false,
+      }
+    }
+    case 'agent/notice': {
+      const payload = frame.data as NoticePayload
+      // 命令的结果也是一条注记：它不是模型说的话，但用户必须看到它执行了。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          { key: uuid(), kind: 'note', text: payload.text },
         ],
         finished: false,
       }
@@ -305,9 +339,10 @@ function settleTool(items: ChatItem[], payload: ToolFinishedPayload): ChatItem[]
           ...item,
           status: outcome.is_error ? 'error' : 'ok',
           content: outcome.content,
+          widgets: outcome.widgets ?? item.widgets,
           value: outcome.value,
           durationMs: payload.duration_ms,
-          decision: payload.decision,
+          decision: payload.decision?.kind ?? '',
         }
       : item,
   )
@@ -328,6 +363,20 @@ function messageText(event: SessionEvent): string {
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
     .map((block) => block.text)
     .join('')
+}
+
+function messageWidgets(event: SessionEvent): WidgetBlock[] {
+  const message = asMessage(event.data.message)
+  if (!message) return []
+  return message.content
+    .filter((block): block is WidgetBlock => block.type === 'widget')
+    .map((block) => ({
+      type: 'widget' as const,
+      format: block.format === 'html' ? ('html' as const) : ('svg' as const),
+      title: typeof block.title === 'string' ? block.title : '',
+      markup: typeof block.markup === 'string' ? block.markup : '',
+    }))
+    .filter((block) => block.markup.length > 0)
 }
 
 function messageReasoning(event: SessionEvent): string {

@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api } from '../lib/api'
-import type { FilePreview, SkillInfo, ToolInfo, TreeEntry } from '../lib/types'
+import { requestOpenFile } from '../lib/bus'
+import type { SkillInfo, ToolInfo, TreeEntry } from '../lib/types'
+import { FileBadge } from './FileBadge'
+import { Icon } from './Icon'
 
 type Tab = 'files' | 'tools' | 'skills'
 
@@ -50,67 +53,15 @@ export function Panel({ onClose }: { onClose: () => void }) {
 // ————————————————— 文件 —————————————————
 
 function FileBrowser() {
-  const [preview, setPreview] = useState<{ path: string; data: FilePreview } | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  const open = useCallback(async (path: string) => {
-    setError(null)
-    try {
-      const data = await api.file(path)
-      setPreview({ path, data })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [])
-
+  // 点文件不再在侧栏里挤一个小预览，而是把内容投到正面的工作区：
+  // 侧栏只有 300 多像素宽，代码在那里永远是折行的，读不了；
+  // PyCharm 的项目视图也是"点一下，编辑器打开"，不在这里就地展开。
   return (
     <div>
-      <Dir path="." depth={0} onOpen={open} defaultOpen />
-      {error && <div className="err" style={{ margin: '8px 0' }}>{error}</div>}
-      {preview && (
-        <div className="preview">
-          <div className="preview__head">
-            <span className="mono grow" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {preview.path}
-            </span>
-            <span className="faint">{formatSize(preview.data.size)}</span>
-            <button className="icon-btn" onClick={() => setPreview(null)} type="button">
-              ✕
-            </button>
-          </div>
-          <PreviewBody data={preview.data} />
-        </div>
-      )}
+      <div className="panel__hint">点击文件会在工作区打开（只读）</div>
+      <Dir path="." depth={0} onOpen={requestOpenFile} defaultOpen />
     </div>
   )
-}
-
-function PreviewBody({ data }: { data: FilePreview }) {
-  if (data.kind === 'text') {
-    return (
-      <div className="preview__body">
-        <pre className="tool__code" style={{ border: 'none', borderRadius: 0, maxHeight: 'none' }}>
-          {data.content}
-        </pre>
-        {data.truncated && (
-          <div className="small faint" style={{ padding: '6px 10px' }}>
-            内容过大，仅显示前 200 KB
-          </div>
-        )}
-      </div>
-    )
-  }
-  if (data.kind === 'image') {
-    return (
-      <div className="preview__body">
-        <img src={data.dataUrl} alt="预览" />
-      </div>
-    )
-  }
-  if (data.kind === 'too-large') {
-    return <div className="small faint">图片过大（{formatSize(data.size)}），不在面板内预览</div>
-  }
-  return <div className="small faint">二进制文件（{formatSize(data.size)}）</div>
 }
 
 function Dir({
@@ -148,8 +99,12 @@ function Dir({
     <div className="tree">
       {depth > 0 && (
         <button className="tree__row" onClick={() => setExpanded((prev) => !prev)} type="button">
-          <span style={{ width: 10 }}>{expanded ? '▾' : '▸'}</span>
-          <span>📁</span>
+          <Icon
+            name="chevronRight"
+            size={11}
+            className={`tree__chev${expanded ? ' is-open' : ''}`}
+          />
+          <Icon name={expanded ? 'folderOpen' : 'folder'} size={14} className="tree__icon" />
           <span className="tree__name">{path.split('/').pop()}</span>
         </button>
       )}
@@ -170,8 +125,8 @@ function Dir({
                 type="button"
                 title={entry.path}
               >
-                <span style={{ width: 10 }} />
-                <span>📄</span>
+                <span className="tree__chev-spacer" />
+                <FileBadge name={entry.name} />
                 <span className="tree__name">{entry.name}</span>
               </button>
             ),
@@ -269,9 +224,3 @@ function SkillList() {
   )
 }
 
-function formatSize(size: number | null | undefined): string {
-  if (size === null || size === undefined) return ''
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
-}

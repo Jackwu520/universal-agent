@@ -14,9 +14,15 @@
 
 from __future__ import annotations
 
+import base64
+import ipaddress
 import json
-from collections.abc import AsyncIterator, Mapping
-from typing import Any, Literal
+import os
+from collections.abc import AsyncIterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Literal, NamedTuple
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import httpx
 from pydantic import Field, SecretStr
@@ -55,6 +61,20 @@ _TEXT_INDEX = 1
 _TOOL_BASE_INDEX = 2
 
 
+def _is_loopback(base_url: str) -> bool:
+    """这个 base_url 是不是指向本机——环回地址不该交给代理转发。"""
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if host in {"localhost", "::1"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class OpenAiCompatConfig(StrictModel):
     base_url: str
     api_key: SecretStr
@@ -78,7 +98,14 @@ class OpenAiCompatAdapter:
     ) -> None:
         self._config = config
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(transport=transport, timeout=config.timeout)
+        # 环回地址绝不能走代理：httpx 默认 `trust_env=True`，在 Windows 上会读到系统代理
+        # 设置，本地 Ollama 的请求被代理转手后返回 **502 且响应体为空**——看不出是代理问题，
+        # 只会看到"模型挂了"。所以指向 127.0.0.1 / localhost / ::1 时强制不读环境代理。
+        self._client = client or httpx.AsyncClient(
+            transport=transport,
+            timeout=config.timeout,
+            trust_env=not _is_loopback(config.base_url),
+        )
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -324,14 +351,25 @@ def to_openai_tools(tools: list[ToolSchema]) -> list[dict[str, Any]]:
 
 def to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
     converted: list[dict[str, Any]] = []
+    # 连续几条工具结果带的图先攒着，等这一串结束再合成**一条** user 消息（见 `_flush_pictures`）。
+    pictures: list[_Picture] = []
+    call_names: dict[str, str] = {}
+    # 这一串里有几条工具结果。几条结果里只有一张图发得出去时，"上面那条"会指错结果。
+    results = 0
+
     for message in messages:
         if isinstance(message, (SystemMessage, DeveloperMessage)):
+            _flush_pictures(converted, pictures, call_names, results)
+            results = 0
             # developer 角色在旧网关上不被识别，统一降级为 system（内容不变）。
             converted.append({"role": "system", "content": message.text})
         elif isinstance(message, AssistantMessage):
+            _flush_pictures(converted, pictures, call_names, results)
+            results = 0
             entry: dict[str, Any] = {"role": "assistant", "content": message.text or None}
             calls = message.tool_calls
             if calls:
+                call_names = {call.id: call.name for call in calls}
                 entry["tool_calls"] = [
                     {
                         "id": call.id,
@@ -345,31 +383,160 @@ def to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
                 ]
             converted.append(entry)
         elif isinstance(message, UserMessage):
+            _flush_pictures(converted, pictures, call_names, results)
+            results = 0
             converted.append({"role": "user", "content": _user_content(message)})
         else:
+            results += 1
+            content = message.text
+            images = message.images
+            readable: list[dict[str, Any]] = []
+            if images:
+                # OpenAI 的 `tool` 角色只收字符串，图片必须换一条消息送。
+                # 拆成 `user(说明 + 图)` 是唯一被各家网关一致接受的做法
+                # （实测 ollama /v1 接受 tool → user(文本+图) 这个顺序）；
+                # 几条结果都带图时**不能**"tool、图、tool、图"地插：严格的网关要求
+                # 同一次 assistant(tool_calls) 的 tool 结果连在一起，中间插 user 会被拒。
+                readable = [
+                    {"type": "image_url", "image_url": {"url": url}}
+                    for block in images
+                    if (url := _image_url(block)) is not None
+                ]
+                pictures.extend(_Picture(part, message.tool_call_id) for part in readable)
+                # 读不到的图必须在**这条结果自己**的文字里说明。悄悄丢掉的话，
+                # 文字里还写着"已附图"，模型会以为自己看过了画面。
+                missing = len(images) - len(readable)
+                if missing:
+                    content += "\n\n" + _unreadable_notice(missing, seen=len(readable))
             converted.append(
                 {
                     "role": "tool",
                     "tool_call_id": message.tool_call_id,
-                    "content": message.text,
+                    "content": content,
                 }
             )
+    _flush_pictures(converted, pictures, call_names, results)
     return converted
 
 
+class _Picture(NamedTuple):
+    """一张已经读成 URL 的图，和它所属的工具调用 id。"""
+
+    part: dict[str, Any]
+    call_id: str
+
+
+def _flush_pictures(
+    converted: list[dict[str, Any]],
+    pictures: list[_Picture],
+    call_names: Mapping[str, str],
+    results: int,
+) -> None:
+    """把攒下的图合成一条 user 消息，接在这一串工具结果**之后**；没有图就什么都不发。
+
+    只有一句"下面是截图"却没有任何图的 user 消息，会让模型以为自己看过了画面。
+    """
+    if not pictures:
+        return
+    converted.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": _image_follow_up(pictures, call_names, results)},
+                *(picture.part for picture in pictures),
+            ],
+        }
+    )
+    pictures.clear()
+
+
+# 附图前面必须有一句话说明它属于哪次调用：工具可能连续返回两张图，
+# 而模型看到的是"一条 user 消息"，没有这句它就不知道图是哪一步产生的。
+_IMAGE_FOLLOW_UP = "上面那条工具结果附带了截图，现在给你看。"
+
+
+def _image_follow_up(
+    pictures: Sequence[_Picture], call_names: Mapping[str, str], results: int
+) -> str:
+    # 图片下标（从 1 数）按所属调用分组，保持第一次出现的先后。
+    order: dict[str, list[int]] = {}
+    for index, picture in enumerate(pictures, start=1):
+        order.setdefault(picture.call_id, []).append(index)
+    if results == 1:
+        if len(pictures) == 1:
+            return _IMAGE_FOLLOW_UP
+        return f"上面那条工具结果附带了 {len(pictures)} 张截图，按先后顺序给你看。"
+    # 几条结果里只有一张图发得出去时，"上面那条"指的是最后一条结果——不一定对。
+    listed = "，".join(
+        f"第 {'、'.join(str(index) for index in indexes)} 张来自"
+        f" {call_names.get(call_id, '另一次工具调用')}"
+        for call_id, indexes in order.items()
+    )
+    return f"这几条工具结果的截图按先后排列：{listed}。"
+
+
+def _unreadable_notice(missing: int, *, seen: int) -> str:
+    count = "一张" if missing == 1 else f"{missing} 张"
+    if not seen:
+        return (
+            f"（**附图读取失败**：这条消息本来带{count}截图，但文件读不到"
+            "——你没有看到画面，不要凭想象描述它。）"
+        )
+    return f"（这条消息带的截图里有 {missing} 张读不到，你看到的画面不完整。）"
+
+
+def _file_url_to_path(url: str) -> Path:
+    """`file:///E:/a/b.jpg` → `E:/a/b.jpg`（Windows），`file:///a/b.jpg` → `/a/b.jpg`。
+
+    `url2pathname` 处理盘符与转义；Windows 上 parsed.path 会带一个前导 `/`，
+    不去掉它会得到 `\\E:\\a\\b.jpg` 这种谁都打不开的路径。
+    """
+    path = url2pathname(urlparse(url).path)
+    if os.name == "nt" and path.startswith("/"):
+        path = path[1:]
+    return Path(path)
+
+
+def _image_url(block: ImageBlock) -> str | None:
+    """把图片块变成可以放进请求的 URL。
+
+    `file://` 要在**发请求这一刻**才读成 data URL：消息历史与日志里只存路径，
+    否则一张 1080p 截图 base64 之后 3~4MB，会把 JSONL 撑成 GB 级。
+    读不到就返回 None——一张丢了不该让整个请求失败（图和文字是两路证据）。
+    """
+    url = block.url
+    if url is not None and url.startswith("file://"):
+        try:
+            raw = _file_url_to_path(url).read_bytes()
+        except OSError:
+            return None
+        return f"data:{block.media_type};base64,{base64.b64encode(raw).decode('ascii')}"
+    if url is not None:
+        return url
+    if block.data_base64:
+        return f"data:{block.media_type};base64,{block.data_base64}"
+    return None
+
+
 def _user_content(message: UserMessage) -> str | list[dict[str, Any]]:
-    if all(isinstance(block, TextBlock) for block in message.content):
+    if not any(isinstance(block, ImageBlock) for block in message.content):
         return message.text
     parts: list[dict[str, Any]] = []
+    readable = 0
+    missing = 0
     for block in message.content:
         if isinstance(block, TextBlock):
             parts.append({"type": "text", "text": block.text})
         elif isinstance(block, ImageBlock):
-            url = block.url
-            if url is None and block.data_base64:
-                url = f"data:{block.media_type};base64,{block.data_base64}"
+            url = _image_url(block)
             if url is not None:
                 parts.append({"type": "image_url", "image_url": {"url": url}})
+                readable += 1
+            else:
+                # 与工具附图同一条纪律：读不到要说出来，不能让模型以为图已经看过。
+                missing += 1
+    if missing:
+        parts.append({"type": "text", "text": _unreadable_notice(missing, seen=readable)})
     return parts
 
 
