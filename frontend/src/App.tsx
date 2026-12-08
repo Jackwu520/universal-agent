@@ -142,9 +142,9 @@ export default function App() {
   const stickToBottom = useRef(true)
 
   // 主题写到 <html data-theme>：CSS 变量全部挂在这个选择器上，组件不需要知道主题。
+  // 这里**不写** localStorage——只有用户亲手点过切换才算"选择"，见 rememberTheme()。
   useEffect(() => {
     document.documentElement.dataset.theme = theme
-    localStorage.setItem('ua.theme', theme)
   }, [theme])
 
   // 记住上次的选择，但只当"新会话的默认值"；打开旧会话时以它自己最后一轮的记录为准。
@@ -494,7 +494,11 @@ export default function App() {
             </button>
             <button
               className="icon-btn"
-              onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+              onClick={() => {
+                const next: Theme = theme === 'light' ? 'dark' : 'light'
+                rememberTheme(next)
+                setTheme(next)
+              }}
               type="button"
               title={theme === 'light' ? '切换到深色' : '切换到浅色'}
               aria-label={theme === 'light' ? '切换到深色' : '切换到浅色'}
@@ -589,10 +593,42 @@ function readTheme(): Theme {
   // ?theme=dark 让截图、分享链接和"我就想固定深色"有一个不依赖 JS 的入口。
   const fromUrl = new URLSearchParams(window.location.search).get('theme')
   if (fromUrl === 'light' || fromUrl === 'dark') return fromUrl
-  const stored = localStorage.getItem('ua.theme')
-  if (stored === 'light' || stored === 'dark') return stored
+  const stored = chosenTheme()
+  if (stored) return stored
   // 默认深色：这是智能家居控制台的主场景，浅色留给需要长时间读文档的时候。
   return 'dark'
+}
+
+const THEME_KEY = 'ua.theme'
+/** 只有这个键存在，才说明 `ua.theme` 是用户点出来的，而不是旧版本自动写进去的。 */
+const THEME_CHOSEN_KEY = 'ua.theme.chosen'
+
+/**
+ * 读用户"亲手选过"的主题。
+ *
+ * 老版本（78c4a28 之前）每次都把**解析出来的**主题写进 `ua.theme`，
+ * 于是浅色系统上第一次打开就被永久记成 light，"默认深色"再也不生效。
+ * 现在只认带 chosen 标记的值，没有标记就当作没选过，走默认。
+ */
+function chosenTheme(): Theme | null {
+  try {
+    if (localStorage.getItem(THEME_CHOSEN_KEY) !== '1') return null
+    const value = localStorage.getItem(THEME_KEY)
+    return value === 'light' || value === 'dark' ? value : null
+  } catch {
+    // 隐私模式下 localStorage 会抛错：当作没选过，用默认主题。
+    return null
+  }
+}
+
+/** 记录用户的选择。只在切换按钮里调用。 */
+function rememberTheme(theme: Theme): void {
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+    localStorage.setItem(THEME_CHOSEN_KEY, '1')
+  } catch {
+    // 写不进去只是刷新后回不到这个选择，主题本身仍然生效。
+  }
 }
 
 function readPermission(): PermissionMode {

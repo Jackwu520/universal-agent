@@ -58,6 +58,7 @@ class ErrorBoundary extends Component<
           onClick={() => {
             try {
               localStorage.removeItem('ua.theme')
+              localStorage.removeItem('ua.theme.chosen')
               localStorage.removeItem('ua.permission')
             } catch {
               // 隐私模式下 localStorage 不可用，忽略即可。
@@ -98,6 +99,7 @@ class ErrorBoundary extends Component<
 if (new URLSearchParams(location.search).get('reset') === '1') {
   try {
     localStorage.removeItem('ua.theme')
+    localStorage.removeItem('ua.theme.chosen')
     localStorage.removeItem('ua.permission')
   } catch {
     // 同上，隐私模式下忽略。
