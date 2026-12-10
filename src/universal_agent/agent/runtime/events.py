@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from pydantic import Field
 
 from universal_agent.agent.tools.types import ToolOutcome
@@ -110,9 +112,32 @@ class NoticeRaised(StrictModel):
     source: str = "command"
 
 
+@dataclass(frozen=True, slots=True)
+class StepGate:
+    """`agent/pre-step` 的载荷：一次 step **还没有进入**时的问询。
+
+    这是"turn 可以有零个 step"的实现点。没有监听者时它什么也不做（waterfall 原样
+    返回），所以插口本身零成本；有监听者时，抛异常就是拒绝——被拒绝的那一步
+    `step/start` 不会写，`turn/end` 如实报 `steps=0`，而不是伪装成"跑了一步没产出"。
+
+    `notes` 是**唯一**的改写通道：钩子可以把一句话塞进这一步的 system。它不是
+    装饰——"计划还有 3 项没更新"这种提醒必须能进模型视野，而它一变 system 就会
+    被 `_admit_system` 记成一条新事件，于是"模型这一步被告知了什么"依然可回放。
+    """
+
+    session_id: str
+    turn: int
+    step: int
+    texts: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
 # 事件名常量：字符串散落在各处时，改名字等于全仓 grep。
 EVENT_TURN_START = "agent/turn-start"
 EVENT_STEP_START = "agent/step-start"
+# 与上面不同：这一条是**决策链**（`bus.waterfall`），不是广播。名字放一起，
+# 因为对扩展作者来说它们都是"agent 的生命周期插口"，区别只在派发档位。
+EVENT_AGENT_PRE_STEP = "agent/pre-step"
 EVENT_CHUNK = "agent/chunk"
 EVENT_ASSISTANT = "agent/assistant"
 EVENT_TOOL_START = "agent/tool-start"

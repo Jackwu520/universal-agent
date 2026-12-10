@@ -9,8 +9,9 @@ Prompt 是 Runtime 的一部分，不是一段硬编码字符串。原因：
 - 它必须**确定性**：同样的状态必须产出同样的字符串，否则 provider 的前缀缓存永远打不中，
   每一轮都在按全价重算输入 token。
 
-顺序固定：身份 → 规则 → 环境 → 技能 → 记忆 → 附加来源。
-最后一项是扩展点（Connector / World Adapter 往这里加），不允许它们插队到规则前面。
+顺序固定：身份 → 规则 → 环境 → 一次性提醒（漂移 / 本步要求）→ 技能 → 记忆 → 附加来源。
+一次性提醒排在环境之后，是因为它比背景资料更急；但绝不能插到规则前面——规则恒定，
+它只活一步。最后一项是扩展点（Connector / World Adapter 往这里加），不允许它们插队到规则前面。
 """
 
 from __future__ import annotations
@@ -90,6 +91,9 @@ class PromptContext:
     # 漂移提醒：只在检测到"原地打转"的那一步出现，下一步就自动消失。
     # 单独成节而不是塞进运行环境——它是**当下的指令**，和环境事实不是一类东西。
     drift_note: str | None = None
+    # `agent/pre-step` 钩子塞进来的本步要求。与 drift_note 同样的性质（只活一步），
+    # 但来源不同：一个是我们自己的检测器，一个是外部扩展。
+    step_notes: tuple[str, ...] = ()
     sources: tuple[SourceBlock, ...] = ()
     extra_rules: tuple[str, ...] = field(default_factory=tuple)
 
@@ -116,6 +120,12 @@ class PromptBuilder:
         # 但又不能插到规则前面——规则是恒定的，它是一次性的。
         if ctx.drift_note:
             sections.append(f"⚠ 运行时提醒（这一步优先处理）：\n{ctx.drift_note}")
+
+        if ctx.step_notes:
+            sections.append(
+                "本步附加要求（只对这一步有效）：\n"
+                + "\n".join(f"- {note}" for note in ctx.step_notes)
+            )
 
         for source in ctx.sources:
             sections.append(f"{source.title}：\n{source.body}")

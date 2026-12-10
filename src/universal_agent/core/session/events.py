@@ -51,6 +51,7 @@ class SessionEventType(StrEnum):
     TODO_UPDATE = "todo/update"
     GOAL_CHANGE = "goal/change"
     COMPACTION = "compaction"
+    CONTEXT_TRIMMED = "context/trimmed"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
     USER_MESSAGE = "user/message"
@@ -67,6 +68,9 @@ MESSAGE_EVENT_TYPES: frozenset[SessionEventType] = frozenset(
         # 压缩产物是一条真实的消息（摘要），只是它同时遮蔽了一段旧消息。
         # 把它算进消息事件，`fold_surface` 才不需要为它开一个特例分支。
         SessionEventType.COMPACTION,
+        # 同理：预算裁剪的产物是一句"更早的 N 组已省略"。它也必须是一条真实的
+        # surface 事件，否则模型看到的历史比日志短，而日志说不出为什么。
+        SessionEventType.CONTEXT_TRIMMED,
     }
 )
 
@@ -225,6 +229,10 @@ class ToolResultData(StrictModel):
     # `status=unreachable`：`is_error=true` 只说"没成"，说不出"设备根本没收到命令"。
     # 不落盘的话，刷新页面之后这条信息就没了，只剩下 `code=TOOL_FAILED`。
     action: JsonValue = None
+    # **被 `tools/pre-execute` 改写后的实际参数**。只在改写过时才写：没改写时它与
+    # `tool/call` 里那份逐字相同，重复记一遍只会让读日志的人怀疑哪份作数。
+    # 有它，才能回答"沙箱到底把它改成了什么"——否则只知道模型说了什么。
+    arguments: dict[str, JsonValue] | None = None
 
 
 class ApprovalAskedData(StrictModel):
@@ -293,6 +301,26 @@ class CompactionData(StrictModel):
     after_chars: int
     model: str | None = None
     usage: dict[str, JsonValue] | None = None
+
+
+class ContextTrimmedData(StrictModel):
+    """一次预算裁剪：一句"更早的 N 组已省略" + 它遮蔽的区间。
+
+    压缩和裁剪是同一件事的两端，但**不能合并成一种事件**：压缩是一次 LLM 调用
+    换来的摘要（有 model、有 usage、可能失败），裁剪是纯机械的丢最旧一组（没有
+    模型参与、必然成功）。混成一个类型之后，"这次省了多少 token 花了多少钱"
+    就没法按类型聚合了。
+
+    共同点才是关键：**两者都是追加的 surface 事件**，所以模型看到的历史永远等于
+    日志推导出的历史，压缩/裁剪都不需要"信我，我删过了"这种口头承诺。
+    """
+
+    message: Message
+    start_seq: int
+    end_seq: int
+    before_chars: int
+    after_chars: int
+    units: int
 
 
 def message_payload(message: Message) -> dict[str, Any]:

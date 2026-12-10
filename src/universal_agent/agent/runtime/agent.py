@@ -38,6 +38,7 @@ from universal_agent.agent.runtime.compact import Compactor
 from universal_agent.agent.runtime.context import ContextBuilder
 from universal_agent.agent.runtime.drift import DriftDetector
 from universal_agent.agent.runtime.events import (
+    EVENT_AGENT_PRE_STEP,
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,
@@ -51,6 +52,7 @@ from universal_agent.agent.runtime.events import (
     ChunkEmitted,
     Compacted,
     DriftNoticed,
+    StepGate,
     StepStarted,
     ToolFinished,
     ToolStarted,
@@ -77,7 +79,6 @@ from universal_agent.core.llm.types import (
     Message,
     StreamChunk,
     StrictModel,
-    SystemMessage,
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
@@ -110,6 +111,18 @@ class TurnResult(StrictModel):
     error: dict[str, JsonValue] | None = None
     cancel_cause: str | None = None
     interrupted: bool = False
+
+
+class _StepBlocked(Exception):
+    """`agent/pre-step` 拒绝本步进入。
+
+    用异常而不是返回 None：`None` 是"钩子没改任何东西"的合法返回值（waterfall 的
+    约定），拿它表示拒绝会让"没监听者"和"被拒绝"变成同一件事。
+    """
+
+    def __init__(self, error: dict[str, JsonValue]) -> None:
+        super().__init__(str(error.get("message", "")))
+        self.error = error
 
 
 @dataclass(slots=True)
@@ -164,11 +177,16 @@ class Agent:
         self._services.setdefault("goal", self._goal)
         self._inbox = SteeringInbox()
         self._steps = 0
+        # 已经入院的 system 文本。从日志恢复而不是从空开始：续接一个已有会话时，
+        # 上一条 system 可能只是"差几分钟的前一天"，从空开始会白写一条一模一样的。
+        self._admitted_system: str | None = log.last_system_text()
         # 漂移检测只在**一个 turn 内**成立：跨 turn 的"同一错误重复"含着用户没
         # 改主意的正常重试，按 turn 重置才不会把"我又问了一遍"当成打转。
         self._drift = DriftDetector()
         # 下一步要带的提醒。None 表示没漂移——每步都重算，所以它天然只活一步。
         self._drift_note: str | None = None
+        # `agent/pre-step` 钩子给本步加的要求。同样只活一步，在下一步进来时被覆盖。
+        self._step_notes: tuple[str, ...] = ()
         # 压缩冷却：失败或收益不足时跳过若干轮。没有它，一次配置错误会让每个 turn
         # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
         self._compact_resume_turn = 0
@@ -234,6 +252,7 @@ class Agent:
         # 每个 turn 换一个检测器：计数、计划快照、停滞计时都不该跨 turn 存活。
         self._drift = DriftDetector()
         self._drift_note = None
+        self._step_notes = ()
         turn = self._log.last_turn() + 1
         # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
         self._executor.begin_turn(turn)
@@ -244,15 +263,16 @@ class Agent:
         await self._log.flush(durable=True)
         await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
+        texts = [item.text for item in items]
         for source in self._sources:
-            source.observe("\n\n".join(item.text for item in items))
+            source.observe("\n\n".join(texts))
 
         spec = self._llm.prepare(self._selection)
         # 压缩放在 turn 开头、第一个 step 之前：step 之间压会让同一轮里前后两次请求
         # 看到不同的历史，模型会以为自己失忆；turn 之间压则一切自洽。
         try:
             await self._maybe_compact(spec, turn)
-            result = await self._drive(turn, spec)
+            result = await self._drive(turn, spec, texts)
         except Cancelled as exc:
             # `_drive` 内部已经处理了取消；走到这里说明是在压缩阶段被取消的。
             # 不变量 3 要求任何路径都必须落到一个 turn/end 上，所以这里也要收尾。
@@ -363,6 +383,31 @@ class Agent:
         )
         return True
 
+    async def _enter_step(self, turn: int, step: int, texts: Sequence[str]) -> StepGate:
+        """问一次 `agent/pre-step`：这一步能不能进。
+
+        这是 dsh 的七个 stage 里唯一的**前置闸门**。没有它，唯一能拦住 loop 的是
+        `max_steps`——一个事后才知道的预算，而不是"现在不该继续"的判断。
+
+        拒绝用抛异常表示（`ToolError` / `AgentError` 会带上自己的错误码），改写用
+        返回值表示（`StepGate.notes` 进 system）。没有监听者时它是一次空遍历，
+        所以这个插口对现有路径零成本。
+        """
+        gate = StepGate(session_id=self.session_id, turn=turn, step=step, texts=tuple(texts))
+        try:
+            staged = await self._bus.waterfall(EVENT_AGENT_PRE_STEP, gate)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            # 任何异常都是"不许进"。这不是把错误吞掉：原因原样写进 `turn/end`，
+            # 人能看到是谁拒绝的、为什么。
+            raise _StepBlocked(_step_blocked(step, exc)) from exc
+        if not isinstance(staged, StepGate):
+            raise _StepBlocked(
+                _step_blocked(step, TypeError(f"{EVENT_AGENT_PRE_STEP} 返回了 {type(staged).__name__}"))
+            )
+        return staged
+
     def _tool_specs(self) -> list[ToolSchema]:
         """这一轮发给模型的工具集。
 
@@ -377,7 +422,7 @@ class Agent:
         keep = set(allowed)
         return [spec for spec in specs if spec.name in keep]
 
-    async def _drive(self, turn: int, spec: CallSpec) -> TurnResult:
+    async def _drive(self, turn: int, spec: CallSpec, texts: Sequence[str]) -> TurnResult:
         tool_specs = self._tool_specs()
         usage = Usage()
         parts: list[str] = []
@@ -388,8 +433,22 @@ class Agent:
 
         try:
             while self._steps < self._config.max_steps:
-                self._steps += 1
-                step = self._steps
+                step = self._steps + 1
+                # 先问一次"这一步能不能进"。注意 `self._steps` 在这里**还没加**：
+                # 被拒绝时这个 turn 的步数如实是 0，而不是"进来过但什么都没做"。
+                try:
+                    gate = await self._enter_step(turn, step, texts)
+                except _StepBlocked as blocked:
+                    return TurnResult(
+                        turn=turn,
+                        reason=TurnEndReason.BLOCKED,
+                        steps=self._steps,
+                        text="".join(parts),
+                        usage=usage,
+                        error=blocked.error,
+                    )
+                self._steps = step
+                self._step_notes = gate.notes
                 self._log.step_start(turn, step)
                 await self._bus.emit(EVENT_STEP_START, StepStarted(turn=turn, step=step))
 
@@ -575,6 +634,10 @@ class Agent:
         )
         runs = await self._executor.run_batch(list(calls), ctx)
         for run, call in zip(runs, calls, strict=True):
+            # `run.arguments` 只有被 `tools/pre-execute` 改写过时才有值。不记的话，
+            # "沙箱到底把它改成了什么"在日志里永远没有答案，而重放时会用原始参数
+            # 复现出另一个结局。
+            effective = run.arguments if run.arguments is not None else call.arguments
             message = ToolResultMessage(
                 tool_call_id=call.id,
                 content=[
@@ -594,14 +657,15 @@ class Agent:
                     if run.outcome.action is not None
                     else None
                 ),
+                arguments=run.arguments,
             )
             self._persist_state_change(run, turn=turn, step=step)
             # 漂移检测吃的是"模型看到的东西"：工具名 + 参数 + 是否报错 + 报错正文。
-            # 用 call.arguments 而不是 run 里的解析结果——模型改了一个空格参数也算
-            # 一次新尝试，用解析后的对象反而会把两次不同的调用合成一次。
+            # 用**实际执行**的参数：钩子把两次不同的调用改写成同一个，那不是"换了
+            # 一次新尝试"；反过来同一个调用被改写成了不同的两个，那才是。
             self._drift.record_call(
                 run.name,
-                call.arguments,
+                effective,
                 is_error=run.outcome.is_error,
                 code=run.outcome.code,
                 content=run.outcome.content,
@@ -677,23 +741,66 @@ class Agent:
         self._log.todo_update(items, turn=turn, step=step)
 
     def _messages(self, spec: CallSpec) -> list[Message]:
-        return self._context.build(self._system(spec), self._log.surface())
+        """这一步实际发给模型的消息。
 
-    def _system(self, spec: CallSpec) -> SystemMessage:
+        三步，顺序不能变：
+
+        1. 先让 system 入院（文本变了才写一条 `system/message`）；
+        2. 从日志折出节点——system 就在里面，不另传；
+        3. 超预算时把"丢掉哪一段"写成 `context/trimmed`，然后重新折一次。
+
+        第 3 步为什么"写完再折"而不是"就地少几条消息"：裁剪必须是一条 surface
+        事件才能在重放时复现。就地少几条，日志里就没有任何东西能解释模型为什么
+        没看到更早的内容——那正是这次审计抓出来的 P0。
+        """
+        self._admit_system(spec)
+        built = self._context.build(fold_surface_nodes(self._log.events))
+        if built.trimmed:
+            self._log.context_trimmed(
+                start_seq=built.dropped_seqs[0],
+                end_seq=built.dropped_seqs[-1],
+                before_chars=built.dropped_chars,
+                units=built.dropped_units,
+            )
+            built = self._context.build(fold_surface_nodes(self._log.events))
+        return list(built.messages)
+
+    def _system_text(self, spec: CallSpec) -> str:
         blocks = [block for source in self._sources if (block := source.contribute()) is not None]
-        return self._prompt.build(
+        system = self._prompt.build(
             PromptContext(
                 cwd=str(self._log.meta.cwd or ""),
                 model=spec.model,
                 provider=spec.provider,
-                now=self._clock.now().strftime("%Y-%m-%d %H:%M %Z"),
+                # 只到日期。带 %H:%M 会让 system 每分钟变一次，而 system 在最前面，
+                # 一变就把整条前缀缓存作废——这正是 prompt.py 自己文档里要求避免的事。
+                # 一天一变是可接受的代价；"现在几点"属于 per-step 上下文，见 ENGINE_GAP §5。
+                now=self._clock.now().strftime("%Y-%m-%d"),
                 platform=f"{platform_module.system()} {platform_module.release()}",
                 sources=tuple(blocks),
                 extra_rules=self._extra_rules,
                 goal_note=self._goal_note(),
                 drift_note=self._drift_note,
+                step_notes=self._step_notes,
             )
         )
+        return system.text
+
+    def _admit_system(self, spec: CallSpec) -> None:
+        """文本变了才写一条 `system/message`。
+
+        "变了吗"这个判断是整件事的关键：每步无条件重写会让日志里堆满一模一样的
+        system 事件；而**永不写**会让模型看到的规则在日志里根本没有出处（这正是
+        修之前的状况——`system_message()` 有定义，零调用）。
+
+        入院的 system 每次覆盖上一条（`fold_surface_nodes` 里 system 是单例），
+        所以日志里能留下"规则什么时候改过"，而请求里永远只有一份。
+        """
+        text = self._system_text(spec)
+        if text == self._admitted_system:
+            return
+        self._log.system_message(text)
+        self._admitted_system = text
 
     def _goal_note(self) -> str | None:
         """只报"有个目标、它什么状态"，**不报原文**。
@@ -755,6 +862,19 @@ def _image_blocks(outcome: ToolOutcome) -> list[ImageBlock]:
         )
         blocks.append(ImageBlock(media_type=image.media_type, url=url))
     return blocks
+
+
+def _step_blocked(step: int, exc: BaseException) -> dict[str, JsonValue]:
+    """把"谁拒绝了这一步"压成 `turn/end.error`。
+
+    保留 `AgentError` 的错误码：拒绝常常是有语义的（策略拒绝、配额用尽），
+    统一成 UNKNOWN 会让人分不清"钩子说不行"和"钩子写崩了"。
+    """
+    code = str(exc.code) if isinstance(exc, AgentError) else str(ErrorCode.UNKNOWN)
+    return {
+        "code": code,
+        "message": f"step {step} blocked by {EVENT_AGENT_PRE_STEP}: {type(exc).__name__}: {exc}",
+    }
 
 
 def _failure_detail(exc: BaseException | None) -> str:

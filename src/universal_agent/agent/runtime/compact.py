@@ -140,6 +140,13 @@ class Compactor:
         此时**本地估算说没超也不作数**——估算按字符算，网关按 token 算，
         代码类内容 1 token 能装 3~4 个字符，估得越乐观，这个差距越大。
         """
+        # system 永远不参与压缩：它不在历史里，是请求的头部。把它算进候选会
+        # 让区间从一个比后续节点都大的 seq 开始（system 是后入院的），得到
+        # start > end 的非法区间；就算区间合法，遮掉 system 之后模型会一条规则
+        # 都没有地继续干活。这一条必须在 plan 里挡，而不是指望调用方先滤好——
+        # 调用方漏一次就是日志损坏。
+        nodes = [node for node in nodes if node[1].role != "system"]
+
         units = _group(nodes)
         if len(units) < 3:
             # 少于三组：最坏情况就是全留，压了也没收益，反而多花一次调用。

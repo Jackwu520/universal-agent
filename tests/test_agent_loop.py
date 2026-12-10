@@ -103,7 +103,19 @@ def _no_retry() -> Any:
 
 
 def types_of(log: SessionLog) -> list[SessionEventType]:
-    return [event.type for event in log.events if event.type is not SessionEventType.SESSION_CREATED]
+    """事件序列，**滤掉 system/message**。
+
+    下面这些测试断言的是 turn/step/工具机的事件顺序。system 的入院时机由
+    `test_system_prompt_is_admitted_once_per_session` 与
+    `test_request_and_log_agree_on_the_system_prompt` 单独盯着——
+    混进每个序列断言里，只会让改一处 prompt 就要改十处期望值。
+    """
+    return [
+        event.type
+        for event in log.events
+        if event.type
+        not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
+    ]
 
 
 async def test_plain_text_turn_event_sequence(tmp_path: Path) -> None:
@@ -129,6 +141,46 @@ async def test_plain_text_turn_event_sequence(tmp_path: Path) -> None:
     ]
     assert result.usage.input_tokens == 10
     assert fake.calls == 1
+
+
+async def test_system_prompt_is_admitted_once_per_session(tmp_path: Path) -> None:
+    """system 文本不变时不许重复入院。
+
+    每步都写一条一模一样的 `system/message`，日志会被同一个字符串塞满，
+    而"规则什么时候改过"这个问题反而更难回答。
+    """
+    harness = Harness(
+        tmp_path,
+        [text_stream("一"), text_stream("二")],
+        mode=PermissionMode.ALLOW,
+    )
+    agent, _fake, log = await harness.build()
+
+    agent.send("第一句")
+    await agent.run_turn()
+    agent.send("第二句")
+    await agent.run_turn()
+
+    systems = [e for e in log.events if e.type is SessionEventType.SYSTEM_MESSAGE]
+    assert len(systems) == 1, "两轮文本相同，只该入院一次"
+    # 但两轮请求都必须看到它——入院一次不等于只用一次。
+    assert log.surface()[0].role == "system"
+    assert log.surface()[0].text == systems[0].data["message"]["content"][0]["text"]
+
+
+async def test_request_and_log_agree_on_the_system_prompt(tmp_path: Path) -> None:
+    """模型看到的 system 必须逐字等于日志里那条。
+
+    这是"模型可见 ⟺ 已记录"对 system 的唯一检验方式：不比对就别声称做成了。
+    """
+    harness = Harness(tmp_path, [text_stream("ok")], mode=PermissionMode.ALLOW)
+    agent, fake, log = await harness.build()
+    agent.send("hi")
+    await agent.run_turn()
+
+    logged = [e.data["message"]["content"][0]["text"] for e in log.events
+              if e.type is SessionEventType.SYSTEM_MESSAGE]
+    assert logged == [fake.requests[0].messages[0].text]
 
 
 async def test_request_contains_system_prompt_and_tools(tmp_path: Path) -> None:
@@ -341,8 +393,11 @@ async def test_multi_turn_and_resume(tmp_path: Path) -> None:
     store = JsonlStore(tmp_path / "sessions")
     reloaded = await SessionLog.load(store, FrozenClock(start=START), session_id)
     surface = reloaded.surface()
-    assert [m.role for m in surface] == ["user", "assistant", "user", "assistant"]
+    # 首条是 system：它现在是日志里的一条真实事件，所以重启之后仍然在。
+    # 修之前这里第一条是 user——模型看到的规则在日志里根本没有出处。
+    assert [m.role for m in surface] == ["system", "user", "assistant", "user", "assistant"]
     assert reloaded.last_turn() == 2
+    assert reloaded.last_system_text() == surface[0].text
 
 
 async def test_queued_inputs_collapse_into_one_turn(tmp_path: Path) -> None:

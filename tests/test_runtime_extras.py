@@ -50,14 +50,27 @@ def _tool_result(call_id: str) -> ToolResultMessage:
     return ToolResultMessage(tool_call_id=call_id, content=[TextBlock(text="r")])
 
 
+def _sys() -> SystemMessage:
+    return SystemMessage(content=[TextBlock(text="sys")])
+
+
+def _nodes(messages: list[Message], *, system: bool = True) -> list[tuple[int, Message]]:
+    """把消息列表包成 `ContextBuilder.build` 要的节点。
+
+    seq 是**日志里的身份**，裁剪要靠它把"遮掉哪一段"报回会话日志。这里用序号
+    顶替：这些用例只关心"裁不裁、裁得对不对"，不关心真实 seq。
+    """
+    head: list[Message] = [_sys()] if system else []
+    return [(index, message) for index, message in enumerate(head + list(messages))]
+
+
 def test_group_units_keeps_tool_pairs_together() -> None:
     units = group_units([_user("a"), _assistant("b", "c1"), _tool_result("c1"), _assistant("c")])
     assert [len(unit) for unit in units] == [1, 2, 1]
 
 
 def test_context_trimming_never_splits_tool_pairs() -> None:
-    system = SystemMessage(content=[TextBlock(text="sys")])
-    messages: list[object] = []
+    messages: list[Message] = []
     for index in range(6):
         messages.append(_user(f"任务 {index} " + "x" * 200))
         messages.append(_assistant("调用工具", f"c{index}"))
@@ -65,15 +78,28 @@ def test_context_trimming_never_splits_tool_pairs() -> None:
     messages.append(_user("最后一条"))
 
     builder = ContextBuilder(max_chars=700, min_units=1)
-    built = builder.build(system, messages)  # type: ignore[arg-type]
+    built = builder.build(_nodes(messages))
 
-    assert built[0].role == "system"
-    assert "已省略" in built[0].text
+    assert built.messages[0].role == "system"
+    assert built.trimmed and built.dropped_units > 0
+    assert "已省略" not in built.messages[0].text, "裁剪不许改 system——那是绕过日志改历史"
     # 最后一个 tool 消息前必然是它的 assistant call，否则 provider 会 400。
-    for position, message in enumerate(built):
+    for position, message in enumerate(built.messages):
         if isinstance(message, ToolResultMessage):
-            assert isinstance(built[position - 1], AssistantMessage)
-    assert isinstance(built[-1], UserMessage) and built[-1].text == "最后一条"
+            assert isinstance(built.messages[position - 1], AssistantMessage)
+    assert isinstance(built.messages[-1], UserMessage) and built.messages[-1].text == "最后一条"
+
+
+def test_trimming_reports_which_seqs_it_dropped() -> None:
+    """裁剪必须交得出被丢掉的 seq 区间，否则会话日志没法写 `context/trimmed`。"""
+    messages: list[Message] = [_user(f"第 {i} 句 " + "y" * 300) for i in range(8)]
+    built = ContextBuilder(max_chars=600, min_units=1).build(_nodes(messages))
+
+    assert built.trimmed
+    assert built.dropped_seqs, "被丢的节点必须能指名道姓"
+    # 区间必须从最早的节点开始、且连续——中间断开就意味着漏掉了某条消息的遮蔽记录。
+    assert built.dropped_seqs == tuple(range(1, 1 + len(built.dropped_seqs)))
+    assert built.dropped_chars > 0
 
 
 def test_estimate_chars_counts_tool_arguments() -> None:
@@ -116,9 +142,9 @@ def test_estimate_chars_counts_pictures() -> None:
 
 
 def test_context_keeps_only_the_latest_two_pictures() -> None:
-    built = ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), _looks(4))
+    built = ContextBuilder().build(_nodes(_looks(4)))
 
-    results = [message for message in built if isinstance(message, ToolResultMessage)]
+    results = [message for message in built.messages if isinstance(message, ToolResultMessage)]
     assert [len(result.images) for result in results] == [0, 0, 1, 1]
     assert "前台：桌面" in results[0].text, "文字照常保留"
     assert "更早的截图已省略" in results[0].text
@@ -129,7 +155,7 @@ def test_thinning_pictures_never_touches_the_logged_messages() -> None:
     """surface 里的消息就是会话日志里的对象：裁剪只能产出副本，改它等于篡改历史。"""
     logged = _looks(3)
 
-    ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), logged)
+    ContextBuilder().build(_nodes(logged))
 
     assert [len(message.images) for message in logged if isinstance(message, ToolResultMessage)] == [
         1,
@@ -140,19 +166,17 @@ def test_thinning_pictures_never_touches_the_logged_messages() -> None:
 
 def test_thinned_pictures_do_not_reserve_budget() -> None:
     """先收窄图片再算预算：被占位替换的图不能再占字符，否则会多裁掉几组本来放得下的消息。"""
-    system = SystemMessage(content=[TextBlock(text="sys")])
-    surface = _looks(6)
     # 预算刚好放得下"全部文字 + 保留的那两张图 + 四句占位"。图要是还按原样计入，
     # 会多出四张图的分量，最老的几组就会被裁掉。
     text_only = sum(estimate_chars([message]) for message in _looks(6, picture=None))
     builder = ContextBuilder(
-        max_chars=estimate_chars([system]) + text_only + KEEP_IMAGES * IMAGE_CHARS + 200
+        max_chars=estimate_chars([_sys()]) + text_only + KEEP_IMAGES * IMAGE_CHARS + 200
     )
 
-    built = builder.build(system, surface)
+    built = builder.build(_nodes(_looks(6)))
 
-    assert "已省略" not in built[0].text
-    assert len([message for message in built if isinstance(message, ToolResultMessage)]) == 6
+    assert not built.trimmed, "被占位替换的图不能再占预算"
+    assert len([m for m in built.messages if isinstance(m, ToolResultMessage)]) == 6
 
 
 def test_one_result_with_three_pictures_keeps_the_last_two() -> None:
@@ -164,12 +188,9 @@ def test_one_result_with_three_pictures_keeps_the_last_two() -> None:
         ],
     )
 
-    built = ContextBuilder().build(
-        SystemMessage(content=[TextBlock(text="sys")]),
-        [_assistant("看", "c1"), message],
-    )
+    built = ContextBuilder().build(_nodes([_assistant("看", "c1"), message]))
 
-    result = built[-1]
+    result = built.messages[-1]
     assert [type(block).__name__ for block in result.content] == [
         "TextBlock",
         "TextBlock",
@@ -190,11 +211,11 @@ def test_a_picture_sent_by_the_user_counts_toward_the_same_limit() -> None:
     )
     surface: list[Message] = [*_looks(2), mine]
 
-    built = ContextBuilder().build(SystemMessage(content=[TextBlock(text="sys")]), surface)
+    built = ContextBuilder().build(_nodes(surface))
 
-    results = [message for message in built if isinstance(message, ToolResultMessage)]
+    results = [message for message in built.messages if isinstance(message, ToolResultMessage)]
     assert [len(result.images) for result in results] == [0, 1]
-    assert isinstance(built[-1], UserMessage) and count_images(built[-1]) == 1
+    assert isinstance(built.messages[-1], UserMessage) and count_images(built.messages[-1]) == 1
 
 
 async def test_jobs_success_failure_cancel() -> None:

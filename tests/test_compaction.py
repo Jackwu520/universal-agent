@@ -37,7 +37,7 @@ from universal_agent.core.llm.types import (
     UserMessage,
 )
 from universal_agent.core.policy.permission import PermissionMode, Policy
-from universal_agent.core.session.events import SessionEventType, TurnEndReason
+from universal_agent.core.session.events import SessionEventType, SurfaceReplace, TurnEndReason
 from universal_agent.core.session.log import SessionLog
 from universal_agent.core.session.store import JsonlStore
 from universal_agent.core.session.surface import fold_surface, fold_surface_nodes
@@ -115,6 +115,32 @@ def compaction_events(log: SessionLog) -> list:
     return [event for event in log.events if event.type is SessionEventType.COMPACTION]
 
 
+def trimmed_events(log: SessionLog) -> list:
+    return [event for event in log.events if event.type is SessionEventType.CONTEXT_TRIMMED]
+
+
+def visible_seqs(log: SessionLog) -> set[int]:
+    return {seq for seq, _ in fold_surface_nodes(log.events)}
+
+
+def assert_no_silent_loss(before: set[int], log: SessionLog) -> None:
+    """**核心不变量**：从模型视野里消失的节点，必须有一条日志事件解释它。
+
+    以前这个检查过不了，而且过不了的方式很隐蔽：`ContextBuilder` 超预算就把最早的
+    几组 `pop` 掉，日志里仍然是 80 条，模型只看到 13 条，没有任何记录。于是
+    "模型为什么忘了"这个问题永远无法回答——看起来就像它自己变笨了。
+
+    现在唯一合法的消失方式是 `surface.replace`（压缩或裁剪）。这个 helper 把
+    那句话变成可执行的断言。
+    """
+    shadowed: set[int] = set()
+    for event in log.events:
+        if isinstance(event.surface, SurfaceReplace):
+            shadowed.update(range(event.surface.start_seq, event.surface.end_seq + 1))
+    lost = before - visible_seqs(log) - shadowed
+    assert lost == set(), f"这些节点无声消失了，日志里没有任何东西解释：{sorted(lost)}"
+
+
 async def test_below_threshold_does_nothing(tmp_path: Path) -> None:
     """短会话不该付一次额外的 LLM 调用。脚本只有一个元素——多调一次就会抛。"""
     harness = Harness(tmp_path, [text_stream("好的")], max_chars=200_000, history=4)
@@ -129,7 +155,7 @@ async def test_below_threshold_does_nothing(tmp_path: Path) -> None:
 async def test_compaction_replaces_old_messages(tmp_path: Path) -> None:
     harness = Harness(tmp_path, [text_stream("摘要正文"), text_stream("好的")])
     agent, fake, log = await harness.build()
-    before = len(fold_surface(log.events))
+    before = visible_seqs(log)
 
     agent.send("继续")
     result = await agent.run_turn()
@@ -142,9 +168,12 @@ async def test_compaction_replaces_old_messages(tmp_path: Path) -> None:
     assert payload["before_chars"] > 0
 
     surface = fold_surface(log.events)
-    assert len(surface) < before
-    # 摘要成为第一条可见消息，并且明确告诉模型这不是用户新说的话。
-    assert "【上下文已压缩】" in surface[0].text
+    assert len(surface) < len(before)
+    # system 现在也入院了，所以 surface[0] 是规则、摘要排在其后。摘要要明确告诉
+    # 模型"这不是用户新说的话"，否则它会把摘要当成新指令。
+    assert surface[0].role == "system"
+    assert "【上下文已压缩】" in surface[1].text
+    assert_no_silent_loss(before, log)
 
     # 第一次调用是摘要，第二次才是本轮对话；后者看到的是压缩后的历史。
     assert fake.calls == 2
@@ -202,14 +231,18 @@ async def test_summarizer_failure_keeps_history_intact(tmp_path: Path) -> None:
     """摘要失败 → 什么都不做。绝不能出现"遮蔽了但没有摘要"。"""
     harness = Harness(tmp_path, [LlmError("gateway down"), text_stream("好的")])
     agent, fake, log = await harness.build()
-    before = len(fold_surface(log.events))
+    before = visible_seqs(log)
 
     agent.send("继续")
     result = await agent.run_turn()
 
     assert result is not None and result.reason is TurnEndReason.COMPLETED
     assert compaction_events(log) == []
-    assert len(fold_surface(log.events)) == before + 2  # user + assistant，没少
+    # 摘要没成，旧历史一条都不能少；这一轮照常：用户的话和回答都要在模型视野里。
+    surface = [message.text for message in fold_surface(log.events)]
+    assert "继续" in surface
+    assert surface[-1] == "好的"
+    assert_no_silent_loss(before, log)
     assert fake.calls == 2
 
 
@@ -221,13 +254,16 @@ async def test_low_gain_summary_is_discarded(tmp_path: Path) -> None:
         history=12,
     )
     agent, fake, log = await harness.build()
-    before = len(fold_surface(log.events))
+    before = visible_seqs(log)
 
     agent.send("继续")
     await agent.run_turn()
 
     assert compaction_events(log) == []
-    assert len(fold_surface(log.events)) == before + 2
+    surface = [message.text for message in fold_surface(log.events)]
+    assert "继续" in surface
+    assert surface[-1] == "好的"
+    assert_no_silent_loss(before, log)
     assert fake.calls == 2  # 试过一次，判断收益不足后放弃
 
 
@@ -242,7 +278,8 @@ async def test_summary_persists_across_reload(tmp_path: Path) -> None:
     store = JsonlStore(tmp_path / "sessions")
     reloaded = await SessionLog.load(store, FrozenClock(start=START), log.session_id)
     assert [message.text for message in fold_surface(reloaded.events)] == expected
-    assert "【上下文已压缩】" in expected[0]
+    assert expected[0] == reloaded.last_system_text()
+    assert any("【上下文已压缩】" in text for text in expected)
 
 
 async def test_cancel_during_summary_propagates(tmp_path: Path) -> None:

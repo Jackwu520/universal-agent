@@ -236,7 +236,14 @@ async def test_same_agent_loop_runs_a_home_task(tmp_path: Path) -> None:
     result = await agent.run_turn()
 
     assert result is not None and result.reason is TurnEndReason.COMPLETED
-    types = [e.type for e in log.events if e.type is not SessionEventType.SESSION_CREATED]
+    # SYSTEM_MESSAGE 滤掉：它由 `Agent._admit_system` 在第一次组装 context 时写入，
+    # 位置（第一个 step/start 之后）与"变了才写"的时机由 tests/test_agent_loop.py
+    # 专门盯着。这个用例要看的是工具往返的事件顺序。
+    types = [
+        e.type
+        for e in log.events
+        if e.type not in {SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE}
+    ]
     assert types == [
         SessionEventType.USER_MESSAGE,
         SessionEventType.TURN_START,

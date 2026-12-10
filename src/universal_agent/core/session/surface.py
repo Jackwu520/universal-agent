@@ -48,12 +48,26 @@ def fold_surface_nodes(events: Sequence[SessionEvent]) -> list[tuple[int, Messag
 
     返回的 seq 用于再次压缩的区间端点：对摘要节点来说返回的是**摘要事件自身的 seq**
     而不是它取代的区间起点，这样二次压缩的区间仍然连续、且能正确地遮蔽掉这份摘要。
+
+    **system 是单例，且固定排在队首。** 这条规则由 `_fold_system` 单独处理，原因有三：
+
+    - provider 只有一个 system 位，历史里攒下多条 system 消息会让适配器无从选择；
+    - 文本变了之后位置必须稳定。若按事件自身的 seq 就地输出，system 会跑到某条
+      user 消息后面，前缀缓存整体失效——而 system 恰好在最前面，代价最大；
+    - 遮蔽不影响它：压缩把某段历史遮掉时，system 必须仍然存在，否则模型会一段
+      规则都没有地继续干活。
     """
     shadowed = _shadowed(events)
     at_start = _replacements_by_start(events)
 
     nodes: list[tuple[int, Message]] = []
+    system: tuple[int, Message] | None = None
     for event in events:
+        message = _system_of(event)
+        if message is not None:
+            # 后者覆盖前者。不看 shadowed：system 必须始终存在。
+            system = (event.seq, message)
+            continue
         replacement = at_start.get(event.seq)
         if replacement is not None:
             # 区间起点：输出"代替者"的消息。
@@ -67,7 +81,20 @@ def fold_surface_nodes(events: Sequence[SessionEvent]) -> list[tuple[int, Messag
             continue
         if is_message_event(event):
             nodes.append((event.seq, event.message()))
-    return nodes
+    return ([system] if system is not None else []) + nodes
+
+
+def _system_of(event: SessionEvent) -> Message | None:
+    """这条事件是不是一条 system 消息。不是则返回 None。
+
+    单独成函数是为了把"取载荷可能抛"的风险收在一处：`message()` 对非消息事件会
+    抛 `SESSION_CORRUPT`，这里必须先判类型。
+    """
+    if not is_message_event(event):
+        return None
+    message = event.message()
+    return message if message.role == "system" else None
+
 
 
 def fold_surface_detailed(events: Sequence[SessionEvent]) -> SurfaceFold:

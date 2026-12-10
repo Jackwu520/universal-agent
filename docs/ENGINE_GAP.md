@@ -37,12 +37,12 @@
 
 | dsh 包 | dsh 行 | 我们的对应物 | 我们行 | 判定 |
 |---|---:|---|---:|---|
-| `dsh-tools` | 4,537 | `agent/tools/{executor,registry,types,spill}.py` + `builtin/` | 1,940 | 🟡 **有件缺位**：执行顺序对，但缺 3 个 stage（见 §2.2） |
-| `dsh-session` | 3,863 | `core/session/`（events/surface/projection/store/log/repair） | 1,604 | 🟡 surface replace 做对了；缺 4 个派生状态（见 §3.4） |
-| `dsh-agent-loop` | 2,397 | `agent/runtime/agent.py` | 775 | 🟡 turn/step/七元结束原因齐；缺 pre-step、turn-stopping、max-tokens 粘性 |
-| `dsh-agent` | 1,846 | `agent.py` + `inbox.py` | 860 | 🟡 followup/steer 有；缺 `inject`（不唤醒的注入）、`agent/status`、`whenIdle` |
+| `dsh-tools` | 4,537 | `agent/tools/{executor,registry,types,spill,stages}.py` + `builtin/` | 2,161 | 🟡 三个 stage 已接（见 §2.2）；`tools/execute` 仍未接 |
+| `dsh-session` | 3,863 | `core/session/`（events/surface/projection/store/log/repair） | 1,727 | 🟡 surface replace 做对了；缺 4 个派生状态（见 §3.4） |
+| `dsh-agent-loop` | 2,397 | `agent/runtime/agent.py` | 895 | 🟡 `agent/pre-step` 有了（turn 可零 step）；仍缺 turn-stopping、max-tokens 粘性 |
+| `dsh-agent` | 1,846 | `agent.py` + `inbox.py` | 980 | 🟡 followup/steer 有；缺 `inject`（不唤醒的注入）、`agent/status`、`whenIdle` |
 | `dsh-tool-registry-ptc` | 1,819 | 无 | 0 | ❌ PTC 完全没有（见 §5.1） |
-| `dsh-system-prompt` | 1,133 | `agent/runtime/prompt.py` | 123 | 🔴 **形状不对**：不是有序 section 的增量入院，且从不入日志（见 §2.1） |
+| `dsh-system-prompt` | 1,133 | `agent/runtime/prompt.py` + `agents_md.py` | 290 | 🟡 **有意简化**：不做 section 增量入院，但每次变化都会落一条 `system/message`（见 §2.1） |
 | `dsh-scope` | 486 | 无 | 0 | ❌ 没有分域注册原语（见 §3.3） |
 | `dsh-agent-default-model` | 113 | `core/llm/registry.py` | — | ✅ 够用 |
 | `dsh-agent-tool-presentation` | 54 | 无（上游已废弃） | 0 | ⏭️ 不抄 |
@@ -69,10 +69,10 @@
 
 | dsh 包 | dsh 行 | 我们的对应物 | 判定 |
 |---|---:|---|---|
-| `dsh-agent-instructions` | 2,240 | 无 | ❌ **最该补**：AGENTS.md / CLAUDE.md 的层级加载器（见 §2.4） |
+| `dsh-agent-instructions` | 2,240 | `agent/runtime/agents_md.py`（123 行） | ✅ 补上了核心：层级 + 预算 + 每轮重读（见 §2.4） |
 | `dsh-session-reference` | 1,053 | 无 | ❌ 跨会话引用（"上次那个会话说了什么"） |
 | `dsh-file-reference-local` | 523 | 无 | ❌ `@file` 的解析与模糊索引 |
-| `dsh-time-context` | 497 | **塞在 system prompt 里** | 🔴 位置错了（见 §2.1，这是同一个 bug 的另一半） |
+| `dsh-time-context` | 497 | **塞在 system prompt 里** | 🟡 只到日期，不再每分钟变；per-step 时间仍未做（见 §2.1） |
 | `dsh-tmux-context` | 272 | 无 | ⏭️ 我们不做 tmux |
 | `dsh-harness-dev-context` | 173 | 无 | ⏭️ dsh 自指用的 |
 | `dsh-file-reference` | 112 | 无 | ❌ `@file` 的语法契约（与上面 523 行那个是一对） |
@@ -81,7 +81,10 @@
 
 ## 2. 四个 P0：不是"少了功能"，是"事实层破了"
 
-### 2.1 System prompt 从不入日志，而且每一步重建
+> **已全部修复**（2026-12-10）。逐条改动与验证方式见 §7。下面保留的是**当时的诊断**，
+> 不要按它去读代码——它描述的是修之前的样子。
+
+### 2.1 System prompt 从不入日志，而且每一步重建 ✅
 
 这是本次审计里最重的一条，两个独立的问题咬在一起。
 
@@ -125,7 +128,7 @@ now=self._clock.now().strftime("%Y-%m-%d %H:%M %Z"),
 **这两件事必须一起修**，因为它们共用同一个出口：给 system/上下文一个**能被记录的位置**。
 拆成两步做，第一步改完会发现没有地方记。
 
-### 2.2 拦截链只存在于测试里：`waterfall` 零调用
+### 2.2 拦截链只存在于测试里：`waterfall` 零调用 🟡
 
 `core/kernel/events.py` 写得相当好，三档派发语义区分得清清楚楚：
 
@@ -138,24 +141,24 @@ now=self._clock.now().strftime("%Y-%m-%d %H:%M %Z"),
 `waterfall` 只在 `tests/test_kernel_events.py:78,92` 被调用过两次。
 也就是说整个决策链能力**是一个被测试覆盖、但没有任何生产代码使用的零件**。
 
-代价很具体：dsh 的七个关键 stage 在我们这里全部没有插口。
+代价很具体：dsh 的七个关键 stage，当时**一个插口都没有**。现在前三个接上了：
 
-| dsh 的 stage | 它用来干什么 | 我们 |
-|---|---|---|
-| `tools/pre-execute` | 权限、沙箱、hooks 在这里改写入参 | 无（写了 `Policy` 但只能放行/拒绝，不能改参） |
-| `tools/execute` | 环绕 dispatch：超时、重试、指标 | 无（超时写在 `ToolDefinition.timeout_s`，不可插拔） |
-| `tools/post-execute` | 接受 / 屏蔽 / 替换结果 / 加 context | 无 |
-| `agent/pre-step` | **拒绝这一步进入**（turn 可以有零个 step） | 无 |
-| `agent/turn-stopping` | 自然停止前的最后检查点 | 无 → 所以只能靠 `max_steps` |
-| `agent/request-error` | 重试策略的挂载点 | 无（重试硬编码进 `stream_with_retry`） |
-| `llm/stream` | 流式拦截 | 无 |
+| dsh 的 stage | 它用来干什么 | 修之前 | 现在 |
+|---|---|---|---|
+| `tools/pre-execute` | 权限、沙箱、hooks 在这里改写入参 | 无（`Policy` 只能放行/拒绝，不能改参） | ✅ `executor._pre_execute` |
+| `tools/execute` | 环绕 dispatch：超时、重试、指标 | 无（超时写在 `ToolDefinition.timeout_s`，不可插拔） | ❌ 仍未接 |
+| `tools/post-execute` | 接受 / 屏蔽 / 替换结果 / 加 context | 无 | ✅ `executor._post_execute` |
+| `agent/pre-step` | **拒绝这一步进入**（turn 可以有零个 step） | 无 | ✅ `agent._enter_step` |
+| `agent/turn-stopping` | 自然停止前的最后检查点 | 无 → 所以只能靠 `max_steps` | ❌ 仍未接 |
+| `agent/request-error` | 重试策略的挂载点 | 无（重试硬编码进 `stream_with_retry`） | ❌ 仍未接 |
+| `llm/stream` | 流式拦截 | 无 | ❌ 仍未接 |
 
 **这条比"缺某个功能"严重**：它意味着我们所有扩展（MCP、Skill、world、子代理）
 只能通过直接调 Python 对象来生效，没有一条统一的、可组合的、能拒绝的缝。
 `agent/extensions/mcp.py` 有 677 行，它是靠"注册工具"生效的——一旦需要
 "在工具执行前改一下参数"，现在的架构没有位置放。
 
-### 2.3 预算裁剪静默进行，和压缩是两条路
+### 2.3 预算裁剪静默进行，和压缩是两条路 ✅
 
 `agent/runtime/context.py:120` 在超预算时**直接丢掉最早的整组消息**：
 
@@ -178,7 +181,7 @@ while total > budget and len(units) > self._min_units:
 
 dsh 只有一条：任何"让模型少看到东西"的动作，都必须是一条**追加的 surface 事件**。
 
-### 2.4 没有任何 AGENTS.md 加载器
+### 2.4 没有任何 AGENTS.md 加载器 ✅
 
 dsh 为这件事写了 2,240 行（`dsh-agent-instructions`），我们 **0 行**，
 `grep "AGENTS.md|CLAUDE.md"` 在 `src/` 下无任何命中。
@@ -289,17 +292,78 @@ dsh 的做法是 loop 构建的请求到达适配器时已 `deep-freeze`，**只
 
 按"修完之后，下一个修复会变容易"排序，不按行数排。
 
-| # | 做什么 | 为什么排这里 | 面 |
-|---|---|---|---|
-| **1** | §2.1 system prompt 入院 + 时间挪出去 | 它同时修掉"事实层破了"和"缓存永远打不中"。而且它是 §2.3 的前置：没有 system 的落点，预算裁剪也没地方记账 | 小 |
-| **2** | §2.3 预算裁剪改成追加遮蔽事件 | 做完 1 之后只剩这一条不可回放的路径，收掉它，"模型可见⟺已记录"就完整了 | 小 |
-| **3** | §2.2 `waterfall` 接进调用图（先接 `pre-execute` / `post-execute` / `pre-step`） | 零件和测试都在，接的是调用点。接完才能把权限、沙箱、重试、MCP 都改成挂上去 | 中 |
-| **4** | §2.4 AGENTS.md 加载器 | 独立性最强，不依赖前三条，可以并行做。收益马上能感觉到 | 中 |
-| **5** | §3.1 `inject` + `agent/status` + `turn-stopping` | 有了 3 的钩子之后，这三件事都是"挂一个 handler" | 小 |
-| **6** | §3.2 TokenMeter 事前估算 | 压缩从"等 400"变成"发之前就知道" | 中 |
-| **7** | §3.3 Scope / §4.2 header / §4.3 冻结 / §5.4 API 扩展点 | 收尾项，各自独立 | 小 |
-| **8** | §4.1 PTC | 需要在 3 之后，且需要沙箱 | 大 |
+| # | 做什么 | 为什么排这里 | 面 | 状态 |
+|---|---|---|---|---|
+| **1** | §2.1 system prompt 入院 + 时间挪出去 | 它同时修掉"事实层破了"和"缓存永远打不中"。而且它是 §2.3 的前置：没有 system 的落点，预算裁剪也没地方记账 | 小 | ✅ |
+| **2** | §2.3 预算裁剪改成追加遮蔽事件 | 做完 1 之后只剩这一条不可回放的路径，收掉它，"模型可见⟺已记录"就完整了 | 小 | ✅ |
+| **3** | §2.2 `waterfall` 接进调用图（先接 `pre-execute` / `post-execute` / `pre-step`） | 零件和测试都在，接的是调用点。接完才能把权限、沙箱、重试、MCP 都改成挂上去 | 中 | ✅ |
+| **4** | §2.4 AGENTS.md 加载器 | 独立性最强，不依赖前三条，可以并行做。收益马上能感觉到 | 中 | ✅ |
+| **5** | §3.1 `inject` + `agent/status` + `turn-stopping` | 有了 3 的钩子之后，这三件事都是"挂一个 handler" | 小 | ⬜ |
+| **6** | §3.2 TokenMeter 事前估算 | 压缩从"等 400"变成"发之前就知道" | 中 | ⬜ |
+| **7** | §3.3 Scope / §4.2 header / §4.3 冻结 / §5.4 API 扩展点 | 收尾项，各自独立 | 小 | ⬜ |
+| **8** | §4.1 PTC | 需要在 3 之后，且需要沙箱 | 大 | ⬜ |
 
 **一句话**：前四条做完，引擎内核就从"零件齐全但没有骨架"变成"骨架齐全"。
 §2.1 和 §2.3 特别值得先做，因为它们不是加功能，是**修补一个已经破了的不变量**——
-而这个不变量正是这套架构最值钱的地方。
+而这个不变量正是这套架构最值钱的地方。第 1–4 条已于 2026-12-10 完成，见 §7。
+
+---
+
+## 7. 这一轮改了什么（2026-12-10）
+
+四条都做完，**没有一条是"加功能"**——它们都是把已经写在文档里的话变成代码事实。
+
+### 7.1 system 入院：从"临时拼"变成"一条事件"
+
+`Agent._admit_system` 在每次组装 context 之前比较文本，**变了才**写一条
+`system/message`；`fold_surface_nodes` 里 system 是**单例、固定在队首、不受
+`shadowed` 影响**（否则压缩会把规则一起遮掉）。`log.last_system_text()` 让续接
+会话时不会白写一条一模一样的。
+
+时间降到日期（`%Y-%m-%d`）：一天一变是可接受的代价，"现在几点"属于 per-step 上下文。
+**代价要说清**：`dsh-time-context` 那种"每步刷新时间但不污染前缀"我们还没有。
+
+验证：`tests/test_agent_loop.py::test_system_prompt_is_admitted_once_per_session`
+（两轮文本相同只入院一次）、`::test_request_and_log_agree_on_the_system_prompt`
+（模型看到的 system 与日志逐字相等）。
+
+### 7.2 裁剪记账：`ContextBuilder` 从装配器变成纯函数
+
+`build(nodes)` 不再 pop、不再往 system 补"已省略"，而是返回 `BuiltContext`
+（`messages` + `dropped_seqs` / `dropped_units` / `dropped_chars`）。`Agent` 拿到
+报告后写一条 `context/trimmed`（`DeveloperMessage` + `SurfaceReplace`），**然后重新折一次**。
+于是"模型为什么没看到更早的内容"在日志里有确切答案，而且重放同一条日志永远得到
+同一份请求。
+
+验证：`tests/test_compaction.py::assert_no_silent_loss` —— 从视野里消失的每一个
+seq，必须被某条 `surface.replace` 覆盖。这个 helper 以前过不了，现在成了不变量。
+
+### 7.3 三个 stage 进调用图
+
+顺序是契约：`tools/pre-execute → policy → approval → body → 输出校验 →
+tools/post-execute → 落盘`。
+
+- `pre-execute` 在**权限之前**：沙箱改出来的路径必须由策略重新判定，否则钩子就有了绕过策略的能力；
+- `post-execute` 在**落盘之前**：屏蔽与替换要发生在内容进日志之前；
+- 改写的参数落进 `tool/result.arguments`（只在改写过时写），于是"模型说了什么"与"实际跑了什么"都能回答；
+- `agent/pre-step` 拒绝时 **`step/start` 不写、`steps=0`、LLM 一次不调**——turn 可以有零个 step 了。
+
+验证：`tests/test_stages.py`（7 项）。其中包括两条容易写错的：钩子改出的非法参数
+不许直达工具实现；`post-execute` 崩了不许把已经发生的副作用报成失败。
+
+### 7.4 AGENTS.md
+
+`agent/runtime/agents_md.py`：从 cwd 往上逐级找 `AGENTS.md` / `CLAUDE.md`，
+同一层 `AGENTS.md` 优先；**越近的排在越后面**（越具体）；总预算不够时把外层**整份**
+丢掉并写一句"省略了哪些"——砍到一半的约定比没有更误导；`observe()` 每轮开头重读，
+于是用户改完下一轮就生效，而一步之内 system 不会自己变。
+
+验证：`tests/test_agents_md.py`（10 项），最后一项是端到端——它必须真的出现在
+`fake.requests[0].messages[0]` 里，而不只是被 import 过。
+
+### 7.5 还欠什么
+
+- `tools/execute` / `agent/turn-stopping` / `agent/request-error` / `llm/stream` 仍未接（§2.2 表里标 ❌）；
+- 没有任何**生产** handler 注册在上面三个 stage 上——插口通了，插件还没写。
+  这是有意的：先把缝留出来，等第一个真实需求（沙箱、MCP 改参）再写，避免先造一个形状错的协议；
+- §3 的三个 P1 全部未动。

@@ -1,14 +1,20 @@
-"""工具执行器：参数校验 → 权限判定 → 执行 → 归一化结果。
+"""工具执行器：参数校验 → 拦截链 → 权限判定 → 执行 → 拦截链 → 归一化结果。
 
 这里是**唯一**判定权限的地方。工具实现里不允许出现 `if dangerous: ask_user()`——
 那样每加一个工具就要重新想一遍安全策略，漏想的一次就是事故。
 
-四条执行期铁律：
+两个 stage（`tools/pre-execute` / `tools/post-execute`）的**位置**是契约的一部分：
+`pre-execute` 在权限之前（判定的必须是改写后的参数），`post-execute` 在落盘之前
+（要能屏蔽与替换）。理由写在 `tools/stages.py`。
+
+五条执行期铁律：
 
 1. 模型给出非法 JSON / 缺字段 → 回 `INVALID_ARGUMENTS`，让模型自己改，而不是让 step 崩掉。
 2. 没有 approver 时的 ASK → **按拒绝处理**（fail-closed）。无人应答不等于默许。
 3. 工具抛的任何异常都要变成带错误码的结果。Agent Loop 不该因为一个工具写崩就死。
 4. `Cancelled` 必须原样穿出去——它是 `BaseException`，被这里吞掉就等于用户按停止没反应。
+5. `post-execute` 钩子崩了不把调用判成失败：副作用已经发生，报 error 会诱导模型重试
+   一个已经生效的动作。
 """
 
 from __future__ import annotations
@@ -23,10 +29,17 @@ from pydantic import ValidationError
 
 from universal_agent.agent.tools.registry import ToolRegistry
 from universal_agent.agent.tools.spill import SpillStore
+from universal_agent.agent.tools.stages import (
+    EVENT_TOOL_POST_EXECUTE,
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+    ToolResultStage,
+)
 from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolError, ToolOutcome
 from universal_agent.core.kernel.cancel import Cancelled, CancelToken
 from universal_agent.core.kernel.clock import Clock, SystemClock
 from universal_agent.core.kernel.errors import AgentError, ErrorCode
+from universal_agent.core.kernel.events import TypedEventBus
 from universal_agent.core.llm.types import JsonValue, StrictModel, ToolCallBlock
 from universal_agent.core.policy.permission import (
     ApprovalOutcome,
@@ -46,10 +59,22 @@ class ToolRun(StrictModel):
     outcome: ToolOutcome
     decision: Decision
     duration_ms: int
+    # **只有被 `tools/pre-execute` 改写过时才有值**：原始参数已经在 `tool/call` 事件里，
+    # 无条件再记一份会让日志里出现两份互相矛盾的参数，而读日志的人无从判断哪份作数。
+    arguments: dict[str, JsonValue] | None = None
 
 
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
     return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
+
+
+class _StageFailure(Exception):
+    """拦截链拒绝了这次调用。携带的是"最终该返回什么"，不是异常本身。"""
+
+    def __init__(self, outcome: ToolOutcome, decision: Decision) -> None:
+        super().__init__(outcome.content)
+        self.outcome = outcome
+        self.decision = decision
 
 
 class ToolExecutor:
@@ -65,9 +90,13 @@ class ToolExecutor:
         on_decided: Callable[[ApprovalRequest, ApprovalOutcome], Awaitable[None]] | None = None,
         spill: SpillStore | None = None,
         remember_approvals: bool = True,
+        bus: TypedEventBus | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
+        # 没有总线时用一个空总线，而不是到处写 `if self._bus is None`：空总线的
+        # waterfall 原样返回载荷，成本是一次列表遍历，换来调用点没有分支。
+        self._bus = bus or TypedEventBus()
         self._approver = approver
         self._approval_timeout = approval_timeout_s
         self._clock = clock or SystemClock()
@@ -131,7 +160,13 @@ class ToolExecutor:
                 started,
             )
 
-        decision = self._policy.check(definition.name, call.arguments, definition.danger)
+        try:
+            arguments, args = await self._pre_execute(call, definition, ctx, args)
+        except _StageFailure as failure:
+            return self._finish(call, failure.outcome, failure.decision, started)
+
+        # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
+        decision = self._policy.check(definition.name, arguments, definition.danger)
         if decision.kind is DecisionKind.DENY:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
@@ -145,7 +180,8 @@ class ToolExecutor:
                     rule=decision.rule,
                 )
             else:
-                approval = await self._ask(call, definition, ctx, decision)
+                # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
+                approval = await self._ask(call, definition, ctx, decision, arguments)
                 if approval is not None:
                     return self._finish(call, approval[0], approval[1], started)
                 if reusable:
@@ -153,8 +189,114 @@ class ToolExecutor:
 
         outcome = await self._execute(definition, args, ctx)
         outcome = self._validate_output(definition, outcome)
+        outcome = await self._post_execute(call, definition, ctx, outcome)
         outcome = await self._maybe_spill(outcome, definition, call, ctx)
-        return self._finish(call, outcome, decision, started)
+        rewritten = None if arguments == call.arguments else arguments
+        return self._finish(call, outcome, decision, started, arguments=rewritten)
+
+    # —— 拦截链 ——
+
+    async def _pre_execute(
+        self,
+        call: ToolCallBlock,
+        definition: ToolDefinition,
+        ctx: ToolContext,
+        parsed: Any,
+    ) -> tuple[dict[str, JsonValue], Any]:
+        """跑一次 `tools/pre-execute`，返回 (作数的参数, 解析后的参数对象)。
+
+        改写后必须**重新校验**：钩子也是代码，也会写错字段名。让它写错的参数直达
+        工具实现，等于把"扩展点写错了"变成"工具行为不可解释"。
+        """
+        stage = ToolCallStage(
+            call=call, definition=definition, ctx=ctx, arguments=dict(call.arguments)
+        )
+        try:
+            staged = await self._bus.waterfall(EVENT_TOOL_PRE_EXECUTE, stage)
+        except (Cancelled, KeyboardInterrupt, SystemExit):
+            # 取消是 BaseException，不许被这里的兜底当成"钩子拒绝了"。
+            raise
+        except ToolError as exc:
+            raise _StageFailure(
+                _failed(exc.code, exc.message),
+                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+            ) from exc
+        except AgentError as exc:
+            raise _StageFailure(
+                _failed(exc.code, exc.message),
+                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+            ) from exc
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            _LOGGER.warning("%s hook failed for %s: %s", EVENT_TOOL_PRE_EXECUTE, call.name, reason)
+            raise _StageFailure(
+                _failed(ErrorCode.TOOL_FAILED, f"{EVENT_TOOL_PRE_EXECUTE} hook failed: {reason}"),
+                Decision(kind=DecisionKind.DENY, reason=reason),
+            ) from exc
+
+        if not isinstance(staged, ToolCallStage):
+            # 返回值类型错了就是钩子写坏了：不猜它的意图，直接让这次调用失败。
+            kind = type(staged).__name__
+            _LOGGER.warning("%s returned %s for %s", EVENT_TOOL_PRE_EXECUTE, kind, call.name)
+            raise _StageFailure(
+                _failed(
+                    ErrorCode.TOOL_FAILED,
+                    f"{EVENT_TOOL_PRE_EXECUTE} must return ToolCallStage or None, got {kind}",
+                ),
+                Decision(kind=DecisionKind.DENY, reason="pre-execute hook returned wrong type"),
+            )
+
+        if staged.arguments == call.arguments:
+            return staged.arguments, parsed
+        try:
+            rewritten = definition.args_model.model_validate(staged.arguments)
+        except ValidationError as exc:
+            raise _StageFailure(
+                _failed(
+                    ErrorCode.TOOL_INVALID_ARGUMENTS,
+                    f"arguments rewritten by {EVENT_TOOL_PRE_EXECUTE} are invalid: "
+                    + _format_validation(exc),
+                ),
+                Decision(kind=DecisionKind.DENY, reason="invalid arguments after rewrite"),
+            ) from exc
+        return staged.arguments, rewritten
+
+    async def _post_execute(
+        self,
+        call: ToolCallBlock,
+        definition: ToolDefinition,
+        ctx: ToolContext,
+        outcome: ToolOutcome,
+    ) -> ToolOutcome:
+        """跑一次 `tools/post-execute`，允许替换/屏蔽结果。
+
+        钩子自己崩了**不把调用判成失败**：副作用已经发生，报成 error 会诱导模型
+        重试一个已经生效的动作（开灯、转账、写文件）。宁愿按原样返回，也要让
+        "已经做了"这件事保持可信。
+        """
+        stage = ToolResultStage(call=call, definition=definition, ctx=ctx, outcome=outcome)
+        try:
+            staged = await self._bus.waterfall(EVENT_TOOL_POST_EXECUTE, stage)
+        except (Cancelled, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            _LOGGER.warning(
+                "%s hook failed for %s: %s: %s",
+                EVENT_TOOL_POST_EXECUTE,
+                call.name,
+                type(exc).__name__,
+                exc,
+            )
+            return outcome
+        if not isinstance(staged, ToolResultStage):
+            _LOGGER.warning(
+                "%s returned %s for %s, ignored",
+                EVENT_TOOL_POST_EXECUTE,
+                type(staged).__name__,
+                call.name,
+            )
+            return outcome
+        return staged.outcome
 
     # —— 批量执行 ——
 
@@ -190,8 +332,13 @@ class ToolExecutor:
         definition: ToolDefinition,
         ctx: ToolContext,
         decision: Decision,
+        arguments: dict[str, JsonValue],
     ) -> tuple[ToolOutcome, Decision] | None:
-        """返回 None 表示已批准，返回 (outcome, decision) 表示被拒/超时。"""
+        """返回 None 表示已批准，返回 (outcome, decision) 表示被拒/超时。
+
+        `arguments` 单独传，是因为它可能已经被 `tools/pre-execute` 改写：
+        让人批准一个和真正执行的不一样的参数，等于审批流是个摆设。
+        """
         if self._approver is None:
             return (
                 _failed(
@@ -204,7 +351,7 @@ class ToolExecutor:
             session_id=ctx.session_id,
             tool_call_id=call.id,
             tool=definition.name,
-            arguments=call.arguments,
+            arguments=arguments,
             danger=definition.danger,
             reason=decision.reason,
         )
@@ -372,7 +519,13 @@ class ToolExecutor:
                 task.cancel()
 
     def _finish(
-        self, call: ToolCallBlock, outcome: ToolOutcome, decision: Decision, started: float
+        self,
+        call: ToolCallBlock,
+        outcome: ToolOutcome,
+        decision: Decision,
+        started: float,
+        *,
+        arguments: dict[str, JsonValue] | None = None,
     ) -> ToolRun:
         return ToolRun(
             tool_call_id=call.id,
@@ -380,6 +533,7 @@ class ToolExecutor:
             outcome=outcome,
             decision=decision,
             duration_ms=int((self._clock.monotonic() - started) * 1000),
+            arguments=arguments,
         )
 
 

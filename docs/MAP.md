@@ -117,16 +117,18 @@ src/universal_agent/
 - `agent.py` — **Agent Loop**（`max_steps` / turn / step 都在这里）。
 - `inbox.py` — 收件箱，也是"人在环里插话"的唯一入口。
 - `prompt.py` — System Prompt 组装（`IDENTITY` / `RULES` / `ContextSource`）。
+- `agents_md.py` — `AGENTS.md` 层级加载：往上逐级找，近的排后面。
 - `context.py` — 把 session 事实裁剪成一次请求放得下的消息列表。
 - `compact.py` — 上下文压缩：最早一段折叠成摘要。
 - `drift.py` — 把"它在原地打转"变成一句能读到的提示。
 - `jobs.py` — 后台任务：跑长任务时用户还能继续发指令。
-- `events.py` — 运行时推给 UI 的事件载荷。
+- `events.py` — 运行时推给 UI 的事件载荷 + `agent/pre-step` 的决策载荷。
 
 ### agent/tools/ — 工具运行时
 - `types.py` — `ToolDefinition` / `ToolContext` / `ToolOutcome`。
 - `registry.py` — 注册表（含 `subset()` / `unregister()`）。
-- `executor.py` — 参数校验 → 权限判定 → 执行 → 归一化结果。
+- `executor.py` — 参数校验 → 拦截链 → 权限判定 → 执行 → 拦截链 → 归一化结果。
+- `stages.py` — `tools/pre-execute` / `tools/post-execute` 的载荷：位置本身就是契约。
 - `spill.py` — 大输出落盘，回一个定位符。
 - `builtin/files.py` — 读 / 写 / 改 / glob / grep。
 - `builtin/shell.py` — 命令与后台进程。

@@ -39,6 +39,7 @@ from universal_agent.agent.extensions.skill import SkillRegistry, SkillSource
 from universal_agent.agent.extensions.skill_install import build_skill_tools
 from universal_agent.agent.memory.store import MemorySource, MemoryStore, build_memory_tools
 from universal_agent.agent.runtime.agent import Agent, AgentConfig, TurnResult
+from universal_agent.agent.runtime.agents_md import AgentsMdSource
 from universal_agent.agent.runtime.prompt import ContextSource
 from universal_agent.agent.tools.builtin import build_default_tools
 from universal_agent.agent.tools.builtin.task import (
@@ -857,6 +858,9 @@ class Runtime:
             on_decided=on_decided,
             spill=self.spill,
             remember_approvals=self.settings.remember_approvals,
+            # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
+            # 执行器自己新建一条的话，扩展挂上去永远收不到调用——那正是"有件没接线"。
+            bus=bus,
         )
         services: dict[str, object] = {
             "execution": self.execution,
@@ -883,6 +887,9 @@ class Runtime:
             executor=executor,
             bus=bus,
             sources=[
+                # 项目约定排第一：技能与记忆回答"怎么做"和"记得什么"，
+                # 而 AGENTS.md 回答"这个仓库是什么、别碰哪里"，它是其余一切的前提。
+                AgentsMdSource(log.meta.cwd or self.settings.workspace),
                 SkillSource(self.skills),
                 MemorySource(self.memory),
                 # profile 的 prompt 片段排在技能与记忆之前：它定义"我是谁、能做什么"，

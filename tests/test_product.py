@@ -78,8 +78,15 @@ async def test_end_to_end_turn_with_approval(tmp_path: Path) -> None:
         )
 
         # 恢复：新 Runtime 打开同一个 session，历史与统计都在。
+        # surface 的第一条是 system（规则已经入院），其后才是对话本身。
         reopened = await runtime.open_session(str(log.session_id))
-        assert [m.role for m in reopened.surface()] == ["user", "assistant", "tool", "assistant"]
+        assert [m.role for m in reopened.surface()] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
         assert fake.calls == 2
     finally:
         await runtime.close()

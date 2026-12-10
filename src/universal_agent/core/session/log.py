@@ -22,6 +22,7 @@ from universal_agent.core.kernel.ids import SessionId
 from universal_agent.core.kernel.todo import TodoItem
 from universal_agent.core.llm.types import (
     AssistantMessage,
+    DeveloperMessage,
     JsonValue,
     Message,
     SystemMessage,
@@ -34,6 +35,7 @@ from universal_agent.core.session.events import (
     ApprovalAskedData,
     ApprovalDecidedData,
     CompactionData,
+    ContextTrimmedData,
     GoalChangeData,
     LlmRetryData,
     SessionCreatedData,
@@ -159,6 +161,29 @@ class SessionLog:
         message = SystemMessage(content=[TextBlock(text=text)])
         return self.append(SessionEventType.SYSTEM_MESSAGE, {"message": message_payload(message)})
 
+    def last_system_text(self) -> str | None:
+        """已经入院的 system 文本。没入过院返回 None。
+
+        直接扫事件而不折 surface：折一遍会把整段历史的消息载荷全部反序列化，
+        而这里只需要最后一条 system 的字符串。启动时调用一次，省下的解析量
+        随会话长度线性增长。
+        """
+        for event in reversed(self._events):
+            if event.type is not SessionEventType.SYSTEM_MESSAGE:
+                continue
+            raw = event.data.get("message")
+            if not isinstance(raw, dict):
+                return None
+            content = raw.get("content")
+            if isinstance(content, list):
+                return "".join(
+                    str(block.get("text", ""))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            return None
+        return None
+
     def user_message(self, text: str) -> SessionEvent:
         message = UserMessage(content=[TextBlock(text=text)])
         return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
@@ -186,9 +211,15 @@ class SessionLog:
         duration_ms: int | None = None,
         value: JsonValue = None,
         action: JsonValue = None,
+        arguments: dict[str, JsonValue] | None = None,
     ) -> SessionEvent:
         payload = ToolResultData(
-            message=message, code=code, duration_ms=duration_ms, value=value, action=action
+            message=message,
+            code=code,
+            duration_ms=duration_ms,
+            value=value,
+            action=action,
+            arguments=arguments,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TOOL_RESULT, payload)
 
@@ -316,6 +347,43 @@ class SessionLog:
         ).model_dump(mode="json", exclude_none=True)
         return self.append(
             SessionEventType.COMPACTION,
+            payload,
+            surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
+        )
+
+    def context_trimmed(
+        self,
+        *,
+        start_seq: int,
+        end_seq: int,
+        before_chars: int,
+        units: int,
+    ) -> SessionEvent:
+        """写入预算裁剪：一句"更早的 N 组已省略" + 它遮蔽的区间。
+
+        为什么裁剪必须是事件而不是构建时的临时动作：`ContextBuilder` 以前超预算
+        就把最早的几组 `pop` 掉，再往 system 里补一句话。于是同一个会话里有两套
+        "让上下文变短"的机制——压缩可回放，裁剪不可回放，而后者连"发生过"都没记。
+        现在两者都走 `surface.replace`，模型看到的历史永远等于日志推导出的历史。
+
+        用 `developer` 而不是 `user` 承载这句话：它不是用户说的，是系统对历史的
+        注解。适配器会把 developer 降级成 system（旧网关不认这个角色），位置不变。
+        """
+        body = (
+            f"【上下文预算】更早的 {units} 组消息已省略（约 {before_chars} 字），"
+            "以便这一步放得下。需要其中的细节请用工具重新读取，不要凭印象复述。"
+        )
+        message = DeveloperMessage(content=[TextBlock(text=body)])
+        payload = ContextTrimmedData(
+            message=message,
+            start_seq=start_seq,
+            end_seq=end_seq,
+            before_chars=before_chars,
+            after_chars=len(body),
+            units=units,
+        ).model_dump(mode="json")
+        return self.append(
+            SessionEventType.CONTEXT_TRIMMED,
             payload,
             surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
         )

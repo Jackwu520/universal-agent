@@ -7,8 +7,10 @@
 2. **不能丢掉最后一条 user 消息。** 那是本轮的任务。丢掉之后模型会开始自由发挥，
    而日志里看不出任何异常——这是最难查的一类 bug。
 
-所以裁剪单位是"消息组"，不是"消息"。被裁掉的部分在 system prompt 里留一行说明，
-让模型知道自己看到的不是全部历史，而不是以为自己记忆力出了问题。
+所以裁剪单位是"消息组"，不是"消息"。被裁掉的部分由**会话日志**写成一条
+`context/trimmed` 事件（一句"更早的 N 组已省略" + 它遮蔽的 seq 区间），
+而不是装配时偷偷丢掉再往 system 里补一句话——后者会让"模型看到的历史"
+和"日志里的历史"分叉，而分叉之后没有任何东西能解释模型为什么"忘了"。
 
 图片另有一条规则（见 `KEEP_IMAGES`）：它比文字贵得多，而且会话里真正用得上的
 只有最近几张，所以**先按张数收窄，再按字符预算裁剪**。
@@ -17,12 +19,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from universal_agent.core.llm.types import (
     AssistantMessage,
     ImageBlock,
     Message,
-    SystemMessage,
     TextBlock,
     ToolResultMessage,
 )
@@ -44,6 +46,24 @@ def group_units(messages: Sequence[Message]) -> list[list[Message]]:
             units[-1].append(message)
             continue
         units.append([message])
+    return units
+
+
+def group_node_units(
+    nodes: Sequence[tuple[int, Message]],
+) -> list[list[tuple[int, Message]]]:
+    """同 `group_units`，但保留每个节点在日志里的 seq。
+
+    seq 是裁剪必须交出来的东西：裁剪不再自己 pop 掉了事，而是要把"遮掉哪一段"
+    报给会话日志、由它写一条 `context/trimmed`。没有 seq 就只能猜到下标，
+    而中间插进一条控制面事件，下标就错位一个。
+    """
+    units: list[list[tuple[int, Message]]] = []
+    for node in nodes:
+        if node[1].role == "tool" and units and is_tool_call_message(units[-1][0][1]):
+            units[-1].append(node)
+            continue
+        units.append([node])
     return units
 
 
@@ -95,6 +115,27 @@ def estimate_chars(messages: Sequence[Message]) -> int:
     return total
 
 
+@dataclass(frozen=True, slots=True)
+class BuiltContext:
+    """一次装配的结果，以及"为了放得下丢了什么"。
+
+    `dropped_seqs` 交给会话日志写成 `context/trimmed`（一条 surface replace）。
+    装配本身是纯函数——同样的节点、同样的预算，永远得到同样的结果——所以重放
+    日志能复现出同一份请求。**这里的"纯"是这条不变量成立的全部理由**：
+    一旦装配悄悄改状态（比如以前往 system 里补一句"已省略"），请求就不再能从
+    日志推导出来，事后也没有任何东西能解释模型为什么"忘了"。
+    """
+
+    messages: tuple[Message, ...]
+    dropped_units: int = 0
+    dropped_seqs: tuple[int, ...] = ()
+    dropped_chars: int = 0
+
+    @property
+    def trimmed(self) -> bool:
+        return self.dropped_units > 0
+
+
 class ContextBuilder:
     def __init__(self, *, max_chars: int = 160_000, min_units: int = 2) -> None:
         self._max_chars = max_chars
@@ -104,32 +145,52 @@ class ContextBuilder:
     def max_chars(self) -> int:
         return self._max_chars
 
-    def build(self, system: SystemMessage, surface: Sequence[Message]) -> list[Message]:
-        units = group_units(surface)
+    def build(self, nodes: Sequence[tuple[int, Message]]) -> BuiltContext:
+        """装配一次请求要发的消息。
+
+        参数是**带 seq 的节点**而不是 `(system, messages)` 两个参数。这是刻意的：
+        system 必须作为节点出现在这里面，也就是说它必须来自日志。以前它作为独立
+        参数传入，于是谁都能临时拼一个没入过院的 system——那正是"模型看到的东西
+        无法从日志复现"的入口。现在这个入口在签名上就不存在了。
+        """
+        system: tuple[int, Message] | None = None
+        rest: list[tuple[int, Message]] = []
+        for node in nodes:
+            if system is None and node[1].role == "system":
+                system = node
+                continue
+            rest.append(node)
+
+        units = group_node_units(rest)
         # 图从最新的往前数，留满 `KEEP_IMAGES` 张为止。必须排在预算计算**之前**：
         # 先裁剪再收窄，会让已经被占位替换的图还占着预算，多裁掉几组本来放得下的消息。
         remaining = KEEP_IMAGES
         for unit in reversed(units):
             for position in range(len(unit) - 1, -1, -1):
-                images = count_images(unit[position])
-                unit[position] = keep_last_images(unit[position], remaining)
+                seq, message = unit[position]
+                images = count_images(message)
+                unit[position] = (seq, keep_last_images(message, remaining))
                 remaining = max(0, remaining - images)
-        budget = self._max_chars - estimate_chars([system])
-        total = sum(estimate_chars(unit) for unit in units)
-        dropped = 0
+
+        budget = self._max_chars - (estimate_chars([system[1]]) if system else 0)
+        total = sum(_unit_chars(unit) for unit in units)
+        dropped: list[list[tuple[int, Message]]] = []
         while total > budget and len(units) > self._min_units:
             removed = units.pop(0)
-            total -= estimate_chars(removed)
-            dropped += 1
+            total -= _unit_chars(removed)
+            dropped.append(removed)
 
-        if dropped == 0:
-            return [system, *(m for unit in units for m in unit)]
+        messages: list[Message] = []
+        if system is not None:
+            messages.append(system[1])
+        messages.extend(message for unit in units for _, message in unit)
+        return BuiltContext(
+            messages=tuple(messages),
+            dropped_units=len(dropped),
+            dropped_seqs=tuple(seq for unit in dropped for seq, _ in unit),
+            dropped_chars=sum(_unit_chars(unit) for unit in dropped),
+        )
 
-        note = (
-            f"\n\n[上下文预算：更早的 {dropped} 组消息已省略。"
-            "如需其中的细节，请用工具重新读取，而不是凭印象复述。]"
-        )
-        trimmed_system = SystemMessage(
-            content=[*system.content, TextBlock(text=note)]
-        )
-        return [trimmed_system, *(m for unit in units for m in unit)]
+
+def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
+    return sum(estimate_chars([message]) for _, message in unit)

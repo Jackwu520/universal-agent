@@ -30,6 +30,8 @@ __pycache__/
 
 # 会话日志（运行时产物）
 runs/
+# pytest 的 basetemp（`--basetemp` 指到工作区时留下的测试目录）
+.pytest_tmp/
 
 # 参考仓库与压缩包（只读资料，不入库）
 _reference/
