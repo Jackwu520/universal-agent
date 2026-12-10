@@ -13,13 +13,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import Usage
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.api import create_app
-from universal_agent.product.config import Settings
-from universal_agent.product.runtime import Runtime
-from universal_agent.session.store import TRASH_DIR
+from universal_agent.app.product.api import create_app
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import Usage
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.store import TRASH_DIR
 
 SELECTION = ModelSelection(provider="fake", model="m")
 
@@ -225,7 +225,7 @@ def test_concurrent_streams_keep_event_sequence_contiguous(
 
     import httpx
 
-    import universal_agent.product.api as api
+    import universal_agent.app.product.api as api
 
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("one"), text_stream("two")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)

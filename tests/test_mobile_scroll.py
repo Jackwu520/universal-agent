@@ -14,10 +14,10 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
-from universal_agent.worlds.mobile.caps import ScrollToArgs, SwipePageArgs, build_mobile_tools
-from universal_agent.worlds.mobile.fake import FakeMobileStore
-from universal_agent.worlds.mobile.model import UiNode
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.app.worlds.mobile.caps import ScrollToArgs, SwipePageArgs, build_mobile_tools
+from universal_agent.app.worlds.mobile.fake import FakeMobileStore
+from universal_agent.app.worlds.mobile.model import UiNode
 
 
 def _tools(store: FakeMobileStore | None = None) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:

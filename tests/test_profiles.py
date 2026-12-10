@@ -20,14 +20,14 @@ from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from test_product import SELECTION, runtime_for, settings_for
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.llm.registry import LlmRegistry
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.profiles import PROFILES, Profile, select
-from universal_agent.product.runtime import Runtime
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolDefinition, ToolOutcome
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ToolDefinition, ToolOutcome
+from universal_agent.app.product.profiles import PROFILES, Profile, select
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.core.kernel.errors import ErrorCode
+from universal_agent.core.llm.registry import LlmRegistry
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "virtual_home.py"
@@ -96,7 +96,7 @@ async def test_shell_family_cannot_be_split(tmp_path: Path) -> None:
         broken = Profile(name="broken", tools=("shell", "read_file"))
         patched = {**PROFILES, "broken": broken}
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("universal_agent.product.profiles.PROFILES", patched)
+            mp.setattr("universal_agent.app.product.profiles.PROFILES", patched)
             with pytest.raises(ValueError, match="shell_output"):
                 runtime.build_agent(await runtime.new_session(title="p"), profile="broken")
     finally:
@@ -283,7 +283,7 @@ async def test_subagent_inherits_parent_restriction(tmp_path: Path) -> None:
 
 def test_registry_subset_does_not_mutate_source() -> None:
     """裁剪必须产生新注册表：共享一份再删工具会污染别的 Agent。"""
-    from universal_agent.policy.permission import DangerLevel
+    from universal_agent.core.policy.permission import DangerLevel
 
     async def noop(ctx: object, args: object) -> ToolOutcome:
         return ToolOutcome(content="ok")

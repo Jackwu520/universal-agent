@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.kernel.cancel import CancelCause, Cancelled, CancelToken
-from universal_agent.kernel.events import TypedEventBus
+from universal_agent.core.kernel.cancel import CancelCause, Cancelled, CancelToken
+from universal_agent.core.kernel.events import TypedEventBus
 
 
 async def test_emit_delivers_in_subscription_order() -> None:

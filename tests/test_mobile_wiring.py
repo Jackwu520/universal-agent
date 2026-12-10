@@ -18,15 +18,15 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.kernel.errors import ConfigError, ErrorCode
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import ToolCallBlock, ToolResultMessage
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.config import Settings
-from universal_agent.product.runtime import Runtime
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.tools.types import ActionStatus
-from universal_agent.worlds.mobile.model import MobileSnapshot
+from universal_agent.agent.tools.types import ActionStatus
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.app.worlds.mobile.model import MobileSnapshot
+from universal_agent.core.kernel.errors import ConfigError, ErrorCode
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import ToolCallBlock, ToolResultMessage
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
 
 
 def _settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -271,7 +271,7 @@ async def test_agent_answers_what_is_on_screen(tmp_path: Path) -> None:
 
 
 def _ctx():
-    from universal_agent.tools.types import ToolContext
+    from universal_agent.agent.tools.types import ToolContext
 
     return ToolContext(session_id="s", turn=1, step=1)
 

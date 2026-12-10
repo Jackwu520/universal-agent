@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.tools.types import ActionStatus
-from universal_agent.worlds.mobile.dump import parse_ui_dump
-from universal_agent.worlds.mobile.model import MobileError
+from universal_agent.agent.tools.types import ActionStatus
+from universal_agent.app.worlds.mobile.dump import parse_ui_dump
+from universal_agent.app.worlds.mobile.model import MobileError
 
 _HEAD = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n"
 

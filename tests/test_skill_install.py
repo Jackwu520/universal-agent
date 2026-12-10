@@ -12,13 +12,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.extensions.skill import (
+from universal_agent.agent.extensions.skill import (
     SkillRegistry,
     SkillSource,
     parse_skill_markdown,
 )
-from universal_agent.extensions.skill_install import InstallSkillArgs, build_skill_tools
-from universal_agent.tools.types import ToolContext
+from universal_agent.agent.extensions.skill_install import InstallSkillArgs, build_skill_tools
+from universal_agent.agent.tools.types import ToolContext
 
 GOOD = """---
 name: demo-skill

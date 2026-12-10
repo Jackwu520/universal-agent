@@ -19,10 +19,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.policy.permission import DangerLevel
-from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
-from universal_agent.worlds.mobile.attachments import MODEL_IMAGE_MAX_SIDE, AttachmentStore
-from universal_agent.worlds.mobile.caps import (
+from universal_agent.agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.app.worlds.mobile.attachments import MODEL_IMAGE_MAX_SIDE, AttachmentStore
+from universal_agent.app.worlds.mobile.caps import (
     BatchArgs,
     BatchKeyStep,
     BatchTapStep,
@@ -42,8 +41,8 @@ from universal_agent.worlds.mobile.caps import (
     WaitArgs,
     build_mobile_tools,
 )
-from universal_agent.worlds.mobile.fake import FakeMobileStore
-from universal_agent.worlds.mobile.model import (
+from universal_agent.app.worlds.mobile.fake import FakeMobileStore
+from universal_agent.app.worlds.mobile.model import (
     ActionSnapshot,
     DeviceInfo,
     ForegroundApp,
@@ -52,6 +51,7 @@ from universal_agent.worlds.mobile.model import (
     SwipeSnapshot,
     UiNode,
 )
+from universal_agent.core.policy.permission import DangerLevel
 
 
 def _tools(store: FakeMobileStore | None = None, tmp_path: Path | None = None) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:

@@ -69,7 +69,7 @@
 **验收标志**
 
 - 写一个假的外部事件源脚本，灌事件 → `pytest` 之外再手动重启 agent → 事件还在
-- `grep -ri "电话\|iot\|voice" src/universal_agent/runtime src/universal_agent/session` 结果为空
+- `grep -ri "电话\|iot\|voice" src/universal_agent/agent/runtime src/universal_agent/core/session` 结果为空
 
 **为什么在这里**：IoT、语音、电话全部是"外部主动叫醒"。没有这一层，它们只能各自改核心。
 

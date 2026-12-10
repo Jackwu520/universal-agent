@@ -16,10 +16,14 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.execution.local import LocalExecution, Workspace
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import (
+from universal_agent.agent.tools.builtin import build_default_tools
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.core.execution.local import LocalExecution, Workspace
+from universal_agent.core.kernel.clock import SystemClock
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
@@ -28,10 +32,6 @@ from universal_agent.policy.permission import (
     Policy,
     Rule,
 )
-from universal_agent.tools.builtin import build_default_tools
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
 
 
 class EmptyArgs(BaseModel):

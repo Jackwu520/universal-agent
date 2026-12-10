@@ -12,8 +12,8 @@ import json
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
-from universal_agent.kernel.cancel import CancelToken
-from universal_agent.llm.types import (
+from universal_agent.core.kernel.cancel import CancelToken
+from universal_agent.core.llm.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,

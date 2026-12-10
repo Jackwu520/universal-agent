@@ -6,10 +6,10 @@ import asyncio
 
 import pytest
 
-from universal_agent.tools.types import ActionStatus, ToolContext
-from universal_agent.worlds.web.model import WebPage
-from universal_agent.worlds.web.seam import FETCH, WebError, WebSeam
-from universal_agent.worlds.web.tools import UNTRUSTED, FetchArgs, build_web_tools
+from universal_agent.agent.tools.types import ActionStatus, ToolContext
+from universal_agent.app.worlds.web.model import WebPage
+from universal_agent.app.worlds.web.seam import FETCH, WebError, WebSeam
+from universal_agent.app.worlds.web.tools import UNTRUSTED, FetchArgs, build_web_tools
 
 
 class FakeFetch:

@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.llm.fold import fold_chunks
-from universal_agent.llm.registry import LlmRegistry
-from universal_agent.llm.retry import RetryPolicy, stream_with_retry
-from universal_agent.llm.types import user_text
+from universal_agent.core.kernel.clock import SystemClock
+from universal_agent.core.llm.fold import fold_chunks
+from universal_agent.core.llm.registry import LlmRegistry
+from universal_agent.core.llm.retry import RetryPolicy, stream_with_retry
+from universal_agent.core.llm.types import user_text
 
 pytestmark = pytest.mark.live
 

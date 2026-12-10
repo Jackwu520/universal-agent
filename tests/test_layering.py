@@ -2,6 +2,15 @@
 
 `ARCHITECTURE.md` §3.5 的依赖方向是硬约束。人写代码时会为了方便反向 import，
 所以要有机器拦。这里只检查项目内 import（`universal_agent.*`），第三方不管。
+
+目录形态是三层分组：`core/` → `agent/` → `app/`，包名在第二段。
+
+    universal_agent.core.kernel.x      core 组，层 = kernel
+    universal_agent.agent.tools.types  agent 组，层 = tools
+    universal_agent.app.worlds.mobile  app 组，层 = worlds
+
+规则仍然按**层名**写（不按组名），因为"tools 不能 import runtime"这条约束
+跟它们被分在哪个目录无关。分组只是让人一眼看见方向。
 """
 
 from __future__ import annotations
@@ -11,9 +20,18 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "universal_agent"
 
+# 分组目录 -> 它下面允许出现的包。反过来就是"这个包属于哪个组"。
+GROUPS: dict[str, set[str]] = {
+    "core": {"kernel", "llm", "policy", "session", "execution", "observability"},
+    "agent": {"tools", "memory", "extensions", "runtime"},
+    "app": {"worlds", "visual", "product"},
+}
+GROUP_OF: dict[str, str] = {pkg: group for group, pkgs in GROUPS.items() for pkg in pkgs}
+
 # 每层允许依赖的层（含自身）。没列出的层默认只能依赖 kernel。
 #
-# 方向：kernel ← llm ← session ← runtime ← product
+# 方向（等价于目录方向 core/ → agent/ → app/）：
+#       kernel ← llm ← session ← runtime ← product
 #       kernel ← policy ← tools ← extensions
 #       kernel ← execution ← tools
 # 反向依赖一律禁止：session 不能知道 runtime 的存在，tools 不能 import runtime。
@@ -87,22 +105,45 @@ ROOT = "universal_agent"
 
 
 def _layer_of(path: Path) -> str:
+    """`core/kernel/x.py` -> kernel；`core/__init__.py` 与根文件 -> `__root__`。
+
+    第一段是分组名时要往下一段看，否则会把整个 core/ 当成一层。
+    """
     parts = path.relative_to(SRC).parts
-    return parts[0] if len(parts) > 1 else "__root__"
+    if len(parts) > 2 and parts[0] in GROUPS:
+        return parts[1]
+    if len(parts) > 1 and parts[0] in GROUP_OF:
+        return parts[0]
+    return "__root__"
+
+
+def _layer_of_module(module: str) -> str | None:
+    """`universal_agent.core.kernel.x` -> kernel。不在已知包里则 None。
+
+    以前直接取 `parts[1]`；加了分组之后中间多一段，必须跳过组名。
+    未知包（比如 `universal_agent.plugins` 这种 entry-point 组名）返回 None，
+    不能被误判成某一层。
+    """
+    parts = module.split(".")
+    if len(parts) < 2 or parts[0] != ROOT:
+        return None
+    if parts[1] in GROUPS:
+        return parts[2] if len(parts) > 2 and parts[2] in GROUPS[parts[1]] else None
+    return parts[1] if parts[1] in GROUP_OF else None
 
 
 def _imported_layers(tree: ast.AST) -> set[str]:
     layers: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            parts = node.module.split(".")
-            if parts[0] == ROOT and len(parts) > 1:
-                layers.add(parts[1])
+            layer = _layer_of_module(node.module)
+            if layer:
+                layers.add(layer)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                parts = alias.name.split(".")
-                if parts[0] == ROOT and len(parts) > 1:
-                    layers.add(parts[1])
+                layer = _layer_of_module(alias.name)
+                if layer:
+                    layers.add(layer)
     return layers
 
 
@@ -122,7 +163,7 @@ def collect_violations(root: Path = SRC) -> list[str]:
 
 
 def _imported_worlds(tree: ast.AST) -> set[str]:
-    """这个文件 import 了哪些 world 包（`universal_agent.worlds.<name>...`）。"""
+    """这个文件 import 了哪些 world 包（`universal_agent.app.worlds.<name>...`）。"""
     found: set[str] = set()
     for node in ast.walk(tree):
         modules: list[str] = []
@@ -132,8 +173,8 @@ def _imported_worlds(tree: ast.AST) -> set[str]:
             modules.extend(alias.name for alias in node.names)
         for module in modules:
             parts = module.split(".")
-            if len(parts) >= 3 and parts[0] == ROOT and parts[1] == "worlds":
-                found.add(parts[2])
+            if len(parts) >= 4 and parts[0] == ROOT and parts[1] == "app" and parts[2] == "worlds":
+                found.add(parts[3])
     return found
 
 
@@ -144,7 +185,7 @@ def test_worlds_do_not_import_each_other() -> None:
     而两个世界唯一的共同点只是"都是被操作的外部系统"。共享的东西应该上浮到
     `tools` / `policy` / `kernel`，不能靠横向 import 抄近路。
     """
-    root = SRC / "worlds"
+    root = SRC / "app" / "worlds"
     violations: list[str] = []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root)
@@ -159,7 +200,7 @@ def test_worlds_do_not_import_each_other() -> None:
 
 def test_world_isolation_checker_catches_violation() -> None:
     """扫描器本身也要被测：否则 worlds 之间那条规则永远是绿的。"""
-    source = "from universal_agent.worlds.home.mock import build_mock_home_tools\n"
+    source = "from universal_agent.app.worlds.home.mock import build_mock_home_tools\n"
     imported = _imported_worlds(ast.parse(source))
     assert imported == {"home"}
     # 站在 mobile 的位置看，这就是一次跨 world 依赖。
@@ -172,19 +213,19 @@ def test_no_reverse_imports() -> None:
 
 def test_scanner_detects_deliberate_reverse_import() -> None:
     """扫描器本身也要被测：否则它永远是绿的。"""
-    source = "from universal_agent.runtime.agent import Agent\n"
+    source = "from universal_agent.agent.runtime.agent import Agent\n"
 
     assert violations_in_source(source, "kernel") == ["kernel -> runtime"]
 
 
 def test_session_may_depend_on_llm_types() -> None:
-    source = "from universal_agent.llm.types import Message\n"
+    source = "from universal_agent.core.llm.types import Message\n"
 
     assert violations_in_source(source, "session") == []
 
 
 def test_llm_may_not_depend_on_session() -> None:
-    source = "import universal_agent.session.log\n"
+    source = "import universal_agent.core.session.log\n"
 
     assert violations_in_source(source, "llm") == ["llm -> session"]
 
@@ -192,5 +233,27 @@ def test_llm_may_not_depend_on_session() -> None:
 def test_key_layers_never_depend_upward() -> None:
     """抽查几条最容易"顺手就写了"的向上依赖。"""
     for layer, upper in FORBIDDEN_EXAMPLES:
-        source = f"from universal_agent.{upper}.anything import X\n"
+        source = f"from universal_agent.{GROUP_OF[upper]}.{upper}.anything import X\n"
         assert violations_in_source(source, layer) == [f"{layer} -> {upper}"], layer
+
+
+def test_only_grouped_packages_at_top_level() -> None:
+    """顶层只允许 `core/` `agent/` `app/` 三个目录，不许再冒出新包。
+
+    这条是给"目录树就是架构图"兜底的：一旦有人图省事在顶层建第 14 个包，
+    树就不再表达依赖方向，而且它会默认落在最底层（`ALLOWED` 里查不到）。
+    """
+    bare = sorted(
+        p.name
+        for p in SRC.iterdir()
+        if p.is_dir() and not p.name.startswith("__") and p.name not in GROUPS
+    )
+    assert bare == [], f"顶层出现了未分组的包：{bare}，请放进 core/ agent/ app/ 之一"
+
+
+def test_groups_match_reality() -> None:
+    """`GROUPS` 里写的包必须真实存在，且组名与 `GROUP_OF` 自洽。"""
+    for group, pkgs in GROUPS.items():
+        for pkg in pkgs:
+            assert (SRC / group / pkg).is_dir(), f"{group}/{pkg} 不存在"
+            assert GROUP_OF[pkg] == group

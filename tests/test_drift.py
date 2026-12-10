@@ -14,21 +14,21 @@ from typing import Any
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.execution.local import LocalExecution, Workspace
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.events import TypedEventBus
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.retry import RetryPolicy
-from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
-from universal_agent.runtime.agent import Agent, AgentConfig
-from universal_agent.runtime.drift import DriftDetector
-from universal_agent.runtime.events import EVENT_DRIFT
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.agent.runtime.agent import Agent, AgentConfig
+from universal_agent.agent.runtime.drift import DriftDetector
+from universal_agent.agent.runtime.events import EVENT_DRIFT
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.core.execution.local import LocalExecution, Workspace
+from universal_agent.core.kernel.clock import FrozenClock
+from universal_agent.core.kernel.events import TypedEventBus
+from universal_agent.core.kernel.ids import new_session_id
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.retry import RetryPolicy
+from universal_agent.core.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.store import JsonlStore
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)

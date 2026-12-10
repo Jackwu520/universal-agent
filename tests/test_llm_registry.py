@@ -8,10 +8,10 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.llm.openai_compat import OpenAiCompatAdapter, OpenAiCompatConfig
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import user_text
+from universal_agent.core.kernel.errors import ConfigError
+from universal_agent.core.llm.openai_compat import OpenAiCompatAdapter, OpenAiCompatConfig
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import user_text
 
 ENV = {
     "UA_LLM_BASE_URL": "https://gateway.test/v1",

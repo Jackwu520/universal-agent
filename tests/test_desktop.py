@@ -9,7 +9,7 @@ from __future__ import annotations
 import socket
 from pathlib import Path
 
-from universal_agent.product import desktop
+from universal_agent.app.product import desktop
 
 
 def test_app_home_honours_override(tmp_path: Path, monkeypatch) -> None:

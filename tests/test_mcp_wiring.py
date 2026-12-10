@@ -23,14 +23,14 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.extensions.mcp import DEFAULT_NOTE, McpError
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
-from universal_agent.product.config import Settings
-from universal_agent.product.runtime import Runtime
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.types import ToolContext
+from universal_agent.agent.extensions.mcp import DEFAULT_NOTE, McpError
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.types import ToolContext
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import DangerLevel, PermissionMode, Policy
 
 SERVER = Path(__file__).parent / "fixtures" / "mcp_echo_server.py"
 _SELECTION = ModelSelection(provider="fake", model="m")
@@ -155,14 +155,14 @@ def test_missing_config_file_means_no_servers(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     assert not settings.mcp_servers_file.exists()  # type: ignore[union-attr]
     # 不抛异常：MCP 是可选配件，没配就一个进程都不起。
-    from universal_agent.product.runtime import _load_mcp_servers
+    from universal_agent.app.product.runtime import _load_mcp_servers
 
     assert _load_mcp_servers(settings.mcp_servers_file) == []
 
 
 def test_malformed_config_file_is_loud(tmp_path: Path) -> None:
     """形状写错了要报错，不能当空列表——"配置错了"会表现成"模型没有这个能力"。"""
-    from universal_agent.product.runtime import _load_mcp_servers
+    from universal_agent.app.product.runtime import _load_mcp_servers
 
     (tmp_path / "mcp.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):

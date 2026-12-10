@@ -6,10 +6,19 @@ import asyncio
 from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.kernel.cancel import CancelCause, CancelToken
-from universal_agent.kernel.errors import LlmError
-from universal_agent.kernel.events import TypedEventBus
-from universal_agent.llm.types import (
+from universal_agent.agent.runtime.context import (
+    IMAGE_CHARS,
+    KEEP_IMAGES,
+    ContextBuilder,
+    count_images,
+    estimate_chars,
+    group_units,
+)
+from universal_agent.agent.runtime.jobs import EVENT_JOB_FINISHED, JobManager, JobState
+from universal_agent.core.kernel.cancel import CancelCause, CancelToken
+from universal_agent.core.kernel.errors import LlmError
+from universal_agent.core.kernel.events import TypedEventBus
+from universal_agent.core.llm.types import (
     AssistantMessage,
     FinishReason,
     ImageBlock,
@@ -21,17 +30,8 @@ from universal_agent.llm.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.observability.metrics import SessionMetrics
-from universal_agent.runtime.context import (
-    IMAGE_CHARS,
-    KEEP_IMAGES,
-    ContextBuilder,
-    count_images,
-    estimate_chars,
-    group_units,
-)
-from universal_agent.runtime.jobs import EVENT_JOB_FINISHED, JobManager, JobState
-from universal_agent.session.events import SessionEvent, SessionEventType
+from universal_agent.core.observability.metrics import SessionMetrics
+from universal_agent.core.session.events import SessionEvent, SessionEventType
 
 
 def _user(text: str) -> UserMessage:
@@ -267,8 +267,8 @@ def test_metrics_from_events() -> None:
 
 async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from test_agent_loop import Harness  # 复用 loop 测试的装配
-    from universal_agent.policy.permission import PermissionMode
-    from universal_agent.session.events import TurnEndReason
+    from universal_agent.core.policy.permission import PermissionMode
+    from universal_agent.core.session.events import TurnEndReason
 
     harness = Harness(
         tmp_path, [text_stream("cut off", finish=FinishReason.MAX_TOKENS)],
@@ -285,7 +285,7 @@ async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
 
 async def test_tool_stream_then_text_is_two_steps(tmp_path: Path) -> None:
     from test_agent_loop import Harness
-    from universal_agent.policy.permission import PermissionMode
+    from universal_agent.core.policy.permission import PermissionMode
 
     harness = Harness(
         tmp_path,

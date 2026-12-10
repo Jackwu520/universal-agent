@@ -19,19 +19,28 @@
 [`DECISIONS.md`](DECISIONS.md)；当前进度以本节为准。
 
 ```
-kernel/        错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
-llm/           7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 注册表 · 重试 · 记账
-session/       事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 投影
-policy/        4 档权限 · glob 规则 · 审批协议
-execution/     路径监狱 · 进程组终止 · 输出截断
-tools/         定义 · 注册表 · 执行器（权限/超时/取消/归因）· 内置 7 个
-extensions/    Skill · MCP(stdio) · Connector(声明式 HTTP)
-memory/        JSONL 长期笔记 · 关键词检索 · 注入上限
-observability/ JSON 日志 · 从事件流派生指标
-runtime/       inbox · prompt · context · agent loop · jobs
-product/       配置 · 装配 · CLI · HTTP API(SSE) · 导出
-frontend/      React 19 + Vite · 会话列表 · 流式消息流 · 工具卡 · 审批弹窗 · 文件/工具/技能面板
+src/universal_agent/
+├── core/                 第一层：没有"智能体"这个概念，每个包都能单独活
+│   ├── kernel/           错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
+│   ├── llm/              7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 注册表 · 重试 · 记账
+│   ├── policy/           4 档权限 · glob 规则 · 审批协议
+│   ├── session/          事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 投影
+│   ├── execution/        路径监狱 · 进程组终止 · 输出截断
+│   └── observability/    JSON 日志 · 从事件流派生指标
+├── agent/                第二层：智能体本体，不知道自己在哪个产品里跑
+│   ├── tools/            定义 · 注册表 · 执行器（权限/超时/取消/归因）· 内置 7 个
+│   ├── memory/           JSONL 长期笔记 · 关键词检索 · 注入上限
+│   ├── extensions/       Skill · MCP(stdio) · Connector(声明式 HTTP)
+│   └── runtime/          inbox · prompt · context · agent loop · jobs
+└── app/                  第三层：装配与外部世界，只有这里知道"这是个产品"
+    ├── worlds/           六类被操作的外部系统（mobile/home/computer/web/news/music）
+    ├── visual/           结构化数据 → 合规 SVG 图表
+    └── product/          配置 · 装配 · CLI · HTTP API(SSE) · 桌面窗口 · 导出
+frontend/                 React 19 + Vite · 会话列表 · 流式消息流 · 工具卡 · 审批弹窗
 ```
+
+**上面的顺序就是依赖顺序**（上依赖下，反向由 `tests/test_layering.py` 拦）。
+逐文件职责查 [`docs/MAP.md`](docs/MAP.md)，为什么这么分层查 [`ARCHITECTURE.md`](ARCHITECTURE.md) §4。
 
 ## 快速开始
 
@@ -60,7 +69,7 @@ python -m venv .venv
 HTTP API：
 
 ```bash
-.venv/Scripts/python -m uvicorn universal_agent.product.api:create_app --factory --port 8000
+.venv/Scripts/python -m uvicorn universal_agent.app.product.api:create_app --factory --port 8000
 # POST /sessions · PATCH/DELETE /sessions/{id} · POST /sessions/{id}/stream (SSE)
 # GET/POST /sessions/{id}/approvals · POST /sessions/{id}/cancel
 # GET /tools · GET /skills · GET /workspace/tree · GET /workspace/file
@@ -72,7 +81,7 @@ HTTP API：
 
 ```bash
 cd frontend && npm install && npm run build     # 产出 frontend/dist
-cd .. && .venv/Scripts/python -m uvicorn universal_agent.product.api:create_app --factory --port 8000
+cd .. && .venv/Scripts/python -m uvicorn universal_agent.app.product.api:create_app --factory --port 8000
 # 打开 http://127.0.0.1:8000
 ```
 
@@ -150,7 +159,7 @@ export UA_MOBILE_WORLD=fake
 
 三条约束写在代码里，不是口号：
 
-1. **ADB 命令只在 `worlds/mobile/adb.py` 里构造**，全部是静态 argv + `create_subprocess_exec`，
+1. **ADB 命令只在 `app/worlds/mobile/adb.py` 里构造**，全部是静态 argv + `create_subprocess_exec`，
    没有 shell；模型能影响的只有配置好的 serial，不能传命令字符串。
 2. **设备不在列表里就是 `UNREACHABLE`**，不会自动换成列表里的另一台设备。
 3. **退出码 0 不等于设备正常**：型号为空、截图不是 PNG、设备列表里状态是 `offline`/`unauthorized`，

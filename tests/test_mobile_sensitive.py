@@ -17,10 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
-from universal_agent.worlds.mobile import sensitive
-from universal_agent.worlds.mobile.attribution import FailureKind, classify
-from universal_agent.worlds.mobile.caps import (
+from universal_agent.agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.app.worlds.mobile import sensitive
+from universal_agent.app.worlds.mobile.attribution import FailureKind, classify
+from universal_agent.app.worlds.mobile.caps import (
     KeyArgs,
     LaunchArgs,
     ObserveArgs,
@@ -29,8 +29,8 @@ from universal_agent.worlds.mobile.caps import (
     TextArgs,
     build_mobile_tools,
 )
-from universal_agent.worlds.mobile.fake import FakeMobileStore
-from universal_agent.worlds.mobile.model import ForegroundApp, UiNode
+from universal_agent.app.worlds.mobile.fake import FakeMobileStore
+from universal_agent.app.worlds.mobile.model import ForegroundApp, UiNode
 
 _PAY_FG = ForegroundApp(package="com.example.shop", activity=".Checkout")
 _SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")

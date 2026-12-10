@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.tools.types import ActionStatus
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.model import MobileError
+from universal_agent.agent.tools.types import ActionStatus
+from universal_agent.app.worlds.mobile.attachments import AttachmentStore
+from universal_agent.app.worlds.mobile.model import MobileError
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 

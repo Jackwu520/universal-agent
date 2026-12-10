@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.worlds.mobile.model import (
+from universal_agent.app.worlds.mobile.model import (
     DeviceInfo,
     ForegroundApp,
     MobileSnapshot,

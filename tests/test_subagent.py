@@ -16,11 +16,11 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from test_product import SELECTION, ScriptedApprover, runtime_for, settings_for
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.llm.registry import LlmRegistry
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.runtime import Runtime
-from universal_agent.session.events import SessionEventType, TurnEndReason
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.core.kernel.errors import ErrorCode
+from universal_agent.core.llm.registry import LlmRegistry
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
 
 TASK_CALL = ("t1", "task", {"description": "统计模块数", "prompt": "数一下 src 下有多少个 .py 文件，只回答数字"})
 

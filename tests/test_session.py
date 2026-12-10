@@ -7,20 +7,20 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.errors import ErrorCode, SessionError
-from universal_agent.kernel.ids import SessionId, new_session_id
-from universal_agent.llm.types import (
+from universal_agent.core.kernel.clock import FrozenClock
+from universal_agent.core.kernel.errors import ErrorCode, SessionError
+from universal_agent.core.kernel.ids import SessionId, new_session_id
+from universal_agent.core.llm.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,
     Usage,
 )
-from universal_agent.session.events import SessionEventType, SurfaceReplace, TurnEndReason
-from universal_agent.session.log import SessionLog
-from universal_agent.session.projection import default_registry
-from universal_agent.session.store import JsonlStore
-from universal_agent.session.surface import fold_surface, fold_surface_detailed
+from universal_agent.core.session.events import SessionEventType, SurfaceReplace, TurnEndReason
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.projection import default_registry
+from universal_agent.core.session.store import JsonlStore
+from universal_agent.core.session.surface import fold_surface, fold_surface_detailed
 
 
 @pytest.fixture

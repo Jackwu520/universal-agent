@@ -20,10 +20,10 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from universal_agent.tools.types import ActionStatus
-from universal_agent.worlds.news.model import MIN_SUMMARY_CHARS, NewsDigest, NewsItem
-from universal_agent.worlds.news.providers.fake import FakeNewsProvider
-from universal_agent.worlds.news.providers.rss import (
+from universal_agent.agent.tools.types import ActionStatus
+from universal_agent.app.worlds.news.model import MIN_SUMMARY_CHARS, NewsDigest, NewsItem
+from universal_agent.app.worlds.news.providers.fake import FakeNewsProvider
+from universal_agent.app.worlds.news.providers.rss import (
     CLUSTER_THRESHOLD,
     FEEDS,
     RssNewsProvider,
@@ -33,8 +33,8 @@ from universal_agent.worlds.news.providers.rss import (
     rank_items,
     similarity,
 )
-from universal_agent.worlds.news.seam import WEEKLY, NewsError, NewsSeam
-from universal_agent.worlds.news.tools import WeeklyArgs, build_news_tools
+from universal_agent.app.worlds.news.seam import WEEKLY, NewsError, NewsSeam
+from universal_agent.app.worlds.news.tools import WeeklyArgs, build_news_tools
 
 # —————————————————————— 真机样本 ——————————————————————
 
@@ -534,7 +534,7 @@ def test_fake_provider_merges_its_sample_cluster() -> None:
 
 
 def test_default_feeds_are_all_known() -> None:
-    from universal_agent.worlds.news.providers.rss import DEFAULT_FEEDS
+    from universal_agent.app.worlds.news.providers.rss import DEFAULT_FEEDS
 
     assert all(name in FEEDS for name in DEFAULT_FEEDS)
     assert "infoq" not in DEFAULT_FEEDS, "infoq 摘要全是 7 字占位符，不该在默认表里"

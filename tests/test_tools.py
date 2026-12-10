@@ -8,13 +8,22 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from universal_agent.execution.base import ExecResult
-from universal_agent.execution.local import LocalExecution, Workspace
-from universal_agent.kernel.cancel import CancelCause, Cancelled, CancelToken
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import (
+from universal_agent.agent.tools.builtin import build_default_tools
+from universal_agent.agent.tools.builtin.shell import (
+    _blocked_hint,
+    _shell_syntax_note,
+    _syntax_hint,
+)
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolNameError, ToolRegistry, sanitize_tool_name
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.core.execution.base import ExecResult
+from universal_agent.core.execution.local import LocalExecution, Workspace
+from universal_agent.core.kernel.cancel import CancelCause, Cancelled, CancelToken
+from universal_agent.core.kernel.clock import SystemClock
+from universal_agent.core.kernel.errors import ErrorCode
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
@@ -23,11 +32,6 @@ from universal_agent.policy.permission import (
     Policy,
     Rule,
 )
-from universal_agent.tools.builtin import build_default_tools
-from universal_agent.tools.builtin.shell import _blocked_hint, _shell_syntax_note, _syntax_hint
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolNameError, ToolRegistry, sanitize_tool_name
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
 
 
 class ScriptedApprover:

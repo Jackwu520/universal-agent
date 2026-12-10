@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.tools.types import ToolContext, ToolDefinition
-from universal_agent.worlds.mobile.caps import MobileOpenArgs, build_mobile_tools
-from universal_agent.worlds.mobile.fake import FakeMobileStore
-from universal_agent.worlds.mobile.model import uri_problem
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition
+from universal_agent.app.worlds.mobile.caps import MobileOpenArgs, build_mobile_tools
+from universal_agent.app.worlds.mobile.fake import FakeMobileStore
+from universal_agent.app.worlds.mobile.model import uri_problem
 
 
 def _tools(

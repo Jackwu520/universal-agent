@@ -8,8 +8,8 @@
 
 本文件只暴露版本号。真正的入口是：
 - 命令行：`python -m universal_agent`
-- 装配：`universal_agent.product.runtime.Runtime`
-- 运行时：`universal_agent.runtime.agent.Agent`
+- 装配：`universal_agent.app.product.runtime.Runtime`
+- 运行时：`universal_agent.agent.runtime.agent.Agent`
 """
 
 from __future__ import annotations

@@ -17,25 +17,13 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.kernel.errors import ErrorCode, LlmError
-from universal_agent.llm.types import (
-    BlockEnd,
-    BlockStart,
-    FinishChunk,
-    FinishReason,
-    ImageBlock,
-    LlmErrorInfo,
-    ReasoningDelta,
-    TextDelta,
-)
-from universal_agent.policy.permission import DangerLevel
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.attribution import FailureKind, classify
-from universal_agent.worlds.mobile.caps import LocateArgs, build_mobile_tools
-from universal_agent.worlds.mobile.fake import FakeMobileStore
-from universal_agent.worlds.mobile.model import LocateResult, MobileError, UiNode
-from universal_agent.worlds.mobile.vision import (
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.app.worlds.mobile.attachments import AttachmentStore
+from universal_agent.app.worlds.mobile.attribution import FailureKind, classify
+from universal_agent.app.worlds.mobile.caps import LocateArgs, build_mobile_tools
+from universal_agent.app.worlds.mobile.fake import FakeMobileStore
+from universal_agent.app.worlds.mobile.model import LocateResult, MobileError, UiNode
+from universal_agent.app.worlds.mobile.vision import (
     OpenAiVisionLocator,
     find_in_tree,
     is_abstention,
@@ -47,6 +35,18 @@ from universal_agent.worlds.mobile.vision import (
     visible_label,
     weak_label_match,
 )
+from universal_agent.core.kernel.errors import ErrorCode, LlmError
+from universal_agent.core.llm.types import (
+    BlockEnd,
+    BlockStart,
+    FinishChunk,
+    FinishReason,
+    ImageBlock,
+    LlmErrorInfo,
+    ReasoningDelta,
+    TextDelta,
+)
+from universal_agent.core.policy.permission import DangerLevel
 
 # —————————————————————————— 输出解析 ——————————————————————————
 

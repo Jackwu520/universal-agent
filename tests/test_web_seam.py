@@ -6,10 +6,10 @@ import asyncio
 
 import pytest
 
-from universal_agent.kernel.cancel import Cancelled, CancelToken
-from universal_agent.tools.types import ActionStatus, ToolError
-from universal_agent.worlds.web.model import WebHit, WebPage
-from universal_agent.worlds.web.seam import FETCH, SEARCH, WebError, WebSeam
+from universal_agent.agent.tools.types import ActionStatus, ToolError
+from universal_agent.app.worlds.web.model import WebHit, WebPage
+from universal_agent.app.worlds.web.seam import FETCH, SEARCH, WebError, WebSeam
+from universal_agent.core.kernel.cancel import Cancelled, CancelToken
 
 
 class FakeFetch:

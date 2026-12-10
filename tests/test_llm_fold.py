@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.kernel.errors import ErrorCode, LlmError
-from universal_agent.llm.fold import fold_chunks
-from universal_agent.llm.types import (
+from universal_agent.core.kernel.errors import ErrorCode, LlmError
+from universal_agent.core.llm.fold import fold_chunks
+from universal_agent.core.llm.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,

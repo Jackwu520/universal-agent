@@ -250,58 +250,47 @@ worlds     ──► tools + policy + execution          ✗ 不得 import runti
 
 ## 4. 分层与模块地图
 
+**目录树本身就是架构图。**顶层只有三个目录，顺序即依赖方向：
+
 ```
 src/universal_agent/
-├── kernel/                 基础设施（无业务语义）
-│   ├── container.py        ServiceContainer：注册 / 解析 / 子 scope
-│   ├── events.py           TypedEventBus：emit / serial / waterfall
-│   ├── cancel.py           CancelToken / CancelCause
-│   ├── errors.py           AgentError 族（带 code，可序列化）
-│   ├── ids.py              SessionId / TurnId / StepId / ToolCallId (NewType)
-│   └── clock.py            Clock 抽象（测试可注入）
-│
-├── session/                事实层
-│   ├── events.py           SessionEvent 判别联合（pydantic）
-│   ├── log.py              SessionLog：append / 读 / seq 校验
-│   ├── store.py            SessionStore 端口：JsonlStore /（后）SqliteIndex
-│   ├── surface.py          fold_surface()：事件流 -> 模型可见消息序列
-│   ├── projection.py       ProjectionRegistry + asOfSeq 缓存
-│   └── repair.py           torn tail / 中断 turn 修复
-│
-├── llm/
-│   ├── types.py            Message / ContentBlock / StreamChunk / FinishReason / Usage
-│   ├── adapter.py          LlmAdapter 协议（唯一方法：stream）
-│   ├── openai_compat.py    OpenAI /chat/completions 兼容（DeepSeek、Qwen、Ollama、vLLM）
-│   ├── registry.py         多 provider / model routing
-│   ├── retry.py            退避策略（重试写事件，不静默）
-│   └── meter.py            TokenMeter：usage 记账 + 上下文压力
-│
-├── runtime/                控制层
-│   ├── agent.py            Agent driver：kick / turn / step / whenIdle
-│   ├── inbox.py            next-turn / next-step / claim / return
-│   ├── prompt.py           SystemPromptAssembler（有序 section + 增量）
-│   ├── context.py          上下文准备：runtime context 投影
-│   ├── compaction.py       摘要式压缩（事务写日志）
-│   └── lifecycle.py        Session -> Agent 的装配与释放
-│
-├── tools/
-│   ├── contracts.py        ToolDefinition / ToolRunContext / ToolResult / 决策闭集
-│   ├── registry.py         ToolRegistry + ToolStep（快照）
-│   ├── schema.py           pydantic/JSON Schema -> provider tool schema
-│   ├── pipeline.py         prepare → permission → dispatch → complete / 批处理
-│   └── builtin/            todo / ask_user / read_file / write_file / edit_file / shell
-│
-├── policy/                 permission.py（三旋钮）/ approval.py（配对审计）/ rules.py
-├── execution/              port.py（后端协议）/ local.py / sandbox_docker.py（后）
-├── extensions/             skill.py / mcp.py / connector.py / plugin.py
-├── memory/                 store.py / recall.py（V1 只做会话内 + 项目记忆）
-├── observability/          logging.py / trace.py / usage.py
-├── product/                api/（FastAPI + SSE）/ cli/ / web/（后）
-└── worlds/                 每一类"被操作的外部系统"，各自一个包
-    ├── home/               mock.py（内存设备，Phase 0 验证用）→ 未来 mqtt.py / devices.py
-    ├── computer/           空占位：等出现第二个 computer 后端（容器 / SSH）再搬 files/shell
-    └── mobile/             空占位：等附件存储与 scripted 形态就绪再动（T-35）
+├── core/      第一层：没有"智能体"这个概念，每个包都能单独活   (4,967 行)
+├── agent/     第二层：智能体本体，不知道自己在哪个产品里跑       (5,322 行)
+└── app/       第三层：装配与外部世界，只有这里知道"这是个产品"   (17,558 行)
 ```
+
+`core/` 往上是 `agent/`，再往上是 `app/`。**反向一律禁止**，由
+`tests/test_layering.py` 用 AST 扫描 import 强制，且有专门用例防止"顶层冒出第 14 个包"。
+
+| 组 | 包 | 行数 | 一句话 | 不许 import |
+|---|---|---:|---|---|
+| **core** | `kernel/` | 919 | 无业务语义的地基：容器 / 事件 / 取消 / 时钟 / 错误 / ids | 项目内任何其他包 |
+| | `llm/` | 1,387 | 模型接入。只知道 messages in / messages out | kernel 以上 |
+| | `policy/` | 176 | 权限与审批。回答"这一步能不能做" | tools / runtime |
+| | `session/` | 1,612 | **会话日志：模型可见上下文的唯一事实来源** | tools / runtime / product |
+| | `execution/` | 730 | **一切副作用最终从这里出去**（本地 / 容器 / 远端） | tools |
+| | `observability/` | 143 | 结构化日志、从事件流派生指标 | kernel+llm+session 以上 |
+| **agent** | `tools/` | 1,940 | 工具契约、注册表、执行器、大输出落盘 | runtime |
+| | `memory/` | 181 | 跨会话长期记忆 | runtime 以外（`ContextSource` 协议除外） |
+| | `extensions/` | 1,372 | Skill / MCP / Connector —— **Agent Core 不认识它们** | product |
+| | `runtime/` | 1,829 | 主循环、上下文压缩、提示词装配、inbox、jobs | extensions / memory / product |
+| **app** | `worlds/` | 13,315 | 六类"被操作的外部系统"，各自独立、互不 import | runtime / session / product |
+| | `visual/` | 338 | 只给人看的渲染产物（结构化数据 → SVG） | runtime / session / product |
+| | `product/` | 3,905 | 最终装配：`Runtime.create()` / profiles / CLI / HTTP / 桌面窗口 | —— |
+
+三条容易看错的地方：
+
+- **`worlds/` 放在第三层，不是第二层。**一个 world 是"被操作的外部系统"，它需要
+  "怎么定义工具 / 怎么判权限 / 怎么落副作用"，但**不需要**知道 Agent 怎么跑。把它和
+  `product` 并列，等于声明：**世界是产品的一部分，不是 Agent 的一部分**。
+- **`worlds/` 的 13,315 行不是耦合。**六个世界各自独立、互不 import（有专门守卫用例），
+  厚度是"领域本身的复杂度"。`mobile` 一家就 9,071 行——一台安卓手机的 adb / 控件树 /
+  验证 / 视觉定位本来就有这么多。
+- **`extensions` 与 `memory` 依赖 `runtime` 的唯一原因是 `runtime.prompt.ContextSource`**
+  ——那是它们要实现的协议，不是 Agent Loop 本身。反向绝不依赖。
+
+**逐文件索引**（每个文件的职责与"不许做的事"）在 **`docs/MAP.md`**，本文不再重复维护
+一份会过期的副本。要做 X 时先查那里。
 
 **为什么不做 monorepo**：Python 的多包分发（poetry workspace / 私有 index）运维成本远高于 TS，
 而我们只有一个部署单元。分层用目录 + import 测试守，比拆包更现实。

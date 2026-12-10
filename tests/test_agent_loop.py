@@ -15,24 +15,24 @@ from typing import Any
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.execution.local import LocalExecution, Workspace
-from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.errors import ErrorCode, LlmError
-from universal_agent.kernel.events import TypedEventBus
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import FinishReason, ToolResultMessage, Usage
-from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
-from universal_agent.runtime.agent import Agent, AgentConfig
-from universal_agent.runtime.events import EVENT_TOOL_FINISH
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.tools.builtin import build_default_tools
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ToolContext, ToolDefinition, ToolImage, ToolOutcome
+from universal_agent.agent.runtime.agent import Agent, AgentConfig
+from universal_agent.agent.runtime.events import EVENT_TOOL_FINISH
+from universal_agent.agent.tools.builtin import build_default_tools
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ToolContext, ToolDefinition, ToolImage, ToolOutcome
+from universal_agent.core.execution.local import LocalExecution, Workspace
+from universal_agent.core.kernel.cancel import CancelCause
+from universal_agent.core.kernel.clock import FrozenClock
+from universal_agent.core.kernel.errors import ErrorCode, LlmError
+from universal_agent.core.kernel.events import TypedEventBus
+from universal_agent.core.kernel.ids import new_session_id
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import FinishReason, ToolResultMessage, Usage
+from universal_agent.core.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.store import JsonlStore
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
@@ -97,7 +97,7 @@ class Harness:
 
 
 def _no_retry() -> Any:
-    from universal_agent.llm.retry import RetryPolicy
+    from universal_agent.core.llm.retry import RetryPolicy
 
     return RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0)
 

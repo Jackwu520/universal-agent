@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from universal_agent.llm.meter import TokenMeter
-from universal_agent.llm.types import Usage
+from universal_agent.core.llm.meter import TokenMeter
+from universal_agent.core.llm.types import Usage
 
 
 def test_usage_fields_add_up_without_double_counting() -> None:

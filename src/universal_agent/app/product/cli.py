@@ -1,0 +1,349 @@
+"""命令行界面。
+
+它是**产品层**，不是 Runtime 的一部分：这里可以随便 `print`，Runtime 里不行。
+唯一值得强调的设计点是：流式输出必须消费运行时事件（`agent/chunk`），
+而不是等 turn 结束后打印结果——否则 CLI 就成了"假流式"，而用户对 Agent 的第一印象
+恰恰来自这些 token 冒出来的速度。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Annotated, Any
+
+import typer
+
+from universal_agent.agent.extensions.skill import SkillRegistry
+from universal_agent.agent.runtime.events import (
+    EVENT_CHUNK,
+    EVENT_TOOL_FINISH,
+    EVENT_TOOL_START,
+    ChunkEmitted,
+    ToolFinished,
+    ToolStarted,
+)
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.export import render_json, render_markdown
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.app.product.summary import failure_reason, tool_summary
+from universal_agent.core.kernel.cancel import CancelCause
+from universal_agent.core.kernel.events import TypedEventBus
+from universal_agent.core.llm.types import ReasoningDelta, TextDelta
+from universal_agent.core.observability.logging import setup_logging
+from universal_agent.core.observability.metrics import SessionMetrics
+from universal_agent.core.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
+from universal_agent.core.session.events import SessionEventType
+
+app = typer.Typer(add_completion=False, help="Universal Agent 命令行")
+
+
+class ConsoleRenderer:
+    """把运行时事件渲染成终端输出。只依赖事件，不碰 Agent 内部状态。"""
+
+    def __init__(self, *, show_reasoning: bool = False) -> None:
+        self._show_reasoning = show_reasoning
+        self._open_line = False
+        self.tool_calls = 0
+        self.errors = 0
+        # 摘要需要参数（路径、命令、模式），而 tool/finish 不带参数，故在 start 时留存。
+        self._pending_args: dict[str, dict[str, Any]] = {}
+
+    def attach(self, bus: Any) -> None:
+        bus.on(EVENT_CHUNK, self._on_chunk)
+        bus.on(EVENT_TOOL_START, self._on_tool_start)
+        bus.on(EVENT_TOOL_FINISH, self._on_tool_finish)
+
+    async def _on_chunk(self, payload: Any) -> None:
+        if not isinstance(payload, ChunkEmitted):
+            return
+        chunk = payload.chunk
+        if isinstance(chunk, TextDelta):
+            print(chunk.text, end="", flush=True)
+            self._open_line = True
+        elif isinstance(chunk, ReasoningDelta) and self._show_reasoning:
+            print(f"\033[2m{chunk.text}\033[0m", end="", flush=True)
+            self._open_line = True
+
+    async def _on_tool_start(self, payload: Any) -> None:
+        if not isinstance(payload, ToolStarted):
+            return
+        self.tool_calls += 1
+        self._pending_args[payload.tool_call_id] = dict(payload.arguments)
+        self.newline()
+        args = json.dumps(payload.arguments, ensure_ascii=False)
+        print(f"\n\033[36m▸ {payload.name}\033[0m {args[:160]}", flush=True)
+
+    async def _on_tool_finish(self, payload: Any) -> None:
+        if not isinstance(payload, ToolFinished):
+            return
+        outcome = payload.outcome
+        arguments = self._pending_args.pop(payload.tool_call_id, {})
+        if outcome.is_error:
+            self.errors += 1
+            detail = failure_reason(outcome.content)
+            print(f"\033[31m✗ {payload.name}\033[0m \033[2m{detail}\033[0m", flush=True)
+        else:
+            detail = tool_summary(payload.name, arguments, outcome.value, outcome.content)
+            print(
+                f"\033[32m✓\033[0m {payload.name} \033[2m{detail} · {payload.duration_ms} ms\033[0m",
+                flush=True,
+            )
+
+    def newline(self) -> None:
+        if self._open_line:
+            print(flush=True)
+            self._open_line = False
+
+
+class ConsoleApprover:
+    """终端确认。默认拒绝：回车即拒绝，必须显式输入 y。"""
+
+    def __init__(self) -> None:
+        self.always = False
+
+    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+        if self.always:
+            return ApprovalOutcome(approved=True, note="auto-approved in this session")
+        print("\n\033[33m⚠ 需要确认\033[0m")
+        print(f"  工具：{request.tool}（{request.danger}）")
+        print(f"  原因：{request.reason}")
+        print(f"  参数：{json.dumps(request.arguments, ensure_ascii=False)[:500]}")
+        answer = (await asyncio.to_thread(input, "  允许执行？[y/N/a=本次全部允许] ")).strip().lower()
+        if answer in {"a", "all"}:
+            self.always = True
+            return ApprovalOutcome(approved=True, note="approved for the rest of the session")
+        return ApprovalOutcome(approved=answer in {"y", "yes"}, note=answer or "denied")
+
+
+def _title(prompt: str) -> str:
+    """会话标题。截断时补省略号——否则列表里看着像一句说完了的话。"""
+    text = " ".join(prompt.split())
+    return text if len(text) <= 40 else text[:40] + "…"
+
+
+def _settings(permission: str | None) -> Settings:
+    settings = Settings.load()
+    setup_logging(settings.log_level, json_output=settings.json_logs)
+    if permission:
+        settings = settings.model_copy(update={"permission": PermissionMode(permission)})
+    return settings
+
+
+async def _single_turn(
+    settings: Settings, prompt: str, *, session_id: str | None, approver: Any
+) -> int:
+    runtime = await Runtime.create(settings)
+    try:
+        log = (
+            await runtime.open_session(session_id)
+            if session_id
+            else await runtime.new_session(title=_title(prompt))
+        )
+        bus = _new_bus()
+        renderer = ConsoleRenderer()
+        renderer.attach(bus)
+        agent = runtime.agent(log, approver=approver, bus=bus)
+        agent.send(prompt)
+        result = await agent.run_turn()
+        renderer.newline()
+        if result is None:
+            print("没有执行任何 turn", flush=True)
+            return 1
+        usage = result.usage
+        print(
+            f"\n[{result.reason}] steps={result.steps} "
+            f"tokens={usage.input_tokens}+{usage.output_tokens} session={log.session_id}",
+            flush=True,
+        )
+        if result.error:
+            print(f"\033[31merror: {result.error.get('code')} {result.error.get('message')}\033[0m")
+            return 1
+        return 0
+    finally:
+        await runtime.close()
+
+
+async def _chat(settings: Settings, *, session_id: str | None) -> None:
+    runtime = await Runtime.create(settings)
+    approver = ConsoleApprover()
+    bus = _new_bus()
+    renderer = ConsoleRenderer()
+    renderer.attach(bus)
+
+    log = (
+        await runtime.open_session(session_id)
+        if session_id
+        else await runtime.new_session(title="interactive")
+    )
+    agent = runtime.agent(log, approver=approver, bus=bus)
+    print(f"Universal Agent ｜ session={log.session_id} ｜ permission={settings.permission}")
+    print("输入 /exit 退出，/metrics 看统计，Ctrl+C 中断当前轮\n")
+    try:
+        while True:
+            try:
+                line = (await asyncio.to_thread(input, "\033[1m你 ›\033[0m ")).strip()
+            except EOFError:
+                break
+            if not line:
+                continue
+            if line in {"/exit", "/quit"}:
+                break
+            if line == "/metrics":
+                metrics = SessionMetrics.from_events(log.events)
+                print(metrics.model_dump_json(indent=2))
+                continue
+            if line == "/tools":
+                print("\n".join(runtime.tools.names))
+                continue
+            agent.send(line)
+            try:
+                await agent.run_turn()
+            except KeyboardInterrupt:
+                agent.cancel(CancelCause.USER, reason="ctrl-c")
+                print("\n[已取消]")
+            renderer.newline()
+            print()
+    finally:
+        await runtime.close()
+
+
+def _new_bus() -> TypedEventBus:
+    return TypedEventBus()
+
+
+@app.command()
+def chat(
+    session: Annotated[str | None, typer.Option("--session", "-s", help="恢复指定会话")] = None,
+    permission: Annotated[str | None, typer.Option("--permission", "-p", help="ask|allow|readonly|deny")] = None,
+) -> None:
+    """进入交互式对话。"""
+    settings = _settings(permission)
+    asyncio.run(_chat(settings, session_id=session))
+
+
+@app.command()
+def run(
+    prompt: Annotated[str, typer.Argument(help="一次性任务")],
+    session: Annotated[str | None, typer.Option("--session", "-s")] = None,
+    permission: Annotated[str | None, typer.Option("--permission", "-p")] = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="自动批准所有工具调用")] = False,
+) -> None:
+    """执行一次性任务（默认拒绝所有需要确认的工具）。"""
+    settings = _settings(permission or ("allow" if yes else None))
+    code = asyncio.run(_single_turn(settings, prompt, session_id=session, approver=None))
+    raise typer.Exit(code)
+
+
+@app.command("sessions")
+def list_sessions() -> None:
+    """列出历史会话。"""
+    settings = _settings(None)
+    asyncio.run(_print_sessions(settings))
+
+
+async def _print_sessions(settings: Settings) -> None:
+    runtime = await Runtime.create(settings)
+    try:
+        metas = await runtime.list_sessions()
+    finally:
+        await runtime.close()
+    if not metas:
+        print("（还没有会话）")
+        return
+    for meta in metas:
+        title = meta.title or "(未命名)"
+        print(f"{meta.session_id}  {meta.created:%Y-%m-%d %H:%M}  {title}")
+
+
+@app.command()
+def show(session: Annotated[str, typer.Argument(help="会话 ID")]) -> None:
+    """打印会话记录与统计。"""
+    settings = _settings(None)
+    asyncio.run(_show(settings, session))
+
+
+async def _show(settings: Settings, session_id: str) -> None:
+    runtime = await Runtime.create(settings)
+    try:
+        log = await runtime.open_session(session_id)
+    finally:
+        await runtime.close()
+    for event in log.events:
+        if event.type is SessionEventType.USER_MESSAGE:
+            print(f"\n\033[1m用户\033[0m: {event.message().text}")
+        elif event.type is SessionEventType.ASSISTANT_MESSAGE:
+            print(f"\033[1m助手\033[0m: {event.message().text}")
+        elif event.type is SessionEventType.TOOL_RESULT:
+            code = event.tool_result_code()
+            mark = "✗" if code else "✓"
+            message = event.data.get("message")
+            call_id = message.get("tool_call_id", "") if isinstance(message, dict) else ""
+            print(f"  {mark} {call_id} {code or ''}")
+    print("\n" + SessionMetrics.from_events(log.events).model_dump_json(indent=2))
+
+
+@app.command()
+def export(
+    session: Annotated[str, typer.Argument(help="会话 ID")],
+    output: Annotated[str | None, typer.Option("--output", "-o", help="输出文件；默认打印到 stdout")] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="markdown|json")] = "markdown",
+) -> None:
+    """导出会话（markdown 便于阅读，json 便于归档）。"""
+    settings = _settings(None)
+    asyncio.run(_export(settings, session, output, fmt))
+
+
+async def _export(settings: Settings, session_id: str, output: str | None, fmt: str) -> None:
+    from pathlib import Path
+
+    runtime = await Runtime.create(settings)
+    try:
+        log = await runtime.open_session(session_id)
+    finally:
+        await runtime.close()
+
+    body = render_json(log) if fmt == "json" else render_markdown(log)
+
+    if output:
+        # CLI 已经退出运行时，这里写盘不涉及事件循环里的阻塞——但仍用 to_thread 保持习惯一致。
+        await asyncio.to_thread(Path(output).write_text, body, "utf-8")
+        print(f"已写入 {output}")
+    else:
+        print(body)
+
+
+@app.command("tools")
+def list_tools() -> None:
+    """列出已注册工具。"""
+    settings = _settings(None)
+    asyncio.run(_list_tools(settings))
+
+
+async def _list_tools(settings: Settings) -> None:
+    runtime = await Runtime.create(settings)
+    try:
+        for name in runtime.tools.names:
+            tool = runtime.tools.require(name)
+            print(f"{name:24} {tool.danger:12} {tool.description[:70]}")
+    finally:
+        await runtime.close()
+
+
+@app.command("skills")
+def list_skills() -> None:
+    """列出可用技能。"""
+    settings = _settings(None)
+    registry = SkillRegistry.load_dir(settings.skills_dir)
+    if not registry.names:
+        print(f"（{settings.skills_dir} 下没有技能）")
+        return
+    for skill in registry.all():
+        print(f"{skill.name:20} {skill.description}")
+
+
+def main() -> None:
+    app()
+
+
+__all__ = ["ConsoleApprover", "ConsoleRenderer", "app", "main"]

@@ -8,14 +8,14 @@ import httpx
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.extensions.connector import ConnectorSpec, HttpConnector, HttpToolSpec
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
-from universal_agent.product.config import Settings
-from universal_agent.product.runtime import Runtime
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.tools.types import ToolContext
+from universal_agent.agent.extensions.connector import ConnectorSpec, HttpConnector, HttpToolSpec
+from universal_agent.agent.tools.types import ToolContext
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.core.kernel.errors import ErrorCode
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.policy.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
 
 SELECTION = ModelSelection(provider="fake", model="m")
 
@@ -156,7 +156,7 @@ async def test_connector_tool_against_mock_transport(tmp_path: Path) -> None:
 def test_api_smoke(tmp_path: Path) -> None:
     from fastapi.testclient import TestClient
 
-    from universal_agent.product.api import create_app
+    from universal_agent.app.product.api import create_app
 
     async def build() -> Runtime:
         runtime, _ = await runtime_for(tmp_path, [text_stream("hi")], permission=PermissionMode.ALLOW)

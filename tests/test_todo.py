@@ -14,19 +14,19 @@ from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
 from test_agent_loop import Harness, types_of
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.kernel.todo import TodoItem, TodoStatus
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.summary import tool_summary
-from universal_agent.session.events import (
+from universal_agent.app.product.summary import tool_summary
+from universal_agent.core.kernel.errors import ErrorCode
+from universal_agent.core.kernel.ids import new_session_id
+from universal_agent.core.kernel.todo import TodoItem, TodoStatus
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.events import (
     SessionEvent,
     SessionEventType,
     TodoUpdateData,
     TurnEndReason,
 )
-from universal_agent.session.projection import latest_todos
+from universal_agent.core.session.projection import latest_todos
 
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 
@@ -147,8 +147,8 @@ def test_todo_write_tool_alone_returns_value() -> None:
     """不跑 loop 也能单独用：value 是 UI 与事件的唯一数据来源。"""
     import asyncio
 
-    from universal_agent.tools.builtin.todo import build_todo_tool
-    from universal_agent.tools.types import ToolContext
+    from universal_agent.agent.tools.builtin.todo import build_todo_tool
+    from universal_agent.agent.tools.types import ToolContext
 
     tool = build_todo_tool()
     call = ToolCallBlock(id="c1", name="todo_write", arguments={"todos": PLAN})

@@ -9,15 +9,15 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.llm.openai_compat import to_openai_messages
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.types import TextBlock, ToolResultMessage, WidgetBlock
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.product.config import Settings
-from universal_agent.product.runtime import Runtime
-from universal_agent.tools.types import ToolContext
-from universal_agent.visual import WidgetError, build_visual_tools, svg_doc, validate
-from universal_agent.visual.charts import BarArgs, FlowArgs, LineArgs
+from universal_agent.agent.tools.types import ToolContext
+from universal_agent.app.product.config import Settings
+from universal_agent.app.product.runtime import Runtime
+from universal_agent.app.visual import WidgetError, build_visual_tools, svg_doc, validate
+from universal_agent.app.visual.charts import BarArgs, FlowArgs, LineArgs
+from universal_agent.core.llm.openai_compat import to_openai_messages
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.types import TextBlock, ToolResultMessage, WidgetBlock
+from universal_agent.core.policy.permission import PermissionMode
 
 _CTX = ToolContext(session_id="visual-test", turn=1, step=1)
 _SELECTION = ModelSelection(provider="fake", model="m")

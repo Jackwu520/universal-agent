@@ -258,7 +258,7 @@ def main(argv=None) -> int:
 M1 大约 80 行，可直接用：
 
 ```python
-# src/universal_agent/product/desktop.py
+# src/universal_agent/app/product/desktop.py
 from __future__ import annotations
 import os, socket, sys, threading, logging
 from pathlib import Path

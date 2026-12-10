@@ -29,8 +29,8 @@ import paho.mqtt.client as mqtt
 import pytest
 from paho.mqtt.enums import CallbackAPIVersion
 
-from universal_agent.worlds.home.model import EntityType
-from universal_agent.worlds.home.mqtt import MqttHomeStore
+from universal_agent.app.worlds.home.model import EntityType
+from universal_agent.app.worlds.home.mqtt import MqttHomeStore
 
 ROOT = Path(__file__).resolve().parents[1]
 DEVICE = ROOT / "iot" / "python" / "esp32_light.py"

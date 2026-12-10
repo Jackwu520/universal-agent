@@ -11,14 +11,14 @@ from typing import Any
 
 import pytest
 
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import PermissionMode, Policy
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ActionStatus, ToolContext, ToolOutcome
-from universal_agent.worlds.home.caps import build_home_tools
-from universal_agent.worlds.home.ha import HaHomeStore, HaRejected, HaUnavailable
-from universal_agent.worlds.home.model import EntityType, HomeError
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ActionStatus, ToolContext, ToolOutcome
+from universal_agent.app.worlds.home.caps import build_home_tools
+from universal_agent.app.worlds.home.ha import HaHomeStore, HaRejected, HaUnavailable
+from universal_agent.app.worlds.home.model import EntityType, HomeError
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import PermissionMode, Policy
 
 LIGHT = "light.living_room"
 LOCK = "lock.front_door"

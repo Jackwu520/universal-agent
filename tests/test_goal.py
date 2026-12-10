@@ -16,7 +16,7 @@ import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
 from test_agent_loop import Harness, types_of
-from universal_agent.kernel.goal import (
+from universal_agent.core.kernel.goal import (
     Goal,
     GoalAction,
     GoalError,
@@ -24,11 +24,11 @@ from universal_agent.kernel.goal import (
     GoalStaleError,
     transition,
 )
-from universal_agent.policy.permission import PermissionMode
-from universal_agent.session.events import SessionEventType
-from universal_agent.session.goal import SessionGoalService, fold_goal
-from universal_agent.session.log import SessionLog
-from universal_agent.session.projection import goal_of
+from universal_agent.core.policy.permission import PermissionMode
+from universal_agent.core.session.events import SessionEventType
+from universal_agent.core.session.goal import SessionGoalService, fold_goal
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.projection import goal_of
 
 NOW = "2026-12-07T12:00:00+00:00"
 OBJECTIVE = "把登录页的样式改成和设计稿一致"
@@ -105,9 +105,9 @@ def test_clear_returns_none() -> None:
 
 
 async def _log(tmp_path: Path) -> SessionLog:
-    from universal_agent.kernel.clock import FrozenClock
-    from universal_agent.kernel.ids import new_session_id
-    from universal_agent.session.store import JsonlStore
+    from universal_agent.core.kernel.clock import FrozenClock
+    from universal_agent.core.kernel.ids import new_session_id
+    from universal_agent.core.session.store import JsonlStore
 
     clock = FrozenClock(start=datetime(2026, 12, 7, 12, 0, tzinfo=UTC))
     return await SessionLog.create(

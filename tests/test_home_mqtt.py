@@ -23,15 +23,15 @@ import paho.mqtt.client as mqtt
 import pytest
 from paho.mqtt.enums import CallbackAPIVersion
 
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import PermissionMode, Policy
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ActionStatus, ToolContext, ToolOutcome
-from universal_agent.worlds.home import build_home_tools
-from universal_agent.worlds.home.model import EntityType, HomeSnapshot
-from universal_agent.worlds.home.mqtt import MqttHomeStore
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ActionStatus, ToolContext, ToolOutcome
+from universal_agent.app.worlds.home import build_home_tools
+from universal_agent.app.worlds.home.model import EntityType, HomeSnapshot
+from universal_agent.app.worlds.home.mqtt import MqttHomeStore
+from universal_agent.core.kernel.clock import SystemClock
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import PermissionMode, Policy
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "virtual_home.py"

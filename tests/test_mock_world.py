@@ -15,22 +15,22 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.retry import RetryPolicy
-from universal_agent.llm.types import ToolCallBlock
-from universal_agent.policy.permission import DangerLevel, PermissionMode, Policy
-from universal_agent.runtime.agent import Agent, AgentConfig
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
-from universal_agent.tools.types import ActionStatus, ToolContext, ToolOutcome
-from universal_agent.worlds.home.caps import build_home_tools
-from universal_agent.worlds.home.mock import MockHomeStore
-from universal_agent.worlds.home.model import EntityType, HomeSnapshot
+from universal_agent.agent.runtime.agent import Agent, AgentConfig
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.agent.tools.types import ActionStatus, ToolContext, ToolOutcome
+from universal_agent.app.worlds.home.caps import build_home_tools
+from universal_agent.app.worlds.home.mock import MockHomeStore
+from universal_agent.app.worlds.home.model import EntityType, HomeSnapshot
+from universal_agent.core.kernel.clock import FrozenClock
+from universal_agent.core.kernel.ids import new_session_id
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.retry import RetryPolicy
+from universal_agent.core.llm.types import ToolCallBlock
+from universal_agent.core.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.store import JsonlStore
 
 SELECTION = ModelSelection(provider="fake", model="m")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)

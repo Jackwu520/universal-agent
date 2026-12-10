@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.tools.types import ActionStatus
-from universal_agent.worlds.mobile.adb import AdbMobileStore
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.model import ConnectionKind, DeviceState, MobileError
+from universal_agent.agent.tools.types import ActionStatus
+from universal_agent.app.worlds.mobile.adb import AdbMobileStore
+from universal_agent.app.worlds.mobile.attachments import AttachmentStore
+from universal_agent.app.worlds.mobile.model import ConnectionKind, DeviceState, MobileError
+from universal_agent.core.kernel.errors import ConfigError
 
 # 一个可执行的"假 adb"：记录 argv，按 scenario 文件的内容输出。
 # 用 __LOG__ / __SCENARIO__ 两个占位符注入真实路径（Windows 路径里有反斜杠，

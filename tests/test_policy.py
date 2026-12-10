@@ -6,8 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.execution.local import ExecError, LocalExecution, Workspace, truncate_middle
-from universal_agent.policy.permission import (
+from universal_agent.core.execution.local import (
+    ExecError,
+    LocalExecution,
+    Workspace,
+    truncate_middle,
+)
+from universal_agent.core.policy.permission import (
     DangerLevel,
     DecisionKind,
     PermissionMode,

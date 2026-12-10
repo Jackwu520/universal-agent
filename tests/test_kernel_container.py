@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.kernel.container import (
+from universal_agent.core.kernel.container import (
     ServiceContainer,
     ServiceCycleError,
     ServiceResolutionError,

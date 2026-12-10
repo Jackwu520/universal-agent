@@ -18,25 +18,25 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.execution.local import LocalExecution, Workspace
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.errors import ConfigError, ErrorCode, LlmError
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.llm.openai_compat import http_error, is_overflow
-from universal_agent.llm.registry import LlmRegistry, ModelSelection
-from universal_agent.llm.retry import RetryPolicy
-from universal_agent.llm.types import AssistantMessage, TextBlock, UserMessage
-from universal_agent.policy.permission import PermissionMode, Policy
-from universal_agent.product.config import Settings
-from universal_agent.runtime.agent import Agent, AgentConfig
-from universal_agent.runtime.compact import Compactor
-from universal_agent.session.events import SessionEventType, TurnEndReason
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.session.surface import fold_surface
-from universal_agent.tools.builtin import build_default_tools
-from universal_agent.tools.executor import ToolExecutor
-from universal_agent.tools.registry import ToolRegistry
+from universal_agent.agent.runtime.agent import Agent, AgentConfig
+from universal_agent.agent.runtime.compact import Compactor
+from universal_agent.agent.tools.builtin import build_default_tools
+from universal_agent.agent.tools.executor import ToolExecutor
+from universal_agent.agent.tools.registry import ToolRegistry
+from universal_agent.app.product.config import Settings
+from universal_agent.core.execution.local import LocalExecution, Workspace
+from universal_agent.core.kernel.clock import FrozenClock
+from universal_agent.core.kernel.errors import ConfigError, ErrorCode, LlmError
+from universal_agent.core.kernel.ids import new_session_id
+from universal_agent.core.llm.openai_compat import http_error, is_overflow
+from universal_agent.core.llm.registry import LlmRegistry, ModelSelection
+from universal_agent.core.llm.retry import RetryPolicy
+from universal_agent.core.llm.types import AssistantMessage, TextBlock, UserMessage
+from universal_agent.core.policy.permission import PermissionMode, Policy
+from universal_agent.core.session.events import SessionEventType, TurnEndReason
+from universal_agent.core.session.log import SessionLog
+from universal_agent.core.session.store import JsonlStore
+from universal_agent.core.session.surface import fold_surface
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 
@@ -248,7 +248,7 @@ async def test_overflow_degrades_only_once(tmp_path: Path) -> None:
 
 def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) -> None:
     """UA_WORKSPACES 用 os.pathsep 分隔：Windows 路径含冒号，不能用冒号切。"""
-    from universal_agent.product.config import Settings
+    from universal_agent.app.product.config import Settings
 
     first = tmp_path / "one"
     second = tmp_path / "two"
