@@ -54,9 +54,16 @@ def map_body() -> str:
 
 
 def documented_refs() -> set[str]:
-    """地图里所有反引号包起来的 `.py` 引用，去掉包外文件。"""
+    """地图里所有反引号包起来的 `.py` 引用，去掉包外文件与命令行。
+
+    带空格的是命令（`` `python scripts/gen_arch.py` ``），不是文件路径。
+    """
     refs = set(re.findall(r"`([^`]+\.py)`", map_body()))
-    return {ref for ref in refs if not ref.startswith(EXTERNAL_PREFIXES)}
+    return {
+        ref
+        for ref in refs
+        if not ref.startswith(EXTERNAL_PREFIXES) and " " not in ref
+    }
 
 
 def documented_names() -> set[str]:

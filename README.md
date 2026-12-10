@@ -40,7 +40,10 @@ frontend/                 React 19 + Vite · 会话列表 · 流式消息流 · 
 ```
 
 **上面的顺序就是依赖顺序**（上依赖下，反向由 `tests/test_layering.py` 拦）。
-逐文件职责查 [`docs/MAP.md`](docs/MAP.md)，为什么这么分层查 [`ARCHITECTURE.md`](ARCHITECTURE.md) §4。
+
+想先看全貌：[**`docs/ARCHITECTURE.html`**](docs/ARCHITECTURE.html)（功能架构图 —— 每个模块能做什么、
+一次请求怎么走、手上到底有多少工具）。逐文件职责查 [`docs/MAP.md`](docs/MAP.md)，
+为什么这么分层查 [`ARCHITECTURE.md`](ARCHITECTURE.md) §4。
 
 ## 快速开始
 

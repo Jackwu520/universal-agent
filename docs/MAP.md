@@ -21,25 +21,30 @@ src/universal_agent/
 
 ## 1. 十三个包，一句话
 
-| 组 | 包 | 行数 | 一句话职责 | 不许做的事 |
-|---|---|---:|---|---|
-| **core** | `kernel/` | 919 | 无业务语义的基础设施（取消、时钟、容器、事件、错误、ID） | import 任何项目内其他包 |
-| | `llm/` | 1,387 | 模型无关的请求/流契约 + provider 适配器 | 知道 session / tool / agent 存在 |
-| | `policy/` | 176 | 把"要不要问人"变成 Runtime 能力 | 知道具体工具 |
-| | `session/` | 1,612 | 事实层：事件流、投影、修复 | import runtime / tools / policy |
-| | `execution/` | 730 | **一切副作用最终从这里出去**（路径监狱、子进程） | 知道是哪个工具在调用 |
-| | `observability/` | 143 | 结构化日志 + 从事件流派生指标 | 改事件流 |
-| **agent** | `tools/` | 1,940 | 工具的定义、注册、执行、权限判定 | 自己拼路径（必须走 execution） |
-| | `memory/` | 181 | 跨会话的长期笔记 | 碰 session 日志 |
-| | `extensions/` | 1,372 | Skill / MCP / Connector 的接入点 | 被 runtime import |
-| | `runtime/` | 1,829 | 控制层：inbox、prompt、context、**agent loop** | 知道 product 的存在 |
-| **app** | `worlds/` | 13,315 | 六类"被操作的外部系统" | 互相 import；import runtime / session / product |
-| | `visual/` | 338 | 只给人看的渲染产物（合规 SVG） | 影响模型上下文 |
-| | `product/` | 3,905 | 装配层 + 三个入口（CLI / API / 桌面） | 被下层 import |
+| 组 | 包 | 一句话职责 | 不许做的事 |
+|---|---|---|---|
+| **core** | `kernel/` | 无业务语义的基础设施（取消、时钟、容器、事件、错误、ID） | import 任何项目内其他包 |
+| | `llm/` | 模型无关的请求/流契约 + provider 适配器 | 知道 session / tool / agent 存在 |
+| | `policy/` | 把"要不要问人"变成 Runtime 能力 | 知道具体工具 |
+| | `session/` | 事实层：事件流、投影、修复 | import runtime / tools / policy |
+| | `execution/` | **一切副作用最终从这里出去**（路径监狱、子进程） | 知道是哪个工具在调用 |
+| | `observability/` | 结构化日志 + 从事件流派生指标 | 改事件流 |
+| **agent** | `tools/` | 工具的定义、注册、执行、权限判定 | 自己拼路径（必须走 execution） |
+| | `memory/` | 跨会话的长期笔记 | 碰 session 日志 |
+| | `extensions/` | Skill / MCP / Connector 的接入点 | 被 runtime import |
+| | `runtime/` | 控制层：inbox、prompt、context、**agent loop** | 知道 product 的存在 |
+| **app** | `worlds/` | 六类"被操作的外部系统" | 互相 import；import runtime / session / product |
+| | `visual/` | 只给人看的渲染产物（合规 SVG） | 影响模型上下文 |
+| | `product/` | 装配层 + 三个入口（CLI / API / 桌面） | 被下层 import |
 
-> `worlds/` 占 47% 是**投入倾斜**，不是结构问题。它内部每个世界都是同一个六件套（见 §3），
-> 而且互不 import。`mobile` 一家 9,071 行——一台安卓手机的 adb / 控件树 / 验证 / 视觉定位
-> 本来就有这么多。
+> **规模（行数 / 文件数）、每个包的具体能力、一次请求怎么走**，看
+> **[`docs/ARCHITECTURE.html`](ARCHITECTURE.html)**——那张能力视图由
+> `tests/test_arch_diagram.py` 守着，数字由 `python scripts/gen_arch.py` 刷新。
+> 本文不重复写数字，避免三处各写一份然后一起过期。
+
+> `worlds/` 占了全项目近一半代码，这是**投入倾斜**，不是结构问题。它内部每个世界都是
+> 同一个六件套（见 §3），而且互不 import。`mobile` 一家就顶得上一个中小型项目——
+> 一台安卓手机的 adb / 控件树 / 动作验证 / 视觉定位本来就有这么多。
 
 **只有三个分组目录，没有第四个。**`tests/test_only_grouped_packages_at_top_level` 拦着。
 
@@ -135,11 +140,11 @@ src/universal_agent/
 - `memory/store.py` — 跨会话长期笔记。
 
 ### app/product/ — 装配与入口
-- `runtime.py` — **装配层**：把各层实例拼成能对话的 Agent（1,193 行，全项目最厚）。
+- `runtime.py` — **装配层**：把各层实例拼成能对话的 Agent（全项目最厚的单文件）。
 - `config.py` — 配置（`Settings.load`）。
 - `profiles.py` — `Profile` 是**数据**，`Agent` 从不知道它存在。
-- `cli.py` — 命令行（349 行，最薄的入口）。
-- `api.py` — HTTP API（856 行）。
+- `cli.py` — 命令行（最薄的入口）。
+- `api.py` — HTTP API + SSE 流式对话。
 - `desktop.py` — 桌面启动器：一个进程里后端 + 窗口。
 - `export.py` — 会话导出（markdown / json）。
 - `summary.py` — 把一次工具调用压成一行人能读的摘要。
@@ -154,11 +159,11 @@ src/universal_agent/
 | 世界 | 状态 | 全部文件 |
 |---|---|---|
 | `home/` | 可用（mock / mqtt / ha 三种后端） | `model.py` `caps.py` `mock.py` `mqtt.py` `ha.py` |
-| `mobile/` | 可用（adb，20 个工具，最厚 9,071 行） | `model.py` `caps.py` `adb.py` `dump.py` `apps.py` `verify.py` `vision.py` `sensitive.py` `attribution.py` `attachments.py` `fake.py` |
+| `mobile/` | 可用（adb，20 个工具，最厚的一个世界） | `model.py` `caps.py` `adb.py` `dump.py` `apps.py` `verify.py` `vision.py` `sensitive.py` `attribution.py` `attachments.py` `fake.py` |
 | `music/` | 可用（seam + kugou） | `model.py` `seam.py` `tools.py` `providers/fake.py` `providers/kugou.py` |
 | `news/` | 可用（seam + rss） | `model.py` `seam.py` `tools.py` `providers/fake.py` `providers/rss.py` |
 | `web/` | 可用（W0 只读抓取） | `model.py` `seam.py` `tools.py` `extract.py` `providers/http.py` |
-| `computer/` | **空壳（9 行）** | 只有 `__init__.py`，等第一个真实后端 |
+| `computer/` | **空壳** | 只有 `__init__.py`，等第一个真实后端 |
 
 ---
 
@@ -174,14 +179,30 @@ src/universal_agent/
 
 ---
 
-## 5. 怎么保持这份文件不烂
+## 5. 怎么让这两份文档不烂
 
-**规则：加 / 删 / 重命名任何一个 `.py`，同一次提交里改这份文件。**
+**规则：加 / 删 / 重命名任何一个模块，同一次提交里改这两份文档。**
+
+| 文档 | 回答什么 | 谁守着它 |
+|---|---|---|
+| `docs/MAP.md`（本文） | **在哪**——逐文件索引、改 X 动哪里 | `tests/test_docs_layout.py` |
+| [`docs/ARCHITECTURE.html`](ARCHITECTURE.html) | **能做什么**——能力视图 + 一次请求怎么走 | `tests/test_arch_diagram.py` |
 
 靠自觉会烂——`ARCHITECTURE.md` 的旧 §4 就烂过：列了 14 个不存在的文件
 （`compaction.py` / `contracts.py` / `pipeline.py` / `approval.py` / `rules.py` /
 `port.py` / `sandbox_docker.py` / `recall.py` / `trace.py` / `usage.py` / `lifecycle.py` /
-`plugin.py` / `schema.py` / `devices.py`），漏了 62 个真实文件。
+`plugin.py` / `schema.py` / `devices.py`），漏了 62 个真实文件。所以两条守卫都是
+**结构性**的，不靠人记得：
 
-所以配了一条测试 `tests/test_docs_layout.py`：**这份文件提到的每个 `.py` 必须存在，
-每个真实的 `.py` 必须被这份文件提到。** 它和 `test_layering.py` 守依赖一样守这份地图。
+- `test_docs_layout.py`：本文提到的每个 `.py` 必须存在，每个真实的 `.py` 必须被提到。
+- `test_arch_diagram.py`：架构图的 `packages` 必须与真实包集合**完全相同**（新建一个包
+  而没写进图，测试直接红），`worlds` 必须与 `app/worlds/` 下的真实目录相同，
+  每个包至少一条能力描述。
+
+新增一个模块时的完整动作，只有三步：
+
+1. 建目录 + 写 `__init__.py`（第一行 docstring 就是它的"一句话职责"）；
+2. 在 `docs/ARCHITECTURE.html` 的数据块里加一条 `{group, pkg, summary, caps}`；
+3. 在本文 §3 加一行文件索引。
+
+第 2、3 步漏一个，测试会指名道姓告诉你漏了哪个。

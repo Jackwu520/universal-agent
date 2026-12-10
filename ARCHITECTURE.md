@@ -254,29 +254,33 @@ worlds     ──► tools + policy + execution          ✗ 不得 import runti
 
 ```
 src/universal_agent/
-├── core/      第一层：没有"智能体"这个概念，每个包都能单独活   (4,967 行)
-├── agent/     第二层：智能体本体，不知道自己在哪个产品里跑       (5,322 行)
-└── app/       第三层：装配与外部世界，只有这里知道"这是个产品"   (17,558 行)
+├── core/      第一层：没有"智能体"这个概念，每个包都能单独活
+├── agent/     第二层：智能体本体，不知道自己在哪个产品里跑
+└── app/       第三层：装配与外部世界，只有这里知道"这是个产品"
 ```
 
 `core/` 往上是 `agent/`，再往上是 `app/`。**反向一律禁止**，由
 `tests/test_layering.py` 用 AST 扫描 import 强制，且有专门用例防止"顶层冒出第 14 个包"。
 
-| 组 | 包 | 行数 | 一句话 | 不许 import |
-|---|---|---:|---|---|
-| **core** | `kernel/` | 919 | 无业务语义的地基：容器 / 事件 / 取消 / 时钟 / 错误 / ids | 项目内任何其他包 |
-| | `llm/` | 1,387 | 模型接入。只知道 messages in / messages out | kernel 以上 |
-| | `policy/` | 176 | 权限与审批。回答"这一步能不能做" | tools / runtime |
-| | `session/` | 1,612 | **会话日志：模型可见上下文的唯一事实来源** | tools / runtime / product |
-| | `execution/` | 730 | **一切副作用最终从这里出去**（本地 / 容器 / 远端） | tools |
-| | `observability/` | 143 | 结构化日志、从事件流派生指标 | kernel+llm+session 以上 |
-| **agent** | `tools/` | 1,940 | 工具契约、注册表、执行器、大输出落盘 | runtime |
-| | `memory/` | 181 | 跨会话长期记忆 | runtime 以外（`ContextSource` 协议除外） |
-| | `extensions/` | 1,372 | Skill / MCP / Connector —— **Agent Core 不认识它们** | product |
-| | `runtime/` | 1,829 | 主循环、上下文压缩、提示词装配、inbox、jobs | extensions / memory / product |
-| **app** | `worlds/` | 13,315 | 六类"被操作的外部系统"，各自独立、互不 import | runtime / session / product |
-| | `visual/` | 338 | 只给人看的渲染产物（结构化数据 → SVG） | runtime / session / product |
-| | `product/` | 3,905 | 最终装配：`Runtime.create()` / profiles / CLI / HTTP / 桌面窗口 | —— |
+| 组 | 包 | 一句话 | 不许 import |
+|---|---|---|---|
+| **core** | `kernel/` | 无业务语义的地基：容器 / 事件 / 取消 / 时钟 / 错误 / ids | 项目内任何其他包 |
+| | `llm/` | 模型接入。只知道 messages in / messages out | kernel 以上 |
+| | `policy/` | 权限与审批。回答"这一步能不能做" | tools / runtime |
+| | `session/` | **会话日志：模型可见上下文的唯一事实来源** | tools / runtime / product |
+| | `execution/` | **一切副作用最终从这里出去**（本地 / 容器 / 远端） | tools |
+| | `observability/` | 结构化日志、从事件流派生指标 | kernel+llm+session 以上 |
+| **agent** | `tools/` | 工具契约、注册表、执行器、大输出落盘 | runtime |
+| | `memory/` | 跨会话长期记忆 | runtime 以外（`ContextSource` 协议除外） |
+| | `extensions/` | Skill / MCP / Connector —— **Agent Core 不认识它们** | product |
+| | `runtime/` | 主循环、上下文压缩、提示词装配、inbox、jobs | extensions / memory / product |
+| **app** | `worlds/` | 六类"被操作的外部系统"，各自独立、互不 import | runtime / session / product |
+| | `visual/` | 只给人看的渲染产物（结构化数据 → SVG） | runtime / session / product |
+| | `product/` | 最终装配：`Runtime.create()` / profiles / CLI / HTTP / 桌面窗口 | —— |
+
+> **每个包"能做什么"、规模多大、一次请求怎么走**，看 **[`docs/ARCHITECTURE.html`](docs/ARCHITECTURE.html)**
+> （能力视图，由 `tests/test_arch_diagram.py` 守着同步）。本文只讲"为什么这样分"，
+> 不重复维护行数这类会变的数字——数字只在那张图里有一份。
 
 三条容易看错的地方：
 
