@@ -39,10 +39,15 @@ xiaozhi-esp32-server-main/
 phoneMcp-main/
 mqtt-master/
 *.zip
+# ESP 学习资料与固件工具链（161MB，只读）
+esp-learn/
+# 小智语音网关（229MB，独立部署的一个服务，不是本仓库的代码）
+voice-gateway/
 
 # 本地临时产物：截图、一次性分析脚本
 .ua-shots/
 .zcode/
+.tmp/
 *.lnk
 
 # 归档的旧实现（只读资料）
