@@ -56,7 +56,11 @@ packages = ["src/universal_agent"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-q"
+# `-m "not live"` 必须真写出来：下面 `markers` 里那句"默认不跑"曾是**注释性的谎**，
+# 因为 markers 只注册标签、不决定跑不跑。后果是 `pytest` / `scripts/check.py` 一直
+# 在偷偷调真实网关——外网抖一下这道门就红，而且报的是 `llm request timed out`，
+# 看起来像代码坏了。手动跑线上冒烟用 `pytest -m live`（命令行 -m 覆盖这里的值）。
+addopts = "-q -m 'not live'"
 markers = [
     "live: 需要真实 LLM 凭据的用例，默认不跑（pytest -m live）",
     "slow: 慢用例（子进程 / 崩溃恢复）",
