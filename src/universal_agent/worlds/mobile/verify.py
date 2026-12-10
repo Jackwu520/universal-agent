@@ -506,6 +506,39 @@ def verify_text(before: MobileSnapshot, after: MobileSnapshot, text: str) -> Ver
     )
 
 
+def verify_open_uri(before: MobileSnapshot, after: MobileSnapshot, package: str | None) -> Verdict:
+    """deep link 的判定：能解析出目标包就走 `verify_launch`，否则按前台变化判。
+
+    为什么不能只走 `verify_launch`：`am start -d` 的输出里不总有 `cmp=...`
+    （部分 ROM 不打印），而 deep link 命中的页面**可能在已经打开的目标 app 里**——
+    那时前台本来就没变，"无法确认"才是诚实的结论。
+    """
+    if package:
+        return verify_launch(before, after, package)
+    before_pkg = package_of(before)
+    after_pkg = package_of(after)
+    if after_pkg and after_pkg != before_pkg:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="reached",
+            evidence="foreground_changed",
+            detail=(
+                f"前台切换到了 {after_pkg}（这次没从 am 输出里解析出目标包名，"
+                "按前台变化判定）"
+            ),
+        )
+    return Verdict(
+        status=ActionStatus.MISMATCH,
+        verification="insufficient",
+        evidence="insufficient",
+        detail=(
+            "命令已执行，但**无法确认**页面是否已切换：前台没有变化，也没有解析出目标包名。"
+            "可能本来就在目标 app 里（deep link 只切了页），也可能被系统静默拒绝。"
+            "请用 mobile_observe 看当前界面再决定"
+        ),
+    )
+
+
 def verify_launch(before: MobileSnapshot, after: MobileSnapshot, package: str) -> Verdict:
     """启动 App 的判定：前台必须变成目标包名。
 
@@ -612,7 +645,12 @@ def _pair_point(node: UiNode) -> tuple[int, int] | None:
     return (x1, y1)
 
 
-def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
+def content_shift(
+    before: MobileSnapshot,
+    after: MobileSnapshot,
+    *,
+    region: tuple[int, int, int, int] | None = None,
+) -> Shift:
     """把前后快照里"还是同一个东西"的节点配对，求位移中位数。
 
     四个刻意的选择，每个都有代价，都写在注释里：
@@ -626,17 +664,30 @@ def content_shift(before: MobileSnapshot, after: MobileSnapshot) -> Shift:
     4. **不设匹配比例门槛**：一个长列表滚了很远时，能对上的节点本来就少，
        设"必须匹配 50%"会让真实滚动反而测不出。
 
+    `region`：只统计落在这个矩形（通常是**手势所在的滚动容器**）内部的配对。
+    真机 2026-12-08 的教训：设置的应用管理页一次快滑换掉整屏行标签，列表外
+    的固定部件（「应用信息」「所有应用」标签、「更多」按钮）照常配对且位移
+    为 0，以 5:1 把中位数投毒成 0——界面明明滚了十几行，判定却是"没有位移"。
+    固定部件在容器外，按 region 剔除后，剩下的才是承载滚动的证据。
+
     返回的 `matched` 决定这次测量算不算数（见 `verify_swipe` 的 `measurable`）。
     """
     before_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     after_map: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+
+    def _keep(point: tuple[int, int]) -> bool:
+        if region is None:
+            return True
+        x, y = point
+        return region[0] <= x <= region[2] and region[1] <= y <= region[3]
+
     for node in before.nodes:
         point = _pair_point(node)
-        if point is not None:
+        if point is not None and _keep(point):
             before_map.setdefault(_identity(node), []).append(point)
     for node in after.nodes:
         point = _pair_point(node)
-        if point is not None:
+        if point is not None and _keep(point):
             after_map.setdefault(_identity(node), []).append(point)
 
     dxs: list[int] = []
@@ -913,7 +964,11 @@ def verify_swipe(
     finger = finger_dx if axis == "x" else finger_dy
     expected_sign = 1 if finger > 0 else -1
 
-    shift = content_shift(before, after)
+    container = scrollable_at(before.nodes, sx, sy)
+    # 位移测量只统计滚动容器内部的配对：容器外的固定部件（页签、底部按钮）
+    # 位置永远不动，快滚换屏时它们会以多压少把中位数投毒成 0（真机 2026-12-08）。
+    region = container.bounds if container is not None else None
+    shift = content_shift(before, after, region=region)
     raw = shift.dx if axis == "x" else shift.dy
     measurable = shift.matched >= _MIN_MATCHED_NODES
     # 位移只是滑动的一种效果。滚轮、计数器改的是值，位置纹丝不动——先把它量出来，
@@ -1034,7 +1089,6 @@ def verify_swipe(
             movement,
         )
 
-    container = scrollable_at(before.nodes, sx, sy)
     if container is None:
         # 与 `verify_tap` 同一条纪律：树为空时"没有可滚动容器"与"没读到树"是两件事。
         # 这时说"这里本来就滚不动"是把"我不知道"包装成"我确认了"。
@@ -1056,6 +1110,32 @@ def verify_swipe(
             f"起点 ({sx}, {sy}) 所在的区域在 UI 树里没有标记为可滚动的容器，界面也没有变化——"
             "与「这里本来就滚不动」一致。若你认为这里应该能滚（自绘列表可能不上报 scrollable），"
             "请用 mobile_observe 复核这一屏的节点。",
+            movement,
+        )
+    # 起点在滚动容器里。此时"树没变"算不算"没动"的证据，取决于**树看不看得见
+    # 容器里的内容**：滚轮的文字、列表的文字行都是树可见的——逐字节相同就是
+    # 没动的直接观测；图片网格/视频/纯自绘的内容树看不见，树没变说明不了
+    # 任何事，只能承认"测不出"。（region 修正之前，"没动"这个结论靠容器外
+    # chrome 的 0 位移配对凑出来，是巧合不是证据。）
+    cb = container.bounds
+    watched = False
+    if cb is not None:
+        for n in before.nodes:
+            b = n.bounds
+            if not (n.text or n.desc) or b is None:
+                continue
+            if b[0] < cb[2] and b[2] > cb[0] and b[1] < cb[3] and b[3] > cb[1]:
+                watched = True
+                break
+    if watched:
+        return _swipe_verdict(
+            ActionStatus.MISMATCH,
+            "no_movement",
+            "no_movement",
+            "起点在滚动容器里，但前后两次快照的控件树完全相同：内容没有位移，"
+            "也没有任何控件的值变化。两种可能：① 已经到列表边界——这是正常结果；"
+            "② 手势没被识别（起点不在内容上，或距离/时长不够）。"
+            "先看这一屏现在的样子再决定：是边界就换个方向，没被识别就换个起点重试。",
             movement,
         )
     return _swipe_verdict(
@@ -1138,9 +1218,13 @@ def verify_cleared(before: MobileSnapshot, after: MobileSnapshot) -> Verdict:
             verification="no_effect",
             evidence="field_unchanged",
             detail=(
-                f"命令已送达，但输入框里的文字没有变化（仍是 {len(before_text)} 字）："
-                "最可能是当前没有获得焦点的输入框，或者清空命令没有被输入法接收。"
-                "请先点一下输入框再试"
+                f"命令已送达，但输入框里的文字没有变化（仍是 {len(before_text)} 字）。"
+                "两种可能，**先看是不是第一种**："
+                "① 这段字是提示语（如「搜索…」「请输入」）或上一页留下的虚影——"
+                "它本来就不是用户输入的内容，清不掉也不用清，**别再清第二次**，"
+                "要换成别的字直接用 mobile_set_text 一步做完；"
+                "② 它确实是用户输入的内容，只是当前没有焦点或命令没被输入法接收——"
+                "先点一下输入框再试"
             ),
         )
     if before_text.startswith(after_text):
@@ -1163,6 +1247,117 @@ def verify_cleared(before: MobileSnapshot, after: MobileSnapshot) -> Verdict:
             f"输入框里的文字从「{before_text}」变成「{after_text}」："
             f"剩下的「{after_text}」不是原内容的一部分，判断为输入框的提示语（占位符，"
             "如「搜索…」），原内容已清空"
+        ),
+    )
+
+
+def _field_nodes(snapshot: MobileSnapshot) -> list[UiNode]:
+    """这一屏的输入框节点（`EditText`）。
+
+    与 `field_text` 的差别是保留**每个框各自的内容**：一屏有两个输入框时
+    （账号 + 密码、出发地 + 目的地），把它们的文字拼起来跟目标文本比较毫无意义。
+    """
+    return [node for node in snapshot.nodes if node.class_name.endswith("EditText")]
+
+
+def verify_set_text(before: MobileSnapshot, after: MobileSnapshot, text: str) -> Verdict:
+    """「替换式输入」的判定：输入框里现在是不是**就是**这段文字。
+
+    与 `verify_text`（追加式，看出现次数有没有变多）刻意不同。替换式输入要回答的是
+    "改造完的框里到底是什么"，因为模型最容易踩的两个坑恰好相反：
+
+    - 框里留着提示语/上次的残留，它以为没清干净，反复清空（真机上会一直转圈）；
+    - 框里其实是「旧内容 + 新内容」的拼接，它以为输完了，搜出来的词是错的。
+
+    所以先按**单框全等**判成功，再看"是不是以我输入的结尾"抓拼接，最后才退到
+    `verify_text` 的"屏幕上多出这段文字"——自绘输入框（WebView、Flutter）可能
+    根本不把内容暴露在控件树里，那时全等永远不成立，不能因此判失败。
+    """
+    fields = _field_nodes(after)
+    for node in fields:
+        if node.text == text:
+            return Verdict(
+                status=ActionStatus.SUCCEEDED,
+                verification="confirmed",
+                evidence="field_replaced",
+                detail=f"输入框里现在是「{text}」，就是要填的内容",
+            )
+    for node in fields:
+        current = node.text
+        if current.endswith(text) and len(current) > len(text):
+            return Verdict(
+                status=ActionStatus.MISMATCH,
+                verification="insufficient",
+                evidence="field_prefix_remains",
+                detail=(
+                    f"输入框里现在是「{current}」——你要填的「{text}」在末尾，"
+                    "但前面还留着原有的内容，清空没有生效。"
+                    "**不要重复清空**：直接把这个框里要填的完整内容用 mobile_set_text 再填一次，"
+                    "或者按用户的意思决定要不要保留前面那段"
+                ),
+            )
+        if text in current and current != text:
+            return Verdict(
+                status=ActionStatus.MISMATCH,
+                verification="insufficient",
+                evidence="field_prefix_remains",
+                detail=(
+                    f"输入框里现在是「{current}」，你要的「{text}」夹在中间："
+                    "光标不在末尾，文字被插到了原有内容里。用 mobile_set_text 重填一次"
+                ),
+            )
+
+    # 控件树里读不到（自绘输入框）或根本没有输入框：退到"屏幕上有没有多出这段字"。
+    before_hits, after_hits = text_occurrences(before, text), text_occurrences(after, text)
+    if after_hits > before_hits:
+        return Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="text_appeared",
+            detail=(
+                f"屏幕上出现了「{text}」（出现次数 {before_hits} → {after_hits}）："
+                "这个输入框的内容没有暴露在控件树里，按屏幕上的文字判定"
+            ),
+        )
+    if after.truncated:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient_evidence",
+            evidence="snapshot_truncated",
+            detail=(
+                f"界面节点超过上限被截断，**无法确认**「{text}」有没有填进去。"
+                "请用 mobile_observe 看完整文本，不要直接重发"
+            ),
+        )
+    if foreground_of(before) != foreground_of(after):
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="unexpected_screen",
+            detail=(
+                f"动作之后前台变成了 {foreground_of(after)}：已经不是原来那个输入框，"
+                "无法确认填的是什么。请用 mobile_observe 看当前屏幕"
+            ),
+        )
+    fg_changed, nodes_changed = _changed(before, after)
+    if fg_changed or nodes_changed:
+        return Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="screen_changed_text_missing",
+            detail=(
+                f"界面有变化，但输入框里和屏幕上都没有「{text}」：可能这个框不接受输入法"
+                "（自绘搜索框常见），也可能文字被应用改写或过滤了。请用 mobile_observe 看现在框里是什么"
+            ),
+        )
+    current = field_text(after) or "（空）"
+    return Verdict(
+        status=ActionStatus.MISMATCH,
+        verification="no_effect",
+        evidence="no_text_no_change",
+        detail=(
+            f"命令已送达，但界面没有任何变化，输入框里还是「{current}」："
+            "最可能是这个框没有拿到焦点。请先点一下输入框再试，或改用 field 参数指定要点哪个框"
         ),
     )
 
@@ -1191,6 +1386,8 @@ __all__ = [
     "verify_cleared",
     "verify_home",
     "verify_launch",
+    "verify_open_uri",
+    "verify_set_text",
     "verify_swipe",
     "verify_tap",
     "verify_text",

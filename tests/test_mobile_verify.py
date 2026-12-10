@@ -34,6 +34,7 @@ from universal_agent.worlds.mobile.verify import (
     verify_back,
     verify_cleared,
     verify_home,
+    verify_set_text,
     verify_swipe,
     verify_tap,
     wheel_value,
@@ -384,7 +385,9 @@ def test_swipe_on_a_wheel_reports_the_value_change_not_no_movement() -> None:
     assert verdict.status is ActionStatus.SUCCEEDED
     assert verdict.verification == "confirmed"
     assert verdict.evidence == "value_changed"
-    assert verdict.movement.measurable is True
+    # 位移测量只看滚动容器内部（chrome 投毒修正）：fake 滚轮是单个节点、
+    # 没有可配对的行，位移测不出；"值变了"是独立通道的结论，不受影响。
+    assert verdict.movement.measurable is False
     assert verdict.movement.moved is False
     assert verdict.movement.px == 0
     assert "「07时」→「05时」" in verdict.detail
@@ -711,6 +714,42 @@ def test_truncated_snapshot_gives_up_instead_of_claiming_failure() -> None:
     assert verdict.verification == "insufficient_evidence"
 
 
+# —— 替换式输入（mobile_set_text） ——
+#
+# 这三条对应真机上搜索框的三种结局：填对了、拼在旧内容后面、根本没进去。
+
+
+def test_set_text_is_confirmed_when_the_field_holds_exactly_the_text() -> None:
+    """提示语「搜索…」被真内容顶掉：框里正好是目标，就该算成功。"""
+    verdict = verify_set_text(
+        snap(SETTINGS, field("搜索…")), snap(SETTINGS, field("北京")), "北京"
+    )
+
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.verification == "confirmed"
+    assert verdict.evidence == "field_replaced"
+
+
+def test_set_text_catches_the_leftover_prefix_instead_of_claiming_success() -> None:
+    """清空没生效时框里是「旧内容+新内容」——这种"成功"会搜出错词，必须说清。"""
+    verdict = verify_set_text(
+        snap(SETTINGS, field("上海")), snap(SETTINGS, field("上海北京")), "北京"
+    )
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "insufficient"
+    assert verdict.evidence == "field_prefix_remains"
+    assert "别再清" in verdict.detail or "不要重复清空" in verdict.detail
+
+
+def test_set_text_reports_no_effect_when_nothing_moved() -> None:
+    verdict = verify_set_text(snap(SETTINGS, field("abc")), snap(SETTINGS, field("abc")), "hello")
+
+    assert verdict.status is ActionStatus.MISMATCH
+    assert verdict.verification == "no_effect"
+    assert verdict.evidence == "no_text_no_change"
+
+
 # —— 停屏 / 锁屏时的判定 ——
 #
 # 实测背景（小米平板 5）：屏幕变暗或熄灭时 uiautomator 只剩 SystemUI 的两个遮罩节点，
@@ -879,3 +918,83 @@ def test_swipe_on_an_empty_tree_is_not_reported_as_unscrollable() -> None:
     assert verdict.evidence == "empty_tree"
     assert verdict.verification == "insufficient_evidence"
     assert verdict.status is not ActionStatus.SUCCEEDED
+
+
+# —— 容器内测量回归（真机 2026-12-08：应用管理页的 chrome 投毒）——
+#
+# 应用管理页：列表外的固定部件（「应用信息」「所有应用」页签、「更多」按钮）
+# 每次都配得上且位移为 0。一次快滑把整屏行标签换掉、只重叠 1 行时，静止的
+# chrome 以 5:1 把位移中位数压成 0——界面明明滚了十几行，判定却是"没有位移"。
+# 修法：位移测量只统计手势所在滚动容器内部的配对。
+
+
+def _app_row(text: str, top: int, index: int) -> UiNode:
+    return UiNode(
+        index=index,
+        text=text,
+        class_name="android.widget.TextView",
+        bounds=(326, top, 470, top + 49),
+    )
+
+
+_CHROME = (
+    button("应用信息", (1200, 94, 1360, 148), clickable=False),
+    button("所有应用", (144, 203, 389, 283), clickable=False),
+    button("更多", (0, 1450, 2560, 1560), clickable=False),
+)
+_CONTAINER = UiNode(
+    index=90,
+    class_name="androidx.recyclerview.widget.RecyclerView",
+    scrollable=True,
+    bounds=(0, 304, 2560, 1404),
+)
+
+
+def test_swipe_on_fling_replaced_list_is_not_masked_by_chrome() -> None:
+    """快滑换屏（只重叠 1 行）必须判"整屏替换"，不许被 chrome 压成"没动"。"""
+    rows_a = [
+        _app_row(t, 360 + i * 121, i)
+        for i, t in enumerate(
+            ["哔哩哔哩", "不背单词", "CCtalk", "超级小爱", "CSDN", "电子邮件", "多看", "翻译"]
+        )
+    ]
+    rows_b = [
+        _app_row(t, 360 + i * 121, i)
+        for i, t in enumerate(
+            ["翻译", "粉笔四六级", "服务与反馈", "公众号助手", "红果免费短剧", "计算器", "简约思维", "截屏"]
+        )
+    ]
+    before = snap(SETTINGS, _CONTAINER, *rows_a, *_CHROME)
+    after = snap(SETTINGS, _CONTAINER, *rows_b, *_CHROME)
+
+    # 与真机一致的手势：手指上滑 660px，起点在容器内
+    verdict = verify_swipe(before, after, (1280, 1294), (1280, 634))
+
+    assert verdict.evidence == "content_replaced"
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert "整屏内容被替换" in verdict.detail
+
+
+def test_swipe_measures_rows_inside_container_not_chrome() -> None:
+    """慢滚一行时，位移来自容器内的行（-121px），chrome 不参与投票。"""
+    rows_a = [
+        _app_row(t, 360 + i * 121, i)
+        for i, t in enumerate(
+            ["哔哩哔哩", "不背单词", "CCtalk", "超级小爱", "CSDN", "电子邮件", "多看"]
+        )
+    ]
+    # 列表前进一行：每行上移 121px，底部新进「飞书」，顶部「哔哩哔哩」滚出容器
+    rows_b = [
+        _app_row(t, 360 + i * 121, i)
+        for i, t in enumerate(
+            ["不背单词", "CCtalk", "超级小爱", "CSDN", "电子邮件", "多看", "飞书"]
+        )
+    ]
+    before = snap(SETTINGS, _CONTAINER, *rows_a, *_CHROME)
+    after = snap(SETTINGS, _CONTAINER, *rows_b, *_CHROME)
+
+    verdict = verify_swipe(before, after, (1280, 1294), (1280, 634))
+
+    assert verdict.evidence == "content_shift"
+    assert verdict.status is ActionStatus.SUCCEEDED
+    assert verdict.movement.px <= -55  # 方向与手势一致，量级超过阈值

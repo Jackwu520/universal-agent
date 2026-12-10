@@ -25,7 +25,7 @@ from asyncio import sleep as _sleep
 from asyncio import to_thread as _to_thread
 from math import hypot
 from time import monotonic
-from typing import Any, Protocol
+from typing import Annotated, Any, Literal, Protocol, cast
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -52,8 +52,11 @@ from universal_agent.worlds.mobile.model import (
     PACKAGE_PATTERN,
     TEXT_INPUT_MAX_CHARS,
     ActionSnapshot,
+    ConnectedDevice,
     ContentMovement,
     DeviceInfo,
+    DeviceState,
+    ForegroundApp,
     KeyName,
     LocateConfidence,
     LocateResult,
@@ -67,6 +70,7 @@ from universal_agent.worlds.mobile.model import (
     VisualObservation,
     input_text_problem,
     launch_problem,
+    uri_problem,
 )
 from universal_agent.worlds.mobile.sensitive import (
     SensitiveHit,
@@ -76,6 +80,7 @@ from universal_agent.worlds.mobile.sensitive import (
 from universal_agent.worlds.mobile.verify import (
     SwipeVerdict,
     Verdict,
+    foreground_of,
     hit_test,
     is_wheel,
     normalize_wheel_value,
@@ -86,6 +91,8 @@ from universal_agent.worlds.mobile.verify import (
     verify_home,
     verify_key,
     verify_launch,
+    verify_open_uri,
+    verify_set_text,
     verify_swipe,
     verify_tap,
     verify_text,
@@ -136,6 +143,10 @@ class MobileStore(Protocol):
 
     async def device_info(self) -> DeviceInfo: ...
 
+    async def list_devices(self) -> list[ConnectedDevice]: ...
+
+    async def current_app(self) -> ForegroundApp | None: ...
+
     async def observe(self) -> MobileSnapshot: ...
 
     async def screenshot(self) -> ScreenshotRef: ...
@@ -155,6 +166,8 @@ class MobileStore(Protocol):
     async def list_packages(self, query: str = "") -> list[str]: ...
 
     async def launch_app(self, package: str, activity: str | None = None) -> None: ...
+
+    async def open_uri(self, uri: str) -> str | None: ...
 
     async def swipe(
         self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int
@@ -252,6 +265,40 @@ class TextArgs(BaseModel):
             "否则会被**明确拒绝**（不会静默丢弃或改写）。"
             "输入前先用 mobile_tap 点一下目标输入框，让它获得焦点"
         ),
+    )
+
+
+class SetTextArgs(BaseModel):
+    """把输入框的内容**替换**成指定文字（一步到位，不是追加）。
+
+    为什么要这个工具：搜索框里常有上一页留下的字或提示语（「搜索…」），模型看到就
+    先清空、再验证、发现没变、再清一次——真机上在搜索页反复转圈。问题不在它认错字，
+    而在于"先清再输"这件事被推给了模型。这里把三步合成一个动作，模型只说"填什么"。
+
+    `field` / `node` 都是**可选**的定位手段：已经点过输入框就不用传。传了会先点一下
+    那个框再填——虚影正是"字在框里、焦点不在框里"造成的。
+    """
+
+    text: str = Field(
+        min_length=1,
+        max_length=TEXT_INPUT_MAX_CHARS,
+        description=(
+            "要填进输入框的**完整内容**（会先清空再填，不是追加）。"
+            "字符域与 mobile_input_text 相同：ASCII 一定能打，中文需 ADB Keyboard"
+        ),
+    )
+    field: str | None = Field(
+        default=None,
+        max_length=60,
+        description=(
+            "要填哪个输入框：传框上现在显示的字（包括那行像是上次留下/提示语的文字），"
+            "World 会先点它一下再填。**已经点过输入框就留空**"
+        ),
+    )
+    node: int | None = Field(
+        default=None,
+        ge=0,
+        description="输入框在最近一次 mobile_observe 里的编号；比 field 更精确，界面没变时才可用",
     )
 
 
@@ -382,6 +429,52 @@ class WaitArgs(BaseModel):
     )
 
 
+class _BatchStepBase(BaseModel):
+    """批次里的一步。`intent` 会原样出现在审批卡和结果里，便于一次看清整批。"""
+
+    intent: str = Field(
+        default="",
+        max_length=120,
+        description="这一步为什么做，简短一句；会展示在审批卡片上",
+    )
+
+
+class BatchTapStep(TapArgs, _BatchStepBase):
+    action: Literal["tap"] = "tap"
+
+
+class BatchTypeStep(TextArgs, _BatchStepBase):
+    action: Literal["type"] = "type"
+
+
+class BatchKeyStep(KeyArgs, _BatchStepBase):
+    action: Literal["key"] = "key"
+
+
+class BatchWaitStep(WaitArgs, _BatchStepBase):
+    action: Literal["wait"] = "wait"
+
+
+BatchStep = Annotated[
+    BatchTapStep | BatchTypeStep | BatchKeyStep | BatchWaitStep,
+    Field(discriminator="action"),
+]
+
+
+class BatchArgs(BaseModel):
+    """v1 批量：最多 5 步，只允许 tap/type/key/wait。
+
+    上限写死在 schema 里，不靠 handler 自觉；一次批准覆盖整批，但批内每一步仍走
+    原来的敏感判定与验证，首个未确认的步骤就停下。
+    """
+
+    steps: list[BatchStep] = Field(
+        min_length=1,
+        max_length=5,
+        description="按顺序执行的步骤，最多 5 步；遇到未确认即停，后续步骤不执行",
+    )
+
+
 class LocateArgs(BaseModel):
     """按文字描述找一个控件的坐标（**只定位，不点击**）。
 
@@ -462,6 +555,89 @@ class WheelArgs(BaseModel):
         return self
 
 
+class ScrollToArgs(BaseModel):
+    """滚动直到找到目标。模型只说「找什么」，滑几屏、滑多远由代码现场执行。
+
+    为什么不让模型自己"滑一下看看"：屏幕外有什么、一屏是多少像素，模型都不知道——
+    那个循环（observe → 没看到 → 猜坐标滑 → 再 observe）每一步都要过一次 LLM 和
+    一次 dump，还经常滑反方向。这个工具把整个循环放进代码：dump 找 → 没找到滑一屏
+    → 再 dump，最多 `max_screens` 屏。模型只见结果："找到了，节点 [n]"，
+    或"8 屏扫完没有，每一屏看到的是……"。
+
+    `direction="auto"` 是默认：先往下找，滑到底（连续两屏内容没动）自动折返向上——
+    "目标在上方还是下方"模型本来就不该猜。
+    """
+
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=120,
+        description="要找的文字（如「张三」「蓝牙」），按屏幕上人眼看到的样子写",
+    )
+    resource_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="目标控件的资源 id（可只给后半段），文字为空的图标行用这个",
+    )
+    direction: Literal["down", "up", "auto"] = Field(
+        default="auto",
+        description=(
+            "往下找=down（先试），往上找=up，auto=先 down 到底自动折返 up。"
+            "明知道目标在上面就传 up，省一次到底探测"
+        ),
+    )
+    max_screens: int = Field(
+        default=8,
+        ge=1,
+        le=12,
+        description="最多滑几屏，默认 8。长列表想多翻一点可以加大，但每屏约 7 秒",
+    )
+
+    @model_validator(mode="after")
+    def _require_target(self) -> ScrollToArgs:
+        if self.text is None and self.resource_id is None:
+            raise ValueError("必须给 text 或 resource_id 之一：滚动要有要找的东西")
+        return self
+
+
+class SwipePageArgs(BaseModel):
+    """按「页」滑动，坐标由代码算。
+
+    翻页、刷内容这类"滑本身就是目的"的场景不需要模型碰像素：一页 = 可用高度
+    （扣掉系统手势带）的约六成，起点终点都落在安全区里，时长给死。模型只说
+    方向和页数——这是 `mobile_swipe` 的语法糖，四坐标原语仍然保留给
+    "从这一行往上划"这类精细手势。
+
+    方向按**手指移动方向**命名（与 mobile_swipe 的坐标语义一致）：
+    `up` = 手指上滑 = 看下面的内容 = 下一页。
+    """
+
+    direction: Literal["up", "down", "left", "right"] = Field(
+        description="手指移动方向：up=上滑看下一页，down=下滑回上一页，left/right=横翻"
+    )
+    pages: int = Field(
+        default=1,
+        ge=1,
+        le=3,
+        description="翻几页，默认 1，一次最多 3（每页约 5 秒，要等惯性停下）",
+    )
+
+
+class MobileOpenArgs(BaseModel):
+    """deep link 直达。模型只说「门牌号」，跳转和校验由代码做。"""
+
+    uri: str = Field(
+        min_length=1,
+        max_length=500,
+        description=(
+            "要打开的 deep link，如 taobao://item?id=1。"
+            "scheme 必须是目标 app 注册过的；写错了会明确报错，"
+            "那时改用 mobile_launch_app 先开应用再找入口"
+        ),
+    )
+
+
 # —— 滑动的几何约束 ——
 
 # **手指**移动距离下限：低于它就更接近一次点击（touch slop ≈ 8dp），可能误触界面元素。
@@ -492,11 +668,62 @@ _WHEEL_MAX_SWIPES = 10
 _WHEEL_MIN_DRAG_PX = 80
 _WHEEL_MAX_DRAG_PX = 700
 
+# —— 滚动搜索（mobile_scroll_to）——
+#
+# 一屏 = 可用高度（扣掉系统手势带）的六成：滑太短会漏内容、太长容易跳过目标；
+# 300ms 与 SwipeArgs 的默认一致，是"能预测的慢滚"而不是 fling。
+_SCROLL_PAGE_RATIO = 0.6
+_SCROLL_DRAG_MS = 300
+# 连续两次滑动内容都没动 = 到了列表边界（第一次可能是手势没被识别，第二次起手
+# 位置已变，仍然没动就只能是没有更多内容）。
+_SCROLL_STALE_LIMIT = 2
+# 每屏摘要收集多少个有文字的节点：8 屏 × 6 条 ≈ 50 行，足够模型认出目标在哪一屏。
+_SUMMARY_NODES_PER_SCREEN = 6
+
 
 def _px_per_dp(density: int | None) -> float:
     if density is None or density <= 0:
         return _UNKNOWN_DENSITY_ASSUMPTION
     return density / 160.0
+
+
+def _pick_scroll_container(nodes: list[UiNode]) -> tuple[int, int, int, int] | None:
+    """竖/横滚动手势该走哪条车道：从树里挑承载滚动的容器，返回它的 bounds。
+
+    为什么不能想当然用屏幕几何：横屏平板的系统设置是**双 pane**——左侧列表、
+    右侧详情，屏幕中线 x 往往正落在详情 pane 上。在那儿滑，折叠头部只动百来
+    像素，真正的列表从头到尾没被碰过（真机 2026-12-08：应用管理页 4 屏全部
+    误判"到底了"）。
+
+    选择规则：可滚动容器里**罩住节点最多的**赢——列表 pane 天然塞着几十个
+    条目，详情 pane 只有零星几行；并列时取面积大的。平铺 dump 没有父子关系，
+    但 bounds 包含关系等价于"谁的条目多"。树里没有可滚动容器（自绘界面）
+    返回 None，调用方退回全屏几何。
+    """
+    best: tuple[int, int, int, int] | None = None
+    best_score: tuple[int, int] = (0, 0)
+    for node in nodes:
+        bounds = node.bounds
+        if not node.scrollable or bounds is None:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+        inside = sum(
+            1
+            for other in nodes
+            if other is not node
+            and other.bounds is not None
+            and x1 <= other.bounds[0]
+            and other.bounds[2] <= x2
+            and y1 <= other.bounds[1]
+            and other.bounds[3] <= y2
+        )
+        score = (inside, (x2 - x1) * (y2 - y1))
+        if score > best_score:
+            best_score = score
+            best = bounds
+    return best
 
 
 def _check_point(info: DeviceInfo, x: int, y: int, role: str) -> None:
@@ -512,6 +739,54 @@ def _check_point(info: DeviceInfo, x: int, y: int, role: str) -> None:
             f"{role} ({x}, {y}) 超出屏幕范围 {info.width}x{info.height}。"
             "请先用 mobile_observe 确认分辨率与控件 bounds",
         )
+
+
+def _field_center(
+    snapshot: MobileSnapshot, args: SetTextArgs
+) -> tuple[int, int, str] | None:
+    """`mobile_set_text` 要点哪个输入框：给 (x, y, 描述)；不该点时返回 None。
+
+    三条路按可靠性排：编号（界面没变时最准）→ 框上的文字（虚影也能当路标）→
+    当前屏第一个可用的输入框。返回 None 表示"不点了，直接在现有焦点上填"——
+    没有输入框可找时不该硬点屏幕，那会点到别的地方。
+    """
+    node: UiNode | None = None
+    if args.node is not None:
+        if args.node >= len(snapshot.nodes):
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"节点 [{args.node}] 不存在：本次快照只有 {len(snapshot.nodes)} 个可交互节点。"
+                "编号来自最近一次 mobile_observe，界面变了要重新观察",
+            )
+        node = snapshot.nodes[args.node]
+    elif args.field is not None:
+        node = find_in_tree(snapshot.nodes, args.field)
+        if node is None:
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"控件树里没有能对上「{args.field}」的节点，找不到要填的那个框。"
+                "先 mobile_observe 看这一屏的原文，或直接 tap 那个框再用 mobile_set_text（不传 field）",
+            )
+    else:
+        fields = [
+            item
+            for item in snapshot.nodes
+            if item.class_name.endswith("EditText") and item.enabled
+        ]
+        node = next((item for item in fields if item.focused), None) or (
+            fields[0] if fields else None
+        )
+        if node is None:
+            # 没有输入框可点：交回给"当前焦点"，让验证层如实报"没填进去"。
+            return None
+
+    if node.bounds is None:
+        raise MobileError(
+            ActionStatus.FAILED,
+            f"「{node.label()}」没有 bounds，无法算出点击位置；请先 mobile_observe 再指定 node",
+        )
+    x1, y1, x2, y2 = node.bounds
+    return (x1 + x2) // 2, (y1 + y2) // 2, f"「{node.label()}」"
 
 
 def _check_swipe(info: DeviceInfo, args: SwipeArgs) -> None:
@@ -647,6 +922,11 @@ def _describe_node(node: UiNode) -> str:
         x1, y1, x2, y2 = node.bounds
         bits.append(f"({x1},{y1})-({x2},{y2})")
     marks: list[str] = []
+    # 输入框单独标出来：模型最容易犯的错不是"找不到框"，而是把框里那行
+    # 提示语/上次残留当成**要处理的文字**，于是反复清空（真机搜索页死循环）。
+    # 标出"这是输入框"＋「要改内容用 mobile_set_text」，它就不用去判断那行字是什么。
+    if node.class_name.endswith("EditText"):
+        marks.append("输入框（改内容用 mobile_set_text）")
     # 状态排在交互属性之前：模型最先要回答的是"这一项现在是什么状态"，
     # 而不是"它能不能点"。时间盘上「10时」可点且选中，两个都要说，
     # 但只有"选中"能解释"点它为什么没反应"。
@@ -695,6 +975,13 @@ def _describe_snapshot(snapshot: MobileSnapshot) -> str:
     header.append(
         f"可见节点 {kept} 个（原始 {snapshot.total_nodes} 个节点，纯布局容器已省略）"
     )
+    # 只在真的有输入框时说这一句：搜索框里的「虚影」是模型反复清空的源头，
+    # 而它没法从节点上分辨那行字是内容还是提示语——干脆告诉它不必分辨。
+    if any(node.class_name.endswith("EditText") for node in snapshot.nodes):
+        header.append(
+            "输入框里的字可能是提示语或上一页留下的虚影：要改内容用 mobile_set_text"
+            "（会先点框、清空、再填），**不要反复 mobile_clear_text**"
+        )
 
     lines = list(header)
     if snapshot.visual is not None:
@@ -731,6 +1018,23 @@ def _describe_snapshot(snapshot: MobileSnapshot) -> str:
     if kept == 0:
         lines.append(_empty_tree_note(snapshot))
     return "\n".join(lines)
+
+
+def _screen_summary(nodes: list[UiNode], limit: int = _SUMMARY_NODES_PER_SCREEN) -> str:
+    """一屏的**一行摘要**：前 `limit` 个有文字的节点，顿号相连。
+
+    给 scroll_to 的闭环用：每滑一屏记一行，找不到目标时把整份"扫描清单"还给模型。
+    这些行替代的是"滑一下、observe、滑一下"的 8 轮循环——模型从 8 行里认出目标
+    在哪一屏，第二次调用就能精确定位，而不是每屏都看一遍完整快照。
+    """
+    labels = [node.label() for node in nodes if node.text or node.desc]
+    if not labels:
+        return "（这一屏没有文字节点）"
+    shown = labels[:limit]
+    line = " · ".join(shown)
+    if len(labels) > len(shown):
+        line += f" 等 {len(labels)} 项"
+    return line
 
 
 def _empty_tree_note(snapshot: MobileSnapshot) -> str:
@@ -1166,12 +1470,17 @@ def _vision_miss(
 _WRITE_TOOLS = frozenset(
     {
         "mobile_tap",
+        "mobile_batch",
         "mobile_swipe",
         "mobile_press_key",
         "mobile_input_text",
+        "mobile_set_text",
         "mobile_clear_text",
         "mobile_launch_app",
         "mobile_set_wheel",
+        "mobile_scroll_to",
+        "mobile_swipe_page",
+        "mobile_open",
     }
 )
 
@@ -1331,6 +1640,51 @@ def build_mobile_tools(
         return ToolOutcome(
             content=_describe_device(info) + note,
             value=info.model_dump(mode="json"),
+        )
+
+    async def list_devices(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
+        try:
+            devices = await store.list_devices()
+        except MobileError as exc:
+            return _failure("mobile", exc)
+        if not devices:
+            return ToolOutcome(
+                content=(
+                    "`adb devices` 里一台设备都没有。检查：① 平板/手机的 USB 调试是否开启；"
+                    "② 无线调试的 IP:端口 是否变了；③ `adb connect <ip>:5555` 是否已执行"
+                )
+            )
+        lines = []
+        for d in devices:
+            state = "在线" if d.state == DeviceState.DEVICE.value else d.state
+            mark = " ← **当前操作这台**" if d.selected else ""
+            lines.append(f"- {d.serial}（{d.connection.value}，{state}）{mark}")
+        return ToolOutcome(
+            content=(
+                f"adb 里共有 {len(devices)} 台设备：\n" + "\n".join(lines) + note
+            ),
+            value=[d.model_dump(mode="json") for d in devices],
+        )
+
+    async def current_app(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
+        try:
+            fg = await store.current_app()
+        except MobileError as exc:
+            return _failure("mobile", exc)
+        if fg is None:
+            return ToolOutcome(
+                content=(
+                    "查不到前台窗口：屏幕可能正熄灭或停在锁屏（这时 `dumpsys window` "
+                    "不会给出 mCurrentFocus）。先确认屏幕状态，要看完整信息用 mobile_observe"
+                )
+            )
+        return ToolOutcome(
+            content=(
+                f"前台是 `{fg.package}/{fg.activity}`。"
+                "这只是个快速探针，不包含屏幕内容——要看节点和截图用 mobile_observe"
+                + note
+            ),
+            value=fg.model_dump(mode="json"),
         )
 
     async def observe(ctx: ToolContext, args: ObserveArgs) -> ToolOutcome:
@@ -1692,6 +2046,55 @@ def build_mobile_tools(
             target, "已请求清空输入框", verdict, after, images=images, extra=extra
         )
 
+    async def set_text(ctx: ToolContext, args: SetTextArgs) -> ToolOutcome:
+        """把输入框的内容替换成 `text`：点框拿焦点 → 清空 → 输入 → 判"框里是不是它"。
+
+        与 `input_text` 的分工：`input_text` 是**追加**（光标处插入），它解决不了
+        "框里已经有字"的问题；`set_text` 是**替换**，专门对付搜索框里的残留与提示语。
+
+        三步之间不插验证：模型要的是"框里最终是我要的字"，中间那步清空成没成功
+        不重要。**这正是不让它反复清空的关键**——清空的成败由这里吸收，不再交给模型判断。
+        """
+        target = f"mobile:{store.serial}"
+        # 字符域与 input_text 同一道门，且在碰设备之前判：设备不支持中文时
+        # 连点那一指都不该点——点了会清掉用户框里的字，却填不进新内容。
+        try:
+            unicode_ok = await store.unicode_text_supported()
+        except MobileError as exc:
+            return _failure(target, exc)
+        problem = input_text_problem(args.text, unicode_ok=unicode_ok)
+        if problem is not None:
+            return _failure(target, MobileError(ActionStatus.FAILED, problem))
+        try:
+            before = await _observed()
+            if before.unseen is not None:
+                return _unseen_refusal(target, f"在输入框里填「{args.text}」", before)
+            hit = assess_typing(before)
+            if hit is not None:
+                return _sensitive_refusal(target, f"在输入框里填「{args.text}」", hit, before)
+            where = "输入框"
+            center = _field_center(before, args)
+            if center is not None:
+                x, y, label = center
+                _check_bounds(before.device, x, y)
+                await store.tap(x, y)
+                where = f"输入框{label}"
+            await store.clear_text()
+            await store.input_text(args.text)
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = _after_unseen(after, "输入") or verify_set_text(before, after, args.text)
+        images, extra = await _view_on_failure(target, verdict, after)
+        return _action_outcome(
+            target,
+            f"已在{where}里填入「{args.text}」（先清空再填）",
+            verdict,
+            after,
+            images=images,
+            extra=extra,
+        )
+
     async def list_apps(ctx: ToolContext, args: ListAppsArgs) -> ToolOutcome:
         try:
             packages = await store.list_packages(args.query)
@@ -1838,6 +2241,119 @@ def build_mobile_tools(
                 target=target,
                 detail=f"等 {args.timeout_s:g} 秒后「{args.text}」仍未出现",
             ),
+        )
+
+    async def batch(ctx: ToolContext, args: BatchArgs) -> ToolOutcome:
+        """一次执行多条低风险动作；审批覆盖整批，判定仍逐步做。
+
+        这里不重新实现任何动作：四个 handler 就是权威。批次只负责顺序、留一点界面
+        稳定时间、收集结果，并在第一个未确认的步骤停下。任何一步的敏感拒绝和
+        验证不足都原样保留——批量不能把"命中即拒绝"变成"继续执行后面几步"。
+        """
+        target = f"mobile:{store.serial}"
+        lines = [f"mobile_batch：共 {len(args.steps)} 步，按顺序执行。"]
+        results: list[dict[str, Any]] = []
+        images: list[ToolImage] = []
+        failed = False
+        last_code: str | None = None
+        last_action: ActionResult | None = None
+
+        for index, step in enumerate(args.steps, 1):
+            # 四类 handler 的签名各带自己的 args 模型；批次只在运行时分派，
+            # 这里用 Any 收口，避免把四个同构分支写成四份重复代码。
+            decision: tuple[Any, Any, str]
+            if isinstance(step, BatchTapStep):
+                decision = (
+                    tap,
+                    TapArgs.model_validate(step.model_dump(exclude={"action", "intent"})),
+                    "tap",
+                )
+            elif isinstance(step, BatchTypeStep):
+                decision = (
+                    input_text,
+                    TextArgs.model_validate(step.model_dump(exclude={"action", "intent"})),
+                    "type",
+                )
+            elif isinstance(step, BatchKeyStep):
+                decision = (
+                    press_key,
+                    KeyArgs.model_validate(step.model_dump(exclude={"action", "intent"})),
+                    "key",
+                )
+            else:
+                decision = (
+                    wait_for,
+                    WaitArgs.model_validate(step.model_dump(exclude={"action", "intent"})),
+                    "wait",
+                )
+            handler, payload, label = decision
+
+            outcome = await cast(Any, handler)(ctx, cast(Any, payload))
+            images.extend(outcome.images)
+            ok = not outcome.is_error and (
+                outcome.action is None or outcome.action.status is ActionStatus.SUCCEEDED
+            )
+            status = outcome.action.status.value if outcome.action is not None else "unknown"
+            verification = (
+                outcome.value.get("verification")
+                if isinstance(outcome.value, dict)
+                else None
+            )
+            results.append(
+                {
+                    "index": index,
+                    "action": label,
+                    "intent": step.intent,
+                    "ok": ok,
+                    "status": status,
+                    "verification": verification,
+                    "detail": outcome.action.detail if outcome.action is not None else outcome.content,
+                }
+            )
+            lines.append(
+                f"[{index}/{len(args.steps)}] {label}"
+                + (f"（{step.intent}）" if step.intent else "")
+                + f" → {'ok' if ok else '未确认'}"
+                + (f" · {verification}" if verification else "")
+            )
+            last_action = outcome.action
+            if not ok:
+                failed = True
+                last_code = outcome.code
+                lines.append(
+                    f"第 {index} 步未确认，批次停止；后面 {len(args.steps) - index} 步没有执行。"
+                    "先看当前屏幕，不要重发整批。"
+                )
+                break
+            if index < len(args.steps):
+                await _sleep(0.15)
+
+        content = "\n".join(lines)
+        if len(content) > _MAX_CONTENT_CHARS:
+            content = content[:_MAX_CONTENT_CHARS] + "\n（批次输出已截断，完整分步见 value）"
+        status = (
+            last_action.status
+            if failed and last_action is not None
+            else ActionStatus.SUCCEEDED
+        )
+        value: dict[str, Any] = {
+            "target": target,
+            "total": len(args.steps),
+            "executed": len(results),
+            "completed": not failed and len(results) == len(args.steps),
+            "steps": results,
+        }
+        return ToolOutcome(
+            content=content,
+            is_error=failed,
+            code=last_code,
+            value=value,
+            action=ActionResult(
+                status=status,
+                target=target,
+                detail=f"批次执行 {len(results)}/{len(args.steps)} 步" + ("，中途停止" if failed else ""),
+            ),
+            images=images,
         )
 
     async def swipe(ctx: ToolContext, args: SwipeArgs) -> ToolOutcome:
@@ -2074,6 +2590,360 @@ def build_mobile_tools(
             target, f"已尝试把「{found.label()}」拨到「{args.value}」", verdict, after, images=images, extra=extra
         )
 
+    async def scroll_to(ctx: ToolContext, args: ScrollToArgs) -> ToolOutcome:
+        """滚动直到找到目标。整个「滑一屏 → dump → 找」的循环都在这段代码里。
+
+        与 set_wheel 同一个模式：模型只提供**意图**（找什么），几何与步数由代码承担。
+        每一屏的判定复用 verify_swipe——"滑了但内容没动"在闭环里是**信息**（到底了），
+        而在裸滑动里是要模型自己解释的失败。
+        """
+        target = f"mobile:{store.serial}"
+        try:
+            before = await _observed()
+            if before.unseen is not None:
+                return _unseen_refusal(target, "滚动搜索", before)
+        except MobileError as exc:
+            return _failure(target, exc)
+
+        def find_in(nodes: list[UiNode]) -> UiNode | None:
+            if args.text is not None:
+                return find_in_tree(nodes, args.text)
+            return find_by_resource_id(nodes, args.resource_id or "")
+
+        wanted = args.text if args.text is not None else args.resource_id or ""
+        located = find_in(before.nodes)
+        if located is not None:
+            hit = assess_action(before, located)
+            if hit is not None:
+                return _sensitive_refusal(target, f"查看「{located.label()}」", hit, before)
+            return _action_outcome(
+                target,
+                f"「{wanted}」不用滚，起始屏就有：节点 [{located.index}]「{located.label()}」",
+                Verdict(
+                    status=ActionStatus.SUCCEEDED,
+                    verification="confirmed",
+                    evidence="found_without_scrolling",
+                    detail=(
+                        f"目标就在当前屏上（节点 [{located.index}]）。"
+                        f"要点它就调 mobile_tap(node={located.index})，不要先滚动"
+                    ),
+                ),
+                before,
+            )
+
+        info = before.device
+        assert info.width is not None and info.height is not None  # scroll 的前提：知道屏幕多大
+        per_dp = _px_per_dp(info.density)
+        safe_top = round(_EDGE_TOP_DP * per_dp)
+        safe_bottom = info.height - 1 - round(_EDGE_BOTTOM_DP * per_dp)
+        usable = safe_bottom - safe_top
+        if usable <= _MIN_GESTURE_DISTANCE_PX:
+            return _failure(
+                target,
+                MobileError(
+                    ActionStatus.FAILED,
+                    f"这块屏幕去掉系统手势带后没有可滚动的区域（{info.width}x{info.height}）",
+                ),
+            )
+        page_px = int(usable * _SCROLL_PAGE_RATIO)
+        center_x = info.width // 2
+        # 手势车道：优先滚树里罩住节点最多的可滚动容器（双 pane 布局下屏幕
+        # 中线可能落在详情 pane 上——真机教训）。挑不出容器才用全屏几何。
+        lane = _pick_scroll_container(before.nodes)
+        if lane is not None:
+            lane_top = max(safe_top, lane[1])
+            lane_bottom = min(safe_bottom, lane[3])
+            if lane_bottom - lane_top > _MIN_GESTURE_DISTANCE_PX:
+                center_x = max(lane[0] + 1, min((lane[0] + lane[2]) // 2, lane[2] - 1))
+                safe_top, safe_bottom = lane_top, lane_bottom
+                usable = lane_bottom - lane_top
+                page_px = int(usable * _SCROLL_PAGE_RATIO)
+
+        summary = [f"起始屏：{_screen_summary(before.nodes)}"]
+        going_down = args.direction != "up"  # down 与 auto 都先往下找
+        can_flip = args.direction == "auto"
+        flipped = False
+        stale = 0
+        swipes = 0
+        after = before
+        lost: Verdict | None = None
+
+        for _attempt in range(args.max_screens):
+            if going_down:
+                start_y = safe_bottom - round(usable * 0.1)
+                end_y = start_y - page_px
+            else:
+                start_y = safe_top + round(usable * 0.1)
+                end_y = start_y + page_px
+            start_y = max(safe_top, min(start_y, safe_bottom))
+            end_y = max(safe_top, min(end_y, safe_bottom))
+            try:
+                delivery = await store.swipe(center_x, start_y, center_x, end_y, _SCROLL_DRAG_MS)
+                after = await store.observe()
+            except MobileError as exc:
+                return _failure(target, exc)
+            swipes += 1
+            swipe_verdict = verify_swipe(
+                before, after, (center_x, start_y), (center_x, end_y), stable=delivery.stable
+            )
+            if swipe_verdict.evidence == "unexpected_screen":
+                lost = Verdict(
+                    status=ActionStatus.MISMATCH,
+                    verification="unexpected_screen",
+                    evidence="unexpected_screen",
+                    detail=(
+                        f"滑到第 {swipes} 屏时前台变成了 {foreground_of(after) or '未知'}："
+                        "这一滑被系统当成了返回/切页手势。先 mobile_observe 看现在的界面，"
+                        "回到原界面后可以用 direction 参数指定方向重试"
+                    ),
+                )
+                break
+            if not delivery.stable:
+                lost = Verdict(
+                    status=ActionStatus.MISMATCH,
+                    verification="insufficient_evidence",
+                    evidence="unstable",
+                    detail=(
+                        f"滑到第 {swipes} 屏后界面一直没有静止，抓不到可信的快照。"
+                        "等它停下来再用 mobile_observe 看一眼"
+                    ),
+                )
+                break
+            if swipe_verdict.evidence == "no_movement":
+                stale += 1
+                if stale >= _SCROLL_STALE_LIMIT:
+                    if can_flip and not flipped:
+                        going_down = not going_down
+                        flipped = True
+                        stale = 0
+                        summary.append(
+                            f"第 {swipes} 屏：{'到底了，折返向上找' if not going_down else '到顶了，折返向下找'}"
+                        )
+                        continue
+                    break  # 两个方向都到底：再滑也不会有新内容
+                continue  # 第一次没动可能只是手势没被识别，下一屏换起点感受
+            stale = 0
+            summary.append(f"第 {swipes} 屏：{_screen_summary(after.nodes)}")
+            located = find_in(after.nodes)
+            if located is not None:
+                hit = assess_action(after, located)
+                if hit is not None:
+                    return _sensitive_refusal(target, f"查看「{located.label()}」", hit, after)
+                verdict = Verdict(
+                    status=ActionStatus.SUCCEEDED,
+                    verification="confirmed",
+                    evidence="scroll_found",
+                    detail=(
+                        f"滑了 {swipes} 屏后找到「{located.label()}」（节点 [{located.index}]）。"
+                        f"要点它就调 mobile_tap(node={located.index})——编号来自这份最新快照"
+                    ),
+                )
+                images, extra = await _view_on_failure(target, verdict, after)
+                return _action_outcome(
+                    target,
+                    f"已滚动 {swipes} 屏找到「{wanted}」",
+                    verdict,
+                    after,
+                    images=images,
+                    extra=extra,
+                )
+
+        if lost is not None:
+            images, extra = await _view_on_failure(target, lost, after)
+            return _action_outcome(target, f"滚动搜索「{wanted}」中断", lost, after, images=images, extra=extra)
+        verdict = Verdict(
+            status=ActionStatus.MISMATCH,
+            verification="insufficient",
+            evidence="scroll_exhausted",
+            detail=(
+                f"滑了 {swipes} 屏（两个方向都到底）也没有找到「{wanted}」。"
+                "下面是每一屏看到的东西：目标可能不在列表里、写法对不上，"
+                "或需要看图确认。不要用同样的关键词再滚一遍"
+            ),
+        )
+        images, extra = await _view_on_failure(target, verdict, after)
+        extra = (extra + "\n\n" if extra else "") + "\n".join(summary)
+        return _action_outcome(target, f"已滚动 {swipes} 屏找「{wanted}」", verdict, after, images=images, extra=extra)
+
+    async def swipe_page(ctx: ToolContext, args: SwipePageArgs) -> ToolOutcome:
+        """按页滑动：坐标由代码算，模型只说方向和页数。逐页判定，出事即停。"""
+        target = f"mobile:{store.serial}"
+        try:
+            before = await _observed()
+            if before.unseen is not None:
+                return _unseen_refusal(target, "翻页", before)
+        except MobileError as exc:
+            return _failure(target, exc)
+
+        info = before.device
+        assert info.width is not None and info.height is not None  # 翻页的前提：知道屏幕多大
+        per_dp = _px_per_dp(info.density)
+        top = round(_EDGE_TOP_DP * per_dp)
+        bottom = round(_EDGE_BOTTOM_DP * per_dp)
+        side = round(_EDGE_SIDE_DP * per_dp)
+        vertical = args.direction in ("up", "down")
+        # 手势车道：优先滚树里罩住节点最多的可滚动容器。横屏平板常是双 pane
+        # （左列表、右详情），屏幕中线往往正落在详情 pane 上——在那儿滑只动
+        # 折叠头部，真正的列表没被碰过（真机 2026-12-08 的教训）。树里挑不出
+        # 容器（自绘界面）才退回全屏几何。
+        lane = _pick_scroll_container(before.nodes)
+        if lane is None:
+            left, right = side, info.width - 1 - side
+            upper, lower = top, info.height - 1 - bottom
+        else:
+            left = max(side, lane[0])
+            right = min(info.width - 1 - side, lane[2])
+            upper = max(top, lane[1])
+            lower = min(info.height - 1 - bottom, lane[3])
+        usable_h = lower - upper
+        usable_w = right - left
+        span = usable_h if vertical else usable_w
+        if span <= _MIN_GESTURE_DISTANCE_PX:
+            return _failure(
+                target,
+                MobileError(
+                    ActionStatus.FAILED,
+                    f"这块屏幕去掉系统手势带后没有可滑动的区域（{info.width}x{info.height}）",
+                ),
+            )
+        page_px = int(span * _SCROLL_PAGE_RATIO)
+        if vertical:
+            x = (
+                info.width // 2
+                if lane is None
+                else max(left + 1, min((left + right) // 2, right - 1))
+            )
+            start_y = lower - round(usable_h * 0.1)
+            end_y = start_y - page_px if args.direction == "up" else start_y + page_px
+            start: tuple[int, int] = (x, max(upper, min(start_y, lower)))
+            end: tuple[int, int] = (x, max(upper, min(end_y, lower)))
+        else:
+            y = (
+                info.height // 2
+                if lane is None
+                else max(upper + 1, min((upper + lower) // 2, lower - 1))
+            )
+            start_x = right - round(usable_w * 0.1)
+            end_x = start_x - page_px if args.direction == "left" else start_x + page_px
+            start = (max(left, min(start_x, right)), y)
+            end = (max(left, min(end_x, right)), y)
+
+        moves: list[str] = []
+        after = before
+        interrupted: Verdict | None = None
+        for page in range(1, args.pages + 1):
+            try:
+                delivery = await store.swipe(*start, *end, _SCROLL_DRAG_MS)
+                after = await store.observe()
+            except MobileError as exc:
+                return _failure(target, exc)
+            verdict = verify_swipe(before, after, start, end, stable=delivery.stable)
+            if verdict.evidence == "unexpected_screen":
+                interrupted = Verdict(
+                    status=ActionStatus.MISMATCH,
+                    verification="unexpected_screen",
+                    evidence="unexpected_screen",
+                    detail=(
+                        f"翻到第 {page} 页时前台变成了 {foreground_of(after) or '未知'}："
+                        "这个界面的横/竖滑被系统当成了返回或切页。先 mobile_observe 再决定"
+                    ),
+                )
+                break
+            if not delivery.stable:
+                interrupted = Verdict(
+                    status=ActionStatus.MISMATCH,
+                    verification="insufficient_evidence",
+                    evidence="unstable",
+                    detail=(
+                        f"翻到第 {page} 页后界面一直没有静止。等它停下来用 mobile_observe 看一眼"
+                    ),
+                )
+                break
+            if verdict.evidence == "no_movement":
+                interrupted = Verdict(
+                    status=ActionStatus.MISMATCH,
+                    verification="insufficient",
+                    evidence="no_movement",
+                    detail=(
+                        f"第 {page} 页滑过去内容没有位移：多半已经到边界"
+                        f"（{'竖' if vertical else '横'}向没有更多内容）。"
+                        f"已翻完 {page - 1} 页，方向换成 "
+                        f"{'down（下滑）' if args.direction == 'up' else 'up（上滑）' if args.direction == 'down' else 'right' if args.direction == 'left' else 'left'}"
+                        "就能回去"
+                    ),
+                )
+                break
+            if verdict.evidence not in ("content_shift", "content_replaced", "value_changed"):
+                # 兜住其余全部非成功判定（reverse_shift / empty_tree / insufficient_evidence /
+                # inconclusive_change）与 inert_target：这一页没有翻过去，如实中断。
+                # 以前它们会掉进成功路径——空树（游戏界面）时位移量是 0px，会拼出
+                # "位移 0px 的成功翻页"。detail 用 verify_swipe 的原话，自带恢复建议。
+                interrupted = Verdict(
+                    status=(
+                        ActionStatus.MISMATCH
+                        if verdict.status is ActionStatus.SUCCEEDED
+                        else verdict.status
+                    ),
+                    verification=verdict.verification,
+                    evidence=verdict.evidence,
+                    detail=f"翻到第 {page} 页时：{verdict.detail}",
+                )
+                break
+            if verdict.evidence == "content_shift":
+                moves.append(
+                    f"第 {page} 页：{shift_phrase(verdict.movement.axis or 'y', verdict.movement.px)}"
+                )
+            elif verdict.evidence == "content_replaced":
+                moves.append(f"第 {page} 页：整屏内容被替换（翻页式界面的正常翻页）")
+            else:  # value_changed：位移没到阈值但控件值变了（比如拨轮），也算翻过去了
+                moves.append(f"第 {page} 页：{verdict.detail}")
+        if interrupted is not None:
+            images, extra = await _view_on_failure(target, interrupted, after)
+            return _action_outcome(
+                target,
+                f"已尝试{'竖' if vertical else '横'}向翻页 {args.direction} ×{args.pages}",
+                interrupted,
+                after,
+                images=images,
+                extra=extra,
+            )
+        final = Verdict(
+            status=ActionStatus.SUCCEEDED,
+            verification="confirmed",
+            evidence="content_shift",
+            detail="；".join(moves) + f"。现在在翻完 {args.pages} 页后的这一屏",
+        )
+        return _action_outcome(
+            target,
+            f"已{args.direction}翻 {args.pages} 页",
+            final,
+            after,
+        )
+
+    async def open_uri(ctx: ToolContext, args: MobileOpenArgs) -> ToolOutcome:
+        """deep link 直达：先送到，再判前台到没到。解析出的包名决定判定走哪条路。"""
+        target = f"mobile:{store.serial}"
+        problem = uri_problem(args.uri)
+        if problem is not None:
+            return _failure(target, MobileError(ActionStatus.FAILED, problem))
+        try:
+            before = await _observed()
+            package = await store.open_uri(args.uri)
+            after = await store.observe()
+        except MobileError as exc:
+            return _failure(target, exc)
+        verdict = verify_open_uri(before, after, package)
+        images, extra = await _view_on_failure(target, verdict, after)
+        return _action_outcome(
+            target,
+            f"已请求打开 {args.uri}" + (f"（目标包 {package}）" if package else ""),
+            verdict,
+            after,
+            images=images,
+            extra=extra,
+        )
+
+
     # 描述随开关变。开关关着时，什么时候看图要模型自己决定；开着时它每一步都看得见，
     # 描述里再叫它"加 attach_image"只会让它多调一次。
     view_note = (
@@ -2128,6 +2998,34 @@ def build_mobile_tools(
             concurrency_safe=True,
             timeout_s=60.0,
             output_model=DeviceInfo,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_list_devices",
+            description=(
+                "列出 adb 里连接的全部设备，并标出当前操作的是哪一台。"
+                "**只在多设备/怀疑连错设备时用**；单台设备用 mobile_device_info 就够"
+                + note
+            ),
+            args_model=NoArgs,
+            handler=list_devices,
+            danger=DangerLevel.READ,
+            concurrency_safe=True,
+            timeout_s=30.0,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_current_app",
+            description=(
+                "快速查当前前台是哪个 App（只跑一条 dumpsys，比 mobile_observe 快一个量级）。"
+                "不返回屏幕内容；要看节点和截图还得用 mobile_observe" + note
+            ),
+            args_model=NoArgs,
+            handler=current_app,
+            danger=DangerLevel.READ,
+            concurrency_safe=True,
+            timeout_s=30.0,
+            output_model=ForegroundApp,
             world="mobile",
         ),
         ToolDefinition(
@@ -2193,7 +3091,9 @@ def build_mobile_tools(
         ToolDefinition(
             name="mobile_input_text",
             description=(
-                "往**当前获得焦点**的输入框输入文本（先 mobile_tap 点一下输入框）。"
+                "往**当前获得焦点**的输入框**追加**文本（先 mobile_tap 点一下输入框）。"
+                "**框里已经有字、或看起来有上次留下的虚影/提示语时，改用 mobile_set_text**："
+                "它是替换，不用先清空。"
                 "ASCII 字母、数字、空格与 `.,:@_-+=/` 一定能打；中文等非 ASCII 取决于设备端"
                 "输入法——装了 ADB Keyboard 并设为默认时可用，不确定就直接试，"
                 "失败会**明确报错**，不会静默丢弃或改写。"
@@ -2216,12 +3116,40 @@ def build_mobile_tools(
             world="mobile",
         ),
         ToolDefinition(
+            name="mobile_set_text",
+            description=(
+                "把输入框里的内容**换成**这段文字（先清空再填，一步做完）。"
+                "**框里已经有字或提示语时用它，不要先 mobile_clear_text**——"
+                "搜索框常留着上次的字或「搜索…」的提示语，那种字清不掉也不用清，"
+                "本工具会连点框、清空、填字一起做，最后判定「框里是不是就是你要的内容」。"
+                "field 传框上现在显示的字（可含那行残留/提示语）就会先点它拿焦点；"
+                "已经点过输入框就留空。"
+                "判定分三种，看到就照做：框里**正好是**这段 → 成功；"
+                "框里是「原有内容+这段」或夹在中间 → 清空没生效，**别再清**，"
+                "用本工具把完整内容重填一次；框里什么也没变 → 焦点不在框上，先 tap 那个框。"
+                "中文等非 ASCII 需设备端 ADB Keyboard，不支持会明确拒绝且不碰设备。"
+                "当前屏幕有交易入口或密码框时会被**拒绝**，需要人在手机上完成。"
+                + view_note
+                + note
+            ),
+            args_model=SetTextArgs,
+            handler=set_text,
+            danger=DangerLevel.WRITE,
+            timeout_s=180.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
             name="mobile_clear_text",
             description=(
                 "清空**当前获得焦点**的输入框里的全部文字（先 mobile_tap 点一下输入框）。"
+                "**要换成别的字请直接用 mobile_set_text**（它自带清空），"
+                "只有「只清掉、不填别的」这种需求才用它。"
                 "需要设备端输入法支持（ADB Keyboard），不支持会明确报错。"
                 "判定看输入框里的字数是否真的变少：清空 → 成功；只清掉一部分 → 光标不在末尾，"
-                "先点输入框末尾再清；完全没变 → 没有焦点或命令没被接收，不要重发同样的动作。"
+                "先点输入框末尾再清；完全没变 → 没有焦点、命令没被接收，"
+                "**或者这段字本来就是提示语/上次残留的虚影**（清不掉也不用清）——"
+                "两种情况都**不要重发**，改用 mobile_set_text 填你要的内容。"
                 "**空着的输入框可能把提示语（如「搜索…」）当文字读出来**——"
                 "那说明已经清空，不是没清干净。"
                 "当前屏幕有交易入口或密码框时会被**拒绝**，手机不会被触碰；"
@@ -2251,6 +3179,23 @@ def build_mobile_tools(
             concurrency_safe=True,
             timeout_s=120.0,
             output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_batch",
+            description=(
+                "一次执行最多 5 步 tap/type/key/wait，减少模型往返。"
+                "每步都走原来的敏感判定与验证；第一个未确认的步骤会停止整批，"
+                "后面的步骤不会执行。一次批准覆盖整批，所以 always_confirm。"
+                "**不要用它做滚轮、时间盘、下拉选择**：那些用 mobile_set_wheel / "
+                "mobile_scroll_to，别自己算滑动量。"
+                + note
+            ),
+            args_model=BatchArgs,
+            handler=batch,
+            danger=DangerLevel.WRITE,
+            always_confirm=True,
+            timeout_s=300.0,
             world="mobile",
         ),
         ToolDefinition(
@@ -2337,6 +3282,66 @@ def build_mobile_tools(
             output_model=ActionSnapshot,
             world="mobile",
         ),
+        ToolDefinition(
+            name="mobile_scroll_to",
+            description=(
+                "滚动屏幕直到找到目标（列表里翻页找人、设置页里翻某一项）。"
+                "你只说「找什么」（text 或 resource_id），滑几屏、往哪个方向由 World 执行："
+                "每滑一屏就在控件树里找一次，默认先往下、到底自动折返向上，最多 8 屏。"
+                "找到会直接给节点编号（mobile_tap(node=n) 可点）；找不到会把每一屏看到的"
+                "文字列出来，供你换关键词或改用视觉。"
+                "**不要再用 mobile_swipe 一屏一屏地滑着找东西**——那会把十几轮观察"
+                "和坐标计算全压在你自己身上；只有滑本身就是目的（刷内容）才用"
+                "mobile_swipe_page 或 mobile_swipe。"
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
+                + view_note
+                + note
+            ),
+            args_model=ScrollToArgs,
+            handler=scroll_to,
+            danger=DangerLevel.WRITE,
+            timeout_s=240.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_swipe_page",
+            description=(
+                "按页滑动（翻页、刷信息流、轮播图切页）：你只说方向（up/down/left/right，"
+                "按**手指移动方向**，up=上滑看下一页）和页数（1-3），起点终点由 World 按"
+                "屏幕尺寸和系统手势区计算，不会落进通知栏/返回手势区。"
+                "**翻页找某个东西时改用 mobile_scroll_to**（它会在找到时停下来给你编号）；"
+                "只有滑本身就是目的时用这个。精细手势（半屏拖动、从某一行往上划）用"
+                "四坐标的 mobile_swipe。"
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
+                + view_note
+                + note
+            ),
+            args_model=SwipePageArgs,
+            handler=swipe_page,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
+        ToolDefinition(
+            name="mobile_open",
+            description=(
+                "用 deep link 直达 app 内的页面（如 taobao://item?id=1），"
+                "**跳过启动页、首页和找入口**——比 launch_app 再逐步点击快得多。"
+                "需要知道目标 app 注册的 URI 格式；不确定就先 mobile_launch_app 打开应用。"
+                "打不开会明确报错（设备上没有 app 认这个 scheme），不要重试同一个 URI。"
+                "URI 不允许含 `&`（多参数链接暂不支持）和空格（参数值先做 URL 编码）。"
+                + view_note
+                + note
+            ),
+            args_model=MobileOpenArgs,
+            handler=open_uri,
+            danger=DangerLevel.WRITE,
+            timeout_s=120.0,
+            output_model=ActionSnapshot,
+            world="mobile",
+        ),
     ]
 
     # 视觉定位器是**可选配件**：没配就不注册这个工具，而不是注册一个必然失败的工具。
@@ -2384,9 +3389,12 @@ __all__ = [
     "LaunchArgs",
     "ListAppsArgs",
     "LocateArgs",
+    "MobileOpenArgs",
     "MobileStore",
     "NoArgs",
+    "ScrollToArgs",
     "SwipeArgs",
+    "SwipePageArgs",
     "TapArgs",
     "TextArgs",
     "build_mobile_tools",

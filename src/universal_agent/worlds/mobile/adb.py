@@ -37,6 +37,7 @@ from universal_agent.tools.types import ActionStatus
 from universal_agent.worlds.mobile.attachments import AttachmentStore
 from universal_agent.worlds.mobile.dump import parse_ui_dump
 from universal_agent.worlds.mobile.model import (
+    ConnectedDevice,
     ConnectionKind,
     DeviceInfo,
     DeviceState,
@@ -50,6 +51,7 @@ from universal_agent.worlds.mobile.model import (
     UiDump,
     input_text_problem,
     launch_problem,
+    uri_problem,
 )
 
 # 设备端固定的中转文件。固定路径（而不是随机名）是为了让 argv 完全静态，
@@ -126,6 +128,9 @@ _LAUNCH_POLL_S = 0.3
 _LAUNCH_ERROR_RE = re.compile(
     r"Error type \d|does not exist|Permission Denial|SecurityException"
 )
+# `am start` 成功时 stdout 里的目标组件（`Starting: Intent { ... cmp=com.xx/.Act }`）。
+# 某些 ROM 不打印 cmp，此时 deep link 的判定退化为"前台有没有变"。
+_OPEN_CMP_RE = re.compile(r"cmp=([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)")
 # 动作后的等待：先给动画一点起步时间，再连续两次看到同一前台才认为稳定。
 # 固定 sleep 在这台机器上要么太短（截图抓在动画中间）要么太长（白等 2 秒）。
 _SETTLE_MIN_S = 0.35
@@ -281,6 +286,44 @@ class AdbMobileStore:
         )
         self._cache = (time.time(), info)
         return info
+
+    async def list_devices(self) -> list[ConnectedDevice]:
+        """列出 `adb devices` 里的**全部**设备，并标出当前操作的是哪台。
+
+        与 `device_info` 的分工：`device_info` 回答"我手上这台是什么型号"，
+        `list_devices` 回答"这台机器上还连着谁"。多设备时后者是必要的上下文——
+        否则模型无法解释"为什么刚才的操作没出现在我看的屏幕上"。
+        """
+        raw = await self._run(
+            ["devices", "-l"], limit_s=self._timeout, _skip_resolve=True
+        )
+        rows = _parse_devices(raw)
+        # auto 还没解析时不触发解析：列设备本来就该只读，不该因为顺带看一眼
+        # 就选定了设备（选择时机应留给真正要操作的那一刻）。
+        current = self.serial
+        devices: list[ConnectedDevice] = []
+        for serial, state in sorted(rows.items()):
+            devices.append(
+                ConnectedDevice(
+                    serial=serial,
+                    state=state,
+                    connection=(
+                        ConnectionKind.TCP if ":" in serial else ConnectionKind.USB
+                    ),
+                    selected=serial == current,
+                )
+            )
+        return devices
+
+    async def current_app(self) -> ForegroundApp | None:
+        """轻量查前台，不 dump 控件树。
+
+        `observe` 要花 1-2 秒 dump 整棵树，而这个只需要一条 `dumpsys`——
+        用来回答"现在在哪个 App"时不该付整棵树的代价。
+        """
+        await self._resolve_auto()
+        await self._probe()
+        return await self._foreground()
 
     async def observe(self) -> MobileSnapshot:
         info = await self.device_info()
@@ -573,6 +616,41 @@ class AdbMobileStore:
                 )
 
         await self._wait_foreground(package)
+
+    async def open_uri(self, uri: str) -> str | None:
+        """用 deep link 直达页面：`am start -a VIEW -d <uri>`，返回解析出的目标包名。
+
+        与 `launch_app` 同一条纪律：**不看退出码，看输出内容**——URI 没有任何
+        app 能处理时 `am` 退出码照样是 0，错误只在 stdout（`Error` / `Unable to find`）。
+        成功时输出里带 `cmp=包名/Activity`，解析出来供 capability 层做前台判定；
+        解析不到（某些 ROM 不打印）返回 None，判定退化为"前台有没有变"。
+        """
+        problem = uri_problem(uri)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+
+        await self._probe()
+        raw = await self._run(
+            [
+                "shell",
+                "am",
+                "start",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                uri,
+            ]
+        )
+        text = raw.decode("utf-8", errors="replace")
+        if _LAUNCH_ERROR_RE.search(text) or "Unable to find" in text or "Error:" in text:
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"系统无法打开 {uri}：{_tail(text)}。"
+                "常见原因：设备上没有 app 注册了这个 scheme（URI 是写错还是过期？），"
+                "或目标 app 没有处理外部调用的权限。可以改用 mobile_launch_app 先打开应用",
+            )
+        matched = _OPEN_CMP_RE.search(text)
+        return matched.group(1) if matched is not None else None
 
     async def _resolve_launcher(self, package: str) -> str | None:
         """问系统这个包的 launcher 组件；问不到（或答案不是这个包）返回 None。"""

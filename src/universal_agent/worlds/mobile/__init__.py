@@ -22,12 +22,19 @@
 | `mobile_screenshot` | READ | 字节必须是结构完整的 PNG（签名前允许有设备警告前缀） |
 | `mobile_tap` | WRITE | 命中控件 + 界面变化；命中却毫无变化 → `no_effect` |
 | `mobile_press_key` | WRITE | home 与解析出的桌面组件比对；back 看界面变化 |
-| `mobile_input_text` | WRITE | 目标文字在屏幕上的**出现次数增加** |
+| `mobile_input_text` | WRITE | 目标文字在屏幕上的**出现次数增加**（追加，光标处插入） |
+| `mobile_set_text` | WRITE | 输入框里**正好是**这段文字（替换：点框 → 清空 → 填 → 判全等） |
+| `mobile_clear_text` | WRITE | 输入框里的**字数变少**（不填新内容时才用） |
 | `mobile_launch_app` | WRITE | 前台**包名**变成目标包 |
 | `mobile_swipe` | WRITE | 内容位移的方向与手势一致（阴/阳两轴分开报） |
 
 写动作一律接现有 `Policy`（`DangerLevel.WRITE`）。store 只负责**送达**，判定是
 capability 层在动作前后各抓一次屏幕做出来的——所以"命令发出去了"没法伪装成"操作成功了"。
+
+**`set_text` 与 `input_text` 的分工**：前者替换、后者追加。搜索框里常留着上一页的字
+或提示语（「搜索…」），模型分不清那行字是内容还是提示，于是先清空、发现没变、再清一次，
+在真机的搜索页上反复转圈。所以"先清再填"不再交给模型判断：`set_text` 内部依次
+点框、清空、填字，判据只问"框里是不是**正好**这段"，清空成没成功由它自己吸收。
 
 ## 两条明确的边界
 

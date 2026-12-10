@@ -180,6 +180,20 @@ class ForegroundApp(BaseModel):
         return f"{self.package}/{self.activity}"
 
 
+class ConnectedDevice(BaseModel):
+    """`adb devices` 里的一台设备。
+
+    `selected` 标记当前 World 实际操作的是哪一台：多设备时模型最容易犯的错
+    就是"以为在操作 A，其实在操作 B"，所以列表必须带这个标记。
+    """
+
+    serial: str
+    state: str
+    connection: ConnectionKind
+    selected: bool = False
+
+
+
 class UiDump(BaseModel):
     """一次 UI dump 的解析结果。
 
@@ -377,6 +391,44 @@ def launch_problem(package: str, activity: str | None) -> str | None:
     return None
 
 
+# deep link 的字符域。`am start -d <uri>` 同样要经过设备端 sh——而且 adb 客户端
+# （Windows 的 list2cmdline）会改写 token 里的引号，"给 URI 包一层引号再传"
+# 这条常规防线在 Windows 上不可靠。所以这里把防线做进字符集：
+# **URI 的合法字符减去全部 shell 元字符**。代价是 `&`（query 参数分隔符）被禁——
+# 带多个查询参数的 deep link 第一版不支持，报错信息里写明。
+URI_SCHEME_PATTERN = r"^[a-zA-Z][a-zA-Z0-9+.\-]*$"
+_URI_BODY_OK = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/?#%=,+@!()*"
+)
+URI_MAX_CHARS = 500
+
+
+def uri_problem(uri: str) -> str | None:
+    """这条 deep link URI 能不能安全地交给 `am start -d`？能就返回 None。"""
+    if not uri:
+        return "URI 为空：没有要打开的目标"
+    if len(uri) > URI_MAX_CHARS:
+        return f"URI 有 {len(uri)} 个字符，超过上限 {URI_MAX_CHARS}。请检查是否复制了多余内容"
+    scheme, sep, rest = uri.partition("://")
+    if not sep:
+        return (
+            f"URI {uri!r} 缺少 scheme：必须写成 scheme://路径 的形式"
+            "（如 sf-express://send、taobao://item?id=1）"
+        )
+    if not re.fullmatch(URI_SCHEME_PATTERN, scheme):
+        return f"URI 的 scheme {scheme!r} 不合法：只允许字母/数字/点/加号/连字符，且字母开头"
+    if not rest:
+        return f"URI {uri!r} 的 scheme 后面没有内容（如 {scheme}://send）"
+    bad = sorted(set(rest) - _URI_BODY_OK)
+    if bad:
+        return (
+            f"URI 里含有不允许的字符：{'、'.join(repr(c) for c in bad)}。"
+            "这是安全边界：这些字符会被设备端 shell 解释。"
+            "注意 `&`（多参数分隔符）目前不支持，带空格的参数请先做 URL 编码（空格 → %20）"
+        )
+    return None
+
+
 def input_text_problem(text: str, *, unicode_ok: bool = False) -> str | None:
     """这段文本能不能输入？能就返回 None，不能就返回原因。
 
@@ -532,7 +584,10 @@ __all__ = [
     "PACKAGE_PATTERN",
     "TEXT_INPUT_MAX_CHARS",
     "TEXT_INPUT_SAFE_PUNCT",
+    "URI_MAX_CHARS",
+    "URI_SCHEME_PATTERN",
     "ActionSnapshot",
+    "ConnectedDevice",
     "ConnectionKind",
     "ContentMovement",
     "DeviceInfo",
@@ -553,4 +608,5 @@ __all__ = [
     "VisualObservation",
     "input_text_problem",
     "launch_problem",
+    "uri_problem",
 ]

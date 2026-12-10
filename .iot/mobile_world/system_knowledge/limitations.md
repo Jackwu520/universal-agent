@@ -9,13 +9,15 @@
 
 | 编号 | 来源 | 主题 |
 |---|---|---|
-| C1 | M0 实测 | 休眠态采集"成功但接近空" |
+| C1 | M0 实测 + M2 扩展 | 休眠/变暗时采集"成功但接近空"（空树 = 屏幕状态） |
 | C2 | M0 实测 + M1.5 扩展 | `exit=0` 假成功；在 `input text` 场景下表现为**参数截断** |
-| C3 | M0 实测 | 坐标系 2560x1600 ≠ `wm size` 1600x2560 |
+| C3 | M0 实测 + M2 修复 | 坐标系 2560x1600 ≠ `wm size` 1600x2560 |
 | C4 | M0/M1/M1.5 实测 | 双 ADB server 互相顶掉 |
-| C6 | M1.5 实测 | 空 EditText 的 `text` 返回 hint |
+| C6 | M1.5 实测 + M2 扩展 | 空 EditText 的 `text` 返回 hint |
 | C7 | M1.5 实测 | MIUI `com.android.settings/.Settings` 落到锁屏设置子页 |
 | C8 | M1.5 实测 | 充电动画全屏覆盖层劫持 `uiautomator dump` 与截图 |
+| C9 | M2 实测 | `uiautomator dump` 在 WebView/动画界面上的**瞬时**失败（`exit=1`） |
+| C10 | M2 实测 | 第二前台信息源的字段名在 Android 11 变了 |
 | A1 | `.ua/autoglm/run_agent.py` 实测 | 截图原样上传 → 端点 500 / 空流 |
 | A2 | 上游源码 + 实测 | `</answer>` 被算进动作 → 解析失败 → 假成功 |
 | A3 | 上游源码 + 实测 | `reasoning_content` 被丢弃 → 空响应 → 假成功 |
@@ -91,6 +93,17 @@ Settings 搜索页在**完全空白**时，`uiautomator dump` 读到的 `android
 3. **判"输入框是否被污染"**时，基准是 `text == hint`；判"输入是否成功"时，基准是 `text == 期望串`，两者不能混用同一个比较。
 4. 若某输入框 hint 与用户期望输入恰好同形（例如期望输入"搜索"），必须先清空再输入，并在报告中说明该歧义。
 
+### M2 补充：清空输入框时怎么用这条事实
+
+`verify_cleared` 拿到的证据只是"动作前有内容、动作后变短"。两种"变短"必须分开：
+
+- 剩下的文字**是原内容的开头**（`before` 以 `after` 开头且不相等）→ 只删了一部分；
+- 剩下的文字**与原内容无关** → 那是输入框自己的提示语（如「hello」→「搜索…」），
+  原内容其实已经清空。
+
+判据就是 `before_text.startswith(after_text)`。实测对象：小米笔记的标题框（空着时读到「标题」）。
+另加一道门：动作之后**前台变了**就不判——那已经不是同一个输入框。
+
 ### 证据
 
 - `.iot/mobile_world/m15_evidence/I-01_english/00_probe_search.xml`
@@ -160,23 +173,76 @@ I-05-01 输入 `test@example.com` 后立即采集，得到：
 
 ---
 
-## C1：休眠态采集"成功但接近空"
+## C1：休眠/变暗时采集"成功但接近空"
 
 - `mWakefulness=Asleep` 时 `screencap` 返回约 **19838 字节**近全黑图、`uiautomator dump` 返回约 **1129 字节**空壳 XML，**两者 `exit` 均为 0**。
 - 亮屏态同界面为 2687832 字节 / 25406 字节。
 - **规则**：任何采集前先读 `mWakefulness`；休眠态的一切截图/UI 证据链无效，不得据此判 PASS 或 FAIL。
 - **规则**：不得为"让测试能跑"而自动唤醒设备。
 
+### M2 扩展：空树有三种，只有一种是真的"界面没内容"
+
+小米平板 5 同一块桌面依次观察到的三棵树（原始节点 / 保留节点，文件在 `m2_evidence/`）：
+锁屏 **38 / 9–10**；屏幕变暗或熄灭 **3 / 0**（1129 字节，只剩
+`com.android.systemui:id/scrim_behind` 与 `scrim_in_front`）；真正的桌面 **196 / 60（上限截断）**。
+三种状态下 `uiautomator dump` 的退出码都是 0。
+
+- **变暗阶段仍在"亮屏"**：锁屏唤醒后不碰它，约第 7 秒屏幕开始变暗——`mWakefulness`
+  仍是 `Awake`、`Display Power` 仍是 `ON`，只有 `mUserActivitySummary` 变成 `0x2`；
+  再过约 3 秒才 `Asleep` / `OFF`。**只看 wakefulness 会把这 3 秒当成"亮着屏但一片空白"。**
+- 锁屏无操作自动熄屏的 10 秒来自 `mUserActivityTimeoutOverrideFromWindowManager=10000`；
+  解锁后的屏幕超时是另一个值（`mLockScreenTimeout` / `screen_off_timeout=600000`）。
+- 桌面在**亮屏 + 已解锁**时是稳的：连续 8 次 dump 逐字节相同（196 节点 / 68442 字节 /
+  每次约 2.1 秒）。上一轮记录的"桌面 dump 不稳（0/3、10/38、60/196）"正是上表三行，
+  不是桌面本身抖。
+- **规则**：每次观察都读 `dumpsys power` 的 `mWakefulness` / `Display Power` /
+  `mUserActivitySummary`，把屏幕状态（亮 / 变暗 / 熄灭 / 息屏显示 / 屏保）与锁屏是否在显示
+  **当成事实报出来**；屏幕看不见时，空树说明的是屏幕，不是界面内容。
+- **规则**：看不见界面时不做需要"看"的动作（tap / swipe / input_text / clear_text / locate）——
+  看不见落点，事后也验证不了。按键与启动 App 是发给系统的，照做，但结论里要带上屏幕状态。
+- **规则**：动作之后屏幕熄灭时，节点比较不能当证据（满树变空壳会被误读成"界面变了"，
+  输入框读出来空着会被误读成"已清空"），只能报"无法确认"。
+
 ## C3：坐标系是 2560x1600 而非 `wm size` 的 1600x2560
 
 - `wm size` 返回自然竖屏 `1600x2560`，但 `mRotation=1` 时实际坐标系为 **2560x1600**，app 区 2560x1564。
 - **规则**：所有坐标按 `dumpsys window displays` 的 `cur=` 值算，用 `wm size` 原值横向会溢出。
+
+### M2 修复：两个工具必须报同一个口径
+
+- 以前 `mobile_device_info` 报 `wm size` 的自然尺寸（1600x2560）、`mobile_observe` 报
+  当前朝向（2560x1600）；模型被要求"操作前先读 device_info"，于是先认定屏幕宽 1600，
+  再看到右半屏的坐标就不敢点。
+- 现在两者都报**当前朝向**：`width/height` 取自 `dumpsys window displays` 的 `cur=`
+  （缺该行时用 `wm size` + `mRotation` 换算），另带 `panel_width/height`（自然尺寸）与
+  `rotation`；文案里写明"转屏后宽高互换"。
+- `observe()` 按**这一次 dump 自带的** `rotation` 重新换算，不受 device_info 的 60 秒缓存影响。
+- 证据：`m2_evidence/verify_device_info_vs_observe.log`。
 
 ## C4：双 ADB server 互相顶掉
 
 - 项目内 adb（37.0.3）与雷电 adb（34.0.4）共用 5037 端口，任一方启动会 kill 对方 server。
 - 累计发生：M0 3 次、M1 1 次、M1.5 2 次（合计 **6 次**）。
 - **规则**：每次真机任务前必须 `adb devices` 双通道自检；掉线只需 `adb connect <ip>:5555` 恢复，不要重启设备。
+
+## C9：`uiautomator dump` 的瞬时失败（`exit=1`，随后自行恢复）
+
+- 实测（小米笔记的 WebView 编辑器）：同一屏连着两次 `uiautomator dump` 以**退出码 1** 失败，
+  stderr 里只能读到与主题资源有关的堆栈噪声；几分钟后同样的屏连续成功（rc=0，~2 秒）。
+- **后果实测到了**：中文已经输进输入框（笔记标题变成「中文验证」），而紧接着的 `after`
+  观察撞上这个失败，整次调用被报成"输入失败"——模型会重发，于是重复输入。
+- **规则**：`uiautomator dump` 的 `FAILED` 要**有界重试**（本项目 3 次、间隔 0.6 秒）；
+  超时与设备不可达不重试。最终仍失败时，文案要说明"界面可能在持续动画/WebView 加载中，
+  隔一两秒再观察"，不得冒充"界面上没有内容"。
+
+## C10：第二前台信息源的字段名在 Android 11 变了
+
+- Android 10（华为 SEA-AL10）：`dumpsys activity activities` 里是
+  `mResumedActivity: ActivityRecord{… u0 pkg/act t14}`。
+- Android 11（小米平板 5）：**没有 `mResumedActivity:` 这一行**，改成了
+  `Resumed: ActivityRecord{…}` 与 `ResumedActivity: ActivityRecord{…}`。
+- **规则**：只认 Android 10 的写法时，这个"第二信息源"在 Android 11 上是**静默失效**的
+  ——第一源拿不到焦点就只剩"前台未知"。两种写法都要认。
 
 ---
 

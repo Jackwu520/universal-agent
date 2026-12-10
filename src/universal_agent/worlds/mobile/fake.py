@@ -22,6 +22,7 @@ from universal_agent.tools.types import ActionStatus, ToolDefinition
 from universal_agent.worlds.mobile.attachments import AttachmentStore
 from universal_agent.worlds.mobile.caps import build_mobile_tools
 from universal_agent.worlds.mobile.model import (
+    ConnectedDevice,
     ConnectionKind,
     DeviceInfo,
     DeviceState,
@@ -35,6 +36,7 @@ from universal_agent.worlds.mobile.model import (
     UiNode,
     input_text_problem,
     launch_problem,
+    uri_problem,
 )
 from universal_agent.worlds.mobile.verify import hit_test
 from universal_agent.worlds.mobile.vision import VisionLocator
@@ -255,6 +257,8 @@ class FakeMobileStore:
         self._stack: list[str] = []
         # 哪个可点文字的点击会跳到哪一屏。"相册"故意不在表里：点了应该什么都不发生。
         self._links: dict[str, str] = {"设置": "settings"}
+        # deep link 注册表：URI → (目标屏, 目标包名)。测试用 register_uri 填。
+        self._uris: dict[str, tuple[str, str]] = {}
         self.foreground: ForegroundApp | None = None
         self.nodes: list[UiNode] = []
         self.total_nodes = 0
@@ -386,6 +390,23 @@ class FakeMobileStore:
         self._guard()
         return self._info
 
+    async def list_devices(self) -> list[ConnectedDevice]:
+        self.calls.append("list_devices")
+        self._guard()
+        return [
+            ConnectedDevice(
+                serial=self.serial,
+                state=DeviceState.DEVICE.value,
+                connection=ConnectionKind.USB,
+                selected=True,
+            )
+        ]
+
+    async def current_app(self) -> ForegroundApp | None:
+        self.calls.append("current_app")
+        self._guard()
+        return self.foreground
+
     async def observe(self) -> MobileSnapshot:
         self.calls.append("observe")
         self._guard()
@@ -483,6 +504,33 @@ class FakeMobileStore:
         # 启动新 App 等于开一个新的任务栈：之前的返回栈不该继续存在。
         self._stack.clear()
         self._apply(screen)
+
+    def register_uri(self, uri: str, *, screen: str, package: str) -> None:
+        """注册一条 deep link：`open_uri(uri)` 会切到 `screen`，并报出 `package`。
+
+        与 `_links`（点击跳转表）同一个思路：假设备不实现 Android 的 intent 解析，
+        "URI 能不能被处理"由测试直接声明——要验的是 capability 层对
+        「命中 / 没有处理者 / 前台没变」三种结局的判定，不是 intent 系统。
+        """
+        self._uris[uri] = (screen, package)
+
+    async def open_uri(self, uri: str) -> str | None:
+        self.calls.append(f"open_uri:{uri}")
+        self._guard()
+        problem = uri_problem(uri)
+        if problem is not None:
+            raise MobileError(ActionStatus.FAILED, problem)
+        hit = self._uris.get(uri)
+        if hit is None:
+            # 真机行为：没有任何 app 能处理这个 URI 时，`am` 输出 Error 且退出码为 0。
+            raise MobileError(
+                ActionStatus.FAILED,
+                f"系统无法打开 {uri}：设备上没有 app 注册了这个 scheme（am: Error）",
+            )
+        screen, package = hit
+        self._stack.clear()
+        self._apply(screen)
+        return package
 
     async def swipe(
         self, start_x: int, start_y: int, end_x: int, end_y: int, duration_ms: int

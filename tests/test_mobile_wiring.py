@@ -175,16 +175,23 @@ async def test_fake_mode_registers_mobile_tools(tmp_path: Path) -> None:
     try:
         mobile = [name for name in runtime.tools.names if name.startswith("mobile_")]
         assert sorted(mobile) == [
+            "mobile_batch",
             "mobile_clear_text",
+            "mobile_current_app",
             "mobile_device_info",
             "mobile_input_text",
             "mobile_launch_app",
             "mobile_list_apps",
+            "mobile_list_devices",
             "mobile_observe",
+            "mobile_open",
             "mobile_press_key",
             "mobile_screenshot",
+            "mobile_scroll_to",
+            "mobile_set_text",
             "mobile_set_wheel",
             "mobile_swipe",
+            "mobile_swipe_page",
             "mobile_tap",
             "mobile_wait",
         ]

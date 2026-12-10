@@ -23,13 +23,20 @@ from universal_agent.policy.permission import DangerLevel
 from universal_agent.tools.types import ActionStatus, ToolContext, ToolDefinition, ToolOutcome
 from universal_agent.worlds.mobile.attachments import MODEL_IMAGE_MAX_SIDE, AttachmentStore
 from universal_agent.worlds.mobile.caps import (
+    BatchArgs,
+    BatchKeyStep,
+    BatchTapStep,
     KeyArgs,
     LaunchArgs,
     ListAppsArgs,
+    MobileOpenArgs,
     NoArgs,
     ObserveArgs,
     ScreenshotArgs,
+    ScrollToArgs,
+    SetTextArgs,
     SwipeArgs,
+    SwipePageArgs,
     TapArgs,
     TextArgs,
     WaitArgs,
@@ -70,21 +77,30 @@ async def _call(tool: ToolDefinition) -> ToolOutcome:
 def test_tools_are_scoped_to_mobile_world_with_expected_danger_levels() -> None:
     tools, _ = _tools()
     assert set(tools) == {
+        "mobile_batch",
         "mobile_device_info",
+        "mobile_list_devices",
+        "mobile_current_app",
         "mobile_observe",
         "mobile_screenshot",
         "mobile_tap",
         "mobile_press_key",
         "mobile_input_text",
+        "mobile_set_text",
         "mobile_clear_text",
         "mobile_list_apps",
         "mobile_launch_app",
         "mobile_swipe",
         "mobile_set_wheel",
+        "mobile_scroll_to",
+        "mobile_swipe_page",
+        "mobile_open",
         "mobile_wait",
     }
     read_only = {
         "mobile_device_info",
+        "mobile_list_devices",
+        "mobile_current_app",
         "mobile_observe",
         "mobile_screenshot",
         "mobile_list_apps",
@@ -230,12 +246,17 @@ async def _invoke(tool: ToolDefinition, args: object) -> ToolOutcome:
 
 # 每个写工具的最小合法参数。键缺失的（只读工具）用 NoArgs。
 _VALID_ARGS: dict[str, object] = {
+    "mobile_batch": BatchArgs(steps=[BatchTapStep(x=180, y=520, intent="点一下")]),
     "mobile_tap": TapArgs(x=180, y=520),
     "mobile_press_key": KeyArgs(key="home"),
     "mobile_input_text": TextArgs(text="hello"),
+    "mobile_set_text": SetTextArgs(text="hello"),
     "mobile_list_apps": ListAppsArgs(),
     "mobile_launch_app": LaunchArgs(package="com.android.settings"),
     "mobile_swipe": SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900),
+    "mobile_scroll_to": ScrollToArgs(text="设置"),
+    "mobile_swipe_page": SwipePageArgs(direction="up"),
+    "mobile_open": MobileOpenArgs(uri="fake://demo"),
     # seconds=0 + 有 text：走"轮询等元素"那条路，一次 observe 就会拿到离线/超时故障。
     "mobile_wait": WaitArgs(text="设置", seconds=0.0),
     "mobile_observe": ObserveArgs(),
@@ -807,6 +828,56 @@ async def test_clear_text_is_not_confirmed_by_the_screen_turning_off() -> None:
     assert "屏幕已熄灭" in outcome.content
 
 
+async def test_set_text_replaces_the_leftover_text_after_tapping_the_field() -> None:
+    """搜索框留着上次的字时，一次调用就替换掉——不必由模型判断那行字是不是内容。
+
+    守的是三件事：① 先点框（虚影的成因就是焦点不在框上）；② 清空真的发了；
+    ③ 最后框里是**正好**这段字，而不是「旧内容+新内容」。
+    """
+    tools, fake = _tools()
+    fake.use_screen("settings")
+    fake.unicode_text = True
+
+    outcome = await _invoke(
+        tools["mobile_set_text"], SetTextArgs(text="hello", field="搜索设置")
+    )
+
+    value = ActionSnapshot.model_validate(outcome.value)
+    assert outcome.is_error is False
+    assert value.verification == "confirmed"
+    assert value.evidence == "field_replaced"
+    assert any(call.startswith("tap:") for call in fake.calls)
+    assert "clear_text" in fake.calls
+    assert "input_text:hello" in fake.calls
+    # 顺序必须是"点框 → 清空 → 输入"：先清空时框还没焦点，命令会静默落空。
+    ordered = [call for call in fake.calls if call.startswith(("tap:", "clear_text", "input_text"))]
+    assert [call.split(":")[0] for call in ordered][-3:] == ["tap", "clear_text", "input_text"]
+
+
+async def test_set_text_refuses_to_touch_a_payment_screen() -> None:
+    """填字也是往别人的框里写：交易页上一步都不做，设备不被触碰。"""
+    tools, fake = _tools()
+    fake.set_screen(
+        foreground=fake.foreground,
+        nodes=[
+            UiNode(
+                index=0,
+                text="确认支付",
+                class_name="android.widget.Button",
+                clickable=True,
+                bounds=(60, 2000, 1020, 2120),
+            ),
+        ],
+    )
+    fake.unicode_text = True
+
+    outcome = await _invoke(tools["mobile_set_text"], SetTextArgs(text="hello"))
+
+    assert outcome.is_error is True
+    assert "已拒绝执行" in outcome.content
+    assert all(not call.startswith(("tap:", "clear_text", "input_text")) for call in fake.calls)
+
+
 async def test_input_text_is_not_judged_by_occurrences_once_the_screen_is_dark() -> None:
     store = _ScreenGoesDarkAfterAction(unicode_text=True)
     store.use_screen("settings")
@@ -1142,6 +1213,8 @@ _NOT_OK_CASES: list[tuple[str, object, str]] = [
     # 屏幕上没有输入框，文字丢了。
     ("mobile_input_text", TextArgs(text="hello"), "home"),
     ("mobile_clear_text", NoArgs(), "home"),
+    # 点不到输入框、又填不进字。
+    ("mobile_set_text", SetTextArgs(text="hello"), "home"),
     # 按下回车，界面没有任何可见变化。
     ("mobile_press_key", KeyArgs(key="enter"), "home"),
     # 冷启动还没完成：命令送达了，前台没变。
@@ -1274,3 +1347,95 @@ async def test_observe_marks_wheels_as_swipe_only() -> None:
     assert "可点" not in wheel
     button = next(item for item in content.splitlines() if "button2" in item)
     assert "可点" in button, "普通按钮照常标可点"
+
+
+async def test_list_devices_marks_the_one_being_operated() -> None:
+    """多设备时最危险的错误是"以为在操作 A，实际是 B"——列表必须带标记。"""
+    tools, fake = _tools()
+    outcome = await _call(tools["mobile_list_devices"])
+
+    assert outcome.is_error is False
+    assert fake.serial in outcome.content
+    assert "当前操作这台" in outcome.content
+    assert "在线" in outcome.content
+    devices = outcome.value
+    assert isinstance(devices, list) and len(devices) == 1
+    assert devices[0]["selected"] is True
+
+
+async def test_current_app_is_a_light_probe_not_an_observe() -> None:
+    """查前台不该付整棵树的代价：不许触发 observe。"""
+    tools, fake = _tools()
+    fake.use_screen("settings")
+    outcome = await _call(tools["mobile_current_app"])
+
+    assert outcome.is_error is False
+    assert "com.android.settings" in outcome.content
+    assert "mobile_observe" in outcome.content  # 明确指路：要看内容用哪个
+    assert "observe" not in fake.calls
+    assert "current_app" in fake.calls
+
+
+async def test_current_app_handles_screen_off() -> None:
+    """熄屏时 dumpsys 拿不到 mCurrentFocus——要说清是屏幕状态，不是"没有前台"。"""
+    tools, fake = _tools()
+    fake.set_screen(foreground=None, nodes=[], total_nodes=0)
+    outcome = await _call(tools["mobile_current_app"])
+
+    assert outcome.is_error is False
+    assert "查不到前台窗口" in outcome.content
+    assert "熄" in outcome.content
+
+
+async def test_mobile_batch_runs_mixed_steps_in_order() -> None:
+    """批次把多次模型往返压成一次，但每一步仍给出单独结论。"""
+    tools, _ = _tools()
+    outcome = await tools["mobile_batch"].handler(
+        ToolContext(session_id="s_test", turn=0, step=0),
+        BatchArgs(
+            steps=[
+                BatchTapStep(text="设置", intent="打开设置"),
+                BatchKeyStep(key="home", intent="回桌面"),
+            ]
+        ),
+    )
+
+    assert outcome.is_error is False
+    assert outcome.action is not None
+    assert outcome.action.status is ActionStatus.SUCCEEDED
+    value = outcome.value
+    assert isinstance(value, dict)
+    assert value["total"] == 2
+    assert value["executed"] == 2
+    assert value["completed"] is True
+    assert [step["action"] for step in value["steps"]] == ["tap", "key"]
+    assert all(step["ok"] for step in value["steps"])
+
+
+async def test_mobile_batch_stops_at_first_unconfirmed_step() -> None:
+    """未确认即停：后面已交给模型的步骤不能继续执行。"""
+    tools, _ = _tools()
+    outcome = await tools["mobile_batch"].handler(
+        ToolContext(session_id="s_test", turn=0, step=0),
+        BatchArgs(
+            steps=[
+                BatchTapStep(text="这个按钮不存在", intent="故意点错"),
+                BatchKeyStep(key="home", intent="不应该执行"),
+            ]
+        ),
+    )
+
+    assert outcome.is_error is True
+    value = outcome.value
+    assert isinstance(value, dict)
+    assert value["total"] == 2
+    assert value["executed"] == 1
+    assert value["completed"] is False
+    assert "第 1 步未确认" in outcome.content
+    assert "后面 1 步没有执行" in outcome.content
+
+
+def test_mobile_batch_schema_caps_five_steps() -> None:
+    """五步上限写进 schema，不靠 handler 自觉。"""
+    with pytest.raises(ValidationError):
+        BatchArgs(steps=[BatchTapStep(x=100, y=500) for _ in range(6)])

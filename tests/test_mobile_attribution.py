@@ -239,7 +239,7 @@ def test_instrument_reraises_original_exception() -> None:
 def test_every_mobile_tool_is_instrumented() -> None:
     """新增工具不会漏记：包装放在 build_mobile_tools 的返回处，不是逐个 handler。"""
     tools = build_mobile_tools(FakeMobileStore(), simulated=True)
-    assert len(tools) == 12  # M1 起：11 个基础工具 + mobile_set_wheel
+    assert len(tools) == 19  # 17 个既有工具 + mobile_batch + mobile_set_text
     assert all(hasattr(tool.handler, "__wrapped__") for tool in tools)
 
 
