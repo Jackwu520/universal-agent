@@ -74,7 +74,10 @@ def parse_skill_markdown(source: str, *, origin: Path | None = None) -> Skill:
 
     name = meta.get("name", "").strip()
     if not _NAME.match(name):
-        raise SkillError(f"invalid skill name {name!r} (expect ^[a-z][a-z0-9-]{{1,63}}$)", details={"origin": str(origin)})
+        raise SkillError(
+            f"invalid skill name {name!r} (expect ^[a-z][a-z0-9-]{{1,63}}$)",
+            details={"origin": str(origin)},
+        )
     description = meta.get("description", "").strip()
     if not description:
         raise SkillError(f"skill {name} has no description")
@@ -112,23 +115,80 @@ def _split_list(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
 
 
+@dataclass(frozen=True, slots=True)
+class SkillLoadError:
+    """一份没能加载的 SKILL.md，带着路径与原因。
+
+    为什么加载失败**不再直接抛**：一个从网上下载的技能格式不对（name 带大写、
+    description 用了 `|` 多行块），抛错的后果是整个智能体起不来——用户看到的是
+    "双击图标什么也没发生"，真正的原因却藏在一行缩进里。
+    失败必须**可见**（API 与 UI 都列出来），但不该是致命的。
+    """
+
+    path: Path
+    message: str
+
+
 class SkillRegistry:
-    def __init__(self, skills: list[Skill] | None = None) -> None:
+    def __init__(
+        self,
+        skills: list[Skill] | None = None,
+        *,
+        errors: tuple[SkillLoadError, ...] = (),
+        root: Path | None = None,
+    ) -> None:
         self._skills: dict[str, Skill] = {skill.name: skill for skill in (skills or [])}
+        self._errors = tuple(errors)
+        self._root = Path(root) if root is not None else None
 
     @classmethod
     def load_dir(cls, root: str | Path) -> SkillRegistry:
-        """加载 `<root>/<skill>/SKILL.md`。坏掉的技能直接抛错，不静默跳过。
+        """加载 `<root>/<skill>/SKILL.md`。
 
-        静默跳过会让"我的技能为什么没生效"变成一次考古；报错才能立刻修。
+        坏文件跳过并记进 `errors`，**不让整个运行时起不来**；同名技能只留先加载的
+        那个，后一个记为错误——静默覆盖会让"我明明改了这个技能"变成一次考古。
         """
         base = Path(root)
         if not base.exists():
-            return cls()
+            return cls(root=base)
         skills: list[Skill] = []
+        errors: list[SkillLoadError] = []
         for path in sorted(base.glob("*/SKILL.md")):
-            skills.append(parse_skill_markdown(path.read_text(encoding="utf-8"), origin=path))
-        return cls(skills)
+            try:
+                skill = parse_skill_markdown(path.read_text(encoding="utf-8"), origin=path)
+            except (SkillError, OSError, UnicodeDecodeError) as exc:
+                errors.append(SkillLoadError(path=path, message=str(exc)))
+                continue
+            duplicate = next((other for other in skills if other.name == skill.name), None)
+            if duplicate is not None:
+                errors.append(
+                    SkillLoadError(
+                        path=path,
+                        message=(
+                            f"duplicate skill name {skill.name!r}; "
+                            f"already loaded from {duplicate.path}"
+                        ),
+                    )
+                )
+                continue
+            skills.append(skill)
+        return cls(skills, errors=tuple(errors), root=base)
+
+    @property
+    def root(self) -> Path | None:
+        """技能目录。安装工具靠它定位落盘位置，不用再传一份配置。"""
+        return self._root
+
+    @property
+    def errors(self) -> tuple[SkillLoadError, ...]:
+        return self._errors
+
+    def add(self, skill: Skill) -> None:
+        """运行时装入一个技能（安装工具用）。同名直接覆盖，因为调用方已确认过。"""
+        self._skills[skill.name] = skill
+
+    def remove(self, name: str) -> bool:
+        return self._skills.pop(name, None) is not None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -171,7 +231,9 @@ class SkillSource(ContextSource):
     def activate(self, name: str) -> Skill:
         skill = self._registry.get(name)
         if skill is None:
-            raise SkillError(f"unknown skill: {name}", details={"known": list(self._registry.names)})
+            raise SkillError(
+                f"unknown skill: {name}", details={"known": list(self._registry.names)}
+            )
         self._active = skill
         return skill
 
@@ -191,11 +253,25 @@ class SkillSource(ContextSource):
             return None
         skill = self._active
         others = [name for name in self._registry.names if name != skill.name]
-        hint = f"\n（其它可用技能：{', '.join(others)}；需要时用 /<name> 显式激活）" if others else ""
+        hint = (
+            f"\n（其它可用技能：{', '.join(others)}；需要时用 /<name> 显式激活）" if others else ""
+        )
         return SourceBlock(
             title=f"已激活技能：{skill.name}\n{skill.description}",
             body=skill.instructions + hint,
         )
+
+    def filter_tools(self, available: list[str]) -> list[str]:
+        """技能声明了 `tools` 时，把工具集收窄到它。
+
+        **算不出结果就不收窄**：工具名拼错、或者声明的工具全都不存在时，原样返回
+        全部工具。理由是两种错的代价不对称——少给工具，模型会以为"我没有读写文件
+        的能力"，然后开始编造结果；多给工具，最多多花几百 token。
+        """
+        if self._active is None or not self._active.tools:
+            return available
+        selected = self._registry.tool_filter(self._active.tools, available)
+        return selected or available
 
 
 def _explicit_skill(text: str) -> str | None:
