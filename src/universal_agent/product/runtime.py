@@ -816,6 +816,7 @@ class Runtime:
         allow_subagents: bool = True,
         profile: str = "default",
         tools: ToolRegistry | None = None,
+        max_steps: int | None = None,
     ) -> Agent:
         async def on_ask(request: ApprovalRequest) -> None:
             log.approval_asked(
@@ -903,7 +904,10 @@ class Runtime:
             else (),
             config=config
             or AgentConfig(
-                max_steps=self.settings.max_steps,
+                # 请求带了步数就按请求走。这是"通道耐心"而不是"机器能力"，
+                # 所以只能由调用方定：同一个进程同时在服务终端和电话时，
+                # 用一个全局值必然要委屈其中一头。
+                max_steps=self.settings.max_steps if max_steps is None else max_steps,
                 max_chars=self.settings.max_prompt_chars,
                 compact_at=self.settings.compact_at,
                 compact_keep=self.settings.compact_keep,

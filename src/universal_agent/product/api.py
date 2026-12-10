@@ -134,6 +134,11 @@ class SendMessage(BaseModel):
     # 每轮显式声明权限档位，而不是读服务端那份全局配置：同一进程里可以一个会话
     # 在只读分析、另一个在全自动重构，互不影响。非法值由 pydantic 拦成 422。
     permission: PermissionMode | None = None
+    # 每轮的步数上限。默认 None = 用服务端配置（24 步）。
+    # 存在的理由是**通道的耐心不一样**：终端里等 24 步无所谓，电话里没人等得住——
+    # 语音实测一个"去翻源码找答案"的 turn 走了 15 步、花了 150 秒。而步数是
+    # 每个 turn 的属性，不是进程的属性，所以它跟着请求走，不跟着配置走。
+    max_steps: int | None = Field(default=None, ge=1, le=100)
 
 
 # 实体 id 必须形如 `light.living_room_main`：与 MqttHomeStore.topic_for 的要求一致，
@@ -370,7 +375,12 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             if command is not None:
                 # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
                 return await _run_command(log, command)
-            agent = rt.agent(log, approver=state.broker, permission=payload.permission)
+            agent = rt.agent(
+                log,
+                approver=state.broker,
+                permission=payload.permission,
+                max_steps=payload.max_steps,
+            )
             state.runners[session_id] = agent
             try:
                 agent.send(payload.text)
@@ -402,7 +412,13 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                     # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
                     await _run_command(log, command, bus=bus)
                     return "command"
-                agent = rt.agent(log, approver=state.broker, bus=bus, permission=payload.permission)
+                agent = rt.agent(
+                    log,
+                    approver=state.broker,
+                    bus=bus,
+                    permission=payload.permission,
+                    max_steps=payload.max_steps,
+                )
                 state.runners[session_id] = agent
                 try:
                     agent.send(payload.text)
