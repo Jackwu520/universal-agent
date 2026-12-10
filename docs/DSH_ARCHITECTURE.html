@@ -44,7 +44,7 @@
   .card h3 .sz{font-size:10.5px;color:var(--ink3);font-weight:400;font-family:var(--mono)}
   .card .duty{font-size:11.8px;color:var(--ink2);line-height:1.5}
   .tags{display:flex;gap:5px;margin-top:7px;flex-wrap:wrap}
-  .tag{font-family:var(--mono);font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--ink3)}
+  .tag{font-family:var(--mono);font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--ink3);white-space:nowrap}
   .tag.p0{color:var(--p0);border-color:var(--p0)}
   .tag.p1{color:var(--p1);border-color:var(--p1)}
   .tag.p2{color:var(--p2)}
@@ -67,6 +67,7 @@
   .mix ul{margin:0;padding-left:16px;font-size:12.5px;color:var(--ink2)}
   .mix li{margin-bottom:3px}
   footer{margin-top:38px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--ink3);line-height:1.9}
+  a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
   code{font-family:var(--mono);font-size:11.5px;color:var(--ink2);background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:1px 5px}
   @media (max-width:760px){body{padding:20px 14px 48px}.mix{grid-template-columns:1fr}}
 </style>
@@ -84,7 +85,7 @@
 
   <h2 class="sec">一、61 个域，7 层 <span>数字全部来自真实 package.json 测绘</span></h2>
   <p class="subnote">
-    P0 = 不做就不算智能体做完；P1 = 显著扩展能力；P2 = 产品/宿主，知道它存在即可。
+    P0 = 不做就不算智能体做完；P1 = 显著扩展能力；P2 = 产品/宿主，知道它存在即可。<br>
     状态标记：<span class="tag ok">✅ 已做</span> <span class="tag part">🟡 形状对了</span>
     <span class="tag wip">🔵 收尾中</span> <span class="tag none">❌ 没有</span>
     <span class="tag p2">⏭️ 明确不做</span>
