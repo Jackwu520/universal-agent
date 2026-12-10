@@ -31,10 +31,12 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import secrets
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from universal_agent.execution.base import ExecResult
 from universal_agent.execution.output import StreamDecoder, truncate_middle
@@ -230,7 +232,10 @@ class ExecHandle:
         if cancel is not None:
             cancel.raise_if_cancelled()
         done_wait = asyncio.ensure_future(self._done.wait())
-        waiters: set[asyncio.Future[object]] = {done_wait}
+        # 用 `Future[Any]` 而不是 `Future[object]`：`ensure_future` 返回的是 `Task[T]`，
+        # 而 `set[...]` 对元素类型**不变**（不是协变），`Task[bool]` 塞不进
+        # `set[Future[object]]`。这里只关心"谁先完成"，不关心返回值。
+        waiters: set[asyncio.Future[Any]] = {done_wait}
         cancel_wait: asyncio.Future[None] | None = None
         if cancel is not None:
             cancel_wait = asyncio.ensure_future(cancel.wait())
@@ -317,10 +322,13 @@ class ExecRegistry:
     def get(self, job_id: str) -> ExecHandle | None:
         return self._handles.get(job_id)
 
-    def list(self) -> list[ExecHandle]:
+    def list(self) -> builtins.list[ExecHandle]:
+        # 返回类型必须写 `builtins.list`：方法自己就叫 `list`，类作用域里的 `list`
+        # 解析到的是这个方法而不是内建类型，`-> list[ExecHandle]` 会让类型检查报
+        # "Function is not valid as a type"。
         return [self._handles[job_id] for job_id in self._order if job_id in self._handles]
 
-    def running(self) -> list[ExecHandle]:
+    def running(self) -> builtins.list[ExecHandle]:
         return [handle for handle in self.list() if handle.running]
 
     def _evict_finished(self) -> None:

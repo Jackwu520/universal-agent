@@ -21,7 +21,7 @@ import httpx
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.tools.types import ActionStatus
 from universal_agent.worlds.web.extract import extract
-from universal_agent.worlds.web.model import WebPage
+from universal_agent.worlds.web.model import WebHit, WebPage
 from universal_agent.worlds.web.seam import FETCH, WebError
 
 _LOCALHOSTS = frozenset({"localhost", "localhost.localdomain"})
@@ -71,6 +71,17 @@ class HttpFetchProvider:
         self.allow_private = allow_private
         # 注入点：测试用 MockTransport，不需要真联网；生产留空走默认网络栈。
         self._transport = transport
+
+    async def search(
+        self, query: str, *, limit: int, cancel: CancelToken | None = None
+    ) -> list[WebHit]:
+        """不声明 `SEARCH`，所以这里**永远不会被执行**；写上只为满足 `WebProvider` 的形状。
+
+        Protocol 是结构类型：**方法存在**才算符合，`capabilities` 只决定接缝注册哪些工具。
+        少这个方法时运行时一切正常，只有类型检查会红——这种"跑得起来但形状不对"的差异
+        最容易被 `# type: ignore` 糊过去，而糊掉之后接缝就少了一道编译期保险。
+        """
+        raise NotImplementedError("HttpFetchProvider 只做抓取，不支持搜索")
 
     def validate(self, url: str) -> None:
         parts = urlsplit(url)

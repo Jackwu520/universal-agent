@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import html
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -188,7 +189,10 @@ def build_visual_tools() -> list[ToolDefinition]:
             return _error(str(exc))
         return _tool_outcome(args.title, markup, f"已生成流程图（{len(args.steps)} 步），用户可见。")
 
-    common = dict(
+    # 显式标 `dict[str, Any]`：裸 `dict(...)` 会被推成 `dict[str, object]`，
+    # 三个 `**common` 就各报 7 条 arg-type。共用这段配置是为了让三张图的危险级
+    # 与 source 写在一处——分开写时"只改一张图"的差异没人看得见。
+    common: dict[str, Any] = dict(
         danger=DangerLevel.READ,
         source="visual",
         concurrency_safe=True,
