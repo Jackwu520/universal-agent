@@ -1,6 +1,7 @@
 # World / Web — 让智能体操作网页
 
-> 状态：设计提案（未实现）
+> 状态：**W0 已实现**（`web_fetch` + httpx provider + `WebSeam`，2026-12-07）；
+> W1–W4 仍是设计提案。W0 的落点与实测见 `CHANGELOG.md` 与 `runs/_web_smoke.py`。
 > 前置阅读：`worlds/mobile/model.py`（`UiNode` / `MobileSnapshot`）、`tools/types.py`（`ActionStatus`）
 >
 > **结论先行：Web 不是一项新能力，是 mobile world 换了个后端。**

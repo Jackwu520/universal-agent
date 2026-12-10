@@ -1,0 +1,31 @@
+name: check
+
+# 一道门，一个脚本。CI 跑的就是人本地跑的那条命令（scripts/check.py），
+# 所以不会出现"本地绿、CI 红"或者反过来的第二套规则。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        # api 与 mqtt 是测试在模块顶层就 import 的可选依赖，缺了会收集失败，
+        # 不是"跳过"。其余可选依赖（image / web / desktop）都有 importorskip 兜住。
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,api,mqtt]"
+
+      - name: ruff + mypy + pytest
+        run: python scripts/check.py

@@ -582,11 +582,16 @@ Runtime.create() → extensions/mcp.load_mcp_server() → McpStdioClient → 子
   `get_ui_elements`）也按 EXEC 算的话，ASK 模式下每步都要点一次同意，通道等于不可用。
   但不能靠猜名字，只能由配置逐个点名。
 
-**MCP 没有"效果断言"的位置**：`isError=false` 只表示服务端没报错。PhoneMCP 的
+**MCP 没有"效果断言"的位置**：`isError=false` 只表示服务端没报错。以前接的 PhoneMCP
 `tap_element` 点错地方照样返回 `{"status":"success"}`，屏幕熄着时 `get_screenshot`
 会返回一张全黑的图并报成功。所以这里**不编造** `ActionResult`，而是在每个工具描述后面
 固定跟一句"返回成功不代表副作用生效了，需要确认请用观察类工具复核"（`DEFAULT_NOTE`）。
 缺的验证只能由 Agent Loop 用观察工具补，客户端没法代劳。
+
+**2026-12-08 现状**：PhoneMCP 已摘除（`.ua/mcp.json` 的 `servers` 为空），它的 14 个工具
+全部并入 `worlds/mobile`——`mobile_list_devices` / `mobile_current_app` 补上了最后两个缺口，
+其余 12 个能力原本就有且更优（验证层、闭集按键、滚动闭环）。摘除理由：两套并存时模型
+随机挑一套，行为不可预测。MCP 客户端框架保留，以后接别的 server 只需往 `servers` 里加。
 
 **未实现**（有真实需求再补，见 `DECISIONS.md`）：http/sse 传输、resources / prompts、
 两阶段 generation swap、`~/.universal-agent/credentials.json` 凭据库。
