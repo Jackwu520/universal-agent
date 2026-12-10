@@ -36,6 +36,9 @@ class ErrorCode(StrEnum):
 
     # —— 上下文压缩 ——
     COMPACT_FAILED = "COMPACT_FAILED"
+    # 请求本身没写错，只是装不下。与 `LLM_HTTP_ERROR` 分开是因为它的下一步是
+    # "压缩后再发一次"而不是"放弃这一轮"；合成一个码，`_drive` 就只能整轮失败。
+    CONTEXT_OVERFLOW = "CONTEXT_OVERFLOW"
 
     # —— 目标 ——
     # `GOAL_STALE` 单独一类：它不是"参数写错了"，而是"你手里的视图过期了"，

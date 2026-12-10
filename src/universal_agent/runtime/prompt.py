@@ -62,6 +62,15 @@ class ContextSource:
     def contribute(self) -> SourceBlock | None:
         return None
 
+    def filter_tools(self, available: list[str]) -> list[str]:
+        """按当前状态收窄这一轮的工具集。默认一个都不动。
+
+        它比 `contribute` 危险得多：`contribute` 少一段文字，模型只是少知道一点；
+        这里少一个工具，模型就**真的做不到**那件事，而它通常只会换个说法再试一次。
+        所以约定两条：只允许**收窄**（不能凭空加名），以及算不出可靠结果时必须原样返回。
+        """
+        return available
+
 
 @dataclass(frozen=True, slots=True)
 class PromptContext:
@@ -85,9 +94,7 @@ class PromptBuilder:
     def build(self, ctx: PromptContext) -> SystemMessage:
         sections: list[str] = [IDENTITY, RULES]
         if ctx.extra_rules:
-            sections.append(
-                "附加约束：\n" + "\n".join(f"- {rule}" for rule in ctx.extra_rules)
-            )
+            sections.append("附加约束：\n" + "\n".join(f"- {rule}" for rule in ctx.extra_rules))
 
         env = [
             f"工作目录：{ctx.cwd}",

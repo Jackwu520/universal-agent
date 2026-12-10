@@ -86,11 +86,7 @@ def _group(nodes: Sequence[tuple[int, Message]]) -> list[list[tuple[int, Message
     """按"assistant(tool_calls) + 它的 tool 结果"分组，规则与 ContextBuilder 一致。"""
     units: list[list[tuple[int, Message]]] = []
     for node in nodes:
-        if (
-            node[1].role == "tool"
-            and units
-            and is_tool_call_message(units[-1][0][1])
-        ):
+        if node[1].role == "tool" and units and is_tool_call_message(units[-1][0][1]):
             units[-1].append(node)
             continue
         units.append([node])
@@ -135,22 +131,33 @@ class Compactor:
     def threshold_chars(self) -> int:
         return self._threshold
 
-    def plan(self, nodes: Sequence[tuple[int, Message]]) -> CompactionPlan | None:
-        """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。"""
+    def plan(
+        self, nodes: Sequence[tuple[int, Message]], *, force: bool = False
+    ) -> CompactionPlan | None:
+        """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
+
+        `force=True` 只在一种情况下传进来：上游已经用 400 明确说装不下了。
+        此时**本地估算说没超也不作数**——估算按字符算，网关按 token 算，
+        代码类内容 1 token 能装 3~4 个字符，估得越乐观，这个差距越大。
+        """
         units = _group(nodes)
         if len(units) < 3:
             # 少于三组：最坏情况就是全留，压了也没收益，反而多花一次调用。
             return None
         total = sum(_unit_chars(unit) for unit in units)
-        if total <= self._threshold:
+        if not force and total <= self._threshold:
             return None
+
+        # 强制压缩时把保留量收紧到一半：上游说装不下，再按原比例留 35% 可能还是装不下，
+        # 结果就是压了一次、重发还是 400，白花一次摘要调用。
+        keep_budget = self._keep if not force else min(self._keep, max(1, total // 2))
 
         # 从尾部往前保留：越靠近现在的消息越重要，这不是权衡，是上下文的本义。
         kept = 0
         cut = len(units)
         for index in range(len(units) - 1, -1, -1):
             size = _unit_chars(units[index])
-            if kept and kept + size > self._keep:
+            if kept and kept + size > keep_budget:
                 break
             kept += size
             cut = index
@@ -222,9 +229,7 @@ class Compactor:
             [UserMessage(content=[TextBlock(text=prompt)])],
             session_id=session_id,
         )
-        opener = functools.partial(
-            llm.adapter_for(spec.provider).stream, request, cancel=cancel
-        )
+        opener = functools.partial(llm.adapter_for(spec.provider).stream, request, cancel=cancel)
         chunks: list[StreamChunk] = []
         async for chunk in stream_with_retry(opener, self._retry, cancel=cancel):
             chunks.append(chunk)

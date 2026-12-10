@@ -291,6 +291,31 @@ def map_finish_reason(reason: str) -> FinishReason:
     return mapping.get(reason, FinishReason.ERROR)
 
 
+_OVERFLOW_HINTS = (
+    "context length",
+    "context_length_exceeded",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "prompt too long",
+    "exceeds the maximum",
+    "reduce the length",
+)
+
+
+def is_overflow(status: int, body: str) -> bool:
+    """这次 400 是"装不下"还是"写错了"。
+
+    必须按 body 判而不是按状态码：各家网关把超限也塞进 400，与真正的参数错误同码。
+    区分不开的后果有两个，都很糟——把它当参数错误，一次长会话直接废掉；把它当超限，
+    每次参数写错都白白多压一次上下文。
+    """
+    if status not in (400, 413):
+        return False
+    lowered = body.lower()
+    return any(hint in lowered for hint in _OVERFLOW_HINTS)
+
+
 def http_error(status: int, body: str) -> LlmError:
     detail = body[:500]
     if status in (401, 403):
@@ -305,6 +330,14 @@ def http_error(status: int, body: str) -> LlmError:
             "llm rate limited",
             code=ErrorCode.LLM_RATE_LIMITED,
             retryable=True,
+            details={"status": status, "body": detail},
+        )
+    if is_overflow(status, body):
+        # retryable=False 是准确的：原样重发一定还超。调用方看到这个码应当先压缩再发。
+        return LlmError(
+            "context window exceeded",
+            code=ErrorCode.CONTEXT_OVERFLOW,
+            retryable=False,
             details={"status": status, "body": detail},
         )
     return LlmError(
@@ -323,7 +356,9 @@ def to_usage(raw: Mapping[str, Any], schema: str) -> Usage:
         details = raw.get("prompt_tokens_details") or {}
         cached = int(details.get("cached_tokens") or raw.get("cache_read_input_tokens") or 0)
         # OpenAI 口径：prompt_tokens 已含缓存命中，必须减掉，否则 input 会重复计费。
-        return Usage(input_tokens=max(prompt - cached, 0), output_tokens=output, cache_read_tokens=cached)
+        return Usage(
+            input_tokens=max(prompt - cached, 0), output_tokens=output, cache_read_tokens=cached
+        )
 
     cache_read = int(raw.get("cache_read_input_tokens") or 0)
     cache_write = int(raw.get("cache_creation_input_tokens") or 0)
@@ -545,6 +580,7 @@ __all__ = [
     "OpenAiCompatAdapter",
     "OpenAiCompatConfig",
     "http_error",
+    "is_overflow",
     "map_finish_reason",
     "to_openai_messages",
     "to_openai_tools",

@@ -54,6 +54,7 @@ from universal_agent.llm.types import (
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
+    ToolSchema,
     Usage,
 )
 from universal_agent.runtime.compact import Compactor
@@ -288,18 +289,25 @@ class Agent:
 
     # —— 单个 turn 的驱动 ——
 
-    async def _maybe_compact(self, spec: CallSpec, turn: int) -> None:
-        """超过阈值就把最早的一段换成摘要。
+    async def _maybe_compact(self, spec: CallSpec, turn: int, *, force: bool = False) -> bool:
+        """超过阈值就把最早的一段换成摘要。返回是否真的压掉了东西。
+
+        `force=True` 用于"上游已经 400 说装不下"这种情况：跳过阈值与冷却。
+        本地估算在这里不构成证据——它按字符算，网关按 token 算，代码类内容
+        1 token 能装 3~4 个字符，估得越乐观，差得越远。重试的成本远小于
+        整个 turn 失败：后者用户得自己重来一遍，还可能丢中间产出。
 
         失败一律放弃：摘要没生成出来却遮蔽了原文，等于把历史删了还假装压过。
         此时日志里少一条 compaction 事件，下一轮会再试——比让整个 turn 失败合理。
         """
-        if self._compactor is None or turn < self._compact_resume_turn:
-            return
+        if self._compactor is None:
+            return False
+        if not force and turn < self._compact_resume_turn:
+            return False
         nodes = fold_surface_nodes(self._log.events)
-        plan = self._compactor.plan(nodes)
+        plan = self._compactor.plan(nodes, force=force)
         if plan is None:
-            return
+            return False
         try:
             result = await self._compactor.summarize(
                 plan,
@@ -319,7 +327,7 @@ class Agent:
                 exc_info=True,
             )
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
-            return
+            return False
 
         # 收益不足就放弃：摘要和原文差不多长时，压缩只是把历史重写了一遍，
         # 不仅没省上下文，还多花一次调用、多丢一次细节。等历史再长一点再压。
@@ -332,7 +340,7 @@ class Agent:
                 turn,
             )
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
-            return
+            return False
 
         event = self._log.compaction(
             result.summary,
@@ -353,12 +361,30 @@ class Agent:
                 after_chars=after if isinstance(after, int) else len(result.summary),
             ),
         )
+        return True
+
+    def _tool_specs(self) -> list[ToolSchema]:
+        """这一轮发给模型的工具集。
+
+        经过 `sources` 依次收窄：技能可以声明"我只需要这几个工具"，激活它之后
+        工具数组就变小了——省下的是每一轮都要重发的 schema token，不是一次性的。
+        收窄只按名字做交集，任何来源都不可能凭空加出一个不存在的工具。
+        """
+        specs = self._executor.registry.schemas()
+        allowed = [spec.name for spec in specs]
+        for source in self._sources:
+            allowed = source.filter_tools(allowed)
+        keep = set(allowed)
+        return [spec for spec in specs if spec.name in keep]
 
     async def _drive(self, turn: int, spec: CallSpec) -> TurnResult:
-        tool_specs = self._executor.registry.schemas()
+        tool_specs = self._tool_specs()
         usage = Usage()
         parts: list[str] = []
         interrupted = False
+        # 一个 turn 只降级一次。不加这个开关，"压完还是超"会变成一个无限循环：
+        # 摘要每次都要花一次调用，而上下文再也短不下去，用户端表现为卡死。
+        overflow_retried = False
 
         try:
             while self._steps < self._config.max_steps:
@@ -399,6 +425,21 @@ class Agent:
                 except AgentError as exc:
                     self._persist_partial(chunks, turn, step, spec, FinishReason.ERROR)
                     self._log.step_end(turn, step, finish="error")
+                    # 装不下不是任务失败，是"该腾地方了"。这一步没有任何可用产出，
+                    # 压缩后重来一次比让用户手动重开一个会话划算得多。
+                    if (
+                        exc.code == ErrorCode.CONTEXT_OVERFLOW
+                        and not overflow_retried
+                        and self._compactor is not None
+                    ):
+                        overflow_retried = True
+                        _LOGGER.warning(
+                            "context overflow at step %s, compacting and retrying (session=%s)",
+                            step,
+                            self.session_id,
+                        )
+                        if await self._maybe_compact(spec, turn, force=True):
+                            continue
                     return TurnResult(
                         turn=turn,
                         reason=TurnEndReason.ERROR,
@@ -443,7 +484,8 @@ class Agent:
                         steps=step,
                         text="".join(parts),
                         usage=usage,
-                        error=error or {"code": str(ErrorCode.LLM_BAD_RESPONSE), "message": "llm error"},
+                        error=error
+                        or {"code": str(ErrorCode.LLM_BAD_RESPONSE), "message": "llm error"},
                     )
 
                 calls = folded.message.tool_calls
@@ -509,14 +551,15 @@ class Agent:
 
     async def _run_tools(self, calls: Sequence[ToolCallBlock], turn: int, step: int) -> None:
         for call in calls:
-            self._log.tool_call(
-                call.id, call.name, call.arguments, turn=turn, step=step
-            )
+            self._log.tool_call(call.id, call.name, call.arguments, turn=turn, step=step)
             self._log.tool_start(call.id, turn=turn, step=step)
             await self._bus.emit(
                 EVENT_TOOL_START,
                 ToolStarted(
-                    turn=turn, step=step, tool_call_id=call.id, name=call.name,
+                    turn=turn,
+                    step=step,
+                    tool_call_id=call.id,
+                    name=call.name,
                     arguments=call.arguments,
                 ),
             )
@@ -675,7 +718,12 @@ class Agent:
         await self._bus.emit("agent/retry", record)
 
     def _persist_partial(
-        self, chunks: Sequence[StreamChunk], turn: int, step: int, spec: CallSpec, reason: FinishReason
+        self,
+        chunks: Sequence[StreamChunk],
+        turn: int,
+        step: int,
+        spec: CallSpec,
+        reason: FinishReason,
     ) -> None:
         """中断/出错的流也要落盘半截内容，否则模型下一轮重复输出同一段。"""
         if not chunks:
@@ -702,7 +750,9 @@ def _image_blocks(outcome: ToolOutcome) -> list[ImageBlock]:
     """
     blocks: list[ImageBlock] = []
     for image in outcome.images:
-        url = image.path if image.path.startswith("file://") else Path(image.path).absolute().as_uri()
+        url = (
+            image.path if image.path.startswith("file://") else Path(image.path).absolute().as_uri()
+        )
         blocks.append(ImageBlock(media_type=image.media_type, url=url))
     return blocks
 
