@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek Harness · 能力图</title>
+<style>
+  :root {
+    --bg:#f7f8fa; --panel:#fff; --ink:#1a1d23; --ink2:#5a6170; --ink3:#8b93a3;
+    --line:#e3e6ec; --accent:#3f5a8a; --p0:#a8452f; --p1:#8a6d2f; --p2:#6b7280;
+    --ok:#0f7b4f; --part:#a86a12; --wip:#2f6ea8; --none:#b4453a;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --panel:#1b1e24; --ink:#e8eaef; --ink2:#a3abbb; --ink3:#6f7787;
+      --line:#2b2f38; --accent:#8aa6d8; --p0:#e08872; --p1:#d4b269; --p2:#9aa2b1;
+      --ok:#4ec08a; --part:#e0a94e; --wip:#6fa8e0; --none:#e07a6e; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:32px 28px 64px;background:var(--bg);color:var(--ink);
+    font:14px/1.65 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:1180px;margin:0 auto}
+  h1{margin:0 0 6px;font-size:25px;letter-spacing:-.3px}
+  .src{color:var(--ink3);font-size:12px;margin:0 0 6px}
+  .src code{font-family:var(--mono);font-size:11.5px;background:var(--panel);padding:1px 5px;border-radius:4px;border:1px solid var(--line)}
+  .lead{color:var(--ink2);font-size:13.5px;margin:0 0 20px;max-width:820px}
+  .stats{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:7px 13px;font-size:12.5px;color:var(--ink2)}
+  .stat b{color:var(--ink);font-size:15px;font-family:var(--mono);margin-right:3px}
+  h2.sec{font-size:15px;margin:36px 0 4px;letter-spacing:-.2px}
+  h2.sec span{color:var(--ink3);font-weight:400;font-size:12.5px;margin-left:8px}
+  .subnote{color:var(--ink3);font-size:12.5px;margin:0 0 14px;max-width:860px}
+
+  .band{margin-bottom:16px}
+  .bh{display:flex;align-items:baseline;gap:10px;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+  .bh .n{font-size:14px;font-weight:500}
+  .bh .c{font-family:var(--mono);font-size:11.5px;color:var(--ink3);white-space:nowrap}
+  .bh .d{font-size:12px;color:var(--ink3);flex:1}
+  .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(246px,1fr));gap:9px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:11px 12px 10px}
+  .card h3{margin:0 0 3px;font-family:var(--mono);font-size:13px;font-weight:600;
+    display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+  .card h3 .sz{font-size:10.5px;color:var(--ink3);font-weight:400;font-family:var(--mono)}
+  .card .duty{font-size:11.8px;color:var(--ink2);line-height:1.5}
+  .tags{display:flex;gap:5px;margin-top:7px;flex-wrap:wrap}
+  .tag{font-family:var(--mono);font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--ink3)}
+  .tag.p0{color:var(--p0);border-color:var(--p0)}
+  .tag.p1{color:var(--p1);border-color:var(--p1)}
+  .tag.p2{color:var(--p2)}
+  .tag.ok{color:var(--ok);border-color:var(--ok)}
+  .tag.part{color:var(--part);border-color:var(--part)}
+  .tag.wip{color:var(--wip);border-color:var(--wip)}
+  .tag.none{color:var(--none);border-color:var(--none)}
+
+  .box{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 18px}
+  .quotes{margin:0;padding:0;list-style:none}
+  .quotes li{padding:8px 0;border-bottom:1px dashed var(--line);font-size:13px;color:var(--ink2)}
+  .quotes li:last-child{border-bottom:0}
+  .quotes b{color:var(--ink);font-weight:500}
+  table.plain{width:100%;border-collapse:collapse;font-size:12.5px}
+  table.plain th{text-align:left;font-weight:500;color:var(--ink2);padding:7px 10px;border-bottom:1px solid var(--line)}
+  table.plain td{padding:7px 10px;border-bottom:1px solid var(--line);color:var(--ink2);vertical-align:top}
+  table.plain td:first-child{color:var(--ink);font-family:var(--mono);font-size:12px;white-space:nowrap}
+  .mix{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .mix .box h4{margin:0 0 8px;font-size:12.5px;font-weight:500}
+  .mix ul{margin:0;padding-left:16px;font-size:12.5px;color:var(--ink2)}
+  .mix li{margin-bottom:3px}
+  footer{margin-top:38px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--ink3);line-height:1.9}
+  code{font-family:var(--mono);font-size:11.5px;color:var(--ink2);background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:1px 5px}
+  @media (max-width:760px){body{padding:20px 14px 48px}.mix{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>DeepSeek Harness · 能力图</h1>
+  <p class="src">数据来源：<code>docs/research/DSH_ENGINEERING/11_包清单.md</code>（由仓库内全部 <code>package.json</code> 测绘）· 快照 2026-12-03
+    · <b>本页是外部仓库快照，会过期</b>；我们自己的实时能力图见 <a href="ARCHITECTURE.html">ARCHITECTURE.html</a></p>
+  <p class="lead">
+    61 个功能域按「它解决什么问题」重排成 7 层。每张卡片给出该域的真实包数、代码行数、
+    优先级（P0 内核 / P1 能力 / P2 产品），以及 Universal Agent 当时的对照状态。
+  </p>
+  <div class="stats" id="stats"></div>
+
+  <h2 class="sec">一、61 个域，7 层 <span>数字全部来自真实 package.json 测绘</span></h2>
+  <p class="subnote">
+    P0 = 不做就不算智能体做完；P1 = 显著扩展能力；P2 = 产品/宿主，知道它存在即可。
+    状态标记：<span class="tag ok">✅ 已做</span> <span class="tag part">🟡 形状对了</span>
+    <span class="tag wip">🔵 收尾中</span> <span class="tag none">❌ 没有</span>
+    <span class="tag p2">⏭️ 明确不做</span>
+  </p>
+  <div id="bands"></div>
+
+  <h2 class="sec">二、五个判断句 <span>比任何模块划分都重要</span></h2>
+  <div class="box" style="margin-top:10px">
+    <ul class="quotes">
+      <li><b>每个请求都从会话日志派生。</b>源码第一行注释：<code>Every request is derived from the session log.</code></li>
+      <li><b>模型可见 ⟺ 已入日志。</b>没有"只在内存里的上下文"这条后门。</li>
+      <li><b>流是一等公民。</b>只有 <code>stream()</code>，没有 <code>chat()</code>；完整消息是流折叠的结果。</li>
+      <li><b>能力靠挂载，不靠继承。</b>CLI 只是启动器，Agent 能力全部来自插件树的 seam。</li>
+      <li><b>安全是独立域。</b>权限/审批/沙箱是三个正交旋钮，不是工具里的 <code>if</code>。</li>
+    </ul>
+  </div>
+
+  <h2 class="sec">三、内核形状：五处结构性差异 <span>这些不是"缺功能"，是"形状不同"</span></h2>
+  <div class="box" style="margin-top:10px">
+    <table class="plain">
+      <tr><th>机制</th><th>dsh 的做法</th><th>为什么重要</th></tr>
+      <tr><td>投影框架</td><td>28 个 client-visible projection key，注册式 + <code>asOfSeq</code> 水位</td><td>不补就永远在手写 fold；每加一个 UI 面板都要改核心</td></tr>
+      <tr><td>System prompt</td><td>有序 sections + <code>system/message</code> 增量入院 + 压缩后 <code>needsRebuild</code></td><td>这是"前缀缓存稳定"的真正基础，不是一句提示词</td></tr>
+      <tr><td>LLM 协议</td><td>7 种 StreamChunk，<code>usage</code> 必须先于 <code>finish</code></td><td>决定能否保留半截输出（<code>interrupted:true</code>）</td></tr>
+      <tr><td>Fork</td><td>seed = 父日志到最后一个 <code>turn/end</code> 的前缀 + 补 <code>turn/end{forked}</code></td><td>与持久化强耦合；不删事件，只标 <code>restored-away</code></td></tr>
+      <tr><td>检查点策略</td><td>三处强制 flush：发 LLM 前 / 顶层工具前 / pre-step 前</td><td>崩溃后能精确知道"哪一步没落盘"</td></tr>
+    </table>
+  </div>
+
+  <h2 class="sec">四、规模对照 <span>总量差 28 倍，但差值不在引擎上</span></h2>
+  <div class="box" id="scale" style="margin-top:10px"></div>
+
+  <h2 class="sec">五、互相没有的东西 <span>这才是两边真正的差异</span></h2>
+  <div class="mix" style="margin-top:10px">
+    <div class="box">
+      <h4>dsh 有、Universal Agent 没有</h4>
+      <ul>
+        <li><b>真实文件系统</b>：<code>fs</code> seam + <code>workspace-write</code> 沙箱（bwrap / Landlock / Seatbelt / Windows ACL）</li>
+        <li><b>shell 接缝</b>：前台 await + 后台 handle，凭据 scrub</li>
+        <li><b>投影注册框架</b>：28 个 key，不是手写 fold</li>
+        <li><b>System prompt 增量入院</b>：有序 section + 变量插值 + 压缩后重建</li>
+        <li><b>fork / 子智能体 / 团队任务板</b></li>
+        <li><b>PTC</b>：只暴露 <code>run_code</code>，一次往返完成多步</li>
+        <li><b>MCP / Skill / Connector</b>：工具名限定 <code>mcp__server__tool</code> + 两阶段 generation swap</li>
+        <li><b>ACL 级真隔离</b>：不是路径字符串检查</li>
+      </ul>
+    </div>
+    <div class="box">
+      <h4>Universal Agent 有、dsh 没有</h4>
+      <ul>
+        <li><b>world 抽象</b>：手机 / 家居 / 音乐 / 新闻 / 网页六类"被操作的外部系统"，
+          dsh 完全没有对应物</li>
+        <li><b>六件套统一形状</b>：<code>model</code> / <code>caps</code> / <code>seam</code> /
+          <code>providers</code> / <code>tools</code> / <code>fake</code></li>
+        <li><b>离线假实现</b>：<code>fake.py</code> 让"纸糊的手机"能跑全流程测试，dsh 靠 replay</li>
+        <li><b>world 开关</b>：只影响模型可见性，不碰后台连接（MQTT 线程不会因一次点击断掉）</li>
+        <li><b>动作验证</b>：<code>verify.py</code> 把"点了之后屏幕变没变"翻成五态 + 证据</li>
+        <li><b>敏感动作硬拦截</b>：支付/删除/密码框在 world 内拒绝，不靠模型自觉</li>
+        <li><b>场景化仪表盘</b>：图表只给人看，不进上下文、不烧 token</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2 class="sec">六、如果要抄，按什么顺序 <span>研究文档的结论</span></h2>
+  <div class="box" style="margin-top:10px">
+    <table class="plain">
+      <tr><th>顺序</th><th>抄什么</th><th>理由</th></tr>
+      <tr><td>1</td><td>投影注册框架</td><td>28 个 key 的地基。不补就永远在手写 fold，每加一个面板都要改核心</td></tr>
+      <tr><td>2</td><td>System prompt sections + 增量入院</td><td>前缀缓存稳定的真正基础；也是"压缩后不失效"的前提</td></tr>
+      <tr><td>3</td><td>StreamChunk 七型 + usage 先于 finish</td><td>形状改了才能保留半截输出，否则永远只能整段丢</td></tr>
+      <tr><td>4</td><td>检查点策略 + fork seed</td><td>崩溃恢复精度与"从任意点分叉"都靠它</td></tr>
+      <tr><td>5</td><td>fs / shell seam + 真沙箱</td><td>把"路径字符串检查"升级成执行约束</td></tr>
+      <tr><td>6</td><td>Skill → MCP → Subagent → PTC</td><td>扩展能力，按 seam 逐个挂，不动引擎</td></tr>
+    </table>
+  </div>
+
+  <footer>
+    <b>这份图为什么没有守卫测试</b>　它描述的是**外部仓库**的一次快照，不是本仓库的结构。
+    给它配同步测试会制造假耦合（研究文档一改就要跟着改）。
+    取而代之的是：<b>把数据来源和日期写在标题下</b>，并让所有汇总数字由页内数据实时求和
+    —— 这样它只会「明显地过期」，不会「悄悄地错」。
+  </footer>
+</div>
+
+<script type="application/json" id="dsh-data">[
+ {
+  "name": "引擎内核",
+  "note": "Agent 本体：循环、模型接入、上下文源。这一层没有 UI、没有文件、没有权限。",
+  "domains": [
+   {
+    "domain": "core",
+    "pkgs": 10,
+    "files": 72,
+    "lines": 16268,
+    "duty": "核心运行时：agent / agent-loop / session / tools / scope / system-prompt / PTC 注册表",
+    "pri": "P0",
+    "ours": "🟡"
+   },
+   {
+    "domain": "llm",
+    "pkgs": 9,
+    "files": 104,
+    "lines": 18398,
+    "duty": "模型适配器接缝：词汇、各 provider、重试、token 计量",
+    "pri": "P0",
+    "ours": "🟡"
+   },
+   {
+    "domain": "context",
+    "pkgs": 7,
+    "files": 29,
+    "lines": 4870,
+    "duty": "进上下文的动态上下文源：AGENTS.md、时间、tmux、会话引用、文件引用",
+    "pri": "P1",
+    "ours": "🟡"
+   }
+  ]
+ },
+ {
+  "name": "事实与记忆",
+  "note": "会话日志、投影、压缩、溢出、存储、工作区。模型看到的一切都由这里派生。",
+  "domains": [
+   {
+    "domain": "session",
+    "pkgs": 23,
+    "files": 158,
+    "lines": 25986,
+    "duty": "会话增强：持久化、投影、检查点、遥测、标题、工作目录",
+    "pri": "P0",
+    "ours": "🟡"
+   },
+   {
+    "domain": "session-query",
+    "pkgs": 4,
+    "files": 30,
+    "lines": 6382,
+    "duty": "会话查询：冷读、跨会话检索",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "compaction",
+    "pkgs": 5,
+    "files": 20,
+    "lines": 2929,
+    "duty": "上下文压缩：事务、策略、摘要器、图片卸载、手动 /compact",
+    "pri": "P0",
+    "ours": "🟡"
+   },
+   {
+    "domain": "spill",
+    "pkgs": 3,
+    "files": 9,
+    "lines": 1211,
+    "duty": "大输出溢出到文件",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "storage",
+    "pkgs": 4,
+    "files": 19,
+    "lines": 3062,
+    "duty": "存储域：域模型与持久化",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "workspace",
+    "pkgs": 1,
+    "files": 5,
+    "lines": 1475,
+    "duty": "工作区：会话活动、归档、worktree",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "attachment",
+    "pkgs": 2,
+    "files": 15,
+    "lines": 2339,
+    "duty": "附件模型与本地附件存储",
+    "pri": "P1",
+    "ours": "❌"
+   }
+  ]
+ },
+ {
+  "name": "真实世界接口",
+  "note": "文件、命令、终端、远程、网页、文档、代码导航。每一样都是 seam + provider。",
+  "domains": [
+   {
+    "domain": "fs",
+    "pkgs": 8,
+    "files": 46,
+    "lines": 7738,
+    "duty": "文件系统接缝与工具：tool-fs、搜索、str-replace-editor、观察策略",
+    "pri": "P0",
+    "ours": "❌"
+   },
+   {
+    "domain": "shell",
+    "pkgs": 10,
+    "files": 28,
+    "lines": 5904,
+    "duty": "Shell 执行接缝：bash-local / bash-sandbox",
+    "pri": "P0",
+    "ours": "❌"
+   },
+   {
+    "domain": "subprocess",
+    "pkgs": 3,
+    "files": 36,
+    "lines": 7187,
+    "duty": "子进程抽象与本地实现",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "terminal",
+    "pkgs": 2,
+    "files": 7,
+    "lines": 2063,
+    "duty": "持久终端（PTY）",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "ssh",
+    "pkgs": 5,
+    "files": 16,
+    "lines": 2701,
+    "duty": "SSH 连接与远程执行",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "web",
+    "pkgs": 5,
+    "files": 23,
+    "lines": 4116,
+    "duty": "Web 能力：搜索、抓取、provider 注册",
+    "pri": "P2",
+    "ours": "❌"
+   },
+   {
+    "domain": "document",
+    "pkgs": 2,
+    "files": 15,
+    "lines": 2760,
+    "duty": "Office / 文档处理工具与引擎",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "lsp",
+    "pkgs": 3,
+    "files": 16,
+    "lines": 2914,
+    "duty": "语言服务器协议接入",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "browser-use",
+    "pkgs": 1,
+    "files": 3,
+    "lines": 65,
+    "duty": "浏览器自动化能力接缝（Stagehand 等 provider）",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "computer-use",
+    "pkgs": 1,
+    "files": 3,
+    "lines": 65,
+    "duty": "桌面自动化能力接缝（CUA / macOS）",
+    "pri": "P2",
+    "ours": "⏭️"
+   }
+  ]
+ },
+ {
+  "name": "安全与权限",
+  "note": "权限旋钮、审批、沙箱、凭据、账号。注意：这是一个域，不是散落在各工具里的 if。",
+  "domains": [
+   {
+    "domain": "interaction",
+    "pkgs": 6,
+    "files": 22,
+    "lines": 3852,
+    "duty": "交互域：权限预设、用户审批、提问、斜杠命令、动作卡片",
+    "pri": "P0",
+    "ours": "🔵"
+   },
+   {
+    "domain": "sandbox",
+    "pkgs": 4,
+    "files": 28,
+    "lines": 4808,
+    "duty": "沙箱执行：bwrap / Landlock / Seatbelt / Windows ACL",
+    "pri": "P0",
+    "ours": "🔵"
+   },
+   {
+    "domain": "guard",
+    "pkgs": 2,
+    "files": 2,
+    "lines": 326,
+    "duty": "单调守卫：重复工具提醒等（不鉴权）",
+    "pri": "P1",
+    "ours": "🟡"
+   },
+   {
+    "domain": "credentials",
+    "pkgs": 3,
+    "files": 8,
+    "lines": 2118,
+    "duty": "凭据存储、引用与授权",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "account",
+    "pkgs": 2,
+    "files": 11,
+    "lines": 2044,
+    "duty": "DeepSeek 账号登录、会话与模型准入",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "identity",
+    "pkgs": 1,
+    "files": 1,
+    "lines": 100,
+    "duty": "身份标识",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "native",
+    "pkgs": 6,
+    "files": 5,
+    "lines": 460,
+    "duty": "原生组件：system（bwrap / landlock 启动器）",
+    "pri": "P2",
+    "ours": "⏭️"
+   }
+  ]
+ },
+ {
+  "name": "扩展与多智能体",
+  "note": "Skill / MCP / 子智能体 / 团队 / PTC / 定时 / 工作流。全都挂在 seam 上，引擎不认识它们。",
+  "domains": [
+   {
+    "domain": "extensions",
+    "pkgs": 6,
+    "files": 47,
+    "lines": 31088,
+    "duty": "扩展机制：cordis-host-runner、创建推荐、插件推荐",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "mcp",
+    "pkgs": 4,
+    "files": 40,
+    "lines": 6449,
+    "duty": "MCP 客户端、管理器与账号绑定",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "skill",
+    "pkgs": 5,
+    "files": 15,
+    "lines": 3532,
+    "duty": "技能：加载、文件系统发现、tool-skill",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "subagent",
+    "pkgs": 9,
+    "files": 81,
+    "lines": 13807,
+    "duty": "子智能体：派生、控制、消息、provider",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "team",
+    "pkgs": 2,
+    "files": 17,
+    "lines": 1557,
+    "duty": "Agent Teams：任务板、成员、消息",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "ptc-runtime",
+    "pkgs": 2,
+    "files": 42,
+    "lines": 4890,
+    "duty": "Programmatic Tool Calling 运行时（run_code 沙箱执行）",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "acp",
+    "pkgs": 1,
+    "files": 8,
+    "lines": 2097,
+    "duty": "Agent Client Protocol 服务端（编辑器 / 自动化接入）",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "sdk",
+    "pkgs": 3,
+    "files": 22,
+    "lines": 4057,
+    "duty": "TypeScript SDK",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "workflow",
+    "pkgs": 3,
+    "files": 19,
+    "lines": 2615,
+    "duty": "工作流：阶段、日志、agent 派生",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "schedule",
+    "pkgs": 2,
+    "files": 29,
+    "lines": 5779,
+    "duty": "定时与周期任务",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "jobs",
+    "pkgs": 3,
+    "files": 13,
+    "lines": 2507,
+    "duty": "后台任务：注册、结算、job_* 工具",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "goal",
+    "pkgs": 4,
+    "files": 16,
+    "lines": 2631,
+    "duty": "同会话目标：goal 状态与 goal-round 驱动",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "plan",
+    "pkgs": 1,
+    "files": 4,
+    "lines": 617,
+    "duty": "计划模式（plan-mode）",
+    "pri": "P1",
+    "ours": "❌"
+   },
+   {
+    "domain": "todo",
+    "pkgs": 1,
+    "files": 4,
+    "lines": 493,
+    "duty": "待办列表工具与状态",
+    "pri": "P1",
+    "ours": "❌"
+   }
+  ]
+ },
+ {
+  "name": "产品与宿主",
+  "note": "CLI / Web / Electron / HTTP API / 插件市场 / 遥测。这一层回答「怎么交付给人」。",
+  "domains": [
+   {
+    "domain": "apps",
+    "pkgs": 25,
+    "files": 597,
+    "lines": 132342,
+    "duty": "应用：CLI / Desktop / Desktop Host / Web / Publisher",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "client",
+    "pkgs": 80,
+    "files": 1005,
+    "lines": 135773,
+    "duty": "Web 前端（最大域）：聊天、编辑器、设置、渲染器",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "api",
+    "pkgs": 9,
+    "files": 140,
+    "lines": 27411,
+    "duty": "HTTP / JSON-RPC API 层与 Session 控制器",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "host",
+    "pkgs": 11,
+    "files": 38,
+    "lines": 5602,
+    "duty": "宿主：webserver、gateway、remote-access、认证",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "boot",
+    "pkgs": 6,
+    "files": 69,
+    "lines": 14607,
+    "duty": "启动器：app-boot 组装、plugin-manager、plugin-market、HMR",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "bundle",
+    "pkgs": 6,
+    "files": 14,
+    "lines": 1671,
+    "duty": "可分发插件束：profile 的组成单元（base / web-app / headless / sdk-app / acp-app）",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "preset",
+    "pkgs": 5,
+    "files": 11,
+    "lines": 1248,
+    "duty": "Agent 预设注册表与选择",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "settings",
+    "pkgs": 1,
+    "files": 7,
+    "lines": 866,
+    "duty": "设置文档与界面卡片",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "deliverables",
+    "pkgs": 3,
+    "files": 13,
+    "lines": 1630,
+    "duty": "产物呈现：present 工具、工作区变更汇总",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "connector",
+    "pkgs": 9,
+    "files": 48,
+    "lines": 6308,
+    "duty": "第三方连接器：飞书、腾讯会议、GitHub / GitLab 等",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "telemetry",
+    "pkgs": 1,
+    "files": 6,
+    "lines": 553,
+    "duty": "遥测接入",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "feedback",
+    "pkgs": 2,
+    "files": 5,
+    "lines": 919,
+    "duty": "消息反馈采集",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "experimental",
+    "pkgs": 79,
+    "files": 1000,
+    "lines": 166186,
+    "duty": "实验特性：IM、CUA、forge、timeline、语音、worktree 等",
+    "pri": "P2",
+    "ours": "⏭️"
+   }
+  ]
+ },
+ {
+  "name": "工程基建",
+  "note": "工具库、类型生成、测试支撑、基准、内联依赖。不产生能力，但没有它上面写不动。",
+  "domains": [
+   {
+    "domain": "util",
+    "pkgs": 24,
+    "files": 53,
+    "lines": 8591,
+    "duty": "通用工具库",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "typert",
+    "pkgs": 11,
+    "files": 54,
+    "lines": 12658,
+    "duty": "类型系统与代码生成",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "test-support",
+    "pkgs": 8,
+    "files": 81,
+    "lines": 13733,
+    "duty": "测试支撑：loader-smoke、llm-replay",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "benchmarks",
+    "pkgs": 1,
+    "files": 36,
+    "lines": 6898,
+    "duty": "基准测试依赖",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "vendor",
+    "pkgs": 17,
+    "files": 117,
+    "lines": 33451,
+    "duty": "内联第三方库（cosmokit / schemastery / im）",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "python",
+    "pkgs": 1,
+    "files": 0,
+    "lines": 0,
+    "duty": "Python SDK 运行时",
+    "pri": "P2",
+    "ours": "⏭️"
+   },
+   {
+    "domain": "shared-texture",
+    "pkgs": 1,
+    "files": 4,
+    "lines": 179,
+    "duty": "共享纹理资源",
+    "pri": "P2",
+    "ours": "⏭️"
+   }
+  ]
+ }
+]</script>
+<script>
+(function(){
+  var B = JSON.parse(document.getElementById('dsh-data').textContent);
+  var all = B.reduce(function(a,b){return a.concat(b.domains)},[]);
+  var pkgs = all.reduce(function(s,d){return s+d.pkgs},0);
+  var files = all.reduce(function(s,d){return s+d.files},0);
+  var lines = all.reduce(function(s,d){return s+d.lines},0);
+  var p0 = all.filter(function(d){return d.pri==='P0'}).length;
+  document.getElementById('stats').innerHTML = [
+    [all.length,'个功能域'],[pkgs,'个包'],[files.toLocaleString(),'个 TS 源文件'],
+    [lines.toLocaleString(),'行代码'],[p0,'个 P0 内核域']
+  ].map(function(s){return '<div class="stat"><b>'+s[0]+'</b>'+s[1]+'</div>'}).join('');
+
+  function cls(v){return v==='✅'?'ok':v==='🟡'?'part':v==='🔵'?'wip':v==='❌'?'none':'p2'}
+  document.getElementById('bands').innerHTML = B.map(function(band){
+    var n = band.domains.length;
+    var ln = band.domains.reduce(function(s,d){return s+d.lines},0);
+    var cards = band.domains.map(function(d){
+      return '<div class="card"><h3><span>'+d.domain+'</span>'+
+        '<span class="sz">'+d.pkgs+' 包 · '+d.lines.toLocaleString()+'</span></h3>'+
+        '<div class="duty">'+d.duty+'</div>'+
+        '<div class="tags"><span class="tag '+d.pri.toLowerCase()+'">'+d.pri+'</span>'+
+        '<span class="tag '+cls(d.ours)+'">'+d.ours+'</span></div></div>';
+    }).join('');
+    return '<div class="band"><div class="bh"><div class="n">'+band.name+'</div>'+
+      '<div class="d">'+band.note+'</div>'+
+      '<div class="c">'+n+' 域 · '+ln.toLocaleString()+' 行</div></div>'+
+      '<div class="cards">'+cards+'</div></div>';
+  }).join('');
+
+  // 全部实时求和：dsh 总量 / 引擎内核 / 我们（人工填一次，随代码变要改这一个数）
+  var DEN = lines;                                    // = 784,886
+  var ENGINE = B[0].domains.reduce(function(s,d){return s+d.lines},0);  // 引擎内核
+  var NUM = 27861;                                    // universal_agent 全量
+  var bar = function(w,color){
+    return '<span style="display:inline-block;width:'+w+'%;max-width:660px;height:10px;'+
+           'background:var('+color+');border-radius:3px;vertical-align:middle;margin-left:8px"></span>';
+  };
+  var row = function(label, val, pct, color, note){
+    return '<div>'+label+'<b style="font-family:var(--mono);color:var(--ink)">'+val.toLocaleString()+
+           '</b> 行　'+bar(pct,color)+(note?'<span style="color:var(--ink3);font-size:11.5px;margin-left:8px">'+note+'</span>':'')+'</div>';
+  };
+  document.getElementById('scale').innerHTML =
+    '<div style="font-size:12.5px;color:var(--ink2);line-height:2.1">'+
+    row('dsh 全仓　', DEN, 100, '--accent', '(478 个包)')+
+    row('我们全仓　', NUM, (NUM/DEN*100).toFixed(2), '--ok', '(13 个包)')+
+    '<div style="margin-top:6px;padding-left:2px">dsh 的引擎内核 '+
+    '<b style="font-family:var(--mono);color:var(--ink)">'+ENGINE.toLocaleString()+'</b> 行'+
+    '（占它自己 <b>'+(ENGINE/DEN*100).toFixed(1)+'%</b>）'+
+    '</div>'+
+    '<div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);color:var(--ink2)">'+
+    '所以「抄 dsh」抄的不是体量：它 <b>'+DEN.toLocaleString()+'</b> 行里有 '+
+    '<b>'+((DEN-ENGINE)/DEN*100).toFixed(0)+'%</b> 是产品、UI、连接器与实验特性，'+
+    '那部分<b>不该抄</b>。真正的引擎只有 <b>'+ENGINE.toLocaleString()+'</b> 行，'+
+    '把它和我们<b>整个项目</b>对比也只有 <b>'+(ENGINE/NUM).toFixed(1)+'</b> 倍；'+
+    '换言之，我们和一个成熟引擎的差距是<b>一个数量级以内</b>，不是一个数量级以上。</div></div>';
+})();
+</script>
+</body>
+</html>
