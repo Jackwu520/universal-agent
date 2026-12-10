@@ -187,6 +187,8 @@ src/universal_agent/
 |---|---|---|
 | `docs/MAP.md`（本文） | **在哪**——逐文件索引、改 X 动哪里 | `tests/test_docs_layout.py` |
 | [`docs/ARCHITECTURE.html`](ARCHITECTURE.html) | **能做什么**——能力视图 + 一次请求怎么走 | `tests/test_arch_diagram.py` |
+| [`docs/DSH_ARCHITECTURE.html`](DSH_ARCHITECTURE.html) | **别人做到哪**——dsh 61 个域的能力对照（外部快照） | 无（标了快照日期） |
+| [`docs/ENGINE_GAP.md`](ENGINE_GAP.md) | **还差什么**——引擎内核 26 包逐项体检（临时报告，修完就删） | 无（体检报告，不是长期文档） |
 
 靠自觉会烂——`ARCHITECTURE.md` 的旧 §4 就烂过：列了 14 个不存在的文件
 （`compaction.py` / `contracts.py` / `pipeline.py` / `approval.py` / `rules.py` /
