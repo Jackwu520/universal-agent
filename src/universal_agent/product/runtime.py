@@ -38,6 +38,7 @@ from universal_agent.extensions.mcp import (
     load_mcp_server,
 )
 from universal_agent.extensions.skill import SkillRegistry, SkillSource
+from universal_agent.extensions.skill_install import build_skill_tools
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.errors import AgentError, ConfigError
@@ -82,6 +83,15 @@ from universal_agent.worlds.mobile import (
     build_mobile_tools,
 )
 from universal_agent.worlds.mobile.vision import OpenAiVisionLocator
+from universal_agent.worlds.music import MusicSeam, build_music_tools
+from universal_agent.worlds.music.providers import FakeMusicProvider, KuGouProvider
+from universal_agent.worlds.news import NewsSeam, build_news_tools
+from universal_agent.worlds.news.providers import (
+    DEFAULT_FEEDS,
+    FEEDS,
+    FakeNewsProvider,
+    RssNewsProvider,
+)
 from universal_agent.worlds.web import WebSeam, build_web_tools
 from universal_agent.worlds.web.providers import HttpFetchProvider
 
@@ -127,6 +137,7 @@ class Runtime:
         memory: MemoryStore,
         execution: LocalExecution,
         spill: SpillStore,
+        attachments: AttachmentStore | None = None,
         home_store: MqttHomeStore | None = None,
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
@@ -136,6 +147,11 @@ class Runtime:
         worlds: Sequence[WorldGroup] = (),
     ) -> None:
         self.settings = settings
+        # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
+        # 那样切走之后原来的工作区就永远回不去了。
+        self._workspace_allowlist: frozenset[Path] = frozenset(
+            path.resolve() for path in (settings.workspace, *settings.workspaces)
+        )
         self.llm = llm
         self.store = store
         self.tools = tools
@@ -143,6 +159,7 @@ class Runtime:
         self.memory = memory
         self.execution = execution
         self.spill = spill
+        self._attachments = attachments
         self.home_store = home_store
         self.clock = clock or SystemClock()
         self._connectors = list(connectors)
@@ -156,7 +173,6 @@ class Runtime:
         # 可开关的能力组。顺序即 UI 顺序，所以用 dict（3.7+ 保序）而不是按名字排序。
         self.worlds: dict[str, WorldGroup] = {w.name: w for w in worlds}
         self._world_state = settings.data_dir / "worlds.json"
-
 
     # —— 装配 ——
 
@@ -172,9 +188,7 @@ class Runtime:
         # `llm` 注入点：测试用假 provider，生产用环境变量装配。
         registry = llm or LlmRegistry.from_env(settings.llm, transport=transport)
         workspace = Workspace(settings.workspace)
-        execution = LocalExecution(
-            workspace, max_output_chars=settings.shell_max_output_chars
-        )
+        execution = LocalExecution(workspace, max_output_chars=settings.shell_max_output_chars)
         # 落盘目录固定在工作区内的 `.ua/spill`：模型已经有 read_file，能直接读回全文。
         # 放到数据目录会让模型读不到，那就得多一个读取工具，代价大于收益。
         spill = SpillStore(
@@ -321,7 +335,7 @@ class Runtime:
         for raw in _load_mcp_servers(settings.mcp_servers_file):
             spec = McpServerSpec.model_validate(raw)
             try:
-                client, definitions = await load_mcp_server(spec, image_sink=image_sink)
+                client, mcp_definitions = await load_mcp_server(spec, image_sink=image_sink)
             except (AgentError, OSError, ValueError) as exc:
                 # 默认**不**让 Agent 起不来：MCP 是可选配件。但日志必须是 ERROR 级，
                 # 因为静默少装几个工具的现象是"模型说它没有这个能力"——最难查的一种。
@@ -337,16 +351,14 @@ class Runtime:
                 WorldGroup(
                     name=f"mcp:{spec.name}",
                     label=f"MCP · {spec.name}",
-                    detail=f"{len(definitions)} 个外部工具（进程 + JSON-RPC）",
-                    definitions=tuple(definitions),
+                    detail=f"{len(mcp_definitions)} 个外部工具（进程 + JSON-RPC）",
+                    definitions=tuple(mcp_definitions),
                 )
             )
 
         # Web 世界（W0 只读）：接缝按配置插 provider。没有 provider 时
         # `build_web_tools()` 返回空，模型根本看不到 web 工具——fail-closed。
-        seam = WebSeam(
-            default_timeout_s=settings.web_timeout_s, max_chars=settings.web_max_chars
-        )
+        seam = WebSeam(default_timeout_s=settings.web_timeout_s, max_chars=settings.web_max_chars)
         if settings.web_provider == "http":
             seam.register(
                 HttpFetchProvider(
@@ -355,9 +367,7 @@ class Runtime:
                 )
             )
         elif settings.web_provider not in {"", "off"}:
-            raise ValueError(
-                f"unknown UA_WEB_PROVIDER {settings.web_provider!r}; known: http, off"
-            )
+            raise ValueError(f"unknown UA_WEB_PROVIDER {settings.web_provider!r}; known: http, off")
         web_definitions = build_web_tools(seam)
         if web_definitions:
             worlds.append(
@@ -369,6 +379,85 @@ class Runtime:
                         f"{settings.web_max_chars} 字，不执行 JS、不带登录态）"
                     ),
                     definitions=tuple(web_definitions),
+                )
+            )
+
+        # 音乐世界（M0）：读当前曲目 / 搜歌 / 把用户送到能播的页面。
+        # `off` 时 `build_music_tools()` 返回空、整组不存在——模型看不到音乐工具，
+        # 也就不会声称自己能放歌。与 web 同一条 fail-closed 规矩。
+        #
+        # 这里**不在启动时探播放器**：酷狗没开的时候 `now_playing()` 返回
+        # UNREACHABLE 比"启动失败"准确得多，而且用户随时可能才打开它。
+        music_seam = MusicSeam()
+        if settings.music_provider == "kugou":
+            music_seam.register(KuGouProvider(user_agent=settings.web_user_agent))
+        elif settings.music_provider == "fake":
+            music_seam.register(FakeMusicProvider())
+        elif settings.music_provider not in {"", "off"}:
+            raise ValueError(
+                f"unknown UA_MUSIC_PROVIDER {settings.music_provider!r}; known: kugou, fake, off"
+            )
+        music_definitions = build_music_tools(music_seam)
+        if music_definitions:
+            music_detail = (
+                "酷狗：读窗口标题拿当前曲目，搜歌走网页接口；点播打开浏览器页面，"
+                "最后一下需要手动点（这一版不模拟点击）"
+                if settings.music_provider == "kugou"
+                else "假播放器：样本数据，不会打开任何真实页面"
+            )
+            worlds.append(
+                WorldGroup(
+                    name="music",
+                    label="音乐",
+                    detail=music_detail,
+                    definitions=tuple(music_definitions),
+                )
+            )
+
+        # 新闻世界：聚合近一周要闻，每条带标题、来源、时间、摘要、链接。
+        # `off` 时 `build_news_tools()` 返回空、整组不存在——模型看不到新闻工具，
+        # 就不会声称"我知道本周发生了什么"（它确实不知道，训练数据里没有这一周）。
+        #
+        # 这里**不探源**：8 个源挂 2 个是常态，启动时挨个试一遍会让启动慢十几秒，
+        # 而请求发生时的失败信息（`feeds_failed`）比启动日志有用得多。
+        news_seam = NewsSeam(default_days=settings.news_days, default_limit=settings.news_limit)
+        news_feeds: list[tuple[str, str]] = []
+        if settings.news_provider == "rss":
+            wanted = settings.news_feeds or DEFAULT_FEEDS
+            unknown = [name for name in wanted if name not in FEEDS]
+            if unknown:
+                # 配置写错要早暴露，不能悄悄少抓几个源还照样说"近一周要闻"。
+                raise ValueError(
+                    f"unknown UA_NEWS_FEEDS entries {unknown}; known: {', '.join(sorted(FEEDS))}"
+                )
+            news_feeds = [(name, FEEDS[name]) for name in wanted]
+            news_seam.register(
+                RssNewsProvider(
+                    feeds=news_feeds,
+                    user_agent=settings.web_user_agent,
+                    timeout_s=settings.news_timeout_s,
+                )
+            )
+        elif settings.news_provider == "fake":
+            news_seam.register(FakeNewsProvider())
+        elif settings.news_provider not in {"", "off"}:
+            raise ValueError(
+                f"unknown UA_NEWS_PROVIDER {settings.news_provider!r}; known: rss, fake, off"
+            )
+        news_definitions = build_news_tools(news_seam)
+        if news_definitions:
+            news_detail = (
+                f"RSS 聚合 {len(news_feeds)} 个中文科技/财经源，默认近 {settings.news_days} 天；"
+                "多源同题置顶，其余按源轮转以保多样性"
+                if settings.news_provider == "rss"
+                else "假新闻源：样本数据，不会发起任何网络请求"
+            )
+            worlds.append(
+                WorldGroup(
+                    name="news",
+                    label="新闻",
+                    detail=news_detail,
+                    definitions=tuple(news_definitions),
                 )
             )
 
@@ -399,6 +488,12 @@ class Runtime:
                 )
 
         skills = SkillRegistry.load_dir(settings.skills_dir)
+        # 安装工具必须在这里接上：它要 SkillRegistry 才能落盘并热加载，而 `tools` 层
+        # 不允许 import `extensions`（分层守门会红），所以由装配层把能力注进去。
+        tools.extend(build_skill_tools(skills))
+        for broken in skills.errors:
+            # 坏技能不再是致命的，但必须吵一声：不吵的话用户会以为"技能装了没生效"。
+            _LOGGER.warning("skill 加载失败（已跳过）：%s: %s", broken.path, broken.message)
         return cls(
             settings,
             llm=registry,
@@ -408,6 +503,7 @@ class Runtime:
             memory=memory,
             execution=execution,
             spill=spill,
+            attachments=attachments,
             home_store=home_store,
             clock=clock,
             connectors=connectors,
@@ -553,6 +649,62 @@ class Runtime:
                 "windows": [],
             }
 
+    def workspace_options(self) -> list[dict[str, Any]]:
+        """UI 的工作区候选：当前工作区 + 配置白名单，去重并标注可用性。
+
+        `exists` 单独给前端而不是直接过滤：`E:` 盘暂时没插上也应该看见这一项，
+        否则用户会以为配置丢了。点切换时再明确报错。
+        """
+        candidates = [self.settings.workspace, *sorted(self._workspace_allowlist)]
+        seen: set[Path] = set()
+        options: list[dict[str, Any]] = []
+        for path in candidates:
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            options.append(
+                {
+                    "path": str(resolved),
+                    "name": resolved.name or str(resolved),
+                    "current": resolved == self.settings.workspace.resolve(),
+                    "exists": resolved.is_dir(),
+                }
+            )
+        return options
+
+    def switch_workspace(self, raw: str | Path) -> dict[str, Any]:
+        """切换工作区。白名单之外一律拒绝——UI 不是越权读文件的口子。
+
+        只换 `Workspace.root`（原地）：所有文件工具持有同一个实例，自动跟随。
+        spill 与附件的落盘目录不跟着搬——那是内部存储，搬动会让历史 spill 引用失效；
+        它们的 `workspace_root` 只用于显示相对路径，不更新会导致路径显示错乱，
+        所以这里同步刷新显示基准。
+        """
+        from universal_agent.execution.local import ExecError  # 局部导入：避免模块层循环
+
+        candidate = Path(raw).expanduser().resolve()
+        if candidate not in self._workspace_allowlist:
+            raise ConfigError(
+                f"workspace not in allowlist: {candidate}",
+                details={"allowed": [str(p) for p in sorted(self._workspace_allowlist)]},
+            )
+        try:
+            old = self.execution.workspace.switch(candidate)
+        except ExecError as exc:
+            raise ConfigError(str(exc)) from exc
+
+        self.settings.workspace = candidate
+        # 显示基准：只影响工具结果里给用户看的相对路径，不影响落盘位置。
+        self.spill._workspace = candidate
+        # 用局部变量而不是 `getattr(self, "_attachments", None) is not None` 收窄：
+        # `getattr` 的结果类型检查跟不住，`self._attachments` 仍然是 `| None`。
+        attachments = self._attachments
+        if attachments is not None:
+            attachments._workspace = candidate
+        _LOGGER.info("workspace switched: %s -> %s", old, candidate)
+        return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
     def world_status(self) -> list[dict[str, Any]]:
         """给前端的投影：开关状态 + 每组占多少工具。
 
@@ -675,9 +827,7 @@ class Runtime:
             )
 
         async def on_decided(request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
-            log.approval_decided(
-                request.tool_call_id, approved=outcome.approved, note=outcome.note
-            )
+            log.approval_decided(request.tool_call_id, approved=outcome.approved, note=outcome.note)
 
         spec = resolve(profile)
         # 显式传入的 `tools` 优先：子代理会用父代理裁剪过的注册表调回来，
@@ -691,7 +841,9 @@ class Runtime:
                 # 而现象是"模型说它没有工具"——不报错、极难查。宁可启动就失败。
                 raise ValueError(f"profile {profile!r} 没选中任何工具，检查 patterns={spec.tools}")
             _require_shell_family(profile, selected)
-            registry = self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
+            registry = (
+                self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
+            )
 
         mode = permission or self.settings.permission
         executor = ToolExecutor(
@@ -751,7 +903,10 @@ class Runtime:
             else (),
             config=config
             or AgentConfig(
-                max_steps=self.settings.max_steps, max_chars=self.settings.max_prompt_chars
+                max_steps=self.settings.max_steps,
+                max_chars=self.settings.max_prompt_chars,
+                compact_at=self.settings.compact_at,
+                compact_keep=self.settings.compact_keep,
             ),
         )
 
@@ -772,9 +927,7 @@ class Runtime:
         单独建一个类只会多一层无实质内容的样板。
         """
 
-        async def spawn(
-            request: SubagentRequest, cancel: CancelToken | None
-        ) -> SubagentResult:
+        async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
             child_log = await self.new_session(
                 # 前缀让侧栏一眼看出这是子会话；标题本身由模型给，通常就是任务名。
                 title=f"↳ {request.title}",
@@ -843,7 +996,6 @@ class Runtime:
         await self.store.close()
 
 
-
 _SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
 
 
@@ -859,8 +1011,7 @@ def _require_shell_family(profile: str, selected: Sequence[str]) -> None:
     missing = [name for name in _SHELL_FAMILY if name not in selected]
     if missing:
         raise ValueError(
-            f"profile {profile!r} 选了 shell 却漏掉 {missing}："
-            "转入后台的命令将无法读取输出或终止。"
+            f"profile {profile!r} 选了 shell 却漏掉 {missing}：转入后台的命令将无法读取输出或终止。"
         )
 
 
@@ -880,9 +1031,7 @@ class _RelayApprover:
         self._parent = parent_session
 
     async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        return await self._inner.approve(
-            request.model_copy(update={"session_id": self._parent})
-        )
+        return await self._inner.approve(request.model_copy(update={"session_id": self._parent}))
 
 
 async def _run_child(agent: Agent) -> TurnResult | None:
@@ -1017,11 +1166,8 @@ def _load_mcp_servers(path: Path | None) -> list[dict[str, Any]]:
     if isinstance(data, dict):
         data = data.get("servers", data.get("mcp_servers"))
     if not isinstance(data, list):
-        raise ValueError(
-            f"mcp servers file must contain a list under 'servers': {path}"
-        )
+        raise ValueError(f"mcp servers file must contain a list under 'servers': {path}")
     return [item for item in data if isinstance(item, dict)]
-
 
 
 def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
@@ -1041,4 +1187,3 @@ def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
         )
 
     return sink
-

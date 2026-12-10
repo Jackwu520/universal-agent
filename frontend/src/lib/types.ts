@@ -298,6 +298,18 @@ export interface TurnFinishedPayload {
 }
 
 
+export interface WorkspaceOption {
+  path: string
+  name: string
+  current: boolean
+  exists: boolean
+}
+
+export interface WorkspacesView {
+  current: string
+  options: WorkspaceOption[]
+}
+
 export interface SettingsView {
   base_url: string
   api_key_masked: string

@@ -654,6 +654,124 @@ textarea {
   flex: 1;
 }
 
+/* —— 工作区选择器 —— */
+.ws-picker {
+  position: relative;
+  flex: none;
+  margin-left: 10px;
+}
+
+.ws-picker__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 200px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ws-picker__button:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.ws-picker__button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.ws-picker__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-picker__chev {
+  color: var(--text-faint);
+  font-size: 10px;
+}
+
+.ws-picker__menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 320px;
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+}
+.ws-picker__heading {
+  padding: 6px 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.ws-picker__item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ws-picker__item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.ws-picker__item.is-current {
+  background: var(--bg-active);
+}
+.ws-picker__item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.ws-picker__item-name {
+  font-size: 13px;
+}
+.ws-picker__item-path {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-picker__badge {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 10px;
+}
+.ws-picker__badge.is-on {
+  background: var(--bg-active);
+  color: var(--text-muted);
+}
+.ws-picker__empty,
+.ws-picker__error,
+.ws-picker__hint {
+  padding: 6px 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.ws-picker__error {
+  color: var(--danger);
+}
+.ws-picker__hint {
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+}
+
 .topbar__actions {
   display: flex;
   align-items: center;

@@ -227,9 +227,7 @@ def test_concurrent_streams_keep_event_sequence_contiguous(
 
     import universal_agent.product.api as api
 
-    runtime = asyncio_run(
-        runtime_for(tmp_path, [text_stream("one"), text_stream("two")])
-    )
+    runtime = asyncio_run(runtime_for(tmp_path, [text_stream("one"), text_stream("two")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
     real_open = api._open
 
@@ -300,9 +298,7 @@ def test_unknown_world_returns_404(client) -> None:
 
 def test_settings_masks_key_and_patch_preserves_comments(client, tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    env_file.write_text(
-        "# 这是一条要保留的注释\nUA_LLM_MODEL=old\nOTHER=keep\n", encoding="utf-8"
-    )
+    env_file.write_text("# 这是一条要保留的注释\nUA_LLM_MODEL=old\nOTHER=keep\n", encoding="utf-8")
 
     view = client.get("/settings").json()
     assert view["api_key_set"] is False
@@ -403,3 +399,76 @@ def test_session_detail_exposes_goal(tmp_path: Path) -> None:
     assert detail["goal"]["objective"] == "把登录页改好"
     assert detail["goal"]["phase"] == "active"
 
+
+def test_skills_errors_endpoint_reports_broken_files(tmp_path: Path) -> None:
+    """坏技能不再让启动失败，但必须能从 API 看出来是哪一个、错在哪。"""
+    good = tmp_path / ".ua" / "skills" / "coding"
+    good.mkdir(parents=True)
+    (good / "SKILL.md").write_text(
+        "---\nname: coding\ndescription: 写代码的约定\n---\n先读再改。\n", encoding="utf-8"
+    )
+    bad = tmp_path / ".ua" / "skills" / "broken"
+    bad.mkdir(parents=True)
+    (bad / "SKILL.md").write_text(
+        "---\nname: Bad_Name\ndescription: 名字不合规\n---\n正文。\n", encoding="utf-8"
+    )
+
+    runtime = asyncio_run(runtime_for(tmp_path, [text_stream("x")]))
+    app = create_app(settings_for(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        skills = client.get("/skills").json()
+        errors = client.get("/skills/errors").json()
+
+    # 好技能照常可用，坏技能被跳过而不是拖垮整个运行时。
+    assert [item["name"] for item in skills] == ["coding"]
+    assert len(errors) == 1
+    assert errors[0]["path"].endswith("SKILL.md")
+    assert "invalid skill name" in errors[0]["message"]
+
+
+def test_workspace_switch_allowlist_and_effect(tmp_path: Path) -> None:
+    """工作区切换：白名单内可切且工具跟随，白名单外一律拒绝。
+
+    这里同时验证两个容易退化的点：
+    - 切的是**同一个 Workspace 实例**的根，所以已装配的工具自动指向新目录；
+    - 白名单之外不能切——UI 若能被诱导填任意路径，文件工具的越界防护就形同虚设。
+    """
+    second = tmp_path.parent / f"{tmp_path.name}-other"
+    second.mkdir(exist_ok=True)
+    (second / "marker.txt").write_text("second", encoding="utf-8")
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir(exist_ok=True)
+
+    base = settings_for(tmp_path)
+    configured = base.model_copy(update={"workspaces": (second,)})
+    registry = LlmRegistry()
+    registry.register(FakeLlm([text_stream("hi")]), name="fake", make_default=SELECTION)
+    runtime = asyncio_run(Runtime.create(configured, llm=registry))
+
+    app = create_app(configured, runtime=runtime)
+    with TestClient(app) as client:
+        options = client.get("/workspaces").json()
+        assert [item["path"] for item in options["options"]] == [
+            str(tmp_path.resolve()),
+            str(second.resolve()),
+        ]
+        assert options["current"] == tmp_path.resolve().as_posix()
+
+        # 白名单外：400，且工作区没变。
+        rejected = client.post("/workspace/switch", json={"path": str(outside)})
+        assert rejected.status_code == 400
+        assert "not in allowlist" in rejected.json()["detail"]
+
+        switched = client.post("/workspace/switch", json={"path": str(second)})
+        assert switched.status_code == 200
+        tree = client.get("/workspace/tree", params={"path": "."}).json()
+        assert "marker.txt" in {entry["name"] for entry in tree["entries"]}
+
+    assert runtime.execution.workspace.root == second.resolve()
+    assert runtime.settings.workspace == second.resolve()
+
+    # 切走之后必须还能切回来：白名单是构造时冻结的，不能跟着 settings.workspace 漂移。
+    with TestClient(app) as client:
+        back = client.post("/workspace/switch", json={"path": str(tmp_path)})
+        assert back.status_code == 200
+        assert runtime.execution.workspace.root == tmp_path.resolve()

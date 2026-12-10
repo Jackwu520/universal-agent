@@ -77,6 +77,10 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
 
 class Settings(StrictModel):
     workspace: Path
+    # 允许在 UI 里切换的工作区白名单。**当前 workspace 总是隐含在名单里**，即使这里为空。
+    # 不开放任意路径：工作区同时是文件工具的越界边界，让 UI 随手填一个路径等于把沙箱
+    # 的钥匙交给前端。想加新工作区就在这里（或 UA_WORKSPACES）显式声明。
+    workspaces: tuple[Path, ...] = ()
     # 实际生效的 .env 路径。Settings.load() 从 workspace/.env 读；桌面版会覆盖成
     # app_home()/.env（机器级配置）。前端要改配置时必须写回**同一份**，否则用户会
     # 改完发现"没生效"——那是配置系统最难查的一类 bug。
@@ -92,7 +96,16 @@ class Settings(StrictModel):
     ui_dir: Path | None = None
     permission: PermissionMode = PermissionMode.ASK
     max_steps: int = 24
+    # 实际发给模型的上下文预算，单位是**字符**（`estimate_chars` 按 `len(text)` 累加）。
+    # 支持 `300k` 这类档位写法。
     max_prompt_chars: int = 160_000
+    # 模型真实窗口（token）。0 = 未声明，此时不做夹取——也就没人挡着你把预算填到
+    # 模型装不下。填了它，`max_prompt_chars` 会被夹到不超过这个数。
+    context_window: int = 0
+    # 压缩触发线与压缩后保留量，按预算比例算。默认 0.6/0.35 意味着两次压缩之间
+    # 只有 25% 预算的净增长空间：档位调大时这两个值若不跟着走，压缩还会一样频繁。
+    compact_at: float = 0.6
+    compact_keep: float = 0.35
     approval_timeout_s: float = 300.0
     # 家居世界的实现。一个枚举而不是两个布尔值：
     # `mock_world=False` 与 `home_mqtt=True` 同时存在时，谁也不说清哪个优先。
@@ -166,6 +179,30 @@ class Settings(StrictModel):
     # 默认拒绝私网地址：模型不该能随手抓 127.0.0.1 的本机服务。
     # 打开只影响字面量私网地址与 localhost，不做 DNS rebinding 防护。
     web_allow_private: bool = False
+    # —— 音乐世界（M0：读当前曲目 / 搜歌 / 送到能播的页面）——
+    # `kugou` 走真客户端（读窗口标题 + 搜歌接口）；`fake` 是离线样本，用来验证
+    # "配置 → 工具 → 请求"这条链路而不碰任何真实播放器；`off` 则整组不注册。
+    #
+    # 默认 `off` 而不是 `kugou`：读窗口标题这件事只有在真的开着酷狗时才有意义，
+    # 而这台机器上有没有酷狗是部署信息，不该由代码猜。没开就不注册工具，
+    # 模型不会声称自己能放歌——这是 fail-closed，与 web 世界同一条规矩。
+    music_provider: str = "off"
+    # —— 新闻世界（聚合近一周要闻 + 摘要详情）——
+    # `rss` 走内置 RSS 源表（零 key、零注册）；`fake` 是离线样本；
+    # `off` 整组不注册。
+    #
+    # 默认给 `rss` 而不是像 music 那样默认 `off`：它不依赖任何本机软件或凭据，
+    # 装好就能用。最坏情况是全部源都抓不到，那时 provider 抛 UNREACHABLE，
+    # 模型会如实说"拿不到"，不会假装知道本周新闻。music 默认 off 是因为它依赖
+    # "酷狗真的开着"，那是部署信息，不该由代码猜——两者的差别在这里。
+    news_provider: str = "rss"
+    # 用哪几个源（`FEEDS` 里的短名）。空 = 内置默认表。
+    news_feeds: tuple[str, ...] = ()
+    # 默认回溯天数与条数。工具参数可以覆盖，但接缝会夹到 1..30。
+    news_days: int = 7
+    news_limit: int = 10
+    # 单个源读超时。比 web 的 8 秒宽：RSS 是整包 XML，几家中等规模的源都要 3-6 秒。
+    news_timeout_s: float = 12.0
     log_level: str = "INFO"
     json_logs: bool = False
     llm: dict[str, str] = Field(default_factory=dict)
@@ -201,11 +238,32 @@ class Settings(StrictModel):
         merged.update(os.environ if env is None else env)
 
         data_dir = _resolve(base, merged.get("UA_DATA_DIR", DEFAULT_DATA_DIR))
+        budget = _size(
+            merged.get("UA_MAX_PROMPT_CHARS"),
+            fallback=160_000,
+            name="UA_MAX_PROMPT_CHARS",
+        )
+        window = _size(
+            merged.get("UA_LLM_CONTEXT_WINDOW"),
+            fallback=0,
+            name="UA_LLM_CONTEXT_WINDOW",
+        )
+        compact_at = _ratio(merged.get("UA_COMPACT_AT"), fallback=0.6, name="UA_COMPACT_AT")
+        compact_keep = _ratio(merged.get("UA_COMPACT_KEEP"), fallback=0.35, name="UA_COMPACT_KEEP")
+        if compact_keep >= compact_at:
+            # keep >= at 的后果不是"压得勤"而是"每轮都压、压完还超"：保留量比触发线
+            # 还大，plan() 会一直选不出可折叠的区间，日志里每轮一条 skipped，上下文不降。
+            raise ConfigError(
+                f"UA_COMPACT_KEEP={compact_keep} must be smaller than UA_COMPACT_AT={compact_at}"
+            )
         settings = cls(
             workspace=base,
+            workspaces=_workspaces(merged.get("UA_WORKSPACES"), base=base),
             data_dir=data_dir,
             skills_dir=_resolve(base, merged.get("UA_SKILLS_DIR", f"{DEFAULT_DATA_DIR}/skills")),
-            memory_file=_resolve(base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")),
+            memory_file=_resolve(
+                base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")
+            ),
             connectors_file=_optional_path(base, merged.get("UA_CONNECTORS_FILE")),
             mcp_servers_file=_optional_path(
                 base, merged.get("UA_MCP_SERVERS_FILE") or f"{DEFAULT_DATA_DIR}/mcp.json"
@@ -213,7 +271,10 @@ class Settings(StrictModel):
             ui_dir=_optional_path(base, merged.get("UA_UI_DIR")) or _default_ui_dir(),
             permission=_permission(merged.get("UA_PERMISSION")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
-            max_prompt_chars=int(merged.get("UA_MAX_PROMPT_CHARS") or 160_000),
+            max_prompt_chars=_clamp_budget(budget, window),
+            context_window=window,
+            compact_at=compact_at,
+            compact_keep=compact_keep,
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
             home_world=_home_world(merged),
             mqtt_host=merged.get("UA_MQTT_HOST", "127.0.0.1"),
@@ -242,9 +303,13 @@ class Settings(StrictModel):
             mobile_vision_session_header=(
                 merged.get("UA_MOBILE_VISION_SESSION_HEADER") or ""
             ).strip(),
-            mobile_vision_auto=(merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}),
+            mobile_vision_auto=(
+                merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}
+            ),
             llm_images=(merged.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"}),
-            remember_approvals=(merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}),
+            remember_approvals=(
+                merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}
+            ),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
             shell_max_jobs=int(merged.get("UA_SHELL_MAX_JOBS") or 8),
@@ -252,12 +317,21 @@ class Settings(StrictModel):
             web_timeout_s=float(merged.get("UA_WEB_TIMEOUT") or 8.0),
             web_max_chars=int(merged.get("UA_WEB_MAX_CHARS") or 8_000),
             web_user_agent=(
-                merged.get("UA_WEB_USER_AGENT")
-                or "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+                merged.get("UA_WEB_USER_AGENT") or "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
             ).strip(),
             web_allow_private=(
                 merged.get("UA_WEB_ALLOW_PRIVATE", "0").lower() in {"1", "true", "yes"}
             ),
+            music_provider=(merged.get("UA_MUSIC_PROVIDER") or "off").strip().lower(),
+            news_provider=(merged.get("UA_NEWS_PROVIDER") or "rss").strip().lower(),
+            news_feeds=tuple(
+                part.strip().lower()
+                for part in (merged.get("UA_NEWS_FEEDS") or "").split(",")
+                if part.strip()
+            ),
+            news_days=int(merged.get("UA_NEWS_DAYS") or 7),
+            news_limit=int(merged.get("UA_NEWS_LIMIT") or 10),
+            news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
             env_file=base / ".env",
@@ -298,9 +372,79 @@ def _mobile_world(env: Mapping[str, str]) -> str:
     return raw
 
 
+_SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
+
+
+def _size(raw: str | None, *, fallback: int, name: str) -> int:
+    """`300k` / `0.6m` / `300000` → 整数。
+
+    支持档位写法的理由不是省几个零：`.env` 里 `300000` 和 `600000` 一眼分不出差多少，
+    而这两个值决定每轮请求的费用与延迟。写错单位（把 m 当 k）必须报错，
+    不能静默按一个"差不多"的数跑满一个月账单。
+    """
+    text = (raw or "").strip().lower().replace("_", "").replace(",", "")
+    if not text:
+        return fallback
+    scale = 1
+    if text[-1] in _SIZE_UNIT:
+        scale = _SIZE_UNIT[text[-1]]
+        text = text[:-1]
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected e.g. 300k / 0.6m / 300000") from exc
+    if value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; must be positive")
+    return int(value * scale)
+
+
+def _ratio(raw: str | None, *, fallback: float, name: str) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return fallback
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a fraction like 0.6") from exc
+    if not 0 < value < 1:
+        raise ConfigError(f"invalid {name}={raw!r}; must be strictly between 0 and 1")
+    return value
+
+
+def _clamp_budget(budget: int, window: int) -> int:
+    """字符预算不得超过模型窗口的 token 数。
+
+    口径故意取"1 字符 = 1 token"这个最坏假设：中文确实接近 1:1，而代码/英文约
+    1 token = 3~4 字符。所以这个夹取对纯代码项目偏保守——但它绝不会在中文长文上
+    把请求送过窗口。宁可多压几次，不要一个 400 把整轮任务废掉。
+    """
+    return budget if window <= 0 else min(budget, window)
+
+
 def _resolve(base: Path, raw: str) -> Path:
     candidate = Path(raw).expanduser()
     return candidate if candidate.is_absolute() else (base / candidate)
+
+
+def _workspaces(raw: str | None, *, base: Path) -> tuple[Path, ...]:
+    """解析 `UA_WORKSPACES`：用 os.pathsep 分隔（Windows 是 `;`，路径里有 `:`）。
+
+    只做解析和去重，不在这里过滤不存在的目录：配置里列一个暂时不可用的盘符是常事，
+    切换时再明确报错，比启动时静默丢掉用户配置好。
+    """
+    if not raw:
+        return ()
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for part in raw.split(os.pathsep):
+        text = part.strip()
+        if not text:
+            continue
+        path = _resolve(base, text).resolve()
+        if path not in seen:
+            seen.add(path)
+            result.append(path)
+    return tuple(result)
 
 
 def _default_ui_dir() -> Path | None:

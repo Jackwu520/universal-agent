@@ -43,6 +43,21 @@ class Workspace:
     def root(self) -> Path:
         return self._root
 
+    def switch(self, root: str | Path) -> Path:
+        """换根，返回换之前的值（失败时调用方据此回滚）。
+
+        原地改而不是造新实例：`LocalExecution` 与全部文件工具都持有同一个 Workspace，
+        重造一个会让工具继续指向旧目录——表面上"切换成功"，实际文件还写在老地方。
+        校验放在调用方（Runtime）：这里只负责改，因为"允许切到哪些目录"是产品策略，
+        不是路径监狱的职责。
+        """
+        old = self._root
+        candidate = Path(root).expanduser().resolve()
+        if not candidate.is_dir():
+            raise ExecError(f"workspace root is not a directory: {candidate}")
+        self._root = candidate
+        return old
+
     def resolve(self, path: str) -> Path:
         raw = Path(path).expanduser()
         candidate = raw if raw.is_absolute() else self._root / raw

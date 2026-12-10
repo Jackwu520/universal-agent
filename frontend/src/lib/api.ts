@@ -12,6 +12,7 @@ import type {
   TreeResponse,
   UsageView,
   WorldInfo,
+  WorkspacesView,
 } from './types'
 
 /** 后端返回的错误体形如 `{"detail": "..."}`，统一包一层带上状态码。 */
@@ -113,6 +114,14 @@ export const api = {
     }),
 
   skills: () => request<SkillInfo[]>('/skills'),
+
+  workspaces: () => request<WorkspacesView>('/workspaces'),
+
+  switchWorkspace: (path: string) =>
+    request<{ path: string; name: string }>('/workspace/switch', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
 
   tree: (path = '.') => request<TreeResponse>(`/workspace/tree?path=${encodeURIComponent(path)}`),
 

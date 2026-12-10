@@ -9,6 +9,7 @@ import { Panel } from './components/Panel'
 import { Sidebar } from './components/Sidebar'
 import { TodoBar } from './components/TodoBar'
 import { ToolCard } from './components/ToolCard'
+import { WorkspacePicker } from './components/WorkspacePicker'
 import { HomeApp } from './home/HomeApp'
 import { Workspace } from './workspace/Workspace'
 import { api, streamTurn } from './lib/api'
@@ -71,6 +72,9 @@ export default function App() {
   const [view, setView] = useState<View>(readView)
   // 代码视图最后打开的文件：切走再切回来要能回到原处，URL 里也带着它。
   const [codeFile, setCodeFile] = useState<string | null>(readCodeFile)
+  // 工作区切换时自增：Panel 里的树与 code 视图都按 path 缓存了内容，
+  // 换 key 强制重挂载，比让每个组件各自监听"工作区变了"可靠得多。
+  const [workspaceKey, setWorkspaceKey] = useState(0)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
   // 这个进程装配了 home world 吗？没装就整个入口都不出现——
@@ -443,6 +447,12 @@ export default function App() {
           {view !== 'home' && (
             <h1 className="topbar__title">{view === 'code' ? '工作区' : title}</h1>
           )}
+          <WorkspacePicker
+            onSwitched={() => {
+              setWorkspaceKey((prev) => prev + 1)
+              setCodeFile(null)
+            }}
+          />
           <span className="topbar__spacer" />
 
           {view === 'chat' && metrics && (
@@ -511,7 +521,7 @@ export default function App() {
         {view === 'home' ? (
           <HomeApp />
         ) : view === 'code' ? (
-          <Workspace initialFile={codeFile} onOpenFile={openCodeFile} />
+          <Workspace key={workspaceKey} initialFile={codeFile} onOpenFile={openCodeFile} />
         ) : (
           <>
             {error && (
@@ -576,7 +586,7 @@ export default function App() {
         )}
       </main>
 
-      {panelOpen && <Panel onClose={() => setPanelOpen(false)} />}
+      {panelOpen && <Panel key={workspaceKey} onClose={() => setPanelOpen(false)} />}
 
       {approvals.length > 0 && (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />

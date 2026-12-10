@@ -73,16 +73,49 @@ _STREAM_EVENTS = (
 )
 
 _TEXT_SUFFIXES = {
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".txt", ".toml", ".yaml", ".yml",
-    ".css", ".html", ".sh", ".bat", ".ps1", ".sql", ".go", ".rs", ".java", ".c", ".h",
-    ".cpp", ".ini", ".cfg", ".env", ".gitignore", ".log",
+    ".py",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".json",
+    ".md",
+    ".txt",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".css",
+    ".html",
+    ".sh",
+    ".bat",
+    ".ps1",
+    ".sql",
+    ".go",
+    ".rs",
+    ".java",
+    ".c",
+    ".h",
+    ".cpp",
+    ".ini",
+    ".cfg",
+    ".env",
+    ".gitignore",
+    ".log",
 }
 _MAX_PREVIEW_BYTES = 2_000_000
 
 # 文件树里折叠这些目录：不是"看不见"，而是展开一次就能让面板卡死。
 _HIDDEN_DIRS = {
-    ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache",
-    ".pytest_cache", "dist", ".idea", ".DS_Store",
+    ".git",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    "dist",
+    ".idea",
+    ".DS_Store",
     # 运行数据（会话 / 记忆 / spill）。文件面板是给人看项目内容的，不是浏览器的 F12。
     ".ua",
 }
@@ -124,6 +157,10 @@ class WorldToggle(BaseModel):
     """切换一组能力的开关（手机 / 家居 / 某个 MCP server）。"""
 
     enabled: bool
+
+
+class WorkspaceSwitchRequest(BaseModel):
+    path: str = Field(min_length=1)
 
 
 class SettingsPatch(BaseModel):
@@ -365,9 +402,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                     # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
                     await _run_command(log, command, bus=bus)
                     return "command"
-                agent = rt.agent(
-                    log, approver=state.broker, bus=bus, permission=payload.permission
-                )
+                agent = rt.agent(log, approver=state.broker, bus=bus, permission=payload.permission)
                 state.runners[session_id] = agent
                 try:
                     agent.send(payload.text)
@@ -497,6 +532,34 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             }
             for skill in get_runtime().skills.all()
         ]
+
+    @api.get("/skills/errors")
+    async def skill_errors() -> list[dict[str, str]]:
+        """没能加载的 SKILL.md。
+
+        坏技能不再让启动失败（见 `extensions/skill.py`），但必须让它**看得见**：
+        否则用户看到的现象是"技能放进去了却没生效"，而原因既不在日志也不在界面。
+        """
+        return [
+            {"path": str(error.path), "message": error.message}
+            for error in get_runtime().skills.errors
+        ]
+
+    @api.get("/workspaces")
+    async def workspaces() -> dict[str, Any]:
+        """工作区候选。当前项排在首位，前端下拉直接渲染。"""
+        rt = get_runtime()
+        options = rt.workspace_options()
+        return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
+
+    @api.post("/workspace/switch")
+    async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
+        """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。"""
+        rt = get_runtime()
+        try:
+            return rt.switch_workspace(payload.path)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.get("/workspace/tree")
     async def workspace_tree(path: str = ".") -> dict[str, Any]:
@@ -650,9 +713,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             level = payload.parameters.get("brightness")
             # bool 是 int 的子类，必须先排除，否则 true 会变成亮度 1。
             if not isinstance(level, int) or isinstance(level, bool) or not 0 <= level <= 100:
-                raise HTTPException(
-                    status_code=422, detail="brightness 必须是 0-100 的整数"
-                )
+                raise HTTPException(status_code=422, detail="brightness 必须是 0-100 的整数")
 
         try:
             if payload.action == "turn_on":
@@ -670,7 +731,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 ActionStatus.UNREACHABLE: 502,
                 ActionStatus.FAILED: 409,
             }.get(exc.status, 500)
-            raise HTTPException(status_code=code, detail=f"{exc.status.value}: {exc.message}") from exc
+            raise HTTPException(
+                status_code=code, detail=f"{exc.status.value}: {exc.message}"
+            ) from exc
         return {
             "action": payload.action,
             "status": "succeeded",
@@ -693,9 +756,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                     data = snapshot.model_dump(mode="json")
                     if hasattr(store, "updated_at"):
                         data["updated_at"] = store.updated_at()
-                    frame = json.dumps(
-                        {"type": "snapshot", "data": data}, ensure_ascii=False
-                    )
+                    frame = json.dumps({"type": "snapshot", "data": data}, ensure_ascii=False)
                     yield f"data: {frame}\n\n".encode()
                 else:
                     yield b": keepalive\n\n"
@@ -727,7 +788,11 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
     def spa(full_path: str) -> FileResponse:
         candidate = ui_dir / full_path
         # 只允许命中 dist 内的真实文件，避免用 `../` 读出构建目录之外的东西。
-        if full_path and candidate.is_file() and candidate.resolve().is_relative_to(ui_dir.resolve()):
+        if (
+            full_path
+            and candidate.is_file()
+            and candidate.resolve().is_relative_to(ui_dir.resolve())
+        ):
             return FileResponse(candidate)
         return FileResponse(index)
 
