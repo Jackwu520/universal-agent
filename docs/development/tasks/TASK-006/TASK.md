@@ -40,7 +40,9 @@ resident 上限于是被一个个"僵尸会话"占满。
 - 超限 → 抛 `AgentError(code=ErrorCode.LLM_TIMEOUT, retryable=True)`，复用已有错误码（`DEC-003`）。
 - **必须尊重既有重试语义**：`emitted=True`（已经吐出过 chunk）时不得重试，直接抛——这条现有逻辑不动。
 - **不得吞掉 `Cancelled`**：用户取消优先于超时，`Cancelled` 必须原样向上抛。
-- 压缩用的 `Compactor` 自己构造 `RetryPolicy`（`agent/context/builder/compact.py:128`），默认 `request_timeout_s=None` ⇒ 不受影响。
+- 压缩用的 `Compactor` **会**继承这个时限：生产路径 `_compactor_for`（`agent/runtime/agent_loop/loop.py:181-186`）把 `retry=config.retry` 整个传进去，而 `compact.py:131` 是 `retry or RetryPolicy(...)`，所以配了 `request_timeout_s` 之后**摘要流同样受约束**。
+  这是**可接受**的（摘要本身也是一次 LLM 调用，卡住同样要掐），但必须在 `DESIGN.md` 与 `IMPLEMENTATION.md` 写明，不许说成"不受影响"。
+  > 更正记录：本句初版误写为"`Compactor` 默认 `request_timeout_s=None` ⇒ 不受影响"，由复核 Agent 查出与生产接线矛盾（`DEC-003` 之后的 `TASK-006` 复核问题 1）。代码无错，是任务书错。
 
 ### 4.2 turn 级总时限
 
