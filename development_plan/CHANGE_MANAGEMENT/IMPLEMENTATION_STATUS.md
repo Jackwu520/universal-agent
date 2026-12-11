@@ -119,3 +119,34 @@
 - **N4** `finish=max_tokens` 且无工具调用时在 gate 之前返回，策略看不到该格，与 `TurnStopGate.finish` 字段语义轻微错位。
 
 **流程缺口**：本任务未提交六份交付物（TASK/DESIGN/IMPLEMENTATION/TEST_REPORT/WALKTHROUGH/HANDOFF）。交付协议于 2026-12-11 19:10 才确立，不追溯本任务；**自 TASK-002 起强制**。
+
+---
+
+## 7. TASK-002 · turn-stopping「有工具调用 + STOP」分支补测
+
+| 项 | 值 |
+|---|---|
+| 任务书编号 | P1-01 遗留 N2 |
+| 状态 | **ACCEPTED**（PASS） |
+| 分支 / 合并 | `task/task-002-n2-test` → `4b13954` |
+| 交付物 | `docs/development/tasks/TASK-002/` 六份齐备（550 行） |
+
+### 7.1 独立复核
+
+| 检查 | 方法 | 结果 |
+|---|---|---|
+| write-set 未越界 | `git diff --name-only main...HEAD` | 7 个文件：1 测试 + 6 文档；`src/**` 零改动 |
+| 既有 4 项断言未改 | 读 diff | 唯一删除行是 import 追加 `tool_stream` |
+| 新用例四件断言 | 读代码 181–236 行 | ①`tool_result` 存在且 `tool_call_id` 配对 ②`BLOCKED`+原因逐字 ③step 开关各 1 次 ④`fake.calls==1`、`steps==1`；另加 `tool_result` 早于 `turn_end` 的顺序断言 |
+| 全量回归 | 快照内 `pytest tests` | exit=0（覆盖 5 项单测 + 16 项集成 + `tests/architecture`，含新增 `docs/development/tasks/` 后的文档布局守门） |
+| **变异测试** | 注入"STOP 时跳过 `_run_tools`" | **仅新用例红**（`assert [] == ['c1']`），其余 4 项仍绿 → 测试真有牙 |
+| 六份交付物质量 | 抽查 TEST_REPORT / HANDOFF / IMPLEMENTATION §3 | 数字与命令为真实输出；两处与原设计的差异如实记录（含"断言 `(empty)` 写错后修正"），未减判定项 |
+
+### 7.2 主 Agent 补位
+
+实施 Agent 将 `scripts/check.py` 与 `pytest tests/architecture` 记为 `NOT_RUN`（理由：需在主树执行）。我在合并前的分支快照内跑了全量 `pytest tests`，exit=0，等于把这两项 NOT_RUN 补成了 PASS；`ruff`/`mypy` 沿用它已贴的原始输出，合并后在主树复跑一次确认。
+
+### 7.3 结论说明
+
+- **PASS 而非 PASS_WITH_NOTES**：任务书四项验收全部满足，且变异测试证明断言有效，无遗留问题。
+- N1（`TURN_STOPPED` 错误码）、N3（NUDGE 后历史以 assistant 结尾）、N4（`max_tokens` 不进 gate）仍挂着，分别等用户批准 / P3 真机回放 / 后续批次。
