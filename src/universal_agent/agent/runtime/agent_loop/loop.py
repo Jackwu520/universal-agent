@@ -7,7 +7,7 @@
            ├─ 消费 next-step 输入（人可以在工具执行间隙插话）
            ├─ 组装 context（system + surface，带预算裁剪）
            ├─ LLM 流（带重试）→ 折叠成 assistant/message 并落盘
-           ├─ 无工具调用 → step/end → turn/end{completed}
+           ├─ 无工具调用 → 问 `agent/turn-stopping` → step/end → turn/end{completed|blocked}
            └─ 有工具调用 → tool/call + tool/start → 执行 → tool/result → step/end → 下一个 step
     turn/end{reason ∈ 7 元闭集}
 
@@ -81,6 +81,7 @@ from universal_agent.agent.runtime.agent.inbox import InboxItem, InboxKind, Stee
 from universal_agent.agent.runtime.agent_loop.drift import DriftDetector
 from universal_agent.agent.runtime.state.events import (
     EVENT_AGENT_PRE_STEP,
+    EVENT_AGENT_TURN_STOPPING,
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,
@@ -100,6 +101,8 @@ from universal_agent.agent.runtime.state.events import (
     ToolStarted,
     TurnFinished,
     TurnStarted,
+    TurnStopDecision,
+    TurnStopGate,
 )
 from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolOutcome
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
@@ -228,6 +231,13 @@ class Agent:
         self._drift_note: str | None = None
         # `agent/pre-step` 钩子给本步加的要求。同样只活一步，在下一步进来时被覆盖。
         self._step_notes: tuple[str, ...] = ()
+        # 上一步 `agent/turn-stopping` 判定 NUDGE 时留下的提醒。
+        #
+        # 为什么不直接写进 `_step_notes`：下一步开头 `_enter_step` 的返回值会**覆盖**
+        # 它（`self._step_notes = gate.notes`），一次 NUDGE 的提醒于是在发出它的
+        # 下一步开头就消失了。两路提醒来源不同、都该进 system，所以另存一份、在那
+        # 一处合并，且合完就清空——提醒只活一步，和 pre-step 的 notes 同寿。
+        self._turn_stop_notes: tuple[str, ...] = ()
         # 压缩冷却：失败或收益不足时跳过若干轮。没有它，一次配置错误会让每个 turn
         # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
         self._compact_resume_turn = 0
@@ -354,6 +364,7 @@ class Agent:
         self._drift = DriftDetector()
         self._drift_note = None
         self._step_notes = ()
+        self._turn_stop_notes = ()
         turn = self._log.last_turn() + 1
         # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
         self._executor.begin_turn(turn)
@@ -509,6 +520,57 @@ class Agent:
             )
         return staged
 
+    async def _turn_stop_gate(
+        self, turn: int, step: int, *, finish: FinishReason, tool_calls: int
+    ) -> TurnStopGate:
+        """问一次 `agent/turn-stopping`：这一步之后 turn 该不该结束。
+
+        与 `_enter_step` 刻意相反的三处，都是同一个理由——**失败时退回旧行为**：
+
+        1. 异常 **fail-open**：`_enter_step` 抛异常是"不许进"（拒绝有语义），而这里
+           策略崩了只能是"跟以前一样，模型说完就结束"。把故障变成"永不结束"会让
+           所有会话在同一个坏 handler 上一起卡死，代价远大于忽略一次判定。
+        2. 返回值类型不对同样 fail-open，而不是像 pre-step 那样判 `BLOCKED`：
+           类型错的 handler 和崩掉的 handler 是同一类故障。
+        3. `Cancelled` 必须原样上抛。它是 `BaseException`，`except Exception` 本来
+           也吞不掉它；这里显式写出来是给下一个改这段的人看的——取消优先于任何策略。
+
+        没有监听者时 `waterfall` 只做一次空遍历并原样返回载荷，`decision` 是默认的
+        `CONTINUE`，于是插口没接线时这条路径的行为与它不存在时逐字相同。
+        """
+        gate = TurnStopGate(
+            session_id=self.session_id,
+            turn=turn,
+            step=step,
+            tool_calls=tool_calls,
+            finish=str(finish),
+        )
+        try:
+            staged = await self._bus.waterfall(EVENT_AGENT_TURN_STOPPING, gate)
+        except Cancelled:
+            raise
+        except Exception:
+            _LOGGER.warning(
+                "turn-stopping handler failed, keeping model-reported completion "
+                "(session=%s turn=%s step=%s)",
+                self.session_id,
+                turn,
+                step,
+                exc_info=True,
+            )
+            return gate
+        if not isinstance(staged, TurnStopGate):
+            _LOGGER.warning(
+                "turn-stopping returned %s instead of TurnStopGate, keeping model-reported "
+                "completion (session=%s turn=%s step=%s)",
+                type(staged).__name__,
+                self.session_id,
+                turn,
+                step,
+            )
+            return gate
+        return staged
+
     def _tool_specs(self) -> list[ToolSchema]:
         """这一轮发给模型的工具集。
 
@@ -549,7 +611,11 @@ class Agent:
                         error=blocked.error,
                     )
                 self._steps = step
-                self._step_notes = gate.notes
+                # 合并而不是覆盖：`gate.notes` 是 pre-step 钩子对本步的要求，
+                # `_turn_stop_notes` 是上一步 turn-stopping 判定 NUDGE 时留下的提醒。
+                # 后者用完即清——它只对"被推回来的这一步"有效。
+                self._step_notes = (*gate.notes, *self._turn_stop_notes)
+                self._turn_stop_notes = ()
                 self._log.step_start(turn, step)
                 await self._bus.emit(EVENT_STEP_START, StepStarted(turn=turn, step=step))
 
@@ -660,8 +726,33 @@ class Agent:
                         interrupted=True,
                     )
 
+                # 结束判定：这一步之后，turn 该不该结束？
+                #
+                # 放在 `if not calls:` **之前**，因为它问的正是"模型想收工的这一刻"，
+                # 而"这一步有没有工具调用"是判定的**输入**（`tool_calls`），不是前提。
+                # 零监听者时 `waterfall` 原样返回载荷，decision 是默认的 `CONTINUE`，
+                # 于是下面走的就是原来那一条：行为逐字不变。
+                stop = await self._turn_stop_gate(
+                    turn, step, finish=folded.finish, tool_calls=len(calls)
+                )
+
                 if not calls:
                     self._log.step_end(turn, step, finish=str(folded.finish))
+                    if stop.decision is TurnStopDecision.STOP:
+                        return TurnResult(
+                            turn=turn,
+                            reason=TurnEndReason.BLOCKED,
+                            steps=step,
+                            text="".join(parts),
+                            usage=usage,
+                            error={"code": str(ErrorCode.UNKNOWN), "message": stop.reason},
+                        )
+                    if stop.decision is TurnStopDecision.NUDGE:
+                        # 不结束：提醒进下一步的 system，回到 while 顶部。
+                        # 这不是无界循环——每回头一次都要吃一个 step，而 step 由
+                        # `max_steps` 封顶，撞上之后走下面那条 BLOCKED。
+                        self._turn_stop_notes = stop.notes
+                        continue
                     return TurnResult(
                         turn=turn,
                         reason=TurnEndReason.COMPLETED,
@@ -670,7 +761,24 @@ class Agent:
                         usage=usage,
                     )
 
+                # 走到这里说明本步有工具调用。此时工具**必须**执行：跳过它们会在日志里
+                # 留下没有结果的 `assistant.tool_calls`，下一次请求会被网关判成协议错误。
+                # 所以 STOP 在这里的意思是"跑完这一批就收工"（想拦单个调用请用
+                # `tools/pre-execute`），NUDGE 的提醒则顺延到下一步。
+                if stop.decision is TurnStopDecision.NUDGE:
+                    self._turn_stop_notes = stop.notes
+
                 await self._run_tools(calls, turn, step)
+
+                if stop.decision is TurnStopDecision.STOP:
+                    return TurnResult(
+                        turn=turn,
+                        reason=TurnEndReason.BLOCKED,
+                        steps=step,
+                        text="".join(parts),
+                        usage=usage,
+                        error={"code": str(ErrorCode.UNKNOWN), "message": stop.reason},
+                    )
 
             # 步数用尽：不是错误，是"被预算挡住"。
             return TurnResult(
