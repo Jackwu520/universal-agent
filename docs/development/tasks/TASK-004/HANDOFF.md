@@ -21,7 +21,7 @@
 |---|---|
 | 分支 | `task/task-004-token-estimate` |
 | 代码 + 测试 + 五份文档 commit | `02e218c` feat(loop): 发请求前按 token 估算提前压缩（DEC-002 口径 A） |
-| 本 HANDOFF 的 commit | `c0cabee` docs(task-004): HANDOFF（SUBMITTED，含验收映射与剩余风险） |
+| 本 HANDOFF 的 commit | `c0cabee`（初版）→ `3cea959`（补 commit 号与 stat）；完整历史见 `git log --oneline -- docs/development/tasks/TASK-004/HANDOFF.md` |
 | 基线 | `main` = `9e2765c`（docs(decision): DEC-002 …） |
 | 合并前必读 | `git diff --stat main...HEAD`（见 §7） |
 
