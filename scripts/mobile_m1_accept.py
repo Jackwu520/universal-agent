@@ -22,12 +22,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from universal_agent.product.config import Settings
-from universal_agent.tools.types import ToolContext
-from universal_agent.worlds.mobile.adb import AdbMobileStore
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.caps import KeyArgs, NoArgs, TapArgs, build_mobile_tools
-from universal_agent.worlds.mobile.model import MobileSnapshot
+from universal_agent.extensions.capabilities.contracts.types import ToolContext
+from universal_agent.extensions.worlds.mobile.providers.adb import AdbMobileStore
+from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
+from universal_agent.extensions.worlds.mobile.resources.model import MobileSnapshot
+from universal_agent.extensions.worlds.mobile.services.caps import (
+    KeyArgs,
+    NoArgs,
+    TapArgs,
+    build_mobile_tools,
+)
+from universal_agent.platform.configuration.config import Settings
 
 
 def _snapshot(outcome: object) -> MobileSnapshot | None:

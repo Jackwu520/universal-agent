@@ -1,6 +1,6 @@
 """刷新架构图里的规模数字。
 
-`docs/ARCHITECTURE.html` 的数据块里有每个包的行数与文件数，这些数字会随代码
+`docs/architecture/ARCHITECTURE.html` 的数据块里有每个子包的行数与文件数，这些数字会随代码
 变化。手工维护必然过期，所以留一个一键刷新：
 
     python scripts/gen_arch.py            # 改写文件
@@ -9,46 +9,68 @@
 **能力描述（caps）不在这里生成**——那是人写的，也是这张图真正有价值的部分。
 脚本只碰数字，不碰文字，避免把"能做什么"改成一堆自动摘要。
 
-只改数据块里的数字，不动 HTML/CSS/JS，也不重新序列化 JSON：格式保持原样，
-diff 里只出现变了的那几个数字。
+数据块是 JSON，所以这里按 JSON 解析再回写，而不是用正则去抠单行字段：
+上一版用正则匹配 `"pkg": "x", "lines": N` 这种**单行**写法，
+数据块改成缩进多行之后，正则静默失配、脚本一眼看上去还在正常工作——
+这是"工具坏了但没人发现"的典型。JSON 解析对排版不敏感。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "universal_agent"
-PAGE = ROOT / "docs" / "ARCHITECTURE.html"
+PAGE = ROOT / "docs" / "architecture" / "ARCHITECTURE.html"
+
+DATA_RE = re.compile(
+    r'(<script type="application/json" id="arch-data">\s*)(\{.*?\})(\s*</script>)',
+    re.DOTALL,
+)
+
+
+def size_of(path: Path) -> tuple[int, int]:
+    files = [f for f in path.rglob("*.py") if "__pycache__" not in f.parts]
+    return sum(len(f.read_text(encoding="utf-8").splitlines()) for f in files), len(files)
 
 
 def package_sizes() -> dict[tuple[str, str], tuple[int, int]]:
-    """{(group, pkg): (行数, 文件数)}"""
+    """{(分区, 子包): (行数, 文件数)}。
+
+    只统计**带代码**的子包——与 `tests/test_arch_diagram.py::real_packages` 同口径。
+    只有 `__init__.py` 的预留位不进图。
+    """
     sizes: dict[tuple[str, str], tuple[int, int]] = {}
-    for group_dir in sorted(SRC.iterdir()):
-        if not group_dir.is_dir() or group_dir.name.startswith("__"):
+    for part in sorted(SRC.iterdir()):
+        if not part.is_dir() or part.name.startswith("__"):
             continue
-        for pkg in sorted(group_dir.iterdir()):
-            if not pkg.is_dir() or not (pkg / "__init__.py").is_file():
+        for sub in sorted(part.iterdir()):
+            if not sub.is_dir() or sub.name.startswith("__"):
                 continue
-            files = [f for f in pkg.rglob("*.py") if "__pycache__" not in f.parts]
-            lines = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in files)
-            sizes[(group_dir.name, pkg.name)] = (lines, len(files))
+            has_code = any(f.name != "__init__.py" for f in sub.rglob("*.py"))
+            if has_code:
+                sizes[(part.name, sub.name)] = size_of(sub)
     return sizes
+
+
+# `extensions/worlds/contracts` 是公共契约的预留位，不是"世界"本身。
+NOT_A_WORLD = {"contracts"}
 
 
 def world_sizes() -> dict[str, int]:
     """{world 名: 行数}"""
-    root = SRC / "app" / "worlds"
+    root = SRC / "extensions" / "worlds"
     out: dict[str, int] = {}
     for pkg in sorted(root.iterdir()):
         if not pkg.is_dir() or not (pkg / "__init__.py").is_file():
             continue
-        files = [f for f in pkg.rglob("*.py") if "__pycache__" not in f.parts]
-        out[pkg.name] = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in files)
+        if pkg.name in NOT_A_WORLD:
+            continue
+        out[pkg.name] = size_of(pkg)[0]
     return out
 
 
@@ -62,53 +84,61 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     text = PAGE.read_text(encoding="utf-8")
-    original = text
+    match = DATA_RE.search(text)
+    if not match:
+        print("找不到 id=arch-data 的 JSON 数据块", file=sys.stderr)
+        return 2
+
+    data = json.loads(match.group(2))
     changes: list[str] = []
+    problems: list[str] = []
 
-    # 包：一行里同时有 pkg / lines / files，按包名精确定位。
-    for (group, pkg), (lines, files) in package_sizes().items():
-        pattern = re.compile(
-            rf'("pkg": "{re.escape(pkg)}", "lines": )(\d+)(, "files": )(\d+)'
-        )
-        match = pattern.search(text)
-        if not match:
-            print(f"数据块里没有 {group}/{pkg}，请先手动补上这个包", file=sys.stderr)
-            continue
-        old_lines, old_files = int(match.group(2)), int(match.group(4))
-        if (old_lines, old_files) != (lines, files):
-            changes.append(f"{group}/{pkg}: {old_lines}/{old_files} → {lines}/{files}")
-            text = pattern.sub(rf"\g<1>{lines}\g<3>{files}", text, count=1)
+    sizes = package_sizes()
+    shown = {(p["group"], p["pkg"]) for p in data["packages"]}
+    for key in sorted(sizes):
+        if key not in shown:
+            problems.append(f"数据块里没有 {key[0]}/{key[1]}，请先手动补上这个包（含 summary 与 caps）")
+    for key in sorted(shown - set(sizes)):
+        problems.append(f"数据块里有不存在的包 {key[0]}/{key[1]}（或它已没有代码）")
 
-    # 世界：同样是一行，按 name 定位。
-    for name, lines in world_sizes().items():
-        pattern = re.compile(
-            rf'("name": "{re.escape(name)}", "tools": \d+, "lines": )(\d+)'
-        )
-        match = pattern.search(text)
-        if not match:
-            print(f"数据块里没有 world {name}，请先手动补上", file=sys.stderr)
+    for p in data["packages"]:
+        key = (p["group"], p["pkg"])
+        if key not in sizes:
             continue
-        old = int(match.group(2))
-        if old != lines:
-            changes.append(f"world/{name}: {old} → {lines}")
-            text = pattern.sub(rf"\g<1>{lines}", text, count=1)
+        lines, files = sizes[key]
+        if (p.get("lines"), p.get("files")) != (lines, files):
+            changes.append(f"{key[0]}/{key[1]}: {p.get('lines')}/{p.get('files')} → {lines}/{files}")
+            p["lines"], p["files"] = lines, files
+
+    w_sizes = world_sizes()
+    documented = {w["name"] for w in data["worlds"]}
+    for name in sorted(set(w_sizes) - documented):
+        problems.append(f"数据块里没有 world {name}，请先手动补上")
+    for name in sorted(documented - set(w_sizes)):
+        problems.append(f"数据块里有不存在的 world {name}")
+
+    for w in data["worlds"]:
+        lines = w_sizes.get(w["name"])
+        if lines is None:
+            continue
+        if w.get("lines") != lines:
+            changes.append(f"world/{w['name']}: {w.get('lines')} → {lines}")
+            w["lines"] = lines
+
+    for line in problems:
+        print(f"[缺] {line}", file=sys.stderr)
 
     if not changes:
         print("架构图的规模数字已经是最新的。")
-        return 0
+        return 1 if problems else 0
 
     for line in changes:
         print(line)
 
     if args.check:
-        print(f"\n共 {len(changes)} 处过期。跑 `python scripts/gen_arch.py` 刷新。")
         return 1
 
-    if text != original:
-        PAGE.write_text(text, encoding="utf-8")
-        print(f"\n已写回 {PAGE.relative_to(ROOT)}（{len(changes)} 处）")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    body = json.dumps(data, ensure_ascii=False, indent=2)
+    PAGE.write_text(text[: match.start(2)] + body + text[match.end(2) :], encoding="utf-8")
+    print(f"已写入 {PAGE.relative_to(ROOT)}")
+    return 1 if problems else 0

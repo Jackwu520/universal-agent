@@ -1,0 +1,9 @@
+# 无头批处理：跑完一个任务就退出，不装任何世界。
+# 用法：python applications/headless/main.py "把 docs/ 下的 markdown 汇总成一份摘要"
+#
+# permission=readonly：没有人在旁边按"允许"，所以默认不允许写。
+# 需要写的时候显式 `UA_PERMISSION=ask` 或给 `--permission` 参数。
+UA_PERMISSION: readonly
+UA_MAX_STEPS: 12
+UA_HOME_WORLD: off
+UA_MOBILE_WORLD: off

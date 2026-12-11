@@ -29,11 +29,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from universal_agent.kernel.events import TypedEventBus  # noqa: E402
-from universal_agent.policy.permission import PermissionMode  # noqa: E402
-from universal_agent.product.config import Settings  # noqa: E402
-from universal_agent.product.runtime import Runtime  # noqa: E402
-from universal_agent.runtime.events import EVENT_TOOL_FINISH, ToolFinished  # noqa: E402
+from universal_agent.agent.kernel.events.bus import TypedEventBus  # noqa: E402
+from universal_agent.agent.runtime.state.events import EVENT_TOOL_FINISH, ToolFinished  # noqa: E402
+from universal_agent.platform.bootstrap.application import Runtime  # noqa: E402
+from universal_agent.platform.configuration.config import Settings  # noqa: E402
+from universal_agent.security.policy.permission import PermissionMode  # noqa: E402
 
 ADB = ROOT / ".iot/android/platform-tools/adb.exe"
 SERIAL = "6HJ4C19925002902"
@@ -135,8 +135,9 @@ async def screencap_async(path: Path) -> None:
         stderr=asyncio.subprocess.DEVNULL,
     )
     stdout, _ = await proc.communicate()
+    # 截图落盘：真机 e2e，一次一张，等它写完比开线程池更简单
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(stdout)
+    path.write_bytes(stdout)  # noqa: ASYNC240
 
 
 def setup(which: str) -> list[str]:
@@ -260,7 +261,7 @@ def render_md(case: str, meta: dict[str, Any], trace: list[dict[str, Any]]) -> s
 async def run(case: str, out: Path) -> int:
     spec = CASES[case]
     serial = spec.get("serial", SERIAL)
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)  # noqa: ASYNC240
 
     setup_cmds = setup(spec["setup"])
     shot_before = out / "shot_before.png"
@@ -331,9 +332,11 @@ async def run(case: str, out: Path) -> int:
         "foreground_before": fg_before,
         "foreground_after": fg_after,
         "screenshots": (
-            [str(shot_before.relative_to(ROOT))]
-            + swipe_shots
-            + [str(shot_after.relative_to(ROOT))]
+            [
+                str(shot_before.relative_to(ROOT)),
+                *swipe_shots,
+                str(shot_after.relative_to(ROOT)),
+            ]
         ) if real_device else [],
         "session_id": str(log.session_id),
     }

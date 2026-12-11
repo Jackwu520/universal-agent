@@ -1,0 +1,178 @@
+"""本地执行环境：工作区越界防护、可取消的子进程、有上限的输出。
+
+三个必须做对的地方：
+
+1. **路径监狱。** 所有路径先 `resolve()` 再判 `is_relative_to(root)`。只做字符串前缀判断会被
+   `../` 和符号链接绕过——这是最经典的沙箱逃逸。
+2. **子进程树。** 只 kill 直接子进程，`sh -c "npm test"` 的孙进程会变成孤儿继续跑，
+   于是"取消"看起来生效了但机器仍在满载。必须按进程组杀（实现在 `process.py`）。
+3. **输出上限。** 一个 `cat` 大文件就能把整个上下文窗口吃掉。截断时明确写出被截掉多少字节，
+   而不是静默切掉——模型需要知道它看到的是不完整的。
+
+`run()` 是"启动 + 等到结束"，`start()` 是"只启动，把等待权交给调用方"。后者存在的理由见
+`handles.py`：有些命令注定跑不完一个 `timeout_s`，杀掉重跑永远不会更快。
+两条路径共用同一份 `process` / `output` 实现，所以口径不会漂移。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
+from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.platform.infrastructure.execution.base import ExecResult
+from universal_agent.platform.infrastructure.execution.handles import ExecHandle
+from universal_agent.platform.infrastructure.execution.output import truncate_middle
+from universal_agent.platform.infrastructure.execution.process import spawn
+
+
+class ExecError(AgentError):
+    code = ErrorCode.EXEC_FAILED
+
+
+class Workspace:
+    """一个根目录 + 越界检查。所有文件类工具都必须经过它，不允许自己拼 path。"""
+
+    def __init__(self, root: str | Path) -> None:
+        self._root = Path(root).expanduser().resolve()
+        if not self._root.exists():
+            raise ExecError(f"workspace root does not exist: {self._root}")
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def switch(self, root: str | Path) -> Path:
+        """换根，返回换之前的值（失败时调用方据此回滚）。
+
+        原地改而不是造新实例：`LocalExecution` 与全部文件工具都持有同一个 Workspace，
+        重造一个会让工具继续指向旧目录——表面上"切换成功"，实际文件还写在老地方。
+        校验放在调用方（Runtime）：这里只负责改，因为"允许切到哪些目录"是产品策略，
+        不是路径监狱的职责。
+        """
+        old = self._root
+        candidate = Path(root).expanduser().resolve()
+        if not candidate.is_dir():
+            raise ExecError(f"workspace root is not a directory: {candidate}")
+        self._root = candidate
+        return old
+
+    def resolve(self, path: str) -> Path:
+        raw = Path(path).expanduser()
+        candidate = raw if raw.is_absolute() else self._root / raw
+        # strict=False：允许写一个尚不存在的文件；越界判断只依赖规范化后的路径。
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self._root):
+            raise ExecError(
+                f"path escapes workspace: {path}",
+                code=ErrorCode.EXEC_PATH_ESCAPE,
+                details={"root": str(self._root), "requested": path},
+            )
+        return resolved
+
+    def display(self, path: Path) -> str:
+        """统一用 `/` 分隔。
+
+        Windows 的 `\\` 会原样进模型上下文，模型再拼回路径时就多一次转义；
+        跨平台一致比"符合本地习惯"重要。
+        """
+        try:
+            return path.relative_to(self._root).as_posix() or "."
+        except ValueError:  # pragma: no cover - resolve() 已保证在根内
+            return path.as_posix()
+
+
+class LocalExecution:
+    def __init__(self, workspace: Workspace, *, max_output_chars: int = 30_000) -> None:
+        self._workspace = workspace
+        self._max_output = max_output_chars
+
+    @property
+    def workspace(self) -> Workspace:
+        return self._workspace
+
+    @property
+    def max_output_chars(self) -> int:
+        return self._max_output
+
+    # —— 文件 ——
+
+    async def read_text(self, path: str, *, limit: int = 200_000) -> tuple[str, bool]:
+        target = self._workspace.resolve(path)
+        if not target.exists():
+            raise ExecError(f"file not found: {path}", details={"path": path})
+        if target.is_dir():
+            raise ExecError(f"is a directory: {path}", details={"path": path})
+        raw = await asyncio.to_thread(target.read_bytes)
+        text = raw.decode("utf-8", errors="replace")
+        text, truncated = truncate_middle(text, limit)
+        return text, truncated or len(raw) > len(text.encode("utf-8", errors="replace"))
+
+    async def write_text(self, path: str, text: str) -> int:
+        target = self._workspace.resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = text.encode("utf-8")
+        await asyncio.to_thread(target.write_bytes, data)
+        return len(data)
+
+    async def list_dir(self, path: str) -> list[str]:
+        target = self._workspace.resolve(path or ".")
+        if not target.is_dir():
+            raise ExecError(f"not a directory: {path}", details={"path": path})
+        entries = await asyncio.to_thread(lambda: sorted(target.iterdir(), key=lambda p: p.name))
+        out: list[str] = []
+        for entry in entries:
+            suffix = "/" if entry.is_dir() else ""
+            out.append(f"{self._workspace.display(entry)}{suffix}")
+        return out
+
+    async def glob(self, pattern: str, *, limit: int = 500) -> list[str]:
+        # 用工作区做基准而不是进程 cwd：Agent 看到的路径必须与它读到的目录一致。
+        matches = await asyncio.to_thread(lambda: sorted(self._workspace.root.glob(pattern)))
+        return [self._workspace.display(p) for p in matches[:limit]]
+
+    # —— 进程 ——
+
+    async def start(self, command: str, *, cwd: str | None = None) -> ExecHandle:
+        """起一条命令，立刻返回句柄。
+
+        注意 `cwd` 仍然受工作区监狱约束——但**命令字符串不受**：想扫 C 盘就在命令里写绝对路径
+        （`dir C:\\ /s`），不需要把 `cwd` 设到 `C:\\`。这是刻意的：cwd 是 Agent 的"落点"，
+        越界会让 `read_file` 这类相对路径工具失去意义；而绝对路径出现在命令行里，是模型
+        明确表达的目标，审批时人看到的就是它。
+        """
+        workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
+        proc = await spawn(command, workdir)
+        return ExecHandle(
+            command,
+            self._workspace.display(workdir),
+            proc,
+            max_output_chars=self._max_output,
+        )
+
+    async def run(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout_s: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> ExecResult:
+        """启动并等到结束；超时就把进程树杀掉并如实报告 `timed_out`。
+
+        需要"超时不杀"的调用方用 `start()` 自己决定——那是 `shell` 工具的路径。
+        """
+        handle = await self.start(command, cwd=cwd)
+        try:
+            finished = await handle.wait(timeout_s=timeout_s, cancel=cancel)
+        except BaseException:  # 取消或异常：收尸后原样抛出，不留孤儿进程
+            await handle.close()
+            raise
+        # 结束时也走 close()：读协程要收干净，否则每次调用漏三个 Task。
+        # 输出缓冲不清空，所以 `result()` 仍然拿得到全量。
+        await handle.close()
+        return handle.result(timed_out=not finished)
+
+
+__all__ = ["ExecError", "LocalExecution", "Workspace", "truncate_middle"]

@@ -1,0 +1,8 @@
+# 个人助理：交互式对话，家居用内存假设备，手机不装。
+# 用法：python applications/personal/main.py
+#
+# 只写"和默认值不一样"的项。优先级：已导出的环境变量 > .env > 本文件 > 代码默认值。
+UA_PERMISSION: ask
+UA_MAX_STEPS: 24
+UA_HOME_WORLD: mock
+UA_MOBILE_WORLD: off

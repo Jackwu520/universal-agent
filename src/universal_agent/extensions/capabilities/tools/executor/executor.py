@@ -1,0 +1,551 @@
+"""工具执行器：参数校验 → 拦截链 → 权限判定 → 执行 → 拦截链 → 归一化结果。
+
+这里是**唯一**判定权限的地方。工具实现里不允许出现 `if dangerous: ask_user()`——
+那样每加一个工具就要重新想一遍安全策略，漏想的一次就是事故。
+
+两个 stage（`tools/pre-execute` / `tools/post-execute`）的**位置**是契约的一部分：
+`pre-execute` 在权限之前（判定的必须是改写后的参数），`post-execute` 在落盘之前
+（要能屏蔽与替换）。理由写在 `tools/stages.py`。
+
+五条执行期铁律：
+
+1. 模型给出非法 JSON / 缺字段 → 回 `INVALID_ARGUMENTS`，让模型自己改，而不是让 step 崩掉。
+2. 没有 approver 时的 ASK → **按拒绝处理**（fail-closed）。无人应答不等于默许。
+3. 工具抛的任何异常都要变成带错误码的结果。Agent Loop 不该因为一个工具写崩就死。
+4. `Cancelled` 必须原样穿出去——它是 `BaseException`，被这里吞掉就等于用户按停止没反应。
+5. `post-execute` 钩子崩了不把调用判成失败：副作用已经发生，报 error 会诱导模型重试
+   一个已经生效的动作。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
+from typing import Any
+
+from pydantic import ValidationError
+
+from universal_agent.agent.intelligence.contracts.types import JsonValue, StrictModel, ToolCallBlock
+from universal_agent.agent.kernel.events.bus import TypedEventBus
+from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
+from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
+from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.extensions.capabilities.contracts.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolError,
+    ToolOutcome,
+)
+from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
+from universal_agent.extensions.capabilities.tools.executor.stages import (
+    EVENT_TOOL_POST_EXECUTE,
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+    ToolResultStage,
+)
+from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.security.policy.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    Approver,
+    Decision,
+    DecisionKind,
+    Policy,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class ToolRun(StrictModel):
+    tool_call_id: str
+    name: str
+    outcome: ToolOutcome
+    decision: Decision
+    duration_ms: int
+    # **只有被 `tools/pre-execute` 改写过时才有值**：原始参数已经在 `tool/call` 事件里，
+    # 无条件再记一份会让日志里出现两份互相矛盾的参数，而读日志的人无从判断哪份作数。
+    arguments: dict[str, JsonValue] | None = None
+
+
+def _failed(code: ErrorCode, message: str) -> ToolOutcome:
+    return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
+
+
+class _StageFailure(Exception):
+    """拦截链拒绝了这次调用。携带的是"最终该返回什么"，不是异常本身。"""
+
+    def __init__(self, outcome: ToolOutcome, decision: Decision) -> None:
+        super().__init__(outcome.content)
+        self.outcome = outcome
+        self.decision = decision
+
+
+class ToolExecutor:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        policy: Policy,
+        *,
+        approver: Approver | None = None,
+        approval_timeout_s: float = 300.0,
+        clock: Clock | None = None,
+        on_ask: Callable[[ApprovalRequest], Awaitable[None]] | None = None,
+        on_decided: Callable[[ApprovalRequest, ApprovalOutcome], Awaitable[None]] | None = None,
+        spill: SpillStore | None = None,
+        remember_approvals: bool = True,
+        bus: TypedEventBus | None = None,
+    ) -> None:
+        self._registry = registry
+        self._policy = policy
+        # 没有总线时用一个空总线，而不是到处写 `if self._bus is None`：空总线的
+        # waterfall 原样返回载荷，成本是一次列表遍历，换来调用点没有分支。
+        self._bus = bus or TypedEventBus()
+        self._approver = approver
+        self._approval_timeout = approval_timeout_s
+        self._clock = clock or SystemClock()
+        self._on_ask = on_ask
+        self._on_decided = on_decided
+        self._spill = spill
+        # "本 turn 内已批准"的记忆。键是工具名而不是 (world, capability)：
+        # 工具名在注册表里已经唯一，这个阶段还没有世界维度的歧义。
+        self._remember = remember_approvals
+        self._turn = -1
+        self._approved: set[str] = set()
+
+    @property
+    def registry(self) -> ToolRegistry:
+        return self._registry
+
+    @property
+    def policy(self) -> Policy:
+        return self._policy
+
+    def begin_turn(self, turn: int) -> None:
+        """新一轮开始：清空上一轮的授权记忆。
+
+        授权记忆的边界必须是 turn，不能是会话：跨 turn 复用等于"昨天允许过开灯，
+        今天开机就能开"，而用户对昨天那次授权的记忆是"那一次"。
+        """
+        self._turn = turn
+        self._approved.clear()
+
+    # —— 单次执行 ——
+
+    async def run(self, call: ToolCallBlock, ctx: ToolContext) -> ToolRun:
+        started = self._clock.monotonic()
+        definition = self._registry.get(call.name)
+        if definition is None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_NOT_FOUND, f"no tool named {call.name!r}"),
+                Decision(kind=DecisionKind.DENY, reason="unknown tool"),
+                started,
+            )
+
+        if call.arguments_error:
+            return self._finish(
+                call,
+                _failed(
+                    ErrorCode.TOOL_INVALID_ARGUMENTS,
+                    f"arguments are not valid JSON: {call.arguments_error}",
+                ),
+                Decision(kind=DecisionKind.DENY, reason="invalid arguments"),
+                started,
+            )
+
+        try:
+            args = definition.args_model.model_validate(call.arguments)
+        except ValidationError as exc:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_INVALID_ARGUMENTS, _format_validation(exc)),
+                Decision(kind=DecisionKind.DENY, reason="invalid arguments"),
+                started,
+            )
+
+        try:
+            arguments, args = await self._pre_execute(call, definition, ctx, args)
+        except _StageFailure as failure:
+            return self._finish(call, failure.outcome, failure.decision, started)
+
+        # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
+        decision = self._policy.check(definition.name, arguments, definition.danger)
+        if decision.kind is DecisionKind.DENY:
+            return self._finish(
+                call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
+            )
+        if decision.kind is DecisionKind.ASK:
+            reusable = self._remember and decision.remember and not definition.always_confirm
+            if reusable and definition.name in self._approved:
+                decision = Decision(
+                    kind=DecisionKind.ALLOW,
+                    reason=f"{definition.name} was approved earlier in this turn",
+                    rule=decision.rule,
+                )
+            else:
+                # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
+                approval = await self._ask(call, definition, ctx, decision, arguments)
+                if approval is not None:
+                    return self._finish(call, approval[0], approval[1], started)
+                if reusable:
+                    self._approved.add(definition.name)
+
+        outcome = await self._execute(definition, args, ctx)
+        outcome = self._validate_output(definition, outcome)
+        outcome = await self._post_execute(call, definition, ctx, outcome)
+        outcome = await self._maybe_spill(outcome, definition, call, ctx)
+        rewritten = None if arguments == call.arguments else arguments
+        return self._finish(call, outcome, decision, started, arguments=rewritten)
+
+    # —— 拦截链 ——
+
+    async def _pre_execute(
+        self,
+        call: ToolCallBlock,
+        definition: ToolDefinition,
+        ctx: ToolContext,
+        parsed: Any,
+    ) -> tuple[dict[str, JsonValue], Any]:
+        """跑一次 `tools/pre-execute`，返回 (作数的参数, 解析后的参数对象)。
+
+        改写后必须**重新校验**：钩子也是代码，也会写错字段名。让它写错的参数直达
+        工具实现，等于把"扩展点写错了"变成"工具行为不可解释"。
+        """
+        stage = ToolCallStage(
+            call=call, definition=definition, ctx=ctx, arguments=dict(call.arguments)
+        )
+        try:
+            staged = await self._bus.waterfall(EVENT_TOOL_PRE_EXECUTE, stage)
+        except (Cancelled, KeyboardInterrupt, SystemExit):
+            # 取消是 BaseException，不许被这里的兜底当成"钩子拒绝了"。
+            raise
+        except ToolError as exc:
+            raise _StageFailure(
+                _failed(exc.code, exc.message),
+                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+            ) from exc
+        except AgentError as exc:
+            raise _StageFailure(
+                _failed(exc.code, exc.message),
+                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+            ) from exc
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            _LOGGER.warning("%s hook failed for %s: %s", EVENT_TOOL_PRE_EXECUTE, call.name, reason)
+            raise _StageFailure(
+                _failed(ErrorCode.TOOL_FAILED, f"{EVENT_TOOL_PRE_EXECUTE} hook failed: {reason}"),
+                Decision(kind=DecisionKind.DENY, reason=reason),
+            ) from exc
+
+        if not isinstance(staged, ToolCallStage):
+            # 返回值类型错了就是钩子写坏了：不猜它的意图，直接让这次调用失败。
+            kind = type(staged).__name__
+            _LOGGER.warning("%s returned %s for %s", EVENT_TOOL_PRE_EXECUTE, kind, call.name)
+            raise _StageFailure(
+                _failed(
+                    ErrorCode.TOOL_FAILED,
+                    f"{EVENT_TOOL_PRE_EXECUTE} must return ToolCallStage or None, got {kind}",
+                ),
+                Decision(kind=DecisionKind.DENY, reason="pre-execute hook returned wrong type"),
+            )
+
+        if staged.arguments == call.arguments:
+            return staged.arguments, parsed
+        try:
+            rewritten = definition.args_model.model_validate(staged.arguments)
+        except ValidationError as exc:
+            raise _StageFailure(
+                _failed(
+                    ErrorCode.TOOL_INVALID_ARGUMENTS,
+                    f"arguments rewritten by {EVENT_TOOL_PRE_EXECUTE} are invalid: "
+                    + _format_validation(exc),
+                ),
+                Decision(kind=DecisionKind.DENY, reason="invalid arguments after rewrite"),
+            ) from exc
+        return staged.arguments, rewritten
+
+    async def _post_execute(
+        self,
+        call: ToolCallBlock,
+        definition: ToolDefinition,
+        ctx: ToolContext,
+        outcome: ToolOutcome,
+    ) -> ToolOutcome:
+        """跑一次 `tools/post-execute`，允许替换/屏蔽结果。
+
+        钩子自己崩了**不把调用判成失败**：副作用已经发生，报成 error 会诱导模型
+        重试一个已经生效的动作（开灯、转账、写文件）。宁愿按原样返回，也要让
+        "已经做了"这件事保持可信。
+        """
+        stage = ToolResultStage(call=call, definition=definition, ctx=ctx, outcome=outcome)
+        try:
+            staged = await self._bus.waterfall(EVENT_TOOL_POST_EXECUTE, stage)
+        except (Cancelled, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            _LOGGER.warning(
+                "%s hook failed for %s: %s: %s",
+                EVENT_TOOL_POST_EXECUTE,
+                call.name,
+                type(exc).__name__,
+                exc,
+            )
+            return outcome
+        if not isinstance(staged, ToolResultStage):
+            _LOGGER.warning(
+                "%s returned %s for %s, ignored",
+                EVENT_TOOL_POST_EXECUTE,
+                type(staged).__name__,
+                call.name,
+            )
+            return outcome
+        return staged.outcome
+
+    # —— 批量执行 ——
+
+    async def run_batch(self, calls: Sequence[ToolCallBlock], ctx: ToolContext) -> list[ToolRun]:
+        """同批次工具：只有**全部** `concurrency_safe` 且**全部**自动放行才并行。
+
+        P-005 的 fail-closed：并行化猜错的代价是数据竞争，而数据竞争在日志里看起来像
+        "模型自己改错了文件"，几乎无法归因。慢一点是可接受代价。
+        """
+        if len(calls) > 1 and all(self._parallelizable(call) for call in calls):
+            return list(await asyncio.gather(*(self.run(call, ctx) for call in calls)))
+        results: list[ToolRun] = []
+        for call in calls:
+            results.append(await self.run(call, ctx))
+        return results
+
+    def _parallelizable(self, call: ToolCallBlock) -> bool:
+        definition = self._registry.get(call.name)
+        if definition is None or not definition.concurrency_safe or call.arguments_error:
+            return False
+        try:
+            definition.args_model.model_validate(call.arguments)
+        except ValidationError:
+            return False
+        decision = self._policy.check(definition.name, call.arguments, definition.danger)
+        return decision.kind is DecisionKind.ALLOW
+
+    # —— 内部 ——
+
+    async def _ask(
+        self,
+        call: ToolCallBlock,
+        definition: ToolDefinition,
+        ctx: ToolContext,
+        decision: Decision,
+        arguments: dict[str, JsonValue],
+    ) -> tuple[ToolOutcome, Decision] | None:
+        """返回 None 表示已批准，返回 (outcome, decision) 表示被拒/超时。
+
+        `arguments` 单独传，是因为它可能已经被 `tools/pre-execute` 改写：
+        让人批准一个和真正执行的不一样的参数，等于审批流是个摆设。
+        """
+        if self._approver is None:
+            return (
+                _failed(
+                    ErrorCode.TOOL_DENIED,
+                    f"{definition.name} requires approval but no approver is configured",
+                ),
+                Decision(kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule),
+            )
+        request = ApprovalRequest(
+            session_id=ctx.session_id,
+            tool_call_id=call.id,
+            tool=definition.name,
+            arguments=arguments,
+            danger=definition.danger,
+            reason=decision.reason,
+        )
+        if self._on_ask is not None:
+            await self._on_ask(request)
+        try:
+            if self._approval_timeout <= 0:
+                result = await self._approver.approve(request)
+            else:
+                result = await asyncio.wait_for(
+                    self._approver.approve(request), timeout=self._approval_timeout
+                )
+        except TimeoutError:
+            timeout_note = f"timed out after {self._approval_timeout}s"
+            await self._notify_decided(request, ApprovalOutcome(approved=False, note=timeout_note))
+            return (
+                _failed(
+                    ErrorCode.TOOL_DENIED,
+                    f"approval for {definition.name} {timeout_note}",
+                ),
+                Decision(kind=DecisionKind.DENY, reason="approval timed out", rule=decision.rule),
+            )
+        except Cancelled:
+            raise
+        except Exception as exc:
+            await self._notify_decided(
+                request, ApprovalOutcome(approved=False, note=f"approver failed: {exc}")
+            )
+            return (
+                _failed(ErrorCode.TOOL_DENIED, f"approver failed: {type(exc).__name__}: {exc}"),
+                Decision(kind=DecisionKind.DENY, reason="approver failed", rule=decision.rule),
+            )
+        await self._notify_decided(request, result)
+        if result.approved:
+            return None
+        return (
+            _failed(
+                ErrorCode.TOOL_DENIED,
+                f"user denied {definition.name}" + (f": {result.note}" if result.note else ""),
+            ),
+            Decision(
+                kind=DecisionKind.DENY,
+                reason=result.note or "denied by approver",
+                rule=decision.rule,
+            ),
+        )
+
+    async def _maybe_spill(
+        self,
+        outcome: ToolOutcome,
+        definition: ToolDefinition,
+        call: ToolCallBlock,
+        ctx: ToolContext,
+    ) -> ToolOutcome:
+        """超长结果落盘，回给模型的是"预览 + 去哪儿拿"。
+
+        放在 executor 而不是各个工具里：这是**所有工具共有的呈现策略**。
+        让每个工具自己判断"我要不要落盘"，等于让二十个实现各自决定一次阈值，
+        而漏掉的那一个恰好是输出最长的那个（`grep` 全仓）。
+        """
+        store = self._spill
+        if (
+            store is None
+            or not definition.spillable
+            or outcome.is_error
+            or not store.should_spill(outcome.content)
+        ):
+            return outcome
+        ref = await store.write(
+            outcome.content,
+            session_id=ctx.session_id,
+            call_id=call.id,
+            tool=call.name,
+        )
+        if ref is None:
+            # 落盘失败：保留原文。模型宁可看到被上下文截断的内容，也不能什么都拿不到。
+            return outcome
+        preview = store.preview(outcome.content)
+        value = outcome.value if isinstance(outcome.value, dict) else {}
+        # `$spill` 用 `$` 前缀：工具自己的字段不会这么命名，协议字段与业务字段不会撞。
+        merged: dict[str, JsonValue] = {
+            **value,
+            "$spill": {"path": ref.path, "chars": ref.chars, "bytes": ref.bytes},
+        }
+        return outcome.model_copy(
+            update={"content": store.render(ref, preview), "value": merged}
+        )
+
+    def _validate_output(self, definition: ToolDefinition, outcome: ToolOutcome) -> ToolOutcome:
+        """按 `output_model` 校验结果的结构化载荷。
+
+        校验失败**不把工具判成失败**：输出契约是给 UI 与后续步骤看的呈现约定，
+        不是工具正确性的判据。把"字段名写错"升级成"操作失败"，会诱导模型
+        重试一个其实已经生效的副作用——这在物理世界（开灯、开门）尤其糟。
+        """
+        model = definition.output_model
+        if model is None or outcome.is_error or outcome.value is None:
+            return outcome
+        try:
+            parsed = model.model_validate(outcome.value)
+        except ValidationError as exc:
+            _LOGGER.warning(
+                "tool %s output does not match %s: %s", definition.name, model.__name__, exc
+            )
+            return outcome
+        return outcome.model_copy(update={"value": parsed.model_dump(mode="json")})
+
+    async def _notify_decided(
+        self, request: ApprovalRequest, outcome: ApprovalOutcome
+    ) -> None:
+        if self._on_decided is not None:
+            await self._on_decided(request, outcome)
+
+    async def _execute(
+        self, definition: ToolDefinition, args: Any, ctx: ToolContext
+    ) -> ToolOutcome:
+        try:
+            return await self._guard(definition.handler(ctx, args), definition, ctx.cancel)
+        except Cancelled:
+            raise
+        except ToolError as exc:
+            return _failed(exc.code, exc.message)
+        except AgentError as exc:
+            return _failed(exc.code, exc.message)
+        except TimeoutError:
+            return _failed(
+                ErrorCode.TOOL_TIMEOUT,
+                f"{definition.name} exceeded {definition.timeout_s}s",
+            )
+        except Exception as exc:
+            return _failed(
+                ErrorCode.TOOL_FAILED, f"{type(exc).__name__}: {exc}"
+            )
+
+    async def _guard(self, awaitable: Any, definition: ToolDefinition, cancel: CancelToken | None) -> ToolOutcome:
+        """执行 + 超时 + 取消。三条通道谁是第一个到的，就按谁处理。"""
+        task: asyncio.Future[ToolOutcome] = asyncio.ensure_future(awaitable)
+        if cancel is None:
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), timeout=definition.timeout_s)
+            finally:
+                if not task.done():
+                    task.cancel()
+        waiter: asyncio.Future[Any] = asyncio.ensure_future(cancel.wait())
+        waiters: set[asyncio.Future[Any]] = {task, waiter}
+        try:
+            done, _ = await asyncio.wait(
+                waiters, timeout=definition.timeout_s, return_when=asyncio.FIRST_COMPLETED
+            )
+            if waiter in done:
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+                raise Cancelled(cancel)
+            if not done:
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+                raise TimeoutError
+            return task.result()
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+            if not task.done():  # pragma: no cover - 兜底
+                task.cancel()
+
+    def _finish(
+        self,
+        call: ToolCallBlock,
+        outcome: ToolOutcome,
+        decision: Decision,
+        started: float,
+        *,
+        arguments: dict[str, JsonValue] | None = None,
+    ) -> ToolRun:
+        return ToolRun(
+            tool_call_id=call.id,
+            name=call.name,
+            outcome=outcome,
+            decision=decision,
+            duration_ms=int((self._clock.monotonic() - started) * 1000),
+            arguments=arguments,
+        )
+
+
+def _format_validation(exc: ValidationError) -> str:
+    parts: list[str] = []
+    for error in exc.errors()[:5]:
+        location = ".".join(str(p) for p in error["loc"]) or "(root)"
+        parts.append(f"{location}: {error['msg']}")
+    return "; ".join(parts)
+

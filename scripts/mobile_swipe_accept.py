@@ -27,18 +27,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from universal_agent.product.config import Settings
-from universal_agent.tools.types import ToolContext
-from universal_agent.worlds.mobile.adb import AdbMobileStore
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.caps import (
+from universal_agent.extensions.capabilities.contracts.types import ToolContext
+from universal_agent.extensions.worlds.mobile.providers.adb import AdbMobileStore
+from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
+from universal_agent.extensions.worlds.mobile.resources.model import MobileSnapshot
+from universal_agent.extensions.worlds.mobile.services.caps import (
     KeyArgs,
     NoArgs,
     SwipeArgs,
     TapArgs,
     build_mobile_tools,
 )
-from universal_agent.worlds.mobile.model import MobileSnapshot
+from universal_agent.platform.configuration.config import Settings
 
 GALLERY_HINTS = ("图库", "相册", "照片", "Gallery", "Photos", "gallery")
 
@@ -332,7 +332,8 @@ async def main() -> int:
 
     out = Path(".ua/mobile-swipe-accept.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
+    # 收尾写一个小 JSON：真机验收脚本，跑完就退出，不值得为它开线程池
+    out.write_text(  # noqa: ASYNC240
         json.dumps([item.__dict__ for item in RESULTS], ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

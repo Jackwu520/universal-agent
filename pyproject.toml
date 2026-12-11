@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 api = ["fastapi>=0.115", "uvicorn>=0.30"]
-# 桌面端窗口。只有 `python -m universal_agent.app.product.desktop` 需要它；
+# 桌面端窗口。只有 `python -m universal_agent.interfaces.desktop.desktop` 需要它；
 # 它拉进来的是 pythonnet（Windows 上驱动 WebView2 的那层），不是浏览器内核。
 desktop = ["pywebview>=5"]
 # 截图压缩。只有"把画面给模型看"（mobile_observe(attach_image=true) /
@@ -44,7 +44,7 @@ dev = [
 ]
 
 [project.scripts]
-ua = "universal_agent.app.product.cli:main"
+ua = "universal_agent.interfaces.cli.cli:main"
 
 [project.entry-points."universal_agent.plugins"]
 # 插件通过 entry-point 静态装配；热插拔刻意不做，见 ARCHITECTURE.md §9.4
@@ -69,7 +69,7 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
+src = ["src", "tests", "applications"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]

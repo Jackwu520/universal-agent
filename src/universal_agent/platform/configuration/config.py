@@ -1,0 +1,472 @@
+"""配置。
+
+三条规则：
+
+1. **没有硬编码的密钥或模型名。** 全部来自环境变量 / `.env` / 配置文件；
+   缺失时**启动失败**而不是回落到某个"能跑就行"的默认值——连错网关比启动失败更难查。
+2. **路径全部相对工作区解析。** 用户 `cd` 到别处启动时，session 与记忆仍然落在项目里，
+   而不是散落在进程 cwd 下。
+3. **配置是数据，不是全局单例。** `Settings` 可被测试构造，不需要改环境变量。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+
+from pydantic import Field
+
+from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.security.policy.permission import PermissionMode
+
+DEFAULT_DATA_DIR = ".ua"
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    """极简 `.env` 解析：`KEY=VALUE`、`#` 注释、忽略引号。
+
+    不引入 python-dotenv：只需要"把几行 KEY=VALUE 读进 dict"，
+    多一个依赖就多一份"它到底覆盖了哪些变量"的不确定性。
+    """
+    if not path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+_ENV_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
+    """就地更新 `.env`，**保留注释与未涉及的键**。
+
+    不能整份重写：用户的 `.env` 里注释本身就是记录（"2026-12-05 改为本机 qwen"），
+    抹掉等于悄悄删除他的决策记录。重复键只保留最后一个有效值的位置，其余删掉。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    remaining = dict(updates)
+    seen: set[str] = set()
+    lines: list[str] = []
+    for line in original:
+        match = _ENV_LINE.match(line)
+        if match and match.group(1) in remaining:
+            key = match.group(1)
+            if key not in seen:
+                lines.append(f"{key}={remaining[key]}")
+                seen.add(key)
+            continue
+        lines.append(line)
+    for key, value in remaining.items():
+        if key not in seen:
+            lines.append(f"{key}={value}")
+
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+class Settings(StrictModel):
+    workspace: Path
+    # 允许在 UI 里切换的工作区白名单。**当前 workspace 总是隐含在名单里**，即使这里为空。
+    # 不开放任意路径：工作区同时是文件工具的越界边界，让 UI 随手填一个路径等于把沙箱
+    # 的钥匙交给前端。想加新工作区就在这里（或 UA_WORKSPACES）显式声明。
+    workspaces: tuple[Path, ...] = ()
+    # 实际生效的 .env 路径。Settings.load() 从 workspace/.env 读；桌面版会覆盖成
+    # app_home()/.env（机器级配置）。前端要改配置时必须写回**同一份**，否则用户会
+    # 改完发现"没生效"——那是配置系统最难查的一类 bug。
+    env_file: Path | None = None
+    data_dir: Path
+    skills_dir: Path
+    memory_file: Path
+    connectors_file: Path | None = None
+    # MCP server 的声明文件（JSON）。**文件不存在不是错误**：MCP 是可选配件，
+    # 没配就一个进程都不起。配了但起不来才是错误（见 `McpServerSpec.required`）。
+    mcp_servers_file: Path | None = None
+    # 前端构建产物目录。None = 未构建（API 照常可用，只是没有页面）。
+    ui_dir: Path | None = None
+    permission: PermissionMode = PermissionMode.ASK
+    max_steps: int = 24
+    # 实际发给模型的上下文预算，单位是**字符**（`estimate_chars` 按 `len(text)` 累加）。
+    # 支持 `300k` 这类档位写法。
+    max_prompt_chars: int = 160_000
+    # 模型真实窗口（token）。0 = 未声明，此时不做夹取——也就没人挡着你把预算填到
+    # 模型装不下。填了它，`max_prompt_chars` 会被夹到不超过这个数。
+    context_window: int = 0
+    # 压缩触发线与压缩后保留量，按预算比例算。默认 0.6/0.35 意味着两次压缩之间
+    # 只有 25% 预算的净增长空间：档位调大时这两个值若不跟着走，压缩还会一样频繁。
+    compact_at: float = 0.6
+    compact_keep: float = 0.35
+    approval_timeout_s: float = 300.0
+    # 家居世界的实现。一个枚举而不是两个布尔值：
+    # `mock_world=False` 与 `home_mqtt=True` 同时存在时，谁也不说清哪个优先。
+    home_world: str = "mock"
+    mqtt_host: str = "127.0.0.1"
+    mqtt_port: int = 1883
+    home_topic_prefix: str = "home"
+    # 单条 MQTT 命令的等待窗口（发出 → 设备回报状态）。
+    mqtt_timeout_s: float = 3.0
+    # Home Assistant（`home_world="ha"`）。token 放 .env，不进代码。
+    ha_url: str = "http://127.0.0.1:8123"
+    ha_token: str = ""
+    # 单条 HA 命令的等待窗口（发服务调用 → 状态达到期望）。
+    ha_timeout_s: float = 2.5
+    # 手机世界。`off`=不装配；`adb`=真机；`fake`=内存假手机（只用于离线验证）。
+    # 默认 off 而不是 fake：假手机若被误当成真机，模型会笃定地描述一个不存在的屏幕。
+    mobile_world: str = "off"
+    # 目标设备的 adb serial（USB 形如 R5CT30XXXXX，无线形如 192.168.1.23:5555）。
+    # **必填且不做自动选择**：多台设备时自动挑一台，正是操作打错手机的原因。
+    mobile_serial: str = ""
+    # adb 可执行文件路径。不硬编码：Platform-Tools 装在哪由用户决定，
+    # 二进制也不该进仓库（几十 MB 且平台相关）。
+    mobile_adb_path: str = "adb"
+    # 单条 adb 命令的超时（dump 与截屏会在此基础上放宽到至少 20s）。
+    mobile_adb_timeout_s: float = 10.0
+    # 视觉定位器（T3）。三项**齐备**才装配 `mobile_locate`；缺任何一项就不注册这个工具，
+    # 而不是注册一个必然失败的工具——模型看不到它，就不会声称自己"能看图找按钮"。
+    mobile_vision_base_url: str = ""
+    mobile_vision_api_key: str = ""
+    mobile_vision_model: str = ""
+    # 发给视觉端点的 `reasoning_effort`。默认空 = 不发这个字段：云端网关会 400 拒绝
+    # 不认识的字段。Ollama 的 /v1 认 `none`（实测 qwen3.5:9b 不关思考会把 512 token
+    # 全花在思维链上、正文为空），本地跑就设成 none。
+    mobile_vision_reasoning_effort: str = ""
+    # 单次定位允许的输出 token。定位只要一行 JSON，默认给得宽一点以免截断。
+    # **这是输出上限，不是上下文窗口**：调大它不会让模型"看得更多"，只会放宽它一次能写多长。
+    # 真机上"回复被截断"的根因是思维链吃满额度（reasoning_effort 没关），不是这里给少了。
+    mobile_vision_max_tokens: int = 512
+    # 枚举单独的输出额度。枚举一屏要回十几个元素，输出量是定位的十几倍：两者共用 512 时
+    # 回复会断在 JSON 中间，`json.loads` 整体失败、兜底静默失效。
+    mobile_vision_enumerate_max_tokens: int = 1536
+    # 网关强制要求的会话黏性头名（opencode 缺了直接 400 MissingSessionID）。
+    # 空 = 不发这个头；本地 Ollama 不需要。
+    mobile_vision_session_header: str = ""
+    # 控件树客观不可用时（空树 / 全是没文字的图标）是否在 observe() 里自动看图。
+    # 默认关：先靠 mobile_locate 显式兜底，验证有效再打开自动模式。
+    mobile_vision_auto: bool = False
+    # 主模型是否**直接看截图**。打开后手机世界的 mobile_observe 每次都带一张压缩截图，
+    # 动作判定没能确认时再附一张"动作后的屏幕"；坐标仍然只从控件树来。
+    # 默认关：它让每次观察多一次截屏、多约 100KB 上下文，还要求装了可选依赖 Pillow。
+    # 开关不交给模型自己决定，是因为真机实测过：交给模型，一个会话 31 次工具调用它一次都没开。
+    llm_images: bool = False
+    # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
+    remember_approvals: bool = True
+    # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
+    spill_max_inline_chars: int = 6_000
+    # 执行层允许的最大输出。它比 spill 阈值大一个量级是刻意的：执行层要**保留**足够多的
+    # 内容供落盘使用，呈现层再决定进多少上下文。两个值都设成 6000，落盘的也只有 6000，
+    # 等于把"截断"换了个位置。
+    shell_max_output_chars: int = 120_000
+    # 同时保留的后台命令数上限。超了就让 `shell` 明确报 TOOL_BLOCKED 并杀掉新命令，
+    # 而不是静默地把最老的一条挤出去——挤出去之后模型手里那个 job_id 就成了悬空引用。
+    shell_max_jobs: int = 8
+    # —— Web 世界（W0 只读抓取）——
+    # 用哪个 provider。当前只有 `http`（httpx 匿名抓取）；没有 provider 时 web 工具
+    # 根本不注册，模型不会声称自己能上网。
+    web_provider: str = "http"
+    web_timeout_s: float = 8.0
+    web_max_chars: int = 8_000
+    web_user_agent: str = "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+    # 默认拒绝私网地址：模型不该能随手抓 127.0.0.1 的本机服务。
+    # 打开只影响字面量私网地址与 localhost，不做 DNS rebinding 防护。
+    web_allow_private: bool = False
+    # —— 音乐世界（M0：读当前曲目 / 搜歌 / 送到能播的页面）——
+    # `kugou` 走真客户端（读窗口标题 + 搜歌接口）；`fake` 是离线样本，用来验证
+    # "配置 → 工具 → 请求"这条链路而不碰任何真实播放器；`off` 则整组不注册。
+    #
+    # 默认 `off` 而不是 `kugou`：读窗口标题这件事只有在真的开着酷狗时才有意义，
+    # 而这台机器上有没有酷狗是部署信息，不该由代码猜。没开就不注册工具，
+    # 模型不会声称自己能放歌——这是 fail-closed，与 web 世界同一条规矩。
+    music_provider: str = "off"
+    # —— 新闻世界（聚合近一周要闻 + 摘要详情）——
+    # `rss` 走内置 RSS 源表（零 key、零注册）；`fake` 是离线样本；
+    # `off` 整组不注册。
+    #
+    # 默认给 `rss` 而不是像 music 那样默认 `off`：它不依赖任何本机软件或凭据，
+    # 装好就能用。最坏情况是全部源都抓不到，那时 provider 抛 UNREACHABLE，
+    # 模型会如实说"拿不到"，不会假装知道本周新闻。music 默认 off 是因为它依赖
+    # "酷狗真的开着"，那是部署信息，不该由代码猜——两者的差别在这里。
+    news_provider: str = "rss"
+    # 用哪几个源（`FEEDS` 里的短名）。空 = 内置默认表。
+    news_feeds: tuple[str, ...] = ()
+    # 默认回溯天数与条数。工具参数可以覆盖，但接缝会夹到 1..30。
+    news_days: int = 7
+    news_limit: int = 10
+    # 单个源读超时。比 web 的 8 秒宽：RSS 是整包 XML，几家中等规模的源都要 3-6 秒。
+    news_timeout_s: float = 12.0
+    log_level: str = "INFO"
+    json_logs: bool = False
+    llm: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def session_dir(self) -> Path:
+        return self.data_dir / "sessions"
+
+    @property
+    def attachments_dir(self) -> Path:
+        """截图等附件的落盘目录。
+
+        放在 `data_dir` 下（默认 `.ua/attachments`）而不是临时目录：引用要能被
+        人按相对工作区的路径找回来，重启后也还在。
+        """
+        return self.data_dir / "attachments"
+
+    @property
+    def skills_root(self) -> Path:
+        return self.skills_dir
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        workspace: str | Path | None = None,
+        env: Mapping[str, str] | None = None,
+        dotenv: bool = True,
+    ) -> Settings:
+        base = Path(workspace or os.getcwd()).expanduser().resolve()
+        # 先铺 .env 再盖真实环境变量：已经 export 的值优先级更高，符合直觉。
+        merged: dict[str, str] = dict(load_dotenv(base / ".env")) if dotenv else {}
+        merged.update(os.environ if env is None else env)
+
+        data_dir = _resolve(base, merged.get("UA_DATA_DIR", DEFAULT_DATA_DIR))
+        budget = _size(
+            merged.get("UA_MAX_PROMPT_CHARS"),
+            fallback=160_000,
+            name="UA_MAX_PROMPT_CHARS",
+        )
+        window = _size(
+            merged.get("UA_LLM_CONTEXT_WINDOW"),
+            fallback=0,
+            name="UA_LLM_CONTEXT_WINDOW",
+        )
+        compact_at = _ratio(merged.get("UA_COMPACT_AT"), fallback=0.6, name="UA_COMPACT_AT")
+        compact_keep = _ratio(merged.get("UA_COMPACT_KEEP"), fallback=0.35, name="UA_COMPACT_KEEP")
+        if compact_keep >= compact_at:
+            # keep >= at 的后果不是"压得勤"而是"每轮都压、压完还超"：保留量比触发线
+            # 还大，plan() 会一直选不出可折叠的区间，日志里每轮一条 skipped，上下文不降。
+            raise ConfigError(
+                f"UA_COMPACT_KEEP={compact_keep} must be smaller than UA_COMPACT_AT={compact_at}"
+            )
+        settings = cls(
+            workspace=base,
+            workspaces=_workspaces(merged.get("UA_WORKSPACES"), base=base),
+            data_dir=data_dir,
+            skills_dir=_resolve(base, merged.get("UA_SKILLS_DIR", f"{DEFAULT_DATA_DIR}/skills")),
+            memory_file=_resolve(
+                base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")
+            ),
+            connectors_file=_optional_path(base, merged.get("UA_CONNECTORS_FILE")),
+            mcp_servers_file=_optional_path(
+                base, merged.get("UA_MCP_SERVERS_FILE") or f"{DEFAULT_DATA_DIR}/mcp.json"
+            ),
+            ui_dir=_optional_path(base, merged.get("UA_UI_DIR")) or _default_ui_dir(),
+            permission=_permission(merged.get("UA_PERMISSION")),
+            max_steps=int(merged.get("UA_MAX_STEPS") or 24),
+            max_prompt_chars=_clamp_budget(budget, window),
+            context_window=window,
+            compact_at=compact_at,
+            compact_keep=compact_keep,
+            approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            home_world=_home_world(merged),
+            mqtt_host=merged.get("UA_MQTT_HOST", "127.0.0.1"),
+            mqtt_port=int(merged.get("UA_MQTT_PORT") or 1883),
+            home_topic_prefix=merged.get("UA_HOME_TOPIC_PREFIX", "home"),
+            mqtt_timeout_s=float(merged.get("UA_MQTT_TIMEOUT") or 3.0),
+            ha_url=merged.get("UA_HA_URL", "http://127.0.0.1:8123"),
+            ha_token=merged.get("UA_HA_TOKEN", ""),
+            ha_timeout_s=float(merged.get("UA_HA_TIMEOUT") or 2.5),
+            mobile_world=_mobile_world(merged),
+            mobile_serial=(merged.get("UA_MOBILE_SERIAL") or "").strip(),
+            mobile_adb_path=(merged.get("UA_MOBILE_ADB_PATH") or "adb").strip(),
+            mobile_adb_timeout_s=float(merged.get("UA_MOBILE_TIMEOUT") or 10.0),
+            mobile_vision_base_url=(merged.get("UA_MOBILE_VISION_BASE_URL") or "").strip(),
+            mobile_vision_api_key=(merged.get("UA_MOBILE_VISION_API_KEY") or "").strip(),
+            mobile_vision_model=(merged.get("UA_MOBILE_VISION_MODEL") or "").strip(),
+            mobile_vision_reasoning_effort=(
+                merged.get("UA_MOBILE_VISION_REASONING_EFFORT") or ""
+            ).strip(),
+            mobile_vision_max_tokens=int(merged.get("UA_MOBILE_VISION_MAX_TOKENS") or 512),
+            mobile_vision_enumerate_max_tokens=int(
+                merged.get("UA_MOBILE_VISION_ENUMERATE_MAX_TOKENS")
+                or merged.get("UA_MOBILE_VISION_MAX_TOKENS")
+                or 1536
+            ),
+            mobile_vision_session_header=(
+                merged.get("UA_MOBILE_VISION_SESSION_HEADER") or ""
+            ).strip(),
+            mobile_vision_auto=(
+                merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}
+            ),
+            llm_images=(merged.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"}),
+            remember_approvals=(
+                merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}
+            ),
+            spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
+            shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
+            shell_max_jobs=int(merged.get("UA_SHELL_MAX_JOBS") or 8),
+            web_provider=(merged.get("UA_WEB_PROVIDER") or "http").strip(),
+            web_timeout_s=float(merged.get("UA_WEB_TIMEOUT") or 8.0),
+            web_max_chars=int(merged.get("UA_WEB_MAX_CHARS") or 8_000),
+            web_user_agent=(
+                merged.get("UA_WEB_USER_AGENT") or "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+            ).strip(),
+            web_allow_private=(
+                merged.get("UA_WEB_ALLOW_PRIVATE", "0").lower() in {"1", "true", "yes"}
+            ),
+            music_provider=(merged.get("UA_MUSIC_PROVIDER") or "off").strip().lower(),
+            news_provider=(merged.get("UA_NEWS_PROVIDER") or "rss").strip().lower(),
+            news_feeds=tuple(
+                part.strip().lower()
+                for part in (merged.get("UA_NEWS_FEEDS") or "").split(",")
+                if part.strip()
+            ),
+            news_days=int(merged.get("UA_NEWS_DAYS") or 7),
+            news_limit=int(merged.get("UA_NEWS_LIMIT") or 10),
+            news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
+            log_level=merged.get("UA_LOG_LEVEL", "INFO"),
+            json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
+            env_file=base / ".env",
+            llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},
+        )
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        return settings
+
+
+def _home_world(env: Mapping[str, str]) -> str:
+    """`UA_HOME_WORLD=mock|mqtt|ha|off`。
+
+    兼容旧的 `UA_MOCK_WORLD=0`（等价于 off）：配置名会变，但用户 `.env` 里已经写下的
+    那一行不该因为升级而突然失效。
+    """
+    raw = (env.get("UA_HOME_WORLD") or "").strip().lower()
+    if raw in {"mock", "mqtt", "ha", "off"}:
+        return raw
+    if env.get("UA_HA_TOKEN") and not raw:
+        # 只配了 token 没写 UA_HOME_WORLD：意图很明显，不要让它悄悄跑在 mock 上。
+        return "ha"
+    if env.get("UA_MOCK_WORLD", "1").lower() in {"0", "false", "no"}:
+        return "off"
+    return "mock"
+
+
+def _mobile_world(env: Mapping[str, str]) -> str:
+    """`UA_MOBILE_WORLD=off|adb|fake`。
+
+    非法值**启动即失败**，不静默降级到 off：写错成 `adb `（带空格）或 `android`
+    却得到"一切正常、只是没有手机工具"的结果，比启动失败难查得多。
+    """
+    raw = (env.get("UA_MOBILE_WORLD") or "off").strip().lower()
+    if raw not in {"off", "adb", "fake"}:
+        raise ConfigError(
+            f"invalid UA_MOBILE_WORLD={raw!r}; expected one of ['off', 'adb', 'fake']"
+        )
+    return raw
+
+
+_SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
+
+
+def _size(raw: str | None, *, fallback: int, name: str) -> int:
+    """`300k` / `0.6m` / `300000` → 整数。
+
+    支持档位写法的理由不是省几个零：`.env` 里 `300000` 和 `600000` 一眼分不出差多少，
+    而这两个值决定每轮请求的费用与延迟。写错单位（把 m 当 k）必须报错，
+    不能静默按一个"差不多"的数跑满一个月账单。
+    """
+    text = (raw or "").strip().lower().replace("_", "").replace(",", "")
+    if not text:
+        return fallback
+    scale = 1
+    if text[-1] in _SIZE_UNIT:
+        scale = _SIZE_UNIT[text[-1]]
+        text = text[:-1]
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected e.g. 300k / 0.6m / 300000") from exc
+    if value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; must be positive")
+    return int(value * scale)
+
+
+def _ratio(raw: str | None, *, fallback: float, name: str) -> float:
+    text = (raw or "").strip()
+    if not text:
+        return fallback
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a fraction like 0.6") from exc
+    if not 0 < value < 1:
+        raise ConfigError(f"invalid {name}={raw!r}; must be strictly between 0 and 1")
+    return value
+
+
+def _clamp_budget(budget: int, window: int) -> int:
+    """字符预算不得超过模型窗口的 token 数。
+
+    口径故意取"1 字符 = 1 token"这个最坏假设：中文确实接近 1:1，而代码/英文约
+    1 token = 3~4 字符。所以这个夹取对纯代码项目偏保守——但它绝不会在中文长文上
+    把请求送过窗口。宁可多压几次，不要一个 400 把整轮任务废掉。
+    """
+    return budget if window <= 0 else min(budget, window)
+
+
+def _resolve(base: Path, raw: str) -> Path:
+    candidate = Path(raw).expanduser()
+    return candidate if candidate.is_absolute() else (base / candidate)
+
+
+def _workspaces(raw: str | None, *, base: Path) -> tuple[Path, ...]:
+    """解析 `UA_WORKSPACES`：用 os.pathsep 分隔（Windows 是 `;`，路径里有 `:`）。
+
+    只做解析和去重，不在这里过滤不存在的目录：配置里列一个暂时不可用的盘符是常事，
+    切换时再明确报错，比启动时静默丢掉用户配置好。
+    """
+    if not raw:
+        return ()
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for part in raw.split(os.pathsep):
+        text = part.strip()
+        if not text:
+            continue
+        path = _resolve(base, text).resolve()
+        if path not in seen:
+            seen.add(path)
+            result.append(path)
+    return tuple(result)
+
+
+def _default_ui_dir() -> Path | None:
+    """源码运行时指向 `<repo>/frontend/dist`；安装态找不到就返回 None，不报错。
+
+    前端未构建时 API 必须照常可用——否则"我只想跑个 CLI"会被一个缺目录卡住。
+    """
+    candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    return candidate if candidate.is_dir() else None
+
+
+def _optional_path(base: Path, raw: str | None) -> Path | None:
+    return _resolve(base, raw) if raw else None
+
+
+def _permission(raw: str | None) -> PermissionMode:
+    if not raw:
+        return PermissionMode.ASK
+    try:
+        return PermissionMode(raw)
+    except ValueError as exc:
+        raise ConfigError(
+            f"invalid UA_PERMISSION={raw!r}; expected one of "
+            f"{[mode.value for mode in PermissionMode]}"
+        ) from exc

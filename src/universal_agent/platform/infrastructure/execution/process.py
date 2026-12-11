@@ -1,0 +1,86 @@
+"""子进程的创建与终止。
+
+只有两个函数，因为它们各有**一个平台分支**，而这个分支是全仓库最容易写错的地方：
+
+- `spawn()`：Windows 要 `CREATE_NEW_PROCESS_GROUP`，POSIX 要 `start_new_session`；
+  少一个，取消时就只能杀直接子进程，`sh -c "npm test"` 的孙进程会变成孤儿继续跑。
+- `terminate()`：Windows 没有进程组信号，`taskkill /T` 是唯一可靠的整树终止；
+  POSIX 用 `killpg`。
+
+放在单独文件里是为了让 `local.py`（一次性 run）与 `handles.py`（可观察的句柄）
+共用同一份实现——两份 `taskkill` 参数迟早会漂移。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+
+# Windows: CREATE_NEW_PROCESS_GROUP。取消时能整组杀掉，而不是留下孙进程。
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+
+async def spawn(command: str, workdir: Path) -> asyncio.subprocess.Process:
+    """起一个非交互式 shell 进程。
+
+    `create_subprocess_shell` 而不是 exec + argv 拆分：模型给的是完整的命令行，
+    我们明确**不做**命令解析：白名单永远漏，真正的防线是审批与工作区监狱。
+    """
+    if os.name == "nt":
+        return await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(workdir),
+            # 显式给 NUL。`stdin=None` 会让子进程**继承本进程的标准输入**，而窗口化的
+            # 桌面进程根本没有可用的标准输入——那是一条没有意义、只可能出错的继承。
+            # 桌面版里所有命令都是非交互的，给 NUL 才是它们真实的处境。
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=_CREATE_NEW_PROCESS_GROUP,
+        )
+    return await asyncio.create_subprocess_shell(
+        command,
+        cwd=str(workdir),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
+async def terminate(proc: asyncio.subprocess.Process) -> None:
+    """终止整个进程树，并等它真的退出。
+
+    幂等：进程已经退出时直接返回。调用方不需要先判断 returncode。
+    """
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill",
+            "/F",
+            "/T",
+            "/PID",
+            str(proc.pid),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await killer.wait()
+    else:
+        killpg = getattr(os, "killpg", None)
+        getpgid = getattr(os, "getpgid", None)
+        if killpg is None or getpgid is None:  # pragma: no cover - 非 POSIX 平台
+            proc.kill()
+        else:
+            try:
+                killpg(getpgid(proc.pid), 9)
+            except (ProcessLookupError, PermissionError):  # pragma: no cover - 已退出
+                proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except TimeoutError:  # pragma: no cover - 极端情况
+        proc.kill()
+
+
+__all__ = ["spawn", "terminate"]

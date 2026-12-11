@@ -126,7 +126,7 @@ app = FastAPI(title="xiaozhi-bridge")
 async def ota(request: Request) -> JSONResponse:
     try:
         body = await request.json()
-    except Exception:  # noqa: BLE001 - 板子偶尔会发空体，不该让它 500
+    except Exception:
         body = {}
 
     board = body.get("board") or {}

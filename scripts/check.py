@@ -51,7 +51,9 @@ PY = _python()
 
 # 每道门：名字、命令。
 GATES: list[tuple[str, list[str]]] = [
-    ("ruff", [PY, "-m", "ruff", "check", "src", "tests"]),
+    # `applications/` 是**能跑起来的入口**，不是示例：它错了用户第一次就撞上，
+    # 所以和 src/tests 一个口径。`scripts/` 同理——它们都是要被人真的执行的。
+    ("ruff", [PY, "-m", "ruff", "check", "src", "tests", "applications", "scripts"]),
     ("mypy", [PY, "-m", "mypy"]),
     # pytest 用默认临时目录：`tmp_path` 由 pytest 自己按进程号分配，
     # 显式 `--basetemp` 会把同一个目录**每次重建**，两个 pytest 进程撞上就

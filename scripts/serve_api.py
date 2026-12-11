@@ -33,7 +33,7 @@ def main() -> None:
 
     import uvicorn
 
-    from universal_agent.product.api import create_app
+    from universal_agent.interfaces.api.app import create_app
 
     uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
 

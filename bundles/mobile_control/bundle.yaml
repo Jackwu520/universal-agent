@@ -1,0 +1,17 @@
+# 手机控制：基础 + 真实安卓设备（adb）。
+name: mobile_control
+label: 手机控制
+detail: 通过 adb 操作一台真机；20 个手机工具、动作后验证、敏感页硬规则
+status: 可用
+depends_on: [base]
+
+worlds:
+  - name: mobile
+    provider_env: UA_MOBILE_WORLD
+    default: adb
+    # 必填且**不自动选设备**：多台设备时自动挑一台，正是操作打错手机的原因
+    required_env: [UA_MOBILE_SERIAL]
+
+# 视觉定位三件套齐备才注册 mobile_locate；缺一项就不注册这个工具，
+# 而不是注册一个必然失败的工具（模型看不到它，就不会声称自己能看图）。
+optional_env: [UA_MOBILE_VISION_BASE_URL, UA_MOBILE_VISION_API_KEY, UA_MOBILE_VISION_MODEL]

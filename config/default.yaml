@@ -1,0 +1,79 @@
+# 配置默认值参考模板
+#
+# **这个文件不参与加载。** 真正的默认值在
+# `src/universal_agent/platform/configuration/config.py` 的 `Settings` 里，
+# 生效顺序是：已导出的环境变量 > 工作区 `.env` > 运行方案 profile > 代码默认值。
+#
+# 那为什么还要留这份？因为"全部可配置项"没有一个地方能一眼看完：字段散在
+# 一个 400 行的 model 里，注释比代码多。这份模板只做一件事——**告诉你有哪些旋钮**。
+#
+# 它会漂移吗？守着：`tests/architecture/test_repo_layout.py` 要求这里出现的
+# 每个键都在 `config.py` 里真的被读到。加一个假键，测试就红。
+
+# —— 权限与步数 ——
+UA_PERMISSION: ask            # ask | allow | readonly | deny
+UA_MAX_STEPS: 24              # 一个 turn 内最多几步；耗尽返回 BLOCKED
+UA_APPROVAL_TIMEOUT: 300      # 等人类点"允许"的秒数
+UA_REMEMBER_APPROVALS: true   # 同一 turn 内同名工具批过一次就不再问
+
+# —— 上下文预算 ——
+UA_MAX_PROMPT_CHARS: 160000   # 支持 300k 这种档位写法
+UA_LLM_CONTEXT_WINDOW: 0      # 模型真实窗口；0 = 不夹取
+UA_COMPACT_AT: 0.6            # 预算用到 60% 触发压缩
+UA_COMPACT_KEEP: 0.35         # 压缩后保留 35%（必须小于 compact_at）
+
+# —— 路径 ——
+UA_DATA_DIR: .ua              # 会话、附件、世界状态都落在这里
+UA_SKILLS_DIR: .ua/skills
+UA_MEMORY_FILE: .ua/memory.jsonl
+UA_MCP_SERVERS_FILE: .ua/mcp.json
+UA_CONNECTORS_FILE:           # 空 = 不接外部 connector
+UA_UI_DIR:                    # 空 = 用打包进仓库的那份前端产物
+UA_WORKSPACES:                # 逗号分隔的额外工作区白名单
+
+# —— 执行层 ——
+UA_SHELL_MAX_OUTPUT_CHARS: 120000
+UA_SHELL_MAX_JOBS: 8
+UA_SPILL_MAX_INLINE_CHARS: 6000
+
+# —— 日志 ——
+UA_LOG_LEVEL: INFO
+UA_JSON_LOGS: false
+
+# —— 世界（每个都能单独关掉）——
+UA_HOME_WORLD: mock           # mock | mqtt | ha | off
+UA_MOBILE_WORLD: off          # off | adb | fake
+UA_MUSIC_PROVIDER: off        # off | kugou | fake
+UA_NEWS_PROVIDER: rss         # off | rss | fake
+UA_WEB_PROVIDER: http         # http（当前唯一实现）
+
+# —— 家居 ——
+UA_MQTT_HOST: 127.0.0.1
+UA_MQTT_PORT: 1883
+UA_MQTT_TIMEOUT: 3
+UA_HOME_TOPIC_PREFIX: home
+UA_HA_URL: http://127.0.0.1:8123
+UA_HA_TOKEN:
+UA_HA_TIMEOUT: 2.5
+
+# —— 手机 ——
+UA_MOBILE_SERIAL:             # 必填且不自动选设备
+UA_MOBILE_ADB_PATH: adb
+UA_MOBILE_TIMEOUT: 10
+UA_MOBILE_VISION_BASE_URL:
+UA_MOBILE_VISION_API_KEY:
+UA_MOBILE_VISION_MODEL:
+UA_MOBILE_VISION_AUTO: false  # 控件树不可用时自动看图；默认关
+UA_LLM_IMAGES: false          # 主模型直接看截图；默认关
+
+# —— 新闻 ——
+UA_NEWS_DAYS: 7
+UA_NEWS_LIMIT: 10
+UA_NEWS_FEEDS:                # 空 = 用内置源表
+UA_NEWS_TIMEOUT: 12
+
+# —— Web ——
+UA_WEB_TIMEOUT: 8
+UA_WEB_MAX_CHARS: 8000
+UA_WEB_ALLOW_PRIVATE: false   # 默认拒绝私网，模型不该能抓 127.0.0.1
+UA_WEB_USER_AGENT: "Mozilla/5.0 (compatible; UniversalAgent/0.1)"

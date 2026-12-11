@@ -1,0 +1,398 @@
+"""SessionLog：事件流的唯一写入入口。
+
+分工刻意分开：
+
+- `SessionLog` 管**顺序与语义**（seq 连续性、时间戳、surface 操作、检查点）。
+- `SessionStore` 管**字节**（缓冲、追加、fsync、断裂恢复）。
+
+`append()` 是同步的：它只改内存 + 进缓冲，不碰磁盘。真正的落盘在 `flush()`，
+由 agent loop 在三个检查点调用（发 LLM 请求前 / 执行顶层工具前 / pre-step 前）。
+这样"日志顺序"和"IO 时机"解耦——否则每次 append 都 fsync，一个 turn 会被磁盘拖死。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from universal_agent.agent.context.session.events import (
+    ApprovalAskedData,
+    ApprovalDecidedData,
+    CompactionData,
+    ContextTrimmedData,
+    GoalChangeData,
+    LlmRetryData,
+    SessionCreatedData,
+    SessionEvent,
+    SessionEventType,
+    StepEndData,
+    StepStartData,
+    SurfaceOp,
+    SurfaceReplace,
+    TodoUpdateData,
+    ToolCallData,
+    ToolResultData,
+    ToolStartData,
+    TurnEndData,
+    TurnEndReason,
+    TurnStartData,
+    int_field,
+    message_payload,
+)
+from universal_agent.agent.context.session.store import SessionMeta, SessionStore, new_meta
+from universal_agent.agent.context.session.surface import fold_surface
+from universal_agent.agent.intelligence.contracts.types import (
+    AssistantMessage,
+    DeveloperMessage,
+    JsonValue,
+    Message,
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+from universal_agent.agent.kernel.types.clock import Clock
+from universal_agent.agent.kernel.types.goal import Goal
+from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.agent.kernel.types.todo import TodoItem
+
+
+class SessionLog:
+    def __init__(
+        self,
+        session_id: SessionId,
+        store: SessionStore,
+        clock: Clock,
+        *,
+        meta: SessionMeta,
+        events: Sequence[SessionEvent] = (),
+    ) -> None:
+        self._session_id = session_id
+        self._store = store
+        self._clock = clock
+        self._meta = meta
+        self._events: list[SessionEvent] = list(events)
+
+    # —— 创建 / 恢复 ——
+
+    @classmethod
+    async def create(
+        cls,
+        store: SessionStore,
+        clock: Clock,
+        *,
+        session_id: SessionId,
+        title: str | None = None,
+        cwd: str | None = None,
+        parent_session: str | None = None,
+    ) -> SessionLog:
+        meta = new_meta(session_id, created=clock.now(), title=title, cwd=cwd)
+        if parent_session is not None:
+            meta = meta.model_copy(update={"parent_session": parent_session})
+        await store.create(meta)
+        log = cls(session_id, store, clock, meta=meta)
+        log.append(
+            SessionEventType.SESSION_CREATED,
+            SessionCreatedData(
+                session_id=str(session_id), title=title, cwd=cwd, parent_session=parent_session
+            ).model_dump(mode="json", exclude_none=True),
+        )
+        await log.flush(durable=True)
+        return log
+
+    @classmethod
+    async def load(cls, store: SessionStore, clock: Clock, session_id: SessionId) -> SessionLog:
+        events = await store.load(session_id)
+        meta = await store.read_meta(session_id)
+        return cls(session_id, store, clock, meta=meta, events=events)
+
+    # —— 基本属性 ——
+
+    @property
+    def session_id(self) -> SessionId:
+        return self._session_id
+
+    @property
+    def meta(self) -> SessionMeta:
+        return self._meta
+
+    @property
+    def events(self) -> Sequence[SessionEvent]:
+        return tuple(self._events)
+
+    @property
+    def next_seq(self) -> int:
+        return len(self._events)
+
+    def surface(self) -> list[Message]:
+        return fold_surface(self._events)
+
+    # —— 写入 ——
+
+    def append(
+        self,
+        event_type: SessionEventType,
+        data: dict[str, Any] | None = None,
+        *,
+        surface: SurfaceOp | None = None,
+        source_event_seqs: tuple[int, ...] | None = None,
+    ) -> SessionEvent:
+        event = SessionEvent(
+            seq=self.next_seq,
+            ts=self._clock.now(),
+            type=event_type,
+            data=data or {},
+            surface=surface,
+            source_event_seqs=source_event_seqs,
+        )
+        # 先入缓冲（可能在这里抛序列化错误）再进内存：反过来会留下写不进磁盘的内存事件。
+        self._store.append(self._session_id, event)
+        self._events.append(event)
+        return event
+
+    async def flush(self, *, durable: bool = False) -> None:
+        await self._store.flush(self._session_id, durable=durable)
+
+    # —— 消息事件 ——
+
+    def system_message(self, text: str) -> SessionEvent:
+        message = SystemMessage(content=[TextBlock(text=text)])
+        return self.append(SessionEventType.SYSTEM_MESSAGE, {"message": message_payload(message)})
+
+    def last_system_text(self) -> str | None:
+        """已经入院的 system 文本。没入过院返回 None。
+
+        直接扫事件而不折 surface：折一遍会把整段历史的消息载荷全部反序列化，
+        而这里只需要最后一条 system 的字符串。启动时调用一次，省下的解析量
+        随会话长度线性增长。
+        """
+        for event in reversed(self._events):
+            if event.type is not SessionEventType.SYSTEM_MESSAGE:
+                continue
+            raw = event.data.get("message")
+            if not isinstance(raw, dict):
+                return None
+            content = raw.get("content")
+            if isinstance(content, list):
+                return "".join(
+                    str(block.get("text", ""))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            return None
+        return None
+
+    def user_message(self, text: str) -> SessionEvent:
+        message = UserMessage(content=[TextBlock(text=text)])
+        return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
+
+    def assistant_message(
+        self,
+        message: AssistantMessage,
+        *,
+        usage: Usage | None = None,
+        model: str | None = None,
+    ) -> SessionEvent:
+        data: dict[str, JsonValue] = {"message": message_payload(message)}
+        # usage 跟着消息一起落盘：成本归因必须能按 step 回溯，不能只留一个总数。
+        if usage is not None:
+            data["usage"] = usage.model_dump(mode="json")
+        if model is not None:
+            data["model"] = model
+        return self.append(SessionEventType.ASSISTANT_MESSAGE, data)
+
+    def tool_result(
+        self,
+        message: ToolResultMessage,
+        *,
+        code: str | None = None,
+        duration_ms: int | None = None,
+        value: JsonValue = None,
+        action: JsonValue = None,
+        arguments: dict[str, JsonValue] | None = None,
+    ) -> SessionEvent:
+        payload = ToolResultData(
+            message=message,
+            code=code,
+            duration_ms=duration_ms,
+            value=value,
+            action=action,
+            arguments=arguments,
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.TOOL_RESULT, payload)
+
+    # —— 控制面事件 ——
+
+    def turn_start(self, turn: int, *, permission: str | None = None) -> SessionEvent:
+        payload = TurnStartData(turn=turn, permission=permission).model_dump(exclude_none=True)
+        return self.append(SessionEventType.TURN_START, payload)
+
+    def turn_end(
+        self,
+        turn: int,
+        reason: TurnEndReason,
+        *,
+        error: dict[str, JsonValue] | None = None,
+        cancel_cause: str | None = None,
+    ) -> SessionEvent:
+        payload = TurnEndData(
+            turn=turn, reason=reason, error=error, cancel_cause=cancel_cause
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.TURN_END, payload)
+
+    def step_start(self, turn: int, step: int) -> SessionEvent:
+        return self.append(
+            SessionEventType.STEP_START, StepStartData(turn=turn, step=step).model_dump()
+        )
+
+    def step_end(self, turn: int, step: int, *, finish: str | None = None) -> SessionEvent:
+        payload = StepEndData(turn=turn, step=step, finish=finish).model_dump(exclude_none=True)
+        return self.append(SessionEventType.STEP_END, payload)
+
+    def tool_call(
+        self, tool_call_id: str, name: str, arguments: dict[str, JsonValue], *, turn: int, step: int
+    ) -> SessionEvent:
+        payload = ToolCallData(
+            tool_call_id=tool_call_id, name=name, arguments=arguments, turn=turn, step=step
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.TOOL_CALL, payload)
+
+    def tool_start(self, tool_call_id: str, *, turn: int, step: int) -> SessionEvent:
+        payload = ToolStartData(tool_call_id=tool_call_id, turn=turn, step=step).model_dump()
+        return self.append(SessionEventType.TOOL_START, payload)
+
+    def llm_retry(
+        self, attempt: int, delay: float, code: str, message: str, *, turn: int, step: int
+    ) -> SessionEvent:
+        payload = LlmRetryData(
+            attempt=attempt, delay=delay, code=code, message=message, turn=turn, step=step
+        ).model_dump()
+        return self.append(SessionEventType.LLM_RETRY, payload)
+
+    def approval_asked(
+        self,
+        tool_call_id: str,
+        tool: str,
+        danger: str,
+        reason: str,
+        arguments: dict[str, JsonValue],
+    ) -> SessionEvent:
+        payload = ApprovalAskedData(
+            tool_call_id=tool_call_id, tool=tool, danger=danger, reason=reason, arguments=arguments
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.APPROVAL_ASKED, payload)
+
+    def approval_decided(
+        self, tool_call_id: str, *, approved: bool, note: str | None = None
+    ) -> SessionEvent:
+        payload = ApprovalDecidedData(
+            tool_call_id=tool_call_id, approved=approved, note=note
+        ).model_dump(exclude_none=True)
+        return self.append(SessionEventType.APPROVAL_DECIDED, payload)
+
+    def todo_update(
+        self, todos: Sequence[TodoItem], *, turn: int, step: int
+    ) -> SessionEvent:
+        """计划变更落盘。由 Agent 在 `todo_write` 返回后立刻调用，而不是工具内部写——
+        工具不接触 session 层（分层约束），且"什么时候落盘"属于 loop 的决定。
+        """
+        payload = TodoUpdateData(
+            todos=list(todos), turn=turn, step=step
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.TODO_UPDATE, payload)
+
+    def goal_change(
+        self, goal: Goal | None, *, operation: str, turn: int, step: int
+    ) -> SessionEvent:
+        """目标变更落盘。
+
+        `clear` 时 `goal` 传的是**被清掉的那一个**：墓碑要能回答"清掉的是什么"，
+        否则"我说过换个话题"这件事在日志里只剩一个空动作。
+        """
+        payload = GoalChangeData(
+            operation=operation,
+            goal=goal.model_dump(mode="json") if goal is not None else None,
+            turn=turn,
+            step=step,
+        ).model_dump(mode="json")
+        return self.append(SessionEventType.GOAL_CHANGE, payload)
+
+    def compaction(
+        self,
+        summary: str,
+        *,
+        start_seq: int,
+        end_seq: int,
+        before_chars: int,
+        model: str | None = None,
+        usage: Usage | None = None,
+    ) -> SessionEvent:
+        """写入压缩记录：一条摘要消息 + 它遮蔽的区间。
+
+        前缀是给模型看的：不写清楚，它会把摘要当成用户刚说的话，然后回一句
+        "好的，我按这个继续"——而用户根本没说话。
+        """
+        body = f"【上下文已压缩】以下是更早对话的摘要，原始消息已省略。\n\n{summary}"
+        message = UserMessage(content=[TextBlock(text=body)])
+        payload = CompactionData(
+            message=message,
+            start_seq=start_seq,
+            end_seq=end_seq,
+            before_chars=before_chars,
+            after_chars=len(body),
+            model=model,
+            usage=usage.model_dump(mode="json") if usage is not None else None,
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(
+            SessionEventType.COMPACTION,
+            payload,
+            surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
+        )
+
+    def context_trimmed(
+        self,
+        *,
+        start_seq: int,
+        end_seq: int,
+        before_chars: int,
+        units: int,
+    ) -> SessionEvent:
+        """写入预算裁剪：一句"更早的 N 组已省略" + 它遮蔽的区间。
+
+        为什么裁剪必须是事件而不是构建时的临时动作：`ContextBuilder` 以前超预算
+        就把最早的几组 `pop` 掉，再往 system 里补一句话。于是同一个会话里有两套
+        "让上下文变短"的机制——压缩可回放，裁剪不可回放，而后者连"发生过"都没记。
+        现在两者都走 `surface.replace`，模型看到的历史永远等于日志推导出的历史。
+
+        用 `developer` 而不是 `user` 承载这句话：它不是用户说的，是系统对历史的
+        注解。适配器会把 developer 降级成 system（旧网关不认这个角色），位置不变。
+        """
+        body = (
+            f"【上下文预算】更早的 {units} 组消息已省略（约 {before_chars} 字），"
+            "以便这一步放得下。需要其中的细节请用工具重新读取，不要凭印象复述。"
+        )
+        message = DeveloperMessage(content=[TextBlock(text=body)])
+        payload = ContextTrimmedData(
+            message=message,
+            start_seq=start_seq,
+            end_seq=end_seq,
+            before_chars=before_chars,
+            after_chars=len(body),
+            units=units,
+        ).model_dump(mode="json")
+        return self.append(
+            SessionEventType.CONTEXT_TRIMMED,
+            payload,
+            surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
+        )
+
+    # —— 观测 ——
+
+    def last_turn(self) -> int:
+        turns = [int_field(event.data, "turn") for event in self._events if "turn" in event.data]
+        return max(turns, default=0)
+
+    def created_at(self) -> datetime:
+        return self._events[0].ts if self._events else self._clock.now()

@@ -1,0 +1,16 @@
+# 语音交互：基础 + 语音入口。
+#
+# **这个包现在是空的，这是刻意的。** `interfaces/voice/` 还没有实现，
+# 所以这里只有声明，不 pretend 它能跑。它存在的意义是先把"语音这件事
+# 需要哪些件"写下来：
+#   1. 入口：interfaces/voice/（ASR -> 文本 -> turn -> TTS）
+#   2. 组合：base 的全部工具
+#   3. 缺的那一块：一个能把音频流切成 utterance 的门（VAD），当前没有
+name: voice_interaction
+label: 语音交互
+detail: 预留。入口与 VAD 都还没有实现
+status: 预留
+depends_on: [base]
+
+worlds: []
+requires_env: []

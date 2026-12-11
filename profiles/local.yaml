@@ -1,0 +1,9 @@
+# 本机开发：只跑本机工具（文件 / shell / 记忆），不接任何外部世界。
+# 用法：python applications/local/main.py
+#
+# permission=allow 是**刻意**的：这个方案的定位是"在自己机器上改自己的代码"，
+# 每次写文件都弹一次审批只会让人去点"始终允许"。真要收紧要显式改这里。
+UA_PERMISSION: allow
+UA_MAX_STEPS: 40
+UA_HOME_WORLD: off
+UA_MOBILE_WORLD: off

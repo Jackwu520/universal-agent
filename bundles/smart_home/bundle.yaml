@@ -1,0 +1,16 @@
+# 智能家居：基础 + 住宅设备（MQTT 或 Home Assistant）。
+name: smart_home
+label: 智能家居
+detail: 灯、门锁、温控、传感器；两种后端任选其一
+status: 可用
+depends_on: [base]
+
+worlds:
+  - name: home
+    provider_env: UA_HOME_WORLD
+    default: mqtt
+    # 连不上就让启动失败，不静默降级到 mock：
+    # 用户以为在控制真设备，而灯根本没动，比启动失败难查得多
+    optional_env: [UA_MQTT_HOST, UA_MQTT_PORT, UA_HA_URL, UA_HA_TOKEN]
+
+requires_env: [UA_HOME_WORLD]

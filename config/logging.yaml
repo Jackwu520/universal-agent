@@ -1,0 +1,32 @@
+# 日志格式参考
+#
+# **这个文件不参与加载。** 实际的日志配置是 `setup_logging()`，由
+# `UA_LOG_LEVEL` / `UA_JSON_LOGS` 两个环境变量驱动（见 config/default.yaml）。
+#
+# 保留它的理由是"字段契约"：下游要按 `session_id` / `turn` / `tool` 过滤日志，
+# 这几个字段名一旦改动，抓日志的脚本就静默失效。写在这里，比散在代码里好查。
+
+version: 1
+
+# 生效方式（当前实现）：环境变量，不是 logging.config.dictConfig。
+#   UA_LOG_LEVEL=INFO
+#   UA_JSON_LOGS=1     # 1 = JSON 行（默认），0 = 人读格式
+# 默认输出到 stderr，CLI 的 stdout 留给模型回复。
+
+format:
+  json: true
+  timestamp: iso8601-utc      # 字段名 ts
+  # 每条记录的固定字段
+  base_fields: [ts, level, logger, message]
+  # 可选的上下文字段（只在 logger 调用带 extra 时出现）
+  context_fields: [session_id, turn, step, tool, job_id]
+  # 异常会落在 exception 字段里（完整 traceback，单行 JSON 内转义）
+  exception_field: exception
+
+# 已知的降噪设置，别随手改回去：
+#   httpx 每次请求都打一条 INFO，会淹掉 Agent 自己的日志 → 压到 WARNING。
+#   压到 ERROR 或关掉都不行：连接失败必须看得见。
+
+levels:
+  root: INFO
+  httpx: WARNING

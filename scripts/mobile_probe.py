@@ -23,11 +23,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.product.config import Settings
-from universal_agent.worlds.mobile.adb import AdbMobileStore
-from universal_agent.worlds.mobile.attachments import AttachmentStore
-from universal_agent.worlds.mobile.model import MobileError
+from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.extensions.worlds.mobile.providers.adb import AdbMobileStore
+from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
+from universal_agent.extensions.worlds.mobile.resources.model import MobileError
+from universal_agent.platform.configuration.config import Settings
 
 
 def main() -> int:

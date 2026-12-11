@@ -1,0 +1,17 @@
+# 基础组合包：最小可用的 Agent。
+# 只有本机能力 + 只读抓取，不接任何外部设备。
+name: base
+label: 基础
+detail: 文件、shell、计划、记忆，加上只读网页抓取
+status: 可用
+
+worlds: []            # 不装世界；本机工具在 capabilities 里，不属于世界
+tools:
+  - files
+  - shell
+  - goal
+  - todo
+  - memory
+  - skills
+  - visual
+requires_env: []      # 装它不需要任何凭据

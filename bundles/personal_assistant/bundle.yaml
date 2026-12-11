@@ -1,0 +1,19 @@
+# 个人助理：基础 + 音乐 + 新闻 + 家居（内存假设备）。
+name: personal_assistant
+label: 个人助理
+detail: 在 base 之上接音乐、新闻与家居；家居默认用内存假设备，不碰真实设备
+status: 可用
+depends_on: [base]
+
+worlds:
+  - name: home
+    provider_env: UA_HOME_WORLD
+    default: mock       # 假设备：操作不会影响任何真实物体
+  - name: music
+    provider_env: UA_MUSIC_PROVIDER
+    default: off        # 依赖"酷狗真的开着"，是部署信息，不该由代码猜
+  - name: news
+    provider_env: UA_NEWS_PROVIDER
+    default: rss        # 零凭据，装好就能用
+
+requires_env: []
