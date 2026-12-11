@@ -745,7 +745,7 @@ class Agent:
                             steps=step,
                             text="".join(parts),
                             usage=usage,
-                            error={"code": str(ErrorCode.UNKNOWN), "message": stop.reason},
+                            error={"code": str(ErrorCode.TURN_STOPPED), "message": stop.reason},
                         )
                     if stop.decision is TurnStopDecision.NUDGE:
                         # 不结束：提醒进下一步的 system，回到 while 顶部。
@@ -777,7 +777,7 @@ class Agent:
                         steps=step,
                         text="".join(parts),
                         usage=usage,
-                        error={"code": str(ErrorCode.UNKNOWN), "message": stop.reason},
+                        error={"code": str(ErrorCode.TURN_STOPPED), "message": stop.reason},
                     )
 
             # 步数用尽：不是错误，是"被预算挡住"。

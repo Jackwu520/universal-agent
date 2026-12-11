@@ -9,6 +9,8 @@
 3. **NUDGE 不自造无界循环。** 每次都推回去的话，`max_steps` 仍是最后一道防线。
 4. **策略崩溃不许把会话卡死。** handler 抛 `RuntimeError` 时退回旧行为（模型说完
    即结束），而不是"永不结束"——一个坏 handler 不该让所有会话一起挂住。
+5. **归因不许丢。** 策略叫停是 `TURN_STOPPED`，预算用尽仍是 `UNKNOWN`：两者都收成
+   `BLOCKED`，但下一步动作不同（改策略 / 加预算），码值必须能被程序区分。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.events.bus import TypedEventBus
+from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
@@ -172,6 +175,8 @@ async def test_stop_ends_the_turn_as_blocked_with_the_gate_reason(tmp_path: Path
     assert result.reason is TurnEndReason.BLOCKED
     assert result.error is not None
     assert result.error["message"] == reason
+    # 归因必须可被程序判定：STOP 是"有人按规则叫停"，不是 `UNKNOWN`（那是兜底/写崩了）。
+    assert result.error["code"] == str(ErrorCode.TURN_STOPPED)
     # STOP 发生在模型已经产出之后，不是"这一步没跑"。
     assert fake.calls == 1
     assert result.steps == 1
@@ -226,6 +231,7 @@ async def test_stop_with_tool_calls_runs_the_tools_before_stopping(tmp_path: Pat
     assert result.reason is TurnEndReason.BLOCKED
     assert result.error is not None
     assert result.error["message"] == reason
+    assert result.error["code"] == str(ErrorCode.TURN_STOPPED)
     # (3) 事件不许失衡：一个 step 开一次、关一次。
     seq = types_of(log)
     assert seq.count(SessionEventType.STEP_START) == seq.count(SessionEventType.STEP_END) == 1
@@ -234,6 +240,34 @@ async def test_stop_with_tool_calls_runs_the_tools_before_stopping(tmp_path: Pat
     # (4) 工具执行没有换来第二次模型调用。
     assert fake.calls == 1
     assert result.steps == 1
+
+
+async def test_step_budget_exhaustion_stays_unknown(tmp_path: Path) -> None:
+    """守护：`max_steps` 耗尽的错误码仍是 `UNKNOWN`，不许被顺手并入 `TURN_STOPPED`。
+
+    两条路的收尾都是 `BLOCKED`，但归因不同：一个是"策略叫停"（下一步改策略），
+    一个是"预算用尽"（下一步加预算）。合并会让人只能看 message 猜。
+    """
+    harness = Harness(
+        tmp_path,
+        [
+            tool_stream([("c1", "echo", {"text": "loop"})]),
+            tool_stream([("c2", "echo", {"text": "loop"})]),
+        ],
+        max_steps=2,
+    )
+    agent, _fake, log, _bus = await harness.build()
+
+    agent.send("一直跑")
+    result = await agent.run_turn()
+
+    assert result is not None
+    assert result.reason is TurnEndReason.BLOCKED
+    assert result.steps == 2
+    assert result.error is not None
+    assert result.error["code"] == str(ErrorCode.UNKNOWN)
+    assert "step budget exhausted (2)" in result.error["message"]
+    assert log.events[-1].data["reason"] == str(TurnEndReason.BLOCKED)
 
 
 async def test_handler_crash_fails_open_to_the_old_behavior(tmp_path: Path) -> None:
