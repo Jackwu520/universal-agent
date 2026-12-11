@@ -12,6 +12,7 @@
 |---|---|---|---|
 | U-01 | 问题需要按**根因**分类，不能只按发现顺序/优先级罗列；10 个缺口收敛为 5 类根因（事实层 / 判定 / 约束 / 验证 / 协作），每类一个原语解决 | 用户发现："问题多是因为没有分类或分类不仔细" | 已加入 `MASTER_PLAN.md` §3.4，并在 §5 每个优先级标注根因类；采用"一个入口、不增文件"方式，未新建独立文档 |
 | U-02 | **批准新开错误码 `ErrorCode.TURN_STOPPED`**：`agent/turn-stopping` 判定 STOP 时不再复用 `UNKNOWN`；并**继续**按 P1 顺序推进（下一项 P1-02） | 用户 2026-12-11："继续，新开" | 新增错误码属公共接口变更，经批准；任务号为 `TASK-003`，决策记录 `docs/development/decisions/DEC-001-turn-stopped-error-code.md` |
+| U-03 | **预算口径定为 A**：字符为默认口径不变，token 窗口为可选叠加（`AgentConfig.context_window_tokens`，0=关闭，声明后才提前压缩） | 用户在 A/B/C 中选择 A | 决策记录 `docs/development/decisions/DEC-002-token-window-optional.md`；任务 `TASK-004` |
 
 > 说明：此决策只调整**任务书的组织维度**，不改变任何架构结论、任务内容或优先级排期——根因轴与优先级轴正交，纯索引层增强。
 
