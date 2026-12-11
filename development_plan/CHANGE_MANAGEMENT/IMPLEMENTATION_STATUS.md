@@ -84,3 +84,38 @@
 3. 涉及 GATE-1~5 的任务 → 单独批准后才启动。
 
 实施过程中每完成一个任务，必须：①跑对应 A 编号验收 ②更新本文件状态 ③更新 DECISION_LOG（若有偏差）。
+
+---
+
+## 6. 实施进度（TASK 级 · 主 Agent 审查后才记 ACCEPTED）
+
+| TASK | 任务书编号 | 状态 | 分支 / 提交 | 验收 | 备注 |
+|---|---|---|---|---|---|
+| `TASK-001` | P1-01 完成判定可插拔（G8） | **ACCEPTED**（PASS_WITH_NOTES） | `task/p1-01-turn-stopping` → 合并提交 `370ecd0` | 见下 §6.1 | 4 项契约测试；N1–N4 为已记录非阻塞问题 |
+
+### 6.1 TASK-001 独立复核记录（2026-12-11）
+
+**改动范围**（`git diff main...HEAD`，仅 3 个文件，未越界）：
+`agent/runtime/state/events.py` +53 · `agent/runtime/agent_loop/loop.py` +112/-2 · `tests/unit/test_turn_stopping.py` +197。
+
+**我亲自验证的事实**（非采信自评）：
+
+| 检查 | 方法 | 结果 |
+|---|---|---|
+| 导入的是被审查的代码树 | `python -c "print(loop.__file__)"` | 指向 worktree，未误用主树 editable 安装 |
+| 新增契约测试 | 分支只读快照内独立跑 pytest | 4 项全过 |
+| 既有 agent loop 回归 | `tests/integration/test_agent_loop.py` | 全过，未改断言 |
+| 分层与仓库守门 | `tests/architecture/` | 全过，未碰 `test_layering.py` |
+| 全量回归 | 快照内 `pytest tests` | exit=0（基线 1046 + 新增 4） |
+| 静态检查 | ruff / mypy | `All checks passed` / 200 文件无问题 |
+| step/start↔step/end 配对 | 读 `_run_tools` 尾部 894 行 | STOP 走工具路径时 `step_end` 已写，事件平衡 |
+| 零 handler 行为不变 | 测试断言完整事件序列 | `USER→TURN_START→STEP_START→ASSISTANT→STEP_END→TURN_END(completed)` |
+
+**非阻塞问题**（已记录，进后续批次）：
+
+- **N1** STOP 复用 `ErrorCode.UNKNOWN`，与 `_step_blocked` 注释"统一 UNKNOWN 会分不清钩子拒绝与钩子崩了"的原则相悖。闭集新增错误码属 B 类变更，需用户批准后另开任务。
+- **N2** "本步有工具调用 + STOP"分支是实施 Agent 自行补的行为（任务书未定义），**无测试覆盖**。下一批补一条测试，或把该分支收敛为 `CONTINUE`——按"不新增未验证语义"原则，优先补测试。
+- **N3** NUDGE 后历史以 assistant 结尾，提醒只进 system。OpenAI 兼容网关通常可继续，但真实 provider 需验证 → 纳入 P3 真机契约回放。
+- **N4** `finish=max_tokens` 且无工具调用时在 gate 之前返回，策略看不到该格，与 `TurnStopGate.finish` 字段语义轻微错位。
+
+**流程缺口**：本任务未提交六份交付物（TASK/DESIGN/IMPLEMENTATION/TEST_REPORT/WALKTHROUGH/HANDOFF）。交付协议于 2026-12-11 19:10 才确立，不追溯本任务；**自 TASK-002 起强制**。
