@@ -93,7 +93,7 @@ DSH 只有 `concurrency_safe === true` 才并行（fail-closed）。
 
 ## D-001 单包 src 布局，不做 monorepo
 
-`src/universal_agent/` 一个包，内部分层用目录 + `tests/test_layering.py` 的 AST 扫描强制。
+`src/universal_agent/` 一个包，内部分层用目录 + `tests/architecture/test_layering.py` 的 AST 扫描强制。
 **否决**：拆成 20 个 Python 包（DSH 拆 60 个 npm 包是 TS 生态的产物；Python 多包分发运维成本远高于收益）。
 **回滚条件**：World Adapter 需要独立发版时，把 `world/` 拆出成 `universal-agent-world`，因为它已经只依赖对外契约。
 
@@ -492,7 +492,7 @@ policy/ kernel/    真正跨 World 的基础设施，不下沉
 没有 `World Router`、没有 `ExecutionStrategy` 工厂——这些在 D-034 里已经被实测否掉了。
 新增一个世界仍然只改装配处一行。
 
-**两条硬边界**（`tests/test_layering.py` 机器检查）：
+**两条硬边界**（`tests/architecture/test_layering.py` 机器检查）：
 
 1. `worlds` 只能向下依赖 `kernel / llm / policy / execution / tools`，
    不能 import `runtime / session / product`。世界不该知道 Agent 怎么跑、对话怎么记。

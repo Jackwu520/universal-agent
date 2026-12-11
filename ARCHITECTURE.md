@@ -2,7 +2,7 @@
 
 > 状态：**Phase 0–16 已落地**，实现现状见 §15
 > 版本：0.1.0-dev1 ｜ 最后更新：2026-12-03
-> 参考实现：`deepseek-harness-master/`（TypeScript / Cordis），研究结论见 `docs/research/`
+> 参考实现：`deepseek-harness-master/`（TypeScript / Cordis），研究结论见 `docs/architecture/research/`
 
 本文档不是"愿景描述"，而是**施工图**：每一条设计都对应到将要写的模块、以及一个可验证的测试。
 凡是尚未决定的，写进 `DECISIONS.md` 的 P-xxx 待确认项；凡是刻意不做的，写进第 13 节。
@@ -15,7 +15,7 @@
 |---|---|
 | `ARCHITECTURE.md`（本文） | 系统形状：分层、契约、时序、不变量 |
 | `DECISIONS.md` | 已决 ADR + 待你确认的 P 项 + 刻意未实现的东西与临时方案 |
-| `docs/research/` | 对 DSH 的源码级研究（只读资料，改代码前先改这里） |
+| `docs/architecture/research/` | 对 DSH 的源码级研究（只读资料，改代码前先改这里） |
 
 ---
 
@@ -201,7 +201,7 @@ createExecution → prepare → dispatch → complete
    必须建 `CancelToken` 把"谁的取消"显式化，并在 `finally` 里显式 `await stream.aclose()`。
 3. **生成器泄漏**：async generator 不 `aclose()` 会漏 httpx 连接。流式读取一律 `async with` + `try/finally`。
 4. **类型**：`seq`/`turn`/`step` 用 `NewType` 区分，防止 `turn=step` 这种静默 bug。
-5. **打包**：不做 60 个包，做 1 个包 + `tests/test_layering.py` 静态扫描 import 方向。
+5. **打包**：不做 60 个包，做 1 个包 + `tests/architecture/test_layering.py` 静态扫描 import 方向。
 
 ### 3.4 取消模型（最容易写错的一块）
 
@@ -232,12 +232,12 @@ extensions ──► tools(contracts) + llm(types)      ✗ 不得 import runtim
 worlds     ──► tools + policy + execution          ✗ 不得 import runtime / session / product
 ```
 
-反向 import 一律视为设计错误，由 `tests/test_layering.py` 在 CI 阶段拦截。
+反向 import 一律视为设计错误，由 `tests/architecture/test_layering.py` 在 CI 阶段拦截。
 
 > **实现期修订（World Phase 0.1）**：`worlds` 取代原来规划里的 `world`。它只向下依赖
 > "怎么定义工具（tools）、怎么判权限（policy）、怎么落副作用（execution）"，不知道 Agent
 > 怎么跑。各 world 之间也禁止互相 import —— 共享的东西上浮到 `tools` / `policy` / `kernel`，
-> 不许靠横向 import 抄近路。两条都由 `tests/test_layering.py` 检查。
+> 不许靠横向 import 抄近路。两条都由 `tests/architecture/test_layering.py` 检查。
 > 目录本身**不是**一层运行时：没有 `World` 基类、没有 Router、没有 ExecutionStrategy（D-034）。
 
 > **实现期修订（2026-12-03）**：`extensions` 与 `memory` 现在依赖 `runtime.prompt`
@@ -250,55 +250,68 @@ worlds     ──► tools + policy + execution          ✗ 不得 import runti
 
 ## 4. 分层与模块地图
 
-**目录树本身就是架构图。**顶层只有三个目录，顺序即依赖方向：
+**目录树本身就是架构图，但它只回答"这属于谁的职责"，不回答"谁依赖谁"。**
+依赖顺序编码在 `tests/architecture/test_layering.py` 的 `RANK` 里，坐标是「分区/子包」——
+所以 `agent/` 里同时住着最低层的 `agent/kernel` 和第 6 层的 `agent/runtime`。
+
+把依赖顺序画进目录，会逼出"为了顺序而多加一层"的假包；把职责画进目录，才能回答
+"我要改的这个东西属于谁"。这两件事分开表达，目录才不用随依赖变化重排。
 
 ```
 src/universal_agent/
-├── core/      第一层：没有"智能体"这个概念，每个包都能单独活
-├── agent/     第二层：智能体本体，不知道自己在哪个产品里跑
-└── app/       第三层：装配与外部世界，只有这里知道"这是个产品"
+├── agent/           智能体本体。不知道自己在哪个产品里跑
+├── extensions/      可以拔掉的扩展。本体只看得见它们的契约
+├── security/        这一步能不能做：权限档位、规则、审批、审计
+├── platform/        技术平台。不知道"智能体"要做什么
+└── interfaces/      人怎么进来：CLI / HTTP / 桌面窗口
 ```
 
-`core/` 往上是 `agent/`，再往上是 `app/`。**反向一律禁止**，由
-`tests/test_layering.py` 用 AST 扫描 import 强制，且有专门用例防止"顶层冒出第 14 个包"。
-
-| 组 | 包 | 一句话 | 不许 import |
+| 分区 | 子包 | 一句话 | RANK |
 |---|---|---|---|
-| **core** | `kernel/` | 无业务语义的地基：容器 / 事件 / 取消 / 时钟 / 错误 / ids | 项目内任何其他包 |
-| | `llm/` | 模型接入。只知道 messages in / messages out | kernel 以上 |
-| | `policy/` | 权限与审批。回答"这一步能不能做" | tools / runtime |
-| | `session/` | **会话日志：模型可见上下文的唯一事实来源** | tools / runtime / product |
-| | `execution/` | **一切副作用最终从这里出去**（本地 / 容器 / 远端） | tools |
-| | `observability/` | 结构化日志、从事件流派生指标 | kernel+llm+session 以上 |
-| **agent** | `tools/` | 工具契约、注册表、执行器、大输出落盘 | runtime |
-| | `memory/` | 跨会话长期记忆 | runtime 以外（`ContextSource` 协议除外） |
-| | `extensions/` | Skill / MCP / Connector —— **Agent Core 不认识它们** | product |
-| | `runtime/` | 主循环、上下文压缩、提示词装配、inbox、jobs | extensions / memory / product |
-| **app** | `worlds/` | 六类"被操作的外部系统"，各自独立、互不 import | runtime / session / product |
-| | `visual/` | 只给人看的渲染产物（结构化数据 → SVG） | runtime / session / product |
-| | `product/` | 最终装配：`Runtime.create()` / profiles / CLI / HTTP / 桌面窗口 | —— |
+| **agent** | `kernel/` | 不会说"智能体"三个字：类型 / 事件 / 错误 / 取消 / 时钟 | 0 |
+| | `intelligence/` | 模型接入与提示词。只知道 messages in / messages out | 1 |
+| | `context/` | 会话事实、上下文装配、记忆、导出 | 5 |
+| | `runtime/` | Agent Loop、inbox、后台任务、漂移检测 | 6 |
+| **extensions** | `capabilities/` | 工具契约、注册表、执行器、内置工具、Skill | 4 |
+| | `worlds/` | 六类被操作的外部系统，各自独立、互不 import | 5 |
+| | `integrations/` | MCP(stdio) / Connector(声明式 HTTP) | 5 |
+| **security** | （整区一个坐标） | 4 档权限、glob 规则、审批协议、审计 | 2 |
+| **platform** | `infrastructure/` `configuration/` `services/` `events/` `plugins/` | 路径监狱、进程组、截断、配置、容器、事件、插件装配 | 3 |
+| | `bootstrap/` | 装配（`Runtime.create`）、profile | 8 |
+| **interfaces** | （整区一个坐标） | CLI、HTTP API(SSE)、桌面窗口 | 7 |
 
-> **每个包"能做什么"、规模多大、一次请求怎么走**，看 **[`docs/ARCHITECTURE.html`](docs/ARCHITECTURE.html)**
-> （能力视图，由 `tests/test_arch_diagram.py` 守着同步）。本文只讲"为什么这样分"，
+`security` 与 `interfaces` 是**扁平分区**：子包之间本来就有依赖（api 要用 cli 的会话概念），
+不单独排序，整区共用一个坐标。其余 15 个坐标由
+`tests/architecture/test_layering.py::test_every_subpackage_is_a_coordinate` 强制一一对应。
+
+**跨分区规则比 RANK 更严**：`agent/` 只能看见 `extensions/capabilities/contracts`，
+看不见任何实现——否则"可拔掉的扩展"就不再可拔。例外只有一处
+（`agent/runtime/agent_loop/loop.py` 要 `ToolExecutor`，它是循环的"手"），
+登记在 `PARTITION_EXCEPTIONS` 里，逐条带理由。
+
+> **每个包"能做什么"、规模多大、一次请求怎么走**，看
+> **[`docs/architecture/ARCHITECTURE.html`](docs/architecture/ARCHITECTURE.html)**
+> （能力视图，由 `tests/architecture/test_arch_diagram.py` 守着同步）。本文只讲"为什么这样分"，
 > 不重复维护行数这类会变的数字——数字只在那张图里有一份。
 
 三条容易看错的地方：
 
-- **`worlds/` 放在第三层，不是第二层。**一个 world 是"被操作的外部系统"，它需要
-  "怎么定义工具 / 怎么判权限 / 怎么落副作用"，但**不需要**知道 Agent 怎么跑。把它和
-  `product` 并列，等于声明：**世界是产品的一部分，不是 Agent 的一部分**。
-- **`worlds/` 的 13,315 行不是耦合。**六个世界各自独立、互不 import（有专门守卫用例），
-  厚度是"领域本身的复杂度"。`mobile` 一家就 9,071 行——一台安卓手机的 adb / 控件树 /
+- **一个 world 是"被操作的外部系统"，它不知道 Agent 怎么跑。** 它需要"怎么定义工具 /
+  怎么判权限 / 怎么落副作用"，但**不需要**知道 loop 怎么转、上下文怎么装配。
+  各 world 之间也禁止互相 import——共享的东西上浮到 `capabilities` / `security` / `kernel`。
+  目录本身**不是**一层运行时：没有 `World` 基类、没有 Router、没有 ExecutionStrategy（D-034）。
+- **`worlds/` 的厚度不是耦合。** 六个世界各自独立、互不 import（有专门守卫用例），
+  厚度是"领域本身的复杂度"。`mobile` 一家就占了大头——一台安卓手机的 adb / 控件树 /
   验证 / 视觉定位本来就有这么多。
-- **`extensions` 与 `memory` 依赖 `runtime` 的唯一原因是 `runtime.prompt.ContextSource`**
-  ——那是它们要实现的协议，不是 Agent Loop 本身。反向绝不依赖。
+- **`worlds` 与 `capabilities` 都在 `extensions/` 里，但差一层。** 通用工具（读文件、起进程）
+  回答"这个工具是不是内置的"；一个 world 回答"它操作的是什么系统、状态归谁管、
+  默认风险多大"。混在一起之后，平铺目录会在接第三个世界时变成杂物间。
 
-**逐文件索引**（每个文件的职责与"不许做的事"）在 **`docs/MAP.md`**，本文不再重复维护
-一份会过期的副本。要做 X 时先查那里。
+**逐文件索引**（每个文件的职责与"不许做的事"）在 **`docs/architecture/MAP.md`**，
+本文不再重复维护一份会过期的副本。要做 X 时先查那里。
 
 **为什么不做 monorepo**：Python 的多包分发（poetry workspace / 私有 index）运维成本远高于 TS，
 而我们只有一个部署单元。分层用目录 + import 测试守，比拆包更现实。
-若将来 World Adapter 需要独立发版，再拆 `universal-agent-world`，届时 `world/` 已只依赖对外契约。
 
 ---
 
@@ -483,7 +496,7 @@ runs/index.sqlite3         # 会话列表 / FTS 检索（可从 jsonl 重建，�
 | `assistant/message` 半截 | 无（流式内容未落盘） | 丢弃本次输出，重试该 step |
 | `turn/end` 缺失 | 有 turn 无 end | 补 `{interrupted}`，inbox 中未完成输入回队 |
 
-这些不是"以后再说"，`session/repair.py` + `tests/test_recovery.py` 是 Phase 3 的验收门。
+这些不是"以后再说"，`session/repair.py` + `tests/integration/test_recovery.py` 是 Phase 3 的验收门。
 
 ---
 
@@ -725,7 +738,7 @@ Home / Mobile / Car 全部实现这个协议，**Agent Core 一行不改**。V1 
 这一节是**对账**：上文是设计，这里是代码里真实存在的东西。两者不一致时以本节为准，
 并且应该立刻改上文——设计文档说谎比没有设计文档更糟。
 
-### 15.1 实际依赖图（`tests/test_layering.py` 强制）
+### 15.1 实际依赖图（`tests/architecture/test_layering.py` 强制）
 
 ```
 kernel ← llm ← session ← runtime ← product

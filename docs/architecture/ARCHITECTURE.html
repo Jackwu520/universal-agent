@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Universal Agent · 功能架构图</title>
+<style>
+  :root {
+    --bg: #f7f8fa;
+    --panel: #ffffff;
+    --ink: #1a1d23;
+    --ink-2: #5a6170;
+    --ink-3: #8b93a3;
+    --line: #e3e6ec;
+    --core: #2f7d8f;
+    --core-bg: #eaf5f7;
+    --agent: #5b5bd6;
+    --agent-bg: #eeeefc;
+    --app: #c2701a;
+    --app-bg: #fdf2e4;
+    /* 分区色。与上面的三色（流程图仍在用）分开，避免两套语义共用一个变量名。 */
+    --p-agent: #5b5bd6;
+    --p-extensions: #0f7b4f;
+    --p-security: #b4453a;
+    --p-platform: #2f7d8f;
+    --p-interfaces: #c2701a;
+    --flow: #0f7b4f;
+    --warn: #b4453a;
+    --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --panel: #1b1e24;
+      --ink: #e8eaef;
+      --ink-2: #a3abbb;
+      --ink-3: #6f7787;
+      --line: #2b2f38;
+      --core: #58b8cc;
+      --core-bg: #123038;
+      --agent: #9c9cf0;
+      --agent-bg: #1e1e3a;
+      --app: #e5a55c;
+      --app-bg: #33240f;
+      --p-agent: #9c9cf0;
+      --p-extensions: #4ec08a;
+      --p-security: #e07a6e;
+      --p-platform: #58b8cc;
+      --p-interfaces: #e5a55c;
+      --flow: #4ec08a;
+      --warn: #e07a6e;
+    }
+  }
+  * { box-sizing: border-box; }
+  a { color: var(--agent); text-decoration: underline; text-underline-offset: 2px; }
+  body {
+    margin: 0;
+    padding: 32px 28px 64px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+
+  header h1 { margin: 0 0 6px; font-size: 25px; letter-spacing: -.3px; }
+  header .sub { color: var(--ink-2); font-size: 13.5px; margin: 0 0 18px; }
+  header .sub code { font-family: var(--mono); font-size: 12.5px; background: var(--panel); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); }
+
+  .stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 34px; }
+  .stat {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 13px; font-size: 12.5px; color: var(--ink-2);
+  }
+  .stat b { color: var(--ink); font-size: 15px; font-family: var(--mono); margin-right: 3px; }
+
+  /* ---- 三层带 ---- */
+  .band {
+    display: grid; grid-template-columns: 158px 1fr; gap: 20px;
+    margin-bottom: 14px;
+  }
+  .band-label { padding-top: 4px; }
+  .band-label .g {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 600; letter-spacing: .3px;
+    line-height: 1.9;
+  }
+  .band-label .n { font-size: 12px; color: var(--ink-2); margin-top: 4px; line-height: 1.5; }
+  .band-label .ln { font-size: 11.5px; color: var(--ink-3); margin-top: 6px; font-family: var(--mono); }
+  .band.p-agent .g { color: var(--p-agent); }
+  .band.p-extensions .g { color: var(--p-extensions); }
+  .band.p-security .g { color: var(--p-security); }
+  .band.p-platform .g { color: var(--p-platform); }
+  .band.p-interfaces .g { color: var(--p-interfaces); }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(228px, 1fr)); gap: 10px; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 13px 14px 12px; border-top: 3px solid var(--line);
+  }
+  .p-agent .card { border-top-color: var(--p-agent); }
+  .p-extensions .card { border-top-color: var(--p-extensions); }
+  .p-security .card { border-top-color: var(--p-security); }
+  .p-platform .card { border-top-color: var(--p-platform); }
+  .p-interfaces .card { border-top-color: var(--p-interfaces); }
+
+  .card h3 {
+    margin: 0; font-family: var(--mono); font-size: 13.5px; font-weight: 600;
+    display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  }
+  .card h3 .loc { font-size: 10.5px; color: var(--ink-3); font-weight: 400; }
+  .card .sum { font-size: 12px; color: var(--ink-2); margin: 5px 0 8px; }
+  .card ul { margin: 0; padding-left: 15px; }
+  .card li { font-size: 12px; color: var(--ink-2); margin-bottom: 2.5px; }
+  .card li::marker { color: var(--ink-3); }
+  .card li b { color: var(--ink); font-weight: 600; }
+  .card.wide { grid-column: 1 / -1; }
+
+  /* worlds 子表 */
+  .wrlds { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-top: 9px; }
+  .wrld {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 7px;
+    padding: 7px 9px; font-size: 11.5px;
+  }
+  .wrld .wn { font-family: var(--mono); font-weight: 600; font-size: 12px; color: var(--ink); }
+  .wrld .wt { color: var(--ink-3); font-family: var(--mono); font-size: 10.5px; }
+  .wrld.off { opacity: .55; }
+  .wrld.off .wn::after { content: " · 默认关"; font-size: 9.5px; color: var(--warn); font-family: inherit; font-weight: 400; }
+
+  /* ---- 流向 ---- */
+  h2.sec { font-size: 15px; margin: 38px 0 12px; letter-spacing: -.2px; }
+  h2.sec span { color: var(--ink-3); font-weight: 400; font-size: 12.5px; margin-left: 8px; }
+
+  .flow {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px 20px;
+  }
+  .frow { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-bottom: 9px; }
+  .frow:last-child { margin-bottom: 0; }
+  .frow .tag {
+    font-family: var(--mono); font-size: 11.5px; padding: 4px 9px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--line); color: var(--ink); white-space: nowrap;
+  }
+  .frow .tag.core { border-color: var(--core); color: var(--core); }
+  .frow .tag.agent { border-color: var(--agent); color: var(--agent); }
+  .frow .tag.app { border-color: var(--app); color: var(--app); }
+  .frow .tag.io { border-color: var(--flow); color: var(--flow); }
+  .frow .ar { color: var(--ink-3); font-size: 12px; }
+  .frow .note { font-size: 11.5px; color: var(--ink-3); margin-left: 4px; }
+  .flow .cap { font-size: 11.5px; color: var(--ink-3); margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+
+  /* ---- 工具清单 ---- */
+  .toolgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .tgroup { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 13px; }
+  .tgroup .th { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; margin-bottom: 6px; }
+  .tgroup .th .c { font-family: var(--mono); color: var(--ink-3); font-weight: 400; }
+  .tgroup code { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; margin: 2px 2px 0 0; }
+
+  footer {
+    margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
+    font-size: 12px; color: var(--ink-3); line-height: 1.9;
+  }
+  footer code { font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); }
+  footer b { color: var(--ink-2); }
+
+  @media (max-width: 760px) {
+    body { padding: 20px 14px 48px; }
+    .band { grid-template-columns: 1fr; gap: 8px; }
+    .band-label { display: flex; align-items: baseline; gap: 10px; }
+    .band-label .n, .band-label .ln { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Universal Agent · 功能架构</h1>
+    <p class="sub">
+      五个分区回答的是「这属于谁的职责」，<b>不是</b>依赖顺序：
+      <code>agent/</code> · <code>extensions/</code> · <code>security/</code> · <code>platform/</code> · <code>interfaces/</code>。
+      依赖方向在 <code>tests/test_layering.py</code> 的 <code>RANK</code> 里（坐标是分区下的子包），
+      这份图的同步由 <code>tests/test_arch_diagram.py</code> 拦。
+      外部对照（DeepSeek Harness 的 61 个域、同一个视角）见 <a href="DSH_ARCHITECTURE.html">DSH_ARCHITECTURE.html</a>。
+    </p>
+    <div class="stats" id="stats"></div>
+  </header>
+
+  <div id="bands"></div>
+
+  <h2 class="sec">一次请求，走哪条路 <span>每个 turn 的实际流向</span></h2>
+  <div class="flow" id="flow"></div>
+
+  <h2 class="sec">Agent 手上到底有多少能力 <span>默认注册的工具清单</span></h2>
+  <div class="toolgrid" id="tools"></div>
+
+  <footer>
+    <b>怎么更新这张图</b>　新增包 / 世界 / 工具后，改本文件顶部的
+    <code>&lt;script type="application/json" id="arch-data"&gt;</code> 数据块即可，布局自动重排，
+    不用碰任何渲染代码。规模数字可用 <code>python scripts/gen_arch.py --refresh</code> 刷新。<br>
+    <b>漏改会怎样</b>　<code>tests/test_arch_diagram.py</code> 会红：它要求真实包集合与图中的
+    <code>packages</code> 完全一致（多一个、少一个都报错），并且每个包至少要有一条能力描述。
+  </footer>
+
+</div>
+
+<script type="application/json" id="arch-data">
+{
+  "packages": [
+    {
+      "group": "agent",
+      "pkg": "kernel",
+      "lines": 774,
+      "files": 12,
+      "summary": "无业务语义的底座：不认识模型、工具、会话、世界",
+      "caps": [
+        "类型：Clock / CancelToken / ID 生成（测试可注入）",
+        "契约：<b>Goal / Todo</b> 的数据契约与状态机",
+        "<b>TypedEventBus</b>：emit / serial / waterfall",
+        "统一错误族（带 code，可序列化）"
+      ]
+    },
+    {
+      "group": "agent",
+      "pkg": "intelligence",
+      "lines": 1551,
+      "files": 19,
+      "summary": "模型接入与提示词，只知道 messages in / messages out",
+      "caps": [
+        "<b>LlmAdapter</b> 协议：唯一方法 <b>stream</b>",
+        "providers：OpenAI 兼容（DeepSeek / Qwen / Ollama / vLLM，SSE）",
+        "<b>fold</b>：StreamChunk → AssistantMessage",
+        "routing：Provider 注册、模型路由、重试 + token 记账",
+        "prompting：IDENTITY / RULES / ContextSource 装配"
+      ]
+    },
+    {
+      "group": "agent",
+      "pkg": "context",
+      "lines": 2779,
+      "files": 24,
+      "summary": "会话事实、上下文装配、记忆。**唯一的真相是事件流**",
+      "caps": [
+        "<b>SessionLog</b>：事件流的唯一写入入口（JSONL 即事实）",
+        "<b>surface 折叠</b>：事件流 → 模型实际看到的消息序列",
+        "builder：裁剪到一次请求放得下；超预算就 <b>compact</b> 折叠最早一段",
+        "memory：跨会话长期笔记（JSONL + 关键词检索）",
+        "repair：把崩溃后没写完的会话修成可以继续的会话"
+      ]
+    },
+    {
+      "group": "agent",
+      "pkg": "runtime",
+      "lines": 1567,
+      "files": 13,
+      "summary": "把一个 turn 跑完的那台机器",
+      "caps": [
+        "<b>Agent Loop</b>：step 上限 / turn / 步数耗尽返回 BLOCKED",
+        "inbox：人在一轮中间插话的唯一入口",
+        "drift：把「它在原地打转」变成一句能读到的提示",
+        "jobs：后台任务句柄，Agent 跑长任务时用户还能继续发指令"
+      ]
+    },
+    {
+      "group": "extensions",
+      "pkg": "capabilities",
+      "lines": 3075,
+      "files": 23,
+      "summary": "智能体能做什么：工具运行时、内置工具、技能",
+      "caps": [
+        "<b>ToolDefinition</b> / <b>ToolOutcome</b>：五态闭集",
+        "executor：参数校验 → 拦截链 → 权限判定 → 执行 → 归一化",
+        "spill：超长结果落盘，只回一个定位符",
+        "内置工具：文件 6 · shell 3 · 计划与目标 3 · 记忆 2 · 子代理 1 · 图表 3",
+        "skills：可被激活的指令包，模型能自己装 SKILL.md（只允许 https + 大小上限）"
+      ]
+    },
+    {
+      "group": "extensions",
+      "pkg": "worlds",
+      "lines": 13338,
+      "files": 45,
+      "summary": "六类被操作的外部系统，各自独立、互不 import",
+      "caps": [
+        "目录约定：每个世界同形（model / seam / tools / providers / fake）",
+        "worlds 之间**零**横向 import，共享物一律上浮到 capabilities / security",
+        "模型永远只能通过工具触达世界，世界不知道 Agent 的存在"
+      ]
+    },
+    {
+      "group": "extensions",
+      "pkg": "integrations",
+      "lines": 849,
+      "files": 7,
+      "summary": "外部系统接进来：MCP 与声明式 HTTP 服务",
+      "caps": [
+        "<b>MCP 客户端</b>：stdio 传输，一个 server 一个子进程",
+        "connector：把外部 HTTP 服务声明式地变成一个工具包",
+        "接不上的 server 不影响启动（MCP 是可选配件）"
+      ]
+    },
+    {
+      "group": "security",
+      "pkg": "policy",
+      "lines": 176,
+      "files": 2,
+      "summary": "回答「这一步能不能做」",
+      "caps": [
+        "4 档权限：read / write / exec / destructive",
+        "glob 规则匹配",
+        "审批协议：问人 / 本会话全部允许",
+        "危险等级判定不散落在各工具里"
+      ]
+    },
+    {
+      "group": "platform",
+      "pkg": "configuration",
+      "lines": 473,
+      "files": 2,
+      "summary": "env + .env + 默认值 → 一个 Settings 对象",
+      "caps": [
+        "<b>Settings.load()</b>：先铺 .env，再盖真实环境变量",
+        "工作区白名单：不开放任意路径（它就是文件工具的越界边界）",
+        "预算夹取：<b>max_prompt_chars</b> 不会超过模型真实窗口",
+        "compact_at / compact_keep 关系在构造时校验，配错直接启动失败"
+      ]
+    },
+    {
+      "group": "platform",
+      "pkg": "infrastructure",
+      "lines": 1045,
+      "files": 16,
+      "summary": "一切副作用与观察都从这里出去",
+      "caps": [
+        "<b>LocalExecution</b> + 路径监狱：文件工具的唯一出口",
+        "可取消子进程 + 进程组终止（超时 ≠ 杀掉重跑）",
+        "输出截断与解码；结构化 JSON 日志",
+        "observability：从事件流派生 <b>SessionMetrics</b>（只读投影）"
+      ]
+    },
+    {
+      "group": "platform",
+      "pkg": "services",
+      "lines": 169,
+      "files": 5,
+      "summary": "服务容器：按类型登记，按 scope 解析",
+      "caps": [
+        "显式注册 / 解析 / 子 scope",
+        "当前只有测试在用——生产装配走 bootstrap 的静态装配",
+        "存在理由是插件化的前置：插件要拿到依赖，必须先有人登记"
+      ]
+    },
+    {
+      "group": "platform",
+      "pkg": "bootstrap",
+      "lines": 1288,
+      "files": 2,
+      "summary": "组合根：**唯一**知道「这是一个产品」的包",
+      "caps": [
+        "<b>Runtime.create()</b>：读配置、装世界、选 profile、拼全系统",
+        "世界是可开关的 <b>WorldGroup</b>，顺序即 UI 顺序",
+        "MCP / 附件 / spill 的实例必须被 Runtime 持有，否则 GC 后就静默失效"
+      ]
+    },
+    {
+      "group": "interfaces",
+      "pkg": "api",
+      "lines": 1005,
+      "files": 2,
+      "summary": "HTTP API + SSE 流式对话",
+      "caps": [
+        "一个 session 同时只能跑一个 turn（第二个请求 409）",
+        "审批走带外通道：<b>/approvals</b>，不挂在 SSE 上",
+        "流式是默认；非流式只是给脚本的便利路径"
+      ]
+    },
+    {
+      "group": "interfaces",
+      "pkg": "cli",
+      "lines": 354,
+      "files": 2,
+      "summary": "命令行入口——最薄的一个",
+      "caps": [
+        "流式必须消费运行时事件（<b>agent/chunk</b>），不能等 turn 结束再打印",
+        "斜杠命令：用户给自己留的开关，不经过模型",
+        "退出时整批收掉后台任务与 MCP 子进程"
+      ]
+    },
+    {
+      "group": "interfaces",
+      "pkg": "desktop",
+      "lines": 663,
+      "files": 2,
+      "summary": "桌面窗口：一个进程里同时跑后端和 WebView",
+      "caps": [
+        "同一份 <b>Runtime</b>，前端只是本机的一个 HTTP 客户端",
+        "配置写回机器级 .env（与 CLI 读的是同一份）",
+        "没有前端构建产物时 API 照常可用，只是没有页面"
+      ]
+    }
+  ],
+  "groups": {
+    "agent": {
+      "nature": "智能体本体。不知道自己在哪个产品里跑。"
+    },
+    "extensions": {
+      "nature": "可以拔掉的扩展。本体只看得见它们的契约。"
+    },
+    "security": {
+      "nature": "这一步能不能做。"
+    },
+    "platform": {
+      "nature": "技术平台。不知道「智能体」要做什么。"
+    },
+    "interfaces": {
+      "nature": "人从这里进来。只做翻译与转发。"
+    }
+  },
+  "worlds": [
+    {
+      "name": "mobile",
+      "tools": 20,
+      "lines": 9081,
+      "enabled": true
+    },
+    {
+      "name": "home",
+      "tools": 7,
+      "lines": 1453,
+      "enabled": false
+    },
+    {
+      "name": "music",
+      "tools": 3,
+      "lines": 1027,
+      "enabled": true
+    },
+    {
+      "name": "news",
+      "tools": 1,
+      "lines": 1093,
+      "enabled": true
+    },
+    {
+      "name": "web",
+      "tools": 1,
+      "lines": 637,
+      "enabled": true
+    },
+    {
+      "name": "computer",
+      "tools": 0,
+      "lines": 9,
+      "enabled": false
+    }
+  ],
+  "tool_groups": [
+    {
+      "label": "文件",
+      "count": 6,
+      "names": [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob",
+        "grep",
+        "list_dir"
+      ]
+    },
+    {
+      "label": "shell",
+      "count": 3,
+      "names": [
+        "shell",
+        "shell_output",
+        "shell_kill"
+      ]
+    },
+    {
+      "label": "计划与目标",
+      "count": 3,
+      "names": [
+        "todo_write",
+        "get_goal",
+        "update_goal"
+      ]
+    },
+    {
+      "label": "记忆",
+      "count": 2,
+      "names": [
+        "memory_search",
+        "memory_write"
+      ]
+    },
+    {
+      "label": "子代理",
+      "count": 1,
+      "names": [
+        "task"
+      ]
+    },
+    {
+      "label": "技能安装",
+      "count": 1,
+      "names": [
+        "install_skill"
+      ]
+    },
+    {
+      "label": "world · mobile",
+      "count": 20,
+      "names": [
+        "mobile_observe",
+        "mobile_tap",
+        "mobile_swipe",
+        "mobile_set_wheel",
+        "mobile_scroll_to",
+        "…"
+      ]
+    },
+    {
+      "label": "world · home（默认关）",
+      "count": 7,
+      "names": [
+        "home_observe",
+        "home_light_turn_on",
+        "home_lock_unlock",
+        "…"
+      ]
+    },
+    {
+      "label": "world · music",
+      "count": 3,
+      "names": [
+        "music_now_playing",
+        "music_search",
+        "music_play"
+      ]
+    },
+    {
+      "label": "world · news",
+      "count": 1,
+      "names": [
+        "news_weekly"
+      ]
+    },
+    {
+      "label": "world · web",
+      "count": 1,
+      "names": [
+        "web_fetch"
+      ]
+    },
+    {
+      "label": "world · visual",
+      "count": 3,
+      "names": [
+        "chart_bar",
+        "chart_line",
+        "diagram_flow"
+      ]
+    }
+  ],
+  "flow": [
+    {
+      "step": "输入",
+      "items": [
+        [
+          "user/message",
+          "io"
+        ],
+        [
+          "runtime/agent/inbox",
+          "agent"
+        ]
+      ]
+    },
+    {
+      "step": "备上下文",
+      "items": [
+        [
+          "context/context_builder",
+          "agent"
+        ],
+        [
+          "surface ← context/session",
+          "core"
+        ],
+        [
+          "compact（超预算时）",
+          "agent"
+        ]
+      ]
+    },
+    {
+      "step": "问模型",
+      "items": [
+        [
+          "intelligence/models.stream",
+          "core"
+        ],
+        [
+          "fold → AssistantMessage",
+          "core"
+        ]
+      ]
+    },
+    {
+      "step": "有工具调用",
+      "items": [
+        [
+          "capabilities/tools/executor",
+          "agent"
+        ],
+        [
+          "security/policy 判权限",
+          "core"
+        ],
+        [
+          "infrastructure/execution",
+          "core"
+        ],
+        [
+          "worlds/mobile",
+          "app"
+        ]
+      ]
+    },
+    {
+      "step": "落盘",
+      "items": [
+        [
+          "tool/call · tool/result",
+          "io"
+        ],
+        [
+          "context/session（唯一事实）",
+          "core"
+        ]
+      ]
+    },
+    {
+      "step": "收尾",
+      "items": [
+        [
+          "assistant/message",
+          "io"
+        ],
+        [
+          "turn/end",
+          "io"
+        ]
+      ]
+    }
+  ]
+}
+</script>
+
+<script>
+(function () {
+  var DATA = JSON.parse(document.getElementById('arch-data').textContent);
+
+  // ---- 顶部统计 ----
+  var totalLines = DATA.packages.reduce(function (s, p) { return s + p.lines; }, 0);
+  var defined = DATA.tool_groups.reduce(function (s, g) { return s + g.count; }, 0);
+  var off = DATA.tool_groups
+    .filter(function (g) { return g.label.indexOf('默认关') !== -1; })
+    .reduce(function (s, g) { return s + g.count; }, 0);
+  var stats = [
+    [totalLines.toLocaleString(), '行代码'],
+    [DATA.packages.length, '个有代码的子包'],
+    [DATA.worlds.length, '个世界'],
+    [(defined - off), '个工具已注册（定义 ' + defined + '）']
+  ];
+  document.getElementById('stats').innerHTML = stats.map(function (s) {
+    return '<div class="stat"><b>' + s[0] + '</b>' + s[1] + '</div>';
+  }).join('');
+
+  // ---- 五个分区 ----
+  // 五个分区（不是依赖规则——依赖矩阵在 tests/test_layering.py 的 RANK 里）
+  var ORDER = ['agent', 'extensions', 'security', 'platform', 'interfaces'];
+  var NAME = {
+    agent: ['agent/', '本体'],
+    extensions: ['extensions/', '可拔掉'],
+    security: ['security/', '能不能做'],
+    platform: ['platform/', '技术平台'],
+    interfaces: ['interfaces/', '入口']
+  };
+
+  function card(p) {
+    var li = p.caps.map(function (c) { return '<li>' + c + '</li>'; }).join('');
+    var html = '<div class="card' + (p.wide ? ' wide' : '') + '">' +
+      '<h3><span>' + p.pkg + '/</span><span class="loc">' + p.lines.toLocaleString() +
+      ' 行 · ' + p.files + ' 文件</span></h3>' +
+      '<div class="sum">' + p.summary + '</div>' +
+      '<ul>' + li + '</ul>';
+
+    if (p.pkg === 'worlds') {
+      html += '<div class="wrlds">' + DATA.worlds.map(function (w) {
+        return '<div class="wrld' + (w.enabled ? '' : ' off') + '">' +
+          '<div class="wn">' + w.name + '</div>' +
+          '<div class="wt">' + w.tools + ' 工具 · ' + w.lines.toLocaleString() + ' 行</div>' +
+          '</div>';
+      }).join('') + '</div>';
+    }
+    return html + '</div>';
+  }
+
+  document.getElementById('bands').innerHTML = ORDER.map(function (g) {
+    var pkgs = DATA.packages.filter(function (p) { return p.group === g; });
+    var lines = pkgs.reduce(function (s, p) { return s + p.lines; }, 0);
+    return '<div class="band p-' + g + '">' +
+      '<div class="band-label">' +
+        '<div class="g">' + NAME[g].join('<br>') + '</div>' +
+        '<div class="n">' + DATA.groups[g].nature + '</div>' +
+        '<div class="ln">' + lines.toLocaleString() + ' 行 · ' + pkgs.length + ' 包</div>' +
+      '</div>' +
+      '<div class="cards">' + pkgs.map(card).join('') + '</div>' +
+    '</div>';
+  }).join('');
+
+  // ---- 流向 ----
+  document.getElementById('flow').innerHTML = DATA.flow.map(function (row, i) {
+    var parts = ['<span class="ar">' + (i + 1) + '.</span>', '<span class="tag">' + row.step + '</span>', '<span class="ar">→</span>'];
+    row.items.forEach(function (it, j) {
+      parts.push('<span class="tag ' + it[1] + '">' + it[0] + '</span>');
+      if (j < row.items.length - 1) parts.push('<span class="ar">→</span>');
+    });
+    return '<div class="frow">' + parts.join('') + '</div>';
+  }).join('') +
+  '<div class="cap">模型永远只看 <b>surface 的投影</b>，不看被改过的历史；工具结果先落盘再进下一步。' +
+  '这就是「会话日志是唯一事实来源」在流程图上的样子。</div>';
+
+  // ---- 工具清单 ----
+  document.getElementById('tools').innerHTML = DATA.tool_groups.map(function (g) {
+    return '<div class="tgroup">' +
+      '<div class="th"><span>' + g.label + '</span><span class="c">' + g.count + '</span></div>' +
+      g.names.map(function (n) { return '<code>' + n + '</code>'; }).join('') +
+    '</div>';
+  }).join('');
+})();
+</script>
+</body>
+</html>

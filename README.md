@@ -20,29 +20,40 @@
 
 ```
 src/universal_agent/
-├── core/                 第一层：没有"智能体"这个概念，每个包都能单独活
-│   ├── kernel/           错误族 · 取消令牌 · 事件总线 · 服务容器 · 时钟 · 标识
-│   ├── llm/              7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 注册表 · 重试 · 记账
-│   ├── policy/           4 档权限 · glob 规则 · 审批协议
-│   ├── session/          事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 投影
-│   ├── execution/        路径监狱 · 进程组终止 · 输出截断
-│   └── observability/    JSON 日志 · 从事件流派生指标
-├── agent/                第二层：智能体本体，不知道自己在哪个产品里跑
-│   ├── tools/            定义 · 注册表 · 执行器（权限/超时/取消/归因）· 内置 7 个
-│   ├── memory/           JSONL 长期笔记 · 关键词检索 · 注入上限
-│   ├── extensions/       Skill · MCP(stdio) · Connector(声明式 HTTP)
-│   └── runtime/          inbox · prompt · context · agent loop · jobs
-└── app/                  第三层：装配与外部世界，只有这里知道"这是个产品"
-    ├── worlds/           六类被操作的外部系统（mobile/home/computer/web/news/music）
-    ├── visual/           结构化数据 → 合规 SVG 图表
-    └── product/          配置 · 装配 · CLI · HTTP API(SSE) · 桌面窗口 · 导出
-frontend/                 React 19 + Vite · 会话列表 · 流式消息流 · 工具卡 · 审批弹窗
+├── agent/           智能体本体。不知道自己在哪个产品里跑
+│   ├── kernel/          不会说"智能体"三个字：类型 · Goal/Todo 契约 · 事件总线 · 错误族
+│   ├── intelligence/    模型接入与提示词：7 种流 chunk · 折叠器 · OpenAI 兼容 SSE · 路由重试 · 记账
+│   ├── context/         事件信封 · JSONL 存储 · surface 折叠 · 崩溃修复 · 上下文装配 · 记忆 · 导出
+│   └── runtime/         inbox · agent loop · jobs · 漂移检测 · 运行状态
+├── extensions/      可以拔掉的扩展。本体只看得见它们的契约
+│   ├── capabilities/    工具定义 · 注册表 · 执行器（权限/超时/取消/归因）· 内置工具 · 图表 · Skill
+│   ├── worlds/          六类被操作的外部系统（mobile/home/computer/web/news/music）
+│   └── integrations/    MCP(stdio) · Connector(声明式 HTTP)
+├── security/        这一步能不能做：4 档权限 · glob 规则 · 审批协议 · 审计
+├── platform/        技术平台。不知道"智能体"要做什么
+│   ├── configuration/   配置读取与校验
+│   ├── infrastructure/  路径监狱 · 进程组终止 · 输出截断 · JSON 日志 · 指标
+│   ├── services/        服务容器 · 注册表
+│   ├── events/          事件分发
+│   ├── plugins/         插件装配
+│   └── bootstrap/       装配（Runtime.create）· profile
+└── interfaces/      人怎么进来：CLI · HTTP API(SSE) · 桌面窗口
+
+applications/        运行应用：personal / headless / local（各自 apply_profile 后调 CLI）
+bundles/             插件组合包：声明"这个产品要装哪些世界与能力"
+profiles/            运行配置方案：personal.yaml / headless.yaml / local.yaml
+config/              系统配置模板：default.yaml / logging.yaml（参考用，不参与加载）
+data/                本地运行数据：memory / sessions / storage
+frontend/            React 19 + Vite · 会话列表 · 流式消息流 · 工具卡 · 审批弹窗
 ```
 
-**上面的顺序就是依赖顺序**（上依赖下，反向由 `tests/test_layering.py` 拦）。
+**分区管职责，不表示依赖顺序**——依赖顺序编码在
+[`tests/architecture/test_layering.py`](tests/architecture/test_layering.py) 的 `RANK` 里，
+坐标是「分区/子包」。`agent/` 里同时有最低层（`agent/kernel`）和第 6 层（`agent/runtime`）。
 
-想先看全貌：[**`docs/ARCHITECTURE.html`**](docs/ARCHITECTURE.html)（功能架构图 —— 每个模块能做什么、
-一次请求怎么走、手上到底有多少工具）。逐文件职责查 [`docs/MAP.md`](docs/MAP.md)，
+想先看全貌：[**`docs/architecture/ARCHITECTURE.html`**](docs/architecture/ARCHITECTURE.html)
+（功能架构图 —— 每个模块能做什么、一次请求怎么走、手上到底有多少工具）。
+逐文件职责查 [`docs/architecture/MAP.md`](docs/architecture/MAP.md)，
 为什么这么分层查 [`ARCHITECTURE.md`](ARCHITECTURE.md) §4。
 
 ## 快速开始
@@ -72,7 +83,7 @@ python -m venv .venv
 HTTP API：
 
 ```bash
-.venv/Scripts/python -m uvicorn universal_agent.app.product.api:create_app --factory --port 8000
+.venv/Scripts/python -m uvicorn universal_agent.interfaces.api.app:create_app --factory --port 8000
 # POST /sessions · PATCH/DELETE /sessions/{id} · POST /sessions/{id}/stream (SSE)
 # GET/POST /sessions/{id}/approvals · POST /sessions/{id}/cancel
 # GET /tools · GET /skills · GET /workspace/tree · GET /workspace/file
@@ -84,7 +95,7 @@ HTTP API：
 
 ```bash
 cd frontend && npm install && npm run build     # 产出 frontend/dist
-cd .. && .venv/Scripts/python -m uvicorn universal_agent.app.product.api:create_app --factory --port 8000
+cd .. && .venv/Scripts/python -m uvicorn universal_agent.interfaces.api.app:create_app --factory --port 8000
 # 打开 http://127.0.0.1:8000
 ```
 
@@ -97,12 +108,12 @@ cd .. && .venv/Scripts/python -m uvicorn universal_agent.app.product.api:create_
 
 > 前端未构建时 API 照常工作，只是没有页面——不会因为缺一个 `dist/` 导致 CLI 也起不来。
 
-![对话界面](docs/screenshots/chat-light.png)
+![对话界面](docs/guides/screenshots/chat-light.png)
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/approval.png" alt="审批弹窗"></td>
-<td width="50%"><img src="docs/screenshots/chat-dark.png" alt="深色主题"></td>
+<td width="50%"><img src="docs/guides/screenshots/approval.png" alt="审批弹窗"></td>
+<td width="50%"><img src="docs/guides/screenshots/chat-dark.png" alt="深色主题"></td>
 </tr>
 </table>
 
@@ -187,7 +198,7 @@ Platform-Tools 不进仓库（`.iot/` 已 gitignore，二进制几十 MB 且平�
 | Web UI 契约 | `test_api_ui.py`：SSE 帧必须带类型标签、删除后列表不可见、越界路径 400 |
 
 ```bash
-.venv/Scripts/python -m pytest              # 167 例，不碰网络
+.venv/Scripts/python -m pytest              # 照跑 5 个桶，不碰网络
 .venv/Scripts/python -m pytest -m live      # 真实模型冒烟（需 .env）
 ```
 
@@ -207,4 +218,10 @@ Platform-Tools 不进仓库（`.iot/` 已 gitignore，二进制几十 MB 且平�
 |---|---|
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 系统形状：第一性原理、契约、时序、不变量、实现现状 |
 | [`DECISIONS.md`](DECISIONS.md) | 已确认决策 + 已决 ADR（每条都写"否决了什么"）+ 刻意未实现清单 |
-| `docs/research/` | 对 DSH 的源码级研究 |
+| [`docs/architecture/MAP.md`](docs/architecture/MAP.md) | 逐文件索引：每个 `.py` 干什么、"我要改 X 动哪里" |
+| [`docs/architecture/`](docs/architecture) | 架构图（HTML）、设计原则、DSH 逆向研究 |
+| [`docs/contracts/`](docs/contracts) | 模块对外承诺了什么：类目录、函数目录、依赖图、执行流 |
+| [`docs/plugins/`](docs/plugins) | 怎么接一个新能力进来（世界 / 插件 / bundle） |
+| [`docs/development/`](docs/development) | 代码体检报告、路线图、读代码的顺序 |
+| [`docs/operations/`](docs/operations) | 上线前的就绪度评估与验收计划 |
+| [`tests/README.md`](tests/README.md) | 5 个测试桶怎么分：unit / integration / plugins / e2e / architecture |

@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目标架构图 · Agent / World / Adapter / Control Plane</title>
+<style>
+  :root {
+    --bg: #f7f8fa; --panel: #ffffff; --ink: #1a1d23; --ink-2: #5a6170; --ink-3: #8b93a3;
+    --line: #e3e6ec; --core: #2f7d8f; --core-bg: #eaf5f7; --agent: #5b5bd6; --agent-bg: #eeeefc;
+    --app: #c2701a; --app-bg: #fdf2e4; --flow: #0f7b4f; --warn: #b4453a; --radius: 10px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --panel: #1b1e24; --ink: #e8eaef; --ink-2: #a3abbb; --ink-3: #6f7787;
+      --line: #2b2f38; --core: #58b8cc; --core-bg: #123038; --agent: #9c9cf0; --agent-bg: #1e1e3a;
+      --app: #e5a55c; --app-bg: #33240f; --flow: #4ec08a; --warn: #e07a6e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px 28px 64px; background: var(--bg); color: var(--ink);
+    font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 1240px; margin: 0 auto; }
+  a { color: var(--agent); text-decoration: underline; text-underline-offset: 2px; }
+  h1 { margin: 0 0 6px; font-size: 25px; letter-spacing: -.3px; }
+  .sub { color: var(--ink-2); font-size: 13.5px; margin: 0 0 16px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin: 14px 0 26px;
+    font-size: 12px; color: var(--ink-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 22px; height: 0; border-top: 2px solid var(--flow); }
+  .sw.dash { border-top-style: dashed; border-top-color: var(--warn); }
+
+  .diagram { display: grid; grid-template-columns: minmax(226px,1.15fr) 104px minmax(206px,1fr) 96px minmax(206px,1fr) 92px minmax(170px,.8fr);
+    gap: 0; align-items: stretch; }
+  .col { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px; min-height: 268px; }
+  .col.agent { border-top: 3px solid var(--agent); }
+  .col.world { border-top: 3px solid var(--core); }
+  .col.adapter { border-top: 3px solid var(--app); }
+  .col.real { border-top: 3px solid var(--ink-3); background: transparent; }
+  .col h2 { margin: 0 0 3px; font-size: 15px; font-weight: 600; }
+  .col .role { font-size: 11.5px; color: var(--ink-3); margin: 0 0 12px; font-family: var(--mono); }
+  .col.agent h2 { color: var(--agent); } .col.world h2 { color: var(--core); }
+  .col.adapter h2 { color: var(--app); }
+  .box { border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; margin-bottom: 7px;
+    background: var(--bg); }
+  .box b { display: block; font-size: 12.5px; font-weight: 600; }
+  .box small { display: block; font-size: 11px; color: var(--ink-2); margin-top: 2px; line-height: 1.45; }
+  .box code { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+  .box.hi { background: var(--agent-bg); border-color: var(--agent); }
+  .box.hi small { color: var(--ink-2); }
+  .tag { display: inline-block; font-size: 10px; padding: 0 5px; border-radius: 4px;
+    border: 1px solid var(--line); color: var(--ink-3); margin-left: 5px; font-family: var(--mono); }
+  .tag.soon { color: var(--warn); border-color: var(--warn); }
+
+  .link { display: flex; flex-direction: column; justify-content: center; align-items: center;
+    text-align: center; gap: 5px; padding: 0 4px; }
+  .link .line { width: 100%; border-top: 2px solid var(--flow); position: relative; }
+  .link .line::after { content: ""; position: absolute; right: -1px; top: -4px;
+    border-left: 6px solid var(--flow); border-top: 4px solid transparent; border-bottom: 4px solid transparent; }
+  .link .lbl { font-size: 10.5px; color: var(--ink-2); line-height: 1.35; }
+  .link .lbl code { font-family: var(--mono); font-size: 10px; }
+
+  .cp { margin-top: 22px; background: var(--panel); border: 1px solid var(--line);
+    border-top: 3px solid var(--app); border-radius: var(--radius); padding: 15px 17px; }
+  .cp h2 { margin: 0 0 3px; font-size: 15px; color: var(--app); }
+  .cp .role { font-size: 11.5px; color: var(--ink-3); font-family: var(--mono); margin-bottom: 12px; }
+  .cp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px,1fr)); gap: 9px; }
+  .cp-grid .box { background: var(--app-bg); border-color: var(--app); }
+
+  .bridge { margin-top: 14px; border: 1px dashed var(--warn); border-radius: var(--radius);
+    padding: 13px 16px; background: transparent; }
+  .bridge h3 { margin: 0 0 8px; font-size: 13px; color: var(--warn); font-weight: 600; }
+  .bridge ul { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--ink-2); }
+  .bridge li { margin: 4px 0; }
+  .bridge code { font-family: var(--mono); font-size: 11.5px; color: var(--ink); }
+
+  .note { margin-top: 22px; font-size: 12px; color: var(--ink-2); border-left: 3px solid var(--flow);
+    padding-left: 12px; }
+  .note b { color: var(--ink); }
+  footer { margin-top: 26px; font-size: 11.5px; color: var(--ink-3); }
+
+  @media (max-width: 1080px) {
+    .diagram { grid-template-columns: 1fr; gap: 10px; }
+    .link { flex-direction: row; padding: 4px 0; }
+    .link .line { width: 46%; }
+    .link .line::after { right: -1px; }
+    .col { min-height: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>目标架构：Agent 独立，中台通过接口接入</h1>
+    <p class="sub">实线 = 当前已实现并用测试守住；红色虚线 = 未来新增的标准接口。
+      配套审查：<a href="AGENT_ARCHITECTURE_AUDIT.md">现状</a> ·
+      <a href="AGENT_CONTROL_PLANE_BOUNDARY.md">边界</a> ·
+      <a href="AGENT_DECOUPLING_RECOMMENDATIONS.md">拆分顺序</a></p>
+    <div class="legend">
+      <span><i class="sw"></i>已实现的调用方向</span>
+      <span><i class="sw dash"></i>待建的 Provider 接口</span>
+      <span>标注 <span class="tag">已实现</span> 的是当前代码里真实存在的东西</span>
+    </div>
+  </header>
+
+  <div class="diagram">
+    <section class="col agent">
+      <h2>Universal Agent</h2>
+      <p class="role">独立运行 · 不依赖中台</p>
+      <div class="box hi">
+        <b>Agent Core <span class="tag">由模型承担</span></b>
+        <small>意图理解、推理、规划、工具选择。没有独立 Planner 类：
+          规则在 <code>prompt.py</code>，能力在 tool schema。</small>
+      </div>
+      <div class="box">
+        <b>Agent Runtime</b>
+        <small><code>agent.py::run_turn / _drive</code> · turn/step 生命周期、取消、
+          权限、事件总线、漂移提醒。</small>
+      </div>
+      <div class="box">
+        <b>Session 事实层</b>
+        <small><code>SessionLog</code> + <code>surface</code> + <code>projection</code>：
+          任务状态、上下文、执行日志自持，可重放。</small>
+      </div>
+      <div class="box">
+        <b>工具执行器</b>
+        <small><code>ToolExecutor</code>：pre-execute → policy → approval → body →
+          post-execute → 落盘。</small>
+      </div>
+    </section>
+
+    <div class="link">
+      <div class="lbl"><code>ToolDefinition</code><br><code>ActionResult</code><br>五态回执</div>
+      <div class="line"></div>
+    </div>
+
+    <section class="col world">
+      <h2>World</h2>
+      <p class="role">环境契约 · 只说"能做什么"</p>
+      <div class="box">
+        <b>Home World</b>
+        <small><code>HomeStore</code> Protocol + <code>build_home_tools()</code>。
+          含执行后状态校验（MISMATCH / UNREACHABLE）。</small>
+      </div>
+      <div class="box">
+        <b>Mobile World</b>
+        <small><code>MobileStore</code> Protocol + <code>mobile/verify.py</code>。
+          动作前后各抓一次快照做三轴判定。</small>
+      </div>
+      <div class="box">
+        <b>Web / Music / News</b>
+        <small><code>WebSeam</code> / <code>MusicSeam</code> / <code>NewsSeam</code>：
+          provider 注册表，没有 provider 就不注册工具。</small>
+      </div>
+      <div class="box">
+        <b>Computer World <span class="tag soon">空壳</span></b>
+        <small>目录存在但没有契约；目前由 builtin shell + 本地执行器代替。</small>
+      </div>
+    </section>
+
+    <div class="link">
+      <div class="lbl">Protocol<br>注入实现</div>
+      <div class="line"></div>
+    </div>
+
+    <section class="col adapter">
+      <h2>Adapter / Executor</h2>
+      <p class="role">抽象能力 → 具体操作</p>
+      <div class="box">
+        <b>设备适配器</b>
+        <small><code>MqttHomeStore</code> · <code>HaHomeStore</code> ·
+          <code>AdbMobileStore</code> · fake 实现。</small>
+      </div>
+      <div class="box">
+        <b>服务 provider</b>
+        <small><code>HttpFetchProvider</code> · <code>RssNewsProvider</code> ·
+          <code>KuGouProvider</code>。</small>
+      </div>
+      <div class="box">
+        <b>本地执行</b>
+        <small><code>LocalExecution</code> + <code>Workspace</code> 路径监狱 +
+          可取消子进程。</small>
+      </div>
+      <div class="box">
+        <b>外部工具</b>
+        <small>MCP stdio client · HTTP Connector · Skill / Memory Source。</small>
+      </div>
+    </section>
+
+    <div class="link">
+      <div class="lbl">MQTT / ADB<br>HTTP / Shell</div>
+      <div class="line"></div>
+    </div>
+
+    <section class="col real">
+      <h2>真实世界</h2>
+      <p class="role">Agent 不直接认识</p>
+      <div class="box"><b>灯 · 锁 · 传感器</b></div>
+      <div class="box"><b>手机 / 平板</b></div>
+      <div class="box"><b>文件系统 · 进程</b></div>
+      <div class="box"><b>网页 · RSS · 播放器</b></div>
+    </section>
+  </div>
+
+  <section class="cp">
+    <h2>Control Plane（未来独立运行）</h2>
+    <p class="role">管理设备、数据、账号、权限、配置与监控 · 不介入 Agent 的推理和规划</p>
+    <div class="cp-grid">
+      <div class="box"><b>设备注册与目录</b><small>设备台账、上下线、归属关系</small></div>
+      <div class="box"><b>用户与组织</b><small>身份、租户、成员关系</small></div>
+      <div class="box"><b>统一权限配置</b><small>策略下发；判定仍留在 ToolExecutor</small></div>
+      <div class="box"><b>配置中心</b><small>世界开关、provider 选择、策略参数</small></div>
+      <div class="box"><b>运行监控</b><small>跨会话聚合视图，读 Agent 投影</small></div>
+      <div class="box"><b>日志与审计</b><small>集中收集，事实仍在 SessionLog</small></div>
+    </div>
+  </section>
+
+  <section class="bridge">
+    <h3>两者之间只有这四条虚线接口 —— 这是"独立"的全部含义</h3>
+    <ul>
+      <li><code>EventSource</code>：中台把设备告警、定时任务、审批结果推进 Agent →
+        落盘为 <code>external/event</code> → 决定唤醒哪个会话。
+        <b>当前缺口</b>：<code>inbox.py</code> 只是内存 deque。</li>
+      <li><code>DeviceProvider</code>：回答"有什么设备、在哪、是否在线"；
+        <b>不负责操作</b>——操作仍由 HomeStore / MobileStore 承担，接口形状刻意不同。</li>
+      <li><code>ConfigProvider</code> + <code>PolicyProvider</code>：提供配置与策略的<b>来源</b>；
+        判定逻辑、prompt、World 契约都不变。</li>
+      <li><code>ProjectionReader</code>：中台读 Agent 的派生视图（会话状态 / 用量 / 计划），
+        不拷贝日志、不反向写入。</li>
+    </ul>
+  </section>
+
+  <p class="note"><b>重要：</b>当前项目已经有 Host（CLI / HTTP / Desktop 三种壳 + 装配层），
+    但<b>没有 Control Plane</b>。上图中红色部分全部是未来能力。
+    现有混合点集中在宿主层（<code>runtime.py</code> 的具体设备类型、
+    <code>api.py</code> 的 Home 专属路由），而 <code>core/</code> 与
+    <code>agent/runtime/</code> 已被机器守门禁止依赖它们——
+    这正是对未来最有利的位置。</p>
+
+  <footer>快照 2026-12-11 · 基于源码与 tests/test_layering.py 的依赖方向核对，非推测。</footer>
+</div>
+</body>
+</html>

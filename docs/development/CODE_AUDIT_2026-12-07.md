@@ -4,7 +4,7 @@
 > 重排前的布局。现在包已归入 `core/` / `agent/` / `app/` 三层，例如
 > `src/universal_agent/product/runtime.py` → `src/universal_agent/app/product/runtime.py`、
 > `src/universal_agent/worlds/web/` → `src/universal_agent/app/worlds/web/`。
-> 当前布局以 [`docs/MAP.md`](MAP.md) 为准（由 `tests/test_docs_layout.py` 守着不会过期）。
+> 当前布局以 [`docs/architecture/MAP.md`](../architecture/MAP.md) 为准（由 `tests/test_docs_layout.py` 守着不会过期）。
 
 > 体检时间：2026-12-07　范围：`src/`、`frontend/src/`、`tests/`、`.iot/`、仓库卫生
 > 手段：ruff 0.x（pyproject 自带配置）+ mypy `strict` + pyflakes + oxlint + `tsc -b`
