@@ -15,6 +15,8 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+from _harness import harness_path
+
 import pytest
 from pydantic import BaseModel
 from test_product import SELECTION, runtime_for, settings_for
@@ -30,7 +32,7 @@ from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.security.policy.permission import PermissionMode
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "virtual_home.py"
+SCRIPT = harness_path("scripts", "virtual_home.py")
 HOST, PORT, PREFIX = "127.0.0.1", 1883, "home_prof"
 
 

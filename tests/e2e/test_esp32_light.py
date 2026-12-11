@@ -23,6 +23,8 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+
+from _harness import harness_path
 from typing import Any
 
 import paho.mqtt.client as mqtt
@@ -33,7 +35,7 @@ from universal_agent.extensions.worlds.home.model import EntityType
 from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
 
 ROOT = Path(__file__).resolve().parents[2]
-DEVICE = ROOT / "iot" / "python" / "esp32_light.py"
+DEVICE = harness_path("iot", "python", "esp32_light.py")
 HOST, PORT = "127.0.0.1", 1883
 PREFIX = "esp32_test"
 
