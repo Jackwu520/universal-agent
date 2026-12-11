@@ -352,8 +352,19 @@ async def test_cancel_beats_the_turn_deadline_at_the_loop_top(tmp_path: Path) ->
 
 
 async def test_agent_returns_to_idle_after_a_timeout(tmp_path: Path) -> None:
-    """超时之后 `status` 必须回 `IDLE`，否则 resident 永远淘汰不掉。"""
+    """超时之后 `status` 必须回 `IDLE`，否则 resident 永远淘汰不掉。
+
+    只断言 `BLOCKED + IDLE` 是**没有鉴别力**的：步数用尽也写 `BLOCKED`、也是
+    `IDLE`。所以这里同时钉住"这一轮是被**时间**掐掉的"（`error.code` 与
+    `steps < max_steps`）——否则把整轮时限关掉（`_turn_deadline` 恒 `None`）时
+    这条测试照样会绿，等于什么也没守住。
+    """
     agent, _adapter, _log, result = await _timed_out_turn(tmp_path)
 
-    assert result is not None and result.reason is TurnEndReason.BLOCKED
+    assert result is not None
+    assert result.reason is TurnEndReason.BLOCKED
+    # 只有真超时才成立的三条：步数用尽走的是 `UNKNOWN + step budget exhausted`。
+    assert result.error is not None
+    assert result.error["code"] == str(ErrorCode.TURN_TIMEOUT)
+    assert 0 < result.steps < 5, "跑满 max_steps 说明不是被时间掐掉的"
     assert agent.status is AgentStatus.IDLE
