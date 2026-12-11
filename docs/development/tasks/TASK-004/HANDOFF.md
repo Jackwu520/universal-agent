@@ -86,8 +86,8 @@
  9 files changed, 1025 insertions(+), 1 deletion(-)
 ```
 
-（`main...HEAD` 现为 **10 files changed, 1136 insertions(+), 1 deletion(-)**；
-上面的 stat 是代码提交 `02e218c` 时的快照，HANDOFF.md 自身在 `c0cabee` 中，故未计入。）
+（`main...HEAD` 现为 **10 个文件**：上面 9 个 + `HANDOFF.md` 自身。HANDOFF 每次修文档都会
+让总插入行数变化，精确值以 `git diff --stat main...HEAD` 为准；上面是代码提交 `02e218c` 的快照。）
 
 ## 8. 未解决问题与剩余风险
 
