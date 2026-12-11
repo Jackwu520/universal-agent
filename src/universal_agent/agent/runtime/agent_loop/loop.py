@@ -159,7 +159,7 @@ class AgentConfig:
     # 的字符口径触发——与引入本字段之前逐字一致（见 DEC-002 口径 A）。
     # 只有 > 0 时才在发请求前按 token 估算提前压一次；它**不替代** `max_chars` 的字符
     # 裁剪，两套度量职责不重叠：字符预算决定"平时留多少历史"，token 窗口只决定
-    # "这一次会不会装不下"。生产装配未接此字段（另开任务）。
+    # "这一次会不会装不下"。生产装配见 `platform/bootstrap` 的 `_turn_deps`。
     context_window_tokens: int = 0
 
 
@@ -332,6 +332,15 @@ class Agent:
             self._compactor = _compactor_for(config)
             if not self._context_injected:
                 self._context = ContextBuilder(max_chars=config.max_chars)
+            # 与 `_compactor` 同一个模式：换配置就换掉所有**由配置派生**的对象。
+            # 不换的后果很具体：窗口从 0 改成 4000 之后，meter 仍按"没有窗口"算压力，
+            # 发前检查于是永远不触发——配置写着 4000，行为却是关的。
+            # 代价（取舍）：`MeterSnapshot` 的累计量（calls / tokens）从这一轮起重新累计。
+            # 接受的依据是**当前没有任何消费者读这些累计值**（`snapshot()` 全仓无调用方），
+            # 而且"拿旧窗口算新请求的压力"是错的，比丢一份没人读的计数严重得多。
+            # 将来若要出账单，必须改成"保留累计量、只换窗口"（同时调整 `context_pressure`，
+            # 它同样依赖窗口）。
+            self._meter = TokenMeter(context_window=config.context_window_tokens or None)
 
     # —— 主循环 ——
 
