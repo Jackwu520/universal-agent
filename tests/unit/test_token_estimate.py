@@ -1,0 +1,102 @@
+"""发前 token 估算（`TokenMeter.estimate`）的契约测试。
+
+四条会静默坏掉的地方：
+
+1. **估算不随内容增长**：加了半本文件估算不变，等于没估——超限照样被 400 打回；
+2. **漏算工具 schema**：schema 每一步都要重发，漏掉就是每一轮都低估同一份固定开销；
+3. **不认真实用量**：启发式对多字节文本/图片一律偏乐观，而 provider 亲口说的
+   prompt tokens 才是上界——不取大者，估算永远只报好消息；
+4. **有副作用**：估算顺手记账，于是"估算"这个动作本身污染了成本统计与压力值，
+   而账单对不上时没人会想到是一次只读调用改了状态。
+"""
+
+from __future__ import annotations
+
+from universal_agent.agent.intelligence.contracts.meter import TokenMeter
+from universal_agent.agent.intelligence.contracts.types import (
+    AssistantMessage,
+    TextBlock,
+    ToolCallBlock,
+    ToolSchema,
+    Usage,
+    UserMessage,
+)
+
+
+def _user(text: str) -> UserMessage:
+    return UserMessage(content=[TextBlock(text=text)])
+
+
+def _tool(name: str, description: str) -> ToolSchema:
+    return ToolSchema(
+        name=name,
+        description=description,
+        parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+    )
+
+
+def test_estimate_grows_with_content() -> None:
+    """单调性：同样内容加长（或多一条消息）→ 估算不减。"""
+    meter = TokenMeter()
+    short = [_user("你好")]
+    longer_text = [_user("你好" + "补充说明" * 200)]
+    more_messages = [*short, _user("再来一条" * 100)]
+
+    assert isinstance(meter.estimate(short), int)
+    assert meter.estimate(longer_text) > meter.estimate(short)
+    assert meter.estimate(more_messages) > meter.estimate(short)
+    # 加长一点点也要看得见：系数若被改成 inf 或估算被短路成常量，这里立刻红。
+    assert meter.estimate([_user("你好" + "x")]) >= meter.estimate(short)
+
+
+def test_tool_schemas_cost_tokens() -> None:
+    """工具 schema 每步都重发，必须计入；不计入就是每轮固定低估。"""
+    meter = TokenMeter()
+    messages = [_user("列目录")]
+
+    without_tools = meter.estimate(messages)
+    with_tools = meter.estimate(messages, [_tool("list_dir", "列出目录内容" * 20)])
+
+    assert with_tools > without_tools
+    # 再加一个 schema 还要继续涨：说明是逐个累加，不是只看"有没有 tools"。
+    assert meter.estimate(
+        messages, [_tool("list_dir", "列出目录内容" * 20), _tool("read_file", "读取文件")]
+    ) > with_tools
+
+
+def test_tool_call_arguments_are_counted() -> None:
+    """assistant 的工具调用参数不在 `text` 里，但对 gateway 是实打实的输入 token。"""
+    meter = TokenMeter()
+    call = ToolCallBlock(id="c1", name="write_file", arguments={"path": "a.py", "text": "x" * 4000})
+    with_call = [AssistantMessage(content=[TextBlock(text="我写一下"), call])]
+    text_only = [AssistantMessage(content=[TextBlock(text="我写一下")])]
+
+    assert meter.estimate(with_call) > meter.estimate(text_only)
+
+
+def test_estimate_is_anchored_by_last_usage() -> None:
+    """锚点校正：provider 说过上一次 prompt 有 N token，短消息的估算不得低于 N。"""
+    meter = TokenMeter(context_window=200_000)
+    meter.record(Usage(input_tokens=12_000))
+
+    assert meter.estimate([_user("好")]) >= 12_000
+    # 缓存命中的部分同样占窗口：`last_prompt_tokens` 的定义是 input + cache_read。
+    meter.record(Usage(cache_read_tokens=30_000))
+    assert meter.estimate([_user("好")]) >= 30_000
+
+
+def test_estimate_is_pure() -> None:
+    """纯函数：连续两次结果相同，且快照（含 calls/压力）前后不动。"""
+    meter = TokenMeter(context_window=1000)
+    meter.record(Usage(input_tokens=100, output_tokens=20))
+    before = meter.snapshot()
+
+    messages = [_user("第一句"), _user("第二句")]
+    tools = [_tool("list_dir", "列出目录内容")]
+    first = meter.estimate(messages, tools)
+    second = meter.estimate(messages, tools)
+
+    assert first == second
+    assert isinstance(first, int)
+    assert meter.snapshot() == before
+    assert meter.snapshot().model_dump() == before.model_dump()

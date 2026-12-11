@@ -43,6 +43,7 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import latest_todos
 from universal_agent.agent.context.session.surface import fold_surface_nodes
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
+from universal_agent.agent.intelligence.contracts.meter import TokenMeter
 from universal_agent.agent.intelligence.contracts.types import (
     FinishChunk,
     FinishReason,
@@ -114,6 +115,9 @@ _COMPACT_COOLDOWN_TURNS = 3
 # 摘要必须比原文小到这个比例以下才算"压动了"。0.6 是经验值：
 # 收益低于 40% 时，省下的 token 抵不上"细节被改写"的风险，还多花一次调用。
 _COMPACT_MIN_GAIN = 0.6
+# 发前检查的阈值：估算值超过窗口的这个比例就先压。留 10% 不是保险，是**必须**——
+# 窗口同时要装下这一次的回答（`max_tokens`）与估算误差，按 100% 判断等于永远晚一步。
+_PRESEND_COMPACT_RATIO = 0.9
 
 
 class TurnResult(StrictModel):
@@ -151,6 +155,12 @@ class AgentConfig:
     compaction: bool = True
     compact_at: float = 0.6
     compact_keep: float = 0.35
+    # 模型上下文窗口（token）。**默认 0 = 关闭**，压缩仍只由 `compact_at × max_chars`
+    # 的字符口径触发——与引入本字段之前逐字一致（见 DEC-002 口径 A）。
+    # 只有 > 0 时才在发请求前按 token 估算提前压一次；它**不替代** `max_chars` 的字符
+    # 裁剪，两套度量职责不重叠：字符预算决定"平时留多少历史"，token 窗口只决定
+    # "这一次会不会装不下"。生产装配未接此字段（另开任务）。
+    context_window_tokens: int = 0
 
 
 class AgentStatus(StrEnum):
@@ -242,6 +252,9 @@ class Agent:
         # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
         self._compact_resume_turn = 0
         self._compactor = _compactor_for(self._config)
+        # token 记账 + 发前估算。没声明窗口时它照样逐步 `record`（成本是一次字段加法），
+        # 但 `_drive` 里的估算分支整段跳过——默认路径零估算、零事件、零额外调用。
+        self._meter = TokenMeter(context_window=self._config.context_window_tokens or None)
 
     # —— 属性 ——
 
@@ -593,6 +606,10 @@ class Agent:
         # 一个 turn 只降级一次。不加这个开关，"压完还是超"会变成一个无限循环：
         # 摘要每次都要花一次调用，而上下文再也短不下去，用户端表现为卡死。
         overflow_retried = False
+        # 发前压缩是否已经试过（本 turn 一次）。与 `overflow_retried` **刻意分开**：
+        # 前者是"我算出来要压"，后者是"上游已经打回了"，两者的证据强度完全不同，
+        # 混用一个开关会让 400 兜底路径在发前压过一次之后就失效。
+        presend_compacted = False
 
         try:
             while self._steps < self._config.max_steps:
@@ -623,6 +640,42 @@ class Agent:
                     self._log.user_message(item.text)
 
                 messages = self._messages(spec)
+                # —— 发前检查（只在显式声明 token 窗口时启用，DEC-002 口径 A）——
+                # 顺序是 `_messages → 估算 → 必要时强制压 → 重建 → build_request`：
+                # 压完必须重新装配，否则发出去的还是那批撑爆窗口的消息。
+                # `window <= 0` 时整段跳过：连 `estimate` 都不调用，默认行为零成本。
+                window = self._config.context_window_tokens
+                if window > 0 and not presend_compacted:
+                    # 先置位再压：压失败也不在同 turn 重试，否则会变成一个"每步都试一次"
+                    # 的死循环（摘要调用要钱，而上下文一点没短）。
+                    presend_compacted = True
+                    try:
+                        estimated = self._meter.estimate(messages, tool_specs)
+                    except Exception:
+                        # fail-open：估算是纯计算，算不出来就照常发请求，退回 400 兜底。
+                        # 让一次估算异常钉死整个会话，是拿"可能多一次往返"换"一定不可用"。
+                        estimated = 0
+                        _LOGGER.warning(
+                            "token estimate failed, sending without pre-flight compaction "
+                            "(session=%s turn=%s step=%s)",
+                            self.session_id,
+                            turn,
+                            step,
+                            exc_info=True,
+                        )
+                    if estimated > window * _PRESEND_COMPACT_RATIO:
+                        _LOGGER.warning(
+                            "prompt estimated at %s tokens > %.0f%% of window %s, "
+                            "compacting before send (session=%s turn=%s step=%s)",
+                            estimated,
+                            _PRESEND_COMPACT_RATIO * 100,
+                            window,
+                            self.session_id,
+                            turn,
+                            step,
+                        )
+                        if await self._maybe_compact(spec, turn, force=True):
+                            messages = self._messages(spec)
                 request = self._llm.build_request(
                     spec, messages, tool_specs, session_id=self.session_id
                 )
@@ -692,6 +745,9 @@ class Agent:
 
                 if folded.usage is not None:
                     usage = usage + folded.usage
+                    # 单步用量同时是 `estimate` 的锚点：真实 prompt tokens 比任何字符
+                    # 启发式都可信，下一次发前检查取两者的大者。
+                    self._meter.record(folded.usage)
                 self._log.assistant_message(folded.message, usage=folded.usage, model=spec.model)
                 parts.append(folded.message.text)
                 await self._bus.emit(
