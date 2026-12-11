@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from fakes.fake_llm import FakeLlm, text_stream
+from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
@@ -176,6 +176,64 @@ async def test_stop_ends_the_turn_as_blocked_with_the_gate_reason(tmp_path: Path
     assert fake.calls == 1
     assert result.steps == 1
     assert result.text == "再来一版"
+
+
+async def test_stop_with_tool_calls_runs_the_tools_before_stopping(tmp_path: Path) -> None:
+    """本步**有工具调用**时策略返回 STOP → 先把工具跑完，再以 `BLOCKED` 收工。
+
+    这是原任务书没写、实现时补出来的一条语义：STOP 的意思是"跑完这一批就收工"，
+    而不是"把这一批丢掉"。理由不是礼貌，是协议——跳过会在日志里留下一条没有结果的
+    `assistant.tool_calls`，下一次请求网关会判成协议错误，整个会话从此发不出去。
+
+    所以这里守四件事，任一条红了都说明"收工"压过了"工具必须先有结果"：
+
+    1. `tool/result` 真的存在且认的是同一个 `tool_call_id`（不是只有 `tool/call`）；
+    2. 收工方式仍是 `BLOCKED`，`error.message` 就是策略给的 `reason`（原因不被改写）；
+    3. `step/start` 与 `step/end` 数量相等（不许为了收工留下半个 step）；
+    4. 模型只被调用 1 次、`steps == 1`（工具执行不额外拉一次模型）。
+    """
+    reason = "目标已完成，别再折腾了"
+    # 只给一条脚本：第 2 次调用模型会直接炸（script exhausted），第 4 条断言因此不是纸面的。
+    # `list_dir` 是只读工具，工作区是 tmp_path，不写盘、不联网。
+    harness = Harness(tmp_path, [tool_stream([("c1", "list_dir", {"path": "."})])])
+    agent, fake, log, bus = await harness.build()
+
+    async def stop(gate: TurnStopGate) -> TurnStopGate:
+        return replace(gate, decision=TurnStopDecision.STOP, reason=reason)
+
+    bus.on(EVENT_AGENT_TURN_STOPPING, stop)
+    agent.send("看一眼目录就收工")
+    result = await agent.run_turn()
+
+    assert result is not None
+    # (1) 工具确实执行了：日志里有 tool/result，且配得上那条 tool/call。
+    calls = [e for e in log.events if e.type is SessionEventType.TOOL_CALL]
+    results = [e for e in log.events if e.type is SessionEventType.TOOL_RESULT]
+    assert [e.data["tool_call_id"] for e in calls] == ["c1"]
+    assert len(results) == 1
+    payload = results[0].data["message"]
+    assert isinstance(payload, dict)
+    assert payload["tool_call_id"] == "c1"
+    # 跑成功了，不是"用一条报错结果顶替执行"，而且确实返回了目录内容。
+    assert results[0].tool_result_code() is None
+    assert payload["is_error"] is False
+    content = payload["content"]
+    assert isinstance(content, list) and content
+    first = content[0]
+    assert isinstance(first, dict)
+    assert isinstance(first["text"], str) and first["text"].strip()
+    # (2) 结局是策略要求的 BLOCKED，原因逐字保留。
+    assert result.reason is TurnEndReason.BLOCKED
+    assert result.error is not None
+    assert result.error["message"] == reason
+    # (3) 事件不许失衡：一个 step 开一次、关一次。
+    seq = types_of(log)
+    assert seq.count(SessionEventType.STEP_START) == seq.count(SessionEventType.STEP_END) == 1
+    # 顺序也是契约：工具结果先落地，turn 才收尾。
+    assert seq.index(SessionEventType.TOOL_RESULT) < seq.index(SessionEventType.TURN_END)
+    # (4) 工具执行没有换来第二次模型调用。
+    assert fake.calls == 1
+    assert result.steps == 1
 
 
 async def test_handler_crash_fails_open_to_the_old_behavior(tmp_path: Path) -> None:
