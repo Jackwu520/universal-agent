@@ -95,7 +95,8 @@
 | `TASK-002` | P1-01 遗留 N2 补测 | **ACCEPTED**（PASS） | 见 §7 | 见 §7 | 「有工具调用 + STOP」分支现有用例守护 |
 | `TASK-003` | 新增 `ErrorCode.TURN_STOPPED`（N1） | **ACCEPTED**（PASS） | 见 §8 | 见 §8 | 闭集扩展，经用户批准（`DECISION_LOG` U-02） |
 | `TASK-004` | 发前 token 估算与提前压缩（P1-02 / G7） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-004-token-estimate` → `fab4417` | 见 §9 | 口径 A；三变异命中 |
-| `TASK-005` | 生产装配接线与 rebind 修 meter（N6/N7） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-005-window-wiring` → merge commit | 见 §10 | 全链路打通；三变异命中 |
+| `TASK-005` | 生产装配接线与 rebind 修 meter（N6/N7） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-005-window-wiring` → merge commit `9a5622d` | 见 §10 | 全链路打通；三变异命中 |
+| `TASK-006` | turn / LLM 请求级总时限（P1-03 / G10） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-006-timeout` → merge commit `f4889f0` | 见 §11 | 1089 测试全绿（+23）；四变异命中；默认关 |
 
 ### 6.1 TASK-001 独立复核记录（2026-12-11）
 
@@ -262,3 +263,43 @@
 ### 10.4 至此 P1-02 闭环
 
 `Settings.context_window` → `AgentConfig.context_window_tokens` → `TokenMeter` 全链路已通，产品里**真的能用**了：`.env` 写 `UA_LLM_CONTEXT_WINDOW=4k` 即触发发前估算；不写则行为与引入前逐字一致。
+
+---
+
+## 11. TASK-006 · turn / LLM 请求级总时限（原 P1-03 / G10）
+
+| 项 | 值 |
+|---|---|
+| 授权 | `DEC-003`（错误码口径）+ `DEC-004`（压缩流继承时限裁决） |
+| 状态 | **ACCEPTED**（PASS_WITH_NOTES） |
+| 分支 / 合并 | `task/task-006-timeout`（`3d9bbcb` 实现 + `0d300bf` 交付物 + `afff613` 任务书更正）→ merge commit `f4889f0` |
+| 交付物 | `docs/development/tasks/TASK-006/` 六份 |
+
+### 11.1 独立复核（9 分 03 秒，主 Agent 未碰代码、未读大 diff）
+
+| 检查 | 方法 | 结果 |
+|---|---|---|
+| write-set | `git diff --stat main...HEAD` | 13 文件 +1746/-16：5 源码 + 3 新测试 + 5 交付物；全在 §6 白名单 |
+| 禁区 | 文件名过滤 | `tests/architecture/`、`pyproject.toml`、`cancel.py`、`events.py`、`AGENTS.md`、5 个既有测试**零改动** |
+| 错误码位置 | 读 `errors.py:71/74/77` | `TURN_TIMEOUT` 位于 `TURN_STOPPED` 与 `UNKNOWN` 之间，`StrEnum` |
+| 请求级时限 | 读 `retry.py:66,82` | 每 attempt 重置 deadline；`None` 走原 `async for` 零开销；`Cancelled` 先于超时上抛 |
+| turn 级时限 | 读 `loop.py:406,650,686` | 记录 deadline；检查在 `_enter_step`(686) **之前**(650) |
+| env 归一 | 读 `config.py:415` | 缺失 / 空 / `<=0` → `None`；非数字抛 `ConfigError` |
+| 接线单向 | 读 `application.py:978-984` | `Settings → AgentConfig`；`agent/runtime` 无 `platform` 导入 |
+| 全量回归 | 独立重跑 + junit xml | `tests=1089 failures=0 errors=0 skipped=0`（基线 1066 + 本任务 23 = 7+6+10） |
+| 架构 / 静态 | `pytest tests/architecture`、`scripts/check.py` | 45 绿；ruff 通过；mypy 200 文件无问题 |
+| **变异 M1**：删循环顶 deadline 检查 | 临时 worktree 注入 | 仅 T2、T3 红（2 红 / 21 绿） |
+| **变异 M2**：`turn_timeout_s` 默认改 `0.0` | 同上 | 仅 T1 红（1 红 / 22 绿），"默认关"守卫有效 |
+| **变异 M3**：`Cancelled` 也转 `LLM_TIMEOUT` | 同上 | T6 两条红（2 红 / 21 绿） |
+| **变异 M4**：`<=0` 不归 `None` | 同上 | T8 的 `-1`/`0`/`0.0`/`-0.5` 四条红（4 红 / 19 绿）；`""` 不红属正确（空串在字符串层已归一） |
+
+### 11.2 关键裁定
+
+1. **压缩摘要流继承请求级时限** —— **接受**。任务书 §4.1 原写"不受影响"，与 `_compactor_for`（`loop.py:181-193`）传 `retry=config.retry` 的事实矛盾；`compact.py:128` 为 `retry or RetryPolicy(...)`。代码无错、任务书错，行为本身更合理（摘要流也是一次 LLM 调用）。见 `DEC-004`。
+2. **复核 Agent 越界改任务书（`afff613`）** —— 不返工，但确立约束：复核 Agent 只读只跑、只上报，不得写任何文件；审查者不得靠改标准迁就实现。见 `DEC-004 §6`。
+
+### 11.3 遗留（非阻塞）
+
+- **N10**（新）程序化构造 `Settings(turn_timeout_s=-1)` 不经归一，仅 env 层守。防御纵深可加强，非阻断。
+- `UA_TURN_TIMEOUT_S` / `UA_LLM_REQUEST_TIMEOUT_S` 默认关，不配置时产品行为与引入前**逐字一致**。
+- **N5 / N8 / N3 / N4 / N9** 状态不变。
