@@ -92,6 +92,10 @@
 | TASK | 任务书编号 | 状态 | 分支 / 提交 | 验收 | 备注 |
 |---|---|---|---|---|---|
 | `TASK-001` | P1-01 完成判定可插拔（G8） | **ACCEPTED**（PASS_WITH_NOTES） | `task/p1-01-turn-stopping` → 合并提交 `370ecd0` | 见下 §6.1 | 4 项契约测试；N1–N4 为已记录非阻塞问题 |
+| `TASK-002` | P1-01 遗留 N2 补测 | **ACCEPTED**（PASS） | 见 §7 | 见 §7 | 「有工具调用 + STOP」分支现有用例守护 |
+| `TASK-003` | 新增 `ErrorCode.TURN_STOPPED`（N1） | **ACCEPTED**（PASS） | 见 §8 | 见 §8 | 闭集扩展，经用户批准（`DECISION_LOG` U-02） |
+| `TASK-004` | 发前 token 估算与提前压缩（P1-02 / G7） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-004-token-estimate` → `fab4417` | 见 §9 | 口径 A；三变异命中 |
+| `TASK-005` | 生产装配接线与 rebind 修 meter（N6/N7） | **ACCEPTED**（PASS_WITH_NOTES） | `task/task-005-window-wiring` → merge commit | 见 §10 | 全链路打通；三变异命中 |
 
 ### 6.1 TASK-001 独立复核记录（2026-12-11）
 
@@ -219,36 +223,42 @@
 
 ---
 
-## 9. TASK-004 · 发前 token 估算与提前压缩（原 P1-02 / G7）
+---
+
+## 10. TASK-005 · 生产装配接线与 rebind 修 meter（原 N6 / N7）
 
 | 项 | 值 |
 |---|---|
-| 授权 | `DEC-002`（`DECISION_LOG` U-03，用户选 A） |
+| 授权 | `DEC-002`（N6 / N7 的收尾，无需新决策） |
 | 状态 | **ACCEPTED**（PASS_WITH_NOTES） |
-| 分支 / 合并 | `task/task-004-token-estimate` → `fab4417` |
-| 交付物 | `docs/development/tasks/TASK-004/` 六份（701 行） |
+| 分支 / 合并 | `task/task-005-window-wiring`（`7bf5db3` + `6177667` + `e24e1cb`）→ merge commit |
+| 交付物 | `docs/development/tasks/TASK-005/` 六份 |
 
-### 9.1 独立复核
+### 10.1 独立复核
 
 | 检查 | 方法 | 结果 |
 |---|---|---|
-| write-set | `git diff --name-only` | 10 个文件；三个禁区测试、`architecture/**`、`pyproject.toml` 零改动 |
-| `window<=0` 零成本 | 读 `loop.py` 发前块 + spy 测试 | 整段 `if window > 0` 包住，`estimate` 一次不调 |
-| 两个开关未混用 | 读代码 | `presend_compacted` 与 `overflow_retried` 独立；400 路径原样 |
-| 压完重建 | 读代码 + 测试断言请求顺序 | 摘要请求先于对话请求，且旧历史已换摘要 |
-| 全量回归 | 快照内 `pytest tests` | exit=0，**1061 passed**（基线 1046 + 前三次任务 6 + 本次 9） |
-| 数字对账 | 它报 1061 passed/5 skipped（1066），我跑 1061 passed/0 skip | `-o addopts=""` 会收集 live 用例后 skip；默认 `-m 'not live'` 直接不收。通过数一致，非虚报 |
-| **变异 M1**：发前检查整段失效 | 注入 `and False` | `test_small_window_compacts_before_send` + `test_summarizer_failure_...` 红，两个零配置用例仍绿 |
-| **变异 M2**：`window=0` 也估算 | 去掉 `window > 0` 条件 | 两个零配置用例**同时**红（含"基线行为不变"），说明该测试也能抓"关不掉却在压" |
-| **变异 M3**：去掉锚点校正 | `return heuristic` | `test_estimate_is_anchored_by_last_usage` 红 |
+| write-set | `git diff --stat main...HEAD` | 9 个文件 +1115/-1；`application.py`、`loop.py`、`test_window_wiring.py` + 6 份文档；禁区零改动 |
+| 只动该动的地方 | 逐行读源码 diff | 两处功能改动（接线 1 行、`rebind` 重建 meter 1 行+注释）＋一处注释纠真（`loop.py:162`） |
+| 注释纠真是否超范围 | 读改动语义 | 原文"生产装配未接此字段（另开任务）"在本任务合并后即为假话，改为指向 `_turn_deps`。判**正确纠真**，非违规 |
+| 全量回归 | 快照 `.ua/review-task-005` 内 `pytest tests` | `tests=1066 failures=0 errors=0 skipped=0`（基线 1061 + 本任务 5） |
+| 导入来源校验 | `python -c "print(universal_agent.__file__)"` | 指向快照 `src`，未被主仓 editable 安装劫持 |
+| live 用例未真跑 | 读 `pyproject.toml` | `addopts = -q -m 'not live'`，两个 live 文件**取消收集**，未打真模型 |
+| **变异 M1**：删掉接线那行 | 删除 `context_window_tokens=...` | 仅 2 红，正是 `test_settings_window_reaches_the_agent_config` / `test_env_window_setting_...`；其余 1064 绿 |
+| **变异 M2**：`rebind` 不重建 meter | 删除重建行 | 仅 2 红，正是 `test_rebind_switches_the_window_...` / `test_rebind_updates_derived_objects_together` |
+| **变异 M3**：`window > 0` → `>= 0` | 破坏"默认关"守卫 | 4 红：两个零配置用例 + 默认 settings 用例 + rebind 用例，说明"关不掉"能被抓住 |
 
-### 9.2 实施 Agent 主动申报的偏差（已裁定接受）
+### 10.2 关键裁定（我做的、实施 Agent 不能自己定的）
 
-`estimate` 额外把 assistant 消息里的工具调用参数计入字符数。原任务书只写"消息文本"。裁定：**接受**，理由——工具调用参数对网关是实打实的输入 token，漏算会让"读整文件"这类调用低估数千 token；该行为有专门用例守护，且方向更保守，符合 `DEC-002 §6.3`。
+1. **`rebind` 重建 meter 会清空累计计数** —— 接受。依据是 `snapshot()` 全仓无调用方，"拿旧窗口算新请求压力"是实际错误，丢一份没人读的计数不构成损害；已在代码注释里写死"将来出账单必须改成保留累计量"。
+2. **`loop.py:162` 注释改真** —— 接受。属事实纠错，不改行为。
 
-### 9.3 遗留（已登记，非阻塞）
+### 10.3 遗留（已登记，非阻塞）
 
-- **N5** 图片 token 记为 0：视觉类请求首轮可能低估。归 P3 真机回放一起校准。
-- **N6** `rebind()` 不重建 meter（`context_pressure` 除数可能过期；当前无消费者）。
-- **N7** **生产装配未接** `Settings.context_window` → `AgentConfig.context_window_tokens`，功能在产品里尚不可达。需单开 TASK-005，本任务刻意不扩范围。
-- **N8**（cosmetic）`_json_len()` 返回字符串而非长度，名字与返回类型不符。
+- **N6 / N7 关闭**（本任务正是修它们）。
+- **N9**（新）`rebind` 清累计量本身是诚实取舍，但若将来接账单/成本统计，必须按注释改法重做——已在 `HANDOFF.md` 与代码注释双写。
+- **N5 / N8 / N3 / N4** 状态不变。
+
+### 10.4 至此 P1-02 闭环
+
+`Settings.context_window` → `AgentConfig.context_window_tokens` → `TokenMeter` 全链路已通，产品里**真的能用**了：`.env` 写 `UA_LLM_CONTEXT_WINDOW=4k` 即触发发前估算；不写则行为与引入前逐字一致。
