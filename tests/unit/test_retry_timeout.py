@@ -95,6 +95,14 @@ async def _drain(
     ]
 
 
+# 测试级上限，比所有被测时限（0.05–5s）高一个层次：被测 0.05s、这里 3s。
+# 加它的唯一目的是**让挂死变成可失败**。若总时限逻辑被移除（变异 M5），
+# `_endless` / `_stall` / `_one_then_stall` 会永远不结束，用例就会挂在那里等
+# CI 的 shell 超时——那是一次"卡住"，不是一次"报错"。有了这一层，同样的回归
+# 会在 3 秒内变成 `TimeoutError`，立刻红，而不是把流水线吊死。
+_TEST_CEILING_S = 3.0
+
+
 # —— 1. 默认关闭 ——
 
 
@@ -116,8 +124,9 @@ async def test_default_policy_has_no_total_timeout() -> None:
 async def test_endless_stream_is_cut_off_by_the_total_timeout() -> None:
     """无限吐 chunk 的流也不能活过 `request_timeout_s`。"""
     started = time.monotonic()
-    with pytest.raises(AgentError) as caught:
-        await _drain(_endless, _no_backoff(timeout_s=0.2))
+    async with asyncio.timeout(_TEST_CEILING_S):
+        with pytest.raises(AgentError) as caught:
+            await _drain(_endless, _no_backoff(timeout_s=0.2))
     elapsed = time.monotonic() - started
 
     assert caught.value.code is ErrorCode.LLM_TIMEOUT
@@ -129,8 +138,9 @@ async def test_endless_stream_is_cut_off_by_the_total_timeout() -> None:
 async def test_stalled_stream_without_any_chunk_is_cut_off() -> None:
     """一个 chunk 都不给（网关不返回）：同样是到点就抛，不挂死。"""
     started = time.monotonic()
-    with pytest.raises(AgentError) as caught:
-        await _drain(_stall, _no_backoff(timeout_s=0.1))
+    async with asyncio.timeout(_TEST_CEILING_S):
+        with pytest.raises(AgentError) as caught:
+            await _drain(_stall, _no_backoff(timeout_s=0.1))
 
     assert caught.value.code is ErrorCode.LLM_TIMEOUT
     assert time.monotonic() - started < 2.0
@@ -147,8 +157,9 @@ async def test_stream_that_already_emitted_is_not_retried() -> None:
         opened.append(1)
         return _one_then_stall()
 
-    with pytest.raises(AgentError) as caught:
-        await _drain(opener, _no_backoff(max_attempts=3, timeout_s=0.1))
+    async with asyncio.timeout(_TEST_CEILING_S):
+        with pytest.raises(AgentError) as caught:
+            await _drain(opener, _no_backoff(max_attempts=3, timeout_s=0.1))
 
     assert caught.value.code is ErrorCode.LLM_TIMEOUT
     assert len(opened) == 1, "已经推给 UI 的 token 收不回来，重试会产生重复文本"
@@ -162,8 +173,9 @@ async def test_timeout_before_any_chunk_is_retried_with_a_fresh_deadline() -> No
         opened.append(1)
         return _stall()
 
-    with pytest.raises(AgentError) as caught:
-        await _drain(opener, _no_backoff(max_attempts=2, timeout_s=0.1))
+    async with asyncio.timeout(_TEST_CEILING_S):
+        with pytest.raises(AgentError) as caught:
+            await _drain(opener, _no_backoff(max_attempts=2, timeout_s=0.1))
 
     assert caught.value.code is ErrorCode.LLM_TIMEOUT
     assert len(opened) == 2
@@ -184,6 +196,8 @@ async def test_cancelled_stream_is_not_reported_as_a_timeout() -> None:
 
         return run()
 
+    # 不加测试级上限：这条走的不是时限路径（令牌已预置为取消，`raise_if_cancelled`
+    # 立刻抛），没有"等一个永不结束的流"的分支，因此不会在 M5 下挂死。
     with pytest.raises(Cancelled):
         await _drain(opener, _no_backoff(timeout_s=5.0), cancel=token)
 
@@ -204,5 +218,6 @@ async def test_cancel_that_arrived_with_the_deadline_wins() -> None:
 
         return run()
 
-    with pytest.raises(Cancelled):
-        await _drain(opener, _no_backoff(timeout_s=0.05), cancel=token)
+    async with asyncio.timeout(_TEST_CEILING_S):
+        with pytest.raises(Cancelled):
+            await _drain(opener, _no_backoff(timeout_s=0.05), cancel=token)

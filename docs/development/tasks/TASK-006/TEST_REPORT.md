@@ -131,3 +131,43 @@ T8 的其余四组（`-1/0/0.0/-0.5`）才是"`<= 0` 归一化"的守门人。
 | `ruff format --check src tests` | **NOT_RUN** | 不在门禁内；基线有 44 个文件不符合该格式，跑它只会得到与本次改动无关的红。 |
 | 前端 / 桌面端 | **NOT_RUN** | 本任务不涉及。 |
 | 真实 120s 级超时行为 | **NOT_RUN** | 任务书明确禁止；所有超时用例用 0.05–0.3s 的真实小延时。 |
+
+## 8. 返工记录（复核 `REWORK` 后）
+
+复核结论 `REWORK`：代码本身没问题，两处**测试质量**缺陷。只改了测试与文档，`src/` 零改动。
+
+### 8.1 原因与改法
+
+| # | 缺陷 | 改法 |
+|---|---|---|
+| 1 | **T9 无鉴别力**：`test_agent_returns_to_idle_after_a_timeout` 只断言 `BLOCKED + IDLE`，而"步数用尽"同样写 `BLOCKED`、同样是 `IDLE`。把整轮超时关掉（`_turn_deadline` 恒 `None`）后它照样绿——它证明不了任何与超时有关的事（复核实测变异 M2 下 T9 存活）。 | 补三条只有真超时才成立的断言：`result.error is not None`、`result.error["code"] == str(ErrorCode.TURN_TIMEOUT)`、`0 < result.steps < 5`（不是跑满 `max_steps`）。 |
+| 2 | **M5 下挂死而非失败**：删掉 `stream_with_retry` 的逐 chunk 超时后，`test_retry_timeout.py` 整文件挂死，5 条跑到 25s 被 shell `timeout` 掐掉（rc=124）。将来这块真回归，CI 是**卡住**而不是报错。 | 在 5 条"无限流 / 停滞流"用例体里，用 `async with asyncio.timeout(_TEST_CEILING_S)`（`_TEST_CEILING_S = 3.0`）包住被测的 await。**层次清楚**：测试级 3s 严格大于被测时限（0.2 / 0.1 / 0.1 / 0.1 / 0.05s），两者不会互相干扰；`test_cancelled_stream_is_not_reported_as_a_timeout` 不包（它走的是取消路径、立即抛，不会挂死，包了反而让"上限 > 被测 5s"不成立）。不新增依赖，未改 `pyproject.toml`。 |
+| 3 | 文档口径：`DESIGN.md §6.3` / `IMPLEMENTATION.md §3.4` 把"摘要流受请求级时限约束"写成"偏差 / 默认不受影响"。 | 改写为明确结论：`_compactor_for` 传 `retry=config.retry`，`compact.py:128` 是 `retry or RetryPolicy(…)`，故配了 `request_timeout_s` 后摘要流同样受约束，且这是**有意接受**。另在 `IMPLEMENTATION.md §10` 登记"未吐 chunk 的请求级超时走既有重试闸门，总耗时上界 `max_attempts × request_timeout_s`（默认 3×）"。 |
+
+改动的行：
+
+- `tests/integration/test_turn_timeout.py::test_agent_returns_to_idle_after_a_timeout`（`:354-370` 附近，docstring + 4 条断言）
+- `tests/unit/test_retry_timeout.py`：新增 `_TEST_CEILING_S = 3.0`（`_drain` 之后，`:98`）+ 5 处 `async with asyncio.timeout(_TEST_CEILING_S)`
+
+### 8.2 返工后的真实计数（全量重跑，junit 口径）
+
+| 时点 | tests | failures | errors | skipped |
+|---|---|---|---|---|
+| 返工后（全量） | **1089** | 0 | 0 | 0 |
+
+用例数未变（没有新增用例，只加强了断言与加了测试级上限）。junit 头：
+
+```xml
+<testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1089" time="120.661" …>
+```
+
+`ruff check src tests` → `All checks passed!`；`mypy src` → `Success: no issues found in 200 source files`。
+
+### 8.3 两个变异的新结果（都真跑，跑完 `git checkout` 还原并核对 `git status`）
+
+| 变异 | 施加方式 | 期望 | 实测 |
+|---|---|---|---|
+| **M2** | `_run_turn` 里把 `self._turn_deadline` 恒置 `None` | T9 必红 | `pytest tests/integration/test_turn_timeout.py` → **3 failed, 3 passed**；T9 `test_agent_returns_to_idle_after_a_timeout` 红：`assert 'UNKNOWN' == 'TURN_TIMEOUT'`（T2、T3 同时红，符合预期）。**返工前该条存活，现在必红。** |
+| **M5** | `_next_before` 去掉 `asyncio.wait_for`，退化为裸 `await stream.__anext__()` | 相关用例必红、**不再挂死** | `pytest tests/unit/test_retry_timeout.py` → **5 failed, 2 passed in 15.4s，rc=1**（返工前：5 条跑到 shell `timeout` 25s 被杀，rc=124）。5 条红分别卡在 `TimeoutError`：`test_endless_stream_is_cut_off_by_the_total_timeout`、`test_stalled_stream_without_any_chunk_is_cut_off`、`test_stream_that_already_emitted_is_not_retried`、`test_timeout_before_any_chunk_is_retried_with_a_fresh_deadline`、`test_cancel_that_arrived_with_the_deadline_wins`。 |
+
+> "挂死"没有被写成"通过"：M5 下是**红**（`TimeoutError`），15 秒内结束，不是卡住。

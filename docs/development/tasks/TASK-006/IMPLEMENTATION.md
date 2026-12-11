@@ -125,11 +125,25 @@ except TimeoutError:
 `_StreamTimedOut` 是模块私有的内部信号（`Exception` 子类），**不会**逃出本模块：
 对外一律是 `AgentError(LLM_TIMEOUT)`。
 
-### 3.4 `Compactor` 未改
+### 3.4 `Compactor` 未改，但摘要流**同样受**请求级时限约束（有意接受）
 
-`compact.py:128` 仍然自己造 `RetryPolicy(max_attempts=2, …)`；但注意
-`loop._compactor_for` 会把它替换成 `config.retry`，所以生产接线后压缩流也被同一时限约束
-（默认 `None` 时不受影响）。详见 `HANDOFF.md §4.1`。
+`compact.py:128` 仍然是 `self._retry = retry or RetryPolicy(max_attempts=2, …)`——
+也就是说 `Compactor` 自造的默认值只在**没人传**时才生效。而 `_compactor_for`
+（`loop.py:183-191`）造它时传的是：
+
+```python
+return Compactor(
+    threshold_chars=…, keep_chars=…,
+    retry=config.retry,          # ← 生产接线后就是 Settings.llm_request_timeout_s 所在的那个 policy
+)
+```
+
+`config.retry` 永远不是 `None`（`AgentConfig.retry` 有 `default_factory`），所以那个
+`or` 不会落到自造分支：**配了 `UA_LLM_REQUEST_TIMEOUT_S` 之后，摘要流同样被这个总时限约束。**
+
+这是**有意接受**的，不是漏配：摘要是一次真实的 LLM 调用，"持续吐字节、永不结束"的流
+一样会挂死，一样要掐；掐掉之后 `_maybe_compact` 本来就有"本次放弃 + 冷却若干轮"的兜底。
+默认 `None` 时不受任何影响（逐字一致）。`compact.py` 不在本任务 write-set 内，未改。
 
 ## 4. `loop.py`：整轮总时限
 
@@ -246,3 +260,16 @@ retry=RetryPolicy(request_timeout_s=self.settings.llm_request_timeout_s),
 - `mypy src`：Success: no issues found in 200 source files。
 - 注释一律写"为什么"（为什么不放在循环末尾、为什么不用 `asyncio.timeout`、
   为什么不把 0 当关闭），不写"这里做了什么"。
+
+## 10. 已知取舍（只登记，不改代码）
+
+1. **未吐 chunk 的请求级超时走既有重试闸门，总耗时上界是
+   `max_attempts × request_timeout_s`（默认 `3 ×`）。**
+   `_StreamTimedOut` 产出的是 `AgentError(LLM_TIMEOUT, retryable=True)`，随后过的是
+   `emitted or not is_retryable(failure) or attempt >= max_attempts → raise` 这一道既有闸门
+   （`retry.py:100`）。因此"一个 chunk 都还没出去"的那种卡住，会被重试；
+   每次 attempt 重新计时，最坏情况整条流要花 `max_attempts × request_timeout_s`
+   才会以 `LLM_TIMEOUT` 结束（默认 `max_attempts=3`，即 3 倍）。
+   有意不特殊化：标了 `retryable=True` 却绕过闸门，等于让这个字段在本模块里撒谎；
+   想要"只掐一次"，改法是一行——在 `_StreamTimedOut` 分支里直接 `raise failure`。
+2. **压缩摘要与普通流共用同一个 `request_timeout_s`**（见 §3.4）：有意接受，不是漏配。

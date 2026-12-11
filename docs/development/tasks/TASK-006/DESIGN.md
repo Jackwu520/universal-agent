@@ -184,9 +184,15 @@ run_turn → _run_turn
    想"到点即断"就必须取消整个任务，而 D3 已说明那条路的代价更大。
 2. **`_maybe_compact` 不可被 turn 时限打断**。压缩发生在第一个 step 之前，它的耗时由
    **请求级**时限约束；若它吃掉了整轮预算，第一个循环顶的检查会以 `steps=0` 收尾。
-3. **压缩摘要也受请求级时限约束**（这是与任务书口径的一处偏差，详见 `HANDOFF.md §4`）：
-   `_compactor_for` 把 `config.retry` 传给了 `Compactor`，所以生产配置了
-   `UA_LLM_REQUEST_TIMEOUT_S` 之后，摘要流同样被这个总时限约束。默认 `None` 时完全不受影响。
+3. **压缩摘要同样受请求级时限约束——这是有意接受的，不是漏配。**
+   `_compactor_for`（`loop.py:183-191`）造压缩器时传的是 `retry=config.retry`；
+   `compact.py:128` 的写法是 `self._retry = retry or RetryPolicy(max_attempts=2, …)`，
+   非 `None` 的 `config.retry` 直接胜出，`Compactor` 自带的默认值只在没人传时才生效。
+   于是生产上配了 `UA_LLM_REQUEST_TIMEOUT_S` 之后，**摘要流与普通流吃同一个
+   `request_timeout_s`**。
+   接受它的理由：摘要本身就是一次 LLM 调用，同样会"一直吐字节、永不结束"，卡住一样要掐；
+   而它失败后的收尾路径本来就有兜底（`_maybe_compact` 放弃本次压缩并冷却若干轮），
+   不会把整轮拖死。默认 `None` 时这条约束不存在，行为与引入前逐字一致。
 4. **一个完全不让出事件循环的 adapter**（同步死循环、无 `await`）仍然打不断：
    任何 asyncio 机制都需要控制权回到事件循环。真实 adapter 走 `httpx` 的异步读，
    不存在这种情况；这条只影响"测试里怎么写假的无限流"。
