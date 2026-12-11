@@ -69,6 +69,9 @@ class ErrorCode(StrEnum):
     # 而是"有人按规则叫停"——三种归因的下一步动作不同（改策略 / 加预算 / 查故障），
     # 压成 `UNKNOWN` 就只能靠 message 文本猜。
     TURN_STOPPED = "TURN_STOPPED"
+    # **只用于整轮总时限**。单次请求慢仍然是 `LLM_TIMEOUT`：两者的下一步不同
+    # （一个是"这一轮干的活太多"，一个是"网关卡了"），压成一个码就分不出来。
+    TURN_TIMEOUT = "TURN_TIMEOUT"
 
     # —— 兜底：只用于"未预期的异常"包装，不允许主动 raise ——
     UNKNOWN = "UNKNOWN"

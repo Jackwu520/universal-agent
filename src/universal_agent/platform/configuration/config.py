@@ -107,6 +107,14 @@ class Settings(StrictModel):
     compact_at: float = 0.6
     compact_keep: float = 0.35
     approval_timeout_s: float = 300.0
+    # —— 超时总账（G10）——
+    # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
+    # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
+    # 一个持续吐字节的流可以无限期挂着，turn 于是永远停在 RUNNING，把 resident 槽位占满。
+    turn_timeout_s: float | None = None
+    # 单次 LLM 流的**总时长**上限（秒）。None = 关闭。与 `UA_LLM_TIMEOUT`（单次读写）
+    # 是两个口径：这个管整条流从开到关，那个管"多久没动静"。
+    llm_request_timeout_s: float | None = None
     # 家居世界的实现。一个枚举而不是两个布尔值：
     # `mock_world=False` 与 `home_mqtt=True` 同时存在时，谁也不说清哪个优先。
     home_world: str = "mock"
@@ -276,6 +284,12 @@ class Settings(StrictModel):
             compact_at=compact_at,
             compact_keep=compact_keep,
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            turn_timeout_s=_optional_seconds(
+                merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
+            ),
+            llm_request_timeout_s=_optional_seconds(
+                merged.get("UA_LLM_REQUEST_TIMEOUT_S"), name="UA_LLM_REQUEST_TIMEOUT_S"
+            ),
             home_world=_home_world(merged),
             mqtt_host=merged.get("UA_MQTT_HOST", "127.0.0.1"),
             mqtt_port=int(merged.get("UA_MQTT_PORT") or 1883),
@@ -396,6 +410,26 @@ def _size(raw: str | None, *, fallback: int, name: str) -> int:
     if value <= 0:
         raise ConfigError(f"invalid {name}={raw!r}; must be positive")
     return int(value * scale)
+
+
+def _optional_seconds(raw: str | None, *, name: str) -> float | None:
+    """可选的"秒数"配置：缺失 / 空 / `<= 0` 一律 = **关闭**（`None`）。
+
+    为什么不把 0 或负数当"立刻超时"：那会让一次手滑的 `UA_TURN_TIMEOUT_S=0`
+    变成"所有请求秒失败"，而写这个值的人几乎一定是想"别管它"。反过来说，
+    真想要硬上限的人填的是一个正数，静默变成"关"会让一个他以为打开了的保护
+    悄悄失效——所以**写坏了（非数字）启动即失败**，不猜。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(
+            f"invalid {name}={raw!r}; expected a positive number of seconds"
+        ) from exc
+    return value if value > 0 else None
 
 
 def _ratio(raw: str | None, *, fallback: float, name: str) -> float:

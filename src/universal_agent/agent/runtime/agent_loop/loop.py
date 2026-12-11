@@ -28,6 +28,7 @@ import logging
 import platform as platform_module
 import secrets
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -161,6 +162,11 @@ class AgentConfig:
     # 裁剪，两套度量职责不重叠：字符预算决定"平时留多少历史"，token 窗口只决定
     # "这一次会不会装不下"。生产装配见 `platform/bootstrap` 的 `_turn_deps`。
     context_window_tokens: int = 0
+    # 整轮总时长上限（秒）。**默认 None = 关闭**：不记 deadline、循环顶不检查，
+    # 与引入本字段之前逐字一致（DEC-003 §6.3）。它与 `max_steps` 是**两个独立闸门**，
+    # 谁先到谁结束——步数上限回答"还能试几次"，时间上限回答"这一轮已经花了多久"。
+    # 生产装配见 `platform/bootstrap` 的 `_turn_deps`（唯一接线方向 Settings → AgentConfig）。
+    turn_timeout_s: float | None = None
 
 
 class AgentStatus(StrEnum):
@@ -255,6 +261,10 @@ class Agent:
         # token 记账 + 发前估算。没声明窗口时它照样逐步 `record`（成本是一次字段加法），
         # 但 `_drive` 里的估算分支整段跳过——默认路径零估算、零事件、零额外调用。
         self._meter = TokenMeter(context_window=self._config.context_window_tokens or None)
+        # 本轮整轮的截止时刻（`time.monotonic()` 口径）。None = 没有时限。
+        # 每轮在 `_run_turn` 里重算一次，不跨 turn 存活：`turn_timeout_s` 是"这一轮
+        # 能花多久"，不是"这个会话总共能花多久"（跨 turn 预算属另一项决策）。
+        self._turn_deadline: float | None = None
 
     # —— 属性 ——
 
@@ -388,6 +398,14 @@ class Agent:
         self._step_notes = ()
         self._turn_stop_notes = ()
         turn = self._log.last_turn() + 1
+        # 整轮总时限的起点。取 **turn 开始** 而不是 step 开始：用户按"发送"到最后一个
+        # token 落盘之间的一切（压缩、排队、工具）都算这一轮的账。
+        # `is None` 而不是真值判断：0 与负数在语义上不是"关闭"，把它们当成关闭会让
+        # 配置层的 bug 静默消失（`Settings` 已把 `<= 0` 归一成 `None`，这里是第二道闸）。
+        turn_timeout_s = self._config.turn_timeout_s
+        self._turn_deadline = (
+            None if turn_timeout_s is None else time.monotonic() + turn_timeout_s
+        )
         # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
         self._executor.begin_turn(turn)
         # 从执行器读，而不是从调用方再传一份：写进日志的档位必须就是真正生效的档位，
@@ -623,6 +641,32 @@ class Agent:
         try:
             while self._steps < self._config.max_steps:
                 step = self._steps + 1
+                # —— 整轮总时限 ——
+                # 位置是刻意的：**`_enter_step` 与 `step_start` 之前**。此刻这一步
+                # 还没有开始，所以"不进入新步"不留任何悬挂状态——不存在
+                # `step/start` 没有对应 `step/end` 的半个 step（DEC-003 §6.2）。
+                # 放到循环末尾或工具之后再检查，就会在已经开了 start 的步上返回，
+                # 那种情况只能补一个语义可疑的 `step_end`，日志从此对不上。
+                if self._turn_deadline is not None and time.monotonic() > self._turn_deadline:
+                    # 取消优先（DEC-003 §4.3）：同一刻既超时又已被取消时，用户意志
+                    # 压过时限，结果是 `aborted` 而不是 `TURN_TIMEOUT`。
+                    # 这里不会留下半个 step：`raise_if_cancelled` 抛出的 `Cancelled`
+                    # 由 `_drive` 最外层的 `except Cancelled` 收成 `ABORTED`。
+                    self._cancel.raise_if_cancelled()
+                    return TurnResult(
+                        turn=turn,
+                        reason=TurnEndReason.BLOCKED,
+                        steps=self._steps,
+                        text="".join(parts),
+                        usage=usage,
+                        error={
+                            "code": str(ErrorCode.TURN_TIMEOUT),
+                            "message": (
+                                f"turn exceeded {self._config.turn_timeout_s}s "
+                                f"(steps={self._steps})"
+                            ),
+                        },
+                    )
                 # 先问一次"这一步能不能进"。注意 `self._steps` 在这里**还没加**：
                 # 被拒绝时这个 turn 的步数如实是 0，而不是"进来过但什么都没做"。
                 try:
