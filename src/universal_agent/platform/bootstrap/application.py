@@ -44,6 +44,7 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatConfig,
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigError
 from universal_agent.agent.kernel.types.cancel import CancelToken
@@ -972,6 +973,12 @@ class Runtime:
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
             # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
             context_window_tokens=self.settings.context_window,
+            # 整轮总时限。同样是单向接线：`Settings` → `AgentConfig`，
+            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
+            turn_timeout_s=self.settings.turn_timeout_s,
+            # 请求级总时限塞进 `RetryPolicy`（它本来就是"这一次请求怎么打"的策略），
+            # 其余字段保留默认值——只改时间口径，不动重试次数与退避。
+            retry=RetryPolicy(request_timeout_s=self.settings.llm_request_timeout_s),
         )
         return executor, services, cfg
 
