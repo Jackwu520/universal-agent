@@ -150,3 +150,33 @@
 
 - **PASS 而非 PASS_WITH_NOTES**：任务书四项验收全部满足，且变异测试证明断言有效，无遗留问题。
 - N1（`TURN_STOPPED` 错误码）、N3（NUDGE 后历史以 assistant 结尾）、N4（`max_tokens` 不进 gate）仍挂着，分别等用户批准 / P3 真机回放 / 后续批次。
+
+---
+
+## 8. TASK-003 · 新增 `ErrorCode.TURN_STOPPED`（原 N1）
+
+| 项 | 值 |
+|---|---|
+| 授权 | `DEC-001`（`DECISION_LOG` U-02，用户 2026-12-11 批准） |
+| 状态 | **ACCEPTED**（PASS） |
+| 分支 / 合并 | `task/task-003-turn-stopped` → `29575f4` |
+| 交付物 | `docs/development/tasks/TASK-003/` 六份齐备（473 行） |
+
+### 8.1 独立复核
+
+| 检查 | 方法 | 结果 |
+|---|---|---|
+| write-set | `git diff --name-only` | 9 个文件（6 文档 + 2 源码 + 1 测试），无越界 |
+| 源码最小化 | 读 diff | `errors.py` +6（新分节，放在 `UNKNOWN` 兜底之前）；`loop.py` 仅 2 处字面量替换，分支结构未动 |
+| `max_steps` 未受累 | 读 diff + 守护用例 | `loop.py:791` 保持 `UNKNOWN` |
+| 断言只增不减 | 读测试 diff | 2 条新断言 + 1 个新用例；无删除、放宽、skip |
+| 全量回归 | 快照内 `pytest tests` | exit=0 |
+| **变异 M1** | 一处 STOP 退回 `UNKNOWN` | `test_stop_ends_the_turn_as_blocked_with_the_gate_reason` 红，其余 5 绿 |
+| **变异 M2** | 预算耗尽改成 `TURN_STOPPED` | `test_step_budget_exhaustion_stays_unknown` 红，其余 5 绿 |
+
+### 8.2 结论
+
+两条新断言分别被两次定向变异命中，说明"归因可区分"这件事是被测试守住的，不是注释里写写。
+`scripts/check.py` 仍被实施 Agent 记为 `NOT_RUN`（判据：需主仓库解释器），已由我在合并前快照内补跑，exit=0；合并后在主树复跑确认。
+
+**遗留变化**：N1 关闭；N3 / N4 保留。
