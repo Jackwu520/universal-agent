@@ -216,3 +216,39 @@
 - **N6** `rebind()` 不重建 meter（`context_pressure` 除数可能过期；当前无消费者）。
 - **N7** **生产装配未接** `Settings.context_window` → `AgentConfig.context_window_tokens`，功能在产品里尚不可达。需单开 TASK-005，本任务刻意不扩范围。
 - **N8**（cosmetic）`_json_len()` 返回字符串而非长度，名字与返回类型不符。
+
+---
+
+## 9. TASK-004 · 发前 token 估算与提前压缩（原 P1-02 / G7）
+
+| 项 | 值 |
+|---|---|
+| 授权 | `DEC-002`（`DECISION_LOG` U-03，用户选 A） |
+| 状态 | **ACCEPTED**（PASS_WITH_NOTES） |
+| 分支 / 合并 | `task/task-004-token-estimate` → `fab4417` |
+| 交付物 | `docs/development/tasks/TASK-004/` 六份（701 行） |
+
+### 9.1 独立复核
+
+| 检查 | 方法 | 结果 |
+|---|---|---|
+| write-set | `git diff --name-only` | 10 个文件；三个禁区测试、`architecture/**`、`pyproject.toml` 零改动 |
+| `window<=0` 零成本 | 读 `loop.py` 发前块 + spy 测试 | 整段 `if window > 0` 包住，`estimate` 一次不调 |
+| 两个开关未混用 | 读代码 | `presend_compacted` 与 `overflow_retried` 独立；400 路径原样 |
+| 压完重建 | 读代码 + 测试断言请求顺序 | 摘要请求先于对话请求，且旧历史已换摘要 |
+| 全量回归 | 快照内 `pytest tests` | exit=0，**1061 passed**（基线 1046 + 前三次任务 6 + 本次 9） |
+| 数字对账 | 它报 1061 passed/5 skipped（1066），我跑 1061 passed/0 skip | `-o addopts=""` 会收集 live 用例后 skip；默认 `-m 'not live'` 直接不收。通过数一致，非虚报 |
+| **变异 M1**：发前检查整段失效 | 注入 `and False` | `test_small_window_compacts_before_send` + `test_summarizer_failure_...` 红，两个零配置用例仍绿 |
+| **变异 M2**：`window=0` 也估算 | 去掉 `window > 0` 条件 | 两个零配置用例**同时**红（含"基线行为不变"），说明该测试也能抓"关不掉却在压" |
+| **变异 M3**：去掉锚点校正 | `return heuristic` | `test_estimate_is_anchored_by_last_usage` 红 |
+
+### 9.2 实施 Agent 主动申报的偏差（已裁定接受）
+
+`estimate` 额外把 assistant 消息里的工具调用参数计入字符数。原任务书只写"消息文本"。裁定：**接受**，理由——工具调用参数对网关是实打实的输入 token，漏算会让"读整文件"这类调用低估数千 token；该行为有专门用例守护，且方向更保守，符合 `DEC-002 §6.3`。
+
+### 9.3 遗留（已登记，非阻塞）
+
+- **N5** 图片 token 记为 0：视觉类请求首轮可能低估。归 P3 真机回放一起校准。
+- **N6** `rebind()` 不重建 meter（`context_pressure` 除数可能过期；当前无消费者）。
+- **N7** **生产装配未接** `Settings.context_window` → `AgentConfig.context_window_tokens`，功能在产品里尚不可达。需单开 TASK-005，本任务刻意不扩范围。
+- **N8**（cosmetic）`_json_len()` 返回字符串而非长度，名字与返回类型不符。
