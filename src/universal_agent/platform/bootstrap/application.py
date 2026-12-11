@@ -967,6 +967,11 @@ class Runtime:
             max_chars=self.settings.max_prompt_chars,
             compact_at=self.settings.compact_at,
             compact_keep=self.settings.compact_keep,
+            # 模型窗口 token 数。`0`（默认）= **未声明**，此时发前估算整段跳过，
+            # 压缩仍只由 `compact_at × max_chars` 的字符口径触发——行为与引入该字段前一致。
+            # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
+            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
+            context_window_tokens=self.settings.context_window,
         )
         return executor, services, cfg
 
