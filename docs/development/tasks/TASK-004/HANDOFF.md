@@ -21,7 +21,7 @@
 |---|---|
 | 分支 | `task/task-004-token-estimate` |
 | 代码 + 测试 + 五份文档 commit | `02e218c` feat(loop): 发请求前按 token 估算提前压缩（DEC-002 口径 A） |
-| 本 HANDOFF 的 commit | 见 `git log -1 --format=%h`（HANDOFF 单独一次 docs 提交，未 amend 前一条） |
+| 本 HANDOFF 的 commit | `c0cabee` docs(task-004): HANDOFF（SUBMITTED，含验收映射与剩余风险） |
 | 基线 | `main` = `9e2765c`（docs(decision): DEC-002 …） |
 | 合并前必读 | `git diff --stat main...HEAD`（见 §7） |
 
@@ -86,7 +86,8 @@
  9 files changed, 1025 insertions(+), 1 deletion(-)
 ```
 
-（HANDOFF.md 自身为第二次 docs 提交，不计入上面的 stat。）
+（`main...HEAD` 现为 **10 files changed, 1136 insertions(+), 1 deletion(-)**；
+上面的 stat 是代码提交 `02e218c` 时的快照，HANDOFF.md 自身在 `c0cabee` 中，故未计入。）
 
 ## 8. 未解决问题与剩余风险
 
