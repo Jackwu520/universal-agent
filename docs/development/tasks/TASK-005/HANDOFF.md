@@ -24,6 +24,7 @@
 | 代码 + 测试 + 五份文档 | `7bf5db3` feat(bootstrap): 把 token 窗口接到生产装配链，rebind 重建 meter |
 | 基线 | `main` = `abd33bb`（docs(status): TASK-004 验收结论） |
 | 精确改动面 | `git diff --stat main...HEAD`（见 §7；HANDOFF 自身会让行数再变一次） |
+| 本 HANDOFF 的提交 | 在 `7bf5db3` 之后单独一条；完整历史见 `git log --oneline -- docs/development/tasks/TASK-005/HANDOFF.md` |
 
 ## 3. 完成情况
 
