@@ -64,6 +64,12 @@ class ErrorCode(StrEnum):
     SKILL_INVALID = "SKILL_INVALID"
     CONNECTOR_ERROR = "CONNECTOR_ERROR"
 
+    # —— Agent Loop ——
+    # `turn-stopping` 策略主动结束 turn。它不是"出错了"，也不是"预算用尽"，
+    # 而是"有人按规则叫停"——三种归因的下一步动作不同（改策略 / 加预算 / 查故障），
+    # 压成 `UNKNOWN` 就只能靠 message 文本猜。
+    TURN_STOPPED = "TURN_STOPPED"
+
     # —— 兜底：只用于"未预期的异常"包装，不允许主动 raise ——
     UNKNOWN = "UNKNOWN"
 
