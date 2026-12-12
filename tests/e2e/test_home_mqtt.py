@@ -21,6 +21,7 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt
 import pytest
+from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
 from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
@@ -38,7 +39,7 @@ from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
 from universal_agent.security.policy.permission import PermissionMode, Policy
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts" / "virtual_home.py"
+SCRIPT = harness_path("scripts", "virtual_home.py")
 HOST, PORT = "127.0.0.1", 1883
 # 用独立前缀：测试不该污染真实 `home/...` 主题，也不该被别的设备干扰。
 PREFIX = "home_test"

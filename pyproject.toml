@@ -70,6 +70,12 @@ markers = [
 line-length = 100
 target-version = "py312"
 src = ["src", "tests", "applications"]
+# `.iot/` 放的是移动端真机调试的工作区（android/emu/venv，115MB），不是本仓源码。
+# 它虽然被 .gitignore 挡住，但写的是 `.iot/*`（只管住子项、不管目录本身），
+# 所以 ruff 仍会走下去，把里面的第三方脚手架脚本算进 `ruff check .`——
+# 结果是全仓检查报 168 个 UP031/UP009，而 `src`、`tests` 一个字都没错。
+# 这里显式排除，保证"ruff check . 通过"是个可信的门，而不是一句要考的记忆。
+extend-exclude = [".iot"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
