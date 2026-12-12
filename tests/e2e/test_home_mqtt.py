@@ -19,10 +19,9 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from _harness import harness_path
-
 import paho.mqtt.client as mqtt
 import pytest
+from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
 from universal_agent.agent.intelligence.contracts.types import ToolCallBlock

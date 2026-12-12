@@ -15,9 +15,8 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from _harness import harness_path
-
 import pytest
+from _harness import harness_path
 from pydantic import BaseModel
 from test_product import SELECTION, runtime_for, settings_for
 

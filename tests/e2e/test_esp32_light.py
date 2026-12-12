@@ -23,12 +23,11 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-
-from _harness import harness_path
 from typing import Any
 
 import paho.mqtt.client as mqtt
 import pytest
+from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
 from universal_agent.extensions.worlds.home.model import EntityType
