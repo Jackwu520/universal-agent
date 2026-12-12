@@ -9,6 +9,10 @@
    自动记忆的失败模式是"记住了错误的东西，且永远在上下文里"。
 3. **注入有上限**。每次只注入最相关的几条。记忆无限增长会把上下文预算吃光，
    而这个代价是静默的（表现为"模型开始忘事"）。
+
+改与删落成**操作日志折叠**（`MemoryOp`）：文件仍然只追加，加载时按顺序回放出当前状态。
+代价是文件会变长（墓碑留着），换来的是"改/删"不必重写文件——重写一旦在写到一半时崩，
+丢的不是一次修改而是整份记忆。
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import re
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 
@@ -37,6 +42,25 @@ class MemoryRecord(StrictModel):
     text: str
     tags: tuple[str, ...] = ()
     created: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class MemoryOp(StrictModel):
+    """一行操作日志。文件里存的是事件，`MemoryRecord` 是折叠出来的当前状态。
+
+    `op` 有默认值 `"put"`：`MemoryOp` 之前写下的行没有这个字段，它们就是 put。
+    给它默认值而不是"缺字段就特殊处理"，是因为兼容要在**解析层**解决——
+    否则每个读文件的地方都得再记一次这条历史。
+
+    `text`/`tags` 有默认值，是为了让墓碑行（`forget`）不必携带已经被丢弃的内容。
+    `created` 对 put/update 而言是**记忆的**创建时间而不是事件时间：
+    折叠要能还原出与写入时一模一样的记录，否则 reload 一次 `created` 就漂了。
+    """
+
+    op: Literal["put", "update", "forget"] = "put"
+    id: str
+    text: str = ""
+    tags: tuple[str, ...] = ()
+    created: datetime
 
 
 def tokenize(text: str) -> list[str]:
@@ -61,24 +85,82 @@ class MemoryStore:
     def _load(self) -> None:
         if not self._path.exists():
             return
+        # 折叠而不是 append：同一 id 可以出现多次（put 之后 update），最后一次生效。
+        # dict 的插入顺序就是首次出现的顺序，update 覆盖已有键不会把它挪到末尾——
+        # `recent()` 依赖这个顺序，否则改一条记忆就会把它顶到"最新"。
+        folded: dict[str, MemoryRecord] = {}
         for line in self._path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             try:
-                self._records.append(MemoryRecord.model_validate_json(line))
+                op = MemoryOp.model_validate_json(line)
             except ValueError:
                 # 单行损坏不影响其余记忆：记忆是辅助信息，不该阻断主流程。
                 continue
+            if op.op == "forget":
+                folded.pop(op.id, None)
+                continue
+            folded[op.id] = MemoryRecord(id=op.id, text=op.text, tags=op.tags, created=op.created)
+        self._records = list(folded.values())
+
+    def _append(self, op: MemoryOp) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._path.open("a", encoding="utf-8") as handle:
+            handle.write(op.model_dump_json() + "\n")
+
+    def _index_of(self, memory_id: str) -> int:
+        for index, record in enumerate(self._records):
+            if record.id == memory_id:
+                return index
+        raise KeyError(memory_id)
 
     def remember(self, text: str, tags: tuple[str, ...] = ()) -> MemoryRecord:
         record = MemoryRecord(id=f"m_{secrets.token_hex(4)}", text=text.strip(), tags=tags)
         if not record.text:
             raise ValueError("memory text must not be empty")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._path.open("a", encoding="utf-8") as handle:
-            handle.write(record.model_dump_json() + "\n")
+        self._append(
+            MemoryOp(
+                op="put", id=record.id, text=record.text, tags=record.tags, created=record.created
+            )
+        )
         self._records.append(record)
         return record
+
+    def update(
+        self, memory_id: str, text: str | None = None, tags: tuple[str, ...] | None = None
+    ) -> MemoryRecord:
+        """改一条已存在的记忆。`created` 保持不变：改的是内容，不是"何时记下的"。"""
+        if text is None and tags is None:
+            raise ValueError("nothing to update")
+        index = self._index_of(memory_id)
+        current = self._records[index]
+        new_text = current.text if text is None else text.strip()
+        if not new_text:
+            raise ValueError("memory text must not be empty")
+        updated = MemoryRecord(
+            id=current.id,
+            text=new_text,
+            tags=current.tags if tags is None else tags,
+            created=current.created,
+        )
+        # 落盘行带上的是**记录**的 created 而非此刻：折叠要能还原出同一个对象。
+        self._append(
+            MemoryOp(
+                op="update",
+                id=updated.id,
+                text=updated.text,
+                tags=updated.tags,
+                created=updated.created,
+            )
+        )
+        self._records[index] = updated
+        return updated
+
+    def forget(self, memory_id: str) -> None:
+        """遗忘一条记忆。只追加墓碑行：原文仍留在文件里，人工可恢复。"""
+        index = self._index_of(memory_id)
+        self._append(MemoryOp(op="forget", id=memory_id, created=datetime.now(UTC)))
+        del self._records[index]
 
     def all(self) -> list[MemoryRecord]:
         return list(self._records)
@@ -144,6 +226,14 @@ def build_memory_tools(store: MemoryStore) -> list[ToolDefinition]:
         query: str = Field(description="检索关键词")
         limit: int = Field(default=5, ge=1, le=20)
 
+    class UpdateArgs(BaseModel):
+        id: str = Field(description="要改的记忆 id（memory_search 的输出里带）")
+        text: str | None = Field(default=None, description="新的内容；不改就省略")
+        tags: str | None = Field(default=None, description="新的标签，逗号分隔；不改就省略")
+
+    class ForgetArgs(BaseModel):
+        id: str = Field(description="要遗忘的记忆 id（memory_search 的输出里带）")
+
     async def write(ctx: ToolContext, args: WriteArgs) -> ToolOutcome:
         tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
         record = store.remember(args.text, tags)
@@ -153,8 +243,35 @@ def build_memory_tools(store: MemoryStore) -> list[ToolDefinition]:
         records = store.search(args.query, args.limit)
         if not records:
             return ToolOutcome(content="(no matching memory)")
-        body = "\n".join(f"- ({r.created:%Y-%m-%d}) {r.text}" for r in records)
-        return ToolOutcome(content=body, value={"count": len(records)})
+        # 带 id 出去：模型要先看得见 id，才指得出要改/删哪一条。
+        body = "\n".join(f"- [{r.id}] ({r.created:%Y-%m-%d}) {r.text}" for r in records)
+        return ToolOutcome(
+            content=body, value={"count": len(records), "ids": [r.id for r in records]}
+        )
+
+    async def update(ctx: ToolContext, args: UpdateArgs) -> ToolOutcome:
+        tags: tuple[str, ...] | None = None
+        if args.tags is not None:
+            tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
+        try:
+            record = store.update(args.id, args.text, tags)
+        except KeyError:
+            # 找不到就是找不到：顺手新建会让"改错一条"变成"多出一条"。
+            return ToolOutcome(
+                content=f"memory not found: {args.id}", is_error=True, value={"ok": False}
+            )
+        except ValueError as exc:
+            return ToolOutcome(content=str(exc), is_error=True, value={"ok": False})
+        return ToolOutcome(content=f"updated {record.id}", value={"id": record.id})
+
+    async def forget(ctx: ToolContext, args: ForgetArgs) -> ToolOutcome:
+        try:
+            store.forget(args.id)
+        except KeyError:
+            return ToolOutcome(
+                content=f"memory not found: {args.id}", is_error=True, value={"ok": False}
+            )
+        return ToolOutcome(content=f"forgot {args.id}", value={"id": args.id})
 
     return [
         ToolDefinition(
@@ -166,9 +283,23 @@ def build_memory_tools(store: MemoryStore) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="memory_search",
-            description="按关键词检索长期记忆。",
+            description="按关键词检索长期记忆。返回的每条前面带 id，可用于 memory_update / memory_forget。",
             args_model=SearchArgs,
             handler=search,
             concurrency_safe=True,
+        ),
+        ToolDefinition(
+            name="memory_update",
+            description="修改一条已有记忆的内容或标签（按 memory_search 返回的 id 定位）。",
+            args_model=UpdateArgs,
+            handler=update,
+            danger=DangerLevel.WRITE,
+        ),
+        ToolDefinition(
+            name="memory_forget",
+            description="遗忘一条不再成立的记忆（按 memory_search 返回的 id 定位）。之后它不再进入上下文。",
+            args_model=ForgetArgs,
+            handler=forget,
+            danger=DangerLevel.WRITE,
         ),
     ]
