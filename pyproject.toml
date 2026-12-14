@@ -16,6 +16,13 @@ dependencies = [
     "httpx>=0.27",
     "typer>=0.12",
     "rich>=13.7",
+    # Connector 的入参契约。`HttpToolSpec.parameters` 本来就是 JSON Schema，但此前只当
+    # 提示词用；要真的拿它校验就不可能靠 pydantic 转译——JSON Schema 的语义与 pydantic
+    # 的模型不是一回事（`additionalProperties` 作子 Schema、`oneOf`、`nullable`、
+    # integer 接受 `1.0` 但拒绝 `"42"` 与 `true`，这些 pydantic 都表达不出来或表达相反）。
+    # 选 jsonschema 而不是手写校验器：关键字之间会相互作用（组合 + 引用 + 类型语义），
+    # 自己实现只会得到一个"看起来能用"的子集，而错误恰好出在没实现的那几个上。
+    "jsonschema>=4.21",
 ]
 
 [project.optional-dependencies]
@@ -87,3 +94,11 @@ files = ["src/universal_agent"]
 strict = true
 warn_unreachable = true
 disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+# jsonschema 4.x 没有 `py.typed`，strict 下会把整个导入判成 untyped（并连带报
+# "missing library stubs"）。`referencing` 是它的解析层、被我们显式用来摘掉取指器，
+# 同样按 Any 处理。两者都是运行时依赖、公开 API 很稳定——为一个第三方包手写 stub
+# 只会变成又一份需要维护的谎言。
+module = ["jsonschema", "jsonschema.*", "referencing", "referencing.*"]
+ignore_missing_imports = true
