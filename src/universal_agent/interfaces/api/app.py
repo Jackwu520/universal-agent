@@ -247,6 +247,11 @@ class AppState:
         self.runtime: Runtime | None = None
         self.broker = ApprovalBroker()
         self.locks: dict[str, asyncio.Lock] = {}
+        # 常驻 Agent 的**创建**互斥，与 `locks`（一轮一条）刻意分开：
+        # `/messages` 与 `/stream` 已经持有 turn 锁再进来，若复用同一把锁就是自己等
+        # 自己（asyncio.Lock 不可重入）。而 `/inject` 根本不持 turn 锁，它同样会建
+        # 常驻 Agent——两条路要在"建"这一步串起来，才能保证只有一个写入者。
+        self.create_locks: dict[str, asyncio.Lock] = {}
         self.runners: dict[str, Agent] = {}
         # 常驻 Agent：session_id → (log, agent)。**log 必须一起缓存**，原因见 `_resident`。
         self.residents: OrderedDict[str, tuple[SessionLog, Agent]] = OrderedDict()
@@ -256,6 +261,9 @@ class AppState:
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self.locks.setdefault(session_id, asyncio.Lock())
+
+    def create_lock(self, session_id: str) -> asyncio.Lock:
+        return self.create_locks.setdefault(session_id, asyncio.Lock())
 
 
 def create_app(settings: Settings | None = None, *, runtime: Runtime | None = None) -> FastAPI:
@@ -452,6 +460,10 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         这与"一个 session 同时只能跑一个 turn"是同一条约束，不是新引入的。
 
         `rebind=False` 用于**不启动 turn** 的投递（`/inject`）：正在跑的 Agent 不许换参数。
+
+        **日志修复挂在这里，且只在新建分支**：新建意味着本进程此刻没有这个会话的
+        写入者，也只有这时才能安全地追加修复事件。缓存命中（含正在跑的那一轮）
+        一律不碰日志——修复正在执行的 Turn，等于替它还活着的写入者编一个结局。
         """
         cached = state.residents.get(session_id)
         if (
@@ -478,17 +490,38 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                     max_steps=max_steps,
                 )
             return log, agent
-        log = await _open(rt, session_id)
-        agent = rt.agent(
-            log,
-            approver=state.broker,
-            permission=permission,
-            bus=bus,
-            max_steps=max_steps,
-        )
-        state.residents[session_id] = (log, agent)
-        _evict_residents()
-        return log, agent
+        # 建常驻 Agent 必须串行：两个并发请求（尤其 `/inject` 不持 turn 锁）会各自
+        # 从旧 seq 造一份 log，于是事件流出现重复 seq，整个会话再也读不出来。
+        async with state.create_lock(session_id):
+            # 等到锁之后再查一次：前一个请求可能刚刚建好。
+            again = state.residents.get(session_id)
+            if again is not None:
+                log, agent = again
+                state.residents.move_to_end(session_id)
+                if rebind:
+                    rt.rebind_agent(
+                        agent,
+                        log,
+                        approver=state.broker,
+                        permission=permission,
+                        bus=bus,
+                        max_steps=max_steps,
+                    )
+                return log, agent
+            # 走到这里才叫"确认没有活动写入者"：本进程此刻既不持有这个会话的 Agent，
+            # 也没有正在建的（创建被 create-lock 串起来）。只有此刻才允许修日志——
+            # 修复是**追加事件**，在有活动写入者时做，等于给事件流塞重复 seq。
+            log = await _open(rt, session_id, recover=True)
+            agent = rt.agent(
+                log,
+                approver=state.broker,
+                permission=permission,
+                bus=bus,
+                max_steps=max_steps,
+            )
+            state.residents[session_id] = (log, agent)
+            _evict_residents()
+            return log, agent
 
     def _evict_residents() -> None:
         """常驻 Agent 各持一份事件流，会占内存。超上限时淘汰最久没用的**空闲**会话。
@@ -1046,8 +1079,15 @@ def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-async def _open(runtime: Runtime, session_id: str) -> Any:
+async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> Any:
+    """打开会话。`recover=True` 表示调用方**即将独占写入**，允许顺手修半开现场。
+
+    默认 `False` 是刻意的：这个函数被 `GET /sessions/{id}`、改名、用量统计之类的
+    只读路径共用。让"看一眼"默认带上写副作用，是最容易被后来者踩中的一类坑。
+    """
     try:
+        if recover:
+            return await runtime.resume_session(session_id)
         return await runtime.open_session(session_id)
     except (FileNotFoundError, SessionError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

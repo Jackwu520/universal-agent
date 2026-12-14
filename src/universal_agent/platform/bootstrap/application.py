@@ -47,6 +47,7 @@ from universal_agent.agent.context.memory.providers.store import (
     build_memory_tools,
 )
 from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.agent.context.session.repair import repair
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
 from universal_agent.agent.intelligence.contracts.types import Usage
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource
@@ -912,6 +913,34 @@ class Runtime:
 
     async def open_session(self, session_id: str) -> SessionLog:
         return await SessionLog.load(self.store, self.clock, SessionId(session_id))
+
+    async def resume_session(self, session_id: str) -> SessionLog:
+        """打开会话并**接管写入权**：先把上一个进程留下的半开现场修好。
+
+        和 `open_session` 的唯一区别是它**可能追加事件**。所以只有"即将由我独占写入"
+        的入口配调用它——`GET /sessions/{id}`、`/export`、用量统计、`_show` 这些只读
+        路径必须继续用 `open_session`：看一眼就顺手改一笔，是比崩溃更难解释的行为。
+
+        独占性由调用方保证（API 的 `_resident` 在建成前串行化、CLI 单进程运行）。
+        本方法不抢锁、也不检测别的写入者：它假定能走到这里的人已经有权写。检测这件事
+        没有便宜的答案——文件锁在跨平台上的语义差异，会换来一类只在某个系统上复现的
+        双写 bug，而那是比"少修一次"严重得多的问题。
+
+        修复只补"缺失的收尾"（工具结果、step/end、turn/end），见 `session/repair.py`：
+        `TOOL_NOT_STARTED` 说明工具肯定没跑，`TOOL_OUTCOME_UNKNOWN` 说明可能已产生副作用。
+        两者都**不触发重试、不开启续跑**——是否重试由模型读到那条结果后自行决定。
+        """
+        log = await self.open_session(session_id)
+        repaired = await repair(log)
+        if repaired:
+            _LOGGER.warning(
+                "session %s was left half-open by a previous process; appended %d repair "
+                "event(s): %s",
+                session_id,
+                len(repaired),
+                ", ".join(str(event.type) for event in repaired),
+            )
+        return log
 
     async def list_sessions(self) -> list[SessionMeta]:
         metas = await self.store.list_meta()

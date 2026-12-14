@@ -188,6 +188,23 @@ class SessionLog:
         message = UserMessage(content=[TextBlock(text=text)])
         return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
 
+    def developer_message(self, text: str, *, source: str | None = None) -> SessionEvent:
+        """写一条**内部控制指令**（运行时自己说的话）。
+
+        和 `user_message` 的区别不是措辞，而是身份。写成 user 有两个具体后果：
+        模型会把它当成"用户刚说的这句话"去回答（于是回一句"好的，我继续"然后
+        停在那里）；经验子系统会把它当作用户原话当证据（`origin.py` 明确把
+        developer 排除在可引用类型之外——指令不是发生过的事）。
+
+        `source` 只进 `data`，**不参与消息协议**：它是审计与回放归因用的写入方
+        标识（谁发的这条指令），模型看到的仍然只是一条 developer 消息。
+        """
+        message = DeveloperMessage(content=[TextBlock(text=text)])
+        data: dict[str, Any] = {"message": message_payload(message)}
+        if source:
+            data["source"] = source
+        return self.append(SessionEventType.DEVELOPER_MESSAGE, data)
+
     def assistant_message(
         self,
         message: AssistantMessage,
@@ -225,8 +242,17 @@ class SessionLog:
 
     # —— 控制面事件 ——
 
-    def turn_start(self, turn: int, *, permission: str | None = None) -> SessionEvent:
-        payload = TurnStartData(turn=turn, permission=permission).model_dump(exclude_none=True)
+    def turn_start(
+        self,
+        turn: int,
+        *,
+        permission: str | None = None,
+        task_id: str | None = None,
+        trigger: str | None = None,
+    ) -> SessionEvent:
+        payload = TurnStartData(
+            turn=turn, permission=permission, task_id=task_id, trigger=trigger
+        ).model_dump(exclude_none=True)
         return self.append(SessionEventType.TURN_START, payload)
 
     def turn_end(

@@ -144,7 +144,10 @@ async def _single_turn(
     runtime = await Runtime.create(settings)
     try:
         log = (
-            await runtime.open_session(session_id)
+            # 单轮模式也要接管写入权：上一次可能是被 kill 的，日志里留着半开的 turn。
+            # 不修的话，这一轮的 `turn = last_turn() + 1` 会算在一个没有 turn/end 的
+            # 半轮之后，而模型会看到"上一个工具调用没有结果"却没人解释。
+            await runtime.resume_session(session_id)
             if session_id
             else await runtime.new_session(title=_title(prompt))
         )
@@ -194,7 +197,9 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
         runtime.reminders.start()
 
     log = (
-        await runtime.open_session(session_id)
+        # 交互模式从头到尾独占这个会话，所以这里也接管写入权（详见 `resume_session`）。
+        # 只读的 `_show` / `_export` 走的仍是 `open_session`。
+        await runtime.resume_session(session_id)
         if session_id
         else await runtime.new_session(title="interactive")
     )

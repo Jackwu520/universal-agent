@@ -23,6 +23,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     Usage,
 )
+from universal_agent.agent.intelligence.prompting.prompt import ContextSource
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
@@ -59,7 +60,9 @@ class Harness:
         self.calls: list[str] = []
         self.events: list[tuple[str, Any]] = []
 
-    async def build(self, *, max_steps: int = 8) -> tuple[Agent, FakeLlm, SessionLog]:
+    async def build(
+        self, *, max_steps: int = 8, sources: Sequence[ContextSource] = ()
+    ) -> tuple[Agent, FakeLlm, SessionLog]:
         clock = FrozenClock(start=START)
         store = JsonlStore(self.tmp_path / "sessions")
         log = await SessionLog.create(
@@ -94,6 +97,7 @@ class Harness:
             clock=clock,
             config=AgentConfig(max_steps=max_steps, retry=_no_retry()),
             services={"execution": execution},
+            sources=sources,
         )
         return agent, fake, log
 
