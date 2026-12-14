@@ -23,6 +23,10 @@ dependencies = [
     # 选 jsonschema 而不是手写校验器：关键字之间会相互作用（组合 + 引用 + 类型语义），
     # 自己实现只会得到一个"看起来能用"的子集，而错误恰好出在没实现的那几个上。
     "jsonschema>=4.21",
+    # `parameter_schema` 直接 `from referencing import Registry`（拿掉取指器，见该模块
+    # 文档第 2 条）。直接 import 了就直接声明，不蹭 jsonschema 的传递依赖：版本下限
+    # 与 jsonschema>=4.21 自身的 `referencing>=0.28.4` 对齐。
+    "referencing>=0.28.4",
 ]
 
 [project.optional-dependencies]
