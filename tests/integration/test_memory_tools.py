@@ -42,13 +42,23 @@ async def _stub_origin(
     return (Origin(session_id=session_id, seqs=seqs, turn=turn),)
 
 
+async def _stub_evidence(*, session_id: str, seqs: tuple[int, ...], quote: str) -> None:
+    """引用校验的替身，理由同上。真实语义由 `tests/unit/test_experience_evidence.py` 守。"""
+    del session_id, seqs, quote
+
+
 def _tools(
     tmp_path: Path, scope: MemoryScope | None = None, *, store: MemoryStore | None = None
 ) -> dict[str, ToolDefinition]:
     memory = store if store is not None else MemoryStore(tmp_path / "memory.jsonl")
     return {
         tool.name: tool
-        for tool in build_memory_tools(memory, scope=scope, verify_origin=_stub_origin)
+        for tool in build_memory_tools(
+            memory,
+            scope=scope,
+            verify_origin=_stub_origin,
+            verify_evidence=_stub_evidence,
+        )
     }
 
 
@@ -218,6 +228,38 @@ async def test_tools_are_all_registered_with_expected_danger(tmp_path: Path) -> 
     # 检索是只读的：它不该要审批，也不该串行化。
     assert tools["experience_search"].danger is DangerLevel.READ
     assert tools["experience_search"].concurrency_safe
+
+
+# ———————————————————— A1：别再为同一件事查一遍 ————————————————————
+
+
+def test_memory_search_description_points_at_what_is_already_injected(tmp_path: Path) -> None:
+    """A1：system 里已经有「相关记忆」一节。
+
+    真实模型对照里最常见的浪费是"同一件事查两遍"：相关事实已经注入，它还要调一次
+    `memory_search` 确认。减少这类重复只能靠说明里那句"先看你已经拿到的"——
+    改检索算法会连带损害"事实没进初始上下文"的那条路径。
+    """
+    description = _tools(tmp_path)["memory_search"].description
+
+    # 指路：告诉它先去哪儿看。
+    assert "相关记忆" in description
+    # 结论：那儿有的别再查。
+    assert "不要为了同一件事再查一遍" in description
+
+
+def test_the_description_still_leaves_the_retrieval_path_open(tmp_path: Path) -> None:
+    """"少查"不能变成"别查"。
+
+    三种该查的情形必须写全，否则模型会走向另一个极端：事实没进初始上下文时也硬答。
+    手上没有 id 就改不了、删不了，这条硬需求同样不能被"别查了"的思路抹掉。
+    """
+    description = _tools(tmp_path)["memory_search"].description
+
+    for marker in ("没有你需要的信息", "不够具体", "核实"):
+        assert marker in description, f"少了该查的情形：{marker}"
+    assert "id" in description
+    assert "memory_update" in description and "memory_forget" in description
 
 
 # ———————————————————— 规则与事实的分流（T13~T18） ————————————————————
@@ -705,6 +747,7 @@ async def test_experience_write_is_always_a_candidate_with_the_current_session(
         tools["experience_write"],
         text="adb 报 device offline 时先重启 adb server",
         type="solution",
+        observed="error: device offline",
         conditions="设备未授权,已连 USB",
         tools="shell",
         os="Windows",
@@ -717,6 +760,8 @@ async def test_experience_write_is_always_a_candidate_with_the_current_session(
     assert record.experience is not None
     assert record.experience.origin[0].session_id == "s_test"
     assert record.experience.origin[0].seqs == (3, 7)
+    # 引用原文要落下来：审核者在"确认"这一刻要看的就是它，而不是再回会话里翻。
+    assert record.experience.observed == "error: device offline"
     # 归一在写入侧完成：`Windows` 与 `windows` 不能变成两个条件。
     assert record.experience.applies_to.os == ("windows",)
     assert record.experience.conditions == ("设备未授权", "已连 usb")
@@ -739,7 +784,13 @@ async def test_experience_write_rejects_bad_seq_list(tmp_path: Path) -> None:
     """序号不是整数就拒：静默丢掉一条证据，事后追查时分不清"少一条"与"没这条"。"""
     tools = _tools(tmp_path)
 
-    outcome = await _call(tools["experience_write"], text="一条经验", type="pitfall", seqs="3,x")
+    outcome = await _call(
+        tools["experience_write"],
+        text="一条经验",
+        type="pitfall",
+        observed="device offline",
+        seqs="3,x",
+    )
 
     assert outcome.is_error
     assert "comma separated integers" in outcome.content

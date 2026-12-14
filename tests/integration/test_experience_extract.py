@@ -104,7 +104,8 @@ class ScriptedExtractor:
         if self._child_steps > 1:
             return text_stream("没有更多要写的了")
         seqs = _citable_seqs(request)
-        self.writes.append({"seqs": seqs})
+        quote = _quote_from(request)
+        self.writes.append({"seqs": seqs, "observed": quote})
         return tool_stream(
             [
                 (
@@ -114,11 +115,29 @@ class ScriptedExtractor:
                         "text": "取文件之前先确认它存在；缺文件时先建再取，别直接读",
                         "type": "solution",
                         "conditions": "路径来自上一次调用",
+                        # 逐字摘录：从材料里抄一行，写死的字符串过不了引用校验。
+                        "observed": quote,
                         "seqs": seqs,
                     },
                 )
             ]
         )
+
+
+_FENCED_LINE = re.compile(r"^[ \t]*\| ?(.+)$", re.MULTILINE)
+
+
+def _quote_from(request: LlmRequest) -> str:
+    """从证据材料里抄一行原文（去掉 digest 的 `| ` 前缀），作为 `observed`。
+
+    `experience_write` 会核对这段原文是否逐字出现在被引用事件里，所以它必须真的从
+    材料里取——写死一句只能测到拒绝分支。
+    """
+    for match in _FENCED_LINE.finditer(_request_text(request)):
+        line = match.group(1).strip()
+        if len(line) >= 6:
+            return line[:60]
+    return ""
 
 
 def _request_text(request: LlmRequest) -> str:

@@ -27,6 +27,7 @@ from universal_agent.agent.context.experience.digest import (
     ToolEvidence,
     build_digest,
 )
+from universal_agent.agent.context.experience.evidence import build_evidence_verifier
 from universal_agent.agent.context.experience.origin import (
     OriginDenial,
     OriginRejected,
@@ -366,11 +367,25 @@ async def test_a_forged_seq_in_a_cross_turn_digest_is_rejected(tmp_path: Path) -
 # ------------------------------------------------------------------ 工具层
 
 
-def _tools(memory: MemoryStore, verifier: object) -> dict[str, ToolDefinition]:
+def _tools(memory: MemoryStore, verifier: object, evidence: object = None) -> dict[str, ToolDefinition]:
+    """装工具。`evidence` 不传时给一个恒通过的替身——这个文件守的是**出处**。
+
+    引用校验的真实语义由 `tests/unit/test_experience_evidence.py` 与
+    `test_a_quote_that_is_not_in_the_event_is_rejected` 守。
+    """
+    checker = evidence if evidence is not None else _pass_evidence
     return {
         tool.name: tool
-        for tool in build_memory_tools(memory, verify_origin=verifier)  # type: ignore[arg-type]
+        for tool in build_memory_tools(
+            memory,
+            verify_origin=verifier,  # type: ignore[arg-type]
+            verify_evidence=checker,  # type: ignore[arg-type]
+        )
     }
+
+
+async def _pass_evidence(*, session_id: str, seqs: tuple[int, ...], quote: str) -> None:
+    del session_id, seqs, quote
 
 
 async def _call(tool: ToolDefinition, ctx: ToolContext, **kwargs: object) -> ToolOutcome:
@@ -385,7 +400,13 @@ async def test_a_verified_write_lands_with_the_checked_origin(tmp_path: Path) ->
     call_seq, result_seq = _seqs(parent)[1:3]
 
     memory = MemoryStore(tmp_path / "memory.jsonl")
-    tools = _tools(memory, build_origin_verifier(sessions, scope="parent"))
+    tools = _tools(
+        memory,
+        build_origin_verifier(sessions, scope="parent"),
+        # 用**真的**引用校验器：这条用例要证明的是"两道路径在同一次装配里都通"，
+        # 替身会让"scope 传错"这类错误完全看不出来。
+        build_evidence_verifier(sessions, scope="parent"),
+    )
     ctx = ToolContext(session_id="s_child", turn=1, step=0)
 
     outcome = await _call(
@@ -393,6 +414,7 @@ async def test_a_verified_write_lands_with_the_checked_origin(tmp_path: Path) ->
         ctx,
         text="pytest 报错时先看是不是模块没装",
         type="pitfall",
+        observed="3 passed",
         seqs=f"{call_seq},{result_seq}",
     )
 
@@ -417,7 +439,12 @@ async def test_a_rejected_origin_leaves_no_record(tmp_path: Path) -> None:
     ctx = ToolContext(session_id="s_main", turn=1, step=0)
 
     outcome = await _call(
-        tools["experience_write"], ctx, text="一条来源不实的经验", type="solution", seqs="2,99"
+        tools["experience_write"],
+        ctx,
+        text="一条来源不实的经验",
+        type="solution",
+        observed="3 passed",
+        seqs="2,99",
     )
 
     assert outcome.is_error
@@ -433,7 +460,12 @@ async def test_without_a_verifier_the_write_is_refused(tmp_path: Path) -> None:
     ctx = ToolContext(session_id="s_main", turn=1, step=0)
 
     outcome = await _call(
-        tools["experience_write"], ctx, text="一条经验", type="solution", seqs="1,2"
+        tools["experience_write"],
+        ctx,
+        text="一条经验",
+        type="solution",
+        observed="3 passed",
+        seqs="1,2",
     )
 
     assert outcome.is_error
@@ -451,6 +483,130 @@ def test_the_model_cannot_name_a_session_or_a_turn(tmp_path: Path) -> None:
     assert "turn" not in fields
     assert "status" not in fields
     assert "seqs" in fields
+    # 引用也必须由模型给：它不申报"我依据的是哪句原文"，校验就没有对象。
+    assert "observed" in fields
+
+
+async def test_a_quote_that_is_not_in_the_event_is_rejected(tmp_path: Path) -> None:
+    """出处全对、原文却不在里面：这就是"引用了一个真实发生过、但与结论无关的事件"。
+
+    这是本轮 A2 要挡的形状。拒绝必须什么都不留——一条带假引用的候选会被审核者
+    当成"机器核过了"，比没有出处更糟。
+    """
+    sessions = _store(tmp_path)
+    log = await _session(sessions, "s_main")
+    await _turn_with_one_call(log)
+    call_seq, result_seq = _seqs(log)[1:3]
+
+    memory = MemoryStore(tmp_path / "memory.jsonl")
+    tools = _tools(
+        memory,
+        build_origin_verifier(sessions),
+        build_evidence_verifier(sessions),
+    )
+    ctx = ToolContext(session_id="s_main", turn=1, step=0)
+
+    outcome = await _call(
+        tools["experience_write"],
+        ctx,
+        text="pytest 之后一定要先清缓存",
+        type="pitfall",
+        # 日志里只有 "3 passed"，没有这句。
+        observed="先清缓存再跑，否则一定失败",
+        seqs=f"{call_seq},{result_seq}",
+    )
+
+    assert outcome.is_error
+    assert "quote_absent" in outcome.content
+    assert memory.experiences() == []
+
+
+async def test_a_write_without_an_evidence_verifier_is_refused(tmp_path: Path) -> None:
+    """只装了来源校验、没装引用校验：照样拒写。
+
+    静默跳过会让 `observed` 变成一个没人看的字段，而工具说明里写着"服务端会核对"——
+    对模型说的那句话不能是假的。
+    """
+    sessions = _store(tmp_path)
+    log = await _session(sessions, "s_main")
+    await _turn_with_one_call(log)
+    call_seq, result_seq = _seqs(log)[1:3]
+
+    memory = MemoryStore(tmp_path / "memory.jsonl")
+    tools = {
+        tool.name: tool
+        for tool in build_memory_tools(memory, verify_origin=build_origin_verifier(sessions))
+    }
+    ctx = ToolContext(session_id="s_main", turn=1, step=0)
+
+    outcome = await _call(
+        tools["experience_write"],
+        ctx,
+        text="一条经验",
+        type="solution",
+        observed="3 passed",
+        seqs=f"{call_seq},{result_seq}",
+    )
+
+    assert outcome.is_error
+    assert "evidence verification is not configured" in outcome.content
+    assert memory.experiences() == []
+
+
+def test_the_description_says_the_quote_will_be_checked(tmp_path: Path) -> None:
+    """工具说明里必须写明"服务端核对"。
+
+    模型不知道会被核对，就不会去逐字摘——它会写一句"差不多是这样"的概括，
+    然后被 `quote_absent` 拒掉。说明与拒绝理由是同一件事的两面。
+    """
+    memory = MemoryStore(tmp_path / "memory.jsonl")
+    description = _tools(memory, build_origin_verifier(_store(tmp_path)))[
+        "experience_write"
+    ].description
+
+    assert "observed" in description
+    assert "逐字" in description
+    # 没有原文支撑的原因要放 `inference`：描述里不点出来，它就会写进 text 当定论。
+    assert "inference" in description
+
+
+async def test_observation_and_inference_are_kept_apart(tmp_path: Path) -> None:
+    """`observed` 是凭据，`inference` 是猜测。
+
+    混成一个字段等于给猜测盖上"服务端核过"的章——服务端只核过前者（逐字命中），
+    后者一个字都没核。所以两者分开存、分开显示，且推断永远带"未验证"。
+    """
+    sessions = _store(tmp_path)
+    log = await _session(sessions, "s_main")
+    await _turn_with_one_call(log)
+    call_seq, result_seq = _seqs(log)[1:3]
+
+    memory = MemoryStore(tmp_path / "memory.jsonl")
+    tools = _tools(
+        memory, build_origin_verifier(sessions), build_evidence_verifier(sessions)
+    )
+    ctx = ToolContext(session_id="s_main", turn=1, step=0)
+
+    outcome = await _call(
+        tools["experience_write"],
+        ctx,
+        text="pytest 报错先看模块有没有装",
+        type="pitfall",
+        observed="3 passed",
+        inference="大概是虚拟环境里没装全",
+        seqs=f"{call_seq},{result_seq}",
+    )
+
+    assert not outcome.is_error
+    record = next(iter(memory.experiences()))
+    assert record.experience is not None
+    assert record.experience.observed == "3 passed"
+    assert record.experience.inference == "大概是虚拟环境里没装全"
+
+    listed = await _call(tools["experience_list"], ctx, status="all")
+    assert "观察：3 passed" in listed.content
+    # 推断必须先被标成未验证，再出现内容——顺序反了读起来就像结论。
+    assert "推断（未验证）：大概是虚拟环境里没装全" in listed.content
 
 
 async def test_a_write_in_another_turn_is_rejected(tmp_path: Path) -> None:
@@ -472,6 +628,7 @@ async def test_a_write_in_another_turn_is_rejected(tmp_path: Path) -> None:
         ctx,
         text="跨轮引用的经验",
         type="solution",
+        observed="3 passed",
         seqs=str(first_turn_call),
     )
 

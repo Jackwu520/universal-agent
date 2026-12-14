@@ -39,6 +39,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     UserMessage,
 )
+from universal_agent.agent.intelligence.prompting import prompt as prompt_module
 from universal_agent.agent.intelligence.prompting.prompt import (
     IDENTITY,
     MEMORY_FACT_HEAD,
@@ -670,6 +671,57 @@ def test_preferences_degrade_before_rules() -> None:
     assert "别动 D 盘备份" in prompt.text, "规则段被砍了"
     assert "偏好第 0 条" not in prompt.text, "偏好段没让位"
     assert "（用户偏好与相关记忆已省略：上下文预算不足）" in prompt.text
+
+
+# —— 6b. 经验存在性提示（A3）——
+#
+# 这一节短、每轮都在、而且**不能被截半句**。三件事分开守：槽位登记（它会落到哪张桌子）、
+# 整句放得下时不动它、放不下时整条换成省略说明。
+
+_EXPERIENCE_HINT = (
+    "本工作区有 5 条已确认实践经验（解法 3 条、坑 2 条），涉及 shell、read_file。"
+    "执行相关任务前可用 experience_search 查一下，别只凭印象动手。"
+)
+
+
+def test_the_experience_hint_gets_its_own_slot_next_to_facts() -> None:
+    """与事实同档，但**单独一个 key**。
+
+    同档：它只是一句线索，没有它模型少条线索但不会做错事，而它占的正是事实那张桌子。
+    单独 key：`_shrink_memory` 对记忆段是"按行删"，套在提示上就会留下半句。
+    """
+    assert prompt_module._SOURCE_SLOTS["experience"] == ("experience", PRIORITY_FACTS)
+    assert prompt_module._SOURCE_SLOTS["memory"][0] != "experience"
+
+
+def test_a_fitting_experience_hint_is_left_byte_identical() -> None:
+    prompt = PromptBuilder().build(
+        _ctx(sources=(_block("已确认经验", _EXPERIENCE_HINT, "experience"),)),
+        system_budget=system_budget_for(160_000),
+    )
+
+    assert _EXPERIENCE_HINT in prompt.text
+    assert prompt.degraded == ()
+
+
+def test_an_experience_hint_that_does_not_fit_is_dropped_whole() -> None:
+    """放不下就整条不出现：半句提示比没有更糟（占预算，还暗示经验只有一类）。"""
+    long_hint = _EXPERIENCE_HINT + "补充说明" * 80
+    prompt = PromptBuilder().build(
+        _ctx(
+            sources=(
+                _block("必须遵守的规则（用户明确要求长期遵守）", "- 别动 D 盘备份", "memory"),
+                _block("已确认经验", long_hint, "experience"),
+            )
+        ),
+        system_budget=system_budget_for(2_000),
+    )
+
+    assert "experience" in prompt.degraded
+    assert "别动 D 盘备份" in prompt.text, "规则被经验提示挤掉了"
+    assert "（本节已省略：上下文预算不足）" in prompt.text
+    # 一个字都不留：不能出现"本工作区有 5 条已确认实践经验（解"这种半句。
+    assert "已确认实践经验" not in prompt.text
 
 
 # —— 7. 降级之后到底有没有放下（P1：over_budget）——

@@ -201,6 +201,20 @@ class OriginVerifier(Protocol):
     ) -> tuple[Origin, ...]: ...
 
 
+class EvidenceVerifier(Protocol):
+    """证据引用校验端口：那句"原文"到底在不在被引用的事件里。
+
+    与 `OriginVerifier` 分成两个端口而不是塞进一个回调，因为它们是两件事：
+    前者回答"这条出处能不能落盘"，后者回答"这条结论有没有原文支撑"。合成一个的
+    后果是签名里多一个只有一半调用者会用的参数，而忘传时的表现是"静默不校验"。
+
+    实现方抛 `ValueError` 表示引用不成立（`EvidenceRejected` 是它的子类），
+    handler 现有的 `except ValueError` 就翻成一条工具失败。
+    """
+
+    async def __call__(self, *, session_id: str, seqs: tuple[int, ...], quote: str) -> None: ...
+
+
 class Evidence(StrictModel):
     """证据统计。**不是一个 0~1 的置信度**。
 
@@ -229,6 +243,14 @@ class ExperienceMeta(StrictModel):
     applies_to: AppliesTo = Field(default_factory=AppliesTo)
     origin: tuple[Origin, ...] = ()
     evidence: Evidence = Field(default_factory=Evidence)
+    # 下面两个字段是"观察 / 推断"分离的落点。默认空串让加字段之前的记录不必迁移，
+    # 也让"这条经验没有附引用"这件事在数据上读得出来——而不是伪装成"引用为空"。
+    #
+    # `observed` 是**逐字摘录**（写入时由 EvidenceVerifier 核对过）；`inference` 是
+    # 由观察推出、但没有被原文直接证明的部分。展示侧必须给后者带"推断（未验证）"，
+    # 否则它迟早被当成观察事实读。
+    observed: str = ""
+    inference: str = ""
     updated_at: datetime | None = None
 
 
@@ -1238,6 +1260,7 @@ def build_memory_tools(
     *,
     scope: MemoryScope | None = None,
     verify_origin: OriginVerifier | None = None,
+    verify_evidence: EvidenceVerifier | None = None,
 ) -> list[ToolDefinition]:
     from pydantic import BaseModel
 
@@ -1287,7 +1310,10 @@ def build_memory_tools(
 
     class ExperienceWriteArgs(BaseModel):
         text: str = Field(
-            description="经验本身：一句可复用的结论或做法。写'该怎么做'，不写'发生过什么'"
+            description=(
+                "经验本身：一句可复用的结论或做法。写'该怎么做'，不写'发生过什么'。"
+                "原因只写证据直接支持的那种——推断出来的原因放 inference，不要写成定论"
+            )
         )
         type: Literal["solution", "procedure", "pitfall"] = Field(
             description=(
@@ -1295,6 +1321,20 @@ def build_memory_tools(
                 "procedure = 一组经过验证的操作步骤；"
                 "pitfall = 别这么做/这么做的后果"
             )
+        )
+        observed: str = Field(
+            description=(
+                "从被引用事件里**逐字**摘录的一段原文（工具结果、报错、用户原话都行），"
+                "6~300 字符，不要改写、不要摘要、不要拼接两处。"
+                "服务端做子串核对：核不到就整条拒绝。这段原文是这条经验的唯一凭据"
+            )
+        )
+        inference: str = Field(
+            default="",
+            description=(
+                "（可选）由观察推出、但没有被原文直接证明的结论，例如原因猜测。"
+                "会以'推断（未验证）'展示给审核者。有证据的原因直接写进 text，不要放这里"
+            ),
         )
         conditions: str = Field(
             default="",
@@ -1546,6 +1586,12 @@ def build_memory_tools(
         ]
         if scope_bits:
             detail.append(f"范围：{'，'.join(scope_bits)}")
+        # 观察与推断**分开显示**，且推断永远带"未验证"。合成一行会让审核者读成
+        # "服务端说的"——而服务端只核过前者（逐字命中），后者一个字都没核。
+        if meta.observed:
+            detail.append(f"观察：{meta.observed}")
+        if meta.inference:
+            detail.append(f"推断（未验证）：{meta.inference}")
         if meta.origin:
             origin = meta.origin[0]
             where = f"会话 {origin.session_id}"
@@ -1569,12 +1615,25 @@ def build_memory_tools(
                 is_error=True,
                 value={"ok": False},
             )
+        # 引用校验同理：它核的是"那句原文在不在"。没装配就不写——否则 observed
+        # 会变成一个没人看的字段，而模型从"服务端会核对"里得到的约束感是假的。
+        if verify_evidence is None:
+            return ToolOutcome(
+                content=(
+                    "evidence verification is not configured in this runtime: "
+                    "refusing to record an experience whose quote cannot be checked"
+                ),
+                is_error=True,
+                value={"ok": False},
+            )
         try:
             # `session_id` 与 `turn` 都来自 `ToolContext`，seqs 来自模型——三者的权限
             # 差别就在这里：模型只能指认"哪几条"，指认不了"哪一次会话"。
-            origin = await verify_origin(
-                session_id=ctx.session_id, seqs=_seqs(args.seqs), turn=ctx.turn
-            )
+            seqs = _seqs(args.seqs)
+            origin = await verify_origin(session_id=ctx.session_id, seqs=seqs, turn=ctx.turn)
+            # 顺序固定：先核出处（seq 在不在、类型对不对），再核引用（原文在不在）。
+            # 反过来的话，一个编出来的 seq 会得到"原文找不到"——查错方向完全错了。
+            await verify_evidence(session_id=ctx.session_id, seqs=seqs, quote=args.observed)
             record = store.remember(
                 args.text,
                 (f"experience:{args.type}",),
@@ -1585,6 +1644,8 @@ def build_memory_tools(
                     conditions=norm_list(args.conditions),
                     applies_to=_applies(args, AppliesTo()),
                     origin=origin,
+                    observed=args.observed.strip(),
+                    inference=args.inference.strip(),
                 ),
             )
         except ValueError as exc:
@@ -1766,7 +1827,13 @@ def build_memory_tools(
                 "preference 是习惯与风格偏好，违反不算错但会不合他意；"
                 "fact 是已知为真的一般信息，可能过时，与新观察冲突时以新观察为准。"
                 "结果里的 id 可用于 memory_update / memory_forget。"
-                "需要用户或项目的历史信息（路径、约定、偏好、以前说过的结论）时用它。"
+                # 先看再查。system 里「相关记忆」一节已经按本轮输入挑过一遍，重复检索
+                # 拿到的是同一批记录——多一次调用、多一轮延迟，信息量却是零。
+                "**调用前先看 system 里的「相关记忆」一节：那里已经是与你当前任务相关的内容，"
+                "直接拿来用，不要为了同一件事再查一遍。**"
+                "只有三种情况需要调用：那里没有你需要的信息；那里的信息不够具体（缺路径、"
+                "缺结论、缺 id）；或者你要核实它是否仍然成立。"
+                "要修改或删除某条记忆、却手上没有它的 id 时，也必须查一次。"
             ),
             args_model=SearchArgs,
             handler=search,
@@ -1801,6 +1868,11 @@ def build_memory_tools(
                 "只在真的踩过坑或验证过一条做法时写；猜出来的不要写。"
                 "candidate 不会出现在 experience_search 里，必须经用户确认才生效。"
                 "text 写'该怎么做/别怎么做'，不写'发生过什么'；条件写不清就不要写。"
+                # 引用是这条工具唯一能核的东西。写清后果，模型才会真的去抄原文，
+                # 而不是复述一遍它记得的意思——后者正是"看起来有出处"的伪证据。
+                "**必须用 observed 从被引用的事件里逐字摘一段原文**：服务端做子串核对，"
+                "摘不到就整条拒绝（改写、概括、拼接两处都不行）。"
+                "没有原文支撑的原因放 inference，别写进 text 当定论。"
             ),
             args_model=ExperienceWriteArgs,
             handler=experience_write,
