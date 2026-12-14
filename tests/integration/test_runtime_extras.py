@@ -90,6 +90,47 @@ def test_context_trimming_never_splits_tool_pairs() -> None:
     assert isinstance(built.messages[-1], UserMessage) and built.messages[-1].text == "最后一条"
 
 
+def test_trimming_refuses_to_drop_the_only_task() -> None:
+    """只剩任务一组可裁时，宁可超预算也不裁。
+
+    这条以前是文档里的硬规则（"不能丢掉最后一条 user 消息"），代码却没实现：
+    循环条件只有 `min_units`，而它数的是"还剩几组"。构造"任务 + 一串工具往返"，
+    预算压到只剩两组时，留下的是最后两轮工具往返，任务消息已经没了——请求变成
+    "system + assistant(tool_calls) + tool_result"，模型没有任务可做，日志里却一切正常。
+
+    超预算的请求会被上游 400，进而触发强制压缩——那是**响亮**的失败；
+    发一个没有任务的请求是**静默**的失败。两害相权，取前者。
+    """
+    messages: list[Message] = [_user("把配置改成新端口")]
+    for index in range(6):
+        messages.append(_assistant("调用工具", f"c{index}"))
+        messages.append(_tool_result(f"c{index}"))
+
+    built = ContextBuilder(max_chars=200, min_units=2).build(_nodes(messages))
+
+    assert built.dropped_units == 0, "唯一能裁的就是任务本身，所以一组都不能裁"
+    assert any("把配置改成新端口" in message.text for message in built.messages)
+
+
+def test_trimming_stops_before_the_current_task() -> None:
+    """任务不在队首时，它前面的旧历史照常裁，任务本身必须留。"""
+    messages: list[Message] = [_user("旧任务")]
+    for index in range(6):
+        messages.append(_assistant("调用工具", f"c{index}"))
+        messages.append(_tool_result(f"c{index}"))
+    messages.append(_user("现在的任务"))
+    for index in range(6, 9):
+        messages.append(_assistant("调用工具", f"c{index}"))
+        messages.append(_tool_result(f"c{index}"))
+
+    built = ContextBuilder(max_chars=450, min_units=1).build(_nodes(messages))
+
+    texts = [message.text for message in built.messages]
+    assert built.trimmed and built.dropped_units > 0
+    assert "现在的任务" in texts
+    assert all("旧任务" not in text for text in texts)
+
+
 def test_trimming_reports_which_seqs_it_dropped() -> None:
     """裁剪必须交得出被丢掉的 seq 区间，否则会话日志没法写 `context/trimmed`。"""
     messages: list[Message] = [_user(f"第 {i} 句 " + "y" * 300) for i in range(8)]
@@ -157,7 +198,9 @@ def test_thinning_pictures_never_touches_the_logged_messages() -> None:
 
     ContextBuilder().build(_nodes(logged))
 
-    assert [len(message.images) for message in logged if isinstance(message, ToolResultMessage)] == [
+    assert [
+        len(message.images) for message in logged if isinstance(message, ToolResultMessage)
+    ] == [
         1,
         1,
         1,
@@ -184,7 +227,10 @@ def test_one_result_with_three_pictures_keeps_the_last_two() -> None:
         tool_call_id="c1",
         content=[
             TextBlock(text="三张图"),
-            *[ImageBlock(media_type="image/jpeg", url=f"file:///E:/shots/{name}.jpg") for name in "abc"],
+            *[
+                ImageBlock(media_type="image/jpeg", url=f"file:///E:/shots/{name}.jpg")
+                for name in "abc"
+            ],
         ],
     )
 
@@ -256,26 +302,59 @@ async def test_jobs_success_failure_cancel() -> None:
 
 def test_metrics_from_events() -> None:
     events = [
-        SessionEvent(seq=0, ts="2026-12-03T00:00:00Z", type=SessionEventType.TURN_START, data={"turn": 1}),
-        SessionEvent(seq=1, ts="2026-12-03T00:00:01Z", type=SessionEventType.STEP_START, data={"turn": 1, "step": 1}),
+        SessionEvent(
+            seq=0, ts="2026-12-03T00:00:00Z", type=SessionEventType.TURN_START, data={"turn": 1}
+        ),
+        SessionEvent(
+            seq=1,
+            ts="2026-12-03T00:00:01Z",
+            type=SessionEventType.STEP_START,
+            data={"turn": 1, "step": 1},
+        ),
         SessionEvent(
             seq=2,
             ts="2026-12-03T00:00:02Z",
             type=SessionEventType.ASSISTANT_MESSAGE,
             data={
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}], "finish": "tool_calls"},
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hi"}],
+                    "finish": "tool_calls",
+                },
                 "usage": {"input_tokens": 10, "output_tokens": 3},
             },
         ),
-        SessionEvent(seq=3, ts="2026-12-03T00:00:03Z", type=SessionEventType.TOOL_CALL, data={"tool_call_id": "c1", "name": "x", "turn": 1, "step": 1}),
+        SessionEvent(
+            seq=3,
+            ts="2026-12-03T00:00:03Z",
+            type=SessionEventType.TOOL_CALL,
+            data={"tool_call_id": "c1", "name": "x", "turn": 1, "step": 1},
+        ),
         SessionEvent(
             seq=4,
             ts="2026-12-03T00:00:04Z",
             type=SessionEventType.TOOL_RESULT,
-            data={"message": {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "err"}]}, "code": "TOOL_FAILED"},
+            data={
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "content": [{"type": "text", "text": "err"}],
+                },
+                "code": "TOOL_FAILED",
+            },
         ),
-        SessionEvent(seq=5, ts="2026-12-03T00:00:05Z", type=SessionEventType.LLM_RETRY, data={"attempt": 1, "delay": 0.1, "code": "X", "message": "m", "turn": 1, "step": 1}),
-        SessionEvent(seq=6, ts="2026-12-03T00:00:06Z", type=SessionEventType.TURN_END, data={"turn": 1, "reason": "aborted"}),
+        SessionEvent(
+            seq=5,
+            ts="2026-12-03T00:00:05Z",
+            type=SessionEventType.LLM_RETRY,
+            data={"attempt": 1, "delay": 0.1, "code": "X", "message": "m", "turn": 1, "step": 1},
+        ),
+        SessionEvent(
+            seq=6,
+            ts="2026-12-03T00:00:06Z",
+            type=SessionEventType.TURN_END,
+            data={"turn": 1, "reason": "aborted"},
+        ),
     ]
     metrics = SessionMetrics.from_events(events)
     assert metrics.turns_started == 1
@@ -293,7 +372,8 @@ async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from universal_agent.security.policy.permission import PermissionMode
 
     harness = Harness(
-        tmp_path, [text_stream("cut off", finish=FinishReason.MAX_TOKENS)],
+        tmp_path,
+        [text_stream("cut off", finish=FinishReason.MAX_TOKENS)],
         mode=PermissionMode.ALLOW,
     )
     agent, _, log = await harness.build()
@@ -312,7 +392,10 @@ async def test_tool_stream_then_text_is_two_steps(tmp_path: Path) -> None:
 
     harness = Harness(
         tmp_path,
-        [tool_stream([("c1", "echo", {"text": "a"})]), text_stream("done", usage=Usage(output_tokens=5))],
+        [
+            tool_stream([("c1", "echo", {"text": "a"})]),
+            text_stream("done", usage=Usage(output_tokens=5)),
+        ],
         mode=PermissionMode.ALLOW,
     )
     agent, _, log = await harness.build()

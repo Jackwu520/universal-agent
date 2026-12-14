@@ -124,12 +124,33 @@ class BuiltContext:
     日志能复现出同一份请求。**这里的"纯"是这条不变量成立的全部理由**：
     一旦装配悄悄改状态（比如以前往 system 里补一句"已省略"），请求就不再能从
     日志推导出来，事后也没有任何东西能解释模型为什么"忘了"。
+
+    `summary` 是**单独注入**的压缩摘要，不进 `dropped_seqs`。它曾经只是消息列表
+    里的一个节点，位置在区间起点——也就是队首，于是裁剪的第一刀恰好砍在它身上，
+    而这次裁剪会把它写成 `context_trimmed` 永久遮蔽掉。结果是最坏的一种：
+    原文被压缩遮了，摘要被裁剪遮了，模型两样都没有，日志里一切正常。
+    现在它和 system 一样是"预算里扣、但永远不裁"的部分。
+
+    `system_chars` 是 system 实际占用的字符数，供调用方判断"不可裁剪的那部分
+    是不是已经吃掉了太多预算"——那是唯一无法靠裁剪自愈的一类超限。
+
+    另外三个数是为了**分类记账**：五部分里"近期对话"和"当前任务"共用同一个容器
+    （消息列表），不分开算就没法回答"任务本身占了多少、历史占了多少"。统计口径必须
+    是装配后的**实际**字符数，而不是配置里的上限——上限是承诺，实际占用才是事实。
     """
 
     messages: tuple[Message, ...]
     dropped_units: int = 0
     dropped_seqs: tuple[int, ...] = ()
     dropped_chars: int = 0
+    summary: Message | None = None
+    system_chars: int = 0
+    summary_chars: int = 0
+    # 当前任务组（最后一条 user 消息所在的那一组）的字符数。整段历史里没有 user
+    # 消息时是 0——那种情况下没有任务，也就没有可保护的额度。
+    task_chars: int = 0
+    # 裁剪后仍在上下文里的、当前任务**之前**的消息字符数。
+    history_chars: int = 0
 
     @property
     def trimmed(self) -> bool:
@@ -145,13 +166,23 @@ class ContextBuilder:
     def max_chars(self) -> int:
         return self._max_chars
 
-    def build(self, nodes: Sequence[tuple[int, Message]]) -> BuiltContext:
+    def build(
+        self, nodes: Sequence[tuple[int, Message]], *, summary: Message | None = None
+    ) -> BuiltContext:
         """装配一次请求要发的消息。
 
         参数是**带 seq 的节点**而不是 `(system, messages)` 两个参数。这是刻意的：
         system 必须作为节点出现在这里面，也就是说它必须来自日志。以前它作为独立
         参数传入，于是谁都能临时拼一个没入过院的 system——那正是"模型看到的东西
         无法从日志复现"的入口。现在这个入口在签名上就不存在了。
+
+        `summary` 是当前可见的压缩摘要，由调用方从**日志里的 compaction 事件**读出。
+        它被当作与 system 同级的部分：扣预算，但永不裁剪。为什么不从 `nodes` 里按
+        seq 抽出来——因为抽不出来才是问题所在：摘要的身份 seq 是它自己的（写在日志
+        末尾），而它的**位置**在区间起点。裁剪要遮蔽的那一段按位置算，恰好跨过了
+        这个身份 seq，于是摘要会被顺带遮蔽（`fold_surface_nodes` 里
+        `replacement.seq not in shadowed` 那一关过不去）。换句话说，"按 seq 抽出"
+        和"被裁剪遮蔽"是同一件事的两个说法。所以它从事件直接注入，不经过 surface。
         """
         system: tuple[int, Message] | None = None
         rest: list[tuple[int, Message]] = []
@@ -172,25 +203,64 @@ class ContextBuilder:
                 unit[position] = (seq, keep_last_images(message, remaining))
                 remaining = max(0, remaining - images)
 
-        budget = self._max_chars - (estimate_chars([system[1]]) if system else 0)
+        system_chars = estimate_chars([system[1]]) if system else 0
+        summary_chars = estimate_chars([summary]) if summary else 0
+        budget = self._max_chars - system_chars - summary_chars
         total = sum(_unit_chars(unit) for unit in units)
+        # 裁剪从头部开始，但**最后一条 user 消息所在的组必须留下**——它是本轮的任务。
+        # 只靠 `min_units` 挡不住：那个数字数的是"还剩几组"，不是"任务还在不在"。
+        # `[user, asst(tool), tool, asst(tool), tool]` 剩两组时，留下的是两轮工具往返，
+        # user 消息已经没了，请求变成"system + 工具结果"——模型没有任务可做，
+        # 而日志里看不出任何异常。宁可让请求超预算（上游会 400，进而触发压缩），
+        # 也不要发一个没有任务的请求：后者是静默的，前者是响亮的。
+        # `task_index` 为 None 表示整段历史里根本没有 user 消息（续跑、纯工具回放），
+        # 没有可保护的东西，按原规则照常裁。
+        task_index = _last_user_unit(units)
         dropped: list[list[tuple[int, Message]]] = []
-        while total > budget and len(units) > self._min_units:
+        while total > budget and len(units) > self._min_units and task_index != 0:
             removed = units.pop(0)
             total -= _unit_chars(removed)
             dropped.append(removed)
+            if task_index is not None and task_index > 0:
+                task_index -= 1
 
         messages: list[Message] = []
         if system is not None:
             messages.append(system[1])
+        if summary is not None:
+            messages.append(summary)
         messages.extend(message for unit in units for _, message in unit)
+
+        # 记账放在裁剪之后：留下多少才算多少。`task_index` 只在 `is not None` 时有效，
+        # 且裁剪可能把它挪到队首（那时它就是 0），所以直接按下标取当前剩余列表。
+        remaining = sum(_unit_chars(unit) for unit in units)
+        task_chars = 0
+        if task_index is not None and 0 <= task_index < len(units):
+            task_chars = _unit_chars(units[task_index])
         return BuiltContext(
             messages=tuple(messages),
             dropped_units=len(dropped),
             dropped_seqs=tuple(seq for unit in dropped for seq, _ in unit),
             dropped_chars=sum(_unit_chars(unit) for unit in dropped),
+            summary=summary,
+            system_chars=system_chars,
+            summary_chars=summary_chars,
+            task_chars=task_chars,
+            history_chars=max(0, remaining - task_chars),
         )
 
 
 def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
     return sum(estimate_chars([message]) for _, message in unit)
+
+
+def _last_user_unit(units: Sequence[Sequence[tuple[int, Message]]]) -> int | None:
+    """最后一个含 user 消息的消息组下标。没有则 `None`。
+
+    返回下标而不是消息本身：裁剪只能从头**连续**地砍（`context_trimmed` 记的是一个
+    闭区间），所以"保护某条消息"必须表达成"砍到这里为止"，不能表达成"跳过它"。
+    """
+    for index in range(len(units) - 1, -1, -1):
+        if any(message.role == "user" for _, message in units[index]):
+            return index
+    return None

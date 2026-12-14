@@ -17,10 +17,10 @@
 
 from __future__ import annotations
 
-import json
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+
+from universal_agent.agent.kernel.types.fingerprint import canonical_json, error_head
 
 # 同一调用同一报错，第 3 次就该说了。第 2 次还可以解释为"换了个写法"，
 # 第 3 次已经完全一样。
@@ -30,9 +30,6 @@ REPEAT_LIMIT = 3
 # 6 而不是 3：正常的"读文件→改代码→跑测试"三步里，中间那步很少更新清单，
 # 阈值太小会把正常节奏也报成漂移。
 STALL_STEPS = 6
-
-_DIGITS = re.compile(r"\d+")
-_SPACES = re.compile(r"\s+")
 
 # 防止 signature 表在失控的 turn 里无限长。超过就整体丢弃——
 # 丢掉的代价只是"这次漂移可能不报"，而留着会一直吃内存。
@@ -151,16 +148,11 @@ def _signature(
 ) -> tuple[str, str, str, str]:
     """把一次失败压成可比较的指纹。
 
-    参数用 canonical JSON：键序不同、空格不同都算同一次。
-    报错正文先抹掉数字再截断——`line 42` / `line 43` 是同一类错，
-    不抹的话永远凑不满阈值。
+    归一化规则（canonical JSON / 抹数字 / 折叠空白 / 截断 160）在
+    `agent/kernel/types/fingerprint.py`：经验信号检测用的是同一份实现。
+    这里只负责拼成元组——drift 要按分量比较，经验侧要的是整串，形状不同但口径相同。
     """
-    try:
-        args = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        args = repr(arguments)
-    head = _SPACES.sub(" ", _DIGITS.sub("#", content)).strip()[:160]
-    return (name, args, code or "", head)
+    return (name, canonical_json(arguments), code or "", error_head(content))
 
 
 __all__ = ["REPEAT_LIMIT", "STALL_STEPS", "Drift", "DriftDetector"]

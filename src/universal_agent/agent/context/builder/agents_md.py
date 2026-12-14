@@ -10,6 +10,7 @@
    而会话的 cwd 常在子目录；只看一层等于对绝大多数真实布局失效。
 2. **越靠近 cwd 的排在越后面。** 模型读到最后看到的是最具体的那一份——
    与"外层是兜底、内层是特例"的直觉一致。预算不够时先丢外层，理由相同。
+   唯一的例外是带关键约束的文件：它宁可超预算也不整份丢（见 `_load`）。
 3. **每轮开头重读一次，而不是每一步。** 用户改完 `AGENTS.md`，下一轮就该生效；
    但每一步都重读会把一次编辑变成一串相同的 system 变化。`observe()` 是
    "这一轮开始了"的唯一信号，正好是重读的时机。
@@ -23,7 +24,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.agent.intelligence.prompting.prompt import (
+    ContextSource,
+    SourceBlock,
+    has_critical_rule,
+)
 
 # `AGENTS.md` 优先：同一层里两份同时存在时，后者是给别的工具看的别名。
 DEFAULT_FILENAMES = ("AGENTS.md", "CLAUDE.md")
@@ -79,6 +84,7 @@ class AgentsMdSource(ContextSource):
         # 近的优先占预算：外层是兜底，内层是本项目的实际约定。
         chosen: list[tuple[Path, str]] = []
         dropped: list[Path] = []
+        forced: list[Path] = []
         used = 0
         for path in files:
             text = self._read(path)
@@ -88,9 +94,16 @@ class AgentsMdSource(ContextSource):
             # 放不下就整份丢掉，**不截半句**：砍到一半的约定比没有更误导
             # （"禁止改 dist/" 被砍成"禁止改"就是这个下场）。单文件的上限
             # 由 `max_file_chars` 管，两件事分开。
+            #
+            # 但"整份丢"有一个例外：文件里带着关键约束（禁止 / 必须 / 只能…）时不许丢。
+            # 这份预算是按字数算的，而约束的价值不按字数算——少一份普通说明，模型只是
+            # 多问一句；少一条"别动 dist/"，它会真的去改。判不出有没有约束时按"有"处理，
+            # 也就是宁可超预算也不丢：超预算是响亮的，丢约束是静默的。
             if len(text) > room:
-                dropped.append(path)
-                continue
+                if not has_critical_rule(text):
+                    dropped.append(path)
+                    continue
+                forced.append(path)
             chosen.append((path, text))
             used += len(text)
         if not chosen:
@@ -102,6 +115,12 @@ class AgentsMdSource(ContextSource):
         if dropped:
             names = "、".join(self._label(path) for path in dropped)
             parts.insert(0, f"（因预算省略了：{names}）")
+        if forced:
+            names = "、".join(self._label(path) for path in forced)
+            parts.insert(
+                0,
+                f"（以下文件因含关键约束而超预算保留：{names}，请勿据此假设预算未超）",
+            )
         title = f"项目约定（{chosen[-1][0].name}）"
         return SourceBlock(title=title, body="\n\n".join(parts))
 
