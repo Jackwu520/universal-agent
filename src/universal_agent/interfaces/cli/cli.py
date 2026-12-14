@@ -21,6 +21,7 @@ from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.runtime.state.events import (
     EVENT_CHUNK,
+    EVENT_NOTICE,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
     ChunkEmitted,
@@ -177,6 +178,20 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
     bus = _new_bus()
     renderer = ConsoleRenderer()
     renderer.attach(bus)
+    # 主动提醒发在 Runtime 级常驻总线上（会话总线在用户不发消息时不存在）。
+    # 到点后即使没有新输入，这里也会把提醒打到终端——这就是"不用再发消息也收到通知"。
+    async def _on_notice(payload: Any) -> None:
+        # duck typing：提醒发的是 ReminderNotice（platform 层，避免逆流依赖），
+        # 命令结果发的是 NoticeRaised（runtime 层）。两者形状相同，都按 text/source 读。
+        text = getattr(payload, "text", None)
+        source = getattr(payload, "source", "")
+        if isinstance(text, str):
+            tag = "⏰ 提醒" if source == "reminder" else "通知"
+            print(f"\n\033[35m{tag}\033[0m: {text}", flush=True)
+
+    unsub_notice = runtime.notice_bus.on(EVENT_NOTICE, _on_notice)
+    if runtime.reminders is not None:
+        runtime.reminders.start()
 
     log = (
         await runtime.open_session(session_id)
@@ -212,6 +227,7 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
             renderer.newline()
             print()
     finally:
+        unsub_notice()
         await runtime.close()
 
 

@@ -261,6 +261,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         state.runtime = runtime or await Runtime.create(state.settings)
+        # 主动提醒：服务启动即开始轮询。用户不发消息时也能到点触发。
+        if state.runtime.reminders is not None:
+            state.runtime.reminders.start()
         try:
             yield
         finally:
@@ -277,6 +280,46 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
     @api.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    @api.get("/notices")
+    async def notices(request: Request) -> StreamingResponse:
+        """会话外的通知长连接（主动提醒 / 命令结果 / 错误）。
+
+        与 `/stream` 的区别：`/stream` 绑定某次发消息，用户不发消息时连接不存在；
+        `/notices` 常驻订阅 Runtime 的通知总线，因此到点提醒能推给空闲的前端。
+        帧格式与 `/stream` 一致（`{"type": "agent/notice", "data": {...}}`），前端可复用。
+        """
+        rt = get_runtime()
+
+        async def generator() -> AsyncIterator[bytes]:
+            queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def forward(payload_: Any) -> None:
+                data = (
+                    payload_.model_dump(mode="json")
+                    if isinstance(payload_, BaseModel)
+                    else payload_
+                )
+                frame = json.dumps(
+                    {"type": "agent/notice", "data": data}, ensure_ascii=False, default=str
+                )
+                await queue.put(f"data: {frame}\n\n")
+
+            unsubscribe = rt.notice_bus.on(EVENT_NOTICE, forward)
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield b": keepalive\n\n"
+                        continue
+                    yield chunk.encode("utf-8")
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(generator(), media_type="text/event-stream")
 
     @api.get("/tools")
     async def tools() -> list[dict[str, Any]]:

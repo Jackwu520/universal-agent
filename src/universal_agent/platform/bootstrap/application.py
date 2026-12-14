@@ -55,6 +55,9 @@ from universal_agent.extensions.capabilities.contracts.types import ToolDefiniti
 from universal_agent.extensions.capabilities.skills.install import build_skill_tools
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry, SkillSource
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
+from universal_agent.extensions.capabilities.tools.definitions.reminder import (
+    build_reminder_tools,
+)
 from universal_agent.extensions.capabilities.tools.definitions.task import (
     SubagentRequest,
     SubagentResult,
@@ -102,6 +105,10 @@ from universal_agent.platform.configuration.config import Settings, load_dotenv
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.platform.infrastructure.scheduler.reminders import (
+    ReminderScheduler,
+    ReminderStore,
+)
 from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -160,6 +167,8 @@ class Runtime:
         vision: OpenAiVisionLocator | None = None,
         exec_jobs: ExecRegistry | None = None,
         worlds: Sequence[WorldGroup] = (),
+        reminders: ReminderScheduler | None = None,
+        notice_bus: TypedEventBus | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -188,6 +197,10 @@ class Runtime:
         # 可开关的能力组。顺序即 UI 顺序，所以用 dict（3.7+ 保序）而不是按名字排序。
         self.worlds: dict[str, WorldGroup] = {w.name: w for w in worlds}
         self._world_state = settings.data_dir / "worlds.json"
+        # 主动提醒调度器：组合根持有引用，close() 时停掉后台轮询任务。
+        self.reminders = reminders
+        # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
+        self.notice_bus = notice_bus or TypedEventBus()
 
     # —— 装配 ——
 
@@ -509,6 +522,14 @@ class Runtime:
         for broken in skills.errors:
             # 坏技能不再是致命的，但必须吵一声：不吵的话用户会以为"技能装了没生效"。
             _LOGGER.warning("skill 加载失败（已跳过）：%s: %s", broken.path, broken.message)
+
+        # 主动提醒：调度器在会话之外运行，用一条 Runtime 级常驻总线发通知——
+        # 会话总线是"发消息时临时建的"，用户不发消息时它不存在，通知会丢。
+        # 提醒持久化落在 data_dir/reminders.json，重启后由 store 自动恢复。
+        notice_bus = TypedEventBus()
+        reminder_store = ReminderStore(settings.data_dir / "reminders.json", clock=clock)
+        reminders = ReminderScheduler(reminder_store, notice_bus, clock=clock)
+        tools.extend(build_reminder_tools(reminders))
         return cls(
             settings,
             llm=registry,
@@ -526,6 +547,8 @@ class Runtime:
             vision=vision,
             exec_jobs=exec_jobs,
             worlds=worlds,
+            reminders=reminders,
+            notice_bus=notice_bus,
         )
 
     # ——— 运行时能力开关 ———
@@ -946,6 +969,9 @@ class Runtime:
             "memory": self.memory,
             "skills": self.skills,
         }
+        # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
+        if self.reminders is not None:
+            services["reminders"] = self.reminders
         # 刻意**不**把 `exec_jobs` 放进服务袋：三件 shell 工具在 `build_default_tools` 里
         # 已经共享同一个注册表，再开一条 services 通路就有两个真相，而分歧的表现是
         # "模型拿到的 job_id 读不到输出"——离装配点很远。将来浏览器/桌面通道需要它时，
@@ -1080,6 +1106,9 @@ class Runtime:
         return spawn
 
     async def close(self) -> None:
+        # 后台提醒轮询最先停：它是唯一会持续运行、可能在其它资源释放后又 emit 的任务。
+        if self.reminders is not None:
+            await self.reminders.stop()
         if self.home_store is not None:
             self.home_store.close()
         for connector in self._connectors:
