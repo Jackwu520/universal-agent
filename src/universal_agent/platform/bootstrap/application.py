@@ -30,6 +30,17 @@ from pydantic import SecretStr
 
 from universal_agent.agent.context.builder.agents_md import AgentsMdSource
 from universal_agent.agent.context.builder.profiles import StaticSource, resolve, select
+from universal_agent.agent.context.experience.origin import (
+    build_origin_verifier,
+    origin_turn_span,
+)
+from universal_agent.agent.context.experience.watch import (
+    MODES,
+    ExtractHook,
+    ExtractSpawn,
+    ExtractTask,
+)
+from universal_agent.agent.context.memory.providers.scope import MemoryScope
 from universal_agent.agent.context.memory.providers.store import (
     MemorySource,
     MemoryStore,
@@ -47,7 +58,7 @@ from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigError
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
@@ -119,6 +130,10 @@ from universal_agent.security.policy.permission import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
+# 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
+EXTRACT_CLOSE_TIMEOUT_S = 8.0
+
 
 @dataclass(slots=True)
 class WorldGroup:
@@ -166,6 +181,9 @@ class Runtime:
         mcp_clients: Sequence[McpStdioClient] = (),
         vision: OpenAiVisionLocator | None = None,
         exec_jobs: ExecRegistry | None = None,
+        # 记忆作用域与 store 一样，必须是**装配期注入、全局只有一份**的东西；
+        # 默认值让只关心某个子系统的测试不必每次都传。
+        memory_scope: MemoryScope | None = None,
         worlds: Sequence[WorldGroup] = (),
         reminders: ReminderScheduler | None = None,
         notice_bus: TypedEventBus | None = None,
@@ -181,6 +199,12 @@ class Runtime:
         self.tools = tools
         self.skills = skills
         self.memory = memory
+        # 「这一轮我是谁」由 Runtime 独持一份，工具闭包与 `MemorySource` 都只拿引用。
+        # 必须**同一个对象**：`visible` 是每轮现算的，两侧各持一份副本就会在换 profile
+        # 之后各看各的——注入侧按新身份过滤，工具却还在用旧身份判越权。
+        self._memory_scope = (
+            memory_scope if memory_scope is not None else MemoryScope(device=settings.device_id)
+        )
         self.execution = execution
         self.spill = spill
         self._attachments = attachments
@@ -201,6 +225,12 @@ class Runtime:
         self.reminders = reminders
         # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
         self.notice_bus = notice_bus or TypedEventBus()
+        # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
+        # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
+        self._extract_cancel = CancelToken()
+        # 在飞的任务引用。必须持有：不持有的话它们只是"没有引用的 Task"，
+        # 关停时无处可等，而现象是"进程退出时日志里少了一段"。
+        self._extract_tasks: set[asyncio.Task[object]] = set()
 
     # —— 装配 ——
 
@@ -213,6 +243,15 @@ class Runtime:
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Clock | None = None,
     ) -> Runtime:
+        # 提炼模式在这里校验，不在 `Settings.load()` 里：认识的三个值只有一份定义
+        # （`experience.watch.MODES`），而配置层的分层坐标在 `agent/context` 之下，
+        # import 过来就是逆流边。装配层看得见两边，而且这是**启动时**，比等到第一次
+        # 请求才炸好得多——拼错的模式名不该表现为"有时候提炼、有时候不提炼"。
+        if settings.experience_extract not in MODES:
+            raise ConfigError(
+                f"invalid UA_EXPERIENCE_EXTRACT={settings.experience_extract!r}; "
+                f"expected one of {sorted(MODES)}"
+            )
         # `llm` 注入点：测试用假 provider，生产用环境变量装配。
         registry = llm or LlmRegistry.from_env(settings.llm, transport=transport)
         workspace = Workspace(settings.workspace)
@@ -226,12 +265,27 @@ class Runtime:
         )
 
         memory = MemoryStore(settings.memory_file)
+        # 会话存储提前造：`experience_write` 需要它来核对一条经历声称的出处在不在。
+        # 构造 `JsonlStore` 不碰盘（只有 `root` 与写缓冲），提前造没有副作用；
+        # 而顺序必须是"先有它再有工具"——校验器在建工具时就被闭进去了，事后补不上。
+        session_store = JsonlStore(settings.session_dir)
+        # 先有 scope 再注册工具：`build_memory_tools` 在构造期就把它闭进去，之后再补
+        # 是补不上的（工具是闭包，不是对象）。
+        memory_scope = MemoryScope(device=settings.device_id)
         tools = ToolRegistry()
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
         tools.extend(build_default_tools(execution, jobs=exec_jobs))
-        tools.extend(build_memory_tools(memory))
+        # `scope="self"`：主对话写的经历，出处是**它自己**这段会话。子会话提炼时装配的
+        # 是另一个校验器（"parent"），那属于 E1-4，这里不提前接。
+        tools.extend(
+            build_memory_tools(
+                memory,
+                scope=memory_scope,
+                verify_origin=build_origin_verifier(session_store),
+            )
+        )
         # 附件目录只建一个实例：手机截图与 MCP 附图写同一个目录（文件名是内容哈希，
         # 不会撞名），两个实例共存也没错，但"哪张图落在哪"会变成需要推理的事。
         attachments = AttachmentStore(settings.attachments_dir, workspace_root=settings.workspace)
@@ -533,10 +587,11 @@ class Runtime:
         return cls(
             settings,
             llm=registry,
-            store=JsonlStore(settings.session_dir),
+            store=session_store,
             tools=tools,
             skills=skills,
             memory=memory,
+            memory_scope=memory_scope,
             execution=execution,
             spill=spill,
             attachments=attachments,
@@ -734,7 +789,10 @@ class Runtime:
         except ExecError as exc:
             raise ConfigError(str(exc)) from exc
 
-        self.settings.workspace = candidate
+        self.settings.rebind_workspace(candidate)
+        # 路径换了还不够：`MemoryStore` 的实例被三处同时持有（工具闭包、`MemorySource`、
+        # `services["memory"]`）。只改配置不换实例，工具会继续往旧文件里写。
+        self._rebind_memory()
         # 显示基准：只影响工具结果里给用户看的相对路径，不影响落盘位置。
         self.spill._workspace = candidate
         # 用局部变量而不是 `getattr(self, "_attachments", None) is not None` 收窄：
@@ -744,6 +802,37 @@ class Runtime:
             attachments._workspace = candidate
         _LOGGER.info("workspace switched: %s -> %s", old, candidate)
         return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
+    def _rebind_memory(self) -> None:
+        """换工作区之后重建记忆，并让四个工具指向新实例。
+
+        为什么必须重建而不是"改 store 的路径"：`MemoryStore` 的实例被三处同时持有——
+        四个工具的 handler 把 store 闭在里面、`MemorySource`（`agent()` 里现造）、
+        以及发给工具的 `services["memory"]`。只换其中一处，另外两处就继续读写旧文件，
+        而症状是"刚记下的东西搜不到"，离装配点很远。
+
+        用 `replace=True` 而不是普通 `register`：后者对重名抛 `ToolNameError`，而这里
+        要的正是覆盖（与 `set_world_enabled` 同一个理由）。
+
+        旧 store 的 `_records` 在内存里，不写回、不迁移：它属于旧项目，新项目的文件
+        由 `MemoryStore` 在构造时自己 `_load()`。
+
+        `scope` **必须原样传回**：漏传会让新工具拿到一个默认 `MemoryScope`（profile
+        退回 `default`），于是切换工作区之后，注入侧按旧 profile 过滤、工具按新对象
+        判越权——两套身份，而症状是"有些记忆搜得到却改不了"。
+        """
+        self.memory = MemoryStore(self.settings.memory_file)
+        self.tools.extend(
+            build_memory_tools(
+                self.memory,
+                scope=self._memory_scope,
+                # 工具是**整体重建**的，所以校验器必须一起给：漏传不会有任何报错，
+                # 只会在下一次 `experience_write` 时说"校验器没装配"——症状离装配点很远。
+                # `self.store` 不跟着工作区走（`session_dir` 在 `data_dir` 下），原样传回。
+                verify_origin=build_origin_verifier(self.store),
+            ),
+            replace=True,
+        )
 
     def world_status(self) -> list[dict[str, Any]]:
         """给前端的投影：开关状态 + 每组占多少工具。
@@ -880,7 +969,7 @@ class Runtime:
                 # 而 AGENTS.md 回答"这个仓库是什么、别碰哪里"，它是其余一切的前提。
                 AgentsMdSource(log.meta.cwd or self.settings.workspace),
                 SkillSource(self.skills),
-                MemorySource(self.memory),
+                MemorySource(self.memory, scope=self._memory_scope),
                 # profile 的 prompt 片段排在技能与记忆之前：它定义"我是谁、能做什么"，
                 # 而技能与记忆是"怎么做"和"记得什么"。
                 *([StaticSource(spec.title, spec.prompt)] if spec.prompt else []),
@@ -934,6 +1023,10 @@ class Runtime:
             log.approval_decided(request.tool_call_id, approved=outcome.approved, note=outcome.note)
 
         spec = resolve(profile)
+        # 「这一轮我是谁」在这里就位：`_turn_deps` 是 `agent()` 与 `rebind_agent()`
+        # 的**共同**上游，写一处就同时覆盖"新建 Agent"和"两轮之间换绑"。写的是内容
+        # 不是引用——`MemorySource` 与工具闭包持有的都是这个对象本身。
+        self._memory_scope.profile = profile
         # 显式传入的 `tools` 优先：子代理会用父代理裁剪过的注册表调回来，
         # 那时不该再按 profile 裁一次（会把 task 自己裁掉）。
         if tools is not None:
@@ -984,6 +1077,16 @@ class Runtime:
             # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
             services["subagent"] = self._make_spawner(
                 log, approver, mode, registry=registry, profile=profile
+            )
+        # 后台提炼只装配给**顶层** Agent。判据是 `tools is None`：`_make_spawner`
+        # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
+        # 少了这一条，提炼子会话也会去提炼——一条自己喂自己的链路，几轮之后
+        # 每个会话都在生会话。
+        if tools is None and self.settings.experience_extract != "off":
+            services["experience_extract"] = ExtractHook(
+                mode=self.settings.experience_extract,
+                spawn=self._make_extract_spawner(log, profile=profile),
+                cancel=self._extract_cancel,
             )
 
         cfg = config or AgentConfig(
@@ -1105,10 +1208,115 @@ class Runtime:
 
         return spawn
 
+    # —— 后台经验提炼 ——
+
+    def _make_extract_spawner(self, parent_log: SessionLog, *, profile: str) -> ExtractSpawn:
+        """造"把一个 Digest 变成一个提炼子会话"的闭包。
+
+        **复用 `_make_spawner`**，不另写一套子会话装配：标题前缀、取消级联、
+        `_run_child` 的收尾保护、工具裁剪都在那一处，抄一遍必然有一半会跟着主干漂走。
+
+        与 `task` 工具派出的子代理只有三处不同，每处都要能说出理由：
+
+        1. **approver 是 None、档位是 ALLOW。** 它唯一的工具是 `experience_write`，
+           写的是 `candidate`（用户确认前不生效）。后台发生在 turn 结束之后，那时
+           挂在这一次请求上的审批通道已经收尾——真去问就是挂到超时，等于没问。
+           放开审批的半径被工具集限制在一件事上，而这件事的效果还要用户点头。
+           `ask` 模式不走到这里（`ExperienceWatcher` 在那边就停住了）。
+        2. **注册表按任务现造**（`_experience_write_registry`）：出处校验的轮次来自
+           Digest，而 Digest 只有到这一刻才知道。
+        3. **capabilities 只留 `experience_write`**。这一条是安全边界：子会话没有
+           `experience_confirm` / `experience_reject` / `experience_update` /
+           `experience_forget`，于是"自己写一条、自己批一条"在工具集上就表达不出来。
+        """
+
+        async def spawn(task: ExtractTask, cancel: CancelToken) -> object:
+            registry = self._experience_write_registry(turn=task.turn, kind=task.kind)
+            spawner = self._make_spawner(
+                parent_log,
+                None,
+                PermissionMode.ALLOW,
+                registry=registry,
+                profile=profile,
+            )
+            # 记一份引用，`close()` 才等得到它。`current_task()` 就是 Watcher 起的
+            # 那个任务——它 await 到这里，取消它等于取消整次提炼。
+            running = asyncio.current_task()
+            if running is not None:
+                self._extract_tasks.add(running)
+            try:
+                return await spawner(
+                    SubagentRequest(
+                        prompt=task.prompt,
+                        # 侧栏里要一眼看出这是后台产物，而不是自己发起的一段对话。
+                        title=f"提炼经验 {task.kind}",
+                        parent_session=str(parent_log.session_id),
+                        turn=task.turn,
+                        capabilities=("experience_write",),
+                    ),
+                    cancel,
+                )
+            finally:
+                if running is not None:
+                    self._extract_tasks.discard(running)
+
+        return spawn
+
+    def _experience_write_registry(self, *, turn: int, kind: str) -> ToolRegistry:
+        """提炼子会话的工具集：**只有 `experience_write`，且出处指向父会话**。
+
+        两个关键点：
+
+        - `scope="parent"`：子会话自己的日志里没有那些 seq（它们发生在父会话）。
+          `verify_origin_in` 只认 `SessionMeta.parent_session`，所以"子会话声称自己
+          有个更权威的父会话"这件事在接口上表达不出来。
+        - `fixed_turn` / `span`：子会话的 `ToolContext.turn` 是它自己的第 1 轮，
+          拿去核对父会话的结果是"每一组证据都不在第 1 轮"——安全，但一条也写不进来。
+          轮次因此换成 Digest 给的（同样来自真实事件），窗口按信号种类给。主对话那条
+          路径不受影响：它用的是默认值，仍然严格单轮。
+        """
+        registry = ToolRegistry()
+        definitions = build_memory_tools(
+            self.memory,
+            # 与主对话同一个 scope 对象：候选项要落在同一个作用域里，否则用户在
+            # 主会话的审核队列里看不到它——而"看不到"比"写错地方"更难查。
+            scope=self._memory_scope,
+            verify_origin=build_origin_verifier(
+                self.store,
+                scope="parent",
+                fixed_turn=turn,
+                span=origin_turn_span(kind),
+            ),
+        )
+        registry.extend(d for d in definitions if d.name == "experience_write")
+        return registry
+
+    async def _close_extract(self) -> None:
+        """取消并等待所有在飞的提炼。**先于** llm / store 的关闭。
+
+        顺序是有意义的：子会话要用模型和存储才能收尾。先关 store，它们的
+        `turn/end` 就写不进去了——而那条事件正是恢复逻辑判断"这一轮结束没有"的依据。
+        """
+        self._extract_cancel.cancel(CancelCause.DISPOSED, reason="runtime closing")
+        tasks = {task for task in self._extract_tasks if not task.done()}
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=EXTRACT_CLOSE_TIMEOUT_S)
+        for left in pending:
+            # 令牌取消了还不收敛，说明卡在一个不检查取消的调用上（网关不响应）。
+            # 硬取消是唯一的出路：`close()` 不能被一个后台附属品挂住。
+            left.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def close(self) -> None:
         # 后台提醒轮询最先停：它是唯一会持续运行、可能在其它资源释放后又 emit 的任务。
         if self.reminders is not None:
             await self.reminders.stop()
+        # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
+        # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
+        with contextlib.suppress(Exception):
+            await self._close_extract()
         if self.home_store is not None:
             self.home_store.close()
         for connector in self._connectors:

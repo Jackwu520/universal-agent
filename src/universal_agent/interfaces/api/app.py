@@ -250,6 +250,9 @@ class AppState:
         self.runners: dict[str, Agent] = {}
         # 常驻 Agent：session_id → (log, agent)。**log 必须一起缓存**，原因见 `_resident`。
         self.residents: OrderedDict[str, tuple[SessionLog, Agent]] = OrderedDict()
+        # 装配换过（目前只有换工作区）但当时**正在跑 turn** 的会话。它们的 Agent 已经
+        # 不该再用，可中途换写入者会让事件流出现重复 seq，所以只能等它空闲下来。
+        self.stale: set[str] = set()
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self.locks.setdefault(session_id, asyncio.Lock())
@@ -451,6 +454,17 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         `rebind=False` 用于**不启动 turn** 的投递（`/inject`）：正在跑的 Agent 不许换参数。
         """
         cached = state.residents.get(session_id)
+        if (
+            cached is not None
+            and session_id in state.stale
+            and cached[1].status is AgentStatus.IDLE
+        ):
+            # 换过工作区：这个 Agent 的 `MemorySource` 还指着旧项目，而 `rebind_agent`
+            # 只换每轮参数、不换 sources。趁它空闲换掉——正在跑的不能中途换写入者，
+            # `_drop_idle_residents` 会把它留到这一步。
+            state.residents.pop(session_id, None)
+            state.stale.discard(session_id)
+            cached = None
         if cached is not None:
             log, agent = cached
             state.residents.move_to_end(session_id)
@@ -494,6 +508,20 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             if victim is None:
                 return
             state.residents.pop(victim, None)
+
+    def _drop_idle_residents() -> None:
+        """丢掉**空闲**的常驻 Agent，让下一次请求按新装配重建。
+
+        与 `_evict_residents` 的区别是原因不是动作：那个按容量淘汰，这个按"装配变了"
+        （换工作区）。两者都只碰空闲会话——正在跑的会话不能中途换写入者，见 `_resident`，
+        所以它们只在 `stale` 里记一笔，由 `_resident` 在它空闲后的下一次请求里换掉。
+        """
+        for session_id, (_, agent) in list(state.residents.items()):
+            if agent.status is AgentStatus.IDLE:
+                state.residents.pop(session_id, None)
+                state.stale.discard(session_id)
+            else:
+                state.stale.add(session_id)
 
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, payload: SendMessage) -> dict[str, Any]:
@@ -720,6 +748,8 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         # 常驻 Agent 持有这个会话的 log。删了会话却留着它，下一次投递会往一个
         # 已经被移进 _trash 的路径里写，得到"删了但又冒出来"的幽灵会话。
         state.residents.pop(session_id, None)
+        # 过期标记一起清掉：留着它只会让这个 set 随"切工作区期间删掉的会话"无限长。
+        state.stale.discard(session_id)
         try:
             await rt.store.delete(SessionId(session_id))
         except SessionError as exc:
@@ -764,9 +794,14 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。"""
         rt = get_runtime()
         try:
-            return rt.switch_workspace(payload.path)
+            result = rt.switch_workspace(payload.path)
         except ConfigError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # 常驻 Agent 的 `sources` 里握着**旧** workspace 的 `MemorySource`（它只在
+        # `rt.agent()` 里现造，`rebind_agent` 不换 sources）。不清掉，切过去之后它还会
+        # 把上一个项目的记忆注入这一轮的 system——串用换了个地方发生而已。
+        _drop_idle_residents()
+        return result
 
     @api.get("/workspace/tree")
     async def workspace_tree(path: str = ".") -> dict[str, Any]:

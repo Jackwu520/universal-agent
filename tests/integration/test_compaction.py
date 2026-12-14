@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +18,8 @@ import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.builder.builder import group_units
-from universal_agent.agent.context.builder.compact import Compactor
+from universal_agent.agent.context.builder.compact import Compactor, carry_unfinished
+from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
 from universal_agent.agent.context.session.events import (
     SessionEventType,
     SurfaceReplace,
@@ -39,7 +41,13 @@ from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
+from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
+from universal_agent.agent.runtime.agent_loop.loop import (
+    PLAN_NOTE_MAX_CHARS,
+    PLAN_NOTE_MAX_ITEMS,
+    Agent,
+    AgentConfig,
+)
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
@@ -365,3 +373,302 @@ def test_tool_stream_history_is_not_compacted_into_orphans() -> None:
     assert not (plan.end_seq == 1)
     assert plan.start_seq == 0
 
+
+# ———————————————————— 摘要的继承与守恒 ————————————————————
+
+_SUMMARY_PREFIX = "【上下文已压缩】以下是更早对话的摘要，原始消息已省略。\n\n"
+
+
+def test_carried_summary_is_not_clipped() -> None:
+    """上一份摘要不走 transcript：既不会被 `_TEXT_CLIP` 切掉尾巴，也不会被头部丢弃。
+
+    两个缺陷都在同一个函数里，且都是静默的：
+    1. `_line()` 对普通消息按 1200 字裁剪，而摘要上限 1800 —— 每次再压丢三分之一，
+       丢的恰好是尾部的「未完成事项」；
+    2. `_render()` 超 40000 字时保留靠后的行，而摘要在 targets 里排第一，第一个被丢。
+    """
+    compactor = Compactor(threshold_chars=10, keep_chars=5, summary_chars=1_800)
+    tail = "§TAIL§收尾这一条必须活下来"
+    body = "【进展】\n" + "\n".join(f"- 第 {index} 条进展说明" for index in range(120))
+    body += f"\n【未完成】\n- {tail}"
+    text = _SUMMARY_PREFIX + body
+    # 前提：这段文本确实超过 1200，也就是真的会被 `_TEXT_CLIP` 切。
+    assert len(text) > 1_200
+
+    nodes = [(0, _user(text))]
+    for index in range(1, 6):
+        nodes.append((index, _user("背景" * 50)))
+
+    plan = compactor.plan(nodes, force=True, carried_seq=0)
+
+    assert plan is not None
+    assert plan.carried is not None
+    assert tail in plan.carried  # 尾巴完整
+    assert len(plan.carried) > 1_200  # 远超单行裁剪上限
+    assert "【上下文已压缩】" not in plan.transcript  # 不重复进文字记录
+    # 区间仍然从摘要的 seq 开始，否则旧摘要不会被遮蔽，会和新摘要同时可见。
+    assert plan.start_seq == 0
+
+
+def test_carried_summary_is_none_without_previous() -> None:
+    """第一次压缩没有可继承的东西，`carried` 必须是 None 而不是空串。"""
+    compactor = Compactor(threshold_chars=10, keep_chars=5)
+    nodes = [(index, _user("背景" * 50)) for index in range(5)]
+
+    plan = compactor.plan(nodes, force=True)
+
+    assert plan is not None
+    assert plan.carried is None
+
+
+def test_carry_unfinished_restores_dropped_item() -> None:
+    """模型把没做完的事写成进展时，机器校验必须把条目补回去。
+
+    这是长期运行里最贵的一类丢失：任务在摘要里被标记为完成，于是永远不会再被捡起来，
+    而日志里看不出任何异常。
+    """
+    previous = "【进展】\n- 做完了 A\n【未完成】\n- 还要做 B\n- 等用户确认 C"
+    summary = "【进展】\n- 做完了 A，也顺手做完了 B 和 C"
+
+    fixed, restored = carry_unfinished(previous, summary)
+
+    assert restored == ["还要做 B", "等用户确认 C"]
+    assert "还要做 B" in fixed
+    assert "等用户确认 C" in fixed
+
+
+def test_carry_unfinished_leaves_correct_summary_alone() -> None:
+    """新摘要把条目都继承了就不该动它——补回只在真的缺失时发生。"""
+    previous = "【未完成】\n- 还要做 B"
+    summary = "【进展】\n- 做完了 A\n【未完成】\n- 还要做 B"
+
+    fixed, restored = carry_unfinished(previous, summary)
+
+    assert restored == []
+    assert fixed == summary
+
+
+def test_carry_unfinished_is_idempotent() -> None:
+    """补回结果再当"上一份"跑一遍，不能越补越长。"""
+    previous = "【未完成】\n- 还要做 B"
+    summary = "【进展】\n- 做完了 A"
+
+    once, _ = carry_unfinished(previous, summary)
+    twice, restored = carry_unfinished(once, once)
+
+    assert restored == []
+    assert twice == once
+    assert once.count("还要做 B") == 1
+
+
+async def test_rules_survive_three_consecutive_compactions(tmp_path: Path) -> None:
+    """连续三次压缩后，规则一字不差地还在——因为规则根本不经过摘要。
+
+    `compact.py` 全文不引用 `MemoryStore`，规则从记忆直接进 system，而 system 在
+    `fold_surface_nodes` 里是固定保留的单例（不看 shadowed）。这条链路就是防护本身：
+    不是"希望摘要记得住"，而是"摘要碰不到"。
+    """
+    clock = FrozenClock(start=START)
+    store = JsonlStore(tmp_path / "sessions")
+    log = await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
+
+    memory = MemoryStore(tmp_path / "memory.jsonl")
+    memory.remember("别动 D 盘那个备份文件夹", kind="rule")
+    memory.remember("不要自己装系统依赖", kind="rule")
+    memory.remember("部署用 uvicorn 起在 8000 端口", kind="fact")
+    source = MemorySource(memory)
+    source.observe("帮我整理一下桌面的文件")
+
+    before = source.contribute()
+    assert before is not None
+    assert "别动 D 盘那个备份文件夹" in before.body
+
+    for index in range(3):
+        first = log.user_message(f"第 {index} 轮：背景说明")
+        log.assistant_message(AssistantMessage(content=[TextBlock(text="收到")]))
+        last = log.user_message(f"第 {index} 轮：继续")
+        log.compaction(
+            f"【进展】\n- 第 {index} 轮做完了\n【未完成】\n- 收尾 {index}",
+            start_seq=first.seq,
+            end_seq=last.seq,
+            before_chars=100,
+        )
+
+    after = source.contribute()
+
+    assert after is not None
+    assert after.body == before.body  # 逐字节相同
+    assert "别动 D 盘那个备份文件夹" in after.body
+    assert "不要自己装系统依赖" in after.body
+    assert len(compaction_events(log)) == 3
+
+
+async def test_second_compaction_carries_previous_summary(tmp_path: Path) -> None:
+    """走完整 loop 压两次：第二次的摘要请求必须把上一份摘要作为独立段带进去。
+
+    这条用例守的是 `loop._visible_summary_seq()` —— 它按事件类型找"当前可见的摘要"，
+    找不到就等于 `carried` 永远是 None，前面所有防护静默失效而测试全绿。
+    """
+    kept = "§KEEP§这一步收尾必须活下来"
+    harness = Harness(
+        tmp_path,
+        [
+            text_stream(f"【进展】\n- 第一轮做完了\n【未完成】\n- {kept}"),
+            text_stream("好的"),
+            text_stream(f"【进展】\n- 第二轮做完了\n【未完成】\n- {kept}"),
+        ],
+    )
+    agent, fake, log = await harness.build()
+
+    agent.send("继续")
+    await agent.run_turn()
+    assert len(compaction_events(log)) == 1
+
+    # 再攒一批历史，让第二次压缩有足够的单元可压。
+    for index in range(10):
+        log.user_message(f"补充 {index}：" + "上下文" * 40)
+        log.assistant_message(AssistantMessage(content=[TextBlock(text="收到" + "细节" * 60)]))
+    await log.flush(durable=True)
+
+    spec = agent._llm.prepare(SELECTION)
+    assert await agent._maybe_compact(spec, 999, force=True) is True
+    assert len(compaction_events(log)) == 2
+
+    prompt = fake.requests[-1].messages[0].text
+    assert "【既有摘要（必须完整继承）】" in prompt
+    assert "【新的对话记录】" in prompt
+    # 哨兵出现在"既有摘要"段里，而不是混在文字记录中——顺序断言比 `in` 更严格。
+    assert prompt.index(kept) < prompt.index("【新的对话记录】")
+
+
+async def test_todo_plan_survives_compaction(tmp_path: Path) -> None:
+    """计划写在 system 里，压缩遮蔽不到——而它以前只活在工具结果里。
+
+    `todo/update` 是控制面事件，从来不进 surface；模型能看见计划，一直靠的是
+    `todo_write` 的工具结果。那段一旦被压掉，模型就不知道自己做第几步了，
+    界面上却还显示得好好的——这是一处对用户完全不可见的失效。
+    """
+    harness = Harness(tmp_path, [text_stream("摘要正文"), text_stream("好的")])
+    agent, _fake, log = await harness.build()
+
+    log.todo_update(
+        [
+            TodoItem(content="列目录", status=TodoStatus.COMPLETED),
+            TodoItem(content="改配置", status=TodoStatus.IN_PROGRESS),
+            TodoItem(content="跑测试", status=TodoStatus.PENDING),
+        ],
+        turn=0,
+        step=0,
+    )
+    await log.flush(durable=True)
+
+    agent.send("继续")
+    await agent.run_turn()
+    assert len(compaction_events(log)) == 1
+
+    system = agent._system_text(agent._llm.prepare(SELECTION))
+
+    assert "当前计划" in system
+    assert "[>] 改配置" in system
+    assert "1/3 已完成" in system
+
+
+async def test_plan_note_is_bounded_but_keeps_open_items(tmp_path: Path) -> None:
+    """计划进的是**不可裁剪**的 system，所以它必须自己有界。
+
+    修"计划会消失"很容易顺手换成"计划会膨胀"：`_plan_note` 以前对每个 todo 渲染一行、
+    没有任何上限，而 system 免疫压缩（`compact.py` 把 system 从候选里滤掉）也免疫
+    裁剪（`builder.py` 只扣它的预算、不裁它）。一份 200 项的计划于是变成每一步、
+    每一轮、永久的 200 行税，而且没有任何机制能把它收回来。
+    """
+    harness = Harness(tmp_path, [text_stream("好的")], history=0, compaction=False)
+    agent, _fake, log = await harness.build()
+
+    log.todo_update(
+        [
+            *[
+                TodoItem(content=f"已完成的第 {index} 步", status=TodoStatus.COMPLETED)
+                for index in range(80)
+            ],
+            TodoItem(content="正在改配置", status=TodoStatus.IN_PROGRESS),
+            TodoItem(content="最后要跑测试", status=TodoStatus.PENDING),
+        ],
+        turn=0,
+        step=0,
+    )
+    await log.flush(durable=True)
+
+    note = agent._plan_note()
+
+    assert note is not None
+    # 进行中与未开始的项必须留下：它们是"还要做什么"，已完成的只是背景。
+    assert "[>] 正在改配置" in note
+    assert "[ ] 最后要跑测试" in note
+    rendered = [line for line in note.splitlines() if line.startswith("- ")]
+    assert len(rendered) <= PLAN_NOTE_MAX_ITEMS
+    assert sum(len(line) + 1 for line in rendered) <= PLAN_NOTE_MAX_CHARS
+    # 丢掉的必须说出来，并给出真实总数——"计划有 82 项"和"计划有 30 项"不能长得一样。
+    assert "80/82 已完成" in note
+    assert "项已完成未展开" in note
+
+
+async def test_summary_is_never_trimmed_away(tmp_path: Path) -> None:
+    """摘要不参与裁剪：历史可以被砍，它不能。
+
+    它以前只是消息列表里的一个节点，位置在区间起点——也就是队首。裁剪从队首砍，
+    于是第一刀恰好落在它身上，而这一刀把它写成 `context_trimmed` 永久遮蔽。
+    结果是最坏的一种：原文被压缩遮了，摘要被裁剪遮了，模型两样都没有，日志里却
+    一切正常。
+
+    修法不是"按 seq 把它抽出来"——抽不出来正是问题本身：摘要的身份 seq 写在日志
+    末尾（压缩事件自己的 seq），而它的**位置**在区间起点，裁剪要遮的那一段按位置算，
+    数值范围恰好跨过这个 seq。所以它改为从 compaction **事件**直接注入，不经过 surface。
+    """
+    harness = Harness(tmp_path, [text_stream("摘要正文"), text_stream("好的")], max_chars=2_000)
+    agent, _fake, log = await harness.build()
+
+    agent.send("继续")
+    await agent.run_turn()
+    assert len(compaction_events(log)) == 1
+
+    # 再攒一批历史，把预算重新顶爆：这次裁剪一定发生。
+    for index in range(20):
+        log.user_message(f"补充 {index}：" + "上下文" * 60)
+        log.assistant_message(AssistantMessage(content=[TextBlock(text="收到" + "细节" * 40)]))
+    await log.flush(durable=True)
+
+    messages = agent._messages(agent._llm.prepare(SELECTION))
+
+    assert trimmed_events(log), "这组数据必须真的触发裁剪，否则用例是空转"
+    assert messages[0].role == "system"
+    assert messages[1].text.startswith("【上下文已压缩】"), "摘要必须紧跟 system，且不许被裁掉"
+    # 只出现一次：节点列表里那份要滤掉，否则模型会读到两份摘要。
+    marker = sum(1 for message in messages if "【上下文已压缩】" in message.text)
+    assert marker == 1
+
+
+async def test_system_over_budget_only_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """system 吃掉太多预算时告警，**但不自动降级**。
+
+    它是唯一无法靠裁剪自愈的一类超限：`budget = max_chars - system`，system 一旦
+    超过 `max_chars`，循环会压到 `min_units` 就停，此后每一步重复同一个超大请求。
+    自动砍掉 AGENTS.md / 技能说明比超预算更糟——模型会开始编造路径和流程，而那不报错。
+    """
+    logger = "universal_agent.agent.runtime.agent_loop.loop"
+
+    # 默认 system（IDENTITY + RULES）约 900 字，max_chars=800 时必然超过 50%。
+    tight = Harness(tmp_path, [text_stream("好的")], history=0, compaction=False, max_chars=800)
+    agent, _fake, _log = await tight.build()
+    with caplog.at_level(logging.WARNING, logger=logger):
+        agent._messages(agent._llm.prepare(SELECTION))
+    assert any("system prompt is" in record.getMessage() for record in caplog.records)
+
+    # 预算宽裕时不报：一条每轮都出现的告警等于没有告警。
+    caplog.clear()
+    roomy = Harness(tmp_path / "roomy", [text_stream("好的")], history=0, compaction=False)
+    agent2, _fake2, _log2 = await roomy.build()
+    with caplog.at_level(logging.WARNING, logger=logger):
+        agent2._messages(agent2._llm.prepare(SELECTION))
+    assert not any("system prompt is" in record.getMessage() for record in caplog.records)

@@ -88,6 +88,10 @@ class Settings(StrictModel):
     data_dir: Path
     skills_dir: Path
     memory_file: Path
+    # 这台机器的标识，写进记忆的 `device:<id>` 作用域。默认 `local` = 未声明。
+    # 它不是一个稳定的硬件指纹，也不该伪造一个：重装系统后换成新 id，比让一堆记录
+    # 绑在一个假 uuid 上更诚实。跨设备共享记忆要靠文件同步，而不是靠这个字段。
+    device_id: str = "local"
     connectors_file: Path | None = None
     # MCP server 的声明文件（JSON）。**文件不存在不是错误**：MCP 是可选配件，
     # 没配就一个进程都不起。配了但起不来才是错误（见 `McpServerSpec.required`）。
@@ -95,6 +99,15 @@ class Settings(StrictModel):
     # 前端构建产物目录。None = 未构建（API 照常可用，只是没有页面）。
     ui_dir: Path | None = None
     permission: PermissionMode = PermissionMode.ASK
+    # —— 经历的后台提炼（E1-4）——
+    # `off` = 不启动（连 Watcher 都不建）；`allow` = 自动提炼并把结果写成 candidate；
+    # `ask` = 检测到就记一条日志、**不自动提炼**（后台子会话没有可用的审批通道，
+    # 自动批准等于 allow，起一个必被拒的审批等于 off，两者都不诚实）。
+    #
+    # 默认 `off` 而不是 `allow`：这条链路每次命中都要调一次模型、开一个子会话、
+    # 往用户记忆里写东西。默认开着，等于让每个用户第一天就收到一堆没人要的候选。
+    # 想用就显式打开——那是一次决定，不是一次意外。
+    experience_extract: str = "off"
     max_steps: int = 24
     # 实际发给模型的上下文预算，单位是**字符**（`estimate_chars` 按 `len(text)` 累加）。
     # 支持 `300k` 这类档位写法。
@@ -232,6 +245,40 @@ class Settings(StrictModel):
     def skills_root(self) -> Path:
         return self.skills_dir
 
+    def rebind_workspace(self, workspace: Path) -> None:
+        """换 workspace，并把**跟着它走**的路径一起重算。
+
+        目前只有 `memory_file` 一项。记忆属于项目：切过去之后读写都必须落到新项目里，
+        否则上一个项目的规矩会被注入到这一个项目的 system 里——那是已经在发生的串用，
+        不是理论风险。
+
+        判据是"原文件是否在旧 workspace 里面"。默认配置（`<workspace>/.ua/memory.jsonl`）
+        正好是这种形态，所以默认行为就是跟着走。反过来的情况也照顾到了：配置里写了
+        **在 workspace 之外**的绝对 `UA_MEMORY_FILE`，那是使用者明确要求"所有项目共用
+        一份记忆"，替他搬走比不搬更糟。
+
+        为什么从 `memory_file` 反推相对形态，而不是另外记一份"配置里写的原值"：那份原值
+        会和 `memory_file` 变成两个真相，而它们迟早会不一致——有人直接改了 `settings`
+        之后，谁都说不清哪个才算数。`relative_to` 是纯字符串运算，反推出来的一定就是
+        它自己，拼回去也一定还是同一个相对形态（跨盘符也不例外）。
+
+        `data_dir` 刻意不跟着走：`session_dir` / `attachments_dir` 是进程级数据，
+        切换时整批换掉会让前端的会话列表在中途变成另一个项目的会话。
+
+        这条判据与记忆的 `global` 作用域是同一件事的两面：`global` 的长期语义是
+        "用户级、跨工作区共享"，而它要求文件**放在工作区之外**（通常是 `UA_DATA_DIR`
+        之外的固定路径）。那种文件不满足 `relative_to(previous)`，因此不会被搬走——
+        "用户级文件不跟随工作区"这件事不需要额外分支，判据本来就成立。
+        本阶段 `global` 只有读语义，没有写入路径（见 `providers/scope.py`）。
+        """
+        previous = self.workspace
+        self.workspace = workspace
+        try:
+            relative = self.memory_file.relative_to(previous)
+        except ValueError:
+            return
+        self.memory_file = workspace / relative
+
     @classmethod
     def load(
         cls,
@@ -273,11 +320,13 @@ class Settings(StrictModel):
                 base, merged.get("UA_MEMORY_FILE", f"{DEFAULT_DATA_DIR}/memory.jsonl")
             ),
             connectors_file=_optional_path(base, merged.get("UA_CONNECTORS_FILE")),
+            device_id=(merged.get("UA_DEVICE_ID") or "").strip() or "local",
             mcp_servers_file=_optional_path(
                 base, merged.get("UA_MCP_SERVERS_FILE") or f"{DEFAULT_DATA_DIR}/mcp.json"
             ),
             ui_dir=_optional_path(base, merged.get("UA_UI_DIR")) or _default_ui_dir(),
             permission=_permission(merged.get("UA_PERMISSION")),
+            experience_extract=_experience_extract(merged.get("UA_EXPERIENCE_EXTRACT")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
             max_prompt_chars=_clamp_budget(budget, window),
             context_window=window,
@@ -426,9 +475,7 @@ def _optional_seconds(raw: str | None, *, name: str) -> float | None:
     try:
         value = float(text)
     except ValueError as exc:
-        raise ConfigError(
-            f"invalid {name}={raw!r}; expected a positive number of seconds"
-        ) from exc
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive number of seconds") from exc
     return value if value > 0 else None
 
 
@@ -504,3 +551,17 @@ def _permission(raw: str | None) -> PermissionMode:
             f"invalid UA_PERMISSION={raw!r}; expected one of "
             f"{[mode.value for mode in PermissionMode]}"
         ) from exc
+
+
+def _experience_extract(raw: str | None) -> str:
+    """`UA_EXPERIENCE_EXTRACT=off|allow|ask`，只做归一化，**不校验成员资格**。
+
+    认识的三个值定义在 `agent.context.experience.watch.MODES`（那里是唯一真相），
+    而这里够不到它：`platform/configuration` 的分层坐标在 `agent/context` 之下，
+    import 过来就是一条逆流边。校验放在装配层（`Runtime.create`）——那里本来就在
+    最高坐标上，看得见两边，而且**启动时**就炸，比等到第一次请求才炸好得多。
+
+    拼错不静默退回 `off`：用户把 `allow` 写成 `alow` 之后，现象是"开了但好像没生效"，
+    而这条链路每一条路径都只在后台留一行日志——这种错能埋很久。
+    """
+    return (raw or "off").strip().lower() or "off"

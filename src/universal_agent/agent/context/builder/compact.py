@@ -45,20 +45,174 @@ from universal_agent.agent.kernel.types.cancel import CancelToken
 _TOOL_CLIP = 400
 _TEXT_CLIP = 1_200
 
+# 摘要消息的固定前缀，由 `SessionLog.compaction()` 写到正文最前面。
+# 这里不 import session 层（builder 不该依赖 session），所以只能靠这个常量对齐；
+# `tests/integration/test_compaction.py` 里有一条用例把两边钉在一起，防它单独漂移。
+SUMMARY_MARK = "【上下文已压缩】"
+
 SUMMARY_PROMPT = """下面是一个编程智能体与用户的对话记录，即将被压缩成摘要。
 
-请输出一段不超过 {limit} 字的摘要，只保留后续工作必需的事实：
-- 用户的目标与明确要求（包括"不要做什么"）；
-- 已经做出的决定，以及被否决的方案和原因；
-- 创建或修改过的文件路径，以及改了什么地方；
-- 验证结果：哪些测试/命令通过了，哪些失败了，报错内容是什么；
-- 尚未完成的事项。
+请输出一段不超过 {limit} 字的摘要，严格按下面三段组织，段标题逐字保留：
+
+【进展】
+- 已确认的目标、已做出的决定、被否决的方案及原因、改过哪些文件、验证结果如何。
+【未完成】
+- 尚未完成的事项。已经做完的不要写进这一段。
+【关键决定】
+- 后续必须遵守、而压缩之后从对话里再也读不到的信息（接口约定、路径、口径、命名）。
 
 不要写：寒暄、重复的思考、完整的工具输出、代码原文、你的评价。
-用中文陈述句，直接输出摘要正文，不要标题，不要"以下是摘要"这类前言。
+不要写用户的长期规矩（例如"不要动某个目录"）：它们由记忆单独注入，写进来只会重复。
+不要重述当前任务的原文和执行计划清单：前者就在本轮对话里，后者在系统提示里；
+只写"压缩之后从别处读不到"的部分（当时的判断依据、被否决的方案、踩过的坑）。
+用中文陈述句，不要"以下是摘要"这类前言。
 
-对话记录：
+【既有摘要（必须完整继承）】
+{carried}
+
+【新的对话记录】
 {transcript}"""
+
+
+def summary_body(text: str) -> str:
+    """把摘要消息的固定前缀剥掉，只留摘要正文。
+
+    带前缀的整段文本是给模型看的（它得知道这不是用户刚说的话），但重新摘要时
+    前缀没有信息量，且会白白吃掉字数预算。
+    """
+    stripped = text.strip()
+    if not stripped.startswith(SUMMARY_MARK):
+        return stripped
+    _, _, body = stripped.partition("\n\n")
+    return body.strip() or stripped
+
+
+SECTION_UNFINISHED = "【未完成】"
+SECTION_DECISIONS = "【关键决定】"
+# 摘要的段标题。顺序即生成顺序，也是压缩时"谁先让位"的逆序——
+# 后两段（未完成 / 关键决定）是压缩之后从别处再也读不到的信息，一个字都不许动。
+_SECTION_HEADS = ("【进展】", SECTION_UNFINISHED, SECTION_DECISIONS)
+
+
+def compress_summary(text: str, limit: int) -> tuple[str, bool]:
+    """把**注入用**的摘要压进 `limit`，返回 (文本, 是否压缩过)。
+
+    为什么需要它在注入侧而不是只在生成侧：`summary_chars` 约束的是"这次压缩生成多长"，
+    而注入侧是一条没有上限的路——外部手改过的摘要、旧版本按更大 `summary_chars` 生成的
+    摘要，都能原样塞进请求。system 与摘要都不参与裁剪，两者无界就等于预算无界。
+
+    压缩顺序按信息价值：先丢【进展】（压缩之后模型还能从近期对话看到一部分），
+    【未完成】与【关键决定】逐字保留。两段本身就超过 `limit` 时**让它们超**，
+    只把【进展】整段摘掉——宁可超出额度，也不能把"还没做完"和"当初为什么这么定"丢掉。
+
+    这是个纯函数（给定 text 与 limit 结果唯一），所以它不破坏"请求可从日志复现"：
+    与 `builder.keep_last_images` 同性质——注入时改写视图，日志里留的是原件。
+    """
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+
+    head, sep, body = text.partition("\n\n")
+    if not sep:  # 没有前缀（外部手写的摘要）：整段都是正文
+        head, body = "", text
+    blocks = _section_blocks(body)
+    critical = [
+        (head_, block)
+        for head_, block in blocks
+        if head_ in (SECTION_UNFINISHED, SECTION_DECISIONS)
+    ]
+    optional = [
+        (head_, block)
+        for head_, block in blocks
+        if head_ not in (SECTION_UNFINISHED, SECTION_DECISIONS)
+    ]
+
+    fixed = sum(len(block) + 2 for _, block in critical)
+    prefix = len(head) + len(sep or "\n\n") + 24  # 24 = 明示行预留
+    room = limit - prefix - fixed
+    kept: list[str] = []
+    used = 0
+    trimmed = 0
+    for _, block in optional:
+        if used + len(block) + 2 <= room:
+            kept.append(block)
+            used += len(block) + 2
+        else:
+            trimmed += len(block)
+    note = f"…（【进展】因上下文预算省略 {trimmed} 字）" if trimmed else ""
+    parts = [*kept, *(block for _, block in critical)]
+    if note:
+        parts.append(note)
+    result = f"{head}{sep or ''}" + "\n\n".join(parts) if head else "\n\n".join(parts)
+    return result, True
+
+
+def _section_blocks(body: str) -> list[tuple[str, str]]:
+    """按段标题切块，保持原顺序。没有标题的开头部分以 `("")` 记。
+
+    `section_items` 只取某一段里的 `- ` 条目；这里要的是整段原文——压缩时保留的是
+    "这一段说了什么"，不只是"它列了几条"。
+    """
+    blocks: list[tuple[str, list[str]]] = []
+    current: list[str] = []
+    current_head = ""
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped in _SECTION_HEADS:
+            if current or current_head:
+                blocks.append((current_head, current))
+            current_head, current = stripped, [line]
+            continue
+        current.append(line)
+    if current or current_head:
+        blocks.append((current_head, current))
+    return [(head_, "\n".join(lines).strip("\n")) for head_, lines in blocks]
+
+
+def section_items(text: str, header: str) -> list[str]:
+    """抠出某个段落下以 `- ` 开头的条目。段落不存在或没按格式写，返回空列表。
+
+    只认行首的 `- `：摘要正文里出现的破折号（例如文件名里的）不该被当成条目。
+    """
+    items: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("【") and stripped.endswith("】"):
+            # 同一个段落出现两次时两次都收（自动补回会追加第二个【未完成】）。
+            inside = stripped == header
+            continue
+        if inside and stripped.startswith("- "):
+            items.append(stripped[2:].strip())
+    return items
+
+
+def carry_unfinished(previous: str | None, summary: str) -> tuple[str, list[str]]:
+    """把上一份摘要里的【未完成】条目补进新摘要，返回 (摘要, 被补回的条目)。
+
+    为什么需要这一步：第二次压缩时，模型很容易把"还没做完的事"当成"进展"写掉
+    ——它只是读到了一段文字，没有"这件事真的结束了"的证据。而这恰好是长期运行
+    里最贵的一类丢失：任务在摘要里被标记为完成，于是永远不会再被捡起来。
+
+    所以这里不依赖模型守约，做**机器校验**：上一份里有的、这一份里一个字都找不到的，
+    原样补回去。补回是幂等的——下一轮它又会成为"上一份"的一部分。
+    """
+    if not previous:
+        return summary, []
+    wanted = section_items(previous, SECTION_UNFINISHED)
+    if not wanted:
+        return summary, []
+    missing = [item for item in wanted if item not in summary]
+    if not missing:
+        return summary, []
+
+    lines = summary.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == SECTION_UNFINISHED:
+            lines[index + 1 : index + 1] = [f"- {item}" for item in missing]
+            return "\n".join(lines), missing
+    # 模型没按格式输出：补在末尾。多一段总比无声丢掉强。
+    block = SECTION_UNFINISHED + "\n" + "\n".join(f"- {item}" for item in missing)
+    return summary.rstrip() + "\n\n" + block, missing
 
 
 class CompactionError(AgentError):
@@ -67,13 +221,25 @@ class CompactionError(AgentError):
 
 @dataclass(frozen=True, slots=True)
 class CompactionPlan:
-    """一次压缩要做的事。`start_seq`/`end_seq` 是日志里的遮蔽区间（闭区间）。"""
+    """一次压缩要做的事。`start_seq`/`end_seq` 是日志里的遮蔽区间（闭区间）。
+
+    `carried` 是上一份摘要的正文（已剥掉前缀）。它**不走 transcript**，理由有两条：
+
+    1. `_line()` 对普通消息按 `_TEXT_CLIP` 裁剪，而摘要上限 1800 字——把它当普通
+       消息渲染，每压一次就被切掉约三分之一，且切掉的恰好是尾部的「未完成事项」。
+    2. `_render()` 超预算时保留靠后的行。摘要在 targets 里排第一，是**第一个**被
+       丢掉的——而"上下文越接近溢出，越需要这份摘要"。
+
+    两次都发生在同一个函数里，症状都是静默的。所以它不参与渲染，单独作为
+    prompt 的固定前置段：不裁剪、不截断，上限由 `summary_chars` 保证有界。
+    """
 
     start_seq: int
     end_seq: int
     transcript: str
     before_chars: int
     units: int
+    carried: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,13 +298,28 @@ class Compactor:
         return self._threshold
 
     def plan(
-        self, nodes: Sequence[tuple[int, Message]], *, force: bool = False
+        self,
+        nodes: Sequence[tuple[int, Message]],
+        *,
+        force: bool = False,
+        carried_seq: int | None = None,
+        carried: str | None = None,
     ) -> CompactionPlan | None:
         """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
 
         `force=True` 只在一种情况下传进来：上游已经用 400 明确说装不下了。
         此时**本地估算说没超也不作数**——估算按字符算，网关按 token 算，
         代码类内容 1 token 能装 3~4 个字符，估得越乐观，这个差距越大。
+
+        `carried_seq` 是"当前可见的那份摘要"的节点身份 seq。它由调用方从日志里
+        取出（最后一条 compaction 事件的 seq），而不是在这里靠识别文本前缀猜——
+        猜错一次就等于把上一份摘要静默丢进裁剪管道。
+
+        `carried` 是同一份摘要的**正文**，同样由调用方从日志事件读。为什么要多传一个
+        已经能从 `targets` 里找到的东西：裁剪会把摘要节点遮蔽掉，那时它已经不在
+        `targets` 里，按 seq 查找得到 None——新摘要于是以为自己是"第一次压缩"，
+        把旧摘要整段丢掉，而它看起来完全正常，只是少了一部分历史。`carried_seq`
+        仍然要传，但只用来把它从 transcript 里跳过（否则它会被 `_TEXT_CLIP` 切掉尾巴）。
         """
         # system 永远不参与压缩：它不在历史里，是请求的头部。把它算进候选会
         # 让区间从一个比后续节点都大的 seq 开始（system 是后入院的），得到
@@ -176,16 +357,30 @@ class Compactor:
         start_seq = targets[0][0][0]
         end_seq = targets[-1][-1][0]
         before = sum(_unit_chars(unit) for unit in targets)
+        # 上一份摘要必须仍然参与区间端点计算（它的 seq 就是 start_seq 时才能被遮蔽），
+        # 但不参与渲染：内容改由 `carried` 直接带进 prompt。
+        body = carried
+        if body is None and carried_seq is not None:
+            for unit in targets:
+                for seq, message in unit:
+                    if seq == carried_seq:
+                        body = summary_body(message.text)
+                        break
+                if body is not None:
+                    break
         return CompactionPlan(
             start_seq=start_seq,
             end_seq=end_seq,
-            transcript=self._render(targets),
+            transcript=self._render(targets, skip_seq=carried_seq if body else None),
             before_chars=before,
             units=len(targets),
+            carried=body,
         )
 
-    def _render(self, units: Sequence[Sequence[tuple[int, Message]]]) -> str:
-        lines = [_line(message) for unit in units for _, message in unit]
+    def _render(
+        self, units: Sequence[Sequence[tuple[int, Message]]], *, skip_seq: int | None = None
+    ) -> str:
+        lines = [_line(message) for unit in units for seq, message in unit if seq != skip_seq]
         if not lines:
             return ""
         total = sum(len(line) + 1 for line in lines)
@@ -221,7 +416,8 @@ class Compactor:
         # 摘要长度按被压缩内容的比例定，而不是永远写 1800 字。
         # 否则压 2000 字符的历史会得到一篇 1100 字的摘要——比省下来的还长。
         limit = min(self._summary_chars, max(240, plan.before_chars // 4))
-        prompt = SUMMARY_PROMPT.format(limit=limit, transcript=plan.transcript)
+        carried = plan.carried or "（无，这是本会话的第一次压缩）"
+        prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
         # 摘要不能沿用主对话的 `max_tokens`：那个值通常按"一次回答"配（比如 1024），
         # 而摘要要覆盖整段历史，还要算上模型自己的思考 token。被 `max_tokens` 截断的摘要
         # 会在句子中间断掉——它看起来像正常摘要，但把信息丢在了最不该丢的地方。

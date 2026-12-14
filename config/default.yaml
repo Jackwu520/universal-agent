@@ -15,6 +15,7 @@ UA_PERMISSION: ask            # ask | allow | readonly | deny
 UA_MAX_STEPS: 24              # 一个 turn 内最多几步；耗尽返回 BLOCKED
 UA_APPROVAL_TIMEOUT: 300      # 等人类点"允许"的秒数
 UA_REMEMBER_APPROVALS: true   # 同一 turn 内同名工具批过一次就不再问
+UA_EXPERIENCE_EXTRACT: off    # off | allow | ask（ask = 只报告不自动提炼，需人工决定）
 
 # —— 上下文预算 ——
 UA_MAX_PROMPT_CHARS: 160000   # 支持 300k 这种档位写法
@@ -26,6 +27,7 @@ UA_COMPACT_KEEP: 0.35         # 压缩后保留 35%（必须小于 compact_at）
 UA_DATA_DIR: .ua              # 会话、附件、世界状态都落在这里
 UA_SKILLS_DIR: .ua/skills
 UA_MEMORY_FILE: .ua/memory.jsonl
+UA_DEVICE_ID: local           # 记忆的 device:<id> 作用域；local = 未声明
 UA_MCP_SERVERS_FILE: .ua/mcp.json
 UA_CONNECTORS_FILE:           # 空 = 不接外部 connector
 UA_UI_DIR:                    # 空 = 用打包进仓库的那份前端产物

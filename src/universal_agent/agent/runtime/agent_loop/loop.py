@@ -30,15 +30,25 @@ import secrets
 import sys
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
 from pydantic import Field
 
-from universal_agent.agent.context.builder.builder import ContextBuilder
-from universal_agent.agent.context.builder.compact import Compactor
-from universal_agent.agent.context.session.events import TurnEndReason
+from universal_agent.agent.context.builder.builder import BuiltContext, ContextBuilder
+from universal_agent.agent.context.builder.compact import (
+    Compactor,
+    carry_unfinished,
+    compress_summary,
+    summary_body,
+)
+from universal_agent.agent.context.experience.watch import ExperienceWatcher, ExtractHook
+from universal_agent.agent.context.session.events import (
+    SessionEventType,
+    TurnEndReason,
+    is_message_event,
+)
 from universal_agent.agent.context.session.goal import SessionGoalService
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import latest_todos
@@ -60,9 +70,13 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
 )
 from universal_agent.agent.intelligence.prompting.prompt import (
+    BuiltPrompt,
     ContextSource,
     PromptBuilder,
     PromptContext,
+    SourceBlock,
+    summary_inject_limit,
+    system_budget_for,
 )
 from universal_agent.agent.intelligence.routing.registry import (
     CallSpec,
@@ -78,7 +92,7 @@ from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode, as_agent_error
 from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.todo import TodoItem
+from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
 from universal_agent.agent.runtime.agent.inbox import InboxItem, InboxKind, SteeringInbox
 from universal_agent.agent.runtime.agent_loop.drift import DriftDetector
 from universal_agent.agent.runtime.state.events import (
@@ -119,6 +133,14 @@ _COMPACT_MIN_GAIN = 0.6
 # 发前检查的阈值：估算值超过窗口的这个比例就先压。留 10% 不是保险，是**必须**——
 # 窗口同时要装下这一次的回答（`max_tokens`）与估算误差，按 100% 判断等于永远晚一步。
 _PRESEND_COMPACT_RATIO = 0.9
+# 计划进 system 的预算。`plan_note` 落在**不可裁剪**的容器里（system 免疫压缩与
+# 裁剪），所以它必须自己有界：一份 200 项的计划否则会变成每一步、每一轮、永久的
+# 200 行税，而没有任何机制能把它收回来。
+PLAN_NOTE_MAX_ITEMS = 30
+PLAN_NOTE_MAX_CHARS = 2_000
+# system 占 `max_chars` 超过这个比例就告警。只报不做：AGENTS.md 与技能说明是
+# 用户/项目给的，自动砍掉它们比超预算更糟。先让它可观测，再谈降级顺序。
+SYSTEM_WARN_RATIO = 0.5
 
 
 class TurnResult(StrictModel):
@@ -232,6 +254,11 @@ class Agent:
         # 子代理各持自己的 log，于是目标天然隔离——父代理的目标不会漏进子代理。
         self._goal = SessionGoalService(log, clock=self._clock)
         self._services.setdefault("goal", self._goal)
+        # 后台经验提炼。装配层给的是"模式 + 怎么开子会话 + 共同的取消令牌"，去重、
+        # 单飞、冷却都由 Watcher 自己管。没给就一个都不建——`off` 在装配层就已经被
+        # 过滤掉了，这里只是兜底，保证 `agent/runtime` 不因为一个可选能力而要求它存在。
+        self._watcher: ExperienceWatcher | None = None
+        self._bind_watcher()
         self._inbox = SteeringInbox()
         self._steps = 0
         self._running = False
@@ -240,6 +267,18 @@ class Agent:
         # 已经入院的 system 文本。从日志恢复而不是从空开始：续接一个已有会话时，
         # 上一条 system 可能只是"差几分钟的前一天"，从空开始会白写一条一模一样的。
         self._admitted_system: str | None = log.last_system_text()
+        # 上一次为"system 超预算"告警时的字符数。只在它继续变大时再报：
+        # 每一步都报一条同样的告警，等于没有告警。
+        self._system_warned_chars = 0
+        # 上一次装配出来的 system 明细（分节字符数、被降级了哪几节）。`_messages`
+        # 用它记账，`_warn_if_system_too_large` 用它判断"降级是否已经尽力"。
+        self._last_prompt: BuiltPrompt | None = None
+        # 上一次的记账指纹，只为了一件事：同一份上下文不要每一步都写一条相同的日志。
+        self._usage_key: tuple[object, ...] | None = None
+        # 上一次报过的预算状态 `(是否仍超, 降级了哪几节)`。降级与超限是两件事：
+        # 只盯 `degraded` 会把"删光了普通说明也塞不进去"当成"已适配预算"，
+        # 所以两者一起进指纹——状态变了才重新记录，状态恢复后再超也能再报一次。
+        self._budget_state: tuple[bool, tuple[str, ...]] | None = None
         # 漂移检测只在**一个 turn 内**成立：跨 turn 的"同一错误重复"含着用户没
         # 改主意的正常重试，按 turn 重置才不会把"我又问了一遍"当成打转。
         self._drift = DriftDetector()
@@ -337,6 +376,8 @@ class Agent:
             merged = dict(services)
             merged.setdefault("goal", self._goal)
             self._services = merged
+            # 提炼的装配也跟着换：父日志、权限档位、审批通道都变了。去重与冷却**不换**。
+            self._bind_watcher()
         if config is not None:
             self._config = config
             self._compactor = _compactor_for(config)
@@ -351,6 +392,35 @@ class Agent:
             # 将来若要出账单，必须改成"保留累计量、只换窗口"（同时调整 `context_pressure`，
             # 它同样依赖窗口）。
             self._meter = TokenMeter(context_window=config.context_window_tokens or None)
+
+    def _bind_watcher(self) -> None:
+        """按当前服务袋装配（或换绑）后台提炼。
+
+        三种情况各有各的处理，混在一起会得到"有时候提炼两次"这种难查的错：
+
+        - 服务袋里没有/不是 `ExtractHook` → 什么都不动。已经建好的 Watcher 保留：
+          常驻 Agent 的某一次请求可能没带这个能力（例如子代理），撤掉它等于把
+          "这个会话提炼过什么"一起丢掉。
+        - 还没建过 → 建一个。
+        - 已经建过 → 只换 hook（`rebind`）。**不重建**：去重与冷却记的是会话级事实。
+        """
+        hook = self._services.get("experience_extract")
+        if not isinstance(hook, ExtractHook):
+            return
+        if self._watcher is None:
+            self._watcher = ExperienceWatcher(hook, clock=self._clock)
+        else:
+            self._watcher.rebind(hook)
+
+    async def aclose_watcher(self) -> None:
+        """取消并等待后台提炼收尾。幂等；没有 Watcher 时什么都不做。
+
+        生产路径上不是由它来兜底：`Runtime.close()` 取消的是那份**共享根令牌**
+        （`ExtractHook.cancel`），一次取消覆盖所有会话，不必让 Runtime 反过来持有
+        每一个 `Agent`。这里留给"自己持有 Agent 的调用方"（CLI 退出、测试收尾）。
+        """
+        if self._watcher is not None:
+            await self._watcher.close()
 
     # —— 主循环 ——
 
@@ -403,9 +473,7 @@ class Agent:
         # `is None` 而不是真值判断：0 与负数在语义上不是"关闭"，把它们当成关闭会让
         # 配置层的 bug 静默消失（`Settings` 已把 `<= 0` 归一成 `None`，这里是第二道闸）。
         turn_timeout_s = self._config.turn_timeout_s
-        self._turn_deadline = (
-            None if turn_timeout_s is None else time.monotonic() + turn_timeout_s
-        )
+        self._turn_deadline = None if turn_timeout_s is None else time.monotonic() + turn_timeout_s
         # 授权记忆按 turn 清空：上一轮批准过"开灯"，不代表这一轮也批准。
         self._executor.begin_turn(turn)
         # 从执行器读，而不是从调用方再传一份：写进日志的档位必须就是真正生效的档位，
@@ -457,9 +525,66 @@ class Agent:
                 interrupted=result.interrupted,
             ),
         )
+        # 后台提炼只在 turn **彻底收尾之后**看：日志已经 flush、`turn/end` 已经广播，
+        # 此刻检测到的东西与用户看到的那一轮完全一致。同步调用、内部只建任务不 await，
+        # 所以它既不拖慢这一轮的返回，也不会把异常抛回主循环。
+        if self._watcher is not None:
+            self._watcher.after_turn(turn=result.turn, events=self._log.events)
         return result
 
     # —— 单个 turn 的驱动 ——
+
+    def _visible_summary_seq(self) -> int | None:
+        """当前可见的那份摘要，它的节点身份 seq 就是最后一条 compaction 事件的 seq。
+
+        每压一次都会把上一份摘要连同它的区间一起遮掉，所以"最后一条"必然等于
+        "当前可见的那一条"。按事件类型取而不是按文本前缀猜：前缀是会漂的约定，
+        事件类型是日志的事实。
+        """
+        for event in reversed(self._log.events):
+            if event.type is SessionEventType.COMPACTION:
+                return event.seq
+        return None
+
+    def _visible_summary_body(self) -> str | None:
+        """当前可见摘要的正文（已剥前缀）。没有摘要返回 None。
+
+        用于压缩后的一致性校验：新摘要必须继承旧摘要里"还没做完"的条目。
+        """
+        for event in reversed(self._log.events):
+            if event.type is not SessionEventType.COMPACTION:
+                continue
+            raw = event.data.get("message")
+            if not isinstance(raw, dict):
+                return None
+            content = raw.get("content")
+            if not isinstance(content, list):
+                return None
+            text = "".join(
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            return summary_body(text)
+        return None
+
+    def _visible_summary_message(self) -> Message | None:
+        """当前可见摘要的**完整消息**（带 `【上下文已压缩】` 前缀），没有则 None。
+
+        直接读事件载荷，不经过 surface。原因见 `ContextBuilder.build`：摘要的身份
+        seq 落在裁剪区间的数值范围内，裁剪会把它的节点一起遮蔽掉——从 surface 里
+        取，取到的会是"没有摘要"。而事件永远在那里。
+        """
+        for event in reversed(self._log.events):
+            if event.type is not SessionEventType.COMPACTION:
+                continue
+            if not is_message_event(event):
+                return None
+            try:
+                return event.message()
+            except AgentError:
+                return None
+        return None
 
     async def _maybe_compact(self, spec: CallSpec, turn: int, *, force: bool = False) -> bool:
         """超过阈值就把最早的一段换成摘要。返回是否真的压掉了东西。
@@ -477,7 +602,14 @@ class Agent:
         if not force and turn < self._compact_resume_turn:
             return False
         nodes = fold_surface_nodes(self._log.events)
-        plan = self._compactor.plan(nodes, force=force)
+        plan = self._compactor.plan(
+            nodes,
+            force=force,
+            carried_seq=self._visible_summary_seq(),
+            # 正文从事件读：裁剪可能已经把摘要节点遮蔽掉了，那时按 seq 在 targets 里
+            # 找不到它，新摘要会以为自己是第一次压缩，把旧摘要整段丢掉。
+            carried=self._visible_summary_body(),
+        )
         if plan is None:
             return False
         try:
@@ -501,12 +633,25 @@ class Agent:
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
             return False
 
+        # 机器校验：上一份摘要里"未完成"的条目，新摘要必须继承。
+        # 模型读到的只是一段文字，它没有"这件事真的结束了"的证据，所以很容易把
+        # 没做完的写成进展——而这条丢失在日志里看不出来，只表现为任务永远不被捡起。
+        summary, restored = carry_unfinished(self._visible_summary_body(), result.summary)
+        if restored:
+            _LOGGER.warning(
+                "compaction restored %d unfinished items (session=%s turn=%s): %s",
+                len(restored),
+                self.session_id,
+                turn,
+                "；".join(restored[:3]),
+            )
+
         # 收益不足就放弃：摘要和原文差不多长时，压缩只是把历史重写了一遍，
         # 不仅没省上下文，还多花一次调用、多丢一次细节。等历史再长一点再压。
-        if len(result.summary) > plan.before_chars * _COMPACT_MIN_GAIN:
+        if len(summary) > plan.before_chars * _COMPACT_MIN_GAIN:
             _LOGGER.info(
                 "compaction skipped: summary %d chars vs source %d (session=%s turn=%s)",
-                len(result.summary),
+                len(summary),
                 plan.before_chars,
                 self.session_id,
                 turn,
@@ -515,7 +660,7 @@ class Agent:
             return False
 
         event = self._log.compaction(
-            result.summary,
+            summary,
             start_seq=plan.start_seq,
             end_seq=plan.end_seq,
             before_chars=plan.before_chars,
@@ -530,7 +675,7 @@ class Agent:
                 turn=turn,
                 units=plan.units,
                 before_chars=plan.before_chars,
-                after_chars=after if isinstance(after, int) else len(result.summary),
+                after_chars=after if isinstance(after, int) else len(summary),
             ),
         )
         return True
@@ -556,7 +701,9 @@ class Agent:
             raise _StepBlocked(_step_blocked(step, exc)) from exc
         if not isinstance(staged, StepGate):
             raise _StepBlocked(
-                _step_blocked(step, TypeError(f"{EVENT_AGENT_PRE_STEP} 返回了 {type(staged).__name__}"))
+                _step_blocked(
+                    step, TypeError(f"{EVENT_AGENT_PRE_STEP} 返回了 {type(staged).__name__}")
+                )
             )
         return staged
 
@@ -1022,6 +1169,72 @@ class Agent:
                 DriftNoticed(turn=turn, step=step, code=item.code, text=item.text),
             )
 
+    def _plan_note(self) -> str | None:
+        """当前计划的渲染，进 system。
+
+        从日志投影读，理由与 `_todos_snapshot` 相同：同一批里可能写了两次，
+        只有最后落盘的那份是事实。
+
+        写进 system 而不是继续依赖工具结果，是因为工具结果是普通消息——压缩与裁剪
+        都会遮蔽它。计划一旦从 surface 消失，模型就真的不知道自己做到第几步了，
+        而界面仍然显示正常（它读投影），于是这件事对用户完全不可见。
+
+        **但 system 是不可裁剪的容器**，所以这里必须自己有界：否则修好"计划会消失"
+        只会换来"计划会膨胀"，而膨胀没有任何回收路径。取舍顺序是
+        进行中 → 未开始 → 已完成（从最近往前）——前两类是"还要做什么"，
+        已完成的只是背景。放不下的部分明说条数：静默截断会让
+        "计划有 200 项"和"计划有 30 项"变成同一件事。
+        """
+        items = [item for item in latest_todos(self._log.events) if isinstance(item, dict)]
+        rows: list[tuple[str, str]] = []
+        for item in items:
+            content = str(item.get("content", "")).strip()
+            if not content:
+                continue
+            status = str(item.get("status", TodoStatus.PENDING.value))
+            mark = {
+                TodoStatus.COMPLETED.value: "x",
+                TodoStatus.IN_PROGRESS.value: ">",
+            }.get(status, " ")
+            rows.append((mark, content))
+        if not rows:
+            return None
+
+        # 排序只决定"谁先占额度"，输出仍按原顺序（`sorted(chosen)`）——
+        # 计划的可读性来自它与 `todo_write` 里写的顺序一致。
+        order = (
+            [index for index, (mark, _) in enumerate(rows) if mark == ">"]
+            + [index for index, (mark, _) in enumerate(rows) if mark == " "]
+            # 已完成的从尾部往前：最近完成的项最可能与当前工作相关。
+            + [index for index, (mark, _) in enumerate(rows) if mark == "x"][::-1]
+        )
+
+        chosen: set[int] = set()
+        used = 0
+        for index in order:
+            line = f"- [{rows[index][0]}] {rows[index][1]}"
+            if len(chosen) >= PLAN_NOTE_MAX_ITEMS or used + len(line) + 1 > PLAN_NOTE_MAX_CHARS:
+                continue
+            chosen.add(index)
+            used += len(line) + 1
+
+        lines = [f"- [{rows[index][0]}] {rows[index][1]}" for index in sorted(chosen)]
+        if not lines:
+            return None
+
+        done = sum(1 for mark, _ in rows if mark == "x")
+        shown_done = sum(1 for index in chosen if rows[index][0] == "x")
+        dropped_active = sum(
+            1 for index, (mark, _) in enumerate(rows) if mark != "x" and index not in chosen
+        )
+        footer: list[str] = []
+        if dropped_active:
+            footer.append(f"（另有 {dropped_active} 项未完成未展开）")
+        if done > shown_done:
+            footer.append(f"（另有 {done - shown_done} 项已完成未展开）")
+        header = f"（{done}/{len(rows)} 已完成；[>] 是当前正在做的那一项）"
+        return "\n".join([header, *lines, *footer])
+
     def _todos_snapshot(self) -> list[tuple[str, str]]:
         """当前计划的 (内容, 状态) 快照，喂给漂移检测。
 
@@ -1072,7 +1285,11 @@ class Agent:
         没看到更早的内容——那正是这次审计抓出来的 P0。
         """
         self._admit_system(spec)
-        built = self._context.build(fold_surface_nodes(self._log.events))
+        # 摘要按**事件**取出并单独交给装配器，而不是留在节点列表里排队首：
+        # 留在队首意味着裁剪第一刀就砍它，而那一刀会把它永久遮蔽掉（见 `BuiltContext`）。
+        summary_seq = self._visible_summary_seq()
+        summary = self._summary_for_prompt()
+        built = self._context.build(self._surface_nodes(summary_seq), summary=summary)
         if built.trimmed:
             self._log.context_trimmed(
                 start_seq=built.dropped_seqs[0],
@@ -1080,12 +1297,203 @@ class Agent:
                 before_chars=built.dropped_chars,
                 units=built.dropped_units,
             )
-            built = self._context.build(fold_surface_nodes(self._log.events))
+            built = self._context.build(self._surface_nodes(summary_seq), summary=summary)
+        self._report_context_usage(built)
+        self._warn_if_system_too_large(built)
         return list(built.messages)
 
-    def _system_text(self, spec: CallSpec) -> str:
-        blocks = [block for source in self._sources if (block := source.contribute()) is not None]
-        system = self._prompt.build(
+    def _summary_for_prompt(self) -> Message | None:
+        """注入用的摘要：注入侧有**真实**长度上限，且不许动【未完成】【关键决定】。
+
+        生成侧由 `compact.summary_chars` 管，注入侧以前什么也不管——两处都不裁剪，
+        所以一条过大的摘要（外部手改、旧版本生成）可以永久占着预算。这里给它一个
+        上限：按信息价值先丢【进展】，两段关键内容逐字保留，实在超也让它超。
+
+        改写是纯函数（同一份摘要 + 同一个上限 → 同一段文本），所以"请求可从日志
+        复现"仍然成立：日志里留的是原件，这里只是注入时的视图。
+        """
+        message = self._visible_summary_message()
+        if message is None:
+            return None
+        limit = summary_inject_limit(self._config.max_chars)
+        text, compressed = compress_summary(message.text, limit)
+        if not compressed:
+            return message
+        return message.model_copy(update={"content": [TextBlock(text=text)]})
+
+    def _surface_nodes(self, summary_seq: int | None) -> list[tuple[int, Message]]:
+        """折出节点，并把摘要节点滤掉——它由 `_visible_summary_message` 单独注入。
+
+        不滤就会注入两遍：一份来自 surface，一份来自事件。滤掉之后即便裁剪已经把
+        这个 seq 遮蔽了，过滤也只是空操作，摘要仍然在。
+        """
+        return [
+            node
+            for node in fold_surface_nodes(self._log.events)
+            if summary_seq is None or node[0] != summary_seq
+        ]
+
+    def _report_context_usage(self, built: BuiltContext) -> None:
+        """把五部分的实际占用记一笔。数字来自装配结果，不是配置里的上限。
+
+        记录本身是"能查看每部分占多少"的落点，但它的**去重**更重要：`_messages`
+        每一步都会跑，不去重就是每步一条完全相同的日志，而那种日志等于没有。
+
+        五部分与容器的关系不是一对一——"当前任务"横跨两处（system 里的目标与计划、
+        消息列表里的任务原文），"近期对话"必须从消息列表里扣掉任务那一段才算得对。
+        所以这里的账是"按逻辑部分汇总"，不是"数一数有几个容器"。
+        """
+        prompt = self._last_prompt
+        usage = {
+            "rules": prompt.group_chars("rules") if prompt is not None else built.system_chars,
+            "task": (prompt.group_chars("task") if prompt is not None else 0) + built.task_chars,
+            "memory": prompt.group_chars("memory") if prompt is not None else 0,
+            "recent": built.history_chars,
+            "summary": built.summary_chars,
+        }
+        degraded = prompt.degraded if prompt is not None else ()
+        key: tuple[object, ...] = (tuple(sorted(usage.items())), degraded, built.system_chars)
+        # 预算状态与"记账有没有变"分开判：额度会在 `reconfigure` 时变，而 usage 指纹
+        # 里不含额度——只靠下面那个 key，换配置导致的冲突就永远不会被报出来。
+        self._report_budget_state(prompt)
+        if key == self._usage_key:
+            return
+        self._usage_key = key
+
+        total = sum(usage.values())
+        detail = (
+            " ".join(f"{part.key}={part.chars}" for part in prompt.parts)
+            if prompt is not None
+            else ""
+        )
+        _LOGGER.debug(
+            "context usage: rules=%d task=%d memory=%d recent=%d summary=%d "
+            "total=%d/%d system=%d/%d over=%d | %s",
+            usage["rules"],
+            usage["task"],
+            usage["memory"],
+            usage["recent"],
+            usage["summary"],
+            total,
+            self._config.max_chars,
+            built.system_chars,
+            prompt.budget if prompt is not None else 0,
+            prompt.overflow_chars if prompt is not None else 0,
+            detail,
+        )
+
+    def _report_budget_state(self, prompt: BuiltPrompt | None) -> None:
+        """降级之后到底有没有把 system 放进额度里——四种状态，只有变化时才记一条。
+
+        为什么要单独一个方法：`degraded` 与 `over_budget` 是两件事，而以前的告警只
+        认前者。后果是"删光了普通说明仍然放不下"被报成"已适配预算"——日志上一句
+        `degraded to fit budget`，实际请求却超了三百字。这类谎最难查，因为它看起来
+        像已经处理过了。
+
+        四态与对应口径：
+
+        - 没降级、没超 → 不报（正常）。
+        - 降级了、没超 → `degraded to fit budget`（成功，保留原前缀）。
+        - 降级了、还超   → `budget conflict: still over budget after degrading ...`。
+        - 没降级、超了   → `budget conflict: over budget with nothing degradable ...`。
+          这一态是 `hard >= target`：能砍的都砍光了，剩下的全是规则与约束。
+
+        指纹只含 `(over_budget, degraded)`，**不含溢出字数**：溢出随内容逐字变化，
+        放进去等于每一步都算"状态变了"，而这条告警是给人看的，不是表格。具体数值
+        在 `context usage:` 那行的 `over=` 里，那份是 DEBUG、且按内容去重。
+        """
+        if prompt is None:
+            return
+        state = (prompt.over_budget, prompt.degraded)
+        if state == self._budget_state:
+            return
+        self._budget_state = state
+        budget = prompt.budget
+        chars = prompt.chars
+        overflow = prompt.overflow_chars
+        if prompt.over_budget and prompt.degraded:
+            _LOGGER.warning(
+                "system prompt budget conflict: still over budget after degrading %s "
+                "(actual=%d, budget=%d, overflow=%d, session=%s). Degradation stopped "
+                "because the rest is protected: rules, constraints and open plan items "
+                "are never removed to make room.",
+                ", ".join(prompt.degraded),
+                chars,
+                budget,
+                overflow,
+                self.session_id,
+            )
+        elif prompt.over_budget:
+            _LOGGER.warning(
+                "system prompt budget conflict: over budget with nothing degradable "
+                "(actual=%d, budget=%d, overflow=%d, session=%s). Every section is "
+                "protected, so the excess comes out of the message history.",
+                chars,
+                budget,
+                overflow,
+                self.session_id,
+            )
+        elif prompt.degraded:
+            _LOGGER.warning(
+                "system prompt degraded to fit budget: %s (system=%d, budget=%d, "
+                "session=%s). Truncated sections say so in place; source files are "
+                "untouched.",
+                ", ".join(prompt.degraded),
+                chars,
+                budget,
+                self.session_id,
+            )
+
+    def _warn_if_system_too_large(self, built: BuiltContext) -> None:
+        """降级之后仍然过大时告警。**只报不做**。
+
+        这条告警的位置变了：以前它是唯一的反应，现在是**最后一道**。system 会先按
+        优先级让位（技能 → 事实 → 产品定位 → 项目约定的普通说明 → 计划的已完成项），
+        让位完还超，才说明剩下的全是不能动的（身份、规则、关键约束、进行中的计划），
+        那种超限任何自动手段都救不了——再砍就是砍规则，而砍完模型会开始编造路径和流程，
+        还不报错。"响亮的超预算"永远好过"静默的没规则"。
+        """
+        if not self._config.max_chars:
+            return
+        prompt = self._last_prompt
+        # 超出**自己的额度**由 `_report_budget_state` 单独报（那是冲突，不是"占比偏高"）。
+        # 这里只管另一种：没超额度、但已经吃掉总预算的一半以上。两者都报会让同一件事
+        # 出现两条告警，而告警越多越没人看。
+        if prompt is not None and prompt.over_budget:
+            return
+        if prompt is not None and prompt.degraded:
+            return  # 已经尽力降级，降级不解决问题时才轮到这条告警
+        limit = int(self._config.max_chars * SYSTEM_WARN_RATIO)
+        if built.system_chars <= limit or built.system_chars <= self._system_warned_chars:
+            return
+        self._system_warned_chars = built.system_chars
+        _LOGGER.warning(
+            "system prompt is %d chars, %.0f%% of max_chars=%d (warn at %.0f%%); "
+            "session=%s. This part is never trimmed or compacted, so the excess "
+            "comes out of the message history.",
+            built.system_chars,
+            built.system_chars / self._config.max_chars * 100,
+            self._config.max_chars,
+            SYSTEM_WARN_RATIO * 100,
+            self.session_id,
+        )
+
+    def _system_prompt(self, spec: CallSpec) -> BuiltPrompt:
+        """组装 system，并把这一轮的明细留在 `_last_prompt` 上供记账使用。
+
+        额度在这里算而不是存进 builder：`self._prompt` 只在 `__init__` 里造一次，
+        而 `max_chars` 会随 `reconfigure` 变——存进去就会在换配置之后变成旧值，
+        而且不会有任何地方报错（与 `_context` / `_compactor` 必须一起换是同一个理由）。
+        """
+        # 来源身份在这里补进 block：`SourceBlock` 是来源自己造的，它不知道"调用我的
+        # 那个来源叫什么名字"；而预算降级必须认得出哪一段是技能、哪一段是记忆。
+        # 一处统一填，比让每个来源自己记得填更可靠。
+        blocks: list[SourceBlock] = []
+        for source in self._sources:
+            block = source.contribute()
+            if block is not None:
+                blocks.append(replace(block, name=source.name))
+        prompt = self._prompt.build(
             PromptContext(
                 cwd=str(self._log.meta.cwd or ""),
                 model=spec.model,
@@ -1099,10 +1507,22 @@ class Agent:
                 extra_rules=self._extra_rules,
                 goal_note=self._goal_note(),
                 drift_note=self._drift_note,
+                plan_note=self._plan_note(),
                 step_notes=self._step_notes,
-            )
+            ),
+            system_budget=system_budget_for(self._config.max_chars),
         )
-        return system.text
+        self._last_prompt = prompt
+        return prompt
+
+    def _system_text(self, spec: CallSpec) -> str:
+        """最终生效的 system 正文。
+
+        保留字符串接口而不是让调用方都改用 `_system_prompt()`：降级只改变**内容**，
+        不改变"system 就是一串文本"这件事，而且历史调用方（测试直接取文本做断言）
+        不需要知道预算机制的存在。
+        """
+        return self._system_prompt(spec).text
 
     def _admit_system(self, spec: CallSpec) -> None:
         """文本变了才写一条 `system/message`。
