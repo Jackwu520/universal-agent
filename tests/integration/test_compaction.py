@@ -20,6 +20,7 @@ from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.builder.builder import group_units
 from universal_agent.agent.context.builder.compact import (
     _TOOL_CLIP,
+    _TOOL_ERR_NOTE,
     Compactor,
     _line,
     carry_unfinished,
@@ -682,7 +683,9 @@ async def test_system_over_budget_only_warns(
 # —— C2 修复：工具结果摘要不再只取首行 ——
 
 
-def _tool_msg(text: str, *, is_error: bool = False, blocks: list[str] | None = None) -> ToolResultMessage:
+def _tool_msg(
+    text: str, *, is_error: bool = False, blocks: list[str] | None = None
+) -> ToolResultMessage:
     """构造真实 ToolResultMessage。blocks 给定则用多个 TextBlock 拼接。"""
     parts = blocks if blocks is not None else [text]
     return ToolResultMessage(
@@ -707,10 +710,10 @@ def test_tool_result_long_log_keeps_head_and_tail() -> None:
     text = "\n".join([f"line-{i:03d} progress" for i in range(60)] + ["FINAL: 37 passed"])
     out = _line(_tool_msg(text))
     body = out.removeprefix("[工具结果] ")
-    assert "line-000" in out          # 头部
-    assert "37 passed" in out         # 尾部结论
-    assert "中间省略" in out           # 明确的省略标记
-    assert len(body) <= _TOOL_CLIP     # 有界
+    assert "line-000" in out  # 头部
+    assert "37 passed" in out  # 尾部结论
+    assert "中间省略" in out  # 明确的省略标记
+    assert len(body) <= _TOOL_CLIP  # 有界
 
 
 def test_tool_result_short_error_keeps_value_error() -> None:
@@ -722,7 +725,11 @@ def test_tool_result_short_error_keeps_value_error() -> None:
 
 def test_tool_result_long_error_prefers_tail() -> None:
     """T05：长错误堆栈保留尾部异常，同时保留头部命令。"""
-    text = "\n".join(["$ run build"] + [f"  frame-{i:03d}" for i in range(60)] + ["ValueError: invalid context window"])
+    text = "\n".join(
+        ["$ run build"]
+        + [f"  frame-{i:03d}" for i in range(60)]
+        + ["ValueError: invalid context window"]
+    )
     out = _line(_tool_msg(text, is_error=True))
     assert "$ run build" in out
     assert "ValueError: invalid context window" in out
@@ -764,11 +771,14 @@ def test_tool_result_cjk_english_mixed() -> None:
     assert "验证通过" in _line(_tool_msg(long_mix))
 
 
-@pytest.mark.parametrize("n,expected_omit", [
-    (_TOOL_CLIP - 1, False),  # 预算前：原样
-    (_TOOL_CLIP, False),      # 等于预算：原样，不做无意义二次压缩
-    (_TOOL_CLIP + 1, True),   # 超过预算：出现省略标记
-])
+@pytest.mark.parametrize(
+    "n,expected_omit",
+    [
+        (_TOOL_CLIP - 1, False),  # 预算前：原样
+        (_TOOL_CLIP, False),  # 等于预算：原样，不做无意义二次压缩
+        (_TOOL_CLIP + 1, True),  # 超过预算：出现省略标记
+    ],
+)
 def test_tool_result_budget_boundary(n: int, expected_omit: bool) -> None:
     """T11：预算前/等于/超过三种边界。"""
     out = _line(_tool_msg("Z" * n))
@@ -782,6 +792,61 @@ def test_tool_result_deterministic() -> None:
     msg = _tool_msg(text)
     assert _line(msg) == _line(msg)
     assert _line(msg) == _line(_tool_msg(text))
+
+
+def test_tool_result_error_is_marked_for_summarizer() -> None:
+    """R1：`is_error` 必须出现在摘要输入里，而不是只决定裁剪比例。
+
+    修复前 `_line` 对成功与失败输出同一个 `[工具结果]` 前缀，摘要模型看不到成败，
+    只能按正文文面猜——而正文经常只写"✅ 成功"。
+    """
+    out = _line(_tool_msg("ValueError: boom", is_error=True))
+    assert out.startswith("[工具结果·失败]")
+    assert _TOOL_ERR_NOTE in out
+    # 失败事实在末尾：模型对日志末行注意力最高，只靠开头标记实测会被正文盖过。
+    assert out.rstrip().endswith(_TOOL_ERR_NOTE)
+
+
+def test_tool_result_success_is_not_marked_failed() -> None:
+    """R2：成功结果不得出现失败标记（防止把正常结果误判成失败）。"""
+    out = _line(_tool_msg("$ pytest -q\n37 passed in 2.31s"))
+    assert "[工具结果·失败]" not in out
+    assert _TOOL_ERR_NOTE not in out
+
+
+def test_tool_result_success_words_with_error_flag_reads_as_failed() -> None:
+    """R3（反例）：正文满是"成功"字样但 `is_error=True`，摘要输入必须写失败。
+
+    这是真实的坑：CLI 打完"部署成功"横幅才以非 0 退出，或外壳脚本把内部异常吞掉后
+    仍然回显自己的成功提示。只看文面必然把失败写成进展——而这段摘要接下来要顶替
+    整段历史，错一次就再也查不回来。
+    """
+    body = "✅ 依赖安装成功\n✅ 构建成功\n✅ 发布成功\n全部步骤已完成！"
+    failed = _line(_tool_msg(body, is_error=True))
+    ok = _line(_tool_msg(body, is_error=False))
+    assert _TOOL_ERR_NOTE in failed, "失败调用没有携带失败事实"
+    assert _TOOL_ERR_NOTE not in ok, "成功调用的输出不应带失败标记"
+    # 正文照样保留：部分进展（哪些步骤确实跑完了）不能因整次失败被抹掉。
+    assert "依赖安装成功" in failed
+
+
+def test_tool_result_empty_error_still_marked() -> None:
+    """R4：错误结果正文为空时，失败事实仍须传出去。"""
+    out = _line(_tool_msg("", is_error=True))
+    assert _TOOL_ERR_NOTE in out
+
+
+def test_tool_result_error_marker_enters_compaction_transcript() -> None:
+    """R5：失败事实必须进入 `Compactor.plan()` 的真实摘要输入，而非只停在辅助函数。"""
+    compactor = Compactor(threshold_chars=10, keep_chars=1, summary_chars=1_800)
+    nodes = [
+        (0, _tool_msg("✅ 构建成功\n✅ 发布成功", is_error=True)),
+        (1, _user("继续")),
+        (2, _user("最后的任务")),
+    ]
+    plan = compactor.plan(nodes, force=True)  # type: ignore[arg-type]
+    assert plan is not None
+    assert _TOOL_ERR_NOTE in plan.transcript, "失败事实未进入摘要 transcript"
 
 
 def test_tool_result_conclusion_enters_compaction_transcript() -> None:

@@ -52,6 +52,10 @@ _TOOL_OMIT = "…（中间省略，原文见会话日志）…"
 # 取 1/2 与 2/5 这类无语义的简单比例，是为了确定性——同一段文本永远切在同一处。
 _TOOL_HEAD_RATIO = 1 / 2
 _TOOL_ERR_HEAD_RATIO = 2 / 5
+# 失败结果的收尾事实行。`is_error` 决定成败，正文只描述"这次调用打印了什么"：
+# 一段全是"✅ 成功"的输出照样可能是失败调用（横幅打完了才非 0 退出）。放在末行是
+# 因为模型对日志末行的注意力最高——只靠开头一个标记，实测会被正文的成功字样盖过去。
+_TOOL_ERR_NOTE = "[本次工具调用失败（is_error=true）]"
 
 # 摘要消息的固定前缀，由 `SessionLog.compaction()` 写到正文最前面。
 # 这里不 import session 层（builder 不该依赖 session），所以只能靠这个常量对齐；
@@ -304,7 +308,13 @@ def _tool_result_body(text: str, *, is_error: bool) -> str:
 def _line(message: Message) -> str:
     if isinstance(message, ToolResultMessage):
         body = _tool_result_body(message.text, is_error=message.is_error)
-        return f"[工具结果] {body}"
+        if not message.is_error:
+            return f"[工具结果] {body}"
+        # `is_error` 是契约字段，必须让**摘要模型**看到，而不是只拿来决定裁剪比例：
+        # 真实 CLI 常常先打印"部署成功"横幅再以非 0 退出，失败正文里一个字都不提失败。
+        # 实测（qwen3.5:4b）只在开头加标记不够——模型仍照正文写"全部成功"；把失败事实
+        # 同时放在**末尾**（模型对末行最敏感）才稳定读出失败，且不否定正文里的部分进展。
+        return f"[工具结果·失败] {body}\n{_TOOL_ERR_NOTE}"
     return f"[{message.role}] {_clip(message.text, _TEXT_CLIP)}"
 
 
