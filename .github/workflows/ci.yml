@@ -1,7 +1,9 @@
 name: check
 
-# 一道门，一个脚本。CI 跑的就是人本地跑的那条命令（scripts/check.py），
-# 所以不会出现"本地绿、CI 红"或者反过来的第二套规则。
+# 统一工程门：CI 跑的就是 AGENTS.md §6 列出的那组标准命令，
+# 不经过任何自定义脚本——`scripts/check.py` 已在 fab639a（根目录收敛）中被有意移除，
+# 继续引用它只会让 CI 在第一步就找不到文件。用 ruff / mypy / pytest 的官方 CLI，
+# 本地与 CI 天然同一套口径，不必维护第二份脚本。
 
 on:
   push:
@@ -21,11 +23,41 @@ jobs:
           cache: pip
 
       - name: 安装依赖
-        # api 与 mqtt 是测试在模块顶层就 import 的可选依赖，缺了会收集失败，
-        # 不是"跳过"。其余可选依赖（image / web / desktop）都有 importorskip 兜住。
+        # api / mqtt / image 是测试会真实执行到的可选依赖，缺了会失败或收集错误，
+        # 不是"跳过"：
+        #   - api：FastAPI 在 tests/e2e 顶层 import；
+        #   - mqtt：家居世界测试顶层 import paho；
+        #   - image：3 个 MCP 图片落盘用例会真的压缩图片，缺 Pillow 直接失败（它们
+        #     没有 importorskip 兜底）。F0 审计已实证这一点。
+        # web / desktop 有 importorskip 兜住，不装也能跑。
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,api,mqtt]"
+          pip install -e ".[dev,api,mqtt,image]"
 
-      - name: ruff + mypy + pytest
-        run: python scripts/check.py
+      # 各道门分开跑：每一步独立可见，失败时能立刻定位是哪一道，而不是一个大脚本的黑盒。
+      # ruff lint（F0 基线 0 违规）
+      - name: Ruff lint
+        run: python -m ruff check .
+
+      # ruff format 检查。注意：F0 基线有 91 个文件未格式化（43 src + 48 tests），
+      # 其中 src 侧多为 Tool/Skill/MCP/Security 等业务源码，属 UA-04 F1 实施边界禁止修改。
+      # 按"不降级、不掩盖"原则保留此门，如实暴露基线欠账；由后续经审批的全仓格式化专项清零。
+      - name: Ruff format check
+        run: python -m ruff format --check .
+
+      # Mypy strict（配置在 pyproject.toml [tool.mypy]，strict=true）
+      # 基线既有 11 errors，如实暴露、不降级、不加全局 ignore：
+      #   - experience/memory 源码类型错误 9 个（由 Cognition 专项协调修复）；
+      #   - desktop 2 个 import-not-found（可选依赖 uvicorn / webview 在本机未装，
+      #     属依赖缺失而非项目类型错误；CI 装了 api 后 uvicorn 可用，webview 仍缺）。
+      - name: Mypy strict
+        run: python -m mypy
+
+      # Pytest 非 live + 架构/布局守门。
+      # - `-m "not live"` 已在 pyproject.toml addopts 里写死，这里再显式写一遍，
+      #   让"不跑真实网关"这件事在 CI 日志里可见，不依赖读者去翻配置。
+      # - 架构与仓库布局测试在 tests/architecture/，被 testpaths=tests 全量覆盖，
+      #   无需单独一条命令；显式列出仅为可读性，实际由下面这一条统一执行。
+      # - junit 报告落盘，供"passed/failed/errors/skipped/deselected"分态核对。
+      - name: Pytest（非 live，含架构/布局守门）
+        run: python -m pytest -q -m "not live" --junitxml=.ua/check-report.xml
