@@ -520,21 +520,28 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 max_steps=max_steps,
             )
             state.residents[session_id] = (log, agent)
-            _evict_residents()
+            # `protect=session_id`：刚建好的这一份不能被自己撑出来的容量挤掉。
+            # 上限被占满且其余全都在跑时，它是唯一的 IDLE——不保护就会当场把
+            # 自己 pop 掉，调用方拿着一个不在册的 Agent 启动 turn，下一个请求再建
+            # 一份并走 repair，于是同一个会话出现两个写入者。
+            _evict_residents(protect=session_id)
             return log, agent
 
-    def _evict_residents() -> None:
+    def _evict_residents(*, protect: str | None = None) -> None:
         """常驻 Agent 各持一份事件流，会占内存。超上限时淘汰最久没用的**空闲**会话。
 
         正在跑 turn 的不淘汰：淘汰它等于把一个写了一半的会话扔掉。全部都在跑就
         暂时超限——宁可多占一点内存，也不要在半途换掉写入者。
+
+        `protect` 是刚刚建好、正要交给调用方的那一份：它此刻必然是 IDLE（turn 还没
+        开始），若允许被淘汰，调用方就会拿着一个不在册的写入者去跑 turn。
         """
         while len(state.residents) > _MAX_RESIDENTS:
             victim = next(
                 (
                     sid
                     for sid, (_, agent) in state.residents.items()
-                    if agent.status is AgentStatus.IDLE
+                    if sid != protect and agent.status is AgentStatus.IDLE
                 ),
                 None,
             )
