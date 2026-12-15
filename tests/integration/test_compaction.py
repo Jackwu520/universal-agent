@@ -879,3 +879,60 @@ def test_tool_result_long_conclusion_enters_transcript() -> None:
     assert plan is not None
     assert "37 passed" in plan.transcript
     assert "line-000" in plan.transcript
+
+
+def test_summary_request_is_clamped_to_input_budget() -> None:
+    """T16：摘要请求自身也要装进窗口（旧行为在 4k 窗口下输入是窗口的 4 倍）。
+
+    默认 `transcript_chars=40_000` / `summary_tokens=3_072` 与窗口无关；给了
+    `input_token_budget` 后，transcript 与输出上限都要被夹进预算，否则摘要调用
+    必然 400、压缩永久失败（`_maybe_compact` 只能反复走 except）。
+    """
+    import asyncio
+
+    from universal_agent.agent.intelligence.contracts.meter import (
+        CHARS_PER_TOKEN,
+        effective_input_budget,
+    )
+    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+
+    decision = effective_input_budget(
+        ModelCapability(context_window=4_000, source="explicit"), requested_output=3_072
+    )
+    assert decision.enabled is True
+    assert decision.input_budget > 0
+
+    nodes: list[tuple[int, UserMessage]] = [
+        (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)
+    ]
+    nodes.extend([(60, _user("继续")), (61, _user("最后的任务"))])
+
+    # 对照：不传预算时 transcript 远大于 4k 窗口能装下的量。
+    default = Compactor(threshold_chars=10, keep_chars=1)
+    default_plan = default.plan(nodes, force=True)  # type: ignore[arg-type]
+    assert default_plan is not None
+    assert len(default_plan.transcript) > 4_000 * CHARS_PER_TOKEN
+
+    budgeted = Compactor(
+        threshold_chars=10,
+        keep_chars=1,
+        input_token_budget=decision.input_budget,
+    )
+    plan = budgeted.plan(nodes, force=True)  # type: ignore[arg-type]
+    assert plan is not None
+    assert len(plan.transcript) <= int(decision.input_budget * CHARS_PER_TOKEN)
+    assert len(plan.transcript) <= 4_000 * CHARS_PER_TOKEN
+    assert plan.transcript.startswith("（更早的部分已省略）")
+    # 截断的是靠前的历史，尾部（更接近现在）必须留下，且历史本身没被改写。
+    assert "继续" in plan.transcript
+    assert len(nodes) == 32
+
+    fake = FakeLlm([text_stream("摘要正文")])
+
+    async def run() -> int | None:
+        llm = LlmRegistry()
+        llm.register(fake, name="fake", make_default=SELECTION)
+        await budgeted.summarize(plan, llm=llm, spec=llm.prepare(SELECTION))
+        return fake.requests[0].max_tokens
+
+    assert asyncio.run(run()) == min(3_072, decision.input_budget)

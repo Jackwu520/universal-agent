@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from universal_agent.agent.context.builder.builder import estimate_chars, is_tool_call_message
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
+from universal_agent.agent.intelligence.contracts.meter import CHARS_PER_TOKEN
 from universal_agent.agent.intelligence.contracts.types import (
     FinishReason,
     Message,
@@ -327,13 +328,21 @@ class Compactor:
         summary_chars: int = 1_800,
         summary_tokens: int = 3_072,
         transcript_chars: int = 40_000,
+        input_token_budget: int | None = None,
         retry: RetryPolicy | None = None,
     ) -> None:
         self._threshold = threshold_chars
         self._keep = keep_chars
         self._summary_chars = summary_chars
-        self._summary_tokens = summary_tokens
         self._transcript_chars = transcript_chars
+        # 摘要请求自身也是请求：`transcript_chars=40_000` 与 `summary_tokens=3_072` 是
+        # 写死的，在 4k 窗口上一次摘要调用的输入就是窗口的 4 倍，必然 400、压缩永久失败。
+        # 给了 `input_token_budget`（由 `effective_input_budget` 算好）就把两者夹进预算；
+        # 不给时（默认）行为与以前逐字一致。
+        self._input_token_budget = input_token_budget
+        if input_token_budget is not None:
+            summary_tokens = max(1, min(summary_tokens, input_token_budget))
+        self._summary_tokens = summary_tokens
         self._retry = retry or RetryPolicy(max_attempts=2, base_delay=0.5, max_delay=2.0)
 
     @property
@@ -426,15 +435,20 @@ class Compactor:
         lines = [_line(message) for unit in units for seq, message in unit if seq != skip_seq]
         if not lines:
             return ""
+        # 摘要请求的输入同样受 token 预算约束：把 token 预算按全仓唯一系数折回字符，
+        # 与静态上限取小。没有 `input_token_budget` 时就是原来的 `transcript_chars`。
+        limit = self._transcript_chars
+        if self._input_token_budget is not None:
+            limit = min(limit, max(0, int(self._input_token_budget * CHARS_PER_TOKEN)))
         total = sum(len(line) + 1 for line in lines)
-        if total <= self._transcript_chars:
+        if total <= limit:
             return "\n".join(lines)
 
         # 超预算时保留靠后的行：它们更接近当前状态。切点放在行边界，不切在句子中间。
         kept: list[str] = []
         size = 0
         for line in reversed(lines):
-            if size + len(line) + 1 > self._transcript_chars:
+            if size + len(line) + 1 > limit:
                 break
             kept.append(line)
             size += len(line) + 1

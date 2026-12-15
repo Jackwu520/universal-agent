@@ -577,3 +577,36 @@ def test_history_keeps_the_path_not_the_bytes(tmp_path) -> None:
     assert picture.as_uri() in dumped
     assert "base64," not in dumped
     assert len(dumped) < 500
+
+
+def test_usage_parses_reasoning_tokens_without_double_counting() -> None:
+    """T14（离线）：reasoning_tokens 是拆分视图，计入 output 的一部分，不重复计费。"""
+    raw = {
+        "prompt_tokens": 100,
+        "completion_tokens": 64,
+        "prompt_tokens_details": {"cached_tokens": 20},
+        "completion_tokens_details": {"reasoning_tokens": 60},
+    }
+
+    usage = to_usage(raw, "openai")
+
+    assert usage.input_tokens == 80
+    assert usage.cache_read_tokens == 20
+    assert usage.output_tokens == 64
+    assert usage.reasoning_tokens == 60
+    assert usage.total() == 80 + 64 + 20
+
+
+def test_usage_reasoning_tokens_default_zero_for_missing_and_anthropic() -> None:
+    openai = to_usage({"prompt_tokens": 10, "completion_tokens": 5}, "openai")
+    assert openai.reasoning_tokens == 0
+
+    anthropic = to_usage(
+        {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 4},
+        },
+        "anthropic",
+    )
+    assert anthropic.reasoning_tokens == 0

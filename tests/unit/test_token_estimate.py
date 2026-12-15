@@ -12,11 +12,18 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.intelligence.contracts.meter import TokenMeter
+from universal_agent.agent.intelligence.contracts.meter import (
+    CHARS_PER_TOKEN,
+    IMAGE_CHARS,
+    TokenMeter,
+)
 from universal_agent.agent.intelligence.contracts.types import (
     AssistantMessage,
+    ImageBlock,
+    SystemMessage,
     TextBlock,
     ToolCallBlock,
+    ToolResultMessage,
     ToolSchema,
     Usage,
     UserMessage,
@@ -103,3 +110,57 @@ def test_estimate_is_pure() -> None:
     assert isinstance(first, int)
     assert meter.snapshot() == before
     assert meter.snapshot().model_dump() == before.model_dump()
+
+
+# —— 估算分段（C1-6 观测口径）+ 跨层常量对齐 ——————————————
+
+
+def test_estimate_parts_buckets_by_source() -> None:
+    meter = TokenMeter()
+    messages = [
+        SystemMessage(content=[TextBlock(text="系统规则：不要猜路径")]),
+        UserMessage(
+            content=[TextBlock(text="【上下文已压缩】以下是更早对话的摘要。\n\n【进展】- 做过")]
+        ),
+        _user("更早的问题"),
+        AssistantMessage(content=[TextBlock(text="更早的回答")]),
+        ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="工具结果")]),
+        _user("当前任务：继续"),
+    ]
+    tools = [_tool("list_dir", "列出目录内容")]
+
+    parts = meter.estimate(messages, tools, breakdown=True)
+
+    assert parts == meter.estimate_parts(messages, tools)
+    assert set(parts) == {"rules", "task", "memory", "history", "summary", "tools", "images"}
+    assert parts["memory"] == 0
+    assert parts["rules"] > 0
+    assert parts["summary"] > 0
+    assert parts["task"] > 0
+    assert parts["history"] > 0
+    assert parts["tools"] > 0
+    assert parts["images"] == 0
+    # 各桶合计约等于总量（逐桶取整带来几个 token 的误差）。
+    assert abs(sum(parts.values()) - meter.estimate(messages, tools)) < 10
+
+
+def test_estimate_parts_counts_images_separately() -> None:
+    meter = TokenMeter()
+    image = ImageBlock(media_type="image/png", data_base64="aGk=")
+    messages = [_user("看这一屏"), UserMessage(content=[image])]
+
+    parts = meter.estimate(messages, breakdown=True)
+
+    assert parts["images"] >= int(IMAGE_CHARS / CHARS_PER_TOKEN)
+    assert parts["task"] > 0
+
+
+def test_shared_constants_stay_aligned_across_layers() -> None:
+    """跨层常量靠测试钉住：meter 不能反向 import context 层（分层规则）。"""
+    from universal_agent.agent.context.builder.builder import IMAGE_CHARS as BUILDER_IMAGE_CHARS
+    from universal_agent.agent.context.builder.compact import SUMMARY_MARK
+    from universal_agent.agent.intelligence.contracts.meter import _SUMMARY_MARK
+
+    assert IMAGE_CHARS == BUILDER_IMAGE_CHARS
+    assert _SUMMARY_MARK == SUMMARY_MARK
+    assert CHARS_PER_TOKEN == 2.5

@@ -27,7 +27,12 @@ from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.contracts.meter import TokenMeter
-from universal_agent.agent.intelligence.contracts.types import AssistantMessage, TextBlock, Usage
+from universal_agent.agent.intelligence.contracts.types import (
+    AssistantMessage,
+    TextBlock,
+    Usage,
+    user_text,
+)
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.runtime.agent_loop.loop import AgentConfig
@@ -258,3 +263,33 @@ async def test_rebind_updates_derived_objects_together(tmp_path: Path) -> None:
     # meter 也换了：同一份 usage 现在能算出压力（1000/4000），旧 meter 会返回 None。
     agent._meter.record(Usage(input_tokens=1_000))
     assert agent._meter.snapshot().context_pressure == 0.25
+
+
+async def test_rebind_resets_the_calibration_anchor(tmp_path: Path) -> None:
+    """T20：rebind 重建 meter 后旧模型的真实 prompt 锚点被清掉，不得成为新窗口的地板。"""
+    settings = _settings(tmp_path)
+    runtime, _fake = await _runtime(
+        tmp_path,
+        [text_stream("好的", usage=Usage(input_tokens=120_000, output_tokens=10))],
+        settings,
+    )
+    log = await _session(runtime, history=0)
+    agent = runtime.agent(log)
+
+    agent.send("继续")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert agent._meter.snapshot().last_prompt_tokens == 120_000
+
+    agent.rebind(
+        config=AgentConfig(
+            max_chars=settings.max_prompt_chars,
+            retry=_no_retry(),
+            compact_at=settings.compact_at,
+            compact_keep=settings.compact_keep,
+            context_window_tokens=_WINDOW,
+        )
+    )
+
+    assert agent._meter.snapshot().last_prompt_tokens == 0
+    assert agent._meter.estimate([user_text("好")]) < 120_000
