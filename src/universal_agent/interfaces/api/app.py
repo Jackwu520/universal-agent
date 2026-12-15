@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ipaddress
 import json
 import mimetypes
 import re
@@ -36,7 +37,16 @@ from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ConfigError, SessionError
 from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import GoalPhase, VerificationState
+from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    GoalAction,
+    GoalError,
+    GoalOrigin,
+    GoalPhase,
+    GoalStaleError,
+    VerificationSource,
+    VerificationState,
+)
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
@@ -164,8 +174,36 @@ class SendMessage(BaseModel):
 
 
 class ConfirmCompletion(BaseModel):
-    """人工确认完成请求体：`note` 只用于审计说明，不能改目标本身。"""
+    """人工确认完成请求体。
 
+    必须精确指明被确认的目标 `goal_id` 与修订 `revision`（CAS）：会话目标变了或
+    版本已推进时返回明确冲突，不修改任何状态。`note` 只用于审计说明，不改目标本身。
+    """
+
+    goal_id: str = Field(min_length=1, max_length=64)
+    revision: int = Field(ge=1)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class CreateGoalRequest(BaseModel):
+    """用户/可信入口创建目标并（可选）设定权威验收条件。"""
+
+    objective: str = Field(min_length=1, max_length=2_000)
+    max_rounds: int | None = Field(default=None, ge=1, le=1_000)
+    conditions: list[AcceptanceCondition] = Field(default_factory=list, max_length=20)
+    source: str = Field(default="user:api", max_length=120)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class AmendGoalRequest(BaseModel):
+    """用户/可信入口修改目标定义或权威验收条件（版本更新 + 作废旧核验结论）。"""
+
+    goal_id: str = Field(min_length=1, max_length=64)
+    revision: int = Field(ge=1)
+    objective: str | None = Field(default=None, max_length=2_000)
+    max_rounds: int | None = Field(default=None, ge=1, le=1_000)
+    conditions: list[AcceptanceCondition] | None = Field(default=None, max_length=20)
+    source: str = Field(default="user:api", max_length=120)
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -469,9 +507,10 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
 
     @api.get("/sessions/{session_id}")
     async def get_session(session_id: str) -> dict[str, Any]:
-        log = await _open(get_runtime(), session_id)
+        rt = get_runtime()
+        log = await _open(rt, session_id)
         metrics = SessionMetrics.from_events(log.events)
-        assessment = assess_task(log.events)
+        assessment = assess_task(log.events, workspace=_session_workspace(log, rt))
         return {
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
@@ -495,15 +534,108 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             },
         }
 
+    @api.post("/sessions/{session_id}/goal")
+    async def create_goal(
+        session_id: str, payload: CreateGoalRequest, request: Request
+    ) -> dict[str, Any]:
+        """用户/可信入口创建目标（可同时提供权威验收条件与来源/备注）。
+
+        这是唯一能写入权威验收条件的入口之一（另一个是修改端点）；模型工具
+        `update_goal` 无法提供验收条件。只接受本机回环请求（本部署无身份鉴权，
+        回环限制不等于身份鉴权，仅用于降低误暴露风险）。
+        """
+        _require_loopback_client(request)
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="session is already running a turn")
+        async with lock:
+            log, _agent = await _resident(rt, session_id, permission=None, max_steps=None)
+            service = SessionGoalService(log, clock=rt.clock)
+            try:
+                goal = service.apply(
+                    GoalAction.CREATE,
+                    objective=payload.objective,
+                    max_rounds=payload.max_rounds,
+                    acceptance=list(payload.conditions) if payload.conditions else None,
+                    acceptance_source=payload.source,
+                    acceptance_note=payload.note,
+                    author=GoalOrigin.USER,
+                    turn=log.last_turn(),
+                    step=0,
+                )
+            except GoalStaleError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": str(exc.code), "message": exc.message},
+                ) from exc
+            except GoalError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": str(exc.code), "message": exc.message},
+                ) from exc
+            await log.flush(durable=True)
+            return {"goal": goal.model_dump(mode="json") if goal is not None else None}
+
+    @api.post("/sessions/{session_id}/goal/acceptance")
+    async def amend_goal_definition(
+        session_id: str, payload: AmendGoalRequest, request: Request
+    ) -> dict[str, Any]:
+        """用户/可信入口修改目标定义或验收条件：版本更新并作废旧核验结论，历史保留。
+
+        必须带 `goal_id` + `revision`（CAS）。验收条件每次修改 version+1；目标原文或
+        验收条件变化会使原有核验结论失效（verification 置空，等待重新核验或人工确认）。
+        """
+        _require_loopback_client(request)
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="session is already running a turn")
+        async with lock:
+            log, _agent = await _resident(rt, session_id, permission=None, max_steps=None)
+            service = SessionGoalService(log, clock=rt.clock)
+            try:
+                goal = service.amend_definition(
+                    goal_id=payload.goal_id,
+                    revision=payload.revision,
+                    objective=payload.objective,
+                    max_rounds=payload.max_rounds,
+                    acceptance=list(payload.conditions) if payload.conditions is not None else None,
+                    source=payload.source,
+                    note=payload.note,
+                    turn=log.last_turn(),
+                    step=0,
+                )
+            except GoalStaleError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": str(exc.code), "message": exc.message},
+                ) from exc
+            except GoalError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": str(exc.code), "message": exc.message},
+                ) from exc
+            await log.flush(durable=True)
+            return {"goal": goal.model_dump(mode="json")}
+
     @api.post("/sessions/{session_id}/goal/confirm")
     async def confirm_goal_completion(
-        session_id: str, payload: ConfirmCompletion | None = None
+        session_id: str, payload: ConfirmCompletion, request: Request
     ) -> dict[str, Any]:
         """人工确认完成：显式、可审计的授权路径（写进目标快照，operation=verify）。
 
-        只对"已声明完成"（phase=complete）的目标生效；模型工具无法把核验状态改成
-        已验证，只有这条用户主动路径或装配层的证据核验可以。
+        安全约束（FIX-R3）：
+
+        - 只接受本机回环地址的请求（本部署无身份鉴权：回环限制不等于身份鉴权，
+          本地可访问该端口的程序仍能调用；模型没有可访问该接口的普通工具）；
+        - 严格校验 session、`goal_id` 与 `revision`，不匹配返回 409 且不修改任何状态；
+        - 仅允许确认"已完成但尚未通过核验"（未验证）的目标；已核验目标重复确认返回
+          409 状态冲突，不增加 revision；
+        - 审计记录包含目标 ID、被确认版本、确认来源（manual）、时间与备注；
+        - 人工确认不是模型工具：`update_goal` 无法写入 verified / manual 来源。
         """
+        _require_loopback_client(request)
         rt = get_runtime()
         lock = state.lock(session_id)
         if lock.locked():
@@ -515,18 +647,75 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 raise HTTPException(
                     status_code=400, detail="session has no completed goal to confirm"
                 )
-            note = (payload.note or "").strip() if payload is not None else ""
+            if current.id != payload.goal_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GOAL_ID_MISMATCH",
+                        "message": "请求确认的目标 ID 与会话当前目标不一致",
+                        "current_goal_id": current.id,
+                        "current_revision": current.revision,
+                    },
+                )
+            if current.revision != payload.revision:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GOAL_REVISION_MISMATCH",
+                        "message": "请求确认的修订版本已过期，状态未修改",
+                        "current_goal_id": current.id,
+                        "current_revision": current.revision,
+                    },
+                )
+            existing = current.verification
+            if existing is not None and existing.state is VerificationState.VERIFIED:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GOAL_ALREADY_VERIFIED",
+                        "message": "目标已经通过核验，重复确认不会修改状态",
+                        "current_goal_id": current.id,
+                        "current_revision": current.revision,
+                    },
+                )
+            if existing is not None and existing.state not in (
+                VerificationState.DECLARED,
+                VerificationState.UNVERIFIED,
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GOAL_STATE_CONFLICT",
+                        "message": "只有尚未验证的已完成目标可以人工确认",
+                        "current_goal_id": current.id,
+                        "current_revision": current.revision,
+                    },
+                )
+            note = (payload.note or "").strip()
             reason = "用户人工确认完成" + (f"：{note}" if note else "")
             service = SessionGoalService(log, clock=rt.clock)
             updated = service.record_verification(
                 state=VerificationState.VERIFIED,
                 reason=reason,
                 evidence=("manual_confirmation",),
+                source=VerificationSource.MANUAL,
+                confirmed_goal_id=current.id,
+                confirmed_revision=payload.revision,
             )
             await log.flush(durable=True)
+            verification = updated.verification if updated is not None else None
+            audit = {
+                "goal_id": current.id,
+                "confirmed_revision": payload.revision,
+                "result_revision": updated.revision if updated is not None else current.revision,
+                "confirmation_source": VerificationSource.MANUAL.value,
+                "confirmed_at": verification.checked_at if verification is not None else "",
+                "note": note,
+            }
             return {
                 "goal": updated.model_dump(mode="json") if updated is not None else None,
                 "confirmed": True,
+                "audit": audit,
             }
 
     async def _resident(
@@ -1224,6 +1413,47 @@ def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
         return workspace.resolve(path)
     except (ExecError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _require_loopback_client(request: Request) -> None:
+    """可信目标/确认接口只接受本机回环请求。
+
+    明确边界：这只是降低"服务意外暴露到外部网络"的风险，**不等于身份鉴权**——
+    本机上的任何程序/用户只要能访问该端口，仍可调用这些接口。
+    """
+    client = request.client
+    host = client.host if client is not None else ""
+    if not _is_loopback_host(host):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "LOCAL_LOOPBACK_ONLY",
+                "message": (
+                    "该接口只接受来自本机回环地址的请求；本部署没有身份鉴权，不能直接开放到外部网络"
+                ),
+            },
+        )
+
+
+def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
+    meta = getattr(log, "meta", None)
+    cwd = getattr(meta, "cwd", None)
+    if cwd:
+        return Path(cwd)
+    workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
+    return Path(workspace) if workspace else None
 
 
 async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> Any:
