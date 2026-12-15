@@ -334,6 +334,37 @@ def test_settings_rejects_incomplete_config_without_writing(client, tmp_path: Pa
     assert env_file.read_text(encoding="utf-8") == "UA_LLM_MODEL=keep\n"
 
 
+def test_settings_patch_exposes_context_budget_fields(client, tmp_path: Path) -> None:
+    """C1-C/M23+M24：窗口、输出预留、安全余量可从设置页改，非法值 400 且不写盘。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "UA_LLM_BASE_URL=https://example.com/v1\nUA_LLM_API_KEY=sk-test\nUA_LLM_MODEL=m\n",
+        encoding="utf-8",
+    )
+
+    response = client.patch(
+        "/settings",
+        json={"context_window": 32768, "max_output_tokens": 2048, "safety_margin_tokens": 512},
+    )
+    assert response.status_code == 200, response.text
+    guard = response.json()["token_guard"]
+    assert guard["enabled"] is True
+    assert guard["context_window"] == 32768
+    assert guard["output_reserve"] == 2048
+    assert guard["effective_input_budget"] == 32768 - 2048 - 512
+
+    raw = env_file.read_text(encoding="utf-8")
+    assert "UA_LLM_CONTEXT_WINDOW=32768" in raw
+    assert "UA_LLM_MAX_OUTPUT_TOKENS=2048" in raw
+    assert "UA_LLM_SAFETY_MARGIN_TOKENS=512" in raw
+
+    # 非法值（非正数）在试装阶段就被挡住：400，且 .env 保持原样。
+    before = env_file.read_text(encoding="utf-8")
+    bad = client.patch("/settings", json={"safety_margin_tokens": -5})
+    assert bad.status_code == 400
+    assert env_file.read_text(encoding="utf-8") == before
+
+
 def test_usage_reports_unsupported_provider(client) -> None:
     body = client.get("/usage").json()
     assert body["remote"]["available"] is False

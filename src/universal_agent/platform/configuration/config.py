@@ -18,7 +18,12 @@ from pathlib import Path
 
 from pydantic import Field
 
+from universal_agent.agent.intelligence.contracts.meter import (
+    CHARS_PER_TOKEN,
+    effective_input_budget,
+)
 from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.agent.intelligence.routing.registry import ModelCapability
 from universal_agent.agent.kernel.exceptions.errors import ConfigError
 from universal_agent.security.policy.permission import PermissionMode
 
@@ -343,7 +348,12 @@ class Settings(StrictModel):
             permission=_permission(merged.get("UA_PERMISSION")),
             experience_extract=_experience_extract(merged.get("UA_EXPERIENCE_EXTRACT")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
-            max_prompt_chars=_clamp_budget(budget, window),
+            max_prompt_chars=_clamp_budget(
+                budget,
+                window,
+                max_output_tokens=_output_reserve(max_output_tokens, merged),
+                safety_margin_tokens=safety_margin_tokens,
+            ),
             context_window=window,
             max_output_tokens=max_output_tokens,
             safety_margin_tokens=safety_margin_tokens,
@@ -509,14 +519,62 @@ def _ratio(raw: str | None, *, fallback: float, name: str) -> float:
     return value
 
 
-def _clamp_budget(budget: int, window: int) -> int:
-    """字符预算不得超过模型窗口的 token 数。
+_DEFAULT_OUTPUT_RESERVE = 2_048
+_DEFAULT_SAFETY_RATIO = 0.05
 
-    口径故意取"1 字符 = 1 token"这个最坏假设：中文确实接近 1:1，而代码/英文约
-    1 token = 3~4 字符。所以这个夹取对纯代码项目偏保守——但它绝不会在中文长文上
-    把请求送过窗口。宁可多压几次，不要一个 400 把整轮任务废掉。
+
+def _output_reserve(max_output_tokens: int, env: Mapping[str, str]) -> int:
+    """实际用于夹取的输出预留 token 数（D9）。
+
+    显式 `UA_LLM_MAX_OUTPUT_TOKENS` 优先；未配时沿用现有 `max_tokens`
+    （`UA_LLM_MAX_TOKENS`，缺省 2048）。解析失败不在配置夹取这一层抛错——
+    `LlmRegistry.from_env` 会报出真正的 `UA_LLM_MAX_TOKENS` 错误，这里只需给出
+    一个安全的默认预留。
     """
-    return budget if window <= 0 else min(budget, window)
+    if max_output_tokens > 0:
+        return max_output_tokens
+    raw = (env.get("UA_LLM_MAX_TOKENS") or "").strip()
+    if not raw:
+        return _DEFAULT_OUTPUT_RESERVE
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_OUTPUT_RESERVE
+    return value if value > 0 else _DEFAULT_OUTPUT_RESERVE
+
+
+def _clamp_budget(
+    budget: int,
+    window: int,
+    *,
+    max_output_tokens: int = 0,
+    safety_margin_tokens: int = 0,
+) -> int:
+    """把字符预算夹到"token 意义上真正可用"的范围内（M18）。
+
+    旧实现 `min(budget, window)` 拿字符数与 token 数直接比大小，隐含"1 字符 = 1 token"：
+    对代码/英文偏紧（1 token 通常装 3~4 字符），声明 32k 窗口时 160k 字符的预算被压到
+    32k 字符（≈13k token），只用了四成容量。现在先把窗口换成**输入 token 预算**
+    （扣掉输出预留与安全余量，口径完全复用 `effective_input_budget`），再按全仓唯一
+    换算系数 `CHARS_PER_TOKEN` 折回字符，最后与用户配置取小。
+
+    未声明窗口（`window <= 0`）时与旧实现逐字一致：直接返回用户配置。
+    预留吃满窗口时返回 0（不静默给一个正数），由上层明确报错。
+    """
+    if window <= 0:
+        return budget
+    cap = ModelCapability(
+        context_window=window,
+        max_output_tokens=max_output_tokens or None,
+        source="explicit",
+        note="from settings budget clamp",
+    )
+    requested = max_output_tokens if max_output_tokens > 0 else _DEFAULT_OUTPUT_RESERVE
+    ratio = safety_margin_tokens / window if safety_margin_tokens > 0 else _DEFAULT_SAFETY_RATIO
+    decision = effective_input_budget(cap, requested_output=requested, safety_ratio=ratio)
+    if not decision.enabled or decision.input_budget <= 0:
+        return 0
+    return min(budget, int(decision.input_budget * CHARS_PER_TOKEN))
 
 
 def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings:
@@ -551,7 +609,12 @@ def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings
     return settings.model_copy(
         update={
             "context_window": window,
-            "max_prompt_chars": _clamp_budget(budget, window),
+            "max_prompt_chars": _clamp_budget(
+                budget,
+                window,
+                max_output_tokens=_output_reserve(max_output_tokens, env),
+                safety_margin_tokens=safety_margin_tokens,
+            ),
             "max_output_tokens": max_output_tokens,
             "safety_margin_tokens": safety_margin_tokens,
         }

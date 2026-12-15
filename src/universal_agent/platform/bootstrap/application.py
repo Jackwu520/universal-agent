@@ -633,7 +633,13 @@ class Runtime:
         """
         path = self.settings.env_file
         from_file = load_dotenv(path) if path is not None else {}
-        overridden = {k: v for k, v in os.environ.items() if k.startswith("UA_LLM_")}
+        # `UA_MAX_PROMPT_CHARS` 不是 `UA_LLM_*` 前缀，但 `refresh_model_budget()` 要用它
+        # 重算预算；进程环境里的显式覆盖必须和 `Settings.load()` 一样盖过 `.env`。
+        overridden = {
+            k: v
+            for k, v in os.environ.items()
+            if k.startswith("UA_LLM_") or k == "UA_MAX_PROMPT_CHARS"
+        }
         return {**from_file, **overridden}
 
     def settings_view(self) -> dict[str, Any]:

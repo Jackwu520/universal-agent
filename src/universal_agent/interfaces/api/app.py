@@ -55,7 +55,11 @@ from universal_agent.agent.runtime.state.events import (
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings, update_env_file
+from universal_agent.platform.configuration.config import (
+    Settings,
+    refresh_model_budget,
+    update_env_file,
+)
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.security.policy.permission import (
@@ -202,6 +206,10 @@ class SettingsPatch(BaseModel):
     timeout: float | None = None
     max_tokens: int | None = None
     images: bool | None = None
+    # C1-C/M24：上下文窗口与输出/余量预算。None = 不改；非法值由配置校验拒绝（400）。
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    safety_margin_tokens: int | None = None
 
 
 class ApprovalBroker:
@@ -377,6 +385,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             "timeout": "UA_LLM_TIMEOUT",
             "max_tokens": "UA_LLM_MAX_TOKENS",
             "images": "UA_LLM_IMAGES",
+            "context_window": "UA_LLM_CONTEXT_WINDOW",
+            "max_output_tokens": "UA_LLM_MAX_OUTPUT_TOKENS",
+            "safety_margin_tokens": "UA_LLM_SAFETY_MARGIN_TOKENS",
         }
         updates: dict[str, str] = {}
         for field, env_key in mapping.items():
@@ -389,9 +400,12 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 updates[env_key] = str(value)
 
         # 先拿合并后的 env 试装一次，失败就不写盘——避免把一份坏配置存下来。
+        # 预算重算也要一起试：窗口 / 输出 / 余量非法时 `refresh_model_budget` 抛
+        # ConfigError，若不在这里拦住，坏值会先写进 `.env` 再在 reload 时 500。
         candidate = {**rt._llm_env(), **updates}
         try:
             LlmRegistry.from_env(candidate)
+            refresh_model_budget(rt.settings, candidate)
         except (ConfigError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
