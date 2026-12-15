@@ -16,10 +16,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from universal_agent.agent.kernel.exceptions.errors import AgentError
-from universal_agent.agent.kernel.types.goal import Goal, GoalAction, GoalService
+from universal_agent.agent.kernel.types.goal import Goal, GoalAction, GoalOrigin, GoalService
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -39,16 +39,24 @@ _ACTION_LABEL: dict[str, str] = {
 
 
 class UpdateGoalArgs(BaseModel):
+    # 未知字段直接拒绝：模型不能夹带 acceptance / verification 等权威字段绕过边界。
+    model_config = ConfigDict(extra="forbid")
+
     action: Literal["create", "edit", "pause", "resume", "complete", "block", "clear"] = Field(
         description=(
-            "create 立新目标；edit 改目标或轮数；pause/resume 暂停与恢复；"
-            "complete 目标达成；block 卡在外部条件上；clear 目标作废或用户换了话题"
+            "create 立新目标（由你发起的目标没有用户设定的权威验收条件，完成后只能等待人工确认）；"
+            "edit 仅可调整轮数预算；pause/resume 暂停与恢复；"
+            "complete 声明目标达成（系统会按权威验收条件独立核验）；"
+            "block 卡在外部条件上；clear 仅可清除你自己创建且未完成、无验收条件的目标"
         )
     )
     objective: str | None = Field(
         default=None,
         max_length=2_000,
-        description='目标原文，一句话说清"做完的标志是什么"。create / edit 用。',
+        description=(
+            '目标原文，一句话说清"做完的标志是什么"。仅 create 用；'
+            "模型不能通过 edit 修改目标原文或验收条件。"
+        ),
     )
     max_rounds: int | None = Field(
         default=None,
@@ -80,7 +88,24 @@ def _render_verification(goal: Goal) -> str:
         "unverified": "unverified（核验未通过或无法确定性核验）",
     }.get(verification.state.value, verification.state.value)
     reason = f"；原因：{verification.reason}" if verification.reason else ""
-    return f"核验：{label}{reason}"
+    source = f"；来源：{verification.source.value}"
+    return f"核验：{label}{reason}{source}"
+
+
+def _render_acceptance(goal: Goal) -> str:
+    """权威验收条件如实展示：模型据此知道完成会被按什么条件核验，不能自行改动。"""
+    acceptance = goal.acceptance
+    if acceptance is None or not acceptance.conditions:
+        return "验收条件：未提供（没有可信的可自动核验依据，完成后只能等待人工确认）"
+    parts: list[str] = []
+    for index, condition in enumerate(acceptance.conditions, 1):
+        if condition.kind.value == "file_exists":
+            parts.append(f"{index}. 文件存在：{condition.path}")
+        elif condition.kind.value == "file_equals":
+            parts.append(f"{index}. 文件内容完全匹配 {condition.path} = {condition.value!r}")
+        else:
+            parts.append(f"{index}. 文件包含必要内容 {condition.path} ⊇ {condition.value!r}")
+    return f"验收条件（来源 {acceptance.source}，v{acceptance.version}）：" + "；".join(parts)
 
 
 def _render(goal: Goal | None) -> str:
@@ -95,6 +120,7 @@ def _render(goal: Goal | None) -> str:
         f"续跑：已开始 {goal.rounds_started}/{goal.max_rounds} 轮"
         "（仅服务运行时，后台任务驱动会继续推进 active 目标；达到上限或阻塞即停）",
         # 完成声明 ≠ 已验证：必须把核验结论如实告诉模型，避免它把 declared 当 verified。
+        _render_acceptance(goal),
         _render_verification(goal),
     ]
     if goal.blocker:
@@ -128,12 +154,14 @@ def build_goal_tools() -> list[ToolDefinition]:
         if service is None:
             return _unavailable()
         try:
+            # 模型身份显式落为 MODEL：即使这里被复用到别的入口也不会获得用户权限。
             goal = service.apply(
                 GoalAction(args.action),
                 objective=args.objective,
                 max_rounds=args.max_rounds,
                 blocker=args.reason,
                 revision=args.revision,
+                author=GoalOrigin.MODEL,
                 turn=ctx.turn,
                 step=ctx.step,
             )
@@ -170,9 +198,11 @@ def build_goal_tools() -> list[ToolDefinition]:
             name="update_goal",
             description=(
                 "维护当前目标。create 只在用户给出**跨多轮、有明确完成标志**的长任务时用；"
-                "做完用 complete；卡在外部条件上用 block 并说明原因；"
-                "**用户换了话题、说不做这件事了、或目标已作废时用 clear**——"
-                "不清掉的话，旧目标会一直拖住后续对话。"
+                "做完用 complete（只是完成声明，系统会按用户设定的权威验收条件独立核验）；"
+                "卡在外部条件上用 block 并说明原因；"
+                "不能修改用户目标原文或验收条件（edit 仅可调整轮数预算）；"
+                "不能清除用户创建的目标或已完成/未核验的目标——"
+                "如用户换了话题，请提示用户用 /goal clear。"
                 "create 之外的 action 都必须带 revision（先 get_goal）。"
                 '常驻的"这次要做什么"用这个，分几步用 todo_write，两者不重复。'
             ),

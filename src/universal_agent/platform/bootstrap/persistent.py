@@ -35,21 +35,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.contracts.types import ToolResultMessage
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.kernel.types.goal import (
     GoalAction,
     GoalError,
     GoalPhase,
+    VerificationSource,
     VerificationState,
 )
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
@@ -62,7 +61,6 @@ from universal_agent.agent.runtime.state.events import (
 )
 from universal_agent.agent.runtime.task.driver import (
     DRIVER_INBOX_SOURCE,
-    ArtifactProbe,
     CompletionCheck,
     RoundDisposition,
     RoundFollowUp,
@@ -150,69 +148,13 @@ def _bind_goal_stop_gate(
     bus.on(EVENT_AGENT_TURN_STOPPING, handler)
 
 
-def _artifact_probe_for(log: SessionLog) -> ArtifactProbe | None:
-    """实际产物探针：核对"成功写入的文件"与工作区真实内容是否一致。
-
-    只认明确的写文件工具调用（`write_file` 且成功返回），取每个路径最后一次成功写入的
-    内容与磁盘实际内容比较：文件不存在或内容不符 → 核验不通过。它检查的是**实际产物**，
-    不解析目标文本、不硬编码文件名或期望内容（适用范围有限：只覆盖通过 write_file
-    写入的文件；其它副作用仍由执行证据核验）。
-    """
+def _workspace_for(log: SessionLog, runtime: Runtime) -> Path | None:
+    """核验权威验收条件时读取实际环境的工作区根目录（会话 cwd 优先）。"""
     cwd = log.meta.cwd
-    if not cwd:
-        return None
-    root = Path(cwd)
-
-    def probe(events: Sequence[SessionEvent]) -> str | None:
-        calls: dict[str, tuple[str, dict[str, Any]]] = {}
-        order: list[str] = []
-        results: dict[str, bool] = {}
-        for event in events:
-            if event.type is SessionEventType.TOOL_CALL:
-                cid = event.data.get("tool_call_id")
-                name = event.data.get("name")
-                raw_args = event.data.get("arguments")
-                if isinstance(cid, str) and isinstance(name, str):
-                    args = raw_args if isinstance(raw_args, dict) else {}
-                    calls[cid] = (name, args)
-                    order.append(cid)
-            elif event.type is SessionEventType.TOOL_RESULT:
-                try:
-                    message = event.message()
-                except Exception:
-                    continue
-                if not isinstance(message, ToolResultMessage):
-                    continue
-                code = event.data.get("code")
-                results[message.tool_call_id] = (not message.is_error) and (
-                    code is None or code == "OK"
-                )
-        latest: dict[str, tuple[str, str]] = {}
-        for cid in order:
-            name, args = calls[cid]
-            if name != "write_file" or not results.get(cid, False):
-                continue
-            path = args.get("path")
-            content = args.get("content")
-            if isinstance(path, str) and isinstance(content, str):
-                latest[path] = (path, content)
-        for path, expected in latest.values():
-            try:
-                target = (root / path).resolve()
-                target.relative_to(root.resolve())
-            except (OSError, ValueError):
-                return f"写入路径 {path} 超出工作区"
-            if not target.is_file():
-                return f"目标文件 {path} 不存在"
-            try:
-                actual = target.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                return f"读取文件 {path} 失败（{type(exc).__name__}）"
-            if actual != expected:
-                return f"文件 {path} 的内容与成功写入记录不一致"
-        return None
-
-    return probe
+    if cwd:
+        return Path(cwd)
+    workspace = getattr(runtime.settings, "workspace", None)
+    return Path(workspace) if workspace else None
 
 
 async def execute_driven_round(
@@ -228,7 +170,8 @@ async def execute_driven_round(
     若目标此刻不该被驱动（已被用户暂停/完成/清除、轮次预算用尽、还有未处理的
     入站消息），返回 `ran=False`——不做任何写入。
     """
-    assessment = assess_task(log.events)
+    workspace = _workspace_for(log, runtime)
+    assessment = assess_task(log.events, workspace=workspace)
     if assessment.status is not TaskStatus.ACTIVE:
         return RoundReport(False, detail=f"not drivable: {assessment.status}")
     goal = assessment.goal
@@ -275,12 +218,12 @@ async def execute_driven_round(
         await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
         return RoundReport(True, followup.disposition, followup.reason)
 
-    # 3. 收尾判定并落状态（含实际产物核验）。
+    # 3. 收尾判定并落状态（按权威验收条件核验实际环境）。
     followup = decide_after_round(
         log.events,
         round_start_seq=round_start_seq,
         goal_id=next_goal.id,
-        artifact_probe=_artifact_probe_for(log),
+        workspace=workspace,
     )
     await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
     return RoundReport(True, followup.disposition, followup.reason)
@@ -346,6 +289,7 @@ async def _record_verification(
             state=state,
             reason=check.reason,
             evidence=check.evidence,
+            source=VerificationSource.PROGRAM,
         )
     except Exception:  # pragma: no cover - 记录失败不应打断收尾
         _LOGGER.warning(
@@ -555,7 +499,7 @@ class PersistentTaskDriver:
                         "task driver skipped unreadable session %s", session_id, exc_info=True
                     )
                     continue
-                assessment = assess_task(log.events)
+                assessment = assess_task(log.events, workspace=_workspace_for(log, self._runtime))
                 if not assessment.drivable:
                     continue
                 task = asyncio.create_task(

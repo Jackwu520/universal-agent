@@ -113,6 +113,27 @@ def describe(goal: Goal | None) -> str:
         f"续跑：已开始 {goal.rounds_started}/{goal.max_rounds} 轮"
         "（服务在线时后台驱动会继续推进；达到上限或被阻塞即停）",
     ]
+    acceptance = goal.acceptance
+    if acceptance is None or not acceptance.conditions:
+        lines.append("验收条件：未提供（没有可信的可自动核验依据，完成后等待人工确认）")
+    else:
+        parts: list[str] = []
+        for condition in acceptance.conditions:
+            if condition.kind.value == "file_exists":
+                parts.append(f"文件存在 {condition.path}")
+            elif condition.kind.value == "file_equals":
+                parts.append(f"{condition.path} 内容 = {condition.value!r}")
+            else:
+                parts.append(f"{condition.path} 包含 {condition.value!r}")
+        lines.append(
+            f"验收条件（来源 {acceptance.source}，v{acceptance.version}）：" + "；".join(parts)
+        )
+    verification = goal.verification
+    if verification is None:
+        lines.append("核验：尚未核验")
+    else:
+        reason = f"（{verification.reason}）" if verification.reason else ""
+        lines.append(f"核验：{verification.state.value}［{verification.source.value}］{reason}")
     if goal.blocker:
         lines.append(f"卡在：{goal.blocker}")
     lines.append("/goal clear 可以清除它。")

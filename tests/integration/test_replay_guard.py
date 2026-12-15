@@ -25,7 +25,13 @@ from universal_agent.agent.context.session.repair import (
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
+from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+    Goal,
+    GoalAcceptance,
+    GoalPhase,
+)
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
@@ -62,14 +68,26 @@ async def _runtime(
 
 
 async def _seed_half_open(
-    tmp_path: Path, calls: list[tuple[str, str, dict[str, object], bool]]
+    tmp_path: Path,
+    calls: list[tuple[str, str, dict[str, object], bool]],
+    *,
+    conditions: list[AcceptanceCondition] | None = None,
 ) -> str:
     """在磁盘上留一个"进程死在工具 dispatch 之后"的半开会话，带一个 active 目标。"""
     runtime, _ = await _runtime(tmp_path, [])
     try:
         log = await runtime.new_session(title="half-open")
+        acceptance = (
+            GoalAcceptance(conditions=conditions, source="test", version=1) if conditions else None
+        )
         log.goal_change(
-            Goal(id="g1", objective="写文件", phase=GoalPhase.ACTIVE, max_rounds=3),
+            Goal(
+                id="g1",
+                objective="写文件",
+                phase=GoalPhase.ACTIVE,
+                max_rounds=3,
+                acceptance=acceptance,
+            ),
             operation="create",
             turn=0,
             step=0,
@@ -153,7 +171,13 @@ async def test_unknown_side_effect_retry_is_denied_without_approver(tmp_path: Pa
 
 async def test_approved_retry_executes_once_then_guard_clears(tmp_path: Path) -> None:
     """同参数重试被强制询问审批；批准后真的执行；拿到结果后守卫解除，再次同参不重复询问。"""
-    sid = await _seed_half_open(tmp_path, [("call_1", "write_file", OUT_ARGS, True)])
+    sid = await _seed_half_open(
+        tmp_path,
+        [("call_1", "write_file", OUT_ARGS, True)],
+        conditions=[
+            AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="out.txt", value="x")
+        ],
+    )
     approver = ScriptedApprover(approved=True)
 
     _, fake, report, events = await _drive(
@@ -181,7 +205,13 @@ async def test_approved_retry_executes_once_then_guard_clears(tmp_path: Path) ->
 
 async def test_not_started_call_can_be_retried_without_approval(tmp_path: Path) -> None:
     """没有 `tool/start` 的旧调用肯定没跑（TOOL_NOT_STARTED），重试不需要审批。"""
-    sid = await _seed_half_open(tmp_path, [("call_1", "write_file", OUT_ARGS, False)])
+    sid = await _seed_half_open(
+        tmp_path,
+        [("call_1", "write_file", OUT_ARGS, False)],
+        conditions=[
+            AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="out.txt", value="x")
+        ],
+    )
 
     _, _, report, events = await _drive(
         tmp_path,
@@ -209,6 +239,7 @@ async def test_read_tools_and_new_arguments_are_not_blocked(tmp_path: Path) -> N
             ("call_1", "write_file", {"path": "a.txt", "content": "x"}, True),
             ("call_2", "read_file", {"path": "notes.txt"}, True),
         ],
+        conditions=[AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="b.txt", value="y")],
     )
 
     _, _, report, events = await _drive(

@@ -31,9 +31,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from universal_agent.agent.context.session.events import (
@@ -55,16 +56,13 @@ from universal_agent.agent.kernel.types.goal import (
     GoalPhase,
     VerificationState,
 )
+from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
 
 DRIVER_INBOX_SOURCE = "driver"
 
 _NOTICE_CLIP = 160
 _GOAL_TOOL = "update_goal"
 _SUCCESS_CODES = frozenset({"OK"})
-
-# 产物探针：拿到当前会话事件流，检查"实际产物是否与成功写入记录一致"。
-# 返回 None = 没有发现问题；返回字符串 = 未通过原因。由装配层注入（driver 本身不碰文件）。
-ArtifactProbe = Callable[[Sequence[SessionEvent]], str | None]
 
 
 class TaskStatus(StrEnum):
@@ -157,30 +155,32 @@ def verify_completion(
     events: Sequence[SessionEvent],
     goal: Goal,
     *,
-    artifact_probe: ArtifactProbe | None = None,
+    workspace: Path | None = None,
 ) -> CompletionCheck:
-    """核验 `complete` 声明：结构 + 执行证据 + （可选）实际产物。
+    """核验 `complete` 声明：结构 + 权威验收条件对实际环境的比对。
 
     模型调用 `update_goal complete` 只产生"完成声明"（`verification.state=declared`），
-    不能自行判成已验证。本函数按可信证据核验，结论由装配层落盘持久化：
+    不能自行判成已验证。本函数按可信依据核验，结论由装配层落盘持久化：
 
-    1. 结构：完成事件存在；它归属的 turn 以 `completed` 收尾；若带 `task_id`，必须
-       是本目标（防止"给 A 目标收尾的 turn 顺手把 B 标完成"）。
+    1. 结构：完成事件存在（`operation=complete`）；它归属的 turn 以 `completed`
+       收尾；若带 `task_id`，必须是本目标（防止"给 A 目标收尾的 turn 顺手把 B 标
+       完成"）；该轮内不得有失败/未收尾/被拒绝的工具执行。
     2. 若目标快照里已有持久化的核验结论（`verified` / `unverified`），直接沿用——
        重启后不需要重新猜，也不会因为外部环境变化把"未验证"悄悄变成"已验证"。
-    3. 尚未核验（`declared` 或旧日志的 None）时按执行证据核验：
-       - 完成声明所在 turn 内不得有失败/未收尾/被拒绝的工具执行；
-       - 目标创建以来至少有一次成功完成的非目标类工具执行（只声明不做事不算）；
-       - 若注入了产物探针，由它检查实际产物与成功写入记录是否一致。
-       无法满足确定性核验的开放性任务不会被伪造为通过，而是明确判为未通过核验
-       （等待核实或人工确认）。
+    3. 尚未核验（`declared` 或旧日志的 None）时按**权威验收条件**核验：
+       - 目标必须带有用户/可信创建入口提供的 `acceptance` 条件；
+       - 核验器直接读取工作区实际文件，与条件逐条比较（不使用模型写入参数当期望值，
+         不执行 Shell 命令）；
+       - 全部条件满足 → 通过；任一不满足 → 未通过并保留原因；
+       - 没有权威条件 → 无法自动判断，判为未验证并等待人工确认（不得伪造 verified）。
     """
     completion: SessionEvent | None = None
     for event in events:
         if event.type is not SessionEventType.GOAL_CHANGE:
             continue
-        # `verify` 是核验结论的快照（相位仍是 complete），不是完成声明本身。
-        if event.data.get("operation") == "verify":
+        # 只有完整的 `operation=complete` 事件才是完成声明；`verify` 是核验快照，
+        # `amend` 是用户修改定义后的快照——都不能被误当成模型的完成声明。
+        if event.data.get("operation") != "complete":
             continue
         raw = event.data.get("goal")
         if not isinstance(raw, dict):
@@ -234,7 +234,7 @@ def verify_completion(
         start_index=start_index,
         end_index=_index_of(events, end_event, fallback=len(events) - 1),
         turn=turn,
-        artifact_probe=artifact_probe,
+        workspace=workspace,
     )
 
 
@@ -265,7 +265,7 @@ def _evidence_check(
     start_index: int,
     end_index: int,
     turn: int,
-    artifact_probe: ArtifactProbe | None,
+    workspace: Path | None,
 ) -> CompletionCheck:
     turn_events = events[start_index : end_index + 1]
 
@@ -297,70 +297,25 @@ def _evidence_check(
                 f"完成声明所在轮次存在失败或未确认的工具执行（{name}: {code or 'ERROR'}）",
             )
 
-    # 2) 目标创建以来的成功执行证据（排除目标工具自身——声明不能给自己作证）。
-    goal_create_index: int | None = None
-    for index, event in enumerate(events):
-        if event.type is not SessionEventType.GOAL_CHANGE:
-            continue
-        raw = event.data.get("goal")
-        if isinstance(raw, dict) and raw.get("id") == goal.id:
-            goal_create_index = index
-            break
-    window = events[goal_create_index:] if goal_create_index is not None else events
-    calls: dict[str, tuple[str, dict[str, Any]]] = {}
-    order: list[str] = []
-    results: dict[str, bool] = {}
-    for event in window:
-        if event.type is SessionEventType.TOOL_CALL:
-            cid = event.data.get("tool_call_id")
-            name = event.data.get("name")
-            raw_args = event.data.get("arguments")
-            if isinstance(cid, str) and isinstance(name, str):
-                args = raw_args if isinstance(raw_args, dict) else {}
-                calls[cid] = (name, args)
-                order.append(cid)
-        elif event.type is SessionEventType.TOOL_RESULT:
-            try:
-                message = event.message()
-            except Exception:
-                continue
-            if isinstance(message, ToolResultMessage):
-                ok, _ = _tool_result_ok(event)
-                results[message.tool_call_id] = ok
-    successes: list[tuple[str, dict[str, Any]]] = []
-    for cid in order:
-        name, args = calls[cid]
-        if name == _GOAL_TOOL:
-            continue
-        if results.get(cid, False):
-            successes.append((name, args))
-    if not successes:
-        return CompletionCheck(
-            False,
-            "完成声明缺少实际执行证据：目标创建以来没有成功完成的工具执行，无法确认目标已达成",
-        )
-
-    evidence = tuple(f"{name}" for name, _ in successes[:10])
-
-    # 3) 实际产物核验（由装配层注入的探针负责，driver 保持纯逻辑）。
-    if artifact_probe is not None:
-        try:
-            problem = artifact_probe(events)
-        except Exception as exc:  # 探针自身出错按未通过处理，不放行
-            problem = f"产物核验异常（{type(exc).__name__}）"
-        if problem:
-            return CompletionCheck(False, f"产物核验未通过：{problem}", evidence)
+    # 2) 权威验收条件核验：直接读取实际环境与用户/可信入口提供的条件比对。
+    #    没有权威条件时不能自动判完成；模型自己的写入参数/声明不能作为期望结果。
+    outcome = evaluate_acceptance(goal.acceptance, workspace=workspace)
+    if not outcome.passed:
+        return CompletionCheck(False, outcome.reason, outcome.evidence)
 
     return CompletionCheck(
         True,
-        f"目标在 turn {turn} 内声明完成且该轮正常收尾，"
-        f"执行证据核验通过（{len(successes)} 次成功工具执行）",
-        evidence,
+        f"目标在 turn {turn} 内声明完成，并{outcome.reason}",
+        outcome.evidence,
     )
 
 
-def assess_task(events: Sequence[SessionEvent]) -> TaskAssessment:
-    """判定一个会话当前的目标相位。"""
+def assess_task(events: Sequence[SessionEvent], *, workspace: Path | None = None) -> TaskAssessment:
+    """判定一个会话当前的目标相位。
+
+    `workspace` 用于在尚未持久化核验结论时读取实际环境核验权威验收条件；不传时
+    对"无权威条件/无持久化结论"的完成声明保守判为 unverified（不伪造 verified）。
+    """
     goal = fold_goal(events)
     if goal is None:
         return TaskAssessment(TaskStatus.NO_GOAL)
@@ -375,7 +330,7 @@ def assess_task(events: Sequence[SessionEvent]) -> TaskAssessment:
         )
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal)
+        check = verify_completion(events, goal, workspace=workspace)
         status = TaskStatus.COMPLETE if check.verified else TaskStatus.UNVERIFIED
         return TaskAssessment(
             status=status,
@@ -512,11 +467,14 @@ def build_round_instruction(
         "2. 继续做尚未完成的部分；每一步以实际证据为准，不要凭印象宣称完成。",
         '3. 只有确认目标真正达成后，才调用 update_goal(action="complete", '
         "revision=当前 revision) 结束目标；complete 只是完成声明，"
-        "系统会按实际产物与执行证据独立核验，未通过不会算完成。",
+        "系统会按用户设定的权威验收条件直接读取实际环境独立核验，"
+        "未通过或没有可信验收条件时不会算完成（只能等待人工确认）。",
         "4. 如果卡在无法自行解决的外部条件（缺少权限、需要用户决定、外部失败），"
         '调用 update_goal(action="block", reason="…", revision=当前 revision)，'
         "把原因说清楚。",
-        '5. 如果目标已不再适用，调用 update_goal(action="clear", revision=当前 revision)。',
+        "5. 不要用 update_goal(edit) 修改目标原文或验收条件，也不要尝试清除用户目标或"
+        "已完成/未核验的目标；如果目标确实不再适用或需要调整，用 block 说明原因，"
+        "由用户决定是否修改或清除。",
     ]
     if recovery:
         lines.append("")
@@ -566,7 +524,7 @@ def decide_after_round(
     *,
     round_start_seq: int,
     goal_id: str,
-    artifact_probe: ArtifactProbe | None = None,
+    workspace: Path | None = None,
 ) -> RoundFollowUp:
     """一轮跑完后：目标该继续、暂停、阻塞，还是算完成？"""
     start_index: int | None = None
@@ -601,7 +559,7 @@ def decide_after_round(
         return RoundFollowUp(RoundDisposition.CLEARED, reason="目标已被清除或替换")
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal, artifact_probe=artifact_probe)
+        check = verify_completion(events, goal, workspace=workspace)
         if check.verified:
             return RoundFollowUp(
                 RoundDisposition.COMPLETE,

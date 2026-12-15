@@ -24,11 +24,15 @@ from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolRe
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
     Goal,
+    GoalAcceptance,
     GoalAction,
     GoalError,
     GoalPhase,
     GoalVerification,
+    VerificationSource,
     VerificationState,
 )
 from universal_agent.agent.kernel.types.ids import new_session_id
@@ -46,6 +50,7 @@ def _goal(
     revision: int = 1,
     blocker: str | None = None,
     verification: GoalVerification | None = None,
+    acceptance: GoalAcceptance | None = None,
 ) -> Goal:
     return Goal(
         id="g1",
@@ -56,9 +61,14 @@ def _goal(
         max_rounds=max_rounds,
         blocker=blocker,
         verification=verification,
+        acceptance=acceptance,
         created_at=NOW,
         updated_at=NOW,
     )
+
+
+def _acceptance(*conditions: AcceptanceCondition) -> GoalAcceptance:
+    return GoalAcceptance(conditions=list(conditions), source="test", version=1)
 
 
 async def _new_log(tmp_path: Path) -> SessionLog:
@@ -113,16 +123,29 @@ async def test_paused_blocked_complete_are_not_drivable(tmp_path: Path) -> None:
         log = await _new_log(tmp_path / phase.value)
         # COMPLETE 需要已持久化的核验通过才能判为 COMPLETE（未核验的完成声明是 UNVERIFIED）
         verification = (
-            GoalVerification(state=VerificationState.VERIFIED, reason="已核验")
+            GoalVerification(
+                state=VerificationState.VERIFIED,
+                reason="已核验",
+                source=VerificationSource.PROGRAM,
+            )
             if phase is GoalPhase.COMPLETE
             else None
         )
-        log.goal_change(
-            _goal(phase=phase, blocker=blocker, verification=verification),
-            operation="create",
-            turn=0,
-            step=0,
-        )
+        if phase is GoalPhase.COMPLETE:
+            log.goal_change(_goal(), operation="create", turn=0, step=0)
+            log.goal_change(
+                _goal(phase=phase, blocker=blocker, verification=verification),
+                operation="complete",
+                turn=0,
+                step=0,
+            )
+        else:
+            log.goal_change(
+                _goal(phase=phase, blocker=blocker, verification=verification),
+                operation="create",
+                turn=0,
+                step=0,
+            )
         assessment = driver.assess_task(log.events)
         assert not assessment.drivable
         assert (
@@ -180,34 +203,29 @@ def test_begin_round_rejects_exhausted_or_non_active() -> None:
 
 async def test_completion_verified_only_in_completed_turn(tmp_path: Path) -> None:
     log = await _new_log(tmp_path)
-    goal = _goal()
+    acceptance = _acceptance(AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path="a.txt"))
+    goal = _goal(acceptance=acceptance)
     log.goal_change(goal, operation="create", turn=0, step=0)
     _seed_round(log, goal)
+    (tmp_path / "a.txt").write_text("content", encoding="utf-8")
     log.turn_start(1, task_id="g1", trigger="driver")
     log.step_start(1, 1)
     log.tool_call("c0", "read_file", {"path": "a.txt"}, turn=1, step=1)
     _tool_result(log, "c0", "content", code="OK")
     log.goal_change(
-        _goal(phase=GoalPhase.COMPLETE, revision=2, rounds_started=1),
+        _goal(phase=GoalPhase.COMPLETE, revision=2, rounds_started=1, acceptance=acceptance),
         operation="complete",
         turn=1,
         step=1,
     )
     log.step_end(1, 1, finish="tool_calls")
     log.turn_end(1, TurnEndReason.COMPLETED)
-    current = Goal.model_validate(
-        {
-            "id": "g1",
-            "objective": "整理三份材料",
-            "phase": "complete",
-            "revision": 2,
-            "rounds_started": 1,
-            "max_rounds": 3,
-        }
-    )
-    check = driver.verify_completion(log.events, current)
+    current = fold_goal(log.events)
+    assert current is not None
+    check = driver.verify_completion(log.events, current, workspace=tmp_path)
     assert check.verified
     assert "turn 1" in check.reason
+    assert "权威验收条件" in check.reason
 
 
 async def test_completion_in_failed_turn_is_not_verified(tmp_path: Path) -> None:
@@ -249,9 +267,13 @@ async def test_completion_in_other_task_turn_is_not_verified(tmp_path: Path) -> 
 
 async def test_round_completing_goal_is_accepted_with_notice(tmp_path: Path) -> None:
     log = await _new_log(tmp_path)
-    goal = _goal()
+    acceptance = _acceptance(
+        AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="result.txt", value="OK")
+    )
+    goal = _goal(acceptance=acceptance)
     log.goal_change(goal, operation="create", turn=0, step=0)
     seq = _seed_round(log, goal)
+    (tmp_path / "result.txt").write_text("OK", encoding="utf-8")
     log.turn_start(1, task_id="g1", trigger="driver")
     log.step_start(1, 1)
     log.tool_call("c0", "read_file", {"path": "a.txt"}, turn=1, step=1)
@@ -259,14 +281,16 @@ async def test_round_completing_goal_is_accepted_with_notice(tmp_path: Path) -> 
     log.tool_call("c1", "update_goal", {"action": "complete", "revision": 2}, turn=1, step=1)
     _tool_result(log, "c1", "ok")
     log.goal_change(
-        _goal(phase=GoalPhase.COMPLETE, revision=3, rounds_started=1),
+        _goal(phase=GoalPhase.COMPLETE, revision=3, rounds_started=1, acceptance=acceptance),
         operation="complete",
         turn=1,
         step=1,
     )
     log.step_end(1, 1, finish="tool_calls")
     log.turn_end(1, TurnEndReason.COMPLETED)
-    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    followup = driver.decide_after_round(
+        log.events, round_start_seq=seq, goal_id="g1", workspace=tmp_path
+    )
     assert followup.disposition is driver.RoundDisposition.COMPLETE
     assert followup.verification is not None and followup.verification.verified
     assert followup.notice is not None and "已完成" in followup.notice
@@ -545,14 +569,15 @@ async def _completed_turn_log(tmp_path: Path, *, finish: str = "tool_calls") -> 
 
 
 async def test_declared_complete_without_tool_evidence_is_unverified(tmp_path: Path) -> None:
-    """只调 update_goal complete（没有任何成功工具执行）不得判成已验证。"""
+    """只调 update_goal complete（没有权威验收条件）不得判成已验证。"""
     log = await _completed_turn_log(tmp_path)
     current = fold_goal(log.events)
     assert current is not None
-    check = driver.verify_completion(log.events, current)
+    check = driver.verify_completion(log.events, current, workspace=tmp_path)
     assert not check.verified
-    assert "缺少实际执行证据" in check.reason
-    assessment = driver.assess_task(log.events)
+    assert "没有可信、可自动判断的验收条件" in check.reason
+    assert "人工确认" in check.reason
+    assessment = driver.assess_task(log.events, workspace=tmp_path)
     assert assessment.status is driver.TaskStatus.UNVERIFIED
     assert not assessment.drivable
 
@@ -595,38 +620,53 @@ async def test_completion_rejected_when_turn_has_unclosed_tool(tmp_path: Path) -
     assert "未收尾" in check.reason
 
 
-async def test_completion_artifact_probe_checks_real_evidence(tmp_path: Path) -> None:
+async def test_completion_acceptance_checks_real_environment(tmp_path: Path) -> None:
+    """完成核验直接读取工作区实际文件与权威验收条件比对，不信任模型写入参数。"""
     log = await _new_log(tmp_path)
-    goal = _goal()
+    acceptance = _acceptance(
+        AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="out.txt", value="OK")
+    )
+    goal = _goal(acceptance=acceptance)
     log.goal_change(goal, operation="create", turn=0, step=0)
     _seed_round(log, goal)
     log.turn_start(1, task_id="g1", trigger="driver")
     log.step_start(1, 1)
     log.tool_call("c1", "write_file", {"path": "out.txt", "content": "OK"}, turn=1, step=1)
     _tool_result(log, "c1", "wrote", code="OK")
-    log.goal_change(_completed_goal(), operation="complete", turn=1, step=1)
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=3, rounds_started=1, acceptance=acceptance),
+        operation="complete",
+        turn=1,
+        step=1,
+    )
     log.step_end(1, 1, finish="tool_calls")
     log.turn_end(1, TurnEndReason.COMPLETED)
     current = fold_goal(log.events)
     assert current is not None
 
-    def missing(events: object) -> str | None:
-        return "目标文件 out.txt 不存在"
+    # 模型声称写入成功，但磁盘上没有文件：不得通过（不拿模型写入参数当结果）
+    missing = driver.verify_completion(log.events, current, workspace=tmp_path)
+    assert not missing.verified
+    assert "out.txt" in missing.reason
+    assert "acceptance:file_equals:out.txt" in missing.evidence
 
-    rejected = driver.verify_completion(log.events, current, artifact_probe=missing)
-    assert not rejected.verified
-    assert "产物核验未通过" in rejected.reason
+    # 实际文件内容与权威条件不一致：不得通过
+    (tmp_path / "out.txt").write_text("WRONG", encoding="utf-8")
+    mismatched = driver.verify_completion(log.events, current, workspace=tmp_path)
+    assert not mismatched.verified
+    assert "不一致" in mismatched.reason
 
-    def boom(events: object) -> str | None:
-        raise RuntimeError("probe failed")
+    # 缺少工作区路径：无法读实际环境，不得通过
+    no_workspace = driver.verify_completion(log.events, current)
+    assert not no_workspace.verified
+    assert "工作区" in no_workspace.reason
 
-    errored = driver.verify_completion(log.events, current, artifact_probe=boom)
-    assert not errored.verified
-    assert "产物核验异常" in errored.reason
-
-    passed = driver.verify_completion(log.events, current, artifact_probe=lambda _: None)
+    # 实际文件与权威条件完全匹配：通过，证据来自验收条件核验
+    (tmp_path / "out.txt").write_text("OK", encoding="utf-8")
+    passed = driver.verify_completion(log.events, current, workspace=tmp_path)
     assert passed.verified
-    assert "write_file" in passed.evidence
+    assert passed.evidence == ("acceptance:file_equals:out.txt",)
+    assert "权威验收条件核验" in passed.reason
 
 
 async def test_persisted_unverified_stays_unverified_across_reload(tmp_path: Path) -> None:

@@ -19,7 +19,13 @@ from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.goal import fold_goal
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
+from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+    Goal,
+    GoalAcceptance,
+    GoalPhase,
+)
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import PersistentTaskDriver, RuntimeTaskHost
 from universal_agent.platform.configuration.config import Settings
@@ -63,6 +69,7 @@ async def test_repeated_trimming_writes_only_valid_ranges(tmp_path: Path) -> Non
         tool_stream([(f"c{index}", "read_file", {"path": f"p{index}.txt"})])
         for index in range(1, 6)
     ]
+    script.append(tool_stream([("cw", "write_file", {"path": "done.txt", "content": "OK"})]))
     script.append(tool_stream([("cg", "update_goal", {"action": "complete", "revision": 2})]))
     script.append(text_stream("全部读完了"))
     runtime, _fake = await _runtime(tmp_path, script)
@@ -74,9 +81,22 @@ async def test_repeated_trimming_writes_only_valid_ranges(tmp_path: Path) -> Non
         log.goal_change(
             Goal(
                 id="g1",
-                objective="依次读取 p1.txt 到 p5.txt 五个文件，全部读完标记完成。",
+                objective=(
+                    "依次读取 p1.txt 到 p5.txt 五个文件，把 done.txt 写成 OK，全部完成后标记完成。"
+                ),
                 phase=GoalPhase.ACTIVE,
                 max_rounds=3,
+                acceptance=GoalAcceptance(
+                    conditions=[
+                        AcceptanceCondition(
+                            kind=AcceptanceKind.FILE_EQUALS,
+                            path="done.txt",
+                            value="OK",
+                        )
+                    ],
+                    source="test",
+                    version=1,
+                ),
             ),
             operation="create",
             turn=0,

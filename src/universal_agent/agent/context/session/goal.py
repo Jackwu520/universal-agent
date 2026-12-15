@@ -6,6 +6,10 @@ kernel 里只有形状（`Goal` / `GoalService` 协议），工具拿到的就�
 
 **目标不随对话一起被压缩。** 它是一条独立事件（`goal/change`），`Compactor` 只折叠
 消息事件，碰不到它。这是刻意的：摘要会丢细节，而"用户要什么"恰恰是最不能丢的细节。
+
+**权威入口与模型入口分开**：`author` 默认 `MODEL`（fail-closed），工具调用必须显式
+按模型身份落盘；用户/可信入口（API、CLI 清除）显式传 `USER`。权威验收条件的写入
+与修改只允许可信入口路径，历史版本随事件日志保留。
 """
 
 from __future__ import annotations
@@ -16,11 +20,16 @@ from universal_agent.agent.context.session.events import SessionEvent, SessionEv
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
     Goal,
     GoalAction,
+    GoalError,
+    GoalOrigin,
     GoalPhase,
     GoalVerification,
+    VerificationSource,
     VerificationState,
+    amend_goal,
     transition,
 )
 
@@ -61,6 +70,9 @@ class SessionGoalService:
         self._log = log
         self._clock = clock or SystemClock()
 
+    def _now(self) -> str:
+        return self._clock.now().isoformat(timespec="seconds")
+
     def get(self) -> Goal | None:
         return fold_goal(self._log.events)
 
@@ -72,6 +84,10 @@ class SessionGoalService:
         max_rounds: int | None = None,
         blocker: str | None = None,
         revision: int | None = None,
+        acceptance: Sequence[AcceptanceCondition] | None = None,
+        acceptance_source: str = "user",
+        acceptance_note: str | None = None,
+        author: GoalOrigin = GoalOrigin.MODEL,
         turn: int | None = None,
         step: int | None = None,
     ) -> Goal | None:
@@ -79,17 +95,24 @@ class SessionGoalService:
 
         `turn`/`step` 缺省时取日志里的当前值：工具调用总在某个 step 里，
         但"取不到"不该让目标改不了——归属信息是给人看的，不是状态机的一部分。
+
+        `author` 默认 `MODEL`：模型不能设定/修改权威验收条件、不能改目标原文、不能
+        清除用户目标或已完成（含未核验）的目标。可信入口显式传 `GoalOrigin.USER`。
         """
         current = self.get()
         goal = transition(
             current,
             action,
             new_id=f"g{self._log.next_seq}",
-            now=self._clock.now().isoformat(timespec="seconds"),
+            now=self._now(),
             objective=objective,
             max_rounds=max_rounds,
             blocker=blocker,
             revision=revision,
+            acceptance=acceptance,
+            acceptance_source=acceptance_source,
+            acceptance_note=acceptance_note,
+            author=author,
         )
         self._log.goal_change(
             goal if goal is not None else current,
@@ -99,12 +122,58 @@ class SessionGoalService:
         )
         return goal
 
+    def amend_definition(
+        self,
+        *,
+        goal_id: str,
+        revision: int,
+        objective: str | None = None,
+        max_rounds: int | None = None,
+        acceptance: Sequence[AcceptanceCondition] | None = None,
+        source: str = "user",
+        note: str | None = None,
+        turn: int | None = None,
+        step: int = 0,
+    ) -> Goal:
+        """用户/可信入口修改目标定义或验收条件（带 CAS，保留历史，作废旧核验）。
+
+        这不是模型工具可达的路径；失败抛 `GoalStaleError` / `GoalError`，日志不写。
+        """
+        current = self.get()
+        if current is None:
+            raise GoalError("当前没有目标，无法修改目标定义或验收条件。")
+        if current.id != goal_id:
+            raise GoalError(
+                f"目标 ID 不匹配（请求的是 {goal_id}，当前是 {current.id}）。",
+                details={"goal_id": current.id, "revision": current.revision},
+            )
+        updated = amend_goal(
+            current,
+            now=self._now(),
+            revision=revision,
+            objective=objective,
+            max_rounds=max_rounds,
+            acceptance=acceptance,
+            acceptance_source=source,
+            acceptance_note=note,
+        )
+        self._log.goal_change(
+            updated,
+            operation="amend",
+            turn=turn if turn is not None else self._log.last_turn(),
+            step=step,
+        )
+        return updated
+
     def record_verification(
         self,
         *,
         state: VerificationState,
         reason: str = "",
         evidence: Sequence[str] = (),
+        source: VerificationSource = VerificationSource.PROGRAM,
+        confirmed_goal_id: str | None = None,
+        confirmed_revision: int | None = None,
         turn: int | None = None,
         step: int = 0,
     ) -> Goal | None:
@@ -113,6 +182,9 @@ class SessionGoalService:
         只有刚声明完成（phase=complete）的目标才有核验可言；已经终态一致时幂等，
         不重复追加事件。写入的是 `goal/change` 全量快照，重启后 `fold_goal` 直接
         读回同一个核验状态——不需要另建账本。
+
+        `source` 区分程序自动核验与人工确认；`confirmed_goal_id` / `confirmed_revision`
+        记录人工确认审计锚点（被确认的目标 ID 与修订版本）。
         """
         current = self.get()
         if current is None or current.phase is not GoalPhase.COMPLETE:
@@ -125,9 +197,12 @@ class SessionGoalService:
             and existing.state is state
             and existing.reason == trimmed_reason
             and existing.evidence == evidence_list
+            and existing.source is source
+            and existing.confirmed_goal_id == confirmed_goal_id
+            and existing.confirmed_revision == confirmed_revision
         ):
             return current
-        now = self._clock.now().isoformat(timespec="seconds")
+        now = self._now()
         updated = current.model_copy(
             update={
                 "verification": GoalVerification(
@@ -135,6 +210,9 @@ class SessionGoalService:
                     reason=trimmed_reason,
                     checked_at=now,
                     evidence=evidence_list,
+                    source=source,
+                    confirmed_goal_id=confirmed_goal_id,
+                    confirmed_revision=confirmed_revision,
                 ),
                 "revision": current.revision + 1,
                 "updated_at": now,

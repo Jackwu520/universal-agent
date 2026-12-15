@@ -23,7 +23,14 @@ from universal_agent.agent.context.session.goal import fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase, VerificationState
+from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+    Goal,
+    GoalAcceptance,
+    GoalPhase,
+    VerificationState,
+)
 from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import (
@@ -49,8 +56,22 @@ def _settings(tmp_path: Path, *, permission: PermissionMode = PermissionMode.ALL
     )
 
 
-def _goal(*, max_rounds: int = 3, objective: str = "把报告写完") -> Goal:
-    return Goal(id="g1", objective=objective, phase=GoalPhase.ACTIVE, max_rounds=max_rounds)
+def _goal(
+    *,
+    max_rounds: int = 3,
+    objective: str = "把报告写完",
+    conditions: list[AcceptanceCondition] | None = None,
+) -> Goal:
+    acceptance = (
+        GoalAcceptance(conditions=conditions, source="test", version=1) if conditions else None
+    )
+    return Goal(
+        id="g1",
+        objective=objective,
+        phase=GoalPhase.ACTIVE,
+        max_rounds=max_rounds,
+        acceptance=acceptance,
+    )
 
 
 async def _runtime(
@@ -68,11 +89,18 @@ async def _runtime(
 
 
 async def _seed_goal(
-    runtime: Runtime, *, max_rounds: int = 3, objective: str = "把报告写完"
+    runtime: Runtime,
+    *,
+    max_rounds: int = 3,
+    objective: str = "把报告写完",
+    conditions: list[AcceptanceCondition] | None = None,
 ) -> tuple[str, SessionLog]:
     log = await runtime.new_session(title="driver")
     log.goal_change(
-        _goal(max_rounds=max_rounds, objective=objective), operation="create", turn=0, step=0
+        _goal(max_rounds=max_rounds, objective=objective, conditions=conditions),
+        operation="create",
+        turn=0,
+        step=0,
     )
     await log.flush(durable=True)
     return str(log.session_id), log
@@ -104,7 +132,12 @@ async def test_driver_completes_goal_and_notifies(tmp_path: Path) -> None:
         ],
     )
     try:
-        sid, _ = await _seed_goal(runtime)
+        sid, _ = await _seed_goal(
+            runtime,
+            conditions=[
+                AcceptanceCondition(kind=AcceptanceKind.FILE_CONTAINS, path="notes.txt", value="hi")
+            ],
+        )
         notices = _watch_notices(runtime)
         host = RuntimeTaskHost(runtime)
         driver = PersistentTaskDriver(runtime, host, poll_interval_s=0.05)
@@ -254,7 +287,10 @@ async def test_stop_keeps_goal_active_and_restart_resumes_next_round(tmp_path: P
     )
     sid = ""
     try:
-        sid, _ = await _seed_goal(runtime)
+        sid, _ = await _seed_goal(
+            runtime,
+            conditions=[AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path="resume.txt")],
+        )
         host = RuntimeTaskHost(runtime)
         driver = PersistentTaskDriver(runtime, host, poll_interval_s=0.05)
         assert await driver.sweep_once() == [sid]
@@ -317,7 +353,11 @@ async def test_progress_continues_into_next_round_then_completes(tmp_path: Path)
         ],
     )
     try:
-        sid, _ = await _seed_goal(runtime, max_rounds=3)
+        sid, _ = await _seed_goal(
+            runtime,
+            max_rounds=3,
+            conditions=[AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path="notes.txt")],
+        )
         host = RuntimeTaskHost(runtime)
         driver = PersistentTaskDriver(runtime, host, poll_interval_s=0.05)
 
@@ -418,7 +458,12 @@ async def test_approved_tool_runs_in_background_round(tmp_path: Path) -> None:
         permission=PermissionMode.ASK,
     )
     try:
-        sid, _ = await _seed_goal(runtime)
+        sid, _ = await _seed_goal(
+            runtime,
+            conditions=[
+                AcceptanceCondition(kind=AcceptanceKind.FILE_EQUALS, path="a.txt", value="approved")
+            ],
+        )
         host = RuntimeTaskHost(runtime, approver=approver)
         driver = PersistentTaskDriver(runtime, host, poll_interval_s=0.05)
 
