@@ -50,12 +50,17 @@
 - **注解关键字**：`title` `description` `default` `examples` `$comment` `format`
   `contentMediaType` `contentEncoding` 以及任意 `x-` 开头的扩展。它们**不参与判定**，
   也不改参数（`default` 不会被填进请求）。
-- **`nullable`**：这是 OpenAPI 的写法，不是 JSON Schema 的。这里翻译成
-  `type: [..., "null"]` 再校验，配置里写的意图因此不会落空。
+- **`nullable`**：这是 OpenAPI 的写法，不是 JSON Schema 的。Connector 配置默认翻译成
+  `type: [..., "null"]` 再校验，配置里写的意图因此不会落空；但 MCP 的 `inputSchema`
+  是标准 JSON Schema，那里 `nullable` 只该被当未知注解忽略，所以 MCP 调用
+  `compile_parameters_schema(..., nullable_compat=False)`，不混淆两套语义。
 
 方言白名单是 Draft 2020-12（默认）/ 2019-09 / draft-07。draft-04、draft-06 以及任何
 自定义 metaschema 一律拒绝——它们的 `exclusiveMinimum`、`id`、布尔 Schema 语义互不
 相同，混着用得到的"通过"没有意义。
+
+Connector 与 MCP 共用本模块（`checked_args_model` 是两者共用的 pydantic 适配层），
+不允许各自复制一套校验/引用解析实现。
 """
 
 from __future__ import annotations
@@ -65,6 +70,7 @@ from typing import Any, Final
 from urllib.parse import unquote
 
 from jsonschema import Draft7Validator, Draft201909Validator, Draft202012Validator, SchemaError
+from pydantic import ConfigDict, create_model, model_validator
 from referencing import Registry
 
 # 未声明 `$schema` 时的默认方言。选 2020-12 而不是 draft-07：`$defs`、`$anchor`、
@@ -191,8 +197,19 @@ class ParametersSchema:
             ) from exc
 
 
-def compile_parameters_schema(parameters: Mapping[str, Any], *, tool: str) -> ParametersSchema:
-    """把声明编译成可执行的契约。`tool` 只用于错误信息，不会出现在参数里。"""
+def compile_parameters_schema(
+    parameters: Mapping[str, Any],
+    *,
+    tool: str,
+    nullable_compat: bool = True,
+) -> ParametersSchema:
+    """把声明编译成可执行的契约。`tool` 只用于错误信息，不会出现在参数里。
+
+    `nullable_compat` 只服务于 OpenAPI 风格的 Connector 配置（`nullable: true`
+    翻译成 `type: [..., "null"]`）。MCP 的工具 Schema 是标准 JSON Schema，那里
+    `nullable` 是一个未定义的注解、**不该**被翻译成类型规则，所以 MCP 传 False，
+    让它保持 jsonschema 的默认语义（未知关键字忽略）。
+    """
     if not isinstance(parameters, Mapping):
         raise ParameterSchemaError(
             f"{tool}: parameters must be a JSON object, got {type(parameters).__name__}"
@@ -200,7 +217,7 @@ def compile_parameters_schema(parameters: Mapping[str, Any], *, tool: str) -> Pa
     dialect = _dialect_of(parameters, tool=tool)
     # 深拷贝一份再改：`ToolDefinition.parameters` 要用**原样**的 Schema 给模型看，
     # 归一化（`nullable` → `type: [..., "null"]`）只服务于校验。
-    document = _with_nullable(dict(parameters))
+    document = _with_nullable(dict(parameters)) if nullable_compat else dict(parameters)
     _require_local_references(document, tool=tool)
     factory = _DIALECTS[_dialect_key(dialect)]
     try:
@@ -215,6 +232,42 @@ def compile_parameters_schema(parameters: Mapping[str, Any], *, tool: str) -> Pa
     # `referencing` 是 jsonschema 的硬依赖（`jsonschema>=4.21` 要求 `referencing>=0.28.4`），
     # 所以这里直接用它的 `Registry` 而不是自己造解析器。
     return ParametersSchema(dialect, factory(document, registry=Registry()))
+
+
+def checked_args_model(
+    name: str,
+    parameters: Mapping[str, Any],
+    *,
+    tool: str,
+    nullable_compat: bool = True,
+) -> type[Any]:
+    """生成一个**什么都不声明**、但会先过 JSON Schema 的参数模型。
+
+    这是 Connector 与 MCP 共用的适配层：两者都已有外部提供的 Schema，不能再用
+    pydantic 字段去声明（那会顺手做类型转换，`"42"` 变成 `42`、`1.0` 变成 `1`）。
+    所以字段表留空、`extra="allow"` 逐字透传，校验交给 before-validator 里的
+    JSON Schema。失败抛 `InvalidArgumentsError`（`ValueError` 子类），pydantic 会
+    把它包成 `ValidationError`，`ToolExecutor` 据此返回 `TOOL_INVALID_ARGUMENTS`
+    并直接拒绝——handler 不会被触达，外部请求也不会发出。
+    """
+    compiled = compile_parameters_schema(parameters, tool=tool, nullable_compat=nullable_compat)
+
+    def _check(cls: Any, value: Any) -> Any:
+        compiled.validate(value)
+        return value
+
+    # `__validators__` 在 pydantic 的类型里写的是 `AnyCallable`，而
+    # `model_validator()` 返回的是 `PydanticDescriptorProxy`（运行时才算"可调用"）。
+    # 用 `Any` 装一次，比在这个位置挂一个 type: ignore 更不容易误导后来人。
+    guards: dict[str, Any] = {
+        "check_parameters": model_validator(mode="before")(_check),
+    }
+
+    return create_model(
+        name,
+        __config__=ConfigDict(extra="allow"),
+        __validators__=guards,
+    )
 
 
 # —————————————————————————— 方言 ——————————————————————————

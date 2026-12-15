@@ -50,6 +50,7 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,
+    DangerLevel,
     Decision,
     DecisionKind,
     Policy,
@@ -108,11 +109,14 @@ class ToolExecutor:
         self._on_ask = on_ask
         self._on_decided = on_decided
         self._spill = spill
-        # "本 turn 内已批准"的记忆。键是工具名而不是 (world, capability)：
-        # 工具名在注册表里已经唯一，这个阶段还没有世界维度的歧义。
+        # "本 turn 内已批准"的记忆。键是 (工具名, 危险等级) 而不是只有工具名：
+        # 工具名在注册表里已经唯一，但如果同一 turn 内同名工具被重新注册成更高的
+        # 危险等级（配置重载、插件替换），仅按名字复用会把"刚才那次低风险批准"
+        # 扩大成对更高风险动作的授权。带上危险等级后，声明不变时行为与 D-033 一致，
+        # 声明变严时必然重新询问。
         self._remember = remember_approvals
         self._turn = -1
-        self._approved: set[str] = set()
+        self._approved: set[tuple[str, DangerLevel]] = set()
 
     @property
     def registry(self) -> ToolRegistry:
@@ -178,7 +182,8 @@ class ToolExecutor:
             )
         if decision.kind is DecisionKind.ASK:
             reusable = self._remember and decision.remember and not definition.always_confirm
-            if reusable and definition.name in self._approved:
+            approval_key = (definition.name, definition.danger)
+            if reusable and approval_key in self._approved:
                 decision = Decision(
                     kind=DecisionKind.ALLOW,
                     reason=f"{definition.name} was approved earlier in this turn",
@@ -190,7 +195,7 @@ class ToolExecutor:
                 if approval is not None:
                     return self._finish(call, approval[0], approval[1], started)
                 if reusable:
-                    self._approved.add(definition.name)
+                    self._approved.add(approval_key)
 
         outcome = await self._execute(definition, args, ctx)
         outcome = self._validate_output(definition, outcome)

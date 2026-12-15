@@ -15,14 +15,13 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any, Literal
 
 import httpx
 from pydantic import (
-    ConfigDict,
     Field,
     ValidationInfo,
-    create_model,
     field_validator,
     model_validator,
 )
@@ -35,6 +34,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolOutcome,
 )
 from universal_agent.extensions.integrations.external_apis.parameter_schema import (
+    checked_args_model,
     compile_parameters_schema,
 )
 from universal_agent.security.policy.permission import DangerLevel
@@ -52,8 +52,21 @@ class HttpToolSpec(StrictModel):
     method: Method = "GET"
     # `{arg}` 占位符从参数里取值并做 URL 编码；剩下的参数按方法落到 query 或 body。
     path: str
+    # 未显式声明时按方法推导：GET 是只读（READ），其余方法一律按 EXEC（要审批）。
+    # 曾经的默认值是不分方法一律 READ——那会让一条漏写 `danger` 的 POST/DELETE
+    # 在 ASK 模式下被当成只读悄悄放行。显式写 `danger: read` 仍然被尊重（那是配置
+    # 作者的明确声明），但"漏写"不能再等于"免审"。
     danger: DangerLevel = DangerLevel.READ
     parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_danger_by_method(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "danger" not in data:
+            method = str(data.get("method", "GET"))
+            if method != "GET":
+                return {**data, "danger": DangerLevel.EXEC}
+        return data
 
     @field_validator("parameters")
     @classmethod
@@ -156,35 +169,8 @@ class HttpConnector:
 
 
 def _args_model(name: str, parameters: dict[str, Any], *, tool: str) -> type[Any]:
-    """生成一个**什么都不声明**、但会先过 JSON Schema 的参数模型。
-
-    "什么都不声明"是刻意的：`_call()` 依赖参数的原始类型（`{arg}` 占位符替换、
-    GET 的 query 编码、POST 的 JSON body），让 pydantic 去声明字段就等于让它在校验
-    阶段顺手做类型转换——`"42"` 变成 `42`、`1.0` 变成 `1`，发出去的请求已经和模型
-    说的不是一回事了。所以字段表留空、`extra="allow"` 逐字透传，校验交给
-    before-validator 里的 JSON Schema，两件事各归各。
-    """
-    compiled = compile_parameters_schema(parameters, tool=tool)
-
-    def _check(cls: Any, value: Any) -> Any:
-        # 抛的是 `InvalidArgumentsError`（`ValueError` 子类）：pydantic 会把它包成
-        # `ValidationError`，执行器据此返回 TOOL_INVALID_ARGUMENTS 并**拒绝执行**，
-        # 因此 handler 与 HTTP 请求都不会发生。
-        compiled.validate(value)
-        return value
-
-    # `__validators__` 在 pydantic 的类型里写的是 `AnyCallable`，而
-    # `model_validator()` 返回的是 `PydanticDescriptorProxy`（运行时才算"可调用"）。
-    # 用 `Any` 装一次，比在这个位置挂一个 type: ignore 更不容易误导后来人。
-    guards: dict[str, Any] = {
-        "check_parameters": model_validator(mode="before")(_check),
-    }
-
-    return create_model(
-        name,
-        __config__=ConfigDict(extra="allow"),
-        __validators__=guards,
-    )
+    """Connector 的参数模型：复用 `checked_args_model`，保留 OpenAPI 的 `nullable` 兼容。"""
+    return checked_args_model(name, parameters, tool=tool)
 
 
 def _quote(value: Any) -> str:
