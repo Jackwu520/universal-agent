@@ -30,6 +30,7 @@ from pydantic import Field, TypeAdapter, field_validator
 
 from universal_agent.agent.intelligence.contracts.types import JsonValue, Message, StrictModel
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.todo import TodoItem
 
 # —— 事件类型（闭集） ——
@@ -241,6 +242,10 @@ class ToolResultData(StrictModel):
     # `tool/call` 里那份逐字相同，重复记一遍只会让读日志的人怀疑哪份作数。
     # 有它，才能回答"沙箱到底把它改成了什么"——否则只知道模型说了什么。
     arguments: dict[str, JsonValue] | None = None
+    # 执行阶段（副作用是否可能已经发生）。旧日志没有该字段 → None，由消费方按错误码
+    # 保守回退。用来区分"被挡下没执行"与"执行后失败/可能部分执行"——只看错误码
+    # 分不出来（如同一段前置钩子抛 TOOL_FAILED 与工具内部抛 TOOL_FAILED 含义完全不同）。
+    execution: ToolExecution | None = None
 
 
 class ApprovalAskedData(StrictModel):
@@ -251,6 +256,8 @@ class ApprovalAskedData(StrictModel):
     danger: str
     reason: str
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    # 必须逐次确认（重放守卫 / always_confirm / 后台执行守卫），不能靠"全部允许"跳过。
+    must_confirm: bool = False
 
 
 class ApprovalDecidedData(StrictModel):

@@ -138,6 +138,11 @@ class Settings(StrictModel):
     task_driver_poll_s: float = 1.0
     # 同时最多跑几个会话的驱动轮次（同一会话永远只有一个执行者）。
     task_driver_max_concurrent: int = 1
+    # OS 级沙盒接入前，后台无人值守轮次即使处于 ALLOW 档位也不得自动执行宿主机命令
+    # 或破坏性操作（一律降级为逐次人工确认，无审批人则拒绝）。这是**显式的项目负责人
+    # 授权开关**，默认关闭；只有明确设置 `UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC=1`
+    # 才允许后台自动执行 EXEC/DESTRUCTIVE 工具。
+    task_driver_allow_unattended_exec: bool = False
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -371,6 +376,10 @@ class Settings(StrictModel):
             task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
             task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
             task_driver_max_concurrent=int(merged.get("UA_TASK_DRIVER_MAX_CONCURRENT") or 1),
+            task_driver_allow_unattended_exec=(
+                merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC", "0").lower()
+                in {"1", "true", "yes"}
+            ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),

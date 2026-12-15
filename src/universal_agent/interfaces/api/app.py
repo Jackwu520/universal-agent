@@ -537,6 +537,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         max_steps: int | None = None,
         bus: TypedEventBus | None = None,
         rebind: bool = True,
+        background: bool = False,
     ) -> tuple[SessionLog, Agent]:
         """取（必要时建）这个会话的常驻 Agent，连同它持有的 log。
 
@@ -576,6 +577,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                     permission=permission,
                     bus=bus,
                     max_steps=max_steps,
+                    background=background,
                 )
             return log, agent
         # 建常驻 Agent 必须串行：两个并发请求（尤其 `/inject` 不持 turn 锁）会各自
@@ -594,6 +596,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                         permission=permission,
                         bus=bus,
                         max_steps=max_steps,
+                        background=background,
                     )
                 return log, agent
             # 走到这里才叫"确认没有活动写入者"：本进程此刻既不持有这个会话的 Agent，
@@ -606,6 +609,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 permission=permission,
                 bus=bus,
                 max_steps=max_steps,
+                background=background,
             )
             state.residents[session_id] = (log, agent)
             # `protect=session_id`：刚建好的这一份不能被自己撑出来的容量挤掉。
@@ -657,7 +661,9 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         关键不是复用 Agent 对象，而是复用同一把每会话锁与同一份常驻 `(log, agent)`：
         驱动轮次和用户消息不能各拿一份 Chat 历史各写各的（重复 seq）。
         审批人沿用 `state.broker`（界面弹窗），权限沿用 `Settings.permission`
-        （不提升、不自动放行）。`runners` 登记后 `/cancel` 对后台轮次同样生效。
+        （不提升、不自动放行），并且以 `background=True` 走无人值守执行守卫：
+        OS 级沙盒接入前，后台轮次即使 ALLOW 也不自动执行宿主机命令/破坏性操作。
+        `runners` 登记后 `/cancel` 对后台轮次同样生效。
         """
 
         def __init__(self, app_state: AppState) -> None:
@@ -674,7 +680,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             async with lock:
                 bus = TypedEventBus()
                 log, agent = await _resident(
-                    rt, session_id, permission=None, max_steps=None, bus=bus
+                    rt, session_id, permission=None, max_steps=None, bus=bus, background=True
                 )
                 app_state.runners[session_id] = agent
                 try:

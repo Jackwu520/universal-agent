@@ -137,8 +137,10 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,
+    PermissionGrant,
     PermissionMode,
     Policy,
+    narrow_permission,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1089,6 +1091,8 @@ class Runtime:
         profile: str = "default",
         tools: ToolRegistry | None = None,
         max_steps: int | None = None,
+        background: bool = False,
+        permission_grant: PermissionGrant | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -1101,6 +1105,8 @@ class Runtime:
             allow_subagents=allow_subagents,
             max_steps=max_steps,
             config=config,
+            background=background,
+            permission_grant=permission_grant,
         )
         created = Agent(
             log=log,
@@ -1153,6 +1159,8 @@ class Runtime:
         allow_subagents: bool,
         max_steps: int | None,
         config: AgentConfig | None,
+        background: bool = False,
+        permission_grant: PermissionGrant | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1168,6 +1176,7 @@ class Runtime:
                 str(request.danger),
                 request.reason,
                 request.arguments,
+                must_confirm=request.must_confirm,
             )
 
         async def on_decided(request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
@@ -1193,7 +1202,14 @@ class Runtime:
                 self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
             )
 
-        mode = permission or self.settings.permission
+        # 统一权限收窄：`Settings.permission` 是系统授权上限，请求/宿主/子代理/
+        # 恢复换绑传进来的档位只能更严或相同，不能反向覆盖系统设置。
+        mode = narrow_permission(self.settings.permission, permission)
+        # 显式窄范围授权（`PermissionGrant`）是唯一可以比 Settings 更宽的路径，
+        # 且必须作用在收窄后的档位之上、只对白名单内的全部工具生效（READONLY/DENY
+        # 仍是不可突破的上限）。
+        if permission_grant is not None:
+            mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
         executor = ToolExecutor(
             registry,
             Policy(mode=mode),
@@ -1209,6 +1225,11 @@ class Runtime:
             bus=bus,
             # 重放守卫：同一会话里"结果未知的旧调用"不能被盲目重试（见 repair.uncertain_tool_calls）。
             replay_guard=_replay_guard_for(log),
+            # 后台无人值守执行守卫：OS 级沙盒接入前，后台轮次即使 ALLOW 也不自动执行
+            # 宿主机命令/破坏性操作（降级为逐次审批，无审批人则拒绝）。只有显式开启
+            # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
+            unattended_exec_guard=background
+            and not self.settings.task_driver_allow_unattended_exec,
         )
         services: dict[str, object] = {
             "execution": self.execution,
@@ -1278,6 +1299,7 @@ class Runtime:
         max_steps: int | None = None,
         profile: str = "default",
         allow_subagents: bool = True,
+        background: bool = False,
     ) -> None:
         """给常驻 Agent 换上**这一次请求**的参数。
 
@@ -1295,6 +1317,7 @@ class Runtime:
             allow_subagents=allow_subagents,
             max_steps=max_steps,
             config=None,
+            background=background,
         )
         # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
         # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
@@ -1313,10 +1336,11 @@ class Runtime:
         self,
         parent_log: SessionLog,
         approver: Approver | None,
-        permission: PermissionMode,
+        permission: PermissionMode | None,
         *,
         registry: ToolRegistry,
         profile: str,
+        permission_grant: PermissionGrant | None = None,
     ) -> SubagentSpawner:
         """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
 
@@ -1352,6 +1376,7 @@ class Runtime:
                 allow_subagents=False,
                 profile=profile,
                 tools=child_registry,
+                permission_grant=permission_grant,
             )
             agent.send(request.prompt)
             result = await _run_child(agent)
@@ -1383,11 +1408,13 @@ class Runtime:
 
         与 `task` 工具派出的子代理只有三处不同，每处都要能说出理由：
 
-        1. **approver 是 None、档位是 ALLOW。** 它唯一的工具是 `experience_write`，
-           写的是 `candidate`（用户确认前不生效）。后台发生在 turn 结束之后，那时
-           挂在这一次请求上的审批通道已经收尾——真去问就是挂到超时，等于没问。
-           放开审批的半径被工具集限制在一件事上，而这件事的效果还要用户点头。
-           `ask` 模式不走到这里（`ExperienceWatcher` 在那边就停住了）。
+        1. **approver 是 None；权限走显式 `PermissionGrant`。** 它唯一的工具是
+           `experience_write`，写的是 `candidate`（用户确认前不生效）。后台发生在
+           turn 结束之后，那时挂在这一次请求上的审批通道已经收尾——真去问就是挂到
+           超时，等于没问。因此这里不再硬编码 ALLOW，而是按系统设置上限
+           （`Settings.permission`）经 `PermissionGrant` 解析：只有在配置明确允许
+           （ALLOW/ASK 档位）且注册表**全部工具**都落在 `experience_write` 白名单内
+           时，才授予这一次窄范围写入；READONLY/DENY 仍是不可突破的上限。
         2. **注册表按任务现造**（`_experience_write_registry`）：出处校验的轮次来自
            Digest，而 Digest 只有到这一刻才知道。
         3. **capabilities 只留 `experience_write`**。这一条是安全边界：子会话没有
@@ -1397,12 +1424,18 @@ class Runtime:
 
         async def spawn(task: ExtractTask, cancel: CancelToken) -> object:
             registry = self._experience_write_registry(turn=task.turn, kind=task.kind)
+            grant = PermissionGrant(
+                mode=PermissionMode.ALLOW,
+                tools=frozenset({"experience_write"}),
+                reason="experience_extract 候选项写入（仅 experience_write 工具）",
+            )
             spawner = self._make_spawner(
                 parent_log,
                 None,
-                PermissionMode.ALLOW,
+                None,
                 registry=registry,
                 profile=profile,
+                permission_grant=grant,
             )
             # 记一份引用，`close()` 才等得到它。`current_task()` 就是 Watcher 起的
             # 那个任务——它 await 到这里，取消它等于取消整次提炼。

@@ -54,6 +54,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     UserMessage,
 )
 from universal_agent.agent.kernel.types.clock import Clock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.goal import Goal
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.agent.kernel.types.todo import TodoItem
@@ -229,6 +230,7 @@ class SessionLog:
         value: JsonValue = None,
         action: JsonValue = None,
         arguments: dict[str, JsonValue] | None = None,
+        execution: ToolExecution | None = None,
     ) -> SessionEvent:
         payload = ToolResultData(
             message=message,
@@ -237,6 +239,7 @@ class SessionLog:
             value=value,
             action=action,
             arguments=arguments,
+            execution=execution,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TOOL_RESULT, payload)
 
@@ -304,9 +307,16 @@ class SessionLog:
         danger: str,
         reason: str,
         arguments: dict[str, JsonValue],
+        *,
+        must_confirm: bool = False,
     ) -> SessionEvent:
         payload = ApprovalAskedData(
-            tool_call_id=tool_call_id, tool=tool, danger=danger, reason=reason, arguments=arguments
+            tool_call_id=tool_call_id,
+            tool=tool,
+            danger=danger,
+            reason=reason,
+            arguments=arguments,
+            must_confirm=must_confirm,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.APPROVAL_ASKED, payload)
 

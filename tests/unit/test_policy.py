@@ -15,9 +15,11 @@ from universal_agent.platform.infrastructure.execution.local import (
 from universal_agent.security.policy.permission import (
     DangerLevel,
     DecisionKind,
+    PermissionGrant,
     PermissionMode,
     Policy,
     Rule,
+    narrow_permission,
 )
 
 
@@ -107,3 +109,48 @@ async def test_glob_and_list(tmp_path: Path) -> None:
     execution = LocalExecution(Workspace(tmp_path))
     assert await execution.glob("**/*.py") == ["pkg/a.py"]
     assert "pkg/" in await execution.list_dir(".")
+
+
+def test_narrow_permission_only_tightens() -> None:
+    """请求档位只能收窄或相同，永远不能突破系统上限。"""
+    assert narrow_permission(PermissionMode.ALLOW, None) is PermissionMode.ALLOW
+    assert narrow_permission(PermissionMode.ASK, None) is PermissionMode.ASK
+    assert narrow_permission(PermissionMode.ASK, PermissionMode.READONLY) is PermissionMode.READONLY
+    assert narrow_permission(PermissionMode.ASK, PermissionMode.DENY) is PermissionMode.DENY
+    # 反向覆盖一律被忽略：
+    assert narrow_permission(PermissionMode.ASK, PermissionMode.ALLOW) is PermissionMode.ASK
+    assert narrow_permission(PermissionMode.READONLY, PermissionMode.ASK) is PermissionMode.READONLY
+    assert (
+        narrow_permission(PermissionMode.READONLY, PermissionMode.ALLOW) is PermissionMode.READONLY
+    )
+    assert narrow_permission(PermissionMode.DENY, PermissionMode.ALLOW) is PermissionMode.DENY
+    assert narrow_permission(PermissionMode.ALLOW, PermissionMode.ASK) is PermissionMode.ASK
+
+
+def test_permission_grant_is_tool_scoped_and_cannot_break_readonly_or_deny() -> None:
+    grant = PermissionGrant(
+        mode=PermissionMode.ALLOW,
+        tools=frozenset({"experience_write"}),
+        reason="test",
+    )
+    # ASK 下只对白名单内工具放开到 ALLOW。
+    assert (
+        grant.resolve(PermissionMode.ASK, available_tools=("experience_write",))
+        is PermissionMode.ALLOW
+    )
+    # 注册表一变宽（出现白名单外的工具）授权自动失效。
+    assert (
+        grant.resolve(PermissionMode.ASK, available_tools=("experience_write", "shell"))
+        is PermissionMode.ASK
+    )
+    # 空工具集不构成授权。
+    assert grant.resolve(PermissionMode.ASK, available_tools=()) is PermissionMode.ASK
+    # READONLY / DENY 是系统显式拒绝，授予不能突破。
+    assert (
+        grant.resolve(PermissionMode.READONLY, available_tools=("experience_write",))
+        is PermissionMode.READONLY
+    )
+    assert (
+        grant.resolve(PermissionMode.DENY, available_tools=("experience_write",))
+        is PermissionMode.DENY
+    )

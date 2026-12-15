@@ -1466,6 +1466,7 @@ class Agent:
                     else None
                 ),
                 arguments=run.arguments,
+                execution=run.execution,
             )
             self._persist_state_change(run, turn=turn, step=step)
             # 漂移检测吃的是"模型看到的东西"：工具名 + 参数 + 是否报错 + 报错正文。

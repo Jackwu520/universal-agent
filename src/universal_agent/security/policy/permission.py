@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from typing import Any, Protocol
@@ -46,6 +47,53 @@ class DecisionKind(StrEnum):
     ALLOW = "allow"
     ASK = "ask"
     DENY = "deny"
+
+
+# 宽严次序：数值越大越严格。调用方只允许把档位往更严的方向改，不能突破系统上限。
+_PERMISSION_RANK: dict[PermissionMode, int] = {
+    PermissionMode.ALLOW: 0,
+    PermissionMode.ASK: 1,
+    PermissionMode.READONLY: 2,
+    PermissionMode.DENY: 3,
+}
+
+
+def narrow_permission(base: PermissionMode, requested: PermissionMode | None) -> PermissionMode:
+    """统一权限收窄规则：`base` 是系统授权上限，`requested` 只能更严或相同。
+
+    前台请求、后台宿主、恢复/重绑、子代理都走这一条，不能通过传一个更宽的档位
+    把系统设置覆盖掉（`permission or settings.permission` 那种写法就是覆盖）。
+    需要用户主动扩大授权时走显式的 `PermissionGrant` / 配置路径，不复用这里的普通覆盖。
+    """
+    if requested is None:
+        return base
+    return requested if _PERMISSION_RANK[requested] > _PERMISSION_RANK[base] else base
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionGrant:
+    """显式、限定工具范围的授权提升（独立于普通权限覆盖）。
+
+    仅用于"用户在配置里明确开启、且作用范围被工具集严格限定"的后台动作（目前只有
+    `UA_EXPERIENCE_EXTRACT=allow` 的候选写入）。约束：
+
+    - 不能突破 READONLY / DENY：系统显式拒绝仍然是上限；
+    - 只在注册表里的全部工具都落在 `tools` 白名单内时生效——注册表一变宽，授权自动失效；
+    - 与普通 `permission=` 覆盖分开建模，调用方无法借普通覆盖悄悄提权。
+    """
+
+    mode: PermissionMode
+    tools: frozenset[str]
+    reason: str
+
+    def resolve(self, base: PermissionMode, *, available_tools: Sequence[str]) -> PermissionMode:
+        if base not in (PermissionMode.ALLOW, PermissionMode.ASK):
+            return base
+        if not available_tools or not set(available_tools) <= self.tools:
+            return base
+        if _PERMISSION_RANK[self.mode] < _PERMISSION_RANK[base]:
+            return self.mode
+        return base
 
 
 class Decision(StrictModel):
@@ -92,6 +140,9 @@ class ApprovalRequest(StrictModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     danger: DangerLevel
     reason: str
+    # 强制确认：重放守卫 / `always_confirm` / 后台执行守卫触发的审批必须逐次确认，
+    # 不能被审批器里的"本会话/本轮全部允许"自动批准，也不能被审批记忆复用。
+    must_confirm: bool = False
 
 
 class ApprovalOutcome(StrictModel):

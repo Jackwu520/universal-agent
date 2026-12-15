@@ -34,22 +34,10 @@ from universal_agent.agent.context.session.events import (
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
+from universal_agent.agent.kernel.types.execution import ToolExecution
 
 TOOL_NOT_STARTED = "TOOL_NOT_STARTED"
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"
-
-# 这些错误码说明"这次调用在真正 dispatch 给工具之前就被挡下了"（无此工具、参数非法、
-# 策略/审批/钩子拒绝、崩溃修复标记未开始），它不能证明旧的那次未知调用已经结束。
-# 若拿它解除未知签名，一次被拒绝的重试就会把守卫清掉，下一次同参数的调用会被直接
-# 放行——那正是"不确定副作用禁止盲目重复"要防的事。
-_UNEXECUTED_RESULT_CODES: frozenset[str] = frozenset(
-    {
-        TOOL_NOT_STARTED,
-        str(ErrorCode.TOOL_NOT_FOUND),
-        str(ErrorCode.TOOL_INVALID_ARGUMENTS),
-        str(ErrorCode.TOOL_DENIED),
-    }
-)
 
 
 def call_signature(name: str, arguments: Mapping[str, Any]) -> str:
@@ -72,16 +60,33 @@ def call_signature(name: str, arguments: Mapping[str, Any]) -> str:
     return f"{name}:{payload}"
 
 
+def _execution_of(raw: Any) -> ToolExecution | None:
+    """从事件载荷读执行状态；旧日志没有该字段时返回 None（走保守回退）。"""
+    if raw is None:
+        return None
+    try:
+        return ToolExecution(raw)
+    except ValueError:
+        return None
+
+
 def uncertain_tool_calls(events: Sequence[SessionEvent]) -> dict[str, str]:
     """仍然"结果未知"的调用签名 → 工具名。
 
-    只认修复事件写下的 `TOOL_OUTCOME_UNKNOWN`：那是"进程在工具 dispatch 之后、
-    结果落盘之前死掉"的唯一可靠标记。`TOOL_NOT_STARTED` 没有副作用，不算。
+    不确定性有两个来源：崩溃修复补写的 `TOOL_OUTCOME_UNKNOWN`（进程在工具 dispatch
+    之后、结果落盘之前死掉），以及任何 `execution=unknown` 的结果。
 
-    解除条件：之后**同一个签名**获得了一条明确结果（成功或真正执行后的失败）。
-    于是"未知 → 用户批准后重试成功"会把签名移出集合，而"未知之后模型换了个参数"
-    不受影响；被审批/参数校验挡下的重试（`_UNEXECUTED_RESULT_CODES`）不算结果，
-    守卫保持。全部从事件流推导，不额外落盘——重启后结论不变。
+    解除条件：之后**同一个签名**获得了一条**明确已执行**的结果（`execution=executed`，
+    或旧日志里无错误码的成功结果）。以下都不能解除守卫：
+
+    - 未执行（`not_executed`：参数非法、策略/审批拒绝、pre-execute 拒绝等）——
+      它只证明这一次没跑，不证明旧的那次副作用已经结束；
+    - 部分执行（`partial`：工具抛异常 / 超时）与结果未知（`unknown`）——副作用范围
+      无法确定，保守保持守卫；
+    - 旧日志里的错误码结果（含 `TOOL_FAILED` / `TOOL_TIMEOUT`）——没有执行状态时
+      无法区分"执行前失败"和"执行后失败"，一律保守处理。
+
+    全部从事件流推导，不额外落盘——重启后结论不变。
     """
     calls: dict[str, tuple[str, str]] = {}
     uncertain: dict[str, str] = {}
@@ -103,9 +108,16 @@ def uncertain_tool_calls(events: Sequence[SessionEvent]) -> dict[str, str]:
             continue
         name, sig = info
         code = event.data.get("code")
-        if code == TOOL_OUTCOME_UNKNOWN:
+        execution = _execution_of(event.data.get("execution"))
+        if code == TOOL_OUTCOME_UNKNOWN or execution is ToolExecution.UNKNOWN:
             uncertain[sig] = name
-        elif code not in _UNEXECUTED_RESULT_CODES:
+        elif execution is ToolExecution.EXECUTED:
+            uncertain.pop(sig, None)
+        elif execution is not None:
+            # NOT_EXECUTED / PARTIAL：不能证明旧的副作用已结束，保守保持守卫。
+            continue
+        elif code in (None, "", "OK"):
+            # 旧日志（无 execution 字段）：只有明确成功才算明确结果。
             uncertain.pop(sig, None)
     return uncertain
 
@@ -150,11 +162,12 @@ def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
         if call_id in resolved:
             continue
         code = TOOL_OUTCOME_UNKNOWN if call_id in started else TOOL_NOT_STARTED
+        execution = ToolExecution.UNKNOWN if call_id in started else ToolExecution.NOT_EXECUTED
         text = _synthetic_result_text(code)
         message = ToolResultMessage(
             tool_call_id=call_id, content=[TextBlock(text=text)], is_error=True
         )
-        payload = ToolResultData(message=message, code=code).model_dump(
+        payload = ToolResultData(message=message, code=code, execution=execution).model_dump(
             mode="json", exclude_none=True
         )
         actions.append(

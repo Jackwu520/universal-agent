@@ -105,21 +105,31 @@ class ConsoleRenderer:
 
 
 class ConsoleApprover:
-    """终端确认。默认拒绝：回车即拒绝，必须显式输入 y。"""
+    """终端确认。默认拒绝：回车即拒绝，必须显式输入 y。
+
+    `always` 只对普通审批生效（用户输入 `a` 后本会话内自动放行）；`must_confirm`
+    的请求（重放守卫 / always_confirm / 后台执行守卫）必须逐次确认，既不能被
+    `always` 自动批准，输入 `a` 也不能把它计入"全部允许"。
+    """
 
     def __init__(self) -> None:
         self.always = False
 
     async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        if self.always:
+        if self.always and not request.must_confirm:
             return ApprovalOutcome(approved=True, note="auto-approved in this session")
         print("\n\033[33m⚠ 需要确认\033[0m")
         print(f"  工具：{request.tool}（{request.danger}）")
         print(f"  原因：{request.reason}")
         print(f"  参数：{json.dumps(request.arguments, ensure_ascii=False)[:500]}")
-        answer = (
-            (await asyncio.to_thread(input, "  允许执行？[y/N/a=本次全部允许] ")).strip().lower()
-        )
+        if request.must_confirm:
+            print("  注意：此操作必须逐次确认，不能用 a/全部允许跳过。")
+            prompt = "  允许执行？（必须逐次确认）[y/N] "
+        else:
+            prompt = "  允许执行？[y/N/a=本次会话内全部允许] "
+        answer = (await asyncio.to_thread(input, prompt)).strip().lower()
+        if request.must_confirm:
+            return ApprovalOutcome(approved=answer in {"y", "yes"}, note=answer or "denied")
         if answer in {"a", "all"}:
             self.always = True
             return ApprovalOutcome(approved=True, note="approved for the rest of the session")

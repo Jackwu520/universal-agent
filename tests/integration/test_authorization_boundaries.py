@@ -34,7 +34,12 @@ from universal_agent.security.policy.permission import PermissionMode
 SELECTION = ModelSelection(provider="fake", model="m")
 
 
-def _settings(tmp_path: Path, *, permission: PermissionMode = PermissionMode.ASK) -> Settings:
+def _settings(
+    tmp_path: Path,
+    *,
+    permission: PermissionMode = PermissionMode.ASK,
+    allow_unattended: bool = False,
+) -> Settings:
     data = tmp_path / ".ua"
     return Settings(
         workspace=tmp_path,
@@ -43,16 +48,24 @@ def _settings(tmp_path: Path, *, permission: PermissionMode = PermissionMode.ASK
         skills_dir=data / "skills",
         memory_file=data / "memory.jsonl",
         permission=permission,
+        task_driver_allow_unattended_exec=allow_unattended,
     )
 
 
 async def _runtime(
-    tmp_path: Path, script: list[object], *, permission: PermissionMode = PermissionMode.ASK
+    tmp_path: Path,
+    script: list[object],
+    *,
+    permission: PermissionMode = PermissionMode.ASK,
+    allow_unattended: bool = False,
 ) -> tuple[Runtime, FakeLlm]:
     fake = FakeLlm(script)
     registry = LlmRegistry()
     registry.register(fake, name="fake", make_default=SELECTION)
-    runtime = await Runtime.create(_settings(tmp_path, permission=permission), llm=registry)
+    runtime = await Runtime.create(
+        _settings(tmp_path, permission=permission, allow_unattended=allow_unattended),
+        llm=registry,
+    )
     return runtime, fake
 
 
@@ -109,8 +122,14 @@ async def _drive(
     approver=None,
     permission: PermissionMode | None = None,
     settings_permission: PermissionMode = PermissionMode.ASK,
+    allow_unattended: bool = False,
 ):
-    runtime, fake = await _runtime(tmp_path, script, permission=settings_permission)
+    runtime, fake = await _runtime(
+        tmp_path,
+        script,
+        permission=settings_permission,
+        allow_unattended=allow_unattended,
+    )
     try:
         host = RuntimeTaskHost(runtime, approver=approver, permission=permission)
         driver = PersistentTaskDriver(runtime, host, poll_interval_s=0.05)
@@ -214,3 +233,164 @@ async def test_no_approver_fails_closed_for_shell_commands(tmp_path: Path) -> No
     codes = _result_codes(events)
     assert codes.get("call_sh") == str(ErrorCode.TOOL_DENIED)
     assert not (tmp_path / "shell_ran.txt").exists(), "未经批准的 shell 不得执行"
+
+
+# —— TASK-FIX-02：统一权限收窄 ——
+
+
+async def test_foreground_request_cannot_loosen_settings_permission(tmp_path: Path) -> None:
+    """settings=ASK 时请求里传 permission=ALLOW 不能把档位放宽。"""
+    runtime, _ = await _runtime(
+        tmp_path,
+        [
+            tool_stream([("c1", "write_file", {"path": "loose.txt", "content": "x"})]),
+            text_stream("没权限写"),
+        ],
+        permission=PermissionMode.ASK,
+    )
+    try:
+        log = await runtime.new_session(title="loosen")
+        agent = runtime.agent(log, permission=PermissionMode.ALLOW)
+        agent.send("写文件")
+        await agent.run_turn()
+        events = log.events
+        started = next(e for e in events if e.type is SessionEventType.TURN_START)
+        assert started.data.get("permission") == str(PermissionMode.ASK)
+        assert _result_codes(events).get("c1") == str(ErrorCode.TOOL_DENIED)
+        assert not (tmp_path / "loose.txt").exists()
+    finally:
+        await runtime.close()
+
+
+async def test_background_host_cannot_loosen_settings_permission(tmp_path: Path) -> None:
+    """settings=ASK、宿主传 permission=ALLOW 且无审批器：宿主只能收窄，写操作仍被拒绝。"""
+    sid = await _seed_goal_with_old_approval(tmp_path)
+    _, report, events = await _drive(
+        tmp_path,
+        sid,
+        [
+            tool_stream([("call_w", "write_file", {"path": "loose-bg.txt", "content": "x"})]),
+            text_stream("被拒"),
+            text_stream("那算了"),
+        ],
+        permission=PermissionMode.ALLOW,
+        settings_permission=PermissionMode.ASK,
+    )
+    assert report.disposition is RoundDisposition.BLOCK
+    assert _result_codes(events).get("call_w") == str(ErrorCode.TOOL_DENIED)
+    assert not (tmp_path / "loose-bg.txt").exists()
+
+
+# —— P2-06：无沙盒条件下的后台执行安全 ——
+
+
+async def _seed_shell_goal(tmp_path: Path) -> str:
+    """建会话并立一个 active 目标（供后台驱动续跑）。"""
+    runtime, _ = await _runtime(tmp_path, [], permission=PermissionMode.ALLOW)
+    try:
+        log = await runtime.new_session(title="bg-exec")
+        log.goal_change(
+            Goal(id="g1", objective="跑个命令", phase=GoalPhase.ACTIVE, max_rounds=3),
+            operation="create",
+            turn=0,
+            step=0,
+        )
+        await log.flush(durable=True)
+        return str(log.session_id)
+    finally:
+        await runtime.close()
+
+
+async def test_settings_allow_background_shell_still_requires_approval(tmp_path: Path) -> None:
+    """settings=ALLOW + 后台驱动 + 无审批器：不得自动执行宿主命令（P2-06）。"""
+    sid = await _seed_shell_goal(tmp_path)
+    _, report, events = await _drive(
+        tmp_path,
+        sid,
+        [
+            tool_stream(
+                [("call_sh", "shell", {"command": "echo hi > bg_shell.txt", "timeout_s": 30})]
+            ),
+            text_stream("没有审批"),
+            text_stream("那算了"),
+        ],
+        settings_permission=PermissionMode.ALLOW,
+    )
+    assert report.disposition is RoundDisposition.BLOCK
+    assert _result_codes(events).get("call_sh") == str(ErrorCode.TOOL_DENIED)
+    assert not (tmp_path / "bg_shell.txt").exists(), "后台无人值守不得自动执行宿主机命令"
+    asked = [e for e in events if e.type is SessionEventType.APPROVAL_ASKED]
+    assert asked == [], "没有审批器时应直接 fail-closed，而不是停在等待审批"
+
+
+async def test_settings_allow_background_shell_runs_when_explicitly_authorized(
+    tmp_path: Path,
+) -> None:
+    """项目负责人显式开启 UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC 后，后台 shell 才可执行。"""
+    sid = await _seed_shell_goal(tmp_path)
+    _, report, events = await _drive(
+        tmp_path,
+        sid,
+        [
+            tool_stream(
+                [("call_sh", "shell", {"command": "echo hi > allowed_bg.txt", "timeout_s": 30})]
+            ),
+            text_stream("跑完了"),
+            text_stream("先到这里"),
+        ],
+        settings_permission=PermissionMode.ALLOW,
+        allow_unattended=True,
+    )
+    assert report.disposition is not RoundDisposition.BLOCK
+    assert (tmp_path / "allowed_bg.txt").exists()
+    assert _result_codes(events).get("call_sh") != str(ErrorCode.TOOL_DENIED)
+
+
+async def test_background_guard_asks_with_must_confirm_when_approver_present(
+    tmp_path: Path,
+) -> None:
+    """有审批器时后台 ALLOW 的 shell 降级为逐次确认，并带 must_confirm 标记。"""
+    sid = await _seed_shell_goal(tmp_path)
+    approver = ScriptedApprover(approved=True)
+    _, report, events = await _drive(
+        tmp_path,
+        sid,
+        [
+            tool_stream(
+                [("call_sh", "shell", {"command": "echo hi > confirmed_bg.txt", "timeout_s": 30})]
+            ),
+            text_stream("确认后跑了"),
+            text_stream("先到这里"),
+        ],
+        approver=approver,
+        settings_permission=PermissionMode.ALLOW,
+    )
+    assert report.disposition is not RoundDisposition.BLOCK
+    assert len(approver.requests) == 1
+    assert approver.requests[0].tool == "shell"
+    assert approver.requests[0].must_confirm is True
+    assert (tmp_path / "confirmed_bg.txt").exists()
+    asked = [e for e in events if e.type is SessionEventType.APPROVAL_ASKED]
+    assert len(asked) == 1
+    assert asked[0].data.get("must_confirm") is True
+
+
+async def test_foreground_allow_still_runs_shell_without_approval(tmp_path: Path) -> None:
+    """守卫只针对后台无人值守轮次：用户前台明确 ALLOW 时 shell 仍按 ALLOW 执行。"""
+    runtime, _ = await _runtime(
+        tmp_path,
+        [
+            tool_stream([("c1", "shell", {"command": "echo hi > fg_shell.txt", "timeout_s": 30})]),
+            text_stream("跑完了"),
+        ],
+        permission=PermissionMode.ALLOW,
+    )
+    try:
+        log = await runtime.new_session(title="fg-exec")
+        agent = runtime.agent(log)
+        agent.send("跑命令")
+        await agent.run_turn()
+        assert (tmp_path / "fg_shell.txt").exists()
+        assert _result_codes(log.events).get("c1") != str(ErrorCode.TOOL_DENIED)
+    finally:
+        await runtime.close()

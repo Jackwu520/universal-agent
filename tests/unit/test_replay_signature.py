@@ -4,7 +4,8 @@
 
 1. 签名只由工具名 + 规范化参数决定（与 call_id、键顺序无关）；
 2. "结果未知"只能来自修复事件写下的 `TOOL_OUTCOME_UNKNOWN`（有 `tool/start` 才算）；
-3. 只有真正执行后的结果才能解除未知；被挡下的重试（审批拒绝/参数非法/未开始）不能。
+3. 只有**明确已执行**（`execution=executed`）的结果才能解除未知；未执行、部分执行、
+   执行结果未知以及无法区分的旧日志失败结果都不能自动解除守卫。
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.ids import new_session_id
 
 
@@ -34,13 +36,19 @@ async def _new_log(tmp_path: Path) -> SessionLog:
     return await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
 
 
-def _result(log: SessionLog, call_id: str, *, code: str | None = None) -> None:
+def _result(
+    log: SessionLog,
+    call_id: str,
+    *,
+    code: str | None = None,
+    execution: ToolExecution | None = None,
+) -> None:
     message = ToolResultMessage(
         tool_call_id=call_id,
         content=[TextBlock(text="done")],
         is_error=code is not None,
     )
-    log.tool_result(message, code=code)
+    log.tool_result(message, code=code, execution=execution)
 
 
 def test_signature_is_order_insensitive_and_tool_scoped() -> None:
@@ -62,14 +70,17 @@ async def test_raw_half_open_call_becomes_uncertain_only_after_repair(tmp_path: 
     await repair(log)
     sig = call_signature("write_file", {"path": "a.txt", "content": "x"})
     assert uncertain_tool_calls(log.events) == {sig: "write_file"}
+    results = [e.data for e in log.events if e.type is SessionEventType.TOOL_RESULT]
+    assert results[-1].get("execution") == str(ToolExecution.UNKNOWN)
 
 
 async def test_not_started_call_is_never_uncertain(tmp_path: Path) -> None:
     log = await _new_log(tmp_path)
     log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
     await repair(log)
-    codes = [e.data.get("code") for e in log.events if e.type is SessionEventType.TOOL_RESULT]
-    assert TOOL_NOT_STARTED in codes
+    results = [e.data for e in log.events if e.type is SessionEventType.TOOL_RESULT]
+    assert [r.get("code") for r in results] == [TOOL_NOT_STARTED]
+    assert [r.get("execution") for r in results] == [str(ToolExecution.NOT_EXECUTED)]
     assert uncertain_tool_calls(log.events) == {}
 
 
@@ -109,8 +120,8 @@ async def test_denied_and_invalid_retries_do_not_clear_unknown(tmp_path: Path) -
         assert uncertain_tool_calls(log.events).get(sig) == "write_file", code
 
 
-async def test_failed_execution_result_clears_unknown(tmp_path: Path) -> None:
-    """真正执行后失败（TOOL_FAILED 等）算明确结果：工具确实跑了，结果已知。"""
+async def test_executed_failure_result_clears_unknown(tmp_path: Path) -> None:
+    """明确已执行的失败结果（工具正常返回了业务失败）算明确结果，解除未知。"""
     log = await _new_log(tmp_path)
     args = {"path": "a.txt", "content": "x"}
     log.tool_call("c1", "write_file", args, turn=1, step=1)
@@ -120,8 +131,31 @@ async def test_failed_execution_result_clears_unknown(tmp_path: Path) -> None:
 
     log.tool_call("c2", "write_file", args, turn=2, step=1)
     log.tool_start("c2", turn=2, step=1)
-    _result(log, "c2", code=str(ErrorCode.TOOL_FAILED))
+    _result(log, "c2", code=str(ErrorCode.TOOL_FAILED), execution=ToolExecution.EXECUTED)
     assert sig not in uncertain_tool_calls(log.events)
+
+
+async def test_uncertain_execution_results_never_clear_unknown(tmp_path: Path) -> None:
+    """未执行 / 部分执行 / 结果未知 / 旧日志无执行状态的失败，都不能自动解除守卫。"""
+    args = {"path": "a.txt", "content": "x"}
+    sig = call_signature("write_file", args)
+    cases: tuple[tuple[str, str | None, ToolExecution | None], ...] = (
+        ("partial", str(ErrorCode.TOOL_TIMEOUT), ToolExecution.PARTIAL),
+        ("failed-partial", str(ErrorCode.TOOL_FAILED), ToolExecution.PARTIAL),
+        ("not-executed", str(ErrorCode.TOOL_DENIED), ToolExecution.NOT_EXECUTED),
+        ("unknown", TOOL_OUTCOME_UNKNOWN, ToolExecution.UNKNOWN),
+        ("legacy-failed", str(ErrorCode.TOOL_FAILED), None),
+        ("legacy-timeout", str(ErrorCode.TOOL_TIMEOUT), None),
+    )
+    for label, code, execution in cases:
+        log = await _new_log(tmp_path / label)
+        log.tool_call("c1", "write_file", args, turn=1, step=1)
+        log.tool_start("c1", turn=1, step=1)
+        await repair(log)
+        log.tool_call("c2", "write_file", args, turn=2, step=1)
+        log.tool_start("c2", turn=2, step=1)
+        _result(log, "c2", code=code, execution=execution)
+        assert sig in uncertain_tool_calls(log.events), label
 
 
 async def test_different_arguments_do_not_clear_unknown(tmp_path: Path) -> None:

@@ -19,11 +19,16 @@
 3. turn 正常执行并收尾（`turn/end` durable）；
 4. 按纯逻辑判定落 `block` / `pause` 或结束；结果通过 Runtime 通知总线路由给用户。
 
-安全边界（与权限/审批同一条线，不另开旁路）：驱动轮次**不提升权限**——沿用
-`Settings.permission`；遇到 ASK 且没有审批器时由 ToolExecutor fail-closed；审批人
-沿用服务进程里的 `ApprovalBroker`（等待/超时/拒绝都在日志里留痕，并由本轮判定
-落成明确阻塞原因）。服务重启后没有可复用的历史批准：授权记忆按 turn 清空且只在
-内存里。
+安全边界（与权限/审批同一条线，不另开旁路）：驱动轮次**不提升权限**——宿主传入的
+档位只能比 `Settings.permission` 更严（统一走 `narrow_permission`）；遇到 ASK 且
+没有审批器时由 ToolExecutor fail-closed；审批人沿用服务进程里的 `ApprovalBroker`
+（等待/超时/拒绝都在日志里留痕，并由本轮判定落成明确阻塞原因）。服务重启后没有
+可复用的历史批准：授权记忆按 turn 清空且只在内存里。
+
+OS 级沙盒接入之前，后台轮次一律带**无人值守执行守卫**（`background=True`）：
+即使 `Settings.permission=allow`，EXEC/DESTRUCTIVE 工具也不会自动执行——降级为
+逐次人工确认（`must_confirm`），无审批人即拒绝。只有项目负责人显式开启
+`UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC=1` 才放开这一限制。
 """
 
 from __future__ import annotations
@@ -414,6 +419,7 @@ class RuntimeTaskHost:
                 approver=self._approver,
                 permission=self._permission,
                 bus=bus,
+                background=True,
             )
             self._active[session_id] = agent
             try:
