@@ -227,8 +227,10 @@ class ExperienceDigest:
         if self.corrections:
             lines.append("")
             lines.append("用户说过的话（辅助证据，未经确认，不能当作事实）：")
-            for item in self.corrections:
-                lines.extend(_fence(f"[seq {item.seq}] 用户原话", item.text, indent="  "))
+            for correction in self.corrections:
+                lines.extend(
+                    _fence(f"[seq {correction.seq}] 用户原话", correction.text, indent="  ")
+                )
 
         if self.foreign:
             lines.append("")
@@ -355,11 +357,15 @@ def _tool_evidence(
     if not isinstance(name, str):
         return None, 0
     raw_arguments = event.data.get("arguments")
-    arguments = (
-        attempt.arguments
-        if attempt is not None
-        else (dict(raw_arguments) if isinstance(raw_arguments, dict) else {})
-    )
+    arguments: dict[str, object]
+    if attempt is not None:
+        arguments = attempt.arguments
+    else:
+        # 事件 `data` 的值是 `JsonValue` 联合类型，摆放时需要显式收成 `dict[str, object]`。
+        arguments = {}
+        if isinstance(raw_arguments, dict):
+            for key, value in raw_arguments.items():
+                arguments[str(key)] = value
     arguments_json, arguments_truncated = _clip_json(arguments, argument_chars)
 
     if attempt is None:

@@ -1567,7 +1567,7 @@ def build_memory_tools(
         meta = record.experience
         if meta is None:  # pragma: no cover - `experiences()` 已按 kind 过滤
             return f"- [{record.id}] {record.text}"
-        bits = [meta.status, meta.type]
+        bits: list[str] = [meta.status, meta.type]
         if meta.evidence.successes or meta.evidence.failures:
             bits.append(f"成{meta.evidence.successes}/败{meta.evidence.failures}")
         head = f"- [{record.id}] ({', '.join(bits)}) {record.text}"

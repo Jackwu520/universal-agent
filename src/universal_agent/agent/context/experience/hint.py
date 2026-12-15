@@ -36,7 +36,11 @@ from collections import Counter
 from collections.abc import Sequence
 
 from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemoryRecord, MemoryStore
+from universal_agent.agent.context.memory.providers.store import (
+    ExperienceType,
+    MemoryRecord,
+    MemoryStore,
+)
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
 
 # 提示的整体上限。它每轮都进 system，所以按"一句话"来设计：60~120 字是常态，
@@ -45,7 +49,7 @@ HINT_MAX_CHARS = 200
 
 # 类型在提示里的中文名。顺序固定，渲染时按这个顺序数，不按出现顺序——
 # 否则同一个集合两次算出来的文本可能不同，system 前缀缓存就白费。
-_TYPE_LABELS: tuple[tuple[str, str], ...] = (
+_TYPE_LABELS: tuple[tuple[ExperienceType, str], ...] = (
     ("solution", "解法"),
     ("procedure", "流程"),
     ("pitfall", "坑"),
