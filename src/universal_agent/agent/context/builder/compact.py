@@ -32,6 +32,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     Message,
     StreamChunk,
     TextBlock,
+    ToolResultMessage,
     Usage,
     UserMessage,
 )
@@ -40,10 +41,21 @@ from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
 from universal_agent.agent.kernel.types.cancel import CancelToken
 
-# 摘要输入里每条消息的截断长度。工具结果留首行足够——"读了哪个文件、报了什么错"都在首行，
-# 而正文是模型当时要看的东西，不是它以后要记住的东西。
+# 摘要输入里每条消息的截断长度。工具结果常把结论放在尾部（测试的 "37 passed"、
+# 堆栈的最后一行异常），所以超预算时保留头尾两段而不是只留首行；正文是最多 400 字。
 _TOOL_CLIP = 400
 _TEXT_CLIP = 1_200
+# 长工具结果的省略标记。明确写出"原文在会话日志里可追溯"，避免摘要把这中间一段说成
+# 已经读过、已经验证过的事实——被省略的内容只是没进摘要，不是没发生过。
+_TOOL_OMIT = "…（中间省略，原文见会话日志）…"
+# 头尾分配：成功结果对半（命令与结论都重要）；错误结果偏尾部（最终异常最值钱）。
+# 取 1/2 与 2/5 这类无语义的简单比例，是为了确定性——同一段文本永远切在同一处。
+_TOOL_HEAD_RATIO = 1 / 2
+_TOOL_ERR_HEAD_RATIO = 2 / 5
+# 失败结果的收尾事实行。`is_error` 决定成败，正文只描述"这次调用打印了什么"：
+# 一段全是"✅ 成功"的输出照样可能是失败调用（横幅打完了才非 0 退出）。放在末行是
+# 因为模型对日志末行的注意力最高——只靠开头一个标记，实测会被正文的成功字样盖过去。
+_TOOL_ERR_NOTE = "[本次工具调用失败（is_error=true）]"
 
 # 摘要消息的固定前缀，由 `SessionLog.compaction()` 写到正文最前面。
 # 这里不 import session 层（builder 不该依赖 session），所以只能靠这个常量对齐；
@@ -268,10 +280,41 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _tool_result_body(text: str, *, is_error: bool) -> str:
+    """把工具结果压进 `_TOOL_CLIP`，短结果原样、长结果保留头尾。
+
+    为什么不再只取首行：真实工具结果把结论放在尾行——测试的 `37 passed`、
+    堆栈最后的 `ValueError`、多个 TextBlock 里第二块的 `RESULT`。只留首行等于
+    让摘要生成器看不到结论，却被要求写出"验证结果如何"（见 SUMMARY_PROMPT）。
+
+    分配策略（确定性，无语义分析）：
+    - 整段不超过预算：原样返回，多行结构与全部 TextBlock 拼接内容一并保留。
+    - 超预算：头 + 省略标记 + 尾，总长恰好等于预算。成功头尾对半，错误偏尾
+      （`is_error` 是既有契约字段，不据文本自行改判成功/失败）。
+    - 空白/空串：沿用旧语义返回空串，由 `_line` 给出 `[工具结果] `。
+    """
+    if not text.strip():
+        return ""
+    if len(text) <= _TOOL_CLIP:
+        return text
+    ratio = _TOOL_ERR_HEAD_RATIO if is_error else _TOOL_HEAD_RATIO
+    # 标记本身占预算；余下的按 ratio 分头尾，尾部拿走除法余数（偏向结论）。
+    room = _TOOL_CLIP - len(_TOOL_OMIT)
+    head_size = int(room * ratio)
+    tail_size = room - head_size
+    return text[:head_size] + _TOOL_OMIT + text[-tail_size:]
+
+
 def _line(message: Message) -> str:
-    if message.role == "tool":
-        body = _clip(message.text.splitlines()[0] if message.text.strip() else "", _TOOL_CLIP)
-        return f"[工具结果] {body}"
+    if isinstance(message, ToolResultMessage):
+        body = _tool_result_body(message.text, is_error=message.is_error)
+        if not message.is_error:
+            return f"[工具结果] {body}"
+        # `is_error` 是契约字段，必须让**摘要模型**看到，而不是只拿来决定裁剪比例：
+        # 真实 CLI 常常先打印"部署成功"横幅再以非 0 退出，失败正文里一个字都不提失败。
+        # 实测（qwen3.5:4b）只在开头加标记不够——模型仍照正文写"全部成功"；把失败事实
+        # 同时放在**末尾**（模型对末行最敏感）才稳定读出失败，且不否定正文里的部分进展。
+        return f"[工具结果·失败] {body}\n{_TOOL_ERR_NOTE}"
     return f"[{message.role}] {_clip(message.text, _TEXT_CLIP)}"
 
 
