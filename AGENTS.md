@@ -58,12 +58,40 @@ src/universal_agent/
 
 ## 6. 质量门（提交前自己跑，并把原始输出贴进 TEST_REPORT）
 
+统一命令与 CI（`.github/workflows/ci.yml`）**完全同源**：都是下面这组标准工具 CLI，
+不经过任何自定义脚本。`scripts/check.py` 已在 `fab639a`（根目录收敛）中有意移除，
+不要再引用它——引用一个不存在的文件只会让检查在第一步就假红。
+
 ```bash
-python scripts/check.py                      # ruff + mypy + pytest
-python -m pytest tests/architecture -q       # 分层 / 仓库布局 / 文档 / 架构图
+python -m ruff check .                       # Ruff lint（全仓，含 src/tests/applications）
+python -m ruff format --check .              # Ruff format 检查
+python -m mypy                               # Mypy strict（配置见 pyproject.toml [tool.mypy]）
+python -m pytest -q -m "not live" --junitxml=.ua/check-report.xml
+python -m pytest tests/architecture -q       # 分层 / 仓库布局守门（单列，便于定位）
 ```
 
-**判红绿只认 junit xml 的 `failures` / `errors`**：pytest 收尾若报 `SAFE_DELETE_BULK_CONFIRM_REQUIRED` 导致退出码 1，是安全沙箱拦了临时目录清理，**不是测试失败**。
+> 依赖：上述命令要求已安装 `.[dev,api,mqtt,image]`。`image`（Pillow）**不是可选**：
+> 3 个 MCP 图片落盘测试会真压缩图片，缺它就直接失败（无 importorskip 兜底）。
+>
+> **基线欠账（如实暴露，不得降级掩盖）**：在 F0 基线 `288a5b5` 上，
+> `ruff format --check .` 有 91 个文件未格式化（43 src + 48 tests）、
+> `mypy` 有 11 个报错（9 个 experience/memory 源码类型错误 + 2 个 desktop 可选依赖
+> uvicorn/webview 未装的 import-not-found）——
+> 这些门**当前是红的**，由后续经审批的专项清零（格式化全仓 / 修 experience/memory 类型）。
+> F1 只负责让检查入口真实可执行、口径与 CI 一致，不修改边界外的业务源码来凑绿。
+
+### 统计口径（六态分列，不得含糊）
+
+- **passed / failed / errors**：只认 junit xml（`.ua/check-report.xml`）的
+  `testsuite.failures` 与 `testsuite.errors`。判红绿以这两项为准。
+- **skipped**：junit 的 `<skipped>`；设备夹具缺失等环境性跳过，单列、不算通过。
+- **deselected**：`-m "not live"` 过滤掉的 live 用例，不是"通过"也不是"失败"。
+- **NOT_RUN**：根本没执行的检查（例如本机没装 mypy），必须写明，**绝不算通过**。
+- **退出码陷阱**：pytest 收尾若报 `SAFE_DELETE_BULK_CONFIRM_REQUIRED` 导致退出码 1，
+  是安全沙箱拦了临时目录清理，`failures=0 errors=0` 时**不是测试失败**；
+  反过来，退出码 0 但若 junit 不存在或 `failures/errors>0`，也不算通过。
+- **CI 修复 ≠ 远程通过**：改了 ci.yml 只代表本地命令口径已对齐；
+  远程 CI 是否真的绿，必须等 GitHub Actions 实际跑完并看结果，不得在本地宣称。
 
 ## 7. 文档同步
 
