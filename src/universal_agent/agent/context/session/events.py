@@ -169,6 +169,13 @@ class TurnStartData(StrictModel):
     # 这一轮实际生效的权限档位。事后解释"它当时凭什么能跑 rm -rf"靠这条记录，
     # 而不是靠回忆设置里当时选的是什么。旧日志没有该字段，读取为 None。
     permission: str | None = None
+    # 这一轮是为哪个 task 跑的。**可选**：普通对话没有 task，也永远不该被强行造一个
+    # ——那样每条闲聊都会挂上一个空壳任务，反而让"哪些轮真的属于任务"失去了信号。
+    # 旧日志没有该字段，读取为 None，语义是"当时的日志还不记这件事"。
+    task_id: str | None = None
+    # 这一轮是被什么引起的。**从可信身份推导**（`inbox.turn_trigger`），不接受调用方直传：
+    # 触发器决定"这次执行算谁的账"，让外部请求自己填等于让它可以冒充用户或运行时。
+    trigger: str | None = None
 
 
 class TurnEndReason(StrEnum):

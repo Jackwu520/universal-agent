@@ -93,7 +93,14 @@ from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
 from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
-from universal_agent.agent.runtime.agent.inbox import InboxItem, InboxKind, SteeringInbox
+from universal_agent.agent.runtime.agent.inbox import (
+    InboxItem,
+    InboxKind,
+    SteeringInbox,
+    is_internal_instruction,
+    turn_task_id,
+    turn_trigger,
+)
 from universal_agent.agent.runtime.agent_loop.drift import DriftDetector
 from universal_agent.agent.runtime.state.events import (
     EVENT_AGENT_PRE_STEP,
@@ -326,13 +333,31 @@ class Agent:
 
     # —— 输入 ——
 
-    def send(self, text: str, *, kind: InboxKind = InboxKind.NEXT_TURN) -> InboxItem:
-        return self._inbox.push(text, kind=kind)
+    def send(
+        self,
+        text: str,
+        *,
+        kind: InboxKind = InboxKind.NEXT_TURN,
+        source: str = "user",
+        task_id: str | None = None,
+    ) -> InboxItem:
+        """入队并**唤醒**一轮。`source` 决定它落盘时是用户原话还是内部指令。
+
+        `source` 直接透传给 `push`：分派权在 `_admit`，那里只认可信来源白名单
+        （`inbox.INTERNAL_INSTRUCTION_SOURCES`）。所以传一个外部来源进来，得到的
+        仍然是一条用户消息——不会因为"调了内部接口"就提权。
+
+        `task_id` 只被记录，不校验任务是否存在：本阶段还没有 Task 状态机，
+        凭空拒绝一个"查不到的任务"会让调用方以为任务系统已经在了。
+        """
+        return self._inbox.push(text, kind=kind, source=source, task_id=task_id)
 
     def steer(self, text: str) -> InboxItem:
         return self._inbox.push(text, kind=InboxKind.NEXT_STEP)
 
-    def inject(self, text: str, *, source: str = "user") -> InboxItem:
+    def inject(
+        self, text: str, *, source: str = "user", task_id: str | None = None
+    ) -> InboxItem:
         """入 next-step 队列，但**不唤醒**——调用方不因为它启动一个 turn。
 
         和 `steer` 的区别只在唤醒：`steer` 的语义是"我这句话很重要，你现在就看"，
@@ -340,7 +365,7 @@ class Agent:
         （那会花一次模型调用去回答一句闲聊），而是在下一个**已被接纳**的 step 边界
         作为 user 消息进上下文。没有这个区分，任何通知都会把空闲的 agent 叫起来干活。
         """
-        return self._inbox.push(text, kind=InboxKind.NEXT_STEP, source=source)
+        return self._inbox.push(text, kind=InboxKind.NEXT_STEP, source=source, task_id=task_id)
 
     def cancel(self, cause: CancelCause = CancelCause.USER, *, reason: str | None = None) -> None:
         self._cancel.cancel(cause, reason=reason)
@@ -452,10 +477,21 @@ class Agent:
         finally:
             self._running = False
 
+    def _admit(self, item: InboxItem) -> None:
+        """把一条输入写成日志里的事实。
+
+        分派只看**可信来源白名单**，不看 `source != "user"`：`source` 由调用方填写，
+        把"不是 user"当成"是内部指令"等于让任何一个外部事件都能提权成 developer。
+        """
+        if is_internal_instruction(item):
+            self._log.developer_message(item.text, source=item.source)
+        else:
+            self._log.user_message(item.text)
+
     async def _run_turn(self, items: list[InboxItem]) -> TurnResult:
         try:
             for item in items:
-                self._log.user_message(item.text)
+                self._admit(item)
         except Exception:
             # 写不进日志等于用户的话没成为事实：放回队列，让调用方看见错误。
             self._inbox.return_items(items)
@@ -479,13 +515,27 @@ class Agent:
         # 从执行器读，而不是从调用方再传一份：写进日志的档位必须就是真正生效的档位，
         # 两个来源迟早会不一致，而不一致时人只会相信日志。
         permission = str(self._executor.policy.mode)
-        self._log.turn_start(turn, permission=permission)
+        # task_id / trigger 都从入参推导，不接受调用方直传：trigger 决定"这次执行算谁
+        # 的账"，task_id 是把这一轮钉到某个任务上的那颗钉子。两者都记在 `turn/start`
+        # 上，于是 `task_id → turn → step → 工具事件` 这条链才能闭合（见 `session/evidence`）。
+        self._log.turn_start(
+            turn,
+            permission=permission,
+            task_id=turn_task_id(items),
+            trigger=turn_trigger(items),
+        )
         await self._log.flush(durable=True)
         await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
-        texts = [item.text for item in items]
-        for source in self._sources:
-            source.observe("\n\n".join(texts))
+        # 只取**用户原话**：内部控制指令不是这一轮"用户说了什么"。它进 `texts`
+        # 有两个具体后果——pre-step 门禁的 `StepGate.texts` 会把指令当成用户诉求，
+        # `ContextSource.observe` 会按指令的措辞去匹配技能（"继续推进测试"可能
+        # 顺手激活一个技能）。指令的去处只有一处：它已经作为 developer 消息落盘了。
+        texts = [item.text for item in items if not is_internal_instruction(item)]
+        spoken = "\n\n".join(texts)
+        if spoken:
+            for source in self._sources:
+                source.observe(spoken)
 
         spec = self._llm.prepare(self._selection)
         # 压缩放在 turn 开头、第一个 step 之前：step 之间压会让同一轮里前后两次请求
@@ -837,7 +887,7 @@ class Agent:
                 await self._bus.emit(EVENT_STEP_START, StepStarted(turn=turn, step=step))
 
                 for item in self._inbox.claim_step():
-                    self._log.user_message(item.text)
+                    self._admit(item)
 
                 messages = self._messages(spec)
                 # —— 发前检查（只在显式声明 token 窗口时启用，DEC-002 口径 A）——

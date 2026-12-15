@@ -11,6 +11,23 @@
 
 安全：触发通知**不调用任何工具**，因此不存在"定时器绕过权限执行付款/删文件"的路径。
 提醒文本里若要求做敏感动作，仍必须由用户在对话里发起、走正常 ToolExecutor 审批。
+
+=== 投递保证（加 ID 不等于解决丢事件） ===
+
+**保证**：同一条提醒的同一个 `due_at` 至多**尝试**投递一次。`mark_fired` 先落盘再
+emit，所以重启之后不会重发一条已经标记过的提醒。
+
+**不保证**：`mark_fired` 已落盘、`emit` 尚未派发时进程被杀，这条通知**永久丢失**。
+重启后 `due_at` 已经推进（周期）或 `done=True`（一次性），没有任何地方记得"有一条
+通知本该发出去"。`ReminderNotice` 上的 `reminder_id` / `fire_count` 解决的是**消费方
+能否认出这是什么、是不是重复**，不是投递可靠性。把这两件事混为一谈，就会得出
+"加了 ID 所以不会丢"这个错误结论。
+
+**P1-B 的可靠投递接口**（本期只定契约，不实现）：把待发通知写进**与 `mark_fired`
+同一次原子写**的队列（`reminders.json` 每条记录带 `pending_notice`），投递成功后单独
+`ack` 清除。这样崩溃窗口从"落盘与 emit 之间"缩到"ack 之前"，重启时可以重放未 ack
+的通知。边界：本期不改 `reminders.json` 的字段、不加任何重放逻辑——那是 P1-B 的工作，
+它需要先有"投递回执"的概念，而现在只有"广播出去了"。
 """
 
 from __future__ import annotations
@@ -42,8 +59,37 @@ EVENT_NOTICE = "agent/notice"
 
 
 class ReminderNotice(StrictModel):
+    """到点提醒的通知载荷。
+
+    **身份与批次**：`reminder_id` 是提醒的稳定身份（跨轮次、跨重启都不变）；
+    `fire_count` 是这条提醒的第几次触发（从 1 开始）。两者合起来（`fire_key`）
+    是消费方做**幂等去重**的键——同一条提醒被投递两次时，那是同一个 `fire_key`。
+
+    **三个时刻必须分清**，混用会让"为什么晚了 40 分钟"永远查不出来：
+
+    - `scheduled_for`：**原本**该响的时刻，即 `mark_fired` 之前的 `due_at`。
+      周期提醒的 `due_at` 在触发瞬间就推进到下一次了，所以它只能从这个快照里取。
+    - `fired_at`：**实际**尝试通知的时刻。它总是 `>= scheduled_for`，差值就是调度延迟
+      （轮询间隔 + 事件循环繁忙）。
+    - `next_due_at`：下一次该响的时刻。一次性提醒为 `None`（没有下一次了）。
+
+    **这些字段不提供投递保证。** 见模块文档"投递保证"一节：ID 让消费方能认出
+    "这是什么、是不是重复"，但 `mark_fired` 已落盘而 `emit` 未达的那个窗口，
+    加多少个字段都补不上。
+    """
+
     text: str
     source: str = "reminder"
+    reminder_id: str = Field(min_length=1)
+    fire_count: int = Field(ge=1)
+    scheduled_for: datetime
+    fired_at: datetime
+    next_due_at: datetime | None = None
+
+    @property
+    def fire_key(self) -> str:
+        """去重键：`<reminder_id>#<fire_count>`。"""
+        return f"{self.reminder_id}#{self.fire_count}"
 
 
 # 轮询间隔。取 1s 是"够快且开销可忽略"的折中：提醒的粒度是分钟，没人要求毫秒级。
@@ -293,11 +339,18 @@ class ReminderScheduler:
             )
             if updated is None:
                 continue  # 已被别处取消
+            notice = ReminderNotice(
+                text=updated.text,
+                reminder_id=updated.id,
+                fire_count=updated.fire_count,
+                # 原计划时刻取 mark_fired **之前**的快照：周期提醒的 due_at 在调用中
+                # 已被推到下一次，用 updated.due_at 会把"计划 9:00 响"记成"计划 10:00 响"。
+                scheduled_for=reminder.due_at,
+                fired_at=now,
+                next_due_at=None if updated.done else updated.due_at,
+            )
             try:
-                await self._bus.emit(
-                    EVENT_NOTICE,
-                    ReminderNotice(text=updated.text, source="reminder"),
-                )
+                await self._bus.emit(EVENT_NOTICE, notice)
             except Exception as exc:  # emit 本身隔离 handler 异常，这里防的是极端情况
                 self.last_error = str(exc)
                 _LOGGER.exception("failed to emit reminder notice: %s", reminder.id)

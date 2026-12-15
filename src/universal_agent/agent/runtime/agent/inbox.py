@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import secrets
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -25,6 +26,19 @@ class InboxKind(StrEnum):
     NEXT_STEP = "next_step"
 
 
+# 可信的**内部控制指令**来源。这是白名单，不是"非 user 即指令"。
+#
+# 为什么必须是白名单：`source` 是调用方（HTTP `/inject`、外部事件桥、插件）可以
+# 自由填写的字符串。若按"来源不是 user 就写成 developer 指令"分派，任何能触达
+# `inject()` 的外部事件都能给自己盖一个 developer 章，从而获得比用户更高的指令
+# 地位——权限提升的开关就交到了外部输入手里。只有运行时自己发出的控制指令才在
+# 名单里；未知来源、拼错的来源、大小写变体，一律按**数据**处理（写成 user 消息，
+# 模型看到的是"有人转述了一件事"，而不是"系统命令你这么做"）。
+#
+# 名单是模块常量而不是构造参数：可配置的信任名单等于没有信任边界。
+INTERNAL_INSTRUCTION_SOURCES: frozenset[str] = frozenset({"driver"})
+
+
 @dataclass(frozen=True, slots=True)
 class InboxItem:
     id: str
@@ -32,6 +46,51 @@ class InboxItem:
     kind: InboxKind
     source: str = "user"
     created: datetime = field(default_factory=lambda: datetime.now(UTC))
+    # 这条输入是为哪个 task 来的。**可选**：普通对话永远不填，于是 `turn/start`
+    # 里也不会有 task_id——"这一轮属于某个任务"因此是一个有信息量的信号，
+    # 而不是一个每条记录都有的字段。
+    task_id: str | None = None
+
+
+def is_internal_instruction(item: InboxItem) -> bool:
+    """这条输入是不是运行时的内部控制指令。
+
+    判据只有来源身份，不看文本内容。按内容判断（"这句像不像命令"）等于把权限
+    判定交给一个能被措辞绕过的启发式：任何人只要把话说得像命令就能提权。
+    """
+    return item.source in INTERNAL_INSTRUCTION_SOURCES
+
+
+def turn_task_id(items: Sequence[InboxItem]) -> str | None:
+    """这一轮归属哪个 task；判断不了就是 None。
+
+    只在**唯一**时才写。一轮里混了两条不同 task 的输入时硬选一个，等于把执行证据
+    挂到错的任务上——那比不挂更糟：不挂至少是诚实的"不知道"，挂错则是一份会
+    被后来者当真的假证据。
+    """
+    ids = {item.task_id for item in items if item.task_id}
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def turn_trigger(items: Sequence[InboxItem]) -> str:
+    """这一轮是被什么引起的。**只从已核实的身份推导**，不接受调用方直传。
+
+    三档足以回答"这次执行算谁的账"：
+
+    - `user`：有人说了话（包括他打了斜杠命令）。用户在场时一律记 user——这一轮
+      确实是他发起的，哪怕同时还有一条内部指令搭车。
+    - 可信来源名（当前只有 `driver`）：整轮都是运行时的控制指令。
+    - `external`：来源既不是用户也不是运行时。这类输入是**数据**；单列一档是为了
+      让"这一轮不是任何人要求的"在日志里查得出来，而不是被混进 user 里。
+    """
+    sources = {item.source for item in items}
+    if "user" in sources:
+        return "user"
+    if sources and sources <= INTERNAL_INSTRUCTION_SOURCES:
+        # 多个可信来源同时出现时取排序后的第一个：同一轮只有一个 trigger 字段，
+        # 而定死的取值比 "mixed" 更好查（"mixed" 只说明有多个，说不出是哪些）。
+        return sorted(sources)[0]
+    return "external"
 
 
 class SteeringInbox:
@@ -40,10 +99,19 @@ class SteeringInbox:
         self._step: deque[InboxItem] = deque()
 
     def push(
-        self, text: str, *, kind: InboxKind = InboxKind.NEXT_TURN, source: str = "user"
+        self,
+        text: str,
+        *,
+        kind: InboxKind = InboxKind.NEXT_TURN,
+        source: str = "user",
+        task_id: str | None = None,
     ) -> InboxItem:
         item = InboxItem(
-            id=f"in_{secrets.token_hex(4)}", text=text, kind=kind, source=source
+            id=f"in_{secrets.token_hex(4)}",
+            text=text,
+            kind=kind,
+            source=source,
+            task_id=task_id,
         )
         (self._step if kind is InboxKind.NEXT_STEP else self._turn).append(item)
         return item

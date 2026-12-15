@@ -110,8 +110,10 @@ def describe(goal: Goal | None) -> str:
         return "当前没有目标。"
     lines = [
         f"目标：{goal.objective}",
-        f"状态：{goal.phase}（修订 {goal.revision}，已续跑 "
-        f"{goal.rounds_started}/{goal.max_rounds} 轮）",
+        f"状态：{goal.phase}（修订 {goal.revision}）",
+        # 这两个数字现在只是记录：没有 Task Driver，就没有"自己往下跑"这回事。
+        # 写成"已续跑 X/Y 轮"会让人以为它在后台推，然后等一个不会来的结果。
+        f"续跑：已记录 {goal.rounds_started}/{goal.max_rounds} 轮（仅记录，当前不会自动续跑）",
     ]
     if goal.blocker:
         lines.append(f"卡在：{goal.blocker}")

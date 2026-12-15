@@ -51,7 +51,13 @@ class UpdateGoalArgs(BaseModel):
         description="目标原文，一句话说清\"做完的标志是什么\"。create / edit 用。",
     )
     max_rounds: int | None = Field(
-        default=None, ge=1, le=1_000, description="自动续跑轮数上限，默认 256。create / edit 用。"
+        default=None,
+        ge=1,
+        le=1_000,
+        description=(
+            "续跑轮数上限（预留字段），默认 256。create / edit 用。"
+            "注意：当前运行时**没有**自动续跑，这个上限只是记录下来，不会让 Agent 自行继续。"
+        ),
     )
     reason: str | None = Field(
         default=None, max_length=500, description="block 的外部原因：卡在什么条件上。"
@@ -68,8 +74,13 @@ def _render(goal: Goal | None) -> str:
         return "当前没有目标。"
     lines = [
         f"目标：{goal.objective}",
-        f"状态：{goal.phase}（修订 {goal.revision}，已自动续跑 {goal.rounds_started}/{goal.max_rounds} 轮）",
+        f"状态：{goal.phase}（修订 {goal.revision}）",
         f"goal_id：{goal.id}",
+        # 续跑轮数只是记下来的数字：运行时**没有**自动续跑，只有收到新消息才会继续。
+        # 这里一旦写成"已自动续跑 X 轮"，模型就会以为不说话也会自己往下做，
+        # 于是回一句"我会继续推进"然后停在那里——比不写更糟。
+        f"续跑：已记录 {goal.rounds_started}/{goal.max_rounds} 轮"
+        "（上限只是记录下来的配置，当前运行时不会自动续跑）",
     ]
     if goal.blocker:
         lines.append(f"阻塞原因：{goal.blocker}")
