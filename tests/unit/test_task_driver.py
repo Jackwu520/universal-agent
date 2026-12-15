@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from universal_agent.agent.context.session.events import TurnEndReason
+from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.repair import (
     TOOL_NOT_STARTED,
@@ -22,7 +23,14 @@ from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import Goal, GoalError, GoalPhase
+from universal_agent.agent.kernel.types.goal import (
+    Goal,
+    GoalAction,
+    GoalError,
+    GoalPhase,
+    GoalVerification,
+    VerificationState,
+)
 from universal_agent.agent.kernel.types.ids import new_session_id
 from universal_agent.agent.runtime.task import driver
 
@@ -37,6 +45,7 @@ def _goal(
     rounds_started: int = 0,
     revision: int = 1,
     blocker: str | None = None,
+    verification: GoalVerification | None = None,
 ) -> Goal:
     return Goal(
         id="g1",
@@ -46,6 +55,7 @@ def _goal(
         rounds_started=rounds_started,
         max_rounds=max_rounds,
         blocker=blocker,
+        verification=verification,
         created_at=NOW,
         updated_at=NOW,
     )
@@ -101,7 +111,18 @@ async def test_paused_blocked_complete_are_not_drivable(tmp_path: Path) -> None:
         (GoalPhase.COMPLETE, None),
     ):
         log = await _new_log(tmp_path / phase.value)
-        log.goal_change(_goal(phase=phase, blocker=blocker), operation="create", turn=0, step=0)
+        # COMPLETE 需要已持久化的核验通过才能判为 COMPLETE（未核验的完成声明是 UNVERIFIED）
+        verification = (
+            GoalVerification(state=VerificationState.VERIFIED, reason="已核验")
+            if phase is GoalPhase.COMPLETE
+            else None
+        )
+        log.goal_change(
+            _goal(phase=phase, blocker=blocker, verification=verification),
+            operation="create",
+            turn=0,
+            step=0,
+        )
         assessment = driver.assess_task(log.events)
         assert not assessment.drivable
         assert (
@@ -164,6 +185,8 @@ async def test_completion_verified_only_in_completed_turn(tmp_path: Path) -> Non
     _seed_round(log, goal)
     log.turn_start(1, task_id="g1", trigger="driver")
     log.step_start(1, 1)
+    log.tool_call("c0", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c0", "content", code="OK")
     log.goal_change(
         _goal(phase=GoalPhase.COMPLETE, revision=2, rounds_started=1),
         operation="complete",
@@ -231,6 +254,8 @@ async def test_round_completing_goal_is_accepted_with_notice(tmp_path: Path) -> 
     seq = _seed_round(log, goal)
     log.turn_start(1, task_id="g1", trigger="driver")
     log.step_start(1, 1)
+    log.tool_call("c0", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c0", "content", code="OK")
     log.tool_call("c1", "update_goal", {"action": "complete", "revision": 2}, turn=1, step=1)
     _tool_result(log, "c1", "ok")
     log.goal_change(
@@ -490,3 +515,175 @@ async def test_recovery_notes_separate_unknown_from_not_started(tmp_path: Path) 
 def test_instruction_without_recovery_has_no_recovery_section() -> None:
     text = driver.build_round_instruction(_goal(), round_no=1, max_rounds=3)
     assert "上次运行异常退出" not in text
+
+
+# —— 完成验证（TASK-FIX-01）：模型声明完成 ≠ 已验证 ——
+
+
+def _completed_goal(*, revision: int = 3, rounds_started: int = 1) -> Goal:
+    return _goal(
+        phase=GoalPhase.COMPLETE,
+        revision=revision,
+        rounds_started=rounds_started,
+        verification=GoalVerification(
+            state=VerificationState.DECLARED, reason="模型声明完成，尚未核验"
+        ),
+    )
+
+
+async def _completed_turn_log(tmp_path: Path, *, finish: str = "tool_calls") -> SessionLog:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.goal_change(_completed_goal(), operation="complete", turn=1, step=1)
+    log.step_end(1, 1, finish=finish)
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    return log
+
+
+async def test_declared_complete_without_tool_evidence_is_unverified(tmp_path: Path) -> None:
+    """只调 update_goal complete（没有任何成功工具执行）不得判成已验证。"""
+    log = await _completed_turn_log(tmp_path)
+    current = fold_goal(log.events)
+    assert current is not None
+    check = driver.verify_completion(log.events, current)
+    assert not check.verified
+    assert "缺少实际执行证据" in check.reason
+    assessment = driver.assess_task(log.events)
+    assert assessment.status is driver.TaskStatus.UNVERIFIED
+    assert not assessment.drivable
+
+
+async def test_completion_rejected_when_turn_has_failed_tool(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "missing.txt"}, turn=1, step=1)
+    _tool_result(log, "c1", "EXEC_FAILED: not found", code=str(ErrorCode.EXEC_FAILED))
+    log.goal_change(_completed_goal(), operation="complete", turn=1, step=1)
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = fold_goal(log.events)
+    assert current is not None
+    check = driver.verify_completion(log.events, current)
+    assert not check.verified
+    assert "失败" in check.reason
+    assert "read_file" in check.reason
+
+
+async def test_completion_rejected_when_turn_has_unclosed_tool(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "shell", {"command": "echo hi"}, turn=1, step=1)
+    log.goal_change(_completed_goal(), operation="complete", turn=1, step=1)
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = fold_goal(log.events)
+    assert current is not None
+    check = driver.verify_completion(log.events, current)
+    assert not check.verified
+    assert "未收尾" in check.reason
+
+
+async def test_completion_artifact_probe_checks_real_evidence(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "write_file", {"path": "out.txt", "content": "OK"}, turn=1, step=1)
+    _tool_result(log, "c1", "wrote", code="OK")
+    log.goal_change(_completed_goal(), operation="complete", turn=1, step=1)
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = fold_goal(log.events)
+    assert current is not None
+
+    def missing(events: object) -> str | None:
+        return "目标文件 out.txt 不存在"
+
+    rejected = driver.verify_completion(log.events, current, artifact_probe=missing)
+    assert not rejected.verified
+    assert "产物核验未通过" in rejected.reason
+
+    def boom(events: object) -> str | None:
+        raise RuntimeError("probe failed")
+
+    errored = driver.verify_completion(log.events, current, artifact_probe=boom)
+    assert not errored.verified
+    assert "产物核验异常" in errored.reason
+
+    passed = driver.verify_completion(log.events, current, artifact_probe=lambda _: None)
+    assert passed.verified
+    assert "write_file" in passed.evidence
+
+
+async def test_persisted_unverified_stays_unverified_across_reload(tmp_path: Path) -> None:
+    """核验失败的结论必须落盘并在重放/重启后保持一致（不会悄悄变回已验证）。"""
+    log = await _completed_turn_log(tmp_path)
+    # 先补一次成功工具执行，证明拒绝原因来自持久化结论而非缺少证据
+    service = SessionGoalService(log)
+    recorded = service.record_verification(
+        state=VerificationState.UNVERIFIED,
+        reason="产物与声明不一致",
+        evidence=["write_file"],
+    )
+    assert recorded is not None
+    assert recorded.verification is not None
+    assert recorded.verification.state is VerificationState.UNVERIFIED
+
+    replayed = fold_goal(log.events)
+    assert replayed is not None
+    assert replayed.verification is not None
+    assert replayed.verification.state is VerificationState.UNVERIFIED
+    check = driver.verify_completion(log.events, replayed)
+    assert not check.verified
+    assert "产物与声明不一致" in check.reason
+    assert driver.assess_task(log.events).status is driver.TaskStatus.UNVERIFIED
+
+    # 幂等：相同结论不重复追加事件
+    before = len(log.events)
+    again = service.record_verification(
+        state=VerificationState.UNVERIFIED,
+        reason="产物与声明不一致",
+        evidence=["write_file"],
+    )
+    assert again is not None and again.revision == recorded.revision
+    assert len(log.events) == before
+
+    # 人工确认可以推翻未验证结论（走受控路径写入 VERIFIED）
+    confirmed = service.record_verification(
+        state=VerificationState.VERIFIED,
+        reason="用户人工确认完成",
+        evidence=["manual_confirmation"],
+    )
+    assert confirmed is not None
+    assert confirmed.verification is not None
+    assert confirmed.verification.state is VerificationState.VERIFIED
+    assert confirmed.revision == recorded.revision + 1
+    verified = driver.verify_completion(log.events, confirmed)
+    assert verified.verified
+    assert driver.assess_task(log.events).status is driver.TaskStatus.COMPLETE
+
+
+async def test_record_verification_ignores_non_complete_goal(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    service = SessionGoalService(log)
+    created = service.apply(GoalAction.CREATE, objective="整理三份材料")
+    assert created is not None
+    before = len(log.events)
+    unchanged = service.record_verification(state=VerificationState.VERIFIED, reason="不应该写进去")
+    assert unchanged is not None
+    assert unchanged.verification is None
+    assert len(log.events) == before

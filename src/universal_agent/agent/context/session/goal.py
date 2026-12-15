@@ -15,7 +15,14 @@ from collections.abc import Sequence
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.goal import Goal, GoalAction, transition
+from universal_agent.agent.kernel.types.goal import (
+    Goal,
+    GoalAction,
+    GoalPhase,
+    GoalVerification,
+    VerificationState,
+    transition,
+)
 
 
 def fold_goal(events: Sequence[SessionEvent]) -> Goal | None:
@@ -91,6 +98,55 @@ class SessionGoalService:
             step=step if step is not None else 0,
         )
         return goal
+
+    def record_verification(
+        self,
+        *,
+        state: VerificationState,
+        reason: str = "",
+        evidence: Sequence[str] = (),
+        turn: int | None = None,
+        step: int = 0,
+    ) -> Goal | None:
+        """把完成声明的核验结论落盘（覆盖式快照，不改变相位）。
+
+        只有刚声明完成（phase=complete）的目标才有核验可言；已经终态一致时幂等，
+        不重复追加事件。写入的是 `goal/change` 全量快照，重启后 `fold_goal` 直接
+        读回同一个核验状态——不需要另建账本。
+        """
+        current = self.get()
+        if current is None or current.phase is not GoalPhase.COMPLETE:
+            return current
+        trimmed_reason = reason.strip()[:500]
+        evidence_list = [str(item)[:200] for item in list(evidence)[:20]]
+        existing = current.verification
+        if (
+            existing is not None
+            and existing.state is state
+            and existing.reason == trimmed_reason
+            and existing.evidence == evidence_list
+        ):
+            return current
+        now = self._clock.now().isoformat(timespec="seconds")
+        updated = current.model_copy(
+            update={
+                "verification": GoalVerification(
+                    state=state,
+                    reason=trimmed_reason,
+                    checked_at=now,
+                    evidence=evidence_list,
+                ),
+                "revision": current.revision + 1,
+                "updated_at": now,
+            }
+        )
+        self._log.goal_change(
+            updated,
+            operation="verify",
+            turn=turn if turn is not None else self._log.last_turn(),
+            step=step,
+        )
+        return updated
 
 
 __all__ = ["SessionGoalService", "fold_goal"]

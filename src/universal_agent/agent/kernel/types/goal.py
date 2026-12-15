@@ -58,6 +58,30 @@ class GoalAction(StrEnum):
     CLEAR = "clear"
 
 
+class VerificationState(StrEnum):
+    """完成声明的核验状态。
+
+    `update_goal(action="complete")` 只产生一个**完成声明**，不是已经验证的事实。
+    核验由可信的执行证据（与可选的实际产物检查）在独立于模型的地方完成：
+    - `DECLARED`：模型已声明完成，尚未核验（待核实）；
+    - `VERIFIED`：核验通过；
+    - `UNVERIFIED`：核验未通过或无法确定性核验（必须保留原因，等待人工确认或补充证据）。
+    """
+
+    DECLARED = "declared"
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+
+
+class GoalVerification(BaseModel):
+    """一次核验的快照：状态 + 原因 + 证据摘要。"""
+
+    state: VerificationState = VerificationState.DECLARED
+    reason: str = Field(default="", max_length=500)
+    checked_at: str = ""
+    evidence: list[str] = Field(default_factory=list, max_length=20)
+
+
 class Goal(BaseModel):
     """当前目标的全量快照。
 
@@ -73,6 +97,8 @@ class Goal(BaseModel):
     rounds_started: int = Field(default=0, ge=0)
     max_rounds: int = Field(default=DEFAULT_MAX_ROUNDS, ge=1)
     blocker: str | None = Field(default=None, max_length=_BLOCKER_MAX)
+    # 完成声明的核验状态。旧日志没有该字段 → None，按"未核验"处理（不能当成已验证）。
+    verification: GoalVerification | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -186,6 +212,8 @@ def transition(
         return None
 
     if action is GoalAction.EDIT:
+        if current.finished:
+            raise GoalError("已完成的目标不能再编辑；需要新目标请先 clear 再 create。")
         text = " ".join((objective or "").split())
         if not text and max_rounds is None:
             raise GoalError("edit 至少要改一样：objective 或 max_rounds。")
@@ -210,7 +238,20 @@ def transition(
     if action is GoalAction.COMPLETE:
         if current.finished:
             raise GoalError("这个目标已经完成了，不需要再标一次。")
-        return _next(current, now, phase=GoalPhase.COMPLETE, blocker=None)
+        # 这里只登记"完成声明"。真正的核验由驱动层依据可信执行证据/实际产物完成并
+        # 持久化（`VerificationState.VERIFIED` / `UNVERIFIED`）；模型无法自行把状态
+        # 改成已核验。
+        return _next(
+            current,
+            now,
+            phase=GoalPhase.COMPLETE,
+            blocker=None,
+            verification=GoalVerification(
+                state=VerificationState.DECLARED,
+                reason="模型声明完成，尚未核验",
+                checked_at=now,
+            ),
+        )
 
     if action is GoalAction.BLOCK:
         reason = " ".join((blocker or "").split())
@@ -231,5 +272,7 @@ __all__ = [
     "GoalPhase",
     "GoalService",
     "GoalStaleError",
+    "GoalVerification",
+    "VerificationState",
     "transition",
 ]

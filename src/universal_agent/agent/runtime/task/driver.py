@@ -31,7 +31,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -49,11 +49,22 @@ from universal_agent.agent.context.session.repair import (
 )
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.goal import Goal, GoalError, GoalPhase
+from universal_agent.agent.kernel.types.goal import (
+    Goal,
+    GoalError,
+    GoalPhase,
+    VerificationState,
+)
 
 DRIVER_INBOX_SOURCE = "driver"
 
 _NOTICE_CLIP = 160
+_GOAL_TOOL = "update_goal"
+_SUCCESS_CODES = frozenset({"OK"})
+
+# 产物探针：拿到当前会话事件流，检查"实际产物是否与成功写入记录一致"。
+# 返回 None = 没有发现问题；返回字符串 = 未通过原因。由装配层注入（driver 本身不碰文件）。
+ArtifactProbe = Callable[[Sequence[SessionEvent]], str | None]
 
 
 class TaskStatus(StrEnum):
@@ -64,6 +75,8 @@ class TaskStatus(StrEnum):
     PAUSED = "paused"
     BLOCKED = "blocked"
     COMPLETE = "complete"
+    # 已声明完成但尚未通过核验 / 核验未通过：不是完成，也不自动续跑（等待核实或人工确认）。
+    UNVERIFIED = "unverified"
     EXHAUSTED = "exhausted"
     NEEDS_REPAIR = "needs_repair"
 
@@ -72,6 +85,7 @@ class TaskStatus(StrEnum):
 class CompletionCheck:
     verified: bool
     reason: str
+    evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,15 +153,34 @@ def _open_turn(events: Sequence[SessionEvent]) -> int | None:
     return open_turn
 
 
-def verify_completion(events: Sequence[SessionEvent], goal: Goal) -> CompletionCheck:
-    """结构验证：`complete` 是持久化的事实，不是模型的一句话。
+def verify_completion(
+    events: Sequence[SessionEvent],
+    goal: Goal,
+    *,
+    artifact_probe: ArtifactProbe | None = None,
+) -> CompletionCheck:
+    """核验 `complete` 声明：结构 + 执行证据 + （可选）实际产物。
 
-    三条：完成事件存在；它归属的 turn 以 `completed` 收尾；若那个 turn 带了
-    `task_id`，必须是本目标（防止"给 A 目标收尾的 turn 顺手把 B 标完成"）。
+    模型调用 `update_goal complete` 只产生"完成声明"（`verification.state=declared`），
+    不能自行判成已验证。本函数按可信证据核验，结论由装配层落盘持久化：
+
+    1. 结构：完成事件存在；它归属的 turn 以 `completed` 收尾；若带 `task_id`，必须
+       是本目标（防止"给 A 目标收尾的 turn 顺手把 B 标完成"）。
+    2. 若目标快照里已有持久化的核验结论（`verified` / `unverified`），直接沿用——
+       重启后不需要重新猜，也不会因为外部环境变化把"未验证"悄悄变成"已验证"。
+    3. 尚未核验（`declared` 或旧日志的 None）时按执行证据核验：
+       - 完成声明所在 turn 内不得有失败/未收尾/被拒绝的工具执行；
+       - 目标创建以来至少有一次成功完成的非目标类工具执行（只声明不做事不算）；
+       - 若注入了产物探针，由它检查实际产物与成功写入记录是否一致。
+       无法满足确定性核验的开放性任务不会被伪造为通过，而是明确判为未通过核验
+       （等待核实或人工确认）。
     """
     completion: SessionEvent | None = None
     for event in events:
         if event.type is not SessionEventType.GOAL_CHANGE:
+            continue
+        # `verify` 是核验结论的快照（相位仍是 complete），不是完成声明本身。
+        if event.data.get("operation") == "verify":
             continue
         raw = event.data.get("goal")
         if not isinstance(raw, dict):
@@ -157,13 +190,30 @@ def verify_completion(events: Sequence[SessionEvent], goal: Goal) -> CompletionC
     if completion is None:
         return CompletionCheck(False, "目标状态为 complete，但日志里找不到对应的 complete 变更")
 
+    # 已持久化的核验结论优先：重启后沿用上次结论，不因环境变化重新推断。
+    persisted = goal.verification
+    if persisted is not None and persisted.state is VerificationState.VERIFIED:
+        return CompletionCheck(
+            True,
+            persisted.reason or "目标完成已通过核验",
+            tuple(persisted.evidence),
+        )
+    if persisted is not None and persisted.state is VerificationState.UNVERIFIED:
+        return CompletionCheck(
+            False,
+            persisted.reason or "完成声明未通过核验",
+            tuple(persisted.evidence),
+        )
+
     start_event: SessionEvent | None = None
-    for event in events:
+    start_index: int | None = None
+    for index, event in enumerate(events):
         if event.seq > completion.seq:
             break
         if event.type is SessionEventType.TURN_START:
             start_event = event
-    if start_event is None:
+            start_index = index
+    if start_event is None or start_index is None:
         return CompletionCheck(False, "完成事件没有归属的 turn")
     turn = int_field(start_event.data, "turn")
     task_id = start_event.data.get("task_id")
@@ -177,7 +227,136 @@ def verify_completion(events: Sequence[SessionEvent], goal: Goal) -> CompletionC
         return CompletionCheck(
             False, f"完成事件所在的 turn {turn} 以 {reason} 结束，不是 completed"
         )
-    return CompletionCheck(True, f"目标在 turn {turn} 内标记完成且该轮正常收尾")
+
+    return _evidence_check(
+        events,
+        goal,
+        start_index=start_index,
+        end_index=_index_of(events, end_event, fallback=len(events) - 1),
+        turn=turn,
+        artifact_probe=artifact_probe,
+    )
+
+
+def _index_of(events: Sequence[SessionEvent], target: SessionEvent, *, fallback: int) -> int:
+    for index, event in enumerate(events):
+        if event.seq == target.seq:
+            return index
+    return fallback
+
+
+def _tool_result_ok(event: SessionEvent) -> tuple[bool, str | None]:
+    """工具结果是否"明确成功"：非 error 且 code 为空或 OK。"""
+    code = event.data.get("code")
+    code_str = code if isinstance(code, str) else None
+    try:
+        message = event.message()
+    except Exception:
+        return False, code_str or "UNREADABLE"
+    is_error = bool(getattr(message, "is_error", False))
+    ok = (not is_error) and (code_str is None or code_str in _SUCCESS_CODES)
+    return ok, code_str
+
+
+def _evidence_check(
+    events: Sequence[SessionEvent],
+    goal: Goal,
+    *,
+    start_index: int,
+    end_index: int,
+    turn: int,
+    artifact_probe: ArtifactProbe | None,
+) -> CompletionCheck:
+    turn_events = events[start_index : end_index + 1]
+
+    # 1) 完成声明所在的这一轮不得留有失败/未收尾/未知的执行证据。
+    turn_calls: dict[str, str] = {}
+    turn_results: dict[str, tuple[bool, str | None]] = {}
+    for event in turn_events:
+        if event.type is SessionEventType.TOOL_CALL:
+            cid = event.data.get("tool_call_id")
+            name = event.data.get("name")
+            if isinstance(cid, str) and isinstance(name, str):
+                turn_calls[cid] = name
+        elif event.type is SessionEventType.TOOL_RESULT:
+            try:
+                message = event.message()
+            except Exception:
+                continue
+            if isinstance(message, ToolResultMessage):
+                turn_results[message.tool_call_id] = _tool_result_ok(event)
+    for cid, name in turn_calls.items():
+        if cid not in turn_results:
+            return CompletionCheck(
+                False, f"完成声明所在轮次存在未收尾的工具调用（{name}），无法确认结果"
+            )
+        ok, code = turn_results[cid]
+        if not ok:
+            return CompletionCheck(
+                False,
+                f"完成声明所在轮次存在失败或未确认的工具执行（{name}: {code or 'ERROR'}）",
+            )
+
+    # 2) 目标创建以来的成功执行证据（排除目标工具自身——声明不能给自己作证）。
+    goal_create_index: int | None = None
+    for index, event in enumerate(events):
+        if event.type is not SessionEventType.GOAL_CHANGE:
+            continue
+        raw = event.data.get("goal")
+        if isinstance(raw, dict) and raw.get("id") == goal.id:
+            goal_create_index = index
+            break
+    window = events[goal_create_index:] if goal_create_index is not None else events
+    calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    order: list[str] = []
+    results: dict[str, bool] = {}
+    for event in window:
+        if event.type is SessionEventType.TOOL_CALL:
+            cid = event.data.get("tool_call_id")
+            name = event.data.get("name")
+            raw_args = event.data.get("arguments")
+            if isinstance(cid, str) and isinstance(name, str):
+                args = raw_args if isinstance(raw_args, dict) else {}
+                calls[cid] = (name, args)
+                order.append(cid)
+        elif event.type is SessionEventType.TOOL_RESULT:
+            try:
+                message = event.message()
+            except Exception:
+                continue
+            if isinstance(message, ToolResultMessage):
+                ok, _ = _tool_result_ok(event)
+                results[message.tool_call_id] = ok
+    successes: list[tuple[str, dict[str, Any]]] = []
+    for cid in order:
+        name, args = calls[cid]
+        if name == _GOAL_TOOL:
+            continue
+        if results.get(cid, False):
+            successes.append((name, args))
+    if not successes:
+        return CompletionCheck(
+            False,
+            "完成声明缺少实际执行证据：目标创建以来没有成功完成的工具执行，无法确认目标已达成",
+        )
+
+    evidence = tuple(f"{name}" for name, _ in successes[:10])
+
+    # 3) 实际产物核验（由装配层注入的探针负责，driver 保持纯逻辑）。
+    if artifact_probe is not None:
+        try:
+            problem = artifact_probe(events)
+        except Exception as exc:  # 探针自身出错按未通过处理，不放行
+            problem = f"产物核验异常（{type(exc).__name__}）"
+        if problem:
+            return CompletionCheck(False, f"产物核验未通过：{problem}", evidence)
+
+    return CompletionCheck(
+        True,
+        f"目标在 turn {turn} 内声明完成且该轮正常收尾，"
+        f"执行证据核验通过（{len(successes)} 次成功工具执行）",
+        evidence,
+    )
 
 
 def assess_task(events: Sequence[SessionEvent]) -> TaskAssessment:
@@ -197,9 +376,9 @@ def assess_task(events: Sequence[SessionEvent]) -> TaskAssessment:
 
     if goal.phase is GoalPhase.COMPLETE:
         check = verify_completion(events, goal)
-        assessment = base(TaskStatus.COMPLETE)
+        status = TaskStatus.COMPLETE if check.verified else TaskStatus.UNVERIFIED
         return TaskAssessment(
-            status=assessment.status,
+            status=status,
             goal=goal,
             goal_id=goal.id,
             round_no=goal.rounds_started,
@@ -379,6 +558,7 @@ def decide_after_round(
     *,
     round_start_seq: int,
     goal_id: str,
+    artifact_probe: ArtifactProbe | None = None,
 ) -> RoundFollowUp:
     """一轮跑完后：目标该继续、暂停、阻塞，还是算完成？"""
     start_index: int | None = None
@@ -413,18 +593,18 @@ def decide_after_round(
         return RoundFollowUp(RoundDisposition.CLEARED, reason="目标已被清除或替换")
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal)
+        check = verify_completion(events, goal, artifact_probe=artifact_probe)
         if check.verified:
             return RoundFollowUp(
                 RoundDisposition.COMPLETE,
                 reason=check.reason,
-                notice=f"后台任务已完成：{_clip(goal.objective)}",
+                notice=f"后台任务已完成并通过核验：{_clip(goal.objective)}",
                 verification=check,
             )
         return RoundFollowUp(
             RoundDisposition.COMPLETE_UNVERIFIED,
             reason=check.reason,
-            notice=f"目标已标记完成但结果验证未通过：{check.reason}",
+            notice=f"目标已声明完成但结果未通过核验：{_clip(check.reason)}（等待核实或人工确认）",
             verification=check,
         )
     if goal.phase is GoalPhase.PAUSED:

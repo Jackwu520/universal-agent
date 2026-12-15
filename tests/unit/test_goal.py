@@ -26,6 +26,7 @@ from universal_agent.agent.kernel.types.goal import (
     GoalError,
     GoalPhase,
     GoalStaleError,
+    VerificationState,
     transition,
 )
 from universal_agent.security.policy.permission import PermissionMode
@@ -66,6 +67,21 @@ def test_completed_goal_can_be_replaced() -> None:
     assert done is not None and done.finished
     fresh = _new(current=done, objective="新的目标")
     assert fresh is not None and fresh.objective == "新的目标"
+
+
+def test_complete_is_only_a_declaration_not_verified() -> None:
+    """complete 只登记模型声明；模型无法自己把核验状态写成 verified。"""
+    done = _new(GoalAction.COMPLETE, _new(), revision=1)
+    assert done is not None
+    assert done.verification is not None
+    assert done.verification.state is VerificationState.DECLARED
+
+
+def test_edit_on_finished_goal_is_refused() -> None:
+    """已完成的目标不允许被 edit 改写验收条件；要新目标就 clear 再 create。"""
+    done = _new(GoalAction.COMPLETE, _new(), revision=1)
+    with pytest.raises(GoalError):
+        _new(GoalAction.EDIT, done, revision=done.revision, objective="把标准改松一点")
 
 
 def test_stale_revision_is_rejected_with_its_own_code() -> None:

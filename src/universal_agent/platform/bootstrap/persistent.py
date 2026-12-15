@@ -30,15 +30,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
 
+from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.agent.intelligence.contracts.types import ToolResultMessage
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import GoalAction, GoalError, GoalPhase
+from universal_agent.agent.kernel.types.goal import (
+    GoalAction,
+    GoalError,
+    GoalPhase,
+    VerificationState,
+)
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
 from universal_agent.agent.runtime.state.events import (
     EVENT_AGENT_TURN_STOPPING,
@@ -49,6 +57,8 @@ from universal_agent.agent.runtime.state.events import (
 )
 from universal_agent.agent.runtime.task.driver import (
     DRIVER_INBOX_SOURCE,
+    ArtifactProbe,
+    CompletionCheck,
     RoundDisposition,
     RoundFollowUp,
     TaskStatus,
@@ -135,6 +145,71 @@ def _bind_goal_stop_gate(
     bus.on(EVENT_AGENT_TURN_STOPPING, handler)
 
 
+def _artifact_probe_for(log: SessionLog) -> ArtifactProbe | None:
+    """实际产物探针：核对"成功写入的文件"与工作区真实内容是否一致。
+
+    只认明确的写文件工具调用（`write_file` 且成功返回），取每个路径最后一次成功写入的
+    内容与磁盘实际内容比较：文件不存在或内容不符 → 核验不通过。它检查的是**实际产物**，
+    不解析目标文本、不硬编码文件名或期望内容（适用范围有限：只覆盖通过 write_file
+    写入的文件；其它副作用仍由执行证据核验）。
+    """
+    cwd = log.meta.cwd
+    if not cwd:
+        return None
+    root = Path(cwd)
+
+    def probe(events: Sequence[SessionEvent]) -> str | None:
+        calls: dict[str, tuple[str, dict[str, Any]]] = {}
+        order: list[str] = []
+        results: dict[str, bool] = {}
+        for event in events:
+            if event.type is SessionEventType.TOOL_CALL:
+                cid = event.data.get("tool_call_id")
+                name = event.data.get("name")
+                raw_args = event.data.get("arguments")
+                if isinstance(cid, str) and isinstance(name, str):
+                    args = raw_args if isinstance(raw_args, dict) else {}
+                    calls[cid] = (name, args)
+                    order.append(cid)
+            elif event.type is SessionEventType.TOOL_RESULT:
+                try:
+                    message = event.message()
+                except Exception:
+                    continue
+                if not isinstance(message, ToolResultMessage):
+                    continue
+                code = event.data.get("code")
+                results[message.tool_call_id] = (not message.is_error) and (
+                    code is None or code == "OK"
+                )
+        latest: dict[str, tuple[str, str]] = {}
+        for cid in order:
+            name, args = calls[cid]
+            if name != "write_file" or not results.get(cid, False):
+                continue
+            path = args.get("path")
+            content = args.get("content")
+            if isinstance(path, str) and isinstance(content, str):
+                latest[path] = (path, content)
+        for path, expected in latest.values():
+            try:
+                target = (root / path).resolve()
+                target.relative_to(root.resolve())
+            except (OSError, ValueError):
+                return f"写入路径 {path} 超出工作区"
+            if not target.is_file():
+                return f"目标文件 {path} 不存在"
+            try:
+                actual = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                return f"读取文件 {path} 失败（{type(exc).__name__}）"
+            if actual != expected:
+                return f"文件 {path} 的内容与成功写入记录不一致"
+        return None
+
+    return probe
+
+
 async def execute_driven_round(
     *,
     runtime: Runtime,
@@ -195,8 +270,13 @@ async def execute_driven_round(
         await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
         return RoundReport(True, followup.disposition, followup.reason)
 
-    # 3. 收尾判定并落状态。
-    followup = decide_after_round(log.events, round_start_seq=round_start_seq, goal_id=next_goal.id)
+    # 3. 收尾判定并落状态（含实际产物核验）。
+    followup = decide_after_round(
+        log.events,
+        round_start_seq=round_start_seq,
+        goal_id=next_goal.id,
+        artifact_probe=_artifact_probe_for(log),
+    )
     await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
     return RoundReport(True, followup.disposition, followup.reason)
 
@@ -221,15 +301,56 @@ async def _apply_followup(
         await _transition_goal(runtime, log, GoalAction.PAUSE, goal_id=goal_id)
     elif followup.disposition is RoundDisposition.COMPLETE_UNVERIFIED:
         _LOGGER.warning(
-            "goal %s marked complete but failed verification (session=%s): %s",
+            "goal %s declared complete but failed verification (session=%s): %s",
             goal_id,
             session_id,
             followup.reason,
         )
+    if followup.disposition in (RoundDisposition.COMPLETE, RoundDisposition.COMPLETE_UNVERIFIED):
+        check = followup.verification
+        if check is not None:
+            await _record_verification(
+                runtime, log, goal_id=goal_id, check=check, session_id=session_id
+            )
     if followup.notice:
         bus = runtime.notice_bus
         if bus is not None:
             await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
+
+
+async def _record_verification(
+    runtime: Runtime,
+    log: SessionLog,
+    *,
+    goal_id: str,
+    check: CompletionCheck,
+    session_id: str,
+) -> None:
+    """把核验结论写进目标快照（goal/change, operation=verify）并落盘。
+
+    这一步是"验证结果必须可靠持久化"的落点：重启后 `fold_goal` 读回同一个
+    `verification` 状态；未验证的目标不会被当成已完成。
+    """
+    current = fold_goal(log.events)
+    if current is None or current.id != goal_id or current.phase is not GoalPhase.COMPLETE:
+        return
+    service = SessionGoalService(log, clock=runtime.clock)
+    state = VerificationState.VERIFIED if check.verified else VerificationState.UNVERIFIED
+    try:
+        service.record_verification(
+            state=state,
+            reason=check.reason,
+            evidence=check.evidence,
+        )
+    except Exception:  # pragma: no cover - 记录失败不应打断收尾
+        _LOGGER.warning(
+            "driver could not persist verification for goal %s (session=%s)",
+            goal_id,
+            session_id,
+            exc_info=True,
+        )
+        return
+    await log.flush(durable=True)
 
 
 async def _transition_goal(

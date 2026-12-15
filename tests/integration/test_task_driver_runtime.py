@@ -23,7 +23,7 @@ from universal_agent.agent.context.session.goal import fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
+from universal_agent.agent.kernel.types.goal import Goal, GoalPhase, VerificationState
 from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import (
@@ -93,10 +93,12 @@ def _events_text(events: list) -> str:
 
 
 async def test_driver_completes_goal_and_notifies(tmp_path: Path) -> None:
-    """一轮驱动里模型真的调工具把目标标成 complete，驱动验证通过并发通知。"""
+    """一轮驱动里模型真的调工具做事、把目标标成 complete，驱动核验通过并发通知。"""
+    (tmp_path / "notes.txt").write_text("hi", encoding="utf-8")
     runtime, fake = await _runtime(
         tmp_path,
         [
+            tool_stream([("c0", "read_file", {"path": "notes.txt"})]),
             tool_stream([("c1", "update_goal", {"action": "complete", "revision": 2})]),
             text_stream("目标已经达成"),
         ],
@@ -118,6 +120,9 @@ async def test_driver_completes_goal_and_notifies(tmp_path: Path) -> None:
         assert goal is not None
         assert goal.phase is GoalPhase.COMPLETE
         assert goal.rounds_started == 1
+        # 核验结论持久化到目标上（不是只活在内存里的判定）
+        assert goal.verification is not None
+        assert goal.verification.state is VerificationState.VERIFIED
 
         # 续跑指令是 developer 消息（来源 driver），这一轮绑定在目标上。
         devs = [e for e in events if e.type is SessionEventType.DEVELOPER_MESSAGE]
@@ -130,8 +135,8 @@ async def test_driver_completes_goal_and_notifies(tmp_path: Path) -> None:
         assert len(notices) == 1
         assert notices[0].source == "task"
         assert "已完成" in notices[0].text
-        # 没被 NUDGE 多打一次：目标在轮内已 complete，收尾钩子放行。
-        assert fake.calls == 2
+        # 没被 NUDGE 多打一次：目标在轮内已 complete，收尾钩子放行（read + complete + 收尾文本）。
+        assert fake.calls == 3
     finally:
         await runtime.close()
 
@@ -274,9 +279,11 @@ async def test_stop_keeps_goal_active_and_restart_resumes_next_round(tmp_path: P
         await runtime.close()
 
     # 新进程：只从磁盘恢复，没有任何内存状态。
+    (tmp_path / "resume.txt").write_text("resume", encoding="utf-8")
     runtime2, _ = await _runtime(
         tmp_path,
         [
+            tool_stream([("c0", "read_file", {"path": "resume.txt"})]),
             tool_stream([("c1", "update_goal", {"action": "complete", "revision": 3})]),
             text_stream("这次完成了"),
         ],

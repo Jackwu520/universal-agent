@@ -29,13 +29,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from universal_agent.agent.context.session import commands
-from universal_agent.agent.context.session.goal import fold_goal
+from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of, latest_todos
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ConfigError, SessionError
 from universal_agent.agent.kernel.types.cancel import CancelCause
+from universal_agent.agent.kernel.types.goal import GoalPhase, VerificationState
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
@@ -52,6 +53,7 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_TURN_START,
     NoticeRaised,
 )
+from universal_agent.agent.runtime.task.driver import assess_task
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
@@ -159,6 +161,12 @@ class SendMessage(BaseModel):
     # 语音实测一个"去翻源码找答案"的 turn 走了 15 步、花了 150 秒。而步数是
     # 每个 turn 的属性，不是进程的属性，所以它跟着请求走，不跟着配置走。
     max_steps: int | None = Field(default=None, ge=1, le=100)
+
+
+class ConfirmCompletion(BaseModel):
+    """人工确认完成请求体：`note` 只用于审计说明，不能改目标本身。"""
+
+    note: str | None = Field(default=None, max_length=500)
 
 
 class InboxText(BaseModel):
@@ -463,6 +471,7 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
     async def get_session(session_id: str) -> dict[str, Any]:
         log = await _open(get_runtime(), session_id)
         metrics = SessionMetrics.from_events(log.events)
+        assessment = assess_task(log.events)
         return {
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
@@ -472,8 +481,53 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             "todos": latest_todos(log.events),
             # 目标同理：前端要显示"这次到底在做什么"，不该去解析事件流。
             # 这里只给投影，写操作一律走模型工具，界面不提供改目标的入口。
+            # `verification` 字段随目标快照一起返回：未通过核验的完成声明不能被展示成
+            # "已完成"。
             "goal": goal_of(log.events),
+            # 任务相位投影：区分 `complete`（核验通过）与 `unverified`（仅有完成声明）。
+            "task": {
+                "status": str(assessment.status),
+                "drivable": assessment.drivable,
+                "reason": assessment.reason,
+                "completion_verified": None
+                if assessment.completion is None
+                else assessment.completion.verified,
+            },
         }
+
+    @api.post("/sessions/{session_id}/goal/confirm")
+    async def confirm_goal_completion(
+        session_id: str, payload: ConfirmCompletion | None = None
+    ) -> dict[str, Any]:
+        """人工确认完成：显式、可审计的授权路径（写进目标快照，operation=verify）。
+
+        只对"已声明完成"（phase=complete）的目标生效；模型工具无法把核验状态改成
+        已验证，只有这条用户主动路径或装配层的证据核验可以。
+        """
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="session is already running a turn")
+        async with lock:
+            log, _agent = await _resident(rt, session_id, permission=None, max_steps=None)
+            current = fold_goal(log.events)
+            if current is None or current.phase is not GoalPhase.COMPLETE:
+                raise HTTPException(
+                    status_code=400, detail="session has no completed goal to confirm"
+                )
+            note = (payload.note or "").strip() if payload is not None else ""
+            reason = "用户人工确认完成" + (f"：{note}" if note else "")
+            service = SessionGoalService(log, clock=rt.clock)
+            updated = service.record_verification(
+                state=VerificationState.VERIFIED,
+                reason=reason,
+                evidence=("manual_confirmation",),
+            )
+            await log.flush(durable=True)
+            return {
+                "goal": updated.model_dump(mode="json") if updated is not None else None,
+                "confirmed": True,
+            }
 
     async def _resident(
         rt: Runtime,
