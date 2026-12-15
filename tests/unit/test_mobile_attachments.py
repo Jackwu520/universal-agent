@@ -76,9 +76,7 @@ def test_no_png_signature_fails_instead_of_faking_success(tmp_path: Path) -> Non
     assert exc.value.status is ActionStatus.FAILED
     assert "不是 PNG" in exc.value.message
     # 失败时不应落盘任何文件。
-    assert not (tmp_path / "attachments").exists() or not any(
-        (tmp_path / "attachments").iterdir()
-    )
+    assert not (tmp_path / "attachments").exists() or not any((tmp_path / "attachments").iterdir())
 
 
 def test_empty_data_fails_with_its_own_message(tmp_path: Path) -> None:

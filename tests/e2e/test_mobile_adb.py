@@ -385,13 +385,17 @@ def _fake_adb(tmp_path: Path, scenario: str) -> list[str]:
     scenario_file = tmp_path / "scenario.txt"
     scenario_file.write_text(scenario, encoding="utf-8")
     script.write_text(
-        _FAKE_ADB.replace("__LOG__", repr(str(log))).replace("__SCENARIO__", repr(str(scenario_file))),
+        _FAKE_ADB.replace("__LOG__", repr(str(log))).replace(
+            "__SCENARIO__", repr(str(scenario_file))
+        ),
         encoding="utf-8",
     )
     return [sys.executable, str(script)]
 
 
-def _store(tmp_path: Path, scenario: str, *, serial: str = "R5CT30TEST", timeout_s: float = 5.0) -> AdbMobileStore:
+def _store(
+    tmp_path: Path, scenario: str, *, serial: str = "R5CT30TEST", timeout_s: float = 5.0
+) -> AdbMobileStore:
     # 同一个用例里要跑多个场景时，调用方会传 `tmp_path / 场景名`：这里负责把目录建出来。
     tmp_path.mkdir(parents=True, exist_ok=True)
     return AdbMobileStore(
@@ -698,9 +702,7 @@ async def test_foreground_prefers_dumpsys_window(tmp_path: Path) -> None:
     assert snapshot.foreground is not None
     assert snapshot.foreground.activity.endswith("SettingsHomepageActivity")
     # 第一源成功时**不应该**再去问第二源：多一次 dumpsys 是白花的 1~2 秒。
-    assert not [
-        item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "activity"]
-    ]
+    assert not [item for item in _argv_log(tmp_path) if item[2:4] == ["shell", "activity"]]
 
 
 async def test_foreground_falls_back_to_mresumed_activity(tmp_path: Path) -> None:
@@ -716,10 +718,7 @@ async def test_foreground_falls_back_to_mresumed_activity(tmp_path: Path) -> Non
     asked = [
         item[4]
         for item in _argv_log(tmp_path)
-        if (
-            item[3:5] == ["dumpsys", "window"]
-            and item[5:6] not in (["policy"], ["displays"])
-        )
+        if (item[3:5] == ["dumpsys", "window"] and item[5:6] not in (["policy"], ["displays"]))
         or item[3:5] == ["dumpsys", "activity"]
     ]
     assert asked == ["window", "activity"]
@@ -799,15 +798,15 @@ async def test_input_text_accepts_ascii_letters_digits_and_safe_punct(
 @pytest.mark.parametrize(
     "text",
     [
-        "",           # 空串
-        "你好",        # 中文
-        "café",       # 非 ASCII 拉丁字母
-        "a;reboot",   # 设备端 sh 会用 ; 拆命令
+        "",  # 空串
+        "你好",  # 中文
+        "café",  # 非 ASCII 拉丁字母
+        "a;reboot",  # 设备端 sh 会用 ; 拆命令
         "a&&b",
         "a|b",
         "$(id)",
         "a`id`",
-        "100%",       # % 在 input text 里有特殊含义
+        "100%",  # % 在 input text 里有特殊含义
     ],
 )
 async def test_input_text_rejects_unsupported_characters_without_sending_anything(
@@ -819,9 +818,7 @@ async def test_input_text_rejects_unsupported_characters_without_sending_anythin
 
     assert exc.value.status is ActionStatus.FAILED
     # 一个字节都不该发出去：非法输入不能"先发一半再报错"。
-    assert not [
-        item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]
-    ]
+    assert not [item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]]
 
 
 async def test_input_text_rejects_over_limit_text(tmp_path: Path) -> None:
@@ -860,9 +857,7 @@ async def test_input_text_uses_adb_keyboard_broadcast_when_the_ime_supports_unic
         base64.b64encode("美国总统".encode()).decode("ascii"),
     ]
     # 两条路只走一条：走了广播就不该再发 `input text`。
-    assert not [
-        item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]
-    ]
+    assert not [item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "input", "text"]]
 
 
 async def test_clear_text_broadcasts_the_ime_action(tmp_path: Path) -> None:
@@ -990,11 +985,7 @@ async def test_launch_app_waits_repeatedly_but_never_raises_on_no_effect(
     store = _store(tmp_path, "launch_no_effect", timeout_s=5.0)
     await store.launch_app("com.android.settings")  # 不抛
 
-    dumps = [
-        item
-        for item in _argv_log(tmp_path)
-        if item[2:5] == ["shell", "dumpsys", "window"]
-    ]
+    dumps = [item for item in _argv_log(tmp_path) if item[2:5] == ["shell", "dumpsys", "window"]]
     # 期间反复问过前台，而不是问一次就下结论。
     assert len(dumps) >= 3
 

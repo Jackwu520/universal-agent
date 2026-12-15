@@ -13,9 +13,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from test_agent_loop import Harness, types_of
 
 from fakes.fake_llm import text_stream, tool_stream
+from fakes.loop_harness import Harness, types_of
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
@@ -26,6 +26,7 @@ from universal_agent.agent.kernel.types.goal import (
     GoalError,
     GoalPhase,
     GoalStaleError,
+    VerificationState,
     transition,
 )
 from universal_agent.security.policy.permission import PermissionMode
@@ -66,6 +67,21 @@ def test_completed_goal_can_be_replaced() -> None:
     assert done is not None and done.finished
     fresh = _new(current=done, objective="新的目标")
     assert fresh is not None and fresh.objective == "新的目标"
+
+
+def test_complete_is_only_a_declaration_not_verified() -> None:
+    """complete 只登记模型声明；模型无法自己把核验状态写成 verified。"""
+    done = _new(GoalAction.COMPLETE, _new(), revision=1)
+    assert done is not None
+    assert done.verification is not None
+    assert done.verification.state is VerificationState.DECLARED
+
+
+def test_edit_on_finished_goal_is_refused() -> None:
+    """已完成的目标不允许被 edit 改写验收条件；要新目标就 clear 再 create。"""
+    done = _new(GoalAction.COMPLETE, _new(), revision=1)
+    with pytest.raises(GoalError):
+        _new(GoalAction.EDIT, done, revision=done.revision, objective="把标准改松一点")
 
 
 def test_stale_revision_is_rejected_with_its_own_code() -> None:
@@ -213,3 +229,45 @@ async def test_second_goal_is_refused_then_clear_removes_the_note(tmp_path: Path
     assert SessionGoalService(log).get() is None
     # 清掉之后提示词里不该再有那一行——否则用户换话题时它还会把模型拉回去。
     assert "未完成的目标" not in fake.requests[-1].messages[0].text
+
+
+def test_goal_render_scopes_background_driver_and_shows_verification() -> None:
+    """P3-07：续跑文案限定“服务运行时”；核验状态如实展示，declared 不是 verified。"""
+    from universal_agent.agent.kernel.types.goal import GoalVerification
+    from universal_agent.extensions.capabilities.tools.definitions.goal import (
+        UpdateGoalArgs,
+        _render,
+    )
+
+    description = UpdateGoalArgs.model_fields["max_rounds"].description or ""
+    assert "仅当本服务运行时" in description
+
+    active = _new()
+    rendered_active = _render(active)
+    assert "仅服务运行时" in rendered_active
+    assert "尚未核验" in rendered_active
+
+    declared = _new(GoalAction.COMPLETE, active, revision=active.revision)
+    assert declared is not None
+    shown_declared = _render(declared)
+    assert "declared" in shown_declared
+    assert "尚未经独立核验" in shown_declared
+
+    verified = declared.model_copy(
+        update={
+            "verification": GoalVerification(state=VerificationState.VERIFIED, reason="产物已比对")
+        }
+    )
+    assert "verified" in _render(verified)
+    assert "产物已比对" in _render(verified)
+
+    unverified = declared.model_copy(
+        update={
+            "verification": GoalVerification(
+                state=VerificationState.UNVERIFIED, reason="产物核验未通过"
+            )
+        }
+    )
+    shown_unverified = _render(unverified)
+    assert "unverified" in shown_unverified
+    assert "产物核验未通过" in shown_unverified

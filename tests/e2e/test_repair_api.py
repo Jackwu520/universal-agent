@@ -66,9 +66,7 @@ async def _seed_half_open(settings: Settings, *, start_tool: bool = True) -> Non
 
 def _client(tmp_path: Path, settings: Settings) -> TestClient:
     registry = LlmRegistry()
-    registry.register(
-        FakeLlm([text_stream("好了")]), name="fake", make_default=SELECTION
-    )
+    registry.register(FakeLlm([text_stream("好了")]), name="fake", make_default=SELECTION)
     runtime = _asyncio_run(Runtime.create(settings, llm=registry))
     return TestClient(create_app(settings, runtime=runtime))
 
@@ -109,17 +107,9 @@ def test_sending_a_message_repairs_then_runs(tmp_path: Path) -> None:
         events = client.get(f"/sessions/{SESSION}").json()["events"]
 
     assert _codes(events) == [TOOL_OUTCOME_UNKNOWN]
-    turns = [
-        e["data"]["turn"]
-        for e in events
-        if e["type"] == str(SessionEventType.TURN_START)
-    ]
+    turns = [e["data"]["turn"] for e in events if e["type"] == str(SessionEventType.TURN_START)]
     assert turns == [1, 2], "修复补的是第 1 轮的收尾，新一轮必须是第 2 轮"
-    reasons = [
-        e["data"]["reason"]
-        for e in events
-        if e["type"] == str(SessionEventType.TURN_END)
-    ]
+    reasons = [e["data"]["reason"] for e in events if e["type"] == str(SessionEventType.TURN_END)]
     assert reasons == ["interrupted", "completed"]
 
 
@@ -134,7 +124,9 @@ def test_inject_does_not_wake_but_also_repairs_once(tmp_path: Path) -> None:
 
     assert _codes(events) == [TOOL_OUTCOME_UNKNOWN]
     assert not [
-        e for e in events if e["type"] == str(SessionEventType.TURN_START) and e["data"]["turn"] == 2
+        e
+        for e in events
+        if e["type"] == str(SessionEventType.TURN_START) and e["data"]["turn"] == 2
     ], "inject 不该凭空开一轮"
 
 
@@ -151,9 +143,11 @@ def test_concurrent_injects_repair_exactly_once(tmp_path: Path) -> None:
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(
                 pool.map(
-                    lambda i: client.post(
-                        f"/sessions/{SESSION}/inject", json={"text": f"顺便 {i}"}
-                    ).status_code,
+                    lambda i: (
+                        client.post(
+                            f"/sessions/{SESSION}/inject", json={"text": f"顺便 {i}"}
+                        ).status_code
+                    ),
                     range(4),
                 )
             )
@@ -177,9 +171,7 @@ def test_not_started_code_reaches_the_log(tmp_path: Path) -> None:
     assert _codes(events) == [TOOL_NOT_STARTED]
 
 
-def test_repair_is_only_reachable_when_becoming_the_writer(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_repair_is_only_reachable_when_becoming_the_writer(tmp_path: Path, monkeypatch) -> None:
     """修复只在**接管写入权**那一次发生；之后的请求一轮都不许再修。
 
     这条直接盯着位置而不是结果：常驻 Agent 已经存在（可能正在跑、可能刚跑完）时，

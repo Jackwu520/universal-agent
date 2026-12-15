@@ -92,9 +92,7 @@ def inject(entity_id: str, fault: str | None) -> None:
     client = mqtt.Client(CallbackAPIVersion.VERSION2, client_id=f"inject-{time.time()}")
     client.connect(HOST, PORT)
     client.loop_start()
-    info = client.publish(
-        f"{PREFIX}/{kind}/{name}/inject", json.dumps({"fault": fault}), qos=1
-    )
+    info = client.publish(f"{PREFIX}/{kind}/{name}/inject", json.dumps({"fault": fault}), qos=1)
     info.wait_for_publish(timeout=2)
     time.sleep(0.2)  # 让设备进程处理完再返回，避免测试与它竞速
     client.loop_stop()
@@ -140,11 +138,15 @@ async def test_turn_on_round_trip(store: MqttHomeStore) -> None:
 
 async def test_set_brightness_zero_turns_the_light_off(store: MqttHomeStore) -> None:
     """设备侧规则：亮度 0 就是关灯。客户端不替设备做这个决定。"""
-    await call(store, "home_light_set_brightness", {"target": "light.living_room_strip", "level": 40})
+    await call(
+        store, "home_light_set_brightness", {"target": "light.living_room_strip", "level": 40}
+    )
     lit = store.observe().find("light.living_room_strip")
     assert lit is not None and lit.state.power == "on"
 
-    await call(store, "home_light_set_brightness", {"target": "light.living_room_strip", "level": 0})
+    await call(
+        store, "home_light_set_brightness", {"target": "light.living_room_strip", "level": 0}
+    )
     light = store.observe().find("light.living_room_strip")
     assert light is not None
     assert light.state.power == "off"

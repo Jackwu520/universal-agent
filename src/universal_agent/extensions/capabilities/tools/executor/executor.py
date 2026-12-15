@@ -32,6 +32,7 @@ from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
 from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -50,12 +51,18 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,
+    DangerLevel,
     Decision,
     DecisionKind,
     Policy,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# 重放守卫：收到 (工具名, 模型原始参数) 返回非空说明时，把这次调用**强制降级为审批**，
+# 即使当前权限档位是 ALLOW。用于"上一次同样的调用结果未知（可能有副作用）"——
+# 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
+ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
 
 
 class ToolRun(StrictModel):
@@ -67,6 +74,9 @@ class ToolRun(StrictModel):
     # **只有被 `tools/pre-execute` 改写过时才有值**：原始参数已经在 `tool/call` 事件里，
     # 无条件再记一份会让日志里出现两份互相矛盾的参数，而读日志的人无从判断哪份作数。
     arguments: dict[str, JsonValue] | None = None
+    # 这次调用实际走到了哪一步（未执行 / 已执行 / 部分执行 / 结果未知）。
+    # 写进 `tool/result` 事件，崩溃恢复与重放守卫据此判断"能不能安全重试"。
+    execution: ToolExecution = ToolExecution.EXECUTED
 
 
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
@@ -76,10 +86,17 @@ def _failed(code: ErrorCode, message: str) -> ToolOutcome:
 class _StageFailure(Exception):
     """拦截链拒绝了这次调用。携带的是"最终该返回什么"，不是异常本身。"""
 
-    def __init__(self, outcome: ToolOutcome, decision: Decision) -> None:
+    def __init__(
+        self,
+        outcome: ToolOutcome,
+        decision: Decision,
+        *,
+        execution: ToolExecution = ToolExecution.NOT_EXECUTED,
+    ) -> None:
         super().__init__(outcome.content)
         self.outcome = outcome
         self.decision = decision
+        self.execution = execution
 
 
 class ToolExecutor:
@@ -96,6 +113,8 @@ class ToolExecutor:
         spill: SpillStore | None = None,
         remember_approvals: bool = True,
         bus: TypedEventBus | None = None,
+        replay_guard: ReplayGuard | None = None,
+        unattended_exec_guard: bool = False,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -108,11 +127,19 @@ class ToolExecutor:
         self._on_ask = on_ask
         self._on_decided = on_decided
         self._spill = spill
-        # "本 turn 内已批准"的记忆。键是工具名而不是 (world, capability)：
-        # 工具名在注册表里已经唯一，这个阶段还没有世界维度的歧义。
+        # "本 turn 内已批准"的记忆。键是 (工具名, 危险等级) 而不是只有工具名：
+        # 工具名在注册表里已经唯一，但如果同一 turn 内同名工具被重新注册成更高的
+        # 危险等级（配置重载、插件替换），仅按名字复用会把"刚才那次低风险批准"
+        # 扩大成对更高风险动作的授权。带上危险等级后，声明不变时行为与 D-033 一致，
+        # 声明变严时必然重新询问。
         self._remember = remember_approvals
         self._turn = -1
-        self._approved: set[str] = set()
+        self._approved: set[tuple[str, DangerLevel]] = set()
+        self._replay_guard = replay_guard
+        # 后台无人值守执行守卫：OS 级沙盒接入之前，后台驱动轮次即使处于 ALLOW 档位，
+        # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
+        # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
+        self._unattended_exec_guard = unattended_exec_guard
 
     @property
     def registry(self) -> ToolRegistry:
@@ -168,7 +195,9 @@ class ToolExecutor:
         try:
             arguments, args = await self._pre_execute(call, definition, ctx, args)
         except _StageFailure as failure:
-            return self._finish(call, failure.outcome, failure.decision, started)
+            return self._finish(
+                call, failure.outcome, failure.decision, started, execution=failure.execution
+            )
 
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
         decision = self._policy.check(definition.name, arguments, definition.danger)
@@ -176,9 +205,41 @@ class ToolExecutor:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
             )
+        # 重放守卫：用**模型原始参数**（`call.arguments`，与日志 `tool/call` 同一份）
+        # 去比对"结果未知的旧调用"。只读工具没有副作用，永远不拦。
+        forced_replay = (
+            self._replay_guard(definition.name, call.arguments)
+            if self._replay_guard is not None and definition.danger is not DangerLevel.READ
+            else None
+        )
+        if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
+            decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
+        # 必须逐次确认的情形：重放守卫、always_confirm、后台无人值守执行守卫。
+        must_confirm = forced_replay is not None or definition.always_confirm
+        # 后台执行守卫：ALLOW 档位只代表"用户允许前台放行"，不代表允许后台无人值守
+        # 自动跑宿主机命令。OS 级沙盒未接入前一律降级为逐次确认，无审批人则拒绝。
+        if (
+            self._unattended_exec_guard
+            and decision.kind is DecisionKind.ALLOW
+            and definition.danger in (DangerLevel.EXEC, DangerLevel.DESTRUCTIVE)
+        ):
+            decision = Decision(
+                kind=DecisionKind.ASK,
+                reason="后台无人值守轮次不得自动执行宿主机命令或破坏性操作，需要逐次人工确认",
+                rule="background-exec-guard",
+                remember=False,
+            )
+            must_confirm = True
         if decision.kind is DecisionKind.ASK:
-            reusable = self._remember and decision.remember and not definition.always_confirm
-            if reusable and definition.name in self._approved:
+            reusable = (
+                self._remember
+                and decision.remember
+                and not definition.always_confirm
+                and forced_replay is None
+                and not must_confirm
+            )
+            approval_key = (definition.name, definition.danger)
+            if reusable and approval_key in self._approved:
                 decision = Decision(
                     kind=DecisionKind.ALLOW,
                     reason=f"{definition.name} was approved earlier in this turn",
@@ -186,18 +247,22 @@ class ToolExecutor:
                 )
             else:
                 # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
-                approval = await self._ask(call, definition, ctx, decision, arguments)
+                approval = await self._ask(
+                    call, definition, ctx, decision, arguments, must_confirm=must_confirm
+                )
                 if approval is not None:
                     return self._finish(call, approval[0], approval[1], started)
                 if reusable:
-                    self._approved.add(definition.name)
+                    self._approved.add(approval_key)
 
-        outcome = await self._execute(definition, args, ctx)
+        outcome, execution = await self._execute(definition, args, ctx)
         outcome = self._validate_output(definition, outcome)
         outcome = await self._post_execute(call, definition, ctx, outcome)
         outcome = await self._maybe_spill(outcome, definition, call, ctx)
         rewritten = None if arguments == call.arguments else arguments
-        return self._finish(call, outcome, decision, started, arguments=rewritten)
+        return self._finish(
+            call, outcome, decision, started, arguments=rewritten, execution=execution
+        )
 
     # —— 拦截链 ——
 
@@ -322,6 +387,12 @@ class ToolExecutor:
         definition = self._registry.get(call.name)
         if definition is None or not definition.concurrency_safe or call.arguments_error:
             return False
+        if self._unattended_exec_guard and definition.danger in (
+            DangerLevel.EXEC,
+            DangerLevel.DESTRUCTIVE,
+        ):
+            # 后台守卫会把它降级为逐次确认——不能当作"自动放行"并行跑。
+            return False
         try:
             definition.args_model.model_validate(call.arguments)
         except ValidationError:
@@ -338,11 +409,16 @@ class ToolExecutor:
         ctx: ToolContext,
         decision: Decision,
         arguments: dict[str, JsonValue],
+        *,
+        must_confirm: bool = False,
     ) -> tuple[ToolOutcome, Decision] | None:
         """返回 None 表示已批准，返回 (outcome, decision) 表示被拒/超时。
 
         `arguments` 单独传，是因为它可能已经被 `tools/pre-execute` 改写：
         让人批准一个和真正执行的不一样的参数，等于审批流是个摆设。
+
+        `must_confirm=True` 时审批请求带着强制确认标记——审批器的"本会话/本轮全部
+        允许"不能自动批准它，必须逐次得到本次确认。
         """
         if self._approver is None:
             return (
@@ -350,7 +426,9 @@ class ToolExecutor:
                     ErrorCode.TOOL_DENIED,
                     f"{definition.name} requires approval but no approver is configured",
                 ),
-                Decision(kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule),
+                Decision(
+                    kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule
+                ),
             )
         request = ApprovalRequest(
             session_id=ctx.session_id,
@@ -359,6 +437,7 @@ class ToolExecutor:
             arguments=arguments,
             danger=definition.danger,
             reason=decision.reason,
+            must_confirm=must_confirm,
         )
         if self._on_ask is not None:
             await self._on_ask(request)
@@ -441,9 +520,7 @@ class ToolExecutor:
             **value,
             "$spill": {"path": ref.path, "chars": ref.chars, "bytes": ref.bytes},
         }
-        return outcome.model_copy(
-            update={"content": store.render(ref, preview), "value": merged}
-        )
+        return outcome.model_copy(update={"content": store.render(ref, preview), "value": merged})
 
     def _validate_output(self, definition: ToolDefinition, outcome: ToolOutcome) -> ToolOutcome:
         """按 `output_model` 校验结果的结构化载荷。
@@ -464,34 +541,46 @@ class ToolExecutor:
             return outcome
         return outcome.model_copy(update={"value": parsed.model_dump(mode="json")})
 
-    async def _notify_decided(
-        self, request: ApprovalRequest, outcome: ApprovalOutcome
-    ) -> None:
+    async def _notify_decided(self, request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
         if self._on_decided is not None:
             await self._on_decided(request, outcome)
 
     async def _execute(
         self, definition: ToolDefinition, args: Any, ctx: ToolContext
-    ) -> ToolOutcome:
+    ) -> tuple[ToolOutcome, ToolExecution]:
+        """真正 dispatch 给工具实现，并标注执行状态。
+
+        工具**正常返回**（哪怕它返回的是业务失败，例如 shell 非零退出）是一次明确结果：
+        工具自己知道做了什么，`EXECUTED`。工具抛异常 / 超时意味着 dispatch 之后
+        副作用范围无法确定（可能写了一半、进程起了一部分），保守记为 `PARTIAL`：
+        重放守卫不会把它当作"已安全结束"的证明。
+        """
         try:
-            return await self._guard(definition.handler(ctx, args), definition, ctx.cancel)
+            outcome = await self._guard(definition.handler(ctx, args), definition, ctx.cancel)
         except Cancelled:
             raise
         except ToolError as exc:
-            return _failed(exc.code, exc.message)
+            return _failed(exc.code, exc.message), ToolExecution.PARTIAL
         except AgentError as exc:
-            return _failed(exc.code, exc.message)
+            return _failed(exc.code, exc.message), ToolExecution.PARTIAL
         except TimeoutError:
-            return _failed(
-                ErrorCode.TOOL_TIMEOUT,
-                f"{definition.name} exceeded {definition.timeout_s}s",
+            return (
+                _failed(
+                    ErrorCode.TOOL_TIMEOUT,
+                    f"{definition.name} exceeded {definition.timeout_s}s",
+                ),
+                ToolExecution.PARTIAL,
             )
         except Exception as exc:
-            return _failed(
-                ErrorCode.TOOL_FAILED, f"{type(exc).__name__}: {exc}"
+            return (
+                _failed(ErrorCode.TOOL_FAILED, f"{type(exc).__name__}: {exc}"),
+                ToolExecution.PARTIAL,
             )
+        return outcome, ToolExecution.EXECUTED
 
-    async def _guard(self, awaitable: Any, definition: ToolDefinition, cancel: CancelToken | None) -> ToolOutcome:
+    async def _guard(
+        self, awaitable: Any, definition: ToolDefinition, cancel: CancelToken | None
+    ) -> ToolOutcome:
         """执行 + 超时 + 取消。三条通道谁是第一个到的，就按谁处理。"""
         task: asyncio.Future[ToolOutcome] = asyncio.ensure_future(awaitable)
         if cancel is None:
@@ -531,6 +620,7 @@ class ToolExecutor:
         started: float,
         *,
         arguments: dict[str, JsonValue] | None = None,
+        execution: ToolExecution = ToolExecution.NOT_EXECUTED,
     ) -> ToolRun:
         return ToolRun(
             tool_call_id=call.id,
@@ -539,6 +629,7 @@ class ToolExecutor:
             decision=decision,
             duration_ms=int((self._clock.monotonic() - started) * 1000),
             arguments=arguments,
+            execution=execution,
         )
 
 
@@ -548,4 +639,3 @@ def _format_validation(exc: ValidationError) -> str:
         location = ".".join(str(p) for p in error["loc"]) or "(root)"
         parts.append(f"{location}: {error['msg']}")
     return "; ".join(parts)
-

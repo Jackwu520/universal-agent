@@ -99,9 +99,7 @@ def _run_goal(args: str, goal: Goal | None) -> CommandResult:
         return CommandResult(
             f"已清除目标（{goal.id}）：{_clip(goal.objective)}", None, operation="clear"
         )
-    return CommandResult(
-        f"/goal 只认 clear，或用 /goal 查看当前目标。收到的是：{sub}", goal
-    )
+    return CommandResult(f"/goal 只认 clear，或用 /goal 查看当前目标。收到的是：{sub}", goal)
 
 
 def describe(goal: Goal | None) -> str:
@@ -111,10 +109,31 @@ def describe(goal: Goal | None) -> str:
     lines = [
         f"目标：{goal.objective}",
         f"状态：{goal.phase}（修订 {goal.revision}）",
-        # 这两个数字现在只是记录：没有 Task Driver，就没有"自己往下跑"这回事。
-        # 写成"已续跑 X/Y 轮"会让人以为它在后台推，然后等一个不会来的结果。
-        f"续跑：已记录 {goal.rounds_started}/{goal.max_rounds} 轮（仅记录，当前不会自动续跑）",
+        # 服务运行时后台驱动会继续推进 active 目标；CLI 单次运行不启动驱动。
+        f"续跑：已开始 {goal.rounds_started}/{goal.max_rounds} 轮"
+        "（服务在线时后台驱动会继续推进；达到上限或被阻塞即停）",
     ]
+    acceptance = goal.acceptance
+    if acceptance is None or not acceptance.conditions:
+        lines.append("验收条件：未提供（没有可信的可自动核验依据，完成后等待人工确认）")
+    else:
+        parts: list[str] = []
+        for condition in acceptance.conditions:
+            if condition.kind.value == "file_exists":
+                parts.append(f"文件存在 {condition.path}")
+            elif condition.kind.value == "file_equals":
+                parts.append(f"{condition.path} 内容 = {condition.value!r}")
+            else:
+                parts.append(f"{condition.path} 包含 {condition.value!r}")
+        lines.append(
+            f"验收条件（来源 {acceptance.source}，v{acceptance.version}）：" + "；".join(parts)
+        )
+    verification = goal.verification
+    if verification is None:
+        lines.append("核验：尚未核验")
+    else:
+        reason = f"（{verification.reason}）" if verification.reason else ""
+        lines.append(f"核验：{verification.state.value}［{verification.source.value}］{reason}")
     if goal.blocker:
         lines.append(f"卡在：{goal.blocker}")
     lines.append("/goal clear 可以清除它。")

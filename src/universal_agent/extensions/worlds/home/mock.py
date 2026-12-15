@@ -45,20 +45,36 @@ class MockHomeStore:
             # 客厅两盏灯：这是"房间不是设备身份"的最直接证明——
             # 旧模型里 lights 的 key 是房间，第二盏灯根本放不进去。
             "light.living_room_main": _device(
-                "light.living_room_main", EntityType.LIGHT, "客厅主灯", "living_room",
-                power="off", brightness=60,
+                "light.living_room_main",
+                EntityType.LIGHT,
+                "客厅主灯",
+                "living_room",
+                power="off",
+                brightness=60,
             ),
             "light.living_room_strip": _device(
-                "light.living_room_strip", EntityType.LIGHT, "客厅氛围灯", "living_room",
-                power="off", brightness=30,
+                "light.living_room_strip",
+                EntityType.LIGHT,
+                "客厅氛围灯",
+                "living_room",
+                power="off",
+                brightness=30,
             ),
             "light.bedroom_main": _device(
-                "light.bedroom_main", EntityType.LIGHT, "卧室主灯", "bedroom",
-                power="off", brightness=40,
+                "light.bedroom_main",
+                EntityType.LIGHT,
+                "卧室主灯",
+                "bedroom",
+                power="off",
+                brightness=40,
             ),
             "light.kitchen_main": _device(
-                "light.kitchen_main", EntityType.LIGHT, "厨房灯", "kitchen",
-                power="off", brightness=80,
+                "light.kitchen_main",
+                EntityType.LIGHT,
+                "厨房灯",
+                "kitchen",
+                power="off",
+                brightness=80,
             ),
             "lock.front_door": _device(
                 "lock.front_door", EntityType.LOCK, "入户门", "entrance", locked=True

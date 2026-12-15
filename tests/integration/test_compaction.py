@@ -39,6 +39,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
+    Usage,
     UserMessage,
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
@@ -425,6 +426,26 @@ def test_carried_summary_is_none_without_previous() -> None:
 
     assert plan is not None
     assert plan.carried is None
+
+
+def test_second_compaction_range_extends_back_to_carried_summary_start() -> None:
+    """二次压缩把旧摘要和保留区一段原文一起压掉时，区间必须回退到旧起点。
+
+    旧摘要节点的身份 seq 是摘要事件自身的 seq（写在日志末尾，比保留区原文都大），
+    折叠后却排在保留区原文之前。直接取首尾节点的 seq 会得到 start > end 的非法区间，
+    日志里表现为 SESSION_CORRUPT。
+    """
+    compactor = Compactor(threshold_chars=10, keep_chars=5)
+    nodes: list[tuple[int, UserMessage]] = [(100, _user(_SUMMARY_PREFIX + "【进展】\n- 旧摘要"))]
+    nodes += [(seq, _user("背景" * 50)) for seq in range(5, 12)]
+
+    plan = compactor.plan(nodes, force=True, carried_seq=100, carried_start_seq=1)
+
+    assert plan is not None
+    assert plan.start_seq == 1
+    # 端点只取非摘要节点的最大 seq：比它更靠后的保留区原文不能被一起遮掉。
+    assert 5 <= plan.end_seq < 11
+    assert plan.start_seq <= plan.end_seq
 
 
 def test_carry_unfinished_restores_dropped_item() -> None:
@@ -879,3 +900,163 @@ def test_tool_result_long_conclusion_enters_transcript() -> None:
     assert plan is not None
     assert "37 passed" in plan.transcript
     assert "line-000" in plan.transcript
+
+
+def test_summary_request_is_clamped_to_input_budget() -> None:
+    """T16：摘要请求自身也要装进窗口（旧行为在 4k 窗口下输入是窗口的 4 倍）。
+
+    默认 `transcript_chars=40_000` / `summary_tokens=3_072` 与窗口无关；给了
+    `input_token_budget` 后，transcript 与输出上限都要被夹进预算，否则摘要调用
+    必然 400、压缩永久失败（`_maybe_compact` 只能反复走 except）。
+    """
+    import asyncio
+
+    from universal_agent.agent.intelligence.contracts.meter import (
+        CHARS_PER_TOKEN,
+        effective_input_budget,
+    )
+    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+
+    decision = effective_input_budget(
+        ModelCapability(context_window=4_000, source="explicit"), requested_output=3_072
+    )
+    assert decision.enabled is True
+    assert decision.input_budget > 0
+
+    nodes: list[tuple[int, UserMessage]] = [
+        (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)
+    ]
+    nodes.extend([(60, _user("继续")), (61, _user("最后的任务"))])
+
+    # 对照：不传预算时 transcript 远大于 4k 窗口能装下的量。
+    default = Compactor(threshold_chars=10, keep_chars=1)
+    default_plan = default.plan(nodes, force=True)  # type: ignore[arg-type]
+    assert default_plan is not None
+    assert len(default_plan.transcript) > 4_000 * CHARS_PER_TOKEN
+
+    budgeted = Compactor(
+        threshold_chars=10,
+        keep_chars=1,
+        input_token_budget=decision.input_budget,
+    )
+    plan = budgeted.plan(nodes, force=True)  # type: ignore[arg-type]
+    assert plan is not None
+    assert len(plan.transcript) <= int(decision.input_budget * CHARS_PER_TOKEN)
+    assert len(plan.transcript) <= 4_000 * CHARS_PER_TOKEN
+    assert plan.transcript.startswith("（更早的部分已省略）")
+    # 截断的是靠前的历史，尾部（更接近现在）必须留下，且历史本身没被改写。
+    assert "继续" in plan.transcript
+    assert len(nodes) == 32
+
+    fake = FakeLlm([text_stream("摘要正文")])
+
+    async def run() -> int | None:
+        llm = LlmRegistry()
+        llm.register(fake, name="fake", make_default=SELECTION)
+        await budgeted.summarize(plan, llm=llm, spec=llm.prepare(SELECTION))
+        return fake.requests[0].max_tokens
+
+    assert asyncio.run(run()) == min(3_072, decision.input_budget)
+
+
+def test_summary_max_tokens_never_exceeds_input_budget_or_model_cap() -> None:
+    """P2-04：摘要请求的 max_tokens 只能收窄，不能突破输入预算或模型输出上限。
+
+    旧实现 `max(base, summary_tokens)` 在 `UA_LLM_MAX_TOKENS` 配得很大时会把
+    输出预留顶出窗口；这里用小窗口 + 大 `max_tokens` 覆盖两种封顶来源：
+    1) 调用方配置的 `max_tokens` 大于 `summary_tokens` 时被压到 `summary_tokens`；
+    2) 模型声明 `capability.max_output_tokens` 时再取更小值。
+    """
+    import asyncio
+
+    from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
+    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+
+    nodes: list[tuple[int, UserMessage]] = [
+        (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)
+    ]
+    nodes.extend([(60, _user("继续")), (61, _user("最后的任务"))])
+
+    def _max_tokens(
+        capability: ModelCapability,
+        configured_max_tokens: int,
+    ) -> tuple[int, object]:
+        decision = effective_input_budget(capability, requested_output=3_072)
+        assert decision.enabled is True and decision.input_budget > 0
+        budgeted = Compactor(
+            threshold_chars=10,
+            keep_chars=1,
+            input_token_budget=decision.input_budget,
+        )
+        plan = budgeted.plan(nodes, force=True)  # type: ignore[arg-type]
+        assert plan is not None
+        selection = ModelSelection(
+            provider="fake",
+            model="test-model",
+            params={"max_tokens": configured_max_tokens},
+            capability=capability,
+        )
+        fake = FakeLlm([text_stream("摘要正文")])
+
+        async def run() -> tuple[int, object]:
+            llm = LlmRegistry()
+            llm.register(fake, name="fake", make_default=selection)
+            result = await budgeted.summarize(plan, llm=llm, spec=llm.prepare(selection))
+            return fake.requests[0].max_tokens, result
+
+        return asyncio.run(run())
+
+    # 1) 大 max_tokens 不能抬高到 summary_tokens 以上（cap 不设输出上限）。
+    cap_no_limit = ModelCapability(context_window=8_000, max_output_tokens=None, source="explicit")
+    chosen, result = _max_tokens(cap_no_limit, 6_000)
+    assert chosen == 3_072
+    assert chosen < 6_000
+    assert result.summary == "摘要正文"  # type: ignore[attr-defined]
+
+    # 2) 模型声明的输出上限更小时，摘要请求继续收窄到 cap.max_output_tokens。
+    cap_small_output = ModelCapability(
+        context_window=8_000, max_output_tokens=1_024, source="explicit"
+    )
+    chosen, _ = _max_tokens(cap_small_output, 6_000)
+    assert chosen == 1_024
+    assert chosen <= cap_small_output.max_output_tokens  # type: ignore[operator]
+
+    # 3) 调用方本来配得更小时遵循更小值（摘要不能擅自抬高用户的 max_tokens）。
+    chosen, _ = _max_tokens(cap_no_limit, 512)
+    assert chosen == 512
+
+
+async def test_summary_usage_is_recorded_and_request_attribution_logged(tmp_path: Path) -> None:
+    """P3-05/P3-08：摘要调用用量必须进 meter；请求级 model/provider 落事件。"""
+    summary_usage = Usage(input_tokens=900, output_tokens=60)
+    turn_usage = Usage(input_tokens=300, output_tokens=20)
+    harness = Harness(
+        tmp_path,
+        [
+            text_stream("摘要正文", usage=summary_usage),
+            text_stream("好的", usage=turn_usage),
+        ],
+    )
+    agent, fake, log = await harness.build()
+
+    agent.send("继续")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert fake.calls == 2
+
+    snapshot = agent._meter.snapshot()
+    assert snapshot.calls == 2
+    assert snapshot.input_tokens == 1_200
+    assert snapshot.output_tokens == 80
+    # 主对话的用量仍是估算锚点：摘要调用记录不能把 last_prompt_tokens 覆盖成摘要值。
+    assert snapshot.last_prompt_tokens == turn_usage.input_tokens
+
+    compaction_payload = compaction_events(log)[0].data
+    assert compaction_payload["model"] == SELECTION.model
+    assert compaction_payload["provider"] == SELECTION.provider
+
+    assistant_events = [
+        event for event in log.events if event.type is SessionEventType.ASSISTANT_MESSAGE
+    ]
+    assert assistant_events[-1].data["model"] == SELECTION.model
+    assert assistant_events[-1].data["provider"] == SELECTION.provider

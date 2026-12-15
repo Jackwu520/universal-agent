@@ -125,14 +125,11 @@ def _describe(snapshot: HomeSnapshot, highlight: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def _success(
-    entity: Entity, store: HomeStore, done: str
-) -> ToolOutcome:
+def _success(entity: Entity, store: HomeStore, done: str) -> ToolOutcome:
     snapshot = store.observe()
     return ToolOutcome(
         content=(
-            f"{entity.name}（{entity.entity_id}）{done}。\n"
-            f"状态：{_format_state(entity.state)}"
+            f"{entity.name}（{entity.entity_id}）{done}。\n状态：{_format_state(entity.state)}"
         ),
         value=snapshot.model_dump(mode="json", exclude_none=True),
         action=ActionResult(

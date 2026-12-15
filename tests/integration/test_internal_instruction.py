@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_agent_loop import Harness
 
 from fakes.fake_llm import text_stream, tool_stream
+from fakes.loop_harness import Harness
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
@@ -47,9 +47,7 @@ async def test_internal_instruction_is_written_as_developer(tmp_path: Path) -> N
     result = await agent.run_turn()
 
     assert result is not None
-    assert [m.role for m in _messages_of(log, SessionEventType.DEVELOPER_MESSAGE)] == [
-        "developer"
-    ]
+    assert [m.role for m in _messages_of(log, SessionEventType.DEVELOPER_MESSAGE)] == ["developer"]
     assert not _messages_of(log, SessionEventType.USER_MESSAGE), "不许同时留一条用户发言"
 
 
@@ -117,9 +115,7 @@ async def test_step_boundary_injection_uses_the_same_gate(tmp_path: Path) -> Non
         "user",
         "user",
     ]
-    assert [m.role for m in _messages_of(log, SessionEventType.DEVELOPER_MESSAGE)] == [
-        "developer"
-    ]
+    assert [m.role for m in _messages_of(log, SessionEventType.DEVELOPER_MESSAGE)] == ["developer"]
 
 
 async def test_instruction_only_turn_has_no_user_message(tmp_path: Path) -> None:
@@ -165,9 +161,7 @@ async def test_developer_message_is_not_merged_into_system(tmp_path: Path) -> No
 
 async def test_instruction_survives_into_the_next_request(tmp_path: Path) -> None:
     """历史回放：上一轮的指令在下一轮请求里仍然可见，且顺序未变。"""
-    harness = Harness(
-        tmp_path, [text_stream("一"), text_stream("二")], mode=PermissionMode.ALLOW
-    )
+    harness = Harness(tmp_path, [text_stream("一"), text_stream("二")], mode=PermissionMode.ALLOW)
     agent, fake, _log = await harness.build()
 
     agent.send("继续推进", source="driver")

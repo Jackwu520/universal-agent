@@ -199,9 +199,7 @@ def is_abstention(raw: tuple[float, float]) -> bool:
     return raw[0] < 0 or raw[1] < 0
 
 
-def to_screen_px(
-    raw: tuple[float, float], screen_size: tuple[int, int]
-) -> tuple[int, int]:
+def to_screen_px(raw: tuple[float, float], screen_size: tuple[int, int]) -> tuple[int, int]:
     """千分比 → 屏幕像素。
 
     图片尺寸在这里**约掉了**：x_图 = raw/1000 × 图宽，x_屏 = x_图 × 屏宽/图宽 = raw/1000 × 屏宽。
@@ -223,7 +221,9 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text).lower()
 
 
-def label_match(want: str, label: str) -> Literal["exact", "target_in_label", "label_in_target"] | None:
+def label_match(
+    want: str, label: str
+) -> Literal["exact", "target_in_label", "label_in_target"] | None:
     """目标与标签是怎么对上的；对不上返回 None。
 
     三个方向的证据强度不同：相等最强；标签是目标的一部分（模型写的描述比屏幕上的字长，
@@ -413,9 +413,7 @@ class VisionEnumerator(Protocol):
 
     model: str
 
-    async def enumerate(
-        self, *, image_png: bytes, image_size: tuple[int, int]
-    ) -> str:
+    async def enumerate(self, *, image_png: bytes, image_size: tuple[int, int]) -> str:
         """返回模型的**原始文本**，格式解析交给调用方。"""
         ...
 
@@ -479,9 +477,7 @@ class OpenAiVisionLocator:
             action="视觉定位",
         )
 
-    async def enumerate(
-        self, *, image_png: bytes, image_size: tuple[int, int]
-    ) -> str:
+    async def enumerate(self, *, image_png: bytes, image_size: tuple[int, int]) -> str:
         return await self._ask(
             system=ENUMERATE_SYSTEM,
             image_png=image_png,
@@ -512,9 +508,7 @@ class OpenAiVisionLocator:
                             media_type="image/png",
                             data_base64=base64.b64encode(image_png).decode("ascii"),
                         ),
-                        TextBlock(
-                            text=f"图片尺寸：{image_size[0]}x{image_size[1]}\n{extra_text}"
-                        ),
+                        TextBlock(text=f"图片尺寸：{image_size[0]}x{image_size[1]}\n{extra_text}"),
                     ]
                 ),
             ],
@@ -543,9 +537,7 @@ class OpenAiVisionLocator:
                 block.text for block in folded.message.content if isinstance(block, TextBlock)
             )
             reasoning = "".join(
-                block.text
-                for block in folded.message.content
-                if isinstance(block, ReasoningBlock)
+                block.text for block in folded.message.content if isinstance(block, ReasoningBlock)
             )
             out = (text or reasoning).strip()
             if not out:

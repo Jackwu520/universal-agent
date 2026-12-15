@@ -240,9 +240,7 @@ def build_music_tools(seam: MusicSeam) -> list[ToolDefinition]:
                 else None
             )
             try:
-                target = await seam.play(
-                    track, query=args.query or None, cancel=context.cancel
-                )
+                target = await seam.play(track, query=args.query or None, cancel=context.cancel)
             except MusicError as exc:
                 return ToolOutcome(
                     content=f"没法定位要播的歌：{exc.message}",

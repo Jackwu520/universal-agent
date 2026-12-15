@@ -45,7 +45,7 @@ _SELECTION = ModelSelection(provider="fake", model="m")
         '<svg viewBox="0 0 680 100"><rect fill="#ff0000" /></svg>',
         '<svg viewBox="0 0 680 100"><a href="javascript:alert(1)">x</a></svg>',
         '<svg viewBox="0 0 680 100"><rect style="fill:url(#x)" /></svg>',
-        '<svg><rect /></svg>',
+        "<svg><rect /></svg>",
         '<div viewBox="0 0 680 100"></div>',
     ],
 )
@@ -55,7 +55,9 @@ def test_validator_rejects_unsafe_markup(markup: str) -> None:
 
 
 def test_validator_accepts_generated_markup() -> None:
-    svg = svg_doc(title="标题 <b>安全</b>", height=100, body='<rect x="1" y="1" width="2" height="2" />')
+    svg = svg_doc(
+        title="标题 <b>安全</b>", height=100, body='<rect x="1" y="1" width="2" height="2" />'
+    )
     assert "&lt;b&gt;" in svg
     assert validate(svg) == svg
 
@@ -64,8 +66,22 @@ def test_three_tools_emit_valid_widgets() -> None:
     async def run() -> None:
         tools = {tool.name: tool for tool in build_visual_tools()}
         cases = [
-            ("chart_bar", BarArgs(title="调用量", items=[{"label": "周一", "value": 3}, {"label": "周二", "value": 7}], unit="次")),
-            ("chart_line", LineArgs(title="趋势", labels=["一", "二", "三"], series=[{"name": "A", "values": [3, 7, 5]}])),
+            (
+                "chart_bar",
+                BarArgs(
+                    title="调用量",
+                    items=[{"label": "周一", "value": 3}, {"label": "周二", "value": 7}],
+                    unit="次",
+                ),
+            ),
+            (
+                "chart_line",
+                LineArgs(
+                    title="趋势",
+                    labels=["一", "二", "三"],
+                    series=[{"name": "A", "values": [3, 7, 5]}],
+                ),
+            ),
             ("diagram_flow", FlowArgs(title="流程", steps=["抓取", "提取", "渲染"])),
         ]
         for name, args in cases:
@@ -75,7 +91,7 @@ def test_three_tools_emit_valid_widgets() -> None:
             widget = outcome.widgets[0]
             assert widget.format == "svg"
             assert widget.markup.startswith("<svg")
-            assert "viewBox=\"0 0 680" in widget.markup
+            assert 'viewBox="0 0 680' in widget.markup
             assert validate(widget.markup)
             assert widget.markup not in outcome.content  # 模型侧文字里没有 markup
 

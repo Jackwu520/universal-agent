@@ -58,7 +58,9 @@ class DeviceInfo(BaseModel):
     而"不知道型号"和"设备不在"是两件事，不能因为拿不到型号就报成不可达。
     """
 
-    serial: str = Field(description="adb 设备序列号；USB 形如 R5CT30XXXXX，Wi-Fi 形如 192.168.1.23:5555")
+    serial: str = Field(
+        description="adb 设备序列号；USB 形如 R5CT30XXXXX，Wi-Fi 形如 192.168.1.23:5555"
+    )
     model: str | None = None
     android_version: str | None = None
     sdk: int | None = None
@@ -193,7 +195,6 @@ class ConnectedDevice(BaseModel):
     selected: bool = False
 
 
-
 class UiDump(BaseModel):
     """一次 UI dump 的解析结果。
 
@@ -243,7 +244,8 @@ class MobileSnapshot(BaseModel):
         description="屏幕亮着 / 正在变暗 / 已熄灭 / 息屏显示 / 屏保；unknown=没问到，不等于看不见",
     )
     keyguard: bool | None = Field(
-        default=None, description="锁屏是否正在显示；None=没问到。锁屏显示时控件树里是锁屏，不是应用"
+        default=None,
+        description="锁屏是否正在显示；None=没问到。锁屏显示时控件树里是锁屏，不是应用",
     )
     nodes: list[UiNode] = Field(default_factory=list)
     total_nodes: int = 0
@@ -312,18 +314,18 @@ class ScreenshotRef(BaseModel):
 # 同一个 MISMATCH 既可能是"看到了明确的相反状态"，也可能是"命令执行了但无法确认"，
 # 这两件事对模型的意义完全不同——前者该换方法，后者该再观察一次或问人。
 Verification = Literal[
-    "confirmed",          # 有正向证据：目标控件 + 界面变化
-    "reached",            # 明确到达目标状态（如前台就是桌面）
+    "confirmed",  # 有正向证据：目标控件 + 界面变化
+    "reached",  # 明确到达目标状态（如前台就是桌面）
     "already_satisfied",  # 动作前就已经处于目标状态
-    "inert_target",       # 点/滑在没有可交互、可滚动的位置，未变化符合预期
-    "no_effect",          # 命中了可点控件，但界面没有任何变化
+    "inert_target",  # 点/滑在没有可交互、可滚动的位置，未变化符合预期
+    "no_effect",  # 命中了可点控件，但界面没有任何变化
     "unexpected_screen",  # 界面变了，但不是期望的那个（如按 home 到了别的 App）
-    "insufficient",       # 命令已执行，但无法确认效果
+    "insufficient",  # 命令已执行，但无法确认效果
     # —— 以下两个是 M1 第二阶段（swipe）新增，专治"零位移"与"测不出"的混淆 ——
-    "no_movement",          # **测过了**，位移小于阈值：确实没动（如已到列表边界）
+    "no_movement",  # **测过了**，位移小于阈值：确实没动（如已到列表边界）
     "insufficient_evidence",  # **测不出**：可匹配节点不足 / 界面未静止，不能下任何结论
     # —— T2 新增：动作**没有发出**，因为它会落在敏感位置 ——
-    "permission_denied",    # 被 World 内的敏感特征判定拒绝，设备未被触碰
+    "permission_denied",  # 被 World 内的敏感特征判定拒绝，设备未被触碰
 ]
 
 # 允许按的键，闭集而不是"任意 keycode"：模型没有"输入任意键值"的通道。
@@ -441,10 +443,7 @@ def input_text_problem(text: str, *, unicode_ok: bool = False) -> str | None:
     if text == "":
         return "输入文本为空：没有要输入的内容"
     if len(text) > TEXT_INPUT_MAX_CHARS:
-        return (
-            f"输入文本 {len(text)} 个字符，超过上限 {TEXT_INPUT_MAX_CHARS}。"
-            "请拆成多次输入"
-        )
+        return f"输入文本 {len(text)} 个字符，超过上限 {TEXT_INPUT_MAX_CHARS}。请拆成多次输入"
     if unicode_ok:
         return None
     bad: list[str] = []
@@ -483,15 +482,20 @@ class ContentMovement(BaseModel):
     measurable: bool = Field(
         description="本次快照里是否有足够可匹配的节点（≥2）来测量位移。False 时下面几个字段无意义"
     )
-    moved: bool = Field(default=False, description="测得的位移是否超过阈值（measurable 为 False 时恒为 False）")
-    axis: Literal["x", "y"] | None = Field(default=None, description="手势的主轴：纵向滚动是 y，翻页是 x")
+    moved: bool = Field(
+        default=False, description="测得的位移是否超过阈值（measurable 为 False 时恒为 False）"
+    )
+    axis: Literal["x", "y"] | None = Field(
+        default=None, description="手势的主轴：纵向滚动是 y，翻页是 x"
+    )
     px: int = Field(default=0, description="带符号的位移中位数（像素）；正值表示朝屏幕右/下")
     direction: Literal["up", "down", "left", "right"] | None = Field(
         default=None, description="内容移动的方向；None 表示测量不出来"
     )
     matched: int = Field(default=0, description="参与配对的可匹配节点数；<2 视为测不出")
     threshold_px: int = Field(
-        default=0, description="本次判定用的位移阈值（视口 5%，不低于 24px）；回弹/重排的残位移就卡在这条线以下"
+        default=0,
+        description="本次判定用的位移阈值（视口 5%，不低于 24px）；回弹/重排的残位移就卡在这条线以下",
     )
 
 

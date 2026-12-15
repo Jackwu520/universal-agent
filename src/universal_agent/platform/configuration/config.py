@@ -18,7 +18,12 @@ from pathlib import Path
 
 from pydantic import Field
 
+from universal_agent.agent.intelligence.contracts.meter import (
+    effective_input_budget,
+    tokens_to_chars,
+)
 from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.agent.intelligence.routing.registry import ModelCapability
 from universal_agent.agent.kernel.exceptions.errors import ConfigError
 from universal_agent.security.policy.permission import PermissionMode
 
@@ -115,11 +120,29 @@ class Settings(StrictModel):
     # 模型真实窗口（token）。0 = 未声明，此时不做夹取——也就没人挡着你把预算填到
     # 模型装不下。填了它，`max_prompt_chars` 会被夹到不超过这个数。
     context_window: int = 0
+    # 输出预留（token，C1-B/M19）。0 = 沿用现有 `max_tokens`（`UA_LLM_MAX_TOKENS`，
+    # 缺省 2048）；来源与模型能力声明共用 `UA_LLM_MAX_OUTPUT_TOKENS`。
+    max_output_tokens: int = 0
+    # 安全余量（token，C1-B/M19）。0 = 自动 `max(256, 5% × context_window)`。
+    safety_margin_tokens: int = 0
     # 压缩触发线与压缩后保留量，按预算比例算。默认 0.6/0.35 意味着两次压缩之间
     # 只有 25% 预算的净增长空间：档位调大时这两个值若不跟着走，压缩还会一样频繁。
     compact_at: float = 0.6
     compact_keep: float = 0.35
     approval_timeout_s: float = 300.0
+    # —— 持续任务驱动（UA-1）——
+    # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
+    # 关闭后驱动不启动（目标仍可被手动操作），用于脚本化测试或不希望自动续跑的部署。
+    task_driver: bool = True
+    # 扫描间隔（秒）：多久看一次各会话有没有该继续的目标。
+    task_driver_poll_s: float = 1.0
+    # 同时最多跑几个会话的驱动轮次（同一会话永远只有一个执行者）。
+    task_driver_max_concurrent: int = 1
+    # OS 级沙盒接入前，后台无人值守轮次即使处于 ALLOW 档位也不得自动执行宿主机命令
+    # 或破坏性操作（一律降级为逐次人工确认，无审批人则拒绝）。这是**显式的项目负责人
+    # 授权开关**，默认关闭；只有明确设置 `UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC=1`
+    # 才允许后台自动执行 EXEC/DESTRUCTIVE 工具。
+    task_driver_allow_unattended_exec: bool = False
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -303,6 +326,16 @@ class Settings(StrictModel):
             fallback=0,
             name="UA_LLM_CONTEXT_WINDOW",
         )
+        max_output_tokens = _size(
+            merged.get("UA_LLM_MAX_OUTPUT_TOKENS"),
+            fallback=0,
+            name="UA_LLM_MAX_OUTPUT_TOKENS",
+        )
+        safety_margin_tokens = _size(
+            merged.get("UA_LLM_SAFETY_MARGIN_TOKENS"),
+            fallback=0,
+            name="UA_LLM_SAFETY_MARGIN_TOKENS",
+        )
         compact_at = _ratio(merged.get("UA_COMPACT_AT"), fallback=0.6, name="UA_COMPACT_AT")
         compact_keep = _ratio(merged.get("UA_COMPACT_KEEP"), fallback=0.35, name="UA_COMPACT_KEEP")
         if compact_keep >= compact_at:
@@ -328,11 +361,25 @@ class Settings(StrictModel):
             permission=_permission(merged.get("UA_PERMISSION")),
             experience_extract=_experience_extract(merged.get("UA_EXPERIENCE_EXTRACT")),
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
-            max_prompt_chars=_clamp_budget(budget, window),
+            max_prompt_chars=_clamp_budget(
+                budget,
+                window,
+                max_output_tokens=_output_reserve(max_output_tokens, merged),
+                safety_margin_tokens=safety_margin_tokens,
+            ),
             context_window=window,
+            max_output_tokens=max_output_tokens,
+            safety_margin_tokens=safety_margin_tokens,
             compact_at=compact_at,
             compact_keep=compact_keep,
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
+            task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
+            task_driver_max_concurrent=int(merged.get("UA_TASK_DRIVER_MAX_CONCURRENT") or 1),
+            task_driver_allow_unattended_exec=(
+                merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC", "0").lower()
+                in {"1", "true", "yes"}
+            ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),
@@ -492,14 +539,122 @@ def _ratio(raw: str | None, *, fallback: float, name: str) -> float:
     return value
 
 
-def _clamp_budget(budget: int, window: int) -> int:
-    """字符预算不得超过模型窗口的 token 数。
+_DEFAULT_OUTPUT_RESERVE = 2_048
+_DEFAULT_SAFETY_RATIO = 0.05
 
-    口径故意取"1 字符 = 1 token"这个最坏假设：中文确实接近 1:1，而代码/英文约
-    1 token = 3~4 字符。所以这个夹取对纯代码项目偏保守——但它绝不会在中文长文上
-    把请求送过窗口。宁可多压几次，不要一个 400 把整轮任务废掉。
+
+def _output_reserve(max_output_tokens: int, env: Mapping[str, str]) -> int:
+    """实际用于夹取的输出预留 token 数（D9）。
+
+    显式 `UA_LLM_MAX_OUTPUT_TOKENS` 优先；未配时沿用现有 `max_tokens`
+    （`UA_LLM_MAX_TOKENS`，缺省 2048）。解析失败不在配置夹取这一层抛错——
+    `LlmRegistry.from_env` 会报出真正的 `UA_LLM_MAX_TOKENS` 错误，这里只需给出
+    一个安全的默认预留。
     """
-    return budget if window <= 0 else min(budget, window)
+    if max_output_tokens > 0:
+        return max_output_tokens
+    raw = (env.get("UA_LLM_MAX_TOKENS") or "").strip()
+    if not raw:
+        return _DEFAULT_OUTPUT_RESERVE
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_OUTPUT_RESERVE
+    return value if value > 0 else _DEFAULT_OUTPUT_RESERVE
+
+
+def _clamp_budget(
+    budget: int,
+    window: int,
+    *,
+    max_output_tokens: int = 0,
+    safety_margin_tokens: int = 0,
+) -> int:
+    """把字符预算夹到"token 意义上真正可用"的范围内（M18）。
+
+    旧实现 `min(budget, window)` 拿字符数与 token 数直接比大小，隐含"1 字符 = 1 token"：
+    对代码/英文偏紧（1 token 通常装 3~4 字符），声明 32k 窗口时 160k 字符的预算被压到
+    32k 字符（≈13k token），只用了四成容量。现在先把窗口换成**输入 token 预算**
+    （扣掉输出预留与安全余量，口径完全复用 `effective_input_budget`），再用与 token
+    估算同源的 CJK 感知换算折回**保守**字符上限（`tokens_to_chars`，默认按全中文
+    1 字/token），最后与用户配置取小——夹取方向只往下、不往上抬用户预算。
+
+    为什么不再乘 `CHARS_PER_TOKEN=2.5`：`TokenMeter` 对汉字按 1 字/token 计，
+    配置按 2.5 折算会让全中文场景的字符门限在 token 意义上偏松约 2.5 倍（P2-05），
+    字符裁剪与 token 闸门/压缩阈值打架。按最坏情况（全中文）折算则任何混合文本
+    都不会超 token 预算。
+
+    未声明窗口（`window <= 0`）时与旧实现逐字一致：直接返回用户配置。
+    预留 + 余量吃满窗口（`decision.enabled=False` 或输入预算非正）时**抛
+    `ConfigError`**：旧实现静默返回 0，导致 `max_prompt_chars=0` 裁光历史且 token
+    闸门 `enabled=False`，用户看不出配置已经不可用（P3-03）。
+    """
+    if window <= 0:
+        return budget
+    cap = ModelCapability(
+        context_window=window,
+        max_output_tokens=max_output_tokens or None,
+        source="explicit",
+        note="from settings budget clamp",
+    )
+    requested = max_output_tokens if max_output_tokens > 0 else _DEFAULT_OUTPUT_RESERVE
+    ratio = safety_margin_tokens / window if safety_margin_tokens > 0 else _DEFAULT_SAFETY_RATIO
+    decision = effective_input_budget(cap, requested_output=requested, safety_ratio=ratio)
+    if not decision.enabled or decision.input_budget <= 0:
+        raise ConfigError(
+            f"UA_LLM_CONTEXT_WINDOW={window} is too small: output reserve "
+            f"{decision.output_reserve} + safety margin {decision.safety_margin} leaves no "
+            f"room for input ({decision.reason}); lower UA_LLM_MAX_OUTPUT_TOKENS/"
+            f"UA_LLM_MAX_TOKENS or raise UA_LLM_CONTEXT_WINDOW"
+        )
+    return min(budget, tokens_to_chars(decision.input_budget))
+
+
+def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings:
+    """按新的模型环境重算与窗口/预算相关的 Settings 字段（M20）。
+
+    只重算 `context_window` / `max_prompt_chars` / `max_output_tokens` /
+    `safety_margin_tokens` 四项；**不用 `Settings.load()` 全量重建**——那样会把
+    workspace、数据目录、权限档位一起换掉，而"改个模型或窗口"不该有换工作区的副作用。
+    解析口径与 `Settings.load()` 同源（同一个 `_size` / `_clamp_budget`），
+    不存在"启动一套、热更新另一套"的两份账。
+    """
+    window = _size(
+        env.get("UA_LLM_CONTEXT_WINDOW"),
+        fallback=0,
+        name="UA_LLM_CONTEXT_WINDOW",
+    )
+    budget = _size(
+        env.get("UA_MAX_PROMPT_CHARS"),
+        # 缺这个键时保持现有预算，不回落 160_000：旧实现会在只改模型的 PATCH 里
+        # 把用户已调过的预算静默重置成默认值（P3-03）。生产 `_llm_env()` 含文件值，
+        # 这条主要防 API 局部更新或程序化构造的 Settings 被重置。
+        fallback=settings.max_prompt_chars,
+        name="UA_MAX_PROMPT_CHARS",
+    )
+    max_output_tokens = _size(
+        env.get("UA_LLM_MAX_OUTPUT_TOKENS"),
+        fallback=0,
+        name="UA_LLM_MAX_OUTPUT_TOKENS",
+    )
+    safety_margin_tokens = _size(
+        env.get("UA_LLM_SAFETY_MARGIN_TOKENS"),
+        fallback=0,
+        name="UA_LLM_SAFETY_MARGIN_TOKENS",
+    )
+    return settings.model_copy(
+        update={
+            "context_window": window,
+            "max_prompt_chars": _clamp_budget(
+                budget,
+                window,
+                max_output_tokens=_output_reserve(max_output_tokens, env),
+                safety_margin_tokens=safety_margin_tokens,
+            ),
+            "max_output_tokens": max_output_tokens,
+            "safety_margin_tokens": safety_margin_tokens,
+        }
+    )
 
 
 def _resolve(base: Path, raw: str) -> Path:

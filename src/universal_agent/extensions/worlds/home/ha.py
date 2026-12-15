@@ -140,7 +140,9 @@ class HaHomeStore:
         # HA 没有"设置亮度"这个语义动作：调亮度就是 turn_on 带 brightness_pct。
         # 0 必须走 turn_off，因为 brightness_pct 的合法区间不含 0。
         if level <= 0:
-            return await self._act(target, "light", "turn_off", {}, lambda e: e.state.power == "off")
+            return await self._act(
+                target, "light", "turn_off", {}, lambda e: e.state.power == "off"
+            )
         return await self._act(
             target,
             "light",
@@ -331,17 +333,13 @@ def _is_off(entity: Entity) -> bool:
 
 
 def _mark_unavailable(entity: Entity) -> Entity:
-    return entity.model_copy(
-        update={"state": entity.state.model_copy(update={"available": False})}
-    )
+    return entity.model_copy(update={"state": entity.state.model_copy(update={"available": False})})
 
 
 def _differs(before: dict[str, Entity], after: dict[str, Entity]) -> bool:
     if before.keys() != after.keys():
         return True
-    return any(
-        before[key].state.model_dump() != after[key].state.model_dump() for key in after
-    )
+    return any(before[key].state.model_dump() != after[key].state.model_dump() for key in after)
 
 
 def _to_entity(raw: dict[str, Any]) -> Entity | None:

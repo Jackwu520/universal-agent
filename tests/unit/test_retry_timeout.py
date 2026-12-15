@@ -89,10 +89,7 @@ def _one_then_stall() -> AsyncIterator[StreamChunk]:
 async def _drain(
     open_stream, policy: RetryPolicy, *, cancel: CancelToken | None = None
 ) -> list[StreamChunk]:
-    return [
-        chunk
-        async for chunk in stream_with_retry(open_stream, policy, cancel=cancel)
-    ]
+    return [chunk async for chunk in stream_with_retry(open_stream, policy, cancel=cancel)]
 
 
 # 测试级上限，比所有被测时限（0.05–5s）高一个层次：被测 0.05s、这里 3s。

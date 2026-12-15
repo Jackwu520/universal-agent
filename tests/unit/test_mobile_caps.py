@@ -62,8 +62,12 @@ from universal_agent.extensions.worlds.mobile.services.caps import (
 from universal_agent.security.policy.permission import DangerLevel
 
 
-def _tools(store: FakeMobileStore | None = None, tmp_path: Path | None = None) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
-    attachments = AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path) if tmp_path else None
+def _tools(
+    store: FakeMobileStore | None = None, tmp_path: Path | None = None
+) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+    attachments = (
+        AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path) if tmp_path else None
+    )
     fake = store or FakeMobileStore(attachments=attachments)
     tools = build_mobile_tools(fake, simulated=True)
     return {tool.name: tool for tool in tools}, fake
@@ -161,7 +165,9 @@ async def test_observe_says_unknown_when_foreground_cannot_be_detected() -> None
 
 async def test_observe_marks_empty_screen_explicitly() -> None:
     tools, fake = _tools()
-    fake.set_screen(foreground=ForegroundApp(package="com.netflix.mediaclient", activity=".Main"), nodes=[])
+    fake.set_screen(
+        foreground=ForegroundApp(package="com.netflix.mediaclient", activity=".Main"), nodes=[]
+    )
     outcome = await _call(tools["mobile_observe"])
     assert "没有可读文本或可交互节点" in outcome.content
 
@@ -170,7 +176,9 @@ async def test_observe_text_is_capped_for_huge_screens() -> None:
     """300 个节点的界面必须只说前 40 个，并明确告诉模型"截断了"。"""
     tools, fake = _tools()
     nodes = [UiNode(index=i, text=f"项目{i}", bounds=(0, i, 100, i + 8)) for i in range(300)]
-    fake.set_screen(foreground=ForegroundApp(package="com.tencent.mm", activity=".ui.LauncherUI"), nodes=nodes)
+    fake.set_screen(
+        foreground=ForegroundApp(package="com.tencent.mm", activity=".ui.LauncherUI"), nodes=nodes
+    )
     outcome = await _call(tools["mobile_observe"])
 
     assert outcome.content.count("「项目") == 40
@@ -238,8 +246,7 @@ async def test_every_tool_maps_faults_consistently(fault: str) -> None:
     # 每个工具都要有**合法参数**才能走到 store：参数不合法会在校验层就被拒，
     # 那样验的是 Pydantic 而不是"设备故障如何映射"。
     outcomes = [
-        await _invoke(tool, _VALID_ARGS.get(name, NoArgs()))
-        for name, tool in tools.items()
+        await _invoke(tool, _VALID_ARGS.get(name, NoArgs())) for name, tool in tools.items()
     ]
     assert all(item.is_error for item in outcomes)
     assert all(item.action is not None and not item.action.ok for item in outcomes)
@@ -479,7 +486,10 @@ async def test_home_without_launcher_name_reports_insufficient_not_failure() -> 
 async def test_write_tools_map_disconnect_to_unreachable() -> None:
     tools, fake = _tools()
     fake.set_offline()
-    for name, args in (("mobile_tap", TapArgs(x=10, y=10)), ("mobile_press_key", KeyArgs(key="back"))):
+    for name, args in (
+        ("mobile_tap", TapArgs(x=10, y=10)),
+        ("mobile_press_key", KeyArgs(key="back")),
+    ):
         outcome = await _invoke(tools[name], args)
         assert outcome.action is not None
         assert outcome.action.status is ActionStatus.UNREACHABLE
@@ -681,12 +691,12 @@ def test_swipe_arguments_reject_bad_values() -> None:
     with pytest.raises(ValidationError):
         SwipeArgs(start_x=540, start_y=1800, end_x=540, end_y=900, duration_ms=5000)
     with pytest.raises(ValidationError):
-        SwipeArgs.model_validate({"start_x": "540; reboot", "start_y": 1800, "end_x": 540, "end_y": 900})
+        SwipeArgs.model_validate(
+            {"start_x": "540; reboot", "start_y": 1800, "end_x": 540, "end_y": 900}
+        )
     # 浮点坐标也不行：input swipe 只接受整数像素。
     with pytest.raises(ValidationError):
-        SwipeArgs.model_validate(
-            {"start_x": 540.5, "start_y": 1800, "end_x": 540, "end_y": 900}
-        )
+        SwipeArgs.model_validate({"start_x": 540.5, "start_y": 1800, "end_x": 540, "end_y": 900})
 
 
 # —— 看不见就不点：熄屏 / 变暗 / 停在锁屏 ——
@@ -846,9 +856,7 @@ async def test_set_text_replaces_the_leftover_text_after_tapping_the_field() -> 
     fake.use_screen("settings")
     fake.unicode_text = True
 
-    outcome = await _invoke(
-        tools["mobile_set_text"], SetTextArgs(text="hello", field="搜索设置")
-    )
+    outcome = await _invoke(tools["mobile_set_text"], SetTextArgs(text="hello", field="搜索设置"))
 
     value = ActionSnapshot.model_validate(outcome.value)
     assert outcome.is_error is False
@@ -1114,9 +1122,7 @@ def _view_tools(tmp_path: Path) -> tuple[dict[str, ToolDefinition], FakeMobileSt
     """开关打开时的装配（对应 `UA_LLM_IMAGES=1`）。"""
     attachments = AttachmentStore(tmp_path / "attachments", workspace_root=tmp_path)
     fake = FakeMobileStore(attachments=attachments)
-    tools = build_mobile_tools(
-        fake, simulated=True, attachments=attachments, view_by_default=True
-    )
+    tools = build_mobile_tools(fake, simulated=True, attachments=attachments, view_by_default=True)
     return {tool.name: tool for tool in tools}, fake
 
 
@@ -1247,9 +1253,7 @@ async def test_every_write_tool_attaches_the_screen_when_its_verdict_is_not_ok(
         fake.use_page(2)
     elif screen == "launch:cold":
 
-        async def launch_is_still_starting(
-            package: str, activity: str | None = None
-        ) -> None:
+        async def launch_is_still_starting(package: str, activity: str | None = None) -> None:
             return None
 
         monkeypatch.setattr(fake, "launch_app", launch_is_still_starting)

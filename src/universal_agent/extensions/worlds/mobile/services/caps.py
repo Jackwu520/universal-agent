@@ -500,8 +500,12 @@ class SwipeArgs(BaseModel):
     位移由惯性决定、模型无法预测。所以这里给死默认值并卡上下限。
     """
 
-    start_x: int = Field(ge=0, le=20_000, description="滑动起点 x（像素）；先 mobile_observe 拿分辨率与 bounds")
-    start_y: int = Field(ge=0, le=20_000, description="滑动起点 y（像素）；不要落在状态栏/底部导航/左右边缘")
+    start_x: int = Field(
+        ge=0, le=20_000, description="滑动起点 x（像素）；先 mobile_observe 拿分辨率与 bounds"
+    )
+    start_y: int = Field(
+        ge=0, le=20_000, description="滑动起点 y（像素）；不要落在状态栏/底部导航/左右边缘"
+    )
     end_x: int = Field(ge=0, le=20_000, description="滑动终点 x（像素）")
     end_y: int = Field(ge=0, le=20_000, description="滑动终点 y（像素）")
     duration_ms: int = Field(
@@ -549,7 +553,9 @@ class WheelArgs(BaseModel):
 
     @model_validator(mode="after")
     def _require_locator(self) -> WheelArgs:
-        given = [name for name in ("node", "text", "resource_id") if getattr(self, name) is not None]
+        given = [
+            name for name in ("node", "text", "resource_id") if getattr(self, name) is not None
+        ]
         if len(given) != 1:
             raise ValueError("必须且只能给一种定位：node / text / resource_id 之一")
         return self
@@ -741,9 +747,7 @@ def _check_point(info: DeviceInfo, x: int, y: int, role: str) -> None:
         )
 
 
-def _field_center(
-    snapshot: MobileSnapshot, args: SetTextArgs
-) -> tuple[int, int, str] | None:
+def _field_center(snapshot: MobileSnapshot, args: SetTextArgs) -> tuple[int, int, str] | None:
     """`mobile_set_text` 要点哪个输入框：给 (x, y, 描述)；不该点时返回 None。
 
     三条路按可靠性排：编号（界面没变时最准）→ 框上的文字（虚影也能当路标）→
@@ -769,9 +773,7 @@ def _field_center(
             )
     else:
         fields = [
-            item
-            for item in snapshot.nodes
-            if item.class_name.endswith("EditText") and item.enabled
+            item for item in snapshot.nodes if item.class_name.endswith("EditText") and item.enabled
         ]
         node = next((item for item in fields if item.focused), None) or (
             fields[0] if fields else None
@@ -888,7 +890,11 @@ def _describe_device(info: DeviceInfo) -> str:
     lines = [f"serial={info.serial}"]
     lines.append(f"model={info.model or '未知'}")
     if info.android_version:
-        lines.append(f"android={info.android_version}（SDK {info.sdk}）" if info.sdk else f"android={info.android_version}")
+        lines.append(
+            f"android={info.android_version}（SDK {info.sdk}）"
+            if info.sdk
+            else f"android={info.android_version}"
+        )
     else:
         lines.append("android=未知")
     # 与 mobile_observe 报同一个口径（当前朝向）。朝向和面板自然尺寸写出来，是为了让模型
@@ -972,9 +978,7 @@ def _describe_snapshot(snapshot: MobileSnapshot) -> str:
         header.append("前台：未知（dumpsys 未给出当前焦点窗口）")
 
     kept = len(snapshot.nodes)
-    header.append(
-        f"可见节点 {kept} 个（原始 {snapshot.total_nodes} 个节点，纯布局容器已省略）"
-    )
+    header.append(f"可见节点 {kept} 个（原始 {snapshot.total_nodes} 个节点，纯布局容器已省略）")
     # 只在真的有输入框时说这一句：搜索框里的「虚影」是模型反复清空的源头，
     # 而它没法从节点上分辨那行字是内容还是提示语——干脆告诉它不必分辨。
     if any(node.class_name.endswith("EditText") for node in snapshot.nodes):
@@ -1054,7 +1058,6 @@ def _empty_tree_note(snapshot: MobileSnapshot) -> str:
         "也可能是界面正在切换、这次没读到。最直接的办法是 mobile_observe(attach_image=true) "
         "让截图直接给你看，或隔一两秒再观察一次）"
     )
-
 
 
 def visual_trigger(snapshot: MobileSnapshot) -> str | None:
@@ -1397,9 +1400,7 @@ def _locate_outcome(result: LocateResult, lines: list[str]) -> ToolOutcome:
     )
 
 
-def _tree_locate(
-    description: str, node: UiNode, nodes: list[UiNode]
-) -> ToolOutcome:
+def _tree_locate(description: str, node: UiNode, nodes: list[UiNode]) -> ToolOutcome:
     """控件树命中：不需要截图，也不需要模型。"""
     x1, y1, x2, y2 = node.bounds or (0, 0, 0, 0)
     x, y = (x1 + x2) // 2, (y1 + y2) // 2
@@ -1433,9 +1434,7 @@ def _tree_locate(
             "依据：控件树文本匹配，**没有调用视觉模型**（控件树优先，视觉只是兜底）。",
         ]
     if not clickable:
-        lines.append(
-            "注意：这个节点本身不可点，点它的中心通常会落在包住它的那一行上。"
-        )
+        lines.append("注意：这个节点本身不可点，点它的中心通常会落在包住它的那一行上。")
     lines.append(f"要点击就调用 mobile_tap(x={x}, y={y})。")
     return _locate_outcome(result, lines)
 
@@ -1526,9 +1525,7 @@ def build_mobile_tools(
     # 只有装了视觉、且显式打开自动模式时才参与汇流。
     # 用 getattr 探测 enumerate：老的 VisionLocator 实现只有 locate，不该被强制扩展。
     enumerator = (
-        vision
-        if auto_vision and vision is not None and hasattr(vision, "enumerate")
-        else None
+        vision if auto_vision and vision is not None and hasattr(vision, "enumerate") else None
     )
     vision_cache: dict[str, tuple[float, VisualObservation]] = {}
     # 视觉枚举的"代次"：每执行一次写动作就 +1，等于宣告"屏幕内容可能变了"。
@@ -1593,7 +1590,10 @@ def build_mobile_tools(
         except MobileError as exc:
             return None, f"\n（**附图失败**：{exc.message}。这次结果里没有画面）"
         except OSError as exc:
-            return None, f"\n（**附图失败**：截图写不进附件目录（{exc.strerror or exc}）。这次结果里没有画面）"
+            return (
+                None,
+                f"\n（**附图失败**：截图写不进附件目录（{exc.strerror or exc}）。这次结果里没有画面）",
+            )
         screen_w, screen_h = screen
         scale = ""
         if screen_w and screen_h and view.width and view.height:
@@ -1660,9 +1660,7 @@ def build_mobile_tools(
             mark = " ← **当前操作这台**" if d.selected else ""
             lines.append(f"- {d.serial}（{d.connection.value}，{state}）{mark}")
         return ToolOutcome(
-            content=(
-                f"adb 里共有 {len(devices)} 台设备：\n" + "\n".join(lines) + note
-            ),
+            content=(f"adb 里共有 {len(devices)} 台设备：\n" + "\n".join(lines) + note),
             value=[d.model_dump(mode="json") for d in devices],
         )
 
@@ -1681,8 +1679,7 @@ def build_mobile_tools(
         return ToolOutcome(
             content=(
                 f"前台是 `{fg.package}/{fg.activity}`。"
-                "这只是个快速探针，不包含屏幕内容——要看节点和截图用 mobile_observe"
-                + note
+                "这只是个快速探针，不包含屏幕内容——要看节点和截图用 mobile_observe" + note
             ),
             value=fg.model_dump(mode="json"),
         )
@@ -1964,9 +1961,7 @@ def build_mobile_tools(
             return _failure(target, exc)
         verdict = _after_unseen(after, "点击") or verify_tap(before, after, x, y)
         images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
-            target, f"已点击 {what}", verdict, after, images=images, extra=extra
-        )
+        return _action_outcome(target, f"已点击 {what}", verdict, after, images=images, extra=extra)
 
     async def press_key(ctx: ToolContext, args: KeyArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
@@ -2295,9 +2290,7 @@ def build_mobile_tools(
             )
             status = outcome.action.status.value if outcome.action is not None else "unknown"
             verification = (
-                outcome.value.get("verification")
-                if isinstance(outcome.value, dict)
-                else None
+                outcome.value.get("verification") if isinstance(outcome.value, dict) else None
             )
             results.append(
                 {
@@ -2307,7 +2300,9 @@ def build_mobile_tools(
                     "ok": ok,
                     "status": status,
                     "verification": verification,
-                    "detail": outcome.action.detail if outcome.action is not None else outcome.content,
+                    "detail": outcome.action.detail
+                    if outcome.action is not None
+                    else outcome.content,
                 }
             )
             lines.append(
@@ -2332,9 +2327,7 @@ def build_mobile_tools(
         if len(content) > _MAX_CONTENT_CHARS:
             content = content[:_MAX_CONTENT_CHARS] + "\n（批次输出已截断，完整分步见 value）"
         status = (
-            last_action.status
-            if failed and last_action is not None
-            else ActionStatus.SUCCEEDED
+            last_action.status if failed and last_action is not None else ActionStatus.SUCCEEDED
         )
         value: dict[str, Any] = {
             "target": target,
@@ -2351,7 +2344,8 @@ def build_mobile_tools(
             action=ActionResult(
                 status=status,
                 target=target,
-                detail=f"批次执行 {len(results)}/{len(args.steps)} 步" + ("，中途停止" if failed else ""),
+                detail=f"批次执行 {len(results)}/{len(args.steps)} 步"
+                + ("，中途停止" if failed else ""),
             ),
             images=images,
         )
@@ -2371,20 +2365,17 @@ def build_mobile_tools(
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
-        verdict = (
-            _after_unseen(after, "滑动", verification="insufficient_evidence")
-            or verify_swipe(
-                before,
-                after,
-                (args.start_x, args.start_y),
-                (args.end_x, args.end_y),
-                stable=delivery.stable,
-            )
+        verdict = _after_unseen(
+            after, "滑动", verification="insufficient_evidence"
+        ) or verify_swipe(
+            before,
+            after,
+            (args.start_x, args.start_y),
+            (args.end_x, args.end_y),
+            stable=delivery.stable,
         )
         images, extra = await _view_on_failure(target, verdict, after)
-        return _swipe_outcome(
-            target, args, verdict, delivery, after, images=images, extra=extra
-        )
+        return _swipe_outcome(target, args, verdict, delivery, after, images=images, extra=extra)
 
     async def set_wheel(ctx: ToolContext, args: WheelArgs) -> ToolOutcome:
         """把滚轮拨到目标值。模型只说「哪个滚轮、拨成什么」。
@@ -2587,7 +2578,12 @@ def build_mobile_tools(
             )
         images, extra = await _view_on_failure(target, verdict, after)
         return _action_outcome(
-            target, f"已尝试把「{found.label()}」拨到「{args.value}」", verdict, after, images=images, extra=extra
+            target,
+            f"已尝试把「{found.label()}」拨到「{args.value}」",
+            verdict,
+            after,
+            images=images,
+            extra=extra,
         )
 
     async def scroll_to(ctx: ToolContext, args: ScrollToArgs) -> ToolOutcome:
@@ -2750,7 +2746,9 @@ def build_mobile_tools(
 
         if lost is not None:
             images, extra = await _view_on_failure(target, lost, after)
-            return _action_outcome(target, f"滚动搜索「{wanted}」中断", lost, after, images=images, extra=extra)
+            return _action_outcome(
+                target, f"滚动搜索「{wanted}」中断", lost, after, images=images, extra=extra
+            )
         verdict = Verdict(
             status=ActionStatus.MISMATCH,
             verification="insufficient",
@@ -2763,7 +2761,9 @@ def build_mobile_tools(
         )
         images, extra = await _view_on_failure(target, verdict, after)
         extra = (extra + "\n\n" if extra else "") + "\n".join(summary)
-        return _action_outcome(target, f"已滚动 {swipes} 屏找「{wanted}」", verdict, after, images=images, extra=extra)
+        return _action_outcome(
+            target, f"已滚动 {swipes} 屏找「{wanted}」", verdict, after, images=images, extra=extra
+        )
 
     async def swipe_page(ctx: ToolContext, args: SwipePageArgs) -> ToolOutcome:
         """按页滑动：坐标由代码算，模型只说方向和页数。逐页判定，出事即停。"""
@@ -2943,7 +2943,6 @@ def build_mobile_tools(
             extra=extra,
         )
 
-
     # 描述随开关变。开关关着时，什么时候看图要模型自己决定；开着时它每一步都看得见，
     # 描述里再叫它"加 attach_image"只会让它多调一次。
     view_note = (
@@ -3004,8 +3003,7 @@ def build_mobile_tools(
             name="mobile_list_devices",
             description=(
                 "列出 adb 里连接的全部设备，并标出当前操作的是哪一台。"
-                "**只在多设备/怀疑连错设备时用**；单台设备用 mobile_device_info 就够"
-                + note
+                "**只在多设备/怀疑连错设备时用**；单台设备用 mobile_device_info 就够" + note
             ),
             args_model=NoArgs,
             handler=list_devices,
@@ -3051,7 +3049,7 @@ def build_mobile_tools(
         ToolDefinition(
             name="mobile_tap",
             description=(
-                "点击屏幕上的目标。**优先用 text 传「屏幕上看到的文字」**（如 text=\"添加\"），"
+                '点击屏幕上的目标。**优先用 text 传「屏幕上看到的文字」**（如 text="添加"），'
                 "World 自己在控件树里找它并算中心点；文字为空或会变的图标按钮用 resource_id。"
                 "只有刚 observe 完、编号还新鲜时才用 node；"
                 "x/y 坐标是最后的兜底，不要拿它当常规手段——自己算中心点容易点偏。"
@@ -3077,9 +3075,7 @@ def build_mobile_tools(
             description=(
                 "按系统键：back（返回）/ home（回桌面），只支持这两个。"
                 "home 会与系统解析出的桌面组件比对，能区分「到达桌面 / 本来就在桌面 / 无法确认」；"
-                "back 靠界面变化判断，若本来就在桌面则无变化属于正常。"
-                + view_note
-                + note
+                "back 靠界面变化判断，若本来就在桌面则无变化属于正常。" + view_note + note
             ),
             args_model=KeyArgs,
             handler=press_key,
@@ -3104,9 +3100,7 @@ def build_mobile_tools(
                 "节点被截断导致测不出 → 用 mobile_observe 人工确认。"
                 "当前屏幕有交易入口（确认支付/立即购买等）或密码框时会被**拒绝**，"
                 "手机不会被触碰——那一步要由人在手机上完成，不要重发。"
-                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=TextArgs,
             handler=input_text,
@@ -3128,9 +3122,7 @@ def build_mobile_tools(
                 "框里是「原有内容+这段」或夹在中间 → 清空没生效，**别再清**，"
                 "用本工具把完整内容重填一次；框里什么也没变 → 焦点不在框上，先 tap 那个框。"
                 "中文等非 ASCII 需设备端 ADB Keyboard，不支持会明确拒绝且不碰设备。"
-                "当前屏幕有交易入口或密码框时会被**拒绝**，需要人在手机上完成。"
-                + view_note
-                + note
+                "当前屏幕有交易入口或密码框时会被**拒绝**，需要人在手机上完成。" + view_note + note
             ),
             args_model=SetTextArgs,
             handler=set_text,
@@ -3153,9 +3145,7 @@ def build_mobile_tools(
                 "**空着的输入框可能把提示语（如「搜索…」）当文字读出来**——"
                 "那说明已经清空，不是没清干净。"
                 "当前屏幕有交易入口或密码框时会被**拒绝**，手机不会被触碰；"
-                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时同样会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=NoArgs,
             handler=clear_text,
@@ -3188,8 +3178,7 @@ def build_mobile_tools(
                 "每步都走原来的敏感判定与验证；第一个未确认的步骤会停止整批，"
                 "后面的步骤不会执行。一次批准覆盖整批，所以 always_confirm。"
                 "**不要用它做滚轮、时间盘、下拉选择**：那些用 mobile_set_wheel / "
-                "mobile_scroll_to，别自己算滑动量。"
-                + note
+                "mobile_scroll_to，别自己算滑动量。" + note
             ),
             args_model=BatchArgs,
             handler=batch,
@@ -3217,16 +3206,14 @@ def build_mobile_tools(
         ToolDefinition(
             name="mobile_launch_app",
             description=(
-                "启动一个 App。**优先用 name 传应用名**（如 name=\"百词斩\"、name=\"淘宝\"），"
+                '启动一个 App。**优先用 name 传应用名**（如 name="百词斩"、name="淘宝"），'
                 "内置了 40+ 常见应用的中文名对照表；只有表里没有时才用 package 传包名。"
                 "**不要为了打开一个 app 去逐个猜包名**——命不中会明确告诉你表里没有，"
                 "并给出三条替代路径。"
                 "会等前台真的切过去再判定：前台变成该包 → 成功；前台换成了别的 → "
                 "unexpected_screen；前台没变 → 无法确认（冷启动可能还没完成，别急着重发，"
                 "先用 mobile_wait 等）。包不存在或没有可启动入口会明确报错，"
-                "不会因为 adb 退出码是 0 就说成功。"
-                + view_note
-                + note
+                "不会因为 adb 退出码是 0 就说成功。" + view_note + note
             ),
             args_model=LaunchArgs,
             handler=launch_app,
@@ -3249,9 +3236,7 @@ def build_mobile_tools(
                 "**先看这一屏再决定**：是边界就换方向或换一块内容，没被识别就换个起点）；"
                 "可比较的节点太少、或界面一直没静止 → insufficient_evidence（测不出，不是失败；"
                 "需要看画面就 mobile_observe(attach_image=true)）。"
-                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=SwipeArgs,
             handler=swipe,
@@ -3271,9 +3256,7 @@ def build_mobile_tools(
                 "text 给滚轮当前显示的文字也行；value 按滚轮显示的样子写"
                 "（「09时」，写「9时」也可以，会自动归一化；单位别写错，12时 ≠ 12分）。"
                 "列表和页面的滚动仍然用 mobile_swipe。"
-                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=WheelArgs,
             handler=set_wheel,
@@ -3293,9 +3276,7 @@ def build_mobile_tools(
                 "**不要再用 mobile_swipe 一屏一屏地滑着找东西**——那会把十几轮观察"
                 "和坐标计算全压在你自己身上；只有滑本身就是目的（刷内容）才用"
                 "mobile_swipe_page 或 mobile_swipe。"
-                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=ScrollToArgs,
             handler=scroll_to,
@@ -3313,9 +3294,7 @@ def build_mobile_tools(
                 "**翻页找某个东西时改用 mobile_scroll_to**（它会在找到时停下来给你编号）；"
                 "只有滑本身就是目的时用这个。精细手势（半屏拖动、从某一行往上划）用"
                 "四坐标的 mobile_swipe。"
-                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。"
-                + view_note
-                + note
+                "屏幕熄灭或停在锁屏时会被拒绝，需要用户点亮并解锁。" + view_note + note
             ),
             args_model=SwipePageArgs,
             handler=swipe_page,

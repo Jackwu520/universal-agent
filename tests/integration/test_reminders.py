@@ -35,6 +35,7 @@ def _clock() -> FrozenClock:
 
 # —— 验收 1 / 4 / 5（部分）：创建 + 持久化 + 重启仍在 ——
 
+
 def test_create_persists_and_survives_restart(tmp_path: Path) -> None:
     path = tmp_path / "reminders.json"
     clock = _clock()
@@ -53,6 +54,7 @@ def test_create_persists_and_survives_restart(tmp_path: Path) -> None:
 
 
 # —— 验收 2 / 3：到点自动触发 + 用户收到通知 + 一次性不重复 ——
+
 
 async def test_due_fires_notice_once_and_not_again(tmp_path: Path) -> None:
     clock = _clock()
@@ -92,6 +94,7 @@ async def test_due_fires_notice_once_and_not_again(tmp_path: Path) -> None:
 
 # —— 验收 5：取消后不触发 ——
 
+
 async def test_cancelled_reminder_never_fires(tmp_path: Path) -> None:
     clock = _clock()
     bus = TypedEventBus()
@@ -120,6 +123,7 @@ def _collector(bucket: list[str]) -> Callable[[object], Awaitable[None]]:
 
 
 # —— 验收 6：周期提醒推进到下一次 ——
+
 
 async def test_recurring_advances_next_due(tmp_path: Path) -> None:
     clock = _clock()
@@ -161,6 +165,7 @@ async def test_recurring_advances_next_due(tmp_path: Path) -> None:
 
 # —— 验收 7：轮询轮询不重复（同刻多次 tick 只触发一次）——
 
+
 async def test_same_moment_polling_fires_once(tmp_path: Path) -> None:
     clock = _clock()
     bus = TypedEventBus()
@@ -178,6 +183,7 @@ async def test_same_moment_polling_fires_once(tmp_path: Path) -> None:
 
 
 # —— 验收：通知失败不假装成功（handler 抛错被 bus 隔离并记录）——
+
 
 async def test_notice_failure_is_recorded(tmp_path: Path) -> None:
     clock = _clock()
@@ -199,6 +205,7 @@ async def test_notice_failure_is_recorded(tmp_path: Path) -> None:
 
 # —— 验收：修改提醒 ——
 
+
 def test_update_reminder(tmp_path: Path) -> None:
     clock = _clock()
     store = ReminderStore(tmp_path / "reminders.json", clock=clock)
@@ -212,6 +219,7 @@ def test_update_reminder(tmp_path: Path) -> None:
 
 
 # —— 安全：工具走现有 ToolExecutor 权限链，readonly 档位被拒 ——
+
 
 async def test_reminder_tool_respects_permission(tmp_path: Path) -> None:
     clock = _clock()

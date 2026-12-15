@@ -111,8 +111,7 @@ def evidence_of_turn(events: Sequence[SessionEvent], turn: int) -> TurnEvidence:
     results = [
         event
         for event in events
-        if event.type is SessionEventType.TOOL_RESULT
-        and _result_call_id(event) in call_ids
+        if event.type is SessionEventType.TOOL_RESULT and _result_call_id(event) in call_ids
     ]
 
     reason: TurnEndReason | None = None

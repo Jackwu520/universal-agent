@@ -78,9 +78,7 @@ def test_success_resets_the_counter() -> None:
 
     fail(detector, step=1)
     fail(detector, step=2)
-    detector.record_call(
-        "shell", {"cmd": "npm test"}, is_error=False, code=None, content="ok"
-    )
+    detector.record_call("shell", {"cmd": "npm test"}, is_error=False, code=None, content="ok")
     fail(detector, step=4)
     fail(detector, step=5)
 
@@ -97,7 +95,7 @@ def test_noise_in_error_text_does_not_split_the_signature() -> None:
             {"cmd": "python x.py"},
             is_error=True,
             code="TOOL_FAILED",
-            content=f"Traceback ...\n  File \"x.py\", line {line}\nSyntaxError",
+            content=f'Traceback ...\n  File "x.py", line {line}\nSyntaxError',
         )
         note = detector.after_step(step)
 

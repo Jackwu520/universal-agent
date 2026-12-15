@@ -367,7 +367,9 @@ async def test_a_forged_seq_in_a_cross_turn_digest_is_rejected(tmp_path: Path) -
 # ------------------------------------------------------------------ 工具层
 
 
-def _tools(memory: MemoryStore, verifier: object, evidence: object = None) -> dict[str, ToolDefinition]:
+def _tools(
+    memory: MemoryStore, verifier: object, evidence: object = None
+) -> dict[str, ToolDefinition]:
     """装工具。`evidence` 不传时给一个恒通过的替身——这个文件守的是**出处**。
 
     引用校验的真实语义由 `tests/unit/test_experience_evidence.py` 与
@@ -582,9 +584,7 @@ async def test_observation_and_inference_are_kept_apart(tmp_path: Path) -> None:
     call_seq, result_seq = _seqs(log)[1:3]
 
     memory = MemoryStore(tmp_path / "memory.jsonl")
-    tools = _tools(
-        memory, build_origin_verifier(sessions), build_evidence_verifier(sessions)
-    )
+    tools = _tools(memory, build_origin_verifier(sessions), build_evidence_verifier(sessions))
     ctx = ToolContext(session_id="s_main", turn=1, step=0)
 
     outcome = await _call(

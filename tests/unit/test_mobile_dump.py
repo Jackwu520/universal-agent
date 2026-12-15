@@ -18,7 +18,7 @@ _HEAD = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n"
 
 def _xml(body: str, *, rotation: int = 0, bounds: str = "[0,0][1080,2400]") -> str:
     return (
-        f"{_HEAD}<hierarchy rotation=\"{rotation}\">"
+        f'{_HEAD}<hierarchy rotation="{rotation}">'
         f'<node index="0" text="" resource-id="" class="android.widget.FrameLayout" '
         f'package="com.android.settings" content-desc="" clickable="false" enabled="true" '
         f'scrollable="false" bounds="{bounds}">{body}</node></hierarchy>'
@@ -45,7 +45,13 @@ def _node(**attrs: str) -> str:
 def test_filters_layout_containers_but_keeps_text_and_clickable() -> None:
     xml = _xml(
         _node(text="设置", bounds="[60,120][400,190]")
-        + _node(**{"class": "android.widget.Switch", "clickable": "true", "bounds": "[760,520][1020,610]"})
+        + _node(
+            **{
+                "class": "android.widget.Switch",
+                "clickable": "true",
+                "bounds": "[760,520][1020,610]",
+            }
+        )
         + _node(**{"class": "android.widget.FrameLayout", "resource-id": "x:id/layout"})
     )
     dump = parse_ui_dump(xml)

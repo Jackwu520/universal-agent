@@ -360,9 +360,7 @@ class FakeMobileStore:
             scrollable=True,
             bounds=bounds,
         )
-        self.set_screen(
-            foreground=_SETTINGS_FG, nodes=[node], total_nodes=1
-        )
+        self.set_screen(foreground=_SETTINGS_FG, nodes=[node], total_nodes=1)
         self._wheel = _FakeWheel(
             node,
             list(values),

@@ -53,8 +53,11 @@ class ScriptedApprover:
 
 
 def build(
-    tmp_path: Path, *, mode: PermissionMode = PermissionMode.ALLOW,
-    rules: tuple[Rule, ...] = (), approver: ScriptedApprover | None = None,
+    tmp_path: Path,
+    *,
+    mode: PermissionMode = PermissionMode.ALLOW,
+    rules: tuple[Rule, ...] = (),
+    approver: ScriptedApprover | None = None,
 ) -> tuple[ToolExecutor, LocalExecution]:
     execution = LocalExecution(Workspace(tmp_path))
     registry = ToolRegistry()
@@ -92,19 +95,21 @@ async def test_invalid_arguments_are_reported_not_raised(tmp_path: Path) -> None
 
 async def test_malformed_json_arguments(tmp_path: Path) -> None:
     executor, _ = build(tmp_path)
-    bad = ToolCallBlock(
-        id="c1", name="read_file", arguments={}, arguments_error="Expecting value"
-    )
+    bad = ToolCallBlock(id="c1", name="read_file", arguments={}, arguments_error="Expecting value")
     run = await executor.run(bad, ctx())
     assert run.outcome.code == ErrorCode.TOOL_INVALID_ARGUMENTS
 
 
 async def test_write_read_edit_roundtrip(tmp_path: Path) -> None:
     executor, _ = build(tmp_path)
-    assert (await executor.run(call("write_file", path="a/b.txt", content="hello\nworld"), ctx())).outcome.is_error is False
+    assert (
+        await executor.run(call("write_file", path="a/b.txt", content="hello\nworld"), ctx())
+    ).outcome.is_error is False
     read = await executor.run(call("read_file", path="a/b.txt"), ctx())
     assert "1| hello" in read.outcome.content
-    edit = await executor.run(call("edit_file", path="a/b.txt", old_string="world", new_string="agent"), ctx())
+    edit = await executor.run(
+        call("edit_file", path="a/b.txt", old_string="world", new_string="agent"), ctx()
+    )
     assert edit.outcome.is_error is False
     assert (tmp_path / "a" / "b.txt").read_text(encoding="utf-8") == "hello\nagent"
 
@@ -183,7 +188,7 @@ def test_syntax_hint_catches_bash_on_cmd() -> None:
             "upstream connect failed: 不知道这样的主机。 (os error 11001)\n"
         ),
     )
-    hint = _syntax_hint(result, 'curl -sS https://www.bing.com 2>&1; echo `exit=$?`')
+    hint = _syntax_hint(result, "curl -sS https://www.bing.com 2>&1; echo `exit=$?`")
     assert hint, "分号跨方言的指纹必须被认出来"
     text = "\n".join(hint)
     assert "cmd.exe" in text and "%errorlevel%" in text
@@ -270,8 +275,8 @@ async def test_shell_output_keeps_incremental_cursor(tmp_path: Path) -> None:
     # 先睡再写，保证第一次 shell 返回时 stdout 是空的。
     script = (
         'python -c "import time,sys; time.sleep(1.5); '
-        'print(\'first\'); sys.stdout.flush(); '
-        'time.sleep(1.5); print(\'second\')"'
+        "print('first'); sys.stdout.flush(); "
+        "time.sleep(1.5); print('second')\""
     )
     run = await executor.run(call("shell", command=script, timeout_s=0), ctx())
     job_id = run.outcome.value["job_id"]
@@ -284,9 +289,7 @@ async def test_shell_output_keeps_incremental_cursor(tmp_path: Path) -> None:
     cursor = first.outcome.value["next_stdout_offset"]
 
     await asyncio.sleep(1.5)
-    second = await executor.run(
-        call("shell_output", job_id=job_id, stdout_offset=cursor), ctx()
-    )
+    second = await executor.run(call("shell_output", job_id=job_id, stdout_offset=cursor), ctx())
     # 续读只拿到新增，不重复 already-read 的部分。
     assert "second" in second.outcome.content
     assert "first" not in second.outcome.content
@@ -324,7 +327,7 @@ async def test_shell_cancel(tmp_path: Path) -> None:
     loop.call_later(0.3, lambda: token.cancel(CancelCause.USER))
     try:
         await executor.run(
-            call("shell", command="python -c \"import time; time.sleep(10)\"", timeout_s=30),
+            call("shell", command='python -c "import time; time.sleep(10)"', timeout_s=30),
             ctx(token),
         )
     except Cancelled as exc:
@@ -341,9 +344,7 @@ async def test_tool_exception_becomes_result(tmp_path: Path) -> None:
         raise RuntimeError("kaboom")
 
     registry = ToolRegistry()
-    registry.register(
-        ToolDefinition(name="boom", description="x", args_model=Args, handler=boom)
-    )
+    registry.register(ToolDefinition(name="boom", description="x", args_model=Args, handler=boom))
     executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
     run = await executor.run(call("boom"), ctx())
     assert run.outcome.code == ErrorCode.TOOL_FAILED
@@ -471,8 +472,6 @@ def test_schema_keeps_external_parameters_verbatim() -> None:
 def test_builtin_tool_schemas_carry_no_root_description(tmp_path: Path) -> None:
     """回归：真实装配出来的每一个工具都不该带根 description。"""
     registry = ToolRegistry()
-    registry.extend(
-        build_default_tools(LocalExecution(workspace=Workspace(tmp_path)), jobs=None)
-    )
+    registry.extend(build_default_tools(LocalExecution(workspace=Workspace(tmp_path)), jobs=None))
     offenders = [s.name for s in registry.schemas() if "description" in s.parameters]
     assert offenders == []

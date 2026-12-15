@@ -146,7 +146,7 @@ def _syntax_hint(result: ExecResult, command: str) -> list[str]:
         "（上面的 `URL rejected` / `invalid trailing option` 就是这么来的）；"
         "反引号不做命令替换，`$?` 取不到值。",
         "改法：用 `&` 或 `&&` 串联，退出码用 `%errorlevel%`，按 cmd 语法重写一次即可，"
-        "不需要换思路。真要写 bash 就显式 `bash -lc \"...\"`。",
+        '不需要换思路。真要写 bash 就显式 `bash -lc "..."`。',
     ]
 
 
@@ -218,7 +218,7 @@ def _shell_syntax_note() -> str:
         "当成额外的 URL 去解析，输出一堆 `URL rejected` / `unknown host`，"
         "看起来像网络故障）。\n"
         "- 退出码用 `%errorlevel%`，不是 `$?`；反引号不做命令替换。\n"
-        "- 需要 bash/POSIX 语法就显式跑 `bash -lc \"...\"`（装了 Git Bash 时可用），"
+        '- 需要 bash/POSIX 语法就显式跑 `bash -lc "..."`（装了 Git Bash 时可用），'
         "并把内部引号换成 `'` 以免和 cmd 的引号规则打架。"
     )
 
@@ -253,7 +253,9 @@ def build_shell_tools(
             if result.stderr.strip():
                 chunks.append(f"stderr:\n{result.stderr.rstrip()}")
             if result.truncated:
-                chunks.append("[输出超出上限，中段已省略；需要完整内容请把命令结果写进文件再 read_file]")
+                chunks.append(
+                    "[输出超出上限，中段已省略；需要完整内容请把命令结果写进文件再 read_file]"
+                )
             chunks.extend(_blocked_hint(result))
             chunks.extend(_syntax_hint(result, args.command))
             return ToolOutcome(
@@ -394,8 +396,7 @@ def build_shell_tools(
                 "之后的输出用 shell_output 读、不想要了用 shell_kill。"
                 "预计很慢的命令把 timeout_s 设小一点（如 30）直接转后台，不要靠调大超时硬等。\n"
                 "cwd 只能在当前工作区内；要访问工作区外的绝对路径（如 C:\\），"
-                "直接写进命令里。\n"
-                + _shell_syntax_note()
+                "直接写进命令里。\n" + _shell_syntax_note()
             ),
             args_model=ShellArgs,
             handler=shell,

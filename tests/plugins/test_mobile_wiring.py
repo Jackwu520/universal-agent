@@ -171,7 +171,9 @@ async def test_off_mode_registers_no_mobile_tools(tmp_path: Path) -> None:
 
 
 async def test_fake_mode_registers_mobile_tools(tmp_path: Path) -> None:
-    runtime = await Runtime.create(_settings(tmp_path, mobile_world="fake"), llm=_registry(tmp_path))
+    runtime = await Runtime.create(
+        _settings(tmp_path, mobile_world="fake"), llm=_registry(tmp_path)
+    )
     try:
         mobile = [name for name in runtime.tools.names if name.startswith("mobile_")]
         assert sorted(mobile) == [
@@ -239,7 +241,9 @@ async def test_agent_answers_what_is_on_screen(tmp_path: Path) -> None:
     fake = FakeLlm(
         [
             tool_stream([("c1", "mobile_observe", {})]),
-            text_stream("手机现在停在设置页，屏幕上有「搜索设置」「网络和互联网」「WLAN」「电池」。"),
+            text_stream(
+                "手机现在停在设置页，屏幕上有「搜索设置」「网络和互联网」「WLAN」「电池」。"
+            ),
         ]
     )
     registry = LlmRegistry()

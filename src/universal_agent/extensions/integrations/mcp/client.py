@@ -18,6 +18,23 @@
    所以图片必须经 `ImageSink` 落到磁盘、变成 `ToolImage`，让下游的
    `openai_compat` 真的把它发出去——见 `_materialize_images`。
 
+## 参数校验（`inputSchema` 是不可信输入）
+
+server 给的 `inputSchema` 不能只当说明书：它和 Connector 的 `parameters` 一样是**契约**，
+但来自外部进程，必须先按不可信输入处理再拿来校验：
+
+- 编译复用 `external_apis.parameter_schema`（方言白名单、只允许同文档 `$ref`、空
+  `referencing.Registry` 摘掉取指器、错误只带路径与关键字）。未声明方言按 Draft
+  2020-12；不支持的方言直接拒绝；缺失或非对象的 `inputSchema` **不**用宽松的
+  `{"type": "object", "properties": {}}` 顶替。
+- `nullable` 是 OpenAPI 的写法，不是标准 JSON Schema。MCP 传 `nullable_compat=False`：
+  `nullable` 只当未知注解忽略，不改变校验语义（Connector 仍保留它的兼容策略）。
+- 校验发生在每个工具自己的 `args_model` 的 before-validator 里，也就是 `ToolExecutor`
+  既有的两次 `model_validate()`：非法参数在 `tools/call` 发出前就被拒绝。
+- **工具级故障隔离**：一个工具的 Schema 编译失败只淘汰它自己并记一条脱敏警告，其他
+  合法工具照常注册；不把坏 Schema 静默降级成透传。全部工具都不可用时注册零个工具并
+  记 ERROR，而不是假装 server 提供了空参数工具。
+
 ## 关于"成功"
 
 MCP 的 `isError=false` 只表示**服务端没有报错**，不表示副作用真的发生了。
@@ -34,6 +51,7 @@ import base64
 import binascii
 import contextlib
 import json
+import logging
 import os
 import re
 import sys
@@ -50,7 +68,13 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolImage,
     ToolOutcome,
 )
+from universal_agent.extensions.integrations.external_apis.parameter_schema import (
+    ParameterSchemaError,
+    checked_args_model,
+)
 from universal_agent.security.policy.permission import DangerLevel
+
+_LOGGER = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -119,7 +143,12 @@ class McpTimeout(AgentError):
 class McpToolInfo(StrictModel):
     name: str
     description: str = ""
-    input_schema: dict[str, Any]
+    # `None` 表示 server 没有给出可用的 inputSchema（缺失或不是 JSON 对象）。**不再**用
+    # `{"type": "object", "properties": {}}` 顶替：那会把"server 说错了"静默变成
+    # "所有参数都放行"，而参数校验必须 fail-closed（构建期淘汰该工具）。
+    input_schema: dict[str, Any] | None = None
+    # `list_tools` 发现的形状问题，供构建期给出脱敏诊断（只含类型名，不含内容）。
+    schema_problem: str | None = None
 
 
 class McpImagePayload(StrictModel):
@@ -266,16 +295,30 @@ class McpStdioClient:
             for raw in tools:
                 if not isinstance(raw, dict):
                     continue
-                schema = raw.get("inputSchema")
-                infos.append(
-                    McpToolInfo(
-                        name=str(raw.get("name", "")),
-                        description=str(raw.get("description", "")),
-                        input_schema=schema
-                        if isinstance(schema, dict)
-                        else {"type": "object", "properties": {}},
+                name = str(raw.get("name", ""))
+                description = str(raw.get("description", ""))
+                if "inputSchema" not in raw:
+                    infos.append(
+                        McpToolInfo(
+                            name=name,
+                            description=description,
+                            schema_problem="inputSchema is missing",
+                        )
                     )
-                )
+                    continue
+                schema = raw.get("inputSchema")
+                if not isinstance(schema, dict):
+                    infos.append(
+                        McpToolInfo(
+                            name=name,
+                            description=description,
+                            schema_problem=(
+                                f"inputSchema must be a JSON object, got {type(schema).__name__}"
+                            ),
+                        )
+                    )
+                    continue
+                infos.append(McpToolInfo(name=name, description=description, input_schema=schema))
             next_cursor = result.get("nextCursor")
             if not isinstance(next_cursor, str) or not next_cursor:
                 return infos
@@ -326,9 +369,7 @@ class McpStdioClient:
                     images.append(McpImagePayload(media_type=media_type, data_b64=data))
                     # base64 长度 → 原始字节数（4:3 关系，末尾 padding 的误差在 1 字节内）。
                     approx = len(data) * 3 // 4
-                    texts.append(
-                        f"[图片 {len(images)}：{media_type}，约 {approx / 1024:.0f} KB]"
-                    )
+                    texts.append(f"[图片 {len(images)}：{media_type}，约 {approx / 1024:.0f} KB]")
                 elif kind == "resource":
                     resource = block.get("resource")
                     inline = resource.get("text") if isinstance(resource, dict) else None
@@ -426,7 +467,11 @@ class McpStdioClient:
                 self.stderr_tail.append(f"[stdout] {text[:200]}")
                 continue
             if "id" in message and ("result" in message or "error" in message):
-                future = self._pending.get(int(message["id"])) if isinstance(message["id"], int) else None
+                future = (
+                    self._pending.get(int(message["id"]))
+                    if isinstance(message["id"], int)
+                    else None
+                )
                 if future is not None and not future.done():
                     future.set_result(message)
             # server → client 的请求（sampling 等）当前不支持，直接忽略而不是崩掉。
@@ -455,12 +500,72 @@ class McpStdioClient:
 
 
 class McpToolArgs(BaseModel):
-    """MCP 工具的参数由 server 自己校验，这里只做透传。
+    """MCP 工具入参的公开兼容别名（`extra="allow"` 透传模型）。
 
-    `extra="allow"` 是必要的：schema 由 server 给，我们不该复制一份可能过期的副本。
+    实际注册的 MCP 工具早已改由 `_checked_model_for` 按 server 的 `inputSchema`
+    动态编译受校验的 args_model（见 `test_mcp_parameters.py`）；这个类不再参与
+    执行路径，只为仍从本模块导入它的外部调用方与文档保留原有公开名与宽松语义。
     """
 
     model_config = ConfigDict(extra="allow")
+
+
+def _checked_model_for(info: McpToolInfo, *, client_name: str, model_name: str) -> type[Any]:
+    """编译一个工具的 `inputSchema` 并绑定成受校验的 `args_model`。
+
+    失败抛 `ParameterSchemaError`：这是一个工具自己的配置问题，由
+    `build_tool_definitions` 做工具级隔离，不影响其他工具。
+    """
+    if info.schema_problem is not None:
+        raise ParameterSchemaError(info.schema_problem)
+    schema = info.input_schema
+    if schema is None:
+        raise ParameterSchemaError("inputSchema is missing")
+    _require_object_root(schema)
+    tool = f"mcp:{client_name}.{info.name}"
+    try:
+        return checked_args_model(
+            model_name,
+            schema,
+            tool=tool,
+            # MCP 用标准 JSON Schema；`nullable` 是 OpenAPI 写法，不在这里翻译。
+            nullable_compat=False,
+        )
+    except ParameterSchemaError:
+        raise
+    except RecursionError as exc:
+        # 外部 Schema 可能嵌套到触发递归上限：淘汰这个工具，不让启动整个炸掉。
+        raise ParameterSchemaError("inputSchema is nested too deeply to compile") from exc
+    except Exception as exc:
+        # 其余意外也只报类型名，不把 Schema 内容/内部细节带进诊断。
+        raise ParameterSchemaError(
+            f"inputSchema could not be compiled ({type(exc).__name__})"
+        ) from exc
+
+
+def _require_object_root(schema: Mapping[str, Any]) -> None:
+    """检查 inputSchema 的根结构必须能接受 JSON 对象（tools/call 的 arguments 是对象）。"""
+    declared = schema.get("type")
+    if declared is None:
+        # 没写 type 的 Schema（如 `{}`、只写 properties/$defs）是合法的；
+        # 参数本身被 ToolCallBlock 保证为对象，交给后面的校验即可。
+        return
+    if isinstance(declared, str):
+        if declared == "object":
+            return
+    elif isinstance(declared, list):
+        if "object" in declared:
+            return
+    else:
+        # 不是合法的 type 写法：交给 check_schema 报更具体的错。
+        return
+    raise ParameterSchemaError("inputSchema root type must be 'object'")
+
+
+def _diagnostic(message: str) -> str:
+    """把诊断压成单行并限长：server 的字符串不该伪造日志行或撑爆日志。"""
+    flat = " ".join(message.split())
+    return flat if len(flat) <= 300 else f"{flat[:300]}…"
 
 
 def build_tool_definitions(
@@ -478,8 +583,8 @@ def build_tool_definitions(
     namespace = prefix or client.name
     definitions: list[ToolDefinition] = []
     for info in tools:
-        definitions.append(
-            _tool_for(
+        try:
+            definition = _tool_for(
                 client,
                 info,
                 namespace,
@@ -489,7 +594,20 @@ def build_tool_definitions(
                 world=world,
                 timeout_s=timeout_s,
             )
-        )
+        except ParameterSchemaError as exc:
+            # 工具级故障隔离：坏 Schema 只淘汰它自己，其他合法工具照常可用。
+            # 绝不把非法 Schema 静默降级成透传模型。
+            _LOGGER.warning(
+                "MCP %s: 跳过工具 %r（inputSchema 不可用）：%s",
+                client.name,
+                info.name,
+                _diagnostic(str(exc)),
+            )
+            continue
+        definitions.append(definition)
+    if tools and not definitions:
+        # 全部不可用时要明确反映现实：注册零个工具，而不是假装有一个空参数工具。
+        _LOGGER.error("MCP %s: 所有工具均因 inputSchema 不可用而被跳过", client.name)
     return definitions
 
 
@@ -508,12 +626,13 @@ def _tool_for(
     # 工具已经叫 `phone_tap` 又配了 prefix=phone 时不要再叠一层：`phone_phone_tap`
     # 除了让模型多读三个字符之外没有任何作用。
     base = original if original.startswith(f"{namespace}_") else f"{namespace}_{original}"
+    args_model = _checked_model_for(info, client_name=client.name, model_name=f"{base}Args")
     suffix = "" if note == "" else (note or DEFAULT_NOTE)
     description = info.description or f"MCP tool {original} from {client.name}"
     if suffix:
         description = f"{description}\n\n{suffix}"
 
-    async def handler(ctx: ToolContext, args: McpToolArgs) -> ToolOutcome:
+    async def handler(ctx: ToolContext, args: Any) -> ToolOutcome:
         payload = args.model_dump()
         result = await client.call_tool(original, payload, timeout_s=timeout_s)
         images, notes = _materialize_images(result.images, image_sink)
@@ -528,7 +647,7 @@ def _tool_for(
     return ToolDefinition(
         name=base,
         description=description,
-        args_model=McpToolArgs,
+        args_model=args_model,
         handler=handler,
         # 外部工具的副作用无法判断，按 EXEC 处理：宁可多问一次。
         danger=danger,
@@ -537,6 +656,7 @@ def _tool_for(
         # `McpTimeout` 报出来（带 method 与服务端 stderr 尾巴），而不是被执行器
         # 一刀切成"工具超时"——后者丢掉了全部归因信息。
         timeout_s=(timeout_s + 5.0) if timeout_s is not None else None,
+        # 原样保留 server 给的 Schema：模型看到的与校验用的是同一份，不裁剪、不改写。
         parameters=info.input_schema,
         source=f"mcp:{client.name}",
         world=world,
@@ -639,22 +759,22 @@ async def load_mcp_server(
     await client.start()
     try:
         tools = await client.list_tools()
+        selected = [info for info in tools if _selected(spec, info.name)]
+        definitions = build_tool_definitions(
+            client,
+            selected,
+            prefix=spec.prefix,
+            image_sink=image_sink,
+            note=spec.note,
+            danger=spec.danger,
+            danger_by_tool=spec.danger_by_tool,
+            world=spec.world,
+            timeout_s=spec.timeout_s,
+        )
     except BaseException:
-        # 列不出工具就没人会用到这个进程，留着它只是泄漏。
+        # 列不出工具或构建阶段意外失败就没人会用到这个进程，留着它只是泄漏。
         await client.close()
         raise
-    selected = [info for info in tools if _selected(spec, info.name)]
-    definitions = build_tool_definitions(
-        client,
-        selected,
-        prefix=spec.prefix,
-        image_sink=image_sink,
-        note=spec.note,
-        danger=spec.danger,
-        danger_by_tool=spec.danger_by_tool,
-        world=spec.world,
-        timeout_s=spec.timeout_s,
-    )
     return client, definitions
 
 
@@ -679,4 +799,3 @@ def _expand_env(value: str) -> str:
 def python_server(script: str, *args: str, name: str = "mcp") -> McpStdioClient:
     """用当前解释器跑一个 Python 写的 MCP server（测试与内置 server 的通用装配方式）。"""
     return McpStdioClient([sys.executable, script, *args], name=name)
-

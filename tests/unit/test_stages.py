@@ -70,9 +70,7 @@ class Harness:
         execution = LocalExecution(Workspace(self.tmp_path))
         registry = ToolRegistry()
         registry.extend(build_default_tools(execution))
-        executor = ToolExecutor(
-            registry, Policy(mode=PermissionMode.ALLOW), clock=clock, bus=bus
-        )
+        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=clock, bus=bus)
         agent = Agent(
             log=log,
             llm=llm,

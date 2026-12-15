@@ -165,8 +165,7 @@ def trim_to_png(data: bytes) -> bytes:
         head = data[:16].hex()
         raise MobileError(
             ActionStatus.FAILED,
-            f"screencap 返回的不是 PNG（{len(data)} 字节，前 16 字节：{head}），"
-            "可能设备端截屏失败",
+            f"screencap 返回的不是 PNG（{len(data)} 字节，前 16 字节：{head}），可能设备端截屏失败",
         )
     return data[index:]
 
@@ -309,8 +308,6 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
         length = int.from_bytes(data[index + 2 : index + 4], "big")
         index += 2 + max(length, 2)
     return 0, 0
-
-
 
 
 __all__ = [

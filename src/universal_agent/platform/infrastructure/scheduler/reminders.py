@@ -274,11 +274,7 @@ class ReminderStore:
 
     def due_now(self, *, now: datetime) -> list[Reminder]:
         self.load()
-        return [
-            r
-            for r in self._reminders.values()
-            if not r.done and r.due_at <= now
-        ]
+        return [r for r in self._reminders.values() if not r.done and r.due_at <= now]
 
 
 class ReminderScheduler:
@@ -334,9 +330,7 @@ class ReminderScheduler:
         fired = 0
         for reminder in due:
             # 先落"已触发"再通知：通知失败也不会让同一条在下一轮重复触发。
-            updated = await asyncio.to_thread(
-                self._store.mark_fired, reminder.id, fired_at=now
-            )
+            updated = await asyncio.to_thread(self._store.mark_fired, reminder.id, fired_at=now)
             if updated is None:
                 continue  # 已被别处取消
             notice = ReminderNotice(

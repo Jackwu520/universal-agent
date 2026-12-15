@@ -249,7 +249,7 @@ def test_memory_search_description_points_at_what_is_already_injected(tmp_path: 
 
 
 def test_the_description_still_leaves_the_retrieval_path_open(tmp_path: Path) -> None:
-    """"少查"不能变成"别查"。
+    """ "少查"不能变成"别查"。
 
     三种该查的情形必须写全，否则模型会走向另一个极端：事实没进初始上下文时也硬答。
     手上没有 id 就改不了、删不了，这条硬需求同样不能被"别查了"的思路抹掉。

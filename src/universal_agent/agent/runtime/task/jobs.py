@@ -99,7 +99,11 @@ class JobManager:
             )
         else:
             self._jobs[job_id] = info.model_copy(
-                update={"state": JobState.SUCCEEDED, "finished": datetime.now(UTC), "result": result}
+                update={
+                    "state": JobState.SUCCEEDED,
+                    "finished": datetime.now(UTC),
+                    "result": result,
+                }
             )
         finally:
             self._tasks.pop(job_id, None)

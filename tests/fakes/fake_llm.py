@@ -64,7 +64,9 @@ def tool_stream(
         chunks.append(ToolCallDelta(index=index, id=call_id, name=name))
         raw = json.dumps(arguments, ensure_ascii=False)
         for start in range(0, len(raw), argument_chunk_size):
-            chunks.append(ToolCallDelta(index=index, arguments_delta=raw[start : start + argument_chunk_size]))
+            chunks.append(
+                ToolCallDelta(index=index, arguments_delta=raw[start : start + argument_chunk_size])
+            )
         if close:
             chunks.append(BlockEnd(index=index))
     if usage is not None:

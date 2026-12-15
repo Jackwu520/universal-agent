@@ -103,7 +103,9 @@ def test_grep_and_glob_show_counts() -> None:
         tool_summary("grep", {"pattern": "TODO", "include": "*.py"}, {"count": 5})
         == "搜索 TODO in *.py（5 处命中）"
     )
-    assert tool_summary("glob", {"pattern": "**/*.py"}, {"count": 12}) == "匹配 **/*.py（12 个文件）"
+    assert (
+        tool_summary("glob", {"pattern": "**/*.py"}, {"count": 12}) == "匹配 **/*.py（12 个文件）"
+    )
 
 
 def test_unknown_tool_falls_back_to_first_line() -> None:
@@ -124,7 +126,9 @@ def test_failure_reason_skips_blank_lines_and_clips() -> None:
 # —— markdown 导出 ——
 
 
-async def test_markdown_renders_tool_lines_with_arguments(store: JsonlStore, clock: FrozenClock) -> None:
+async def test_markdown_renders_tool_lines_with_arguments(
+    store: JsonlStore, clock: FrozenClock
+) -> None:
     log = await make_log(store, clock)
     log.user_message("列出目录再写个文件")
     log.turn_start(1)
@@ -137,7 +141,8 @@ async def test_markdown_renders_tool_lines_with_arguments(store: JsonlStore, clo
         value={"count": 2},
     )
     log.assistant_message(
-        AssistantMessage(content=[TextBlock(text="写好了")]), usage=Usage(input_tokens=40, output_tokens=8)
+        AssistantMessage(content=[TextBlock(text="写好了")]),
+        usage=Usage(input_tokens=40, output_tokens=8),
     )
     log.step_end(1, 1)
     log.turn_end(1, TurnEndReason.COMPLETED)
@@ -157,7 +162,9 @@ async def test_markdown_failed_tool_shows_reason(store: JsonlStore, clock: Froze
     log.tool_call("c1", "write_file", {"path": "a.txt"}, turn=1, step=1)
     log.tool_start("c1", turn=1, step=1)
     log.tool_result(
-        ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="denied by policy")], is_error=True),
+        ToolResultMessage(
+            tool_call_id="c1", content=[TextBlock(text="denied by policy")], is_error=True
+        ),
         code="TOOL_DENIED",
         duration_ms=1,
         value={"bytes": 0},

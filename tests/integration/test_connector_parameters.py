@@ -737,3 +737,87 @@ def test_argument_named_like_a_keyword_is_not_swallowed() -> None:
 def test_compile_rejects_a_non_object_schema() -> None:
     with pytest.raises(ParameterSchemaError):
         compile_parameters_schema(["not", "an", "object"], tool="t")  # type: ignore[arg-type]
+
+
+# —————————————————————— 8. 危险等级声明与权限判定一致 ——————————————————————
+
+
+def test_danger_defaults_follow_the_http_method() -> None:
+    """漏写 `danger` 时按方法推导：GET=READ，其余方法一律 EXEC。"""
+    read = HttpToolSpec(name="get_user", description="d", path="/users")
+    assert read.danger is DangerLevel.READ
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        spec = HttpToolSpec(name="mutate", description="d", method=method, path="/users")
+        assert spec.danger is DangerLevel.EXEC, method
+
+
+def test_explicit_danger_is_respected_for_non_get() -> None:
+    """显式声明优先：配置作者写 `danger: read` 是一个明确的选择，不被覆盖。"""
+    spec = HttpToolSpec(
+        name="mutate", description="d", method="POST", path="/users", danger=DangerLevel.READ
+    )
+    assert spec.danger is DangerLevel.READ
+
+
+async def test_undeclared_non_get_danger_asks_and_fails_closed_without_approver() -> None:
+    """未声明 danger 的 DELETE 推导为 EXEC：ASK 下无审批器必须 fail-closed，
+    有审批器时请求带真实危险等级，两步都不发 HTTP 请求或被拒绝。"""
+    recorder = Recorder(payload={"ok": True})
+    spec = ConnectorSpec(
+        id="gh",
+        base_url=BASE_URL,
+        tools=[
+            HttpToolSpec(
+                name="delete_user",
+                description="删除用户",
+                method="DELETE",
+                path="/users/{user_id}",
+                parameters=USER_SCHEMA,
+            )
+        ],
+    )
+    connector = HttpConnector(spec, client=recorder.client())
+    tool = connector.tools()[0]
+    assert tool.danger is DangerLevel.EXEC
+
+    no_approver = executor_for(tool, mode=PermissionMode.ASK, approver=None)
+    denied = await no_approver.run(call(tool.name, user_id="42"), ctx())
+    assert denied.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert recorder.requests == []
+
+    approver = ScriptedApprover(ApprovalOutcome(approved=True))
+    with_approver = executor_for(tool, mode=PermissionMode.ASK, approver=approver)
+    allowed = await with_approver.run(call(tool.name, user_id="42"), ctx())
+    assert allowed.outcome.is_error is False, allowed.outcome.content
+    assert approver.requests and approver.requests[0].danger is DangerLevel.EXEC
+    assert recorder.requests and recorder.requests[0].method == "DELETE"
+    await connector.aclose()
+
+
+async def test_invalid_arguments_are_rejected_before_danger_or_approval() -> None:
+    """非法参数先被 Schema 挡住：不进入审批流程，也不发请求。"""
+    recorder = Recorder()
+    spec = ConnectorSpec(
+        id="gh",
+        base_url=BASE_URL,
+        tools=[
+            HttpToolSpec(
+                name="create_user",
+                description="创建用户",
+                method="POST",
+                path="/users",
+                parameters=USER_SCHEMA,
+            )
+        ],
+    )
+    connector = HttpConnector(spec, client=recorder.client())
+    tool = connector.tools()[0]
+    approver = ScriptedApprover()
+    executor = executor_for(tool, mode=PermissionMode.ASK, approver=approver)
+
+    run = await executor.run(call(tool.name, limit=5), ctx())
+
+    assert run.outcome.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
+    assert approver.requests == []
+    assert recorder.requests == []
+    await connector.aclose()

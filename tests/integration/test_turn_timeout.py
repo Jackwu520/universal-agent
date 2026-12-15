@@ -183,8 +183,7 @@ def types_of(log: SessionLog) -> list[SessionEventType]:
     return [
         event.type
         for event in log.events
-        if event.type
-        not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
+        if event.type not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
     ]
 
 

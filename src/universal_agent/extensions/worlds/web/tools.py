@@ -97,9 +97,7 @@ def build_web_tools(seam: WebSeam) -> list[ToolDefinition]:
                     is_error=True,
                     code=ErrorCode.TOOL_FAILED.value,
                     value={"url": args.url, "status": exc.status.value},
-                    action=ActionResult(
-                        status=exc.status, target=args.url, detail=exc.message
-                    ),
+                    action=ActionResult(status=exc.status, target=args.url, detail=exc.message),
                 )
             return _page_outcome(page, args)
 

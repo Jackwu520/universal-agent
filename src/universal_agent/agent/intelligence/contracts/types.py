@@ -98,10 +98,16 @@ class Usage(StrictModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    # 推理（思维链）token 的**拆分视图**：已包含在 `output_tokens` 内，不参与 `total()`，
+    # 否则同一份输出会被计两次。默认 0 = 未知/该口径不拆分（anthropic）。
+    reasoning_tokens: int = 0
 
     def total(self) -> int:
         return (
-            self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_write_tokens
+            self.input_tokens
+            + self.output_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
         )
 
     def __add__(self, other: Usage) -> Usage:
@@ -110,6 +116,7 @@ class Usage(StrictModel):
             output_tokens=self.output_tokens + other.output_tokens,
             cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
             cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
         )
 
 

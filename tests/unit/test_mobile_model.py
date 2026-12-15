@@ -63,7 +63,9 @@ def snapshot(**kwargs: object) -> MobileSnapshot:
         ({"screen": "dreaming"}, "屏幕上正在显示屏保"),
     ],
 )
-def test_unseen_only_when_there_is_evidence(kwargs: dict[str, object], expected: str | None) -> None:
+def test_unseen_only_when_there_is_evidence(
+    kwargs: dict[str, object], expected: str | None
+) -> None:
     """`unknown` / `keyguard=None` 一律按"看得见"处理：没证据就不拒绝动作。"""
     assert snapshot(**kwargs).unseen == expected
 

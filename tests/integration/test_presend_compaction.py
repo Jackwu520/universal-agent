@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -213,3 +214,152 @@ async def test_summarizer_failure_does_not_block_and_retries_once(tmp_path: Path
     # 压不动就照原文发：旧历史一条没少，用户的这句话在请求里。
     assert _compaction_events(log) == []
     assert any(message.text == "继续" for message in fake.requests[1].messages)
+
+
+# —— C1-B：有效输入预算、边界、压后重估与有限失败 ——
+
+
+def _small_budget() -> int:
+    """4k 窗口、默认输出 2048、自动余量 max(256, 5%×4000)=256 时的有效输入预算。"""
+    return _SMALL_WINDOW - 2_048 - 256
+
+
+async def test_small_window_budget_subtracts_output_reserve_and_margin(
+    tmp_path: Path,
+) -> None:
+    """T03：4000 窗口下有效输入预算 = 4000 − 2048 − 256 = 1696（不是 0.9×窗口）。"""
+    agent, _fake, _log = await Harness(
+        tmp_path, [text_stream("好的")], context_window_tokens=_SMALL_WINDOW, history=0
+    ).build()
+    spec = agent._llm.prepare(SELECTION)
+    decision = agent._input_budget_decision(spec)
+
+    assert decision.enabled is True
+    assert decision.output_reserve == 2_048
+    assert decision.safety_margin == 256
+    assert decision.input_budget == _small_budget()
+
+    # D9 显式覆盖：max_output_tokens / safety_margin_tokens 非 0 时按配置值扣除。
+    agent.rebind(
+        config=AgentConfig(
+            max_chars=200_000,
+            retry=_no_retry(),
+            context_window_tokens=_SMALL_WINDOW,
+            max_output_tokens=1_000,
+            safety_margin_tokens=500,
+        )
+    )
+    overridden = agent._input_budget_decision(spec)
+    assert overridden.output_reserve == 1_000
+    assert overridden.safety_margin == 500
+    assert overridden.input_budget == _SMALL_WINDOW - 1_000 - 500
+
+
+async def test_presend_gate_uses_exact_budget_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T05：估算恰好等于预算（1696）不压；预算 +1（1697）压一次。"""
+    budget = _small_budget()
+
+    def at_budget(self: TokenMeter, messages: object, tools: object = ()) -> int:
+        return budget
+
+    monkeypatch.setattr(TokenMeter, "estimate", at_budget)
+    agent, fake, log = await Harness(
+        tmp_path, [text_stream("好的")], context_window_tokens=_SMALL_WINDOW
+    ).build()
+    agent.send("继续")
+    at_boundary = await agent.run_turn()
+
+    assert at_boundary is not None and at_boundary.reason is TurnEndReason.COMPLETED
+    assert fake.calls == 1
+    assert _summary_requests(fake) == []
+    assert _compaction_events(log) == []
+
+    def over_budget(self: TokenMeter, messages: object, tools: object = ()) -> int:
+        return budget + 1
+
+    monkeypatch.setattr(TokenMeter, "estimate", over_budget)
+    agent2, fake2, log2 = await Harness(
+        tmp_path,
+        [text_stream("摘要正文"), text_stream("好的")],
+        context_window_tokens=_SMALL_WINDOW,
+    ).build()
+    agent2.send("继续")
+    over = await agent2.run_turn()
+
+    assert over is not None and over.reason is TurnEndReason.COMPLETED
+    assert len(_summary_requests(fake2)) == 1
+    assert len(_compaction_events(log2)) == 1
+    # 摘要 + 本轮对话：压了一次就发出，不是 400 之后的重试路径。
+    assert fake2.calls == 2
+
+
+async def test_compaction_rebuilds_messages_and_reestimates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T06：压后必须重新装配并再次估算；第二次估算严格小于第一次。"""
+    estimates: list[int] = []
+    original_estimate = TokenMeter.estimate
+
+    def spy_estimate(self: TokenMeter, messages: object, tools: object = ()) -> int:
+        value = original_estimate(self, messages, tools)  # type: ignore[arg-type]
+        estimates.append(value)
+        return value
+
+    message_calls: list[int] = []
+    original_messages = Agent._messages
+
+    def spy_messages(self: Agent, spec: object) -> list[object]:
+        result = original_messages(self, spec)  # type: ignore[arg-type]
+        message_calls.append(len(result))
+        return list(result)
+
+    monkeypatch.setattr(TokenMeter, "estimate", spy_estimate)
+    monkeypatch.setattr(Agent, "_messages", spy_messages)
+
+    agent, fake, log = await Harness(
+        tmp_path,
+        [text_stream("摘要正文"), text_stream("好的")],
+        context_window_tokens=_SMALL_WINDOW,
+    ).build()
+    agent.send("继续")
+    result = await agent.run_turn()
+
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert len(_compaction_events(log)) == 1
+    assert len(_summary_requests(fake)) == 1
+    # 压前 `_messages` 一次 + 压后重建一次，共 2 次。
+    assert len(message_calls) == 2
+    assert len(estimates) == 2
+    assert estimates[0] > _small_budget()
+    assert estimates[1] < estimates[0]
+
+
+async def test_still_over_after_compaction_sends_with_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """T07：压后仍超 → 只压 1 次、记 WARNING、照发请求、turn 仍能正常完成（D5）。"""
+    budget = _small_budget()
+
+    def still_over(self: TokenMeter, messages: object, tools: object = ()) -> int:
+        return budget + 1
+
+    monkeypatch.setattr(TokenMeter, "estimate", still_over)
+    caplog.set_level(logging.WARNING)
+
+    agent, fake, log = await Harness(
+        tmp_path,
+        [text_stream("摘要正文"), text_stream("好的")],
+        context_window_tokens=_SMALL_WINDOW,
+    ).build()
+    agent.send("继续")
+    result = await agent.run_turn()
+
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert result.error is None
+    # 摘要只压了一次，之后就照发：摘要 + 对话 = 2 次调用。
+    assert len(_summary_requests(fake)) == 1
+    assert len(_compaction_events(log)) == 1
+    assert fake.calls == 2
+    assert any("after compaction" in record.getMessage() for record in caplog.records)

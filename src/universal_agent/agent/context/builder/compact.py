@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 from universal_agent.agent.context.builder.builder import estimate_chars, is_tool_call_message
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
+from universal_agent.agent.intelligence.contracts.meter import tokens_to_chars
 from universal_agent.agent.intelligence.contracts.types import (
     FinishReason,
     Message,
@@ -327,13 +328,21 @@ class Compactor:
         summary_chars: int = 1_800,
         summary_tokens: int = 3_072,
         transcript_chars: int = 40_000,
+        input_token_budget: int | None = None,
         retry: RetryPolicy | None = None,
     ) -> None:
         self._threshold = threshold_chars
         self._keep = keep_chars
         self._summary_chars = summary_chars
-        self._summary_tokens = summary_tokens
         self._transcript_chars = transcript_chars
+        # 摘要请求自身也是请求：`transcript_chars=40_000` 与 `summary_tokens=3_072` 是
+        # 写死的，在 4k 窗口上一次摘要调用的输入就是窗口的 4 倍，必然 400、压缩永久失败。
+        # 给了 `input_token_budget`（由 `effective_input_budget` 算好）就把两者夹进预算；
+        # 不给时（默认）行为与以前逐字一致。
+        self._input_token_budget = input_token_budget
+        if input_token_budget is not None:
+            summary_tokens = max(1, min(summary_tokens, input_token_budget))
+        self._summary_tokens = summary_tokens
         self._retry = retry or RetryPolicy(max_attempts=2, base_delay=0.5, max_delay=2.0)
 
     @property
@@ -346,6 +355,7 @@ class Compactor:
         *,
         force: bool = False,
         carried_seq: int | None = None,
+        carried_start_seq: int | None = None,
         carried: str | None = None,
     ) -> CompactionPlan | None:
         """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
@@ -357,6 +367,15 @@ class Compactor:
         `carried_seq` 是"当前可见的那份摘要"的节点身份 seq。它由调用方从日志里
         取出（最后一条 compaction 事件的 seq），而不是在这里靠识别文本前缀猜——
         猜错一次就等于把上一份摘要静默丢进裁剪管道。
+
+        `carried_start_seq` 是同一份摘要那条 `surface.replace` 的原区间起点。为什么
+        需要它：摘要节点的身份 seq 是"摘要事件自身的 seq"（写在日志末尾，比它取代的
+        原文都大），而 `fold_surface_nodes` 把它放在原区间起点处。如果二次压缩恰好把
+        这份摘要和它后面保留区的一小段原文一起压掉，按节点 seq 直接取最小/最大会得到
+        `start=摘要事件 seq`、`end=较旧消息 seq`，即 start > end 的非法区间（日志里
+        直接报 SESSION_CORRUPT）。所以旧摘要被一起压掉时，新区间必须从旧摘要原先遮蔽
+        的起点开始，端点只取非摘要节点里的最大 seq——不能反过来把保留区里比摘要事件
+        更早的消息一并遮掉。
 
         `carried` 是同一份摘要的**正文**，同样由调用方从日志事件读。为什么要多传一个
         已经能从 `targets` 里找到的东西：裁剪会把摘要节点遮蔽掉，那时它已经不在
@@ -397,8 +416,21 @@ class Compactor:
         if len(targets) < 2:
             return None
 
-        start_seq = targets[0][0][0]
-        end_seq = targets[-1][-1][0]
+        # 区间端点不能直接取 targets[0] / targets[-1] 的 seq：旧摘要节点被折叠放在
+        # 区间起点处，身份 seq 却是日志末尾的摘要事件 seq，二次压缩时第一个节点的 seq
+        # 反而大于后面的原文节点，会算出 start > end 的非法区间。按"旧摘要是否被一起
+        # 压掉"分别取端点，见 `carried_start_seq` 的说明。
+        seqs = [seq for unit in targets for seq, _ in unit]
+        summary_targeted = carried_seq is not None and carried_seq in seqs
+        regular = [seq for seq in seqs if seq != carried_seq] if summary_targeted else seqs
+        if not regular:
+            # 只剩旧摘要一组：压了也不减少任何原文，没有收益。
+            return None
+        end_seq = max(regular)
+        if summary_targeted and carried_start_seq is not None and carried_start_seq <= end_seq:
+            start_seq = carried_start_seq
+        else:
+            start_seq = min(seqs)
         before = sum(_unit_chars(unit) for unit in targets)
         # 上一份摘要必须仍然参与区间端点计算（它的 seq 就是 start_seq 时才能被遮蔽），
         # 但不参与渲染：内容改由 `carried` 直接带进 prompt。
@@ -426,15 +458,22 @@ class Compactor:
         lines = [_line(message) for unit in units for seq, message in unit if seq != skip_seq]
         if not lines:
             return ""
+        # 摘要请求的输入同样受 token 预算约束：用与 token 估算同源的 CJK 感知换算
+        # 折回**保守**字符上限（按全中文 1 字/token），与静态上限取小。别再乘
+        # `CHARS_PER_TOKEN=2.5`：全中文场景会把输入放宽约 2.5 倍（P2-05）。
+        # 没有 `input_token_budget` 时就是原来的 `transcript_chars`。
+        limit = self._transcript_chars
+        if self._input_token_budget is not None:
+            limit = min(limit, tokens_to_chars(self._input_token_budget))
         total = sum(len(line) + 1 for line in lines)
-        if total <= self._transcript_chars:
+        if total <= limit:
             return "\n".join(lines)
 
         # 超预算时保留靠后的行：它们更接近当前状态。切点放在行边界，不切在句子中间。
         kept: list[str] = []
         size = 0
         for line in reversed(lines):
-            if size + len(line) + 1 > self._transcript_chars:
+            if size + len(line) + 1 > limit:
                 break
             kept.append(line)
             size += len(line) + 1
@@ -461,13 +500,20 @@ class Compactor:
         limit = min(self._summary_chars, max(240, plan.before_chars // 4))
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
         prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
-        # 摘要不能沿用主对话的 `max_tokens`：那个值通常按"一次回答"配（比如 1024），
-        # 而摘要要覆盖整段历史，还要算上模型自己的思考 token。被 `max_tokens` 截断的摘要
-        # 会在句子中间断掉——它看起来像正常摘要，但把信息丢在了最不该丢的地方。
+        # 摘要输出上限只能收窄、不能放宽：旧实现 `max(base, summary_tokens)` 会在
+        # 调用方把 `UA_LLM_MAX_TOKENS` 配得很大时把输出预留顶出窗口（P2-04）。
+        # 现在取三者最小：
+        #   1) 调用方配置的 `max_tokens`（若有）——不能被摘要请求擅自抬高；
+        #   2) `summary_tokens`——已由 `__init__` 按 `input_token_budget` 夹过；
+        #   3) 模型声明的输出上限 `capability.max_output_tokens`（若有）。
         params = dict(spec.params)
         configured = params.get("max_tokens")
         base = configured if isinstance(configured, int) and configured > 0 else 0
-        params["max_tokens"] = max(base, self._summary_tokens)
+        summary_limit = self._summary_tokens
+        cap = spec.capability
+        if cap is not None and cap.max_output_tokens:
+            summary_limit = min(summary_limit, cap.max_output_tokens)
+        params["max_tokens"] = max(1, min(base, summary_limit) if base > 0 else summary_limit)
         summary_spec = spec.model_copy(update={"params": params})
 
         request = llm.build_request(

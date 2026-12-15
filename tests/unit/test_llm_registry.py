@@ -13,7 +13,11 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.agent.intelligence.routing.registry import (
+    LlmRegistry,
+    ModelCapability,
+    ModelSelection,
+)
 from universal_agent.agent.kernel.exceptions.errors import ConfigError
 
 ENV = {
@@ -74,9 +78,7 @@ async def _sent_payload(env: dict[str, str]) -> dict:
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=_SSE_DONE
-        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE_DONE)
 
     registry = LlmRegistry.from_env(env, transport=httpx.MockTransport(handler))
     spec = registry.prepare()
@@ -93,3 +95,65 @@ async def test_reasoning_effort_is_sent_only_when_configured() -> None:
 
     without = await _sent_payload(ENV)
     assert "reasoning_effort" not in without
+
+
+# —— C1 模型能力声明（C1-1）——
+
+
+def test_capability_is_unknown_without_explicit_env() -> None:
+    """没有显式声明就是 unknown：不得静默给一个默认窗口。"""
+    registry = LlmRegistry.from_env(ENV)
+    cap = registry.capability_for("opencode-go")
+
+    assert cap.context_window is None
+    assert cap.max_output_tokens is None
+    assert cap.source == "unknown"
+    assert cap.note
+    spec = registry.prepare()
+    assert spec.capability == cap
+
+
+def test_explicit_capability_env_reaches_the_call_spec() -> None:
+    registry = LlmRegistry.from_env(
+        {
+            **ENV,
+            "UA_LLM_CONTEXT_WINDOW": "4k",
+            "UA_LLM_MAX_OUTPUT_TOKENS": "2k",
+            "UA_LLM_REASONING_IN_OUTPUT": "true",
+        }
+    )
+    cap = registry.capability_for("opencode-go")
+
+    assert cap.context_window == 4_000
+    assert cap.max_output_tokens == 2_000
+    assert cap.reasoning_in_output is True
+    assert cap.source == "explicit"
+    spec = registry.prepare()
+    assert spec.capability is not None
+    assert spec.capability.context_window == 4_000
+
+
+def test_invalid_capability_env_raises_config_error() -> None:
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        LlmRegistry.from_env({**ENV, "UA_LLM_CONTEXT_WINDOW": "lots"})
+    with pytest.raises(ConfigError, match="UA_LLM_REASONING_IN_OUTPUT"):
+        LlmRegistry.from_env({**ENV, "UA_LLM_REASONING_IN_OUTPUT": "maybe"})
+
+
+def test_selection_capability_is_frozen_in_the_call_spec() -> None:
+    registry = LlmRegistry()
+    registry.register(
+        OpenAiCompatAdapter(
+            OpenAiCompatConfig(base_url="https://x/v1", api_key=SecretStr("k")),
+            transport=httpx.MockTransport(lambda _: httpx.Response(200)),
+        ),
+        name="gw",
+        make_default=ModelSelection(provider="gw", model="m1"),
+    )
+    cap = ModelCapability(context_window=32_768, max_output_tokens=4_096, source="explicit")
+
+    spec = registry.prepare(ModelSelection(provider="gw", model="m2", capability=cap))
+
+    assert spec.capability == cap
+    # 没声明的 provider 返回 unknown 能力，而不是继承默认 provider 的窗口。
+    assert registry.capability_for("unknown-provider").context_window is None

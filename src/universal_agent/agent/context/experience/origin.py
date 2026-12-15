@@ -282,9 +282,9 @@ def _walk_turns(events: Sequence[SessionEvent]) -> tuple[dict[int, int], frozens
                     unsure.add(event.seq)
         turns[event.seq] = turn
         if event.type is SessionEventType.TOOL_CALL:
-            call_id = event.data.get("tool_call_id")
-            if isinstance(call_id, str):
-                by_call[call_id] = turn
+            raw_call_id = event.data.get("tool_call_id")
+            if isinstance(raw_call_id, str):
+                by_call[raw_call_id] = turn
     return turns, frozenset(unsure)
 
 

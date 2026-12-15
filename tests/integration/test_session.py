@@ -41,7 +41,9 @@ async def make_session(store: JsonlStore, clock: FrozenClock, sid: SessionId) ->
     return await SessionLog.create(store, clock, session_id=sid, title="demo", cwd="/work")
 
 
-async def test_create_starts_with_session_created_event(store: JsonlStore, clock: FrozenClock) -> None:
+async def test_create_starts_with_session_created_event(
+    store: JsonlStore, clock: FrozenClock
+) -> None:
     sid = new_session_id(clock.now())
     log = await make_session(store, clock, sid)
 
@@ -55,7 +57,9 @@ async def test_append_assigns_continuous_seq(store: JsonlStore, clock: FrozenClo
     log = await make_session(store, clock, sid)
 
     log.user_message("hello")
-    log.assistant_message(AssistantMessage(content=[TextBlock(text="hi")]), usage=Usage(input_tokens=5))
+    log.assistant_message(
+        AssistantMessage(content=[TextBlock(text="hi")]), usage=Usage(input_tokens=5)
+    )
 
     assert [event.seq for event in log.events] == [0, 1, 2]
     assert [message.role for message in log.surface()] == ["user", "assistant"]
@@ -65,9 +69,7 @@ async def test_reload_replays_identical_surface(store: JsonlStore, clock: Frozen
     sid = new_session_id(clock.now())
     log = await make_session(store, clock, sid)
     log.user_message("hello")
-    log.tool_result(
-        ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="file content")])
-    )
+    log.tool_result(ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="file content")]))
     await log.flush(durable=True)
 
     reloaded = await SessionLog.load(store, clock, sid)
@@ -199,7 +201,9 @@ async def test_projections_are_derived_from_events(store: JsonlStore, clock: Fro
     log.user_message("make a plan")
     log.turn_start(1)
     log.assistant_message(
-        AssistantMessage(content=[TextBlock(text="done")]), usage=Usage(input_tokens=7, output_tokens=3), model="m1"
+        AssistantMessage(content=[TextBlock(text="done")]),
+        usage=Usage(input_tokens=7, output_tokens=3),
+        model="m1",
     )
     log.turn_end(1, reason=TurnEndReason.COMPLETED)
 

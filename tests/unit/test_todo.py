@@ -12,9 +12,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from test_agent_loop import Harness, types_of
-
 from fakes.fake_llm import text_stream, tool_stream
+from fakes.loop_harness import Harness, types_of
 from universal_agent.agent.context.session.events import (
     SessionEvent,
     SessionEventType,

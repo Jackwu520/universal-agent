@@ -10,7 +10,7 @@ Agent Core 只认 `ModelSelection`（provider + model + params），不认厂商
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from pydantic import Field, SecretStr
@@ -28,11 +28,46 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
 )
 from universal_agent.agent.kernel.exceptions.errors import ConfigError
 
+# 能力来源的优先级：explicit（用户显式配置）> declared（provider 声明，本轮不实现，
+# 只留位次）> unknown（未知，必须显式降级，不许静默当"有保护"）。
+CapabilitySource = Literal["explicit", "declared", "unknown"]
+
+
+class ModelCapability(StrictModel):
+    """当前部署实例的能力。**不是**厂商宣传的理论上限。
+
+    `qwen3.5:4b` 一类本地模型在 `GET /v1/models` 里报 262144，那是模型加载配置的上限，
+    不是当前部署实例的有效窗口；把理论值当有效窗口会直接制造 400。所以这里的未知态
+    用 `None` 而不是 0——0 与"未知"必须在类型上就能区分（未知要降级并告警）。
+    """
+
+    context_window: int | None = None
+    # 模型**自身**的输出上限，None = 未知。输出预留不得超过它（C1-3 第 4 点）。
+    max_output_tokens: int | None = None
+    # 输入输出是否共享同一个窗口（多数 chat 模型）；独立计量的网关见
+    # `effective_input_budget` 里的未验证分支。
+    output_shares_window: bool = True
+    # 推理 token 是否计入输出配额，None = 未知（保守按"计入"处理，见 C2 实测）。
+    reasoning_in_output: bool | None = None
+    source: CapabilitySource = "unknown"
+    note: str = ""
+
+
+class BudgetDecision(StrictModel):
+    """一次请求的输入预算判定。纯数据，无行为；`enabled=False` 时 `reason` 必须非空。"""
+
+    enabled: bool
+    input_budget: int = 0
+    output_reserve: int = 0
+    safety_margin: int = 0
+    reason: str = "ok"
+
 
 class ModelSelection(StrictModel):
     provider: str
     model: str
     params: dict[str, Any] = Field(default_factory=dict)
+    capability: ModelCapability | None = None
 
 
 class CallSpec(StrictModel):
@@ -40,11 +75,14 @@ class CallSpec(StrictModel):
     model: str
     params: dict[str, Any] = Field(default_factory=dict)
     generation: int = 0
+    # 冻结到整个 turn：同一个 turn 内即使 UI 切了模型，能力也不能中途换。
+    capability: ModelCapability | None = None
 
 
 class LlmRegistry:
     def __init__(self) -> None:
         self._adapters: dict[str, LlmAdapter] = {}
+        self._capabilities: dict[str, ModelCapability] = {}
         self._default: ModelSelection | None = None
         self._generation = 0
 
@@ -68,9 +106,13 @@ class LlmRegistry:
         self._adapters[key] = adapter
         if make_default is not None:
             self._default = make_default
+            if make_default.capability is not None:
+                self._capabilities[key] = make_default.capability
 
     def set_default(self, selection: ModelSelection) -> None:
         self._default = selection
+        if selection.capability is not None:
+            self._capabilities[selection.provider] = selection.capability
 
     @property
     def default_selection(self) -> ModelSelection:
@@ -84,16 +126,37 @@ class LlmRegistry:
             raise ConfigError(f"unknown llm provider: {provider}")
         return adapter
 
+    def capability_for(self, provider: str) -> ModelCapability:
+        """按 3.2 的优先级解析 provider 的能力。
+
+        本轮只有两级落地：`explicit`（注册时给的 env/选择）与 `unknown`（没有任何
+        声明）。`declared` 只保留枚举值与位次——从 `GET /v1/models` 探测不是本轮范围，
+        而且那里报的是模型加载配置的上限，不是部署实例的有效窗口。
+        """
+        explicit = self._capabilities.get(provider)
+        if explicit is not None:
+            return explicit
+        default = self._default
+        if default is not None and default.provider == provider and default.capability is not None:
+            return default.capability
+        return ModelCapability(note=f"no capability declared for provider={provider}")
+
     # —— 调用代 ——
 
     def prepare(self, selection: ModelSelection | None = None) -> CallSpec:
         chosen = selection or self.default_selection
         self._generation += 1
+        capability = (
+            chosen.capability
+            if chosen.capability is not None
+            else self.capability_for(chosen.provider)
+        )
         return CallSpec(
             provider=chosen.provider,
             model=chosen.model,
             params=dict(chosen.params),
             generation=self._generation,
+            capability=capability,
         )
 
     def build_request(
@@ -164,9 +227,59 @@ class LlmRegistry:
                 provider=provider,
                 model=env["UA_LLM_MODEL"],
                 params=_params_from_env(env),
+                capability=_capability_from_env(env),
             ),
         )
         return registry
+
+
+_SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
+
+
+def _positive_size(raw: str, *, name: str) -> int:
+    """`4k` / `0.5m` / `32768` → 正整数；写坏了直接 `ConfigError`，不猜。"""
+    text = raw.strip().lower().replace("_", "").replace(",", "")
+    scale = 1
+    if text and text[-1] in _SIZE_UNIT:
+        scale = _SIZE_UNIT[text[-1]]
+        text = text[:-1]
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected e.g. 4k / 0.5m / 32768") from exc
+    if value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; must be positive")
+    return int(value * scale)
+
+
+def _capability_from_env(env: Mapping[str, str]) -> ModelCapability:
+    """从 `UA_LLM_*` 读显式能力声明。缺省即 `unknown`，不静默给默认窗口。"""
+    window_raw = (env.get("UA_LLM_CONTEXT_WINDOW") or "").strip()
+    output_raw = (env.get("UA_LLM_MAX_OUTPUT_TOKENS") or "").strip()
+    reasoning_raw = (env.get("UA_LLM_REASONING_IN_OUTPUT") or "").strip().lower()
+
+    window = _positive_size(window_raw, name="UA_LLM_CONTEXT_WINDOW") if window_raw else None
+    max_output = _positive_size(output_raw, name="UA_LLM_MAX_OUTPUT_TOKENS") if output_raw else None
+    reasoning: bool | None = None
+    if reasoning_raw:
+        if reasoning_raw in {"1", "true", "yes", "on"}:
+            reasoning = True
+        elif reasoning_raw in {"0", "false", "no", "off"}:
+            reasoning = False
+        else:
+            raise ConfigError(
+                f"invalid UA_LLM_REASONING_IN_OUTPUT={reasoning_raw!r}; expected true/false"
+            )
+
+    if window is None and max_output is None and reasoning is None:
+        return ModelCapability(note="no explicit capability env")
+    return ModelCapability(
+        context_window=window,
+        max_output_tokens=max_output,
+        reasoning_in_output=reasoning,
+        source="explicit",
+        note="from UA_LLM_* env",
+    )
 
 
 def _params_from_env(env: Mapping[str, str]) -> dict[str, Any]:

@@ -112,9 +112,7 @@ async def test_default_settings_keep_both_timeouts_off(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("raw", ["-1", "0", "0.0", "-0.5", ""])
-def test_non_positive_or_blank_values_turn_the_timeout_off(
-    tmp_path: Path, raw: str
-) -> None:
+def test_non_positive_or_blank_values_turn_the_timeout_off(tmp_path: Path, raw: str) -> None:
     """`<= 0` 与空串 = 关闭。**不得**表现为"立刻超时"。
 
     这不是宽容，是防误伤：一次手滑的 `UA_TURN_TIMEOUT_S=0` 若被当成"0 秒上限"，

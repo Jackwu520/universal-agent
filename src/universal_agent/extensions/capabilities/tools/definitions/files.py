@@ -48,7 +48,9 @@ class WriteFileArgs(BaseModel):
 
 class EditFileArgs(BaseModel):
     path: str = Field(description="要修改的文件路径")
-    old_string: str = Field(min_length=1, description="被替换的原文，必须唯一匹配（除非 replace_all）")
+    old_string: str = Field(
+        min_length=1, description="被替换的原文，必须唯一匹配（除非 replace_all）"
+    )
     new_string: str = Field(description="替换后的文本")
     replace_all: bool = Field(default=False, description="是否替换所有匹配")
 
@@ -129,7 +131,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
 
     async def glob_files(ctx: ToolContext, args: GlobArgs) -> ToolOutcome:
         matches = await execution.glob(args.pattern, limit=args.limit)
-        return ToolOutcome(content="\n".join(matches) or "(no match)", value={"count": len(matches)})
+        return ToolOutcome(
+            content="\n".join(matches) or "(no match)", value={"count": len(matches)}
+        )
 
     async def grep(ctx: ToolContext, args: GrepArgs) -> ToolOutcome:
         try:
@@ -140,9 +144,7 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
                 is_error=True,
                 code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
             )
-        hits = await asyncio.to_thread(
-            _grep_sync, execution, regex, args.include, args.max_results
-        )
+        hits = await asyncio.to_thread(_grep_sync, execution, regex, args.include, args.max_results)
         return ToolOutcome(content="\n".join(hits) or "(no match)", value={"count": len(hits)})
 
     return [

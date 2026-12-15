@@ -100,7 +100,9 @@ def fold_chunks(chunks: Iterable[StreamChunk]) -> FoldedStream:
             finish = chunk.reason
             error = chunk.error
         else:  # pragma: no cover - 判别联合已穷举，这里只防未来新增类型忘了处理
-            raise LlmError(f"unknown chunk: {type(chunk).__name__}", code=ErrorCode.LLM_BAD_RESPONSE)
+            raise LlmError(
+                f"unknown chunk: {type(chunk).__name__}", code=ErrorCode.LLM_BAD_RESPONSE
+            )
 
     if finish is None:
         finish = FinishReason.ERROR

@@ -355,13 +355,22 @@ def to_usage(raw: Mapping[str, Any], schema: str) -> Usage:
     if schema == "openai":
         details = raw.get("prompt_tokens_details") or {}
         cached = int(details.get("cached_tokens") or raw.get("cache_read_input_tokens") or 0)
+        # `reasoning_tokens` 已包含在 `completion_tokens` 里，这里只做拆分视图（不计入 total）。
+        completion = raw.get("completion_tokens_details")
+        reasoning = (
+            int(completion.get("reasoning_tokens") or 0) if isinstance(completion, Mapping) else 0
+        )
         # OpenAI 口径：prompt_tokens 已含缓存命中，必须减掉，否则 input 会重复计费。
         return Usage(
-            input_tokens=max(prompt - cached, 0), output_tokens=output, cache_read_tokens=cached
+            input_tokens=max(prompt - cached, 0),
+            output_tokens=output,
+            cache_read_tokens=cached,
+            reasoning_tokens=reasoning,
         )
 
     cache_read = int(raw.get("cache_read_input_tokens") or 0)
     cache_write = int(raw.get("cache_creation_input_tokens") or 0)
+    # anthropic 口径不拆分推理 token（输出已含推理），恒为 0。
     return Usage(
         input_tokens=prompt,
         output_tokens=output,

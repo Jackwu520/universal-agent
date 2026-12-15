@@ -18,7 +18,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,15 +50,20 @@ from universal_agent.agent.context.memory.providers.store import (
     build_memory_tools,
 )
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import repair
+from universal_agent.agent.context.session.repair import (
+    UncertainCallTracker,
+    call_signature,
+    repair,
+)
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
-from universal_agent.agent.intelligence.contracts.types import Usage
+from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
+from universal_agent.agent.intelligence.contracts.types import JsonValue, Usage
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource
 from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelCapability
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigError
@@ -115,7 +121,11 @@ from universal_agent.extensions.worlds.news.providers import (
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
-from universal_agent.platform.configuration.config import Settings, load_dotenv
+from universal_agent.platform.configuration.config import (
+    Settings,
+    load_dotenv,
+    refresh_model_budget,
+)
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
@@ -127,8 +137,10 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,
+    PermissionGrant,
     PermissionMode,
     Policy,
+    narrow_permission,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -136,6 +148,33 @@ _LOGGER = logging.getLogger(__name__)
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
+
+
+def _replay_guard_for(
+    log: SessionLog,
+) -> Callable[[str, dict[str, JsonValue]], str | None]:
+    """结果未知（TOOL_OUTCOME_UNKNOWN）的旧调用：同签名重试必须经用户明确批准。
+
+    只读当前 `log.events` 推导（不另存账本），因此进程被杀重启后结论不变；
+    同一签名之后拿到明确结果（已执行的成功/业务失败）即自动解除。
+
+    增量消费新增事件（`UncertainCallTracker`）：旧实现每次非只读工具调用都全量
+    扫描整份日志（O(N) × 调用次数），长会话会明显拖慢每步工具调用（P3-01）。
+    """
+    tracker = UncertainCallTracker()
+
+    def check(name: str, arguments: dict[str, JsonValue]) -> str | None:
+        uncertain = tracker.update(log.events)
+        if not uncertain:
+            return None
+        if call_signature(name, arguments) not in uncertain:
+            return None
+        return (
+            f"该调用与之前一次结果未知（TOOL_OUTCOME_UNKNOWN）的 {name} 调用完全相同："
+            "必须先核实外部实际状态，并由用户明确批准后才能重试"
+        )
+
+    return check
 
 
 @dataclass(slots=True)
@@ -234,6 +273,10 @@ class Runtime:
         # 在飞的任务引用。必须持有：不持有的话它们只是"没有引用的 Task"，
         # 关停时无处可等，而现象是"进程退出时日志里少了一段"。
         self._extract_tasks: set[asyncio.Task[object]] = set()
+        # 最近造出的顶层 Agent 的弱引用，只给 `settings_view().token_guard` 回一份
+        # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
+        # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
+        self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
 
     # —— 装配 ——
 
@@ -623,7 +666,13 @@ class Runtime:
         """
         path = self.settings.env_file
         from_file = load_dotenv(path) if path is not None else {}
-        overridden = {k: v for k, v in os.environ.items() if k.startswith("UA_LLM_")}
+        # `UA_MAX_PROMPT_CHARS` 不是 `UA_LLM_*` 前缀，但 `refresh_model_budget()` 要用它
+        # 重算预算；进程环境里的显式覆盖必须和 `Settings.load()` 一样盖过 `.env`。
+        overridden = {
+            k: v
+            for k, v in os.environ.items()
+            if k.startswith("UA_LLM_") or k == "UA_MAX_PROMPT_CHARS"
+        }
         return {**from_file, **overridden}
 
     def settings_view(self) -> dict[str, Any]:
@@ -645,11 +694,76 @@ class Runtime:
             "max_tokens": int(env.get("UA_LLM_MAX_TOKENS") or 2048),
             "images": env.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"},
             "config_path": str(self.settings.env_file or ""),
+            "token_guard": self._token_guard_view(),
+        }
+
+    def _token_guard_view(self) -> dict[str, Any]:
+        """token 保护的全局判定 + 最近一个顶层 Agent 的观测快照（D6）。
+
+        全局部分只用"当前配置能不能安全发请求"回答设置页的问题：窗口来源、是否启用、
+        有效输入预算与输出预留。会话实测三项来自 `Agent.token_guard_snapshot()`；
+        没有常驻 Agent 时回 None，不编造 0。
+        """
+        cap = ModelCapability()
+        try:
+            selection = self.llm.default_selection
+            cap = self.llm.capability_for(selection.provider)
+        except ConfigError:
+            pass
+        window = cap.context_window
+        source = cap.source
+        if window is None and self.settings.context_window > 0:
+            window = self.settings.context_window
+            source = "explicit"
+        if window is not None:
+            cap = cap.model_copy(update={"context_window": window})
+        env = self._llm_env()
+        requested_output = (
+            self.settings.max_output_tokens
+            if self.settings.max_output_tokens > 0
+            else int(env.get("UA_LLM_MAX_TOKENS") or 2048)
+        )
+        ratio = 0.05
+        if window is not None and window > 0 and self.settings.safety_margin_tokens > 0:
+            ratio = self.settings.safety_margin_tokens / window
+        decision = effective_input_budget(
+            cap,
+            requested_output=requested_output,
+            safety_ratio=ratio,
+        )
+        snapshot: dict[str, object] = {
+            "last_estimated_input": None,
+            "last_prompt_tokens": None,
+            "context_pressure": None,
+        }
+        agent = self._last_agent_ref() if self._last_agent_ref is not None else None
+        if agent is not None:
+            snapshot = agent.token_guard_snapshot()
+        return {
+            "enabled": decision.enabled,
+            "reason": decision.reason,
+            "context_window": cap.context_window,
+            "source": source,
+            "effective_input_budget": decision.input_budget if decision.enabled else None,
+            "output_reserve": decision.output_reserve if decision.enabled else None,
+            "last_estimated_input": snapshot.get("last_estimated_input"),
+            "last_prompt_tokens": snapshot.get("last_prompt_tokens"),
+            "context_pressure": snapshot.get("context_pressure"),
         }
 
     def reload_llm(self, env: Mapping[str, str] | None = None) -> None:
-        """按当前 `.env` 重建 provider。Agent 是每条消息新建的，下一轮就用新配置。"""
-        self.llm = LlmRegistry.from_env(env if env is not None else self._llm_env())
+        """按当前 `.env` 重建 provider，并重算与模型窗口相关的预算字段（M20）。
+
+        先构造成功、再一次性赋值（T19）：`from_env` 或预算重解析任一失败，都不改动
+        `self.llm` / `self.settings`，不会留下"新 provider 配旧窗口"的混合态。
+        下一轮 `_turn_deps()` 自然读到新 settings；常驻 Agent 经 `rebind_agent()` 同时
+        换上新 `llm` 与新 `AgentConfig`（meter/compactor/context 一起重建）。
+        """
+        source = env if env is not None else self._llm_env()
+        llm = LlmRegistry.from_env(source)
+        settings = refresh_model_budget(self.settings, source)
+        self.llm = llm
+        self.settings = settings
 
     async def usage_view(self) -> dict[str, Any]:
         """远端额度 + 本地实际消耗的 token。
@@ -981,6 +1095,8 @@ class Runtime:
         profile: str = "default",
         tools: ToolRegistry | None = None,
         max_steps: int | None = None,
+        background: bool = False,
+        permission_grant: PermissionGrant | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -993,8 +1109,10 @@ class Runtime:
             allow_subagents=allow_subagents,
             max_steps=max_steps,
             config=config,
+            background=background,
+            permission_grant=permission_grant,
         )
-        return Agent(
+        created = Agent(
             log=log,
             llm=self.llm,
             executor=executor,
@@ -1028,6 +1146,10 @@ class Runtime:
             else (),
             config=cfg,
         )
+        # 只记顶层 Agent（子代理 `tools` 非 None，且很快回收，不该覆盖快照）。
+        if tools is None:
+            self._last_agent_ref = weakref.ref(created)
+        return created
 
     def _turn_deps(
         self,
@@ -1041,6 +1163,8 @@ class Runtime:
         allow_subagents: bool,
         max_steps: int | None,
         config: AgentConfig | None,
+        background: bool = False,
+        permission_grant: PermissionGrant | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1056,6 +1180,7 @@ class Runtime:
                 str(request.danger),
                 request.reason,
                 request.arguments,
+                must_confirm=request.must_confirm,
             )
 
         async def on_decided(request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
@@ -1081,7 +1206,14 @@ class Runtime:
                 self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
             )
 
-        mode = permission or self.settings.permission
+        # 统一权限收窄：`Settings.permission` 是系统授权上限，请求/宿主/子代理/
+        # 恢复换绑传进来的档位只能更严或相同，不能反向覆盖系统设置。
+        mode = narrow_permission(self.settings.permission, permission)
+        # 显式窄范围授权（`PermissionGrant`）是唯一可以比 Settings 更宽的路径，
+        # 且必须作用在收窄后的档位之上、只对白名单内的全部工具生效（READONLY/DENY
+        # 仍是不可突破的上限）。
+        if permission_grant is not None:
+            mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
         executor = ToolExecutor(
             registry,
             Policy(mode=mode),
@@ -1095,6 +1227,13 @@ class Runtime:
             # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
             # 执行器自己新建一条的话，扩展挂上去永远收不到调用——那正是"有件没接线"。
             bus=bus,
+            # 重放守卫：同一会话里"结果未知的旧调用"不能被盲目重试（见 repair.uncertain_tool_calls）。
+            replay_guard=_replay_guard_for(log),
+            # 后台无人值守执行守卫：OS 级沙盒接入前，后台轮次即使 ALLOW 也不自动执行
+            # 宿主机命令/破坏性操作（降级为逐次审批，无审批人则拒绝）。只有显式开启
+            # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
+            unattended_exec_guard=background
+            and not self.settings.task_driver_allow_unattended_exec,
         )
         services: dict[str, object] = {
             "execution": self.execution,
@@ -1114,8 +1253,17 @@ class Runtime:
         if allow_subagents:
             # 把**当前这个 Agent 的**注册表往下传，而不是 self.tools（全量）。
             # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
+            # 子代理必须完整继承父代理的安全约束：有效权限上限（已在 mode 中收窄）、
+            # 后台执行属性（background → unattended_exec_guard）、显式工具授权范围
+            # （permission_grant）与审批中继（_RelayApprover 保留 must_confirm）。
             services["subagent"] = self._make_spawner(
-                log, approver, mode, registry=registry, profile=profile
+                log,
+                approver,
+                mode,
+                registry=registry,
+                profile=profile,
+                permission_grant=permission_grant,
+                background=background,
             )
         # 后台提炼只装配给**顶层** Agent。判据是 `tools is None`：`_make_spawner`
         # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
@@ -1141,6 +1289,9 @@ class Runtime:
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
             # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
             context_window_tokens=self.settings.context_window,
+            # C1-B（M21）：输出预留与安全余量。0 = 沿用 `max_tokens` / 自动 5%。
+            max_output_tokens=self.settings.max_output_tokens,
+            safety_margin_tokens=self.settings.safety_margin_tokens,
             # 整轮总时限。同样是单向接线：`Settings` → `AgentConfig`，
             # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
             turn_timeout_s=self.settings.turn_timeout_s,
@@ -1161,6 +1312,7 @@ class Runtime:
         max_steps: int | None = None,
         profile: str = "default",
         allow_subagents: bool = True,
+        background: bool = False,
     ) -> None:
         """给常驻 Agent 换上**这一次请求**的参数。
 
@@ -1178,8 +1330,18 @@ class Runtime:
             allow_subagents=allow_subagents,
             max_steps=max_steps,
             config=None,
+            background=background,
         )
-        agent.rebind(executor=executor, bus=bus, config=cfg, services=services)
+        # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
+        # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
+        agent.rebind(
+            executor=executor,
+            bus=bus,
+            config=cfg,
+            services=services,
+            llm=self.llm,
+        )
+        self._last_agent_ref = weakref.ref(agent)
 
     # —— 子代理 ——
 
@@ -1187,10 +1349,12 @@ class Runtime:
         self,
         parent_log: SessionLog,
         approver: Approver | None,
-        permission: PermissionMode,
+        permission: PermissionMode | None,
         *,
         registry: ToolRegistry,
         profile: str,
+        permission_grant: PermissionGrant | None = None,
+        background: bool = False,
     ) -> SubagentSpawner:
         """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
 
@@ -1218,6 +1382,9 @@ class Runtime:
                 if approver is not None
                 else None
             )
+            # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
+            # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
+            # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
             agent = self.agent(
                 child_log,
                 approver=relay,
@@ -1226,6 +1393,8 @@ class Runtime:
                 allow_subagents=False,
                 profile=profile,
                 tools=child_registry,
+                permission_grant=permission_grant,
+                background=background,
             )
             agent.send(request.prompt)
             result = await _run_child(agent)
@@ -1257,11 +1426,13 @@ class Runtime:
 
         与 `task` 工具派出的子代理只有三处不同，每处都要能说出理由：
 
-        1. **approver 是 None、档位是 ALLOW。** 它唯一的工具是 `experience_write`，
-           写的是 `candidate`（用户确认前不生效）。后台发生在 turn 结束之后，那时
-           挂在这一次请求上的审批通道已经收尾——真去问就是挂到超时，等于没问。
-           放开审批的半径被工具集限制在一件事上，而这件事的效果还要用户点头。
-           `ask` 模式不走到这里（`ExperienceWatcher` 在那边就停住了）。
+        1. **approver 是 None；权限走显式 `PermissionGrant`。** 它唯一的工具是
+           `experience_write`，写的是 `candidate`（用户确认前不生效）。后台发生在
+           turn 结束之后，那时挂在这一次请求上的审批通道已经收尾——真去问就是挂到
+           超时，等于没问。因此这里不再硬编码 ALLOW，而是按系统设置上限
+           （`Settings.permission`）经 `PermissionGrant` 解析：只有在配置明确允许
+           （ALLOW/ASK 档位）且注册表**全部工具**都落在 `experience_write` 白名单内
+           时，才授予这一次窄范围写入；READONLY/DENY 仍是不可突破的上限。
         2. **注册表按任务现造**（`_experience_write_registry`）：出处校验的轮次来自
            Digest，而 Digest 只有到这一刻才知道。
         3. **capabilities 只留 `experience_write`**。这一条是安全边界：子会话没有
@@ -1271,12 +1442,19 @@ class Runtime:
 
         async def spawn(task: ExtractTask, cancel: CancelToken) -> object:
             registry = self._experience_write_registry(turn=task.turn, kind=task.kind)
+            grant = PermissionGrant(
+                mode=PermissionMode.ALLOW,
+                tools=frozenset({"experience_write"}),
+                reason="experience_extract 候选项写入（仅 experience_write 工具）",
+            )
             spawner = self._make_spawner(
                 parent_log,
                 None,
-                PermissionMode.ALLOW,
+                None,
                 registry=registry,
                 profile=profile,
+                permission_grant=grant,
+                background=True,
             )
             # 记一份引用，`close()` 才等得到它。`current_task()` 就是 Watcher 起的
             # 那个任务——它 await 到这里，取消它等于取消整次提炼。

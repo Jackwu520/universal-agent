@@ -66,12 +66,39 @@ def test_budget_rejects_nonsense(tmp_path: Path) -> None:
         _settings(tmp_path, UA_MAX_PROMPT_CHARS="0")
 
 
+def test_output_reserve_and_safety_margin_settings(tmp_path: Path) -> None:
+    """C1-B/M19：输出预留与安全余量可从环境解析，缺省为 0（走默认口径）。"""
+    defaults = _settings(tmp_path)
+    assert defaults.max_output_tokens == 0
+    assert defaults.safety_margin_tokens == 0
+
+    configured = _settings(
+        tmp_path,
+        UA_LLM_CONTEXT_WINDOW="32k",
+        UA_LLM_MAX_OUTPUT_TOKENS="4k",
+        UA_LLM_SAFETY_MARGIN_TOKENS="512",
+    )
+    assert configured.context_window == 32_000
+    assert configured.max_output_tokens == 4_000
+    assert configured.safety_margin_tokens == 512
+
+    with pytest.raises(ConfigError, match="UA_LLM_SAFETY_MARGIN_TOKENS"):
+        _settings(tmp_path, UA_LLM_SAFETY_MARGIN_TOKENS="auto")
+
+
 # —— 窗口夹取 ——
 
 
 def test_budget_clamped_by_declared_window(tmp_path: Path) -> None:
+    """C1-C/M18 行为变更 + P2-05：按 token 换算夹取，且按中文 1 字/token 保守折回。
+
+    旧实现 `min(600k, 200k) = 200_000`（1 字符 = 1 token）；现在先扣输出预留
+    2048 与余量 max(256, 5%×200k)=10_000，可用 187_952 token；折回字符时按
+    全中文最坏情况（`tokens_to_chars` = 1 字/token）得 187_952（若乘 2.5 会得到
+    469_880，全中文场景实际 token 数会超出 200k 窗口约 2.5 倍）。
+    """
     settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="200k")
-    assert settings.max_prompt_chars == 200_000
+    assert settings.max_prompt_chars == 187_952
     assert settings.context_window == 200_000
 
 
@@ -85,6 +112,90 @@ def test_budget_unclamped_without_window(tmp_path: Path) -> None:
 def test_window_does_not_raise_a_small_budget(tmp_path: Path) -> None:
     settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="100k", UA_LLM_CONTEXT_WINDOW="600k")
     assert settings.max_prompt_chars == 100_000
+
+
+def test_clamp_uses_token_conversion_and_reserves(tmp_path: Path) -> None:
+    """T21：window=32768 → (32768 − 2048 − 1638) = 29_082 token，按全中文 1 字/token
+    折回 → 29_082 字符（P2-05）。
+
+    旧实现只给 32_768 字符（≈13k token），六成窗口被白白浪费；新实现按
+    `tokens_to_chars`（保守按全中文）折回字符，并且夹取只往下、不往上抬用户预算。
+    """
+    settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="32768")
+    assert settings.max_prompt_chars == 29_082
+    # 用户预算本身低于可用换算值时维持原样。
+    small = _settings(tmp_path, UA_MAX_PROMPT_CHARS="10k", UA_LLM_CONTEXT_WINDOW="32768")
+    assert small.max_prompt_chars == 10_000
+
+
+def test_clamp_at_small_window_boundary(tmp_path: Path) -> None:
+    """T22：window=4000 → 输出 2048 + 余量 256，可用 1696 token → 1696 字符（全中文）。"""
+    settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="4000")
+    assert settings.max_prompt_chars == 1_696
+
+    configured = _settings(
+        tmp_path,
+        UA_MAX_PROMPT_CHARS="600k",
+        UA_LLM_CONTEXT_WINDOW="4000",
+        UA_LLM_MAX_OUTPUT_TOKENS="1000",
+        UA_LLM_SAFETY_MARGIN_TOKENS="500",
+    )
+    # 可用 = 4000 − 1000 − 500 = 2500 token；全中文保守折算仍是 1 字/token。
+    assert configured.max_prompt_chars == 2_500
+
+
+def test_clamp_keeps_zero_window_unchanged(tmp_path: Path) -> None:
+    """T23：window=0 时夹取逐字沿用旧行为（不扣预留、不换算）。"""
+    settings = _settings(
+        tmp_path,
+        UA_MAX_PROMPT_CHARS="600k",
+        UA_LLM_MAX_OUTPUT_TOKENS="4k",
+        UA_LLM_SAFETY_MARGIN_TOKENS="512",
+    )
+    assert settings.context_window == 0
+    assert settings.max_prompt_chars == 600_000
+
+
+def test_clamp_raises_when_reserve_consumes_window(tmp_path: Path) -> None:
+    """T24/P3-03：输出预留吃满窗口 → 配置加载直接抛 ConfigError，不再静默返回 0。
+
+    静默 0 的后果：`max_prompt_chars=0` 裁光历史，token 闸门又因无可用预算
+    `enabled=False`，用户完全看不出配置已经不可用。
+    """
+    # 默认输出预留 2048 + 余量 256 已经超过 2k 窗口本身。
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="2k")
+
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        _settings(
+            tmp_path,
+            UA_MAX_PROMPT_CHARS="600k",
+            UA_LLM_CONTEXT_WINDOW="2k",
+            UA_LLM_MAX_OUTPUT_TOKENS="1900",
+        )
+
+    # 热更新路径同一口径：refresh_model_budget 也不能把窗口夹成不可用的 0。
+    from universal_agent.platform.configuration.config import refresh_model_budget
+
+    base = _settings(tmp_path)
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "2k"})
+
+
+def test_refresh_budget_keeps_existing_budget_when_env_omits_it(tmp_path: Path) -> None:
+    """P3-03：只改模型/窗口的局部更新缺少 UA_MAX_PROMPT_CHARS 时不得重置预算为默认值。"""
+    from universal_agent.platform.configuration.config import refresh_model_budget
+
+    base = _settings(tmp_path, UA_MAX_PROMPT_CHARS="40k")
+    assert base.max_prompt_chars == 40_000
+
+    # 只给窗口，不给 UA_MAX_PROMPT_CHARS：预算应保持 40_000（仍受新窗口夹取下限）。
+    updated = refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "200k"})
+    assert updated.max_prompt_chars == 40_000
+
+    # 窗口夹到比现有预算更小时仍向下夹，不往上抬。
+    small = refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "4k"})
+    assert small.max_prompt_chars == 1_696
 
 
 # —— 压缩比例 ——
@@ -157,9 +268,18 @@ def test_force_plan_still_needs_enough_units() -> None:
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, script: list[object]) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        script: list[object],
+        *,
+        history: int = 6,
+        context_window_tokens: int = 0,
+    ) -> None:
         self.tmp_path = tmp_path
         self.script = script
+        self.history = history
+        self.context_window_tokens = context_window_tokens
 
     async def build(self) -> tuple[Agent, FakeLlm, SessionLog]:
         clock = FrozenClock()
@@ -167,7 +287,7 @@ class _Harness:
         log = await SessionLog.create(
             store, clock, session_id=new_session_id(), cwd=str(self.tmp_path)
         )
-        for index in range(6):
+        for index in range(self.history):
             log.user_message(f"第 {index} 个问题：" + "背景说明" * 20)
             log.assistant_message(
                 AssistantMessage(content=[TextBlock(text=f"第 {index} 个回答：" + "细节" * 40)])
@@ -196,6 +316,7 @@ class _Harness:
                 retry=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
                 compact_at=0.6,
                 compact_keep=0.35,
+                context_window_tokens=self.context_window_tokens,
             ),
         )
         return agent, fake, log
@@ -248,6 +369,28 @@ async def test_overflow_degrades_only_once(tmp_path: Path) -> None:
     assert result.error is not None
     assert result.error["code"] == ErrorCode.CONTEXT_OVERFLOW
     assert fake.calls == 3
+
+
+async def test_presend_plus_overflow_compaction_is_bounded(tmp_path: Path) -> None:
+    """T15：发前压一次 + 400 兜底压一次，本 turn 摘要调用合计 ≤ 2 次。"""
+    harness = _Harness(
+        tmp_path,
+        [text_stream("摘要一"), _overflow(), text_stream("摘要二"), text_stream("好的")],
+        history=40,
+        context_window_tokens=4_000,
+    )
+    agent, fake, log = await harness.build()
+
+    agent.send("继续")
+    result = await agent.run_turn()
+
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    summaries = [request for request in fake.requests if "对话记录" in request.messages[0].text]
+    assert len(summaries) == 2
+    events = [event for event in log.events if event.type is SessionEventType.COMPACTION]
+    assert len(events) == 2
+    # 摘要一 → 被 400 打回的对话 → 摘要二 → 重试成功的对话。
+    assert fake.calls == 4
 
 
 def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) -> None:

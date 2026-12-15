@@ -240,7 +240,10 @@ def test_complete_summary_wins_over_longer_truncated_one() -> None:
         ("这是一个很长的正文，但是结尾被源站截断了……", False),
         ("", False),
         # 真实源站的固定尾巴必须清掉，否则 ifanr 每条都会"看起来有 60 字摘要"。
-        ("只有半句话 #欢迎关注爱范儿官方微信公众号：爱范儿（微信号：ifanr），更多精彩内容第一时间为您奉上。", False),
+        (
+            "只有半句话 #欢迎关注爱范儿官方微信公众号：爱范儿（微信号：ifanr），更多精彩内容第一时间为您奉上。",
+            False,
+        ),
         # 尾巴要被清掉，但正文本身必须留下来且判成完整
         (
             "这是一段足够长的正文内容，用来验证清理设备尾巴时不会把正文一起吃掉，"
@@ -435,7 +438,9 @@ def test_alive_but_stale_sources_return_empty_not_old_news() -> None:
         f"<description>{'正文' * 60}</description></item>"
         "</channel></rss>"
     ).encode()
-    provider = _provider(lambda _r: httpx.Response(200, content=body), feeds=[("a", "https://a.invalid/rss")])
+    provider = _provider(
+        lambda _r: httpx.Response(200, content=body), feeds=[("a", "https://a.invalid/rss")]
+    )
     digest = _run(provider.weekly(days=7, limit=10, min_coverage=1))
     assert digest.items == []
     assert digest.scanned == 1

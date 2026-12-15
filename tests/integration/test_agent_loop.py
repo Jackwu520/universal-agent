@@ -7,14 +7,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
-
-from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from fakes.fake_llm import text_stream, tool_stream
+from fakes.loop_harness import START, EchoArgs, Harness, types_of
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
@@ -23,112 +20,17 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     Usage,
 )
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
 from universal_agent.agent.runtime.state.events import EVENT_TOOL_FINISH
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
-    ToolDefinition,
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
-
-SELECTION = ModelSelection(provider="fake", model="test-model")
-START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
-
-
-class EchoArgs(BaseModel):
-    text: str
-
-
-class Harness:
-    def __init__(self, tmp_path: Path, script: Sequence[Any], *, mode: PermissionMode) -> None:
-        self.tmp_path = tmp_path
-        self.script = script
-        self.mode = mode
-        self.calls: list[str] = []
-        self.events: list[tuple[str, Any]] = []
-
-    async def build(
-        self, *, max_steps: int = 8, sources: Sequence[ContextSource] = ()
-    ) -> tuple[Agent, FakeLlm, SessionLog]:
-        clock = FrozenClock(start=START)
-        store = JsonlStore(self.tmp_path / "sessions")
-        log = await SessionLog.create(
-            store, clock, session_id=new_session_id(), cwd=str(self.tmp_path)
-        )
-        fake = FakeLlm(self.script)
-        llm = LlmRegistry()
-        llm.register(fake, name="fake", make_default=SELECTION)
-
-        execution = LocalExecution(Workspace(self.tmp_path))
-        registry = ToolRegistry()
-        registry.extend(build_default_tools(execution))
-        registry.register(
-            ToolDefinition(
-                name="echo",
-                description="echo text back",
-                args_model=EchoArgs,
-                handler=self._echo,
-                danger=DangerLevel.READ,
-                concurrency_safe=True,
-            )
-        )
-        executor = ToolExecutor(registry, Policy(mode=self.mode), clock=clock)
-        bus = TypedEventBus()
-        bus.on_any(self._record)
-        agent = Agent(
-            log=log,
-            llm=llm,
-            executor=executor,
-            bus=bus,
-            selection=SELECTION,
-            clock=clock,
-            config=AgentConfig(max_steps=max_steps, retry=_no_retry()),
-            services={"execution": execution},
-            sources=sources,
-        )
-        return agent, fake, log
-
-    async def _echo(self, ctx: ToolContext, args: EchoArgs) -> ToolOutcome:
-        self.calls.append(args.text)
-        return ToolOutcome(content=args.text)
-
-    async def _record(self, payload: Any) -> None:
-        self.events.append((type(payload).__name__, payload))
-
-
-def _no_retry() -> Any:
-    from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-
-    return RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0)
-
-
-def types_of(log: SessionLog) -> list[SessionEventType]:
-    """事件序列，**滤掉 system/message**。
-
-    下面这些测试断言的是 turn/step/工具机的事件顺序。system 的入院时机由
-    `test_system_prompt_is_admitted_once_per_session` 与
-    `test_request_and_log_agree_on_the_system_prompt` 单独盯着——
-    混进每个序列断言里，只会让改一处 prompt 就要改十处期望值。
-    """
-    return [
-        event.type
-        for event in log.events
-        if event.type
-        not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
-    ]
+from universal_agent.security.policy.permission import PermissionMode
 
 
 async def test_plain_text_turn_event_sequence(tmp_path: Path) -> None:
@@ -191,8 +93,11 @@ async def test_request_and_log_agree_on_the_system_prompt(tmp_path: Path) -> Non
     agent.send("hi")
     await agent.run_turn()
 
-    logged = [e.data["message"]["content"][0]["text"] for e in log.events
-              if e.type is SessionEventType.SYSTEM_MESSAGE]
+    logged = [
+        e.data["message"]["content"][0]["text"]
+        for e in log.events
+        if e.type is SessionEventType.SYSTEM_MESSAGE
+    ]
     assert logged == [fake.requests[0].messages[0].text]
 
 
@@ -249,9 +154,7 @@ class _PictureHarness(Harness):
 
     async def _echo(self, ctx: ToolContext, args: EchoArgs) -> ToolOutcome:
         self.calls.append(args.text)
-        return ToolOutcome(
-            content="已截图", images=[ToolImage(path=args.text, caption="当前屏幕")]
-        )
+        return ToolOutcome(content="已截图", images=[ToolImage(path=args.text, caption="当前屏幕")])
 
 
 async def test_tool_picture_reaches_the_next_request_as_a_path(tmp_path: Path) -> None:
@@ -269,9 +172,7 @@ async def test_tool_picture_reaches_the_next_request_as_a_path(tmp_path: Path) -
     result = await agent.run_turn()
 
     assert result is not None and result.reason is TurnEndReason.COMPLETED
-    results = [
-        m for m in fake.requests[1].messages if isinstance(m, ToolResultMessage)
-    ]
+    results = [m for m in fake.requests[1].messages if isinstance(m, ToolResultMessage)]
     assert len(results) == 1
     assert [type(block).__name__ for block in results[0].content] == ["TextBlock", "ImageBlock"]
     image = results[0].images[0]
@@ -300,7 +201,10 @@ async def test_denied_tool_is_not_executed(tmp_path: Path) -> None:
 
 
 async def test_ask_without_approver_denies(tmp_path: Path) -> None:
-    script = [tool_stream([("c1", "write_file", {"path": "a.txt", "content": "x"})]), text_stream("ok")]
+    script = [
+        tool_stream([("c1", "write_file", {"path": "a.txt", "content": "x"})]),
+        text_stream("ok"),
+    ]
     harness = Harness(tmp_path, script, mode=PermissionMode.ASK)
     agent, _, log = await harness.build()
     agent.send("write")
@@ -395,7 +299,9 @@ async def test_step_budget_blocks_turn(tmp_path: Path) -> None:
 
 
 async def test_multi_turn_and_resume(tmp_path: Path) -> None:
-    harness = Harness(tmp_path, [text_stream("第一轮"), text_stream("第二轮")], mode=PermissionMode.ALLOW)
+    harness = Harness(
+        tmp_path, [text_stream("第一轮"), text_stream("第二轮")], mode=PermissionMode.ALLOW
+    )
     agent, _, log = await harness.build()
     agent.send("一")
     await agent.run_turn()

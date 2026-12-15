@@ -44,9 +44,7 @@ def _tool_outcome(title: str, markup: str, summary: str) -> ToolOutcome:
 
 
 def _error(message: str) -> ToolOutcome:
-    return ToolOutcome(
-        content=message, is_error=True, code=ErrorCode.TOOL_INVALID_ARGUMENTS.value
-    )
+    return ToolOutcome(content=message, is_error=True, code=ErrorCode.TOOL_INVALID_ARGUMENTS.value)
 
 
 class BarItem(BaseModel):
@@ -132,10 +130,7 @@ def _line_markup(args: LineArgs) -> str:
             f'fill="{COLORS["muted"]}" text-anchor="middle">{_esc(label)[:8]}</text>'
         )
     for s_index, series in enumerate(args.series):
-        points = " ".join(
-            f"{px(i):.1f},{py(v):.1f}"
-            for i, v in enumerate(series.values[:count])
-        )
+        points = " ".join(f"{px(i):.1f},{py(v):.1f}" for i, v in enumerate(series.values[:count]))
         color = SERIES[s_index % len(SERIES)]
         parts.append(
             f'<polyline points="{points}" fill="none" stroke="{color}" '
@@ -177,21 +172,27 @@ def build_visual_tools() -> list[ToolDefinition]:
             markup = _bar_markup(args)
         except WidgetError as exc:
             return _error(str(exc))
-        return _tool_outcome(args.title, markup, f"已生成柱状图（{len(args.items)} 项），用户可见。")
+        return _tool_outcome(
+            args.title, markup, f"已生成柱状图（{len(args.items)} 项），用户可见。"
+        )
 
     async def line(context: ToolContext, args: LineArgs) -> ToolOutcome:
         try:
             markup = _line_markup(args)
         except WidgetError as exc:
             return _error(str(exc))
-        return _tool_outcome(args.title, markup, f"已生成折线图（{len(args.series)} 条线），用户可见。")
+        return _tool_outcome(
+            args.title, markup, f"已生成折线图（{len(args.series)} 条线），用户可见。"
+        )
 
     async def flow(context: ToolContext, args: FlowArgs) -> ToolOutcome:
         try:
             markup = _flow_markup(args)
         except WidgetError as exc:
             return _error(str(exc))
-        return _tool_outcome(args.title, markup, f"已生成流程图（{len(args.steps)} 步），用户可见。")
+        return _tool_outcome(
+            args.title, markup, f"已生成流程图（{len(args.steps)} 步），用户可见。"
+        )
 
     # 显式标 `dict[str, Any]`：裸 `dict(...)` 会被推成 `dict[str, object]`，
     # 三个 `**common` 就各报 7 条 arg-type。共用这段配置是为了让三张图的危险级
@@ -206,16 +207,22 @@ def build_visual_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="chart_bar",
             description="把分类数据画成柱状图。只传 title/items/unit，不需要写 SVG；图会直接显示在对话里。",
-            args_model=BarArgs, handler=bar, **common,
+            args_model=BarArgs,
+            handler=bar,
+            **common,
         ),
         ToolDefinition(
             name="chart_line",
             description="把带标签的序列画成折线图，用于趋势。只传 labels/series，不需要写 SVG；图会直接显示在对话里。",
-            args_model=LineArgs, handler=line, **common,
+            args_model=LineArgs,
+            handler=line,
+            **common,
         ),
         ToolDefinition(
             name="diagram_flow",
             description="把步骤画成纵向流程图。只传按顺序的 steps，不需要写 SVG；图会直接显示在对话里。",
-            args_model=FlowArgs, handler=flow, **common,
+            args_model=FlowArgs,
+            handler=flow,
+            **common,
         ),
     ]

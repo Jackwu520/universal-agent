@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -156,4 +157,33 @@ async def test_denial_is_not_remembered(tmp_path: Path) -> None:
     second = await executor.run(write("c2", "b.txt"), ctx())
 
     assert first.outcome.is_error and second.outcome.is_error
+    assert len(approver.requests) == 2
+
+
+async def test_memory_is_not_reused_when_same_name_escalates_danger(tmp_path: Path) -> None:
+    """同一 turn 内同名工具被重新注册成更高危险等级时必须重新询问。
+
+    审批记忆的键包含危险等级：声明不变时仍是"同名只问一次"，但配置重载 / 插件替换
+    把 WRITE 提升成 DESTRUCTIVE 时，之前那次低风险批准不能被扩大成对高风险动作的授权。
+    """
+    executor, approver = build(tmp_path)
+    executor.begin_turn(1)
+
+    async def ok(ctx: ToolContext, args: object) -> ToolOutcome:
+        return ToolOutcome(content="ok")
+
+    low = ToolDefinition(
+        name="door_unlock",
+        description="低风险版本",
+        args_model=EmptyArgs,
+        handler=ok,
+        danger=DangerLevel.WRITE,
+    )
+    executor.registry.register(low, replace=True)
+    call = ToolCallBlock(id="c1", name="door_unlock", arguments={})
+    await executor.run(call, ctx())
+    assert len(approver.requests) == 1
+
+    executor.registry.register(replace(low, danger=DangerLevel.DESTRUCTIVE), replace=True)
+    await executor.run(ToolCallBlock(id="c2", name="door_unlock", arguments={}), ctx())
     assert len(approver.requests) == 2

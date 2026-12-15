@@ -244,9 +244,7 @@ def verify_tap(before: MobileSnapshot, after: MobileSnapshot, x: int, y: int) ->
     )
 
 
-def verify_home(
-    before: MobileSnapshot, after: MobileSnapshot, home_package: str | None
-) -> Verdict:
+def verify_home(before: MobileSnapshot, after: MobileSnapshot, home_package: str | None) -> Verdict:
     """回桌面：有**可命名的目标状态**，所以判定比 tap/back 强。
 
     只认前台切换：同一前台里节点变了（弹窗、列表刷新）不代表"回到了桌面"。
@@ -313,9 +311,7 @@ def verify_home(
     )
 
 
-def verify_back(
-    before: MobileSnapshot, after: MobileSnapshot, home_package: str | None
-) -> Verdict:
+def verify_back(before: MobileSnapshot, after: MobileSnapshot, home_package: str | None) -> Verdict:
     """返回：期望"离开当前界面"，但没有一个可命名的目标，所以只能靠变化来判断。"""
     fg_changed, nodes_changed = _changed(before, after)
     before_pkg = package_of(before)
@@ -523,8 +519,7 @@ def verify_open_uri(before: MobileSnapshot, after: MobileSnapshot, package: str 
             verification="reached",
             evidence="foreground_changed",
             detail=(
-                f"前台切换到了 {after_pkg}（这次没从 am 输出里解析出目标包名，"
-                "按前台变化判定）"
+                f"前台切换到了 {after_pkg}（这次没从 am 输出里解析出目标包名，按前台变化判定）"
             ),
         )
     return Verdict(
@@ -697,9 +692,7 @@ def content_shift(
         if after_points is None or len(after_points) != len(before_points):
             continue
         # 长度上面刚比过，strict=True 只是把这条不变式写成断言，不改变行为。
-        for (bx, by), (ax, ay) in zip(
-            sorted(before_points), sorted(after_points), strict=True
-        ):
+        for (bx, by), (ax, ay) in zip(sorted(before_points), sorted(after_points), strict=True):
             dxs.append(ax - bx)
             dys.append(ay - by)
 
@@ -924,9 +917,7 @@ def _swipe_verdict(
     )
 
 
-def _viewport_span(
-    before: MobileSnapshot, axis: str, x: int, y: int
-) -> int:
+def _viewport_span(before: MobileSnapshot, axis: str, x: int, y: int) -> int:
     """视口在该轴上的长度：优先用起点所在的可滚动容器，退化为整屏。"""
     container = scrollable_at(before.nodes, x, y)
     if container is not None and container.bounds is not None:
@@ -1160,9 +1151,7 @@ def field_text(snapshot: MobileSnapshot) -> str:
     空着时读到的是「搜索…」而不是空串（手机知识库 C6）。所以这里拿到的不一定是
     "用户输入的内容"，判空时见 `verify_cleared` 的处理。
     """
-    return "".join(
-        node.text for node in snapshot.nodes if node.class_name.endswith("EditText")
-    )
+    return "".join(node.text for node in snapshot.nodes if node.class_name.endswith("EditText"))
 
 
 def verify_cleared(before: MobileSnapshot, after: MobileSnapshot) -> Verdict:

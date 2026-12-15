@@ -197,6 +197,21 @@ class ExperienceSignal:
 # ------------------------------------------------------------------ 解析
 
 
+def _arguments_dict(raw: object) -> dict[str, object]:
+    """把事件里的参数对象收成 `dict[str, object]`。
+
+    事件 `data` 的值是 `JsonValue` 联合类型，直接 `dict(raw)` 推断出来的是
+    `dict[str, JsonValue]`；`ToolAttempt.arguments` 要的是 `dict[str, object]`，
+    字典值类型不变，两者不能直接互赋。逐项搬一遍即可，不丢字段。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, object] = {}
+    for key, value in raw.items():
+        out[str(key)] = value
+    return out
+
+
 def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
     """把 `tool/call` 与 `tool/result` 配对成调用记录。
 
@@ -218,7 +233,7 @@ def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
             if not isinstance(call_id, str) or not isinstance(name, str):
                 continue
             raw = event.data.get("arguments")
-            arguments = dict(raw) if isinstance(raw, dict) else {}
+            arguments = _arguments_dict(raw)
             pending[call_id] = (
                 event.seq,
                 name,
@@ -241,7 +256,7 @@ def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
             continue
         call_seq, name, call_args, turn, step = call
         rewritten = event.data.get("arguments")
-        arguments = dict(rewritten) if isinstance(rewritten, dict) else call_args
+        arguments = _arguments_dict(rewritten) if isinstance(rewritten, dict) else call_args
         code = event.tool_result_code()
         head = error_head(message.text) if message.is_error else ""
         out.append(
@@ -581,7 +596,11 @@ def _procedure_completed(
 
     seqs: list[int] = [plan.update_seq]
     for attempt in in_turn:
-        seqs.extend((attempt.call_seq, attempt.result_seq))
+        seqs.append(attempt.call_seq)
+        # `result_seq is None` 表示这次调用没等到结果：它没有可引用的证据位置，
+        # 不能把 None 混进 seq 列表（后续排序会炸，且 Origin 不允许非整数）。
+        if attempt.result_seq is not None:
+            seqs.append(attempt.result_seq)
     evidence = _merge(tuple(seqs), corrections)
     steps = max((attempt.step for attempt in in_turn), default=0) + 1
     return ExperienceSignal(

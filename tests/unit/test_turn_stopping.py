@@ -63,9 +63,7 @@ class Harness:
         execution = LocalExecution(Workspace(self.tmp_path))
         registry = ToolRegistry()
         registry.extend(build_default_tools(execution))
-        executor = ToolExecutor(
-            registry, Policy(mode=PermissionMode.ALLOW), clock=clock, bus=bus
-        )
+        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=clock, bus=bus)
         agent = Agent(
             log=log,
             llm=llm,
@@ -85,8 +83,7 @@ def types_of(log: SessionLog) -> list[SessionEventType]:
     return [
         event.type
         for event in log.events
-        if event.type
-        not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
+        if event.type not in (SessionEventType.SESSION_CREATED, SessionEventType.SYSTEM_MESSAGE)
     ]
 
 

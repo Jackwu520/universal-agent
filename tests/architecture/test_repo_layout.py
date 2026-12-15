@@ -48,11 +48,7 @@ def test_top_level_areas_are_exactly_as_documented() -> None:
     两组不要混：`agent/` 在 `src/universal_agent/` 里，不在仓库根——
     仓库根是"怎么跑"，`src/` 下才是"是什么"。
     """
-    actual = {
-        p.name
-        for p in ROOT.iterdir()
-        if p.is_dir() and not p.name.startswith((".", "_"))
-    }
+    actual = {p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))}
     for area in RUN_AREAS:
         assert area in actual, f"仓库根缺少 `{area}/`"
 
@@ -60,9 +56,7 @@ def test_top_level_areas_are_exactly_as_documented() -> None:
         assert (SRC / part).is_dir(), f"`src/universal_agent/{part}/` 不存在"
 
     stray = {
-        p.name
-        for p in SRC.iterdir()
-        if p.is_dir() and not p.name.startswith("__")
+        p.name for p in SRC.iterdir() if p.is_dir() and not p.name.startswith("__")
     } - PARTITIONS
     assert stray == set(), f"`src/universal_agent/` 下多出非分区目录：{sorted(stray)}"
 
