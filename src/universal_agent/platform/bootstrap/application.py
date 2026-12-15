@@ -30,6 +30,8 @@ from pydantic import SecretStr
 
 from universal_agent.agent.context.builder.agents_md import AgentsMdSource
 from universal_agent.agent.context.builder.profiles import StaticSource, resolve, select
+from universal_agent.agent.context.experience.evidence import build_evidence_verifier
+from universal_agent.agent.context.experience.hint import ExperienceHintSource
 from universal_agent.agent.context.experience.origin import (
     build_origin_verifier,
     origin_turn_span,
@@ -284,6 +286,9 @@ class Runtime:
                 memory,
                 scope=memory_scope,
                 verify_origin=build_origin_verifier(session_store),
+                # 引用校验与来源校验必须成对装配：只装一个，`experience_write`
+                # 会以"另一个没配置"为由拒绝写入——那是可见的失败，比静默不校验好。
+                verify_evidence=build_evidence_verifier(session_store),
             )
         )
         # 附件目录只建一个实例：手机截图与 MCP 附图写同一个目录（文件名是内容哈希，
@@ -830,6 +835,7 @@ class Runtime:
                 # 只会在下一次 `experience_write` 时说"校验器没装配"——症状离装配点很远。
                 # `self.store` 不跟着工作区走（`session_dir` 在 `data_dir` 下），原样传回。
                 verify_origin=build_origin_verifier(self.store),
+                verify_evidence=build_evidence_verifier(self.store),
             ),
             replace=True,
         )
@@ -970,6 +976,10 @@ class Runtime:
                 AgentsMdSource(log.meta.cwd or self.settings.workspace),
                 SkillSource(self.skills),
                 MemorySource(self.memory, scope=self._memory_scope),
+                # 存在性提示紧跟记忆：它回答"这里还有一类你可能忘了问的东西"。
+                # 只数 confirmed、只给数量与大致范围，正文一律不进来——理由见
+                # `experience/hint.py` 的模块头。
+                ExperienceHintSource(self.memory, scope=self._memory_scope),
                 # profile 的 prompt 片段排在技能与记忆之前：它定义"我是谁、能做什么"，
                 # 而技能与记忆是"怎么做"和"记得什么"。
                 *([StaticSource(spec.title, spec.prompt)] if spec.prompt else []),
@@ -1287,6 +1297,9 @@ class Runtime:
                 fixed_turn=turn,
                 span=origin_turn_span(kind),
             ),
+            # `scope="parent"` 必须与上面一致：来源读父会话，引用也必须读父会话。
+            # 不一致时表现为"一条真实经验被拒，理由是原文找不到"——查错方向完全错。
+            verify_evidence=build_evidence_verifier(self.store, scope="parent"),
         )
         registry.extend(d for d in definitions if d.name == "experience_write")
         return registry

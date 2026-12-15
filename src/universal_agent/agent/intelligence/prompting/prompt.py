@@ -398,6 +398,10 @@ class PromptBuilder:
 _SOURCE_SLOTS: dict[str, tuple[str, int]] = {
     "skills": ("skills", PRIORITY_SKILLS),
     "memory": ("memory", PRIORITY_FACTS),
+    # 经验存在性提示与事实同档：它只是一句"这里有货，可以去查"的线索，没有它模型少
+    # 一条线索但不会做错事；而它占的正是事实那张桌子。给它单独一个 key 是为了走
+    # `_shrink_experience`——那句提示不能被截半句。
+    "experience": ("experience", PRIORITY_FACTS),
     "profile": ("profile", PRIORITY_PROFILE),
     "agents_md": ("agents_md", PRIORITY_AGENTS_MD),
 }
@@ -462,6 +466,8 @@ def _shrink(part: PromptPart, room: int) -> PromptPart:
     body_room = room - (len(part.title) + 2 if part.title else 0)
     if part.key == "memory":
         return _shrink_memory(part, body_room)
+    if part.key == "experience":
+        return _shrink_experience(part, body_room)
     if part.key == "agents_md":
         return _shrink_agents_md(part, body_room)
     if part.key == "plan":
@@ -524,6 +530,19 @@ def _shrink_memory(part: PromptPart, room: int) -> PromptPart:
         # "规则只剩前半截"是静默的。
         return part
     return replace(part, body=degraded)
+
+
+def _shrink_experience(part: PromptPart, room: int) -> PromptPart:
+    """经验存在性提示：放不下就整条不出现，**不截半句**。
+
+    半句提示（"本工作区有 5 条已确认实践经验（解"）比没有更糟：它占着预算，还会让
+    模型以为经验类型只有一种；而"这里有经验"这条线索砍掉一半就什么都不剩了。
+    所以两档：整句放得下就留，放不下就换成一句明确的省略说明——省略本身是可读的，
+    半句话不是。
+    """
+    if len(part.body) <= room:
+        return part
+    return replace(part, body=_OMITTED)
 
 
 def _shrink_agents_md(part: PromptPart, room: int) -> PromptPart:

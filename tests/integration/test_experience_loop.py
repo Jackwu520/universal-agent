@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.agent.context.experience.evidence import QUOTE_MIN_CHARS
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.intelligence.contracts.types import (
     LlmRequest,
@@ -99,6 +100,8 @@ class ChildSpec:
     crash: bool = False
     # 子会话改调别的工具（用来验它手上没有确认/否决权）。
     probe: str | None = None
+    # 故意给一段与材料无关的"引用"，用来验引用校验会拒。
+    observed: str = ""
 
 
 class _Scripted:
@@ -194,7 +197,8 @@ class _Scripted:
             self.writes.append({"probe": spec.probe})
             return tool_stream([("p1", spec.probe, {"id": "m_deadbeef"})])
         seqs = spec.seqs if spec.seqs is not None else _citable_seqs(request)
-        self.writes.append({"type": spec.ttype, "seqs": seqs})
+        quote = spec.observed if spec.observed else _quote_from(request)
+        self.writes.append({"type": spec.ttype, "seqs": seqs, "observed": quote})
         return tool_stream(
             [
                 (
@@ -204,6 +208,8 @@ class _Scripted:
                         "text": spec.text,
                         "type": spec.ttype,
                         "conditions": "路径来自上一次调用",
+                        # 逐字摘录：由 `_quote_from` 从材料里抄一行，模拟真实提炼行为。
+                        "observed": quote,
                         "seqs": seqs,
                     },
                 )
@@ -225,6 +231,26 @@ def _citable_seqs(request: LlmRequest) -> str:
     found = _CITABLE.search(_request_text(request))
     assert found is not None, "提炼提示词里没有可引用的 seq 清单——模型只能猜"
     return found.group(1)
+
+
+_FENCED_LINE = re.compile(r"^[ \t]*\| ?(.+)$", re.MULTILINE)
+
+
+def _quote_from(request: LlmRequest) -> str:
+    """从证据材料里"抄"一行原文，模拟模型逐字摘录。
+
+    必须真的从材料里取，不能写死一句话：`experience_write` 现在会核对摘录是否逐字
+    出现在被引用的事件里，写死的字符串只会让"摘录校验"永远走拒绝分支——那样测的是
+    拒绝路径，不是闭环。
+
+    取第一段带 `| ` 前缀的行（也就是 digest 里某条工具输出或用户原话的第一行），
+    去掉前缀后截 60 字。它是原文的前缀，所以必然能被核对命中。
+    """
+    for match in _FENCED_LINE.finditer(_request_text(request)):
+        line = match.group(1).strip()
+        if len(line) >= QUOTE_MIN_CHARS:
+            return line[:60]
+    return ""
 
 
 class _Approver:
