@@ -59,21 +59,31 @@ src/universal_agent/
 - 不得 `--no-verify` 跳过钩子；不得用覆盖文件的方式解决冲突。
 - 不得把未实现说成已实现，不得把预留模块说成已完成模块。
 
-## 6. 三级测试门（减少重复全量，不删任何断言）
+## 6. 三级测试门 + 合并后回归（减少重复全量，不删任何断言）
 
-统一入口：`python E:/ua-extras/scripts/eng/gate.py <l1|l2|l3|status>`；判绿只认 junit XML；每次执行写入 `E:/ua-extras/state/metrics.jsonl`。
+统一入口：`python E:/ua-extras/scripts/eng/gate.py <l1|l2|l3|merged|status>`；判绿只认 junit XML；每次执行写入 `E:/ua-extras/state/metrics.jsonl`。
 
 | 级别 | 何时 | 命令 | 内容 |
 |---|---|---|---|
 | **L1 定向** | 每次改动后 | `gate.py l1 <受影响的测试文件...>` | 只跑受影响测试（`-m "not live"`）+ junit，输出一行结论表 |
-| **L2 阶段门** | 阶段提交前一次 | `gate.py l2 --with-acceptance` | 全量 `pytest -q -m "not live"` + 统一验收（13 + 16 + 17 + 真实模型切换），各 1 次；**同一 commit 证据自动复用，不重跑** |
-| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3` | 复用同 commit 的 L2 证据并冻结 manifest，不重复执行；复核 Agent 只独立重跑受影响子集 |
+| **L2 阶段门** | 阶段提交前一次 | `gate.py l2` | **完整质量门**：ruff check / ruff format --check / mypy（三项单列）+ 全量 `pytest -q -m "not live"` + 架构测试单列 + 统一验收（13 + 16 + 17 + 真实模型切换），缺一不可；**同一 cache_key 证据自动复用，不重跑** |
+| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3` | 要求工作区干净；复用同 cache_key 的 L2 完整 PASS 证据并冻结，不重复执行；无可用 L2 证据时补跑完整 L2 |
+| **merged** | 合并后在 `main` 上 | `gate.py merged` | 在新 main HEAD 上执行与 L2 相同的完整质量门并留证（不跨 commit/工作区复用） |
 
+- **证据绑定**：`cache_key = <short_commit>-<tools_fingerprint12>[-dirty-<status_hash>]`；指纹覆盖
+  `scripts/eng/*.py`、6 个验收脚本、仓库关键配置（`pyproject.toml` / `.github/workflows/ci.yml` /
+  `tests/conftest.py`）与 worktree 路径；dirty 时叠加 `git status` + `git diff HEAD` 哈希。
+  提交、工作区、脚本或配置任一变化都使旧证据失效。`verify.py` 的 `tree_key` 与 gate 共用同一绑定。
+- 诊断选项 `--skip-quality / --skip-arch / --no-acceptance` 只用于开发期，生成 `complete=false` 的 `_diag` 证据，**不得用于 L3/merged**。
+- **部分验收隔离**：`verify.py --only` 经 `UA_ACCEPTANCE_RESULTS` 把结果写进 partial 输出目录，不覆盖
+  `acceptance/results.json`，不更新 `LATEST.json`。
+- **版本记录与可复现**：`scripts/eng/versions.py record/check`（`E:/ua-extras/state/tool_versions.json`）；
+  `verify.py` manifest 的 `tooling` 字段记录脚本/配置 sha256 与指纹。
 - 质量门基础命令与 CI（`.github/workflows/ci.yml`）同源，仍使用标准工具 CLI：
   `python -m ruff check .` · `python -m ruff format --check .` · `python -m mypy` · `pytest` · `tests/architecture`。
   开发期 ruff / mypy 可直接执行或经 `scripts/eng/gate_lite.py`；**不再要求每次提交前跑全量 pytest**。
-- **禁止在同一 commit 重复执行相同全量或验收**；需要重跑必须加 `--force` 并在交付说明写明原因（抖动/修复后重验）。
-- 真实模型用例（`s1` / `s6-real` / `real_switch`）只在 L2/L3 跑一次；开发期用确定性桩验证同一逻辑，**不得删减真实模型门禁**。
+- **禁止在同一 cache_key 重复执行相同全量或验收**；需要重跑必须加 `--force` 并在交付说明写明原因（抖动/修复后重验）。
+- 真实模型用例（`s1` / `s6-real` / `real_switch`）只在 L2/L3/merged 跑一次；开发期用确定性桩验证同一逻辑，**不得删减真实模型门禁**。
 - 判绿口径：只认 junit xml 的 `failures` / `errors`；`skipped`、`deselected`、`NOT_RUN` 单列不算通过。退出码陷阱与 CI 口径说明见 `scripts/eng/README.md`。
 - 基线欠账如实暴露：`main` 基线 `bafe011` 的 ruff format / mypy 历史欠账已在 `workbuddy/ua-1-fix` 清零（待合并），**不得在报告里把未合并分支的绿写成 main 已绿**。
 
@@ -89,7 +99,7 @@ src/universal_agent/
 - **读取纪律**：先读 `state/CURRENT.md` → `MAP.md` / `MAP_INDEX.md` → `git diff --stat` / `git log -1 -- <file>` → 带 `offset/limit` 读必要区间。同一文件同一轮不重复整读未变化内容；两个 worktree 的同名文件用 `git diff` 对比，不各读一遍。
 - **实现与复核分离**：实施 Agent 只写；复核 Agent 只读只验、不改代码。未复核不得设 `ACCEPTED`。
 - **子 Agent 默认后台运行**（除下一步立即依赖其结论外），主 Agent 等待期做只读准备或下一阶段设计；子 Agent 只回传「结论表 ≤ 2 KB + 证据路径」，原始日志落盘不回传。
-- **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 同 commit 的 L2 证据；只独立重跑受影响子集与新增断言，不重复跑全量。
+- **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 同 cache_key（commit + 工作区 + 脚本/配置指纹绑定）的 L2 完整证据；只独立重跑受影响子集与新增断言，不重复跑全量。合并后复核以 `gate.py merged` 在 main 上的证据为准。
 - **机械操作脚本化**：junit 汇总、Git 快照、状态渲染、证据清单与密钥扫描、报告路径检查、会话耗时统计，一律用 `E:/ua-extras/scripts/eng/` 下的确定性脚本，不手工拼临时解析命令。
 
 ## 9. 需要先问的 7 类决策
