@@ -326,9 +326,7 @@ class McpStdioClient:
                     images.append(McpImagePayload(media_type=media_type, data_b64=data))
                     # base64 长度 → 原始字节数（4:3 关系，末尾 padding 的误差在 1 字节内）。
                     approx = len(data) * 3 // 4
-                    texts.append(
-                        f"[图片 {len(images)}：{media_type}，约 {approx / 1024:.0f} KB]"
-                    )
+                    texts.append(f"[图片 {len(images)}：{media_type}，约 {approx / 1024:.0f} KB]")
                 elif kind == "resource":
                     resource = block.get("resource")
                     inline = resource.get("text") if isinstance(resource, dict) else None
@@ -426,7 +424,11 @@ class McpStdioClient:
                 self.stderr_tail.append(f"[stdout] {text[:200]}")
                 continue
             if "id" in message and ("result" in message or "error" in message):
-                future = self._pending.get(int(message["id"])) if isinstance(message["id"], int) else None
+                future = (
+                    self._pending.get(int(message["id"]))
+                    if isinstance(message["id"], int)
+                    else None
+                )
                 if future is not None and not future.done():
                     future.set_result(message)
             # server → client 的请求（sampling 等）当前不支持，直接忽略而不是崩掉。
@@ -679,4 +681,3 @@ def _expand_env(value: str) -> str:
 def python_server(script: str, *args: str, name: str = "mcp") -> McpStdioClient:
     """用当前解释器跑一个 Python 写的 MCP server（测试与内置 server 的通用装配方式）。"""
     return McpStdioClient([sys.executable, script, *args], name=name)
-

@@ -283,8 +283,7 @@ class ExecHandle:
             stderr=stderr,
             exit_code=-1 if timed_out or self.exit_code is None else self.exit_code,
             timed_out=timed_out,
-            duration_ms=self.duration_ms
-            or int((time.monotonic() - self.started_at) * 1000),
+            duration_ms=self.duration_ms or int((time.monotonic() - self.started_at) * 1000),
             truncated=t1 or t2 or self._out.dropped > 0 or self._err.dropped > 0,
         )
 

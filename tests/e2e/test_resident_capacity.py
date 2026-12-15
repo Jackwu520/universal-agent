@@ -81,9 +81,7 @@ def _client(tmp_path: Path, monkeypatch, *, max_residents: int) -> tuple[TestCli
     return TestClient(api_app.create_app(settings, runtime=runtime)), captured
 
 
-def test_eviction_cannot_drop_the_resident_being_handed_out(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_eviction_cannot_drop_the_resident_being_handed_out(tmp_path: Path, monkeypatch) -> None:
     settings = _settings(tmp_path)
     _asyncio_run(_seed(settings, SESSION))
 

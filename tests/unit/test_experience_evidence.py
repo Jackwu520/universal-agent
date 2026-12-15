@@ -314,7 +314,9 @@ async def test_parent_scope_without_a_parent_is_rejected() -> None:
     reader = _Reader({"s_child": EVENTS})
 
     with pytest.raises(EvidenceRejected) as excinfo:
-        await verify_quote_in(reader, session_id="s_child", seqs=[2], quote="3 passed", scope="parent")
+        await verify_quote_in(
+            reader, session_id="s_child", seqs=[2], quote="3 passed", scope="parent"
+        )
 
     assert "父会话" in str(excinfo.value)
 

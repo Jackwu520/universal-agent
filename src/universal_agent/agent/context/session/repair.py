@@ -97,7 +97,9 @@ def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
         actions.append(
             RepairAction(
                 type=SessionEventType.STEP_END,
-                data=StepEndData(turn=open_step[0], step=open_step[1], finish="interrupted").model_dump(),
+                data=StepEndData(
+                    turn=open_step[0], step=open_step[1], finish="interrupted"
+                ).model_dump(),
                 note=f"step {open_step[1]} of turn {open_step[0]} left open",
             )
         )

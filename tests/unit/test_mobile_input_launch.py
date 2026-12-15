@@ -97,7 +97,9 @@ def test_text_occurrences_of_empty_needle_is_zero() -> None:
 
 
 def test_text_appearing_is_confirmed() -> None:
-    verdict = verify_text(snap(SETTINGS, text_node("")), snap(SETTINGS, text_node("hello")), "hello")
+    verdict = verify_text(
+        snap(SETTINGS, text_node("")), snap(SETTINGS, text_node("hello")), "hello"
+    )
 
     assert verdict.status is ActionStatus.SUCCEEDED
     assert verdict.verification == "confirmed"
@@ -105,7 +107,9 @@ def test_text_appearing_is_confirmed() -> None:
 
 
 def test_text_repeated_into_existing_content_is_still_confirmed() -> None:
-    verdict = verify_text(snap(SETTINGS, text_node("abc")), snap(SETTINGS, text_node("abcabc")), "abc")
+    verdict = verify_text(
+        snap(SETTINGS, text_node("abc")), snap(SETTINGS, text_node("abcabc")), "abc"
+    )
 
     assert verdict.status is ActionStatus.SUCCEEDED
     assert verdict.verification == "confirmed"
@@ -135,9 +139,7 @@ def test_text_missing_although_screen_changed_is_insufficient() -> None:
 
 
 def test_text_missing_with_no_change_is_no_effect_and_points_at_focus() -> None:
-    verdict = verify_text(
-        snap(LAUNCHER, button("设置")), snap(LAUNCHER, button("设置")), "hello"
-    )
+    verdict = verify_text(snap(LAUNCHER, button("设置")), snap(LAUNCHER, button("设置")), "hello")
 
     assert verdict.status is ActionStatus.MISMATCH
     assert verdict.verification == "no_effect"
@@ -199,7 +201,9 @@ def test_launch_without_foreground_change_is_insufficient_not_failed() -> None:
 
 def test_launch_ignores_content_change_within_the_same_foreground() -> None:
     """同一前台里节点变了（启动画面、骨架屏）不代表 App 起来了。"""
-    verdict = verify_launch(snap(LAUNCHER, button("旧")), snap(LAUNCHER, button("新")), TARGET.package)
+    verdict = verify_launch(
+        snap(LAUNCHER, button("旧")), snap(LAUNCHER, button("新")), TARGET.package
+    )
 
     assert verdict.status is ActionStatus.MISMATCH
     assert verdict.verification == "insufficient"
@@ -208,9 +212,7 @@ def test_launch_ignores_content_change_within_the_same_foreground() -> None:
 # —— capability 层：参数、Policy、端到端 ——
 
 
-def _tools(
-    *, unicode_text: bool = False
-) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+def _tools(*, unicode_text: bool = False) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
     fake = FakeMobileStore(unicode_text=unicode_text)
     return {tool.name: tool for tool in build_mobile_tools(fake, simulated=True)}, fake
 
@@ -365,9 +367,7 @@ async def test_list_apps_says_so_when_nothing_matches() -> None:
 async def test_launch_app_reaching_the_package_is_confirmed() -> None:
     tools, fake = _tools()  # 默认在桌面屏
 
-    outcome = await _invoke(
-        tools["mobile_launch_app"], LaunchArgs(package="com.android.settings")
-    )
+    outcome = await _invoke(tools["mobile_launch_app"], LaunchArgs(package="com.android.settings"))
 
     assert outcome.is_error is False
     assert outcome.action is not None and outcome.action.status is ActionStatus.SUCCEEDED

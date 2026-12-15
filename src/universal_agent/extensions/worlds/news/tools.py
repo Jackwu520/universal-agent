@@ -104,7 +104,9 @@ def _digest_outcome(digest: NewsDigest, args: WeeklyArgs) -> ToolOutcome:
             f"实际覆盖：{_fmt_time(digest.covered_from)} ~ {_fmt_time(digest.covered_to)}"
         )
     if digest.feeds_failed:
-        header_parts.append(f"失效源（{len(digest.feeds_failed)}）：" + "；".join(digest.feeds_failed))
+        header_parts.append(
+            f"失效源（{len(digest.feeds_failed)}）：" + "；".join(digest.feeds_failed)
+        )
     header = "\n".join(header_parts)
 
     if not digest.items:
@@ -115,9 +117,7 @@ def _digest_outcome(digest: NewsDigest, args: WeeklyArgs) -> ToolOutcome:
                 "如实告诉用户拿不到，不要用记忆里的旧闻充数。"
             ),
             value={"count": 0, "scanned": digest.scanned, "feeds_ok": digest.feeds_ok},
-            action=ActionResult(
-                status=ActionStatus.MISMATCH, detail="窗口内无条目"
-            ),
+            action=ActionResult(status=ActionStatus.MISMATCH, detail="窗口内无条目"),
         )
 
     body = "\n\n".join(_render_item(i, item) for i, item in enumerate(digest.items, start=1))

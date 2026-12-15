@@ -350,7 +350,9 @@ class ToolExecutor:
                     ErrorCode.TOOL_DENIED,
                     f"{definition.name} requires approval but no approver is configured",
                 ),
-                Decision(kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule),
+                Decision(
+                    kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule
+                ),
             )
         request = ApprovalRequest(
             session_id=ctx.session_id,
@@ -441,9 +443,7 @@ class ToolExecutor:
             **value,
             "$spill": {"path": ref.path, "chars": ref.chars, "bytes": ref.bytes},
         }
-        return outcome.model_copy(
-            update={"content": store.render(ref, preview), "value": merged}
-        )
+        return outcome.model_copy(update={"content": store.render(ref, preview), "value": merged})
 
     def _validate_output(self, definition: ToolDefinition, outcome: ToolOutcome) -> ToolOutcome:
         """按 `output_model` 校验结果的结构化载荷。
@@ -464,9 +464,7 @@ class ToolExecutor:
             return outcome
         return outcome.model_copy(update={"value": parsed.model_dump(mode="json")})
 
-    async def _notify_decided(
-        self, request: ApprovalRequest, outcome: ApprovalOutcome
-    ) -> None:
+    async def _notify_decided(self, request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
         if self._on_decided is not None:
             await self._on_decided(request, outcome)
 
@@ -487,11 +485,11 @@ class ToolExecutor:
                 f"{definition.name} exceeded {definition.timeout_s}s",
             )
         except Exception as exc:
-            return _failed(
-                ErrorCode.TOOL_FAILED, f"{type(exc).__name__}: {exc}"
-            )
+            return _failed(ErrorCode.TOOL_FAILED, f"{type(exc).__name__}: {exc}")
 
-    async def _guard(self, awaitable: Any, definition: ToolDefinition, cancel: CancelToken | None) -> ToolOutcome:
+    async def _guard(
+        self, awaitable: Any, definition: ToolDefinition, cancel: CancelToken | None
+    ) -> ToolOutcome:
         """执行 + 超时 + 取消。三条通道谁是第一个到的，就按谁处理。"""
         task: asyncio.Future[ToolOutcome] = asyncio.ensure_future(awaitable)
         if cancel is None:
@@ -548,4 +546,3 @@ def _format_validation(exc: ValidationError) -> str:
         location = ".".join(str(p) for p in error["loc"]) or "(root)"
         parts.append(f"{location}: {error['msg']}")
     return "; ".join(parts)
-

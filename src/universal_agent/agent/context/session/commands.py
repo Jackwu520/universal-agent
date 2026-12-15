@@ -99,9 +99,7 @@ def _run_goal(args: str, goal: Goal | None) -> CommandResult:
         return CommandResult(
             f"已清除目标（{goal.id}）：{_clip(goal.objective)}", None, operation="clear"
         )
-    return CommandResult(
-        f"/goal 只认 clear，或用 /goal 查看当前目标。收到的是：{sub}", goal
-    )
+    return CommandResult(f"/goal 只认 clear，或用 /goal 查看当前目标。收到的是：{sub}", goal)
 
 
 def describe(goal: Goal | None) -> str:

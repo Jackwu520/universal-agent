@@ -163,7 +163,7 @@ def transition(
         if current is not None and not current.finished:
             raise GoalError(
                 f"已有一个未完成的目标（{current.phase}）：{_clip(current.objective)}。"
-                "先用 action=\"edit\" 改它，或 action=\"clear\" 结束它，再建新的。"
+                '先用 action="edit" 改它，或 action="clear" 结束它，再建新的。'
                 "不要同时推进两个目标。",
                 details={"goal_id": current.id, "revision": current.revision},
             )
@@ -177,9 +177,7 @@ def transition(
         )
 
     if current is None:
-        raise GoalError(
-            f"当前没有目标，{action} 无从谈起。要立新目标用 action=\"create\"。"
-        )
+        raise GoalError(f'当前没有目标，{action} 无从谈起。要立新目标用 action="create"。')
     _require_revision(current, revision)
 
     if action is GoalAction.CLEAR:

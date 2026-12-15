@@ -108,9 +108,7 @@ class ExperienceHintSource(ContextSource):
         compact = f"本工作区有 {count} 条已确认实践经验，可用 experience_search 查询。"
         return compact if len(compact) <= self._max_chars else None
 
-    def _full(
-        self, count: int, records: Sequence[MemoryRecord], tools: tuple[str, ...]
-    ) -> str:
+    def _full(self, count: int, records: Sequence[MemoryRecord], tools: tuple[str, ...]) -> str:
         head = f"本工作区有 {count} 条已确认实践经验"
         kinds = "、".join(self._type_bits(records))
         if kinds:

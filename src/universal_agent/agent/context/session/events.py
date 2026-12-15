@@ -36,6 +36,7 @@ from universal_agent.agent.kernel.types.todo import TodoItem
 # 只登记**已经有写入方**的类型。approval / compaction / job / hook 等在自己的 Phase 落地时再加，
 # 避免"定义了但永远没人发"的死代码。
 
+
 class SessionEventType(StrEnum):
     SESSION_CREATED = "session/created"
     TURN_START = "turn/start"

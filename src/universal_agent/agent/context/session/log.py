@@ -318,15 +318,11 @@ class SessionLog:
         ).model_dump(exclude_none=True)
         return self.append(SessionEventType.APPROVAL_DECIDED, payload)
 
-    def todo_update(
-        self, todos: Sequence[TodoItem], *, turn: int, step: int
-    ) -> SessionEvent:
+    def todo_update(self, todos: Sequence[TodoItem], *, turn: int, step: int) -> SessionEvent:
         """计划变更落盘。由 Agent 在 `todo_write` 返回后立刻调用，而不是工具内部写——
         工具不接触 session 层（分层约束），且"什么时候落盘"属于 loop 的决定。
         """
-        payload = TodoUpdateData(
-            todos=list(todos), turn=turn, step=step
-        ).model_dump(mode="json")
+        payload = TodoUpdateData(todos=list(todos), turn=turn, step=step).model_dump(mode="json")
         return self.append(SessionEventType.TODO_UPDATE, payload)
 
     def goal_change(

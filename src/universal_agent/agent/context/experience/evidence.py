@@ -218,7 +218,9 @@ def verify_quote(
         raise EvidenceRejected(problems)
 
     wanted = normalize_quote(stripped)
-    hits = tuple(seq for seq in sorted(present) if wanted in normalize_quote(event_text(index[seq])))
+    hits = tuple(
+        seq for seq in sorted(present) if wanted in normalize_quote(event_text(index[seq]))
+    )
     if not hits:
         raise EvidenceRejected(
             [

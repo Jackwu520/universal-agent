@@ -20,15 +20,43 @@ _TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 # 这些标签里的内容不是正文。脚本和样式必须去掉——它们经常比正文还长。
 _SKIP = frozenset(
     {
-        "script", "style", "noscript", "svg", "template", "iframe",
-        "form", "nav", "header", "footer", "aside", "select", "button",
+        "script",
+        "style",
+        "noscript",
+        "svg",
+        "template",
+        "iframe",
+        "form",
+        "nav",
+        "header",
+        "footer",
+        "aside",
+        "select",
+        "button",
     }
 )
 # 这些标签之间应该换行，否则 `<p>甲</p><p>乙</p>` 会粘成"甲乙"。
 _BLOCK = frozenset(
     {
-        "p", "div", "br", "li", "tr", "td", "th", "section", "article",
-        "main", "blockquote", "pre", "hr", "table", "ul", "ol", "dl", "dd", "dt",
+        "p",
+        "div",
+        "br",
+        "li",
+        "tr",
+        "td",
+        "th",
+        "section",
+        "article",
+        "main",
+        "blockquote",
+        "pre",
+        "hr",
+        "table",
+        "ul",
+        "ol",
+        "dl",
+        "dd",
+        "dt",
     }
     | {f"h{i}" for i in range(1, 7)}
 )

@@ -27,7 +27,9 @@ FR = FinishReason
 
 
 def test_text_stream_folds_into_single_message() -> None:
-    folded = fold_chunks(text_stream("hello world", chunk_size=3, usage=Usage(input_tokens=10, output_tokens=2)))
+    folded = fold_chunks(
+        text_stream("hello world", chunk_size=3, usage=Usage(input_tokens=10, output_tokens=2))
+    )
 
     assert folded.finish is FR.STOP
     assert folded.message.text == "hello world"
@@ -50,7 +52,10 @@ def test_reasoning_and_text_keep_order() -> None:
 
     folded = fold_chunks(chunks)
 
-    assert [type(block).__name__ for block in folded.message.content] == ["ReasoningBlock", "TextBlock"]
+    assert [type(block).__name__ for block in folded.message.content] == [
+        "ReasoningBlock",
+        "TextBlock",
+    ]
     assert isinstance(folded.message.content[0], ReasoningBlock)
     assert folded.message.content[0].text == "thinking"
 

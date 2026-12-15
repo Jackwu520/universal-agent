@@ -30,9 +30,9 @@ def test_pressure_is_none_without_context_window() -> None:
 
 
 def test_usage_addition_preserves_all_fields() -> None:
-    total = Usage(input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_write_tokens=4) + Usage(
-        input_tokens=10, output_tokens=20, cache_read_tokens=30, cache_write_tokens=40
-    )
+    total = Usage(
+        input_tokens=1, output_tokens=2, cache_read_tokens=3, cache_write_tokens=4
+    ) + Usage(input_tokens=10, output_tokens=20, cache_read_tokens=30, cache_write_tokens=40)
 
     assert total == Usage(
         input_tokens=11, output_tokens=22, cache_read_tokens=33, cache_write_tokens=44

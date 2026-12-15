@@ -28,7 +28,9 @@ from universal_agent.extensions.worlds.mobile.services.caps import (
 )
 
 
-def _tools(store: FakeMobileStore | None = None) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+def _tools(
+    store: FakeMobileStore | None = None,
+) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
     fake = store or FakeMobileStore()
     tools = build_mobile_tools(fake, simulated=True)
     return {tool.name: tool for tool in tools}, fake
@@ -37,18 +39,21 @@ def _tools(store: FakeMobileStore | None = None) -> tuple[dict[str, ToolDefiniti
 async def _call_scroll(fake: FakeMobileStore, **kwargs: object) -> ToolOutcome:
     tools, _ = _tools(fake)
     return await tools["mobile_scroll_to"].handler(
-        ToolContext(session_id="s_test", turn=0, step=0), ScrollToArgs(**kwargs)  # type: ignore[arg-type]
+        ToolContext(session_id="s_test", turn=0, step=0),
+        ScrollToArgs(**kwargs),  # type: ignore[arg-type]
     )
 
 
 async def _call_page(fake: FakeMobileStore, **kwargs: object) -> ToolOutcome:
     tools, _ = _tools(fake)
     return await tools["mobile_swipe_page"].handler(
-        ToolContext(session_id="s_test", turn=0, step=0), SwipePageArgs(**kwargs)  # type: ignore[arg-type]
+        ToolContext(session_id="s_test", turn=0, step=0),
+        SwipePageArgs(**kwargs),  # type: ignore[arg-type]
     )
 
 
 # —— 参数校验 ——
+
 
 def test_scroll_to_requires_a_target() -> None:
     with pytest.raises(ValidationError):
@@ -66,6 +71,7 @@ def test_swipe_page_pages_is_capped() -> None:
 
 
 # —— mobile_scroll_to ——
+
 
 async def test_scroll_to_finds_on_first_screen_without_scrolling() -> None:
     fake = FakeMobileStore()
@@ -158,6 +164,7 @@ async def test_scroll_to_survives_unstable_scroll() -> None:
 
 # —— mobile_swipe_page ——
 
+
 async def test_swipe_page_moves_content_one_page() -> None:
     fake = FakeMobileStore()
     fake.use_screen("list")  # 行高 200px：位移是可预测的样本
@@ -205,23 +212,31 @@ async def test_swipe_page_aims_at_the_container_with_most_content() -> None:
     而不是想当然滑屏幕中线。"""
     fake = FakeMobileStore()
     left_pane = UiNode(
-        index=0, class_name="androidx.recyclerview.widget.RecyclerView",
-        scrollable=True, bounds=(0, 240, 520, 2100),
+        index=0,
+        class_name="androidx.recyclerview.widget.RecyclerView",
+        scrollable=True,
+        bounds=(0, 240, 520, 2100),
     )
     left_rows = [
         UiNode(
-            index=i + 1, text=f"应用{i}", class_name="android.widget.TextView",
+            index=i + 1,
+            text=f"应用{i}",
+            class_name="android.widget.TextView",
             bounds=(20, 300 + i * 180, 500, 440 + i * 180),
         )
         for i in range(9)
     ]
     right_pane = UiNode(
-        index=98, class_name="androidx.recyclerview.widget.RecyclerView",
-        scrollable=True, bounds=(540, 240, 1080, 2100),
+        index=98,
+        class_name="androidx.recyclerview.widget.RecyclerView",
+        scrollable=True,
+        bounds=(540, 240, 1080, 2100),
     )
     right_details = [
         UiNode(
-            index=99 + i, text=f"详情{i}", class_name="android.widget.TextView",
+            index=99 + i,
+            text=f"详情{i}",
+            class_name="android.widget.TextView",
             bounds=(560, 300 + i * 320, 1060, 560 + i * 320),
         )
         for i in range(5)
@@ -239,6 +254,7 @@ async def test_swipe_page_aims_at_the_container_with_most_content() -> None:
 
 
 # —— 界面测不出时必须诚实（真机事故回归：炉石界面上"位移 0px 的成功翻页"）——
+
 
 async def test_swipe_page_on_empty_tree_does_not_claim_success() -> None:
     """空树（游戏/自绘界面）翻页：测不出位移就中断，不许拼成成功。"""

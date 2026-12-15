@@ -62,7 +62,9 @@ def _node(
     )
 
 
-def _tools(nodes: list[UiNode], foreground: ForegroundApp) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
+def _tools(
+    nodes: list[UiNode], foreground: ForegroundApp
+) -> tuple[dict[str, ToolDefinition], FakeMobileStore]:
     store = FakeMobileStore()
     store.set_screen(foreground=foreground, nodes=nodes)
     return {tool.name: tool for tool in build_mobile_tools(store, simulated=True)}, store
@@ -214,7 +216,9 @@ async def test_a_non_clickable_payment_label_does_not_lock_the_whole_screen() ->
 # —— 特征表：坏掉要 fail-closed ——
 
 
-def test_missing_feature_table_falls_back_to_builtin_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_feature_table_falls_back_to_builtin_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(sensitive, "_FEATURES_PATH", tmp_path / "absent.json")
 
     page, target = sensitive._features()
@@ -224,7 +228,9 @@ def test_missing_feature_table_falls_back_to_builtin_defaults(tmp_path: Path, mo
     assert set(page) <= set(target)
 
 
-def test_broken_feature_table_falls_back_to_builtin_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_broken_feature_table_falls_back_to_builtin_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     path = tmp_path / "broken.json"
     path.write_text("{ 这不是 json", encoding="utf-8")
     monkeypatch.setattr(sensitive, "_FEATURES_PATH", path)

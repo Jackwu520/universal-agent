@@ -74,7 +74,7 @@ def _source(store: MemoryStore, **kwargs: object) -> ExperienceHintSource:
 
 
 def test_no_experience_at_all_produces_no_block(tmp_path: Path) -> None:
-    """"本工作区有 0 条经验"是纯噪声：不存在就不要提。"""
+    """ "本工作区有 0 条经验"是纯噪声：不存在就不要提。"""
     assert _source(MemoryStore(tmp_path / "memory.jsonl")).contribute() is None
 
 

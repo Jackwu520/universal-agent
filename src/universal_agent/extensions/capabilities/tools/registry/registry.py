@@ -80,7 +80,9 @@ class ToolRegistry:
 
         排序固定：schema 顺序变了会改变 prompt 前缀，白白打掉 provider 的缓存命中。
         """
-        selected = self._tools if only is None else {n: self._tools[n] for n in only if n in self._tools}
+        selected = (
+            self._tools if only is None else {n: self._tools[n] for n in only if n in self._tools}
+        )
         return [selected[name].schema() for name in sorted(selected)]
 
     def subset(self, names: Sequence[str]) -> ToolRegistry:

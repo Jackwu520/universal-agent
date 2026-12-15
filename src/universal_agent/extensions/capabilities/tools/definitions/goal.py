@@ -48,7 +48,7 @@ class UpdateGoalArgs(BaseModel):
     objective: str | None = Field(
         default=None,
         max_length=2_000,
-        description="目标原文，一句话说清\"做完的标志是什么\"。create / edit 用。",
+        description='目标原文，一句话说清"做完的标志是什么"。create / edit 用。',
     )
     max_rounds: int | None = Field(
         default=None,
@@ -142,7 +142,7 @@ def build_goal_tools() -> list[ToolDefinition]:
             name="get_goal",
             description=(
                 "读当前目标（跨多轮的长任务用什么算做完）。目标不在提示词里，"
-                "需要确认\"现在到底在做什么\"时读一次。返回里带 revision，改之前必须先读它。"
+                '需要确认"现在到底在做什么"时读一次。返回里带 revision，改之前必须先读它。'
             ),
             args_model=_NoArgs,
             handler=get_goal,
@@ -159,7 +159,7 @@ def build_goal_tools() -> list[ToolDefinition]:
                 "**用户换了话题、说不做这件事了、或目标已作废时用 clear**——"
                 "不清掉的话，旧目标会一直拖住后续对话。"
                 "create 之外的 action 都必须带 revision（先 get_goal）。"
-                "常驻的\"这次要做什么\"用这个，分几步用 todo_write，两者不重复。"
+                '常驻的"这次要做什么"用这个，分几步用 todo_write，两者不重复。'
             ),
             args_model=UpdateGoalArgs,
             handler=update_goal,

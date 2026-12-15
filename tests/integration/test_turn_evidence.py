@@ -127,9 +127,7 @@ async def test_evidence_chain_reaches_tool_events(tmp_path: Path) -> None:
 
 async def test_other_tasks_are_not_mixed_in(tmp_path: Path) -> None:
     """查一个任务时，不能把别的任务的轮次混进来。"""
-    harness = Harness(
-        tmp_path, [text_stream("一"), text_stream("二")], mode=PermissionMode.ALLOW
-    )
+    harness = Harness(tmp_path, [text_stream("一"), text_stream("二")], mode=PermissionMode.ALLOW)
     agent, _fake, log = await harness.build()
 
     agent.send("任务 A", task_id="task-a")
@@ -154,14 +152,26 @@ async def test_old_log_without_task_fields_still_loads(tmp_path: Path) -> None:
     await store.create(new_meta(session_id, created=clock.now(), title="老会话"))
     path = store.log_path(session_id)
     legacy = [
-        {"seq": 0, "ts": "2026-12-03T12:00:00+00:00", "type": "session/created",
-         "data": {"session_id": str(session_id), "cwd": str(tmp_path)}},
-        {"seq": 1, "ts": "2026-12-03T12:00:01+00:00", "type": "user/message",
-         "data": {"message": {"role": "user", "content": [{"type": "text", "text": "老会话"}]}}},
+        {
+            "seq": 0,
+            "ts": "2026-12-03T12:00:00+00:00",
+            "type": "session/created",
+            "data": {"session_id": str(session_id), "cwd": str(tmp_path)},
+        },
+        {
+            "seq": 1,
+            "ts": "2026-12-03T12:00:01+00:00",
+            "type": "user/message",
+            "data": {"message": {"role": "user", "content": [{"type": "text", "text": "老会话"}]}},
+        },
         # 旧格式：只有 turn，没有 permission / task_id / trigger。
         {"seq": 2, "ts": "2026-12-03T12:00:02+00:00", "type": "turn/start", "data": {"turn": 1}},
-        {"seq": 3, "ts": "2026-12-03T12:00:03+00:00", "type": "turn/end",
-         "data": {"turn": 1, "reason": "completed"}},
+        {
+            "seq": 3,
+            "ts": "2026-12-03T12:00:03+00:00",
+            "type": "turn/end",
+            "data": {"turn": 1, "reason": "completed"},
+        },
     ]
     path.write_text(
         "\n".join(json.dumps(item, ensure_ascii=False) for item in legacy) + "\n",

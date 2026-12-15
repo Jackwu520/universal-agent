@@ -142,9 +142,7 @@ class Policy:
         if self._mode is PermissionMode.READONLY:
             if danger is DangerLevel.READ:
                 return Decision(kind=DecisionKind.ALLOW, reason="mode=readonly, read-only tool")
-            return Decision(
-                kind=DecisionKind.DENY, reason=f"mode=readonly blocks {danger} tool"
-            )
+            return Decision(kind=DecisionKind.DENY, reason=f"mode=readonly blocks {danger} tool")
         # ASK
         if danger is DangerLevel.READ:
             return Decision(kind=DecisionKind.ALLOW, reason="mode=ask, read-only tool")

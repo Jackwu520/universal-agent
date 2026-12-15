@@ -22,7 +22,11 @@ from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.security.policy.permission import PermissionMode
 
-TASK_CALL = ("t1", "task", {"description": "统计模块数", "prompt": "数一下 src 下有多少个 .py 文件，只回答数字"})
+TASK_CALL = (
+    "t1",
+    "task",
+    {"description": "统计模块数", "prompt": "数一下 src 下有多少个 .py 文件，只回答数字"},
+)
 
 
 async def test_subagent_result_comes_back_to_parent(tmp_path: Path) -> None:

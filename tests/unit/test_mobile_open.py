@@ -31,6 +31,7 @@ def _tools(
 
 # —— uri_problem：纯函数，穷举每一条危险路径 ——
 
+
 @pytest.mark.parametrize(
     ("uri", "why"),
     [
@@ -70,6 +71,7 @@ def test_uri_problem_allows_common_deeplinks(uri: str) -> None:
 
 
 # —— mobile_open 走 FakeMobileStore ——
+
 
 async def test_mobile_open_reaches_target_and_reports_package() -> None:
     fake = FakeMobileStore()

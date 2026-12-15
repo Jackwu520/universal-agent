@@ -59,9 +59,12 @@ def test_tool_schemas_cost_tokens() -> None:
 
     assert with_tools > without_tools
     # 再加一个 schema 还要继续涨：说明是逐个累加，不是只看"有没有 tools"。
-    assert meter.estimate(
-        messages, [_tool("list_dir", "列出目录内容" * 20), _tool("read_file", "读取文件")]
-    ) > with_tools
+    assert (
+        meter.estimate(
+            messages, [_tool("list_dir", "列出目录内容" * 20), _tool("read_file", "读取文件")]
+        )
+        > with_tools
+    )
 
 
 def test_tool_call_arguments_are_counted() -> None:

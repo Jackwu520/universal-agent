@@ -53,9 +53,7 @@ class HttpToolSpec(StrictModel):
     # `{arg}` 占位符从参数里取值并做 URL 编码；剩下的参数按方法落到 query 或 body。
     path: str
     danger: DangerLevel = DangerLevel.READ
-    parameters: dict[str, Any] = Field(
-        default_factory=lambda: {"type": "object", "properties": {}}
-    )
+    parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
 
     @field_validator("parameters")
     @classmethod
@@ -203,5 +201,7 @@ def _pretty(body: str) -> str:
     return json.dumps(parsed, ensure_ascii=False, indent=2)
 
 
-def load_connector(raw: dict[str, Any], *, client: httpx.AsyncClient | None = None) -> HttpConnector:
+def load_connector(
+    raw: dict[str, Any], *, client: httpx.AsyncClient | None = None
+) -> HttpConnector:
     return HttpConnector(ConnectorSpec.model_validate(raw), client=client)

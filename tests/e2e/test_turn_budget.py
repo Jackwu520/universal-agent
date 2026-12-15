@@ -82,9 +82,7 @@ def test_no_budget_keeps_the_server_default(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
-        result = client.post(
-            f"/sessions/{session_id}/messages", json={"text": "看看目录"}
-        ).json()
+        result = client.post(f"/sessions/{session_id}/messages", json={"text": "看看目录"}).json()
 
     assert result["reason"] == "completed"
     assert result["steps"] == 3
@@ -110,11 +108,7 @@ def test_stream_accepts_the_same_budget(tmp_path: Path) -> None:
             list(response.iter_lines())
         detail = client.get(f"/sessions/{session_id}").json()
 
-    ends = [
-        event["data"]
-        for event in detail["events"]
-        if event["type"] == "turn/end"
-    ]
+    ends = [event["data"] for event in detail["events"] if event["type"] == "turn/end"]
     assert ends and ends[-1]["reason"] == "blocked"
 
 

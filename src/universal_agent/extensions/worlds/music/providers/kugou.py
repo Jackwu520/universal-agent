@@ -405,5 +405,6 @@ class KuGouProvider:
             url=url,
             opened=opened,
             mode=mode,
-            detail=detail or ("已打开浏览器，页面里的播放按钮需要点一下" if mode == "search-page" else ""),
+            detail=detail
+            or ("已打开浏览器，页面里的播放按钮需要点一下" if mode == "search-page" else ""),
         )

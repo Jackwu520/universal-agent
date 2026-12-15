@@ -92,7 +92,9 @@ async def run(registry: ToolRegistry, name: str, args: dict[str, Any]) -> ToolOu
 
 def test_maps_light_and_scales_brightness() -> None:
     """HA 的亮度是 0-255，本项目是 0-100。换算只在适配层发生。"""
-    store, _ = store_with([ha_state(LIGHT, "on", friendly_name="客厅灯", brightness=128, area_id="living_room")])
+    store, _ = store_with(
+        [ha_state(LIGHT, "on", friendly_name="客厅灯", brightness=128, area_id="living_room")]
+    )
     entity = store.observe().find(LIGHT)
 
     assert entity is not None

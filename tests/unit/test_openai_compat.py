@@ -145,7 +145,12 @@ async def test_payload_contains_tools_and_session_header() -> None:
         captured["auth"] = req.headers.get("authorization")
         captured["session"] = req.headers.get("x-session-id")
         captured["payload"] = json.loads(req.content)
-        return httpx.Response(200, content=sse_body([{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]))
+        return httpx.Response(
+            200,
+            content=sse_body(
+                [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
+            ),
+        )
 
     adapter = make_adapter(handler, session_header="X-Session-Id", headers={"X-Extra": "1"})
     req = request(
@@ -258,7 +263,10 @@ async def test_tool_result_and_assistant_conversion() -> None:
     messages = [
         user_text("read it"),
         AssistantMessage(
-            content=[TextBlock(text="ok"), ToolCallBlock(id="c1", name="read_file", arguments={"path": "a"})]
+            content=[
+                TextBlock(text="ok"),
+                ToolCallBlock(id="c1", name="read_file", arguments={"path": "a"}),
+            ]
         ),
         tool_result("c1", "content"),
     ]
@@ -324,7 +332,10 @@ def test_tool_result_with_an_image_becomes_two_messages(tmp_path) -> None:
     messages = [
         user_text("看一眼屏幕"),
         AssistantMessage(
-            content=[TextBlock(text=""), ToolCallBlock(id="c1", name="mobile_observe", arguments={})]
+            content=[
+                TextBlock(text=""),
+                ToolCallBlock(id="c1", name="mobile_observe", arguments={}),
+            ]
         ),
         ToolResultMessage(
             tool_call_id="c1",
@@ -356,13 +367,18 @@ def test_missing_image_file_does_not_break_the_request(tmp_path) -> None:
     messages = [
         ToolResultMessage(
             tool_call_id="c1",
-            content=[TextBlock(text="已截图"), ImageBlock(media_type="image/jpeg", url=gone.as_uri())],
+            content=[
+                TextBlock(text="已截图"),
+                ImageBlock(media_type="image/jpeg", url=gone.as_uri()),
+            ],
         )
     ]
 
     converted = to_openai_messages(messages)
 
-    assert [entry["role"] for entry in converted] == ["tool"], "读不到图就不该硬塞一条空的 user 消息"
+    assert [entry["role"] for entry in converted] == ["tool"], (
+        "读不到图就不该硬塞一条空的 user 消息"
+    )
     # 但"没给成"必须说出来：工具的文字里还写着"已附图"，不说模型会以为自己看过画面。
     assert "附图读取失败" in converted[0]["content"]
     assert "你没有看到画面" in converted[0]["content"]
@@ -398,14 +414,18 @@ def test_consecutive_tool_results_put_all_pictures_in_one_user_message(tmp_path)
             tool_call_id="c1",
             content=[
                 TextBlock(text="前台：桌面"),
-                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "a.jpg", b"\xff\xd8\xa0")),
+                ImageBlock(
+                    media_type="image/jpeg", url=_picture(tmp_path, "a.jpg", b"\xff\xd8\xa0")
+                ),
             ],
         ),
         ToolResultMessage(
             tool_call_id="c2",
             content=[
                 TextBlock(text="已点击"),
-                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "b.jpg", b"\xff\xd8\xb0")),
+                ImageBlock(
+                    media_type="image/jpeg", url=_picture(tmp_path, "b.jpg", b"\xff\xd8\xb0")
+                ),
             ],
         ),
     ]
@@ -471,7 +491,9 @@ def test_one_missing_picture_keeps_the_other_and_says_which_one_is_gone(tmp_path
             tool_call_id="c1",
             content=[
                 TextBlock(text="甲"),
-                ImageBlock(media_type="image/jpeg", url=_picture(tmp_path, "kept.jpg", b"\xff\xd8")),
+                ImageBlock(
+                    media_type="image/jpeg", url=_picture(tmp_path, "kept.jpg", b"\xff\xd8")
+                ),
             ],
         ),
         ToolResultMessage(

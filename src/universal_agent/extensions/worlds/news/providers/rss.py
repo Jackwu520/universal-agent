@@ -330,9 +330,7 @@ def rank_items(
         group.sort(key=_rank_key, reverse=True)
 
     quota = (
-        per_source
-        if per_source is not None
-        else max(3, math.ceil(limit / max(1, len(by_source))))
+        per_source if per_source is not None else max(3, math.ceil(limit / max(1, len(by_source))))
     )
 
     # 源之间的出场顺序：谁的头条更新，谁先。避免字典插入顺序决定结果。
@@ -426,7 +424,9 @@ class RssNewsProvider:
                         link = (candidate.get("href") or "").strip()
                         break
                 summary = node.findtext(f"{atom}summary") or node.findtext(f"{atom}content") or ""
-                published = _parse_time(node.findtext(f"{atom}updated") or node.findtext(f"{atom}published"))
+                published = _parse_time(
+                    node.findtext(f"{atom}updated") or node.findtext(f"{atom}published")
+                )
             else:
                 link = (node.findtext("link") or "").strip()
                 summary = node.findtext("description") or ""

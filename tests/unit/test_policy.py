@@ -39,7 +39,13 @@ def test_last_matching_rule_wins() -> None:
         mode=PermissionMode.ASK,
         rules=(
             Rule(tool="shell", decision=DecisionKind.ALLOW, note="先宽"),
-            Rule(tool="shell", argument="command", value_pattern="rm *", decision=DecisionKind.DENY, note="后紧"),
+            Rule(
+                tool="shell",
+                argument="command",
+                value_pattern="rm *",
+                decision=DecisionKind.DENY,
+                note="后紧",
+            ),
         ),
     )
     assert policy.check("shell", {"command": "ls"}, DangerLevel.EXEC).kind is DecisionKind.ALLOW
@@ -52,7 +58,9 @@ def test_rule_with_missing_argument_does_not_match() -> None:
     """声明了参数匹配但参数不存在时必须不匹配——宽松匹配会让安全规则在参数缺失时失效。"""
     policy = Policy(
         mode=PermissionMode.ALLOW,
-        rules=(Rule(tool="*", argument="path", value_pattern="/etc/*", decision=DecisionKind.DENY),),
+        rules=(
+            Rule(tool="*", argument="path", value_pattern="/etc/*", decision=DecisionKind.DENY),
+        ),
     )
     assert policy.check("read_file", {}, DangerLevel.READ).kind is DecisionKind.ALLOW
     assert (

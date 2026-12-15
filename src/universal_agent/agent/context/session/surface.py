@@ -96,7 +96,6 @@ def _system_of(event: SessionEvent) -> Message | None:
     return message if message.role == "system" else None
 
 
-
 def fold_surface_detailed(events: Sequence[SessionEvent]) -> SurfaceFold:
     return SurfaceFold(
         messages=tuple(message for _, message in fold_surface_nodes(events)),

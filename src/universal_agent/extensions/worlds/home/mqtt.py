@@ -146,7 +146,9 @@ class MqttHomeStore:
             if not got:
                 _LOGGER.warning(
                     "no state received on %s/+/+/%s within %.1fs; the world looks empty",
-                    self._prefix, _STATE_SUFFIX, self._timeout,
+                    self._prefix,
+                    _STATE_SUFFIX,
+                    self._timeout,
                 )
 
     def close(self) -> None:
@@ -159,7 +161,11 @@ class MqttHomeStore:
     # —— 回调（paho 网络线程） ——
 
     def _on_connect(
-        self, client: mqtt.Client, userdata: Any, flags: Any, reason_code: Any,
+        self,
+        client: mqtt.Client,
+        userdata: Any,
+        flags: Any,
+        reason_code: Any,
         properties: Any = None,
     ) -> None:
         if reason_code.is_failure:

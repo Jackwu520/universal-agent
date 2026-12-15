@@ -428,7 +428,9 @@ def test_tap_on_a_wheel_without_change_says_to_swipe() -> None:
 def test_value_changes_need_a_slot_that_is_unique_on_both_sides() -> None:
     """列表里十几行共用一个 id：按 id 配对会把这一行和那一行凑成一对，凭空造出"值变了"。"""
     first = UiNode(index=0, text="蓝牙", resource_id="android:id/title", bounds=(0, 0, 500, 100))
-    second = UiNode(index=1, text=" WLAN", resource_id="android:id/title", bounds=(0, 100, 500, 200))
+    second = UiNode(
+        index=1, text=" WLAN", resource_id="android:id/title", bounds=(0, 100, 500, 200)
+    )
     before = snap(LAUNCHER, first, second)
     after = snap(LAUNCHER, second, first)
 
@@ -438,14 +440,18 @@ def test_value_changes_need_a_slot_that_is_unique_on_both_sides() -> None:
 def test_value_changes_fall_back_to_class_and_place_when_there_is_no_id() -> None:
     """没有 id 的控件退到"类名 + 位置"：自绘滚轮、第三方控件常常不给 resource_id。"""
     before = snap(
-        LAUNCHER, UiNode(index=0, text="07", class_name="android.widget.TextView", bounds=(0, 0, 100, 100))
+        LAUNCHER,
+        UiNode(index=0, text="07", class_name="android.widget.TextView", bounds=(0, 0, 100, 100)),
     )
     after = snap(
-        LAUNCHER, UiNode(index=0, text="05", class_name="android.widget.TextView", bounds=(0, 0, 100, 100))
+        LAUNCHER,
+        UiNode(index=0, text="05", class_name="android.widget.TextView", bounds=(0, 0, 100, 100)),
     )
 
     changes = value_changes(before, after)
-    assert [(change.label, change.before, change.after) for change in changes] == [("TextView", "07", "05")]
+    assert [(change.label, change.before, change.after) for change in changes] == [
+        ("TextView", "07", "05")
+    ]
 
 
 def test_value_changes_ignore_vision_candidates_and_untouched_controls() -> None:
@@ -504,7 +510,9 @@ def test_value_change_phrase_only_calls_them_wheels_when_the_class_says_so() -> 
 
 def test_value_change_phrase_keeps_the_total_when_there_are_many_changes() -> None:
     """例子只列前三个，但总数不能丢：模型靠它判断是"调了一个值"还是"整屏都换了"。"""
-    changes = [ValueChange(label="n", before=f"旧{index}", after=f"新{index}") for index in range(5)]
+    changes = [
+        ValueChange(label="n", before=f"旧{index}", after=f"新{index}") for index in range(5)
+    ]
     phrase = value_change_phrase(changes)
 
     assert "同一位置上有 5 处文字变了" in phrase
@@ -588,10 +596,10 @@ def test_content_shift_ignores_index_and_bounds_are_not_identity() -> None:
     before = list_snap(container(), *rows(1))
     after = list_snap(container(), *rows(2))
     # index 全变了也必须能配上：index 是过滤后的序号，会随滚动整体后移。
-    reindexed = [
-        node.model_copy(update={"index": node.index + 50}) for node in after.nodes
-    ]
-    assert content_shift(before, list_snap(*reindexed)).matched == content_shift(before, after).matched
+    reindexed = [node.model_copy(update={"index": node.index + 50}) for node in after.nodes]
+    assert (
+        content_shift(before, list_snap(*reindexed)).matched == content_shift(before, after).matched
+    )
 
 
 def test_content_shift_skips_ambiguous_duplicate_groups() -> None:
@@ -609,7 +617,10 @@ def test_content_shift_skips_ambiguous_duplicate_groups() -> None:
 def test_content_shift_median_survives_one_outlier() -> None:
     """一个节点被单独重排（位移 -900）不能把整屏位移带偏。"""
     before = list_snap(*rows(1))
-    moved = [node.model_copy(update={"bounds": (60, node.bounds[1] - 200, 1020, node.bounds[3] - 200)}) for node in rows(1)]
+    moved = [
+        node.model_copy(update={"bounds": (60, node.bounds[1] - 200, 1020, node.bounds[3] - 200)})
+        for node in rows(1)
+    ]
     outlier = moved[0].model_copy(update={"bounds": (60, 300 - 900, 1020, 480 - 900)})
     after = list_snap(outlier, *moved[1:])
 
@@ -721,9 +732,7 @@ def test_truncated_snapshot_gives_up_instead_of_claiming_failure() -> None:
 
 def test_set_text_is_confirmed_when_the_field_holds_exactly_the_text() -> None:
     """提示语「搜索…」被真内容顶掉：框里正好是目标，就该算成功。"""
-    verdict = verify_set_text(
-        snap(SETTINGS, field("搜索…")), snap(SETTINGS, field("北京")), "北京"
-    )
+    verdict = verify_set_text(snap(SETTINGS, field("搜索…")), snap(SETTINGS, field("北京")), "北京")
 
     assert verdict.status is ActionStatus.SUCCEEDED
     assert verdict.verification == "confirmed"
@@ -961,7 +970,16 @@ def test_swipe_on_fling_replaced_list_is_not_masked_by_chrome() -> None:
     rows_b = [
         _app_row(t, 360 + i * 121, i)
         for i, t in enumerate(
-            ["翻译", "粉笔四六级", "服务与反馈", "公众号助手", "红果免费短剧", "计算器", "简约思维", "截屏"]
+            [
+                "翻译",
+                "粉笔四六级",
+                "服务与反馈",
+                "公众号助手",
+                "红果免费短剧",
+                "计算器",
+                "简约思维",
+                "截屏",
+            ]
         )
     ]
     before = snap(SETTINGS, _CONTAINER, *rows_a, *_CHROME)

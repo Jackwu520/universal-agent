@@ -36,8 +36,21 @@ SERIES = tuple(f"var(--chart-{i})" for i in range(1, 7))
 
 _FORBIDDEN_TAGS = frozenset(
     {
-        "script", "foreignobject", "iframe", "object", "embed", "style",
-        "link", "meta", "base", "form", "input", "a", "img", "video", "audio",
+        "script",
+        "foreignobject",
+        "iframe",
+        "object",
+        "embed",
+        "style",
+        "link",
+        "meta",
+        "base",
+        "form",
+        "input",
+        "a",
+        "img",
+        "video",
+        "audio",
     }
 )
 _HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")

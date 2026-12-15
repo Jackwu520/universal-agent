@@ -253,8 +253,7 @@ def test_agent_may_use_extension_contracts() -> None:
     }
     prefixes = PARTITION_RULES[("agent", "extensions")]
     assert any(
-        "universal_agent.extensions.capabilities.contracts.types".startswith(p)
-        for p in prefixes
+        "universal_agent.extensions.capabilities.contracts.types".startswith(p) for p in prefixes
     )
 
 
@@ -312,9 +311,7 @@ def test_context_may_not_depend_on_runtime() -> None:
     """会话事实层不许反向依赖循环：否则"历史"就变成"循环的产物"。"""
     source = "import universal_agent.agent.runtime.agent_loop.loop\n"
 
-    assert violations_in_source(source, "agent/context") == [
-        "agent/context -> agent/runtime"
-    ]
+    assert violations_in_source(source, "agent/context") == ["agent/context -> agent/runtime"]
 
 
 def test_no_relative_imports() -> None:
@@ -340,8 +337,7 @@ def test_top_level_is_exactly_the_five_partitions() -> None:
     """
     actual = {p.name for p in SRC.iterdir() if p.is_dir() and not p.name.startswith("__")}
     assert actual == set(PARTITIONS), (
-        f"多出来：{sorted(actual - set(PARTITIONS))}；"
-        f"少了：{sorted(set(PARTITIONS) - actual)}"
+        f"多出来：{sorted(actual - set(PARTITIONS))}；少了：{sorted(set(PARTITIONS) - actual)}"
     )
 
 

@@ -69,7 +69,7 @@ from universal_agent.security.policy.permission import DangerLevel
         ("x=120, y=340", (120.0, 340.0)),
         ("[88, 66]", (88.0, 66.0)),
         ("目标在 500 500 附近", (500.0, 500.0)),
-        ("<answer>{\"x\": 1, \"y\": 2}</answer>", (1.0, 2.0)),
+        ('<answer>{"x": 1, "y": 2}</answer>', (1.0, 2.0)),
     ],
 )
 def test_parse_coordinates_reads_every_shape_the_models_actually_emit(
@@ -219,7 +219,9 @@ async def test_tree_hit_on_a_hint_sentence_is_unverified_not_confirmed(tmp_path:
 def test_label_at_point_reads_only_the_smallest_node_covering_the_point() -> None:
     """真机两次实测：模型指对状态栏电池，却从整屏容器上读出了「天气」和「第 1 屏，共 3 屏」。"""
     nodes = [
-        UiNode(index=0, class_name="ScrollView", text="第 1 屏，共 3 屏", bounds=(0, 0, 1080, 2239)),
+        UiNode(
+            index=0, class_name="ScrollView", text="第 1 屏，共 3 屏", bounds=(0, 0, 1080, 2239)
+        ),
         UiNode(index=1, class_name="ViewGroup", clickable=True, bounds=(0, 5, 1080, 1982)),
         UiNode(index=2, text="天气", bounds=(36, 188, 1044, 484)),
     ]
@@ -415,7 +417,9 @@ class _FakeVision:
         self._replies = list(replies)
         self.calls: list[dict] = []
 
-    async def locate(self, *, image_png: bytes, image_size: tuple[int, int], description: str) -> str:
+    async def locate(
+        self, *, image_png: bytes, image_size: tuple[int, int], description: str
+    ) -> str:
         self.calls.append({"bytes": len(image_png), "size": image_size, "description": description})
         return self._replies.pop(0) if len(self._replies) > 1 else self._replies[0]
 

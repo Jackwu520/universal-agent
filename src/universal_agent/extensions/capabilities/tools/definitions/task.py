@@ -74,7 +74,7 @@ class TaskArgs(BaseModel):
     capabilities: list[str] | None = Field(
         default=None,
         description=(
-            "只把这些工具交给子代理（glob，如 [\"home_*\"]）。不填则继承当前 Agent 的工具集。"
+            '只把这些工具交给子代理（glob，如 ["home_*"]）。不填则继承当前 Agent 的工具集。'
             "子代理不会得到比你更多的工具。"
         ),
     )

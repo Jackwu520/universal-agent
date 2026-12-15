@@ -347,7 +347,6 @@ def test_mcp_spec_accepts_comment_field() -> None:
         McpServerSpec(name="x", command=["a"], comamnd="typo")
 
 
-
 @pytest.mark.slow
 async def test_load_mcp_server_honours_include_and_exclude() -> None:
     """环境依赖重的工具要能被挡掉：注册一个必然失败的工具，模型就会编造成功。"""
@@ -393,5 +392,3 @@ def test_mcp_env_can_extend_the_parent_path(monkeypatch: pytest.MonkeyPatch) -> 
     assert client._env["PATH"] == "/opt/platform-tools:/usr/bin:/bin"
     # 引用不存在的变量换成空串，而不是留下字面量 `${...}` 让子进程去猜。
     assert client._env["EMPTY"] == "-x"
-
-

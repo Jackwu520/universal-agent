@@ -242,7 +242,11 @@ async def test_subagent_gets_only_requested_capabilities(tmp_path: Path) -> None
         )
         child = await runtime.open_session(str(child_id))
 
-        results = {e.message().tool_call_id: e for e in child.events if e.type is SessionEventType.TOOL_RESULT}
+        results = {
+            e.message().tool_call_id: e
+            for e in child.events
+            if e.type is SessionEventType.TOOL_RESULT
+        }
         assert results["h1"].tool_result_code() is None  # home_observe 可用
         assert results["w1"].tool_result_code() == ErrorCode.TOOL_NOT_FOUND  # write_file 不在注册表
         assert not (tmp_path / "x.txt").exists()

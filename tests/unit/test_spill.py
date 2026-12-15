@@ -122,6 +122,7 @@ async def test_spilled_path_is_readable_through_workspace(tmp_path: Path) -> Non
 
 async def test_executor_without_spill_keeps_behaviour(tmp_path: Path) -> None:
     """不装 spill 时行为与之前完全一致——这是所有现有测试的前提。"""
+
     async def dump(ctx: ToolContext, args: DumpArgs) -> ToolOutcome:
         return ToolOutcome(content="x" * 2_000, value={"rows": 1})
 
@@ -147,4 +148,3 @@ def test_read_file_is_not_spillable(tmp_path: Path) -> None:
     # 没有这项声明的工具默认落盘——fail-open 而不是 fail-closed：
     # 漏声明的后果是多一次落盘，而不是上下文被 200 KB 撑爆。
     assert tools["grep"].spillable is True
-

@@ -93,8 +93,11 @@ async def test_request_and_log_agree_on_the_system_prompt(tmp_path: Path) -> Non
     agent.send("hi")
     await agent.run_turn()
 
-    logged = [e.data["message"]["content"][0]["text"] for e in log.events
-              if e.type is SessionEventType.SYSTEM_MESSAGE]
+    logged = [
+        e.data["message"]["content"][0]["text"]
+        for e in log.events
+        if e.type is SessionEventType.SYSTEM_MESSAGE
+    ]
     assert logged == [fake.requests[0].messages[0].text]
 
 
@@ -151,9 +154,7 @@ class _PictureHarness(Harness):
 
     async def _echo(self, ctx: ToolContext, args: EchoArgs) -> ToolOutcome:
         self.calls.append(args.text)
-        return ToolOutcome(
-            content="已截图", images=[ToolImage(path=args.text, caption="当前屏幕")]
-        )
+        return ToolOutcome(content="已截图", images=[ToolImage(path=args.text, caption="当前屏幕")])
 
 
 async def test_tool_picture_reaches_the_next_request_as_a_path(tmp_path: Path) -> None:
@@ -171,9 +172,7 @@ async def test_tool_picture_reaches_the_next_request_as_a_path(tmp_path: Path) -
     result = await agent.run_turn()
 
     assert result is not None and result.reason is TurnEndReason.COMPLETED
-    results = [
-        m for m in fake.requests[1].messages if isinstance(m, ToolResultMessage)
-    ]
+    results = [m for m in fake.requests[1].messages if isinstance(m, ToolResultMessage)]
     assert len(results) == 1
     assert [type(block).__name__ for block in results[0].content] == ["TextBlock", "ImageBlock"]
     image = results[0].images[0]
@@ -202,7 +201,10 @@ async def test_denied_tool_is_not_executed(tmp_path: Path) -> None:
 
 
 async def test_ask_without_approver_denies(tmp_path: Path) -> None:
-    script = [tool_stream([("c1", "write_file", {"path": "a.txt", "content": "x"})]), text_stream("ok")]
+    script = [
+        tool_stream([("c1", "write_file", {"path": "a.txt", "content": "x"})]),
+        text_stream("ok"),
+    ]
     harness = Harness(tmp_path, script, mode=PermissionMode.ASK)
     agent, _, log = await harness.build()
     agent.send("write")
@@ -297,7 +299,9 @@ async def test_step_budget_blocks_turn(tmp_path: Path) -> None:
 
 
 async def test_multi_turn_and_resume(tmp_path: Path) -> None:
-    harness = Harness(tmp_path, [text_stream("第一轮"), text_stream("第二轮")], mode=PermissionMode.ALLOW)
+    harness = Harness(
+        tmp_path, [text_stream("第一轮"), text_stream("第二轮")], mode=PermissionMode.ALLOW
+    )
     agent, _, log = await harness.build()
     agent.send("一")
     await agent.run_turn()

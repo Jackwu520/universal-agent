@@ -39,9 +39,7 @@ def clock() -> FrozenClock:
     return FrozenClock()
 
 
-async def crashed_turn(
-    store: JsonlStore, clock: FrozenClock, *, start_tool: bool
-) -> SessionLog:
+async def crashed_turn(store: JsonlStore, clock: FrozenClock, *, start_tool: bool) -> SessionLog:
     sid: SessionId = new_session_id(clock.now())
     log = await SessionLog.create(store, clock, session_id=sid, title="crash")
     log.user_message("read the file")

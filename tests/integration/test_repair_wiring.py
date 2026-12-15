@@ -139,9 +139,7 @@ async def test_repair_never_retries_the_tool(tmp_path: Path) -> None:
     try:
         sid = await _half_open(start_tool=True, tmp_path=tmp_path)
         before = await runtime.open_session(str(sid))
-        starts_before = sum(
-            1 for e in before.events if e.type is SessionEventType.TOOL_START
-        )
+        starts_before = sum(1 for e in before.events if e.type is SessionEventType.TOOL_START)
 
         log = await runtime.resume_session(str(sid))
 

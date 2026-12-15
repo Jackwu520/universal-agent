@@ -215,4 +215,3 @@ def test_no_web_provider_means_no_web_tool(tmp_path: Path) -> None:
             await runtime.close()
 
     asyncio.run(run())
-

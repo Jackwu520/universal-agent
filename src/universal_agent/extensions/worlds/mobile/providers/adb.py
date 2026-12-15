@@ -79,9 +79,7 @@ _USER_ACTIVITY_DIM = 0x2
 _FOCUS_RE = re.compile(
     r"mCurrentFocus=Window\{[^}]*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
 )
-_FOCUSED_APP_RE = re.compile(
-    r"mFocusedApp=.*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)"
-)
+_FOCUSED_APP_RE = re.compile(r"mFocusedApp=.*?\s(?P<pkg>[A-Za-z0-9_.]+)/(?P<act>[A-Za-z0-9_.$]+)")
 # 第二信息源：`dumpsys activity activities` 里"当前 resumed 的 Activity"。
 # 它与 `dumpsys window` 是**另一套子系统、另一组字段**，所以才有互补价值；
 # 在同一份 `dumpsys window` 输出上再写一个正则不算第二个信息源。
@@ -125,9 +123,7 @@ _LAUNCH_WAIT_S = 5.0
 _LAUNCH_POLL_S = 0.3
 # `am start` 找不到 activity 时**退出码仍是 0**，错误只打在 stdout。
 # 这条正则就是为了不让"退出码 0"被当成"起来了"。
-_LAUNCH_ERROR_RE = re.compile(
-    r"Error type \d|does not exist|Permission Denial|SecurityException"
-)
+_LAUNCH_ERROR_RE = re.compile(r"Error type \d|does not exist|Permission Denial|SecurityException")
 # `am start` 成功时 stdout 里的目标组件（`Starting: Intent { ... cmp=com.xx/.Act }`）。
 # 某些 ROM 不打印 cmp，此时 deep link 的判定退化为"前台有没有变"。
 _OPEN_CMP_RE = re.compile(r"cmp=([A-Za-z0-9_.]+)/([A-Za-z0-9_.$]+)")
@@ -247,15 +243,13 @@ class AdbMobileStore:
                 return cached
 
         state = await self._probe()
-        model, version, sdk_raw, size_raw, density_raw, (current, rotation) = (
-            await asyncio.gather(
-                self._text(["shell", "getprop", "ro.product.model"]),
-                self._text(["shell", "getprop", "ro.build.version.release"]),
-                self._text(["shell", "getprop", "ro.build.version.sdk"]),
-                self._text(["shell", "wm", "size"]),
-                self._text(["shell", "wm", "density"]),
-                self._display_geometry(),
-            )
+        model, version, sdk_raw, size_raw, density_raw, (current, rotation) = await asyncio.gather(
+            self._text(["shell", "getprop", "ro.product.model"]),
+            self._text(["shell", "getprop", "ro.build.version.release"]),
+            self._text(["shell", "getprop", "ro.build.version.sdk"]),
+            self._text(["shell", "wm", "size"]),
+            self._text(["shell", "wm", "density"]),
+            self._display_geometry(),
         )
 
         # 退出码 0 但型号为空，说明连上的东西不像是正常设备（或 ROM 异常）。
@@ -294,9 +288,7 @@ class AdbMobileStore:
         `list_devices` 回答"这台机器上还连着谁"。多设备时后者是必要的上下文——
         否则模型无法解释"为什么刚才的操作没出现在我看的屏幕上"。
         """
-        raw = await self._run(
-            ["devices", "-l"], limit_s=self._timeout, _skip_resolve=True
-        )
+        raw = await self._run(["devices", "-l"], limit_s=self._timeout, _skip_resolve=True)
         rows = _parse_devices(raw)
         # auto 还没解析时不触发解析：列设备本来就该只读，不该因为顺带看一眼
         # 就选定了设备（选择时机应留给真正要操作的那一刻）。
@@ -307,9 +299,7 @@ class AdbMobileStore:
                 ConnectedDevice(
                     serial=serial,
                     state=state,
-                    connection=(
-                        ConnectionKind.TCP if ":" in serial else ConnectionKind.USB
-                    ),
+                    connection=(ConnectionKind.TCP if ":" in serial else ConnectionKind.USB),
                     selected=serial == current,
                 )
             )
@@ -569,9 +559,7 @@ class AdbMobileStore:
             raise MobileError(ActionStatus.FAILED, problem)
 
         await self._probe()
-        component = (
-            f"{package}/{activity}" if activity else await self._resolve_launcher(package)
-        )
+        component = f"{package}/{activity}" if activity else await self._resolve_launcher(package)
         if component is not None:
             raw = await self._run(
                 [
@@ -777,10 +765,10 @@ class AdbMobileStore:
     async def _resolve_auto(self) -> None:
         """把 `serial="auto"` 解析成实际设备。**只解析一次**，之后固定。
 
-    放在这里而不是 `__init__`：设备发现必须走真实的 adb 进程，是异步的；
-    而且不能拖慢启动（runtime 装配时不探设备是有意的）。
-    并发安全：多个工具同时首次调用时，只有一个解析，其余等待后直接用结果。
-    """
+        放在这里而不是 `__init__`：设备发现必须走真实的 adb 进程，是异步的；
+        而且不能拖慢启动（runtime 装配时不探设备是有意的）。
+        并发安全：多个工具同时首次调用时，只有一个解析，其余等待后直接用结果。
+        """
         if not self._auto:
             return
         async with self._auto_lock:
@@ -788,18 +776,16 @@ class AdbMobileStore:
                 return
             # `devices` 子命令会忽略 -s，所以这里即便拼着 `-s auto` 也能列出全部设备。
             # 必须走 _skip_resolve，否则会递归回自己。
-            raw = await self._run(
-                ["devices", "-l"], limit_s=self._timeout, _skip_resolve=True
-            )
+            raw = await self._run(["devices", "-l"], limit_s=self._timeout, _skip_resolve=True)
             rows = _parse_devices(raw)
             ready = sorted(
-                serial for serial, state in rows.items()
-                if state == DeviceState.DEVICE.value
+                serial for serial, state in rows.items() if state == DeviceState.DEVICE.value
             )
             if not ready:
-                known = "、".join(
-                    f"{serial}({state})" for serial, state in sorted(rows.items())
-                ) or "无"
+                known = (
+                    "、".join(f"{serial}({state})" for serial, state in sorted(rows.items()))
+                    or "无"
+                )
                 raise MobileError(
                     ActionStatus.UNREACHABLE,
                     f"auto 模式没有找到可用的 Android 设备（当前 adb devices：{known}）。"
@@ -863,9 +849,7 @@ class AdbMobileStore:
                 DeviceState.OFFLINE.value: "设备处于 offline：常见于线松了、刚重启完、或无线调试断线",
                 "authorizing": "密钥交换还没完成（刚插上或刚点允许），稍等再试",
             }.get(row, "设备当前不可用")
-            raise MobileError(
-                ActionStatus.UNREACHABLE, f"设备 {self.serial} 状态为 {row}：{hint}"
-            )
+            raise MobileError(ActionStatus.UNREACHABLE, f"设备 {self.serial} 状态为 {row}：{hint}")
         return DeviceState.DEVICE
 
     async def _device_rows(self) -> dict[str, str]:
@@ -929,9 +913,7 @@ class AdbMobileStore:
 
     async def _foreground_from_window(self) -> ForegroundApp | None:
         try:
-            raw = await self._run(
-                ["shell", "dumpsys", "window"], limit_s=self._dump_timeout
-            )
+            raw = await self._run(["shell", "dumpsys", "window"], limit_s=self._dump_timeout)
         except MobileError:
             # 这一源读不到不代表设备不可用（observe() 之前已经 probe 过）。
             # 静默退到第二源，比让整次观察失败有用。
@@ -1069,11 +1051,11 @@ def _classify(args: list[str], stderr: str) -> MobileError:
         return MobileError(ActionStatus.UNREACHABLE, f"设备 offline（{command}）：{_tail(stderr)}")
     if "closed" in low or "connection reset" in low:
         # `error: closed` 是 adb 的典型"连接断了"，不是命令写错。
-        return MobileError(ActionStatus.UNREACHABLE, f"与设备的连接已断开（{command}）：{_tail(stderr)}")
-    if "no devices" in low or "device not found" in low or "not found" in low:
         return MobileError(
-            ActionStatus.UNREACHABLE, f"设备不在线（{command}）：{_tail(stderr)}"
+            ActionStatus.UNREACHABLE, f"与设备的连接已断开（{command}）：{_tail(stderr)}"
         )
+    if "no devices" in low or "device not found" in low or "not found" in low:
+        return MobileError(ActionStatus.UNREACHABLE, f"设备不在线（{command}）：{_tail(stderr)}")
     if "more than one device" in low:
         return MobileError(
             ActionStatus.FAILED,

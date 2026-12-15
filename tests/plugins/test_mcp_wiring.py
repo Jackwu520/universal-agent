@@ -102,7 +102,9 @@ async def test_server_tool_images_land_in_our_attachment_dir(tmp_path: Path) -> 
     settings = _settings(tmp_path)
     runtime = await Runtime.create(settings, llm=_registry())
     try:
-        executor = ToolExecutor(runtime.tools.subset(["t_picture"]), Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            runtime.tools.subset(["t_picture"]), Policy(mode=PermissionMode.ALLOW)
+        )
         ctx = ToolContext(session_id="s", turn=1, step=1)
         result = await executor.run(ToolCallBlock(id="c1", name="t_picture", arguments={}), ctx)
 

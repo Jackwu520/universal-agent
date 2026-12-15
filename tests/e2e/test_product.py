@@ -82,7 +82,9 @@ async def test_denied_approval_blocks_write(tmp_path: Path) -> None:
 
 async def test_memory_tool_then_recall(tmp_path: Path) -> None:
     script = [
-        tool_stream([("c1", "memory_write", {"text": "部署用 uvicorn 起在 8000 端口", "tags": "deploy"})]),
+        tool_stream(
+            [("c1", "memory_write", {"text": "部署用 uvicorn 起在 8000 端口", "tags": "deploy"})]
+        ),
         text_stream("记住了"),
         text_stream("查到了"),
     ]
@@ -119,11 +121,18 @@ async def test_connector_tool_against_mock_transport(tmp_path: Path) -> None:
             )
         ],
     )
-    connector = HttpConnector(spec, client=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="https://api.example.test"))
+    connector = HttpConnector(
+        spec,
+        client=httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="https://api.example.test"
+        ),
+    )
     try:
         tool = connector.tools()[0]
         assert tool.name == "gh_get_user"
-        outcome = await tool.handler(ToolContext(session_id="s", turn=1, step=1), tool.args_model(user_id="42"))
+        outcome = await tool.handler(
+            ToolContext(session_id="s", turn=1, step=1), tool.args_model(user_id="42")
+        )
         assert outcome.is_error is False
         assert '"name": "ada"' in outcome.content
     finally:
@@ -136,7 +145,9 @@ def test_api_smoke(tmp_path: Path) -> None:
     from universal_agent.interfaces.api.app import create_app
 
     async def build() -> Runtime:
-        runtime, _ = await runtime_for(tmp_path, [text_stream("hi")], permission=PermissionMode.ALLOW)
+        runtime, _ = await runtime_for(
+            tmp_path, [text_stream("hi")], permission=PermissionMode.ALLOW
+        )
         return runtime
 
     import asyncio

@@ -180,9 +180,7 @@ def test_non_stream_endpoint_also_runs_commands(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
-        body = client.post(
-            f"/sessions/{session_id}/messages", json={"text": "/goal clear"}
-        ).json()
+        body = client.post(f"/sessions/{session_id}/messages", json={"text": "/goal clear"}).json()
 
     assert body["command"] == "/goal clear"
     assert body["goal"] is None

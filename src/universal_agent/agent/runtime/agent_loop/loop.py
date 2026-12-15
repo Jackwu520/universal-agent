@@ -355,9 +355,7 @@ class Agent:
     def steer(self, text: str) -> InboxItem:
         return self._inbox.push(text, kind=InboxKind.NEXT_STEP)
 
-    def inject(
-        self, text: str, *, source: str = "user", task_id: str | None = None
-    ) -> InboxItem:
+    def inject(self, text: str, *, source: str = "user", task_id: str | None = None) -> InboxItem:
         """入 next-step 队列，但**不唤醒**——调用方不因为它启动一个 turn。
 
         和 `steer` 的区别只在唤醒：`steer` 的语义是"我这句话很重要，你现在就看"，

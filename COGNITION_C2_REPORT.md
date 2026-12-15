@@ -91,7 +91,7 @@ Memory 检索/阈值、Experience 出处核验、Context Window 与 TokenMeter�
 修复前 `_line()` 对成功与失败产出**同一个前缀**：
 
 ```python
-return f"[工具结果] {body}"     # is_error 只用于选裁剪比例，模型看不到成败
+return f"[工具结果] {body}"  # is_error 只用于选裁剪比例，模型看不到成败
 ```
 
 也就是说 `is_error` 只决定"头尾怎么分"，**从未进入摘要输入**。而 `SUMMARY_PROMPT` 明确要求模型写"验证结果如何"，模型却只能从正文文面猜成败。
@@ -231,9 +231,9 @@ R1-R5 逐项验收（本轮新增，针对 `is_error` 传递缺陷）：失败�
 ```python
 ENV = {
     "UA_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
-    "UA_LLM_API_KEY": "ollama",            # 本地服务，无真实密钥
+    "UA_LLM_API_KEY": "ollama",  # 本地服务，无真实密钥
     "UA_LLM_MODEL": "qwen3.5:4b",
-    "UA_LLM_REASONING_EFFORT": "none",     # 关键：不关思考会把 max_tokens 全烧在思维链上
+    "UA_LLM_REASONING_EFFORT": "none",  # 关键：不关思考会把 max_tokens 全烧在思维链上
     "UA_LLM_TIMEOUT": "300",
     "UA_LLM_MAX_TOKENS": "2048",
 }

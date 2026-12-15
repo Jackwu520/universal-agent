@@ -117,7 +117,9 @@ class ConsoleApprover:
         print(f"  工具：{request.tool}（{request.danger}）")
         print(f"  原因：{request.reason}")
         print(f"  参数：{json.dumps(request.arguments, ensure_ascii=False)[:500]}")
-        answer = (await asyncio.to_thread(input, "  允许执行？[y/N/a=本次全部允许] ")).strip().lower()
+        answer = (
+            (await asyncio.to_thread(input, "  允许执行？[y/N/a=本次全部允许] ")).strip().lower()
+        )
         if answer in {"a", "all"}:
             self.always = True
             return ApprovalOutcome(approved=True, note="approved for the rest of the session")
@@ -181,6 +183,7 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
     bus = _new_bus()
     renderer = ConsoleRenderer()
     renderer.attach(bus)
+
     # 主动提醒发在 Runtime 级常驻总线上（会话总线在用户不发消息时不存在）。
     # 到点后即使没有新输入，这里也会把提醒打到终端——这就是"不用再发消息也收到通知"。
     async def _on_notice(payload: Any) -> None:
@@ -243,7 +246,9 @@ def _new_bus() -> TypedEventBus:
 @app.command()
 def chat(
     session: Annotated[str | None, typer.Option("--session", "-s", help="恢复指定会话")] = None,
-    permission: Annotated[str | None, typer.Option("--permission", "-p", help="ask|allow|readonly|deny")] = None,
+    permission: Annotated[
+        str | None, typer.Option("--permission", "-p", help="ask|allow|readonly|deny")
+    ] = None,
 ) -> None:
     """进入交互式对话。"""
     settings = _settings(permission)
@@ -314,7 +319,9 @@ async def _show(settings: Settings, session_id: str) -> None:
 @app.command()
 def export(
     session: Annotated[str, typer.Argument(help="会话 ID")],
-    output: Annotated[str | None, typer.Option("--output", "-o", help="输出文件；默认打印到 stdout")] = None,
+    output: Annotated[
+        str | None, typer.Option("--output", "-o", help="输出文件；默认打印到 stdout")
+    ] = None,
     fmt: Annotated[str, typer.Option("--format", "-f", help="markdown|json")] = "markdown",
 ) -> None:
     """导出会话（markdown 便于阅读，json 便于归档）。"""

@@ -74,9 +74,7 @@ async def _sent_payload(env: dict[str, str]) -> dict:
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        return httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=_SSE_DONE
-        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_SSE_DONE)
 
     registry = LlmRegistry.from_env(env, transport=httpx.MockTransport(handler))
     spec = registry.prepare()

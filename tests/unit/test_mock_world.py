@@ -89,7 +89,7 @@ async def test_two_lights_in_one_room_are_independent() -> None:
 
 
 async def test_action_returns_observed_state() -> None:
-    """"成功"不能只是后端的自述：必须带回动作后的实际状态。"""
+    """ "成功"不能只是后端的自述：必须带回动作后的实际状态。"""
     registry, _ = harness()
     outcome = await run(
         registry, "home_light_set_brightness", {"target": "light.bedroom_main", "level": 25}

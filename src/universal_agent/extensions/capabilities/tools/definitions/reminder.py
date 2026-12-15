@@ -87,11 +87,7 @@ def _fmt(reminder: Reminder) -> str:
     due_local = reminder.due_at.astimezone()
     when = due_local.strftime("%Y-%m-%d %H:%M")
     label = "周期" if reminder.kind is ReminderKind.RECURRING else "一次性"
-    extra = (
-        f"，每 {int(reminder.interval.total_seconds() // 60)} 分钟"
-        if reminder.interval
-        else ""
-    )
+    extra = f"，每 {int(reminder.interval.total_seconds() // 60)} 分钟" if reminder.interval else ""
     flag = "（已完成）" if reminder.done else ""
     return f"[{reminder.id}] {when} {label}{extra}：{reminder.text}{flag}"
 
@@ -116,9 +112,7 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
         interval: timedelta | None = None
         if kind is ReminderKind.RECURRING:
             if not args.interval_minutes or args.interval_minutes <= 0:
-                return ToolOutcome(
-                    content="周期提醒必须提供正整数 interval_minutes", is_error=True
-                )
+                return ToolOutcome(content="周期提醒必须提供正整数 interval_minutes", is_error=True)
             interval = timedelta(minutes=args.interval_minutes)
         store = scheduler.store
         try:
@@ -150,9 +144,7 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
                 content=f"没有找到提醒 {args.reminder_id}（可能已取消或已完成）",
                 is_error=True,
             )
-        return ToolOutcome(
-            content=f"已取消提醒 {args.reminder_id}", value={"cancelled": True}
-        )
+        return ToolOutcome(content=f"已取消提醒 {args.reminder_id}", value={"cancelled": True})
 
     async def reminder_update(ctx: ToolContext, args: ReminderUpdateArgs) -> ToolOutcome:
         _scheduler(ctx)
@@ -167,9 +159,7 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
         if not changes:
             return ToolOutcome(content="没有提供要修改的字段", is_error=True)
         try:
-            updated = await asyncio.to_thread(
-                scheduler.store.update, args.reminder_id, **changes
-            )
+            updated = await asyncio.to_thread(scheduler.store.update, args.reminder_id, **changes)
         except KeyError:
             return ToolOutcome(content=f"没有找到提醒 {args.reminder_id}", is_error=True)
         return ToolOutcome(

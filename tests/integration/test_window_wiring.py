@@ -63,7 +63,9 @@ def _no_retry() -> RetryPolicy:
     return RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0)
 
 
-async def _runtime(tmp_path: Path, script: list[object], settings: Settings) -> tuple[Runtime, FakeLlm]:
+async def _runtime(
+    tmp_path: Path, script: list[object], settings: Settings
+) -> tuple[Runtime, FakeLlm]:
     fake = FakeLlm(script)  # type: ignore[arg-type]
     registry = LlmRegistry()
     registry.register(fake, name="fake", make_default=SELECTION)

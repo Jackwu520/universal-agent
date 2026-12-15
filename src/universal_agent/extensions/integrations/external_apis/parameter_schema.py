@@ -186,7 +186,9 @@ class ParametersSchema:
                 raise InvalidArgumentsError(
                     "arguments cannot be validated: a schema reference cannot be resolved"
                 ) from exc
-            raise InvalidArgumentsError("arguments cannot be validated: schema evaluation failed") from exc
+            raise InvalidArgumentsError(
+                "arguments cannot be validated: schema evaluation failed"
+            ) from exc
 
 
 def compile_parameters_schema(parameters: Mapping[str, Any], *, tool: str) -> ParametersSchema:
