@@ -10,9 +10,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from test_agent_loop import Harness
-
 from fakes.fake_llm import text_stream, tool_stream
+from fakes.loop_harness import Harness
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.evidence import (
     evidence_for_task,

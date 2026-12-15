@@ -7,9 +7,9 @@ from pathlib import Path
 import httpx
 import pytest
 
-from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from fakes.fake_llm import text_stream, tool_stream
+from fakes.product_kit import ScriptedApprover, runtime_for, settings_for
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.extensions.integrations.external_apis.connector import (
@@ -18,45 +18,7 @@ from universal_agent.extensions.integrations.external_apis.connector import (
     HttpToolSpec,
 )
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
-    PermissionMode,
-)
-
-SELECTION = ModelSelection(provider="fake", model="m")
-
-
-class ScriptedApprover:
-    def __init__(self, approved: bool) -> None:
-        self.approved = approved
-        self.requests: list[ApprovalRequest] = []
-
-    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        self.requests.append(request)
-        return ApprovalOutcome(approved=self.approved, note="scripted")
-
-
-def settings_for(tmp_path: Path, *, permission: PermissionMode = PermissionMode.ASK) -> Settings:
-    data = tmp_path / ".ua"
-    return Settings(
-        workspace=tmp_path,
-        data_dir=data,
-        skills_dir=data / "skills",
-        memory_file=data / "memory.jsonl",
-        permission=permission,
-    )
-
-
-async def runtime_for(tmp_path: Path, script: list[object], *, permission: PermissionMode = PermissionMode.ASK) -> tuple[Runtime, FakeLlm]:
-    fake = FakeLlm(script)
-    registry = LlmRegistry()
-    registry.register(fake, name="fake", make_default=SELECTION)
-    runtime = await Runtime.create(
-        settings_for(tmp_path, permission=permission), llm=registry
-    )
-    return runtime, fake
+from universal_agent.security.policy.permission import PermissionMode
 
 
 async def test_end_to_end_turn_with_approval(tmp_path: Path) -> None:
