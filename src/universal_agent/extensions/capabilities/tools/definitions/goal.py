@@ -56,8 +56,8 @@ class UpdateGoalArgs(BaseModel):
         le=1_000,
         description=(
             "续跑轮数上限，默认 256。create / edit 用。"
-            "目标为 active 时，运行中的服务会按这个上限自动续跑（一轮一个 turn）；"
-            "轮次用尽仍未完成会被标记为 blocked。"
+            "仅当本服务运行时，后台任务驱动才会按这个上限为 active 目标自动续跑"
+            "（一轮一个 turn）；轮次用尽仍未完成会被标记为 blocked。"
         ),
     )
     reason: str | None = Field(
@@ -70,6 +70,19 @@ class UpdateGoalArgs(BaseModel):
     )
 
 
+def _render_verification(goal: Goal) -> str:
+    verification = goal.verification
+    if verification is None:
+        return "核验：尚未核验（complete 只是完成声明，不代表已通过核验）"
+    label = {
+        "declared": "declared（模型声明完成，尚未经独立核验）",
+        "verified": "verified（已通过独立核验）",
+        "unverified": "unverified（核验未通过或无法确定性核验）",
+    }.get(verification.state.value, verification.state.value)
+    reason = f"；原因：{verification.reason}" if verification.reason else ""
+    return f"核验：{label}{reason}"
+
+
 def _render(goal: Goal | None) -> str:
     if goal is None:
         return "当前没有目标。"
@@ -77,10 +90,12 @@ def _render(goal: Goal | None) -> str:
         f"目标：{goal.objective}",
         f"状态：{goal.phase}（修订 {goal.revision}）",
         f"goal_id：{goal.id}",
-        # 数字是真实的轮次计数：服务运行时后台驱动会为 active 目标自动续跑。
+        # 数字是真实的轮次计数：仅服务运行时，后台任务驱动会为 active 目标自动续跑。
         # 但不要写成"我已经在后台继续"——是否继续由运行时决定，不是模型的一句话。
         f"续跑：已开始 {goal.rounds_started}/{goal.max_rounds} 轮"
-        "（active 目标在服务运行时会被后台驱动继续推进；达到上限或阻塞即停）",
+        "（仅服务运行时，后台任务驱动会继续推进 active 目标；达到上限或阻塞即停）",
+        # 完成声明 ≠ 已验证：必须把核验结论如实告诉模型，避免它把 declared 当 verified。
+        _render_verification(goal),
     ]
     if goal.blocker:
         lines.append(f"阻塞原因：{goal.blocker}")

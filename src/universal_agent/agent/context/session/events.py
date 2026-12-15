@@ -315,6 +315,8 @@ class CompactionData(StrictModel):
     before_chars: int
     after_chars: int
     model: str | None = None
+    # 摘要请求实际走的 provider（与 model 一起构成请求级模型归因）。
+    provider: str | None = None
     usage: dict[str, JsonValue] | None = None
 
 

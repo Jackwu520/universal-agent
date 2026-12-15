@@ -10,15 +10,20 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
+    UncertainCallTracker,
     call_signature,
+    plan_repair,
     repair,
     uncertain_tool_calls,
 )
@@ -189,3 +194,73 @@ async def test_unknown_after_success_is_marked_again(tmp_path: Path) -> None:
         code=TOOL_OUTCOME_UNKNOWN,
     )
     assert uncertain_tool_calls(log.events) == {sig: "write_file"}
+
+
+async def test_corrupt_tool_call_is_uncertain_but_not_fatal(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P3-01：损坏的 TOOL_CALL 不能抛 SessionError 把整轮打回 ERROR。
+
+    旧 `_parse` 遇损坏载荷直接抛错；现在保守识别为“结果未知”并告警，
+    修复计划也不再因此中断。
+    """
+    log = await _new_log(tmp_path)
+    args = {"path": "a.txt", "content": "x"}
+    log.append(
+        SessionEventType.TOOL_CALL,
+        {"tool_call_id": "bad1", "name": "write_file", "arguments": args},
+    )
+    with caplog.at_level(logging.WARNING, logger="universal_agent.agent.context.session.repair"):
+        uncertain = uncertain_tool_calls(log.events)
+    assert uncertain == {call_signature("write_file", args): "write_file"}
+    assert any("corrupt TOOL_CALL" in record.message for record in caplog.records)
+    assert plan_repair(log.events) == []
+
+
+async def test_corrupt_tool_result_is_conservatively_unknown(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P3-01：结果载荷损坏无法证明“没执行”，不得解除守卫，应保守标记未知。"""
+    log = await _new_log(tmp_path)
+    args = {"path": "a.txt", "content": "x"}
+    log.tool_call("c1", "write_file", args, turn=1, step=1)
+    log.tool_start("c1", turn=1, step=1)
+    log.append(
+        SessionEventType.TOOL_RESULT,
+        {"message": {"tool_call_id": "c1", "role": "tool", "content": "broken"}},
+    )
+    sig = call_signature("write_file", args)
+    with caplog.at_level(logging.WARNING, logger="universal_agent.agent.context.session.repair"):
+        uncertain = uncertain_tool_calls(log.events)
+    assert uncertain == {sig: "write_file"}
+    assert any("corrupt TOOL_RESULT" in record.message for record in caplog.records)
+    actions = plan_repair(log.events)
+    assert any(action.data.get("code") == TOOL_OUTCOME_UNKNOWN for action in actions)
+
+
+async def test_incremental_tracker_matches_full_scan_and_resets_on_truncate(
+    tmp_path: Path,
+) -> None:
+    """P3-01：增量追踪只消费新事件，结论与全量扫描一致；事件截断时从头重算。"""
+    log = await _new_log(tmp_path)
+    tracker = UncertainCallTracker()
+    sig = call_signature("write_file", {"path": "a.txt"})
+
+    log.tool_call("c1", "write_file", {"path": "a.txt"}, turn=1, step=1)
+    log.tool_start("c1", turn=1, step=1)
+    assert tracker.update(log.events) == {}
+    await repair(log)
+    assert tracker.update(log.events) == uncertain_tool_calls(log.events) == {sig: "write_file"}
+
+    _result(log, "c1", code="OK", execution=ToolExecution.EXECUTED)
+    assert tracker.update(log.events) == uncertain_tool_calls(log.events) == {}
+
+    log.tool_call("c2", "shell", {"command": "rm -rf x"}, turn=2, step=1)
+    log.tool_start("c2", turn=2, step=1)
+    await repair(log)
+    shell_sig = call_signature("shell", {"command": "rm -rf x"})
+    assert tracker.update(log.events) == uncertain_tool_calls(log.events)
+    assert shell_sig in tracker.update(log.events)
+
+    # 事件列表变短（重载/截断）时必须清空已见计数并从头重算。
+    assert tracker.update(log.events[:1]) == uncertain_tool_calls(log.events[:1]) == {}

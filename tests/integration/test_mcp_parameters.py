@@ -804,3 +804,11 @@ async def test_real_include_exclude_still_work_with_validation(tmp_path: Path) -
         assert [d.name for d in definitions] == ["t_reflect"]
     finally:
         await client.close()
+
+
+def test_public_mcp_tool_args_alias_keeps_loose_compat_contract() -> None:
+    """P3-07：公开兼容类名 `McpToolArgs` 保留且仍是 extra=\"allow\" 透传语义。"""
+    from universal_agent.extensions.integrations.mcp.client import McpToolArgs
+
+    args = McpToolArgs.model_validate({"anything": 1, "nested": {"x": True}})
+    assert args.model_dump() == {"anything": 1, "nested": {"x": True}}

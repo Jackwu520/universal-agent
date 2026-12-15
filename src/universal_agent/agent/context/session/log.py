@@ -212,6 +212,7 @@ class SessionLog:
         *,
         usage: Usage | None = None,
         model: str | None = None,
+        provider: str | None = None,
     ) -> SessionEvent:
         data: dict[str, JsonValue] = {"message": message_payload(message)}
         # usage 跟着消息一起落盘：成本归因必须能按 step 回溯，不能只留一个总数。
@@ -219,6 +220,9 @@ class SessionLog:
             data["usage"] = usage.model_dump(mode="json")
         if model is not None:
             data["model"] = model
+        # 请求级实际模型信息：model 可能同名但路由到不同网关，provider 一起记才可回溯。
+        if provider is not None:
+            data["provider"] = provider
         return self.append(SessionEventType.ASSISTANT_MESSAGE, data)
 
     def tool_result(
@@ -359,6 +363,7 @@ class SessionLog:
         end_seq: int,
         before_chars: int,
         model: str | None = None,
+        provider: str | None = None,
         usage: Usage | None = None,
     ) -> SessionEvent:
         """写入压缩记录：一条摘要消息 + 它遮蔽的区间。
@@ -375,6 +380,7 @@ class SessionLog:
             before_chars=before_chars,
             after_chars=len(body),
             model=model,
+            provider=provider,
             usage=usage.model_dump(mode="json") if usage is not None else None,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(

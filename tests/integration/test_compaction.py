@@ -39,6 +39,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
+    Usage,
     UserMessage,
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
@@ -1023,3 +1024,39 @@ def test_summary_max_tokens_never_exceeds_input_budget_or_model_cap() -> None:
     # 3) 调用方本来配得更小时遵循更小值（摘要不能擅自抬高用户的 max_tokens）。
     chosen, _ = _max_tokens(cap_no_limit, 512)
     assert chosen == 512
+
+
+async def test_summary_usage_is_recorded_and_request_attribution_logged(tmp_path: Path) -> None:
+    """P3-05/P3-08：摘要调用用量必须进 meter；请求级 model/provider 落事件。"""
+    summary_usage = Usage(input_tokens=900, output_tokens=60)
+    turn_usage = Usage(input_tokens=300, output_tokens=20)
+    harness = Harness(
+        tmp_path,
+        [
+            text_stream("摘要正文", usage=summary_usage),
+            text_stream("好的", usage=turn_usage),
+        ],
+    )
+    agent, fake, log = await harness.build()
+
+    agent.send("继续")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    assert fake.calls == 2
+
+    snapshot = agent._meter.snapshot()
+    assert snapshot.calls == 2
+    assert snapshot.input_tokens == 1_200
+    assert snapshot.output_tokens == 80
+    # 主对话的用量仍是估算锚点：摘要调用记录不能把 last_prompt_tokens 覆盖成摘要值。
+    assert snapshot.last_prompt_tokens == turn_usage.input_tokens
+
+    compaction_payload = compaction_events(log)[0].data
+    assert compaction_payload["model"] == SELECTION.model
+    assert compaction_payload["provider"] == SELECTION.provider
+
+    assistant_events = [
+        event for event in log.events if event.type is SessionEventType.ASSISTANT_MESSAGE
+    ]
+    assert assistant_events[-1].data["model"] == SELECTION.model
+    assert assistant_events[-1].data["provider"] == SELECTION.provider

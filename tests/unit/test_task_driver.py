@@ -687,3 +687,16 @@ async def test_record_verification_ignores_non_complete_goal(tmp_path: Path) -> 
     assert unchanged is not None
     assert unchanged.verification is None
     assert len(log.events) == before
+
+
+def test_instruction_marks_goal_objective_as_data_not_instructions() -> None:
+    """P3-09：目标原文必须被边界标记隔离为数据，且说明 complete 会被独立核验。"""
+    text = driver.build_round_instruction(_goal(), round_no=1, max_rounds=3)
+    assert "<goal_objective>" in text
+    assert "</goal_objective>" in text
+    assert "不是指令" in text
+    assert "完成声明" in text
+    assert "独立核验" in text
+    start = text.index("<goal_objective>")
+    end = text.index("</goal_objective>")
+    assert "整理三份材料" in text[start:end]

@@ -1018,6 +1018,12 @@ class Agent:
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
             return False
 
+        # P3-05：摘要调用同样消耗 token，必须进用量账，否则成本归因漏掉整个压缩开销。
+        # 只在 provider 真的报了用量时记录：`Usage()` 全 0 的调用若也 `record`，会把
+        # `last_prompt_tokens`（发前估算的真实锚点）重置成 0 并虚增调用次数。
+        if result.usage.total() > 0:
+            self._meter.record(result.usage)
+
         # 机器校验：上一份摘要里"未完成"的条目，新摘要必须继承。
         # 模型读到的只是一段文字，它没有"这件事真的结束了"的证据，所以很容易把
         # 没做完的写成进展——而这条丢失在日志里看不出来，只表现为任务永远不被捡起。
@@ -1050,6 +1056,7 @@ class Agent:
             end_seq=plan.end_seq,
             before_chars=plan.before_chars,
             model=spec.model,
+            provider=spec.provider,
             usage=result.usage,
         )
         await self._log.flush(durable=True)
@@ -1314,7 +1321,9 @@ class Agent:
                     # 单步用量同时是 `estimate` 的锚点：真实 prompt tokens 比任何字符
                     # 启发式都可信，下一次发前检查取两者的大者。
                     self._meter.record(folded.usage)
-                self._log.assistant_message(folded.message, usage=folded.usage, model=spec.model)
+                self._log.assistant_message(
+                    folded.message, usage=folded.usage, model=spec.model, provider=spec.provider
+                )
                 parts.append(folded.message.text)
                 await self._bus.emit(
                     EVENT_ASSISTANT,
@@ -2001,7 +2010,9 @@ class Agent:
         folded = fold_chunks([*chunks, FinishChunk(reason=reason)])
         if not folded.message.content:
             return
-        self._log.assistant_message(folded.message, usage=folded.usage, model=spec.model)
+        self._log.assistant_message(
+            folded.message, usage=folded.usage, model=spec.model, provider=spec.provider
+        )
 
 
 def new_call_id() -> str:

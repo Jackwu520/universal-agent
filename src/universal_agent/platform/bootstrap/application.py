@@ -51,9 +51,9 @@ from universal_agent.agent.context.memory.providers.store import (
 )
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.repair import (
+    UncertainCallTracker,
     call_signature,
     repair,
-    uncertain_tool_calls,
 )
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
 from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
@@ -156,11 +156,15 @@ def _replay_guard_for(
     """结果未知（TOOL_OUTCOME_UNKNOWN）的旧调用：同签名重试必须经用户明确批准。
 
     只读当前 `log.events` 推导（不另存账本），因此进程被杀重启后结论不变；
-    同一签名之后拿到明确结果（成功 / 确定性失败）即自动解除。
+    同一签名之后拿到明确结果（已执行的成功/业务失败）即自动解除。
+
+    增量消费新增事件（`UncertainCallTracker`）：旧实现每次非只读工具调用都全量
+    扫描整份日志（O(N) × 调用次数），长会话会明显拖慢每步工具调用（P3-01）。
     """
+    tracker = UncertainCallTracker()
 
     def check(name: str, arguments: dict[str, JsonValue]) -> str | None:
-        uncertain = uncertain_tool_calls(log.events)
+        uncertain = tracker.update(log.events)
         if not uncertain:
             return None
         if call_signature(name, arguments) not in uncertain:

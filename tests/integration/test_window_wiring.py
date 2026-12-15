@@ -576,3 +576,37 @@ async def test_reload_llm_failure_keeps_old_llm_and_settings(tmp_path: Path) -> 
     # 只重算模型预算相关字段，工作区与权限等不被波及。
     assert runtime.settings.workspace == old_settings.workspace
     assert runtime.settings.permission == old_settings.permission
+
+
+async def test_assistant_events_record_request_model_and_provider_across_rebind(
+    tmp_path: Path,
+) -> None:
+    """P3-08：每条 assistant 事件记录实际请求的 model/provider；切模型后记录新值。"""
+    settings = _settings(tmp_path)
+    runtime, _first_fake = await _runtime(
+        tmp_path, [text_stream("第一答", usage=Usage(input_tokens=100, output_tokens=5))], settings
+    )
+    log = await _session(runtime, history=0)
+    agent = runtime.agent(log)
+    agent.send("一")
+    await agent.run_turn()
+
+    second_fake = FakeLlm([text_stream("第二答", usage=Usage(input_tokens=120, output_tokens=6))])
+    second_llm = LlmRegistry()
+    second_llm.register(
+        second_fake,
+        name="other",
+        make_default=ModelSelection(provider="other", model="other-model"),
+    )
+    agent.rebind(llm=second_llm)
+    agent.send("二")
+    await agent.run_turn()
+
+    assistant_events = [
+        event for event in log.events if event.type is SessionEventType.ASSISTANT_MESSAGE
+    ]
+    assert len(assistant_events) == 2
+    assert assistant_events[0].data["model"] == SELECTION.model
+    assert assistant_events[0].data["provider"] == SELECTION.provider
+    assert assistant_events[1].data["model"] == "other-model"
+    assert assistant_events[1].data["provider"] == "other"

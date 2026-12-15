@@ -58,7 +58,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from pydantic import ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
@@ -497,6 +497,17 @@ class McpStdioClient:
         if self._proc is None or self._closed:
             raise McpError(f"MCP server {self.name} is not running")
         return self._proc
+
+
+class McpToolArgs(BaseModel):
+    """MCP 工具入参的公开兼容别名（`extra="allow"` 透传模型）。
+
+    实际注册的 MCP 工具早已改由 `_checked_model_for` 按 server 的 `inputSchema`
+    动态编译受校验的 args_model（见 `test_mcp_parameters.py`）；这个类不再参与
+    执行路径，只为仍从本模块导入它的外部调用方与文档保留原有公开名与宽松语义。
+    """
+
+    model_config = ConfigDict(extra="allow")
 
 
 def _checked_model_for(info: McpToolInfo, *, client_name: str, model_name: str) -> type[Any]:
