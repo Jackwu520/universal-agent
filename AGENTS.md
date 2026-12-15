@@ -73,12 +73,12 @@ python -m pytest tests/architecture -q       # 分层 / 仓库布局守门（单
 > 依赖：上述命令要求已安装 `.[dev,api,mqtt,image]`。`image`（Pillow）**不是可选**：
 > 3 个 MCP 图片落盘测试会真压缩图片，缺它就直接失败（无 importorskip 兜底）。
 >
-> **基线欠账（如实暴露，不得降级掩盖）**：在 F0 基线 `288a5b5` 上，
-> `ruff format --check .` 有 91 个文件未格式化（43 src + 48 tests）、
-> `mypy` 有 11 个报错（9 个 experience/memory 源码类型错误 + 2 个 desktop 可选依赖
-> uvicorn/webview 未装的 import-not-found）——
-> 这些门**当前是红的**，由后续经审批的专项清零（格式化全仓 / 修 experience/memory 类型）。
-> F1 只负责让检查入口真实可执行、口径与 CI 一致，不修改边界外的业务源码来凑绿。
+> **历史基线欠账**：F0 基线 `288a5b5` 上 `ruff format --check .` 曾有 91 个文件未格式化、
+> `mypy` 曾有 11 个报错（9 个 experience/memory 源码类型错误 + 2 个 desktop 可选依赖
+> 未装的 import-not-found）；统一基线 `bafe011` 上分别为 105 个文件与 12 个报错。
+> **UA-1 已清零**：全仓 `ruff format` 已单独提交，experience/memory 的类型错误以正当
+> 类型标注修复（未加 `type: ignore`、未放宽 mypy 配置）。四道门当前均应全绿；
+> 若再出现红色，如实暴露、不得降级掩盖。
 
 ### 统计口径（六态分列，不得含糊）
 

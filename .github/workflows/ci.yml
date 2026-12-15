@@ -39,17 +39,14 @@ jobs:
       - name: Ruff lint
         run: python -m ruff check .
 
-      # ruff format 检查。注意：F0 基线有 91 个文件未格式化（43 src + 48 tests），
-      # 其中 src 侧多为 Tool/Skill/MCP/Security 等业务源码，属 UA-04 F1 实施边界禁止修改。
-      # 按"不降级、不掩盖"原则保留此门，如实暴露基线欠账；由后续经审批的全仓格式化专项清零。
+      # ruff format 检查。F0 基线曾有 91 个文件未格式化；UA-1 已全仓格式化并单独提交，
+      # 本门现在应全绿。
       - name: Ruff format check
         run: python -m ruff format --check .
 
       # Mypy strict（配置在 pyproject.toml [tool.mypy]，strict=true）
-      # 基线既有 11 errors，如实暴露、不降级、不加全局 ignore：
-      #   - experience/memory 源码类型错误 9 个（由 Cognition 专项协调修复）；
-      #   - desktop 2 个 import-not-found（可选依赖 uvicorn / webview 在本机未装，
-      #     属依赖缺失而非项目类型错误；CI 装了 api 后 uvicorn 可用，webview 仍缺）。
+      # F0 基线曾有 11 errors；UA-1 以正当类型标注清零（未加全局 ignore）。
+      # 注意：webview 属可选依赖，CI 未安装时 desktop 相关模块可能报 import-not-found。
       - name: Mypy strict
         run: python -m mypy
 

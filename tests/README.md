@@ -1,15 +1,18 @@
 # 测试
 
-67 个测试文件，按**验证强度**分 5 桶。分桶不是为了好看，是为了回答"我刚改了 X，
+98 个测试文件，按**验证强度**分 5 桶。分桶不是为了好看，是为了回答"我刚改了 X，
 该跑哪一桶"。
 
 | 桶 | 个数 | 跑它要多久 | 什么时候跑 |
 |---|---|---|---|
-| `unit/` | 35 | 秒级 | 改一个模块之后 |
-| `integration/` | 13 | 十几秒 | 改多模块协作（循环 / 会话 / 工具链）之后 |
+| `unit/` | 47 | 秒级 | 改一个模块之后 |
+| `integration/` | 31 | 十几秒 | 改多模块协作（循环 / 会话 / 工具链）之后 |
 | `plugins/` | 5 | 十几秒 | 改装配：世界开关、MCP、技能安装之后 |
-| `e2e/` | 11 | 分钟级 | 改入口 / 配置 / 需要真进程的地方之后 |
-| `architecture/` | 3 | 亚秒 | 改目录结构、文档、架构图之后 |
+| `e2e/` | 13 | 分钟级 | 改入口 / 配置 / 需要真进程的地方之后 |
+| `architecture/` | 2 | 亚秒 | 改目录结构、文档、架构图之后 |
+
+各桶必须能**单独**运行与收集，桶之间不许互相 import 测试模块；共享装配放 `tests/fakes/`
+（见下）。
 
 ```bash
 pytest tests/unit            # 最快的反馈
@@ -43,7 +46,7 @@ pytest -m live               # 真的调外部服务，手动跑
 ```
 tests/
 ├── conftest.py      把 tests/ 挂上 sys.path，让各桶都能 import 下面的共享件
-├── fakes/           FakeLlm 等假实现（假模型、假设备）
+├── fakes/           FakeLlm 等假实现（假模型、假设备）+ loop_harness.py / product_kit.py 共享装配
 ├── fixtures/        mcp_echo_server.py：故意不用官方 SDK 写的假 MCP server
 ├── unit/ integration/ plugins/ e2e/ architecture/
 ```
