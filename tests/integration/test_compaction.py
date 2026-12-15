@@ -956,3 +956,70 @@ def test_summary_request_is_clamped_to_input_budget() -> None:
         return fake.requests[0].max_tokens
 
     assert asyncio.run(run()) == min(3_072, decision.input_budget)
+
+
+def test_summary_max_tokens_never_exceeds_input_budget_or_model_cap() -> None:
+    """P2-04：摘要请求的 max_tokens 只能收窄，不能突破输入预算或模型输出上限。
+
+    旧实现 `max(base, summary_tokens)` 在 `UA_LLM_MAX_TOKENS` 配得很大时会把
+    输出预留顶出窗口；这里用小窗口 + 大 `max_tokens` 覆盖两种封顶来源：
+    1) 调用方配置的 `max_tokens` 大于 `summary_tokens` 时被压到 `summary_tokens`；
+    2) 模型声明 `capability.max_output_tokens` 时再取更小值。
+    """
+    import asyncio
+
+    from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
+    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+
+    nodes: list[tuple[int, UserMessage]] = [
+        (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)
+    ]
+    nodes.extend([(60, _user("继续")), (61, _user("最后的任务"))])
+
+    def _max_tokens(
+        capability: ModelCapability,
+        configured_max_tokens: int,
+    ) -> tuple[int, object]:
+        decision = effective_input_budget(capability, requested_output=3_072)
+        assert decision.enabled is True and decision.input_budget > 0
+        budgeted = Compactor(
+            threshold_chars=10,
+            keep_chars=1,
+            input_token_budget=decision.input_budget,
+        )
+        plan = budgeted.plan(nodes, force=True)  # type: ignore[arg-type]
+        assert plan is not None
+        selection = ModelSelection(
+            provider="fake",
+            model="test-model",
+            params={"max_tokens": configured_max_tokens},
+            capability=capability,
+        )
+        fake = FakeLlm([text_stream("摘要正文")])
+
+        async def run() -> tuple[int, object]:
+            llm = LlmRegistry()
+            llm.register(fake, name="fake", make_default=selection)
+            result = await budgeted.summarize(plan, llm=llm, spec=llm.prepare(selection))
+            return fake.requests[0].max_tokens, result
+
+        return asyncio.run(run())
+
+    # 1) 大 max_tokens 不能抬高到 summary_tokens 以上（cap 不设输出上限）。
+    cap_no_limit = ModelCapability(context_window=8_000, max_output_tokens=None, source="explicit")
+    chosen, result = _max_tokens(cap_no_limit, 6_000)
+    assert chosen == 3_072
+    assert chosen < 6_000
+    assert result.summary == "摘要正文"  # type: ignore[attr-defined]
+
+    # 2) 模型声明的输出上限更小时，摘要请求继续收窄到 cap.max_output_tokens。
+    cap_small_output = ModelCapability(
+        context_window=8_000, max_output_tokens=1_024, source="explicit"
+    )
+    chosen, _ = _max_tokens(cap_small_output, 6_000)
+    assert chosen == 1_024
+    assert chosen <= cap_small_output.max_output_tokens  # type: ignore[operator]
+
+    # 3) 调用方本来配得更小时遵循更小值（摘要不能擅自抬高用户的 max_tokens）。
+    chosen, _ = _max_tokens(cap_no_limit, 512)
+    assert chosen == 512

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from universal_agent.agent.context.builder.builder import estimate_chars, is_tool_call_message
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.meter import CHARS_PER_TOKEN
+from universal_agent.agent.intelligence.contracts.meter import tokens_to_chars
 from universal_agent.agent.intelligence.contracts.types import (
     FinishReason,
     Message,
@@ -458,11 +458,13 @@ class Compactor:
         lines = [_line(message) for unit in units for seq, message in unit if seq != skip_seq]
         if not lines:
             return ""
-        # 摘要请求的输入同样受 token 预算约束：把 token 预算按全仓唯一系数折回字符，
-        # 与静态上限取小。没有 `input_token_budget` 时就是原来的 `transcript_chars`。
+        # 摘要请求的输入同样受 token 预算约束：用与 token 估算同源的 CJK 感知换算
+        # 折回**保守**字符上限（按全中文 1 字/token），与静态上限取小。别再乘
+        # `CHARS_PER_TOKEN=2.5`：全中文场景会把输入放宽约 2.5 倍（P2-05）。
+        # 没有 `input_token_budget` 时就是原来的 `transcript_chars`。
         limit = self._transcript_chars
         if self._input_token_budget is not None:
-            limit = min(limit, max(0, int(self._input_token_budget * CHARS_PER_TOKEN)))
+            limit = min(limit, tokens_to_chars(self._input_token_budget))
         total = sum(len(line) + 1 for line in lines)
         if total <= limit:
             return "\n".join(lines)
@@ -498,13 +500,20 @@ class Compactor:
         limit = min(self._summary_chars, max(240, plan.before_chars // 4))
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
         prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
-        # 摘要不能沿用主对话的 `max_tokens`：那个值通常按"一次回答"配（比如 1024），
-        # 而摘要要覆盖整段历史，还要算上模型自己的思考 token。被 `max_tokens` 截断的摘要
-        # 会在句子中间断掉——它看起来像正常摘要，但把信息丢在了最不该丢的地方。
+        # 摘要输出上限只能收窄、不能放宽：旧实现 `max(base, summary_tokens)` 会在
+        # 调用方把 `UA_LLM_MAX_TOKENS` 配得很大时把输出预留顶出窗口（P2-04）。
+        # 现在取三者最小：
+        #   1) 调用方配置的 `max_tokens`（若有）——不能被摘要请求擅自抬高；
+        #   2) `summary_tokens`——已由 `__init__` 按 `input_token_budget` 夹过；
+        #   3) 模型声明的输出上限 `capability.max_output_tokens`（若有）。
         params = dict(spec.params)
         configured = params.get("max_tokens")
         base = configured if isinstance(configured, int) and configured > 0 else 0
-        params["max_tokens"] = max(base, self._summary_tokens)
+        summary_limit = self._summary_tokens
+        cap = spec.capability
+        if cap is not None and cap.max_output_tokens:
+            summary_limit = min(summary_limit, cap.max_output_tokens)
+        params["max_tokens"] = max(1, min(base, summary_limit) if base > 0 else summary_limit)
         summary_spec = spec.model_copy(update={"params": params})
 
         request = llm.build_request(

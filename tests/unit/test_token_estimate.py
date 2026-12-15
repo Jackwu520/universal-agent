@@ -164,3 +164,37 @@ def test_shared_constants_stay_aligned_across_layers() -> None:
     assert IMAGE_CHARS == BUILDER_IMAGE_CHARS
     assert _SUMMARY_MARK == SUMMARY_MARK
     assert CHARS_PER_TOKEN == 2.5
+
+
+def test_cjk_aware_conversion_is_shared_and_bounded() -> None:
+    """P2-05：字符↔token 换算只有一套口径，中文场景的估算偏差有界。
+
+    - `chars_to_tokens`：汉字 1 字/token、其余 `CHARS_PER_TOKEN` 字符/token；
+    - `tokens_to_chars`：默认按全中文最坏情况 1 字/token 保守折算，只有显式给出
+      更低 CJK 占比时才放宽到 2.5 字符/token；
+    - 任意全中文/中英混合文本，只要长度不超过 `tokens_to_chars(budget)`，实际
+      估算就不会超出该 token 预算（偏差只有每条消息 4 token 的固定开销）。
+    """
+    from universal_agent.agent.intelligence.contracts.meter import (
+        chars_to_tokens,
+        tokens_to_chars,
+    )
+
+    chinese = "上下文预算" * 1_000  # 5000 个汉字
+    ascii_text = "abcde" * 1_000  # 5000 个 ASCII 字符
+    assert chars_to_tokens(chinese) == 5_000
+    assert chars_to_tokens(ascii_text) == 2_000
+    assert chars_to_tokens("") == 0
+
+    assert tokens_to_chars(1_000) == 1_000
+    assert tokens_to_chars(1_000, cjk_share=0.0) == 2_500
+    assert tokens_to_chars(1_000, cjk_share=1.0) == 1_000
+    assert tokens_to_chars(0) == 0
+
+    budget_tokens = 2_000
+    chars_budget = tokens_to_chars(budget_tokens)
+    assert chars_budget == budget_tokens  # 全中文最坏情况下 1 token 只给 1 字符
+    meter = TokenMeter()
+    assert meter.estimate([_user("汉" * chars_budget)]) <= budget_tokens + 4
+    mixed = _user("汉" * (chars_budget // 2) + "a" * (chars_budget - chars_budget // 2))
+    assert meter.estimate([mixed]) <= budget_tokens + 4

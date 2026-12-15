@@ -19,8 +19,8 @@ from pathlib import Path
 from pydantic import Field
 
 from universal_agent.agent.intelligence.contracts.meter import (
-    CHARS_PER_TOKEN,
     effective_input_budget,
+    tokens_to_chars,
 )
 from universal_agent.agent.intelligence.contracts.types import StrictModel
 from universal_agent.agent.intelligence.routing.registry import ModelCapability
@@ -575,11 +575,19 @@ def _clamp_budget(
     旧实现 `min(budget, window)` 拿字符数与 token 数直接比大小，隐含"1 字符 = 1 token"：
     对代码/英文偏紧（1 token 通常装 3~4 字符），声明 32k 窗口时 160k 字符的预算被压到
     32k 字符（≈13k token），只用了四成容量。现在先把窗口换成**输入 token 预算**
-    （扣掉输出预留与安全余量，口径完全复用 `effective_input_budget`），再按全仓唯一
-    换算系数 `CHARS_PER_TOKEN` 折回字符，最后与用户配置取小。
+    （扣掉输出预留与安全余量，口径完全复用 `effective_input_budget`），再用与 token
+    估算同源的 CJK 感知换算折回**保守**字符上限（`tokens_to_chars`，默认按全中文
+    1 字/token），最后与用户配置取小——夹取方向只往下、不往上抬用户预算。
+
+    为什么不再乘 `CHARS_PER_TOKEN=2.5`：`TokenMeter` 对汉字按 1 字/token 计，
+    配置按 2.5 折算会让全中文场景的字符门限在 token 意义上偏松约 2.5 倍（P2-05），
+    字符裁剪与 token 闸门/压缩阈值打架。按最坏情况（全中文）折算则任何混合文本
+    都不会超 token 预算。
 
     未声明窗口（`window <= 0`）时与旧实现逐字一致：直接返回用户配置。
-    预留吃满窗口时返回 0（不静默给一个正数），由上层明确报错。
+    预留 + 余量吃满窗口（`decision.enabled=False` 或输入预算非正）时**抛
+    `ConfigError`**：旧实现静默返回 0，导致 `max_prompt_chars=0` 裁光历史且 token
+    闸门 `enabled=False`，用户看不出配置已经不可用（P3-03）。
     """
     if window <= 0:
         return budget
@@ -593,8 +601,13 @@ def _clamp_budget(
     ratio = safety_margin_tokens / window if safety_margin_tokens > 0 else _DEFAULT_SAFETY_RATIO
     decision = effective_input_budget(cap, requested_output=requested, safety_ratio=ratio)
     if not decision.enabled or decision.input_budget <= 0:
-        return 0
-    return min(budget, int(decision.input_budget * CHARS_PER_TOKEN))
+        raise ConfigError(
+            f"UA_LLM_CONTEXT_WINDOW={window} is too small: output reserve "
+            f"{decision.output_reserve} + safety margin {decision.safety_margin} leaves no "
+            f"room for input ({decision.reason}); lower UA_LLM_MAX_OUTPUT_TOKENS/"
+            f"UA_LLM_MAX_TOKENS or raise UA_LLM_CONTEXT_WINDOW"
+        )
+    return min(budget, tokens_to_chars(decision.input_budget))
 
 
 def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings:
@@ -613,7 +626,10 @@ def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings
     )
     budget = _size(
         env.get("UA_MAX_PROMPT_CHARS"),
-        fallback=160_000,
+        # 缺这个键时保持现有预算，不回落 160_000：旧实现会在只改模型的 PATCH 里
+        # 把用户已调过的预算静默重置成默认值（P3-03）。生产 `_llm_env()` 含文件值，
+        # 这条主要防 API 局部更新或程序化构造的 Settings 被重置。
+        fallback=settings.max_prompt_chars,
         name="UA_MAX_PROMPT_CHARS",
     )
     max_output_tokens = _size(

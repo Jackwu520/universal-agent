@@ -51,7 +51,7 @@ SELECTION = ModelSelection(provider="fake", model="m")
 # 小窗口：0.9 × 4000 = 3600 token 一定被越过，而字符口径（默认 max_chars=160_000，
 # 阈值 96_000 字符）在这个体量的历史下绝不会触发——"压了没有"只能来自发前检查。
 _WINDOW = 4_000
-# 40 组问答约 7.2k 字符 + 工具 schema。按 `_CHARS_PER_TOKEN=2.5` 折算加上每条消息的
+# 40 组问答约 7.2k 个汉字 + 工具 schema。按统一口径汉字 1 字/token 折算加上每条消息的
 # 固定开销，估算已远超 3600。
 _HISTORY = 40
 
@@ -506,6 +506,44 @@ async def test_rebind_keeps_session_identity_and_swaps_derived_objects(tmp_path:
     assert new_fake.calls == 1
     seqs = [event.seq for event in log.events]
     assert seqs == sorted(set(seqs))
+
+
+async def test_compactor_budget_follows_spec_capability_not_only_config(tmp_path: Path) -> None:
+    """P3-04：压缩器摘要预算与 `_summary_budget_decision(spec)` 同源。
+
+    场景：`AgentConfig.context_window_tokens=0`（未配置窗口），但模型注册的
+    `ModelSelection.capability` 声明了 `context_window=4_000`。发前闸门按
+    `spec.capability` 启用；旧实现 `_compactor` 仍按 config=0 构造（无
+    `input_token_budget`，摘要输入上限 `transcript_chars=40_000` 字符），与闸门
+    口径分叉。现在 `_maybe_compact` 按 `_effective_capability(spec)` 现造压缩器，
+    摘要请求的 transcript 与 max_tokens 都被 4k 窗口夹住。
+    """
+    settings = _settings(tmp_path)  # context_window=0
+    selection = ModelSelection(
+        provider="fake",
+        model="capped-model",
+        capability=ModelCapability(context_window=_WINDOW, source="explicit"),
+    )
+    fake = FakeLlm([text_stream("摘要正文"), text_stream("好的")])  # type: ignore[arg-type]
+    registry = LlmRegistry()
+    registry.register(fake, name="fake", make_default=selection)
+    runtime = await Runtime.create(settings, llm=registry)
+    log = await _session(runtime)
+    agent = runtime.agent(log)
+    assert agent._config.context_window_tokens == 0
+
+    agent.send("继续")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+
+    summaries = _summary_requests(fake)
+    assert len(summaries) == 1
+    summary_request = summaries[0]
+    # 摘要预算 = 4000 − 3072 − max(256, 200) = 672 token（与 config 无关）。
+    assert summary_request.max_tokens == 672
+    # transcript 按全中文保守折算被夹到 ≤ 672 字符：整段 prompt 远小于未夹取的 40k 字符。
+    assert len(summary_request.messages[0].text) < 2_000
+    assert len(_compaction_events(log)) == 1
 
 
 async def test_reload_llm_failure_keeps_old_llm_and_settings(tmp_path: Path) -> None:

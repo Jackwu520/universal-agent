@@ -27,10 +27,11 @@ from universal_agent.agent.intelligence.contracts.types import (
 )
 from universal_agent.agent.intelligence.routing.registry import BudgetDecision, ModelCapability
 
-# 1 个 token 平均能装多少字符。**故意取小**（宁可多压不可溢出）：
+# 1 个 token 平均能装多少**非汉字**字符（英文/代码）。**故意取小**（宁可多压不可溢出）：
 # 中文与代码类内容实测 1 token 约 1~3 字符，取 2.5 会让估算偏大，代价只是早压一次，
 # 而低估的代价是请求被网关打回 400、整个 turn 白跑。以后按 provider 校准只改这一个数。
-# **全仓唯一换算系数**：`platform/configuration/config.py` 的字符预算夹取直接 import 它。
+# 换算统一走下面两个公开函数（`chars_to_tokens` / `tokens_to_chars`）：`config.py` 的
+# 字符预算夹取与 `compact.py` 的摘要输入夹取都 import 它们，不再各自乘这个系数。
 CHARS_PER_TOKEN: float = 2.5
 
 # 汉字的 token 密度比英文/代码高得多：实测中文 1 token 约 1~1.5 个汉字。
@@ -249,7 +250,7 @@ class TokenMeter:
                 task_index = index
                 break
         for index, message in enumerate(messages):
-            tokens = _text_tokens(_message_text(message)) + _MESSAGE_OVERHEAD_TOKENS
+            tokens = chars_to_tokens(_message_text(message)) + _MESSAGE_OVERHEAD_TOKENS
             if _is_summary(message):
                 parts["summary"] += tokens
             elif message.role in ("system", "developer"):
@@ -260,7 +261,7 @@ class TokenMeter:
                 parts["history"] += tokens
             parts["images"] += _image_tokens(message)
         for tool in tools:
-            parts["tools"] += _text_tokens(_tool_text(tool))
+            parts["tools"] += chars_to_tokens(_tool_text(tool))
         return parts
 
     def snapshot(self) -> MeterSnapshot:
@@ -271,12 +272,34 @@ def _cjk_count(text: str) -> int:
     return sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
 
 
-def _text_tokens(text: str) -> int:
+def chars_to_tokens(text: str) -> int:
+    """按全仓统一口径把一段文本折算成 token。
+
+    口径与 `TokenMeter._heuristic` 完全一致：汉字（CJK 1 字/token）与其余字符
+    （`CHARS_PER_TOKEN` 字符/token）分桶后向上取整。`TokenMeter`、配置预算换算
+    （`platform/configuration/config.py`）与摘要输入夹取（`compact.py`）共用这一
+    个口径，避免"字符预算按 2.5 折、token 估算按 1.0 折"的双账（P2-05）。
+    """
     if not text:
         return 0
     cjk = _cjk_count(text)
     other = len(text) - cjk
     return math.ceil(cjk / _CJK_CHARS_PER_TOKEN + other / CHARS_PER_TOKEN)
+
+
+def tokens_to_chars(tokens: int, *, cjk_share: float = 1.0) -> int:
+    """把 token 预算折成字符上限（向下取整、偏保守）。
+
+    `cjk_share` 是文本里汉字占比的**保守假设**，默认 1.0（全中文）：汉字 1 token
+    只装 1 字，是容量最紧的写法。按默认值折算出的字符预算，在任何中英混合文本上
+    实际 token 数都不会超过预算；旧实现按 `CHARS_PER_TOKEN=2.5` 线性折算，全中文
+    场景把字符门限放宽约 2.5 倍（P2-05）。
+    """
+    if tokens <= 0:
+        return 0
+    share = min(max(cjk_share, 0.0), 1.0)
+    chars_per_token = share * _CJK_CHARS_PER_TOKEN + (1.0 - share) * CHARS_PER_TOKEN
+    return int(tokens * chars_per_token)
 
 
 def _message_text(message: Message) -> str:

@@ -229,27 +229,37 @@ def _safety_ratio(config: AgentConfig, window: int | None) -> float:
     return _DEFAULT_SAFETY_RATIO
 
 
-def _compactor_for(config: AgentConfig) -> Compactor | None:
+def _compactor_for(
+    config: AgentConfig,
+    *,
+    capability: ModelCapability | None = None,
+) -> Compactor | None:
     """按配置造压缩器。`__init__` 与 `rebind` 共用，避免两处阈值算法各自漂移。
 
     C1-B（M17/§6.4）：声明了窗口时，摘要请求自身也要装进窗口——把
     `effective_input_budget(窗口, 输出=摘要默认上限).input_budget` 交给 `Compactor`，
     夹住 `transcript_chars` 与 `summary_tokens`。未声明窗口时传 None，行为逐字不变。
+
+    `capability` 给了就用它作为本次调用的生效能力（由 `_effective_capability(spec)`
+    合并 `CallSpec.capability` 与 `AgentConfig` 兜底），与 `_summary_budget_decision`
+    严格同源（P3-04）；不给时退回纯 `AgentConfig` 口径（`__init__`/`rebind` 的初始对象）。
     """
     if not config.compaction:
         return None
-    input_budget: int | None = None
-    if config.context_window_tokens > 0:
-        cap = ModelCapability(
-            context_window=config.context_window_tokens,
+    if capability is None:
+        capability = ModelCapability(
+            context_window=config.context_window_tokens or None,
             max_output_tokens=config.max_output_tokens or None,
             source="explicit",
             note="from AgentConfig",
         )
+    input_budget: int | None = None
+    window = capability.context_window
+    if window is not None and window > 0:
         decision = effective_input_budget(
-            cap,
+            capability,
             requested_output=_SUMMARY_OUTPUT_TOKENS,
-            safety_ratio=_safety_ratio(config, config.context_window_tokens),
+            safety_ratio=_safety_ratio(config, window),
         )
         # 预留吃满窗口时给 0：Compactor 会把摘要输入/输出夹到最小，
         # `_maybe_compact` 在调用前也会按独立 WARNING 跳过（不落冷却）。
@@ -731,17 +741,29 @@ class Agent:
         """合并 `CallSpec` 声明与 `AgentConfig` 兜底，得到这次调用实际生效的能力。
 
         `spec.capability` 是 `LlmRegistry.prepare()` 冻结的能力（来自 `UA_LLM_*` 显式
-        声明或注册时给的 capability）；但 `AgentConfig.context_window_tokens` 是既有
-        装配通道（`Settings.context_window` → `AgentConfig`），两种来源都有时以
-        `spec.capability` 为准，缺窗口时回落到配置——两条入口配置同一个窗口时取值一致。
+        声明或注册时给的 capability）；但 `AgentConfig.context_window_tokens` /
+        `max_output_tokens` 是既有装配通道（`Settings` → `AgentConfig`），两种来源
+        都有时以 `spec.capability` 为准，缺字段时回落到配置——两条入口配置同一个
+        窗口/输出上限时取值一致，`_input_budget_decision`、`_summary_budget_decision`
+        与压缩器预算（`_compactor_for_spec`）共用这一份结果（P3-04）。
         """
         base = spec.capability if spec.capability is not None else ModelCapability()
-        if base.context_window is not None:
-            return base
-        window = self._config.context_window_tokens
-        if window <= 0:
-            return base
-        return base.model_copy(update={"context_window": window})
+        updates: dict[str, int] = {}
+        if base.context_window is None and self._config.context_window_tokens > 0:
+            updates["context_window"] = self._config.context_window_tokens
+        if base.max_output_tokens is None and self._config.max_output_tokens > 0:
+            updates["max_output_tokens"] = int(self._config.max_output_tokens)
+        return base.model_copy(update=updates) if updates else base
+
+    def _compactor_for_spec(self, spec: CallSpec) -> Compactor | None:
+        """本次调用实际生效的压缩器：摘要输入/输出预算与 `_summary_budget_decision` 同源。
+
+        `rebind(llm=...)` 只换 registry 不传 config 时，旧 `self._compactor` 仍按旧
+        `AgentConfig.context_window_tokens` 计算，而发前闸门已按新 `spec.capability`
+        判断——单换模型/自定义注册 capability 时两者会分叉（P3-04）。这里在每次压缩前
+        按本次生效能力现造，只在 `compaction` 关闭时返回 None。
+        """
+        return _compactor_for(self._config, capability=self._effective_capability(spec))
 
     def _requested_output(self, spec: CallSpec) -> int:
         """本次对话请求的输出预留：配置覆盖（D9）> `max_tokens` 参数 > 2048。"""
@@ -933,12 +955,13 @@ class Agent:
         失败一律放弃：摘要没生成出来却遮蔽了原文，等于把历史删了还假装压过。
         此时日志里少一条 compaction 事件，下一轮会再试——比让整个 turn 失败合理。
         """
-        if self._compactor is None:
+        compactor = self._compactor_for_spec(spec)
+        if compactor is None:
             return False
         if not force and turn < self._compact_resume_turn:
             return False
         nodes = fold_surface_nodes(self._log.events)
-        plan = self._compactor.plan(
+        plan = compactor.plan(
             nodes,
             force=force,
             carried_seq=self._visible_summary_seq(),
@@ -964,7 +987,7 @@ class Agent:
             )
             return False
         try:
-            result = await self._compactor.summarize(
+            result = await compactor.summarize(
                 plan,
                 llm=self._llm,
                 spec=spec,
@@ -1252,7 +1275,7 @@ class Agent:
                     if (
                         exc.code == ErrorCode.CONTEXT_OVERFLOW
                         and not overflow_retried
-                        and self._compactor is not None
+                        and self._config.compaction
                     ):
                         overflow_retried = True
                         _LOGGER.warning(

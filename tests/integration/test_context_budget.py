@@ -90,13 +90,15 @@ def test_output_reserve_and_safety_margin_settings(tmp_path: Path) -> None:
 
 
 def test_budget_clamped_by_declared_window(tmp_path: Path) -> None:
-    """C1-C/M18 行为变更：按 token 换算夹取，声明窗口用户的可用上下文变大。
+    """C1-C/M18 行为变更 + P2-05：按 token 换算夹取，且按中文 1 字/token 保守折回。
 
-    旧实现 `min(600k, 200k) = 200_000`（1 字符 = 1 token）；新实现先扣输出预留
-    2048 与余量 max(256, 5%×200k)=10_000，可用 187_952 token × 2.5 = 469_880。
+    旧实现 `min(600k, 200k) = 200_000`（1 字符 = 1 token）；现在先扣输出预留
+    2048 与余量 max(256, 5%×200k)=10_000，可用 187_952 token；折回字符时按
+    全中文最坏情况（`tokens_to_chars` = 1 字/token）得 187_952（若乘 2.5 会得到
+    469_880，全中文场景实际 token 数会超出 200k 窗口约 2.5 倍）。
     """
     settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="200k")
-    assert settings.max_prompt_chars == 469_880
+    assert settings.max_prompt_chars == 187_952
     assert settings.context_window == 200_000
 
 
@@ -113,22 +115,23 @@ def test_window_does_not_raise_a_small_budget(tmp_path: Path) -> None:
 
 
 def test_clamp_uses_token_conversion_and_reserves(tmp_path: Path) -> None:
-    """T21：window=32768 → (32768 − 2048 − 1638) × 2.5 = 72_705 字符。
+    """T21：window=32768 → (32768 − 2048 − 1638) = 29_082 token，按全中文 1 字/token
+    折回 → 29_082 字符（P2-05）。
 
-    旧实现只给 32_768 字符（≈13k token），六成窗口被白白浪费；新实现按全仓唯一
-    换算系数 `CHARS_PER_TOKEN` 折回字符，并且夹取只往下、不往上抬用户预算。
+    旧实现只给 32_768 字符（≈13k token），六成窗口被白白浪费；新实现按
+    `tokens_to_chars`（保守按全中文）折回字符，并且夹取只往下、不往上抬用户预算。
     """
     settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="32768")
-    assert settings.max_prompt_chars == 72_705
+    assert settings.max_prompt_chars == 29_082
     # 用户预算本身低于可用换算值时维持原样。
     small = _settings(tmp_path, UA_MAX_PROMPT_CHARS="10k", UA_LLM_CONTEXT_WINDOW="32768")
     assert small.max_prompt_chars == 10_000
 
 
 def test_clamp_at_small_window_boundary(tmp_path: Path) -> None:
-    """T22：window=4000 边界 → 输出 2048 + 余量 256，可用 1696 token × 2.5 = 4240 字符。"""
+    """T22：window=4000 → 输出 2048 + 余量 256，可用 1696 token → 1696 字符（全中文）。"""
     settings = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="4000")
-    assert settings.max_prompt_chars == 4_240
+    assert settings.max_prompt_chars == 1_696
 
     configured = _settings(
         tmp_path,
@@ -137,7 +140,8 @@ def test_clamp_at_small_window_boundary(tmp_path: Path) -> None:
         UA_LLM_MAX_OUTPUT_TOKENS="1000",
         UA_LLM_SAFETY_MARGIN_TOKENS="500",
     )
-    assert configured.max_prompt_chars == int((4000 - 1000 - 500) * 2.5)
+    # 可用 = 4000 − 1000 − 500 = 2500 token；全中文保守折算仍是 1 字/token。
+    assert configured.max_prompt_chars == 2_500
 
 
 def test_clamp_keeps_zero_window_unchanged(tmp_path: Path) -> None:
@@ -152,19 +156,46 @@ def test_clamp_keeps_zero_window_unchanged(tmp_path: Path) -> None:
     assert settings.max_prompt_chars == 600_000
 
 
-def test_clamp_returns_zero_when_reserve_consumes_window(tmp_path: Path) -> None:
-    """T24：输出预留吃满窗口 → 预算 0（由上层明确报错，不静默给个正数）。"""
-    # 默认输出预留 2048 + 余量 256 已经超过 2k 窗口本身。
-    default_reserve = _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="2k")
-    assert default_reserve.max_prompt_chars == 0
+def test_clamp_raises_when_reserve_consumes_window(tmp_path: Path) -> None:
+    """T24/P3-03：输出预留吃满窗口 → 配置加载直接抛 ConfigError，不再静默返回 0。
 
-    explicit = _settings(
-        tmp_path,
-        UA_MAX_PROMPT_CHARS="600k",
-        UA_LLM_CONTEXT_WINDOW="2k",
-        UA_LLM_MAX_OUTPUT_TOKENS="1900",
-    )
-    assert explicit.max_prompt_chars == 0
+    静默 0 的后果：`max_prompt_chars=0` 裁光历史，token 闸门又因无可用预算
+    `enabled=False`，用户完全看不出配置已经不可用。
+    """
+    # 默认输出预留 2048 + 余量 256 已经超过 2k 窗口本身。
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        _settings(tmp_path, UA_MAX_PROMPT_CHARS="600k", UA_LLM_CONTEXT_WINDOW="2k")
+
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        _settings(
+            tmp_path,
+            UA_MAX_PROMPT_CHARS="600k",
+            UA_LLM_CONTEXT_WINDOW="2k",
+            UA_LLM_MAX_OUTPUT_TOKENS="1900",
+        )
+
+    # 热更新路径同一口径：refresh_model_budget 也不能把窗口夹成不可用的 0。
+    from universal_agent.platform.configuration.config import refresh_model_budget
+
+    base = _settings(tmp_path)
+    with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
+        refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "2k"})
+
+
+def test_refresh_budget_keeps_existing_budget_when_env_omits_it(tmp_path: Path) -> None:
+    """P3-03：只改模型/窗口的局部更新缺少 UA_MAX_PROMPT_CHARS 时不得重置预算为默认值。"""
+    from universal_agent.platform.configuration.config import refresh_model_budget
+
+    base = _settings(tmp_path, UA_MAX_PROMPT_CHARS="40k")
+    assert base.max_prompt_chars == 40_000
+
+    # 只给窗口，不给 UA_MAX_PROMPT_CHARS：预算应保持 40_000（仍受新窗口夹取下限）。
+    updated = refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "200k"})
+    assert updated.max_prompt_chars == 40_000
+
+    # 窗口夹到比现有预算更小时仍向下夹，不往上抬。
+    small = refresh_model_budget(base, {"UA_LLM_CONTEXT_WINDOW": "4k"})
+    assert small.max_prompt_chars == 1_696
 
 
 # —— 压缩比例 ——
