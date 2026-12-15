@@ -148,9 +148,9 @@ class UncertainCallTracker:
             message = event.message()
         except SessionError:
             # 结果载荷损坏：无法确认是否已执行，保守视为结果未知并告警（P3-01）。
-            call_id = _raw_result_call_id(event)
-            if call_id is not None and call_id in self._calls:
-                name, sig = self._calls[call_id]
+            raw_call_id = _raw_result_call_id(event)
+            if raw_call_id is not None and raw_call_id in self._calls:
+                name, sig = self._calls[raw_call_id]
                 self._uncertain[sig] = name
                 _LOGGER.warning(
                     "corrupt TOOL_RESULT payload at seq %s; treating %s as outcome unknown",
@@ -160,10 +160,10 @@ class UncertainCallTracker:
             return
         if not isinstance(message, ToolResultMessage):
             return
-        info = self._calls.get(message.tool_call_id)
-        if info is None:
+        call = self._calls.get(message.tool_call_id)
+        if call is None:
             return
-        name, sig = info
+        name, sig = call
         code = event.data.get("code")
         execution = _execution_of(event.data.get("execution"))
         if code == TOOL_OUTCOME_UNKNOWN or execution is ToolExecution.UNKNOWN:
@@ -247,16 +247,16 @@ def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
                 started.add(ToolStartData.model_validate(event.data).tool_call_id)
             except ValidationError as exc:
                 raw = event.data if isinstance(event.data, Mapping) else {}
-                call_id = raw.get("tool_call_id")
-                if isinstance(call_id, str) and call_id:
+                raw_id = raw.get("tool_call_id")
+                if isinstance(raw_id, str) and raw_id:
                     _LOGGER.warning(
                         "corrupt TOOL_START payload at seq %s (%s); "
                         "conservatively treating %s as started",
                         event.seq,
                         exc,
-                        call_id,
+                        raw_id,
                     )
-                    started.add(call_id)
+                    started.add(raw_id)
                 else:
                     _LOGGER.warning(
                         "corrupt TOOL_START payload at seq %s cannot be identified (%s)",
