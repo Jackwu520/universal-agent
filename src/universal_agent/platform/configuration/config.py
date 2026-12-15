@@ -115,6 +115,11 @@ class Settings(StrictModel):
     # 模型真实窗口（token）。0 = 未声明，此时不做夹取——也就没人挡着你把预算填到
     # 模型装不下。填了它，`max_prompt_chars` 会被夹到不超过这个数。
     context_window: int = 0
+    # 输出预留（token，C1-B/M19）。0 = 沿用现有 `max_tokens`（`UA_LLM_MAX_TOKENS`，
+    # 缺省 2048）；来源与模型能力声明共用 `UA_LLM_MAX_OUTPUT_TOKENS`。
+    max_output_tokens: int = 0
+    # 安全余量（token，C1-B/M19）。0 = 自动 `max(256, 5% × context_window)`。
+    safety_margin_tokens: int = 0
     # 压缩触发线与压缩后保留量，按预算比例算。默认 0.6/0.35 意味着两次压缩之间
     # 只有 25% 预算的净增长空间：档位调大时这两个值若不跟着走，压缩还会一样频繁。
     compact_at: float = 0.6
@@ -303,6 +308,16 @@ class Settings(StrictModel):
             fallback=0,
             name="UA_LLM_CONTEXT_WINDOW",
         )
+        max_output_tokens = _size(
+            merged.get("UA_LLM_MAX_OUTPUT_TOKENS"),
+            fallback=0,
+            name="UA_LLM_MAX_OUTPUT_TOKENS",
+        )
+        safety_margin_tokens = _size(
+            merged.get("UA_LLM_SAFETY_MARGIN_TOKENS"),
+            fallback=0,
+            name="UA_LLM_SAFETY_MARGIN_TOKENS",
+        )
         compact_at = _ratio(merged.get("UA_COMPACT_AT"), fallback=0.6, name="UA_COMPACT_AT")
         compact_keep = _ratio(merged.get("UA_COMPACT_KEEP"), fallback=0.35, name="UA_COMPACT_KEEP")
         if compact_keep >= compact_at:
@@ -330,6 +345,8 @@ class Settings(StrictModel):
             max_steps=int(merged.get("UA_MAX_STEPS") or 24),
             max_prompt_chars=_clamp_budget(budget, window),
             context_window=window,
+            max_output_tokens=max_output_tokens,
+            safety_margin_tokens=safety_margin_tokens,
             compact_at=compact_at,
             compact_keep=compact_keep,
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
@@ -500,6 +517,45 @@ def _clamp_budget(budget: int, window: int) -> int:
     把请求送过窗口。宁可多压几次，不要一个 400 把整轮任务废掉。
     """
     return budget if window <= 0 else min(budget, window)
+
+
+def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings:
+    """按新的模型环境重算与窗口/预算相关的 Settings 字段（M20）。
+
+    只重算 `context_window` / `max_prompt_chars` / `max_output_tokens` /
+    `safety_margin_tokens` 四项；**不用 `Settings.load()` 全量重建**——那样会把
+    workspace、数据目录、权限档位一起换掉，而"改个模型或窗口"不该有换工作区的副作用。
+    解析口径与 `Settings.load()` 同源（同一个 `_size` / `_clamp_budget`），
+    不存在"启动一套、热更新另一套"的两份账。
+    """
+    window = _size(
+        env.get("UA_LLM_CONTEXT_WINDOW"),
+        fallback=0,
+        name="UA_LLM_CONTEXT_WINDOW",
+    )
+    budget = _size(
+        env.get("UA_MAX_PROMPT_CHARS"),
+        fallback=160_000,
+        name="UA_MAX_PROMPT_CHARS",
+    )
+    max_output_tokens = _size(
+        env.get("UA_LLM_MAX_OUTPUT_TOKENS"),
+        fallback=0,
+        name="UA_LLM_MAX_OUTPUT_TOKENS",
+    )
+    safety_margin_tokens = _size(
+        env.get("UA_LLM_SAFETY_MARGIN_TOKENS"),
+        fallback=0,
+        name="UA_LLM_SAFETY_MARGIN_TOKENS",
+    )
+    return settings.model_copy(
+        update={
+            "context_window": window,
+            "max_prompt_chars": _clamp_budget(budget, window),
+            "max_output_tokens": max_output_tokens,
+            "safety_margin_tokens": safety_margin_tokens,
+        }
+    )
 
 
 def _resolve(base: Path, raw: str) -> Path:

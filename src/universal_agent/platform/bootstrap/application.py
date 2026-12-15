@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -51,13 +52,14 @@ from universal_agent.agent.context.memory.providers.store import (
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.repair import repair
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
+from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
 from universal_agent.agent.intelligence.contracts.types import Usage
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource
 from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelCapability
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigError
@@ -115,7 +117,11 @@ from universal_agent.extensions.worlds.news.providers import (
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
-from universal_agent.platform.configuration.config import Settings, load_dotenv
+from universal_agent.platform.configuration.config import (
+    Settings,
+    load_dotenv,
+    refresh_model_budget,
+)
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
@@ -234,6 +240,10 @@ class Runtime:
         # 在飞的任务引用。必须持有：不持有的话它们只是"没有引用的 Task"，
         # 关停时无处可等，而现象是"进程退出时日志里少了一段"。
         self._extract_tasks: set[asyncio.Task[object]] = set()
+        # 最近造出的顶层 Agent 的弱引用，只给 `settings_view().token_guard` 回一份
+        # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
+        # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
+        self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
 
     # —— 装配 ——
 
@@ -645,11 +655,76 @@ class Runtime:
             "max_tokens": int(env.get("UA_LLM_MAX_TOKENS") or 2048),
             "images": env.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"},
             "config_path": str(self.settings.env_file or ""),
+            "token_guard": self._token_guard_view(),
+        }
+
+    def _token_guard_view(self) -> dict[str, Any]:
+        """token 保护的全局判定 + 最近一个顶层 Agent 的观测快照（D6）。
+
+        全局部分只用"当前配置能不能安全发请求"回答设置页的问题：窗口来源、是否启用、
+        有效输入预算与输出预留。会话实测三项来自 `Agent.token_guard_snapshot()`；
+        没有常驻 Agent 时回 None，不编造 0。
+        """
+        cap = ModelCapability()
+        try:
+            selection = self.llm.default_selection
+            cap = self.llm.capability_for(selection.provider)
+        except ConfigError:
+            pass
+        window = cap.context_window
+        source = cap.source
+        if window is None and self.settings.context_window > 0:
+            window = self.settings.context_window
+            source = "explicit"
+        if window is not None:
+            cap = cap.model_copy(update={"context_window": window})
+        env = self._llm_env()
+        requested_output = (
+            self.settings.max_output_tokens
+            if self.settings.max_output_tokens > 0
+            else int(env.get("UA_LLM_MAX_TOKENS") or 2048)
+        )
+        ratio = 0.05
+        if window is not None and window > 0 and self.settings.safety_margin_tokens > 0:
+            ratio = self.settings.safety_margin_tokens / window
+        decision = effective_input_budget(
+            cap,
+            requested_output=requested_output,
+            safety_ratio=ratio,
+        )
+        snapshot: dict[str, object] = {
+            "last_estimated_input": None,
+            "last_prompt_tokens": None,
+            "context_pressure": None,
+        }
+        agent = self._last_agent_ref() if self._last_agent_ref is not None else None
+        if agent is not None:
+            snapshot = agent.token_guard_snapshot()
+        return {
+            "enabled": decision.enabled,
+            "reason": decision.reason,
+            "context_window": cap.context_window,
+            "source": source,
+            "effective_input_budget": decision.input_budget if decision.enabled else None,
+            "output_reserve": decision.output_reserve if decision.enabled else None,
+            "last_estimated_input": snapshot.get("last_estimated_input"),
+            "last_prompt_tokens": snapshot.get("last_prompt_tokens"),
+            "context_pressure": snapshot.get("context_pressure"),
         }
 
     def reload_llm(self, env: Mapping[str, str] | None = None) -> None:
-        """按当前 `.env` 重建 provider。Agent 是每条消息新建的，下一轮就用新配置。"""
-        self.llm = LlmRegistry.from_env(env if env is not None else self._llm_env())
+        """按当前 `.env` 重建 provider，并重算与模型窗口相关的预算字段（M20）。
+
+        先构造成功、再一次性赋值（T19）：`from_env` 或预算重解析任一失败，都不改动
+        `self.llm` / `self.settings`，不会留下"新 provider 配旧窗口"的混合态。
+        下一轮 `_turn_deps()` 自然读到新 settings；常驻 Agent 经 `rebind_agent()` 同时
+        换上新 `llm` 与新 `AgentConfig`（meter/compactor/context 一起重建）。
+        """
+        source = env if env is not None else self._llm_env()
+        llm = LlmRegistry.from_env(source)
+        settings = refresh_model_budget(self.settings, source)
+        self.llm = llm
+        self.settings = settings
 
     async def usage_view(self) -> dict[str, Any]:
         """远端额度 + 本地实际消耗的 token。
@@ -994,7 +1069,7 @@ class Runtime:
             max_steps=max_steps,
             config=config,
         )
-        return Agent(
+        created = Agent(
             log=log,
             llm=self.llm,
             executor=executor,
@@ -1028,6 +1103,10 @@ class Runtime:
             else (),
             config=cfg,
         )
+        # 只记顶层 Agent（子代理 `tools` 非 None，且很快回收，不该覆盖快照）。
+        if tools is None:
+            self._last_agent_ref = weakref.ref(created)
+        return created
 
     def _turn_deps(
         self,
@@ -1141,6 +1220,9 @@ class Runtime:
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
             # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
             context_window_tokens=self.settings.context_window,
+            # C1-B（M21）：输出预留与安全余量。0 = 沿用 `max_tokens` / 自动 5%。
+            max_output_tokens=self.settings.max_output_tokens,
+            safety_margin_tokens=self.settings.safety_margin_tokens,
             # 整轮总时限。同样是单向接线：`Settings` → `AgentConfig`，
             # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
             turn_timeout_s=self.settings.turn_timeout_s,
@@ -1179,7 +1261,16 @@ class Runtime:
             max_steps=max_steps,
             config=None,
         )
-        agent.rebind(executor=executor, bus=bus, config=cfg, services=services)
+        # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
+        # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
+        agent.rebind(
+            executor=executor,
+            bus=bus,
+            config=cfg,
+            services=services,
+            llm=self.llm,
+        )
+        self._last_agent_ref = weakref.ref(agent)
 
     # —— 子代理 ——
 

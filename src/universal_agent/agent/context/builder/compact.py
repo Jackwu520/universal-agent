@@ -355,6 +355,7 @@ class Compactor:
         *,
         force: bool = False,
         carried_seq: int | None = None,
+        carried_start_seq: int | None = None,
         carried: str | None = None,
     ) -> CompactionPlan | None:
         """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
@@ -366,6 +367,15 @@ class Compactor:
         `carried_seq` 是"当前可见的那份摘要"的节点身份 seq。它由调用方从日志里
         取出（最后一条 compaction 事件的 seq），而不是在这里靠识别文本前缀猜——
         猜错一次就等于把上一份摘要静默丢进裁剪管道。
+
+        `carried_start_seq` 是同一份摘要那条 `surface.replace` 的原区间起点。为什么
+        需要它：摘要节点的身份 seq 是"摘要事件自身的 seq"（写在日志末尾，比它取代的
+        原文都大），而 `fold_surface_nodes` 把它放在原区间起点处。如果二次压缩恰好把
+        这份摘要和它后面保留区的一小段原文一起压掉，按节点 seq 直接取最小/最大会得到
+        `start=摘要事件 seq`、`end=较旧消息 seq`，即 start > end 的非法区间（日志里
+        直接报 SESSION_CORRUPT）。所以旧摘要被一起压掉时，新区间必须从旧摘要原先遮蔽
+        的起点开始，端点只取非摘要节点里的最大 seq——不能反过来把保留区里比摘要事件
+        更早的消息一并遮掉。
 
         `carried` 是同一份摘要的**正文**，同样由调用方从日志事件读。为什么要多传一个
         已经能从 `targets` 里找到的东西：裁剪会把摘要节点遮蔽掉，那时它已经不在
@@ -406,8 +416,21 @@ class Compactor:
         if len(targets) < 2:
             return None
 
-        start_seq = targets[0][0][0]
-        end_seq = targets[-1][-1][0]
+        # 区间端点不能直接取 targets[0] / targets[-1] 的 seq：旧摘要节点被折叠放在
+        # 区间起点处，身份 seq 却是日志末尾的摘要事件 seq，二次压缩时第一个节点的 seq
+        # 反而大于后面的原文节点，会算出 start > end 的非法区间。按"旧摘要是否被一起
+        # 压掉"分别取端点，见 `carried_start_seq` 的说明。
+        seqs = [seq for unit in targets for seq, _ in unit]
+        summary_targeted = carried_seq is not None and carried_seq in seqs
+        regular = [seq for seq in seqs if seq != carried_seq] if summary_targeted else seqs
+        if not regular:
+            # 只剩旧摘要一组：压了也不减少任何原文，没有收益。
+            return None
+        end_seq = max(regular)
+        if summary_targeted and carried_start_seq is not None and carried_start_seq <= end_seq:
+            start_seq = carried_start_seq
+        else:
+            start_seq = min(seqs)
         before = sum(_unit_chars(unit) for unit in targets)
         # 上一份摘要必须仍然参与区间端点计算（它的 seq 就是 start_seq 时才能被遮蔽），
         # 但不参与渲染：内容改由 `carried` 直接带进 prompt。

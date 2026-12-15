@@ -427,6 +427,26 @@ def test_carried_summary_is_none_without_previous() -> None:
     assert plan.carried is None
 
 
+def test_second_compaction_range_extends_back_to_carried_summary_start() -> None:
+    """二次压缩把旧摘要和保留区一段原文一起压掉时，区间必须回退到旧起点。
+
+    旧摘要节点的身份 seq 是摘要事件自身的 seq（写在日志末尾，比保留区原文都大），
+    折叠后却排在保留区原文之前。直接取首尾节点的 seq 会得到 start > end 的非法区间，
+    日志里表现为 SESSION_CORRUPT。
+    """
+    compactor = Compactor(threshold_chars=10, keep_chars=5)
+    nodes: list[tuple[int, UserMessage]] = [(100, _user(_SUMMARY_PREFIX + "【进展】\n- 旧摘要"))]
+    nodes += [(seq, _user("背景" * 50)) for seq in range(5, 12)]
+
+    plan = compactor.plan(nodes, force=True, carried_seq=100, carried_start_seq=1)
+
+    assert plan is not None
+    assert plan.start_seq == 1
+    # 端点只取非摘要节点的最大 seq：比它更靠后的保留区原文不能被一起遮掉。
+    assert 5 <= plan.end_seq < 11
+    assert plan.start_seq <= plan.end_seq
+
+
 def test_carry_unfinished_restores_dropped_item() -> None:
     """模型把没做完的事写成进展时，机器校验必须把条目补回去。
 

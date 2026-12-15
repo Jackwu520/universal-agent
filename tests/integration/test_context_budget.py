@@ -66,6 +66,26 @@ def test_budget_rejects_nonsense(tmp_path: Path) -> None:
         _settings(tmp_path, UA_MAX_PROMPT_CHARS="0")
 
 
+def test_output_reserve_and_safety_margin_settings(tmp_path: Path) -> None:
+    """C1-B/M19：输出预留与安全余量可从环境解析，缺省为 0（走默认口径）。"""
+    defaults = _settings(tmp_path)
+    assert defaults.max_output_tokens == 0
+    assert defaults.safety_margin_tokens == 0
+
+    configured = _settings(
+        tmp_path,
+        UA_LLM_CONTEXT_WINDOW="32k",
+        UA_LLM_MAX_OUTPUT_TOKENS="4k",
+        UA_LLM_SAFETY_MARGIN_TOKENS="512",
+    )
+    assert configured.context_window == 32_000
+    assert configured.max_output_tokens == 4_000
+    assert configured.safety_margin_tokens == 512
+
+    with pytest.raises(ConfigError, match="UA_LLM_SAFETY_MARGIN_TOKENS"):
+        _settings(tmp_path, UA_LLM_SAFETY_MARGIN_TOKENS="auto")
+
+
 # —— 窗口夹取 ——
 
 
@@ -157,9 +177,18 @@ def test_force_plan_still_needs_enough_units() -> None:
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, script: list[object]) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        script: list[object],
+        *,
+        history: int = 6,
+        context_window_tokens: int = 0,
+    ) -> None:
         self.tmp_path = tmp_path
         self.script = script
+        self.history = history
+        self.context_window_tokens = context_window_tokens
 
     async def build(self) -> tuple[Agent, FakeLlm, SessionLog]:
         clock = FrozenClock()
@@ -167,7 +196,7 @@ class _Harness:
         log = await SessionLog.create(
             store, clock, session_id=new_session_id(), cwd=str(self.tmp_path)
         )
-        for index in range(6):
+        for index in range(self.history):
             log.user_message(f"第 {index} 个问题：" + "背景说明" * 20)
             log.assistant_message(
                 AssistantMessage(content=[TextBlock(text=f"第 {index} 个回答：" + "细节" * 40)])
@@ -196,6 +225,7 @@ class _Harness:
                 retry=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
                 compact_at=0.6,
                 compact_keep=0.35,
+                context_window_tokens=self.context_window_tokens,
             ),
         )
         return agent, fake, log
@@ -248,6 +278,28 @@ async def test_overflow_degrades_only_once(tmp_path: Path) -> None:
     assert result.error is not None
     assert result.error["code"] == ErrorCode.CONTEXT_OVERFLOW
     assert fake.calls == 3
+
+
+async def test_presend_plus_overflow_compaction_is_bounded(tmp_path: Path) -> None:
+    """T15：发前压一次 + 400 兜底压一次，本 turn 摘要调用合计 ≤ 2 次。"""
+    harness = _Harness(
+        tmp_path,
+        [text_stream("摘要一"), _overflow(), text_stream("摘要二"), text_stream("好的")],
+        history=40,
+        context_window_tokens=4_000,
+    )
+    agent, fake, log = await harness.build()
+
+    agent.send("继续")
+    result = await agent.run_turn()
+
+    assert result is not None and result.reason is TurnEndReason.COMPLETED
+    summaries = [request for request in fake.requests if "对话记录" in request.messages[0].text]
+    assert len(summaries) == 2
+    events = [event for event in log.events if event.type is SessionEventType.COMPACTION]
+    assert len(events) == 2
+    # 摘要一 → 被 400 打回的对话 → 摘要二 → 重试成功的对话。
+    assert fake.calls == 4
 
 
 def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) -> None:

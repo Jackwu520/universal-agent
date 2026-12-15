@@ -27,7 +27,6 @@ import functools
 import logging
 import platform as platform_module
 import secrets
-import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -46,6 +45,7 @@ from universal_agent.agent.context.builder.compact import (
 from universal_agent.agent.context.experience.watch import ExperienceWatcher, ExtractHook
 from universal_agent.agent.context.session.events import (
     SessionEventType,
+    SurfaceReplace,
     TurnEndReason,
     is_message_event,
 )
@@ -54,7 +54,7 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import latest_todos
 from universal_agent.agent.context.session.surface import fold_surface_nodes
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.meter import TokenMeter
+from universal_agent.agent.intelligence.contracts.meter import TokenMeter, effective_input_budget
 from universal_agent.agent.intelligence.contracts.types import (
     FinishChunk,
     FinishReason,
@@ -79,8 +79,10 @@ from universal_agent.agent.intelligence.prompting.prompt import (
     system_budget_for,
 )
 from universal_agent.agent.intelligence.routing.registry import (
+    BudgetDecision,
     CallSpec,
     LlmRegistry,
+    ModelCapability,
     ModelSelection,
 )
 from universal_agent.agent.intelligence.routing.retry import (
@@ -137,9 +139,13 @@ _COMPACT_COOLDOWN_TURNS = 3
 # 摘要必须比原文小到这个比例以下才算"压动了"。0.6 是经验值：
 # 收益低于 40% 时，省下的 token 抵不上"细节被改写"的风险，还多花一次调用。
 _COMPACT_MIN_GAIN = 0.6
-# 发前检查的阈值：估算值超过窗口的这个比例就先压。留 10% 不是保险，是**必须**——
-# 窗口同时要装下这一次的回答（`max_tokens`）与估算误差，按 100% 判断等于永远晚一步。
-_PRESEND_COMPACT_RATIO = 0.9
+# 发前预算的统一口径（C1-B）：窗口 − 输出预留 − 安全余量，由 `effective_input_budget`
+# 纯函数算。没有声明窗口时沿用旧行为；`max_output_tokens=0` 沿用现有 `max_tokens`
+# （`UA_LLM_MAX_TOKENS` 未配时按接口口径 2048），`safety_margin_tokens=0` 用 5% 自动值。
+_DEFAULT_OUTPUT_TOKENS = 2_048
+# 摘要请求的默认输出上限，与 `Compactor.summary_tokens` 的默认值保持一致。
+_SUMMARY_OUTPUT_TOKENS = 3_072
+_DEFAULT_SAFETY_RATIO = 0.05
 # 计划进 system 的预算。`plan_note` 落在**不可裁剪**的容器里（system 免疫压缩与
 # 裁剪），所以它必须自己有界：一份 200 项的计划否则会变成每一步、每一轮、永久的
 # 200 行税，而没有任何机制能把它收回来。
@@ -187,10 +193,17 @@ class AgentConfig:
     compact_keep: float = 0.35
     # 模型上下文窗口（token）。**默认 0 = 关闭**，压缩仍只由 `compact_at × max_chars`
     # 的字符口径触发——与引入本字段之前逐字一致（见 DEC-002 口径 A）。
-    # 只有 > 0 时才在发请求前按 token 估算提前压一次；它**不替代** `max_chars` 的字符
-    # 裁剪，两套度量职责不重叠：字符预算决定"平时留多少历史"，token 窗口只决定
-    # "这一次会不会装不下"。生产装配见 `platform/bootstrap` 的 `_turn_deps`。
+    # 只有 > 0（或 `CallSpec.capability` 显式声明了窗口）时才在发请求前按 token
+    # 估算提前压一次；它**不替代** `max_chars` 的字符裁剪，两套度量职责不重叠：
+    # 字符预算决定"平时留多少历史"，token 窗口只决定"这一次会不会装不下"。
+    # 生产装配见 `platform/bootstrap` 的 `_turn_deps`。
     context_window_tokens: int = 0
+    # 输出预留（token）。`0` = 沿用现有 `max_tokens`（`CallSpec.params`，缺省 2048）。
+    # 有效输入预算 = 窗口 − 输出预留 − 安全余量（见 `effective_input_budget`）。
+    max_output_tokens: int = 0
+    # 安全余量（token）。`0` = 自动 `max(256, 5% × 窗口)`；显式值按 `margin / 窗口`
+    # 折算成比例传入纯函数，仍受 `effective_input_budget` 的 256 下限约束。
+    safety_margin_tokens: int = 0
     # 整轮总时长上限（秒）。**默认 None = 关闭**：不记 deadline、循环顶不检查，
     # 与引入本字段之前逐字一致（DEC-003 §6.3）。它与 `max_steps` 是**两个独立闸门**，
     # 谁先到谁结束——步数上限回答"还能试几次"，时间上限回答"这一轮已经花了多久"。
@@ -209,15 +222,63 @@ class AgentStatus(StrEnum):
     RUNNING = "running"
 
 
+def _safety_ratio(config: AgentConfig, window: int | None) -> float:
+    """显式 `safety_margin_tokens` 折算成比例；0 或窗口未知时用 5% 自动值。"""
+    if window is not None and window > 0 and config.safety_margin_tokens > 0:
+        return config.safety_margin_tokens / window
+    return _DEFAULT_SAFETY_RATIO
+
+
 def _compactor_for(config: AgentConfig) -> Compactor | None:
-    """按配置造压缩器。`__init__` 与 `rebind` 共用，避免两处阈值算法各自漂移。"""
+    """按配置造压缩器。`__init__` 与 `rebind` 共用，避免两处阈值算法各自漂移。
+
+    C1-B（M17/§6.4）：声明了窗口时，摘要请求自身也要装进窗口——把
+    `effective_input_budget(窗口, 输出=摘要默认上限).input_budget` 交给 `Compactor`，
+    夹住 `transcript_chars` 与 `summary_tokens`。未声明窗口时传 None，行为逐字不变。
+    """
     if not config.compaction:
         return None
+    input_budget: int | None = None
+    if config.context_window_tokens > 0:
+        cap = ModelCapability(
+            context_window=config.context_window_tokens,
+            max_output_tokens=config.max_output_tokens or None,
+            source="explicit",
+            note="from AgentConfig",
+        )
+        decision = effective_input_budget(
+            cap,
+            requested_output=_SUMMARY_OUTPUT_TOKENS,
+            safety_ratio=_safety_ratio(config, config.context_window_tokens),
+        )
+        # 预留吃满窗口时给 0：Compactor 会把摘要输入/输出夹到最小，
+        # `_maybe_compact` 在调用前也会按独立 WARNING 跳过（不落冷却）。
+        input_budget = decision.input_budget if decision.enabled else 0
     return Compactor(
         threshold_chars=int(config.max_chars * config.compact_at),
         keep_chars=int(config.max_chars * config.compact_keep),
+        input_token_budget=input_budget,
         retry=config.retry,
     )
+
+
+class _PresendStatus(StrEnum):
+    """发前闸门的三种结果。SKIP 表示 token 保护未启用；FAIL 表示压了仍不够但照发（D5）。"""
+
+    SKIP = "skip"
+    OK = "ok"
+    FAIL = "fail"
+
+
+@dataclass(slots=True)
+class _PresendOutcome:
+    status: _PresendStatus
+    decision: BudgetDecision | None = None
+    estimated: int | None = None
+    compacted: bool = False
+    # 压后重建的消息列表；未压缩时为 None（调用方沿用原列表，不重复 `_messages`）。
+    messages: list[Message] | None = None
+    reason: str = ""
 
 
 class Agent:
@@ -305,8 +366,14 @@ class Agent:
         self._compact_resume_turn = 0
         self._compactor = _compactor_for(self._config)
         # token 记账 + 发前估算。没声明窗口时它照样逐步 `record`（成本是一次字段加法），
-        # 但 `_drive` 里的估算分支整段跳过——默认路径零估算、零事件、零额外调用。
+        # 但 `_drive` 里的发前闸门整段跳过——默认路径零估算、零事件、零额外调用。
         self._meter = TokenMeter(context_window=self._config.context_window_tokens or None)
+        # 最近一次发前闸门的判定与估算（只供观测/`settings_view` 快照，不参与决策）。
+        self._last_estimated_input: int | None = None
+        self._last_guard_decision: BudgetDecision | None = None
+        self._last_guard_window: int | None = None
+        # 未启用保护的跳过日志指纹：同一原因只记一条 INFO，避免每轮重复刷屏。
+        self._presend_skip_reason: str | None = None
         # 本轮整轮的截止时刻（`time.monotonic()` 口径）。None = 没有时限。
         # 每轮在 `_run_turn` 里重算一次，不跨 turn 存活：`turn_timeout_s` 是"这一轮
         # 能花多久"，不是"这个会话总共能花多久"（跨 turn 预算属另一项决策）。
@@ -375,6 +442,7 @@ class Agent:
         bus: TypedEventBus | None = None,
         config: AgentConfig | None = None,
         services: Mapping[str, object] | None = None,
+        llm: LlmRegistry | None = None,
     ) -> None:
         """常驻 Agent 在两个 turn 之间换掉**每轮参数**。
 
@@ -383,6 +451,10 @@ class Agent:
         已入院的 system 属于"这个会话"。常驻之后后者跨请求存活，前者必须能换，
         否则第二条请求会把事件发进一条已经关闭的 SSE 连接。
 
+        `llm` 一起换：`reload_llm()` 换的是 Runtime 持有的 registry 对象，常驻 Agent
+        手里还握着旧对象时，设置页写着新模型、实际请求仍走旧 provider——而且
+        `CallSpec.capability` 会一直停在旧模型的窗口。
+
         运行中拒绝：换掉正在用的执行器，等于让同一次工具调用前后看到两套策略。
         """
         if self._running:
@@ -390,6 +462,8 @@ class Agent:
                 "cannot rebind a running agent",
                 code=ErrorCode.CONFIG_INVALID,
             )
+        if llm is not None:
+            self._llm = llm
         if executor is not None:
             self._executor = executor
         if bus is not None:
@@ -415,6 +489,10 @@ class Agent:
             # 将来若要出账单，必须改成"保留累计量、只换窗口"（同时调整 `context_pressure`，
             # 它同样依赖窗口）。
             self._meter = TokenMeter(context_window=config.context_window_tokens or None)
+            # 旧模型/旧窗口下的发前估算与判定不能残留（T20 同一条纪律）。
+            self._last_estimated_input = None
+            self._last_guard_decision = None
+            self._last_guard_window = None
 
     def _bind_watcher(self) -> None:
         """按当前服务袋装配（或换绑）后台提炼。
@@ -594,6 +672,19 @@ class Agent:
                 return event.seq
         return None
 
+    def _visible_summary_start_seq(self) -> int | None:
+        """当前可见摘要那条 `surface.replace` 的原区间起点。
+
+        二次压缩时旧摘要节点会被一起压掉，新区间的起点必须回到这里；否则端点取自
+        节点身份 seq 会得到 start > end 的非法区间（见 `Compactor.plan`）。
+        """
+        for event in reversed(self._log.events):
+            if event.type is SessionEventType.COMPACTION:
+                if isinstance(event.surface, SurfaceReplace):
+                    return event.surface.start_seq
+                return None
+        return None
+
     def _visible_summary_body(self) -> str | None:
         """当前可见摘要的正文（已剥前缀）。没有摘要返回 None。
 
@@ -634,6 +725,203 @@ class Agent:
                 return None
         return None
 
+    # —— token 预算闸门（C1-B） ——
+
+    def _effective_capability(self, spec: CallSpec) -> ModelCapability:
+        """合并 `CallSpec` 声明与 `AgentConfig` 兜底，得到这次调用实际生效的能力。
+
+        `spec.capability` 是 `LlmRegistry.prepare()` 冻结的能力（来自 `UA_LLM_*` 显式
+        声明或注册时给的 capability）；但 `AgentConfig.context_window_tokens` 是既有
+        装配通道（`Settings.context_window` → `AgentConfig`），两种来源都有时以
+        `spec.capability` 为准，缺窗口时回落到配置——两条入口配置同一个窗口时取值一致。
+        """
+        base = spec.capability if spec.capability is not None else ModelCapability()
+        if base.context_window is not None:
+            return base
+        window = self._config.context_window_tokens
+        if window <= 0:
+            return base
+        return base.model_copy(update={"context_window": window})
+
+    def _requested_output(self, spec: CallSpec) -> int:
+        """本次对话请求的输出预留：配置覆盖（D9）> `max_tokens` 参数 > 2048。"""
+        if self._config.max_output_tokens > 0:
+            return int(self._config.max_output_tokens)
+        raw = spec.params.get("max_tokens")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+        return _DEFAULT_OUTPUT_TOKENS
+
+    def _input_budget_decision(
+        self,
+        spec: CallSpec,
+        *,
+        requested_output: int | None = None,
+    ) -> BudgetDecision:
+        cap = self._effective_capability(spec)
+        out = self._requested_output(spec) if requested_output is None else requested_output
+        return effective_input_budget(
+            cap,
+            requested_output=out,
+            safety_ratio=_safety_ratio(self._config, cap.context_window),
+        )
+
+    def _summary_budget_decision(self, spec: CallSpec) -> BudgetDecision:
+        """摘要请求自身的输入预算（输出预留取摘要默认上限 `_SUMMARY_OUTPUT_TOKENS`）。"""
+        return self._input_budget_decision(
+            spec,
+            requested_output=_SUMMARY_OUTPUT_TOKENS,
+        )
+
+    def token_guard_snapshot(self) -> dict[str, object]:
+        """给 `settings_view().token_guard` 用的只读快照（D6：只回最近一次观测值）。"""
+        snap = self._meter.snapshot()
+        return {
+            "last_estimated_input": self._last_estimated_input,
+            "last_prompt_tokens": snap.last_prompt_tokens if snap.calls > 0 else None,
+            "context_pressure": snap.context_pressure,
+        }
+
+    def _safe_estimate(
+        self,
+        messages: Sequence[Message],
+        tool_specs: Sequence[ToolSchema],
+        *,
+        turn: int,
+        step: int,
+    ) -> int | None:
+        """估算失败 → fail-open（返回 None 由调用方照发，退回 400 兜底）。"""
+        try:
+            return self._meter.estimate(messages, tool_specs)
+        except Exception:
+            _LOGGER.warning(
+                "token estimate failed, sending without pre-flight compaction "
+                "(session=%s turn=%s step=%s)",
+                self.session_id,
+                turn,
+                step,
+                exc_info=True,
+            )
+            return None
+
+    async def _presend_gate(
+        self,
+        spec: CallSpec,
+        messages: list[Message],
+        tool_specs: Sequence[ToolSchema],
+        *,
+        turn: int,
+        step: int,
+    ) -> _PresendOutcome:
+        """发请求前的 token 预算闸门（C1-B，M14）。
+
+        流程是**有限**的：最多 1 次压缩 + 1 次重估；压后仍超只记 WARNING 并照发（D5，
+        由 400 兜底路径再压一次，本 turn 只一次）。三个闸门（`presend_compacted`、
+        `overflow_retried`、`_COMPACT_MIN_GAIN`/冷却）叠加后最坏 2 次摘要调用（T15）。
+
+        保护未启用（未声明窗口）时直接返回 SKIP，且**不调用 `estimate`**——默认路径
+        零成本（T02）。
+        """
+        decision = self._input_budget_decision(spec)
+        cap = self._effective_capability(spec)
+        self._last_guard_decision = decision
+        self._last_guard_window = cap.context_window
+        if not decision.enabled:
+            if self._presend_skip_reason != decision.reason:
+                self._presend_skip_reason = decision.reason
+                _LOGGER.info(
+                    "token guard inactive: %s (session=%s)",
+                    decision.reason,
+                    self.session_id,
+                )
+            return _PresendOutcome(
+                status=_PresendStatus.SKIP, decision=decision, reason=decision.reason
+            )
+
+        estimated = self._safe_estimate(messages, tool_specs, turn=turn, step=step)
+        if estimated is None:
+            return _PresendOutcome(
+                status=_PresendStatus.OK,
+                decision=decision,
+                reason="estimate failed (fail-open)",
+            )
+        self._last_estimated_input = estimated
+        if estimated <= decision.input_budget:
+            return _PresendOutcome(status=_PresendStatus.OK, decision=decision, estimated=estimated)
+
+        _LOGGER.warning(
+            "prompt estimated at %s tokens > input budget %s "
+            "(window=%s reserve=%s margin=%s), compacting before send "
+            "(session=%s turn=%s step=%s)",
+            estimated,
+            decision.input_budget,
+            cap.context_window,
+            decision.output_reserve,
+            decision.safety_margin,
+            self.session_id,
+            turn,
+            step,
+        )
+        compacted = await self._maybe_compact(spec, turn, force=True)
+        if not compacted:
+            _LOGGER.warning(
+                "pre-flight compaction unavailable or made no gain; sending anyway "
+                "(estimated=%s budget=%s session=%s turn=%s step=%s)",
+                estimated,
+                decision.input_budget,
+                self.session_id,
+                turn,
+                step,
+            )
+            return _PresendOutcome(
+                status=_PresendStatus.FAIL,
+                decision=decision,
+                estimated=estimated,
+                reason="compaction unavailable or no gain",
+            )
+
+        rebuilt = self._messages(spec)
+        reestimated = self._safe_estimate(rebuilt, tool_specs, turn=turn, step=step)
+        if reestimated is not None:
+            self._last_estimated_input = reestimated
+        if reestimated is not None and reestimated <= decision.input_budget:
+            _LOGGER.info(
+                "pre-flight compaction brought prompt to %s tokens <= budget %s (session=%s turn=%s)",
+                reestimated,
+                decision.input_budget,
+                self.session_id,
+                turn,
+            )
+            return _PresendOutcome(
+                status=_PresendStatus.OK,
+                decision=decision,
+                estimated=reestimated,
+                compacted=True,
+                messages=rebuilt,
+            )
+
+        _LOGGER.warning(
+            "prompt still estimated at %s tokens > input budget %s after compaction; "
+            "sending anyway and relying on the 400 fallback (window=%s reserve=%s margin=%s "
+            "session=%s turn=%s step=%s)",
+            reestimated,
+            decision.input_budget,
+            cap.context_window,
+            decision.output_reserve,
+            decision.safety_margin,
+            self.session_id,
+            turn,
+            step,
+        )
+        return _PresendOutcome(
+            status=_PresendStatus.FAIL,
+            decision=decision,
+            estimated=reestimated,
+            compacted=True,
+            messages=rebuilt,
+            reason=f"still {reestimated} > {decision.input_budget} after compaction",
+        )
+
     async def _maybe_compact(self, spec: CallSpec, turn: int, *, force: bool = False) -> bool:
         """超过阈值就把最早的一段换成摘要。返回是否真的压掉了东西。
 
@@ -654,11 +942,26 @@ class Agent:
             nodes,
             force=force,
             carried_seq=self._visible_summary_seq(),
+            carried_start_seq=self._visible_summary_start_seq(),
             # 正文从事件读：裁剪可能已经把摘要节点遮蔽掉了，那时按 seq 在 targets 里
             # 找不到它，新摘要会以为自己是第一次压缩，把旧摘要整段丢掉。
             carried=self._visible_summary_body(),
         )
         if plan is None:
+            return False
+        # M17：有窗口但预留吃满时，摘要请求自身都装不进窗口——这是配置问题，
+        # 不能按"摘要不可用"落冷却（否则用户改了配置也得等几轮才重试）。
+        summary_budget = self._summary_budget_decision(spec)
+        declared_window = self._effective_capability(spec).context_window
+        if not summary_budget.enabled and declared_window is not None and declared_window > 0:
+            _LOGGER.warning(
+                "compaction skipped: summary request itself does not fit the declared "
+                "window (session=%s turn=%s window=%s): %s",
+                self.session_id,
+                turn,
+                declared_window,
+                summary_budget.reason,
+            )
             return False
         try:
             result = await self._compactor.summarize(
@@ -670,12 +973,23 @@ class Agent:
             )
         except Cancelled:
             raise
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, AgentError) and exc.code is ErrorCode.CONTEXT_OVERFLOW:
+                # 摘要请求被网关判为装不下：预算/窗口配置问题，不落冷却，独立 WARNING。
+                _LOGGER.warning(
+                    "compaction skipped: summary request exceeded the context window "
+                    "(session=%s turn=%s window=%s): %s",
+                    self.session_id,
+                    turn,
+                    declared_window,
+                    _failure_detail(exc),
+                )
+                return False
             _LOGGER.warning(
                 "compaction skipped: summarizer failed (session=%s turn=%s): %s",
                 self.session_id,
                 turn,
-                _failure_detail(sys.exc_info()[1]),
+                _failure_detail(exc),
                 exc_info=True,
             )
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
@@ -888,42 +1202,23 @@ class Agent:
                     self._admit(item)
 
                 messages = self._messages(spec)
-                # —— 发前检查（只在显式声明 token 窗口时启用，DEC-002 口径 A）——
-                # 顺序是 `_messages → 估算 → 必要时强制压 → 重建 → build_request`：
-                # 压完必须重新装配，否则发出去的还是那批撑爆窗口的消息。
-                # `window <= 0` 时整段跳过：连 `estimate` 都不调用，默认行为零成本。
-                window = self._config.context_window_tokens
-                if window > 0 and not presend_compacted:
-                    # 先置位再压：压失败也不在同 turn 重试，否则会变成一个"每步都试一次"
-                    # 的死循环（摘要调用要钱，而上下文一点没短）。
+                # —— 发前闸门（C1-B，M13）——
+                # 顺序是 `_messages → 有效输入预算判定 → 必要时强制压 → 重建并重估
+                # → build_request`。压完必须重新装配并**再次估算**（T06），否则压得
+                # 不够也会被当成"已处理"；压后仍超只记 WARNING 并照发（D5），不在
+                # 这里终止 turn。未声明窗口时闸门返回 SKIP 且不调用 `estimate`，
+                # 默认路径零成本。`presend_compacted` 先置位：本 turn 只压一次。
+                if not presend_compacted:
                     presend_compacted = True
-                    try:
-                        estimated = self._meter.estimate(messages, tool_specs)
-                    except Exception:
-                        # fail-open：估算是纯计算，算不出来就照常发请求，退回 400 兜底。
-                        # 让一次估算异常钉死整个会话，是拿"可能多一次往返"换"一定不可用"。
-                        estimated = 0
-                        _LOGGER.warning(
-                            "token estimate failed, sending without pre-flight compaction "
-                            "(session=%s turn=%s step=%s)",
-                            self.session_id,
-                            turn,
-                            step,
-                            exc_info=True,
-                        )
-                    if estimated > window * _PRESEND_COMPACT_RATIO:
-                        _LOGGER.warning(
-                            "prompt estimated at %s tokens > %.0f%% of window %s, "
-                            "compacting before send (session=%s turn=%s step=%s)",
-                            estimated,
-                            _PRESEND_COMPACT_RATIO * 100,
-                            window,
-                            self.session_id,
-                            turn,
-                            step,
-                        )
-                        if await self._maybe_compact(spec, turn, force=True):
-                            messages = self._messages(spec)
+                    outcome = await self._presend_gate(
+                        spec,
+                        messages,
+                        tool_specs,
+                        turn=turn,
+                        step=step,
+                    )
+                    if outcome.messages is not None:
+                        messages = outcome.messages
                 request = self._llm.build_request(
                     spec, messages, tool_specs, session_id=self.session_id
                 )
@@ -1400,7 +1695,25 @@ class Agent:
             "summary": built.summary_chars,
         }
         degraded = prompt.degraded if prompt is not None else ()
-        key: tuple[object, ...] = (tuple(sorted(usage.items())), degraded, built.system_chars)
+        decision = self._last_guard_decision
+        token_key: tuple[object, ...] | None = (
+            (
+                self._last_estimated_input,
+                self._last_guard_window,
+                decision.enabled,
+                decision.input_budget,
+                decision.output_reserve,
+                decision.safety_margin,
+            )
+            if decision is not None
+            else None
+        )
+        key: tuple[object, ...] = (
+            tuple(sorted(usage.items())),
+            degraded,
+            built.system_chars,
+            token_key,
+        )
         # 预算状态与"记账有没有变"分开判：额度会在 `reconfigure` 时变，而 usage 指纹
         # 里不含额度——只靠下面那个 key，换配置导致的冲突就永远不会被报出来。
         self._report_budget_state(prompt)
@@ -1414,9 +1727,12 @@ class Agent:
             if prompt is not None
             else ""
         )
+        # token 口径与字符口径并列记录（M16）：字符账回答"平时留多少历史"，
+        # token 账回答"这一次装不装得下"，两套账不能互相替代。
         _LOGGER.debug(
             "context usage: rules=%d task=%d memory=%d recent=%d summary=%d "
-            "total=%d/%d system=%d/%d over=%d | %s",
+            "total=%d/%d system=%d/%d over=%d | "
+            "tokens=%s/%s window=%s reserve=%s margin=%s guard=%s | %s",
             usage["rules"],
             usage["task"],
             usage["memory"],
@@ -1427,6 +1743,12 @@ class Agent:
             built.system_chars,
             prompt.budget if prompt is not None else 0,
             prompt.overflow_chars if prompt is not None else 0,
+            self._last_estimated_input,
+            decision.input_budget if decision is not None and decision.enabled else None,
+            self._last_guard_window,
+            decision.output_reserve if decision is not None and decision.enabled else None,
+            decision.safety_margin if decision is not None and decision.enabled else None,
+            bool(decision is not None and decision.enabled),
             detail,
         )
 
