@@ -1,7 +1,9 @@
-# AGENTS.md — 本仓库的强制约定
+# AGENTS.md — 本仓库的强制约定（v2 · 阶段制统一规范）
 
 > 每个在本仓库动手的 Agent（人或模型）开工前必须读完这一页。违反下列任一条，改动一律打回。
-> 完整交付协议：`docs/development/AGENT_HANDOFF_PROTOCOL.md`。
+> 配套协议：`E:/ua-extras/docs/development/AGENT_HANDOFF_PROTOCOL.md`（v2.0，双 Agent 阶段制）。
+> 文档与状态根目录在仓库外：`E:/ua-extras/`（DEC-005）。仓库内只放代码、配置与这一份规则。
+> 本文件自 2026-12-15 起取代旧四专项模式：旧「每任务六份交付物」「16 项任务书」「每提交必跑全量」条款已归档，见 §4、§6。
 
 ## 1. 项目是什么
 
@@ -24,82 +26,73 @@ src/universal_agent/
 - World → `extensions/worlds`（World 之间不得互相 import）
 - Tool → `extensions/capabilities/tools`
 - 依赖方向由 `tests/architecture/test_layering.py` 的 `RANK` / `PARTITION_RULES` / `BACK_EDGES` 机器强制
+- 导航索引：`E:/ua-extras/docs/architecture/MAP.md`（是什么、在哪）与 `MAP_INDEX.md`（文件→符号行号，脚本生成，见 §8）
 
 **架构红线**：不得新增 `ALLOWED` 白名单条目、不得新增 `BACK_EDGES` 逆流边、不得让 `agent/runtime` 依赖具体设备实现、不得让普通插件绕过 Security 审批入口。Package ≠ Plugin，不要每个类都包成 Plugin。
 
-## 3. 任务与状态
+## 3. 任务与阶段状态
 
-- 任务编号 `TASK-001` 起，唯一，不复用。
-- 状态闭集：`PENDING ASSIGNED RUNNING BLOCKED SUBMITTED REVIEWING REWORK ACCEPTED REJECTED CANCELLED`。
-- 实施 Agent 只能报 `SUBMITTED` 或 `BLOCKED`。**只有主 Agent 能设 `ACCEPTED`。**自称完成不等于完成。
+- 工作以「阶段」（phase）为交付单位；任务编号 `TASK-xxx` 仅用于追踪，不再驱动文档模板。
+- 任务状态闭集：`PENDING ASSIGNED RUNNING BLOCKED SUBMITTED REVIEWING REWORK ACCEPTED REJECTED CANCELLED`。
+- 实施 Agent 只能报 `SUBMITTED` 或 `BLOCKED`。**只有主 Agent / 项目负责人能设 `ACCEPTED`。** 自称完成不等于完成。
+- **阶段状态唯一事实源**：`E:/ua-extras/state/CURRENT.md`（≤ 5 KB；git/junit 字段由 `scripts/eng/state.py sync` 生成，其余字段在 `E:/ua-extras/state/facts.json` 维护）。新会话或上下文压缩后先读它，不再翻历史报告。
 
-## 4. 交付物（六份，缺一份即拒收）
+## 4. 交付物（阶段制，替代旧「每任务六份」）
 
-落在 `docs/development/tasks/TASK-xxx/`：
+每个阶段只交 **1 份阶段报告 + 1 份状态文件 + 1 份机器可读证据清单**：
 
-| 文件 | 内容要求 |
-|---|---|
-| `TASK.md` | 原始任务书：目标·范围·非目标·验收标准 |
-| `DESIGN.md` | 实际设计：类/函数·接口·数据结构·调用流程·异常·取舍 |
-| `IMPLEMENTATION.md` | 实际实现：新增/修改/删除文件·与原设计差异·未完成事项 |
-| `TEST_REPORT.md` | 环境·命令·**PASS/FAIL/NOT_RUN/BLOCKED 四态分列**·失败原因·剩余风险 |
-| `WALKTHROUGH.md` | 通俗说明：怎么工作·怎么验证·怎么扩展·当前限制 |
-| `HANDOFF.md` | 状态·测试结果·设计符合性·未解决问题·分支与 commit |
+| 交付物 | 位置 | 内容要求 |
+|---|---|---|
+| 阶段报告 | `E:/ua-extras/<STAGE>_REPORT.md` | 完成了什么 · 为什么这样设计 · 证据路径 · 未决项 |
+| 阶段状态 | `E:/ua-extras/state/CURRENT.md` | 当前分支/提交/已完成/下一步/未决问题，≤ 5 KB |
+| 证据清单 | `E:/ua-extras/ua-1/verify/LATEST.json`（或 `<gate 目录>/manifest.json`） | 每条断言的 PASS/FAIL/OBSERVATION + 命令 + junit/结果文件 + 时间戳 |
 
-`TEST_REPORT.md` 不得虚构，**没跑的测试不许写 PASS**。
+- 小改动 / 集中修复：1 页阶段简报（模板 `E:/ua-extras/docs/development/templates/STAGE_BRIEF.md`）+ 1 份交付报告即可，不再拆成六份。
+- 旧 `TASK.md / DESIGN.md / IMPLEMENTATION.md / TEST_REPORT.md / WALKTHROUGH.md / HANDOFF.md` 六份制仅对 `E:/ua-extras/docs/development/tasks/TASK-002..007` 有效，属历史证据，**不再适用于新工作**。
+- **测试口径不变量**：PASS / FAIL / NOT_RUN / BLOCKED 必须分列；不得虚构，**没跑的测试不许写 PASS**。
 
 ## 5. 修改纪律
 
-- 任务书里声明的 **write-set 之外一律不许改**。需要改更多，先向主 Agent 申请。
-- 一个任务一个分支/worktree，`main` 只接收合并。
+- write-set 之外一律不许改。需要改更多，先向主 Agent / 负责人申请。
+- 一个阶段一个分支/worktree，`main` 只接收合并。阶段合并后尽快清理已合并 worktree（`git worktree remove`）；未合并分支与未验收改动保留。
 - **不得为了变绿而放宽断言、删测试、加 skip**。用例数只能增不能减。
 - 不得 `--no-verify` 跳过钩子；不得用覆盖文件的方式解决冲突。
 - 不得把未实现说成已实现，不得把预留模块说成已完成模块。
 
-## 6. 质量门（提交前自己跑，并把原始输出贴进 TEST_REPORT）
+## 6. 三级测试门（减少重复全量，不删任何断言）
 
-统一命令与 CI（`.github/workflows/ci.yml`）**完全同源**：都是下面这组标准工具 CLI，
-不经过任何自定义脚本。`scripts/check.py` 已在 `fab639a`（根目录收敛）中有意移除，
-不要再引用它——引用一个不存在的文件只会让检查在第一步就假红。
+统一入口：`python E:/ua-extras/scripts/eng/gate.py <l1|l2|l3|status>`；判绿只认 junit XML；每次执行写入 `E:/ua-extras/state/metrics.jsonl`。
 
-```bash
-python -m ruff check .                       # Ruff lint（全仓，含 src/tests/applications）
-python -m ruff format --check .              # Ruff format 检查
-python -m mypy                               # Mypy strict（配置见 pyproject.toml [tool.mypy]）
-python -m pytest -q -m "not live" --junitxml=.ua/check-report.xml
-python -m pytest tests/architecture -q       # 分层 / 仓库布局守门（单列，便于定位）
-```
+| 级别 | 何时 | 命令 | 内容 |
+|---|---|---|---|
+| **L1 定向** | 每次改动后 | `gate.py l1 <受影响的测试文件...>` | 只跑受影响测试（`-m "not live"`）+ junit，输出一行结论表 |
+| **L2 阶段门** | 阶段提交前一次 | `gate.py l2 --with-acceptance` | 全量 `pytest -q -m "not live"` + 统一验收（13 + 16 + 17 + 真实模型切换），各 1 次；**同一 commit 证据自动复用，不重跑** |
+| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3` | 复用同 commit 的 L2 证据并冻结 manifest，不重复执行；复核 Agent 只独立重跑受影响子集 |
 
-> 依赖：上述命令要求已安装 `.[dev,api,mqtt,image]`。`image`（Pillow）**不是可选**：
-> 3 个 MCP 图片落盘测试会真压缩图片，缺它就直接失败（无 importorskip 兜底）。
->
-> **基线欠账（如实暴露，不得降级掩盖）**：在 F0 基线 `288a5b5` 上，
-> `ruff format --check .` 有 91 个文件未格式化（43 src + 48 tests）、
-> `mypy` 有 11 个报错（9 个 experience/memory 源码类型错误 + 2 个 desktop 可选依赖
-> uvicorn/webview 未装的 import-not-found）——
-> 这些门**当前是红的**，由后续经审批的专项清零（格式化全仓 / 修 experience/memory 类型）。
-> F1 只负责让检查入口真实可执行、口径与 CI 一致，不修改边界外的业务源码来凑绿。
+- 质量门基础命令与 CI（`.github/workflows/ci.yml`）同源，仍使用标准工具 CLI：
+  `python -m ruff check .` · `python -m ruff format --check .` · `python -m mypy` · `pytest` · `tests/architecture`。
+  开发期 ruff / mypy 可直接执行或经 `scripts/eng/gate_lite.py`；**不再要求每次提交前跑全量 pytest**。
+- **禁止在同一 commit 重复执行相同全量或验收**；需要重跑必须加 `--force` 并在交付说明写明原因（抖动/修复后重验）。
+- 真实模型用例（`s1` / `s6-real` / `real_switch`）只在 L2/L3 跑一次；开发期用确定性桩验证同一逻辑，**不得删减真实模型门禁**。
+- 判绿口径：只认 junit xml 的 `failures` / `errors`；`skipped`、`deselected`、`NOT_RUN` 单列不算通过。退出码陷阱与 CI 口径说明见 `scripts/eng/README.md`。
+- 基线欠账如实暴露：`main` 基线 `bafe011` 的 ruff format / mypy 历史欠账已在 `workbuddy/ua-1-fix` 清零（待合并），**不得在报告里把未合并分支的绿写成 main 已绿**。
 
-### 统计口径（六态分列，不得含糊）
+## 7. 文档与状态同步
 
-- **passed / failed / errors**：只认 junit xml（`.ua/check-report.xml`）的
-  `testsuite.failures` 与 `testsuite.errors`。判红绿以这两项为准。
-- **skipped**：junit 的 `<skipped>`；设备夹具缺失等环境性跳过，单列、不算通过。
-- **deselected**：`-m "not live"` 过滤掉的 live 用例，不是"通过"也不是"失败"。
-- **NOT_RUN**：根本没执行的检查（例如本机没装 mypy），必须写明，**绝不算通过**。
-- **退出码陷阱**：pytest 收尾若报 `SAFE_DELETE_BULK_CONFIRM_REQUIRED` 导致退出码 1，
-  是安全沙箱拦了临时目录清理，`failures=0 errors=0` 时**不是测试失败**；
-  反过来，退出码 0 但若 junit 不存在或 `failures/errors>0`，也不算通过。
-- **CI 修复 ≠ 远程通过**：改了 ci.yml 只代表本地命令口径已对齐；
-  远程 CI 是否真的绿，必须等 GitHub Actions 实际跑完并看结果，不得在本地宣称。
+- 文档根：`E:/ua-extras/docs/`，六桶：`architecture / contracts / development / guides / operations / plugins`。仓库内不放 docs、报告与任务交付物。
+- 模块地图：`MAP.md` + `MAP_INDEX.md`；新增/删除模块后运行 `python E:/ua-extras/scripts/eng/map_index.py build` 刷新索引（以源码为准，索引只作导航）。
+- 决策记录：`E:/ua-extras/docs/development/decisions/DEC-xxx.md`。旧 `DECISION_LOG.md`、`IMPLEMENTATION_STATUS.md` 已冻结归档，**不再更新**；冲突时以阶段状态文件 `state/CURRENT.md` 为准。
+- 规则变更须同时更新本文件与协议；旧版本归档到 `E:/ua-extras/_archive/`，**不得静默覆盖**。
 
-## 7. 文档同步
+## 8. 源码读取与双 Agent 协作
 
-- `docs/` 只能是六桶：`architecture / contracts / development / guides / operations / plugins`。
-- 新增模块必须同步 `docs/architecture/MAP.md` 与架构图，否则 `test_docs_layout` / `test_arch_diagram` 会红。
-- 与旧文档说法不一致时，先在 `development_plan/CHANGE_MANAGEMENT/DECISION_LOG.md` 记差异，**不得静默改旧文档**。
+- **读取纪律**：先读 `state/CURRENT.md` → `MAP.md` / `MAP_INDEX.md` → `git diff --stat` / `git log -1 -- <file>` → 带 `offset/limit` 读必要区间。同一文件同一轮不重复整读未变化内容；两个 worktree 的同名文件用 `git diff` 对比，不各读一遍。
+- **实现与复核分离**：实施 Agent 只写；复核 Agent 只读只验、不改代码。未复核不得设 `ACCEPTED`。
+- **子 Agent 默认后台运行**（除下一步立即依赖其结论外），主 Agent 等待期做只读准备或下一阶段设计；子 Agent 只回传「结论表 ≤ 2 KB + 证据路径」，原始日志落盘不回传。
+- **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 同 commit 的 L2 证据；只独立重跑受影响子集与新增断言，不重复跑全量。
+- **机械操作脚本化**：junit 汇总、Git 快照、状态渲染、证据清单与密钥扫描、报告路径检查、会话耗时统计，一律用 `E:/ua-extras/scripts/eng/` 下的确定性脚本，不手工拼临时解析命令。
 
-## 8. 需要先问的 7 类决策
+## 9. 需要先问的 7 类决策
 
 顶层架构调整 · 核心模块职责变化 · 公共接口与重要数据结构 · Security 安全底线与审批规则 · 大规模重构 · 重要功能或数据删除 · 明显增加复杂度的设计。
 
