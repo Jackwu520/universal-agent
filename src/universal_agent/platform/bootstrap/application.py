@@ -19,7 +19,7 @@ import logging
 import os
 import time
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,10 +50,14 @@ from universal_agent.agent.context.memory.providers.store import (
     build_memory_tools,
 )
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import repair
+from universal_agent.agent.context.session.repair import (
+    call_signature,
+    repair,
+    uncertain_tool_calls,
+)
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
 from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
-from universal_agent.agent.intelligence.contracts.types import Usage
+from universal_agent.agent.intelligence.contracts.types import JsonValue, Usage
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource
 from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
@@ -142,6 +146,29 @@ _LOGGER = logging.getLogger(__name__)
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
+
+
+def _replay_guard_for(
+    log: SessionLog,
+) -> Callable[[str, dict[str, JsonValue]], str | None]:
+    """结果未知（TOOL_OUTCOME_UNKNOWN）的旧调用：同签名重试必须经用户明确批准。
+
+    只读当前 `log.events` 推导（不另存账本），因此进程被杀重启后结论不变；
+    同一签名之后拿到明确结果（成功 / 确定性失败）即自动解除。
+    """
+
+    def check(name: str, arguments: dict[str, JsonValue]) -> str | None:
+        uncertain = uncertain_tool_calls(log.events)
+        if not uncertain:
+            return None
+        if call_signature(name, arguments) not in uncertain:
+            return None
+        return (
+            f"该调用与之前一次结果未知（TOOL_OUTCOME_UNKNOWN）的 {name} 调用完全相同："
+            "必须先核实外部实际状态，并由用户明确批准后才能重试"
+        )
+
+    return check
 
 
 @dataclass(slots=True)
@@ -1180,6 +1207,8 @@ class Runtime:
             # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
             # 执行器自己新建一条的话，扩展挂上去永远收不到调用——那正是"有件没接线"。
             bus=bus,
+            # 重放守卫：同一会话里"结果未知的旧调用"不能被盲目重试（见 repair.uncertain_tool_calls）。
+            replay_guard=_replay_guard_for(log),
         )
         services: dict[str, object] = {
             "execution": self.execution,

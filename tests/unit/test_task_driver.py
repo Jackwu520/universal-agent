@@ -1,0 +1,492 @@
+"""持续任务驱动纯逻辑（agent/runtime/task/driver.py）的契约测试。
+
+这里不跑 Agent、不碰 HTTP：只把事件流摆成各种相位，验证"下一步该做什么"的判定。
+真正写日志、跑 turn 的装配由 integration/e2e 的驱动测试覆盖。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from universal_agent.agent.context.session.events import TurnEndReason
+from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.agent.context.session.repair import (
+    TOOL_NOT_STARTED,
+    TOOL_OUTCOME_UNKNOWN,
+    repair,
+)
+from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
+from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.agent.kernel.types.goal import Goal, GoalError, GoalPhase
+from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.agent.runtime.task import driver
+
+NOW = "2026-12-03T12:00:00+00:00"
+
+
+def _goal(
+    objective: str = "整理三份材料",
+    *,
+    phase: GoalPhase = GoalPhase.ACTIVE,
+    max_rounds: int = 3,
+    rounds_started: int = 0,
+    revision: int = 1,
+    blocker: str | None = None,
+) -> Goal:
+    return Goal(
+        id="g1",
+        objective=objective,
+        phase=phase,
+        revision=revision,
+        rounds_started=rounds_started,
+        max_rounds=max_rounds,
+        blocker=blocker,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+async def _new_log(tmp_path: Path) -> SessionLog:
+    clock = FrozenClock(datetime(2026, 12, 3, 12, 0, tzinfo=UTC))
+    store = JsonlStore(tmp_path / "sessions")
+    return await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
+
+
+def _tool_result(log: SessionLog, call_id: str, text: str, *, code: str | None = None) -> None:
+    message = ToolResultMessage(
+        tool_call_id=call_id,
+        content=[TextBlock(text=text)],
+        is_error=code is not None and code != "OK",
+    )
+    log.tool_result(message, code=code)
+
+
+def _seed_round(log: SessionLog, goal: Goal, *, turn: int = 1) -> int:
+    """从 active 目标开一轮：返回 round_start 事件的 seq。"""
+    next_goal = driver.begin_round(goal, now=NOW)
+    event = log.goal_change(next_goal, operation="round_start", turn=log.last_turn(), step=0)
+    return event.seq
+
+
+# —— assess_task ——
+
+
+async def test_no_goal_is_not_drivable(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    assessment = driver.assess_task(log.events)
+    assert assessment.status is driver.TaskStatus.NO_GOAL
+    assert not assessment.drivable
+
+
+async def test_active_goal_is_drivable_and_reports_round(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    _goal_event = log.goal_change(_goal(max_rounds=6), operation="create", turn=0, step=0)
+    assessment = driver.assess_task(log.events)
+    assert assessment.status is driver.TaskStatus.ACTIVE
+    assert assessment.drivable
+    assert assessment.goal_id == "g1"
+    assert assessment.round_no == 0
+    assert assessment.max_rounds == 6
+
+
+async def test_paused_blocked_complete_are_not_drivable(tmp_path: Path) -> None:
+    for phase, blocker in (
+        (GoalPhase.PAUSED, None),
+        (GoalPhase.BLOCKED, "缺少凭据"),
+        (GoalPhase.COMPLETE, None),
+    ):
+        log = await _new_log(tmp_path / phase.value)
+        log.goal_change(_goal(phase=phase, blocker=blocker), operation="create", turn=0, step=0)
+        assessment = driver.assess_task(log.events)
+        assert not assessment.drivable
+        assert (
+            assessment.status
+            is {
+                GoalPhase.PAUSED: driver.TaskStatus.PAUSED,
+                GoalPhase.BLOCKED: driver.TaskStatus.BLOCKED,
+                GoalPhase.COMPLETE: driver.TaskStatus.COMPLETE,
+            }[phase]
+        )
+        if phase is GoalPhase.BLOCKED:
+            assert assessment.reason == "缺少凭据"
+
+
+async def test_open_turn_needs_repair_before_driving(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    log.goal_change(_goal(), operation="create", turn=0, step=0)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    assessment = driver.assess_task(log.events)
+    assert assessment.status is driver.TaskStatus.NEEDS_REPAIR
+    assert assessment.drivable
+
+
+async def test_round_budget_exhausted_is_not_drivable(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    log.goal_change(_goal(max_rounds=2, rounds_started=2), operation="create", turn=0, step=0)
+    assessment = driver.assess_task(log.events)
+    assert assessment.status is driver.TaskStatus.EXHAUSTED
+    assert not assessment.drivable
+    assert "最大轮次上限" in (assessment.reason or "")
+
+
+# —— begin_round ——
+
+
+def test_begin_round_increments_rounds_and_revision() -> None:
+    goal = _goal(max_rounds=3, rounds_started=0, revision=1)
+    nxt = driver.begin_round(goal, now=NOW)
+    assert nxt.rounds_started == 1
+    assert nxt.revision == 2
+    assert nxt.updated_at == NOW
+    assert nxt.phase is GoalPhase.ACTIVE
+
+
+def test_begin_round_rejects_exhausted_or_non_active() -> None:
+    with pytest.raises(GoalError):
+        driver.begin_round(_goal(max_rounds=1, rounds_started=1), now=NOW)
+    with pytest.raises(GoalError):
+        driver.begin_round(_goal(phase=GoalPhase.PAUSED), now=NOW)
+
+
+# —— verify_completion ——
+
+
+async def test_completion_verified_only_in_completed_turn(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=2, rounds_started=1),
+        operation="complete",
+        turn=1,
+        step=1,
+    )
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = Goal.model_validate(
+        {
+            "id": "g1",
+            "objective": "整理三份材料",
+            "phase": "complete",
+            "revision": 2,
+            "rounds_started": 1,
+            "max_rounds": 3,
+        }
+    )
+    check = driver.verify_completion(log.events, current)
+    assert check.verified
+    assert "turn 1" in check.reason
+
+
+async def test_completion_in_failed_turn_is_not_verified(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=2), operation="complete", turn=1, step=1
+    )
+    log.turn_end(1, TurnEndReason.ERROR)
+    current = Goal.model_validate(
+        {"id": "g1", "objective": "整理三份材料", "phase": "complete", "revision": 2}
+    )
+    check = driver.verify_completion(log.events, current)
+    assert not check.verified
+    assert "error" in check.reason
+
+
+async def test_completion_in_other_task_turn_is_not_verified(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    log.turn_start(1, task_id="g-other", trigger="user")
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=2), operation="complete", turn=1, step=1
+    )
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = Goal.model_validate(
+        {"id": "g1", "objective": "整理三份材料", "phase": "complete", "revision": 2}
+    )
+    check = driver.verify_completion(log.events, current)
+    assert not check.verified
+    assert "g-other" in check.reason
+
+
+# —— decide_after_round ——
+
+
+async def test_round_completing_goal_is_accepted_with_notice(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "update_goal", {"action": "complete", "revision": 2}, turn=1, step=1)
+    _tool_result(log, "c1", "ok")
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=3, rounds_started=1),
+        operation="complete",
+        turn=1,
+        step=1,
+    )
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.COMPLETE
+    assert followup.verification is not None and followup.verification.verified
+    assert followup.notice is not None and "已完成" in followup.notice
+
+
+async def test_round_completing_goal_in_failed_turn_is_flagged(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=3, rounds_started=1),
+        operation="complete",
+        turn=1,
+        step=1,
+    )
+    log.step_end(1, 1, finish="error")
+    log.turn_end(1, TurnEndReason.ERROR)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.COMPLETE_UNVERIFIED
+    assert followup.verification is not None and not followup.verification.verified
+    assert followup.notice is not None and "未通过" in followup.notice
+
+
+async def test_active_goal_with_no_tool_calls_blocks_instead_of_looping(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.step_end(1, 1, finish="stop")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "未调用工具" in (followup.reason or "")
+    assert followup.notice is not None and "阻塞" in followup.notice
+
+
+async def test_active_goal_with_progress_continues_next_round(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c1", "content", code="OK")
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.CONTINUE
+    assert "1 次工具调用" in (followup.reason or "")
+
+
+async def test_denied_tool_blocks_with_authorization_reason(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "write_file", {"path": "a.txt", "content": "x"}, turn=1, step=1)
+    _tool_result(log, "c1", "TOOL_DENIED: user denied write_file", code=str(ErrorCode.TOOL_DENIED))
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "授权" in (followup.reason or "") or "权限" in (followup.reason or "")
+
+
+async def test_turn_stopped_without_progress_blocks(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.step_end(1, 1, finish="stop")
+    log.turn_end(
+        1,
+        TurnEndReason.BLOCKED,
+        error={"code": str(ErrorCode.TURN_STOPPED), "message": "目标未标记完成，模型停止推进"},
+    )
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "未标记完成" in (followup.reason or "")
+
+
+async def test_turn_stopped_after_progress_continues(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c1", "ok")
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(
+        1,
+        TurnEndReason.BLOCKED,
+        error={"code": str(ErrorCode.TURN_STOPPED), "message": "目标未标记完成，模型停止推进"},
+    )
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.CONTINUE
+
+
+async def test_timeout_blocks_task(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    log.turn_end(
+        1,
+        TurnEndReason.BLOCKED,
+        error={"code": str(ErrorCode.TURN_TIMEOUT), "message": "turn exceeded 1s"},
+    )
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "超时" in (followup.reason or "")
+
+
+async def test_error_blocks_with_failure_reason(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.turn_end(
+        1,
+        TurnEndReason.ERROR,
+        error={"code": str(ErrorCode.LLM_HTTP_ERROR), "message": "upstream 500"},
+    )
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "执行失败" in (followup.reason or "")
+    assert "LLM_HTTP_ERROR" in (followup.reason or "")
+
+
+async def test_user_cancel_pauses_and_dispose_keeps_goal(tmp_path: Path) -> None:
+    for cause, expected in (
+        ("user", driver.RoundDisposition.PAUSE),
+        ("disposed", driver.RoundDisposition.NO_TRANSITION),
+    ):
+        log = await _new_log(tmp_path / cause)
+        goal = _goal()
+        log.goal_change(goal, operation="create", turn=0, step=0)
+        seq = _seed_round(log, goal)
+        log.turn_start(1, task_id="g1", trigger="driver")
+        log.step_start(1, 1)
+        log.turn_end(1, TurnEndReason.ABORTED, cancel_cause=cause)
+        followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+        assert followup.disposition is expected
+        if cause == "user":
+            assert followup.notice is not None and "暂停" in followup.notice
+
+
+async def test_rounds_exhausted_blocks_with_budget_reason(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal(max_rounds=1, rounds_started=0)
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c1", "ok")
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.BLOCK
+    assert "最大轮次上限" in (followup.reason or "")
+
+
+async def test_goal_cleared_during_round_is_cleared(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.goal_change(goal, operation="clear", turn=1, step=1)
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.CLEARED
+
+
+async def test_model_block_notifies_with_persisted_reason(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    blocked = _goal(phase=GoalPhase.BLOCKED, blocker="缺少 API 密钥", revision=3, rounds_started=1)
+    log.goal_change(blocked, operation="block", turn=1, step=1)
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.WAIT_BLOCKED
+    assert followup.notice is not None and "缺少 API 密钥" in followup.notice
+
+
+async def test_no_turn_after_round_start(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.NO_TURN
+
+
+# —— 恢复提示 ——
+
+
+async def test_recovery_notes_separate_unknown_from_not_started(tmp_path: Path) -> None:
+    log = await _new_log(tmp_path)
+    log.goal_change(_goal(), operation="create", turn=0, step=0)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "write_file", {"path": "a.txt", "content": "x"}, turn=1, step=1)
+    log.tool_start("c1", turn=1, step=1)
+    log.tool_call("c2", "read_file", {"path": "b.txt"}, turn=1, step=1)
+    repaired = await repair(log)
+    assert any(e.data.get("code") == TOOL_OUTCOME_UNKNOWN for e in repaired)
+    assert any(e.data.get("code") == TOOL_NOT_STARTED for e in repaired)
+
+    notes = driver.recovery_notes(log.events)
+    by_tool = {note.tool: note.code for note in notes}
+    assert by_tool == {"write_file": TOOL_OUTCOME_UNKNOWN, "read_file": TOOL_NOT_STARTED}
+
+    goal = _goal()
+    text = driver.build_round_instruction(goal, round_no=2, max_rounds=5, recovery=notes)
+    assert "整理三份材料" in text
+    assert "revision=1" in text
+    assert "第 2/5 轮" in text
+    assert "TOOL_OUTCOME_UNKNOWN" in text
+    assert "write_file" in text
+    assert "TOOL_NOT_STARTED" in text
+    assert "read_file" in text
+    assert "不要未经确认就重复执行" in text
+
+
+def test_instruction_without_recovery_has_no_recovery_section() -> None:
+    text = driver.build_round_instruction(_goal(), round_no=1, max_rounds=3)
+    assert "上次运行异常退出" not in text

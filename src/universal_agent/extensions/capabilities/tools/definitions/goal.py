@@ -55,8 +55,9 @@ class UpdateGoalArgs(BaseModel):
         ge=1,
         le=1_000,
         description=(
-            "续跑轮数上限（预留字段），默认 256。create / edit 用。"
-            "注意：当前运行时**没有**自动续跑，这个上限只是记录下来，不会让 Agent 自行继续。"
+            "续跑轮数上限，默认 256。create / edit 用。"
+            "目标为 active 时，运行中的服务会按这个上限自动续跑（一轮一个 turn）；"
+            "轮次用尽仍未完成会被标记为 blocked。"
         ),
     )
     reason: str | None = Field(
@@ -76,11 +77,10 @@ def _render(goal: Goal | None) -> str:
         f"目标：{goal.objective}",
         f"状态：{goal.phase}（修订 {goal.revision}）",
         f"goal_id：{goal.id}",
-        # 续跑轮数只是记下来的数字：运行时**没有**自动续跑，只有收到新消息才会继续。
-        # 这里一旦写成"已自动续跑 X 轮"，模型就会以为不说话也会自己往下做，
-        # 于是回一句"我会继续推进"然后停在那里——比不写更糟。
-        f"续跑：已记录 {goal.rounds_started}/{goal.max_rounds} 轮"
-        "（上限只是记录下来的配置，当前运行时不会自动续跑）",
+        # 数字是真实的轮次计数：服务运行时后台驱动会为 active 目标自动续跑。
+        # 但不要写成"我已经在后台继续"——是否继续由运行时决定，不是模型的一句话。
+        f"续跑：已开始 {goal.rounds_started}/{goal.max_rounds} 轮"
+        "（active 目标在服务运行时会被后台驱动继续推进；达到上限或阻塞即停）",
     ]
     if goal.blocker:
         lines.append(f"阻塞原因：{goal.blocker}")

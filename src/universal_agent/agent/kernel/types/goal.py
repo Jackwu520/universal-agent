@@ -5,7 +5,8 @@
 把它们合成一个东西，结果是：改一步计划就得重发一遍目标，而目标一改，历史里的
 "用户当初到底要什么"就没了。
 
-设计取自 DSH `packages/goal` 的三条硬约束，但**没有**接它的自动续跑轮：
+设计取自 DSH `packages/goal` 的三条硬约束（自动续跑轮由
+`agent/runtime/task/driver.py` + `platform/bootstrap/persistent.py` 承载，本文件只管状态机）：
 
 1. **一个会话最多一个当前目标。** 未完成的（active / paused / blocked）必须先
    edit / pause / complete / block / clear，才能建新的。允许多个目标并存的结果是
@@ -14,7 +15,8 @@
    不匹配就报 `GOAL_STALE` 而不是覆盖。这是为了防住"模型拿着三轮前的视图改目标"：
    它以为自己改了目标，实际改的是已经被用户换掉的那个。
 3. **状态机只管相位，不管调度。** `active / paused / blocked / complete` 是事实；
-   "要不要自动接着干"是另一个决定（DSH 放在 `goal-round-driver`），本期不做。
+   "要不要自动接着干"是另一个决定（DSH 放在 `goal-round-driver`），在装配层由
+   后台任务驱动实现，本文件不 import 任何调度代码。
 
 为什么放在 kernel：tools（参数与回显）、session（事件载荷）、product（接口与前端）
 三边都要用，放任何一侧都会逼出反向依赖——和 `todo.py` 同一个理由。
@@ -29,8 +31,8 @@ from pydantic import BaseModel, Field
 
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
 
-# 自动续跑的轮数上限。本期不跑自动轮，但把它留在数据里：以后接 driver 时
-# 不需要给老日志补字段——老事件里没有这个键，读出来就是默认值。
+# 自动续跑的轮数上限。老日志里没有这个键，读出来就是默认值；
+# 后台驱动按 `rounds_started / max_rounds` 做轮次预算。
 DEFAULT_MAX_ROUNDS = 256
 
 _OBJECTIVE_MAX = 2_000

@@ -55,6 +55,10 @@ from universal_agent.agent.runtime.state.events import (
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.platform.bootstrap.persistent import (
+    PersistentTaskDriver,
+    RoundBody,
+)
 from universal_agent.platform.configuration.config import (
     Settings,
     refresh_model_budget,
@@ -266,6 +270,8 @@ class AppState:
         # 装配换过（目前只有换工作区）但当时**正在跑 turn** 的会话。它们的 Agent 已经
         # 不该再用，可中途换写入者会让事件流出现重复 seq，所以只能等它空闲下来。
         self.stale: set[str] = set()
+        # 持续任务驱动（服务生命周期内存在）。关闭 `task_driver` 时为 None。
+        self.driver: PersistentTaskDriver | None = None
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self.locks.setdefault(session_id, asyncio.Lock())
@@ -283,9 +289,23 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         # 主动提醒：服务启动即开始轮询。用户不发消息时也能到点触发。
         if state.runtime.reminders is not None:
             state.runtime.reminders.start()
+        # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
+        # 轮次共用每会话锁，不会出现两个执行者。
+        if state.settings.task_driver:
+            state.driver = PersistentTaskDriver(
+                state.runtime,
+                _ApiTaskHost(state),
+                poll_interval_s=state.settings.task_driver_poll_s,
+                max_concurrent_rounds=state.settings.task_driver_max_concurrent,
+            )
+            state.driver.start()
         try:
             yield
         finally:
+            # 先停驱动（取消在途轮次、目标保留 active），再关运行时资源。
+            if state.driver is not None:
+                await state.driver.stop()
+                state.driver = None
             await state.runtime.close()
             state.runtime = None
 
@@ -576,6 +596,52 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
                 state.stale.discard(session_id)
             else:
                 state.stale.add(session_id)
+
+    class _ApiTaskHost:
+        """把后台驱动接到服务进程的**同一条串行通道**上。
+
+        关键不是复用 Agent 对象，而是复用同一把每会话锁与同一份常驻 `(log, agent)`：
+        驱动轮次和用户消息不能各拿一份 Chat 历史各写各的（重复 seq）。
+        审批人沿用 `state.broker`（界面弹窗），权限沿用 `Settings.permission`
+        （不提升、不自动放行）。`runners` 登记后 `/cancel` 对后台轮次同样生效。
+        """
+
+        def __init__(self, app_state: AppState) -> None:
+            self._state = app_state
+
+        async def with_session(self, session_id: str, body: RoundBody) -> bool:
+            app_state = self._state
+            rt = app_state.runtime
+            if rt is None:
+                return False
+            lock = app_state.lock(session_id)
+            if lock.locked():
+                return False
+            async with lock:
+                bus = TypedEventBus()
+                log, agent = await _resident(
+                    rt, session_id, permission=None, max_steps=None, bus=bus
+                )
+                app_state.runners[session_id] = agent
+                try:
+                    await body(log, agent, bus)
+                finally:
+                    if app_state.runners.get(session_id) is agent:
+                        app_state.runners.pop(session_id, None)
+            return True
+
+        def cancel_active(
+            self,
+            session_id: str,
+            *,
+            cause: CancelCause = CancelCause.DISPOSED,
+            reason: str | None = None,
+        ) -> bool:
+            agent = self._state.runners.get(session_id)
+            if agent is None:
+                return False
+            agent.cancel(cause, reason=reason)
+            return True
 
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, payload: SendMessage) -> dict[str, Any]:

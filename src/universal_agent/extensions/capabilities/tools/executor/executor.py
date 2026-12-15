@@ -58,6 +58,11 @@ from universal_agent.security.policy.permission import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 重放守卫：收到 (工具名, 模型原始参数) 返回非空说明时，把这次调用**强制降级为审批**，
+# 即使当前权限档位是 ALLOW。用于"上一次同样的调用结果未知（可能有副作用）"——
+# 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
+ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
+
 
 class ToolRun(StrictModel):
     tool_call_id: str
@@ -97,6 +102,7 @@ class ToolExecutor:
         spill: SpillStore | None = None,
         remember_approvals: bool = True,
         bus: TypedEventBus | None = None,
+        replay_guard: ReplayGuard | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -117,6 +123,7 @@ class ToolExecutor:
         self._remember = remember_approvals
         self._turn = -1
         self._approved: set[tuple[str, DangerLevel]] = set()
+        self._replay_guard = replay_guard
 
     @property
     def registry(self) -> ToolRegistry:
@@ -180,8 +187,22 @@ class ToolExecutor:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
             )
+        # 重放守卫：用**模型原始参数**（`call.arguments`，与日志 `tool/call` 同一份）
+        # 去比对"结果未知的旧调用"。只读工具没有副作用，永远不拦。
+        forced_replay = (
+            self._replay_guard(definition.name, call.arguments)
+            if self._replay_guard is not None and definition.danger is not DangerLevel.READ
+            else None
+        )
+        if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
+            decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
         if decision.kind is DecisionKind.ASK:
-            reusable = self._remember and decision.remember and not definition.always_confirm
+            reusable = (
+                self._remember
+                and decision.remember
+                and not definition.always_confirm
+                and forced_replay is None
+            )
             approval_key = (definition.name, definition.danger)
             if reusable and approval_key in self._approved:
                 decision = Decision(

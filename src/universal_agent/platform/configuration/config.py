@@ -130,6 +130,14 @@ class Settings(StrictModel):
     compact_at: float = 0.6
     compact_keep: float = 0.35
     approval_timeout_s: float = 300.0
+    # —— 持续任务驱动（UA-1）——
+    # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
+    # 关闭后驱动不启动（目标仍可被手动操作），用于脚本化测试或不希望自动续跑的部署。
+    task_driver: bool = True
+    # 扫描间隔（秒）：多久看一次各会话有没有该继续的目标。
+    task_driver_poll_s: float = 1.0
+    # 同时最多跑几个会话的驱动轮次（同一会话永远只有一个执行者）。
+    task_driver_max_concurrent: int = 1
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -360,6 +368,9 @@ class Settings(StrictModel):
             compact_at=compact_at,
             compact_keep=compact_keep,
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
+            task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
+            task_driver_max_concurrent=int(merged.get("UA_TASK_DRIVER_MAX_CONCURRENT") or 1),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),

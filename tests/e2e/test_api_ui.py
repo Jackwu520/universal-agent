@@ -33,6 +33,8 @@ def settings_for(tmp_path: Path) -> Settings:
         skills_dir=data / "skills",
         memory_file=data / "memory.jsonl",
         permission=PermissionMode.ALLOW,
+        # 这些用例用脚本化模型且会立 active 目标；关掉后台驱动以免它消费脚本。
+        task_driver=False,
     )
 
 
