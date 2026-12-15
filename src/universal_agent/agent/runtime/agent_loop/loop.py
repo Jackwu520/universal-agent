@@ -1632,11 +1632,13 @@ class Agent:
         # 留在队首意味着裁剪第一刀就砍它，而那一刀会把它永久遮蔽掉（见 `BuiltContext`）。
         summary_seq = self._visible_summary_seq()
         summary = self._summary_for_prompt()
-        built = self._context.build(self._surface_nodes(summary_seq), summary=summary)
+        nodes = self._surface_nodes(summary_seq)
+        built = self._context.build(nodes, summary=summary)
         if built.trimmed:
+            start_seq, end_seq = self._trimmed_range(built.dropped_seqs)
             self._log.context_trimmed(
-                start_seq=built.dropped_seqs[0],
-                end_seq=built.dropped_seqs[-1],
+                start_seq=start_seq,
+                end_seq=end_seq,
                 before_chars=built.dropped_chars,
                 units=built.dropped_units,
             )
@@ -1644,6 +1646,35 @@ class Agent:
         self._report_context_usage(built)
         self._warn_if_system_too_large(built)
         return list(built.messages)
+
+    def _trimmed_range(self, dropped_seqs: Sequence[int]) -> tuple[int, int]:
+        """把一批被丢弃的节点折成一个合法的 `surface.replace` 区间。
+
+        不能直接取 `dropped_seqs[0]` / `[-1]`：`context/trimmed` 与 `compaction`
+        两类代替者节点的**身份 seq 是日志末尾的写入位置**，而它出现的位置是被它
+        替代区间的起点。于是一轮里第二次裁剪时，被丢弃的节点列表会同时包含上一轮
+        裁剪注记的 seq（大）和它后面的普通消息 seq（小），首尾一取就是
+        `start > end` 的非法区间——`fold_surface_nodes` 直接报 SESSION_CORRUPT，
+        整轮 turn 失败。这不是理论问题：预算较小、工具结果较长时第二次裁剪必现。
+
+        所以端点按"真实被遮蔽的原始范围"来算：普通节点用自己的 seq，代替者节点用
+        它自己 surface 的区间。代替者自身的身份 seq 不参与——它本来就不会在自己的
+        seq 处输出（有 surface 的事件会被跳过），把大 seq 纳入端点是唯一会连带遮掉
+        保留节点的写法。
+        """
+        events = {event.seq: event for event in self._log.events}
+        starts: list[int] = []
+        ends: list[int] = []
+        for seq in dropped_seqs:
+            event = events.get(seq)
+            surface = event.surface if event is not None else None
+            if isinstance(surface, SurfaceReplace):
+                starts.append(surface.start_seq)
+                ends.append(surface.end_seq)
+            else:
+                starts.append(seq)
+                ends.append(seq)
+        return min(starts), max(ends)
 
     def _summary_for_prompt(self) -> Message | None:
         """注入用的摘要：注入侧有**真实**长度上限，且不许动【未完成】【关键决定】。
