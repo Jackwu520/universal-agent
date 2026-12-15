@@ -20,7 +20,11 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.policy.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    PermissionMode,
+)
 
 TASK_CALL = (
     "t1",
@@ -149,5 +153,155 @@ async def test_subagent_approval_surfaces_in_parent_session(tmp_path: Path) -> N
         # 先批准"要不要派子代理"，再批准子代理内部的写操作。
         assert [request.tool for request in approver.requests] == ["task", "write_file"]
         assert {request.session_id for request in approver.requests} == {str(log.session_id)}
+    finally:
+        await runtime.close()
+
+
+class _SelectiveApprover:
+    """只批准指定的工具，其余拒绝；记录所有转给自己的审批请求。"""
+
+    def __init__(self, allowed_tools: set[str]) -> None:
+        self._allowed = allowed_tools
+        self.requests: list[ApprovalRequest] = []
+
+    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+        self.requests.append(request)
+        return ApprovalOutcome(approved=request.tool in self._allowed, note="selective")
+
+
+async def test_background_subagent_inherits_unattended_exec_guard(tmp_path: Path) -> None:
+    """FIX-R2 / B4：批准父代理的 task 不代表批准子代理内部的危险操作。"""
+    script = [
+        tool_stream([TASK_CALL]),
+        tool_stream([("s1", "shell", {"command": "echo child > child_ran.txt", "timeout_s": 20})]),
+        text_stream("子任务结束"),
+        text_stream("父代理结束"),
+    ]
+    runtime, _ = await runtime_for(tmp_path, script, permission=PermissionMode.ALLOW)
+    try:
+        assert runtime.settings.task_driver_allow_unattended_exec is False
+        log = await runtime.new_session(title="后台父会话")
+        approver = _SelectiveApprover({"task"})
+        agent = runtime.agent(
+            log, approver=approver, permission=PermissionMode.ALLOW, background=True
+        )
+        agent.send("派子任务")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+
+        # 父 task 被批准；子 shell 必须同样触发后台无人值守守卫并逐次确认 →
+        # 用户只批了 task，没有批 shell，因此 shell 必须被拒绝、不能落盘。
+        tools = [getattr(r, "tool", None) for r in approver.requests]
+        assert tools == ["task", "shell"], tools
+        for request in approver.requests:
+            assert request.session_id == str(log.session_id)
+            assert request.must_confirm is True
+        shell_request = approver.requests[1]
+        assert "后台无人值守轮次不得自动执行" in shell_request.reason
+        assert not (tmp_path / "child_ran.txt").exists()
+
+        task_result = next(
+            e
+            for e in log.events
+            if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "t1"
+        )
+        child = await runtime.open_session(str(task_result.tool_result_value()["session_id"]))
+        shell_results = [
+            e
+            for e in child.events
+            if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "s1"
+        ]
+        assert shell_results, [e.type for e in child.events]
+        assert shell_results[0].tool_result_code() == ErrorCode.TOOL_DENIED
+    finally:
+        await runtime.close()
+
+
+async def test_foreground_subagent_keeps_foreground_semantics(tmp_path: Path) -> None:
+    """前台子代理不继承后台守卫：同样的 shell 在显式 ALLOW 下无需审批即可执行。"""
+    script = [
+        tool_stream([TASK_CALL]),
+        tool_stream([("s1", "shell", {"command": "echo fg > child_fg.txt", "timeout_s": 20})]),
+        text_stream("子任务结束"),
+        text_stream("父代理结束"),
+    ]
+    runtime, _ = await runtime_for(tmp_path, script, permission=PermissionMode.ALLOW)
+    try:
+        log = await runtime.new_session(title="前台父会话")
+        agent = runtime.agent(log, permission=PermissionMode.ALLOW, background=False)
+        agent.send("派子任务")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+        assert (tmp_path / "child_fg.txt").read_text(encoding="utf-8").strip() == "fg"
+    finally:
+        await runtime.close()
+
+
+async def test_subagent_permission_cannot_exceed_parent(tmp_path: Path) -> None:
+    """子代理继承父有效权限档位，而不是回落到系统设置：父 ASK 时子写文件仍需审批。"""
+    script = [
+        tool_stream([TASK_CALL]),
+        tool_stream([("w1", "write_file", {"path": "child.txt", "content": "hi"})]),
+        text_stream("写不了"),
+        text_stream("父代理结束"),
+    ]
+    # 系统设置是 ALLOW，但父代理这次请求被显式收窄为 ASK；子代理不能借设置提权。
+    runtime, _ = await runtime_for(tmp_path, script, permission=PermissionMode.ALLOW)
+    try:
+        log = await runtime.new_session(title="ASK 父会话")
+        approver = _SelectiveApprover({"task"})
+        agent = runtime.agent(
+            log, approver=approver, permission=PermissionMode.ASK, background=False
+        )
+        agent.send("派子任务")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+
+        assert [r.tool for r in approver.requests] == ["task", "write_file"]
+        assert {r.session_id for r in approver.requests} == {str(log.session_id)}
+        assert not (tmp_path / "child.txt").exists()
+        task_result = next(
+            e
+            for e in log.events
+            if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "t1"
+        )
+        child = await runtime.open_session(str(task_result.tool_result_value()["session_id"]))
+        write_results = [
+            e
+            for e in child.events
+            if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "w1"
+        ]
+        assert write_results, [e.type for e in child.events]
+        assert write_results[0].tool_result_code() == ErrorCode.TOOL_DENIED
+    finally:
+        await runtime.close()
+
+
+async def test_readonly_parent_cannot_delegate_execution(tmp_path: Path) -> None:
+    """父为 READONLY 时连 task（EXEC）本身都被拒绝，不存在“借子代理执行”的路径。"""
+    script = [tool_stream([TASK_CALL]), text_stream("父代理结束")]
+    runtime, _ = await runtime_for(tmp_path, script, permission=PermissionMode.READONLY)
+    try:
+        log = await runtime.new_session(title="只读父会话")
+        approver = _SelectiveApprover({"task", "shell", "write_file"})
+        agent = runtime.agent(
+            log, approver=approver, permission=PermissionMode.READONLY, background=True
+        )
+        agent.send("派子任务")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+        assert approver.requests == []
+        task_results = [
+            e
+            for e in log.events
+            if e.type is SessionEventType.TOOL_RESULT and e.message().tool_call_id == "t1"
+        ]
+        assert task_results and task_results[0].tool_result_code() == ErrorCode.TOOL_DENIED
+        children = [
+            meta
+            for meta in await runtime.list_sessions()
+            if meta.parent_session == str(log.session_id)
+        ]
+        assert children == []
     finally:
         await runtime.close()

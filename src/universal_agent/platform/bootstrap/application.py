@@ -1253,8 +1253,17 @@ class Runtime:
         if allow_subagents:
             # 把**当前这个 Agent 的**注册表往下传，而不是 self.tools（全量）。
             # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
+            # 子代理必须完整继承父代理的安全约束：有效权限上限（已在 mode 中收窄）、
+            # 后台执行属性（background → unattended_exec_guard）、显式工具授权范围
+            # （permission_grant）与审批中继（_RelayApprover 保留 must_confirm）。
             services["subagent"] = self._make_spawner(
-                log, approver, mode, registry=registry, profile=profile
+                log,
+                approver,
+                mode,
+                registry=registry,
+                profile=profile,
+                permission_grant=permission_grant,
+                background=background,
             )
         # 后台提炼只装配给**顶层** Agent。判据是 `tools is None`：`_make_spawner`
         # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
@@ -1345,6 +1354,7 @@ class Runtime:
         registry: ToolRegistry,
         profile: str,
         permission_grant: PermissionGrant | None = None,
+        background: bool = False,
     ) -> SubagentSpawner:
         """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
 
@@ -1372,6 +1382,9 @@ class Runtime:
                 if approver is not None
                 else None
             )
+            # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
+            # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
+            # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
             agent = self.agent(
                 child_log,
                 approver=relay,
@@ -1381,6 +1394,7 @@ class Runtime:
                 profile=profile,
                 tools=child_registry,
                 permission_grant=permission_grant,
+                background=background,
             )
             agent.send(request.prompt)
             result = await _run_child(agent)
@@ -1440,6 +1454,7 @@ class Runtime:
                 registry=registry,
                 profile=profile,
                 permission_grant=grant,
+                background=True,
             )
             # 记一份引用，`close()` 才等得到它。`current_task()` 就是 Watcher 起的
             # 那个任务——它 await 到这里，取消它等于取消整次提炼。
