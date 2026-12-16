@@ -31,7 +31,7 @@ from universal_agent.agent.runtime.state.events import (
 )
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry
 from universal_agent.interfaces.api.server import (
-    running_instance,
+    probe_backend,
     status_backend,
     stop_backend,
 )
@@ -156,6 +156,40 @@ def _settings(permission: str | None) -> Settings:
     return settings
 
 
+def _guard_direct_write(settings: Settings, command: str) -> None:
+    """写入口的单写者守卫：同一 data_dir 已有后端（或状态不确定）时拒绝直接写入。
+
+    CLI 的 chat/run 会在本进程创建 Runtime、写会话日志并启动提醒调度；若同一
+    数据目录已有独立后端在服务，两者会同时写会话与提醒状态，形成第二个写者。
+    这里只允许在后端明确不存在（`stopped`）时继续；残留文件/不可达按"不确定"
+    拒绝，避免静默绕过。只读命令、status、stop 不走这里。
+
+    注意：这是启动前的尽力检查，不是跨进程锁（GATE-5 未批）；检查与真正写入之间
+    仍存在并发启动竞态。
+    """
+    probe = probe_backend(settings.data_dir)
+    if probe.state == "running" and probe.url is not None:
+        print(
+            f"拒绝执行 {command}：同一数据目录已有独立后端在运行（{probe.url}）。\n"
+            "CLI 直接执行会与常驻后端同时写会话/提醒状态，形成第二个写者，因此不再继续。\n"
+            "请改用该后端的界面或 HTTP 接口，或先执行 `stop` 停止后端后再用 CLI；\n"
+            "如需并行使用，请用隔离的数据目录（例如设置 UA_DATA_DIR）。",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise typer.Exit(1)
+    if probe.state != "stopped":
+        print(
+            f"拒绝执行 {command}：{probe.detail}。\n"
+            f"为避免误判或静默绕过单写者限制，本次不直接写入数据目录 {settings.data_dir}。\n"
+            "请先执行 `status` 确认；确无后端运行时，可删除残留的 ui-port/backend.json "
+            "后重试，或使用隔离的数据目录（UA_DATA_DIR）。",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise typer.Exit(1)
+
+
 async def _single_turn(
     settings: Settings, prompt: str, *, session_id: str | None, approver: Any
 ) -> int:
@@ -212,18 +246,9 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
             print(f"\n\033[35m{tag}\033[0m: {text}", flush=True)
 
     unsub_notice = runtime.notice_bus.on(EVENT_NOTICE, _on_notice)
-    # 交互模式走统一生命周期启动常驻组件（提醒调度）。但同一数据目录若已有独立后端
-    # 在运行，本进程不再启动第二套调度（尚无跨进程锁，避免重复触发提醒）；提醒由
-    # 后端处理，不会打印在这个终端。
-    if running_instance(settings.data_dir) is not None:
-        print(
-            "注意：同一数据目录已有独立后端在运行；本进程不再启动常驻服务（避免重复调度），"
-            "提醒由后端处理。",
-            file=sys.stderr,
-            flush=True,
-        )
-    else:
-        await runtime.lifecycle.start()
+    # 交互模式走统一生命周期启动常驻组件（提醒调度）。同一数据目录已有健康后端时
+    # 命令入口已在 `_guard_direct_write` 拒绝执行，不会走到这里。
+    await runtime.lifecycle.start()
 
     log = (
         # 交互模式从头到尾独占这个会话，所以这里也接管写入权（详见 `resume_session`）。
@@ -278,6 +303,7 @@ def chat(
 ) -> None:
     """进入交互式对话。"""
     settings = _settings(permission)
+    _guard_direct_write(settings, "chat")
     asyncio.run(_chat(settings, session_id=session))
 
 
@@ -290,6 +316,7 @@ def run(
 ) -> None:
     """执行一次性任务（默认拒绝所有需要确认的工具）。"""
     settings = _settings(permission or ("allow" if yes else None))
+    _guard_direct_write(settings, "run")
     code = asyncio.run(_single_turn(settings, prompt, session_id=session, approver=None))
     raise typer.Exit(code)
 

@@ -49,6 +49,7 @@ from universal_agent.interfaces.api.server import (
     forget_port,
     port_file,
     preferred_port,
+    probe_backend,
     read_control,
     read_port,
     remember_port,
@@ -93,6 +94,7 @@ __all__ = [
     "main",
     "port_file",
     "preferred_port",
+    "probe_backend",
     "read_control",
     "read_port",
     "remember_port",
@@ -371,7 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-new",
         action="store_true",
-        help="忽略已在跑的实例，强制再起一个后端（排障用）",
+        help=(
+            "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
+            "排障请在隔离数据目录（--home / UA_DATA_DIR）进行"
+        ),
     )
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument("--home", default=None, help="覆盖 UA_HOME（数据目录）")
@@ -434,10 +439,20 @@ def main(argv: list[str] | None = None) -> int:
         return _serve_backend(args, paths)
 
     # 窗口客户端：优先复用已有后端；没有才拉起独立后端进程（父进程退出后仍运行）。
-    existing = None if args.force_new else running_instance(data_dir, args.host)
-    if existing:
-        _log.info("已有后端在运行 %s，直接连接（不重复启动）", existing)
-        url = existing
+    # `--force-new` 不能再绕过健康后端：同一数据目录只允许一个写入后端。
+    probe = probe_backend(data_dir, args.host)
+    if probe.state == "running" and probe.url is not None:
+        if args.force_new:
+            msg = (
+                f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
+                "--force-new 不允许在共享数据目录再启动第二个写入后端。"
+                "排障请在隔离的数据目录进行（--home 或 UA_DATA_DIR）。"
+            )
+            _log.error(msg)
+            print(msg, file=sys.stderr, flush=True)
+            return 1
+        _log.info("已有后端在运行 %s，直接连接（不重复启动）", probe.url)
+        url = probe.url
     else:
         _log.info("拉起独立后端进程（home=%s）", home)
         try:

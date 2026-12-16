@@ -17,14 +17,17 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.kernel.types.clock import SystemClock
@@ -201,7 +204,11 @@ def _run_client(script: str, home: Path) -> subprocess.CompletedProcess[str]:
 
 
 def _run_cli(
-    ws: Path, args: list[str], *, stdin_text: str | None = None
+    ws: Path,
+    args: list[str],
+    *,
+    stdin_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -211,7 +218,7 @@ def _run_cli(
             *args,
         ],
         cwd=str(ws),
-        env=_clean_env(ws / "cli-home"),
+        env=_clean_env(ws / "cli-home", **(extra_env or {})),
         input=stdin_text,
         capture_output=True,
         text=True,
@@ -509,10 +516,36 @@ def test_t02_08_cli_usage_and_single_writer_on_shared_data_dir(tmp_path: Path) -
         assert status_on.returncode == 0
         assert "运行中：" in status_on.stdout
 
-        # CLI 交互模式在同一 data_dir 检测到后端在跑：不重复启动提醒调度并提示用户。
+        # 只读命令在后端运行时仍可用，且不产生写者。
+        sessions_while_running = _run_cli(ws, ["sessions"])
+        assert sessions_while_running.returncode == 0, sessions_while_running.stderr
+        assert "还没有会话" in sessions_while_running.stdout
+
+        # 写入口（chat / run）在同一 data_dir 检测到健康后端：明确拒绝，不产生第二个写者。
         chat = _run_cli(ws, ["chat"], stdin_text="/exit\n")
-        assert chat.returncode == 0, chat.stderr
+        assert chat.returncode == 1
+        assert "拒绝执行 chat" in chat.stderr
         assert "已有独立后端在运行" in chat.stderr
+        assert "UA_DATA_DIR" in chat.stderr
+        run_once = _run_cli(ws, ["run", "写点东西", "--yes"])
+        assert run_once.returncode == 1
+        assert "拒绝执行 run" in run_once.stderr
+        assert "已有独立后端在运行" in run_once.stderr
+        assert _run_cli(ws, ["sessions"]).stdout.strip() == "（还没有会话）"
+        assert server.read_control(data_dir) == control
+        assert server.running_instance(data_dir) == url
+        assert proc.poll() is None
+
+        # 不同 data_dir 可以正常独立使用，不影响共享 data_dir 的写者状态。
+        isolated = ws / "isolated-data"
+        isolated_chat = _run_cli(
+            ws,
+            ["chat"],
+            stdin_text="/exit\n",
+            extra_env={"UA_DATA_DIR": str(isolated)},
+        )
+        assert isolated_chat.returncode == 0, isolated_chat.stderr
+        assert any((isolated / "sessions").glob("*/session.jsonl"))
         assert server.read_control(data_dir) == control
         assert server.running_instance(data_dir) == url
         assert proc.poll() is None
@@ -523,6 +556,482 @@ def test_t02_08_cli_usage_and_single_writer_on_shared_data_dir(tmp_path: Path) -
         assert "后端已停止" in stop_result.stdout
         returncode = proc.wait(timeout=15.0)
         assert returncode == 0
+        assert server.running_instance(data_dir) is None
+        assert not (data_dir / "ui-port").exists()
+        assert not (data_dir / "backend.json").exists()
+
+        # 后端正常停止后 CLI 恢复原有独立执行能力（仍不产生端口/控制文件）。
+        resumed = _run_cli(ws, ["chat"], stdin_text="/exit\n")
+        assert resumed.returncode == 0, resumed.stderr
+        assert any((data_dir / "sessions").glob("*/session.jsonl"))
+        assert not (data_dir / "ui-port").exists()
+        assert not (data_dir / "backend.json").exists()
+    finally:
+        _kill(proc)
+
+
+def test_t02_09_force_new_refuses_shared_data_dir_and_isolated_dir_works(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    backend = _start_backend(home)
+    try:
+        data_dir = backend.data_dir
+        control = server.read_control(data_dir)
+        assert control is not None
+
+        # 同一数据目录 + --force-new：明确拒绝，不启动第二个写入后端。
+        env = _clean_env(home)
+        second = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "universal_agent.interfaces.api.server",
+                "--desktop",
+                "--home",
+                str(home),
+                "--force-new",
+                "--port",
+                "0",
+                "--log-level",
+                "WARNING",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        assert second.returncode == 1, (
+            f"force-new on shared data_dir must be refused: "
+            f"stdout={second.stdout}\nstderr={second.stderr}"
+        )
+        assert "拒绝启动" in second.stderr
+        assert "--force-new" in second.stderr
+        assert server.read_control(data_dir) == control
+        assert server.running_instance(data_dir) == backend.url
+        assert backend.proc.poll() is None
+
+        # 桌面窗口客户端带 --force-new 同样拒绝（不会拉起第二个后端）。
+        script = """
+import sys
+from universal_agent.interfaces.desktop import desktop
+
+def _must_not_open(**kwargs):
+    raise AssertionError("refused client must not open window")
+
+def _must_not_spawn(**kwargs):
+    raise AssertionError("force-new on shared data_dir must not spawn a backend")
+
+desktop.run_edge_app = _must_not_open
+desktop.spawn_backend = _must_not_spawn
+raise SystemExit(desktop.main(["--home", sys.argv[1], "--force-new"]))
+"""
+        refused_client = _run_client(script, home)
+        assert refused_client.returncode == 1, (
+            f"stdout={refused_client.stdout}\nstderr={refused_client.stderr}"
+        )
+        assert "拒绝启动" in refused_client.stderr
+        assert server.read_control(data_dir) == control
+        assert server.running_instance(data_dir) == backend.url
+        assert backend.proc.poll() is None
+
+        # 不同数据目录（隔离 home）可正常独立运行，不与原后端冲突。
+        home2 = tmp_path / "home2"
+        backend2 = _start_backend(home2)
+        try:
+            assert backend2.url != backend.url
+            assert backend2.data_dir != data_dir
+            assert httpx.get(f"{backend.url}/healthz", timeout=5).json() == {"status": "ok"}
+            assert httpx.get(f"{backend2.url}/healthz", timeout=5).json() == {"status": "ok"}
+            assert server.read_control(data_dir) == control
+        finally:
+            _stop_backend(backend2)
+    finally:
+        _stop_backend(backend)
+
+
+def _sse_data(payload: dict[str, Any]) -> str:
+    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+
+def _sse_tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> str:
+    """标准 OpenAI SSE 工具调用流（首包 name，参数分片，finish_reason=tool_calls）。"""
+    raw = json.dumps(arguments, ensure_ascii=False)
+    chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": ""},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": raw[:5]}}]},
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": raw[5:]}}]},
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    return "".join(_sse_data(chunk) for chunk in chunks) + "data: [DONE]\n\n"
+
+
+def _sse_text(text: str) -> str:
+    chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": text},
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    return "".join(_sse_data(chunk) for chunk in chunks) + "data: [DONE]\n\n"
+
+
+class _DeterministicOpenAiServer:
+    """本地回环的 OpenAI-compatible SSE 假模型服务。
+
+    这是**真实 HTTP 服务**：后端进程通过正常的 `LlmRegistry.from_env` → OpenAI 兼容
+    适配器发请求、解析 SSE。脚本只控制模型输出（确定性），不 mock 任何恢复/执行环节。
+    """
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self._lock = threading.Lock()
+        self.requests: list[dict[str, Any]] = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                if not self.path.endswith("/chat/completions"):
+                    self.send_error(404)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                with owner._lock:
+                    owner.requests.append(payload)
+                    index = len(owner.requests) - 1
+                    if index < len(owner._responses):
+                        body = owner._responses[index]
+                    else:
+                        # 脚本外的额外调用：返回普通文本，让断言能从请求计数发现问题，
+                        # 而不是让测试超时挂住。
+                        body = _sse_text("unexpected extra model call")
+                data = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(data)
+                self.wfile.flush()
+                self.close_connection = True
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+        self._http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._http.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}/v1"
+        self._thread = threading.Thread(
+            target=self._http.serve_forever, name="fake-openai-sse", daemon=True
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._http.shutdown()
+        self._http.server_close()
+        self._thread.join(timeout=5.0)
+
+
+def test_t02_11_real_backend_restart_resumes_persistent_task_driver(tmp_path: Path) -> None:
+    """FIX-02 端到端：真实后端进程 + 真实 TaskDriver + 确定性模型服务，重启后自动恢复执行。
+
+    流程：后端1（TaskDriver 启用，长轮询间隔保证任务保持 active）里通过 API 建立带权威
+    验收条件的 active 任务 → 停止后端1 → 后端2（TaskDriver 启用，短轮询间隔）启动后
+    **不发送任何用户消息**，驱动自动发现并完成目标：写产物、声明完成、程序核验通过、
+    持久化 verified；且没有重复建任务或重复写副作用；再次重启后端3也不会重复执行已完成任务。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+
+    model = _DeterministicOpenAiServer(
+        [
+            _sse_tool_call("call_write", "write_file", {"path": "result.txt", "content": "OK"}),
+            _sse_tool_call("call_complete", "update_goal", {"action": "complete", "revision": 2}),
+            _sse_text("已完成，result.txt 内容为 OK。"),
+        ]
+    )
+    llm_env = {
+        "UA_LLM_BASE_URL": model.base_url,
+        "UA_LLM_API_KEY": "test-key",
+        "UA_LLM_MODEL": "deterministic-model",
+        "UA_PERMISSION": "allow",
+        "UA_TASK_DRIVER": "1",
+        "UA_TASK_DRIVER_MAX_CONCURRENT": "1",
+    }
+    try:
+        backend1 = _start_backend(
+            home,
+            extra_env={**llm_env, "UA_TASK_DRIVER_POLL_S": "60"},
+        )
+        try:
+            created = httpx.post(
+                f"{backend1.url}/sessions", json={"title": "resume-after-restart"}, timeout=5
+            )
+            assert created.status_code == 200
+            session_id = created.json()["session_id"]
+
+            goal_response = httpx.post(
+                f"{backend1.url}/sessions/{session_id}/goal",
+                json={
+                    "objective": "把结果写入 result.txt（内容 OK）",
+                    "max_rounds": 3,
+                    "conditions": [{"kind": "file_equals", "path": "result.txt", "value": "OK"}],
+                    "source": "test:user",
+                },
+                timeout=5,
+            )
+            assert goal_response.status_code == 200, goal_response.text
+            created_goal = goal_response.json()["goal"]
+            assert created_goal["phase"] == "active"
+            assert created_goal["revision"] == 1
+            assert created_goal["acceptance"]["conditions"][0]["kind"] == "file_equals"
+
+            # 停止前：任务保持可恢复的 active 状态，未产生任何模型调用/副作用。
+            detail_before = httpx.get(f"{backend1.url}/sessions/{session_id}", timeout=5).json()
+            assert detail_before["goal"]["phase"] == "active"
+            assert detail_before["goal"]["rounds_started"] == 0
+            assert detail_before["task"]["drivable"] is True
+            assert model.requests == []
+            assert not (workspace / "result.txt").exists()
+            _stop_backend(backend1)
+        finally:
+            _kill(backend1.proc)
+
+        assert server.running_instance(data_dir) is None
+        assert not (data_dir / "ui-port").exists()
+        assert not (data_dir / "backend.json").exists()
+
+        # 新后端进程：同样 TaskDriver 启用；不发送任何用户消息。
+        backend2 = _start_backend(
+            home,
+            extra_env={**llm_env, "UA_TASK_DRIVER_POLL_S": "0.05"},
+        )
+        try:
+
+            def verified_body() -> dict[str, Any] | None:
+                body = httpx.get(f"{backend2.url}/sessions/{session_id}", timeout=5).json()
+                goal = body.get("goal") or {}
+                verification = goal.get("verification") or {}
+                if goal.get("phase") == "complete" and verification.get("state") == "verified":
+                    return body
+                return None
+
+            body = _wait_until(verified_body, what="goal complete+verified", timeout=30.0)
+            goal = body["goal"]
+            assert goal["objective"] == "把结果写入 result.txt（内容 OK）"
+            assert goal["phase"] == "complete"
+            assert goal["rounds_started"] == 1
+            assert goal["verification"]["state"] == "verified"
+            assert goal["verification"]["source"] == "program"
+            assert "acceptance:file_equals:result.txt" in goal["verification"]["evidence"]
+            assert body["task"]["status"] == "complete"
+            assert body["task"]["completion_verified"] is True
+
+            # 产物确实由后台轮次写出并经程序核验。
+            assert (workspace / "result.txt").read_text(encoding="utf-8") == "OK"
+
+            # 续跑指令由驱动以 developer(source=driver) 落盘，不是伪造的用户消息。
+            events = body["events"]
+            driver_msgs = [
+                e
+                for e in events
+                if e["type"] == str(SessionEventType.DEVELOPER_MESSAGE)
+                and e["data"].get("source") == "driver"
+            ]
+            assert len(driver_msgs) == 1
+            driver_turns = [
+                e
+                for e in events
+                if e["type"] == str(SessionEventType.TURN_START)
+                and e["data"].get("task_id") == goal["id"]
+            ]
+            assert len(driver_turns) == 1, "后台轮次必须绑定到目标任务"
+            create_events = [
+                e
+                for e in events
+                if e["type"] == str(SessionEventType.GOAL_CHANGE)
+                and e["data"].get("operation") == "create"
+            ]
+            assert len(create_events) == 1, "重启恢复不得重复创建任务"
+            write_calls = [
+                e
+                for e in events
+                if e["type"] == str(SessionEventType.TOOL_CALL)
+                and e["data"].get("name") == "write_file"
+            ]
+            assert len(write_calls) == 1, "重启恢复不得重复执行已完成的写入副作用"
+            # 模型请求恰为 write_file / update_goal / 文本收尾三次，没有额外轮询调用。
+            assert len(model.requests) == 3
+            assert len(httpx.get(f"{backend2.url}/sessions", timeout=5).json()) == 1
+            assert model.requests[0].get("tools"), "模型请求确实携带了后端注册的工具集"
+            _stop_backend(backend2)
+        finally:
+            _kill(backend2.proc)
+
+        # 已核验完成的目标跨重启保持 complete：新后端不会重复执行已完成的副作用。
+        backend3 = _start_backend(
+            home,
+            extra_env={**llm_env, "UA_TASK_DRIVER_POLL_S": "0.05"},
+        )
+        try:
+            time.sleep(0.8)
+            assert len(model.requests) == 3, "已完成任务不应被再次驱动"
+            after = httpx.get(f"{backend3.url}/sessions/{session_id}", timeout=5).json()
+            assert after["goal"]["phase"] == "complete"
+            assert after["goal"]["verification"]["state"] == "verified"
+            assert after["goal"]["rounds_started"] == 1
+            assert (workspace / "result.txt").read_text(encoding="utf-8") == "OK"
+            assert len(httpx.get(f"{backend3.url}/sessions", timeout=5).json()) == 1
+            _stop_backend(backend3)
+        finally:
+            _kill(backend3.proc)
+    finally:
+        model.close()
+
+
+def test_t02_10_cli_and_backend_handle_stale_or_unreachable_control_state(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True)
+    data_dir = ws / ".ua"
+    data_dir.mkdir(parents=True)
+
+    # 1) 损坏的端口/控制文件：写入口拒绝，status 提示异常，不创建会话。
+    (data_dir / "ui-port").write_text("not-a-port", encoding="utf-8")
+    (data_dir / "backend.json").write_text("{broken", encoding="utf-8")
+    stale_chat = _run_cli(ws, ["chat"], stdin_text="/exit\n")
+    assert stale_chat.returncode == 1
+    assert "拒绝执行 chat" in stale_chat.stderr
+    assert "内容无效" in stale_chat.stderr
+    assert not (data_dir / "sessions").exists()
+    status_stale = _run_cli(ws, ["status"])
+    assert status_stale.returncode == 1
+    assert "未运行" in status_stale.stdout
+    assert "内容无效" in status_stale.stdout
+
+    # 2) 控制文件合法但后端不可达：写入口与普通启动都拒绝，不静默绕过。
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        dead_port = probe_sock.getsockname()[1]
+    data_dir_reset = data_dir
+    (data_dir_reset / "ui-port").write_text(str(dead_port), encoding="utf-8")
+    (data_dir_reset / "backend.json").write_text(
+        json.dumps({"port": dead_port, "token": "dead-token", "pid": 999999}),
+        encoding="utf-8",
+    )
+    unreachable_chat = _run_cli(ws, ["chat"], stdin_text="/exit\n")
+    assert unreachable_chat.returncode == 1
+    assert "拒绝执行 chat" in unreachable_chat.stderr
+    assert "不可达" in unreachable_chat.stderr
+    status_dead = _run_cli(ws, ["status"])
+    assert status_dead.returncode == 1
+    assert "不可达" in status_dead.stdout
+
+    refused_start = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "universal_agent.interfaces.api.server",
+            "--port",
+            "0",
+            "--log-level",
+            "WARNING",
+        ],
+        cwd=str(ws),
+        env=_clean_env(ws / "cli-home"),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    assert refused_start.returncode == 1, (
+        f"startup with unreachable control must be refused: "
+        f"stdout={refused_start.stdout}\nstderr={refused_start.stderr}"
+    )
+    assert "拒绝启动" in refused_start.stderr
+    assert "不可达" in refused_start.stderr
+
+    # 3) 确认无后端在跑后，--force-new 可清理残留并恢复（隔离/排障路径）。
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "universal_agent.interfaces.api.server",
+            "--force-new",
+            "--port",
+            "0",
+            "--log-level",
+            "WARNING",
+        ],
+        cwd=str(ws),
+        env=_clean_env(ws / "cli-home"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        _wait_until(
+            lambda: server.running_instance(data_dir),
+            what="backend after force-new cleanup",
+            timeout=25.0,
+        )
+        assert server.read_control(data_dir) is not None
+        stop_result = _run_cli(ws, ["stop"])
+        assert stop_result.returncode == 0, stop_result.stderr
+        assert proc.wait(timeout=15.0) == 0
         assert server.running_instance(data_dir) is None
         assert not (data_dir / "ui-port").exists()
         assert not (data_dir / "backend.json").exists()

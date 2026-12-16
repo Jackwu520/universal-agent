@@ -14,9 +14,11 @@
 随机令牌（写在数据目录的 `backend.json`）与回环客户端校验。它不是身份鉴权，
 只是避免本机网页/误触调用，且只应在受信任的本机环境使用。
 
-**不做跨进程锁**：`running_instance` 的"端口文件 + /healthz"只是启动前的
-尽力检测，存在检查与绑定之间的竞态；真正的单写者约束目前仍是"单后端进程"
-（GATE-5 未批），不声称通用多进程安全。
+**单写者约束（尽力而为，不是跨进程锁）**：`probe_backend` 区分"无后端 / 健康运行 /
+残留或不可达"。CLI 写入口（`chat` / `run`）在同一 data_dir 已有健康后端或状态
+不确定时拒绝直接执行；`--force-new` 只用于清理失效/残留文件，不会在同一 data_dir
+启动第二个写入后端。检查与绑定之间仍存在并发启动竞态（GATE-5 未批），不声称通用
+多进程安全。
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -293,13 +296,55 @@ def _alive(url: str, *, timeout: float = 1.0) -> bool:
         return False
 
 
+@dataclass(frozen=True, slots=True)
+class BackendProbe:
+    """同一 data_dir 的后端判定结果。
+
+    `state` 取值：
+    - `stopped`：没有端口/控制文件，可以安全地由本进程直接使用该数据目录；
+    - `running`：健康后端在服务，`url` 可用；
+    - `stale`：文件存在但内容无效（损坏/半截写入），无法判断有没有写者；
+    - `unreachable`：文件指向一个地址，但 `/healthz` 不通（可能正在启动、已崩溃
+      或进程被强杀留下残留文件），同样不能当成"没有后端"。
+    """
+
+    state: str
+    url: str | None = None
+    detail: str = ""
+
+
+def probe_backend(data_dir: Path, host: str = "127.0.0.1") -> BackendProbe:
+    """判定同一 data_dir 的后端状态：区分"没有/在跑/残留或不可达"。
+
+    `running_instance` 只回答"有没有健康后端"；写入口需要区分后两种失败态，
+    否则残留文件会被静默当成"没有后端"而绕过单写者限制。
+    """
+    pfile = port_file(data_dir)
+    cfile = control_file(data_dir)
+    has_port = pfile.exists()
+    has_control = cfile.exists()
+    if not has_port and not has_control:
+        return BackendProbe("stopped")
+    info = read_control(data_dir) if has_control else None
+    port = info["port"] if info is not None else read_port(data_dir)
+    if port is None:
+        return BackendProbe(
+            "stale",
+            detail=f"端口/控制文件存在但内容无效（{pfile.name}/{cfile.name}）",
+        )
+    url = f"http://{host}:{port}"
+    if _alive(f"{url}/healthz"):
+        return BackendProbe("running", url=url)
+    return BackendProbe(
+        "unreachable",
+        detail=f"端口/控制文件指向 {url}，但后端不可达（可能仍在启动或已异常退出）",
+    )
+
+
 def running_instance(data_dir: Path, host: str = "127.0.0.1") -> str | None:
     """同一 data_dir 下是否有健康的后端在跑；在就返回 URL。"""
-    port = read_port(data_dir)
-    if port is None:
-        return None
-    url = f"http://{host}:{port}"
-    return url if _alive(f"{url}/healthz") else None
+    probe = probe_backend(data_dir, host)
+    return probe.url if probe.state == "running" else None
 
 
 def preferred_port(data_dir: Path, host: str = "127.0.0.1") -> int:
@@ -356,12 +401,15 @@ def wait_backend_stopped(data_dir: Path, host: str = "127.0.0.1", *, timeout: fl
 
 
 def status_backend(data_dir: Path, host: str = "127.0.0.1") -> int:
-    """打印当前 data_dir 的后端状态；运行中返回 0，未运行返回 1。"""
-    url = running_instance(data_dir, host)
-    if url is not None:
-        print(f"运行中：{url}", flush=True)
+    """打印当前 data_dir 的后端状态；运行中返回 0，未运行/不确定返回 1。"""
+    probe = probe_backend(data_dir, host)
+    if probe.state == "running" and probe.url is not None:
+        print(f"运行中：{probe.url}", flush=True)
         return 0
-    print(f"未运行（data_dir={data_dir}）", flush=True)
+    if probe.state == "stopped":
+        print(f"未运行（data_dir={data_dir}）", flush=True)
+    else:
+        print(f"未运行（data_dir={data_dir}；{probe.detail}）", flush=True)
     return 1
 
 
@@ -400,11 +448,27 @@ def run_backend(
     import uvicorn
 
     data_dir = settings.data_dir
-    if not force_new:
-        existing = running_instance(data_dir, host)
-        if existing is not None:
-            print(f"后端已在运行：{existing}", flush=True)
-            return 0
+    probe = probe_backend(data_dir, host)
+    if probe.state == "running" and probe.url is not None:
+        if force_new:
+            msg = (
+                f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
+                "--force-new 不允许在共享数据目录再启动第二个写入后端。"
+                "排障请在隔离的数据目录进行（设置 UA_DATA_DIR 或使用不同 --home）。"
+            )
+            _log.error(msg)
+            print(msg, file=sys.stderr, flush=True)
+            return 1
+        print(f"后端已在运行：{probe.url}", flush=True)
+        return 0
+    if probe.state in ("stale", "unreachable") and not force_new:
+        msg = (
+            f"拒绝启动：{probe.detail}。为避免误判覆盖，请先确认没有后端在运行；"
+            "确认后可加 --force-new 清理残留后重启，或改用隔离数据目录。"
+        )
+        _log.error(msg)
+        print(msg, file=sys.stderr, flush=True)
+        return 1
 
     hint = port or preferred_port(data_dir, host)
     try:
@@ -567,7 +631,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force-new",
         action="store_true",
-        help="忽略已在跑实例检测，强制再起一个（排障用，单写者保证失效）",
+        help=(
+            "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
+            "排障请在隔离数据目录进行"
+        ),
     )
     return parser
 
