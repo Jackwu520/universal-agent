@@ -35,6 +35,15 @@ from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.interfaces.api import server
 from universal_agent.platform.configuration.config import Settings
+from universal_agent.platform.infrastructure.scheduler.contracts import (
+    ScheduleDefinition,
+    ScheduleKind,
+    ScheduleStatus,
+    ScheduleTiming,
+    ScheduleType,
+    TriggerReason,
+    build_trigger_record,
+)
 from universal_agent.security.policy.permission import PermissionMode
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1037,3 +1046,256 @@ def test_t02_10_cli_and_backend_handle_stale_or_unreachable_control_state(
         assert not (data_dir / "backend.json").exists()
     finally:
         _kill(proc)
+
+
+# ---------------------------------------------------------------- TASK-03 (T03-07)
+
+
+def _dt(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _read_json_list(path: Path) -> list[dict[str, Any]]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(raw, list)
+    return raw
+
+
+def _write_scheduler_state(
+    data_dir: Path,
+    schedules: list[dict[str, Any]],
+    triggers: list[dict[str, Any]],
+) -> None:
+    base = data_dir / "scheduler"
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "schedules.json").write_text(
+        json.dumps(schedules, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (base / "triggers.json").write_text(
+        json.dumps(triggers, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _task_schedule(
+    schedule_id: str, due_at: datetime, *, payload: dict[str, Any]
+) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    return ScheduleDefinition(
+        id=schedule_id,
+        kind=ScheduleKind.TASK,
+        scope="local",
+        timezone="UTC",
+        timing=ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_at),
+        status=ScheduleStatus.ACTIVE,
+        next_fire_at=due_at,
+        payload=payload,
+        created_at=now,
+        updated_at=now,
+    ).model_dump(mode="json")
+
+
+def test_t03_07_real_backend_restart_recovers_schedules_and_pending_triggers(
+    tmp_path: Path,
+) -> None:
+    """真实独立后端进程重启：恢复未来调度与未处理触发记录（T03-07 / T03-08 / T03-10 / T03-12）。
+
+    场景覆盖：
+    1. 旧 `reminders.json` 兼容迁移：到期一次性 + 周期触发，已完成历史原样保留且不重发；
+    2. 停机期间写入：未来 TASK 调度、停机错过的 TASK 调度（COALESCE）、
+       以及"触发记录已落盘但调度状态未推进"的崩溃边界状态（T03-09 的真实进程版）；
+    3. 后端重启后：未来调度到点触发、错过调度按策略补偿一次、崩溃边界只补完推进不重复生成、
+       已处理/已完成的提醒不重放；TASK 触发记录保持 PENDING，不执行模型/外部动作；
+    4. 再次重启：证据不重复（无新触发记录）。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+    now = datetime.now(UTC)
+    legacy_items: list[dict[str, Any]] = [
+        _reminder_json("rem_t03_due", "重启前到期的提醒", now - timedelta(seconds=5)),
+        _reminder_json("rem_t03_future", "重启后仍在的提醒", now + timedelta(hours=1)),
+        {
+            "id": "rem_t03_done",
+            "text": "已完成的历史提醒",
+            "kind": "once",
+            "due_at": (now - timedelta(hours=1)).isoformat(),
+            "created_at": (now - timedelta(hours=2)).isoformat(),
+            "interval": None,
+            "done": True,
+            "last_fired_at": (now - timedelta(hours=1)).isoformat(),
+            "fire_count": 2,
+        },
+        _reminder_json(
+            "rem_t03_recurring",
+            "周期提醒",
+            now - timedelta(seconds=10),
+            kind="recurring",
+            interval_s=3600.0,
+        ),
+    ]
+    _seed_reminders(data_dir, legacy_items)
+    env_off = {"UA_TASK_DRIVER": "0"}
+
+    backend1 = _start_backend(home, extra_env=env_off)
+    try:
+
+        def legacy_fired() -> bool:
+            items = {r["id"]: r for r in _read_reminders(data_dir)}
+            return bool(
+                items["rem_t03_due"]["done"] is True
+                and items["rem_t03_recurring"]["fire_count"] >= 1
+            )
+
+        _wait_until(legacy_fired, what="legacy due and recurring reminders fired")
+        reminders = {r["id"]: r for r in _read_reminders(data_dir)}
+        assert reminders["rem_t03_due"]["fire_count"] == 1
+        assert reminders["rem_t03_done"]["done"] is True
+        assert reminders["rem_t03_done"]["fire_count"] == 2, "历史已完成提醒不得重发"
+        assert reminders["rem_t03_future"]["done"] is False
+        assert reminders["rem_t03_future"]["fire_count"] == 0
+        assert reminders["rem_t03_recurring"]["fire_count"] == 1
+
+        schedules1 = {
+            s["id"]: s for s in _read_json_list(data_dir / "scheduler" / "schedules.json")
+        }
+        assert set(schedules1) == {
+            "rem_t03_due",
+            "rem_t03_future",
+            "rem_t03_done",
+            "rem_t03_recurring",
+        }
+        assert schedules1["rem_t03_done"]["status"] == "completed"
+        assert schedules1["rem_t03_done"]["next_fire_at"] is None
+        assert schedules1["rem_t03_future"]["status"] == "active"
+        future_reminder_next = schedules1["rem_t03_future"]["next_fire_at"]
+
+        triggers1 = _read_json_list(data_dir / "scheduler" / "triggers.json")
+        assert len(triggers1) == 2
+        assert {t["schedule_id"] for t in triggers1} == {"rem_t03_due", "rem_t03_recurring"}
+        assert all(t["status"] == "processed" for t in triggers1)
+        # 普通提醒不产生会话，也不调用模型（dummy 网关不可达仍照常触发）。
+        assert httpx.get(f"{backend1.url}/sessions", timeout=5).json() == []
+        _stop_backend(backend1)
+    finally:
+        _kill(backend1.proc)
+
+    # —— 停机期间准备：未来 TASK、错过的 TASK（COALESCE）、崩溃边界（触发已落盘未推进）——
+    schedules_before = _read_json_list(data_dir / "scheduler" / "schedules.json")
+    triggers_before = _read_json_list(data_dir / "scheduler" / "triggers.json")
+    now2 = datetime.now(UTC)
+    missed_due = now2 - timedelta(seconds=120)
+    crash_due = now2 - timedelta(seconds=30)
+    future_due = now2 + timedelta(seconds=8)
+    missed_schedule = _task_schedule(
+        "sch_t03_missed", missed_due, payload={"objective": "停机期间错过的任务"}
+    )
+    crash_schedule = _task_schedule(
+        "sch_t03_crash", crash_due, payload={"objective": "崩溃边界任务"}
+    )
+    future_schedule = _task_schedule(
+        "sch_t03_future", future_due, payload={"objective": "重启后到期的任务"}
+    )
+    crash_record = build_trigger_record(
+        ScheduleDefinition.model_validate(crash_schedule),
+        scheduled_for=crash_due,
+        fired_at=crash_due,
+        reason=TriggerReason.SCHEDULED,
+        fire_count=1,
+    ).model_dump(mode="json")
+    assert crash_record["status"] == "pending"
+    _write_scheduler_state(
+        data_dir,
+        [*schedules_before, missed_schedule, crash_schedule, future_schedule],
+        [*triggers_before, crash_record],
+    )
+
+    backend2 = _start_backend(home, extra_env=env_off)
+    try:
+
+        def recovered() -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]] | None:
+            sched = {s["id"]: s for s in _read_json_list(data_dir / "scheduler" / "schedules.json")}
+            trigs = _read_json_list(data_dir / "scheduler" / "triggers.json")
+            ids = {t["schedule_id"] for t in trigs}
+            needed = {"sch_t03_missed", "sch_t03_crash", "sch_t03_future"}
+            if (
+                needed <= ids
+                and sched["sch_t03_missed"]["status"] == "completed"
+                and sched["sch_t03_crash"]["status"] == "completed"
+                and sched["sch_t03_future"]["status"] == "completed"
+            ):
+                return sched, trigs
+            return None
+
+        sched2, trigs2 = _wait_until(
+            recovered, what="restart recovered schedules and pending triggers", timeout=30.0
+        )
+
+        # 未来调度重启后到点触发（一次性完成）。
+        assert sched2["sch_t03_future"]["fire_count"] == 1
+        assert sched2["sch_t03_future"]["next_fire_at"] is None
+        assert sched2["sch_t03_missed"]["fire_count"] == 1
+        assert sched2["sch_t03_missed"]["status"] == "completed"
+
+        # 崩溃边界：恢复只补完调度推进（fire_count=1, completed），不重复生成触发记录。
+        assert sched2["sch_t03_crash"]["fire_count"] == 1
+        assert sched2["sch_t03_crash"]["status"] == "completed"
+        assert sched2["sch_t03_crash"]["next_fire_at"] is None
+
+        by_schedule: dict[str, list[dict[str, Any]]] = {}
+        for trig in trigs2:
+            by_schedule.setdefault(trig["schedule_id"], []).append(trig)
+
+        crash_triggers = by_schedule["sch_t03_crash"]
+        assert len(crash_triggers) == 1, "崩溃边界恢复不得重复生成触发记录"
+        assert crash_triggers[0]["status"] == "pending"
+        assert _dt(crash_triggers[0]["scheduled_for"]) == crash_due
+
+        missed_triggers = by_schedule["sch_t03_missed"]
+        assert len(missed_triggers) == 1, "停机错过多次/一次只按 COALESCE 补偿一次"
+        assert missed_triggers[0]["status"] == "pending"
+        assert missed_triggers[0]["trigger_reason"] == "missed_coalesce"
+        assert _dt(missed_triggers[0]["scheduled_for"]) == missed_due
+
+        future_triggers = by_schedule["sch_t03_future"]
+        assert len(future_triggers) == 1
+        assert future_triggers[0]["status"] == "pending"
+        assert _dt(future_triggers[0]["scheduled_for"]) == future_due
+
+        # 已处理/已完成的旧提醒不重放；未来提醒定义与待触发时刻原样恢复。
+        assert len(by_schedule["rem_t03_due"]) == 1
+        assert by_schedule["rem_t03_due"][0]["status"] == "processed"
+        assert len(by_schedule["rem_t03_recurring"]) == 1
+        assert by_schedule["rem_t03_recurring"][0]["status"] == "processed"
+        assert "rem_t03_done" not in by_schedule
+        assert "rem_t03_future" not in by_schedule
+        assert sched2["rem_t03_future"]["next_fire_at"] == future_reminder_next
+        assert sched2["rem_t03_future"]["fire_count"] == 0
+
+        # TASK 触发只是持久化触发记录供给未来统一任务消费：不建会话、不调模型、不写工作区。
+        assert httpx.get(f"{backend2.url}/sessions", timeout=5).json() == []
+        assert list(workspace.iterdir()) == []
+        total_triggers = len(trigs2)
+        _stop_backend(backend2)
+    finally:
+        _kill(backend2.proc)
+
+    # 再重启：已处理/待处理触发都不被重复生成或重放。
+    backend3 = _start_backend(home, extra_env=env_off)
+    try:
+        time.sleep(2.5)  # 超过 1s 轮询间隔
+        trigs3 = _read_json_list(data_dir / "scheduler" / "triggers.json")
+        assert len(trigs3) == total_triggers, "重启后不得重复生成触发记录"
+        assert sorted(t["schedule_id"] for t in trigs3) == sorted(t["schedule_id"] for t in trigs2)
+        assert all(t["status"] == "pending" for t in trigs3 if t["schedule_kind"] == "task")
+        assert {
+            t["status"] for t in trigs3 if t["schedule_id"] in ("rem_t03_due", "rem_t03_recurring")
+        } == {"processed"}
+        reminders3 = {r["id"]: r for r in _read_reminders(data_dir)}
+        assert reminders3["rem_t03_done"]["fire_count"] == 2
+        assert reminders3["rem_t03_due"]["fire_count"] == 1
+        assert reminders3["rem_t03_recurring"]["fire_count"] == 1
+        assert httpx.get(f"{backend3.url}/healthz", timeout=5).json() == {"status": "ok"}
+        _stop_backend(backend3)
+    finally:
+        _kill(backend3.proc)

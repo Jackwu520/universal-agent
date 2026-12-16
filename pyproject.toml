@@ -27,6 +27,9 @@ dependencies = [
     # 文档第 2 条）。直接 import 了就直接声明，不蹭 jsonschema 的传递依赖：版本下限
     # 与 jsonschema>=4.21 自身的 `referencing>=0.28.4` 对齐。
     "referencing>=0.28.4",
+    # 调度时区计算依赖 IANA 时区库：Windows 没有系统时区数据库（zoneinfo 会抛
+    # ZoneInfoNotFoundError），必须显式打包 tzdata，否则每日/每周 + 时区调度不可用。
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

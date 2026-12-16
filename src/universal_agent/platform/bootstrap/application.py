@@ -130,6 +130,7 @@ from universal_agent.platform.configuration.config import (
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
 from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
@@ -299,6 +300,15 @@ class Runtime:
                 start=self.reminders.start,
                 stop=self.reminders.stop,
             )
+
+    @property
+    def scheduler(self) -> UnifiedScheduler | None:
+        """统一调度引擎（REMINDER / TASK / HEARTBEAT 共用同一存储与单循环）。
+
+        调度器只回答"何时触发"；TASK / HEARTBEAT 的触发默认保持 `PENDING` 供未来
+        统一任务/认知检查接入消费，不会自动调用模型、创建 Goal 或执行外部操作。
+        """
+        return self.reminders.scheduler if self.reminders is not None else None
 
     @classmethod
     async def create(
@@ -648,10 +658,21 @@ class Runtime:
 
         # 主动提醒：调度器在会话之外运行，用一条 Runtime 级常驻总线发通知——
         # 会话总线是"发消息时临时建的"，用户不发消息时它不存在，通知会丢。
-        # 提醒持久化落在 data_dir/reminders.json，重启后由 store 自动恢复。
+        # TASK-03 起提醒由统一调度器承载：权威数据在 data_dir/scheduler/，旧
+        # data_dir/reminders.json 首次启动时迁移读取并持续兼容投影；重启后自动恢复。
         notice_bus = TypedEventBus()
-        reminder_store = ReminderStore(settings.data_dir / "reminders.json", clock=clock)
-        reminders = ReminderScheduler(reminder_store, notice_bus, clock=clock)
+        reminder_store = ReminderStore(
+            settings.data_dir / "reminders.json",
+            clock=clock,
+            max_history=settings.scheduler_max_history,
+            max_pending_per_schedule=settings.scheduler_max_pending,
+        )
+        reminders = ReminderScheduler(
+            reminder_store,
+            notice_bus,
+            clock=clock,
+            interval_s=settings.scheduler_poll_s,
+        )
         tools.extend(build_reminder_tools(reminders))
         return cls(
             settings,

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -143,6 +144,13 @@ class Settings(StrictModel):
     # 授权开关**，默认关闭；只有明确设置 `UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC=1`
     # 才允许后台自动执行 EXEC/DESTRUCTIVE 工具。
     task_driver_allow_unattended_exec: bool = False
+    # —— 统一调度器（TASK-03：REMINDER / TASK / HEARTBEAT 共用）——
+    # 调度轮询间隔（秒）。与提醒原有 1s 默认保持一致。
+    scheduler_poll_s: float = 1.0
+    # 触发记录终态历史的全局保留上限（超过后淘汰最旧，避免无限累积）。
+    scheduler_max_history: int = 1000
+    # 单条调度定义最多保留的 PENDING 触发记录数（超过后最旧的转 SKIPPED）。
+    scheduler_max_pending: int = 200
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -379,6 +387,21 @@ class Settings(StrictModel):
             task_driver_allow_unattended_exec=(
                 merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC", "0").lower()
                 in {"1", "true", "yes"}
+            ),
+            scheduler_poll_s=_positive_float(
+                merged.get("UA_SCHEDULER_POLL_S"),
+                fallback=1.0,
+                name="UA_SCHEDULER_POLL_S",
+            ),
+            scheduler_max_history=_positive_int(
+                merged.get("UA_SCHEDULER_MAX_HISTORY"),
+                fallback=1000,
+                name="UA_SCHEDULER_MAX_HISTORY",
+            ),
+            scheduler_max_pending=_positive_int(
+                merged.get("UA_SCHEDULER_MAX_PENDING"),
+                fallback=200,
+                name="UA_SCHEDULER_MAX_PENDING",
             ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
@@ -655,6 +678,32 @@ def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings
             "safety_margin_tokens": safety_margin_tokens,
         }
     )
+
+
+def _positive_float(raw: str | None, *, fallback: float, name: str) -> float:
+    """解析正浮点配置；空值回落默认，非法值启动即失败（不静默降级）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive number")
+    return value
+
+
+def _positive_int(raw: str | None, *, fallback: int, name: str) -> int:
+    """解析正整数配置；空值回落默认，非法值启动即失败（不静默降级）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer") from exc
+    if value < 1:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer")
+    return value
 
 
 def _resolve(base: Path, raw: str) -> Path:
