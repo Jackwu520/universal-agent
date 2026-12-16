@@ -1,22 +1,30 @@
-"""桌面端启动器：一个进程里同时跑后端和窗口。
+"""桌面端启动器：后端常驻进程 + 轻量窗口客户端，两者生命周期解耦。
 
 **这不是"桌面版的另一套实现"**——后端仍是 `create_app()`，前端仍是 `frontend/dist`，
-本模块只做四件"只有双击启动才会暴露"的事：
+真正的独立后端入口在 `interfaces/api/server.py`。本模块负责：
 
-1. 把 workspace / data / skills / memory / mcp / ui 全部指到用户目录
-   （否则 `cwd` 是安装目录，`Settings.load()` 末尾的 mkdir 当场抛异常，
+1. 桌面形态的路径铺底：把 workspace / data / skills / memory / mcp / ui 全部指到
+   用户目录（否则 `cwd` 是安装目录，`Settings.load()` 末尾的 mkdir 当场抛异常，
    而那时窗口还没建，用户看到的是"双击没反应"）；
 2. 把日志落盘（`--windowed` 下没有控制台，异常全进虚空）；
-3. 由内核分配端口并把**已 listen 的 socket** 交给 uvicorn（没有 TOCTOU）；
-4. 把窗口和 uvicorn 的生命周期绑在一起（关窗必须让 `lifespan` 收掉后台命令）。
+3. 默认作为**窗口客户端**：检测同一数据目录是否已有健康后端，有就复用；
+   没有就拉起**独立后端进程**（`--serve-backend`，脱离本进程继续运行），等它就绪后
+   再把窗口指过去；
+4. **关窗只退出客户端，不停止后端**：常驻组件（提醒调度、持续任务驱动等）在独立
+   后端进程里继续工作；后端通过 `--stop` / 控制端点显式停止；
+5. `--no-window` / `--serve-backend` 在前台直接跑后端（冒烟/排障用，直到被显式停止）。
 
 用法：
 
 ```bash
-python -m universal_agent.interfaces.desktop.desktop          # 开窗
+python -m universal_agent.interfaces.desktop.desktop          # 开窗（后端复用或后台拉起）
 python -m universal_agent.interfaces.desktop.desktop --debug  # 带控制台日志 + devtools
-python -m universal_agent.interfaces.desktop.desktop --no-window  # 只起后端，打 URL（冒烟用）
+python -m universal_agent.interfaces.desktop.desktop --no-window  # 前台只跑后端（冒烟用）
+python -m universal_agent.interfaces.desktop.desktop --status # 查询后端是否在运行
+python -m universal_agent.interfaces.desktop.desktop --stop   # 显式正常停止后端
 ```
+
+等价的独立后端入口（不依赖桌面模块参数）：`python -m universal_agent.interfaces.api.server`。
 """
 
 from __future__ import annotations
@@ -25,265 +33,87 @@ import argparse
 import html
 import logging
 import os
-import socket
 import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:  # pragma: no cover - 只为类型检查，运行时不导入
-    import uvicorn
+from universal_agent.interfaces.api.server import (
+    APP_NAME,
+    PORT_FILE,
+    _alive,
+    app_home,
+    bind_local,
+    bootstrap_env,
+    configure_logging,
+    desktop_settings,
+    forget_port,
+    port_file,
+    preferred_port,
+    read_control,
+    read_port,
+    remember_port,
+    request_backend_stop,
+    resource_root,
+    run_backend,
+    running_instance,
+    spawn_backend,
+    start_server,
+    status_backend,
+    stop_backend,
+    stop_server,
+    wait_backend_stopped,
+    wait_for_backend,
+    wait_until_ready,
+    write_control,
+)
 
-APP_NAME = "UniversalAgent"
 WINDOW_TITLE = "Universal Agent"
 
 _log = logging.getLogger("universal_agent.desktop")
-
-# 上一次启动用的是哪个端口。存在的唯一理由是**稳定**：端口由内核随机分配时，
-# 进程一重启，旧窗口/旧标签页里那个地址就永久失效，页面只剩一句 `Failed to fetch`。
-PORT_FILE = "ui-port"
 
 # msedge 在这个时间内退出，就认为它只是把 URL 转交给了已在跑的实例，而不是窗口被关了。
 # 真实的窗口最短也要几百毫秒才起来，2.5 秒足够区分"转交（几十毫秒）"和"窗口真的崩了"。
 HANDOFF_GRACE_S = 2.5
 
-
-def app_home() -> Path:
-    """用户数据根目录。
-
-    `UA_HOME` 优先：便携版、测试、以及"我想把数据放 D 盘"都靠它，
-    不必为此加一个新的命令行参数。
-    """
-    override = os.environ.get("UA_HOME")
-    if override:
-        return Path(override).expanduser().resolve()
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    root = Path(base) if base else Path.home() / ".local" / "share"
-    return (root / APP_NAME).resolve()
-
-
-def resource_root() -> Path:
-    """`frontend/dist` 该去哪儿找。
-
-    源码态是仓库根（`parents[3]`）；PyInstaller 把包解到 `sys._MEIPASS`，
-    那时 `__file__` 在临时目录里，`parents[3]` 指向垃圾——现象是窗口开了白屏。
-    """
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        return Path(meipass)
-    return Path(__file__).resolve().parents[3]
-
-
-def bootstrap_env() -> dict[str, Path]:
-    """在 `Settings.load()` **之前**把绝对路径铺进环境变量。
-
-    全部用 `setdefault`：源码态下 `ua` CLI 与 pytest 的路径**一丝不动**，
-    只有本模块启动时才改。调试时想临时覆盖也仍然有效。
-    """
-    home = app_home()
-    paths = {
-        "data": home / "data",
-        "skills": home / "skills",
-        "workspace": home / "workspace",
-        "logs": home / "logs",
-    }
-    for path in paths.values():
-        path.mkdir(parents=True, exist_ok=True)
-
-    os.environ.setdefault("UA_DATA_DIR", str(paths["data"]))
-    os.environ.setdefault("UA_SKILLS_DIR", str(paths["skills"]))
-    os.environ.setdefault("UA_MEMORY_FILE", str(paths["data"] / "memory.jsonl"))
-    os.environ.setdefault("UA_MCP_SERVERS_FILE", str(paths["data"] / "mcp.json"))
-    ui_dir = resource_root() / "frontend" / "dist"
-    if ui_dir.is_dir():
-        os.environ.setdefault("UA_UI_DIR", str(ui_dir))
-    return paths
-
-
-def configure_logging(logs_dir: Path, *, debug: bool = False, level: str = "INFO") -> Path:
-    """日志落盘，并把崩溃钩子接到日志上。
-
-    `threading.excepthook` 不是凑数：uvicorn 跑在后台线程里，
-    那个线程抛异常时默认行为只是往 stderr 打一行——而 `--windowed` 下 stderr 是黑洞。
-    """
-    log_file = logs_dir / "app.log"
-    formatter = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s %(message)s")
-
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    handlers: list[logging.Handler] = [file_handler]
-    if debug:
-        stream_handler = logging.StreamHandler(stream=sys.stderr)
-        stream_handler.setFormatter(formatter)
-        handlers.append(stream_handler)
-    logging.basicConfig(level=level, handlers=handlers, force=True)
-
-    def _excepthook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
-        logging.getLogger("universal_agent").critical("未捕获异常", exc_info=(exc_type, exc, tb))
-        sys.__excepthook__(exc_type, exc, tb)
-
-    def _thread_hook(args: threading.ExceptHookArgs) -> None:
-        name = getattr(args.thread, "name", "?")
-        if args.exc_value is None:
-            logging.getLogger("universal_agent").critical("线程 %s 异常退出", name)
-            return
-        logging.getLogger("universal_agent").critical(
-            "线程 %s 崩了",
-            name,
-            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
-        )
-
-    sys.excepthook = _excepthook
-    threading.excepthook = _thread_hook
-    return log_file
-
-
-def bind_local(host: str = "127.0.0.1", port: int = 0) -> socket.socket:
-    """先 bind 再交给 uvicorn，而不是让 uvicorn 自己 bind。
-
-    两个理由：端口由内核分配（8000 被占是常态）；以及**没有 TOCTOU**——
-    窗口拿到 URL 时 socket 已经在 listen，不存在"探测到空闲、真 bind 时被抢走"的窗口期。
-    """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, port))
-    sock.listen(128)
-    return sock
-
-
-def port_file(home: Path) -> Path:
-    """端口记录放在 data/ 下：和 worlds.json、mcp.json 同级，卸载时一起走。"""
-    return home / "data" / PORT_FILE
-
-
-def _alive(url: str, *, timeout: float = 1.0) -> bool:
-    """`/healthz` 能回 `{"status":"ok"}` 才算"我们的后端还活着"。
-
-    只探 TCP 连通性不够：那个端口可能被别的程序占了，复用它会开出一个
-    指向陌生服务的窗口，报错还更难懂。
-    """
-    import urllib.request
-
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            body = resp.read(256).decode("utf-8", "replace").replace(" ", "")
-            return resp.status == 200 and '"status":"ok"' in body
-    except Exception:
-        return False
-
-
-def read_port(home: Path) -> int | None:
-    """读上一次记下的端口；文件不在、内容不是数字、越界，都算"没有"。"""
-    try:
-        port = int(port_file(home).read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return None
-    return port if 1024 < port < 65536 else None
-
-
-def running_instance(home: Path, host: str = "127.0.0.1") -> str | None:
-    """上一次启动的那个后端还在吗？在就返回它的 URL。
-
-    这是**单实例**的实现方式：以前双击第二次会起第二个后端、抢一个新的随机端口，
-    于是屏幕上出现两个看起来一样的窗口，而只有一个是活的——用户点哪个中哪个全凭运气。
-    """
-    port = read_port(home)
-    if port is None:
-        return None
-    url = f"http://{host}:{port}"
-    return url if _alive(f"{url}/healthz") else None
-
-
-def preferred_port(home: Path, host: str = "127.0.0.1") -> int:
-    """能复用上次的端口就复用，否则返回 0 让内核分配。
-
-    复用不是为了好看：前端请求走同源相对路径，页面一旦停在旧端口上，
-    后端换了端口它就是一堆 `Failed to fetch`。端口稳定，刷新页面才有意义。
-    """
-    port = read_port(home)
-    if port is None:
-        return 0
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.settimeout(0.3)
-        if probe.connect_ex((host, port)) == 0:
-            return 0  # 有人占着（可能不是我们），交给内核
-    return port
-
-
-def remember_port(home: Path, port: int) -> None:
-    try:
-        port_file(home).write_text(str(port), encoding="utf-8")
-    except OSError as exc:  # 记不下就记不下，不能因此起不来
-        _log.warning("写端口文件失败：%s", exc)
-
-
-def forget_port(home: Path, port: int) -> None:
-    """只删自己写的那一份：第二个实例退出时不该抹掉第一个的地址。"""
-    path = port_file(home)
-    try:
-        if path.read_text(encoding="utf-8").strip() == str(port):
-            path.unlink()
-    except OSError:
-        pass
-
-
-def start_server(
-    app: Any, sock: socket.socket, *, log_level: str = "warning"
-) -> tuple[uvicorn.Server, threading.Thread]:
-    """后台线程里跑 uvicorn。
-
-    `log_config=None` 是刻意的：uvicorn 默认会用自己的 logging 配置覆盖 root handler，
-    那样前面配好的文件日志就白配了。
-    """
-    import uvicorn
-
-    config = uvicorn.Config(
-        app,
-        log_config=None,
-        log_level=log_level,
-        access_log=False,
-        lifespan="on",
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(
-        target=server.run, kwargs={"sockets": [sock]}, name="ua-server", daemon=True
-    )
-    thread.start()
-    return server, thread
-
-
-def wait_until_ready(
-    server: uvicorn.Server, thread: threading.Thread, *, timeout_s: float = 15.0
-) -> None:
-    """等 `server.started`。
-
-    不等的话窗口会先加载，撞上 connection refused，用户看到一次白屏再自己刷新——
-    这类"重开一下就好了"的 bug 最后没人会查。
-    """
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if server.started:
-            return
-        if not thread.is_alive():
-            raise RuntimeError("后端线程已退出，启动失败——看日志 app.log")
-        time.sleep(0.02)
-    raise RuntimeError(f"后端 {timeout_s:.0f}s 内没有就绪，看日志 app.log")
-
-
-def stop_server(
-    server: uvicorn.Server, thread: threading.Thread, *, timeout_s: float = 5.0
-) -> None:
-    """关窗前必须走这一步。
-
-    `should_exit` 让 uvicorn 走 lifespan 的 finally → `Runtime.close()` →
-    `ExecRegistry.close_all()`；不 join 的话，那条 `shell` 起的后台扫描会活过窗口。
-    """
-    server.should_exit = True
-    thread.join(timeout=timeout_s)
-    if thread.is_alive():
-        _log.warning("后端 %ss 内没退出，可能有后台命令或 MCP 连接没被回收", timeout_s)
+__all__ = [
+    "APP_NAME",
+    "HANDOFF_GRACE_S",
+    "PORT_FILE",
+    "WINDOW_TITLE",
+    "_alive",
+    "_probe_through_server",
+    "app_home",
+    "bind_local",
+    "bootstrap_env",
+    "build_parser",
+    "configure_logging",
+    "desktop_settings",
+    "find_browser",
+    "forget_port",
+    "main",
+    "port_file",
+    "preferred_port",
+    "read_control",
+    "read_port",
+    "remember_port",
+    "render_error_page",
+    "request_backend_stop",
+    "resource_root",
+    "run_backend",
+    "run_edge_app",
+    "run_window",
+    "running_instance",
+    "selftest",
+    "spawn_backend",
+    "start_server",
+    "status_backend",
+    "stop_backend",
+    "stop_server",
+    "wait_backend_stopped",
+    "wait_for_backend",
+    "wait_until_ready",
+    "write_control",
+]
 
 
 def find_browser() -> Path | None:
@@ -527,8 +357,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="universal-agent-desktop")
     parser.add_argument("--debug", action="store_true", help="控制台日志 + devtools")
     parser.add_argument(
-        "--no-window", action="store_true", help="只起后端并打印 URL（冒烟/排障用）"
+        "--no-window", action="store_true", help="前台只起后端并保持运行（冒烟/排障用）"
     )
+    parser.add_argument(
+        "--serve-backend",
+        action="store_true",
+        help=argparse.SUPPRESS,  # 内部参数：桌面客户端拉起独立后端时使用
+    )
+    parser.add_argument("--status", action="store_true", help="查询当前数据目录的后端是否在运行")
+    parser.add_argument("--stop", action="store_true", help="请求当前数据目录的后端正常停止")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="0 = 复用上次端口，没有就由内核分配")
     parser.add_argument(
@@ -550,42 +387,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.home:
-        os.environ["UA_HOME"] = args.home
-
-    paths = bootstrap_env()
-    log_file = configure_logging(paths["logs"], debug=args.debug, level=args.log_level.upper())
-    _log.info("数据目录 %s（日志 %s）", app_home(), log_file)
-    if args.selftest:
-        return selftest()
-
-    home = app_home()
-    # 单实例：第二次双击不该起第二个后端。它只会抢到一个新端口，
-    # 屏幕上于是多出一个"看起来一样、其实没连上"的窗口。
-    if not args.force_new:
-        existing = running_instance(home, args.host)
-        if existing:
-            _log.info("已有实例在跑 %s，复用而不新起后端", existing)
-            if args.no_window:
-                print(existing, flush=True)
-                return 0
-            if args.shell == "webview":
-                run_window(existing, debug=args.debug)
-            else:
-                run_edge_app(existing, home=home)
-            return 0
-
-    from universal_agent.interfaces.api.app import create_app
-    from universal_agent.platform.configuration.config import Settings, load_dotenv
-
-    # 机器级 .env 放 app_home()，因为 LLM key 属于这台机器而不是某个工作区。
-    # 两者同时存在时机器级优先——`Settings.load()` 先读 workspace/.env，再被这里盖掉。
-    home_env = load_dotenv(app_home() / ".env")
-    settings = Settings.load(workspace=paths["workspace"], env={**home_env, **os.environ})
-    # 前端改配置要写回这一份，否则会被 workspace/.env 盖掉或写进一个没人读的文件。
-    settings = settings.model_copy(update={"env_file": app_home() / ".env"})
+def _serve_backend(args: argparse.Namespace, paths: dict[str, Path]) -> int:
+    """前台运行独立后端（`--no-window` / `--serve-backend` 共用）。"""
+    settings = desktop_settings(paths)
     # 把实际生效的路径一次打全：以后"为什么技能没生效"看一行日志就能答。
     for name in (
         "workspace",
@@ -598,63 +402,74 @@ def main(argv: list[str] | None = None) -> int:
         _log.info("%-16s = %s", name, getattr(settings, name, None))
     if settings.ui_dir is None:
         _log.warning("找不到前端 dist，只提供 API（窗口会是空白页）")
+    return run_backend(
+        settings,
+        host=args.host,
+        port=args.port,
+        log_level="info" if args.debug else "warning",
+        force_new=args.force_new,
+    )
 
-    hint = args.port or preferred_port(home, args.host)
-    try:
-        sock = bind_local(args.host, hint)
-    except OSError as exc:
-        # 上次那个端口刚被别人抢走：退回内核分配，不能为了"稳定"启动失败。
-        _log.warning("端口 %s 不可用（%s），改由内核分配", hint, exc)
-        sock = bind_local(args.host, 0)
-    port = sock.getsockname()[1]
-    url = f"http://{args.host}:{port}"
-    remember_port(home, port)
-    server, thread = start_server(create_app(settings), sock)
 
-    try:
-        wait_until_ready(server, thread)
-    except BaseException as exc:
-        stop_server(server, thread)
-        forget_port(home, port)
-        _log.error("后端启动失败：%s", exc)
-        if args.no_window:
-            raise
-        # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
-        # 进程静默退出的表现就是"双击图标，什么也没发生"。
-        page = render_error_page(app_home(), log_file, _log_tail(log_file))
-        if args.shell == "webview":
-            run_window(html=page, debug=args.debug)
-        else:
-            page_file = paths["logs"] / "startup-error.html"
-            page_file.write_text(page, encoding="utf-8")
-            run_edge_app(page_file.as_uri(), home=app_home())
-        return 1
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.home:
+        os.environ["UA_HOME"] = args.home
 
-    _log.info("后端就绪 %s", url)
-    if args.no_window:
-        print(url, flush=True)
+    paths = bootstrap_env()
+    log_file = configure_logging(paths["logs"], debug=args.debug, level=args.log_level.upper())
+    home = app_home()
+    data_dir = Path(os.environ.get("UA_DATA_DIR", str(home / "data")))
+    _log.info("数据目录 %s（日志 %s）", home, log_file)
+    if args.selftest:
+        return selftest()
+
+    if args.status:
+        return status_backend(data_dir, args.host)
+    if args.stop:
+        return stop_backend(data_dir, args.host)
+
+    # 独立后端模式：前台运行，直到收到停止请求 / Ctrl+C。
+    if args.no_window or args.serve_backend:
+        return _serve_backend(args, paths)
+
+    # 窗口客户端：优先复用已有后端；没有才拉起独立后端进程（父进程退出后仍运行）。
+    existing = None if args.force_new else running_instance(data_dir, args.host)
+    if existing:
+        _log.info("已有后端在运行 %s，直接连接（不重复启动）", existing)
+        url = existing
+    else:
+        _log.info("拉起独立后端进程（home=%s）", home)
         try:
-            while thread.is_alive():
-                time.sleep(0.2)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            stop_server(server, thread)
-            forget_port(home, port)
-        return 0
+            proc = spawn_backend(
+                home=home,
+                host=args.host,
+                port=args.port,
+                log_level=args.log_level.upper(),
+                debug=args.debug,
+                force_new=args.force_new,
+            )
+            url = wait_for_backend(data_dir, args.host, proc=proc)
+        except Exception as exc:
+            _log.error("后端启动失败：%s", exc)
+            # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
+            # 进程静默退出的表现就是"双击图标，什么也没发生"。
+            page = render_error_page(home, log_file, _log_tail(log_file))
+            if args.shell == "webview":
+                run_window(html=page, debug=args.debug)
+            else:
+                page_file = paths["logs"] / "startup-error.html"
+                page_file.write_text(page, encoding="utf-8")
+                run_edge_app(page_file.as_uri(), home=home)
+            return 1
+        _log.info("后端就绪 %s", url)
 
-    try:
-        if args.shell == "webview":
-            run_window(url, debug=args.debug)
-        elif run_edge_app(url, home=home):
-            # 窗口归别的浏览器实例管了，我们收不到"关窗"事件。
-            # 宁可留一个后端让下次双击复用（单实例），也不要留一个死窗口。
-            _log.info("窗口由已有实例承接，后端继续在 %s 服务", url)
-            while thread.is_alive():
-                time.sleep(0.2)
-    finally:
-        stop_server(server, thread)
-        forget_port(home, port)
+    # 窗口只是后端的一个客户端：关窗只退出本进程，后端与常驻组件继续运行。
+    if args.shell == "webview":
+        run_window(url, debug=args.debug)
+    elif run_edge_app(url, home=home):
+        _log.info("窗口由已有实例承接，后端继续在 %s 服务", url)
+    _log.info("窗口客户端退出，后端保持运行 %s", url)
     return 0
 
 

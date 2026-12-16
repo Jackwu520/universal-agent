@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from typing import Annotated, Any
 
 import typer
@@ -29,6 +30,11 @@ from universal_agent.agent.runtime.state.events import (
     ToolStarted,
 )
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry
+from universal_agent.interfaces.api.server import (
+    running_instance,
+    status_backend,
+    stop_backend,
+)
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.platform.infrastructure.logging.logging import setup_logging
@@ -206,8 +212,18 @@ async def _chat(settings: Settings, *, session_id: str | None) -> None:
             print(f"\n\033[35m{tag}\033[0m: {text}", flush=True)
 
     unsub_notice = runtime.notice_bus.on(EVENT_NOTICE, _on_notice)
-    if runtime.reminders is not None:
-        runtime.reminders.start()
+    # 交互模式走统一生命周期启动常驻组件（提醒调度）。但同一数据目录若已有独立后端
+    # 在运行，本进程不再启动第二套调度（尚无跨进程锁，避免重复触发提醒）；提醒由
+    # 后端处理，不会打印在这个终端。
+    if running_instance(settings.data_dir) is not None:
+        print(
+            "注意：同一数据目录已有独立后端在运行；本进程不再启动常驻服务（避免重复调度），"
+            "提醒由后端处理。",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        await runtime.lifecycle.start()
 
     log = (
         # 交互模式从头到尾独占这个会话，所以这里也接管写入权（详见 `resume_session`）。
@@ -373,6 +389,20 @@ async def _list_tools(settings: Settings) -> None:
             print(f"{name:24} {tool.danger:12} {tool.description[:70]}")
     finally:
         await runtime.close()
+
+
+@app.command()
+def status() -> None:
+    """查询同一数据目录下的独立后端是否在运行（不启动任何常驻组件）。"""
+    settings = _settings(None)
+    raise typer.Exit(status_backend(settings.data_dir))
+
+
+@app.command()
+def stop() -> None:
+    """请求同一数据目录下的独立后端正常停止（仅支持通过独立后端入口启动的实例）。"""
+    settings = _settings(None)
+    raise typer.Exit(stop_backend(settings.data_dir))
 
 
 @app.command("skills")

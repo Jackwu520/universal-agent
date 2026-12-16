@@ -79,50 +79,50 @@ def test_parser_defaults_to_edge_shell() -> None:
 
 def test_port_file_round_trip_and_ownership(tmp_path: Path) -> None:
     """记下的端口要能读回来，且**只有写它的那个实例**能删。"""
-    home = tmp_path / "home"
-    (home / "data").mkdir(parents=True)
+    data = tmp_path / "home" / "data"
+    data.mkdir(parents=True)
 
-    desktop.remember_port(home, 51234)
-    assert desktop.port_file(home).read_text(encoding="utf-8").strip() == "51234"
+    desktop.remember_port(data, 51234)
+    assert desktop.port_file(data).read_text(encoding="utf-8").strip() == "51234"
 
     # 另一个实例（端口不同）退出时不该抹掉地址，否则前者就"消失"了。
-    desktop.forget_port(home, 50000)
-    assert desktop.read_port(home) == 51234
+    desktop.forget_port(data, 50000)
+    assert desktop.read_port(data) == 51234
 
-    desktop.forget_port(home, 51234)
-    assert not desktop.port_file(home).exists()
+    desktop.forget_port(data, 51234)
+    assert not desktop.port_file(data).exists()
 
 
 def test_read_port_tolerates_garbage(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    (home / "data").mkdir(parents=True)
-    desktop.port_file(home).write_text("不是数字", encoding="utf-8")
-    assert desktop.read_port(home) is None
-    assert desktop.preferred_port(home) == 0
+    data = tmp_path / "home" / "data"
+    data.mkdir(parents=True)
+    desktop.port_file(data).write_text("不是数字", encoding="utf-8")
+    assert desktop.read_port(data) is None
+    assert desktop.preferred_port(data) == 0
 
 
 def test_preferred_port_skips_port_in_use(tmp_path: Path) -> None:
     """被占用就交回内核——复用别人的端口会开出一个指向陌生服务的窗口。"""
-    home = tmp_path / "home"
-    (home / "data").mkdir(parents=True)
+    data = tmp_path / "home" / "data"
+    data.mkdir(parents=True)
     busy = desktop.bind_local()
     try:
         port = busy.getsockname()[1]
-        desktop.remember_port(home, port)
-        assert desktop.preferred_port(home) == 0
+        desktop.remember_port(data, port)
+        assert desktop.preferred_port(data) == 0
     finally:
         busy.close()
 
 
 def test_running_instance_is_none_without_backend(tmp_path: Path) -> None:
     """端口文件在、后端已死 → 必须判为"没有实例"，否则第二个进程会去开一个死窗口。"""
-    home = tmp_path / "home"
-    (home / "data").mkdir(parents=True)
+    data = tmp_path / "home" / "data"
+    data.mkdir(parents=True)
     closed = desktop.bind_local()
     port = closed.getsockname()[1]
     closed.close()
-    desktop.remember_port(home, port)
-    assert desktop.running_instance(home) is None
+    desktop.remember_port(data, port)
+    assert desktop.running_instance(data) is None
 
 
 def test_run_edge_app_reports_handoff_when_browser_exits_at_once(

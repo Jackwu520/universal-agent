@@ -443,10 +443,18 @@ class PersistentTaskDriver:
         self._stop_event.clear()
         self._loop_task = asyncio.create_task(self._loop(), name="task-driver")
 
-    async def stop(self) -> None:
-        """停止驱动：不再开始新轮次，取消在途轮次（goal 保留 active 供重启续跑）。"""
+    def begin_shutdown(self) -> None:
+        """同步拒收新轮次：立即置停止标记并唤醒等待中的循环（不等待在途轮次）。
+
+        `stop()` 会调用它；统一生命周期在 await 任何组件停止之前先调它，
+        保证关闭窗口里扫描循环不会再开出新轮次。
+        """
         self._stopping = True
         self._stop_event.set()
+
+    async def stop(self) -> None:
+        """停止驱动：不再开始新轮次，取消在途轮次（goal 保留 active 供重启续跑）。"""
+        self.begin_shutdown()
         for session_id in list(self._inflight):
             self._host.cancel_active(
                 session_id, cause=CancelCause.DISPOSED, reason="task driver stopping"

@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hmac
 import ipaddress
 import json
 import mimetypes
 import re
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -67,6 +68,7 @@ from universal_agent.agent.runtime.task.driver import assess_task
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundBody,
@@ -326,34 +328,67 @@ class AppState:
         return self.create_locks.setdefault(session_id, asyncio.Lock())
 
 
-def create_app(settings: Settings | None = None, *, runtime: Runtime | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    runtime: Runtime | None = None,
+    control_token: str | None = None,
+    request_stop: Callable[[], None] | None = None,
+) -> FastAPI:
+    """创建 HTTP 应用。
+
+    `control_token` / `request_stop` 只由独立后端入口传入：前者启用唯一一个
+    本机控制面停止端点（仍要求回环请求 + 令牌），后者把"停止"接到 uvicorn 的
+    `should_exit`。测试与嵌入式调用不传，控制端点不存在。
+    """
     state = AppState(settings or Settings.load())
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        state.runtime = runtime or await Runtime.create(state.settings)
-        # 主动提醒：服务启动即开始轮询。用户不发消息时也能到点触发。
-        if state.runtime.reminders is not None:
-            state.runtime.reminders.start()
-        # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
-        # 轮次共用每会话锁，不会出现两个执行者。
-        if state.settings.task_driver:
-            state.driver = PersistentTaskDriver(
-                state.runtime,
-                _ApiTaskHost(state),
-                poll_interval_s=state.settings.task_driver_poll_s,
-                max_concurrent_rounds=state.settings.task_driver_max_concurrent,
-            )
-            state.driver.start()
+        # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
+        # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
+        rt = runtime or await Runtime.create(state.settings)
+        state.runtime = rt
+        try:
+            # 同一个 Runtime/App 被重复进入 lifespan（测试或嵌入式）且上一轮已完整
+            # 停止时，重建登记表再启动；否则保留原生命周期（首次进入为 IDLE）。
+            if rt.lifecycle.state in (LifecycleState.STOPPED, LifecycleState.FAILED):
+                rt.reset_lifecycle()
+            # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
+            # 轮次共用每会话锁，不会出现两个执行者。
+            if state.settings.task_driver:
+                driver = PersistentTaskDriver(
+                    rt,
+                    _ApiTaskHost(state),
+                    poll_interval_s=state.settings.task_driver_poll_s,
+                    max_concurrent_rounds=state.settings.task_driver_max_concurrent,
+                )
+                state.driver = driver
+                rt.lifecycle.register(
+                    "task-driver",
+                    ServicePhase.TASK_EXECUTION,
+                    start=driver.start,
+                    stop=driver.stop,
+                    begin_shutdown=driver.begin_shutdown,
+                )
+            # 提醒（事件生产）已在 Runtime 装配时登记；统一从这里启动，重复调用幂等。
+            await rt.lifecycle.start()
+        except BaseException:
+            state.driver = None
+            state.runtime = None
+            with contextlib.suppress(Exception):
+                await rt.close()
+            raise
         try:
             yield
         finally:
-            # 先停驱动（取消在途轮次、目标保留 active），再关运行时资源。
-            if state.driver is not None:
-                await state.driver.stop()
+            # 统一关闭：Runtime.close 先停生命周期（先拒收新任务，再事件生产 → 任务执行），
+            # 再释放执行器/MCP/存储等资源。关闭期间后台驱动不会再开新轮次。
+            try:
+                await rt.close()
+            finally:
                 state.driver = None
-            await state.runtime.close()
-            state.runtime = None
+                state.runtime = None
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
 
@@ -365,6 +400,23 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
     @api.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    if control_token:
+
+        @api.post("/control/stop")
+        async def control_stop(request: Request) -> dict[str, str]:
+            """显式停止独立后端：仅本机回环 + 控制令牌，由 uvicorn 走正常 lifespan 收尾。"""
+            _require_loopback_client(request)
+            presented = request.headers.get("x-ua-control-token", "")
+            if not hmac.compare_digest(presented, control_token):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "CONTROL_TOKEN_INVALID", "message": "控制令牌不匹配"},
+                )
+            if request_stop is None:  # pragma: no cover - 仅防御装配错误
+                raise HTTPException(status_code=503, detail="shutdown is not wired")
+            request_stop()
+            return {"status": "stopping"}
 
     @api.get("/notices")
     async def notices(request: Request) -> StreamingResponse:

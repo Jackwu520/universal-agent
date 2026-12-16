@@ -121,6 +121,7 @@ from universal_agent.extensions.worlds.news.providers import (
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
+from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
 from universal_agent.platform.configuration.config import (
     Settings,
     load_dotenv,
@@ -263,8 +264,12 @@ class Runtime:
         # 可开关的能力组。顺序即 UI 顺序，所以用 dict（3.7+ 保序）而不是按名字排序。
         self.worlds: dict[str, WorldGroup] = {w.name: w for w in worlds}
         self._world_state = settings.data_dir / "worlds.json"
-        # 主动提醒调度器：组合根持有引用，close() 时停掉后台轮询任务。
+        # 主动提醒调度器：组合根持有引用；是否启动由统一生命周期决定，不在 create() 里自动跑。
         self.reminders = reminders
+        # 统一生命周期：所有常驻后台组件（提醒、任务驱动、后续 UA-2 组件）都从这里
+        # 登记与启停，避免每个入口各自调用组件.start() 长出多套启动顺序。
+        self.lifecycle = RuntimeLifecycle()
+        self.reset_lifecycle()
         # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
         self.notice_bus = notice_bus or TypedEventBus()
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
@@ -279,6 +284,21 @@ class Runtime:
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
 
     # —— 装配 ——
+
+    def reset_lifecycle(self) -> None:
+        """重建生命周期登记表（仅用于同一个 Runtime 上一轮已完整停止后的重复进入）。
+
+        正常入口每次都新建 Runtime，用不到本方法；测试/嵌入式会在同一个 `app` 上重复
+        进入 lifespan。重建前上一轮 `stop()` 已把旧组件收干净，因此不会叠加后台循环。
+        """
+        self.lifecycle = RuntimeLifecycle()
+        if self.reminders is not None:
+            self.lifecycle.register(
+                "reminders",
+                ServicePhase.EVENT_PRODUCER,
+                start=self.reminders.start,
+                stop=self.reminders.stop,
+            )
 
     @classmethod
     async def create(
@@ -1530,9 +1550,9 @@ class Runtime:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        # 后台提醒轮询最先停：它是唯一会持续运行、可能在其它资源释放后又 emit 的任务。
-        if self.reminders is not None:
-            await self.reminders.stop()
+        # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
+        # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
+        await self.lifecycle.stop()
         # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):
