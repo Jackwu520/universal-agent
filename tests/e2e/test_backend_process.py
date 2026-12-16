@@ -1143,7 +1143,10 @@ def test_t03_07_real_backend_restart_recovers_schedules_and_pending_triggers(
         ),
     ]
     _seed_reminders(data_dir, legacy_items)
-    env_off = {"UA_TASK_DRIVER": "0"}
+    # TASK-05 起默认启用 Proactive Engine 消费 TASK 触发并产生决策记录；本用例只回归
+    # TASK-03 的调度/触发恢复契约（TASK 触发保持 PENDING），故显式关闭 proactive。
+    # 启用状态下 TASK/HEARTBEAT 触发的消费与决策落盘由 T05 用例覆盖。
+    env_off = {"UA_TASK_DRIVER": "0", "UA_PROACTIVE_ENABLED": "0"}
 
     backend1 = _start_backend(home, extra_env=env_off)
     try:
@@ -1558,7 +1561,9 @@ def test_t04_12_13_real_backend_restart_recovers_event_rules_and_pending_events(
         encoding="utf-8",
     )
 
-    env = {"UA_TASK_DRIVER": "0", "UA_EVENT_POLL_S": "0.2"}
+    # 本用例只回归 TASK-04 的事件/规则/触发恢复契约（触发保持 PENDING）；TASK-05 起默认
+    # 启用的 Proactive Engine 会消费事件触发，故此处显式关闭，启用路径由 T05 用例覆盖。
+    env = {"UA_TASK_DRIVER": "0", "UA_EVENT_POLL_S": "0.2", "UA_PROACTIVE_ENABLED": "0"}
     backend1 = _start_backend(home, extra_env=env)
     try:
 
@@ -1667,6 +1672,278 @@ def test_t04_12_13_real_backend_restart_recovers_event_rules_and_pending_events(
             "evt_old_paused": "cancelled",
             "evt_old_version": "cancelled",
         }
+        assert httpx.get(f"{backend2.url}/sessions", timeout=5).json() == []
+        assert list(workspace.iterdir()) == []
+        _stop_backend(backend2)
+    finally:
+        _kill(backend2.proc)
+
+
+# ---------------------------------------------------------------- TASK-05 (T05-17 / T05-18)
+
+
+def test_t05_17_18_real_backend_restart_recovers_decisions_cooldown_and_crash_boundary(
+    tmp_path: Path,
+) -> None:
+    """真实独立后端进程：主动决策持久化、冷却恢复与崩溃边界恢复（T05-17 / T05-18）。
+
+    场景：
+    1. 预置事件规则/事件：离线事件由确定性规则路径产生 NOTIFY 决策；上线事件的
+       触发记录与对应决策分别落盘（模拟“决策已提交、触发尚未确认”的崩溃边界），
+       事件仍为 PENDING；
+    2. 后端启动：两个事件均被处理，同一触发只对应一条决策（崩溃边界复用预置决策，
+       不重算、不重复落盘），触发记录全部 processed 且 detail 指向对应 decision_id；
+       冷却与每日计数写入 `data/proactive/state.json`，规则路径零模型、不建会话、
+       不写工作区；
+    3. 停止后追加同类事件再重启：冷却状态跨进程恢复，同类新触发被注意力闸门抑制为
+       IGNORE（suppressed_by=cooldown），已有决策与触发不重复、不丢失，被抑制的新
+       决策不占每日建议额度。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+    events_dir = data_dir / "events"
+    proactive_dir = data_dir / "proactive"
+    events_dir.mkdir(parents=True)
+    proactive_dir.mkdir(parents=True)
+    now = datetime.now(UTC)
+
+    condition_offline = {
+        "op": "all",
+        "conditions": [
+            {"op": "eq", "field": "payload.available", "value": False},
+            {"op": "exists", "field": "payload.entity_id"},
+        ],
+    }
+    condition_online = {"op": "eq", "field": "payload.available", "value": True}
+
+    rule_offline = _event_rule(
+        "rule_t05_offline",
+        event_types=("device.offline",),
+        subjects=("light.living_room_main",),
+        condition=condition_offline,
+        intent="notify_device_offline",
+        intent_payload={"priority": "P1", "text": "客厅主灯离线，请检查"},
+        now=now,
+    )
+    rule_online = _event_rule(
+        "rule_t05_online",
+        event_types=("device.online",),
+        subjects=("light.living_room_main",),
+        condition=condition_online,
+        intent="notify_device_online",
+        intent_payload={"suggestion": "客厅主灯已重新上线"},
+        now=now,
+    )
+
+    ev_match = _external_event(
+        "evt_t05_match",
+        "device.offline",
+        "light.living_room_main",
+        now - timedelta(seconds=20),
+        {"entity_id": "light.living_room_main", "available": False},
+    )
+    ev_crash = _external_event(
+        "evt_t05_crash",
+        "device.online",
+        "light.living_room_main",
+        now - timedelta(seconds=19),
+        {"entity_id": "light.living_room_main", "available": True},
+    )
+
+    # 崩溃边界：决策已提交到 proactive/decisions.json，触发记录已落盘但仍是 PENDING，
+    # 事件也仍 PENDING（真实进程重启后会重放该事件的触发消费）。
+    crash_trigger = build_event_trigger_record(ev_crash, rule_online, fired_at=ev_crash.occurred_at)
+    crash_decision = {
+        "decision_id": "dec_t05_crash_committed",
+        "trigger_id": crash_trigger.id,
+        "trigger_origin": "event",
+        "decision": "NOTIFY",
+        "priority": "P2",
+        "reason": "rule_intent_notify:notify_device_online",
+        "evidence_refs": [
+            f"trigger:{crash_trigger.id}",
+            "event:evt_t05_crash",
+            "rule:rule_t05_online@v1",
+        ],
+        "suggestion": "客厅主灯已重新上线",
+        "proposed_action": None,
+        "scope": "local",
+        "authorization_ref": None,
+        "requires_approval": False,
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(hours=1)).isoformat(),
+        "decision_source": "rule",
+        "status": "active",
+        "suppressed_by": None,
+        "category": "notify_device_online",
+        "cooldown_key": None,
+        "model_trace": None,
+        "policy_notes": [],
+        "stale_reason": None,
+        "stale_at": None,
+    }
+    _write_scheduler_state(data_dir, [], [crash_trigger.model_dump(mode="json")])
+    (events_dir / "rules.json").write_text(
+        json.dumps(
+            [rule.model_dump(mode="json") for rule in (rule_offline, rule_online)],
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    stored_events = [
+        StoredEvent(
+            event=event,
+            content_hash=event_content_hash(event),
+            status=EventLifecycleStatus.PENDING,
+            stored_at=event.received_at,
+            processed_at=None,
+        ).model_dump(mode="json")
+        for event in (ev_match, ev_crash)
+    ]
+    (events_dir / "events.json").write_text(
+        json.dumps(stored_events, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (proactive_dir / "decisions.json").write_text(
+        json.dumps([crash_decision], ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    env = {"UA_TASK_DRIVER": "0", "UA_EVENT_POLL_S": "0.2", "UA_SCHEDULER_POLL_S": "0.2"}
+    backend1 = _start_backend(home, extra_env=env)
+    try:
+
+        def first_round():
+            decisions = _read_json_list(proactive_dir / "decisions.json")
+            triggers = _read_json_list(data_dir / "scheduler" / "triggers.json")
+            state_path = proactive_dir / "state.json"
+            if len(decisions) < 2 or not state_path.exists():
+                return None
+            event_triggers = [t for t in triggers if t.get("origin") == "event"]
+            if len(event_triggers) != 2:
+                return None
+            if any(t["status"] != "processed" for t in event_triggers):
+                return None
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            return decisions, triggers, state
+
+        decisions1, triggers1, state1 = _wait_until(
+            first_round, what="proactive decisions persisted and consumed", timeout=30.0
+        )
+        by_trigger = {row["trigger_id"]: row for row in decisions1}
+        assert len(decisions1) == 2, "同一触发只能有一条决策记录"
+        recovered = by_trigger[crash_trigger.id]
+        # 崩溃恢复复用已提交决策：不重复记录、不改写预置决策内容。
+        assert recovered["decision_id"] == "dec_t05_crash_committed"
+        assert recovered["decision"] == "NOTIFY"
+        assert recovered["decision_source"] == "rule"
+        assert recovered["reason"] == "rule_intent_notify:notify_device_online"
+        assert recovered["suggestion"] == "客厅主灯已重新上线"
+
+        fresh_rows = [
+            row for trigger_id, row in by_trigger.items() if trigger_id != crash_trigger.id
+        ]
+        assert len(fresh_rows) == 1
+        fresh = fresh_rows[0]
+        assert fresh["decision"] == "NOTIFY"
+        assert fresh["priority"] == "P1"
+        assert fresh["decision_source"] == "rule"
+        assert fresh["suggestion"] == "客厅主灯离线，请检查"
+        assert fresh["authorization_ref"] is None
+        assert fresh["requires_approval"] is False
+        assert fresh["scope"] == "local"
+        assert fresh["model_trace"] is None
+        assert "event:evt_t05_match" in fresh["evidence_refs"]
+        assert "rule:rule_t05_offline@v1" in fresh["evidence_refs"]
+
+        by_trigger_id = {t["id"]: t for t in triggers1}
+        assert by_trigger_id[crash_trigger.id]["status"] == "processed"
+        assert (
+            by_trigger_id[crash_trigger.id]["detail"] == "decision:NOTIFY:dec_t05_crash_committed"
+        )
+        fresh_trigger_ids = [t["id"] for t in triggers1 if t["id"] != crash_trigger.id]
+        assert len(fresh_trigger_ids) == 1
+        assert (
+            by_trigger_id[fresh_trigger_ids[0]]["detail"]
+            == f"decision:NOTIFY:{fresh['decision_id']}"
+        )
+
+        cooldown_key = fresh["cooldown_key"]
+        assert cooldown_key is not None and cooldown_key.endswith(":notify_device_offline")
+        assert cooldown_key in state1["cooldowns"]
+        assert sum(state1["daily_suggestions"].values()) == 1
+        # 规则路径零模型：不建会话、不写工作区。
+        assert httpx.get(f"{backend1.url}/sessions", timeout=5).json() == []
+        assert list(workspace.iterdir()) == []
+        _stop_backend(backend1)
+    finally:
+        _kill(backend1.proc)
+
+    # 停止后追加同类事件，再重启：冷却状态应跨进程生效。
+    ev_after = _external_event(
+        "evt_t05_after_restart",
+        "device.offline",
+        "light.living_room_main",
+        datetime.now(UTC),
+        {"entity_id": "light.living_room_main", "available": False},
+    )
+    event_rows = _read_json_list(events_dir / "events.json")
+    event_rows.append(
+        StoredEvent(
+            event=ev_after,
+            content_hash=event_content_hash(ev_after),
+            status=EventLifecycleStatus.PENDING,
+            stored_at=ev_after.received_at,
+            processed_at=None,
+        ).model_dump(mode="json")
+    )
+    (events_dir / "events.json").write_text(
+        json.dumps(event_rows, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    backend2 = _start_backend(home, extra_env=env)
+    try:
+
+        def second_round():
+            decisions = _read_json_list(proactive_dir / "decisions.json")
+            triggers = _read_json_list(data_dir / "scheduler" / "triggers.json")
+            if len(decisions) < 3:
+                return None
+            after = [t for t in triggers if t.get("event_id") == "evt_t05_after_restart"]
+            if len(after) != 1 or after[0]["status"] != "processed":
+                return None
+            state = json.loads((proactive_dir / "state.json").read_text(encoding="utf-8"))
+            return decisions, triggers, state
+
+        decisions2, triggers2, state2 = _wait_until(
+            second_round, what="cooled-down trigger consumed after restart", timeout=30.0
+        )
+        assert len(decisions2) == 3
+        assert len({row["decision_id"] for row in decisions2}) == 3
+        by_trigger2 = {row["trigger_id"]: row for row in decisions2}
+        assert by_trigger2[crash_trigger.id]["decision_id"] == "dec_t05_crash_committed"
+        assert by_trigger2[fresh["trigger_id"]]["decision_id"] == fresh["decision_id"]
+
+        after_triggers = [t for t in triggers2 if t.get("event_id") == "evt_t05_after_restart"]
+        assert len(after_triggers) == 1
+        assert after_triggers[0]["status"] == "processed"
+        assert after_triggers[0]["detail"].startswith("decision:IGNORE:")
+        after_decision_id = after_triggers[0]["detail"].removeprefix("decision:IGNORE:")
+        suppressed = next(row for row in decisions2 if row["decision_id"] == after_decision_id)
+        assert suppressed["decision"] == "IGNORE"
+        assert suppressed["suppressed_by"] == "cooldown"
+        assert suppressed["reason"].startswith("suppressed:cooldown;")
+        assert suppressed["decision_source"] == "rule"
+        assert suppressed["suggestion"] is None and suppressed["proposed_action"] is None
+        assert suppressed["authorization_ref"] is None
+        assert suppressed["requires_approval"] is False
+
+        # 冷却状态跨进程恢复；被抑制的新决策不占每日建议额度。
+        assert cooldown_key in state2["cooldowns"]
+        assert sum(state2["daily_suggestions"].values()) == 1
+        assert len(triggers2) == 3
+        assert all(t["status"] == "processed" for t in triggers2)
         assert httpx.get(f"{backend2.url}/sessions", timeout=5).json() == []
         assert list(workspace.iterdir()) == []
         _stop_backend(backend2)

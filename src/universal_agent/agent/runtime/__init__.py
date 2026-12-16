@@ -6,6 +6,7 @@
     agent_loop/     思考—行动—验证循环，以及原地打转检测
     agent/          一个 Agent 是谁，以及人怎么插话
     task/           后台任务与子代理的句柄管理
+    proactive/      主动认知决策：消费触发记录，在授权与预算内产出结构化决策
     state/          运行状态事件（对外部 UI 的唯一事实源）
     execution/      执行控制 —— 预留（真正的执行在 platform/infrastructure/execution）
     orchestration/  多步骤编排 —— 预留

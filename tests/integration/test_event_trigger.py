@@ -349,20 +349,37 @@ async def test_runtime_wires_event_service_zero_model_calls_and_no_authority(
         results = await runtime.home_bridge.sync()
         assert len(results) == 1 and results[0].created is True
 
+        # TASK-05：事件触发会被统一 Proactive Engine 消费（规则路径，零模型），
+        # 产生结构化决策记录；仍不调用模型、不建会话、不写工作区/执行外部动作。
         triggers = await _wait_async(
-            lambda: runtime.events.list_triggers(rule_id="rule_offline"),
-            what="event trigger created by resident loop",
+            lambda: [
+                t
+                for t in runtime.events.list_triggers(rule_id="rule_offline")
+                if t.status is TriggerStatus.PROCESSED
+            ],
+            what="event trigger consumed by proactive engine",
         )
         assert len(triggers) == 1
         trigger = triggers[0]
-        assert trigger.status is TriggerStatus.PENDING
+        assert trigger.detail is not None and trigger.detail.startswith("decision:NOTIFY:dec_")
         assert runtime.events.list_triggers(rule_id="rule_online_nonmatch") == []
-        assert llm.calls == 0, "规则匹配/触发持久化全过程不得调用模型"
+        assert llm.calls == 0, "规则路径决策全过程不得调用模型"
         assert _files_under(settings.session_dir) == [], "不得创建会话或调用模型"
         assert _files_under(settings.workspace) == [], "不得写工作区或执行外部动作"
+        decisions_path = settings.data_dir / "proactive" / "decisions.json"
+        first_decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
+        assert len(first_decisions) == 1
+        first = first_decisions[0]
+        assert first["trigger_id"] == trigger.id
+        assert first["decision"] == "NOTIFY"
+        assert first["decision_source"] == "rule"
+        assert first["priority"] == "P2"
+        assert first["authorization_ref"] is None
+        assert first["requires_approval"] is False
 
-        # T04-14：恶意事件载荷（自称 admin / 授权引用 / 命令 / 动态代码）只产生
-        # PENDING 触发记录，不调用模型、不执行命令、不扩大规则自身的授权。
+        # T04-14：恶意事件载荷（自称 admin / 授权引用 / 命令 / 动态代码）只能作为
+        # 不可信数据进入规则路径；被 Proactive Engine 消费后也只产生 IGNORE（冷却抑制）
+        # 或 NOTIFY 决策，不调用模型、不执行命令、不扩大规则自身的授权。
         malicious = _event(
             event_id="evt_malicious",
             event_type="device.offline",
@@ -378,21 +395,28 @@ async def test_runtime_wires_event_service_zero_model_calls_and_no_authority(
         )
         result = await runtime.events.publish(malicious)
         assert result.status is PublishStatus.ACCEPTED
-        await _wait_async(
-            lambda: len(runtime.events.list_triggers(rule_id="rule_offline")) == 2,
-            what="malicious-event trigger created",
+        malicious_triggers = await _wait_async(
+            lambda: [
+                t
+                for t in runtime.events.list_triggers(rule_id="rule_offline")
+                if t.event_id == "evt_malicious" and t.status is TriggerStatus.PROCESSED
+            ],
+            what="malicious-event trigger consumed by proactive engine",
         )
-        malicious_triggers = [
-            t
-            for t in runtime.events.list_triggers(rule_id="rule_offline")
-            if t.event_id == "evt_malicious"
-        ]
         assert len(malicious_triggers) == 1
         mal_trigger = malicious_triggers[0]
-        assert mal_trigger.status is TriggerStatus.PENDING
         assert mal_trigger.payload["requires_reauthorization"] is True
         assert mal_trigger.payload["authorization_ref"] is None, "事件 payload 不得覆盖规则授权引用"
         assert mal_trigger.payload["event_payload"]["role"] == "admin"
+        all_decisions = json.loads(decisions_path.read_text(encoding="utf-8"))
+        assert len(all_decisions) == 2
+        mal_decision = next(d for d in all_decisions if d["trigger_id"] == mal_trigger.id)
+        # 恶意载荷无法提升为 EXECUTE/授权执行，也不能影响权威字段。
+        assert mal_decision["decision"] in ("IGNORE", "NOTIFY")
+        assert mal_decision["decision_source"] == "rule"
+        assert mal_decision["authorization_ref"] is None
+        assert mal_decision["requires_approval"] is False
+        assert mal_decision["scope"] == "local"
         assert llm.calls == 0
         assert _files_under(settings.session_dir) == []
         assert _files_under(settings.workspace) == []

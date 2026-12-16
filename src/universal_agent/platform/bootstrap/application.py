@@ -71,6 +71,7 @@ from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
+from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.extensions.capabilities.contracts.types import ToolDefinition, ToolImage
 from universal_agent.extensions.capabilities.skills.install import build_skill_tools
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry, SkillSource
@@ -126,6 +127,7 @@ from universal_agent.extensions.worlds.news.providers import (
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
+from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.platform.configuration.config import (
     Settings,
     load_dotenv,
@@ -239,6 +241,7 @@ class Runtime:
         events: EventTriggerService | None = None,
         home_bridge: HomeEventBridge | None = None,
         mock_home_store: MockHomeStore | None = None,
+        proactive: ProactiveEngine | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -283,6 +286,9 @@ class Runtime:
         self.home_bridge = home_bridge
         # mock 家居世界的内存设备表（供受控事件生产/验证；不暴露为远程入口）。
         self.mock_home_store = mock_home_store
+        # 主动认知决策引擎（TASK-05）：被动消费统一调度器的触发记录，本身没有后台循环；
+        # 是否启用由 Settings.proactive_enabled 决定，禁用时为 None。
+        self.proactive = proactive
         # 统一生命周期：所有常驻后台组件（提醒、任务驱动、后续 UA-2 组件）都从这里
         # 登记与启停，避免每个入口各自调用组件.start() 长出多套启动顺序。
         self.lifecycle = RuntimeLifecycle()
@@ -328,8 +334,9 @@ class Runtime:
     def scheduler(self) -> UnifiedScheduler | None:
         """统一调度引擎（REMINDER / TASK / HEARTBEAT 共用同一存储与单循环）。
 
-        调度器只回答"何时触发"；TASK / HEARTBEAT 的触发默认保持 `PENDING` 供未来
-        统一任务/认知检查接入消费，不会自动调用模型、创建 Goal 或执行外部操作。
+        调度器只回答"何时触发"；TASK / HEARTBEAT 的触发保持 `PENDING` 直到被注册的
+        消费者处理（Proactive Engine 启用时消费并产出决策；未启用时维持 PENDING），
+        不会因此自动创建 Goal 或执行外部操作。
         """
         return self.reminders.scheduler if self.reminders is not None else None
 
@@ -398,10 +405,13 @@ class Runtime:
         worlds: list[WorldGroup] = []
         home_store: MqttHomeStore | None = None
         mock_home_store: MockHomeStore | None = None
+        # Proactive 只读 world 查询绑定的当前家居观察器（与工具看到的是同一份世界状态）。
+        home_observer: Callable[[], Any] | None = None
         if settings.home_world == "mock":
             # 保留 mock 设备表引用：既是工具操作的那一份内存状态，也是受控事件生产者
             # （HomeEventBridge）的观察源——工具操作与事件观察必须看同一份状态。
             mock_home_store = MockHomeStore()
+            home_observer = mock_home_store.observe
             worlds.append(
                 WorldGroup(
                     name="home",
@@ -420,6 +430,7 @@ class Runtime:
             # 连不上**就让启动失败**，不静默降级到 mock：用户以为在控制真设备，
             # 实际在操作内存里的假灯，是比启动失败严重得多的错误。
             home_store.start()
+            home_observer = home_store.observe
             worlds.append(
                 WorldGroup(
                     name="home",
@@ -436,6 +447,7 @@ class Runtime:
             # `/api/states` 直接报错，若静默降级成"0 个实体"，模型会回答"你家里没有设备"。
             count = ha_store.probe()
             _LOGGER.info("home world: Home Assistant %s（%d 个实体）", settings.ha_url, count)
+            home_observer = ha_store.observe
             worlds.append(
                 WorldGroup(
                     name="home",
@@ -720,6 +732,22 @@ class Runtime:
         home_bridge: HomeEventBridge | None = None
         if mock_home_store is not None:
             home_bridge = HomeEventBridge(mock_home_store, events, clock=clock)
+        # Proactive Engine（TASK-05）：消费 TASK / HEARTBEAT / EVENT 触发；规则 lookup
+        # 直接读事件存储的规则表，授权只认 Settings 显式登记与运行时显式 grant。
+        proactive = build_proactive_engine(
+            settings=settings,
+            clock=clock,
+            registry=registry,
+            scheduler_store=reminder_store.scheduler_store,
+            rule_lookup=event_store.get_rule,
+            memory=memory,
+            memory_scope=memory_scope,
+            session_root=settings.session_dir,
+            home_observer=home_observer,
+            exec_jobs=exec_jobs,
+        )
+        if proactive is not None:
+            proactive.attach(reminders.scheduler)
         return cls(
             settings,
             llm=registry,
@@ -743,6 +771,7 @@ class Runtime:
             events=events,
             home_bridge=home_bridge,
             mock_home_store=mock_home_store,
+            proactive=proactive,
         )
 
     # ——— 运行时能力开关 ———
@@ -1642,6 +1671,9 @@ class Runtime:
         # 进程退出时操作系统会兜住；漏掉一个还在跑的扫描进程则不会。
         with contextlib.suppress(Exception):
             await self.exec_jobs.close_all()
+        if self.proactive is not None:
+            with contextlib.suppress(Exception):
+                await self.proactive.aclose()
         await self.llm.aclose()
         await self.store.close()
 

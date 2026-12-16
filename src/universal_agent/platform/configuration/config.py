@@ -160,6 +160,35 @@ class Settings(StrictModel):
     event_max_pending: int = 500
     # 事件台账保留上限（含待处理与已处理历史）。
     event_max_events: int = 1000
+    # —— 主动认知决策引擎（TASK-05）——
+    # 是否把 Proactive Engine 挂到统一调度器上消费 TASK / HEARTBEAT / EVENT 触发。
+    # 关闭后触发记录保持 PENDING 不消费（与 TASK-04 接入前一致）。
+    proactive_enabled: bool = True
+    # 单个触发进入模型认知路径后的资源预算（见 TASK-05 §5.6 初始默认）。
+    proactive_max_model_requests: int = 2
+    proactive_max_read_queries: int = 2
+    proactive_total_timeout_s: float = 30.0
+    proactive_input_token_budget: int = 4096
+    proactive_max_output_tokens: int = 512
+    # 注意力与打扰控制：每日普通建议上限、同类建议冷却、拒绝后再建议窗口、
+    # 已解决事项保留窗口；免打扰窗口为本地时区 `HH:MM` 起止（需成对配置）。
+    proactive_daily_suggestion_limit: int = 3
+    proactive_cooldown_s: float = 86400.0
+    proactive_rejection_cooldown_s: float = 604800.0
+    proactive_resolved_retention_s: float = 604800.0
+    proactive_dnd_start: str | None = None
+    proactive_dnd_end: str | None = None
+    proactive_timezone: str = "UTC"
+    # 决策有效期与触发最大可接受延迟（过期触发直接拒绝，不进模型）。
+    proactive_decision_ttl_s: float = 3600.0
+    proactive_trigger_max_age_s: float = 300.0
+    # 持久化有界保留。
+    proactive_max_decisions: int = 500
+    proactive_max_budget_entries: int = 200
+    # 显式登记的主动执行授权引用（逗号分隔）。未登记的引用不能作为 EXECUTE 依据。
+    proactive_authorized_refs: tuple[str, ...] = ()
+    # 独立认知模型配置（`UA_PROACTIVE_LLM_*`）；为空时共享主模型。
+    proactive_llm: dict[str, str] = Field(default_factory=dict)
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -432,6 +461,87 @@ class Settings(StrictModel):
                 fallback=1000,
                 name="UA_EVENT_MAX_EVENTS",
             ),
+            proactive_enabled=(
+                merged.get("UA_PROACTIVE_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            proactive_max_model_requests=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_MODEL_REQUESTS"),
+                fallback=2,
+                name="UA_PROACTIVE_MAX_MODEL_REQUESTS",
+            ),
+            proactive_max_read_queries=_nonnegative_int(
+                merged.get("UA_PROACTIVE_MAX_READ_QUERIES"),
+                fallback=2,
+                name="UA_PROACTIVE_MAX_READ_QUERIES",
+            ),
+            proactive_total_timeout_s=_positive_float(
+                merged.get("UA_PROACTIVE_TOTAL_TIMEOUT_S"),
+                fallback=30.0,
+                name="UA_PROACTIVE_TOTAL_TIMEOUT_S",
+            ),
+            proactive_input_token_budget=_positive_int(
+                merged.get("UA_PROACTIVE_INPUT_TOKEN_BUDGET"),
+                fallback=4096,
+                name="UA_PROACTIVE_INPUT_TOKEN_BUDGET",
+            ),
+            proactive_max_output_tokens=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_OUTPUT_TOKENS"),
+                fallback=512,
+                name="UA_PROACTIVE_MAX_OUTPUT_TOKENS",
+            ),
+            proactive_daily_suggestion_limit=_nonnegative_int(
+                merged.get("UA_PROACTIVE_DAILY_SUGGESTION_LIMIT"),
+                fallback=3,
+                name="UA_PROACTIVE_DAILY_SUGGESTION_LIMIT",
+            ),
+            proactive_cooldown_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_COOLDOWN_S"),
+                fallback=86400.0,
+                name="UA_PROACTIVE_COOLDOWN_S",
+            ),
+            proactive_rejection_cooldown_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_REJECTION_COOLDOWN_S"),
+                fallback=604800.0,
+                name="UA_PROACTIVE_REJECTION_COOLDOWN_S",
+            ),
+            proactive_resolved_retention_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_RESOLVED_RETENTION_S"),
+                fallback=604800.0,
+                name="UA_PROACTIVE_RESOLVED_RETENTION_S",
+            ),
+            proactive_dnd_start=_optional_hhmm(
+                merged.get("UA_PROACTIVE_DND_START"), name="UA_PROACTIVE_DND_START"
+            ),
+            proactive_dnd_end=_optional_hhmm(
+                merged.get("UA_PROACTIVE_DND_END"), name="UA_PROACTIVE_DND_END"
+            ),
+            proactive_timezone=_timezone_name(
+                merged.get("UA_PROACTIVE_TIMEZONE", "UTC"), name="UA_PROACTIVE_TIMEZONE"
+            ),
+            proactive_decision_ttl_s=_positive_float(
+                merged.get("UA_PROACTIVE_DECISION_TTL_S"),
+                fallback=3600.0,
+                name="UA_PROACTIVE_DECISION_TTL_S",
+            ),
+            proactive_trigger_max_age_s=_positive_float(
+                merged.get("UA_PROACTIVE_TRIGGER_MAX_AGE_S"),
+                fallback=300.0,
+                name="UA_PROACTIVE_TRIGGER_MAX_AGE_S",
+            ),
+            proactive_max_decisions=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_DECISIONS"),
+                fallback=500,
+                name="UA_PROACTIVE_MAX_DECISIONS",
+            ),
+            proactive_max_budget_entries=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_BUDGET_ENTRIES"),
+                fallback=200,
+                name="UA_PROACTIVE_MAX_BUDGET_ENTRIES",
+            ),
+            proactive_authorized_refs=_authorized_refs(merged.get("UA_PROACTIVE_AUTHORIZED_REFS")),
+            proactive_llm={
+                key: value for key, value in merged.items() if key.startswith("UA_PROACTIVE_LLM_")
+            },
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),
@@ -501,6 +611,10 @@ class Settings(StrictModel):
         )
         if settings.event_max_pending > settings.event_max_events:
             raise ConfigError("UA_EVENT_MAX_PENDING must be <= UA_EVENT_MAX_EVENTS")
+        if (settings.proactive_dnd_start is None) != (settings.proactive_dnd_end is None):
+            raise ConfigError(
+                "UA_PROACTIVE_DND_START and UA_PROACTIVE_DND_END must be configured together"
+            )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings
 
@@ -735,6 +849,73 @@ def _positive_int(raw: str | None, *, fallback: int, name: str) -> int:
     if value < 1:
         raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer")
     return value
+
+
+def _nonnegative_int(raw: str | None, *, fallback: int, name: str) -> int:
+    """解析非负整数配置（0 有语义，例如关闭只读查询或每日建议上限）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative integer") from exc
+    if value < 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative integer")
+    return value
+
+
+def _nonnegative_float(raw: str | None, *, fallback: float, name: str) -> float:
+    """解析非负浮点配置（0 表示关闭该窗口/冷却，不允许 NaN/Inf）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative number")
+    return value
+
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _optional_hhmm(raw: str | None, *, name: str) -> str | None:
+    """解析可选的本地时间 `HH:MM`；非法格式启动即失败，不静默忽略免打扰。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if not _HHMM_RE.match(text):
+        raise ConfigError(f"invalid {name}={raw!r}; expected HH:MM (00:00-23:59)")
+    return text
+
+
+def _timezone_name(raw: str | None, *, name: str) -> str:
+    """校验 IANA 时区名；未知时区启动即失败（否则免打扰窗口会按错误时间生效）。"""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    text = (raw or "").strip() or "UTC"
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; unknown timezone") from exc
+    return text
+
+
+def _authorized_refs(raw: str | None) -> tuple[str, ...]:
+    """解析逗号分隔的主动执行授权引用（去空白、去重、限长）。"""
+    refs: list[str] = []
+    for part in (raw or "").split(","):
+        ref = part.strip()
+        if not ref:
+            continue
+        if len(ref) > 128:
+            raise ConfigError(
+                "invalid UA_PROACTIVE_AUTHORIZED_REFS entry: ref too long (max 128 chars)"
+            )
+        if ref not in refs:
+            refs.append(ref)
+    return tuple(refs)
 
 
 def _resolve(base: Path, raw: str) -> Path:
