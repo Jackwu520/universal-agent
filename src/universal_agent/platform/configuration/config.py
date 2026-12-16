@@ -151,6 +151,15 @@ class Settings(StrictModel):
     scheduler_max_history: int = 1000
     # 单条调度定义最多保留的 PENDING 触发记录数（超过后最旧的转 SKIPPED）。
     scheduler_max_pending: int = 200
+    # —— 外部事件触发（TASK-04）——
+    # 事件服务轮询间隔（秒）。
+    event_poll_s: float = 1.0
+    # 单轮最多处理的事件数（高密度事件的有界处理）。
+    event_max_events_per_tick: int = 100
+    # 待处理事件背压上限（超过后拒绝新事件，避免无限堆积）。
+    event_max_pending: int = 500
+    # 事件台账保留上限（含待处理与已处理历史）。
+    event_max_events: int = 1000
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -403,6 +412,26 @@ class Settings(StrictModel):
                 fallback=200,
                 name="UA_SCHEDULER_MAX_PENDING",
             ),
+            event_poll_s=_positive_float(
+                merged.get("UA_EVENT_POLL_S"),
+                fallback=1.0,
+                name="UA_EVENT_POLL_S",
+            ),
+            event_max_events_per_tick=_positive_int(
+                merged.get("UA_EVENT_MAX_EVENTS_PER_TICK"),
+                fallback=100,
+                name="UA_EVENT_MAX_EVENTS_PER_TICK",
+            ),
+            event_max_pending=_positive_int(
+                merged.get("UA_EVENT_MAX_PENDING"),
+                fallback=500,
+                name="UA_EVENT_MAX_PENDING",
+            ),
+            event_max_events=_positive_int(
+                merged.get("UA_EVENT_MAX_EVENTS"),
+                fallback=1000,
+                name="UA_EVENT_MAX_EVENTS",
+            ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),
@@ -470,6 +499,8 @@ class Settings(StrictModel):
             env_file=base / ".env",
             llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},
         )
+        if settings.event_max_pending > settings.event_max_events:
+            raise ConfigError("UA_EVENT_MAX_PENDING must be <= UA_EVENT_MAX_EVENTS")
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings
 

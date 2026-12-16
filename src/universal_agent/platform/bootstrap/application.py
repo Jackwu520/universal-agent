@@ -100,7 +100,11 @@ from universal_agent.extensions.integrations.mcp.client import (
     McpStdioClient,
     load_mcp_server,
 )
-from universal_agent.extensions.worlds.home import build_home_tools, build_mock_home_tools
+from universal_agent.extensions.worlds.home import (
+    HomeEventBridge,
+    MockHomeStore,
+    build_home_tools,
+)
 from universal_agent.extensions.worlds.home.ha import HaHomeStore
 from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
 from universal_agent.extensions.worlds.mobile import (
@@ -127,6 +131,7 @@ from universal_agent.platform.configuration.config import (
     load_dotenv,
     refresh_model_budget,
 )
+from universal_agent.platform.events import EventStore, EventTriggerService
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
@@ -231,6 +236,9 @@ class Runtime:
         worlds: Sequence[WorldGroup] = (),
         reminders: ReminderScheduler | None = None,
         notice_bus: TypedEventBus | None = None,
+        events: EventTriggerService | None = None,
+        home_bridge: HomeEventBridge | None = None,
+        mock_home_store: MockHomeStore | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -267,6 +275,14 @@ class Runtime:
         self._world_state = settings.data_dir / "worlds.json"
         # 主动提醒调度器：组合根持有引用；是否启动由统一生命周期决定，不在 create() 里自动跑。
         self.reminders = reminders
+        # 外部事件触发服务（TASK-04）：权威状态在 data_dir/events/，触发记录复用
+        # TASK-03 的 SchedulerStore；启停同样由统一生命周期管理。
+        self.events = events
+        # 家居世界事件桥接器（仅 mock world 装配）：可控进程内事件生产者，
+        # 把 MockHomeStore 的状态变化发布成统一 ExternalEvent。
+        self.home_bridge = home_bridge
+        # mock 家居世界的内存设备表（供受控事件生产/验证；不暴露为远程入口）。
+        self.mock_home_store = mock_home_store
         # 统一生命周期：所有常驻后台组件（提醒、任务驱动、后续 UA-2 组件）都从这里
         # 登记与启停，避免每个入口各自调用组件.start() 长出多套启动顺序。
         self.lifecycle = RuntimeLifecycle()
@@ -299,6 +315,13 @@ class Runtime:
                 ServicePhase.EVENT_PRODUCER,
                 start=self.reminders.start,
                 stop=self.reminders.stop,
+            )
+        if self.events is not None:
+            self.lifecycle.register(
+                "events",
+                ServicePhase.EVENT_PRODUCER,
+                start=self.events.start,
+                stop=self.events.stop,
             )
 
     @property
@@ -374,13 +397,17 @@ class Runtime:
         # `enabled` 是**默认**值，随后会被 `worlds.json` 里的用户选择覆盖。
         worlds: list[WorldGroup] = []
         home_store: MqttHomeStore | None = None
+        mock_home_store: MockHomeStore | None = None
         if settings.home_world == "mock":
+            # 保留 mock 设备表引用：既是工具操作的那一份内存状态，也是受控事件生产者
+            # （HomeEventBridge）的观察源——工具操作与事件观察必须看同一份状态。
+            mock_home_store = MockHomeStore()
             worlds.append(
                 WorldGroup(
                     name="home",
                     label="家居",
                     detail="内存里的假设备（灯、锁）：数据是预设样本，操作不会影响任何真实物体",
-                    definitions=tuple(build_mock_home_tools()),
+                    definitions=tuple(build_home_tools(mock_home_store, simulated=True)),
                 )
             )
         elif settings.home_world == "mqtt":
@@ -674,6 +701,25 @@ class Runtime:
             interval_s=settings.scheduler_poll_s,
         )
         tools.extend(build_reminder_tools(reminders))
+        # 外部事件触发（TASK-04）：事件/规则/规则运行状态落 data_dir/events/；
+        # 触发记录复用统一调度存储（同一 triggers.json、同一 TriggerRecord 契约）。
+        event_store = EventStore(
+            settings.data_dir / "events",
+            clock=clock,
+            max_events=settings.event_max_events,
+            max_pending_events=settings.event_max_pending,
+        )
+        events = EventTriggerService(
+            event_store,
+            reminder_store.scheduler_store,
+            notice_bus,
+            clock=clock,
+            interval_s=settings.event_poll_s,
+            max_events_per_tick=settings.event_max_events_per_tick,
+        )
+        home_bridge: HomeEventBridge | None = None
+        if mock_home_store is not None:
+            home_bridge = HomeEventBridge(mock_home_store, events, clock=clock)
         return cls(
             settings,
             llm=registry,
@@ -694,6 +740,9 @@ class Runtime:
             worlds=worlds,
             reminders=reminders,
             notice_bus=notice_bus,
+            events=events,
+            home_bridge=home_bridge,
+            mock_home_store=mock_home_store,
         )
 
     # ——— 运行时能力开关 ———

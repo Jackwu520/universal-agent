@@ -58,12 +58,15 @@ def test_lifespan_starts_registered_services_and_stops_them_on_exit(tmp_path: Pa
     with TestClient(app) as client:
         assert client.get("/healthz").json() == {"status": "ok"}
         assert runtime.lifecycle.state is LifecycleState.RUNNING
-        assert runtime.lifecycle.service_names == ("reminders", "task-driver")
+        assert runtime.lifecycle.service_names == ("reminders", "events", "task-driver")
         assert runtime.reminders is not None and runtime.reminders._running is True
+        assert runtime.events is not None and runtime.events.running is True
 
     assert runtime.lifecycle.state is LifecycleState.STOPPED
     assert runtime.reminders is not None and runtime.reminders._running is False
     assert runtime.reminders._task is None
+    assert runtime.events is not None and runtime.events.running is False
+    assert runtime.events._task is None
 
 
 def test_lifespan_without_task_driver_only_registers_reminders(tmp_path: Path) -> None:
@@ -73,7 +76,7 @@ def test_lifespan_without_task_driver_only_registers_reminders(tmp_path: Path) -
     app = create_app(settings, runtime=runtime)
     with TestClient(app):
         assert runtime.lifecycle.state is LifecycleState.RUNNING
-        assert runtime.lifecycle.service_names == ("reminders",)
+        assert runtime.lifecycle.service_names == ("reminders", "events")
     assert runtime.lifecycle.state is LifecycleState.STOPPED
 
 
@@ -97,6 +100,9 @@ def test_partial_startup_failure_cleans_up_started_services(
     assert runtime.reminders is not None
     assert runtime.reminders._running is False
     assert runtime.reminders._task is None
+    assert runtime.events is not None
+    assert runtime.events.running is False
+    assert runtime.events._task is None
     assert runtime.lifecycle.state is LifecycleState.STOPPED
 
 
@@ -113,10 +119,13 @@ def test_reentering_same_app_recreates_lifecycle_without_duplicate_loops(tmp_pat
     with TestClient(app) as second:
         assert second.get("/healthz").status_code == 200
         assert runtime.lifecycle.state is LifecycleState.RUNNING
-        assert runtime.lifecycle.service_names == ("reminders",)
+        assert runtime.lifecycle.service_names == ("reminders", "events")
         assert runtime.reminders is not None and runtime.reminders._running is True
+        assert runtime.events is not None and runtime.events.running is True
     assert runtime.lifecycle.state is LifecycleState.STOPPED
     assert runtime.reminders is not None and runtime.reminders._task is None
+    assert runtime.events is not None and runtime.events.running is False
+    assert runtime.events._task is None
 
 
 async def test_runtime_close_stops_started_reminders(tmp_path: Path) -> None:
@@ -126,11 +135,14 @@ async def test_runtime_close_stops_started_reminders(tmp_path: Path) -> None:
 
     await runtime.lifecycle.start()
     assert runtime.reminders._task is not None
+    assert runtime.events is not None and runtime.events._task is not None
     await runtime.close()
 
     assert runtime.lifecycle.state is LifecycleState.STOPPED
     assert runtime.reminders._running is False
     assert runtime.reminders._task is None
+    assert runtime.events.running is False
+    assert runtime.events._task is None
 
 
 def test_control_stop_requires_loopback_and_valid_token(tmp_path: Path) -> None:

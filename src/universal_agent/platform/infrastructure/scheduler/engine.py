@@ -46,6 +46,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleStatus,
     ScheduleTiming,
     ScheduleType,
+    TriggerOrigin,
     TriggerRecord,
     TriggerStatus,
     build_trigger_record,
@@ -111,6 +112,10 @@ class UnifiedScheduler:
         }
         if consumers:
             self._consumers.update(consumers)
+        # 事件来源触发（origin=EVENT）的下游消费者：默认没有，触发记录保持 PENDING
+        # 供未来 Proactive / Task 模块在重新核实授权后消费；与时间触发共用同一派发
+        # 契约（TriggerConsumer / TriggerOutcome 归一化 / 失败隔离 / 终态迁移）。
+        self._event_consumer: TriggerConsumer | None = None
 
     @property
     def scheduler_store(self) -> SchedulerStore:
@@ -122,6 +127,10 @@ class UnifiedScheduler:
 
     def register_consumer(self, kind: ScheduleKind, consumer: TriggerConsumer) -> None:
         self._consumers[kind] = consumer
+
+    def register_event_consumer(self, consumer: TriggerConsumer) -> None:
+        """注册外部事件触发的下游消费者（与时间触发同一 `TriggerConsumer` 契约）。"""
+        self._event_consumer = consumer
 
     # ------------------------------------------------------------ 生命周期
 
@@ -249,8 +258,16 @@ class UnifiedScheduler:
         schedule_id: str | None = None,
         kind: ScheduleKind | None = None,
         status: TriggerStatus | None = None,
+        origin: TriggerOrigin | None = None,
+        rule_id: str | None = None,
     ) -> list[TriggerRecord]:
-        return self._store.list_triggers(schedule_id=schedule_id, kind=kind, status=status)
+        return self._store.list_triggers(
+            schedule_id=schedule_id,
+            kind=kind,
+            status=status,
+            origin=origin,
+            rule_id=rule_id,
+        )
 
     def stale_triggers(self) -> list[TriggerRecord]:
         return self._store.stale_triggers()
@@ -283,7 +300,13 @@ class UnifiedScheduler:
         pending = await asyncio.to_thread(self._store.list_triggers, status=TriggerStatus.PENDING)
         recovered: set[str] = set()
         for trigger in pending:
-            schedule = await asyncio.to_thread(self._store.get_schedule, trigger.schedule_id)
+            # 事件来源触发由事件服务按规则状态/版本恢复；调度器不拿它们核对调度定义。
+            if trigger.origin is not TriggerOrigin.SCHEDULE:
+                continue
+            schedule_id = trigger.schedule_id
+            if schedule_id is None:  # pragma: no cover - TriggerRecord 校验保证
+                continue
+            schedule = await asyncio.to_thread(self._store.get_schedule, schedule_id)
             if (
                 schedule is None
                 or schedule.version != trigger.schedule_version
@@ -393,7 +416,20 @@ class UnifiedScheduler:
             fresh_trigger = await asyncio.to_thread(self._store.get_trigger, trigger.id)
             if fresh_trigger is None or fresh_trigger.status is not TriggerStatus.PENDING:
                 continue
-            schedule = await asyncio.to_thread(self._store.get_schedule, fresh_trigger.schedule_id)
+            if fresh_trigger.origin is TriggerOrigin.EVENT:
+                # 事件触发的规则有效性由事件服务在规则变更/恢复时维护（取消旧版本待处理
+                # 触发），这里只按契约派发；没有事件消费者时保持 PENDING。
+                consumer = self._event_consumer
+                if consumer is None:
+                    continue
+                await self._run_consumer(consumer, fresh_trigger, now)
+                continue
+            schedule_id = fresh_trigger.schedule_id
+            schedule = (
+                await asyncio.to_thread(self._store.get_schedule, schedule_id)
+                if schedule_id is not None
+                else None
+            )
             if (
                 schedule is None
                 or schedule.version != fresh_trigger.schedule_version
@@ -406,23 +442,29 @@ class UnifiedScheduler:
                     detail="stale_trigger",
                 )
                 continue
-            consumer = self._consumers.get(fresh_trigger.schedule_kind)
+            kind = fresh_trigger.schedule_kind
+            consumer = self._consumers.get(kind) if kind is not None else None
             if consumer is None:
                 continue
-            try:
-                outcome = await consumer(fresh_trigger)
-                status, detail = _normalize_outcome(outcome)
-            except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
-                _LOGGER.exception("trigger consumer failed: %s", fresh_trigger.id)
-                await self._resolve_async(
-                    fresh_trigger.id,
-                    TriggerStatus.FAILED,
-                    now=now,
-                    detail=f"{type(exc).__name__}: {exc}",
-                )
-                continue
-            await self._resolve_async(fresh_trigger.id, status, now=now, detail=detail)
+            await self._run_consumer(consumer, fresh_trigger, now)
+
+    async def _run_consumer(
+        self, consumer: TriggerConsumer, trigger: TriggerRecord, now: datetime
+    ) -> None:
+        try:
+            outcome = await consumer(trigger)
+            status, detail = _normalize_outcome(outcome)
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            _LOGGER.exception("trigger consumer failed: %s", trigger.id)
+            await self._resolve_async(
+                trigger.id,
+                TriggerStatus.FAILED,
+                now=now,
+                detail=f"{type(exc).__name__}: {exc}",
+            )
+            return
+        await self._resolve_async(trigger.id, status, now=now, detail=detail)
 
     async def _resolve_async(
         self,
@@ -444,7 +486,10 @@ class UnifiedScheduler:
             _LOGGER.warning("cannot resolve trigger %s to %s: %s", trigger_id, status, exc)
 
     async def _dispatch_reminder(self, trigger: TriggerRecord) -> tuple[TriggerStatus, str]:
-        schedule = await asyncio.to_thread(self._store.get_schedule, trigger.schedule_id)
+        schedule_id = trigger.schedule_id
+        if schedule_id is None:  # pragma: no cover - REMINDER 触发必为调度来源
+            return TriggerStatus.FAILED, "missing_schedule_id"
+        schedule = await asyncio.to_thread(self._store.get_schedule, schedule_id)
         next_due: datetime | None = None
         if (
             schedule is not None
@@ -454,7 +499,7 @@ class UnifiedScheduler:
             next_due = schedule.next_fire_at
         notice = ReminderNotice(
             text=str(trigger.payload.get("text", "")),
-            reminder_id=trigger.schedule_id,
+            reminder_id=schedule_id,
             fire_count=max(1, trigger.fire_count),
             scheduled_for=trigger.scheduled_for,
             fired_at=trigger.fired_at,

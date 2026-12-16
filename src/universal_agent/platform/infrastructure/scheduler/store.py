@@ -31,6 +31,7 @@ import copy
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -47,6 +48,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleStatus,
     ScheduleTiming,
     ScheduleType,
+    TriggerOrigin,
     TriggerRecord,
     TriggerStatus,
     initial_next_fire,
@@ -67,7 +69,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    # Windows 上目标文件被外部读取方短暂打开时 os.replace 会抛 PermissionError；
+    # 有界重试避免瞬时读写竞争被误判为持久化失败（写失败仍会向外抛出）。
+    for attempt in range(10):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 def _utc_checked(value: datetime | None) -> datetime | None:
@@ -554,6 +565,8 @@ class SchedulerStore:
         schedule_id: str | None = None,
         kind: ScheduleKind | None = None,
         status: TriggerStatus | None = None,
+        origin: TriggerOrigin | None = None,
+        rule_id: str | None = None,
     ) -> list[TriggerRecord]:
         with self._lock:
             self.load()
@@ -564,6 +577,10 @@ class SchedulerStore:
                 if kind is not None and trigger.schedule_kind is not kind:
                     continue
                 if status is not None and trigger.status is not status:
+                    continue
+                if origin is not None and trigger.origin is not origin:
+                    continue
+                if rule_id is not None and trigger.rule_id != rule_id:
                     continue
                 items.append(trigger)
             items.sort(key=lambda t: (t.scheduled_for, t.fired_at, t.id))
@@ -650,14 +667,20 @@ class SchedulerStore:
         return self.transition_trigger(trigger_id, TriggerStatus.FAILED, now=now, detail=detail)
 
     def stale_triggers(self) -> list[TriggerRecord]:
-        """返回当前 `PENDING` 但对应定义已修改/取消/暂停/丢失的过期触发记录。"""
+        """返回当前 `PENDING` 但对应定义已修改/取消/暂停/丢失的过期触发记录。
+
+        只检查时间调度来源的触发；事件触发的过期判定由事件服务根据规则状态/版本处理
+        （本存储不认识规则定义，不能把事件触发误判成"调度定义丢失"）。
+        """
         with self._lock:
             self.load()
             stale: list[TriggerRecord] = []
             for trigger in self._triggers.values():
                 if trigger.status is not TriggerStatus.PENDING:
                     continue
-                schedule = self._schedules.get(trigger.schedule_id)
+                if trigger.origin is not TriggerOrigin.SCHEDULE:
+                    continue
+                schedule = self._schedules.get(trigger.schedule_id or "")
                 if (
                     schedule is None
                     or schedule.version != trigger.schedule_version
@@ -666,6 +689,33 @@ class SchedulerStore:
                     stale.append(trigger)
             stale.sort(key=lambda t: (t.scheduled_for, t.fired_at, t.id))
             return stale
+
+    def cancel_pending_for_rule(self, rule_id: str, *, now: datetime, detail: str) -> int:
+        """规则暂停/修改/取消时，把该规则下仍 `PENDING` 的事件触发记录转 `CANCELLED`。
+
+        与 `_cancel_pending_for_schedule_unlocked` 同一套状态迁移语义；返回变更条数。
+        """
+        with self._lock:
+            self.load()
+            moment = to_utc(now)
+            changed = 0
+            for trigger in list(self._triggers.values()):
+                if trigger.origin is not TriggerOrigin.EVENT or trigger.rule_id != rule_id:
+                    continue
+                if trigger.status is not TriggerStatus.PENDING:
+                    continue
+                self._triggers[trigger.id] = trigger.model_copy(
+                    update={
+                        "status": TriggerStatus.CANCELLED,
+                        "detail": detail,
+                        "processed_at": moment,
+                        "updated_at": moment,
+                    }
+                )
+                changed += 1
+            if changed:
+                self._write_triggers_unlocked()
+            return changed
 
     def _cancel_pending_for_schedule_unlocked(
         self, schedule_id: str, now: datetime, detail: str
@@ -688,11 +738,15 @@ class SchedulerStore:
         return changed
 
     def _prune_unlocked(self, now: datetime) -> None:
-        """有界保留：待处理按调度定义限流，终态历史按全局上限淘汰最旧。"""
+        """有界保留：待处理按调度定义/规则限流，终态历史按全局上限淘汰最旧。"""
         pending_by_schedule: dict[str, list[TriggerRecord]] = {}
         for trigger in self._triggers.values():
             if trigger.status is TriggerStatus.PENDING:
-                pending_by_schedule.setdefault(trigger.schedule_id, []).append(trigger)
+                if trigger.origin is TriggerOrigin.EVENT:
+                    group = f"rule:{trigger.rule_id}"
+                else:
+                    group = trigger.schedule_id or ""
+                pending_by_schedule.setdefault(group, []).append(trigger)
         for items in pending_by_schedule.values():
             if len(items) <= self.max_pending_per_schedule:
                 continue

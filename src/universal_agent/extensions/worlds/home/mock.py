@@ -100,6 +100,33 @@ class MockHomeStore:
         else:
             self._faults[entity_id] = fault
 
+    def set_available(self, entity_id: str, available: bool) -> Entity:
+        """设置实体是否可达（模拟真实世界里的设备离线/恢复状态变化）。"""
+        entity = self._entities.get(entity_id)
+        if entity is None:
+            known = "、".join(sorted(self._entities))
+            raise HomeError(ActionStatus.FAILED, f"未知实体 {entity_id}。可用的有：{known}")
+        if entity.state.available == available:
+            return entity
+        entity.state.available = available
+        self._revision += 1
+        return entity
+
+    def set_temperature(self, entity_id: str, temperature: float) -> Entity:
+        """更新传感器温度读数（仅 SENSOR 实体；供事件生产演示/测试使用）。"""
+        entity = self._entities.get(entity_id)
+        if entity is None:
+            known = "、".join(sorted(self._entities))
+            raise HomeError(ActionStatus.FAILED, f"未知实体 {entity_id}。可用的有：{known}")
+        if entity.type is not EntityType.SENSOR:
+            raise HomeError(
+                ActionStatus.FAILED,
+                f"{entity.name}（{entity_id}）是 {entity.type}，不是传感器",
+            )
+        entity.state.temperature = float(temperature)
+        self._revision += 1
+        return entity
+
     # —— HomeStore ——
 
     def observe(self) -> HomeSnapshot:

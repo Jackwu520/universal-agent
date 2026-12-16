@@ -35,6 +35,14 @@ from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.interfaces.api import server
 from universal_agent.platform.configuration.config import Settings
+from universal_agent.platform.events import (
+    ExternalEvent,
+    RuleStatus,
+    TriggerRule,
+    event_content_hash,
+)
+from universal_agent.platform.events.contracts import build_event_trigger_record
+from universal_agent.platform.events.store import EventLifecycleStatus, StoredEvent
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
@@ -1299,3 +1307,368 @@ def test_t03_07_real_backend_restart_recovers_schedules_and_pending_triggers(
         _stop_backend(backend3)
     finally:
         _kill(backend3.proc)
+
+
+# ---------------------------------------------------------------- TASK-04 (T04-12 / T04-13 / T04-14)
+
+
+def _event_rule(
+    rule_id: str,
+    *,
+    event_types: tuple[str, ...],
+    subjects: tuple[str, ...] | None,
+    now: datetime,
+    version: int = 1,
+    status: RuleStatus = RuleStatus.ACTIVE,
+    condition: dict[str, Any] | None = None,
+    cooldown_seconds: float = 0.0,
+    intent: str = "notify_device",
+    intent_payload: dict[str, Any] | None = None,
+    service_ref: str | None = None,
+) -> TriggerRule:
+    return TriggerRule(
+        id=rule_id,
+        event_types=event_types,
+        sources=("home.mock",),
+        subjects=subjects,
+        condition=condition,  # type: ignore[arg-type]
+        status=status,
+        cooldown_seconds=cooldown_seconds,
+        intent=intent,
+        intent_payload=intent_payload or {},
+        service_ref=service_ref,
+        version=version,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _external_event(
+    event_id: str,
+    event_type: str,
+    subject: str,
+    moment: datetime,
+    payload: dict[str, Any],
+) -> ExternalEvent:
+    return ExternalEvent(
+        event_id=event_id,
+        event_type=event_type,
+        source="home.mock",
+        subject=subject,
+        occurred_at=moment,
+        received_at=moment,
+        scope="local",
+        payload=payload,
+    )
+
+
+def test_t04_12_13_real_backend_restart_recovers_event_rules_and_pending_events(
+    tmp_path: Path,
+) -> None:
+    """真实独立后端进程重启：事件规则/待处理事件/持久化触发恢复（T04-12 / T04-13 / T04-14）。
+
+    场景：
+    1. 预置 `events/{rules,events,state}.json`：ACTIVE 离线/上线规则、PAUSED 规则、
+       v2 已修改规则（另有 v1 旧触发）、带冷却且已持久化触发状态的规则；
+    2. 预置事件：命中 ACTIVE 规则、被持久化冷却状态抑制、命中间隔期已被取消的旧规则、
+       触发已落盘但事件仍 PENDING 的崩溃边界事件、非法记录（应被跳过不影响其他事件）、
+       携带伪造权限字段的恶意载荷事件；
+    3. 后端启动后：合法事件全部处理，触发记录按规则版本/冷却生成，崩溃边界不重复生成，
+       暂停/旧版本规则的 PENDING 触发被取消，恶意载荷只作为数据保存（requires_reauthorization）；
+       不建会话、不写工作区、不伪造 Scheduler 调度；
+    4. 停止并再次启动：触发记录与事件状态保持不变，无重复生成。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+    events_dir = data_dir / "events"
+    events_dir.mkdir(parents=True)
+    now = datetime.now(UTC)
+
+    condition_offline = {
+        "op": "all",
+        "conditions": [
+            {"op": "eq", "field": "payload.available", "value": False},
+            {"op": "exists", "field": "payload.entity_id"},
+        ],
+    }
+    condition_online = {"op": "eq", "field": "payload.available", "value": True}
+
+    rule_offline = _event_rule(
+        "rule_offline",
+        event_types=("device.offline",),
+        subjects=("light.living_room_main",),
+        condition=condition_offline,
+        intent="notify_device_offline",
+        intent_payload={"channel": "desktop"},
+        service_ref="svc.notify",
+        now=now,
+    )
+    rule_online = _event_rule(
+        "rule_online",
+        event_types=("device.online",),
+        subjects=("light.living_room_main",),
+        condition=condition_online,
+        intent="notify_device_online",
+        now=now,
+    )
+    rule_paused = _event_rule(
+        "rule_paused",
+        event_types=("device.offline",),
+        subjects=("light.living_room_main",),
+        status=RuleStatus.PAUSED,
+        intent="paused_intent",
+        now=now,
+    )
+    rule_modified_v2 = _event_rule(
+        "rule_modified",
+        event_types=("device.offline",),
+        subjects=("light.kitchen_main",),
+        version=2,
+        intent="modified_intent_v2",
+        now=now,
+    )
+    rule_cooldown = _event_rule(
+        "rule_cooldown",
+        event_types=("device.offline",),
+        subjects=("light.bedroom_main",),
+        cooldown_seconds=3600.0,
+        intent="cooldown_intent",
+        now=now,
+    )
+    rules = [rule_offline, rule_online, rule_paused, rule_modified_v2, rule_cooldown]
+
+    ev_match = _external_event(
+        "evt_t04_match_offline",
+        "device.offline",
+        "light.living_room_main",
+        now - timedelta(seconds=20),
+        {"entity_id": "light.living_room_main", "name": "客厅主灯", "available": False},
+    )
+    ev_online = _external_event(
+        "evt_t04_online",
+        "device.online",
+        "light.living_room_main",
+        now - timedelta(seconds=19),
+        {"entity_id": "light.living_room_main", "name": "客厅主灯", "available": True},
+    )
+    ev_crash = _external_event(
+        "evt_t04_crash",
+        "device.offline",
+        "light.living_room_main",
+        now - timedelta(seconds=18),
+        {"entity_id": "light.living_room_main", "available": False},
+    )
+    ev_cooldown = _external_event(
+        "evt_t04_cooldown_suppressed",
+        "device.offline",
+        "light.bedroom_main",
+        now - timedelta(seconds=17),
+        {"entity_id": "light.bedroom_main", "available": False},
+    )
+    ev_malicious = _external_event(
+        "evt_t04_malicious",
+        "device.offline",
+        "light.living_room_main",
+        now - timedelta(seconds=16),
+        {
+            "entity_id": "light.living_room_main",
+            "available": False,
+            "permission": "admin",
+            "role": "admin",
+            "authorized": True,
+            "authorization_ref": "self-granted",
+            "command": "rm -rf /",
+        },
+    )
+
+    valid_events = [ev_match, ev_online, ev_crash, ev_cooldown, ev_malicious]
+    stored_events: list[dict[str, Any]] = []
+    for event in valid_events:
+        stored = StoredEvent(
+            event=event,
+            content_hash=event_content_hash(event),
+            status=EventLifecycleStatus.PENDING,
+            stored_at=event.received_at,
+            processed_at=None,
+        )
+        stored_events.append(stored.model_dump(mode="json"))
+    # 非法记录：加载时跳过，不得阻断其他合法事件处理（T04-11 真实进程证据）。
+    stored_events.append({"broken": True})
+
+    # 预置触发：崩溃边界（触发已落盘、事件仍 PENDING）+ 暂停规则/旧版本规则的过期 PENDING 触发。
+    rule_modified_v1 = _event_rule(
+        "rule_modified",
+        event_types=("device.offline",),
+        subjects=("light.kitchen_main",),
+        version=1,
+        intent="modified_intent_v1",
+        now=now,
+    )
+    stale_paused_event = _external_event(
+        "evt_old_paused",
+        "device.offline",
+        "light.living_room_main",
+        now - timedelta(minutes=5),
+        {"entity_id": "light.living_room_main", "available": False},
+    )
+    stale_version_event = _external_event(
+        "evt_old_version",
+        "device.offline",
+        "light.kitchen_main",
+        now - timedelta(minutes=4),
+        {"entity_id": "light.kitchen_main", "available": False},
+    )
+    preexisting_triggers = [
+        build_event_trigger_record(ev_crash, rule_offline, fired_at=ev_crash.occurred_at),
+        build_event_trigger_record(
+            stale_paused_event, rule_paused, fired_at=stale_paused_event.occurred_at
+        ),
+        build_event_trigger_record(
+            stale_version_event, rule_modified_v1, fired_at=stale_version_event.occurred_at
+        ),
+    ]
+    _write_scheduler_state(
+        data_dir,
+        [],
+        [record.model_dump(mode="json") for record in preexisting_triggers],
+    )
+    (events_dir / "rules.json").write_text(
+        json.dumps([rule.model_dump(mode="json") for rule in rules], ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    (events_dir / "events.json").write_text(
+        json.dumps(stored_events, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    fired_before = now - timedelta(seconds=10)
+    (events_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "rule_cooldown|v1": {
+                    "last_triggered_at": fired_before.isoformat(),
+                    "fires": [
+                        {"trigger_id": "trg_prior_cooldown", "fired_at": fired_before.isoformat()}
+                    ],
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    env = {"UA_TASK_DRIVER": "0", "UA_EVENT_POLL_S": "0.2"}
+    backend1 = _start_backend(home, extra_env=env)
+    try:
+
+        def recovered():
+            event_rows = _read_json_list(events_dir / "events.json")
+            trigger_rows = _read_json_list(data_dir / "scheduler" / "triggers.json")
+            if not trigger_rows:
+                return None
+            if any(row["status"] == "pending" for row in event_rows):
+                return None
+            if len(trigger_rows) != 6:
+                return None
+            return event_rows, trigger_rows
+
+        event_rows, trigger_rows = _wait_until(
+            recovered, what="event rules processed and triggers persisted", timeout=30.0
+        )
+
+        # 非法记录被跳过（写回后只剩合法事件），5 个合法事件全部处理。
+        assert len(event_rows) == len(valid_events)
+        assert all(row["status"] == "processed" for row in event_rows)
+        assert {row["event"]["event_id"] for row in event_rows} == {
+            "evt_t04_match_offline",
+            "evt_t04_online",
+            "evt_t04_crash",
+            "evt_t04_cooldown_suppressed",
+            "evt_t04_malicious",
+        }
+
+        event_triggers = [row for row in trigger_rows if row["origin"] == "event"]
+        assert len(event_triggers) == 6
+        assert all(row["trigger_reason"] == "event_match" for row in event_triggers)
+        assert all(row["schedule_id"] is None for row in event_triggers)
+        by_id = {row["event_id"]: row for row in event_triggers}
+
+        # 命中 ACTIVE 规则：关联事件/规则/版本/作用域，状态 PENDING（不自动执行）。
+        match_trigger = by_id["evt_t04_match_offline"]
+        assert match_trigger["rule_id"] == "rule_offline"
+        assert match_trigger["rule_version"] == 1
+        assert match_trigger["status"] == "pending"
+        assert match_trigger["subject"] == "light.living_room_main"
+        assert match_trigger["scope"] == "local"
+        assert match_trigger["payload"]["intent"] == "notify_device_offline"
+        assert match_trigger["payload"]["requires_reauthorization"] is True
+        assert match_trigger["payload"]["authorization_ref"] is None
+
+        online_trigger = by_id["evt_t04_online"]
+        assert online_trigger["rule_id"] == "rule_online"
+        assert online_trigger["status"] == "pending"
+
+        # 崩溃边界（T04-13）：预置触发已存在，重启处理事件不重复生成。
+        crash_triggers = [row for row in event_triggers if row["event_id"] == "evt_t04_crash"]
+        assert len(crash_triggers) == 1, "崩溃边界恢复不得重复生成触发记录"
+        assert crash_triggers[0]["rule_id"] == "rule_offline"
+        assert crash_triggers[0]["status"] == "pending"
+
+        # 持久化冷却状态重启生效：命中规则但被冷却抑制，不产生触发。
+        assert "evt_t04_cooldown_suppressed" not in by_id
+
+        # 规则暂停 / 旧版本过期触发被取消（T04-10 重启恢复）。
+        paused_trigger = by_id["evt_old_paused"]
+        assert paused_trigger["status"] == "cancelled"
+        assert paused_trigger["detail"] == "rule_paused"
+        version_trigger = by_id["evt_old_version"]
+        assert version_trigger["status"] == "cancelled"
+        assert version_trigger["detail"] == "rule_version_mismatch"
+
+        # 恶意载荷只作为事件数据保存：不改变授权、不自动执行命令（T04-14）。
+        malicious_trigger = by_id["evt_t04_malicious"]
+        assert malicious_trigger["status"] == "pending"
+        assert malicious_trigger["payload"]["requires_reauthorization"] is True
+        assert malicious_trigger["payload"]["authorization_ref"] is None
+        assert malicious_trigger["payload"]["event_payload"]["role"] == "admin"
+        assert malicious_trigger["payload"]["event_payload"]["command"] == "rm -rf /"
+
+        # 事件触发不伪造 Scheduler 调度记录（T04-15）。
+        schedules_path = data_dir / "scheduler" / "schedules.json"
+        assert not schedules_path.exists() or _read_json_list(schedules_path) == []
+
+        # 不建会话、不写工作区、不触发模型执行。
+        assert httpx.get(f"{backend1.url}/sessions", timeout=5).json() == []
+        assert list(workspace.iterdir()) == []
+        total_triggers = len(trigger_rows)
+        _stop_backend(backend1)
+    finally:
+        _kill(backend1.proc)
+
+    # —— 再次重启：事件与触发状态保持不变，无重复生成 ——
+    backend2 = _start_backend(home, extra_env=env)
+    try:
+        time.sleep(2.0)
+        trigger_rows2 = _read_json_list(data_dir / "scheduler" / "triggers.json")
+        event_rows2 = _read_json_list(events_dir / "events.json")
+        assert len(trigger_rows2) == total_triggers, "重启后不得重复生成事件触发记录"
+        assert sorted(row["id"] for row in trigger_rows2) == sorted(
+            row["id"] for row in trigger_rows
+        )
+        assert {row["status"] for row in event_rows2} == {"processed"}
+        assert {
+            row["event_id"]: row["status"] for row in trigger_rows2 if row["origin"] == "event"
+        } == {
+            "evt_t04_match_offline": "pending",
+            "evt_t04_online": "pending",
+            "evt_t04_crash": "pending",
+            "evt_t04_malicious": "pending",
+            "evt_old_paused": "cancelled",
+            "evt_old_version": "cancelled",
+        }
+        assert httpx.get(f"{backend2.url}/sessions", timeout=5).json() == []
+        assert list(workspace.iterdir()) == []
+        _stop_backend(backend2)
+    finally:
+        _kill(backend2.proc)

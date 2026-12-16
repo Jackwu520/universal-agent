@@ -100,6 +100,20 @@ class TriggerReason(StrEnum):
     SCHEDULED = "scheduled"
     MISSED_COALESCE = "missed_coalesce"
     MISSED_CATCH_UP = "missed_catch_up"
+    # 外部事件命中规则产生的触发（TASK-04）：时间/事件两类触发共享同一记录与状态机。
+    EVENT_MATCH = "event_match"
+
+
+class TriggerOrigin(StrEnum):
+    """触发记录的来源：时间调度（TASK-03）或外部事件命中规则（TASK-04）。
+
+    两类来源共用 `TriggerRecord` 身份/状态/恢复契约与同一持久化触发库；
+    事件触发**不伪造** `ScheduleDefinition` 调度记录，而是通过 `event_id` /
+    `rule_id` / `rule_version` 关联原始事件与规则版本。
+    """
+
+    SCHEDULE = "schedule"
+    EVENT = "event"
 
 
 class ReminderNotice(StrictModel):
@@ -294,9 +308,22 @@ def dedupe_key_for(schedule_id: str, schedule_version: int, scheduled_for: datet
 
 def trigger_id_for(schedule_id: str, schedule_version: int, scheduled_for: datetime) -> str:
     """由去重键派生的稳定触发 ID（重复扫描/重启得到同一个 id）。"""
-    key = dedupe_key_for(schedule_id, schedule_version, scheduled_for)
+    return _trigger_id_from_key(dedupe_key_for(schedule_id, schedule_version, scheduled_for))
+
+
+def _trigger_id_from_key(key: str) -> str:
     digest = sha256(key.encode("utf-8")).hexdigest()[:16]
     return f"trg_{digest}"
+
+
+def event_dedupe_key_for(event_id: str, rule_id: str, rule_version: int) -> str:
+    """同一原始事件 + 同一版本规则 = 同一个事件触发实例（不同规则相互独立）。"""
+    return f"event|{event_id}|{rule_id}|v{rule_version}"
+
+
+def event_trigger_id_for(event_id: str, rule_id: str, rule_version: int) -> str:
+    """事件触发的稳定 ID（由 event+rule+version 去重键派生）。"""
+    return _trigger_id_from_key(event_dedupe_key_for(event_id, rule_id, rule_version))
 
 
 class TriggerRecord(StrictModel):
@@ -305,16 +332,35 @@ class TriggerRecord(StrictModel):
     字段对应验收要求：稳定唯一身份 `id`、调度定义 id/版本、计划触发时间、
     实际触发时间、触发类型（`schedule_kind` + `trigger_reason`）、当前处理状态、
     必要关联信息（`scope` / `payload` / `correlation_id`）。
+
+    TASK-04 起两类来源共享本记录与同一状态机（`origin` 区分）：
+
+    - `SCHEDULE`：时间调度触发（TASK-03），携带 `schedule_id/schedule_version/schedule_kind`；
+    - `EVENT`：外部事件命中规则触发，**不伪造**调度定义；`schedule_id` /
+      `schedule_version` / `schedule_kind` 为空，改为携带 `event_id` / `event_type` /
+      `rule_id` / `rule_version` / `subject`，`scheduled_for` 表示原始事件的
+      `occurred_at`，`fired_at` 表示触发记录实际落盘时刻。
+
+    两类字段按 `origin` 严格互斥（缺字段或多填都会被校验拒绝），避免半时间半事件的
+    模糊记录混进持久化库。
     """
 
     id: str = Field(min_length=1)
     dedupe_key: str = Field(min_length=1)
-    schedule_id: str = Field(min_length=1)
-    schedule_version: int = Field(ge=1)
-    schedule_kind: ScheduleKind
+    origin: TriggerOrigin = TriggerOrigin.SCHEDULE
+    # —— 时间调度来源（origin=SCHEDULE 时必填）——
+    schedule_id: str | None = Field(default=None, min_length=1)
+    schedule_version: int | None = Field(default=None, ge=1)
+    schedule_kind: ScheduleKind | None = None
+    # —— 外部事件来源（origin=EVENT 时必填 event_id/rule_id/rule_version）——
+    event_id: str | None = Field(default=None, min_length=1)
+    event_type: str | None = Field(default=None, min_length=1)
+    rule_id: str | None = Field(default=None, min_length=1)
+    rule_version: int | None = Field(default=None, ge=1)
+    subject: str | None = None
     trigger_reason: TriggerReason = TriggerReason.SCHEDULED
     scheduled_for: datetime
-    # 触发记录实际落盘（真正被调度器触发）的时刻。
+    # 触发记录实际落盘（真正被调度器/事件服务触发）的时刻。
     fired_at: datetime
     # 该调度定义的第几次触发（与 ReminderNotice.fire_count 对齐，从 1 开始）。
     fire_count: int = Field(default=0, ge=0)
@@ -338,6 +384,40 @@ class TriggerRecord(StrictModel):
     @classmethod
     def _aware_datetimes(cls, value: datetime | None) -> datetime | None:
         return _utc_field(value)
+
+    @model_validator(mode="after")
+    def _validate_origin_shape(self) -> Self:
+        event_fields = (
+            self.event_id,
+            self.event_type,
+            self.rule_id,
+            self.rule_version,
+            self.subject,
+        )
+        if self.origin is TriggerOrigin.SCHEDULE:
+            if (
+                self.schedule_id is None
+                or self.schedule_version is None
+                or self.schedule_kind is None
+            ):
+                raise ValueError(
+                    "schedule trigger requires schedule_id, schedule_version and schedule_kind"
+                )
+            if any(item is not None for item in event_fields):
+                raise ValueError("schedule trigger must not carry event/rule fields")
+            if self.trigger_reason is TriggerReason.EVENT_MATCH:
+                raise ValueError("schedule trigger reason must not be event_match")
+        else:
+            if self.event_id is None or self.rule_id is None or self.rule_version is None:
+                raise ValueError("event trigger requires event_id, rule_id and rule_version")
+            if self.trigger_reason is not TriggerReason.EVENT_MATCH:
+                raise ValueError("event trigger requires trigger_reason=event_match")
+            if any(
+                item is not None
+                for item in (self.schedule_id, self.schedule_version, self.schedule_kind)
+            ):
+                raise ValueError("event trigger must not carry schedule fields")
+        return self
 
 
 def build_trigger_record(
@@ -697,11 +777,14 @@ __all__ = [
     "ScheduleStatus",
     "ScheduleTiming",
     "ScheduleType",
+    "TriggerOrigin",
     "TriggerReason",
     "TriggerRecord",
     "TriggerStatus",
     "build_trigger_record",
     "dedupe_key_for",
+    "event_dedupe_key_for",
+    "event_trigger_id_for",
     "initial_next_fire",
     "next_future_after",
     "plan_due",
