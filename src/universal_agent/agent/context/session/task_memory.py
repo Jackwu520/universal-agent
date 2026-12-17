@@ -581,12 +581,14 @@ class TaskMemoryService:
                 verification = getattr(goal, "verification", None)
                 state = str(getattr(verification, "state", "") or "").lower()
                 if state != "verified":
+                    self._refresh_goal_revision(goal_id, goal, task=current, turn=turn)
                     return TaskBoundary(task_id=current, origin="goal", goal_bound=True)
 
         if goal_active:
             goal_id = str(getattr(goal, "id", "") or "")
             goal_task = f"goal-{goal_id}"
             if _bound_to_goal(goal_id):
+                self._refresh_goal_revision(goal_id, goal, task=current, turn=turn)
                 return TaskBoundary(task_id=current, origin="goal", goal_bound=True)
             if active and snap.current_origin == "lightweight" and snap.current_goal_id is None:
                 # 轻量任务转正式 Goal：保留任务标识与已有记录，只绑定目标。
@@ -655,6 +657,24 @@ class TaskMemoryService:
             reason="previous_task_terminal"
             if current is not None and not active
             else "new_session_task",
+        )
+
+    def _refresh_goal_revision(
+        self, goal_id: str, goal: Any, *, task: str | None, turn: int
+    ) -> None:
+        """同一 Goal 修订后（身份不变）：只更新跟踪的修订号，不新开任务、不丢记录。"""
+        revision = getattr(goal, "revision", None)
+        if revision is None or revision == self.snapshot.current_goal_revision:
+            return
+        self._emit_lifecycle(
+            task_id=task or f"goal-{goal_id}",
+            operation="bind_goal",
+            goal_id=goal_id,
+            goal_revision=revision,
+            previous_task_id=task,
+            origin="goal",
+            turn=turn,
+            source_seq=self.snapshot.current_source_seq,
         )
 
     def _start_lightweight(

@@ -286,6 +286,12 @@ async def test_goal_bind_sync_and_authority_records(tmp_path) -> None:
     assert changed and changed[0].supersedes == [goal_record.id]
     assert svc.snapshot.records[goal_record.id].status == "superseded"
     assert changed[0].version == 2
+    # 同一 Goal 修订后仍绑定原任务，只更新跟踪的修订号（不新开任务）。
+    rebound = svc.begin_turn(turn=5, user_seq=None, user_text="", goal=goal2)
+    assert rebound.task_id == f"lt-{user_event.seq}"
+    assert svc.snapshot.current_goal_revision == 2
+    assert svc.snapshot.current_goal_id == "g1"
+    assert len(svc.snapshot.task_order) == lifecycle_before
     # 模型不能替代正式 Goal 记录。
     with pytest.raises(TaskMemoryError):
         svc.note(
