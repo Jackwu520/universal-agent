@@ -2,12 +2,16 @@ import type {
   ApprovalRequest,
   ConfirmCompletionResult,
   FilePreview,
+  GoalAmendInput,
+  GoalCreateInput,
+  GoalMutationResult,
   InboxReceipt,
   SessionDetail,
   SessionMeta,
   SessionStatus,
   SettingsPatch,
   SettingsView,
+  SkillError,
   SkillInfo,
   ToolInfo,
   TreeResponse,
@@ -118,6 +122,37 @@ export const api = {
       body: JSON.stringify({ text }),
     }),
 
+  /**
+   * 用户侧创建目标（仅本机回环；远程请求后端返回 403 `LOCAL_LOOPBACK_ONLY`）。
+   * 会话正在跑一轮时返回 409。验收条件只有这条入口能写，模型工具改不了。
+   */
+  createGoal: (id: string, input: GoalCreateInput) =>
+    request<GoalMutationResult>(`/sessions/${encodeURIComponent(id)}/goal`, {
+      method: 'POST',
+      body: JSON.stringify({
+        objective: input.objective,
+        max_rounds: input.max_rounds ?? null,
+        conditions: input.conditions ?? [],
+        source: 'user:api',
+        note: input.note ?? null,
+      }),
+    }),
+
+  /** 修订目标（CAS：带当前 goal_id + revision）；改原文或条件会让后端作废旧核验。 */
+  amendGoal: (id: string, input: GoalAmendInput) =>
+    request<GoalMutationResult>(`/sessions/${encodeURIComponent(id)}/goal/acceptance`, {
+      method: 'POST',
+      body: JSON.stringify({
+        goal_id: input.goal_id,
+        revision: input.revision,
+        ...(input.objective !== undefined ? { objective: input.objective } : {}),
+        ...(input.max_rounds !== undefined ? { max_rounds: input.max_rounds } : {}),
+        ...(input.conditions !== undefined ? { conditions: input.conditions } : {}),
+        source: 'user:api',
+        note: input.note ?? null,
+      }),
+    }),
+
   /** 人工确认完成：必须带后端真实 goal_id + revision（CAS），冲突返回 409 + code。 */
   confirmCompletion: (id: string, goalId: string, revision: number, note?: string) =>
     request<ConfirmCompletionResult>(`/sessions/${encodeURIComponent(id)}/goal/confirm`, {
@@ -168,6 +203,9 @@ export const api = {
     }),
 
   skills: () => request<SkillInfo[]>('/skills'),
+
+  /** 加载失败被跳过的技能文件列表（非致命，但用户需要知道哪个技能没生效）。 */
+  skillErrors: () => request<SkillError[]>('/skills/errors'),
 
   workspaces: () => request<WorkspacesView>('/workspaces'),
 

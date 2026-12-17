@@ -16,7 +16,7 @@ import type {
   TaskProjection,
   Todo,
 } from '../core/contracts/types'
-import { chatReducer, emptyChat, timelineOf } from '../core/state/chat'
+import { chatReducer, emptyChat, noticeHint, timelineOf } from '../core/state/chat'
 import { goalFromFrame } from '../core/state/goal'
 import { todosFromFrame } from '../core/state/todo'
 import {
@@ -32,6 +32,8 @@ import {
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { Composer } from '../features/chat/Composer'
 import { GoalBar } from '../features/chat/GoalBar'
+import { GoalEditor } from '../features/chat/GoalEditor'
+import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
 import { ProcessBlock } from '../features/chat/ProcessBlock'
 import { Sidebar, type SidebarView } from '../features/chat/Sidebar'
@@ -119,12 +121,36 @@ export default function App() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [resync, setResync] = useState('')
   const flashTimer = useRef<number | null>(null)
+  // 通知中心：本轮页面打开期间收到的通知（仅内存，不冒充后端的通知历史）。
+  const [noticeLog, setNoticeLog] = useState<NoticeRecord[]>([])
+  const noticeSeq = useRef(0)
+  // 目标编辑器：用户侧创建/修订目标（真实走后端 /goal 与 /goal/acceptance）。
+  const [goalEditor, setGoalEditor] = useState<
+    null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
+  >(null)
 
   const showFlash = useCallback((text: string) => {
     setFlash(text)
     if (flashTimer.current !== null) window.clearTimeout(flashTimer.current)
     flashTimer.current = window.setTimeout(() => setFlash(null), 5000)
   }, [])
+
+  const pushNotice = useCallback(
+    (payload: NoticePayload, channel: NoticeRecord['channel']) => {
+      if (!payload.text) return
+      noticeSeq.current += 1
+      const record: NoticeRecord = {
+        id: noticeSeq.current,
+        text: payload.text,
+        source: payload.source ?? '',
+        at: Date.now(),
+        hint: noticeHint(payload),
+        channel,
+      }
+      setNoticeLog((prev) => [...prev.slice(-49), record])
+    },
+    [],
+  )
 
   // —— 外观应用：写 <html data-skin/data-theme/data-motion>；跟随系统时监听变化 ——
   useEffect(() => {
@@ -353,6 +379,7 @@ export default function App() {
       setError(null)
       setResync('')
       setCurrentId(id)
+      setGoalEditor(null)
       // 会话 id 写进 URL：刷新后还停在这个会话，链接也能直接发给别人。
       setUrlParams({ session: id })
       try {
@@ -420,6 +447,9 @@ export default function App() {
         await streamTurn(id, text, {
           onFrame: (frame: StreamFrame) => {
             if (frame.type === 'agent/turn-end') sawTurnEnd = true
+            if (frame.type === 'agent/notice') {
+              pushNotice((frame.data ?? {}) as NoticePayload, 'turn')
+            }
             dispatch({ type: 'frame', frame })
             // 计划不等整个 turn 结束才显示：模型写完计划的那一步就该出现在屏幕上。
             const next = todosFromFrame(frame)
@@ -464,7 +494,7 @@ export default function App() {
           .catch(() => undefined)
       }
     },
-    [applyDetail, currentId, openSession, permission, refreshSessions],
+    [applyDetail, currentId, openSession, permission, pushNotice, refreshSessions],
   )
 
   // 在 send 的闭包里读取最新 currentId（避免闭包捕获旧值导致误判）。
@@ -566,6 +596,7 @@ export default function App() {
         await api.deleteSession(id)
         if (id === currentId) {
           setCurrentId(null)
+          setGoalEditor(null)
           dispatch({ type: 'reset' })
           setMetrics(null)
           setTodos([])
@@ -587,6 +618,7 @@ export default function App() {
       if (frame.type !== 'agent/notice') return
       const data = (frame.data ?? {}) as NoticePayload & { session_id?: string; sessionId?: string }
       if (data.text) showFlash(data.text)
+      pushNotice(data, 'notices')
       void refreshSessions()
       const target = data.session_id ?? data.sessionId
       const id = currentIdRef.current
@@ -595,7 +627,7 @@ export default function App() {
       }
       setRefreshToken((prev) => prev + 1)
     },
-    [refreshCurrentDetail, refreshSessions, showFlash, streaming],
+    [pushNotice, refreshCurrentDetail, refreshSessions, showFlash, streaming],
   )
 
   const onReconnect = useCallback(() => {
@@ -749,6 +781,7 @@ export default function App() {
               <Icon name="folder" size={17} />
             </button>
           )}
+          <NoticeCenter items={noticeLog} onClear={() => setNoticeLog([])} />
           <button
             className="icon-btn topbar__theme"
             onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
@@ -844,8 +877,13 @@ export default function App() {
                 </div>
               )}
 
-              {/* 目标与计划只在有内容时出现，没内容就不占行。 */}
-              <GoalBar goal={goal} />
+              {/* 目标与计划只在有内容时出现，没内容就不占行；有会话时提供用户侧建/改目标入口。 */}
+              <GoalBar
+                goal={goal}
+                busy={streaming}
+                onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
+                onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
+              />
               <TodoBar todos={todos} />
 
               <div className="chat" ref={chatRef} onScroll={onScroll}>
@@ -960,6 +998,31 @@ export default function App() {
 
       {approvals.length > 0 && (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />
+      )}
+
+      {goalEditor && currentId && (
+        <GoalEditor
+          key={`${currentId}-${goalEditor.mode}-${
+            goalEditor.mode === 'amend' ? goalEditor.goal.revision : 0
+          }`}
+          sessionId={currentId}
+          mode={goalEditor.mode}
+          goal={goalEditor.mode === 'amend' ? goalEditor.goal : null}
+          onClose={() => setGoalEditor(null)}
+          onSaved={(next) => {
+            setGoal(next)
+            showFlash(goalEditor.mode === 'amend' ? '目标已更新' : '目标已创建')
+            void refreshCurrentDetail(currentId)
+            setRefreshToken((prev) => prev + 1)
+          }}
+          onStale={() => {
+            // 目标已在后端被改动（CAS 冲突）：重新拉最新目标并关掉编辑器，避免拿旧修订号反复提交。
+            void refreshCurrentDetail(currentId)
+            setRefreshToken((prev) => prev + 1)
+            setGoalEditor(null)
+            showFlash('目标已被其他操作更新：已重新载入最新目标，请重新打开修改')
+          }}
+        />
       )}
     </div>
   )

@@ -5,7 +5,9 @@ import type {
   Metrics,
   SettingsPatch,
   SettingsView,
+  SkillError,
   SkillInfo,
+  TokenGuardView,
   ToolInfo,
   UsageView,
   WorldInfo,
@@ -189,6 +191,11 @@ function ModelPane({ readOnly }: { readOnly: boolean }) {
           timeout: String(nextSettings.timeout),
           max_tokens: String(nextSettings.max_tokens),
           api_key: '',
+          // 预算三项后端 `GET /settings` 只回**解析后**的 token_guard，不回原始配置值，
+          // 所以不预填：留空 = 不修改，避免把"当前生效的窗口"误写成显式覆盖。
+          context_window: '',
+          max_output_tokens: '',
+          safety_margin_tokens: '',
         })
       })
       .catch((exc: unknown) => {
@@ -217,6 +224,29 @@ function ModelPane({ readOnly }: { readOnly: boolean }) {
         session_header: draft.session_header ?? '',
         timeout: Number(draft.timeout) || 120,
         max_tokens: Number(draft.max_tokens) || 2048,
+      }
+      // 上下文预算三项只在填了数字时提交：空 = 不改（后端 0 表示"未声明/自动"）。
+      const budget: Array<['context_window' | 'max_output_tokens' | 'safety_margin_tokens', string]> = [
+        ['context_window', draft.context_window ?? ''],
+        ['max_output_tokens', draft.max_output_tokens ?? ''],
+        ['safety_margin_tokens', draft.safety_margin_tokens ?? ''],
+      ]
+      for (const [key, raw] of budget) {
+        const trimmed = raw.trim()
+        if (trimmed === '') continue
+        const value = Number(trimmed)
+        if (!Number.isInteger(value) || value < 0) {
+          setError(
+            key === 'context_window'
+              ? '上下文窗口必须是非负整数（0 = 未声明）'
+              : key === 'max_output_tokens'
+                ? '输出预留必须是非负整数（0 = 沿用 max_tokens）'
+                : '安全余量必须是非负整数（0 = 自动 5%）',
+          )
+          setBusy(false)
+          return
+        }
+        patch[key] = value
       }
       // 密钥输入框留空表示"不改"：GET 只回掩码，把掩码写回去等于把密钥毁掉。
       if (draft.api_key) patch.api_key = draft.api_key
@@ -345,8 +375,43 @@ function ModelPane({ readOnly }: { readOnly: boolean }) {
               onChange={(event) => set('timeout', event.target.value)}
             />
           </label>
+          <label className="field">
+            <span className="field__label">上下文窗口 / tokens（0 或留空 = 未声明）</span>
+            <input
+              className="field__input"
+              type="number"
+              min="0"
+              value={draft.context_window ?? ''}
+              placeholder="例如 128000"
+              onChange={(event) => set('context_window', event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field__label">输出预留 / tokens（0 或留空 = 沿用最大输出）</span>
+            <input
+              className="field__input"
+              type="number"
+              min="0"
+              value={draft.max_output_tokens ?? ''}
+              placeholder="例如 8192"
+              onChange={(event) => set('max_output_tokens', event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field__label">安全余量 / tokens（0 或留空 = 自动 5%）</span>
+            <input
+              className="field__input"
+              type="number"
+              min="0"
+              value={draft.safety_margin_tokens ?? ''}
+              placeholder="例如 4000"
+              onChange={(event) => set('safety_margin_tokens', event.target.value)}
+            />
+          </label>
         </div>
       )}
+
+      {settings?.token_guard && <TokenGuardCard guard={settings.token_guard} />}
 
       <div className="pane__actions">
         <span className="small faint grow">
@@ -365,6 +430,43 @@ function ModelPane({ readOnly }: { readOnly: boolean }) {
       </div>
 
       <UsageBlocks usage={usage} remote={remote} />
+    </div>
+  )
+}
+
+/**
+ * token 保护的只读状态卡：把后端 `token_guard` 的判定原样展示出来。
+ *
+ * 前端不重算预算（窗口识别、预留与余量都在后端 `effective_input_budget` 里）；
+ * 这里只回答两个问题：现在启用了吗、为什么没启用。
+ */
+export function TokenGuardCard({ guard }: { guard: TokenGuardView }) {
+  return (
+    <div className="tgcard" aria-label="上下文预算保护">
+      <div className="tgcard__head">
+        {guard.enabled && <span className="status-dot status-dot--ok" />}
+        <span className="tgcard__title">上下文保护 {guard.enabled ? '已启用' : '未启用'}</span>
+        <span className="small faint">{guard.source}</span>
+      </div>
+      {guard.enabled ? (
+        <div className="tgcard__grid">
+          <span>窗口：{guard.context_window ?? '—'}</span>
+          <span>输入预算：{guard.effective_input_budget ?? '—'}</span>
+          <span>输出预留：{guard.output_reserve ?? '—'}</span>
+          <span>最近估算输入：{guard.last_estimated_input ?? '—'}</span>
+          <span>最近 prompt tokens：{guard.last_prompt_tokens ?? '—'}</span>
+          <span>
+            当前压力：
+            {typeof guard.context_pressure === 'number'
+              ? `${Math.round(guard.context_pressure * 100)}%`
+              : '—'}
+          </span>
+        </div>
+      ) : (
+        <p className="small faint tgcard__reason">
+          原因：{guard.reason || '上下文窗口未知'}。未启用时不做事前 token 估算，压缩仍按字符口径触发；在上方填入上下文窗口可启用。
+        </p>
+      )}
     </div>
   )
 }
@@ -816,15 +918,17 @@ function ToolSection() {
 function SkillSection() {
   const [open, setOpen] = useState(false)
   const [skills, setSkills] = useState<SkillInfo[] | null>(null)
+  const [skillErrors, setSkillErrors] = useState<SkillError[]>([])
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     if (!open || skills !== null) return
     let alive = true
-    api
-      .skills()
-      .then((list) => {
-        if (alive) setSkills(list)
+    Promise.all([api.skills(), api.skillErrors().catch(() => [] as SkillError[])])
+      .then(([list, broken]) => {
+        if (!alive) return
+        setSkills(list)
+        setSkillErrors(broken)
       })
       .catch((exc: unknown) => {
         if (alive) setError(message(exc))
@@ -838,11 +942,26 @@ function SkillSection() {
     <details className="adv__fold" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
         技能清单
-        <span className="faint small">{skills ? ` · ${skills.length} 个` : ''}</span>
+        <span className="faint small">
+          {skills ? ` · ${skills.length} 个` : ''}
+          {skillErrors.length > 0 ? ` · ${skillErrors.length} 个加载失败` : ''}
+        </span>
       </summary>
       <div className="adv__cards">
         {error ? <div className="small cap__error">{error}</div> : null}
         {!skills && !error ? <div className="small faint">展开后读取…</div> : null}
+        {skillErrors.map((broken) => (
+          <div className="card card--warn" key={`${broken.path}-${broken.message}`}>
+            <div className="card__title">
+              <Icon name="alert" size={14} />
+              <span>技能加载失败（已跳过）</span>
+            </div>
+            <div className="card__desc">{broken.message}</div>
+            <div className="card__tags">
+              <span className="tag mono">{broken.path}</span>
+            </div>
+          </div>
+        ))}
         {skills?.length === 0 ? (
           <div className="small faint">
             还没有技能。在 <span className="mono">.ua/skills/&lt;name&gt;/SKILL.md</span>{' '}

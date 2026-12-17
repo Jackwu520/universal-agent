@@ -10,7 +10,15 @@
  * 前端顺着工具结果走就不会出现"两种通道各更新一半"的分裂状态。
  */
 
-import type { Goal, GoalPhase, JsonValue, StreamFrame } from '../contracts/types'
+import type {
+  AcceptanceCondition,
+  Goal,
+  GoalAcceptance,
+  GoalPhase,
+  GoalVerification,
+  JsonValue,
+  StreamFrame,
+} from '../contracts/types'
 
 const PHASES: readonly GoalPhase[] = ['active', 'paused', 'blocked', 'complete']
 const GOAL_TOOLS = new Set(['get_goal', 'update_goal'])
@@ -54,7 +62,94 @@ export function parseGoal(value: JsonValue | undefined): Goal | null | undefined
     rounds_started: typeof raw.rounds_started === 'number' ? raw.rounds_started : 0,
     max_rounds: typeof raw.max_rounds === 'number' ? raw.max_rounds : 0,
     blocker: typeof raw.blocker === 'string' ? raw.blocker : null,
+    verification: parseVerification(raw.verification),
+    acceptance: parseAcceptance(raw.acceptance),
+    created_by: typeof raw.created_by === 'string' ? raw.created_by : undefined,
     created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
   }
+}
+
+const VERIFICATION_STATES = new Set(['declared', 'verified', 'unverified'])
+const ACCEPTANCE_KINDS = new Set(['file_exists', 'file_equals', 'file_contains'])
+
+function asObject(value: JsonValue | undefined): Record<string, JsonValue> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  return value as Record<string, JsonValue>
+}
+
+/**
+ * 流式 `update_goal` 结果里也带 verification / acceptance。
+ *
+ * 早先这里只取了基础字段，于是一次工具调用之后界面上的验收条件与核验状态
+ * 会"凭空消失"（直到刷新重新拉详情才回来）——流式与历史看到的不一致。
+ */
+function parseVerification(value: JsonValue | undefined): GoalVerification | null {
+  const raw = asObject(value)
+  if (!raw) return null
+  const state = typeof raw.state === 'string' ? raw.state : ''
+  if (!VERIFICATION_STATES.has(state)) return null
+  return {
+    state: state as GoalVerification['state'],
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    checked_at: typeof raw.checked_at === 'string' ? raw.checked_at : '',
+    evidence: Array.isArray(raw.evidence)
+      ? raw.evidence.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+    source: typeof raw.source === 'string' ? raw.source : 'program',
+    confirmed_goal_id: typeof raw.confirmed_goal_id === 'string' ? raw.confirmed_goal_id : null,
+    confirmed_revision: typeof raw.confirmed_revision === 'number' ? raw.confirmed_revision : null,
+  }
+}
+
+/** 验收条件（最多 20 条，与后端一致）：字段不合法的那条丢弃，不让一条坏数据拖垮整个对象。 */
+export function parseConditions(value: JsonValue | undefined): AcceptanceCondition[] {
+  if (!Array.isArray(value)) return []
+  const conditions: AcceptanceCondition[] = []
+  for (const entry of value) {
+    const raw = asObject(entry)
+    if (!raw) continue
+    const kind = typeof raw.kind === 'string' ? raw.kind : ''
+    const path = typeof raw.path === 'string' ? raw.path : ''
+    if (!ACCEPTANCE_KINDS.has(kind) || !path) continue
+    conditions.push({
+      kind: kind as AcceptanceCondition['kind'],
+      path,
+      value: typeof raw.value === 'string' ? raw.value : null,
+    })
+  }
+  return conditions
+}
+
+function parseAcceptance(value: JsonValue | undefined): GoalAcceptance | null {
+  const raw = asObject(value)
+  if (!raw) return null
+  return {
+    conditions: parseConditions(raw.conditions),
+    source: typeof raw.source === 'string' ? raw.source : '',
+    version: typeof raw.version === 'number' ? raw.version : 1,
+    note: typeof raw.note === 'string' ? raw.note : null,
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : undefined,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : undefined,
+  }
+}
+
+/**
+ * 目标相位的界面标签。
+ *
+ * `complete` 只是模型/入口**声明**完成：没通过核验（`verification.state` 不是
+ * verified）时必须显式写"待核验"，否则"已声明完成"和"核验通过"在界面上一模一样，
+ * 正好抹掉了后端刻意区分的那条线。判定权仍在后端，这里只换文案。
+ */
+export function goalPhaseLabel(goal: Goal): string {
+  if (goal.phase !== 'complete') return PHASE_LABEL[goal.phase]
+  if (goal.verification?.state !== 'verified') return '已声明完成（待核验）'
+  return PHASE_LABEL[goal.phase]
+}
+
+/** 验收条件的一行可读描述（列表与预览共用）。 */
+export function conditionText(condition: AcceptanceCondition): string {
+  if (condition.kind === 'file_exists') return `文件存在：${condition.path}`
+  if (condition.kind === 'file_equals') return `${condition.path} 等于 ${JSON.stringify(condition.value ?? '')}`
+  return `${condition.path} 包含 ${JSON.stringify(condition.value ?? '')}`
 }

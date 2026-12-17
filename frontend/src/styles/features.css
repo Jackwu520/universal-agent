@@ -1192,3 +1192,231 @@
     align-items: stretch;
   }
 }
+
+/* ============================================================================
+   后端能力对齐：目标编辑 / 通知中心 / 上下文预算状态
+   ========================================================================== */
+
+.goal__action {
+  order: 2;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--ink-2);
+  background: transparent;
+}
+
+.goal__action:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.goal__action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.goal__text--faint {
+  color: var(--ink-3);
+  font-style: italic;
+}
+
+.goal__section {
+  display: grid;
+  gap: 3px;
+  padding: 4px 0;
+  border-top: 1px dashed var(--rule);
+}
+
+.goal__label {
+  font-family: var(--serif);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink-2);
+}
+
+.goal__conditions {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.goalform {
+  display: grid;
+  gap: 10px;
+}
+
+.goalform__textarea {
+  resize: vertical;
+  min-height: 68px;
+  line-height: 1.55;
+}
+
+.goalform__row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.goalform__row .field__input {
+  min-width: 0;
+  flex: 1;
+}
+
+.goalform__kind {
+  flex: 0 0 112px;
+}
+
+/* 通知中心 */
+.noticecenter {
+  position: relative;
+  display: inline-flex;
+}
+
+.noticecenter__btn {
+  position: relative;
+}
+
+.noticecenter__dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--seal, var(--danger));
+  border: 1px solid var(--paper);
+}
+
+.noticecenter__panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: min(340px, calc(100vw - 24px));
+  max-height: 60vh;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  box-shadow: 0 14px 36px rgba(8, 16, 32, 0.26);
+}
+
+.noticecenter__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.noticecenter__empty,
+.noticecenter__hint {
+  margin: 0;
+  padding: 6px 4px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+.noticecenter__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.noticecenter__item {
+  padding: 6px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  background: var(--paper);
+}
+
+.noticecenter__meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.noticecenter__time {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.noticecenter__text {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 上下文预算状态卡 */
+.tgcard {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--paper);
+}
+
+.tgcard__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.tgcard__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.tgcard__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 4px 12px;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.tgcard__reason {
+  margin: 4px 0 0;
+  line-height: 1.55;
+}
+
+.card--warn {
+  border-color: var(--danger);
+}
+
+@media (max-width: 720px) {
+  .goalform__row {
+    flex-wrap: wrap;
+  }
+  .goalform__kind {
+    flex: 1 1 100%;
+  }
+}

@@ -212,23 +212,42 @@ export function InspectorPanel({
                 <div>
                   <dt>步骤 / 工具</dt>
                   <dd>
-                    {metrics.steps} 步 · {metrics.tool_calls} 次工具调用（失败 {metrics.tool_errors}）
+                    {metrics.steps} 步 · {metrics.assistant_messages} 条回复 · {metrics.tool_calls} 次工具调用（失败{' '}
+                    {metrics.tool_errors}）
                   </dd>
                 </div>
                 <div>
-                  <dt>审批</dt>
+                  <dt>审批 / 重试</dt>
                   <dd>
-                    询问 {metrics.approvals_asked} · 拒绝 {metrics.approvals_denied}
+                    询问 {metrics.approvals_asked} · 拒绝 {metrics.approvals_denied} · 模型重试 {metrics.retries}
                   </dd>
                 </div>
                 <div>
                   <dt>Token 用量</dt>
                   <dd>
                     入 {metrics.usage.input_tokens} · 出 {metrics.usage.output_tokens} · 缓存读{' '}
-                    {metrics.usage.cache_read_tokens}
+                    {metrics.usage.cache_read_tokens} · 缓存写 {metrics.usage.cache_write_tokens}
                   </dd>
                 </div>
               </>
+            )}
+            {settings?.token_guard && (
+              <div>
+                <dt>上下文预算</dt>
+                <dd>
+                  {settings.token_guard.enabled ? (
+                    <>
+                      已启用（来源 {settings.token_guard.source}）· 窗口 {settings.token_guard.context_window ?? '—'} ·
+                      输入预算 {settings.token_guard.effective_input_budget ?? '—'} · 输出预留{' '}
+                      {settings.token_guard.output_reserve ?? '—'}
+                      {typeof settings.token_guard.context_pressure === 'number' &&
+                        ` · 当前压力 ${Math.round(settings.token_guard.context_pressure * 100)}%`}
+                    </>
+                  ) : (
+                    <>未启用：{settings.token_guard.reason || '上下文窗口未知'}</>
+                  )}
+                </dd>
+              </div>
             )}
             <div>
               <dt>前端渲染</dt>
@@ -305,7 +324,31 @@ function TaskTab({ task, onStop }: { task: TaskView | null; onStop: () => void }
       {goal?.verification && (
         <div className="inspector__verify">
           核验：<b>{goal.verification.state}</b>
+          {goal.verification.source === 'manual' ? '（人工确认）' : '（程序核验）'}
           {goal.verification.reason ? ` — ${goal.verification.reason}` : ''}
+          {goal.verification.evidence.length > 0 && (
+            <div className="inspector__meta">证据：{goal.verification.evidence.join('；')}</div>
+          )}
+        </div>
+      )}
+      {goal?.acceptance && (
+        <div className="inspector__verify">
+          权威验收条件（{goal.acceptance.source || '未记录'} · v{goal.acceptance.version}）：
+          {goal.acceptance.conditions.length === 0 ? (
+            <span className="inspector__meta">无自动条件 → 只能人工确认</span>
+          ) : (
+            <ul className="inspector__todos">
+              {goal.acceptance.conditions.map((cond, index) => (
+                <li key={`${cond.kind}-${cond.path}-${index}`}>
+                  <span className="inspector__tick" aria-hidden="true" />
+                  <span>
+                    <code>{cond.kind}</code> {cond.path}
+                    {cond.value ? ` = ${JSON.stringify(cond.value)}` : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
     </div>

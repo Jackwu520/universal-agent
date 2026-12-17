@@ -250,6 +250,12 @@ export interface SkillInfo {
   path: string | null
 }
 
+/** `GET /skills/errors`：加载失败被跳过的技能文件（不致命，但必须让人看见）。 */
+export interface SkillError {
+  path: string
+  message: string
+}
+
 export interface TreeEntry {
   name: string
   path: string
@@ -374,6 +380,12 @@ export interface DriftPayload {
 export interface NoticePayload {
   text: string
   source?: string
+  /** 提醒类通知（ReminderNotice）的附加字段：只给展示用，前端不据此调度。 */
+  reminder_id?: string
+  fire_count?: number
+  scheduled_for?: string | null
+  fired_at?: string | null
+  next_due_at?: string | null
 }
 
 export interface TurnFinishedPayload {
@@ -400,6 +412,24 @@ export interface WorkspacesView {
   options: WorkspaceOption[]
 }
 
+/**
+ * token 保护的全局判定 + 最近一个顶层 Agent 的观测快照（后端 `token_guard_view`）。
+ *
+ * 前端只展示，不计算：`enabled=false` 时 reason 说明为什么没有启用
+ * （例如 `context window unknown`），budget 相关字段为 null。
+ */
+export interface TokenGuardView {
+  enabled: boolean
+  reason: string
+  context_window: number | null
+  source: string
+  effective_input_budget: number | null
+  output_reserve: number | null
+  last_estimated_input: number | null
+  last_prompt_tokens: number | null
+  context_pressure: number | null
+}
+
 export interface SettingsView {
   base_url: string
   api_key_masked: string
@@ -413,6 +443,7 @@ export interface SettingsView {
   max_tokens: number
   images: boolean
   config_path: string
+  token_guard?: TokenGuardView | null
 }
 
 export interface SettingsPatch {
@@ -425,6 +456,38 @@ export interface SettingsPatch {
   timeout?: number
   max_tokens?: number
   images?: boolean
+  /** 模型上下文窗口（0 = 未声明，跳过发前估算）。 */
+  context_window?: number
+  /** 输出预留（0 = 沿用 max_tokens）。 */
+  max_output_tokens?: number
+  /** 安全余量（0 = 自动 5%）。 */
+  safety_margin_tokens?: number
+}
+
+/**
+ * 用户侧创建目标（`POST /sessions/{id}/goal`，仅本机回环）。
+ *
+ * 验收条件是**权威**的：模型不能改原文、不能改条件，只有这里（用户入口）能写。
+ */
+export interface GoalCreateInput {
+  objective: string
+  max_rounds?: number | null
+  conditions?: AcceptanceCondition[]
+  note?: string | null
+}
+
+/** 修订目标（CAS）：必须带后端当前 goal_id + revision，冲突返回 409。 */
+export interface GoalAmendInput {
+  goal_id: string
+  revision: number
+  objective?: string
+  max_rounds?: number
+  conditions?: AcceptanceCondition[]
+  note?: string | null
+}
+
+export interface GoalMutationResult {
+  goal: Goal
 }
 
 export interface QuotaWindow {

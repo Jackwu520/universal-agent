@@ -154,6 +154,8 @@ export function rebuild(events: SessionEvent[]): {
   const calls = new Map<string, { name: string; args: Record<string, JsonValue> }>()
   const bySeq = new Map<number, ChatItem>()
   const compactions: SessionEvent[] = []
+  // 审批事件的配对：asked 先落一条注记，decided 到位后把同一条改写成结果。
+  const approvalNotes = new Map<string, string>()
   let turns: Record<number, TurnMeta> = {}
   let currentTurn = 0
   let currentStep = 0
@@ -177,6 +179,18 @@ export function rebuild(events: SessionEvent[]): {
         currentTurn = id
         currentStep = 0
         turns = { ...turns, [id]: makeTurn(id, 'incomplete', parseTs(event.ts)) }
+        // trigger 是后端从可信身份推导出来的（user / driver / external）。非 user 的轮次
+        // 不是用户发的消息——不标出来，回看历史时这一轮会像"凭空自己跑起来的"。
+        const trigger = asString(event.data.trigger)
+        if (trigger && trigger !== 'user') {
+          push(event.seq, {
+            key: uuid(),
+            kind: 'note',
+            text: trigger === 'driver' ? '后台任务自动续跑' : `外部触发轮次（${trigger}）`,
+            hint: '这一轮由运行时发起，不是你发出的消息；可在任务中心查看该会话的目标与轮次。',
+            turn: id,
+          })
+        }
         break
       }
       case 'step/start': {
@@ -238,6 +252,92 @@ export function rebuild(events: SessionEvent[]): {
         compactions.push(event)
         break
       }
+      case 'context/trimmed': {
+        // 预算裁剪（Context 2.0 / token 保护）：与 compaction 同为"模型那一份变小了"，
+        // 但聊天记录一条没少。作为分隔条留在时间线里。
+        const before = asNumber(event.data.before_chars) ?? 0
+        const after = asNumber(event.data.after_chars) ?? 0
+        const units = asNumber(event.data.units)
+        push(event.seq, {
+          key: uuid(),
+          kind: 'note',
+          text: `模型上下文已按预算裁剪（约 ${formatChars(before)} → ${formatChars(after)} 字符${
+            units !== null ? `，${units} 项` : ''
+          }）`,
+          hint: '更早或超预算的内容不再发给模型；这里的聊天记录仍然完整保留。',
+          turn: currentTurn > 0 ? currentTurn : -1,
+        })
+        break
+      }
+      case 'llm/retry': {
+        // 模型请求失败后的自动重试：不直接报错，但必须让人看见"它重试过"。
+        const attempt = asNumber(event.data.attempt) ?? 0
+        const code = asString(event.data.code)
+        const delay = asNumber(event.data.delay)
+        push(event.seq, {
+          key: uuid(),
+          kind: 'note',
+          text: `模型请求重试（第 ${attempt} 次${code ? ` · ${code}` : ''}）`,
+          hint:
+            delay !== null
+              ? `等待 ${Math.round(delay * 100) / 100}s 后重试；这是运行时自动重试，不需要你操作。`
+              : '运行时自动重试。',
+          turn: currentTurn > 0 ? currentTurn : -1,
+        })
+        break
+      }
+      case 'approval/asked': {
+        const callId = asString(event.data.tool_call_id)
+        const tool = asString(event.data.tool) || '工具'
+        const danger = asString(event.data.danger)
+        const reason = asString(event.data.reason)
+        const note: NoteItem = {
+          key: uuid(),
+          kind: 'note',
+          text: `等待审批：${tool}${reason ? `（${reason}）` : danger ? `（${danger}）` : ''}`,
+          hint: '审批由后端权限裁决产生；在审批弹窗里处理后这条会更新为结果。',
+          turn: currentTurn > 0 ? currentTurn : -1,
+        }
+        if (callId) approvalNotes.set(callId, note.key)
+        push(event.seq, note)
+        break
+      }
+      case 'approval/decided': {
+        const callId = asString(event.data.tool_call_id)
+        const approved = event.data.approved === true
+        const noteText = asString(event.data.note)
+        const key = callId ? approvalNotes.get(callId) : undefined
+        const target = key ? items.find((item) => item.key === key) : undefined
+        if (target && target.kind === 'note') {
+          target.text = `审批结果：${approved ? '已允许' : '已拒绝'}${noteText ? `（${noteText}）` : ''}`
+          target.hint = '这是后端落盘的审批决定，与 `GET /sessions/{id}/approvals` 的待处理项一致。'
+        } else {
+          push(event.seq, {
+            key: uuid(),
+            kind: 'note',
+            text: `审批结果：${approved ? '已允许' : '已拒绝'}${noteText ? `（${noteText}）` : ''}`,
+            turn: currentTurn > 0 ? currentTurn : -1,
+          })
+        }
+        break
+      }
+      case 'developer/message': {
+        // 后台任务驱动器的续跑指令（source=driver）。它是内部指令，但回看历史时必须
+        // 能解释"这一轮为什么自己开始了"，所以折成有正文提示的注记而不是普通用户消息。
+        const text = messageText(event)
+        if (text) {
+          const firstLine = text.split('\n')[0].trim()
+          const short = firstLine.length > 48 ? `${firstLine.slice(0, 46)}…` : firstLine
+          push(event.seq, {
+            key: uuid(),
+            kind: 'note',
+            text: `后台任务续跑指令：${short}`,
+            hint: text,
+            turn: currentTurn > 0 ? currentTurn : -1,
+          })
+        }
+        break
+      }
       case 'turn/end': {
         const id = asNumber(event.data.turn) ?? currentTurn
         const reason = asString(event.data.reason) || 'completed'
@@ -280,6 +380,16 @@ export function rebuild(events: SessionEvent[]): {
   }
 
   return { items, turns }
+}
+
+/** 通知帧的补充说明（悬浮可见）：提醒类通知携带的调度信息。 */
+export function noticeHint(payload: NoticePayload): string | undefined {
+  const parts: string[] = []
+  if (payload.source) parts.push(`来源：${payload.source}`)
+  if (payload.scheduled_for) parts.push(`计划 ${payload.scheduled_for}`)
+  if (typeof payload.fire_count === 'number') parts.push(`第 ${payload.fire_count} 次触发`)
+  if (payload.next_due_at) parts.push(`下次 ${payload.next_due_at}`)
+  return parts.length > 0 ? parts.join(' · ') : undefined
 }
 
 function compactionNote(before: number, after: number, turn: number): NoteItem {
@@ -418,7 +528,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       return {
         items: [
           ...closeStreaming(state.items),
-          { key: uuid(), kind: 'note', text: payload.text, turn: -1 },
+          { key: uuid(), kind: 'note', text: payload.text, hint: noticeHint(payload), turn: -1 },
         ],
         turns: state.turns,
         finished: false,
