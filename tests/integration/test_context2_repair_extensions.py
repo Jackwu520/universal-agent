@@ -276,6 +276,64 @@ async def test_tool_discovery_task_switch_clears_loaded_tools_and_same_name_conf
     del log
 
 
+async def test_revoked_tool_never_executes_and_policy_still_gates_calls(tmp_path: Path) -> None:
+    tools = [
+        ("db_query", "database", "查询 SQLite 账本数据库"),
+        ("synth_00", "synthetic", "合成工具 00"),
+    ] + [(f"synth_{i:02d}", "synthetic", f"合成工具 {i}") for i in range(1, 30)]
+    blocker = _CustomSource("revoker", body="能力可见性测试来源")
+    agent, fake, log = await _build(
+        tmp_path / "revoke",
+        [
+            tool_stream([("c1", "tool_load", {"names": ["db_query"]})]),
+            text_stream("已加载"),
+            tool_stream(
+                [
+                    ("c2", "db_query", {"value": "attempt"}),
+                    ("c3", "synth_00", {"value": "ok"}),
+                ]
+            ),
+            text_stream("结束"),
+        ],
+        tools=tools,
+        sources=(blocker,),
+        max_steps=8,
+    )
+    agent.send("加载 db_query 并执行。")
+    first = await agent.run_turn()
+    assert first is not None and first.reason is TurnEndReason.COMPLETED
+    assert "db_query" in agent._loaded_tools
+
+    # 发现后撤权：即使模型继续发出同名调用，也不得进入执行器；其他工具照常执行。
+    blocker.block_tools.add("db_query")
+    agent.send("再尝试执行 db_query 与 synth_00。")
+    second = await agent.run_turn()
+    assert second is not None and second.reason is TurnEndReason.COMPLETED
+    assert "db_query" not in _tool_names(fake.requests[-1])
+    revoked = _results(log, "c2")
+    assert revoked and "TOOL_DENIED" in revoked[0].message().text
+    assert "未执行" in revoked[0].message().text and "ran db_query" not in revoked[0].message().text
+    allowed = _results(log, "c3")
+    assert allowed and "ran synth_00:ok" in allowed[0].message().text
+
+    # 未授权执行仍走现有 Policy：DENY 档位下即使已加载且已声明，也不会执行处理器。
+    denied_agent, _fake2, log2 = await _build(
+        tmp_path / "deny",
+        [tool_stream([("d1", "synth_05", {"value": "x"})]), text_stream("结束")],
+        tools=[(f"synth_{i:02d}", "synthetic", f"合成工具 {i}") for i in range(30)],
+        permission=PermissionMode.DENY,
+        max_steps=4,
+    )
+    assert denied_agent._tool_load(names=["synth_05"])["is_error"] is False
+    denied_agent.send("执行 synth_05。")
+    denied_result = await denied_agent.run_turn()
+    assert denied_result is not None and denied_result.reason is TurnEndReason.COMPLETED
+    denied = _results(log2, "d1")
+    assert denied and "TOOL_DENIED" in denied[0].message().text
+    assert "mode=deny" in denied[0].message().text
+    assert "ran synth_05" not in denied[0].message().text
+
+
 async def test_explicit_read_file_reads_current_state_every_time(tmp_path: Path) -> None:
     target = tmp_path / "ledger.py"
     target.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")

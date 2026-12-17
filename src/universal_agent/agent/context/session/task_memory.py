@@ -128,6 +128,22 @@ _REQUIREMENT_CUES: tuple[str, ...] = (
 _CHANGE_CUE_RE = re.compile(
     r"(改为|改成|改用|换成|换用|替换为|替换成|被替换|不再|作废|废弃|取消|不要再用|别再用|改回|重写为|由.{0,24}改为)"
 )
+# 只是讨论备选方案/假设/暂缓的表述：既不替代旧约束，也不登记成新的永久要求。
+_DISCUSSION_SENTENCE_RE = re.compile(
+    r"(在考虑|考虑要不要|考虑是否|只是讨论|仅是讨论|先讨论|只是问问|仅供参考|供参考|"
+    r"备选方案|另一个方案|要不要.{0,24}(?:改|换|采用|变成)|"
+    r"是否.{0,16}(?:改|换|采用|变成)|"
+    r"(?:也许|或许|可能).{0,16}(?:改|换|采用|变成)|"
+    r"(?:以后|将来|之后).{0,8}(?:可能|也许|或许|会).{0,8}(?:改|换|采用|变成)|"
+    r"(?:如果|假如|假设|要是).{0,24}(?:改|换|采用|变成).{0,12}"
+    r"(?:会怎样|怎么样|如何|会不会|好不好|行不行|有何影响|什么影响)|"
+    r"(?:改|换|采用|变成).{0,12}(?:会怎样|怎么样|如何|会不会|好不好|行不行|有何影响|什么影响)|"
+    r"待定)"
+)
+# 同句里重述“仍有效”的限制：带这些信号时只把含明确变更信号的分句当作变更对象，
+# 避免重述条款与被替代对象的相似度把无关旧约束顶成替代目标。
+_RESTATEMENT_CUE_RE = re.compile(r"(仍|仍然|依旧|继续|保持|照旧|不变|不受影响|其余|其它|其他)")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,]+")
 _SENTENCE_SPLIT_RE = re.compile(r"[。；;！!？?\n]+")
 _FRAMING_SENTENCE_RE = re.compile(
     r"^(第[0-9一二三四五六七八九十百零]+轮[^\n]{0,12}启动|最终目标[：:]|以下是[^\n]{0,40}(约束|要求|规则))"
@@ -988,6 +1004,26 @@ class TaskMemoryService:
                 continue
             if sentence in existing:
                 continue
+            if _DISCUSSION_SENTENCE_RE.search(sentence):
+                # 讨论/假设/暂缓不替代旧约束；只转存同句中仍明确要执行的限制子句
+                # （不含讨论或变更信号），其余内容仍在完整 Session 日志可查。
+                for raw_clause in _CLAUSE_SPLIT_RE.split(sentence):
+                    clause = raw_clause.strip(" \t\r-•*")
+                    if len(clause) < 4 or len(clause) > 300:
+                        continue
+                    if _DISCUSSION_SENTENCE_RE.search(clause) or _CHANGE_CUE_RE.search(clause):
+                        continue
+                    if not any(cue in clause for cue in _STRONG_REQUIREMENT_CUES):
+                        continue
+                    if clause in existing:
+                        continue
+                    kept = self._write_user_constraint(
+                        task=task, sentence=clause, user_seq=user_seq, turn=turn
+                    )
+                    if kept is not None:
+                        existing[kept.text] = kept
+                        created.append(kept)
+                continue
             if count >= _MAX_CONSTRAINTS_PER_MESSAGE:
                 break
             count += 1
@@ -995,8 +1031,17 @@ class TaskMemoryService:
             change = _CHANGE_CUE_RE.search(sentence)
             supersedes: list[str] = []
             conflicts: list[str] = []
+            basis = sentence
+            if change and _RESTATEMENT_CUE_RE.search(sentence):
+                change_clauses = [
+                    piece.strip()
+                    for piece in _CLAUSE_SPLIT_RE.split(sentence)
+                    if piece.strip() and _CHANGE_CUE_RE.search(piece)
+                ]
+                if change_clauses:
+                    basis = "，".join(change_clauses)
             if change:
-                scored = _score_related_constraints(sentence, active)
+                scored = _score_related_constraints(basis, active)
                 if scored:
                     top_score = scored[0][0]
                     tops = [record for score, record in scored if score == top_score]
@@ -1004,7 +1049,7 @@ class TaskMemoryService:
                     if len(tops) == 1 and top_score >= 2 and top_score > second:
                         primary = tops[0]
                         if _is_composite_text(primary.text):
-                            retained = _unrelated_composite_clauses(primary.text, sentence)
+                            retained = _unrelated_composite_clauses(primary.text, basis)
                             for clause in retained:
                                 kept = self._write_user_constraint(
                                     task=task,

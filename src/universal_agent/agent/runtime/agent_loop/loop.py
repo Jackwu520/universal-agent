@@ -110,6 +110,7 @@ from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode, as_agent_error
 from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
 from universal_agent.agent.runtime.agent.inbox import (
     InboxItem,
@@ -154,6 +155,7 @@ from universal_agent.extensions.capabilities.tools.definitions.tool_discovery im
     ensure_tool_discovery_tools,
 )
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
+from universal_agent.security.policy.permission import Decision, DecisionKind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2929,7 +2931,42 @@ class Agent:
             cancel=self._cancel,
             services=self._services,
         )
-        runs = await self._executor.run_batch(list(calls), ctx)
+        allowed_names = set(self._tool_specs_by_names())
+        # 来源收窄（技能/扩展撤权）后移除的工具不再执行：即使模型仍发出同名调用，
+        # 也直接以 TOOL_DENIED 记为未执行，不进入执行器。未知工具仍交给执行器按
+        # 原有 TOOL_NOT_FOUND 处理；未被来源过滤的调用继续走原 Policy 权限链。
+        runnable = [
+            call
+            for call in calls
+            if call.name in allowed_names or self._executor.registry.get(call.name) is None
+        ]
+        run_by_id: dict[str, ToolRun] = {}
+        if runnable:
+            for run in await self._executor.run_batch(runnable, ctx):
+                run_by_id[run.tool_call_id] = run
+        runs: list[ToolRun] = []
+        for call in calls:
+            run = run_by_id.get(call.id)
+            if run is None:
+                run = ToolRun(
+                    tool_call_id=call.id,
+                    name=call.name,
+                    outcome=ToolOutcome(
+                        content=(
+                            f"{ErrorCode.TOOL_DENIED}: 工具 {call.name} 当前未授权或已被移除，未执行。"
+                        ),
+                        is_error=True,
+                        code=str(ErrorCode.TOOL_DENIED),
+                    ),
+                    decision=Decision(
+                        kind=DecisionKind.DENY,
+                        reason="tool removed by active context sources",
+                        rule="context-source-filter",
+                    ),
+                    duration_ms=0,
+                    execution=ToolExecution.NOT_EXECUTED,
+                )
+            runs.append(run)
         for run, call in zip(runs, calls, strict=True):
             # `run.arguments` 只有被 `tools/pre-execute` 改写过时才有值。不记的话，
             # "沙箱到底把它改成了什么"在日志里永远没有答案，而重放时会用原始参数

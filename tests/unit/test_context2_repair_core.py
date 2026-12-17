@@ -403,3 +403,78 @@ async def test_core_prioritizes_newest_constraint_under_tight_budget(tmp_path) -
     # 装不下的旧约束不静默消失：有缩略回查入口或明确未展开计数。
     assert rendered.counts["constraints"] == 5
     assert "缩略，回查见记录号/seq" in core or "另有" in core or rendered.counts["core_shrunk"] > 0
+
+
+async def test_restated_restriction_kept_and_new_requirement_visible_without_note(tmp_path) -> None:
+    log, svc = await _setup(tmp_path)
+    first = "导出格式采用 CSV，带表头。金额必须用整数分表示，禁止浮点数运算。"
+    ev1, _ = _start(log, svc, first, turn=1)
+    svc.register_user_constraints(first, user_seq=ev1.seq, turn=1)
+
+    second = "导出格式从 CSV 改为 JSON，但金额仍必须用整数分表示，禁止浮点数运算。"
+    ev2, _ = _start(log, svc, second, turn=2)
+    created = svc.register_user_constraints(second, user_seq=ev2.seq, turn=2)
+    snap = svc.snapshot
+    csv_record = next(r for r in snap.records.values() if r.text == "导出格式采用 CSV，带表头")
+    amount = next(
+        r for r in snap.records.values() if r.text == "金额必须用整数分表示，禁止浮点数运算"
+    )
+    # 同句重述仍有效的限制：替代目标只能是 CSV 导出格式，金额约束不得被相似度顶替。
+    assert csv_record.status == "superseded"
+    assert amount.status == "active"
+    new = next(r for r in created if r.kind == "constraint")
+    assert new.supersedes == [csv_record.id] and new.source.seq == ev2.seq
+    # 模型未调用 task_note，新要求仍在任务状态（实际请求核心块）可见并带出处。
+    rendered = render_task_state(
+        snap,
+        current_task_id=snapshot_task(svc),
+        origin="lightweight",
+        max_core_chars=2000,
+        max_dynamic_chars=1200,
+    )
+    core = rendered.core or ""
+    assert "导出格式从 CSV 改为 JSON" in core and f"seq={ev2.seq}" in core
+    assert "禁止浮点数运算" in core
+
+    # 新变更对象在旧记录中不存在且同句只部分重述金额限制：不得误替代金额约束。
+    third = "把输出前缀改为 CNY，金额仍必须用整数分。"
+    ev3, _ = _start(log, svc, third, turn=3)
+    svc.register_user_constraints(third, user_seq=ev3.seq, turn=3)
+    assert svc.snapshot.records[amount.id].status == "active"
+
+
+async def test_discussion_and_high_similarity_do_not_supersede(tmp_path) -> None:
+    log, svc = await _setup(tmp_path)
+    first = "存储格式采用 JSON Lines，路径 data/ledger.jsonl。导出格式采用 CSV，带表头。"
+    ev1, _ = _start(log, svc, first, turn=1)
+    svc.register_user_constraints(first, user_seq=ev1.seq, turn=1)
+    for turn, text in (
+        (2, "我在考虑要不要把存储改成 SQLite，先不要动实现。"),
+        (3, "如果改成 SQLite 会怎样？"),
+        (4, "也许以后会改成 SQLite，现在先保持 JSON Lines。"),
+        (5, "存储要不要改成 SQLite？"),
+    ):
+        event = log.user_message(text)
+        svc.begin_turn(turn=turn, user_seq=event.seq, user_text=text, goal=None)
+        svc.register_user_constraints(text, user_seq=event.seq, turn=turn)
+    snap = svc.snapshot
+    storage = next(
+        r
+        for r in snap.records.values()
+        if r.text == "存储格式采用 JSON Lines，路径 data/ledger.jsonl"
+    )
+    assert storage.status == "active"
+    # 讨论中的明确限制子句保留；讨论/假设本身不登记、不触发替代。
+    assert any(r.text == "先不要动实现" and r.status == "active" for r in snap.records.values())
+    assert not any("如果改成 SQLite" in r.text for r in snap.records.values())
+    assert not any("要不要改成" in r.text for r in snap.records.values())
+
+    # 相似度高但没有明确变更信号：只登记新要求，不替代旧要求。
+    similar = "导出格式 CSV 的表头需要保持中文字段名。"
+    ev6 = log.user_message(similar)
+    svc.begin_turn(turn=6, user_seq=ev6.seq, user_text=similar, goal=None)
+    svc.register_user_constraints(similar, user_seq=ev6.seq, turn=6)
+    snap = svc.snapshot
+    export = next(r for r in snap.records.values() if r.text == "导出格式采用 CSV，带表头")
+    assert export.status == "active"
+    assert any(r.text == "导出格式 CSV 的表头需要保持中文字段名" for r in snap.records.values())
