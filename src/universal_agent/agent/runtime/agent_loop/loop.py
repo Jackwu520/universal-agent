@@ -2942,13 +2942,13 @@ class Agent:
         ]
         run_by_id: dict[str, ToolRun] = {}
         if runnable:
-            for run in await self._executor.run_batch(runnable, ctx):
-                run_by_id[run.tool_call_id] = run
+            for completed in await self._executor.run_batch(runnable, ctx):
+                run_by_id[completed.tool_call_id] = completed
         runs: list[ToolRun] = []
         for call in calls:
-            run = run_by_id.get(call.id)
-            if run is None:
-                run = ToolRun(
+            resolved = run_by_id.get(call.id)
+            if resolved is None:
+                resolved = ToolRun(
                     tool_call_id=call.id,
                     name=call.name,
                     outcome=ToolOutcome(
@@ -2966,7 +2966,7 @@ class Agent:
                     duration_ms=0,
                     execution=ToolExecution.NOT_EXECUTED,
                 )
-            runs.append(run)
+            runs.append(resolved)
         for run, call in zip(runs, calls, strict=True):
             # `run.arguments` 只有被 `tools/pre-execute` 改写过时才有值。不记的话，
             # "沙箱到底把它改成了什么"在日志里永远没有答案，而重放时会用原始参数
