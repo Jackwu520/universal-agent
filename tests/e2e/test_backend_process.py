@@ -1959,3 +1959,179 @@ def test_t05_17_18_real_backend_restart_recovers_decisions_cooldown_and_crash_bo
         _stop_backend(backend2)
     finally:
         _kill(backend2.proc)
+
+
+def test_t06_17_real_backend_restart_recovers_heartbeat_task_and_session(
+    tmp_path: Path,
+) -> None:
+    """T06-17/T06-08：真实独立后端进程停止/重启后心跳任务、调度、历史与主会话恢复。
+
+    **真实边界**：真实 uvicorn 独立后端进程、真实 HTTP API、真实统一调度后台循环
+    （`UA_SCHEDULER_POLL_S` 轮询）与真实磁盘持久化（`data/heartbeat/*.json`、调度状态）。
+    **模拟边界**：模型侧使用本地回环的确定性 OpenAI 兼容 SSE 服务（`_DeterministicOpenAiServer`），
+    脚本化输出固定的 `heartbeat_report` 工具调用 + 收尾文本；这不是真实模型推理，只验证
+    后端进程/心跳服务的真实接线与跨进程恢复语义。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+
+    check_script: list[str] = []
+    for _ in range(16):
+        check_script.append(
+            _sse_tool_call(
+                "call_report",
+                "heartbeat_report",
+                {"outcome": "suggest", "summary": "检查日志变化", "suggestion": "建议查看异常日志"},
+            )
+        )
+        check_script.append(_sse_text("本轮心跳检查结束"))
+    model = _DeterministicOpenAiServer(check_script)
+    try:
+        env = {
+            "UA_LLM_BASE_URL": model.base_url,
+            "UA_LLM_API_KEY": "test-key",
+            "UA_LLM_MODEL": "deterministic-model",
+            "UA_PERMISSION": "allow",
+            "UA_TASK_DRIVER": "0",
+            "UA_SCHEDULER_POLL_S": "0.1",
+            "UA_EVENT_POLL_S": "60",
+            "UA_HEARTBEAT_ENABLED": "1",
+            "UA_HEARTBEAT_MIN_INTERVAL_S": "0.25",
+            "UA_HEARTBEAT_MAX_INTERVAL_S": "3600",
+            "UA_HEARTBEAT_DEFAULT_INTERVAL_S": "0.5",
+            "UA_HEARTBEAT_MAX_CHECK_DURATION_S": "15",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_CHECK": "4000",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_DAY": "100000",
+            "UA_HEARTBEAT_MAX_CHECKS_PER_DAY": "100",
+            "UA_HEARTBEAT_MAX_CONCURRENT_CHECKS": "1",
+            "UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT": "10",
+            "UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S": "0",
+        }
+
+        # ---------- 后端 1：创建任务并按固定周期真实触发 ----------
+        backend1 = _start_backend(home, extra_env=env)
+        try:
+            created = httpx.post(
+                f"{backend1.url}/heartbeat/tasks",
+                json={
+                    "title": "真实进程长期关注",
+                    "objective": "持续关注错误日志变化",
+                    "exploration_directions": ["检查日志"],
+                    "schedule_mode": "fixed",
+                    "interval_seconds": 0.5,
+                },
+                timeout=5,
+            )
+            assert created.status_code == 201, created.text
+            task_id = created.json()["task"]["task_id"]
+
+            def _completed_checks(url: str) -> list[dict[str, Any]]:
+                detail = httpx.get(f"{url}/heartbeat/tasks/{task_id}", timeout=5)
+                if detail.status_code != 200:
+                    return []
+                history = detail.json().get("history", [])
+                return [row for row in history if row.get("status") == "completed"]
+
+            first_completed = _wait_until(
+                lambda: rows if len(rows := _completed_checks(backend1.url)) >= 2 else None,
+                what="heartbeat checks executed by real backend process",
+                timeout=30.0,
+            )
+            assert len(model.requests) >= 4, "每次检查应走过报告工具调用 + 收尾两轮模型请求"
+            detail1 = httpx.get(f"{backend1.url}/heartbeat/tasks/{task_id}", timeout=5).json()
+            session_id = detail1["task"]["session_id"]
+            assert session_id is not None
+            first_record = min(first_completed, key=lambda row: row["started_at"])
+            assert "session_created" in first_record["policy_notes"]
+            assert detail1["status"] == "active"
+            assert detail1["task"]["next_check_at"] is not None
+            assert detail1["schedule"]["schedule_status"] == "active"
+            sessions1 = httpx.get(f"{backend1.url}/sessions", timeout=5).json()
+            assert [meta["session_id"] for meta in sessions1] == [session_id]
+            checks_before_stop = len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+            requests_before_restart = len(model.requests)
+            _stop_backend(backend1)
+        finally:
+            _kill(backend1.proc)
+
+        assert server.running_instance(data_dir) is None
+
+        # ---------- 后端 2：重启后无需重新创建任务，按计划继续复用同一主会话 ----------
+        backend2 = _start_backend(home, extra_env=env)
+        try:
+
+            def _resumed_checks(url: str) -> list[dict[str, Any]] | None:
+                rows = _completed_checks(url)
+                if len(rows) <= len(first_completed):
+                    return None
+                return rows
+
+            resumed = _wait_until(
+                lambda: _resumed_checks(backend2.url),
+                what="heartbeat resumed after backend restart",
+                timeout=30.0,
+            )
+            assert len(model.requests) > requests_before_restart
+            detail2 = httpx.get(f"{backend2.url}/heartbeat/tasks/{task_id}", timeout=5).json()
+            assert detail2["status"] == "active"
+            assert detail2["task"]["session_id"] == session_id, "重启后必须继续复用同一主会话"
+            # 旧历史跨进程保留（不丢失已完成的检查记录）。
+            assert any(row["check_id"] == first_record["check_id"] for row in resumed)
+            new_records = [row for row in resumed if row["check_id"] != first_record["check_id"]]
+            assert new_records
+            for row in new_records:
+                if row["check_id"] not in {r["check_id"] for r in first_completed}:
+                    assert "session_created" not in row["policy_notes"]
+            sessions2 = httpx.get(f"{backend2.url}/sessions", timeout=5).json()
+            assert [meta["session_id"] for meta in sessions2] == [session_id]
+            assert len(_read_json_list(data_dir / "heartbeat" / "checks.json")) > checks_before_stop
+
+            # ---------- 用户取消：持久化取消状态 ----------
+            cancelled = httpx.post(
+                f"{backend2.url}/heartbeat/tasks/{task_id}/cancel",
+                json={"reason": "用户取消关注"},
+                timeout=5,
+            )
+            assert cancelled.status_code == 200, cancelled.text
+            assert cancelled.json()["status"] == "cancelled"
+            assert cancelled.json()["task"]["next_check_at"] is None
+            _stop_backend(backend2)
+        finally:
+            _kill(backend2.proc)
+
+        checks_after_cancel = len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+        requests_after_cancel = len(model.requests)
+
+        # ---------- 后端 3：重启后已取消任务不复活、不再触发模型 ----------
+        backend3 = _start_backend(home, extra_env=env)
+        try:
+            detail3 = _wait_until(
+                lambda: (
+                    body
+                    if (
+                        resp := httpx.get(f"{backend3.url}/heartbeat/tasks/{task_id}", timeout=5)
+                    ).status_code
+                    == 200
+                    and (body := resp.json())
+                    else None
+                ),
+                what="cancelled heartbeat task persisted across restart",
+                timeout=20.0,
+            )
+            assert detail3["status"] == "cancelled"
+            assert detail3["task"]["next_check_at"] is None
+            # 超过一个固定周期，确认不再有新的检查/模型调用。
+            time.sleep(1.2)
+            assert len(model.requests) == requests_after_cancel, "取消后重启不得再调用模型"
+            assert (
+                len(_read_json_list(data_dir / "heartbeat" / "checks.json")) == checks_after_cancel
+            )
+            status3 = httpx.get(f"{backend3.url}/heartbeat/status", timeout=5).json()
+            assert status3["tasks"] == {"active": 0, "paused": 0, "cancelled": 1}
+            _stop_backend(backend3)
+        finally:
+            _kill(backend3.proc)
+    finally:
+        model.close()
