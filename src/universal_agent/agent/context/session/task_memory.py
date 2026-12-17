@@ -438,6 +438,19 @@ class TaskMemoryService:
                     raise TaskMemoryError(f"证据引用指向不存在的事件：{ref!r}")
             elif ref.startswith("R") and ref not in snap.records:
                 raise TaskMemoryError(f"证据引用指向不存在的记录：{ref!r}")
+            elif ref.startswith("path:"):
+                # 只接受工作区内的相对路径：拒绝绝对路径、盘符与 .. 上跳，
+                # 防止模型凭空写出可越界读取/泄露主机目录的证据地址。
+                rel = ref[5:].replace("\\", "/")
+                parts = [part for part in rel.split("/") if part]
+                if (
+                    not rel
+                    or rel.startswith("/")
+                    or re.match(r"^[A-Za-z]:", rel)
+                    or ".." in parts
+                    or "\x00" in rel
+                ):
+                    raise TaskMemoryError(f"证据路径不合法（只接受工作区内相对路径）：{ref!r}")
             cleaned.append(ref)
         return cleaned
 

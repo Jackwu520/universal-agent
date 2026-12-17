@@ -130,6 +130,17 @@ async def test_conflict_keeps_both_sides_and_evidence_is_validated(tmp_path) -> 
         svc.note(action="put", kind="fact", text="无来源", evidence=["seq:99999"], turn=1)
     with pytest.raises(TaskMemoryError):
         svc.note(action="put", kind="fact", text="无来源", evidence=["R9999"], turn=1)
+    # 路径证据只接受工作区内相对路径，拒绝绝对路径/盘符/上跳。
+    with pytest.raises(TaskMemoryError):
+        svc.note(action="put", kind="fact", text="无来源", evidence=["path:/etc/passwd"], turn=1)
+    with pytest.raises(TaskMemoryError):
+        svc.note(action="put", kind="fact", text="无来源", evidence=["path:../secret.txt"], turn=1)
+    with pytest.raises(TaskMemoryError):
+        svc.note(action="put", kind="fact", text="无来源", evidence=["path:C:\\secret.txt"], turn=1)
+    ok = svc.note(
+        action="put", kind="fact", text="产物在工作区内", evidence=["path:artifacts/out.md"], turn=1
+    )
+    assert ok.evidence == ["path:artifacts/out.md"]
     with pytest.raises(TaskMemoryError):
         svc.note(action="put", kind="fact", text="依赖不存在", depends_on=["R9999"], turn=1)
 
