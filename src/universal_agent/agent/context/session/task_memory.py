@@ -129,6 +129,9 @@ _CHANGE_CUE_RE = re.compile(
     r"(改为|改成|改用|换成|换用|替换为|替换成|被替换|不再|作废|废弃|取消|不要再用|别再用|改回|重写为|由.{0,24}改为)"
 )
 _SENTENCE_SPLIT_RE = re.compile(r"[。；;！!？?\n]+")
+_FRAMING_SENTENCE_RE = re.compile(
+    r"^(第[0-9一二三四五六七八九十百零]+轮[^\n]{0,12}启动|最终目标[：:]|以下是[^\n]{0,40}(约束|要求|规则))"
+)
 _COMPOSITE_SPLIT_RE = re.compile(r"[。；;\n]+")
 _QUESTION_SENTENCE_RE = re.compile(
     r"^(为什么|怎么|如何|是否|能否|能不能|可否|要不要|是不是|有没有)"
@@ -918,6 +921,12 @@ class TaskMemoryService:
             if len(sentence) < 4 or len(sentence) > 300:
                 continue
             if _QUESTION_SENTENCE_RE.search(sentence):
+                continue
+            # 框架句不是约束本身：以冒号结尾的清单引导句、轮次启动语、"最终目标"标题句。
+            # 完整原文仍在 Session 日志可查，目标原文由任务状态单独展示，不占约束块。
+            if sentence.endswith(("：", ":")):
+                continue
+            if _FRAMING_SENTENCE_RE.match(sentence):
                 continue
             if not any(cue in sentence for cue in _REQUIREMENT_CUES):
                 continue

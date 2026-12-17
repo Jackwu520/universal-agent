@@ -245,7 +245,7 @@ def carry_protected(
     summary: str,
     *,
     context_text: str = "",
-    max_items: int = 8,
+    max_items: int = 24,
 ) -> tuple[str, list[str]]:
     """有界、条件化地补回上一份摘要中仍有效的【未完成】/【关键决定】条目。
 
@@ -253,7 +253,7 @@ def carry_protected(
     - **不再无条件逐字回填**：新摘要里出现"改为/已替代/已完成/已创建/已通过…"等
       否定线索、且与被继承条目指向同一对象时，该旧条目不得再作为现行事实补回；
     - 条目自身带"已被替代/已作废"的只作历史，不补；
-    - 单段最多补 `max_items` 条，避免摘要再压缩时逐次膨胀；补回幂等。
+    - 单段总数（已有 + 补回）不超过 `max_items` 条，避免摘要再压缩时逐次膨胀；补回幂等。
     """
     if not previous:
         return summary, []
@@ -735,10 +735,10 @@ class Compactor:
         # 已有摘要长度约束；不因为「旧摘要很长」就无限抬高（改为增量保留有效项）。
         carried_len = len(plan.carried or "")
         char_cap = tokens_to_chars(int(params["max_tokens"]))
-        limit = min(self._summary_chars, max(240, plan.before_chars // 4), max(240, char_cap))
-        if carried_len and carried_len < limit:
-            # 允许至少容纳既有摘要中的有效条目，但不突破本次输出 token 上限。
-            limit = min(max(limit, carried_len), max(240, char_cap), self._summary_chars)
+        base_limit = min(self._summary_chars, max(240, plan.before_chars // 4))
+        # 摘要不得比上一份更短（否则连续压缩会逐次丢失仍有效条目），但受配置上限
+        # 与本次输出 token 折算的字符上限约束；超限部分交给摘要器/保护块取舍。
+        limit = min(max(base_limit, min(carried_len, self._summary_chars)), max(240, char_cap))
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
         prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
 

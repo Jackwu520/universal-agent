@@ -2253,6 +2253,11 @@ class Agent:
         for name in sorted(self._loaded_tools):
             if name in available and self._executor.registry.get(name) is not None:
                 selected.add(name)
+        goal = self._goal.get()
+        if goal is not None and not getattr(goal, "finished", False):
+            for name in ("get_goal", "update_goal"):
+                if name in available:
+                    selected.add(name)
         if not selected:
             # 极端情况下（测试直接传入非注册 schema）：保底给优先级表内的常驻工具。
             selected = {name for name in self._TOOL_PRIORITY if name in available}
