@@ -1486,6 +1486,7 @@ class Agent:
         *,
         turn: int,
         step: int,
+        allow_compact: bool = True,
     ) -> _PresendOutcome:
         """发请求前的 token 预算闸门（C1-B，M14）。
 
@@ -1522,6 +1523,15 @@ class Agent:
         self._last_estimated_input = estimated
         if estimated <= decision.input_budget:
             return _PresendOutcome(status=_PresendStatus.OK, decision=decision, estimated=estimated)
+        if not allow_compact:
+            # 本 turn 已经强制压过一次；提示词仍超预算时不再压第二次（有界），
+            # Context 2.0 调用方会把这里当作「发送前预算不足」明确失败，不发出超预算请求。
+            return _PresendOutcome(
+                status=_PresendStatus.FAIL,
+                decision=decision,
+                estimated=estimated,
+                reason="already compacted once in this turn; still over budget",
+            )
 
         _LOGGER.warning(
             "prompt estimated at %s tokens > input budget %s "
@@ -2027,15 +2037,23 @@ class Agent:
                 # 不够也会被当成"已处理"；压后仍超只记 WARNING 并照发（D5），不在
                 # 这里终止 turn。未声明窗口时闸门返回 SKIP 且不调用 `estimate`，
                 # 默认路径零成本。`presend_compacted` 先置位：本 turn 只压一次。
-                if not presend_compacted:
-                    presend_compacted = True
+                # Context 2.0：每一步都做发前预算判定（turn 内后续步追加的工具结果也会把请求
+                # 推过预算）；强制压缩仍限制为本 turn 最多一次——压过仍装不下就不再压，交给下面
+                # 的 FAIL 分支。旧行为（Context 2.0 关闭）保持不变：仍只在本 turn 第一步判定一次。
+                if not presend_compacted or self._config.context_2_0:
                     outcome = await self._presend_gate(
                         spec,
                         messages,
                         step_specs,
                         turn=turn,
                         step=step,
+                        allow_compact=not presend_compacted,
                     )
+                    if self._config.context_2_0:
+                        if outcome.compacted:
+                            presend_compacted = True
+                    else:
+                        presend_compacted = True
                     if outcome.messages is not None:
                         messages = outcome.messages
                     if (

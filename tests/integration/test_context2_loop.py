@@ -213,6 +213,33 @@ async def test_loop_blocks_unfittable_request_before_calling_model(tmp_path: Pat
     assert all("请完成一个很长" not in str(d) for d in diags)
 
 
+async def test_presend_gate_rechecks_budget_on_later_steps_of_a_turn(tmp_path: Path) -> None:
+    # 预算压力来自 turn 内第二步才追加的工具结果：若闸门只在本 turn 第一步判定，
+    # 第二步的超预算请求会被静默发出；Context 2.0 要求每一步都判定，装不下就发送前失败。
+    (tmp_path / "big.txt").write_text("预算压力正文" * 1500, encoding="utf-8")
+    agent, fake, log = await _build(
+        tmp_path,
+        [
+            tool_stream([("c1", "read_file", {"path": "big.txt"})]),
+            text_stream("第二步请求不应被发出"),
+        ],
+        compaction=False,
+        context_window_tokens=4096,
+        max_output_tokens=512,
+        safety_margin_tokens=0,
+        conservative_window_tokens=0,
+    )
+    agent.send("请先读取 big.txt 并总结。")
+    result = await agent.run_turn()
+    assert result is not None and result.reason is TurnEndReason.ERROR, result
+    assert result.error is not None
+    assert "CONTEXT_OVERFLOW" in str(result.error.get("code"))
+    assert fake.calls == 1  # 第一步正常发出；第二步估算超预算 → 发送前失败
+    diags = [e.data for e in log.events if e.type is SessionEventType.CONTEXT_DIAGNOSTIC]
+    blocked = [d for d in diags if d.get("reason") == "budget_exceeded_before_send"]
+    assert blocked and int(blocked[-1].get("counts", {}).get("messages", 0)) >= 3
+
+
 async def test_loop_degraded_compaction_on_summarizer_max_tokens(tmp_path: Path) -> None:
     agent, _fake, log = await _build(
         tmp_path,
