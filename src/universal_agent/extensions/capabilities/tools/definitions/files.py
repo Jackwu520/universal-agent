@@ -150,6 +150,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="read_file",
+            priority=0,
+            category="files",
+            always_visible=True,
             description="读取工作区内文件，返回带行号的内容。大文件用 offset/limit 分页。",
             args_model=ReadFileArgs,
             handler=read_file,
@@ -160,6 +163,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="write_file",
+            priority=1,
+            category="files",
+            always_visible=True,
             description="写入（覆盖）工作区内文件，父目录会自动创建。",
             args_model=WriteFileArgs,
             handler=write_file,
@@ -167,6 +173,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="edit_file",
+            priority=2,
+            category="files",
+            always_visible=True,
             description="按原文精确替换文件片段。old_string 必须唯一匹配，除非 replace_all。",
             args_model=EditFileArgs,
             handler=edit_file,
@@ -174,6 +183,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="list_dir",
+            priority=3,
+            category="files",
+            always_visible=True,
             description="列出目录条目（目录以 / 结尾）。",
             args_model=ListDirArgs,
             handler=list_dir,
@@ -182,6 +194,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="glob",
+            priority=6,
+            category="search_files",
+            always_visible=True,
             description="按 glob 模式查找文件，如 **/*.py。",
             args_model=GlobArgs,
             handler=glob_files,
@@ -190,6 +205,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="grep",
+            priority=7,
+            category="search_files",
+            always_visible=True,
             description="在工作区内按正则搜索文本，返回 路径:行号: 内容。",
             args_model=GrepArgs,
             handler=grep,

@@ -189,6 +189,14 @@ class ToolDefinition:
     # 归属的世界（"computer" / "home" / "mock"）。None = 与设备无关的内置工具。
     # 它只做分组与策略作用域，不改变执行方式（见 ARCHITECTURE_PROPOSAL §6）。
     world: str | None = None
+    # —— 工具发现/按需加载的注册元数据（Context 2.0）——
+    # 这些字段只描述"在发给模型的工具列表里怎么排序/是否常驻"，不改变权限与执行：
+    # 执行器仍按注册表校验参数并逐次走 Security 策略。
+    # `priority` 越小越先保留；`always_visible` 的工具在按需发现模式下也常驻声明；
+    # `category` 用于能力目录的粗分组（与发现搜索的 tags 一起使用）。
+    priority: int = 50
+    category: str = "general"
+    always_visible: bool = False
 
     def schema(self) -> ToolSchema:
         # `parameters` 有值（MCP / Connector 自带）就用它，原样透传：那是服务端的契约，

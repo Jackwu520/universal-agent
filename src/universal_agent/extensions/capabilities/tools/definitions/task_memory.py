@@ -172,6 +172,9 @@ async def _task_note(ctx: ToolContext, args: TaskNoteArgs) -> ToolOutcome:
 def build_task_recall_tool() -> ToolDefinition:
     return ToolDefinition(
         name="task_recall",
+        priority=12,
+        category="task_memory",
+        always_visible=True,
         description=(
             "只读回查当前任务的工作记忆（目标、约束、决策、失败记录、证据与产物引用），"
             "支持记录号、自然语言关键词、文件路径与错误码；有界分页。"
@@ -189,6 +192,9 @@ def build_task_recall_tool() -> ToolDefinition:
 def build_task_note_tool() -> ToolDefinition:
     return ToolDefinition(
         name="task_note",
+        priority=13,
+        category="task_memory",
+        always_visible=True,
         description=(
             "登记一条带来源的任务笔记（技术事实、决策理由、失败记录、待确认项）。"
             "只能补充陈述，不能改写用户原文、正式 Goal、验收条件或程序核验结果；"

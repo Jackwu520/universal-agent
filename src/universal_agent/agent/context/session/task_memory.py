@@ -92,7 +92,150 @@ _CONSTRAINT_MARKERS: tuple[str, ...] = (
     "改成",
     "使用",
 )
-_SENTENCE_SPLIT_RE = re.compile(r"[。；;！!\n]+")
+# 需求句：无固定标记词也覆盖（"导出 JSON Lines 格式"），但不把疑问/寒暄当永久约束。
+_REQUIREMENT_CUES: tuple[str, ...] = (
+    *_CONSTRAINT_MARKERS,
+    "改为",
+    "改成",
+    "改用",
+    "换成",
+    "换用",
+    "替换为",
+    "替换成",
+    "取消",
+    "作废",
+    "废弃",
+    "不再",
+    "写到",
+    "写入",
+    "输出",
+    "导出",
+    "保存到",
+    "保存为",
+    "放到",
+    "放在",
+    "格式",
+    "重写",
+    "重新",
+    "忽略",
+    "移除",
+    "删除",
+    "要求",
+    "保留",
+    "采用",
+)
+# 明确变更信号（用于程序侧保守识别需求修订；语义不明时只标冲突/待确认，不删旧要求）。
+_CHANGE_CUE_RE = re.compile(
+    r"(改为|改成|改用|换成|换用|替换为|替换成|被替换|不再|作废|废弃|取消|不要再用|别再用|改回|重写为|由.{0,24}改为)"
+)
+# 只是讨论备选方案/假设/暂缓的表述：既不替代旧约束，也不登记成新的永久要求。
+_DISCUSSION_SENTENCE_RE = re.compile(
+    r"(在考虑|考虑要不要|考虑是否|只是讨论|仅是讨论|先讨论|只是问问|仅供参考|供参考|"
+    r"备选方案|另一个方案|要不要.{0,24}(?:改|换|采用|变成)|"
+    r"是否.{0,16}(?:改|换|采用|变成)|"
+    r"(?:也许|或许|可能).{0,16}(?:改|换|采用|变成)|"
+    r"(?:以后|将来|之后).{0,8}(?:可能|也许|或许|会).{0,8}(?:改|换|采用|变成)|"
+    r"(?:如果|假如|假设|要是).{0,24}(?:改|换|采用|变成).{0,12}"
+    r"(?:会怎样|怎么样|如何|会不会|好不好|行不行|有何影响|什么影响)|"
+    r"(?:改|换|采用|变成).{0,12}(?:会怎样|怎么样|如何|会不会|好不好|行不行|有何影响|什么影响)|"
+    r"待定)"
+)
+# 同句里重述“仍有效”的限制：带这些信号时只把含明确变更信号的分句当作变更对象，
+# 避免重述条款与被替代对象的相似度把无关旧约束顶成替代目标。
+_RESTATEMENT_CUE_RE = re.compile(r"(仍|仍然|依旧|继续|保持|照旧|不变|不受影响|其余|其它|其他)")
+_CLAUSE_SPLIT_RE = re.compile(r"[，,]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[。；;！!？?\n]+")
+_FRAMING_SENTENCE_RE = re.compile(
+    r"^(第[0-9一二三四五六七八九十百零]+轮[^\n]{0,12}启动|最终目标[：:]|以下是[^\n]{0,40}(约束|要求|规则))"
+)
+# 轮次/条目编号前缀："第4轮需求修订："、"turn2.1 "、"R02S1.1 "。只用于判断句子正文，
+# 记录里仍逐字保留完整原文。
+_TURN_LABEL_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百零]+\s*(?:轮|步|阶段)[^：:\n]{0,10}[：:]\s*"
+    r"|[A-Za-z]*\d+[A-Za-z0-9]*(?:\.\d+)+\s+"
+    r"|[A-Za-z]+\d+\s*[：:]\s*)"
+)
+# 叙述/例行进度句开头（"继续推进…"、"核对…确认没有越界写入…"）：整条消息保留原文
+# 不代表每句都是永久约束；没有硬性要求信号的这类句子不占关键约束块。
+_NARRATIVE_START_RE = re.compile(
+    r"^(?:请|先|并|再|继续|独立|详细|逐一|逐项|认真|同时|然后|随后|最后)*\s*"
+    r"(?:例行|核对|检查|确认|复核|核实|记录|登记|整理|推进|继续|执行|等待|汇总|跟进|汇报|查看|补充)"
+)
+# 硬性要求/变更信号：带这些词的句子即使以叙述动词开头也登记（例如"请重写…"、
+# "错误或未完成的产物不能算通过"）。
+_STRONG_REQUIREMENT_CUES: tuple[str, ...] = (
+    "必须",
+    "不得",
+    "禁止",
+    "严禁",
+    "只能",
+    "不能",
+    "一律",
+    "务必",
+    "不许",
+    "不允许",
+    "不可以",
+    "不要",
+    "不再",
+    "改为",
+    "改成",
+    "改用",
+    "换成",
+    "换用",
+    "替换为",
+    "替换成",
+    "取消",
+    "作废",
+    "废弃",
+    "重写",
+    "删除",
+    "移除",
+    "忽略",
+    "要求",
+)
+_COMPOSITE_SPLIT_RE = re.compile(r"[。；;\n]+")
+_QUESTION_SENTENCE_RE = re.compile(
+    r"^(为什么|怎么|如何|是否|能否|能不能|可否|要不要|是不是|有没有)"
+)
+_ASCII_TOKEN_RE = re.compile(r"[a-z][a-z0-9_./-]{1,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_CHANGE_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "改为",
+        "改成",
+        "改用",
+        "换成",
+        "换用",
+        "不再",
+        "作废",
+        "废弃",
+        "取消",
+        "使用",
+        "必须",
+        "不要",
+        "不得",
+        "禁止",
+        "严禁",
+        "只能",
+        "不能",
+        "一律",
+        "务必",
+        "不许",
+        "保持",
+        "输出",
+        "写到",
+        "要求",
+        "采用",
+        "替换",
+        "重写",
+        "重新",
+        "当前",
+        "所有",
+        "一条",
+        "这个",
+        "那个",
+    }
+)
 _MAX_CONSTRAINTS_PER_MESSAGE = 24
 _MAX_RECORD_TEXT = 600
 _EVIDENCE_REF_RE = re.compile(r"^(?:seq:\d+|path:.+|R\d+)$")
@@ -765,6 +908,49 @@ class TaskMemoryService:
         )
         return True
 
+    def _active_user_constraints(self, task: str) -> list[TaskRecord]:
+        return [
+            record
+            for record in self.snapshot.records.values()
+            if record.task_id == task
+            and record.current
+            and record.kind == "constraint"
+            and record.author == "user"
+        ]
+
+    def _write_user_constraint(
+        self,
+        *,
+        task: str,
+        sentence: str,
+        user_seq: int | None,
+        turn: int,
+        supersedes: list[str] | None = None,
+        conflicts_with: list[str] | None = None,
+        source_type: str = "user_message",
+        source_seq: int | None = None,
+        quote: str | None = None,
+    ) -> TaskRecord | None:
+        try:
+            return self._write_record(
+                task_id=task,
+                kind="constraint",
+                text=sentence,
+                author="user",
+                source={
+                    "type": source_type,
+                    "seq": source_seq if source_seq is not None else user_seq,
+                    "turn": turn,
+                    "quote": (quote if quote is not None else sentence)[:200],
+                },
+                supersedes=list(supersedes or []),
+                conflicts_with=list(conflicts_with or []),
+                verified=True,
+                turn=turn,
+            )
+        except TaskMemoryError:
+            return None
+
     def register_user_constraints(
         self,
         user_text: str,
@@ -772,47 +958,232 @@ class TaskMemoryService:
         user_seq: int | None,
         turn: int,
     ) -> list[TaskRecord]:
-        """从用户原文抽取硬约束句子，逐字保留并标注出处（不改写、不引申）。"""
+        """从用户原文抽取需求句并登记版本（逐字保留、不改写、可回查出处）。
+
+        规则（任务书 01）：
+
+        - 一条消息可含多个要求（句号/分号/换行/问号分隔），无固定标记词的需求句也能登记；
+          疑问句与过短寒暄不登记为永久约束——完整消息仍在 Session 日志里可查。
+        - 明确变更且与唯一旧约束有对象关联时完成替代；对历史复合记录只保留未涉及的
+          其余条款并只替代相关部分。
+        - 变更指向多条候选或关联不明时**不删除旧约束**，两条都保留并标分歧，同时写
+          一条程序待确认记录；禁止按关键词批量删除旧要求。
+        - 模型未调用 `task_note` 时也有这项保障；模型提出的语义关联走 `note()` 的
+          原文/版本/作者/任务范围校验，不能冒充用户指令。
+        """
         task = self.current_task_id
         if task is None:
             return []
         created: list[TaskRecord] = []
-        existing = {
-            record.text
-            for record in self.snapshot.records.values()
-            if record.task_id == task and record.current and record.author == "user"
-        }
+        existing = {record.text: record for record in self._active_user_constraints(task)}
         count = 0
         for raw_sentence in _SENTENCE_SPLIT_RE.split(user_text or ""):
-            sentence = raw_sentence.strip(" \t\r-•")
+            sentence = raw_sentence.strip(" \t\r-•*")
             if len(sentence) < 4 or len(sentence) > 300:
                 continue
-            if not any(marker in sentence for marker in _CONSTRAINT_MARKERS):
+            if _QUESTION_SENTENCE_RE.search(sentence):
+                continue
+            # 框架句不是约束本身：以冒号结尾的清单引导句、轮次启动语、"最终目标"标题句。
+            # 完整原文仍在 Session 日志可查，目标原文由任务状态单独展示，不占约束块。
+            if sentence.endswith(("：", ":")):
+                continue
+            if _FRAMING_SENTENCE_RE.match(sentence):
+                continue
+            body = _TURN_LABEL_RE.sub("", sentence, count=1).strip()
+            if not body:
+                continue
+            if not any(cue in body for cue in _REQUIREMENT_CUES):
+                continue
+            # 一条消息里的例行进度叙述（"第N轮：继续推进…"、"turn2.1 核对…确认没有
+            # 越界写入…"）不是永久约束：原文仍在 Session 日志可查。仅在没有硬性要求
+            # 信号时跳过，避免误删真正的多句/无固定标记词需求。
+            if not any(cue in body for cue in _STRONG_REQUIREMENT_CUES) and (
+                _NARRATIVE_START_RE.match(body)
+                or any(word in body for word in ("然后", "接着", "随后"))
+            ):
                 continue
             if sentence in existing:
+                continue
+            if _DISCUSSION_SENTENCE_RE.search(sentence):
+                # 讨论/假设/暂缓不替代旧约束；只转存同句中仍明确要执行的限制子句
+                # （不含讨论或变更信号），其余内容仍在完整 Session 日志可查。
+                for raw_clause in _CLAUSE_SPLIT_RE.split(sentence):
+                    clause = raw_clause.strip(" \t\r-•*")
+                    if len(clause) < 4 or len(clause) > 300:
+                        continue
+                    if _DISCUSSION_SENTENCE_RE.search(clause) or _CHANGE_CUE_RE.search(clause):
+                        continue
+                    if not any(cue in clause for cue in _STRONG_REQUIREMENT_CUES):
+                        continue
+                    if clause in existing:
+                        continue
+                    kept = self._write_user_constraint(
+                        task=task, sentence=clause, user_seq=user_seq, turn=turn
+                    )
+                    if kept is not None:
+                        existing[kept.text] = kept
+                        created.append(kept)
                 continue
             if count >= _MAX_CONSTRAINTS_PER_MESSAGE:
                 break
             count += 1
-            try:
-                record = self._write_record(
-                    task_id=task,
-                    kind="constraint",
-                    text=sentence,
-                    author="user",
-                    source={
-                        "type": "user_message",
-                        "seq": user_seq,
-                        "turn": turn,
-                        "quote": sentence[:200],
-                    },
-                    verified=True,
-                    turn=turn,
-                )
-            except TaskMemoryError:
+            active = list(existing.values())
+            change = _CHANGE_CUE_RE.search(sentence)
+            supersedes: list[str] = []
+            conflicts: list[str] = []
+            basis = sentence
+            if change and _RESTATEMENT_CUE_RE.search(sentence):
+                change_clauses = [
+                    piece.strip()
+                    for piece in _CLAUSE_SPLIT_RE.split(sentence)
+                    if piece.strip() and _CHANGE_CUE_RE.search(piece)
+                ]
+                if change_clauses:
+                    basis = "，".join(change_clauses)
+            if change:
+                scored = _score_related_constraints(basis, active)
+                if scored:
+                    top_score = scored[0][0]
+                    tops = [record for score, record in scored if score == top_score]
+                    second = scored[1][0] if len(scored) > 1 else 0
+                    if len(tops) == 1 and top_score >= 2 and top_score > second:
+                        primary = tops[0]
+                        if _is_composite_text(primary.text):
+                            retained = _unrelated_composite_clauses(primary.text, basis)
+                            for clause in retained:
+                                kept = self._write_user_constraint(
+                                    task=task,
+                                    sentence=clause,
+                                    user_seq=primary.source.seq,
+                                    turn=turn,
+                                    source_type="user_message_split",
+                                    source_seq=primary.source.seq,
+                                    quote=clause,
+                                )
+                                if kept is not None:
+                                    created.append(kept)
+                                    existing[kept.text] = kept
+                        supersedes = [primary.id]
+                    else:
+                        conflicts = [record.id for _, record in scored[:4]]
+                        pending = self._safe_write(
+                            task_id=task,
+                            kind="open_question",
+                            text=(
+                                "用户新要求可能变更了既有约束，但关联对象不唯一，需确认后保留/修订："
+                                f"{sentence[:100]}（候选：{', '.join(conflicts)}）"
+                            ),
+                            author="program",
+                            source={
+                                "type": "revision_pending",
+                                "seq": user_seq,
+                                "turn": turn,
+                            },
+                            depends_on=conflicts,
+                            turn=turn,
+                        )
+                        if pending is not None:
+                            created.append(pending)
+            record = self._write_user_constraint(
+                task=task,
+                sentence=sentence,
+                user_seq=user_seq,
+                turn=turn,
+                supersedes=supersedes,
+                conflicts_with=conflicts,
+            )
+            if record is None:
                 continue
-            existing.add(record.text)
+            for old_id in supersedes:
+                stale_text = next(
+                    (key for key, value in existing.items() if value.id == old_id), None
+                )
+                if stale_text is not None:
+                    existing.pop(stale_text, None)
+            existing[record.text] = record
             created.append(record)
+        return created
+
+    def register_turn_outcome(
+        self,
+        *,
+        turn: int,
+        reason: str,
+        steps: int,
+        error_code: str | None = None,
+        error_message: str | None = None,
+        done_todos: Sequence[str] = (),
+        pending_todos: Sequence[str] = (),
+        pending_side_effects: Sequence[str] = (),
+        source_seq: int | None = None,
+    ) -> list[TaskRecord]:
+        """记录一次非正常结束（blocked/预算耗尽/异常/取消），供下次合法续跑可见。
+
+        幂等：同一 turn 已登记过 turn_outcome 则不再重复写；取消只作记录，不触发
+        自动续跑或重试未决副作用。
+        """
+        task = self.current_task_id
+        if task is None:
+            return []
+        if reason in ("completed", "cancelled_by_user_soft"):
+            return []
+        snap = self.snapshot
+        for existing in snap.records.values():
+            if (
+                existing.task_id == task
+                and existing.source.type == "turn_outcome"
+                and existing.source.turn == turn
+            ):
+                return []
+        detail = f"{error_code}: {error_message}" if error_code or error_message else reason
+        parts = [f"上次运行未正常结束（{reason}，第 {max(0, int(steps))} 步）：{detail}"]
+        if done_todos:
+            parts.append("已完成待办：" + "；".join(item[:60] for item in list(done_todos)[-6:]))
+        if pending_todos:
+            parts.append("待完成：" + "；".join(item[:60] for item in list(pending_todos)[:8]))
+        if pending_side_effects:
+            parts.append(
+                "未决副作用（中断前无结果，重试前须先核实是否已生效）："
+                + "、".join(sorted(set(pending_side_effects))[:8])
+            )
+        if reason == "aborted":
+            parts.append("本次为取消/中止，不会自动续跑。")
+        created: list[TaskRecord] = []
+        outcome_record = self._safe_write(
+            task_id=task,
+            kind="progress",
+            text="；".join(parts)[: self._max_text],
+            author="program",
+            source={
+                "type": "turn_outcome",
+                "seq": source_seq,
+                "turn": turn,
+            },
+            evidence=[f"seq:{source_seq}"] if source_seq is not None else [],
+            turn=turn,
+        )
+        if outcome_record is not None:
+            created.append(outcome_record)
+        if pending_side_effects:
+            pending = self._safe_write(
+                task_id=task,
+                kind="open_question",
+                text=(
+                    "可能有未决副作用："
+                    + "、".join(sorted(set(pending_side_effects))[:8])
+                    + "（上次运行中断前未见对应结果；勿盲目重试，先读文件/状态核实）"
+                ),
+                author="program",
+                source={
+                    "type": "unresolved_side_effect",
+                    "seq": source_seq,
+                    "turn": turn,
+                },
+                depends_on=[outcome_record.id] if outcome_record is not None else [],
+                turn=turn,
+            )
+            if pending is not None:
+                created.append(pending)
         return created
 
     def sync_goal(self, goal: Any | None, *, turn: int | None = None) -> list[TaskRecord]:
@@ -1090,6 +1461,31 @@ class TaskMemoryService:
             raise TaskMemoryError("supersede 需要 supersedes 列表")
         if action == "conflict" and not conflicts_with:
             raise TaskMemoryError("conflict 需要 conflicts_with 列表")
+        if action == "supersede" and supersedes:
+            snap = self.snapshot
+            targets = [snap.records.get(ref) for ref in supersedes]
+            if all(
+                target is not None and target.author == "user" and target.kind == "constraint"
+                for target in targets
+            ):
+                # 模型可以**提出**用户需求之间的语义替代关联，但必须由程序按用户
+                # 原文事件校验（原文逐字、对象关联、版本更新、作者、任务范围）；
+                # 校验通过后写入的仍是 user 权威来源记录，不是模型笔记。
+                return self._apply_model_revision_proposal(
+                    task=task,
+                    text=text,
+                    targets=[target for target in targets if target is not None],
+                    evidence=list(evidence or []),
+                    turn=turn,
+                )
+            if any(
+                target is not None and target.author in AUTHORITATIVE_AUTHORS for target in targets
+            ):
+                raise TaskMemoryError(
+                    "模型笔记不能替代权威记录（用户原文/程序核验）。"
+                    "如需修订用户要求，请引用包含新要求的用户消息 seq 作为证据并提出关联；"
+                    "不能撤销用户约束或程序核验记录。"
+                )
         return self._write_record(
             task_id=task,
             kind=kind,
@@ -1110,6 +1506,103 @@ class TaskMemoryService:
             step=step,
             operation=action,
         )
+
+    # —— 模型提出、程序校验的用户需求修订 ——
+
+    def _apply_model_revision_proposal(
+        self,
+        *,
+        task: str,
+        text: str,
+        targets: list[TaskRecord],
+        evidence: list[str],
+        turn: int | None,
+    ) -> TaskRecord:
+        proposal = (text or "").strip()
+        if not proposal:
+            raise TaskMemoryError("修订提议必须写出要替代的用户要求原文")
+        if len(proposal) < 4 or len(proposal) > 300:
+            raise TaskMemoryError("修订提议正文长度不合法（应为用户原文中的一个要求句）")
+        if any(not target.current for target in targets):
+            raise TaskMemoryError("被替代的用户约束已不是当前版本，无法再次替代")
+        if any(target.task_id != task for target in targets):
+            raise TaskMemoryError("不能替代其他任务的用户约束")
+        newer_seq: int | None = None
+        newer_text = ""
+        evidence_texts: list[str] = []
+        for ref in evidence:
+            raw = str(ref).strip()
+            if not raw.startswith("seq:"):
+                continue
+            try:
+                seq = int(raw[4:])
+            except ValueError:
+                continue
+            event = next((item for item in self._log.events if item.seq == seq), None)
+            if event is None or event.type is not SessionEventType.USER_MESSAGE:
+                continue
+            try:
+                message_text = event.message().text or ""
+            except Exception:
+                continue
+            if proposal not in message_text and _normalized(proposal) not in _normalized(
+                message_text
+            ):
+                continue
+            evidence_texts.append(message_text)
+            if newer_seq is None or seq > newer_seq:
+                newer_seq = seq
+                newer_text = message_text
+        if newer_seq is None:
+            raise TaskMemoryError(
+                "模型不能直接替代用户权威记录：需要 evidence 引用一条包含该要求原文、"
+                "且晚于被替代记录的 user_message 事件（seq:<编号>）；"
+                "或把分歧写成带来源的陈述保留原记录。"
+            )
+        new_text = proposal + "\n" + newer_text
+        for target in targets:
+            old_seq = target.source.seq
+            if old_seq is not None and newer_seq <= old_seq:
+                raise TaskMemoryError(
+                    f"证据事件 seq:{newer_seq} 不晚于被替代记录 {target.id} 的出处 seq:{old_seq}"
+                )
+            related = any(
+                _related_score(proposal, target.text) > 0 or _related_score(text, target.text) > 0
+                for text in evidence_texts
+            )
+            if not related:
+                raise TaskMemoryError(
+                    f"修订要求与被替代记录 {target.id} 的对象无明确关联，不能按替代删除"
+                )
+        created_targets = [target.id for target in targets]
+        if all(_is_composite_text(target.text) for target in targets):
+            for target in targets:
+                for clause in _unrelated_composite_clauses(target.text, new_text):
+                    self._write_user_constraint(
+                        task=task,
+                        sentence=clause,
+                        user_seq=target.source.seq,
+                        turn=turn or 0,
+                        source_type="user_message_split",
+                        source_seq=target.source.seq,
+                        quote=clause,
+                    )
+        record = self._write_record(
+            task_id=task,
+            kind="constraint",
+            text=proposal,
+            author="user",
+            source={
+                "type": "user_message",
+                "seq": newer_seq,
+                "turn": turn,
+                "quote": proposal[:200],
+            },
+            supersedes=created_targets,
+            verified=True,
+            turn=turn,
+        )
+        return record
 
     # —— 生命周期 ——
 
@@ -1267,6 +1760,71 @@ def _is_new_task_signal(user_text: str) -> bool:
         return False
     head = text[:60]
     return bool(_NEW_TASK_RE.search(head)) or head.startswith(("新任务", "换个任务", "另一个任务"))
+
+
+def _normalized(text: str) -> str:
+    return "".join((text or "").split())
+
+
+def _object_tokens(text: str) -> set[str]:
+    """需求对象词：ASCII 标识符/路径片段 + 去掉变更虚词后的中文二元组。
+
+    只用于判断两条要求是否指向同一对象（辅助程序校验/歧义判定），不用于按关键词
+    删除旧要求——删除只在“明确变更 + 唯一关联对象”或模型提议通过程序校验时发生。
+    """
+    tokens: set[str] = set()
+    lowered = (text or "").lower()
+    for match in _ASCII_TOKEN_RE.finditer(lowered):
+        tokens.add(match.group(0))
+    for run in _CJK_RUN_RE.findall(text or ""):
+        if len(run) < 2:
+            continue
+        for index in range(len(run) - 1):
+            bigram = run[index : index + 2]
+            if bigram not in _CHANGE_STOP_BIGRAMS:
+                tokens.add(bigram)
+    return tokens
+
+
+def _related_score(left: str, right: str) -> int:
+    """对象关联强度：ASCII 标识符/路径片段权重 2，中文二元组权重 1。
+
+    单个泛中文二元组（如"数据"）不足以让程序自动替代旧约束；至少要有具体标识符
+    或两个以上共享二元组，才视为"明确指向同一对象"。
+    """
+    if _normalized(left) == _normalized(right):
+        return 0
+    shared = _object_tokens(left) & _object_tokens(right)
+    return sum(2 if token.isascii() else 1 for token in shared)
+
+
+def _score_related_constraints(
+    sentence: str, constraints: Sequence[TaskRecord]
+) -> list[tuple[int, TaskRecord]]:
+    scored = [
+        (score, record)
+        for record in constraints
+        if (score := _related_score(sentence, record.text)) > 0
+    ]
+    scored.sort(key=lambda item: (-item[0], item[1].id))
+    return scored
+
+
+def _is_composite_text(text: str) -> bool:
+    return len([piece for piece in _COMPOSITE_SPLIT_RE.split(text or "") if piece.strip()]) > 1
+
+
+def _unrelated_composite_clauses(old_text: str, new_sentence: str) -> list[str]:
+    """历史复合记录中与本次变更无关的条款（保留，不随相关部分一起被替代）。"""
+    clauses: list[str] = []
+    for raw in _COMPOSITE_SPLIT_RE.split(old_text or ""):
+        clause = raw.strip(" \t\r-•*")
+        if len(clause) < 4 or len(clause) > 300:
+            continue
+        if _related_score(clause, new_sentence) >= 2:
+            continue
+        clauses.append(clause)
+    return clauses
 
 
 def _render_condition(condition: Any) -> str:
