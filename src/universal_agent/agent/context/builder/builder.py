@@ -189,9 +189,18 @@ class BuiltContext:
 
 
 class ContextBuilder:
-    def __init__(self, *, max_chars: int = 160_000, min_units: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        max_chars: int = 160_000,
+        min_units: int = 2,
+        recall_hint: bool = False,
+    ) -> None:
         self._max_chars = max_chars
         self._min_units = min_units
+        # 仅当任务回查工具真的可用时才在截断标记里点名 task_recall，
+        # 避免给模型推荐一个当前装配里根本不存在的工具。
+        self._recall_hint = recall_hint
 
     @property
     def max_chars(self) -> int:
@@ -263,7 +272,9 @@ class ContextBuilder:
         truncated_chars = 0
         truncated_seqs: list[int] = []
         if total > budget:
-            units, total, truncated_chars, truncated_seqs = _truncate_units(units, total, budget)
+            units, total, truncated_chars, truncated_seqs = _truncate_units(
+                units, total, budget, recall_hint=self._recall_hint
+            )
 
         messages: list[Message] = []
         if system is not None:
@@ -293,21 +304,27 @@ class ContextBuilder:
         )
 
 
-def _truncation_marker(seq: int, removed: int) -> str:
-    return f"…（中间已截断 {removed} 字；完整原文可用 task_recall 查 seq:{seq} 或重新读取原文件）…"
+def _truncation_marker(seq: int, removed: int, *, recall_hint: bool = False) -> str:
+    if recall_hint:
+        return (
+            f"…（中间已截断 {removed} 字；完整原文可用 task_recall 查 seq:{seq} 或重新读取原文件）…"
+        )
+    return f"…（中间已截断 {removed} 字；原消息 seq:{seq}，可在会话日志回查或重新读取原文件）…"
 
 
-def _truncate_message(message: Message, seq: int, target_chars: int) -> Message:
+def _truncate_message(
+    message: Message, seq: int, target_chars: int, *, recall_hint: bool = False
+) -> Message:
     """把消息文本压到 `target_chars` 以内（保留头尾与回查标记），图片块原样保留。"""
     text = message.text
     if len(text) <= target_chars:
         return message
     # 标记长度随 removed 位数变化，迭代一次让最终长度落在目标内。
     removed = len(text) - target_chars
-    marker = _truncation_marker(seq, removed)
+    marker = _truncation_marker(seq, removed, recall_hint=recall_hint)
     keep = max(1, target_chars - len(marker))
     removed = len(text) - keep
-    marker = _truncation_marker(seq, removed)
+    marker = _truncation_marker(seq, removed, recall_hint=recall_hint)
     keep = max(1, target_chars - len(marker))
     head = int(keep * _TRUNCATION_HEAD_RATIO)
     tail = keep - head
@@ -367,7 +384,11 @@ def _truncate_tool_call_args(message: Message, excess: int) -> Message:
 
 
 def _truncate_units(
-    units: list[list[tuple[int, Message]]], total: int, budget: int
+    units: list[list[tuple[int, Message]]],
+    total: int,
+    budget: int,
+    *,
+    recall_hint: bool = False,
 ) -> tuple[list[list[tuple[int, Message]]], int, int, list[int]]:
     """把剩余消息组压进预算：从最旧组、组内最旧消息开始截断，绝不丢弃 user 消息。"""
     truncated_chars = 0
@@ -387,7 +408,7 @@ def _truncate_units(
                 target = max(_TRUNCATION_MIN_CHARS, len(text) - excess)
                 if target >= len(text):
                     continue
-                new_message = _truncate_message(message, seq, target)
+                new_message = _truncate_message(message, seq, target, recall_hint=recall_hint)
                 old_cost = estimate_chars([message])
                 new_cost = estimate_chars([new_message])
                 if new_cost >= old_cost:

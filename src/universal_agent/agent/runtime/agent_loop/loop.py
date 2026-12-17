@@ -350,7 +350,10 @@ class Agent:
         # 显式注入的 context 不许被 `rebind` 覆盖：它是调用方刻意给的装配，
         # 而 rebind 换的是"每轮参数"，两者不是一回事。
         self._context_injected = context is not None
-        self._context = context or ContextBuilder(max_chars=self._config.max_chars)
+        self._context = context or ContextBuilder(
+            max_chars=self._config.max_chars,
+            recall_hint=bool(self._config.context_2_0 and self._config.context_recall),
+        )
         self._bus = bus or TypedEventBus()
         self._selection = selection
         self._sources = tuple(sources)
@@ -548,7 +551,10 @@ class Agent:
             self._task_state_note = None
             self._task_dynamic_note = None
             if not self._context_injected:
-                self._context = ContextBuilder(max_chars=config.max_chars)
+                self._context = ContextBuilder(
+                    max_chars=config.max_chars,
+                    recall_hint=bool(config.context_2_0 and config.context_recall),
+                )
             # 与 `_compactor` 同一个模式：换配置就换掉所有**由配置派生**的对象。
             # 不换的后果很具体：窗口从 0 改成 4000 之后，meter 仍按"没有窗口"算压力，
             # 发前检查于是永远不触发——配置写着 4000，行为却是关的。
