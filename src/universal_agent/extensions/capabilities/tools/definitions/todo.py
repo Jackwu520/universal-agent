@@ -75,6 +75,9 @@ def build_todo_tool() -> ToolDefinition:
 
     return ToolDefinition(
         name="todo_write",
+        priority=11,
+        category="plan",
+        always_visible=True,
         description=(
             "维护本次任务的计划清单（会话内状态，不写文件）。"
             "任务需要 3 步以上、或用户给了多条要求时，先列计划；每完成一步就重发整张表更新状态。"

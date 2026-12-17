@@ -128,6 +128,9 @@ def build_task_tool() -> ToolDefinition:
 
     return ToolDefinition(
         name="task",
+        priority=14,
+        category="delegation",
+        always_visible=True,
         description=(
             "把一个可以独立完成、且会产生大量中间输出的子任务交给子代理，只拿回结论。"
             "适合：跨多个文件的调查/梳理、独立的实现任务。不适合：需要和用户来回确认的事、"

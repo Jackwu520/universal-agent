@@ -44,7 +44,7 @@ from universal_agent.agent.intelligence.contracts.types import (
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
+from universal_agent.agent.kernel.exceptions.errors import LlmError
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.ids import new_session_id
@@ -343,8 +343,8 @@ def _user(text: str) -> UserMessage:
     return UserMessage(content=[TextBlock(text=text)])
 
 
-def test_summarize_rejects_empty_summary() -> None:
-    """空摘要等于"没压但遮了"，必须当作失败。"""
+def test_summarize_degrades_empty_summary() -> None:
+    """空输出不能当作成功摘要：转成有界确定性降级摘要并标注原因（任务书 03）。"""
     import asyncio
 
     compactor = Compactor(threshold_chars=10, keep_chars=10)
@@ -355,9 +355,11 @@ def test_summarize_rejects_empty_summary() -> None:
         llm.register(fake, name="fake", make_default=SELECTION)
         plan = compactor.plan([(0, _user("a" * 100)), (1, _user("b" * 100)), (2, _user("c"))])
         assert plan is not None
-        with pytest.raises(Exception) as info:
-            await compactor.summarize(plan, llm=llm, spec=llm.prepare(SELECTION))
-        assert ErrorCode.COMPACT_FAILED in str(getattr(info.value, "code", ""))
+        result = await compactor.summarize(plan, llm=llm, spec=llm.prepare(SELECTION))
+        assert result.degraded is True
+        assert result.degraded_reason == "empty"
+        assert result.summary.strip()
+        assert "摘要生成降级" in result.summary
 
     asyncio.run(run())
 
@@ -562,7 +564,7 @@ async def test_second_compaction_carries_previous_summary(tmp_path: Path) -> Non
     assert len(compaction_events(log)) == 2
 
     prompt = fake.requests[-1].messages[0].text
-    assert "【既有摘要（必须完整继承）】" in prompt
+    assert "【既有摘要（可更新：保留仍有效项，修正被否定项，注明替代关系）】" in prompt
     assert "【新的对话记录】" in prompt
     # 哨兵出现在"既有摘要"段里，而不是混在文字记录中——顺序断言比 `in` 更严格。
     assert prompt.index(kept) < prompt.index("【新的对话记录】")

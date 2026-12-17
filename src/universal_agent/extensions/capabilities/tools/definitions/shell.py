@@ -389,6 +389,9 @@ def build_shell_tools(
     return [
         ToolDefinition(
             name="shell",
+            priority=8,
+            category="shell",
+            always_visible=True,
             description=(
                 "执行非交互式 shell 命令并返回 stdout/stderr/退出码。"
                 "没有 TTY：不要用 vim/top/需要交互输入的命令。\n"
@@ -408,6 +411,9 @@ def build_shell_tools(
         ),
         ToolDefinition(
             name="shell_output",
+            priority=9,
+            category="shell",
+            always_visible=True,
             description=(
                 "读取后台命令的输出。传上一次返回的 next_stdout_offset / next_stderr_offset "
                 "就能从上次读到的地方继续（进程不受影响）。"
@@ -425,6 +431,9 @@ def build_shell_tools(
         ),
         ToolDefinition(
             name="shell_kill",
+            priority=10,
+            category="shell",
+            always_visible=True,
             description=(
                 "终止一条后台命令的整个进程树（含它的子进程），并返回最后的输出片段。"
                 "确认这条命令不需要了再用。"

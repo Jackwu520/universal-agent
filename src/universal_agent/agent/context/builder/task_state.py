@@ -4,11 +4,16 @@
 
 - **核心任务状态（core）**：精简目标、当前子任务、适用关键硬约束与真实进度。
   每次任务请求都保留；没有正式 Goal 时引用原始任务消息，不改写用户要求。
-- **当前步骤动态信息（dynamic）**：当前步骤需要的有效决策、失败记录、待确认项
-  与证据指针；按与当前焦点的相关性挑选并在预算内截断，信息不变时由调用方缓存。
+- **当前步骤动态信息（dynamic）**：当前步骤需要的有效决策、失败记录、待确认项、
+  中断续跑记录与证据指针；按与当前焦点的相关性挑选并在预算内截断，信息不变时
+  由调用方缓存。
 
 每条都带稳定记录号与来源（`[R12]`），主模型可以自行决定是否用回查工具展开；
 这里只提供事实、出处与不确定性，不写行动禁令，也不把未核验自述标成完成证据。
+
+预算策略：按优先级装箱（用户最新约束 > 目标 > 程序约束/子任务 > 进度），装不下
+整行时做带出处的有界缩略并保留"回查"入口；连最低必要内容（任务头）都装不下时
+抛出 `TaskStateBudgetError` 明确报错，不静默丢弃。
 """
 
 from __future__ import annotations
@@ -30,6 +35,10 @@ _DYNAMIC_MAX_ITEMS = 8
 _CORE_MAX_ITEMS = 24
 
 
+class TaskStateBudgetError(ValueError):
+    """核心任务状态连最低必要内容（任务头）都装不下时的明确错误。"""
+
+
 @dataclass
 class RenderedTaskState:
     core: str | None = None
@@ -46,6 +55,10 @@ def _clip(text: str, limit: int = _LINE_MAX) -> str:
     return single[: limit - 1] + "…"
 
 
+def _normalized(text: str) -> str:
+    return "".join((text or "").split())
+
+
 def _origin_label(record: TaskRecord) -> str:
     source = record.source
     bits: list[str] = []
@@ -60,31 +73,81 @@ def _origin_label(record: TaskRecord) -> str:
     return "，".join(bits) or "程序登记"
 
 
-def _conflict_suffix(record: TaskRecord, active_ids: set[str]) -> str:
-    conflicting = [ref for ref in record.conflicts_with if ref in active_ids]
-    if not conflicting:
+def _conflict_map(records: Sequence[TaskRecord], active_ids: set[str]) -> dict[str, set[str]]:
+    """把分歧记录成双向关系：新旧两条都带标识，旧内容不会显示成无争议现行指令。"""
+    pairs: dict[str, set[str]] = {}
+    for record in records:
+        for ref in record.conflicts_with:
+            if ref in active_ids and ref != record.id:
+                pairs.setdefault(record.id, set()).add(ref)
+                pairs.setdefault(ref, set()).add(record.id)
+    return pairs
+
+
+def _conflict_suffix(record: TaskRecord, conflicts: dict[str, set[str]]) -> str:
+    refs = sorted(conflicts.get(record.id, ()))
+    if not refs:
         return ""
-    return f" ⚠与 {', '.join(conflicting)} 存在分歧（两条均保留，待用户/主模型裁决）"
+    return f" ⚠与 {', '.join(refs)} 存在分歧（两条均保留，待用户/主模型裁决）"
 
 
-def _pack_lines(lines: Sequence[tuple[int, str]], max_chars: int) -> tuple[list[str], int]:
-    """按优先级（小在前）向预算内装行；返回装下的行与未装条数。"""
-    chosen: list[str] = []
+def _pack_lines(lines: Sequence[tuple[int, str]], max_chars: int) -> tuple[list[str], int, int]:
+    """按优先级（小在前）向预算内装行；返回 (装下的行, 未装条数, 缩略装下条数)。
+
+    装不下整行时，对带记录号/出处的行做一次有界缩略（保留头部并带"回查"入口），
+    而不是静默丢弃；连缩略也放不进（剩余空间过小）才计入未展开。
+    """
     used = 0
     omitted = 0
+    shrunk = 0
     ordered = sorted(enumerate(lines), key=lambda item: (item[1][0], item[0]))
-    accepted: set[int] = set()
-    for index, (_priority, line) in ordered:
+    accepted: dict[int, str] = {}
+    rejected: list[tuple[int, int, str]] = []
+    for index, (priority, line) in ordered:
         cost = len(line) + 1
         if used + cost > max_chars:
+            rejected.append((priority, index, line))
+            continue
+        accepted[index] = line
+        used += cost
+    for _priority, index, line in rejected:
+        remaining = max_chars - used - 1
+        if remaining < 32 or "[" not in line or "]" not in line:
             omitted += 1
             continue
-        chosen.append(line)
-        accepted.add(index)
-        used += cost
+        pointer = "…（缩略，回查见记录号/seq）"
+        room = remaining - len(pointer)
+        if room < 16:
+            omitted += 1
+            continue
+        short = line[:room] + pointer
+        accepted[index] = short
+        used += len(short) + 1
+        shrunk += 1
     # 保持原始分组顺序输出，而不是按优先级乱序。
-    ordered_chosen = [line for index, (_p, line) in enumerate(lines) if index in accepted]
-    return ordered_chosen, omitted
+    ordered_chosen = [accepted[index] for index in sorted(accepted)]
+    return ordered_chosen, omitted, shrunk
+
+
+def _normalize_spaces(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _duplicates_request(
+    user_request: str, objective_raw: str | None, records: Sequence[TaskRecord]
+) -> bool:
+    """当前请求与目标原文/同文用户约束重复时不再重复展示同一事实。"""
+    request_norm = _normalized(user_request)
+    if not request_norm:
+        return True
+    if objective_raw and _normalized(objective_raw) == request_norm:
+        return True
+    for record in records:
+        if record.author != "user" or record.kind != "constraint":
+            continue
+        if _normalized(record.text) == request_norm:
+            return True
+    return False
 
 
 def render_task_state(
@@ -112,6 +175,7 @@ def render_task_state(
     if not records and goal is None and not user_request:
         return result
     active_ids = {record.id for record in records}
+    conflict_map = _conflict_map(records, active_ids)
     origin_label = "正式 Goal" if (origin or snapshot.current_origin) == "goal" else "轻量任务"
 
     # —— 核心块 ——
@@ -127,25 +191,44 @@ def render_task_state(
             extra.append(f"阶段 {phase}")
         if extra:
             header += " · " + " · ".join(extra)
+    if max_core_chars < len(header) + 1:
+        raise TaskStateBudgetError(
+            f"任务状态核心块预算 {max_core_chars} 字装不下最低必要内容（任务头 {len(header)} 字）"
+        )
     core_lines.append((0, header))
 
     # 目标原文：优先 Goal.objective，其次程序登记的 goal 记录，再退回原始任务消息。
+    # 原文过长时缩略并保留出处/回查入口（seq / R 记录号），避免目标原文占满整个核心块。
+    objective_raw: str | None = None
     objective_text: str | None = None
     if goal is not None:
         objective = str(getattr(goal, "objective", "") or "").strip()
         if objective:
-            objective_text = f"目标：{_clip(objective, 300)}"
+            objective_raw = objective
+            clipped = _clip(objective, 200)
+            locator = (
+                "（缩略；回查 get_goal/task_recall）"
+                if clipped != _normalize_spaces(objective)
+                else ""
+            )
+            objective_text = f"目标：{clipped}{locator}"
     if objective_text is None:
         goal_records = [record for record in records if record.kind == "goal"]
         if goal_records:
-            objective_text = f"目标：{_clip(goal_records[-1].text, 300)} [{goal_records[-1].id}]"
+            objective_raw = goal_records[-1].text
+            clipped = _clip(goal_records[-1].text, 200)
+            locator = "（缩略；用 task_recall 回查）" if len(objective_raw) > 200 else ""
+            objective_text = f"目标：{clipped} [{goal_records[-1].id}]{locator}"
         elif user_request:
+            objective_raw = user_request
             locator = f" [seq={user_request_seq}]" if user_request_seq is not None else ""
-            objective_text = f"目标（原始任务消息{locator}）：{_clip(user_request, 300)}"
+            clipped = _clip(user_request, 200)
+            short_locator = "（缩略；用 task_recall 回查）" if len(user_request) > 200 else ""
+            objective_text = f"目标（原始任务消息{locator}）：{clipped}{short_locator}"
     if objective_text:
         core_lines.append((1, objective_text))
 
-    # 当前子任务：进行中的 Todo；没有则提示看本轮请求。
+    # 当前子任务：进行中的 Todo；没有则提示看本轮请求（与目标重复时不重复声明）。
     current_subtask = next(
         (
             todo
@@ -156,12 +239,13 @@ def render_task_state(
     )
     if current_subtask is not None:
         core_lines.append(
-            (2, f"当前子任务：{_clip(str(getattr(current_subtask, 'content', '')), 160)}")
+            (4, f"当前子任务：{_clip(str(getattr(current_subtask, 'content', '')), 160)}")
         )
-    elif user_request:
-        core_lines.append((3, f"当前请求：{_clip(user_request, 200)}"))
+    elif user_request and not _duplicates_request(user_request, objective_raw, records):
+        core_lines.append((5, f"当前请求：{_clip(user_request, 200)}"))
 
-    # 硬约束：用户原文约束 + 验收条件（权威来源）排在最前。
+    # 硬约束：用户原文约束 + 验收条件（权威来源）。用户约束优先级高于子任务/进度，
+    # 保证最新修订与未替代的关键限制在紧预算下不会被目标原文和旧编号挤掉。
     def _record_order(record: TaskRecord) -> tuple[int, int, str]:
         digits = record.id[1:] if record.id[1:].isdigit() else "999999"
         return (0 if record.author == "user" else 1, int(digits), record.id)
@@ -170,13 +254,15 @@ def render_task_state(
         {record.id: record for record in records if record.kind == "constraint"}.values(),
         key=_record_order,
     )
+    current_user_constraints = [record for record in constraints if record.author == "user"]
     if constraints:
-        core_lines.append((4, "关键约束（权威原文，不得被模型笔记改写）："))
+        core_lines.append((2, "关键约束（权威原文，不得被模型笔记改写）："))
         for record in constraints[:_CORE_MAX_ITEMS]:
-            suffix = _conflict_suffix(record, active_ids)
+            suffix = _conflict_suffix(record, conflict_map)
+            priority = 3 if record.author == "user" else 4
             core_lines.append(
                 (
-                    5,
+                    priority,
                     f"- [{record.id}] {_clip(record.text)}（{_origin_label(record)}{suffix}）",
                 )
             )
@@ -198,17 +284,19 @@ def render_task_state(
             (7, f"- [{record.id}] {_clip(record.text, 180)}（程序登记，{_origin_label(record)}）")
         )
 
-    packed_core, omitted_core = _pack_lines(core_lines, max_core_chars)
+    packed_core, omitted_core, shrunk_core = _pack_lines(core_lines, max_core_chars)
     if omitted_core:
         packed_core.append(f"（另有 {omitted_core} 条任务信息未展开，可用任务回查工具查询）")
     result.core = "\n".join(packed_core) if packed_core else None
     result.counts["core_lines"] = len(packed_core)
     result.counts["core_omitted"] = omitted_core
+    result.counts["core_shrunk"] = shrunk_core
     result.counts["constraints"] = len(constraints)
+    result.counts["user_constraints"] = len(current_user_constraints)
     result.counts["records_active"] = len(records)
 
     # —— 当前步骤动态块 ——
-    dynamic_kinds = {"decision", "failure", "open_question", "artifact", "fact"}
+    dynamic_kinds = {"decision", "failure", "open_question", "artifact", "fact", "progress"}
     dynamic_records = [
         record
         for record in records
@@ -219,9 +307,10 @@ def render_task_state(
     for record in dynamic_records:
         tokens = tokenize(record.text + " " + (record.source.path or ""))
         overlap = len(focus_terms & set(tokens))
-        # 失败/待确认默认保留（价值在"别忘了"）；其次有效决策、技术事实，最后才是
-        # 产物引用——每步 write_file 都产生一条产物，若按新近度排会把决策挤出预算。
+        # 中断续跑记录/失败/待确认默认保留（价值在"别忘了"）；其次有效决策、技术事实，
+        # 最后才是产物引用——每步 write_file 都产生一条产物，按新近度排会挤掉决策。
         kind_priority = {
+            "progress": 0,
             "failure": 0,
             "open_question": 0,
             "decision": 1,
@@ -237,7 +326,15 @@ def render_task_state(
         )
     )
     selected = scored[:_DYNAMIC_MAX_ITEMS]
-    if selected:
+    superseded_history = [
+        record
+        for record in snapshot.records.values()
+        if record.task_id == task_id
+        and record.status == "superseded"
+        and record.kind in ("constraint", "decision")
+        and record.text.strip()
+    ]
+    if selected or open_question_hint or superseded_history:
         dyn_lines: list[tuple[int, str]] = []
         label = {
             "decision": "有效决策",
@@ -245,9 +342,10 @@ def render_task_state(
             "failure": "失败记录",
             "open_question": "待确认",
             "artifact": "产物引用",
+            "progress": "运行记录",
         }
         for rank, (_neg, _priority, record) in enumerate(selected):
-            suffix = _conflict_suffix(record, active_ids)
+            suffix = _conflict_suffix(record, conflict_map)
             dyn_lines.append(
                 (
                     rank,
@@ -255,9 +353,18 @@ def render_task_state(
                     f"（{record.author}，{_origin_label(record)}{suffix}）",
                 )
             )
+        for record in superseded_history[-3:]:
+            target = record.superseded_by or "?"
+            dyn_lines.append(
+                (
+                    len(dyn_lines),
+                    f"- [{record.id}] 已修订（历史，不再生效）：{_clip(record.text, 120)}"
+                    f" → 替代者 {target}（{_origin_label(record)}）",
+                )
+            )
         if open_question_hint:
             dyn_lines.append((len(dyn_lines), f"- 待确认提示：{_clip(open_question_hint, 160)}"))
-        packed_dyn, omitted_dyn = _pack_lines(dyn_lines, max_dynamic_chars)
+        packed_dyn, omitted_dyn, _shrunk_dyn = _pack_lines(dyn_lines, max_dynamic_chars)
         if omitted_dyn:
             packed_dyn.append(f"（另有 {omitted_dyn} 条动态信息未展开，可用任务回查工具查询）")
         result.dynamic = "\n".join(packed_dyn) if packed_dyn else None
@@ -270,4 +377,4 @@ def render_task_state(
     return result
 
 
-__all__ = ["RenderedTaskState", "render_task_state"]
+__all__ = ["RenderedTaskState", "TaskStateBudgetError", "render_task_state"]
