@@ -189,6 +189,29 @@ class Settings(StrictModel):
     proactive_authorized_refs: tuple[str, ...] = ()
     # 独立认知模型配置（`UA_PROACTIVE_LLM_*`）；为空时共享主模型。
     proactive_llm: dict[str, str] = Field(default_factory=dict)
+    # —— Context 2.0（UA-2：任务工作记忆 / 任务状态 / 混合回查 / 硬上限）——
+    # 主开关：开启后每轮维护任务归属、约束、决策、失败与证据索引，在 system 注入
+    # 有界的任务状态事实提示，并注册只读回查工具（task_recall）与模型笔记工具（task_note）。
+    # `Settings.load()` 从环境/配置加载时默认开启（产品默认上下文能力）；需要旧行为做
+    # 对照时显式设 `UA_CONTEXT_2_0=0`，或直接构造 `AgentConfig(context_2_0=False)`，
+    # 不为实验维护产品分支。直接构造 `Settings(...)` 的默认保持关闭：继承既有嵌入
+    # 调用与测试的旧行为，要启用就显式传 `context_2_0=True`（或走 `Settings.load`）。
+    context_2_0: bool = False
+    # 动态任务信息块（当前步骤相关的决策/失败/待确认/产物）开关。关闭时只保留核心块。
+    context_dynamic: bool = True
+    # 任务回查/笔记工具（task_recall / task_note）开关。关闭时装配层不注册这两个工具。
+    context_recall: bool = True
+    # 任务状态核心块 / 动态块的字符预算（超出部分不注入，可用 task_recall 展开）。
+    task_state_core_chars: int = 800
+    task_state_dynamic_chars: int = 1_200
+    # 未知模型窗口时的保守 token 窗口（0 = 不启用）。`Settings.load()` 默认 8192：
+    # 模型未声明窗口时不能直接跳过预算保护，按保守窗口计算输入预算并在判定里标注
+    # `conservative`。直接构造 `Settings(...)` / `AgentConfig` 的默认仍为 0
+    # （旧行为逐字不变）。
+    conservative_window_tokens: int = 0
+    # 无 Goal 静默轻量任务的过期轮数（0 = 不过期）。超过该轮数没有新的用户消息时，
+    # 轻量任务按确定性策略过期清理（不释放用户文件与审计日志，重启不复活）。
+    lightweight_task_ttl_turns: int = 0
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -418,6 +441,35 @@ class Settings(StrictModel):
             safety_margin_tokens=safety_margin_tokens,
             compact_at=compact_at,
             compact_keep=compact_keep,
+            context_2_0=(
+                merged.get("UA_CONTEXT_2_0", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            context_dynamic=(
+                merged.get("UA_CONTEXT_DYNAMIC", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            context_recall=(
+                merged.get("UA_CONTEXT_RECALL", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            task_state_core_chars=_positive_int(
+                merged.get("UA_CONTEXT_TASK_STATE_CORE_CHARS"),
+                fallback=800,
+                name="UA_CONTEXT_TASK_STATE_CORE_CHARS",
+            ),
+            task_state_dynamic_chars=_positive_int(
+                merged.get("UA_CONTEXT_TASK_STATE_DYNAMIC_CHARS"),
+                fallback=1_200,
+                name="UA_CONTEXT_TASK_STATE_DYNAMIC_CHARS",
+            ),
+            conservative_window_tokens=_nonnegative_int(
+                merged.get("UA_CONTEXT_CONSERVATIVE_WINDOW_TOKENS"),
+                fallback=8_192,
+                name="UA_CONTEXT_CONSERVATIVE_WINDOW_TOKENS",
+            ),
+            lightweight_task_ttl_turns=_nonnegative_int(
+                merged.get("UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS"),
+                fallback=0,
+                name="UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS",
+            ),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
             task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
             task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),

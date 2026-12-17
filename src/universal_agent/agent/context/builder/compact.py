@@ -72,7 +72,13 @@ SUMMARY_PROMPT = """下面是一个编程智能体与用户的对话记录，即
 【未完成】
 - 尚未完成的事项。已经做完的不要写进这一段。
 【关键决定】
-- 后续必须遵守、而压缩之后从对话里再也读不到的信息（接口约定、路径、口径、命名）。
+- 后续必须遵守、而压缩之后从对话里再也读不到的信息（用户硬约束、现行口径、接口约定、路径、命名、被替代方案的结论）。
+
+保护规则（必须遵守）：
+- 【既有摘要】里的【未完成】与【关键决定】条目必须逐字保留，不得删减、合并或改写；
+  只有被明确新决定替代的条目才可改写，并注明替代关系与出处。
+- 没有证据就在【进展】里写"未验证"，不要因为对话里出现过一次尝试就宣称完成；
+  工具结果里的失败记录、测试通过数与未决问题要如实保留。
 
 不要写：寒暄、重复的思考、完整的工具输出、代码原文、你的评价。
 不要写用户的长期规矩（例如"不要动某个目录"）：它们由记忆单独注入，写进来只会重复。
@@ -199,6 +205,111 @@ def section_items(text: str, header: str) -> list[str]:
     return items
 
 
+def carry_protected(previous: str | None, summary: str) -> tuple[str, list[str]]:
+    """把上一份摘要的【未完成】与【关键决定】缺失条目逐字补回新摘要。
+
+    与 `carry_unfinished` 同一思路，但把"关键决定"也纳入机器校验：被替代的旧方案、
+    用户硬约束与口径如果只在上一份摘要里出现，而新摘要漏写了，模型之后就会把旧方案
+    当现行方案或重复试错。只补"新摘要里一个字都找不到"的条目；补回幂等。
+    """
+    if not previous:
+        return summary, []
+    restored: list[str] = []
+    lines = summary.splitlines()
+    missing_by_header: dict[str, list[str]] = {}
+    for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
+        wanted = section_items(previous, header)
+        missing = [item for item in wanted if item not in summary]
+        if missing:
+            missing_by_header[header] = missing
+    if not missing_by_header:
+        return summary, []
+    # 从后往前处理段标题插入，避免前一次插入改变后一个标题的行号。
+    for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
+        missing_items = missing_by_header.get(header)
+        if not missing_items:
+            continue
+        restored.extend(missing_items)
+        inserted = False
+        for index, line in enumerate(lines):
+            if line.strip() == header:
+                lines[index + 1 : index + 1] = [f"- {item}" for item in missing_items]
+                inserted = True
+                break
+        if not inserted:
+            block = header + "\n" + "\n".join(f"- {item}" for item in missing_items)
+            lines.extend(["", *block.splitlines()])
+    return "\n".join(lines), restored
+
+
+def deterministic_summary(plan: CompactionPlan, limit: int) -> str:
+    """摘要器输出触顶/截断时的确定性降级摘要（不追加模型调用）。
+
+    保留上一份摘要的受保护段落原文，并从对话记录里按确定性规则抽取带约束/决定/
+    失败/验证线索的行。它比模型摘要粗糙，但不会把未完成事项或关键决定说成已完成。
+    """
+    protected_blocks: list[str] = []
+    if plan.carried:
+        for header, block in _section_blocks(plan.carried):
+            if header in (SECTION_UNFINISHED, SECTION_DECISIONS) and block.strip():
+                protected_blocks.append(block.strip())
+    extracted: list[str] = []
+    markers = (
+        "必须",
+        "禁止",
+        "不要",
+        "不得",
+        "决定",
+        "改用",
+        "改成",
+        "约束",
+        "验收",
+        "passed",
+        "failed",
+        "通过",
+        "失败",
+        "错误",
+        "未完成",
+        "TODO",
+    )
+    for raw in plan.transcript.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        is_user = line.startswith(("[user]", "[developer]"))
+        if is_user or any(marker in line for marker in markers):
+            extracted.append("- " + (line if len(line) <= 180 else line[:179] + "…"))
+    # 取最近的条目：越接近当前状态越相关。
+    extracted = extracted[-16:]
+    progress = [
+        "- （摘要生成被截断，以下为程序从对话记录确定性摘录，未经模型改写）",
+        *extracted,
+    ]
+    blocks = [("【进展】", "【进展】\n" + "\n".join(progress))]
+    for block in protected_blocks:
+        header = block.splitlines()[0].strip()
+        blocks.append((header, block))
+    present = {header for header, _ in blocks}
+    if SECTION_UNFINISHED not in present:
+        blocks.append(
+            (
+                SECTION_UNFINISHED,
+                SECTION_UNFINISHED + "\n- （见对话记录与任务状态；未验证事项不要当作已完成）",
+            )
+        )
+    if SECTION_DECISIONS not in present:
+        blocks.append(
+            (SECTION_DECISIONS, SECTION_DECISIONS + "\n- （见任务状态中的现行约束与决定）")
+        )
+    ordered = [block for header, block in blocks if header == "【进展】"] + [
+        block for header, block in blocks if header != "【进展】"
+    ]
+    text = "\n".join(ordered)
+    if len(text) > limit:
+        text, _ = compress_summary(text, limit)
+    return text
+
+
 def carry_unfinished(previous: str | None, summary: str) -> tuple[str, list[str]]:
     """把上一份摘要里的【未完成】条目补进新摘要，返回 (摘要, 被补回的条目)。
 
@@ -259,6 +370,8 @@ class CompactionPlan:
 class CompactionResult:
     summary: str
     usage: Usage
+    # 确定性降级生成（摘要器输出触顶/截断）时为 True；调用方据此记诊断与告警。
+    degraded: bool = False
 
 
 def _group(nodes: Sequence[tuple[int, Message]]) -> list[list[tuple[int, Message]]]:
@@ -495,9 +608,12 @@ class Compactor:
         而是一个 400——而压缩失败只会让上下文变长，不会让任何测试变红，所以这个参数
         必须从调用方显式传进来（见 D-030）。
         """
-        # 摘要长度按被压缩内容的比例定，而不是永远写 1800 字。
-        # 否则压 2000 字符的历史会得到一篇 1100 字的摘要——比省下来的还长。
-        limit = min(self._summary_chars, max(240, plan.before_chars // 4))
+        # 摘要长度按被压缩内容的比例定，但**不得小于上一份摘要**（Context 2.0 / D2）：
+        # 旧实现只取 `min(summary_chars, max(240, before//4))`，连续压缩时摘要逐次变短，
+        # 上一份里的关键决定被静默截掉。现在以上一份摘要长度为下限，且截断时只丢
+        # 【进展】，受保护段落逐字保留。
+        carried_len = len(plan.carried or "")
+        limit = max(min(self._summary_chars, max(240, plan.before_chars // 4)), carried_len)
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
         prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
         # 摘要输出上限只能收窄、不能放宽：旧实现 `max(base, summary_tokens)` 会在
@@ -530,13 +646,34 @@ class Compactor:
         text = folded.message.text.strip()
         if folded.finish is FinishReason.MAX_TOKENS:
             # 截断的摘要比没有摘要更危险：它看起来完整，却在中途停止记录事实。
-            raise CompactionError("summarizer hit max_tokens; summary would be truncated")
+            # Context 2.0 / D3：不再直接放弃压缩（随后进入冷却、旧历史继续膨胀），
+            # 而是做确定性降级——保留上一份受保护段落 + 从对话记录按规则摘录线索行，
+            # 不追加模型调用、不无限重试；没有可用记录时才按失败放弃。
+            if not plan.transcript.strip() and not plan.carried:
+                raise CompactionError("summarizer hit max_tokens and no transcript to degrade from")
+            degraded = deterministic_summary(plan, limit)
+            return CompactionResult(summary=degraded, usage=folded.usage or Usage(), degraded=True)
         if folded.finish is FinishReason.ERROR:
             detail = folded.error.message if folded.error else "unknown"
             raise CompactionError(f"summarizer returned an error finish: {detail}")
         if not text:
             raise CompactionError("summarizer returned an empty summary")
-        return CompactionResult(summary=text[: self._summary_chars], usage=folded.usage or Usage())
+        final = text
+        # 只有按约定分段输出时才做逻辑压缩：没有段标题的自由文本被 `compress_summary`
+        # 当成单个可丢弃块会整段消失（只剩一片省略注记），那比超长摘要更糟。
+        if len(final) > limit and any(head in final for head in _SECTION_HEADS):
+            # 只通过受保护段落保留逻辑压缩，避免把【未完成】/【关键决定】从中间切断。
+            final, _ = compress_summary(final, limit)
+        return CompactionResult(summary=final, usage=folded.usage or Usage())
 
 
-__all__ = ["CompactionError", "CompactionPlan", "CompactionResult", "Compactor"]
+__all__ = [
+    "CompactionError",
+    "CompactionPlan",
+    "CompactionResult",
+    "Compactor",
+    "carry_protected",
+    "carry_unfinished",
+    "compress_summary",
+    "deterministic_summary",
+]

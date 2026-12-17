@@ -1,0 +1,1256 @@
+"""任务工作记忆：跨轮可恢复的任务事实、出处、版本与生命周期（Context 2.0）。
+
+设计边界（与任务书一致）：
+
+- **只存事实、出处、版本、相关性与不确定性**。主模型仍然自行决定方案、规划与行动；
+  这里不提供行动禁令，也不改变权限、审批、重放守卫或完成核验。
+- **日志是唯一事实源**。所有记录都是 `task/memory` 控制面事件，生命周期是
+  `task/lifecycle`；内存里只有从事件折叠出来的投影，可随时按事件位置幂等重建。
+  记录被替代或释放时不删除事件——历史版本仍可回查，只是默认不再作为当前事实注入。
+- **权威性分层**：`author="user"`（用户原文抽取的约束）、`author="program"`
+  （正式 Goal、验收条件、程序核验/工具结果）与 `author="model"`（模型补充的
+  技术事实、决策理由、失败记录）。模型不能替代或撤销权威记录，也不能把未核验的
+  自述标成已核验；冲突无法判定时两条都保留并标为分歧，由主模型或用户裁决。
+- **任务归属**：正式任务用稳定的 Goal 标识（`goal-<goal_id>`），无 Goal 的持续任务
+  按需建立轻量标识（`lt-<起始用户消息 seq>`），并持有对原始请求消息的引用。
+  切换任务后只注入当前任务记录与用户显式共享的记录；归属不明的记录不自动混入。
+- **释放**：任务核验通过、用户明确结束、取消或过期后写 `release`/`cancel`/`expire`
+  生命周期事件；投影不再注入、检索默认不可命中，但原始事件、用户文件与审计日志
+  保留。重启后折叠结果一致，已释放任务不会自动复活。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic import Field
+
+from universal_agent.agent.context.session.events import (
+    SessionEvent,
+    SessionEventType,
+    TaskLifecycleData,
+    TaskMemoryData,
+)
+from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.agent.intelligence.contracts.types import JsonValue, StrictModel
+from universal_agent.agent.kernel.types.clock import Clock
+
+# 记录类别的闭集。`plan` 一般由 Todo 投影承担，这里保留给需要引用的计划事实。
+KINDS: frozenset[str] = frozenset(
+    {
+        "goal",
+        "constraint",
+        "decision",
+        "fact",
+        "evidence",
+        "failure",
+        "open_question",
+        "progress",
+        "artifact",
+        "plan",
+        "note",
+    }
+)
+
+# 模型笔记允许写的类别：它是"带来源的陈述"，不是用户要求、授权或完成状态。
+MODEL_KINDS: frozenset[str] = frozenset(
+    {"fact", "decision", "failure", "open_question", "progress", "note", "artifact"}
+)
+
+# 只有这些来源的记录算权威来源：模型不能改写它们。
+AUTHORITATIVE_AUTHORS: frozenset[str] = frozenset({"user", "program"})
+
+# 任务终态（终态任务不再注入、默认不可召回，直到新任务建立）。
+TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "released", "expired"})
+
+# 判定"用户明确开启一个新任务"的表述。只用于轻量任务的边界；正式 Goal 由
+# `update_goal` / `clear` 驱动，不靠措辞猜测。
+_NEW_TASK_RE = re.compile(
+    r"(?:^|[\n。；;！!，,]\s*)(?:新任务|换个任务|换一个任务|另一个任务|先做另一个|开始新任务)\s*(?:[:：，,])?"
+)
+
+# 约束抽取：只抽取用户原文里带明确硬约束措辞的句子，不改写、不引申。
+_CONSTRAINT_MARKERS: tuple[str, ...] = (
+    "必须",
+    "不要",
+    "不得",
+    "禁止",
+    "严禁",
+    "只能",
+    "不能",
+    "一律",
+    "务必",
+    "不许",
+    "不允许",
+    "不可以",
+    "别动",
+    "保持",
+    "改用",
+    "改成",
+    "使用",
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[。；;！!\n]+")
+_MAX_CONSTRAINTS_PER_MESSAGE = 24
+_MAX_RECORD_TEXT = 600
+_EVIDENCE_REF_RE = re.compile(r"^(?:seq:\d+|path:.+|R\d+)$")
+
+
+class TaskMemoryError(ValueError):
+    """任务记忆写入校验失败（参数非法、越权替代、证据地址无效）。"""
+
+
+class SourceRef(StrictModel):
+    """记录出处：可定位回原始事件/工具调用/文件，而不是一句无法核实的自述。"""
+
+    type: str = "program"
+    seq: int | None = None
+    turn: int | None = None
+    step: int | None = None
+    tool_call_id: str | None = None
+    tool: str | None = None
+    path: str | None = None
+    quote: str | None = None
+    goal_id: str | None = None
+    revision: int | None = None
+
+
+class TaskRecord(StrictModel):
+    """一条任务记录（折叠后的读模型）。"""
+
+    id: str
+    task_id: str
+    kind: str
+    text: str
+    author: str = "program"  # user | program | model
+    source: SourceRef = Field(default_factory=SourceRef)
+    status: str = "active"  # active | superseded | retired | deprecated
+    version: int = 1
+    supersedes: list[str] = Field(default_factory=list)
+    superseded_by: str | None = None
+    depends_on: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    conflicts_with: list[str] = Field(default_factory=list)
+    shared: bool = False
+    verified: bool = False
+    created_at: str | None = None
+
+    @property
+    def authoritative(self) -> bool:
+        return self.author in AUTHORITATIVE_AUTHORS
+
+    @property
+    def current(self) -> bool:
+        return self.status == "active"
+
+
+@dataclass
+class TaskSnapshot:
+    """从事件流折叠出的任务记忆投影；`last_seq` 用于增量折叠缓存。"""
+
+    current_task_id: str | None = None
+    current_origin: str | None = None
+    current_goal_id: str | None = None
+    current_goal_revision: int | None = None
+    current_source_seq: int | None = None
+    current_status: str = "idle"
+    records: dict[str, TaskRecord] = field(default_factory=dict)
+    task_order: list[str] = field(default_factory=list)
+    task_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    released: set[str] = field(default_factory=set)
+    terminal: dict[str, str] = field(default_factory=dict)
+    errors: int = 0
+    lifecycle_events: int = 0
+    last_seq: int = -1
+
+    def task_records(self, task_id: str | None) -> list[TaskRecord]:
+        return [record for record in self.records.values() if record.task_id == task_id]
+
+    def active_records(
+        self, task_id: str | None = None, *, include_shared: bool = True
+    ) -> list[TaskRecord]:
+        """默认注入集合：当前任务的生效记录 + 用户显式共享的生效记录。"""
+        result: list[TaskRecord] = []
+        for record in self.records.values():
+            if not record.current:
+                continue
+            if record.task_id == task_id:
+                result.append(record)
+            elif include_shared and record.shared and record.task_id not in self.released:
+                result.append(record)
+        return result
+
+    def current(self) -> bool:
+        return (
+            self.current_task_id is not None
+            and self.current_status == "active"
+            and self.current_task_id not in self.released
+            and self.current_task_id not in self.terminal
+        )
+
+
+def fold_task_state(
+    events: Sequence[SessionEvent], base: TaskSnapshot | None = None
+) -> TaskSnapshot:
+    """按事件顺序折叠任务状态。损坏或非法的控制面事件被跳过并计数，不放大成崩溃。"""
+    snapshot = base if base is not None else TaskSnapshot()
+    start = snapshot.last_seq + 1
+    for event in events[start:]:
+        snapshot.last_seq = event.seq
+        if event.type is SessionEventType.TASK_LIFECYCLE:
+            try:
+                lifecycle = TaskLifecycleData.model_validate(event.data)
+            except Exception:
+                snapshot.errors += 1
+                continue
+            _apply_lifecycle(snapshot, lifecycle)
+        elif event.type is SessionEventType.TASK_MEMORY:
+            try:
+                memory = TaskMemoryData.model_validate(event.data)
+            except Exception:
+                snapshot.errors += 1
+                continue
+            _apply_memory(snapshot, memory)
+    return snapshot
+
+
+def _apply_lifecycle(snapshot: TaskSnapshot, data: TaskLifecycleData) -> None:
+    snapshot.lifecycle_events += 1
+    op = data.operation
+    task_id = data.task_id
+    if not task_id:
+        snapshot.errors += 1
+        return
+    if op in ("start", "switch"):
+        previous = snapshot.current_task_id
+        snapshot.current_task_id = task_id
+        snapshot.current_origin = data.origin or "lightweight"
+        snapshot.current_goal_id = data.goal_id
+        snapshot.current_goal_revision = data.goal_revision
+        snapshot.current_source_seq = data.source_seq
+        snapshot.current_status = "active"
+        if task_id not in snapshot.task_order:
+            snapshot.task_order.append(task_id)
+        meta = snapshot.task_meta.setdefault(task_id, {})
+        meta.update(
+            {
+                "origin": snapshot.current_origin,
+                "goal_id": data.goal_id,
+                "goal_revision": data.goal_revision,
+                "source_seq": data.source_seq,
+                "reason": data.reason,
+                "turn": data.turn,
+            }
+        )
+        # 旧任务被切走即归档：它不再是当前任务，记录不会被注入新任务。
+        if previous and previous != task_id and previous not in snapshot.terminal:
+            snapshot.task_meta.setdefault(previous, {})["archived"] = True
+    elif op == "bind_goal":
+        # 轻量任务转正式 Goal：任务标识保持不变，记录延续，只是来源变为正式 Goal。
+        if snapshot.current_task_id is None:
+            snapshot.current_task_id = task_id
+            snapshot.task_order.append(task_id)
+        snapshot.current_origin = "goal"
+        snapshot.current_goal_id = data.goal_id
+        snapshot.current_goal_revision = data.goal_revision
+        snapshot.current_status = "active"
+        meta = snapshot.task_meta.setdefault(task_id, {})
+        meta.update(
+            {
+                "origin": "goal",
+                "goal_id": data.goal_id,
+                "goal_revision": data.goal_revision,
+            }
+        )
+    elif op == "pause":
+        if snapshot.current_task_id == task_id:
+            snapshot.current_status = "paused"
+    elif op in ("resume", "start_resume"):
+        if snapshot.current_task_id == task_id:
+            snapshot.current_status = "active"
+    elif op in ("complete", "cancel", "release", "expire"):
+        status = {
+            "complete": "completed",
+            "cancel": "cancelled",
+            "release": "released",
+            "expire": "expired",
+        }[op]
+        snapshot.terminal[task_id] = status
+        if op in ("complete", "cancel", "release", "expire"):
+            snapshot.released.add(task_id)
+        meta = snapshot.task_meta.setdefault(task_id, {})
+        meta["terminal"] = status
+        meta["reason"] = data.reason
+        if snapshot.current_task_id == task_id:
+            snapshot.current_status = status
+        # 终态（核验完成 / 取消 / 释放 / 过期）释放临时正文、共享标记与关联：
+        # 投影里不再保留正文（原始事件仍在审计日志里，可追溯），避免已释放正文经
+        # 共享或跨任务路径回流；重启后按同一事件流折叠，结果一致且不会复活任务。
+        if op in ("complete", "cancel", "release", "expire"):
+            for rid in [rid for rid, rec in snapshot.records.items() if rec.task_id == task_id]:
+                snapshot.records[rid] = snapshot.records[rid].model_copy(
+                    update={"shared": False, "text": "", "status": "deprecated"}
+                )
+    elif op == "share":
+        for record_id in data.record_ids:
+            record = snapshot.records.get(record_id)
+            if record is not None and record.task_id not in snapshot.released:
+                snapshot.records[record_id] = record.model_copy(update={"shared": True})
+    else:
+        snapshot.errors += 1
+
+
+def _apply_memory(snapshot: TaskSnapshot, data: TaskMemoryData) -> None:
+    op = data.operation
+    target = snapshot.records.get(data.record_id)
+    if op == "retire":
+        if target is None:
+            snapshot.errors += 1
+            return
+        snapshot.records[data.record_id] = target.model_copy(update={"status": "retired"})
+        return
+    if op == "share":
+        if target is None:
+            snapshot.errors += 1
+            return
+        snapshot.records[data.record_id] = target.model_copy(update={"shared": True})
+        return
+    if op == "redact":
+        # 释放时清空正文（仅保留定位元数据）；事件本身仍在审计日志里。
+        if target is not None:
+            snapshot.records[data.record_id] = target.model_copy(
+                update={"status": "deprecated", "text": ""}
+            )
+        return
+    if op not in ("put", "supersede", "conflict"):
+        snapshot.errors += 1
+        return
+
+    supersedes = list(data.supersedes)
+    records = snapshot.records
+    if op == "supersede" and not supersedes:
+        # 兼容：supersede 操作必须显式给出被替代记录；缺失时按 put 处理并记错误。
+        snapshot.errors += 1
+        return
+    # 计算新版本：替代链上的最高版本 + 1。
+    version = max(1, int(data.version))
+    for old_id in supersedes:
+        old = records.get(old_id)
+        if old is None:
+            continue
+        version = max(version, old.version + 1)
+        records[old_id] = old.model_copy(
+            update={"status": "superseded", "superseded_by": data.record_id}
+        )
+    text = data.text[:_MAX_RECORD_TEXT]
+    record = TaskRecord(
+        id=data.record_id,
+        task_id=data.task_id,
+        kind=data.kind,
+        text=text,
+        author=data.author,
+        source=SourceRef.model_validate(data.source) if data.source else SourceRef(),
+        status="active",
+        version=version,
+        supersedes=supersedes,
+        depends_on=list(data.depends_on),
+        evidence=list(data.evidence),
+        conflicts_with=list(data.conflicts_with),
+        shared=bool(data.shared),
+        verified=bool(data.verified) and data.author in AUTHORITATIVE_AUTHORS,
+        created_at=data.created_at,
+    )
+    records[record.id] = record
+    if record.task_id not in snapshot.task_order and record.task_id:
+        snapshot.task_order.append(record.task_id)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskBoundary:
+    """一次 turn 开始时的任务归属判断结果。"""
+
+    task_id: str | None
+    changed: bool = False
+    previous_task_id: str | None = None
+    origin: str = "lightweight"
+    goal_bound: bool = False
+    started: bool = False
+
+
+class TaskMemoryService:
+    """任务工作记忆的唯一写入口；读侧通过 `snapshot` 投影。"""
+
+    def __init__(self, log: SessionLog, clock: Clock, *, max_text_chars: int = _MAX_RECORD_TEXT):
+        self._log = log
+        self._clock = clock
+        self._max_text = max(1, max_text_chars)
+        self._snapshot = self._fold_from_events()
+        self._last_diag_sig: tuple[Any, ...] | None = None
+
+    # —— 投影 ——
+
+    def _fold_from_events(self) -> TaskSnapshot:
+        snapshot = TaskSnapshot()
+        fold_task_state(self._log.events, snapshot)
+        return snapshot
+
+    @property
+    def snapshot(self) -> TaskSnapshot:
+        # 增量折叠：日志只追加，从上次 seq 之后继续即可。
+        events = self._log.events
+        if len(events) - 1 > self._snapshot.last_seq:
+            fold_task_state(events, self._snapshot)
+        return self._snapshot
+
+    @property
+    def current_task_id(self) -> str | None:
+        snap = self.snapshot
+        return snap.current_task_id if snap.current() else None
+
+    # —— 写入辅助 ——
+
+    def _now(self) -> str:
+        return self._clock.now().isoformat()
+
+    def _emit_lifecycle(self, **kwargs: Any) -> SessionEvent:
+        return self._log.task_lifecycle(TaskLifecycleData(**kwargs))
+        # 折叠在下次 snapshot 访问时增量完成。
+
+    def _validate_evidence(self, evidence: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        snap = self.snapshot
+        for ref in evidence:
+            ref = str(ref).strip()
+            if not ref:
+                continue
+            if not _EVIDENCE_REF_RE.match(ref):
+                raise TaskMemoryError(
+                    f"证据引用不合法：{ref!r}（只接受 seq:<编号> / path:<路径> / R<记录号>）"
+                )
+            if ref.startswith("seq:"):
+                try:
+                    seq = int(ref[4:])
+                except ValueError as exc:
+                    raise TaskMemoryError(f"证据引用不合法：{ref!r}") from exc
+                if seq < 0 or seq >= self._log.next_seq:
+                    raise TaskMemoryError(f"证据引用指向不存在的事件：{ref!r}")
+            elif ref.startswith("R") and ref not in snap.records:
+                raise TaskMemoryError(f"证据引用指向不存在的记录：{ref!r}")
+            cleaned.append(ref)
+        return cleaned
+
+    def _write_record(
+        self,
+        *,
+        task_id: str | None,
+        kind: str,
+        text: str,
+        author: str,
+        source: dict[str, JsonValue] | None = None,
+        evidence: list[str] | None = None,
+        depends_on: list[str] | None = None,
+        conflicts_with: list[str] | None = None,
+        supersedes: list[str] | None = None,
+        shared: bool = False,
+        verified: bool = False,
+        turn: int | None = None,
+        step: int | None = None,
+        operation: str | None = None,
+    ) -> TaskRecord:
+        snap = self.snapshot
+        task = task_id or snap.current_task_id
+        if task is None:
+            raise TaskMemoryError("当前没有归属任务，无法写入任务记忆")
+        if task in snap.released:
+            raise TaskMemoryError(f"任务 {task} 已释放，不再接受新记录")
+        if author not in ("user", "program", "model"):
+            raise TaskMemoryError(f"未知记录作者：{author!r}")
+        if kind not in KINDS:
+            raise TaskMemoryError(f"未知记录类别：{kind!r}")
+        if author == "model" and kind not in MODEL_KINDS:
+            raise TaskMemoryError(
+                f"模型笔记不能写 {kind!r} 类记录：用户要求、正式目标与程序核验结果只由权威来源写入"
+            )
+        cleaned_text = (text or "").strip()
+        if not cleaned_text:
+            raise TaskMemoryError("记录正文不能为空")
+        cleaned_text = cleaned_text[: self._max_text]
+        evidence_list = self._validate_evidence(list(evidence or []))
+        depends = list(depends_on or [])
+        conflicts = list(conflicts_with or [])
+        for ref in [*depends, *conflicts]:
+            existing = snap.records.get(ref)
+            if existing is None:
+                raise TaskMemoryError(f"关联记录不存在：{ref!r}")
+        if conflicts and author == "model":
+            # 模型可以指出冲突，但冲突记录本身仍作为带来源的陈述保留。
+            pass
+        supersedes_list = [ref for ref in (supersedes or []) if ref]
+        for old_id in supersedes_list:
+            old = snap.records.get(old_id)
+            if old is None:
+                raise TaskMemoryError(f"被替代的记录不存在：{old_id!r}")
+            if old.task_id != task and not old.shared:
+                raise TaskMemoryError(f"不能替代其他任务的记录：{old_id!r}")
+            if author == "model" and old.author in AUTHORITATIVE_AUTHORS:
+                raise TaskMemoryError(
+                    f"模型笔记不能替代权威记录 {old_id}（来源：{old.author}）。"
+                    "如需更正，请把分歧写成带来源的陈述并保留原记录，或请用户明确修改。"
+                )
+            if not old.current:
+                raise TaskMemoryError(f"记录 {old_id} 已不是当前版本，无法再次替代")
+        if operation is None:
+            operation = "supersede" if supersedes_list else ("conflict" if conflicts else "put")
+        record_id = f"R{self._log.next_seq}"
+        # 同一任务内完全相同的生效记录不重复登记（例如每轮重复抽取到同一句约束）。
+        for existing in snap.records.values():
+            if (
+                existing.task_id == task
+                and existing.current
+                and existing.kind == kind
+                and existing.text == cleaned_text
+                and not supersedes_list
+            ):
+                return existing
+        payload = TaskMemoryData(
+            record_id=record_id,
+            task_id=task,
+            kind=kind,
+            text=cleaned_text,
+            author=author,
+            source=dict(source or {}),
+            status="active",
+            version=1,
+            supersedes=supersedes_list,
+            depends_on=depends,
+            evidence=evidence_list,
+            conflicts_with=conflicts,
+            shared=shared,
+            verified=bool(verified) and author in AUTHORITATIVE_AUTHORS,
+            operation=operation,
+            turn=turn,
+            step=step,
+            created_at=self._now(),
+        )
+        self._log.task_memory(payload)
+        return self.snapshot.records[record_id]
+
+    # —— 程序侧登记 ——
+
+    def begin_turn(
+        self,
+        *,
+        turn: int,
+        user_seq: int | None,
+        user_text: str,
+        goal: Any | None,
+    ) -> TaskBoundary:
+        """判断本轮任务归属并必要时开启新任务（或把轻量任务绑定到正式 Goal）。"""
+        snap = self.snapshot
+        current = snap.current_task_id
+        active = snap.current()
+        goal_active = _goal_is_active(goal)
+
+        if goal is not None and not goal_active:
+            # 声明完成但尚未核验/待人工确认：任务归属保留，不因相位变成 complete 就
+            # 开启新任务——否则下一轮用户一句“确认一下”会被当成一个无关的新任务。
+            goal_id = str(getattr(goal, "id", "") or "")
+            if current == f"goal-{goal_id}" and active and snap.current_goal_id == goal_id:
+                verification = getattr(goal, "verification", None)
+                state = str(getattr(verification, "state", "") or "").lower()
+                if state != "verified":
+                    return TaskBoundary(task_id=current, origin="goal", goal_bound=True)
+
+        if goal_active:
+            goal_id = str(getattr(goal, "id", "") or "")
+            goal_task = f"goal-{goal_id}"
+            if current == goal_task and active and snap.current_goal_id == goal_id:
+                return TaskBoundary(task_id=current, origin="goal", goal_bound=True)
+            if active and snap.current_origin == "lightweight" and snap.current_goal_id is None:
+                # 轻量任务转正式 Goal：保留任务标识与已有记录，只绑定目标。
+                self._emit_lifecycle(
+                    task_id=current or goal_task,
+                    operation="bind_goal",
+                    goal_id=goal_id,
+                    goal_revision=getattr(goal, "revision", None),
+                    previous_task_id=current,
+                    origin="goal",
+                    turn=turn,
+                    source_seq=snap.current_source_seq,
+                )
+                return TaskBoundary(
+                    task_id=current or goal_task,
+                    previous_task_id=current,
+                    origin="goal",
+                    goal_bound=True,
+                )
+            previous = current
+            if previous == goal_task:
+                return TaskBoundary(task_id=goal_task, origin="goal", goal_bound=True)
+            self._emit_lifecycle(
+                task_id=goal_task,
+                operation="start" if previous is None else "switch",
+                reason="goal_active",
+                previous_task_id=previous,
+                goal_id=goal_id,
+                goal_revision=getattr(goal, "revision", None),
+                origin="goal",
+                source_seq=user_seq,
+                turn=turn,
+            )
+            return TaskBoundary(
+                task_id=goal_task,
+                changed=previous is not None and previous != goal_task,
+                previous_task_id=previous,
+                origin="goal",
+                goal_bound=True,
+                started=True,
+            )
+
+        # 无活动 Goal：正式任务已结束/清除，或继续/切换轻量任务。
+        if active and snap.current_goal_id is None and snap.current_origin != "goal":
+            if _is_new_task_signal(user_text):
+                return self._start_lightweight(
+                    turn=turn,
+                    user_seq=user_seq,
+                    previous=current,
+                    reason="task_switch_signal",
+                )
+            return TaskBoundary(
+                task_id=current,
+                origin="lightweight",
+                goal_bound=False,
+            )
+
+        # 没有活动任务，或旧任务已终态：开新的轻量任务。
+        task_id = f"lt-{user_seq if user_seq is not None else self._log.next_seq}"
+        if current == task_id and active:
+            return TaskBoundary(task_id=task_id, origin="lightweight")
+        return self._start_lightweight(
+            turn=turn,
+            user_seq=user_seq,
+            previous=current,
+            reason="previous_task_terminal"
+            if current is not None and not active
+            else "new_session_task",
+        )
+
+    def _start_lightweight(
+        self,
+        *,
+        turn: int,
+        user_seq: int | None,
+        previous: str | None,
+        reason: str,
+    ) -> TaskBoundary:
+        task_id = f"lt-{user_seq if user_seq is not None else self._log.next_seq}"
+        if previous == task_id:
+            return TaskBoundary(task_id=task_id, origin="lightweight")
+        self._emit_lifecycle(
+            task_id=task_id,
+            operation="start" if previous is None else "switch",
+            reason=reason,
+            previous_task_id=previous,
+            origin="lightweight",
+            source_seq=user_seq,
+            turn=turn,
+        )
+        snapshot = self.snapshot
+        previous_active = (
+            previous is not None and previous != task_id and previous not in snapshot.terminal
+        )
+        return TaskBoundary(
+            task_id=task_id,
+            changed=previous_active,
+            previous_task_id=previous,
+            origin="lightweight",
+            started=True,
+        )
+
+    def archive_previous_messages(
+        self,
+        *,
+        boundary_seq: int,
+        previous_task_id: str | None,
+        current_task_id: str | None,
+        turn: int,
+    ) -> bool:
+        """任务切换时遮蔽旧任务的近期消息，防止旧指令经近期消息回流。
+
+        只遮蔽当前仍可见（未被压缩/裁剪遮蔽）且 seq 小于边界消息的消息节点；
+        写入一条 `context/trimmed`（reason=`task_boundary`）作为可回放的归档记录。
+        摘要的隔离由 loop 按 `task_id` 过滤 compaction 事件完成。
+        """
+        from universal_agent.agent.context.session.events import SurfaceReplace
+        from universal_agent.agent.context.session.surface import fold_surface_nodes
+
+        nodes = [
+            (seq, message)
+            for seq, message in fold_surface_nodes(self._log.events)
+            if seq < boundary_seq and message.role != "system"
+        ]
+        if not nodes:
+            return False
+        # 端点与 `loop._trimmed_range` 同口径：代替者节点（裁剪/摘要）的身份 seq 在日志末尾，
+        # 用它当端点会得到非法区间；按它自己遮蔽的原始区间算。
+        by_seq = {event.seq: event for event in self._log.events}
+        starts: list[int] = []
+        ends: list[int] = []
+        for seq, _message in nodes:
+            event = by_seq.get(seq)
+            surface = event.surface if event is not None else None
+            if isinstance(surface, SurfaceReplace):
+                starts.append(surface.start_seq)
+                ends.append(surface.end_seq)
+            else:
+                starts.append(seq)
+                ends.append(seq)
+        start_seq = min(starts)
+        end_seq = max(ends)
+        before_chars = sum(len(message.text) for _, message in nodes)
+        note = (
+            f"【任务边界】上一个任务（{previous_task_id}）的对话已归档（{len(nodes)} 条消息，约 "
+            f"{before_chars} 字），不再作为当前任务（{current_task_id}）的指令。"
+            "只有用户明确指定可共享的事实会继续可用；其余细节请用任务回查工具查看旧任务或重新询问用户。"
+        )
+        self._log.context_trimmed(
+            start_seq=start_seq,
+            end_seq=end_seq,
+            before_chars=before_chars,
+            units=len(nodes),
+            reason="task_boundary",
+            note=note,
+        )
+        return True
+
+    def register_user_constraints(
+        self,
+        user_text: str,
+        *,
+        user_seq: int | None,
+        turn: int,
+    ) -> list[TaskRecord]:
+        """从用户原文抽取硬约束句子，逐字保留并标注出处（不改写、不引申）。"""
+        task = self.current_task_id
+        if task is None:
+            return []
+        created: list[TaskRecord] = []
+        existing = {
+            record.text
+            for record in self.snapshot.records.values()
+            if record.task_id == task and record.current and record.author == "user"
+        }
+        count = 0
+        for raw_sentence in _SENTENCE_SPLIT_RE.split(user_text or ""):
+            sentence = raw_sentence.strip(" \t\r-•")
+            if len(sentence) < 4 or len(sentence) > 300:
+                continue
+            if not any(marker in sentence for marker in _CONSTRAINT_MARKERS):
+                continue
+            if sentence in existing:
+                continue
+            if count >= _MAX_CONSTRAINTS_PER_MESSAGE:
+                break
+            count += 1
+            try:
+                record = self._write_record(
+                    task_id=task,
+                    kind="constraint",
+                    text=sentence,
+                    author="user",
+                    source={
+                        "type": "user_message",
+                        "seq": user_seq,
+                        "turn": turn,
+                        "quote": sentence[:200],
+                    },
+                    verified=True,
+                    turn=turn,
+                )
+            except TaskMemoryError:
+                continue
+            existing.add(record.text)
+            created.append(record)
+        return created
+
+    def sync_goal(self, goal: Any | None, *, turn: int | None = None) -> list[TaskRecord]:
+        """把正式 Goal 的目标原文、验收条件与程序核验结果登记为权威记录。"""
+        snap = self.snapshot
+        task = snap.current_task_id
+        if goal is None or task is None:
+            return []
+        if not _goal_is_active(goal):
+            return []
+        goal_id = str(getattr(goal, "id", "") or "")
+        revision = int(getattr(goal, "revision", 0) or 0)
+        if snap.current_goal_id not in (None, goal_id) and snap.current_origin == "lightweight":
+            return []
+        created: list[TaskRecord] = []
+        objective = str(getattr(goal, "objective", "") or "").strip()
+        if objective:
+            existing = self._active_kind(task, "goal", author="program")
+            if not existing:
+                created.append(
+                    self._write_record(
+                        task_id=task,
+                        kind="goal",
+                        text=objective,
+                        author="program",
+                        source={
+                            "type": "goal",
+                            "goal_id": goal_id,
+                            "revision": revision,
+                            "quote": objective[:200],
+                        },
+                        verified=True,
+                        turn=turn,
+                    )
+                )
+            elif existing[0].text != objective[: self._max_text]:
+                created.append(
+                    self._write_record(
+                        task_id=task,
+                        kind="goal",
+                        text=objective,
+                        author="program",
+                        source={
+                            "type": "goal",
+                            "goal_id": goal_id,
+                            "revision": revision,
+                            "quote": objective[:200],
+                        },
+                        supersedes=[existing[0].id],
+                        verified=True,
+                        turn=turn,
+                    )
+                )
+        acceptance = getattr(goal, "acceptance", None)
+        conditions = list(getattr(acceptance, "conditions", []) or []) if acceptance else []
+        if conditions:
+            rendered = "验收条件：" + "；".join(
+                _render_condition(condition) for condition in conditions
+            )
+            version = int(getattr(acceptance, "version", 1) or 1)
+            existing_acc = [
+                rec
+                for rec in self._active_kind(task, "constraint", author="program")
+                if rec.source.type == "acceptance"
+            ]
+            if not existing_acc or existing_acc[0].text != rendered[: self._max_text]:
+                created.append(
+                    self._write_record(
+                        task_id=task,
+                        kind="constraint",
+                        text=rendered,
+                        author="program",
+                        source={
+                            "type": "acceptance",
+                            "goal_id": goal_id,
+                            "revision": version,
+                            "turn": turn,
+                        },
+                        supersedes=[existing_acc[0].id] if existing_acc else [],
+                        verified=True,
+                        turn=turn,
+                    )
+                )
+        verification = getattr(goal, "verification", None)
+        state = str(getattr(verification, "state", "") or "") if verification else ""
+        if verification is not None and state.endswith("verified"):
+            detail = str(
+                getattr(verification, "detail", "") or getattr(verification, "reason", "") or ""
+            )
+            existing_v = [
+                rec
+                for rec in self._active_kind(task, "evidence", author="program")
+                if rec.source.type == "verification"
+            ]
+            if not existing_v:
+                created.append(
+                    self._write_record(
+                        task_id=task,
+                        kind="evidence",
+                        text=f"目标核验通过：{detail or '程序核验'}"[: self._max_text],
+                        author="program",
+                        source={
+                            "type": "verification",
+                            "goal_id": goal_id,
+                            "revision": revision,
+                            "turn": turn,
+                        },
+                        verified=True,
+                        turn=turn,
+                    )
+                )
+        return created
+
+    def register_tool_result(
+        self,
+        *,
+        tool: str,
+        tool_call_id: str,
+        seq: int,
+        is_error: bool,
+        code: str | None,
+        content: str,
+        arguments: dict[str, Any] | None,
+        turn: int,
+        step: int,
+    ) -> TaskRecord | None:
+        """登记工具结果里的证据指针（失败记录、写入产物）；正文只留短摘要。"""
+        task = self.current_task_id
+        if task is None:
+            return None
+        args = arguments or {}
+        if is_error:
+            summary = " ".join((content or "").strip().split())[:160] or "工具返回错误"
+            return self._safe_write(
+                task_id=task,
+                kind="failure",
+                text=f"{tool} 失败（{code or 'TOOL_FAILED'}）：{summary}",
+                author="program",
+                source={
+                    "type": "tool_result",
+                    "seq": seq,
+                    "tool": tool,
+                    "tool_call_id": tool_call_id,
+                    "turn": turn,
+                    "step": step,
+                },
+                turn=turn,
+                step=step,
+            )
+        path = args.get("path")
+        if isinstance(path, str) and tool in ("write_file", "edit_file", "file_write", "file_edit"):
+            return self._safe_write(
+                task_id=task,
+                kind="artifact",
+                text=f"{tool} 写入/修改产物：{path}",
+                author="program",
+                source={
+                    "type": "artifact",
+                    "seq": seq,
+                    "tool": tool,
+                    "tool_call_id": tool_call_id,
+                    "path": path,
+                    "turn": turn,
+                    "step": step,
+                },
+                evidence=[f"path:{path}"],
+                verified=True,
+                turn=turn,
+                step=step,
+            )
+        command = args.get("command")
+        if isinstance(command, str) and tool == "shell":
+            lowered = command.lower()
+            if any(
+                marker in lowered
+                for marker in ("pytest", "unittest", "python -m unittest", "npm test")
+            ):
+                first_line = next(
+                    (line.strip() for line in (content or "").splitlines() if line.strip()),
+                    "",
+                )
+                return self._safe_write(
+                    task_id=task,
+                    kind="evidence",
+                    text=f"命令执行成功：{command[:100]}（{first_line[:100]}）",
+                    author="program",
+                    source={
+                        "type": "tool_result",
+                        "seq": seq,
+                        "tool": tool,
+                        "tool_call_id": tool_call_id,
+                        "turn": turn,
+                        "step": step,
+                    },
+                    evidence=[f"seq:{seq}"],
+                    verified=True,
+                    turn=turn,
+                    step=step,
+                )
+        return None
+
+    def note(
+        self,
+        *,
+        action: str,
+        kind: str = "fact",
+        text: str = "",
+        record_id: str | None = None,
+        supersedes: list[str] | None = None,
+        depends_on: list[str] | None = None,
+        conflicts_with: list[str] | None = None,
+        evidence: list[str] | None = None,
+        task_id: str | None = None,
+        turn: int | None = None,
+        step: int | None = None,
+    ) -> TaskRecord:
+        """模型补充技术事实、决策理由与失败记录的唯一入口（带来源、不可改权威记录）。"""
+        task = task_id or self.current_task_id
+        if task is None:
+            raise TaskMemoryError("当前没有归属任务，无法登记笔记")
+        if action == "retire":
+            if not record_id:
+                raise TaskMemoryError("retire 需要 record_id")
+            snap = self.snapshot
+            target = snap.records.get(record_id)
+            if target is None:
+                raise TaskMemoryError(f"记录不存在：{record_id!r}")
+            if target.task_id != task and not target.shared:
+                raise TaskMemoryError("不能撤销其他任务的记录")
+            if target.author in AUTHORITATIVE_AUTHORS:
+                raise TaskMemoryError("模型笔记不能撤销用户原文或程序核验记录")
+            if not target.current:
+                return target
+            self._log.task_memory(
+                TaskMemoryData(
+                    record_id=record_id,
+                    task_id=target.task_id,
+                    kind=target.kind,
+                    text=target.text,
+                    author="model",
+                    status="retired",
+                    version=target.version,
+                    operation="retire",
+                    turn=turn,
+                    step=step,
+                    created_at=self._now(),
+                )
+            )
+            return self.snapshot.records[record_id]
+        if action == "share":
+            if not record_id:
+                raise TaskMemoryError("share 需要 record_id")
+            target = self.snapshot.records.get(record_id)
+            if target is None:
+                raise TaskMemoryError(f"记录不存在：{record_id!r}")
+            self._log.task_memory(
+                TaskMemoryData(
+                    record_id=record_id,
+                    task_id=target.task_id,
+                    kind=target.kind,
+                    text=target.text,
+                    author="model",
+                    shared=True,
+                    version=target.version,
+                    operation="share",
+                    turn=turn,
+                    step=step,
+                    created_at=self._now(),
+                )
+            )
+            return self.snapshot.records[record_id]
+        if action not in ("put", "supersede", "conflict"):
+            raise TaskMemoryError(f"未知笔记操作：{action!r}")
+        if action == "supersede" and not supersedes:
+            raise TaskMemoryError("supersede 需要 supersedes 列表")
+        if action == "conflict" and not conflicts_with:
+            raise TaskMemoryError("conflict 需要 conflicts_with 列表")
+        return self._write_record(
+            task_id=task,
+            kind=kind,
+            text=text,
+            author="model",
+            source={
+                "type": "model_note",
+                "turn": turn,
+                "step": step,
+                "tool_call_id": "task_note" if turn is not None else None,
+            },
+            evidence=list(evidence or []),
+            depends_on=list(depends_on or []),
+            conflicts_with=list(conflicts_with or []),
+            supersedes=list(supersedes or []),
+            verified=False,
+            turn=turn,
+            step=step,
+            operation=action,
+        )
+
+    # —— 生命周期 ——
+
+    def bind_goal(self, goal: Any, *, turn: int | None = None) -> bool:
+        snap = self.snapshot
+        task = snap.current_task_id
+        if task is None or goal is None or not _goal_is_active(goal):
+            return False
+        goal_id = str(getattr(goal, "id", "") or "")
+        if snap.current_goal_id == goal_id and snap.current_origin == "goal":
+            return False
+        self._emit_lifecycle(
+            task_id=task,
+            operation="bind_goal",
+            goal_id=goal_id,
+            goal_revision=getattr(goal, "revision", None),
+            previous_task_id=task,
+            origin="goal",
+            turn=turn,
+        )
+        return True
+
+    def pause(self, reason: str = "user_pause", *, turn: int | None = None) -> bool:
+        snap = self.snapshot
+        if not snap.current():
+            return False
+        self._emit_lifecycle(
+            task_id=snap.current_task_id or "",
+            operation="pause",
+            reason=reason,
+            turn=turn,
+        )
+        return True
+
+    def resume(self, *, turn: int | None = None) -> bool:
+        snap = self.snapshot
+        if snap.current_task_id is None or snap.current_status != "paused":
+            return False
+        self._emit_lifecycle(task_id=snap.current_task_id, operation="resume", turn=turn)
+        return True
+
+    def share_records(self, record_ids: list[str], *, task_id: str | None = None) -> int:
+        """用户明确指定可共享事实：把这些记录标为可被其他任务引用。"""
+        snap = self.snapshot
+        task = task_id or snap.current_task_id
+        if task is None:
+            return 0
+        valid = [rid for rid in record_ids if rid in snap.records]
+        if not valid:
+            return 0
+        self._emit_lifecycle(
+            task_id=task,
+            operation="share",
+            reason="user_shared_facts",
+            record_ids=valid,
+        )
+        return len(valid)
+
+    def finish(
+        self,
+        operation: str,
+        *,
+        reason: str | None = None,
+        goal_verified: bool | None = None,
+        turn: int | None = None,
+    ) -> bool:
+        """结束当前任务：complete / cancel / release / expire。"""
+        snap = self.snapshot
+        task = snap.current_task_id
+        if task is None or task in snap.terminal:
+            return False
+        self._emit_lifecycle(
+            task_id=task,
+            operation=operation,
+            reason=reason,
+            goal_verified=goal_verified,
+            turn=turn,
+            origin=snap.current_origin,
+            goal_id=snap.current_goal_id,
+        )
+        return True
+
+    def expire_silent_lightweight(self, *, current_turn: int, ttl_turns: int) -> str | None:
+        """清理长期静默的无 Goal 轻量任务（可解释的过期策略，不把单轮回复当结束）。
+
+        连续 `ttl_turns` 轮没有新消息归属该任务时写 `expire`；返回值是被清理的任务 id。
+        原始会话日志与用户文件保持不变，只是不再注入与默认可召回。
+        """
+        snap = self.snapshot
+        task = snap.current_task_id
+        if task is None or snap.current_origin != "lightweight" or not snap.current():
+            return None
+        meta = snap.task_meta.get(task, {})
+        last_turn = meta.get("last_turn")
+        if last_turn is None:
+            meta["last_turn"] = current_turn
+            return None
+        if current_turn - int(last_turn) < ttl_turns:
+            meta["last_turn"] = current_turn
+            return None
+        self._emit_lifecycle(
+            task_id=task,
+            operation="expire",
+            reason=f"silent_lightweight_ttl_{ttl_turns}_turns",
+            turn=current_turn,
+        )
+        return task
+
+    def mark_turn_seen(self, turn: int) -> None:
+        snap = self.snapshot
+        task = snap.current_task_id
+        if task is not None:
+            snap.task_meta.setdefault(task, {})["last_turn"] = turn
+
+    # —— 内部 ——
+
+    def _active_kind(self, task: str, kind: str, *, author: str) -> list[TaskRecord]:
+        return [
+            record
+            for record in self.snapshot.records.values()
+            if record.task_id == task
+            and record.current
+            and record.kind == kind
+            and record.author == author
+        ]
+
+    def _safe_write(self, **kwargs: Any) -> TaskRecord | None:
+        try:
+            return self._write_record(**kwargs)
+        except TaskMemoryError:
+            return None
+
+
+def _goal_is_active(goal: Any | None) -> bool:
+    if goal is None:
+        return False
+    finished = getattr(goal, "finished", None)
+    if callable(finished):
+        try:
+            if finished():
+                return False
+        except Exception:
+            pass
+    phase = str(getattr(goal, "phase", "") or "")
+    if phase.upper().endswith("COMPLETE"):
+        return False
+    if finished is True:
+        return False
+    return True
+
+
+def _is_new_task_signal(user_text: str) -> bool:
+    text = (user_text or "").strip()
+    if not text:
+        return False
+    head = text[:60]
+    return bool(_NEW_TASK_RE.search(head)) or head.startswith(("新任务", "换个任务", "另一个任务"))
+
+
+def _render_condition(condition: Any) -> str:
+    kind = str(getattr(condition, "kind", "") or "")
+    path = str(getattr(condition, "path", "") or "")
+    if kind.upper().endswith("FILE_EXISTS"):
+        return f"{path} 存在"
+    if kind.upper().endswith("FILE_EQUALS"):
+        return f"{path} 等于指定内容"
+    if kind.upper().endswith("FILE_CONTAINS"):
+        value = str(getattr(condition, "value", "") or "")[:40]
+        return f"{path} 包含 {value!r}"
+    return f"{kind} {path}"
+
+
+__all__ = [
+    "AUTHORITATIVE_AUTHORS",
+    "KINDS",
+    "MODEL_KINDS",
+    "SourceRef",
+    "TaskBoundary",
+    "TaskMemoryError",
+    "TaskMemoryService",
+    "TaskRecord",
+    "TaskSnapshot",
+    "fold_task_state",
+]

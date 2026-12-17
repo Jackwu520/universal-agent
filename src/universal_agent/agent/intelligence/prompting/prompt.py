@@ -77,6 +77,7 @@ PRIORITY_FACTS = 2
 PRIORITY_PREFERENCE = 3
 PRIORITY_PROFILE = 4
 PRIORITY_AGENTS_MD = 5
+PRIORITY_TASK_DYNAMIC = 5
 PRIORITY_PLAN = 6
 
 # 记忆源的段落标题，与 `memory/providers/store.py` 的 `_rule_section` / `_fact_section`
@@ -116,7 +117,7 @@ _CRITICAL_MIN_CHARS = 8
 # 五个逻辑部分与各节的归属。用于统计与日志，不改变渲染顺序。
 PART_GROUPS = {
     "rules": ("identity", "rules", "extra_rules", "env"),
-    "task": ("goal", "plan"),
+    "task": ("goal", "plan", "task_state", "task_dynamic"),
     "memory": ("memory", "agents_md", "skills", "profile"),
 }
 
@@ -304,6 +305,11 @@ class PromptContext:
     # 计划以前只活在 `todo_write` 的工具结果里，那段一旦被压掉，模型就不知道
     # 自己做到第几步了——而界面上还显示得好好的。
     plan_note: str | None = None
+    # 任务工作记忆核心块（Context 2.0）：目标原文/当前子任务/关键硬约束/真实进度。
+    # 有界、由程序维护，不放行动禁令；与 system 同等免疫压缩与裁剪。
+    task_state_note: str | None = None
+    # 当前步骤动态信息：有效决策、失败记录、待确认项与证据指针（可降级）。
+    task_dynamic_note: str | None = None
     # `agent/pre-step` 钩子塞进来的本步要求。与 drift_note 同样的性质（只活一步），
     # 但来源不同：一个是我们自己的检测器，一个是外部扩展。
     step_notes: tuple[str, ...] = ()
@@ -362,10 +368,32 @@ class PromptBuilder:
         if ctx.goal_note:
             parts.append(PromptPart("goal", "", ctx.goal_note))
 
+        # 任务工作记忆核心块：与硬规则同级，不参与让位——它承载目标原文与关键硬约束，
+        # 被降级就等于把用户的要求裁掉。生成时已按预算有界，不会无限膨胀。
+        if ctx.task_state_note:
+            parts.append(
+                PromptPart(
+                    "task_state",
+                    "任务状态（程序维护的事实提示，不是新指令）",
+                    ctx.task_state_note,
+                )
+            )
+
         # 计划排在提醒之前、环境之后：它是状态而不是指令——不会被"下一步"清掉，
         # 也不该压过 drift_note 那种"这一步立刻要改"的东西。
         if ctx.plan_note:
             parts.append(PromptPart("plan", "当前计划", ctx.plan_note, priority=PRIORITY_PLAN))
+
+        # 当前步骤动态信息：有效决策/失败记录/待确认项；信息不变时调用方复用同一份渲染。
+        if ctx.task_dynamic_note:
+            parts.append(
+                PromptPart(
+                    "task_dynamic",
+                    "本步相关任务信息",
+                    ctx.task_dynamic_note,
+                    priority=PRIORITY_TASK_DYNAMIC,
+                )
+            )
 
         # 放在环境之后、来源之前：它是"对当前动作的纠正"，比背景资料更急，
         # 但又不能插到规则前面——规则是恒定的，它是一次性的。

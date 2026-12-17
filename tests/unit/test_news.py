@@ -396,10 +396,15 @@ def _feed_handler(fail: set[str]):
         if name in fail:
             return httpx.Response(500, text="boom")
         title = f"{name}关于{topics[ord(name[0]) % len(topics)]}的消息"
+        # 日期相对当前时间生成：写死日期的夹具会随日历推进滑出 7 天窗口而假红。
+        from datetime import UTC, datetime, timedelta
+        from email.utils import format_datetime
+
+        pub_date = format_datetime(datetime.now(UTC) - timedelta(days=2))
         body = (
             '<?xml version="1.0"?><rss version="2.0"><channel>'
             f"<item><title>{title}</title><link>https://{host}/1</link>"
-            "<pubDate>Wed, 10 Dec 2026 08:00:00 +0800</pubDate>"
+            f"<pubDate>{pub_date}</pubDate>"
             f"<description>{'正文' * 60}</description></item>"
             "</channel></rss>"
         )

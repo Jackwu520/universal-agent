@@ -84,6 +84,9 @@ from universal_agent.extensions.capabilities.tools.definitions.task import (
     SubagentResult,
     SubagentSpawner,
 )
+from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
+    build_task_memory_tools,
+)
 from universal_agent.extensions.capabilities.tools.definitions.visual import build_visual_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
@@ -383,6 +386,10 @@ class Runtime:
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
         tools.extend(build_default_tools(execution, jobs=exec_jobs))
+        # Context 2.0 的只读回查与模型笔记工具：两个开关都开才注册（关闭时模型看不到
+        # 工具名，也就不会声称自己能回查）；会话层的服务由 Agent 自己按 log 构造。
+        if settings.context_2_0 and settings.context_recall:
+            tools.extend(build_task_memory_tools())
         # `scope="self"`：主对话写的经历，出处是**它自己**这段会话。子会话提炼时装配的
         # 是另一个校验器（"parent"），那属于 E1-4，这里不提前接。
         tools.extend(
@@ -1403,6 +1410,14 @@ class Runtime:
             max_chars=self.settings.max_prompt_chars,
             compact_at=self.settings.compact_at,
             compact_keep=self.settings.compact_keep,
+            # Context 2.0：全部单向接线（Settings → AgentConfig），Agent 不读 Settings。
+            context_2_0=self.settings.context_2_0,
+            context_dynamic=self.settings.context_dynamic,
+            context_recall=self.settings.context_recall,
+            task_state_core_chars=self.settings.task_state_core_chars,
+            task_state_dynamic_chars=self.settings.task_state_dynamic_chars,
+            conservative_window_tokens=self.settings.conservative_window_tokens,
+            lightweight_task_ttl_turns=self.settings.lightweight_task_ttl_turns,
             # 模型窗口 token 数。`0`（默认）= **未声明**，此时发前估算整段跳过，
             # 压缩仍只由 `compact_at × max_chars` 的字符口径触发——行为与引入该字段前一致。
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，

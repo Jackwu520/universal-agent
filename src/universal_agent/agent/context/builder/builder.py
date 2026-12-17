@@ -37,6 +37,10 @@ IMAGE_CHARS = 8_000
 # 的"动作后的屏幕"）；更早的画面既贵又不再指导下一步。
 KEEP_IMAGES = 2
 _IMAGE_PLACEHOLDER = "（更早的截图已省略：请求里只保留最近两张画面）"
+# 硬上限的最后手段：当前任务组本身超预算时，按字符截断单条消息正文（保留头尾与
+# 截断标记）；详细原文仍在会话日志（`seq:<编号>`）与工作区文件里，可回查。
+_TRUNCATION_MIN_CHARS = 24
+_TRUNCATION_HEAD_RATIO = 2 / 3
 
 
 def group_units(messages: Sequence[Message]) -> list[list[Message]]:
@@ -151,10 +155,17 @@ class BuiltContext:
     task_chars: int = 0
     # 裁剪后仍在上下文里的、当前任务**之前**的消息字符数。
     history_chars: int = 0
+    # 为了满足 max_chars 硬上限而截断（不是整组丢弃）的消息量。
+    truncated_chars: int = 0
+    truncated_seqs: tuple[int, ...] = ()
 
     @property
     def trimmed(self) -> bool:
         return self.dropped_units > 0
+
+    @property
+    def truncated(self) -> bool:
+        return self.truncated_chars > 0
 
 
 class ContextBuilder:
@@ -217,12 +228,22 @@ class ContextBuilder:
         # 没有可保护的东西，按原规则照常裁。
         task_index = _last_user_unit(units)
         dropped: list[list[tuple[int, Message]]] = []
-        while total > budget and len(units) > self._min_units and task_index != 0:
+        # 硬上限：优先整组裁掉最旧的历史，但不再因为 `task_index == 0` 就完全停手——
+        # 只要还剩不止一个组，就能从头部裁；当前任务组最终必须留下。
+        while total > budget and len(units) > 1 and (task_index is None or task_index != 0):
             removed = units.pop(0)
             total -= _unit_chars(removed)
             dropped.append(removed)
             if task_index is not None and task_index > 0:
                 task_index -= 1
+
+        # 剩下来的组仍然超预算：说明当前任务组自身（本轮多条工具往返或超大工具结果）
+        # 就超过了 `max_chars`。从最旧的组/消息开始截断正文，保留头尾与回查提示，
+        # 让 `max_chars` 真正成为请求字符上限，而不是"大致接近"。
+        truncated_chars = 0
+        truncated_seqs: list[int] = []
+        if total > budget:
+            units, total, truncated_chars, truncated_seqs = _truncate_units(units, total, budget)
 
         messages: list[Message] = []
         if system is not None:
@@ -247,7 +268,69 @@ class ContextBuilder:
             summary_chars=summary_chars,
             task_chars=task_chars,
             history_chars=max(0, remaining - task_chars),
+            truncated_chars=truncated_chars,
+            truncated_seqs=tuple(truncated_seqs),
         )
+
+
+def _truncation_marker(seq: int, removed: int) -> str:
+    return f"…（中间已截断 {removed} 字；完整原文可用 task_recall 查 seq:{seq} 或重新读取原文件）…"
+
+
+def _truncate_message(message: Message, seq: int, target_chars: int) -> Message:
+    """把消息文本压到 `target_chars` 以内（保留头尾与回查标记），图片块原样保留。"""
+    text = message.text
+    if len(text) <= target_chars:
+        return message
+    # 标记长度随 removed 位数变化，迭代一次让最终长度落在目标内。
+    removed = len(text) - target_chars
+    marker = _truncation_marker(seq, removed)
+    keep = max(1, target_chars - len(marker))
+    removed = len(text) - keep
+    marker = _truncation_marker(seq, removed)
+    keep = max(1, target_chars - len(marker))
+    head = int(keep * _TRUNCATION_HEAD_RATIO)
+    tail = keep - head
+    new_text = text[:head] + marker + (text[-tail:] if tail > 0 else "")
+    blocks: list[object] = [TextBlock(text=new_text)]
+    blocks.extend(block for block in message.content if not isinstance(block, TextBlock))
+    return message.model_copy(update={"content": blocks})
+
+
+def _truncate_units(
+    units: list[list[tuple[int, Message]]], total: int, budget: int
+) -> tuple[list[list[tuple[int, Message]]], int, int, list[int]]:
+    """把剩余消息组压进预算：从最旧组、组内最旧消息开始截断，绝不丢弃 user 消息。"""
+    truncated_chars = 0
+    truncated_seqs: list[int] = []
+    # 两轮：先只截非 user 消息（工具结果/assistant 文本），仍不够再截 user 消息正文。
+    for allow_user in (False, True):
+        for unit in units:
+            for message_index, (seq, message) in enumerate(unit):
+                if total <= budget:
+                    return units, total, truncated_chars, truncated_seqs
+                if message.role == "user" and not allow_user:
+                    continue
+                text = message.text
+                if len(text) <= _TRUNCATION_MIN_CHARS:
+                    continue
+                excess = total - budget
+                target = max(_TRUNCATION_MIN_CHARS, len(text) - excess)
+                if target >= len(text):
+                    continue
+                new_message = _truncate_message(message, seq, target)
+                old_cost = estimate_chars([message])
+                new_cost = estimate_chars([new_message])
+                if new_cost >= old_cost:
+                    continue
+                unit[message_index] = (seq, new_message)
+                total -= old_cost - new_cost
+                truncated_chars += max(0, old_cost - new_cost)
+                if seq not in truncated_seqs:
+                    truncated_seqs.append(seq)
+        if total <= budget:
+            break
+    return units, total, truncated_chars, truncated_seqs
 
 
 def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
