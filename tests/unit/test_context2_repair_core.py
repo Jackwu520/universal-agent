@@ -315,6 +315,32 @@ def test_deterministic_summary_reports_reason_and_drops_stale() -> None:
     assert deterministic_summary(empty_plan, 100, reason="empty") != ""
 
 
+def test_deterministic_summary_drops_missing_item_once_transcript_reports_it_exists() -> None:
+    """工具结果已报告对象存在时，继承摘要里的“尚未创建/未完成”不得继续出现。"""
+    plan = CompactionPlan(
+        start_seq=0,
+        end_seq=8,
+        before_chars=2000,
+        units=8,
+        transcript=(
+            "[tool] tests/ 已存在并包含 9 个测试，其中 5 个通过；已生成 artifacts/p01_schema.md\n"
+            "[user] 继续，不要重复提示预算。"
+        ),
+        carried="【进展】\n- P01 已生成\n【未完成】\n- tests/ 尚未创建\n- 旧存储实现待替换\n",
+    )
+    text = deterministic_summary(plan, 900, reason="timeout")
+    assert "摘要生成降级" in text
+    assert "tests/ 尚未创建" not in text
+    assert "旧存储实现待替换" in text
+    # 同一规则也适用于被继承条目的条件化补回。
+    carried, _restored = carry_protected(
+        "【未完成】\n- tests/ 尚未创建\n- 权限收尾待补",
+        "【进展】\n- 工具确认 tests/ 已存在并包含测试\n【未完成】\n- 仅保留新条目",
+        context_text="tool: tests/ 已存在并包含 9 个测试",
+    )
+    assert "tests/ 尚未创建" not in carried and "权限收尾待补" in carried
+
+
 async def test_routine_progress_sentences_are_not_registered_as_constraints(tmp_path) -> None:
     log, svc = await _setup(tmp_path)
     first = (
