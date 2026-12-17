@@ -17,7 +17,13 @@ from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.builder.compact import CompactionPlan, Compactor
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.agent.context.session.repair import repair
 from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.agent.intelligence.contracts.types import (
+    SystemMessage,
+    TextBlock,
+    UserMessage,
+)
 from universal_agent.agent.intelligence.routing.registry import (
     CallSpec,
     LlmRegistry,
@@ -259,6 +265,102 @@ async def test_turn_outcome_handoff_after_step_budget_exhausted(tmp_path: Path) 
     assert "不会自动续跑" not in system
     assert agent.compaction_stats()["last_compaction_seq"] is None
     assert set(agent.compaction_stats()) >= {"success", "degraded", "failed"}
+
+
+async def test_crashed_turn_outcome_backfilled_after_repair(tmp_path: Path) -> None:
+    agent, fake, log = await _build(
+        tmp_path,
+        [
+            text_stream("先完成一轮"),
+            text_stream("已按上次状态继续"),
+            text_stream("再继续"),
+        ],
+        max_steps=4,
+    )
+    agent.send("重写存储并重验测试。")
+    first = await agent.run_turn()
+    assert first is not None and first.reason is TurnEndReason.COMPLETED
+
+    # 模拟强杀：turn 2 在工具执行中中断；修复只补写 tool/result(OUTCOME_UNKNOWN) 与
+    # turn/end(interrupted)，进程内那条 turn_outcome 注册路径来不及运行。
+    log.user_message("执行副作用写入 out.txt。")
+    log.turn_start(2, permission="allow")
+    log.step_start(2, 1)
+    log.tool_call("c_kill", "write_file", {"path": "out.txt", "content": "x"}, turn=2, step=1)
+    log.tool_start("c_kill", turn=2, step=1)
+    await log.flush(durable=True)
+    repaired = await repair(log)
+    assert repaired and repaired[-1].type is SessionEventType.TURN_END
+    assert not [
+        e
+        for e in log.events
+        if e.type is SessionEventType.TASK_MEMORY
+        and isinstance(e.data, dict)
+        and (e.data.get("source") or {}).get("type") == "turn_outcome"
+    ]
+
+    agent.send("继续。")
+    second = await agent.run_turn()
+    assert second is not None and second.reason is TurnEndReason.COMPLETED
+    system = fake.requests[1].messages[0].text
+    assert "上次运行未正常结束（interrupted" in system
+    assert "未决副作用" in system and "write_file[c_kill]" in system
+
+    def _outcomes_of(turn: int) -> list[object]:
+        return [
+            e
+            for e in log.events
+            if e.type is SessionEventType.TASK_MEMORY
+            and isinstance(e.data, dict)
+            and (e.data.get("source") or {}).get("type") == "turn_outcome"
+            and (e.data.get("source") or {}).get("turn") == turn
+        ]
+
+    assert len(_outcomes_of(2)) == 1
+    # 幂等：下一轮不会为同一 turn 重复补登。
+    agent.send("再继续。")
+    third = await agent.run_turn()
+    assert third is not None and third.reason is TurnEndReason.COMPLETED
+    assert len(_outcomes_of(2)) == 1
+
+
+async def test_discovery_entry_tools_kept_under_tight_tool_budget(tmp_path: Path) -> None:
+    agent, _fake, _log = await _build(tmp_path, [], extra_tools=40)
+    specs = agent._tool_specs()
+    names = {spec.name: spec for spec in specs}
+    messages = [
+        SystemMessage(content=[TextBlock(text="x" * 800)]),
+        UserMessage(content=[TextBlock(text="请核对任务状态")]),
+    ]
+    meter = agent._meter
+    msg_tokens = sum(int(v) for v in meter.estimate_parts(messages, []).values())
+
+    def _tool_cost(name: str) -> int:
+        return int(meter.estimate_parts([], [names[name]]).get("tools", 0))
+
+    # 让工具预算只够放"发现入口 + 已加载工具"，放不下再多一个普通常驻工具：
+    # 旧排序下 read_file/write_file 会先占满预算，tool_search/tool_load 被裁掉。
+    agent._loaded_tools.add("synth_07")
+    must_cost = sum(_tool_cost(name) for name in ("tool_search", "tool_load", "synth_07"))
+    chosen_spec: CallSpec | None = None
+    for window in range(1200, 8000, 25):
+        capability = ModelCapability(context_window=window, max_output_tokens=256)
+        call_spec = CallSpec(provider="fake", model="test-model", capability=capability)
+        decision = agent._input_budget_decision(call_spec)
+        if not decision.enabled:
+            continue
+        reserve = max(64, min(256, decision.input_budget // 20))
+        allowance = decision.input_budget - msg_tokens - reserve
+        if must_cost <= allowance < must_cost + _tool_cost("read_file"):
+            chosen_spec = call_spec
+            break
+    assert chosen_spec is not None
+
+    fitted = agent._fit_tool_specs(specs, chosen_spec, messages)
+    fitted_names = [spec.name for spec in fitted]
+    assert {"tool_search", "tool_load", "synth_07"} <= set(fitted_names)
+    assert "read_file" not in fitted_names
+    assert len(fitted) < len(specs)
 
 
 async def test_compaction_stats_and_reasoning_budget_by_capability(tmp_path: Path) -> None:

@@ -61,6 +61,7 @@ from universal_agent.agent.context.session.events import (
 from universal_agent.agent.context.session.goal import SessionGoalService
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import latest_todos
+from universal_agent.agent.context.session.repair import TOOL_OUTCOME_UNKNOWN
 from universal_agent.agent.context.session.surface import fold_surface_nodes
 from universal_agent.agent.context.session.task_memory import (
     TaskMemoryService,
@@ -816,6 +817,9 @@ class Agent:
             user_text = "\n\n".join(text for _, text in user_pairs).strip()
             self._turn_user_text = user_text
 
+            # 崩溃/强杀恢复：修复补出的 interrupted turn/end 在进程内没有对应的
+            # turn_outcome（当时进程已死），下一次合法续跑开始前先从已核实事件补登。
+            self._backfill_interrupted_outcome()
             ttl = self._config.lightweight_task_ttl_turns
             if ttl > 0:
                 tm.expire_silent_lightweight(current_turn=turn, ttl_turns=ttl)
@@ -990,6 +994,112 @@ class Agent:
                 exc_info=True,
             )
             return False
+
+    def _backfill_interrupted_outcome(self) -> int:
+        """崩溃/强杀恢复：把修复补出的非正常 turn/end 幂等补登为任务记忆。
+
+        `repair()` 只补写 `tool/result(TOOL_OUTCOME_UNKNOWN)` 与 `turn/end(interrupted)`，
+        不认识任务记忆；进程在工具执行中被杀时 `_record_turn_outcome` 来不及运行。
+        所以恢复后的第一次合法续跑要从已核实事件补登（停止原因、步骤数、已完成/待办、
+        未决副作用），下一次请求才看得到。幂等由 `register_turn_outcome` 保证。
+        """
+        if not self._config.context_2_0:
+            return 0
+        try:
+            events = self._log.events
+            last_end = None
+            for event in events:
+                if event.type is SessionEventType.TURN_END:
+                    last_end = event
+            if last_end is None:
+                return 0
+            data = last_end.data if isinstance(last_end.data, Mapping) else {}
+            reason = str(data.get("reason") or "")
+            if not reason or reason == str(TurnEndReason.COMPLETED):
+                return 0
+            turn = data.get("turn")
+            if not isinstance(turn, int) or isinstance(turn, bool):
+                return 0
+            snap = self._task_memory.snapshot
+            task_id = snap.current_task_id if snap.current() else None
+            if task_id is None or task_id in snap.released or task_id in snap.terminal:
+                return 0
+            for existing in snap.records.values():
+                if (
+                    existing.task_id == task_id
+                    and existing.source.type == "turn_outcome"
+                    and existing.source.turn == turn
+                ):
+                    return 0
+            steps = sum(
+                1
+                for event in events
+                if event.type is SessionEventType.STEP_START and event.data.get("turn") == turn
+            )
+            calls: dict[str, str] = {}
+            for event in events:
+                if event.type is SessionEventType.TOOL_CALL and event.data.get("turn") == turn:
+                    call_id = event.data.get("tool_call_id")
+                    if isinstance(call_id, str) and call_id:
+                        calls[call_id] = str(event.data.get("name") or "")
+            effects: list[str] = []
+            for event in events:
+                if event.type is not SessionEventType.TOOL_RESULT:
+                    continue
+                if str(event.data.get("code") or "") != TOOL_OUTCOME_UNKNOWN:
+                    continue
+                message = event.data.get("message")
+                call_id = message.get("tool_call_id") if isinstance(message, Mapping) else None
+                if not isinstance(call_id, str) or call_id not in calls:
+                    continue
+                name = calls[call_id]
+                definition = self._executor.registry.get(name)
+                if (
+                    definition is not None
+                    and str(getattr(definition, "danger", "")).lower() == "read"
+                ):
+                    continue
+                effects.append(f"{name}[{call_id}]")
+            todos = [item for item in latest_todos(events) if isinstance(item, dict)]
+            done = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) == TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            pending = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) != TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            error_raw = data.get("error")
+            error = error_raw if isinstance(error_raw, dict) else {}
+            code = str(error.get("code") or "") or None
+            message_text = str(error.get("message") or "") or None
+            if reason == str(TurnEndReason.ABORTED) and not message_text:
+                cause = data.get("cancel_cause")
+                if cause:
+                    message_text = f"cancelled by user ({cause})"
+            created = self._task_memory.register_turn_outcome(
+                turn=turn,
+                reason=reason,
+                steps=steps,
+                error_code=code,
+                error_message=message_text,
+                done_todos=done,
+                pending_todos=pending,
+                pending_side_effects=effects,
+                source_seq=last_end.seq,
+            )
+            return len(created)
+        except Exception:
+            _LOGGER.warning(
+                "interrupted turn outcome backfill failed (session=%s)",
+                self.session_id,
+                exc_info=True,
+            )
+            return 0
 
     def _pending_side_effects(self, *, turn: int) -> list[str]:
         """本 turn 内已发起但没有对应结果的工具调用（只列可能改变外部状态的工具）。
@@ -2166,16 +2276,24 @@ class Agent:
         pool = self._discovery_select(specs) if discovery else specs
         by_name = {tool.name: tool for tool in pool}
         order_key = self._tool_order_key()
-        ordered = sorted(
+        ordered_names = sorted(
             (tool.name for tool in pool),
             key=lambda name: order_key(name),
         )
-        # 正式 Goal 仍在推进时，update_goal/get_goal 是收尾必需：先保它们，避免
-        # 逐 step 增长的对话历史把工具预算挤到只剩文件工具，模型无法声明完成。
+        # 紧预算下先保"说了要给"的集合，避免被逐 step 增长的对话历史挤掉：
+        # 发现模式常驻 tool_search/tool_load（否则模型无法继续发现）；活跃 Goal 的
+        # update_goal/get_goal（收尾必需）；已 tool_load 的工具（已承诺下一次提供定义）。
+        must_have: list[str] = []
+        if discovery:
+            must_have.extend(name for name in ("tool_search", "tool_load") if name in by_name)
         goal = self._goal.get()
         if goal is not None and not getattr(goal, "finished", False):
-            goal_tools = [name for name in ("update_goal", "get_goal") if name in by_name]
-            ordered = goal_tools + [name for name in ordered if name not in goal_tools]
+            must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
+        if discovery:
+            must_have.extend(name for name in sorted(self._loaded_tools) if name in by_name)
+        must_have = list(dict.fromkeys(must_have))
+        must_set = set(must_have)
+        ordered = must_have + [name for name in ordered_names if name not in must_set]
         chosen: dict[str, int] = {}
         used = 0
         for name in ordered:

@@ -132,6 +132,51 @@ _SENTENCE_SPLIT_RE = re.compile(r"[。；;！!？?\n]+")
 _FRAMING_SENTENCE_RE = re.compile(
     r"^(第[0-9一二三四五六七八九十百零]+轮[^\n]{0,12}启动|最终目标[：:]|以下是[^\n]{0,40}(约束|要求|规则))"
 )
+# 轮次/条目编号前缀："第4轮需求修订："、"turn2.1 "、"R02S1.1 "。只用于判断句子正文，
+# 记录里仍逐字保留完整原文。
+_TURN_LABEL_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百零]+\s*(?:轮|步|阶段)[^：:\n]{0,10}[：:]\s*"
+    r"|[A-Za-z]*\d+[A-Za-z0-9]*(?:\.\d+)+\s+"
+    r"|[A-Za-z]+\d+\s*[：:]\s*)"
+)
+# 叙述/例行进度句开头（"继续推进…"、"核对…确认没有越界写入…"）：整条消息保留原文
+# 不代表每句都是永久约束；没有硬性要求信号的这类句子不占关键约束块。
+_NARRATIVE_START_RE = re.compile(
+    r"^(?:请|先|并|再|继续|独立|详细|逐一|逐项|认真|同时|然后|随后|最后)*\s*"
+    r"(?:例行|核对|检查|确认|复核|核实|记录|登记|整理|推进|继续|执行|等待|汇总|跟进|汇报|查看|补充)"
+)
+# 硬性要求/变更信号：带这些词的句子即使以叙述动词开头也登记（例如"请重写…"、
+# "错误或未完成的产物不能算通过"）。
+_STRONG_REQUIREMENT_CUES: tuple[str, ...] = (
+    "必须",
+    "不得",
+    "禁止",
+    "严禁",
+    "只能",
+    "不能",
+    "一律",
+    "务必",
+    "不许",
+    "不允许",
+    "不可以",
+    "不要",
+    "不再",
+    "改为",
+    "改成",
+    "改用",
+    "换成",
+    "换用",
+    "替换为",
+    "替换成",
+    "取消",
+    "作废",
+    "废弃",
+    "重写",
+    "删除",
+    "移除",
+    "忽略",
+    "要求",
+)
 _COMPOSITE_SPLIT_RE = re.compile(r"[。；;\n]+")
 _QUESTION_SENTENCE_RE = re.compile(
     r"^(为什么|怎么|如何|是否|能否|能不能|可否|要不要|是不是|有没有)"
@@ -928,7 +973,18 @@ class TaskMemoryService:
                 continue
             if _FRAMING_SENTENCE_RE.match(sentence):
                 continue
-            if not any(cue in sentence for cue in _REQUIREMENT_CUES):
+            body = _TURN_LABEL_RE.sub("", sentence, count=1).strip()
+            if not body:
+                continue
+            if not any(cue in body for cue in _REQUIREMENT_CUES):
+                continue
+            # 一条消息里的例行进度叙述（"第N轮：继续推进…"、"turn2.1 核对…确认没有
+            # 越界写入…"）不是永久约束：原文仍在 Session 日志可查。仅在没有硬性要求
+            # 信号时跳过，避免误删真正的多句/无固定标记词需求。
+            if not any(cue in body for cue in _STRONG_REQUIREMENT_CUES) and (
+                _NARRATIVE_START_RE.match(body)
+                or any(word in body for word in ("然后", "接着", "随后"))
+            ):
                 continue
             if sentence in existing:
                 continue

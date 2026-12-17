@@ -245,10 +245,12 @@ def render_task_state(
         core_lines.append((5, f"当前请求：{_clip(user_request, 200)}"))
 
     # 硬约束：用户原文约束 + 验收条件（权威来源）。用户约束优先级高于子任务/进度，
-    # 保证最新修订与未替代的关键限制在紧预算下不会被目标原文和旧编号挤掉。
-    def _record_order(record: TaskRecord) -> tuple[int, int, str]:
+    # 且按来源消息 seq 由新到旧排（同一消息内保持原句顺序）：紧预算下先展示最新有效
+    # 修订与未替代的关键限制，避免目标原文和旧编号把新要求挤出核心块。
+    def _record_order(record: TaskRecord) -> tuple[int, int, int, str]:
         digits = record.id[1:] if record.id[1:].isdigit() else "999999"
-        return (0 if record.author == "user" else 1, int(digits), record.id)
+        seq = int(record.source.seq) if record.source.seq is not None else 0
+        return (0 if record.author == "user" else 1, -seq, int(digits), record.id)
 
     constraints = sorted(
         {record.id: record for record in records if record.kind == "constraint"}.values(),

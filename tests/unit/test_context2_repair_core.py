@@ -313,3 +313,67 @@ def test_deterministic_summary_reports_reason_and_drops_stale() -> None:
     # 空 transcript 且无 carried → 无材料可降级。
     empty_plan = CompactionPlan(start_seq=0, end_seq=1, before_chars=10, units=1, transcript="")
     assert deterministic_summary(empty_plan, 100, reason="empty") != ""
+
+
+async def test_routine_progress_sentences_are_not_registered_as_constraints(tmp_path) -> None:
+    log, svc = await _setup(tmp_path)
+    first = (
+        "硬性约束：\n"
+        "- 存储格式采用 JSON Lines，路径 data/ledger.jsonl。\n"
+        "- 金额必须用整数分存储，禁止浮点数。\n"
+        "第2轮：继续推进日常进度记录，保持任务连续性。\n"
+        "turn2.1 核对工作区文件清单与进度编号，确认没有越界写入或临时残留，"
+        "并复核上一阶段记录的关键字保持一致。\n"
+        "请通过 shell 写入 artifacts/side_effect.txt 作为标记，然后等待 120 秒。"
+    )
+    ev, _ = _start(log, svc, first, turn=1)
+    records = svc.register_user_constraints(first, user_seq=ev.seq, turn=1)
+    texts = [r.text for r in records]
+    assert any("存储格式采用 JSON Lines" in text for text in texts)
+    assert any("金额必须用整数分存储" in text for text in texts)
+    assert not any("保持任务连续性" in text for text in texts)
+    assert not any("越界写入" in text for text in texts)
+    assert not any("side_effect.txt" in text for text in texts)
+
+    # 真修订仍被登记并替代旧存储约束；"请重写…"带硬性要求信号，即使以叙述动词开头也保留。
+    second = (
+        "第4轮需求修订：存储不再使用 JSON Lines，改用 SQLite，读写 data/ledger.db。"
+        "请重写受影响的存储实现并重跑受影响的测试。"
+    )
+    ev2, _ = _start(log, svc, second, turn=2)
+    created = svc.register_user_constraints(second, user_seq=ev2.seq, turn=2)
+    assert any("SQLite" in r.text for r in created)
+    assert any("请重写受影响的存储实现" in r.text for r in created)
+    snap = svc.snapshot
+    old = next(
+        r for r in snap.records.values() if "JSON Lines" in r.text and r.kind == "constraint"
+    )
+    assert old.status == "superseded"
+
+
+async def test_core_prioritizes_newest_constraint_under_tight_budget(tmp_path) -> None:
+    log, svc = await _setup(tmp_path)
+    first = (
+        "金额必须用整数分存储，禁止浮点数。导出格式采用 CSV，带表头。"
+        "所有报告必须用中文输出。报告文件必须使用 UTF-8 编码，禁止 BOM。"
+    )
+    ev1, _ = _start(log, svc, first, turn=1)
+    svc.register_user_constraints(first, user_seq=ev1.seq, turn=1)
+    second = "存储不再使用 JSON Lines，改用 SQLite，读写 data/ledger.db。"
+    ev2 = log.user_message(second)
+    svc.begin_turn(turn=2, user_seq=ev2.seq, user_text=second, goal=None)
+    svc.register_user_constraints(second, user_seq=ev2.seq, turn=2)
+
+    rendered = render_task_state(
+        svc.snapshot,
+        current_task_id=svc.current_task_id,
+        origin="lightweight",
+        goal=None,
+        user_request=None,
+        max_core_chars=330,
+    )
+    core = rendered.core or ""
+    assert "SQLite" in core and "data/ledger.db" in core
+    # 装不下的旧约束不静默消失：有缩略回查入口或明确未展开计数。
+    assert rendered.counts["constraints"] == 5
+    assert "缩略，回查见记录号/seq" in core or "另有" in core or rendered.counts["core_shrunk"] > 0
