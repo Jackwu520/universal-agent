@@ -245,6 +245,20 @@ async def test_goal_bind_sync_and_authority_records(tmp_path) -> None:
     assert svc.snapshot.current_goal_id == "g1"
     # 已有记录延续，不因绑定 Goal 丢失。
     assert svc.snapshot.records[constraint[0].id].current
+    # 绑定后的下一轮：仍归属同一个已绑定任务，不会再 switch 成 goal-g1 而把原约束留在旧任务里。
+    lifecycle_before = len(svc.snapshot.task_order)
+    again = svc.begin_turn(turn=3, user_seq=None, user_text="继续推进", goal=goal)
+    assert again.task_id == f"lt-{user_event.seq}" and again.goal_bound is True
+    assert again.previous_task_id is None and again.started is False
+    assert svc.snapshot.current_task_id == f"lt-{user_event.seq}"
+    assert len(svc.snapshot.task_order) == lifecycle_before
+    assert svc.snapshot.records[constraint[0].id].current
+    assert svc.snapshot.active_records(svc.current_task_id)
+    # 声明完成但尚未核验：任务归属保留，不新开任务也不丢已有记录。
+    declared = _goal(phase="complete", verification_state="pending")
+    pending = svc.begin_turn(turn=4, user_seq=None, user_text="确认一下", goal=declared)
+    assert pending.task_id == f"lt-{user_event.seq}" and pending.goal_bound is True
+    assert svc.snapshot.current_task_id == f"lt-{user_event.seq}"
 
     created = svc.sync_goal(goal, turn=2)
     kinds = {record.kind for record in created}

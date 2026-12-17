@@ -553,11 +553,18 @@ class TaskMemoryService:
         active = snap.current()
         goal_active = _goal_is_active(goal)
 
+        def _bound_to_goal(goal_id: str) -> bool:
+            # 任务归属以绑定关系为准：既可能是 `goal-<id>`，也可能是由轻量任务
+            # `bind_goal` 延续下来的原任务标识（任务书要求保留任务标识与已有记录）。
+            return bool(
+                active and snap.current_goal_id == goal_id and snap.current_origin == "goal"
+            )
+
         if goal is not None and not goal_active:
             # 声明完成但尚未核验/待人工确认：任务归属保留，不因相位变成 complete 就
             # 开启新任务——否则下一轮用户一句“确认一下”会被当成一个无关的新任务。
             goal_id = str(getattr(goal, "id", "") or "")
-            if current == f"goal-{goal_id}" and active and snap.current_goal_id == goal_id:
+            if _bound_to_goal(goal_id):
                 verification = getattr(goal, "verification", None)
                 state = str(getattr(verification, "state", "") or "").lower()
                 if state != "verified":
@@ -566,7 +573,7 @@ class TaskMemoryService:
         if goal_active:
             goal_id = str(getattr(goal, "id", "") or "")
             goal_task = f"goal-{goal_id}"
-            if current == goal_task and active and snap.current_goal_id == goal_id:
+            if _bound_to_goal(goal_id):
                 return TaskBoundary(task_id=current, origin="goal", goal_bound=True)
             if active and snap.current_origin == "lightweight" and snap.current_goal_id is None:
                 # 轻量任务转正式 Goal：保留任务标识与已有记录，只绑定目标。

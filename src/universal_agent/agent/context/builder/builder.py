@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -25,7 +26,9 @@ from universal_agent.agent.intelligence.contracts.types import (
     AssistantMessage,
     ImageBlock,
     Message,
+    ReasoningBlock,
     TextBlock,
+    ToolCallBlock,
     ToolResultMessage,
 )
 
@@ -108,14 +111,31 @@ def keep_last_images(message: Message, keep: int) -> Message:
 
 
 def estimate_chars(messages: Sequence[Message]) -> int:
+    """估算消息真正发出去时的字符占用（含协议包装，宁可略高不可低估）。
+
+    先前的实现只按 `len(text)` 加固定 24 字估算结构：角色前缀、工具调用
+    `<tool_call name=...>{json}</tool_call>` 包装、tool 消息的 `tool_call_id`
+    都没算进去，于是一次带 9 个工具往返的请求实测比估算多出几百字，
+    `max_chars` 这个"硬上限"实际被突破。这里把每一项按线上格式显式计入，
+    使 `max_chars` 对完整请求文本成立（工具 schema 仍由调用方单独核算）。
+    """
     total = 0
     for message in messages:
-        total += 24  # 角色/结构的固定开销，低估会让长会话反复超限
+        role_overhead = len(getattr(message, "role", "")) + 3  # "[role] "
+        total += max(24, role_overhead)  # 角色/结构的固定开销，低估会让长会话反复超限
         total += len(message.text)
         total += IMAGE_CHARS * count_images(message)
         if isinstance(message, AssistantMessage):
             for call in message.tool_calls:
-                total += len(call.name) + len(str(call.arguments))
+                try:
+                    args_text = json.dumps(call.arguments, ensure_ascii=False)
+                except Exception:
+                    args_text = str(call.arguments)
+                # "\n<tool_call name=" + name + ">" + args + "</tool_call>"
+                total += len(call.name) + len(args_text) + len("\n<tool_call name=></tool_call>")
+        elif isinstance(message, ToolResultMessage):
+            # " tool_call_id=" + id
+            total += len(message.tool_call_id) + len(" tool_call_id=")
     return total
 
 
@@ -297,6 +317,55 @@ def _truncate_message(message: Message, seq: int, target_chars: int) -> Message:
     return message.model_copy(update={"content": blocks})
 
 
+def _shrink_json_values(value: object, limit: int) -> object:
+    """递归截断 JSON 结构里的长字符串，保持结构合法；用于历史工具调用参数的预览。"""
+    if isinstance(value, str):
+        if len(value) <= limit:
+            return value
+        head = max(1, int(limit * _TRUNCATION_HEAD_RATIO))
+        tail = max(0, limit - head)
+        return value[:head] + "…（参数已截断）…" + (value[-tail:] if tail > 0 else "")
+    if isinstance(value, list):
+        return [_shrink_json_values(item, limit) for item in value]
+    if isinstance(value, dict):
+        return {key: _shrink_json_values(item, limit) for key, item in value.items()}
+    return value
+
+
+def _truncate_tool_call_args(message: Message, excess: int) -> Message:
+    """把历史 assistant 消息里的工具调用参数压到更短（只影响请求视图，不改日志）。
+
+    参数通常是 write_file 的整段正文——在历史里它既贵又已被工具结果/产物取代。
+    按超出量逐步收紧字符串上限，保留头尾与合法 JSON 结构；原文仍在会话日志
+    （`seq:<编号>`）里可回查。绝不触碰当步尚未执行的实时参数。
+    """
+    if not isinstance(message, AssistantMessage) or not message.tool_calls:
+        return message
+    old_cost = estimate_chars([message])
+    current = message
+    # 逐档缩短字符串上限，直到总估算降到 old_cost - excess 以下或无法再减。
+    for limit in (480, 240, 120, 60, 24, 8):
+        calls: list[TextBlock | ReasoningBlock | ToolCallBlock] = []
+        for block in current.content:
+            if isinstance(block, ToolCallBlock) and block.type == "tool_call":
+                shrunk = _shrink_json_values(block.arguments, limit)
+                calls.append(
+                    block.model_copy(
+                        update={
+                            "arguments": shrunk if isinstance(shrunk, dict) else block.arguments
+                        }
+                    )
+                )
+            else:
+                calls.append(block)
+        candidate = current.model_copy(update={"content": calls})
+        new_cost = estimate_chars([candidate])
+        current = candidate
+        if new_cost <= old_cost - excess:
+            break
+    return current
+
+
 def _truncate_units(
     units: list[list[tuple[int, Message]]], total: int, budget: int
 ) -> tuple[list[list[tuple[int, Message]]], int, int, list[int]]:
@@ -330,6 +399,24 @@ def _truncate_units(
                     truncated_seqs.append(seq)
         if total <= budget:
             break
+    # 文本截完仍超：历史工具调用参数（如 write_file 正文）占了大头，按需收紧。
+    if total > budget:
+        for unit in units:
+            for message_index, (seq, message) in enumerate(unit):
+                if total <= budget:
+                    break
+                if not (isinstance(message, AssistantMessage) and message.tool_calls):
+                    continue
+                old_cost = estimate_chars([message])
+                new_message = _truncate_tool_call_args(message, total - budget)
+                new_cost = estimate_chars([new_message])
+                if new_cost >= old_cost:
+                    continue
+                unit[message_index] = (seq, new_message)
+                total -= old_cost - new_cost
+                truncated_chars += max(0, old_cost - new_cost)
+                if seq not in truncated_seqs:
+                    truncated_seqs.append(seq)
     return units, total, truncated_chars, truncated_seqs
 
 

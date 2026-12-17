@@ -162,9 +162,13 @@ def render_task_state(
         core_lines.append((3, f"当前请求：{_clip(user_request, 200)}"))
 
     # 硬约束：用户原文约束 + 验收条件（权威来源）排在最前。
+    def _record_order(record: TaskRecord) -> tuple[int, int, str]:
+        digits = record.id[1:] if record.id[1:].isdigit() else "999999"
+        return (0 if record.author == "user" else 1, int(digits), record.id)
+
     constraints = sorted(
         {record.id: record for record in records if record.kind == "constraint"}.values(),
-        key=lambda record: (0 if record.author == "user" else 1, record.id),
+        key=_record_order,
     )
     if constraints:
         core_lines.append((4, "关键约束（权威原文，不得被模型笔记改写）："))
@@ -215,12 +219,19 @@ def render_task_state(
     for record in dynamic_records:
         tokens = tokenize(record.text + " " + (record.source.path or ""))
         overlap = len(focus_terms & set(tokens))
-        # 失败与待确认项默认保留（它们的价值在"别忘了"），其余按相关性与新近度。
-        priority = 0 if record.kind in ("failure", "open_question") else 1
-        scored.append((-overlap, priority, record))
+        # 失败/待确认默认保留（价值在"别忘了"）；其次有效决策、技术事实，最后才是
+        # 产物引用——每步 write_file 都产生一条产物，若按新近度排会把决策挤出预算。
+        kind_priority = {
+            "failure": 0,
+            "open_question": 0,
+            "decision": 1,
+            "fact": 2,
+            "artifact": 3,
+        }.get(record.kind, 2)
+        scored.append((-overlap, kind_priority, record))
     scored.sort(
         key=lambda item: (
-            0 if item[2].kind in ("failure", "open_question") else 1,
+            item[1],
             item[0],
             int(item[2].id[1:]) if item[2].id[1:].isdigit() else 0,
         )

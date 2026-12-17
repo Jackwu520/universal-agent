@@ -782,6 +782,14 @@ class Agent:
                 and snap.current_origin == "lightweight"
                 and _is_user_end_signal(user_text)
             ):
+                if snap.current_task_id is not None:
+                    self._deliver_task_experience(
+                        snapshot=snap,
+                        task_id=snap.current_task_id,
+                        origin=snap.current_origin or "lightweight",
+                        reason="user_ended_lightweight",
+                        turn=turn,
+                    )
                 tm.finish("release", reason="user_ended_lightweight", turn=turn)
                 tm.mark_turn_seen(turn)
                 return
@@ -830,6 +838,15 @@ class Agent:
             snap = self._task_memory.snapshot
             if not snap.current() or snap.current_goal_id != getattr(goal, "id", None):
                 return False
+            if snap.current_task_id is not None:
+                # 先按释放前的投影构造终态经验材料，再释放正文（取消/过期不在这里触发）。
+                self._deliver_task_experience(
+                    snapshot=snap,
+                    task_id=snap.current_task_id,
+                    origin=snap.current_origin or "goal",
+                    reason="goal_verified",
+                    turn=turn,
+                )
             return self._task_memory.finish(
                 "complete",
                 reason="goal_verified",
@@ -841,6 +858,89 @@ class Agent:
                 "task memory finish failed (session=%s turn=%s)",
                 self.session_id,
                 turn,
+                exc_info=True,
+            )
+            return False
+
+    def _deliver_task_experience(
+        self,
+        *,
+        snapshot: TaskSnapshot,
+        task_id: str,
+        origin: str,
+        reason: str,
+        turn: int,
+    ) -> bool:
+        """任务终态后按配置把可复用事实送入既有 Experience 候选提炼流程。
+
+        只在 `context_2_0` 开启且 `experience_extract` 已装配（非 off）时生效；
+        `ask` 只记日志；取消/过期不调用本函数（不默认提炼）。候选必须经来源校验，
+        这里只提供任务记录与可引用的原始事件 seq，不直接写长期记忆。
+        """
+        if not self._config.context_2_0 or self._watcher is None:
+            return False
+        try:
+            from universal_agent.agent.context.experience.origin import (
+                ORIGIN_EVENT_TYPES,
+                seq_turns,
+            )
+
+            records = [
+                record
+                for record in snapshot.task_records(task_id)
+                if record.current and record.text.strip()
+            ]
+            if not records:
+                return False
+            events = self._log.events
+            by_seq = {event.seq: event for event in events}
+            turns = seq_turns(events)
+            allowed: set[int] = set()
+            lines: list[str] = []
+            for record in records:
+                text = " ".join(record.text.split())
+                seq = record.source.seq
+                ref = "无 seq"
+                if seq is not None and seq in by_seq and by_seq[seq].type in ORIGIN_EVENT_TYPES:
+                    allowed.add(seq)
+                    ref = f"seq={seq}"
+                lines.append(
+                    f"- [{record.id}] {record.kind}：{text[:200]}（作者={record.author}，{ref}）"
+                )
+            terminal = [
+                event.seq
+                for event in events
+                if turns.get(event.seq) == turn and event.type in ORIGIN_EVENT_TYPES
+            ]
+            if terminal:
+                allowed.add(terminal[-1])
+            if not any(turns.get(seq) == turn for seq in allowed):
+                return False
+            earliest = min(turns.get(seq, turn) for seq in allowed)
+            span = max(0, turn - earliest)
+            goal = self._goal.get()
+            headline = str(getattr(goal, "objective", "") or "").strip()
+            if not headline:
+                goal_records = [record for record in records if record.kind == "goal"]
+                if goal_records:
+                    headline = goal_records[0].text
+                else:
+                    headline = self._turn_user_text or task_id
+            return self._watcher.after_task_end(
+                turn=turn,
+                task_id=task_id,
+                origin=origin,
+                reason=reason,
+                span=span,
+                headline=headline[:300],
+                lines=lines[:40],
+                seqs=sorted(allowed),
+            )
+        except Exception:
+            _LOGGER.warning(
+                "task experience delivery failed (session=%s task=%s)",
+                self.session_id,
+                task_id,
                 exc_info=True,
             )
             return False
@@ -1501,7 +1601,24 @@ class Agent:
         失败一律放弃：摘要没生成出来却遮蔽了原文，等于把历史删了还假装压过。
         此时日志里少一条 compaction 事件，下一轮会再试——比让整个 turn 失败合理。
         """
-        compactor = self._compactor_for_spec(spec)
+        compactor_config = self._config
+        if self._config.context_2_0:
+            # 压缩只针对消息历史，而阈值却是按整个 `max_chars` 算的。Context 2.0 的
+            # 任务状态块让 system 变长后，`compact_at * max_chars` 可能永远高于
+            # "system 之后真正留给历史的空间"，于是压缩永不触发、只剩裁剪把历史
+            # 一刀刀切掉（小窗口下决策/约束因此丢失）。按可用消息预算折算阈值与
+            # 保留量；system 很小时与旧口径一致。
+            try:
+                system_chars = self._system_prompt(spec).chars
+                available = self._config.max_chars - system_chars
+                if 0 < available < self._config.max_chars:
+                    compactor_config = replace(self._config, max_chars=available)
+            except Exception:
+                compactor_config = self._config
+        compactor = _compactor_for(
+            compactor_config,
+            capability=self._effective_capability(spec),
+        )
         if compactor is None:
             return False
         if not force and turn < self._compact_resume_turn:

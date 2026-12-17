@@ -50,7 +50,10 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 from universal_agent.agent.context.experience.digest import build_digest
-from universal_agent.agent.context.experience.prompt import render_extract_prompt
+from universal_agent.agent.context.experience.prompt import (
+    render_extract_prompt,
+    render_task_end_prompt,
+)
 from universal_agent.agent.context.experience.signals import (
     LOOKBACK_TURNS,
     detect_signals,
@@ -90,6 +93,8 @@ class ExtractTask:
     kind: str
     fingerprint: str
     prompt: str
+    # 任务终态提炼引用跨轮证据时显式给出回看宽度；None = 按信号种类取默认表。
+    span: int | None = None
 
 
 # 装配层给的"开一个子会话并跑完它"的回调。第二个参数是这次提炼的取消令牌，
@@ -230,6 +235,84 @@ class ExperienceWatcher:
             self._run(task), name=f"experience-extract:{task.fingerprint}"
         )
         self._task.add_done_callback(self._reap)
+
+    def after_task_end(
+        self,
+        *,
+        turn: int,
+        task_id: str,
+        origin: str,
+        reason: str,
+        span: int,
+        headline: str,
+        lines: Sequence[str],
+        seqs: Sequence[int],
+    ) -> bool:
+        """任务终态（核验通过 / 用户明确结束轻量任务）后，按配置送入既有提炼流程。
+
+        与 `after_turn` 同样同步、不抛异常、不 await；返回是否真的发起了一次提炼。
+        `ask` 模式只记日志不写（后台没有弹窗可问）；取消/过期不调用本方法（不默认提炼）。
+        """
+        try:
+            return self._dispatch_task_end(
+                turn=turn,
+                task_id=task_id,
+                origin=origin,
+                reason=reason,
+                span=span,
+                headline=headline,
+                lines=lines,
+                seqs=seqs,
+            )
+        except Exception:
+            _LOGGER.warning("experience extract: 任务终态提炼调度失败（已忽略）", exc_info=True)
+            return False
+
+    def _dispatch_task_end(
+        self,
+        *,
+        turn: int,
+        task_id: str,
+        origin: str,
+        reason: str,
+        span: int,
+        headline: str,
+        lines: Sequence[str],
+        seqs: Sequence[int],
+    ) -> bool:
+        if self._closed or self.running or self._hook.cancel.cancelled:
+            return False
+        if self._hook.mode == "off":
+            return False
+        if not seqs:
+            return False
+        fingerprint = f"task:{task_id}:{turn}:{reason}"
+        if fingerprint in self._seen:
+            return False
+        if self._hook.mode == "ask":
+            _LOGGER.info(
+                "experience extract: 任务 %s（%s）进入终态 %s，配置为 ask，需人工决定；本次不自动提炼",
+                task_id,
+                origin,
+                reason,
+            )
+            return False
+        self._remember(fingerprint)
+        self._last_start = self._clock.monotonic()
+        task = ExtractTask(
+            turn=turn,
+            kind="task_completed",
+            fingerprint=fingerprint,
+            prompt=render_task_end_prompt(
+                headline=f"{headline}（任务 {task_id}，{origin}，终态 {reason}）",
+                lines=lines,
+                seqs=seqs,
+            ),
+            span=max(0, int(span)),
+        )
+        self._task = asyncio.create_task(self._run(task), name=f"experience-extract:{fingerprint}")
+        self._task.add_done_callback(self._reap)
+        return True
 
     def _detect(self, *, turn: int, events: Sequence[SessionEvent]) -> ExtractTask | None:
         """检测 + 整理材料。**纯计算**，不改任何状态。"""

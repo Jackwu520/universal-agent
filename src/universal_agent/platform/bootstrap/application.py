@@ -1575,7 +1575,9 @@ class Runtime:
         """
 
         async def spawn(task: ExtractTask, cancel: CancelToken) -> object:
-            registry = self._experience_write_registry(turn=task.turn, kind=task.kind)
+            registry = self._experience_write_registry(
+                turn=task.turn, kind=task.kind, span=task.span
+            )
             grant = PermissionGrant(
                 mode=PermissionMode.ALLOW,
                 tools=frozenset({"experience_write"}),
@@ -1613,7 +1615,9 @@ class Runtime:
 
         return spawn
 
-    def _experience_write_registry(self, *, turn: int, kind: str) -> ToolRegistry:
+    def _experience_write_registry(
+        self, *, turn: int, kind: str, span: int | None = None
+    ) -> ToolRegistry:
         """提炼子会话的工具集：**只有 `experience_write`，且出处指向父会话**。
 
         两个关键点：
@@ -1636,7 +1640,7 @@ class Runtime:
                 self.store,
                 scope="parent",
                 fixed_turn=turn,
-                span=origin_turn_span(kind),
+                span=origin_turn_span(kind) if span is None else span,
             ),
             # `scope="parent"` 必须与上面一致：来源读父会话，引用也必须读父会话。
             # 不一致时表现为"一条真实经验被拒，理由是原文找不到"——查错方向完全错。
