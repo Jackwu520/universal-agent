@@ -1064,7 +1064,17 @@ def _dt(value: str) -> datetime:
 
 
 def _read_json_list(path: Path) -> list[dict[str, Any]]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    # Windows 上后端原子替换 events.json 的瞬间，外部读取方可能短暂拿到
+    # PermissionError；轮询断言前做有界重试，避免瞬时读写竞争造成假失败。
+    raw: Any = None
+    for attempt in range(10):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.02 * (attempt + 1))
     assert isinstance(raw, list)
     return raw
 
