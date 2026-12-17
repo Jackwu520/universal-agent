@@ -142,7 +142,7 @@ describe('goal 状态：流式解析不丢核验与验收条件，完成声明�
     expect(parsed?.acceptance?.version).toBe(2)
   })
 
-  it('goalPhaseLabel：complete 但未核验 → 已声明完成（待核验）', () => {
+  it('goalPhaseLabel：only 明确 verified 才是已完成（已核验）；未核验/未通过分别显示', () => {
     expect(goalPhaseLabel(goal({ phase: 'complete', verification: null }))).toBe('已声明完成（待核验）')
     expect(
       goalPhaseLabel(
@@ -151,7 +151,7 @@ describe('goal 状态：流式解析不丢核验与验收条件，完成声明�
           verification: { state: 'unverified', reason: '', checked_at: '', evidence: [], source: 'program' },
         }),
       ),
-    ).toBe('已声明完成（待核验）')
+    ).toBe('已声明完成（未通过核验）')
     expect(
       goalPhaseLabel(
         goal({
@@ -159,8 +159,27 @@ describe('goal 状态：流式解析不丢核验与验收条件，完成声明�
           verification: { state: 'verified', reason: '', checked_at: '', evidence: [], source: 'program' },
         }),
       ),
-    ).toBe('已完成')
+    ).toBe('已完成（已核验）')
     expect(goalPhaseLabel(goal({ phase: 'active' }))).toBe('进行中')
+    // 落盘仍是 declared，但 task 投影实时核验通过：统一显示为已完成（已核验）。
+    expect(
+      goalPhaseLabel(
+        goal({
+          phase: 'complete',
+          verification: { state: 'declared', reason: '模型声明完成，尚未核验', checked_at: '', evidence: [], source: 'program' },
+        }),
+        { status: 'complete', drivable: false, reason: '目标在 turn 1 内声明完成，并通过 1 项权威验收条件核验', completion_verified: true },
+      ),
+    ).toBe('已完成（已核验）')
+    expect(
+      goalPhaseLabel(
+        goal({
+          phase: 'complete',
+          verification: { state: 'declared', reason: '模型声明完成，尚未核验', checked_at: '', evidence: [], source: 'program' },
+        }),
+        { status: 'unverified', drivable: false, reason: '验收条件未满足：文件不存在：a.txt', completion_verified: false },
+      ),
+    ).toBe('已声明完成（未通过核验）')
   })
 })
 
@@ -177,7 +196,7 @@ describe('GoalBar：用户侧目标入口与核验/验收展示', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('已声明完成未核验显示待核验；展开可见验收条件、核验来源与证据', () => {
+  it('已声明完成但核验未通过显示未通过核验；展开可见验收条件、核验来源与证据', () => {
     const onEdit = vi.fn()
     const target = goal({
       phase: 'complete',
@@ -190,7 +209,7 @@ describe('GoalBar：用户侧目标入口与核验/验收展示', () => {
       },
     })
     render(<GoalBar goal={target} onEdit={onEdit} />)
-    expect(screen.getByText('已声明完成（待核验）')).toBeTruthy()
+    expect(screen.getByText('已声明完成（未通过核验）')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /展开目标详情/ }))
     expect(screen.getByText(/权威验收条件/)).toBeTruthy()
     expect(screen.getByText(/file_exists/)).toBeTruthy()
