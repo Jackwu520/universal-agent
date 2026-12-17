@@ -18,6 +18,7 @@ import type {
   GoalVerification,
   JsonValue,
   StreamFrame,
+  TaskProjection,
 } from '../contracts/types'
 
 const PHASES: readonly GoalPhase[] = ['active', 'paused', 'blocked', 'complete']
@@ -134,17 +135,131 @@ function parseAcceptance(value: JsonValue | undefined): GoalAcceptance | null {
   }
 }
 
+export type EffectiveVerificationState = 'verified' | 'unverified' | 'declared'
+
+/**
+ * 统一核验结论（GoalBar / 任务中心 / 检视面板共用同一份推导，避免三处各说各话）。
+ *
+ * 两个后端事实源要合起来看：
+ *   - `goal.verification`：落盘的核验结论（driver 路径会写 verified/unverified，
+ *     前台模型声明完成只会写 declared）；
+ *   - `task` 投影：`GET /sessions/{id}` 的 assess_task 按当前工作区**实时**核验，
+ *     `status=complete` 且 `completion_verified=true` 即已通过（即使 verify 事件
+ *     尚未落盘）。
+ * 只有以上任一明确判定 verified 才显示已核验；仅有模型 complete 声明一律是待核验；
+ * 明确判定不通过则显示未通过核验。
+ */
+export interface VerificationSummary {
+  state: EffectiveVerificationState
+  label: string
+  source: string
+  reason: string
+  evidence: string[]
+  checkedAt: string
+  /** true = 结论来自 task 投影的实时核验（goal.verification 尚未落盘 verify）。 */
+  live: boolean
+}
+
+const VERIFICATION_LABEL: Record<EffectiveVerificationState, string> = {
+  verified: '已完成（已核验）',
+  unverified: '已声明完成（未通过核验）',
+  declared: '已声明完成（待核验）',
+}
+
+export function verificationSummary(
+  goal: Goal | null | undefined,
+  task?: TaskProjection | null,
+): VerificationSummary | null {
+  if (!goal) return null
+  const v = goal.verification ?? null
+  const proj = task ?? null
+  const base = {
+    source: v?.source ?? 'program',
+    evidence: v?.evidence ?? [],
+    checkedAt: v?.checked_at ?? '',
+  }
+
+  if (v?.state === 'verified') {
+    return {
+      ...base,
+      state: 'verified',
+      label: VERIFICATION_LABEL.verified,
+      reason: v.reason || (proj?.status === 'complete' ? proj.reason ?? '' : ''),
+      live: false,
+    }
+  }
+
+  if (goal.phase !== 'complete') {
+    // 非 complete 目标上残留的旧核验（例如修订后未清空的旧记录）：如实透传，不升级。
+    if (!v) return null
+    return {
+      ...base,
+      state: v.state,
+      label: VERIFICATION_LABEL[v.state],
+      reason: v.reason,
+      live: false,
+    }
+  }
+
+  const liveVerified =
+    proj?.status === 'complete' && proj.completion_verified === true
+  if (liveVerified) {
+    return {
+      ...base,
+      state: 'verified',
+      label: VERIFICATION_LABEL.verified,
+      reason: proj.reason || v?.reason || '',
+      // 走到这里说明落盘的 verification 不是 verified（前面已提前返回）→ 结论来自实时投影。
+      live: true,
+    }
+  }
+
+  // 任务投影已经是 complete 但 `completion_verified` 不是 true（false 或缺失）：一律按未通过核验处理，
+  // 与任务中心 `deriveTaskStatus` 的判定保持一致——绝不把「只是声明完成」显示成待核验/已验证。
+  const failed =
+    v?.state === 'unverified' ||
+    proj?.status === 'unverified' ||
+    proj?.completion_verified === false ||
+    (proj?.status === 'complete' && proj.completion_verified !== true)
+  if (failed) {
+    return {
+      ...base,
+      state: 'unverified',
+      label: VERIFICATION_LABEL.unverified,
+      reason:
+        (proj?.status === 'unverified' || proj?.status === 'complete'
+          ? proj.reason
+          : null) ||
+        v?.reason ||
+        proj?.reason ||
+        '完成声明尚未通过核验',
+      live: false,
+    }
+  }
+
+  return {
+    ...base,
+    state: 'declared',
+    label: VERIFICATION_LABEL.declared,
+    reason: v?.reason || proj?.reason || '完成声明尚未核验',
+    live: false,
+  }
+}
+
+export function verificationSourceLabel(source: string): string {
+  return source === 'manual' ? '人工确认' : '程序核验'
+}
+
 /**
  * 目标相位的界面标签。
  *
- * `complete` 只是模型/入口**声明**完成：没通过核验（`verification.state` 不是
- * verified）时必须显式写"待核验"，否则"已声明完成"和"核验通过"在界面上一模一样，
- * 正好抹掉了后端刻意区分的那条线。判定权仍在后端，这里只换文案。
+ * `complete` 只是模型/入口**声明**完成：没通过核验时必须显式区分「待核验」与
+ * 「未通过核验」，否则"已声明完成"和"核验通过"在界面上一模一样，正好抹掉了
+ * 后端刻意区分的那条线。判定权仍在后端，这里只换文案。
  */
-export function goalPhaseLabel(goal: Goal): string {
+export function goalPhaseLabel(goal: Goal, task?: TaskProjection | null): string {
   if (goal.phase !== 'complete') return PHASE_LABEL[goal.phase]
-  if (goal.verification?.state !== 'verified') return '已声明完成（待核验）'
-  return PHASE_LABEL[goal.phase]
+  return verificationSummary(goal, task)?.label ?? VERIFICATION_LABEL.declared
 }
 
 /** 验收条件的一行可读描述（列表与预览共用）。 */

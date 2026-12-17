@@ -16,6 +16,7 @@ import type {
   TaskProjection,
   Todo,
 } from '../../core/contracts/types'
+import { verificationSummary, type VerificationSummary } from '../../core/state/goal'
 
 export type TaskUiStatus =
   | 'running'
@@ -40,6 +41,8 @@ export interface TaskView {
   reason: string | null
   running: boolean
   approvals: ApprovalRequest[]
+  /** 统一核验结论（与 GoalBar / 检视面板共用同一推导）。 */
+  verification: VerificationSummary | null
   /** 人工确认（`POST /goal/confirm`）的前提：核验未通过且任务不在执行中。 */
   canConfirm: boolean
   /** 可以停止：仅当会话确实在跑（`POST /cancel` 是真实接口）。 */
@@ -93,7 +96,9 @@ export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   const phase = projection?.status ?? (goal ? goal.phase : 'no_goal')
   switch (phase) {
     case 'complete':
-      return projection?.completion_verified === false ? 'unverified' : 'verified'
+      // 只有明确核验通过（completion_verified=true）才是 verified；字段缺失或 false
+      // 一律按未通过核验处理——绝不把「只是声明完成」显示成已验证。
+      return projection?.completion_verified === true ? 'verified' : 'unverified'
     case 'unverified':
       return 'unverified'
     case 'blocked':
@@ -122,7 +127,7 @@ export function buildTaskView(
 ): TaskView {
   const state = deriveTaskStatus({ goal, projection, status, approvals })
   const running = status?.status === 'running'
-  const verification = goal?.verification ?? null
+  const verification = verificationSummary(goal, projection)
   const verifiable =
     goal !== null &&
     goal.phase === 'complete' &&
@@ -153,6 +158,7 @@ export function buildTaskView(
     reason,
     running,
     approvals,
+    verification,
     canConfirm,
     canStop: running,
     exportable: goal !== null || todos.length > 0,

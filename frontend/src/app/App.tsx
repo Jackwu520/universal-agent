@@ -16,6 +16,7 @@ import type {
   TaskProjection,
   Todo,
 } from '../core/contracts/types'
+import { approvalMetaFromEvents, enrichApprovals } from '../core/state/approval'
 import { chatReducer, emptyChat, noticeHint, timelineOf } from '../core/state/chat'
 import { goalFromFrame } from '../core/state/goal'
 import { todosFromFrame } from '../core/state/todo'
@@ -93,6 +94,8 @@ export default function App() {
   const [taskProjection, setTaskProjection] = useState<TaskProjection | null>(null)
   const [streaming, setStreaming] = useState(false)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  // tool_call_id → must_confirm：来自会话事件 approval/asked（/approvals 路由暂不含该字段）。
+  const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
   const [error, setError] = useState<string | null>(null)
   // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
   const [doneUntil, setDoneUntil] = useState(0)
@@ -354,6 +357,9 @@ export default function App() {
     setTodos(detail.todos ?? [])
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
+    for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
+      approvalMetaRef.current.set(callId, mustConfirm)
+    }
     const recorded = lastPermission(detail.events)
     if (recorded) setPermission(recorded)
   }, [])
@@ -376,6 +382,7 @@ export default function App() {
       const seq = ++openSeq.current
       setStreaming(false)
       setApprovals([])
+      approvalMetaRef.current = new Map()
       setError(null)
       setResync('')
       setCurrentId(id)
@@ -529,19 +536,41 @@ export default function App() {
 
     const tick = async () => {
       try {
-        const list = await api.approvals(currentId)
+        let list = await api.approvals(currentId)
         if (cancelled) return
-        // 档位是唯一真相，不另设一个 allowAll 标志。
-        if (permission === 'allow' && list.length > 0) {
-          await Promise.all(
-            list.map((item) =>
-              api
-                .decide(currentId, item.tool_call_id, true, 'allowed by permission=allow')
-                .catch(() => undefined),
-            ),
-          )
-          if (!cancelled) setApprovals([])
-          return
+        if (list.length > 0) {
+          // `/approvals` 不含 must_confirm（APPROVAL-META-01）：从会话事件激活一次补齐。
+          if (list.some((item) => !approvalMetaRef.current.has(item.tool_call_id))) {
+            try {
+              const detail = await api.getSession(currentId)
+              if (cancelled) return
+              for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
+                approvalMetaRef.current.set(callId, mustConfirm)
+              }
+            } catch {
+              // 补齐失败不阻塞审批：未知 must_confirm 的请求不自动批准，交给用户逐次确认。
+            }
+          }
+          list = enrichApprovals(list, approvalMetaRef.current)
+          // 只有明确 must_confirm=false 的请求才允许被“全自动”档位自动批准；
+          // must_confirm=true（重放守卫 / 后台无人值守守卫 / 始终确认）或元信息未知 →
+          // 必须由用户逐次确认，不能被自动放行。
+          const auto =
+            permission === 'allow'
+              ? list.filter((item) => item.must_confirm === false)
+              : []
+          if (auto.length > 0) {
+            await Promise.all(
+              auto.map((item) =>
+                api
+                  .decide(currentId, item.tool_call_id, true, 'allowed by permission=allow')
+                  .catch(() => undefined),
+              ),
+            )
+            if (cancelled) return
+            const autoIds = new Set(auto.map((item) => item.tool_call_id))
+            list = list.filter((item) => !autoIds.has(item.tool_call_id))
+          }
         }
         setApprovals(list)
       } catch {
@@ -561,14 +590,17 @@ export default function App() {
     async (approved: boolean, applyToSession: boolean) => {
       const target = approvals[0]
       if (!target || !currentId) return
-      if (approved && applyToSession) setPermission('allow')
+      // must_confirm 的调用必须逐次确认：即便调用方传了 applyToSession 也不扩大权限档位，
+      // 且不带“本会话已批准”备注——与后端“本会话全部允许不会跳过守卫”的裁决一致。
+      const apply = approved && applyToSession && target.must_confirm !== true
+      if (apply) setPermission('allow')
       setApprovals((prev) => prev.slice(1))
       try {
         await api.decide(
           currentId,
           target.tool_call_id,
           approved,
-          applyToSession ? 'allowed for session' : undefined,
+          apply ? 'allowed for session' : undefined,
         )
       } catch (err) {
         setError(errorText(err))
@@ -880,6 +912,7 @@ export default function App() {
               {/* 目标与计划只在有内容时出现，没内容就不占行；有会话时提供用户侧建/改目标入口。 */}
               <GoalBar
                 goal={goal}
+                task={taskProjection}
                 busy={streaming}
                 onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
                 onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}

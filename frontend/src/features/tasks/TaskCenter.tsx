@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, api, errorText } from '../../core/api/client'
+import { verificationSourceLabel } from '../../core/state/goal'
 import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import {
@@ -321,7 +322,7 @@ function TaskDetail({
   onOpen: () => void
 }) {
   const goal = task.goal
-  const verification = goal?.verification ?? null
+  const verification = task.verification
   const acceptance = goal?.acceptance ?? null
   const done = task.todos.filter((item) => item.status === 'completed').length
   return (
@@ -373,11 +374,15 @@ function TaskDetail({
           <dd>
             {verification ? (
               <>
-                <b>{verification.state}</b>
-                {verification.source === 'manual' ? '（人工确认）' : '（程序核验）'}
+                <b>{verification.state}</b>（{verificationSourceLabel(verification.source)}） ·{' '}
+                {verification.label}
                 {verification.reason ? ` · ${verification.reason}` : ''}
                 <span className="taskdetail__faint">
-                  {verification.checked_at ? ` 核验于 ${formatTime(verification.checked_at)}` : ''}
+                  {verification.checkedAt
+                    ? ` 核验于 ${formatTime(verification.checkedAt)}`
+                    : verification.live
+                      ? ' 结论来自后端实时核验'
+                      : ''}
                 </span>
                 {verification.evidence.length > 0 && (
                   <span className="taskdetail__evidence">

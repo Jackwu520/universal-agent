@@ -14,12 +14,20 @@
 
 import { useState } from 'react'
 
-import { PHASE_LABEL, conditionText, goalPhaseLabel } from '../../core/state/goal'
-import type { Goal } from '../../core/contracts/types'
+import {
+  PHASE_LABEL,
+  conditionText,
+  goalPhaseLabel,
+  verificationSourceLabel,
+  verificationSummary,
+} from '../../core/state/goal'
+import type { Goal, TaskProjection } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
 interface GoalBarProps {
   goal: Goal | null
+  /** 后端任务相位投影（`GET /sessions/{id}.task`）：与 GoalBar 共用同一核验结论。 */
+  task?: TaskProjection | null
   /** 当前会话没有目标时提供「设定目标」入口；不传则保持旧的"无目标不占行"。 */
   onCreate?: () => void
   /** 用户侧修订入口（目标定义 / 权威验收条件）。 */
@@ -28,7 +36,7 @@ interface GoalBarProps {
   busy?: boolean
 }
 
-export function GoalBar({ goal, onCreate, onEdit, busy = false }: GoalBarProps) {
+export function GoalBar({ goal, task, onCreate, onEdit, busy = false }: GoalBarProps) {
   const [open, setOpen] = useState(false)
 
   if (!goal) {
@@ -55,7 +63,7 @@ export function GoalBar({ goal, onCreate, onEdit, busy = false }: GoalBarProps) 
 
   const long = goal.objective.length > 40
   const acceptance = goal.acceptance ?? null
-  const verification = goal.verification ?? null
+  const verification = verificationSummary(goal, task)
   const conditions = acceptance?.conditions ?? []
   // 有验收条件或核验结论时展开入口不只是"看全文"：这些是判断完成与否的依据。
   const expandable = long || conditions.length > 0 || verification !== null || Boolean(goal.blocker)
@@ -63,7 +71,7 @@ export function GoalBar({ goal, onCreate, onEdit, busy = false }: GoalBarProps) 
   return (
     <section className={`goal goal--${goal.phase}`} aria-label="当前目标">
       <div className="goal__box">
-        <span className="goal__phase">{goalPhaseLabel(goal)}</span>
+        <span className="goal__phase">{goalPhaseLabel(goal, task)}</span>
         <span className="goal__text" title={goal.objective}>
           {goal.objective}
         </span>
@@ -128,12 +136,17 @@ export function GoalBar({ goal, onCreate, onEdit, busy = false }: GoalBarProps) 
             {verification ? (
               <>
                 <span className="goal__meta">
-                  <b>{verification.state}</b>
-                  {verification.source === 'manual' ? '（人工确认）' : '（程序核验）'}
+                  <b>{verification.state}</b>（{verificationSourceLabel(verification.source)}） ·{' '}
+                  {verification.label}
                   {verification.reason ? ` · ${verification.reason}` : ''}
                 </span>
                 {verification.evidence.length > 0 && (
                   <span className="goal__meta">证据：{verification.evidence.join('；')}</span>
+                )}
+                {verification.live && (
+                  <span className="goal__meta">
+                    结论来自后端对当前工作区的实时核验（与任务中心、检视面板一致）；核验事件尚未单独落盘。
+                  </span>
                 )}
               </>
             ) : (

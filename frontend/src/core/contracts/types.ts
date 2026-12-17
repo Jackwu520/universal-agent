@@ -280,6 +280,14 @@ export interface ApprovalRequest {
   danger: string
   reason: string
   arguments: Record<string, JsonValue>
+  /**
+   * 必须逐次人工确认（重放守卫 / always_confirm / 后台执行守卫）。
+   *
+   * 后端 `GET /sessions/{id}/approvals` 目前**不返回**该字段（APPROVAL-META-01），
+   * 但会话事件 `approval/asked` 里有；前端在轮询到待审批项时用事件补齐，
+   * 补齐不到时保守按 false 处理（不臆造）。
+   */
+  must_confirm?: boolean
 }
 
 export interface ToolOutcome {

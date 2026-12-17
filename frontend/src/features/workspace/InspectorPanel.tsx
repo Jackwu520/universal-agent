@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 
 import type { Metrics, JsonValue, SettingsView } from '../../core/contracts/types'
 import type { ChatItem } from '../../core/state/chat'
+import { verificationSourceLabel } from '../../core/state/goal'
 import type { TaskView } from '../tasks/taskModel'
 import { taskTitle } from '../tasks/taskModel'
 import { Icon, type IconName } from '../../shared/Icon'
@@ -321,13 +322,16 @@ function TaskTab({ task, onStop }: { task: TaskView | null; onStop: () => void }
           </ul>
         </>
       )}
-      {goal?.verification && (
+      {task.verification && (
         <div className="inspector__verify">
-          核验：<b>{goal.verification.state}</b>
-          {goal.verification.source === 'manual' ? '（人工确认）' : '（程序核验）'}
-          {goal.verification.reason ? ` — ${goal.verification.reason}` : ''}
-          {goal.verification.evidence.length > 0 && (
-            <div className="inspector__meta">证据：{goal.verification.evidence.join('；')}</div>
+          核验：<b>{task.verification.state}</b>（{verificationSourceLabel(task.verification.source)}） ·{' '}
+          {task.verification.label}
+          {task.verification.reason ? ` — ${task.verification.reason}` : ''}
+          {task.verification.evidence.length > 0 && (
+            <div className="inspector__meta">证据：{task.verification.evidence.join('；')}</div>
+          )}
+          {task.verification.live && (
+            <div className="inspector__meta">结论来自后端对当前工作区的实时核验（与目标条、任务中心一致）。</div>
           )}
         </div>
       )}
