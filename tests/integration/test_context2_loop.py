@@ -300,6 +300,16 @@ async def test_conservative_window_only_with_context_2_0_and_tool_trimming(
     names = [tool.name for tool in fitted]
     assert 0 < len(fitted) < len(specs)
     assert "read_file" in names
+    # 4K 窗口 + 2K 输出预留（只剩 ~1.7K 给消息与工具定义）时仍必须保住目标工具：
+    # 丢掉 get_goal/update_goal 会让模型无法完成正式 Goal（真实模型验收 s1 回归）。
+    tight = CallSpec(
+        provider="fake",
+        model="m",
+        capability=ModelCapability(context_window=4_096, max_output_tokens=2_048),
+    )
+    tight_names = [tool.name for tool in agent._fit_tool_specs(specs, tight, [user_text("hi")])]
+    assert 0 < len(tight_names) < len(specs)
+    assert {"read_file", "write_file", "list_dir", "get_goal", "update_goal"} <= set(tight_names)
     diags = [e.data for e in log.events if e.type is SessionEventType.CONTEXT_DIAGNOSTIC]
     trim = next(d for d in diags if d.get("reason") == "tools_trimmed")
     counts = trim.get("counts", {})
