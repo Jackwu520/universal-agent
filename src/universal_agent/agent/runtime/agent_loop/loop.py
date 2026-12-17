@@ -1936,6 +1936,12 @@ class Agent:
             return specs
         by_name = {tool.name: tool for tool in specs}
         ordered = [name for name in self._TOOL_PRIORITY if name in by_name]
+        # 正式 Goal 仍在推进时，update_goal/get_goal 是收尾必需：先保它们，避免
+        # 逐 step 增长的对话历史把工具预算挤到只剩文件工具，模型无法声明完成。
+        goal = self._goal.get()
+        if goal is not None and not getattr(goal, "finished", False):
+            goal_tools = [name for name in ("update_goal", "get_goal") if name in by_name]
+            ordered = goal_tools + [name for name in ordered if name not in goal_tools]
         ordered.extend(tool.name for tool in specs if tool.name not in self._TOOL_PRIORITY)
         chosen: dict[str, int] = {}
         used = 0

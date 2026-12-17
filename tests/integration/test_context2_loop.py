@@ -34,6 +34,7 @@ from universal_agent.agent.intelligence.routing.registry import (
 )
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.agent.kernel.types.goal import Goal, GoalOrigin, GoalPhase
 from universal_agent.agent.kernel.types.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
@@ -310,6 +311,26 @@ async def test_conservative_window_only_with_context_2_0_and_tool_trimming(
     tight_names = [tool.name for tool in agent._fit_tool_specs(specs, tight, [user_text("hi")])]
     assert 0 < len(tight_names) < len(specs)
     assert {"read_file", "write_file", "list_dir", "get_goal", "update_goal"} <= set(tight_names)
+    # Goal 正在推进且预算被历史挤得很紧时，update_goal/get_goal 仍必须保留：
+    # 否则模型会直接报告"工具列表里没有 update_goal"，目标永远无法收尾。
+    log.goal_change(
+        Goal(
+            id="g-tight",
+            objective="完成一个需要收尾的目标",
+            phase=GoalPhase.ACTIVE,
+            created_by=GoalOrigin.USER,
+        ),
+        operation="create",
+        turn=0,
+        step=0,
+    )
+    narrow = CallSpec(
+        provider="fake",
+        model="m",
+        capability=ModelCapability(context_window=4_096, max_output_tokens=2_000),
+    )
+    narrow_names = [tool.name for tool in agent._fit_tool_specs(specs, narrow, [user_text("hi")])]
+    assert {"get_goal", "update_goal"} <= set(narrow_names)
     diags = [e.data for e in log.events if e.type is SessionEventType.CONTEXT_DIAGNOSTIC]
     trim = next(d for d in diags if d.get("reason") == "tools_trimmed")
     counts = trim.get("counts", {})
