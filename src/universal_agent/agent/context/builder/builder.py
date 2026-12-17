@@ -390,17 +390,36 @@ def _truncate_units(
     *,
     recall_hint: bool = False,
 ) -> tuple[list[list[tuple[int, Message]]], int, int, list[int]]:
-    """把剩余消息组压进预算：从最旧组、组内最旧消息开始截断，绝不丢弃 user 消息。"""
+    """把剩余消息组压进预算：从最旧组、组内最旧消息开始截断，绝不丢弃 user 消息。
+
+    当前任务指令（最新一条 user 消息）**最后**才允许截断：预算紧张时它一旦被压成头尾
+    片段，模型会丢失"要做什么"的关键要求（真实验证中出现过只保留 100 余字任务说明、
+    模型反复重读 SPEC 的现象）。因此顺序是：非 user（工具结果/assistant）→ 更早的
+    user 消息 → 历史工具调用参数 → 最后才截当前任务指令；只有前几步都压不下来时才动它，
+    硬上限仍然成立。
+    """
     truncated_chars = 0
     truncated_seqs: list[int] = []
-    # 两轮：先只截非 user 消息（工具结果/assistant 文本），仍不够再截 user 消息正文。
-    for allow_user in (False, True):
+    latest_user_seq: int | None = None
+    for unit in units:
+        for seq, message in unit:
+            if message.role == "user":
+                latest_user_seq = seq
+
+    def _truncate_text_messages(*, allow_user: bool, only_latest: bool | None = None) -> bool:
+        nonlocal total, truncated_chars
         for unit in units:
             for message_index, (seq, message) in enumerate(unit):
                 if total <= budget:
-                    return units, total, truncated_chars, truncated_seqs
-                if message.role == "user" and not allow_user:
+                    return True
+                is_user = message.role == "user"
+                if not allow_user and is_user:
                     continue
+                if allow_user and only_latest is not None:
+                    if only_latest and seq != latest_user_seq:
+                        continue
+                    if not only_latest and seq == latest_user_seq:
+                        continue
                 text = message.text
                 if len(text) <= _TRUNCATION_MIN_CHARS:
                     continue
@@ -418,9 +437,15 @@ def _truncate_units(
                 truncated_chars += max(0, old_cost - new_cost)
                 if seq not in truncated_seqs:
                     truncated_seqs.append(seq)
-        if total <= budget:
-            break
-    # 文本截完仍超：历史工具调用参数（如 write_file 正文）占了大头，按需收紧。
+        return total <= budget
+
+    # 1) 先只截非 user 消息（工具结果/assistant 文本）。
+    if _truncate_text_messages(allow_user=False):
+        return units, total, truncated_chars, truncated_seqs
+    # 2) 仍不够再截更早的 user 消息（保留当前任务指令完整）。
+    if _truncate_text_messages(allow_user=True, only_latest=False):
+        return units, total, truncated_chars, truncated_seqs
+    # 3) 文本截完仍超：历史工具调用参数（如 write_file 正文）占了大头，按需收紧。
     if total > budget:
         for unit in units:
             for message_index, (seq, message) in enumerate(unit):
@@ -438,6 +463,9 @@ def _truncate_units(
                 truncated_chars += max(0, old_cost - new_cost)
                 if seq not in truncated_seqs:
                     truncated_seqs.append(seq)
+    # 4) 最后兜底才截当前任务指令，保证 max_chars 仍是硬上限。
+    if total > budget:
+        _truncate_text_messages(allow_user=True, only_latest=True)
     return units, total, truncated_chars, truncated_seqs
 
 
