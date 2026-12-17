@@ -465,6 +465,94 @@ async def test_t06_05_unclaimed_event_still_falls_back_to_proactive(tmp_path: Pa
 # ---------------------------------------------------------------- T06-06
 
 
+async def test_t06_18_proactive_disabled_event_pending_until_heartbeat_event_task(
+    tmp_path: Path,
+) -> None:
+    """T06-18 兼容回归：Proactive 关闭时未绑定事件触发保持 PENDING（TASK-04 契约），
+    EVENT 型心跳任务创建后才按需接管事件消费者并完成事件触发检查。"""
+    clock = FrozenClock(START)
+    dir_a = tmp_path / "a"
+    dir_a.mkdir()
+    settings_a = _settings(dir_a, proactive_enabled=False)
+    async with _runtime(dir_a, clock=clock, settings=settings_a) as (rt, llm, _cfg):
+        assert rt.proactive is None
+        rt.events.add_rule(
+            TriggerRule(
+                id="rule_unclaimed_no_proactive",
+                event_types=("device.offline",),
+                intent="notify",
+                created_at=START,
+                updated_at=START,
+            )
+        )
+        await rt.events.publish(
+            ExternalEvent(
+                event_id="evt_no_proactive",
+                event_type="device.offline",
+                source="test.sensor",
+                subject="sensor.demo",
+                occurred_at=START,
+                received_at=START,
+                scope="local",
+                payload={"available": False},
+            )
+        )
+        assert await rt.events.tick() == 1
+        await rt.scheduler.tick()
+        triggers = rt.scheduler.list_triggers(origin=TriggerOrigin.EVENT)
+        assert len(triggers) == 1
+        assert triggers[0].status is TriggerStatus.PENDING
+        assert llm.calls == 0
+
+    dir_b = tmp_path / "b"
+    dir_b.mkdir()
+    settings_b = _settings(dir_b, proactive_enabled=False)
+    async with _runtime(dir_b, clock=clock, settings=settings_b) as (rt, llm, _cfg):
+        _set_script(llm, [text_stream("事件触发的心跳检查")])
+        task = await rt.heartbeat.create_task(
+            title="事件型心跳",
+            objective="关注设备离线事件",
+            exploration_directions=["检查"],
+            schedule_mode="event",
+        )
+        rt.events.add_rule(
+            TriggerRule(
+                id="rule_bound_event",
+                event_types=("device.offline",),
+                intent="heartbeat_check",
+                intent_payload={"heartbeat_task_id": task.task_id},
+                created_at=START,
+                updated_at=START,
+            )
+        )
+        await rt.events.publish(
+            ExternalEvent(
+                event_id="evt_bound_event",
+                event_type="device.offline",
+                source="test.sensor",
+                subject="sensor.demo",
+                occurred_at=START,
+                received_at=START,
+                scope="local",
+                payload={"available": False},
+            )
+        )
+        assert await rt.events.tick() == 1
+        await rt.scheduler.tick()
+        triggers = rt.scheduler.list_triggers(origin=TriggerOrigin.EVENT)
+        assert len(triggers) == 1
+        assert triggers[0].status is TriggerStatus.PROCESSED
+        assert (triggers[0].detail or "").startswith("check:completed:")
+        assert llm.calls == 1
+        detail = rt.heartbeat.describe_task(task.task_id)
+        assert detail is not None
+        assert detail["history"][0]["status"] == "completed"
+        assert detail["history"][0]["trigger_origin"] == "event"
+
+
+# ---------------------------------------------------------------- T06-06
+
+
 async def test_t06_06_user_override_wins_and_old_reservation_is_stale(tmp_path: Path) -> None:
     """T06-06 用户修改 Agent 预约时间 → 用户优先、旧预约失效（旧版本触发被取消）。"""
     clock = FrozenClock(START)

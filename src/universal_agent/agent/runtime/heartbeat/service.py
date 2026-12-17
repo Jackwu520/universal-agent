@@ -163,6 +163,7 @@ class HeartbeatService:
         self._inflight: set[str] = set()
         self._closed = False
         self._started_task_count = 0
+        self._event_consumer_registered = False
 
     # ------------------------------------------------------------ 只读属性
 
@@ -212,7 +213,25 @@ class HeartbeatService:
             raise HeartbeatError("scheduler_missing", "no scheduler to attach")
         self._scheduler = target
         target.register_consumer(ScheduleKind.HEARTBEAT, self.consume)
-        target.register_event_consumer(self.consume)
+        # 事件触发消费者：存在 Proactive 兜底时立即接管（未绑定任务的 EVENT 触发继续委托
+        # ProactiveEngine，保持 TASK-05 行为）。Proactive 未启用时不抢占事件消费者：
+        # 没有事件型心跳任务时事件触发必须保持 PENDING（TASK-04/05 既有契约），
+        # 直到创建 EVENT / COMBINED 任务时才按需注册（见 `_ensure_event_consumer`）。
+        if self._fallback_event is not None:
+            self._register_event_consumer(target)
+
+    def _register_event_consumer(self, target: Any | None = None) -> None:
+        if self._event_consumer_registered:
+            return
+        scheduler = target or self._scheduler
+        if scheduler is None:
+            raise HeartbeatError("scheduler_missing", "no scheduler to attach")
+        scheduler.register_event_consumer(self.consume)
+        self._event_consumer_registered = True
+
+    def _ensure_event_consumer(self) -> None:
+        if not self._event_consumer_registered and self._scheduler is not None:
+            self._register_event_consumer(self._scheduler)
 
     async def aclose(self) -> None:
         self._closed = True
@@ -730,6 +749,10 @@ class HeartbeatService:
                 task = task.model_copy(
                     update={"schedule_id": schedule_id, "last_schedule_reason": "task_created"}
                 )
+        if not schedule_mode.has_timed_schedule or schedule_mode.agent_schedulable:
+            # EVENT / COMBINED 任务依赖外部事件触发：Proactive 未启用时在此按需接管事件消费者。
+            if self._fallback_event is None:
+                self._ensure_event_consumer()
         self._store.add_task(task)
         self._add_change(
             task.task_id,
