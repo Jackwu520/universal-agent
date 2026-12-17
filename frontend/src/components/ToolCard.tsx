@@ -69,8 +69,8 @@ export function ToolCard({ item }: { item: ToolItem }) {
           <button
             className="tool__open"
             type="button"
-            title={`在代码视图中打开 ${targetPath}`}
-            aria-label={`在代码视图中打开 ${targetPath}`}
+            title={`在文件抽屉中打开 ${targetPath}`}
+            aria-label={`在文件抽屉中打开 ${targetPath}`}
             onClick={() => requestOpenFile(targetPath)}
           >
             <Icon name="file" size={12} />

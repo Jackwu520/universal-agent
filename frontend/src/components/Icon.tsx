@@ -61,6 +61,7 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M20.5 4.5V10H15" />
     </>
   ),
+  expand: <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />,
   collapse: (
     <>
       <path d="M9.5 4v5.5H4M14.5 20v-5.5H20" />

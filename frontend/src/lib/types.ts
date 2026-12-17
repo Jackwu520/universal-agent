@@ -227,6 +227,11 @@ export interface TurnStartedPayload {
   permission?: PermissionMode
 }
 
+export interface StepStartedPayload {
+  turn: number
+  step: number
+}
+
 export interface ChunkPayload {
   turn: number
   step: number

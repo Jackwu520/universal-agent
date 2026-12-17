@@ -1,13 +1,20 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { PermissionMode } from '../lib/types'
+import { Fish } from './Fish'
+import type { FishBaseMood } from './Fish'
 import { Icon } from './Icon'
 import { PermissionPicker } from './PermissionPicker'
+import { QuotaCard } from './QuotaCard'
 
 interface ComposerProps {
   streaming: boolean
   disabled: boolean
   permission: PermissionMode
+  /** 案头鲸阿墨此刻的姿势（由 App 从运行状态派生，见 App.tsx 的 fishMood）。 */
+  fishMood: FishBaseMood
+  /** 出错时点鱼：顺手清掉错误条。 */
+  onFishPoke?: () => void
   onPermissionChange: (mode: PermissionMode) => void
   onSend: (text: string) => void
   onStop: () => void
@@ -18,12 +25,17 @@ export function Composer({
   streaming,
   disabled,
   permission,
+  fishMood,
+  onFishPoke,
   onPermissionChange,
   onSend,
   onStop,
 }: ComposerProps) {
   const [text, setText] = useState('')
+  const [quotaOpen, setQuotaOpen] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
+  const closeQuota = useCallback(() => setQuotaOpen(false), [])
+  const toggleQuota = useCallback(() => setQuotaOpen((prev) => !prev), [])
 
   // 高度跟着内容长，但到上限就内部滚动，避免输入框把对话区顶没。
   useEffect(() => {
@@ -43,6 +55,14 @@ export function Composer({
   return (
     <div className={`composer${permission === 'allow' ? ' composer--loose' : ''}`}>
       <div className="composer__inner">
+        <Fish
+          mood={fishMood}
+          typing={text.length > 0}
+          onPoke={onFishPoke}
+          paused={quotaOpen}
+          onQuota={toggleQuota}
+        />
+        <QuotaCard open={quotaOpen} onClose={closeQuota} />
         <div className="composer__box">
           <textarea
             ref={ref}
@@ -80,6 +100,16 @@ export function Composer({
         </div>
         <div className="composer__footer">
           <PermissionPicker value={permission} onChange={onPermissionChange} />
+          <button
+            type="button"
+            className={`composer__quota${quotaOpen ? ' is-on' : ''}`}
+            onClick={toggleQuota}
+            aria-expanded={quotaOpen}
+            title="阿墨的账本：看看当前模型的额度与用量（双击阿墨也行）"
+          >
+            <Icon name="sparkles" size={12} />
+            <span className="composer__quota-text">阿墨账本</span>
+          </button>
           <span className="composer__meta">
             <span className="composer__kbd">
               <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行

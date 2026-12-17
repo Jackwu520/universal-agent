@@ -1,7 +1,7 @@
 /**
  * 跨组件的"跳一下"动作。
  *
- * 对话里的工具卡片想把用户送到代码视图，但它嵌在 Message → ToolCard 两层里，
+ * 对话里的工具卡片想把用户送到文件抽屉，但它嵌在 Message → ToolCard 两层里，
  * 为了一个点击动作把回调一路透传下来会污染所有中间组件的 props。用 CustomEvent
  * 是因为这类动作**没有状态**：发出去就结束，不需要谁记住它。
  *
@@ -10,7 +10,7 @@
  */
 export const OPEN_FILE_EVENT = 'ua:open-file'
 
-/** 请求在代码视图中打开某个工作区相对路径。没人监听时什么都不发生。 */
+/** 请求在右侧文件抽屉里打开某个工作区相对路径。没人监听时什么都不发生。 */
 export function requestOpenFile(path: string): void {
   window.dispatchEvent(new CustomEvent<string>(OPEN_FILE_EVENT, { detail: path }))
 }

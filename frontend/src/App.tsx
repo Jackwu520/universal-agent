@@ -2,19 +2,21 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 
 import { ApprovalDialog } from './components/ApprovalDialog'
 import { Composer } from './components/Composer'
+import { FileDrawer } from './components/FileDrawer'
+import type { FishBaseMood } from './components/Fish'
 import { GoalBar } from './components/GoalBar'
 import { Icon } from './components/Icon'
 import { AssistantMessage, NoteMessage, UserMessage } from './components/Message'
-import { Panel } from './components/Panel'
+import { ProcessBlock } from './components/ProcessBlock'
+import { SettingsDialog } from './components/SettingsDialog'
+import type { SettingsTab } from './components/SettingsDialog'
 import { Sidebar } from './components/Sidebar'
 import { TodoBar } from './components/TodoBar'
 import { ToolCard } from './components/ToolCard'
-import { WorkspacePicker } from './components/WorkspacePicker'
 import { HomeApp } from './home/HomeApp'
-import { Workspace } from './workspace/Workspace'
 import { api, streamTurn } from './lib/api'
 import { OPEN_FILE_EVENT } from './lib/bus'
-import { chatReducer, emptyChat } from './lib/chat'
+import { chatReducer, emptyChat, timelineOf } from './lib/chat'
 import { goalFromFrame } from './lib/goal'
 import { todosFromFrame } from './lib/todo'
 import type {
@@ -29,7 +31,8 @@ import type {
 } from './lib/types'
 
 type Theme = 'light' | 'dark'
-type View = 'chat' | 'home' | 'code'
+/** 顶栏只剩两个目的地：「对话」与「家里」（装了家居世界才出现）。 */
+type View = 'chat' | 'home'
 
 // 空会话时的三条起手式：比一句"在下方输入任务"更能让人立刻开始。
 const PROMPTS = [
@@ -39,16 +42,34 @@ const PROMPTS = [
 ]
 
 function readView(): View {
-  // ?view=home / ?view=code 让"打开就是控制台 / 代码浏览器"有一个不依赖 JS 的入口；
-  // 刷新后停在原视图。
-  const view = new URLSearchParams(window.location.search).get('view')
-  if (view === 'home' || view === 'code') return view
-  return 'chat'
+  // ?view=home 让"打开就是家里"有一个不依赖 JS 的入口；其余都落在对话。
+  return new URLSearchParams(window.location.search).get('view') === 'home' ? 'home' : 'chat'
 }
 
-function readCodeFile(): string | null {
-  const file = new URLSearchParams(window.location.search).get('file')
+/** 旧链接 `?view=code&file=…` 与新的 `?file=…` 一样：在对话里滑出文件抽屉。 */
+function readFileFromUrl(): string | null {
+  // 手机上不提供文件预览（方案 A）：直接忽略地址里的文件参数。
+  if (window.matchMedia('(max-width: 720px)').matches) return null
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('view') === 'home') return null
+  const file = params.get('file')
   return file && file.trim() ? file : null
+}
+
+/** `?browse=1`：不点具体文件，直接把文件抽屉开在「浏览工作区目录」上。 */
+function readBrowseFromUrl(): boolean {
+  if (window.matchMedia('(max-width: 720px)').matches) return false
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('view') === 'home') return false
+  return params.get('browse') === '1'
+}
+
+/** `?settings=model|caps|look|advanced` 直接打开设置到对应标签（`settings=1` 等同 model）。 */
+function readSettingsTab(): SettingsTab | null {
+  const raw = new URLSearchParams(window.location.search).get('settings')
+  if (!raw) return null
+  if (raw === 'caps' || raw === 'look' || raw === 'advanced') return raw
+  return 'model'
 }
 
 export default function App() {
@@ -63,17 +84,19 @@ export default function App() {
   const [streaming, setStreaming] = useState(false)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   const [error, setError] = useState<string | null>(null)
-  // 面板只属于对话视图：?view=code&panel=1 这种链接不该让面板跟着出来。
-  const [panelOpen, setPanelOpen] = useState(
-    () => readView() === 'chat' && new URLSearchParams(window.location.search).get('panel') === '1',
-  )
+  // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
+  const [doneUntil, setDoneUntil] = useState(0)
+  // 文件抽屉：只在对话里、从右侧滑出的只读浮层，默认不占列（方案 A「净台」）。
+  // filePath 是正在预览的文件；browseOpen 表示从顶栏「文件」直接开在目录树里。
+  const [filePath, setFilePath] = useState<string | null>(readFileFromUrl)
+  const [browseOpen, setBrowseOpen] = useState(readBrowseFromUrl)
+  const [fileMax, setFileMax] = useState(false)
+  // 设置对话框：顶栏齿轮与侧栏底部指向同一个入口；null = 没打开。
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(readSettingsTab)
   const [theme, setTheme] = useState<Theme>(readTheme)
   const [permission, setPermission] = useState<PermissionMode>(readPermission)
   const [view, setView] = useState<View>(readView)
-  // 代码视图最后打开的文件：切走再切回来要能回到原处，URL 里也带着它。
-  const [codeFile, setCodeFile] = useState<string | null>(readCodeFile)
-  // 工作区切换时自增：Panel 里的树与 code 视图都按 path 缓存了内容，
-  // 换 key 强制重挂载，比让每个组件各自监听"工作区变了"可靠得多。
+  // 工作区切换时自增：文件抽屉里的目录树与文件缓存按工作区失效，换 key 强制重挂载。
   const [workspaceKey, setWorkspaceKey] = useState(0)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
@@ -96,50 +119,97 @@ export default function App() {
     }
   }, [])
 
-  const switchView = useCallback(
-    (next: View) => {
-      setView(next)
-      // 右侧面板是"当前会话的文件 / 工具 / 技能"，离开对话就没有意义；
-      // 而且它和代码视图都不占第一列，留着会掉到网格的第二行去。
-      if (next !== 'chat') setPanelOpen(false)
-      const url = new URL(window.location.href)
-      if (next === 'chat') {
-        // 回到对话就把视图参数清干净：地址栏是"我现在在哪"的唯一说明。
-        url.searchParams.delete('view')
-        url.searchParams.delete('file')
-      } else {
-        url.searchParams.set('view', next)
-        if (next === 'code' && codeFile) url.searchParams.set('file', codeFile)
-        else url.searchParams.delete('file')
-      }
-      window.history.replaceState({}, '', url)
-    },
-    [codeFile],
-  )
-
-  // 在代码视图里换文件：只更新状态与地址栏，不重新挂载组件——
-  // 重新挂载会把已展开的目录树丢掉，等于每点一个文件都要重新展开一遍。
-  const openCodeFile = useCallback((path: string) => {
-    setCodeFile(path)
+  const switchView = useCallback((next: View) => {
+    setView(next)
+    // 文件抽屉只属于对话：去「家里」时顺手合上，回来不带残留。
+    if (next === 'home') {
+      setFilePath(null)
+      setBrowseOpen(false)
+      setFileMax(false)
+    }
     const url = new URL(window.location.href)
-    url.searchParams.set('view', 'code')
+    if (next === 'home') {
+      url.searchParams.set('view', 'home')
+      url.searchParams.delete('file')
+      url.searchParams.delete('browse')
+    } else {
+      // 回到对话就把 view 参数清掉：地址栏是"我现在在哪"的唯一说明。
+      url.searchParams.delete('view')
+    }
+    window.history.replaceState({}, '', url)
+  }, [])
+
+  // 在文件抽屉里换文件：只更新状态与地址栏，不整页切换、不打断对话。
+  const openFile = useCallback((path: string) => {
+    setView('chat')
+    setBrowseOpen(false)
+    setFilePath(path)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('view')
+    url.searchParams.delete('browse')
     url.searchParams.set('file', path)
     window.history.replaceState({}, '', url)
   }, [])
 
-  // 对话里的工具卡片、右侧面板的文件树都靠这个事件"把文件送到正面"。
+  // 顶栏「文件」：不点具体文件，直接把抽屉开在工作区目录树上。
+  const openBrowse = useCallback(() => {
+    setView('chat')
+    setFilePath(null)
+    setBrowseOpen(true)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('view')
+    url.searchParams.delete('file')
+    url.searchParams.set('browse', '1')
+    window.history.replaceState({}, '', url)
+  }, [])
+
+  const closeFile = useCallback(() => {
+    setFilePath(null)
+    setBrowseOpen(false)
+    setFileMax(false)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('file')
+    url.searchParams.delete('browse')
+    window.history.replaceState({}, '', url)
+  }, [])
+
+  // 对话里的工具卡片靠这个事件把文件"送到"右侧抽屉；手机上不提供文件预览。
   useEffect(() => {
     const onOpenFile = (event: Event) => {
       const path = (event as CustomEvent<string>).detail
       if (!path) return
-      setView('code')
-      // 面板是对话视图的附属物，切走就收起，否则它会盖在代码上面。
-      setPanelOpen(false)
-      openCodeFile(path)
+      if (window.matchMedia('(max-width: 720px)').matches) return
+      setNavOpen(false)
+      openFile(path)
     }
     window.addEventListener(OPEN_FILE_EVENT, onOpenFile)
     return () => window.removeEventListener(OPEN_FILE_EVENT, onOpenFile)
-  }, [openCodeFile])
+  }, [openFile])
+
+  // 只在用户亲手点选主题时写 localStorage：默认主题不写进去，才不会把"没选过"记成"选过"。
+  const applyTheme = useCallback((next: Theme) => {
+    rememberTheme(next)
+    setTheme(next)
+  }, [])
+
+  const onWorkspaceSwitched = useCallback(() => {
+    setWorkspaceKey((prev) => prev + 1)
+    closeFile()
+  }, [closeFile])
+
+  const openSettings = useCallback((tab: SettingsTab = 'model') => {
+    setSettingsTab(tab)
+    const url = new URL(window.location.href)
+    url.searchParams.set('settings', tab)
+    window.history.replaceState({}, '', url)
+  }, [])
+
+  const closeSettings = useCallback(() => {
+    setSettingsTab(null)
+    const url = new URL(window.location.href)
+    url.searchParams.delete('settings')
+    window.history.replaceState({}, '', url)
+  }, [])
 
   const abortRef = useRef<AbortController | null>(null)
   const chatRef = useRef<HTMLDivElement>(null)
@@ -155,6 +225,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('ua.permission', permission)
   }, [permission])
+
+  // 到点把 doneUntil 清零；清零会让 fishMood 回到 idle，阿墨收工。
+  useEffect(() => {
+    if (!doneUntil) return
+    const timer = window.setTimeout(
+      () => setDoneUntil(0),
+      Math.max(0, doneUntil - Date.now()),
+    )
+    return () => window.clearTimeout(timer)
+  }, [doneUntil])
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -247,6 +327,8 @@ export default function App() {
 
       const controller = new AbortController()
       abortRef.current = controller
+      let failed = false
+      let failMessage = ''
       try {
         await streamTurn(id, text, {
           onFrame: (frame: StreamFrame) => {
@@ -263,11 +345,23 @@ export default function App() {
           signal: controller.signal,
         })
       } catch (err) {
-        if (!controller.signal.aborted) setError(message(err))
+        if (!controller.signal.aborted) {
+          failed = true
+          failMessage = message(err)
+          setError(failMessage)
+        }
       } finally {
-        dispatch({ type: 'finish' })
+        // 正常结束时 `agent/turn-end` 已经把这一轮标成完成；这里只兜底
+        // 流关掉却没等到 turn-end 的情况（断线 / 被叫停），别让过程块一直转圈。
+        dispatch({
+          type: 'finish',
+          status: failed ? 'error' : controller.signal.aborted ? 'stopped' : 'done',
+          error: failMessage || undefined,
+        })
         setStreaming(false)
         setApprovals([])
+        // 正常跑完才让阿墨笑一下；出错有「翻肚皮」、被叫停不庆祝。
+        if (!failed && !controller.signal.aborted) setDoneUntil(Date.now() + 4200)
         abortRef.current = null
         // 标题与时间在首轮之后才会变，重拉一次列表最省事。
         void refreshSessions()
@@ -392,6 +486,9 @@ export default function App() {
     node.scrollTop = node.scrollHeight
   }, [chat.items])
 
+  // 时间线：用户消息 / 不参与折叠的独立注记 / 按轮收拢的「思考与工具」过程。
+  const timeline = useMemo(() => timelineOf(chat), [chat])
+
   const onScroll = () => {
     const node = chatRef.current
     if (!node) return
@@ -403,190 +500,229 @@ export default function App() {
     [sessions, currentId],
   )
 
-  return (
-    // Home 与代码视图都不渲染侧边栏，格子收回一列（.app--home 就是"无侧边栏"的布局）。
-    <div
-      className={`app${view === 'chat' ? '' : ' app--home'}${panelOpen ? ' with-panel' : ''}`}
-    >
-      {view === 'chat' && (
-        <Sidebar
-          sessions={sessions}
-          currentId={currentId}
-          open={navOpen}
-          onClose={() => setNavOpen(false)}
-          onSelect={(id) => {
-            setNavOpen(false)
-            void openSession(id)
-          }}
-          onCreate={() => {
-            setNavOpen(false)
-            void createSession()
-          }}
-          onRename={rename}
-          onDelete={remove}
-        />
-      )}
-      {navOpen && view === 'chat' && (
-        <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
-      )}
+  // 阿墨此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
+  // 「看你打字」「打盹」属于输入台本地的事，由 Composer / Fish 自己判定。
+  const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
+  let fishMood: FishBaseMood = 'idle'
+  if (approvals.length > 0) fishMood = 'approval'
+  else if (error) fishMood = 'error'
+  else if (toolRunning) fishMood = 'tool'
+  else if (streaming) fishMood = 'streaming'
+  else if (doneUntil > Date.now()) fishMood = 'done'
 
-      <main className="main">
-        <header className="topbar">
+  return (
+    <div className={`app${view === 'home' ? ' app--home' : ''}`}>
+      <header className="topbar">
+        {view === 'chat' && (
+          <button
+            className="icon-btn topbar__menu"
+            onClick={() => setNavOpen(true)}
+            aria-label="打开会话列表"
+            title="会话列表"
+            type="button"
+          >
+            <Icon name="menu" size={18} />
+          </button>
+        )}
+
+        <div className="topbar__brand">
+          <span className="topbar__seal" aria-hidden="true" />
+          <span className="topbar__brandname">Universal Agent</span>
+        </div>
+
+        <nav className="topbar__dest" aria-label="目的地">
+          <button
+            type="button"
+            className={`topbar__destbtn${view === 'chat' ? ' is-on' : ''}`}
+            aria-current={view === 'chat' ? 'page' : undefined}
+            onClick={() => switchView('chat')}
+          >
+            对话
+          </button>
+          {(worldEnabled === true || view === 'home') && (
+            <button
+              type="button"
+              className={`topbar__destbtn${view === 'home' ? ' is-on' : ''}`}
+              aria-current={view === 'home' ? 'page' : undefined}
+              onClick={() => switchView('home')}
+            >
+              家里
+            </button>
+          )}
+        </nav>
+
+        {/* 手机顶栏只留「☰ + 标题 + 设置」；桌面的标题在对话列自己的页眉里。 */}
+        <h1 className="topbar__title">
+          {view === 'home' ? '家里' : currentId ? title : '新对话'}
+        </h1>
+        <span className="topbar__spacer" />
+
+        <div className="topbar__actions">
           {view === 'chat' && (
             <button
-              className="icon-btn topbar__menu"
-              onClick={() => setNavOpen(true)}
-              aria-label="打开会话列表"
-              title="会话列表"
+              className="icon-btn topbar__files"
+              onClick={openBrowse}
               type="button"
+              title="文件：浏览工作区目录"
+              aria-label="浏览工作区文件"
             >
-              <Icon name="menu" size={18} />
+              <Icon name="folder" size={17} />
             </button>
           )}
+          <button
+            className="icon-btn topbar__theme"
+            onClick={() => applyTheme(theme === 'light' ? 'dark' : 'light')}
+            type="button"
+            title={theme === 'light' ? '切换到深色' : '切换到浅色'}
+            aria-label={theme === 'light' ? '切换到深色' : '切换到浅色'}
+          >
+            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => openSettings('model')}
+            type="button"
+            title="设置"
+            aria-label="设置"
+          >
+            <Icon name="settings" size={17} />
+          </button>
+        </div>
+      </header>
 
-          {view !== 'home' && (
-            <h1 className="topbar__title">{view === 'code' ? '工作区' : title}</h1>
-          )}
-          <WorkspacePicker
-            onSwitched={() => {
-              setWorkspaceKey((prev) => prev + 1)
-              setCodeFile(null)
+      <div className="app__body">
+        {view === 'chat' && (
+          <Sidebar
+            sessions={sessions}
+            currentId={currentId}
+            open={navOpen}
+            onClose={() => setNavOpen(false)}
+            onSelect={(id) => {
+              setNavOpen(false)
+              void openSession(id)
             }}
+            onCreate={() => {
+              setNavOpen(false)
+              void createSession()
+            }}
+            onRename={rename}
+            onDelete={remove}
+            onOpenSettings={() => openSettings('model')}
           />
-          <span className="topbar__spacer" />
-
-          {view === 'chat' && metrics && (
-            <div className="stats" aria-label="本轮统计">
-              <span className="stat-chip">
-                <b>{metrics.steps}</b> 步
-              </span>
-              <span className="stat-chip">
-                <b>{metrics.tool_calls}</b> 工具
-              </span>
-              <span className="stat-chip">
-                <b>{metrics.usage.input_tokens + metrics.usage.output_tokens}</b> tokens
-              </span>
-            </div>
-          )}
-
-          <div className="topbar__actions">
-            {(worldEnabled === true || view === 'home') && (
-              <button
-                className="icon-btn"
-                onClick={() => switchView(view === 'home' ? 'chat' : 'home')}
-                type="button"
-                title={view === 'home' ? '回到对话' : '打开 Virtual Home 控制台'}
-                aria-label={view === 'home' ? '回到对话' : '打开 Virtual Home 控制台'}
-              >
-                <Icon name={view === 'home' ? 'message' : 'home'} size={17} />
-              </button>
-            )}
-            {view === 'chat' && (
-              <button
-                className="icon-btn"
-                onClick={() => setPanelOpen((prev) => !prev)}
-                type="button"
-                title="文件 / 工具 / 技能"
-                aria-label="文件 / 工具 / 技能"
-                aria-pressed={panelOpen}
-              >
-                <Icon name="panel" size={17} />
-              </button>
-            )}
-            <button
-              className="icon-btn"
-              onClick={() => switchView(view === 'code' ? 'chat' : 'code')}
-              type="button"
-              title={view === 'code' ? '回到对话' : '浏览工作区代码'}
-              aria-label={view === 'code' ? '回到对话' : '浏览工作区代码'}
-            >
-              <Icon name={view === 'code' ? 'message' : 'folder'} size={17} />
-            </button>
-            <button
-              className="icon-btn"
-              onClick={() => {
-                const next: Theme = theme === 'light' ? 'dark' : 'light'
-                rememberTheme(next)
-                setTheme(next)
-              }}
-              type="button"
-              title={theme === 'light' ? '切换到深色' : '切换到浅色'}
-              aria-label={theme === 'light' ? '切换到深色' : '切换到浅色'}
-            >
-              <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
-            </button>
-          </div>
-        </header>
-
-        {view === 'home' ? (
-          <HomeApp />
-        ) : view === 'code' ? (
-          <Workspace key={workspaceKey} initialFile={codeFile} onOpenFile={openCodeFile} />
-        ) : (
-          <>
-            {error && (
-              <div className="err" onClick={() => setError(null)} role="alert">
-                {error}
-              </div>
-            )}
-
-            <GoalBar goal={goal} />
-            <TodoBar todos={todos} />
-
-            <div className="chat" ref={chatRef} onScroll={onScroll}>
-              <div className="chat__inner">
-                {chat.items.length === 0 ? (
-                  <div className="empty">
-                    <span className="empty__mark">
-                      <Icon name="sparkles" size={22} />
-                    </span>
-                    <h2 className="empty__title">
-                      {currentId ? '这个会话还没有消息' : '要做什么？'}
-                    </h2>
-                    <p className="empty__desc">
-                      {currentId
-                        ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
-                        : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
-                    </p>
-                    <div className="empty__prompts">
-                      {PROMPTS.map((prompt) => (
-                        <button
-                          key={prompt}
-                          className="empty__prompt"
-                          type="button"
-                          onClick={() => void send(prompt)}
-                        >
-                          {prompt}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  chat.items.map((item) => {
-                    if (item.kind === 'user') return <UserMessage key={item.key} item={item} />
-                    if (item.kind === 'tool') return <ToolCard key={item.key} item={item} />
-                    if (item.kind === 'note') return <NoteMessage key={item.key} item={item} />
-                    return <AssistantMessage key={item.key} item={item} />
-                  })
-                )}
-              </div>
-            </div>
-
-            <Composer
-              streaming={streaming}
-              // 空屏也要能打字：发送时会自动建会话（见 `send`）。
-              // 之前这里是 `!currentId`，于是"没选会话"等于"输入框是死的"。
-              disabled={false}
-              permission={permission}
-              onPermissionChange={setPermission}
-              onSend={send}
-              onStop={stop}
-            />
-          </>
         )}
-      </main>
+        {navOpen && view === 'chat' && (
+          <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
+        )}
 
-      {panelOpen && <Panel key={workspaceKey} onClose={() => setPanelOpen(false)} />}
+        <main className="main">
+          {view === 'home' ? (
+            <HomeApp />
+          ) : (
+            <>
+              {currentId && (
+                <div className="chathead">
+                  <h2 className="chathead__title">{title}</h2>
+                  {streaming && <span className="chathead__live">生成中…</span>}
+                </div>
+              )}
+              {error && (
+                <div className="err" onClick={() => setError(null)} role="alert">
+                  {error}
+                </div>
+              )}
+
+              {/* 目标与计划只在有内容时出现，没内容就不占行。 */}
+              <GoalBar goal={goal} />
+              <TodoBar todos={todos} />
+
+              <div className="chat" ref={chatRef} onScroll={onScroll}>
+                <div className="chat__inner">
+                  {chat.items.length === 0 ? (
+                    <div className="empty">
+                      <span className="empty__mark" aria-hidden="true" />
+                      <h2 className="empty__title">
+                        {currentId ? '这个会话还没有消息' : '要做什么？'}
+                      </h2>
+                      <p className="empty__desc">
+                        {currentId
+                          ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
+                          : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
+                      </p>
+                      <div className="empty__prompts">
+                        {PROMPTS.map((prompt) => (
+                          <button
+                            key={prompt}
+                            className="empty__prompt"
+                            type="button"
+                            onClick={() => void send(prompt)}
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    timeline.map((segment) => {
+                      if (segment.kind === 'user') {
+                        return <UserMessage key={segment.key} item={segment.item} />
+                      }
+                      if (segment.kind === 'turn') {
+                        return (
+                          <ProcessBlock
+                            key={segment.key}
+                            meta={segment.meta}
+                            items={segment.items}
+                          />
+                        )
+                      }
+                      const item = segment.item
+                      if (item.kind === 'tool') return <ToolCard key={segment.key} item={item} />
+                      if (item.kind === 'note') return <NoteMessage key={segment.key} item={item} />
+                      return <AssistantMessage key={segment.key} item={item} />
+                    })
+                  )}
+                </div>
+              </div>
+
+              <Composer
+                streaming={streaming}
+                // 空屏也要能打字：发送时会自动建会话（见 `send`）。
+                // 之前这里是 `!currentId`，于是"没选会话"等于"输入框是死的"。
+                disabled={false}
+                permission={permission}
+                fishMood={fishMood}
+                onFishPoke={() => setError(null)}
+                onPermissionChange={setPermission}
+                onSend={send}
+                onStop={stop}
+              />
+            </>
+          )}
+        </main>
+      </div>
+
+      {view === 'chat' && (filePath !== null || browseOpen) && (
+        <FileDrawer
+          key={workspaceKey}
+          path={filePath}
+          maximized={fileMax}
+          onPick={openFile}
+          onMaximize={setFileMax}
+          onClose={closeFile}
+        />
+      )}
+
+      {settingsTab !== null && (
+        <SettingsDialog
+          tab={settingsTab}
+          onTab={(next) => openSettings(next)}
+          theme={theme}
+          onTheme={applyTheme}
+          metrics={metrics}
+          onWorkspaceSwitched={onWorkspaceSwitched}
+          onClose={closeSettings}
+        />
+      )}
 
       {approvals.length > 0 && (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />

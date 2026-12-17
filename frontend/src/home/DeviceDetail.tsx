@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 
-import { ApiError, homeApi } from '../lib/homeApi'
+import { homeApi } from '../lib/homeApi'
 import type { Entity, HomeActionName } from '../lib/homeTypes'
-import { formatTime } from './Dashboard'
+import { explainHomeError, formatTime, roomLabel } from './shared'
 
 /** 设备详情：完整状态 + 按类型展示的控制区。
  *
@@ -32,7 +32,7 @@ export function DeviceDetail({ entity, updatedAt, onClose }: Props) {
 
         <dl className="props">
           <Prop label="设备类型" value={entity.type} mono />
-          <Prop label="房间" value={entity.metadata.room ?? '—'} />
+          <Prop label="房间" value={roomLabel(entity.metadata.room) || '—'} />
           <Prop label="来源" value={entity.metadata.source ?? '—'} />
           <Prop label="连接状态" value={entity.state.available ? '在线' : '离线'} />
           <Prop label="最近状态更新" value={formatTime(updatedAt)} />
@@ -82,7 +82,7 @@ function LightControls({ entity }: { entity: Entity }) {
           : `设备回报电源 ${state.power === 'on' ? '开启' : '关闭'}`
       setFeedback({ ok: true, text: `已执行 · ${detail}` })
     } catch (err) {
-      setFeedback({ ok: false, text: explain(err) })
+      setFeedback({ ok: false, text: explainHomeError(err) })
     } finally {
       setPending(null)
     }
@@ -161,19 +161,6 @@ function SensorReadonly({ entity }: { entity: Entity }) {
       {!available && <p className="muted small">传感器不可用：显示为空值，不保留旧读数冒充正常。</p>}
     </div>
   )
-}
-
-/** HTTP 状态 → 人话。分类来自世界层，前端只翻译不猜测。 */
-function explain(err: unknown): string {
-  if (err instanceof ApiError) {
-    if (err.status === 504) return '设备没有回应（命令可能已送达但未执行），请稍后重试'
-    if (err.status === 502) return '无法连接设备链路（broker 或设备不可达）'
-    if (err.status === 404) return '实体不存在（可能刚离线未上报）'
-    if (err.status === 409) return '命令未被接受'
-    if (err.status === 405) return '该设备不接受此操作'
-    return err.message
-  }
-  return err instanceof Error ? err.message : String(err)
 }
 
 function Prop({ label, value, mono }: { label: string; value: string; mono?: boolean }) {

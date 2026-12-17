@@ -15,10 +15,22 @@ export function Markdown({ text }: { text: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-        components={{ pre: CodeBlock }}
+        components={{ pre: CodeBlock, table: TableBlock }}
       >
         {text}
       </ReactMarkdown>
+    </div>
+  )
+}
+
+/**
+ * 表格套一层带边框的账页容器：宽表格在容器内横向滚动，不把整段正文撑破。
+ * 不转发 table 的其余属性（markdown 表格不带属性，node 也不能透传到 DOM）。
+ */
+function TableBlock({ children }: { children?: ReactNode }) {
+  return (
+    <div className="table-wrap">
+      <table>{children}</table>
     </div>
   )
 }

@@ -14,17 +14,33 @@ export function UserMessage({ item }: { item: UserItem }) {
   )
 }
 
-export function AssistantMessage({ item }: { item: AssistantItem }) {
+/**
+ * 助手消息的三种出场方式：
+ *   full    —— 旧会话 / 没被分轮的过程记录：思考过程自己有折叠入口；
+ *   answer  —— 一轮的最终回答：正文外面只显示它，思考收在过程折叠里，不再重复；
+ *   process —— 过程折叠块内部：思考直接摊开（由外层统一折叠），不带头像、不占脊线、
+ *              不给复制按钮（回答那份已经有了）。
+ */
+export function AssistantMessage({
+  item,
+  mode = 'full',
+}: {
+  item: AssistantItem
+  mode?: 'full' | 'answer' | 'process'
+}) {
   const [showReasoning, setShowReasoning] = useState(false)
+  const embedded = mode === 'process'
+  const reasoningVisible = embedded
+    ? item.reasoning.length > 0
+    : mode === 'full' && showReasoning && item.reasoning.length > 0
+  const showToggle = mode === 'full' && item.reasoning.length > 0
 
   return (
-    <div className="msg">
-      <div className="msg__avatar" aria-hidden="true">
-        AI
-      </div>
+    <div className={`msg${embedded ? ' msg--embedded' : ''}`}>
+      {!embedded && <div className="msg__avatar" aria-hidden="true" />}
       <div className="msg__body">
         {/* 思维链默认折叠：它是过程，不是结论。但保留入口，出问题时要能回看。 */}
-        {item.reasoning && (
+        {showToggle && (
           <button
             className={`reasoning-toggle${showReasoning ? ' is-open' : ''}`}
             onClick={() => setShowReasoning((prev) => !prev)}
@@ -35,12 +51,10 @@ export function AssistantMessage({ item }: { item: AssistantItem }) {
             思考过程
           </button>
         )}
-        {showReasoning && item.reasoning && (
-          <div className="bubble bubble--reasoning">{item.reasoning}</div>
-        )}
+        {reasoningVisible && <div className="bubble bubble--reasoning">{item.reasoning}</div>}
         {item.text && <Markdown text={item.text} />}
         {item.streaming && <span className="cursor" aria-hidden="true" />}
-        {item.text && !item.streaming && <CopyAction text={item.text} />}
+        {embedded ? null : item.text && !item.streaming && <CopyAction text={item.text} />}
       </div>
     </div>
   )

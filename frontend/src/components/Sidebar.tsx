@@ -1,9 +1,7 @@
 import { useMemo, useState } from 'react'
 
 import type { SessionMeta } from '../lib/types'
-import { CapabilityDrawer } from './CapabilityDrawer'
 import { Icon } from './Icon'
-import { SettingsDrawer } from './SettingsDrawer'
 
 interface SidebarProps {
   sessions: SessionMeta[]
@@ -14,6 +12,8 @@ interface SidebarProps {
   onCreate: () => void
   onRename: (id: string, title: string) => void
   onDelete: (id: string) => void
+  /** 设置对话框由 App 持有：侧栏底部这一枚按钮与顶栏齿轮指向同一个入口。 */
+  onOpenSettings: () => void
 }
 
 export function Sidebar({
@@ -25,10 +25,9 @@ export function Sidebar({
   onCreate,
   onRename,
   onDelete,
+  onOpenSettings,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
-  const [showCaps, setShowCaps] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
 
@@ -62,12 +61,8 @@ export function Sidebar({
   return (
     <aside className={`sidebar${open ? ' is-open' : ''}`}>
       <div className="sidebar__top">
-        <div className="sidebar__brand">
-          <span className="sidebar__logo" aria-hidden="true" />
-          <span className="sidebar__brandtext">
-            <strong>Universal Agent</strong>
-            <span>智能体控制台</span>
-          </span>
+        <div className="sidebar__toprow">
+          <span className="sidebar__eyebrow">会话</span>
           <button
             className="icon-btn sidebar__close"
             onClick={onClose}
@@ -202,25 +197,13 @@ export function Sidebar({
         <button
           type="button"
           className="sidebar__action"
-          title="开关手机 / 家居 / MCP / 网页 / 图表的工具组"
-          onClick={() => setShowCaps(true)}
+          title="模型、能力、外观与高级设置"
+          onClick={onOpenSettings}
         >
-          <Icon name="zap" size={14} />
-          能力
-        </button>
-        <button
-          type="button"
-          className="sidebar__action"
-          title="配置模型连接并查看额度与用量"
-          onClick={() => setShowSettings(true)}
-        >
-          <Icon name="sliders" size={14} />
+          <Icon name="settings" size={14} />
           设置
         </button>
       </div>
-
-      {showCaps ? <CapabilityDrawer onClose={() => setShowCaps(false)} /> : null}
-      {showSettings ? <SettingsDrawer onClose={() => setShowSettings(false)} /> : null}
     </aside>
   )
 }

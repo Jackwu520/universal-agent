@@ -1,187 +1,270 @@
-import type { Entity, HomeSnapshot, HomeStatus } from '../lib/homeTypes'
+import { useState } from 'react'
+
+import { homeApi } from '../lib/homeApi'
+import type { Entity, HomeSnapshot } from '../lib/homeTypes'
+import { Icon } from '../components/Icon'
+import { describe, explainHomeError, formatTime, iconFor, roomLabel } from './shared'
 import { Sparkline } from './Sparkline'
 import type { Sample } from './useSamples'
 
-/** 首页概览：环境 + 设备统计 + 设备卡 + 趋势 + 系统摘要。
- * 全部来自快照与系统状态，不硬编码设备；两行两列配比，避免右侧留大片空白。 */
+/**
+ * 家里首页：一屏按「生活」的顺序排下来——
+ * 室内环境（大数字 + 曲线）→ 今天（四个生活数字）→ 常用设备（点一下就开关）→ 全部设备表。
+ * 只放生活信息，不放步数 / token 这类工程数字；工程性的系统状态收在页面底部的折叠里。
+ */
 
 interface Props {
   snapshot: HomeSnapshot
-  status: HomeStatus | null
-  statusError: string | null
   samples: Sample[]
   onOpenDevice: (entityId: string) => void
-  onOpenSystem: () => void
+  onRefresh: () => void
 }
 
-export function Dashboard({
-  snapshot,
-  status,
-  statusError,
-  samples,
-  onOpenDevice,
-  onOpenSystem,
-}: Props) {
+export function Dashboard({ snapshot, samples, onOpenDevice, onRefresh }: Props) {
   const entities = snapshot.entities
   const sensors = entities.filter((e) => e.type === 'sensor')
   const lights = entities.filter((e) => e.type === 'light')
+  const locks = entities.filter((e) => e.type === 'lock')
   const online = entities.filter((e) => e.state.available).length
   const offline = entities.length - online
+  const lightsOn = lights.filter((e) => e.state.power === 'on').length
+  const lockedCount = locks.filter((e) => e.state.locked).length
+  const locksLabel =
+    locks.length === 0
+      ? '—'
+      : locks.length === 1
+        ? locks[0].state.locked
+          ? '已上锁'
+          : '未上锁'
+        : `${lockedCount}/${locks.length} 已锁`
 
-  const primarySensor = sensors.find((e) => e.state.available) ?? sensors[0] ?? null
+  // 优先用在线且有读数的传感器；离线时保留它，让"离线"这件事被看见。
+  const primarySensor =
+    sensors.find(
+      (e) =>
+        e.state.available && (e.state.temperature != null || e.state.humidity != null),
+    ) ??
+    sensors.find((e) => e.state.available) ??
+    sensors[0] ??
+    null
   const sensorAt = primarySensor ? snapshot.updated_at[primarySensor.entity_id] : undefined
 
   return (
     <div className="home__grid">
-      <section className="card card--span2">
-        <h3 className="card__title">环境概览</h3>
+      <section className="card home-env">
+        <header className="home-card__head">
+          <h3 className="home-card__title">室内环境</h3>
+          <span className="home-card__meta">页面打开以来的采样</span>
+        </header>
         {primarySensor ? (
-          <div className="env-row">
-            <EnvValue
-              label="温度"
-              value={primarySensor.state.temperature}
-              unit="°C"
-              available={primarySensor.state.available}
-            />
-            <EnvValue
-              label="湿度"
-              value={primarySensor.state.humidity}
-              unit="%RH"
-              available={primarySensor.state.available}
-            />
-            <div className="env-meta">
-              <span className="badge badge--sensor">{primarySensor.name}</span>
-              <StatusBadge available={primarySensor.state.available} />
-              <span className="small muted">{formatTime(sensorAt)}</span>
+          <>
+            <div className="env-row">
+              <EnvValue
+                label="温度"
+                value={primarySensor.state.temperature}
+                unit="°C"
+                available={primarySensor.state.available}
+              />
+              <EnvValue
+                label="湿度"
+                value={primarySensor.state.humidity}
+                unit="%"
+                available={primarySensor.state.available}
+              />
+              <div className="env-meta">
+                <span className="badge badge--sensor">{primarySensor.name}</span>
+                <StatusBadge available={primarySensor.state.available} />
+                <span className="small muted">更新 {formatTime(sensorAt)}</span>
+              </div>
             </div>
-          </div>
+            {samples.length >= 2 ? (
+              <Sparkline samples={samples} />
+            ) : (
+              <p className="muted small home-env__empty">正在积累曲线，再等一次快照…</p>
+            )}
+          </>
         ) : (
           <p className="muted">未发现传感器实体</p>
         )}
       </section>
 
-      <section className="card">
-        <h3 className="card__title">设备统计</h3>
-        <div className="stat-grid">
-          <Stat label="灯具" value={lights.length} />
-          <Stat label="传感器" value={sensors.length} />
-          <Stat label="在线" value={online} tone="ok" />
-          <Stat label="离线" value={offline} tone={offline > 0 ? 'warn' : undefined} />
-        </div>
+      <section className="card home-today">
+        <header className="home-card__head">
+          <h3 className="home-card__title">今天</h3>
+          <span className="home-card__meta">
+            {online} 台在线 / {entities.length} 台设备
+          </span>
+        </header>
+        <dl className="home-mini">
+          <div>
+            <dt>在线设备</dt>
+            <dd>{online}</dd>
+          </div>
+          <div>
+            <dt>离线设备</dt>
+            <dd className={offline > 0 ? 'is-warn' : undefined}>{offline}</dd>
+          </div>
+          <div>
+            <dt>亮着的灯</dt>
+            <dd>
+              {lightsOn}
+              <small> / {lights.length}</small>
+            </dd>
+          </div>
+          <div>
+            <dt>门锁</dt>
+            <dd className="home-mini__text">{locksLabel}</dd>
+          </div>
+        </dl>
       </section>
 
-      <section className="card card--span2">
-        <h3 className="card__title">设备</h3>
-        <div className="device-cards">
-          {entities.map((entity) => (
-            <button
-              key={entity.entity_id}
-              type="button"
-              className={`device-card device-card--${entity.type}${
-                entity.state.available ? '' : ' device-card--offline'
-              }`}
-              onClick={() => onOpenDevice(entity.entity_id)}
-            >
-              <span className="device-card__icon">{iconFor(entity)}</span>
-              <span className="device-card__name">{entity.name}</span>
-              <span className="small muted">{describe(entity)}</span>
-              <StatusBadge available={entity.state.available} />
-            </button>
-          ))}
-          {entities.length === 0 && (
-            <p className="muted">还没有任何设备上报状态。请确认 ESP32 固件已启动。</p>
-          )}
-        </div>
-      </section>
-
-      <section className="card">
-        <h3 className="card__title">
-          <span>系统状态</span>
-          <button type="button" className="card__more" onClick={onOpenSystem}>
-            详情 →
-          </button>
-        </h3>
-        {statusError ? (
-          <p className="feedback feedback--bad">探测失败：{statusError}</p>
-        ) : status === null ? (
-          <p className="muted">正在检测…</p>
+      <section className="card home-switch">
+        <header className="home-card__head">
+          <h3 className="home-card__title">常用设备</h3>
+          <span className="home-card__meta">点一下直接开关，点右侧箭头看详情</span>
+        </header>
+        {lights.length === 0 ? (
+          <p className="muted small">还没有可开关的灯具上报。</p>
         ) : (
-          <ul className="kv">
-            <li>
-              <span className="small muted">MQTT Broker</span>
-              {status.mqtt_connected === null ? (
-                <span className="badge badge--unknown">未知</span>
-              ) : (
-                <span className={`badge ${status.mqtt_connected ? 'badge--ok' : 'badge--off'}`}>
-                  {status.mqtt_connected ? '已连接' : '未连接'}
-                </span>
-              )}
-            </li>
-            <li>
-              <span className="small muted">Home World</span>
-              <span className="badge badge--ok">{status.home_world.kind}</span>
-            </li>
-            <li>
-              <span className="small muted">实体总数</span>
-              <b>{status.total}</b>
-            </li>
-            <li>
-              <span className="small muted">快照 revision</span>
-              <b>{status.revision}</b>
-            </li>
-          </ul>
+          <div className="lswitch-list">
+            {lights.map((light) => (
+              <LightSwitch
+                key={light.entity_id}
+                entity={light}
+                onOpen={() => onOpenDevice(light.entity_id)}
+                onChanged={onRefresh}
+              />
+            ))}
+          </div>
         )}
       </section>
 
-      <section className="card card--span3">
-        <h3 className="card__title">
-          温湿度趋势
-          <span className="small muted">本次页面打开以来的采样（后端暂无历史数据存储）</span>
-        </h3>
-        {samples.length < 2 ? (
-          <p className="muted">采样不足两条，等待下一次快照…</p>
+      <section className="card home-all">
+        <header className="home-card__head">
+          <h3 className="home-card__title">全部设备</h3>
+          <span className="home-card__meta">点一行打开详情与控制</span>
+        </header>
+        {entities.length === 0 ? (
+          <p className="muted">还没有任何设备上报状态。请确认 ESP32 固件已启动。</p>
         ) : (
-          <Sparkline samples={samples} />
+          <div className="device-table-wrap">
+            <table className="device-table">
+              <thead>
+                <tr>
+                  <th>设备</th>
+                  <th>实体</th>
+                  <th>状态</th>
+                  <th>房间</th>
+                  <th>更新</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entities.map((entity) => (
+                  <tr
+                    key={entity.entity_id}
+                    className={entity.state.available ? '' : 'row--offline'}
+                    onClick={() => onOpenDevice(entity.entity_id)}
+                  >
+                    <td>
+                      <span className="device-table__icon">{iconFor(entity)}</span>
+                      {entity.name}
+                    </td>
+                    <td className="mono">{entity.entity_id}</td>
+                    <td>
+                      <StatusBadge available={entity.state.available} />
+                      <span className="device-table__desc">{describe(entity)}</span>
+                    </td>
+                    <td>{entity.metadata.room ? roomLabel(entity.metadata.room) : '—'}</td>
+                    <td className="small muted">
+                      {formatTime(snapshot.updated_at[entity.entity_id])}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
     </div>
   )
 }
 
-export function iconFor(entity: Entity): string {
-  if (entity.type === 'light') return entity.state.power === 'on' ? '💡' : '🌙'
-  if (entity.type === 'sensor') return '🌡️'
-  return entity.state.locked ? '🔒' : '🔓'
+/**
+ * 常用设备里的一盏灯：整块就是一个开关（role="switch"），右侧另设详情箭头。
+ * 显示的是设备回报后的快照状态，不是点击后的乐观回显；失败按状态码给人话。
+ */
+function LightSwitch({
+  entity,
+  onOpen,
+  onChanged,
+}: {
+  entity: Entity
+  onOpen: () => void
+  onChanged: () => void
+}) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const on = entity.state.power === 'on'
+  const available = entity.state.available
+
+  const toggle = async () => {
+    if (pending || !available) return
+    setPending(true)
+    setError(null)
+    try {
+      await homeApi.action(entity.entity_id, on ? 'turn_off' : 'turn_on')
+      onChanged()
+    } catch (err) {
+      setError(explainHomeError(err))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return (
+    <div
+      className={`lswitch${on ? ' is-on' : ''}${available ? '' : ' is-off'}${
+        pending ? ' is-busy' : ''
+      }`}
+    >
+      <button
+        type="button"
+        className="lswitch__tap"
+        role="switch"
+        aria-checked={on}
+        aria-label={`${entity.name} 开关`}
+        disabled={pending || !available}
+        onClick={() => void toggle()}
+      >
+        <span className="lswitch__name">{entity.name}</span>
+        <span className="lswitch__state">
+          {pending ? '…' : !available ? '离线' : on ? '开' : '关'}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="lswitch__more"
+        onClick={onOpen}
+        title={`查看 ${entity.name} 详情`}
+        aria-label={`查看 ${entity.name} 详情`}
+      >
+        <Icon name="chevronRight" size={14} />
+      </button>
+      {error && (
+        <p className="lswitch__err" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  )
 }
 
-export function describe(entity: Entity): string {
-  if (entity.state.available === false) return '最后已知状态'
-  if (entity.type === 'light') {
-    const power = entity.state.power === 'on' ? '开启' : '关闭'
-    return entity.state.brightness != null ? `${power} · ${entity.state.brightness}%` : power
-  }
-  if (entity.type === 'sensor') {
-    const t = entity.state.temperature
-    const h = entity.state.humidity
-    if (t == null && h == null) return '暂无读数'
-    return `${t != null ? `${t.toFixed(1)}°C` : ''}${t != null && h != null ? ' / ' : ''}${
-      h != null ? `${h.toFixed(1)}%RH` : ''
-    }`
-  }
-  return entity.state.locked ? '已上锁' : '未上锁'
-}
-
-export function StatusBadge({ available }: { available: boolean }) {
+function StatusBadge({ available }: { available: boolean }) {
   return available ? (
     <span className="badge badge--ok">在线</span>
   ) : (
     <span className="badge badge--off">离线</span>
   )
-}
-
-export function formatTime(unixSeconds?: number | null): string {
-  if (unixSeconds == null || unixSeconds <= 0) return '时间未知'
-  return new Date(unixSeconds * 1000).toLocaleTimeString('zh-CN', { hour12: false })
 }
 
 function EnvValue({
@@ -211,15 +294,6 @@ function EnvValue({
         {value.toFixed(1)}
         <span className="env-value__unit">{unit}</span>
       </span>
-      <span className="small muted">{label}</span>
-    </div>
-  )
-}
-
-function Stat({ label, value, tone }: { label: string; value: number; tone?: 'ok' | 'warn' }) {
-  return (
-    <div className={`stat${tone ? ` stat--${tone}` : ''}`}>
-      <b>{value}</b>
       <span className="small muted">{label}</span>
     </div>
   )
