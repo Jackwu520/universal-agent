@@ -1,8 +1,8 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import App from './App.tsx'
-import './styles.css'
+import App from './app/App'
+import './styles/index.css'
 
 // 白屏守卫：没有错误边界时，任何一次渲染异常都会让整个根节点卸载，
 // 页面上什么都不剩，也从看不出错在哪。这里把错误显示出来，并给一个恢复入口。

@@ -1,0 +1,313 @@
+import { useMemo, useState } from 'react'
+
+import type { Metrics, JsonValue, SettingsView } from '../../core/contracts/types'
+import type { ChatItem } from '../../core/state/chat'
+import type { TaskView } from '../tasks/taskModel'
+import { taskTitle } from '../tasks/taskModel'
+import { Icon, type IconName } from '../../shared/Icon'
+import { TASK_STATUS_TONE } from '../tasks/taskModel'
+
+export type InspectorTab = 'task' | 'activity' | 'artifacts' | 'runtime'
+
+export interface ConnectionInfo {
+  /** `/notices` 常驻通知连接：连接中 / 正常 / 断开。 */
+  notices: 'connecting' | 'live' | 'offline'
+  /** 当前是否有对话流在跑。 */
+  streaming: boolean
+  /** 最近一次断线重同步的提示（空串表示没有）。 */
+  resync: string
+}
+
+interface InspectorPanelProps {
+  open: boolean
+  onToggle: () => void
+  task: TaskView | null
+  items: ChatItem[]
+  metrics: Metrics | null
+  settings: SettingsView | null
+  connection: ConnectionInfo
+  workspace: string | null
+  onOpenFile: (path: string) => void
+  onStop: () => void
+}
+
+const TABS: Array<{ key: InspectorTab; label: string; icon: IconName }> = [
+  { key: 'task', label: '当前任务', icon: 'zap' },
+  { key: 'activity', label: '执行活动', icon: 'sliders' },
+  { key: 'artifacts', label: '任务产物', icon: 'folderOpen' },
+  { key: 'runtime', label: '运行信息', icon: 'panel' },
+]
+
+const WRITE_TOOLS = new Set([
+  'write_file',
+  'write',
+  'edit_file',
+  'edit',
+  'apply_patch',
+  'create_file',
+  'replace_in_file',
+  'str_replace',
+])
+
+function argPath(args: Record<string, JsonValue>): string | null {
+  for (const key of ['path', 'file_path', 'filePath', 'target_file', 'filename']) {
+    const value = args[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return null
+}
+
+/** 右侧可折叠检视面板：当前任务 / 执行活动 / 任务产物 / 运行信息（TASK-05）。 */
+export function InspectorPanel({
+  open,
+  onToggle,
+  task,
+  items,
+  metrics,
+  settings,
+  connection,
+  workspace,
+  onOpenFile,
+  onStop,
+}: InspectorPanelProps) {
+  const [tab, setTab] = useState<InspectorTab>('task')
+
+  const tools = useMemo(
+    () => items.filter((item): item is Extract<ChatItem, { kind: 'tool' }> => item.kind === 'tool'),
+    [items],
+  )
+  const artifacts = useMemo(() => {
+    const seen = new Map<string, { path: string; tool: string; status: string }>()
+    for (const tool of tools) {
+      if (!WRITE_TOOLS.has(tool.name)) continue
+      const path = argPath(tool.args)
+      if (!path) continue
+      seen.set(path, { path, tool: tool.name, status: tool.status })
+    }
+    return Array.from(seen.values())
+  }, [tools])
+
+  const tasksInfo = useMemo(() => {
+    const lastN = tools.slice(-12).reverse()
+    return lastN
+  }, [tools])
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        className="inspector-rail"
+        onClick={onToggle}
+        aria-label="展开检视面板"
+        title="展开检视面板：当前任务 / 执行活动 / 任务产物 / 运行信息"
+      >
+        <Icon name="panel" size={16} />
+        <span className="inspector-rail__text">检视</span>
+      </button>
+    )
+  }
+
+  return (
+    <aside className="inspector" aria-label="检视面板">
+      <div className="inspector__head">
+        <div className="inspector__tabs" role="tablist" aria-label="检视面板标签">
+          {TABS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.key}
+              className={`inspector__tab${tab === item.key ? ' is-on' : ''}`}
+              onClick={() => setTab(item.key)}
+              title={item.label}
+            >
+              <Icon name={item.icon} size={13} />
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="icon-btn inspector__close"
+          onClick={onToggle}
+          aria-label="收起检视面板"
+          title="收起"
+        >
+          <Icon name="chevronRight" size={15} />
+        </button>
+      </div>
+
+      <div className="inspector__body">
+        {tab === 'task' && <TaskTab task={task} onStop={onStop} />}
+        {tab === 'activity' && (
+          <div className="inspector__list">
+            {tasksInfo.length === 0 && <p className="inspector__empty">还没有工具执行记录。</p>}
+            {tasksInfo.map((tool) => (
+              <div key={tool.key} className={`actrow actrow--${tool.status}`}>
+                <span className="actrow__dot" aria-hidden="true" />
+                <span className="actrow__name">{tool.name}</span>
+                <span className="actrow__meta">
+                  {tool.status === 'running' ? '执行中…' : `${Math.round(tool.durationMs)} ms`}
+                </span>
+                {tool.decision && tool.decision !== 'allow' && (
+                  <span className="actrow__decision">{tool.decision}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {tab === 'artifacts' && (
+          <div className="inspector__list">
+            {artifacts.length === 0 && (
+              <p className="inspector__empty">本会话还没有写入类工具产生的文件。</p>
+            )}
+            {artifacts.map((item) => (
+              <button
+                key={item.path}
+                type="button"
+                className="artifactrow"
+                onClick={() => onOpenFile(item.path)}
+                title="在文件抽屉中打开"
+              >
+                <Icon name="file" size={14} />
+                <span className="artifactrow__path">{item.path}</span>
+                <span className={`artifactrow__state is-${item.status}`}>{item.tool}</span>
+              </button>
+            ))}
+            <button type="button" className="btn btn--ghost inspector__browse" onClick={() => onOpenFile('.')}>
+              <Icon name="folderOpen" size={14} />
+              浏览工作区目录
+            </button>
+          </div>
+        )}
+        {tab === 'runtime' && (
+          <dl className="runtime">
+            <div>
+              <dt>模型</dt>
+              <dd>{settings ? `${settings.provider} · ${settings.model}` : '读取中…'}</dd>
+            </div>
+            <div>
+              <dt>工作区</dt>
+              <dd className="runtime__mono">{workspace ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>连接</dt>
+              <dd>
+                <span className={`connpill connpill--${connection.notices}`}>
+                  通知 {connection.notices === 'live' ? '已连接' : connection.notices === 'connecting' ? '连接中' : '已断开'}
+                </span>
+                {connection.streaming && <span className="connpill connpill--run">对话流运行中</span>}
+              </dd>
+            </div>
+            {connection.resync && <div className="runtime__resync">{connection.resync}</div>}
+            {metrics && (
+              <>
+                <div>
+                  <dt>轮次</dt>
+                  <dd>
+                    开始 {metrics.turns_started} · 完成 {metrics.turns_completed} · 中断 {metrics.turns_aborted} · 失败{' '}
+                    {metrics.turns_failed}
+                  </dd>
+                </div>
+                <div>
+                  <dt>步骤 / 工具</dt>
+                  <dd>
+                    {metrics.steps} 步 · {metrics.tool_calls} 次工具调用（失败 {metrics.tool_errors}）
+                  </dd>
+                </div>
+                <div>
+                  <dt>审批</dt>
+                  <dd>
+                    询问 {metrics.approvals_asked} · 拒绝 {metrics.approvals_denied}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Token 用量</dt>
+                  <dd>
+                    入 {metrics.usage.input_tokens} · 出 {metrics.usage.output_tokens} · 缓存读{' '}
+                    {metrics.usage.cache_read_tokens}
+                  </dd>
+                </div>
+              </>
+            )}
+            <div>
+              <dt>前端渲染</dt>
+              <dd>{items.length} 条时间线条目</dd>
+            </div>
+          </dl>
+        )}
+      </div>
+    </aside>
+  )
+}
+
+function TaskTab({ task, onStop }: { task: TaskView | null; onStop: () => void }) {
+  if (!task) {
+    return <p className="inspector__empty">当前没有选中会话。</p>
+  }
+  if (task.status === 'no_goal' && !task.goal) {
+    return (
+      <div className="inspector__list">
+        <p className="inspector__empty">
+          这个会话还没有登记任务目标。描述要做的事，智能体会规划步骤并在需要时创建目标。
+        </p>
+        <dl className="runtime">
+          <div>
+            <dt>会话</dt>
+            <dd>{task.meta.title || '未命名会话'}</dd>
+          </div>
+          <div>
+            <dt>任务状态</dt>
+            <dd>{task.label}</dd>
+          </div>
+          <div>
+            <dt>Todo</dt>
+            <dd>{task.todos.length ? `${task.todos.length} 项` : '暂无计划'}</dd>
+          </div>
+        </dl>
+      </div>
+    )
+  }
+  const goal = task.goal
+  const done = task.todos.filter((item) => item.status === 'completed').length
+  return (
+    <div className="inspector__list">
+      <div className="inspector__taskhead">
+        <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>{task.label}</span>
+        {task.canStop && (
+          <button type="button" className="btn btn--danger btn--tiny" onClick={onStop}>
+            停止
+          </button>
+        )}
+      </div>
+      <h4 className="inspector__objective">{taskTitle(task)}</h4>
+      {task.reason && <p className="inspector__reason">{task.reason}</p>}
+      {goal && (
+        <p className="inspector__meta">
+          第 {goal.rounds_started}/{goal.max_rounds} 轮 · revision r{goal.revision} · 相位 {goal.phase}
+        </p>
+      )}
+      {task.todos.length > 0 && (
+        <>
+          <div className="inspector__subhead">
+            Todo 计划 <span>{done}/{task.todos.length}</span>
+          </div>
+          <ul className="inspector__todos">
+            {task.todos.map((todo, index) => (
+              <li key={`${todo.content}-${index}`} className={`is-${todo.status}`}>
+                <span className="inspector__tick" aria-hidden="true" />
+                <span>{todo.content}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {goal?.verification && (
+        <div className="inspector__verify">
+          核验：<b>{goal.verification.state}</b>
+          {goal.verification.reason ? ` — ${goal.verification.reason}` : ''}
+        </div>
+      )}
+    </div>
+  )
+}

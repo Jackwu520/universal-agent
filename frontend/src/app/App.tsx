@@ -1,0 +1,966 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+
+import type { AvatarMood } from '../avatar/AvatarStage'
+import { api, errorText } from '../core/api/client'
+import { streamTurn } from '../core/api/stream'
+import type {
+  ApprovalRequest,
+  Goal,
+  Metrics,
+  NoticePayload,
+  PermissionMode,
+  SessionDetail,
+  SessionMeta,
+  SettingsView,
+  StreamFrame,
+  TaskProjection,
+  Todo,
+} from '../core/contracts/types'
+import { chatReducer, emptyChat, timelineOf } from '../core/state/chat'
+import { goalFromFrame } from '../core/state/goal'
+import { todosFromFrame } from '../core/state/todo'
+import {
+  APPEARANCE_EVENT,
+  APPEARANCE_KEY,
+  applyAppearance,
+  readAppearance,
+  resolveTheme,
+  watchSystemTheme,
+  writeAppearance,
+  type AppearanceConfig,
+} from '../core/state/theme'
+import { ApprovalDialog } from '../features/chat/ApprovalDialog'
+import { Composer } from '../features/chat/Composer'
+import { GoalBar } from '../features/chat/GoalBar'
+import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
+import { ProcessBlock } from '../features/chat/ProcessBlock'
+import { Sidebar, type SidebarView } from '../features/chat/Sidebar'
+import { TodoBar } from '../features/chat/TodoBar'
+import { ToolCard } from '../features/chat/ToolCard'
+import { HomeApp } from '../features/home/HomeApp'
+import { SettingsDialog, type SettingsTab } from '../features/settings/SettingsDialog'
+import { TaskCenter } from '../features/tasks/TaskCenter'
+import { buildTaskView, type TaskView } from '../features/tasks/taskModel'
+import { FileDrawer } from '../features/workspace/FileDrawer'
+import { InspectorPanel } from '../features/workspace/InspectorPanel'
+import { OPEN_FILE_EVENT } from '../shared/bus'
+import { Icon } from '../shared/Icon'
+import {
+  broadcastSessionsChanged,
+  lastPermission,
+  readBrowseFromUrl,
+  readFileFromUrl,
+  readPermission,
+  readSettingsTab,
+  readView,
+  setUrlParams,
+  SESSIONS_REV_KEY,
+  type View,
+} from './urlState'
+import { useNotices } from './useNotices'
+
+// 空会话时的三条起手式：比一句"在下方输入任务"更能让人立刻开始。
+const PROMPTS = [
+  '列一下 src 目录，统计 Python 文件数',
+  '读 README.md，总结这个项目在做什么',
+  '看看当前家用设备的在线状态',
+]
+
+const INSPECTOR_KEY = 'ua.inspector.open'
+
+function defaultInspectorOpen(): boolean {
+  try {
+    const stored = localStorage.getItem(INSPECTOR_KEY)
+    if (stored === '1') return true
+    if (stored === '0') return false
+  } catch {
+    // ignore
+  }
+  return typeof window !== 'undefined' && window.innerWidth >= 1180
+}
+
+export default function App() {
+  const [sessions, setSessions] = useState<SessionMeta[]>([])
+  const [currentId, setCurrentId] = useState<string | null>(null)
+  const [chat, dispatch] = useReducer(chatReducer, emptyChat)
+  const [metrics, setMetrics] = useState<Metrics | null>(null)
+  const [todos, setTodos] = useState<Todo[]>([])
+  // 目标和计划是两份状态，别合并：计划每几步就变一次，目标一个会话通常只有一个。
+  const [goal, setGoal] = useState<Goal | null>(null)
+  // 后端任务相位投影（`GET /sessions/{id}` 的 `task`）：前端不自己推断任务完成。
+  const [taskProjection, setTaskProjection] = useState<TaskProjection | null>(null)
+  const [streaming, setStreaming] = useState(false)
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  const [error, setError] = useState<string | null>(null)
+  // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
+  const [doneUntil, setDoneUntil] = useState(0)
+  // 文件抽屉：只在对话里、从右侧滑出的只读浮层，默认不占列（方案 A「净台」）。
+  const [filePath, setFilePath] = useState<string | null>(readFileFromUrl)
+  const [browseOpen, setBrowseOpen] = useState(readBrowseFromUrl)
+  const [fileMax, setFileMax] = useState(false)
+  // 右侧检视面板（当前任务 / 执行活动 / 任务产物 / 运行信息），与文件抽屉互斥展开。
+  const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
+  // 设置对话框：顶栏齿轮与侧栏底部指向同一个入口；null = 没打开。
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(readSettingsTab)
+  // 外观：皮肤 × 明暗模式 × 角色开关 × 动效（角色与主题解耦）。
+  const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance)
+  const [permission, setPermission] = useState<PermissionMode>(readPermission)
+  const [view, setView] = useState<View>(readView)
+  // 工作区切换时自增：文件抽屉里的目录树与文件缓存按工作区失效，换 key 强制重挂载。
+  const [workspaceKey, setWorkspaceKey] = useState(0)
+  const [workspacePath, setWorkspacePath] = useState<string | null>(null)
+  const [settingsView, setSettingsView] = useState<SettingsView | null>(null)
+  // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
+  const [navOpen, setNavOpen] = useState(false)
+  // 这个进程装配了 home world 吗？没装就整个入口都不出现。
+  const [worldEnabled, setWorldEnabled] = useState<boolean | null>(null)
+  // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
+  const [flash, setFlash] = useState<string | null>(null)
+  const [refreshToken, setRefreshToken] = useState(0)
+  const [resync, setResync] = useState('')
+  const flashTimer = useRef<number | null>(null)
+
+  const showFlash = useCallback((text: string) => {
+    setFlash(text)
+    if (flashTimer.current !== null) window.clearTimeout(flashTimer.current)
+    flashTimer.current = window.setTimeout(() => setFlash(null), 5000)
+  }, [])
+
+  // —— 外观应用：写 <html data-skin/data-theme/data-motion>；跟随系统时监听变化 ——
+  useEffect(() => {
+    applyAppearance(appearance)
+    const stop = watchSystemTheme(() => {
+      applyAppearance(appearance)
+    })
+    return stop
+  }, [appearance])
+
+  // 外观变了要让顶栏/设置重渲染：applyAppearance 只改 DOM 属性，上面 effect 已足够；
+  // 这里额外保留 resolved 供按钮 title 使用。
+  const resolvedTheme = resolveTheme(appearance.colorMode)
+
+  const updateAppearance = useCallback((next: AppearanceConfig) => {
+    applyAppearance(next)
+    writeAppearance(next)
+    setAppearance(next)
+  }, [])
+
+  // 同标签页内的外观广播（其他组件直接改外观时也能同步）。
+  useEffect(() => {
+    const onAppearance = (event: Event) => {
+      const detail = (event as CustomEvent<AppearanceConfig>).detail
+      if (detail) setAppearance(detail)
+      else setAppearance(readAppearance())
+    }
+    window.addEventListener(APPEARANCE_EVENT, onAppearance)
+    return () => window.removeEventListener(APPEARANCE_EVENT, onAppearance)
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/home/status')
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: { home_world?: { enabled?: boolean } } | null) => {
+        if (!cancelled) setWorldEnabled(Boolean(data?.home_world?.enabled))
+      })
+      .catch(() => {
+        if (!cancelled) setWorldEnabled(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const loadEnvironmentInfo = useCallback(async () => {
+    api
+      .settings()
+      .then(setSettingsView)
+      .catch(() => undefined)
+    api
+      .workspaces()
+      .then((res) => setWorkspacePath(res.current))
+      .catch(() => undefined)
+  }, [])
+
+  useEffect(() => {
+    if (inspectorOpen || settingsTab !== null) void loadEnvironmentInfo()
+  }, [inspectorOpen, settingsTab, loadEnvironmentInfo])
+
+  const switchView = useCallback((next: View) => {
+    setView(next)
+    // 文件抽屉与检视面板只属于对话：去「任务中心 / 家里」时顺手合上，回来不带残留。
+    if (next !== 'chat') {
+      setFilePath(null)
+      setBrowseOpen(false)
+      setFileMax(false)
+      setNavOpen(false)
+    }
+    setUrlParams({
+      view: next === 'chat' ? null : next,
+      ...(next === 'chat' ? {} : { file: null, browse: null }),
+    })
+  }, [])
+
+  const openFile = useCallback(
+    (path: string) => {
+      setView('chat')
+      setBrowseOpen(false)
+      setFilePath(path)
+      // 右侧检视面板与文件抽屉互斥：抽屉展开时先收起面板，不互相遮挡。
+      if (path !== '.') {
+        setInspectorOpen(false)
+        try {
+          localStorage.setItem(INSPECTOR_KEY, '0')
+        } catch {
+          // ignore
+        }
+      } else {
+        setFilePath(null)
+        setBrowseOpen(true)
+      }
+      setUrlParams({ view: null, browse: path === '.' ? '1' : null, file: path === '.' ? null : path })
+    },
+    [],
+  )
+
+  const openBrowse = useCallback(() => {
+    setView('chat')
+    setFilePath(null)
+    setBrowseOpen(true)
+    setInspectorOpen(false)
+    setUrlParams({ view: null, file: null, browse: '1' })
+  }, [])
+
+  const closeFile = useCallback(() => {
+    setFilePath(null)
+    setBrowseOpen(false)
+    setFileMax(false)
+    setUrlParams({ file: null, browse: null })
+  }, [])
+
+  const toggleInspector = useCallback(() => {
+    setInspectorOpen((prev) => {
+      const next = !prev
+      if (next) {
+        // 展开检视面板时收起文件抽屉，二者不叠在同一个右侧区域。
+        setFilePath(null)
+        setBrowseOpen(false)
+        setFileMax(false)
+        setUrlParams({ file: null, browse: null })
+      }
+      try {
+        localStorage.setItem(INSPECTOR_KEY, next ? '1' : '0')
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }, [])
+
+  // 对话里的工具卡片靠这个事件把文件"送到"右侧抽屉；手机上不提供文件预览。
+  useEffect(() => {
+    const onOpenFile = (event: Event) => {
+      const path = (event as CustomEvent<string>).detail
+      if (!path) return
+      if (window.matchMedia('(max-width: 720px)').matches) return
+      setNavOpen(false)
+      openFile(path)
+    }
+    window.addEventListener(OPEN_FILE_EVENT, onOpenFile)
+    return () => window.removeEventListener(OPEN_FILE_EVENT, onOpenFile)
+  }, [openFile])
+
+  const onWorkspaceSwitched = useCallback(() => {
+    setWorkspaceKey((prev) => prev + 1)
+    closeFile()
+    void loadEnvironmentInfo()
+  }, [closeFile, loadEnvironmentInfo])
+
+  const openSettings = useCallback((tab: SettingsTab = 'model') => {
+    setSettingsTab(tab)
+    setUrlParams({ settings: tab })
+  }, [])
+
+  const closeSettings = useCallback(() => {
+    setSettingsTab(null)
+    setUrlParams({ settings: null })
+    void loadEnvironmentInfo()
+  }, [loadEnvironmentInfo])
+
+  const abortRef = useRef<AbortController | null>(null)
+  const detailAbortRef = useRef<AbortController | null>(null)
+  const openSeq = useRef(0)
+  const chatRef = useRef<HTMLDivElement>(null)
+  const stickToBottom = useRef(true)
+
+  // 记住上次的选择，但只当"新会话的默认值"；打开旧会话时以它自己最后一轮的记录为准。
+  useEffect(() => {
+    try {
+      localStorage.setItem('ua.permission', permission)
+    } catch {
+      // ignore
+    }
+  }, [permission])
+
+  // 到点把 doneUntil 清零；清零会让 fishMood 回到 idle，阿墨收工。
+  useEffect(() => {
+    if (!doneUntil) return
+    const timer = window.setTimeout(() => setDoneUntil(0), Math.max(0, doneUntil - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [doneUntil])
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      setSessions(await api.listSessions())
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshSessions()
+  }, [refreshSessions])
+
+  /** 把后端会话详情套用到界面（hydrate 的单一入口，刷新/重同步都走这里）。 */
+  const applyDetail = useCallback((detail: SessionDetail) => {
+    dispatch({ type: 'hydrate', events: detail.events })
+    setMetrics(detail.metrics)
+    setTodos(detail.todos ?? [])
+    setGoal(detail.goal ?? null)
+    setTaskProjection(detail.task ?? null)
+    const recorded = lastPermission(detail.events)
+    if (recorded) setPermission(recorded)
+  }, [])
+
+  const refreshCurrentDetail = useCallback(async (id: string, signal?: AbortSignal) => {
+    try {
+      const detail = await api.getSession(id, signal)
+      applyDetail(detail)
+    } catch {
+      // 轮询/重同步失败不打断界面，下一次会再试。
+    }
+  }, [applyDetail])
+
+  const openSession = useCallback(
+    async (id: string) => {
+      abortRef.current?.abort()
+      detailAbortRef.current?.abort()
+      const controller = new AbortController()
+      detailAbortRef.current = controller
+      const seq = ++openSeq.current
+      setStreaming(false)
+      setApprovals([])
+      setError(null)
+      setResync('')
+      setCurrentId(id)
+      // 会话 id 写进 URL：刷新后还停在这个会话，链接也能直接发给别人。
+      setUrlParams({ session: id })
+      try {
+        const detail = await api.getSession(id, controller.signal)
+        if (seq !== openSeq.current || controller.signal.aborted) return
+        applyDetail(detail)
+        stickToBottom.current = true
+      } catch (err) {
+        if (controller.signal.aborted || seq !== openSeq.current) return
+        setError(errorText(err))
+      }
+    },
+    [applyDetail],
+  )
+
+  const createSession = useCallback(async () => {
+    try {
+      const meta = await api.createSession('新会话')
+      await refreshSessions()
+      setView('chat')
+      setUrlParams({ view: null })
+      await openSession(meta.session_id)
+      broadcastSessionsChanged()
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [openSession, refreshSessions])
+
+  // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
+  useEffect(() => {
+    if (currentId || sessions.length === 0) return
+    const fromUrl = new URLSearchParams(window.location.search).get('session')
+    const target = sessions.find((item) => item.session_id === fromUrl)
+    if (target) void openSession(target.session_id)
+  }, [sessions, currentId, openSession])
+
+  const send = useCallback(
+    async (text: string) => {
+      // 没有选中会话也能发：空屏上打了第一个字，就该把会话建出来再发。
+      let id = currentId
+      if (!id) {
+        try {
+          const meta = await api.createSession('新会话')
+          id = meta.session_id
+          await openSession(id)
+          await refreshSessions()
+        } catch (err) {
+          setError(errorText(err))
+          return
+        }
+      }
+
+      dispatch({ type: 'local-user', text })
+      setStreaming(true)
+      setError(null)
+      setResync('')
+      stickToBottom.current = true
+
+      const controller = new AbortController()
+      abortRef.current = controller
+      let failed = false
+      let failMessage = ''
+      let sawTurnEnd = false
+      try {
+        await streamTurn(id, text, {
+          onFrame: (frame: StreamFrame) => {
+            if (frame.type === 'agent/turn-end') sawTurnEnd = true
+            dispatch({ type: 'frame', frame })
+            // 计划不等整个 turn 结束才显示：模型写完计划的那一步就该出现在屏幕上。
+            const next = todosFromFrame(frame)
+            if (next) setTodos(next)
+            // `undefined` = 这一帧跟目标无关，别把已有目标清掉。
+            const nextGoal = goalFromFrame(frame)
+            if (nextGoal !== undefined) setGoal(nextGoal)
+          },
+          permission,
+          signal: controller.signal,
+        })
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          failed = true
+          failMessage = errorText(err)
+          setError(failMessage)
+        }
+      } finally {
+        // 正常结束时 `agent/turn-end` 已经把这一轮标成完成；这里兜底流关掉却没等到
+        // turn-end 的情况（断线 / 被叫停）：不能因为流断了就把任务当成完成——
+        // 重新拉一次后端会话详情，以落盘事实为准（TASK-09）。
+        dispatch({
+          type: 'finish',
+          status: failed ? 'error' : controller.signal.aborted ? 'stopped' : 'done',
+          error: failMessage || undefined,
+        })
+        setStreaming(false)
+        setApprovals([])
+        if (!failed && !controller.signal.aborted) setDoneUntil(Date.now() + 4200)
+        abortRef.current = null
+        void refreshSessions()
+        broadcastSessionsChanged()
+        if (!controller.signal.aborted && !sawTurnEnd) {
+          setResync('对话流在收到 turn-end 前中断：已重新同步后端会话状态（不视为完成）')
+        }
+        void api
+          .getSession(id)
+          .then((detail) => {
+            if (currentIdRef.current === id || !currentIdRef.current) applyDetail(detail)
+            setRefreshToken((prev) => prev + 1)
+          })
+          .catch(() => undefined)
+      }
+    },
+    [applyDetail, currentId, openSession, permission, refreshSessions],
+  )
+
+  // 在 send 的闭包里读取最新 currentId（避免闭包捕获旧值导致误判）。
+  const currentIdRef = useRef<string | null>(null)
+  currentIdRef.current = currentId
+
+  const stop = useCallback(async () => {
+    // 先取消后 abort：abort 只断开这条 SSE，后端的 turn 还在继续跑。
+    if (currentId) await api.cancel(currentId).catch(() => undefined)
+    abortRef.current?.abort()
+  }, [currentId])
+
+  const steer = useCallback(
+    async (text: string) => {
+      if (!currentId) return
+      try {
+        const receipt = await api.steer(currentId, text)
+        showFlash(`已插话：下一个 step 边界生效（队列 ${receipt.pending_next_step}）`)
+      } catch (err) {
+        setError(errorText(err))
+      }
+    },
+    [currentId, showFlash],
+  )
+
+  // 审批走带外通道，SSE 里不推审批事件，只能轮询。
+  // 条件只看 currentId，不看 streaming：刷新后 streaming 会重置为 false，
+  // 但后端那个 turn 可能正卡在审批上等答复。
+  useEffect(() => {
+    if (!currentId) return
+    let cancelled = false
+
+    const tick = async () => {
+      try {
+        const list = await api.approvals(currentId)
+        if (cancelled) return
+        // 档位是唯一真相，不另设一个 allowAll 标志。
+        if (permission === 'allow' && list.length > 0) {
+          await Promise.all(
+            list.map((item) =>
+              api
+                .decide(currentId, item.tool_call_id, true, 'allowed by permission=allow')
+                .catch(() => undefined),
+            ),
+          )
+          if (!cancelled) setApprovals([])
+          return
+        }
+        setApprovals(list)
+      } catch {
+        // 轮询失败不弹错：下一轮会重试，频繁报错只会淹没真正的问题。
+      }
+    }
+
+    void tick()
+    const timer = window.setInterval(tick, streaming ? 900 : 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [streaming, currentId, permission])
+
+  const decide = useCallback(
+    async (approved: boolean, applyToSession: boolean) => {
+      const target = approvals[0]
+      if (!target || !currentId) return
+      if (approved && applyToSession) setPermission('allow')
+      setApprovals((prev) => prev.slice(1))
+      try {
+        await api.decide(
+          currentId,
+          target.tool_call_id,
+          approved,
+          applyToSession ? 'allowed for session' : undefined,
+        )
+      } catch (err) {
+        setError(errorText(err))
+      }
+    },
+    [approvals, currentId],
+  )
+
+  const rename = useCallback(
+    async (id: string, title: string) => {
+      try {
+        await api.renameSession(id, title)
+        await refreshSessions()
+        broadcastSessionsChanged()
+      } catch (err) {
+        setError(errorText(err))
+      }
+    },
+    [refreshSessions],
+  )
+
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        await api.deleteSession(id)
+        if (id === currentId) {
+          setCurrentId(null)
+          dispatch({ type: 'reset' })
+          setMetrics(null)
+          setTodos([])
+          setGoal(null)
+          setTaskProjection(null)
+        }
+        await refreshSessions()
+        broadcastSessionsChanged()
+      } catch (err) {
+        setError(errorText(err))
+      }
+    },
+    [currentId, refreshSessions],
+  )
+
+  // —— 常驻通知（/notices）：主动提醒 / 后台任务事件；断线自动重连并重同步 ——
+  const onNoticeFrame = useCallback(
+    (frame: StreamFrame) => {
+      if (frame.type !== 'agent/notice') return
+      const data = (frame.data ?? {}) as NoticePayload & { session_id?: string; sessionId?: string }
+      if (data.text) showFlash(data.text)
+      void refreshSessions()
+      const target = data.session_id ?? data.sessionId
+      const id = currentIdRef.current
+      if (id && !streaming && (!target || target === id)) {
+        void refreshCurrentDetail(id)
+      }
+      setRefreshToken((prev) => prev + 1)
+    },
+    [refreshCurrentDetail, refreshSessions, showFlash, streaming],
+  )
+
+  const onReconnect = useCallback(() => {
+    void refreshSessions()
+    setRefreshToken((prev) => prev + 1)
+    const id = currentIdRef.current
+    if (id && !streaming) {
+      void refreshCurrentDetail(id)
+      setResync(`通知连接已恢复 · ${new Date().toLocaleTimeString()} 重新同步会话`)
+    }
+  }, [refreshCurrentDetail, refreshSessions, streaming])
+
+  const notices = useNotices({ onFrame: onNoticeFrame, onReconnect })
+
+  // —— 多标签页一致性：其他标签页改外观/会话后同步刷新 ——
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === APPEARANCE_KEY) setAppearance(readAppearance())
+      if (event.key === SESSIONS_REV_KEY) {
+        void refreshSessions()
+        const id = currentIdRef.current
+        if (id && !streaming) void refreshCurrentDetail(id)
+        setRefreshToken((prev) => prev + 1)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    return () => window.removeEventListener('storage', onStorage)
+  }, [refreshCurrentDetail, refreshSessions, streaming])
+
+  // 往上翻的时候不要抢滚动条，只在贴底时自动跟随。
+  useEffect(() => {
+    const node = chatRef.current
+    if (!node || !stickToBottom.current) return
+    node.scrollTop = node.scrollHeight
+  }, [chat.items])
+
+  // 时间线：用户消息 / 不参与折叠的独立注记 / 按轮收拢的「思考与工具」过程。
+  const timeline = useMemo(() => timelineOf(chat), [chat])
+
+  const onScroll = () => {
+    const node = chatRef.current
+    if (!node) return
+    stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80
+  }
+
+  const currentMeta = useMemo(
+    () => sessions.find((item) => item.session_id === currentId) ?? null,
+    [sessions, currentId],
+  )
+  const title = currentMeta?.title ?? '未选择会话'
+
+  // 当前会话的任务视图：只做后端投影的展示映射（任务中心与检视面板共用）。
+  const currentTask = useMemo<TaskView | null>(() => {
+    if (!currentMeta) return null
+    const status = {
+      resident: true,
+      status: streaming ? 'running' : 'idle',
+      pending_next_turn: 0,
+      pending_next_step: 0,
+    }
+    return buildTaskView(currentMeta, goal, taskProjection, todos, status, approvals)
+  }, [currentMeta, goal, taskProjection, todos, streaming, approvals])
+
+  // 角色此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
+  const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
+  let fishMood: AvatarMood = 'idle'
+  if (approvals.length > 0) fishMood = 'approval'
+  else if (error) fishMood = 'error'
+  else if (toolRunning) fishMood = 'tool'
+  else if (streaming) fishMood = 'streaming'
+  else if (doneUntil > Date.now()) fishMood = 'done'
+
+  const sidebarView: SidebarView = view === 'tasks' ? 'tasks' : 'chat'
+
+  return (
+    <div className={`app${view === 'home' ? ' app--home' : ''}`}>
+      <header className="topbar">
+        {view !== 'home' && (
+          <button
+            className="icon-btn topbar__menu"
+            onClick={() => setNavOpen(true)}
+            aria-label="打开导航"
+            title="导航"
+            type="button"
+          >
+            <Icon name="menu" size={18} />
+          </button>
+        )}
+
+        <div className="topbar__brand">
+          <span className="topbar__seal" aria-hidden="true" />
+          <span className="topbar__brandname">Universal Agent</span>
+        </div>
+
+        <nav className="topbar__dest" aria-label="目的地">
+          <button
+            type="button"
+            className={`topbar__destbtn${view === 'chat' ? ' is-on' : ''}`}
+            aria-current={view === 'chat' ? 'page' : undefined}
+            onClick={() => switchView('chat')}
+          >
+            对话
+          </button>
+          <button
+            type="button"
+            className={`topbar__destbtn${view === 'tasks' ? ' is-on' : ''}`}
+            aria-current={view === 'tasks' ? 'page' : undefined}
+            onClick={() => switchView('tasks')}
+          >
+            任务
+          </button>
+          {(worldEnabled === true || view === 'home') && (
+            <button
+              type="button"
+              className={`topbar__destbtn${view === 'home' ? ' is-on' : ''}`}
+              aria-current={view === 'home' ? 'page' : undefined}
+              onClick={() => switchView('home')}
+            >
+              家里
+            </button>
+          )}
+        </nav>
+
+        {/* 手机顶栏只留「☰ + 标题 + 设置」；桌面的标题在对话列自己的页眉里。 */}
+        <h1 className="topbar__title">
+          {view === 'home' ? '家里' : view === 'tasks' ? '任务中心' : currentId ? title : '新对话'}
+        </h1>
+        <span className="topbar__spacer" />
+
+        <div className="topbar__actions">
+          {view === 'chat' && (
+            <button
+              className={`icon-btn topbar__files${inspectorOpen ? ' is-on' : ''}`}
+              onClick={toggleInspector}
+              type="button"
+              title={inspectorOpen ? '收起检视面板' : '展开检视面板'}
+              aria-label={inspectorOpen ? '收起检视面板' : '展开检视面板'}
+              aria-pressed={inspectorOpen}
+            >
+              <Icon name="panel" size={17} />
+            </button>
+          )}
+          {view === 'chat' && (
+            <button
+              className="icon-btn topbar__files"
+              onClick={openBrowse}
+              type="button"
+              title="文件：浏览工作区目录"
+              aria-label="浏览工作区文件"
+            >
+              <Icon name="folder" size={17} />
+            </button>
+          )}
+          <button
+            className="icon-btn topbar__theme"
+            onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
+            type="button"
+            title={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
+            aria-label={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
+          >
+            <Icon name={resolvedTheme === 'light' ? 'moon' : 'sun'} size={17} />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => openSettings('model')}
+            type="button"
+            title="设置"
+            aria-label="设置"
+          >
+            <Icon name="settings" size={17} />
+          </button>
+        </div>
+      </header>
+
+      {flash && (
+        <div className="toast" role="status" onClick={() => setFlash(null)}>
+          {flash}
+        </div>
+      )}
+
+      <div className="app__body">
+        {view !== 'home' && (
+          <Sidebar
+            sessions={sessions}
+            currentId={currentId}
+            view={sidebarView}
+            open={navOpen}
+            onClose={() => setNavOpen(false)}
+            onSelect={(id) => {
+              setNavOpen(false)
+              if (view !== 'chat') switchView('chat')
+              void openSession(id)
+            }}
+            onCreate={() => {
+              setNavOpen(false)
+              void createSession()
+            }}
+            onRename={rename}
+            onDelete={remove}
+            onOpenTasks={() => {
+              setNavOpen(false)
+              switchView('tasks')
+            }}
+            onWorkspaceSwitched={onWorkspaceSwitched}
+            onOpenSettings={() => openSettings('model')}
+          />
+        )}
+        {navOpen && view !== 'home' && (
+          <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
+        )}
+
+        <main className={`main${view === 'chat' && inspectorOpen ? ' main--with-inspector' : ''}`}>
+          {view === 'home' ? (
+            <HomeApp />
+          ) : view === 'tasks' ? (
+            <TaskCenter
+              sessions={sessions}
+              currentId={currentId}
+              refreshToken={refreshToken}
+              onChanged={() => {
+                void refreshSessions()
+                const id = currentIdRef.current
+                if (id) void refreshCurrentDetail(id)
+              }}
+              onOpenSession={(id) => {
+                switchView('chat')
+                void openSession(id)
+              }}
+            />
+          ) : (
+            <>
+              {currentId && (
+                <div className="chathead">
+                  <h2 className="chathead__title">{title}</h2>
+                  {streaming && <span className="chathead__live">生成中…</span>}
+                </div>
+              )}
+              {error && (
+                <div className="err" onClick={() => setError(null)} role="alert">
+                  {error}
+                </div>
+              )}
+              {resync && (
+                <div className="resync" role="status" onClick={() => setResync('')}>
+                  {resync}
+                </div>
+              )}
+
+              {/* 目标与计划只在有内容时出现，没内容就不占行。 */}
+              <GoalBar goal={goal} />
+              <TodoBar todos={todos} />
+
+              <div className="chat" ref={chatRef} onScroll={onScroll}>
+                <div className="chat__inner">
+                  {chat.items.length === 0 ? (
+                    <div className="empty">
+                      <span className="empty__mark" aria-hidden="true" />
+                      <h2 className="empty__title">
+                        {currentId ? '这个会话还没有消息' : '要做什么？'}
+                      </h2>
+                      <p className="empty__desc">
+                        {currentId
+                          ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
+                          : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
+                      </p>
+                      <div className="empty__prompts">
+                        {PROMPTS.map((prompt) => (
+                          <button
+                            key={prompt}
+                            className="empty__prompt"
+                            type="button"
+                            onClick={() => void send(prompt)}
+                          >
+                            {prompt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    timeline.map((segment) => {
+                      if (segment.kind === 'user') {
+                        return <UserMessage key={segment.key} item={segment.item} />
+                      }
+                      if (segment.kind === 'turn') {
+                        return (
+                          <ProcessBlock
+                            key={segment.key}
+                            meta={segment.meta}
+                            items={segment.items}
+                          />
+                        )
+                      }
+                      const item = segment.item
+                      if (item.kind === 'tool') return <ToolCard key={segment.key} item={item} />
+                      if (item.kind === 'note') return <NoteMessage key={segment.key} item={item} />
+                      return <AssistantMessage key={segment.key} item={item} />
+                    })
+                  )}
+                </div>
+              </div>
+
+              <Composer
+                streaming={streaming}
+                // 空屏也要能打字：发送时会自动建会话（见 `send`）。
+                disabled={false}
+                permission={permission}
+                fishMood={fishMood}
+                avatarId={appearance.avatarId}
+                avatarEnabled={appearance.avatarEnabled}
+                onFishPoke={() => setError(null)}
+                onPermissionChange={setPermission}
+                onSend={send}
+                onSteer={steer}
+                onStop={stop}
+              />
+            </>
+          )}
+        </main>
+
+        {view === 'chat' && (
+          <InspectorPanel
+            open={inspectorOpen}
+            onToggle={toggleInspector}
+            task={currentTask}
+            items={chat.items}
+            metrics={metrics}
+            settings={settingsView}
+            connection={{
+              notices: notices.state,
+              streaming,
+              resync: resync || notices.lastError || '',
+            }}
+            workspace={workspacePath}
+            onOpenFile={openFile}
+            onStop={() => void stop()}
+          />
+        )}
+      </div>
+
+      {view === 'chat' && (filePath !== null || browseOpen) && (
+        <FileDrawer
+          key={workspaceKey}
+          path={filePath}
+          maximized={fileMax}
+          onPick={openFile}
+          onMaximize={setFileMax}
+          onClose={closeFile}
+        />
+      )}
+
+      {settingsTab !== null && (
+        <SettingsDialog
+          tab={settingsTab}
+          onTab={(next) => openSettings(next)}
+          appearance={appearance}
+          onAppearance={updateAppearance}
+          metrics={metrics}
+          onWorkspaceSwitched={onWorkspaceSwitched}
+          onClose={closeSettings}
+        />
+      )}
+
+      {approvals.length > 0 && (
+        <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />
+      )}
+    </div>
+  )
+}

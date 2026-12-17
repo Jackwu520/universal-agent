@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-skin="whale" data-motion="on">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/whale-girl.png" />
@@ -9,25 +9,54 @@
     <meta name="theme-color" content="#0c1832" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="Universal Agent 控制台：对话式智能体运行时会话、工具调用与家庭设备控制台。"
+      content="Universal Agent 控制台：对话与任务执行、智能体工作区与虚拟角色。"
     />
     <title>Universal Agent</title>
     <script>
-      // 在首帧之前定主题，避免深色偏好下闪一下白屏。
+      // 在首帧之前定外观，避免深色偏好下闪一下白屏。
       // 这段必须内联：等 JS bundle 加载完再设置就已经晚了。
-      // 规则与 App.tsx 的 readTheme() 必须完全一致，否则首帧和挂载后会跳一次：
-      // ?theme= > 用户亲手选过的（带 chosen 标记）> 默认深色。
+      // 规则与 core/state/theme.ts 的 readAppearance()/applyAppearance() 必须一致：
+      // 地址栏 ?skin=&theme=&avatar=&motion= > localStorage ua.appearance
+      // > 旧版 ua.theme（带 chosen 标记）> 默认 鲸鱼工坊 + 深色。
       try {
-        const fromUrl = new URLSearchParams(location.search).get('theme')
-        const stored = localStorage.getItem('ua.theme')
-        const chosen = localStorage.getItem('ua.theme.chosen') === '1'
-        document.documentElement.dataset.theme =
-          fromUrl === 'light' || fromUrl === 'dark'
-            ? fromUrl
-            : chosen && (stored === 'light' || stored === 'dark')
-              ? stored
-              : 'dark'
-      } catch {
+        var params = new URLSearchParams(location.search)
+        var cfg = { themeId: 'whale', colorMode: 'dark', avatarEnabled: true, motionEnabled: true }
+        if (localStorage.getItem('ua.theme.chosen') === '1') {
+          var legacy = localStorage.getItem('ua.theme')
+          if (legacy === 'light' || legacy === 'dark') cfg.colorMode = legacy
+        }
+        var raw = localStorage.getItem('ua.appearance')
+        if (raw) {
+          var saved = JSON.parse(raw)
+          if (saved.themeId === 'whale' || saved.themeId === 'professional')
+            cfg.themeId = saved.themeId
+          if (
+            saved.colorMode === 'light' ||
+            saved.colorMode === 'dark' ||
+            saved.colorMode === 'system'
+          )
+            cfg.colorMode = saved.colorMode
+          if (typeof saved.avatarEnabled === 'boolean') cfg.avatarEnabled = saved.avatarEnabled
+          if (typeof saved.motionEnabled === 'boolean') cfg.motionEnabled = saved.motionEnabled
+        }
+        var urlTheme = params.get('theme')
+        if (urlTheme === 'light' || urlTheme === 'dark') cfg.colorMode = urlTheme
+        var urlSkin = params.get('skin')
+        if (urlSkin === 'whale' || urlSkin === 'professional') cfg.themeId = urlSkin
+        var urlMotion = params.get('motion')
+        if (urlMotion === 'off') cfg.motionEnabled = false
+        if (urlMotion === 'on') cfg.motionEnabled = true
+        var resolved =
+          cfg.colorMode === 'system'
+            ? window.matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light'
+            : cfg.colorMode
+        var root = document.documentElement
+        root.dataset.skin = cfg.themeId
+        root.dataset.theme = resolved
+        root.dataset.motion = cfg.motionEnabled ? 'on' : 'off'
+      } catch (err) {
         /* 隐私模式下 localStorage 会抛错，用 HTML 里的默认值即可 */
       }
     </script>

@@ -1,0 +1,679 @@
+/**
+ * 对话视图模型：把「落盘事件」与「流式帧」折叠成同一条渲染列表。
+ *
+ * 两种输入形状不同（历史是 `user/message` + `data.message`，流是 `agent/chunk` +
+ * `data.chunk`），但必须产出同一种 item —— 否则刷新页面和正在流式时，看到的界面会不一样。
+ *
+ * 从「过程折叠」起，每个非用户 item 都带 `turn` 编号，`turns` 单独记这一轮的
+ * 状态（运行中 / 完成 / 出错 / 停止 / 拦截 / 未记录结束）、步数与起止时间。
+ * 渲染时 `timelineOf` 把同一轮的条目收成一个 `turn` 段，交给 ProcessBlock：
+ * 运行中展开，结束后收成一行摘要。
+ */
+
+import type {
+  ChunkPayload,
+  CompactedPayload,
+  DriftPayload,
+  JsonValue,
+  Message,
+  NoticePayload,
+  SessionEvent,
+  StepStartedPayload,
+  StreamFrame,
+  ToolFinishedPayload,
+  ToolStartedPayload,
+  TurnFinishedPayload,
+  TurnStartedPayload,
+  Usage,
+  WidgetBlock,
+} from '../contracts/types'
+
+export interface UserItem {
+  key: string
+  kind: 'user'
+  text: string
+}
+
+export interface AssistantItem {
+  key: string
+  kind: 'assistant'
+  text: string
+  reasoning: string
+  streaming: boolean
+  turn: number
+}
+
+export interface ToolItem {
+  key: string
+  kind: 'tool'
+  callId: string
+  name: string
+  args: Record<string, JsonValue>
+  status: 'running' | 'ok' | 'error'
+  content: string
+  widgets: WidgetBlock[]
+  value: JsonValue
+  durationMs: number
+  decision: string
+  turn: number
+}
+
+/**
+ * 一条系统注记（上下文已压缩 / 漂移提醒 / 命令结果）。
+ *
+ * 不是 tool 卡也不是 assistant 消息：它不是模型说的话，也不该被当成一轮对话。
+ * 单独一种 item，渲染时才能做成不占视觉重心的分隔条。
+ * `turn <= 0` 的注记不参与过程折叠，直接以分隔条的形式留在时间线里。
+ */
+export interface NoteItem {
+  key: string
+  kind: 'note'
+  text: string
+  /** 悬浮说明。文案与"下面为什么还留着全部记录"有关，见 `compactionText`。 */
+  hint?: string
+  turn: number
+}
+
+export type ProcessItem = AssistantItem | ToolItem | NoteItem
+export type ChatItem = UserItem | ProcessItem
+
+export type TurnStatus = 'running' | 'done' | 'error' | 'stopped' | 'blocked' | 'incomplete'
+
+export interface TurnMeta {
+  id: number
+  status: TurnStatus
+  /** 后端给的原始结束原因（completed / aborted / blocked / error…）。 */
+  reason: string
+  /** 已压成一句话的失败说明；正常结束为空串。 */
+  error: string
+  /** 毫秒时间戳。历史来自事件 `ts`，流式来自收到帧的本机时间。 */
+  startedAt: number | null
+  endedAt: number | null
+  steps: number
+}
+
+export interface ChatState {
+  items: ChatItem[]
+  turns: Record<number, TurnMeta>
+  /** 本轮流式是否已结束（用于禁用输入框、显示"已完成"）。 */
+  finished: boolean
+}
+
+export const emptyChat: ChatState = { items: [], turns: {}, finished: true }
+
+export type ChatAction =
+  | { type: 'reset' }
+  | { type: 'hydrate'; events: SessionEvent[] }
+  | { type: 'local-user'; text: string }
+  | { type: 'frame'; frame: StreamFrame }
+  | {
+      type: 'finish'
+      /** 流关掉时这一轮还没等到 `agent/turn-end` 的兜底结局。 */
+      status?: 'done' | 'error' | 'stopped'
+      error?: string
+    }
+
+const uuid = (): string =>
+  typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `k${Math.random().toString(36).slice(2)}`
+
+function makeTurn(id: number, status: TurnStatus, startedAt: number | null): TurnMeta {
+  return { id, status, reason: '', error: '', startedAt, endedAt: null, steps: 0 }
+}
+
+export function chatReducer(state: ChatState, action: ChatAction): ChatState {
+  switch (action.type) {
+    case 'reset':
+      return emptyChat
+    case 'hydrate': {
+      const { items, turns } = rebuild(action.events)
+      return { items, turns, finished: true }
+    }
+    case 'local-user':
+      return {
+        ...state,
+        items: [...state.items, { key: uuid(), kind: 'user', text: action.text }],
+        finished: false,
+      }
+    case 'finish': {
+      const turns = settleOpenTurns(state.turns, action.status ?? 'done', action.error)
+      return { items: closeStreaming(state.items), turns, finished: true }
+    }
+    case 'frame':
+      return applyFrame(state, action.frame)
+  }
+}
+
+/** 历史重放：事件 → 渲染项 + 每轮状态。 */
+export function rebuild(events: SessionEvent[]): {
+  items: ChatItem[]
+  turns: Record<number, TurnMeta>
+} {
+  const items: ChatItem[] = []
+  const calls = new Map<string, { name: string; args: Record<string, JsonValue> }>()
+  const bySeq = new Map<number, ChatItem>()
+  const compactions: SessionEvent[] = []
+  let turns: Record<number, TurnMeta> = {}
+  let currentTurn = 0
+  let currentStep = 0
+
+  /** 记录 seq → 渲染项。压缩注记要插到"被它取代的那段历史"的位置，而不是日志末尾。 */
+  const push = (seq: number, item: ChatItem) => {
+    bySeq.set(seq, item)
+    items.push(item)
+  }
+
+  for (const event of events) {
+    switch (event.type) {
+      case 'user/message': {
+        const text = messageText(event)
+        if (text) push(event.seq, { key: uuid(), kind: 'user', text })
+        break
+      }
+      case 'turn/start': {
+        const id = asNumber(event.data.turn)
+        if (id === null) break
+        currentTurn = id
+        currentStep = 0
+        turns = { ...turns, [id]: makeTurn(id, 'incomplete', parseTs(event.ts)) }
+        break
+      }
+      case 'step/start': {
+        const id = asNumber(event.data.turn) ?? currentTurn
+        const step = asNumber(event.data.step) ?? 0
+        currentTurn = id
+        currentStep = step
+        const prev = turns[id] ?? makeTurn(id, 'incomplete', parseTs(event.ts))
+        turns = { ...turns, [id]: { ...prev, steps: Math.max(prev.steps, step) } }
+        break
+      }
+      case 'assistant/message': {
+        const text = messageText(event)
+        const reasoning = messageReasoning(event)
+        if (text || reasoning) {
+          push(event.seq, {
+            key: uuid(),
+            kind: 'assistant',
+            text,
+            reasoning,
+            streaming: false,
+            turn: currentTurn,
+          })
+        }
+        break
+      }
+      case 'tool/call': {
+        const callId = asString(event.data.tool_call_id)
+        const name = asString(event.data.name)
+        if (callId && name) {
+          calls.set(callId, { name, args: asRecord(event.data.arguments) })
+        }
+        break
+      }
+      case 'tool/result': {
+        const raw = event.data.message
+        const message = asMessage(raw)
+        const callId = message?.tool_call_id ?? ''
+        const meta = calls.get(callId)
+        const code = asString(event.data.code)
+        push(event.seq, {
+          key: uuid(),
+          kind: 'tool',
+          callId,
+          name: meta?.name ?? 'tool',
+          args: meta?.args ?? {},
+          status: code ? 'error' : 'ok',
+          content: messageText(event),
+          widgets: messageWidgets(event),
+          value: (event.data.value ?? null) as JsonValue,
+          durationMs: asNumber(event.data.duration_ms) ?? 0,
+          decision: '',
+          turn: currentTurn,
+        })
+        break
+      }
+      case 'compaction': {
+        // 先收集，循环结束后再插入：插入会改变下标，边遍历边插会错位。
+        compactions.push(event)
+        break
+      }
+      case 'turn/end': {
+        const id = asNumber(event.data.turn) ?? currentTurn
+        const reason = asString(event.data.reason) || 'completed'
+        const status = statusOfReason(reason)
+        const prev = turns[id] ?? makeTurn(id, 'incomplete', null)
+        turns = {
+          ...turns,
+          [id]: {
+            ...prev,
+            status,
+            reason,
+            error: status === 'done' || status === 'stopped' ? '' : describeTurnError(event.data.error, errorFallback(reason)),
+            endedAt: parseTs(event.ts),
+            steps: Math.max(prev.steps, currentStep),
+          },
+        }
+        break
+      }
+      default:
+        break
+    }
+  }
+
+  for (const event of compactions) {
+    const note = compactionNote(
+      asNumber(event.data.before_chars) ?? 0,
+      asNumber(event.data.after_chars) ?? 0,
+      -1,
+    )
+    const start = asNumber(event.data.start_seq)
+    const anchor = start === null ? undefined : bySeq.get(start)
+    const at = anchor ? items.indexOf(anchor) : -1
+    // 注记落在哪一轮：跟着被它盖住的第一条过程记录走；锚点是人说的话（不属于任何一轮）
+    // 或找不到锚点时，就让它独立成一条分隔条，别把一轮过程从中间劈成两段。
+    if (anchor && anchor.kind !== 'user' && anchor.turn > 0) note.turn = anchor.turn
+    // 找不到锚点（区间起点不是消息事件，或日志来自更早的版本）就放到末尾：
+    // 位置不完美，但比"这条注记彻底消失"好。
+    if (at >= 0) items.splice(at, 0, note)
+    else items.push(note)
+  }
+
+  return { items, turns }
+}
+
+function compactionNote(before: number, after: number, turn: number): NoteItem {
+  return {
+    key: uuid(),
+    kind: 'note',
+    turn,
+    // 说"模型上下文"而不是"上下文"：下面那堆消息一条没少，写"原始消息已省略"
+    // 会和眼睛看到的东西打架。压缩只影响发给模型的那一份。
+    text: `模型上下文已压缩（约 ${formatChars(before)} → ${formatChars(after)} 字符）`,
+    hint: '更早的消息已折叠成摘要发给模型；这里的聊天记录仍然完整保留，可以继续回看与导出。',
+  }
+}
+
+function formatChars(count: number): string {
+  if (count < 1000) return String(count)
+  return `${(count / 1000).toFixed(1)}k`
+}
+
+function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
+  switch (frame.type) {
+    case 'agent/turn-start': {
+      const payload = frame.data as TurnStartedPayload
+      const id = payload.turn
+      return {
+        ...state,
+        turns: { ...state.turns, [id]: makeTurn(id, 'running', Date.now()) },
+        finished: false,
+      }
+    }
+    case 'agent/step-start': {
+      const payload = frame.data as StepStartedPayload
+      return { ...state, turns: bumpTurn(state.turns, payload.turn, payload.step), finished: false }
+    }
+    case 'agent/assistant': {
+      // 正文与思考已经由 `agent/chunk` 的 delta 拼好；这条只补步数与 usage，不重复落文本。
+      const payload = frame.data as { turn?: number; step?: number; usage?: Usage }
+      if (typeof payload.turn !== 'number') return { ...state, finished: false }
+      return {
+        ...state,
+        turns: bumpTurn(state.turns, payload.turn, payload.step ?? 0),
+        finished: false,
+      }
+    }
+    case 'agent/chunk': {
+      const payload = frame.data as ChunkPayload
+      const chunk = payload.chunk
+      const turn = payload.turn
+      if (chunk.type === 'text-delta' && chunk.text) {
+        return {
+          ...state,
+          items: appendText(state.items, turn, chunk.text),
+          turns: bumpTurn(state.turns, turn, payload.step ?? 0),
+          finished: false,
+        }
+      }
+      if (chunk.type === 'reasoning-delta' && chunk.text) {
+        return {
+          ...state,
+          items: appendReasoning(state.items, turn, chunk.text),
+          turns: bumpTurn(state.turns, turn, payload.step ?? 0),
+          finished: false,
+        }
+      }
+      return { ...state, finished: false }
+    }
+    case 'agent/tool-start': {
+      const payload = frame.data as ToolStartedPayload
+      // 模型开始调工具：当前这段文本已经写完了，先把"正在输出"关掉。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          {
+            key: uuid(),
+            kind: 'tool',
+            callId: payload.tool_call_id,
+            name: payload.name,
+            args: payload.arguments ?? {},
+            status: 'running',
+            content: '',
+            widgets: [],
+            value: null,
+            durationMs: 0,
+            decision: '',
+            turn: payload.turn,
+          },
+        ],
+        turns: bumpTurn(state.turns, payload.turn, payload.step ?? 0),
+        finished: false,
+      }
+    }
+    case 'agent/tool-finish': {
+      const payload = frame.data as ToolFinishedPayload
+      return {
+        ...state,
+        items: settleTool(state.items, payload),
+        turns: bumpTurn(state.turns, payload.turn, payload.step ?? 0),
+        finished: false,
+      }
+    }
+    case 'agent/compacted': {
+      const payload = frame.data as CompactedPayload
+      // 必须先关掉正在流式的 assistant：否则后续 delta 会追加到这条注记后面。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          compactionNote(payload.before_chars, payload.after_chars, payload.turn > 0 ? payload.turn : -1),
+        ],
+        turns: state.turns,
+        finished: false,
+      }
+    }
+    case 'agent/drift': {
+      const payload = frame.data as DriftPayload
+      // 和压缩注记同一个理由：漂移提醒插在 assistant 流中间会让后续 delta
+      // 追到注记后面，所以先把当前这条流关掉。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          {
+            key: uuid(),
+            kind: 'note',
+            text: payload.text,
+            hint: '这是运行时检测到的「原地打转」，已经同时提醒模型调整做法；不影响下面的记录。',
+            turn: payload.turn > 0 ? payload.turn : -1,
+          },
+        ],
+        turns: state.turns,
+        finished: false,
+      }
+    }
+    case 'agent/notice': {
+      const payload = frame.data as NoticePayload
+      // 命令的结果也是一条注记：它不是模型说的话，但用户必须看到它执行了。
+      // 它不归任何一轮，独立留在时间线里，不然会被收进过程折叠里看不见。
+      return {
+        items: [
+          ...closeStreaming(state.items),
+          { key: uuid(), kind: 'note', text: payload.text, turn: -1 },
+        ],
+        turns: state.turns,
+        finished: false,
+      }
+    }
+    case 'agent/turn-end': {
+      const payload = frame.data as TurnFinishedPayload
+      const prev = state.turns[payload.turn] ?? makeTurn(payload.turn, 'incomplete', null)
+      const status = statusOfReason(payload.reason)
+      const error =
+        status === 'done' || status === 'stopped'
+          ? ''
+          : describeTurnError(
+              (payload.error ?? null) as JsonValue,
+              errorFallback(payload.reason || ''),
+            )
+      const meta: TurnMeta = {
+        ...prev,
+        status,
+        reason: payload.reason ?? '',
+        error,
+        endedAt: Date.now(),
+        steps: Math.max(prev.steps, typeof payload.steps === 'number' ? payload.steps : 0),
+      }
+      return {
+        items: closeStreaming(state.items),
+        turns: { ...state.turns, [payload.turn]: meta },
+        finished: true,
+      }
+    }
+    default:
+      return state
+  }
+}
+
+function bumpTurn(
+  turns: Record<number, TurnMeta>,
+  id: number,
+  step: number,
+): Record<number, TurnMeta> {
+  const prev = turns[id]
+  if (!prev) return { ...turns, [id]: { ...makeTurn(id, 'running', Date.now()), steps: step } }
+  const next: TurnMeta = {
+    ...prev,
+    status: prev.status === 'incomplete' ? 'running' : prev.status,
+    steps: Math.max(prev.steps, step),
+  }
+  return { ...turns, [id]: next }
+}
+
+function settleOpenTurns(
+  turns: Record<number, TurnMeta>,
+  status: 'done' | 'error' | 'stopped',
+  error?: string,
+): Record<number, TurnMeta> {
+  let changed = false
+  const next: Record<number, TurnMeta> = { ...turns }
+  for (const key of Object.keys(turns)) {
+    const meta = turns[Number(key)]
+    if (!meta || meta.status !== 'running') continue
+    changed = true
+    next[meta.id] = {
+      ...meta,
+      status,
+      error: error ?? meta.error,
+      endedAt: meta.endedAt ?? Date.now(),
+      reason: meta.reason || status,
+    }
+  }
+  return changed ? next : turns
+}
+
+function appendText(items: ChatItem[], turn: number, delta: string): ChatItem[] {
+  const last = items[items.length - 1]
+  if (last && last.kind === 'assistant' && last.streaming) {
+    return [...items.slice(0, -1), { ...last, text: last.text + delta }]
+  }
+  return [
+    ...items,
+    { key: uuid(), kind: 'assistant', text: delta, reasoning: '', streaming: true, turn },
+  ]
+}
+
+function appendReasoning(items: ChatItem[], turn: number, delta: string): ChatItem[] {
+  const last = items[items.length - 1]
+  if (last && last.kind === 'assistant' && last.streaming) {
+    return [...items.slice(0, -1), { ...last, reasoning: last.reasoning + delta }]
+  }
+  return [
+    ...items,
+    { key: uuid(), kind: 'assistant', text: '', reasoning: delta, streaming: true, turn },
+  ]
+}
+
+function closeStreaming(items: ChatItem[]): ChatItem[] {
+  return items.map((item) =>
+    item.kind === 'assistant' && item.streaming ? { ...item, streaming: false } : item,
+  )
+}
+
+function settleTool(items: ChatItem[], payload: ToolFinishedPayload): ChatItem[] {
+  const outcome = payload.outcome
+  return items.map((item) =>
+    item.kind === 'tool' && item.callId === payload.tool_call_id
+      ? {
+          ...item,
+          status: outcome.is_error ? 'error' : 'ok',
+          content: outcome.content,
+          widgets: outcome.widgets ?? item.widgets,
+          value: outcome.value,
+          durationMs: payload.duration_ms,
+          decision: payload.decision?.kind ?? '',
+        }
+      : item,
+  )
+}
+
+/** 把一遍性的条目按 `turn` 收成段：用户消息 / 独立的注记 / 一轮过程，供渲染顺序消费。 */
+export type TimelineSegment =
+  | { kind: 'user'; key: string; item: UserItem }
+  | { kind: 'plain'; key: string; item: ProcessItem }
+  | {
+      kind: 'turn'
+      key: string
+      turn: number
+      meta: TurnMeta
+      items: ProcessItem[]
+    }
+
+export function timelineOf(state: ChatState): TimelineSegment[] {
+  const segments: TimelineSegment[] = []
+  let open: Extract<TimelineSegment, { kind: 'turn' }> | null = null
+  for (const item of state.items) {
+    if (item.kind === 'user') {
+      open = null
+      segments.push({ kind: 'user', key: item.key, item })
+      continue
+    }
+    if (item.turn <= 0) {
+      open = null
+      segments.push({ kind: 'plain', key: item.key, item })
+      continue
+    }
+    if (!open || open.turn !== item.turn) {
+      const meta = state.turns[item.turn] ?? makeTurn(item.turn, 'incomplete', null)
+      open = {
+        kind: 'turn',
+        key: `turn-${item.turn}-${item.key}`,
+        turn: item.turn,
+        meta,
+        items: [],
+      }
+      segments.push(open)
+    }
+    open.items.push(item)
+  }
+  return segments
+}
+
+export function statusOfReason(reason: string): TurnStatus {
+  if (reason === 'completed') return 'done'
+  if (reason === 'aborted') return 'stopped'
+  if (reason === 'blocked') return 'blocked'
+  if (reason === 'incomplete') return 'incomplete'
+  return 'error'
+}
+
+/** 把后端各种形状的失败原因压成一句话，摘要行里放得下。 */
+function errorFallback(reason: string): string {
+  if (reason === 'blocked') return '被运行时拦下'
+  if (reason === 'error') return '运行失败'
+  return reason || '未完成'
+}
+
+export function describeTurnError(raw: JsonValue | undefined | null, fallback = ''): string {
+  let text = ''
+  if (typeof raw === 'string') {
+    text = raw
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const candidate = raw.message ?? raw.detail ?? raw.code
+    if (typeof candidate === 'string') text = candidate
+    else text = JSON.stringify(raw)
+  } else if (typeof raw === 'number' || typeof raw === 'boolean') {
+    text = String(raw)
+  }
+  text = text.trim() || fallback
+  if (!text) return ''
+  return text.length > 72 ? `${text.slice(0, 70)}…` : text
+}
+
+/** 耗时口语化：不到一分钟给一位小数的秒，超过给「Xm Ys」。 */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  const tenths = Math.round(ms / 100)
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`
+  const minutes = Math.floor(tenths / 600)
+  const seconds = Math.round((tenths - minutes * 600) / 10)
+  return seconds === 60 ? `${minutes + 1}m` : `${minutes}m ${seconds}s`
+}
+
+function parseTs(ts: string): number | null {
+  const value = Date.parse(ts)
+  return Number.isNaN(value) ? null : value
+}
+
+// —— 从事件里抠文本：消息模型是 content 块数组，不是字符串 ——
+
+function asMessage(raw: JsonValue | undefined): Message | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const candidate = raw as unknown as Message
+  return Array.isArray(candidate.content) ? candidate : null
+}
+
+function messageText(event: SessionEvent): string {
+  const message = asMessage(event.data.message)
+  if (!message) return ''
+  return message.content
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('')
+}
+
+function messageWidgets(event: SessionEvent): WidgetBlock[] {
+  const message = asMessage(event.data.message)
+  if (!message) return []
+  return message.content
+    .filter((block): block is WidgetBlock => block.type === 'widget')
+    .map((block) => ({
+      type: 'widget' as const,
+      format: block.format === 'html' ? ('html' as const) : ('svg' as const),
+      title: typeof block.title === 'string' ? block.title : '',
+      markup: typeof block.markup === 'string' ? block.markup : '',
+    }))
+    .filter((block) => block.markup.length > 0)
+}
+
+function messageReasoning(event: SessionEvent): string {
+  const message = asMessage(event.data.message)
+  if (!message) return ''
+  return message.content
+    .filter((block): block is { type: 'reasoning'; text: string } => block.type === 'reasoning')
+    .map((block) => block.text)
+    .join('')
+}
+
+function asString(raw: JsonValue | undefined): string {
+  return typeof raw === 'string' ? raw : ''
+}
+
+function asNumber(raw: JsonValue | undefined): number | null {
+  return typeof raw === 'number' ? raw : null
+}
+
+function asRecord(raw: JsonValue | undefined): Record<string, JsonValue> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, JsonValue>)
+    : {}
+}

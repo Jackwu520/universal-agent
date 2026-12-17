@@ -10,7 +10,10 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+.vite
 *.local
+# 联调脚本输出的截图与报告（本地证据，不进仓库）
+e2e/out
 
 # Editor directories and files
 .vscode/*
