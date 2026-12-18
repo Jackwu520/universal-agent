@@ -22,7 +22,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -166,8 +166,6 @@ from universal_agent.platform.infrastructure.execution.local import LocalExecuti
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleKind,
-    ScheduleTiming,
-    ScheduleType,
     TriggerRecord,
     TriggerStatus,
 )
@@ -972,31 +970,11 @@ class Runtime:
         if runtime.proactive is not None:
             runtime.proactive._on_decision = _proactive_decision
 
-        # TASK-09：通知维护复用既有 UnifiedScheduler；不新建后台循环/调度器。
+        # TASK-09：通知维护复用既有 UnifiedScheduler 的 tick；不新建后台循环，
+        # 也不往 schedules.json 塞维护用假任务（避免污染既有调度状态与断言）。
         scheduler = runtime.scheduler
-        if scheduler is not None:
-
-            async def _notification_tick(trigger: TriggerRecord) -> tuple[TriggerStatus, str]:
-                if notifier is None:
-                    return TriggerStatus.SKIPPED, "notification_unavailable"
-                await notifier.tick()
-                return TriggerStatus.PROCESSED, "notification_tick"
-
-            scheduler.register_consumer(ScheduleKind.NOTIFICATION, _notification_tick)
-            schedule_id = "notify-maintenance"
-            if scheduler.get_schedule(schedule_id) is None:
-                first_fire = runtime.clock.now() + timedelta(seconds=30)
-                scheduler.create_schedule(
-                    kind=ScheduleKind.NOTIFICATION,
-                    timing=ScheduleTiming(
-                        type=ScheduleType.FIXED_INTERVAL,
-                        first_fire_at=first_fire,
-                        interval_seconds=30.0,
-                    ),
-                    schedule_id=schedule_id,
-                    scope="local",
-                    payload={"purpose": "notification_retry_snooze_digest_prune"},
-                )
+        if scheduler is not None and notifier is not None:
+            scheduler.register_maintenance(notifier.tick)
         return runtime
 
     # ——— 运行时能力开关 ———

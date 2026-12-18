@@ -40,6 +40,9 @@ from universal_agent.platform.infrastructure.scheduler.contracts import Reminder
 _LOGGER = logging.getLogger(__name__)
 
 _UNIFIED_MARK = "unified_notification"
+# 统一通知专用实时事件：复用 TypedEventBus + SSE 机制，但不污染既有 agent/notice
+# 事件流（UA-1/UA-2 的现有订阅者只认 agent/notice，不能因为新增通知而重复计数）。
+EVENT_NOTIFICATION = "agent/notification"
 
 
 def build_notification_service(
@@ -59,11 +62,15 @@ def build_notification_service(
     store = NotificationStore(data_dir)
     service = NotificationService(store, clock=clock.now if clock else None)
 
-    # 应用内 / 本地实时通道：桥接回 notice_bus → 既有 SSE。用标记防循环。
+    # 应用内 / 本地实时通道：复用 TypedEventBus，但走专用 EVENT_NOTIFICATION；
+    # 前端用 /notifications/stream 订阅，既有 agent/notice 的订阅者不受影响。
     async def deliver_realtime(note: Any, content: str) -> DeliveryOutcome:
+        # 既有 notice_bus 产出点已经把原通知发到 SSE；统一层只持久化，不再回投，
+        # 否则同一条提醒/心跳会在前端出现两次。显式来源（审批/任务/主动认知/安全）
+        # 仍通过这里复用既有 SSE 通道。
         try:
             await notice_bus.emit(
-                EVENT_NOTICE,
+                EVENT_NOTIFICATION,
                 NoticeRaised(text=content, source=f"{_UNIFIED_MARK}:{note.source.value}"),
             )
             return DeliveryOutcome(accepted=True, confirmed=False, detail="notice_bus relay")

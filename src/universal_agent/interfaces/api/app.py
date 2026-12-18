@@ -93,6 +93,7 @@ from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
 from universal_agent.platform.bootstrap.notification_wiring import (
+    EVENT_NOTIFICATION,
     emit_security_notice,
     emit_task_notice,
 )
@@ -1822,6 +1823,41 @@ def create_app(
         pmin = NoticePriority(priority_min) if priority_min is not None else None
         notes = _notifier().list_notifications(source=source, type_=type, priority_min=pmin)
         return [n.model_dump(mode="json") for n in notes]
+
+    @api.get("/notifications/stream")
+    async def notification_stream(request: Request) -> StreamingResponse:
+        """统一通知实时流：复用 notice_bus + SSE 机制，与既有 /notices 并行不互相计数。"""
+        rt = get_runtime()
+
+        async def generator() -> AsyncIterator[bytes]:
+            queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def forward(payload_: Any) -> None:
+                data = (
+                    payload_.model_dump(mode="json")
+                    if isinstance(payload_, BaseModel)
+                    else payload_
+                )
+                frame = json.dumps(
+                    {"type": EVENT_NOTIFICATION, "data": data}, ensure_ascii=False, default=str
+                )
+                await queue.put(f"data: {frame}\n\n")
+
+            unsubscribe = rt.notice_bus.on(EVENT_NOTIFICATION, forward)
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield b": keepalive\n\n"
+                        continue
+                    yield chunk.encode("utf-8")
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(generator(), media_type="text/event-stream")
 
     @api.get("/notifications/{note_id}")
     async def get_notification(note_id: str) -> dict[str, Any]:

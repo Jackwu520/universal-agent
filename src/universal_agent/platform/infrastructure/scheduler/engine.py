@@ -96,6 +96,7 @@ class UnifiedScheduler:
         interval_s: float = POLL_INTERVAL_S,
         consumers: Mapping[ScheduleKind, TriggerConsumer] | None = None,
         fault_hook: Callable[[TriggerRecord], None] | None = None,
+        maintenance: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._bus = bus
@@ -106,6 +107,9 @@ class UnifiedScheduler:
         self.last_error: str | None = None
         self.fired_count = 0
         self._fault_hook = fault_hook
+        # TASK-09：通知维护（重试/稍后提醒/汇总/裁剪）复用同一调度循环的空闲 tick，
+        # 不新增后台循环、也不往持久化 schedules.json 里塞维护用假任务。
+        self._maintenance = maintenance
         # 串行化 tick：后台循环与外部显式 tick 并发时，避免同一触发实例被派发两次
         # （触发记录的 dedupe 保证记录不重复，这里再保证派发阶段也不重入）。
         self._tick_lock = asyncio.Lock()
@@ -136,6 +140,10 @@ class UnifiedScheduler:
     def get_consumer(self, kind: ScheduleKind) -> TriggerConsumer | None:
         """读取当前消费者，供组合根叠加统一任务入口而不丢掉既有消费者。"""
         return self._consumers.get(kind)
+
+    def register_maintenance(self, maintenance: Callable[[], Awaitable[None]]) -> None:
+        """登记每轮 tick 的旁路维护（当前只有统一通知中心使用）。"""
+        self._maintenance = maintenance
 
     def register_event_consumer(
         self,
@@ -183,6 +191,11 @@ class UnifiedScheduler:
                 await self.tick()
             except Exception:
                 _LOGGER.exception("scheduler tick failed")
+            if self._maintenance is not None:
+                try:
+                    await self._maintenance()
+                except Exception:
+                    _LOGGER.exception("scheduler maintenance tick failed")
             await clock_sleep(self._clock, self._interval_s)
 
     # ------------------------------------------------------------ 调度定义操作

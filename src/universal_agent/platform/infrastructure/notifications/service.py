@@ -442,7 +442,6 @@ class NotificationService:
             return False
         now = self._clock()
         fb = note.feedback.model_copy(deep=True)
-        changed = True
         if action is NoticeAction.MARK_READ:
             fb.read, fb.read_at = True, now
         elif action is NoticeAction.MARK_UNREAD:
@@ -473,10 +472,6 @@ class NotificationService:
             NoticeAction.OPEN_APPROVAL,
         ):
             fb.responded_at = now
-        else:
-            changed = False
-        if not changed:
-            return False
         self._store.update(note.model_copy(update={"feedback": fb}))
         if self._action_handler is not None:
             # 回调失败不影响反馈记录（feedback 已落盘）；由调用方决定是否补偿。
