@@ -20,6 +20,14 @@ from e2e.test_backend_process import (
     _start_backend,
     _wait_until,
 )
+from universal_agent.interfaces.api import server as backend_server
+
+
+def _admin_headers(data_dir: Path) -> dict[str, str]:
+    """FIX-02：管理接口需要本机管理凭据；独立后端把它写在数据目录控制文件。"""
+    info = backend_server.read_control(data_dir)
+    assert info is not None and info.get("token")
+    return {"x-ua-control-token": info["token"]}
 
 
 def _post_message(url: str, session_id: str, text: str, box: dict[str, Any]) -> None:
@@ -31,30 +39,6 @@ def _post_message(url: str, session_id: str, text: str, box: dict[str, Any]) -> 
         )
     except Exception as exc:  # 线程里不能让异常静默丢失
         box["error"] = exc
-
-
-def _drive_with_approval(url: str, session_id: str, text: str) -> None:
-    box: dict[str, Any] = {}
-    import threading
-
-    thread = threading.Thread(target=_post_message, args=(url, session_id, text, box), daemon=True)
-    thread.start()
-    pending = _wait_until(
-        lambda: httpx.get(f"{url}/authz/approvals", timeout=5.0).json(),
-        what="pending approval",
-        timeout=25.0,
-    )
-    assert pending, "high-risk tool call must create a pending approval"
-    decision = httpx.post(
-        f"{url}/authz/approvals/{pending[0]['id']}/decide",
-        json={"approved": True},
-        timeout=5.0,
-    )
-    assert decision.status_code == 200, decision.text
-    thread.join(timeout=30.0)
-    assert not thread.is_alive(), "turn did not finish after approval"
-    assert "error" not in box, box.get("error")
-    assert box["response"].status_code == 200, box["response"].text
 
 
 @pytest.mark.slow
@@ -83,6 +67,7 @@ def test_real_backend_pending_approval_survives_restart_and_resumes(tmp_path: Pa
             created = httpx.post(f"{backend1.url}/sessions", json={"title": "authz"}, timeout=5)
             assert created.status_code == 200
             session_id = created.json()["session_id"]
+            headers1 = _admin_headers(backend1.data_dir)
 
             box: dict[str, Any] = {}
             import threading
@@ -94,7 +79,9 @@ def test_real_backend_pending_approval_survives_restart_and_resumes(tmp_path: Pa
             )
             thread.start()
             pending = _wait_until(
-                lambda: httpx.get(f"{backend1.url}/authz/approvals", timeout=5.0).json(),
+                lambda: httpx.get(
+                    f"{backend1.url}/authz/approvals", headers=headers1, timeout=5.0
+                ).json(),
                 what="first pending approval",
                 timeout=25.0,
             )
@@ -120,21 +107,34 @@ def test_real_backend_pending_approval_survives_restart_and_resumes(tmp_path: Pa
     try:
         backend2 = _start_backend(home, extra_env=env2)
         try:
-            recovered = httpx.get(f"{backend2.url}/authz/approvals", timeout=5.0).json()
+            headers2 = _admin_headers(backend2.data_dir)
+            recovered = httpx.get(
+                f"{backend2.url}/authz/approvals", headers=headers2, timeout=5.0
+            ).json()
             assert [item["id"] for item in recovered] == [pending[0]["id"]]
             decision = httpx.post(
                 f"{backend2.url}/authz/approvals/{pending[0]['id']}/decide",
                 json={"approved": True},
+                headers=headers2,
                 timeout=5.0,
             )
             assert decision.status_code == 200, decision.text
-            snapshot = httpx.get(f"{backend2.url}/authz", timeout=5.0).json()
+            # FIX-03：批准原审批后无需用户重新发消息，系统自动续跑原任务并写文件。
+            # 等待自动续跑把原工具调用重放完成（fingerprint 复用已批准凭据，不重复审批）。
+            _wait_until(
+                lambda: (
+                    (workspace / "authz.txt").exists()
+                    and (workspace / "authz.txt").read_text(encoding="utf-8") == "OK"
+                ),
+                what="auto-resumed approved operation",
+                timeout=25.0,
+            )
+            snapshot = httpx.get(f"{backend2.url}/authz", headers=headers2, timeout=5.0).json()
             assert any(item["kind"] == "approval_approved" for item in snapshot["audit"])
-            assert not (workspace / "authz.txt").exists()
-
-            # 恢复后重新发起同一意图：审批记录已被消费，新调用必须重新走审批，
-            # 批准后真实工具才写文件（不复用旧批准，也不靠放宽权限绕过）。
-            _drive_with_approval(backend2.url, session_id, "继续把 OK 写入 authz.txt")
+            assert any(item["kind"] == "resume_executed" for item in snapshot["audit"]), (
+                "批准必须产生自动恢复执行审计"
+            )
+            # 只写一次：未重复审批、未重复副作用。
             assert (workspace / "authz.txt").read_text(encoding="utf-8") == "OK"
         finally:
             _kill(backend2.proc)

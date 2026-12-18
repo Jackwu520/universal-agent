@@ -83,6 +83,10 @@ class AuditKind(StrEnum):
     EMERGENCY_RESUME = "emergency_resume"
     PLUGIN_CLAIM = "plugin_claim"
     RECOVERED = "recovered"
+    # FIX-03：审批恢复执行的审计事件
+    RESUME_SCHEDULED = "resume_scheduled"
+    RESUME_EXECUTED = "resume_executed"
+    RESUME_BLOCKED = "resume_blocked"
 
 
 class AuthorizationGrant(StrictModel):
@@ -137,6 +141,40 @@ class ApprovalToken(StrictModel):
     fingerprint: str
     created_at: datetime
     consumed: bool = False
+
+
+class ResumeStatus(StrEnum):
+    """审批恢复执行的状态。"""
+
+    PENDING = "pending"  # 已批准、待重新驱动原操作
+    EXECUTED = "executed"  # 已重新驱动并完成核验
+    BLOCKED = "blocked"  # 重新校验未通过，禁止执行
+    INVALIDATED = "invalidated"  # 参数/授权变化，旧意图作废
+
+
+class ResumeIntent(StrictModel):
+    """FIX-03：审批通过后恢复执行所需的最小操作信息。
+
+    审批等待发生在工具 handler 之前（ToolExecutor._ask 在 _execute 之前），
+    因此"等待审批"时操作**尚未执行**，可以安全重放。本记录只保存重放所需的
+    最小信息，不复制会话历史、不复制完整任务成果。
+    """
+
+    id: str
+    approval_id: str
+    fingerprint: str
+    session_id: str
+    task_id: str | None = None
+    tool_call_id: str | None = None
+    tool: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    danger: str
+    risk: RiskLevel
+    version: int = 1
+    status: ResumeStatus = ResumeStatus.PENDING
+    reason: str = ""
+    created_at: datetime
+    resolved_at: datetime | None = None
 
 
 class AuditEvent(StrictModel):

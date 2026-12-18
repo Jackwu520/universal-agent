@@ -31,11 +31,15 @@ class UnifiedApprovalBroker:
         service: AuthorizationService,
         *,
         tasks: UnifiedTaskService | None = None,
+        on_resume_needed: Any = None,
     ) -> None:
         self._service = service
         self._tasks = tasks
         self._waiting: dict[str, asyncio.Future[ApprovalOutcome]] = {}
         self._pending_event = asyncio.Event()
+        # FIX-03：重启后批准原审批时没有 in-process future 可唤醒，由这个回调
+        # 触发自动续跑（复用统一任务/PersistentTaskDriver）。
+        self._on_resume_needed = on_resume_needed
 
     @property
     def service(self) -> AuthorizationService:
@@ -53,6 +57,11 @@ class UnifiedApprovalBroker:
             task = self._tasks.get(task_id)
             if task is not None:
                 version = task.revision
+        # FIX-03：重放同一操作时，若先前批准仍有效且未消费，直接复用，不重复审批。
+        # fingerprint 覆盖参数/任务/调用/risk，任何变化都会失配并新建审批。
+        digest = self._service.fingerprint(request, task_id=task_id, risk=risk)
+        if await self._service.consume_approval_by_fingerprint(digest):
+            return ApprovalOutcome(approved=True, note="resume reused prior approval")
         record = await self._service.request_approval(
             request, task_id=task_id, risk=risk, version=version
         )
@@ -113,6 +122,10 @@ class UnifiedApprovalBroker:
             future.set_result(
                 ApprovalOutcome(approved=approved, note=note or f"{scope.value} approval")
             )
+        elif approved and self._on_resume_needed is not None:
+            # FIX-03：本进程没有等待中的原 turn（典型的强杀重启场景）。批准已持久化，
+            # 由回调驱动自动续跑原任务，无需用户重新发送消息。
+            self._on_resume_needed(record)
         return True
 
     async def wait_for_pending(self, *, wait_s: float = 2.0) -> list[ApprovalRecord]:

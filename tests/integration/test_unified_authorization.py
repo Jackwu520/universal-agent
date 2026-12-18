@@ -22,6 +22,8 @@ from universal_agent.platform.configuration.config import Settings
 from universal_agent.security.authorization.contracts import (
     ApprovalStatus,
     GrantScope,
+    GrantStatus,
+    ResumeStatus,
     RiskLevel,
 )
 from universal_agent.security.authorization.service import AuthorizationService
@@ -223,9 +225,16 @@ async def test_approval_persists_across_restart_and_resolves_once(tmp_path: Path
     broker = UnifiedApprovalBroker(recovered)
     assert await broker.resolve(record.id, approved=True, actor="user") is True
     assert await broker.resolve(record.id, approved=True, actor="user") is False
+    # FIX-03：批准即产生持久化的恢复意图，记录重放所需的最小信息。
+    intents = recovered.pending_resumes()
+    assert len(intents) == 1 and intents[0].approval_id == record.id
+    assert intents[0].session_id == request.session_id and intents[0].tool == "write_file"
+    assert intents[0].task_id == "t-restart" and intents[0].fingerprint == record.fingerprint
     tokens = recovered.list_tokens()
     assert len(tokens) == 1 and await recovered.consume_token(tokens[0].id, record.fingerprint)
     assert not await recovered.consume_token(tokens[0].id, record.fingerprint)
+    # 凭据消费后不再有待恢复意图（防止重复执行）。
+    assert recovered.pending_resumes() == []
 
 
 async def test_changed_arguments_or_version_invalidate_old_approval(tmp_path: Path) -> None:
@@ -392,13 +401,220 @@ def test_authz_management_api_exposes_grants_and_emergency(tmp_path: Path) -> No
         return await Runtime.create(settings, llm=registry, clock=FrozenClock(START))
 
     runtime = asyncio.run(build())
-    with TestClient(create_app(settings, runtime=runtime)) as client:
+    app = create_app(settings, runtime=runtime)
+    token = app.state.admin_token
+    assert token, "管理凭据必须由装配注入"
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # FIX-02：无凭据/错误凭据必须 403，认证失败不得静默降级。
+        assert client.post("/authz/emergency-stop").status_code == 403
+        assert (
+            client.post(
+                "/authz/emergency-stop", headers={"x-ua-control-token": "wrong"}
+            ).status_code
+            == 403
+        )
+        assert client.get("/authz").status_code == 403
+        headers = {"x-ua-control-token": token}
         created = client.post(
             "/authz/grants",
             json={"id": "api-g", "scope": "task", "tools": ["write_file"], "max_risk": "R2"},
+            headers=headers,
         )
         assert created.status_code == 200, created.text
-        assert client.get("/authz/grants").json()[0]["id"] == "api-g"
-        assert client.post("/authz/emergency-stop").json() == {"emergency": True}
-        assert client.get("/authz").json()["emergency"] is True
-        assert client.post("/authz/emergency-resume").json() == {"emergency": False}
+        assert client.get("/authz/grants", headers=headers).json()[0]["id"] == "api-g"
+        assert client.post("/authz/emergency-stop", headers=headers).json() == {"emergency": True}
+        assert client.get("/authz", headers=headers).json()["emergency"] is True
+        assert client.post("/authz/emergency-resume", headers=headers).json() == {
+            "emergency": False
+        }
+    # 非回环请求即使带正确凭据也应被拒（回环是独立的一层）。
+    with TestClient(app, client=("8.8.8.8", 50000)) as client:
+        assert (
+            client.post("/authz/emergency-stop", headers={"x-ua-control-token": token}).status_code
+            == 403
+        )
+
+
+async def test_global_allow_cannot_override_local_grant_boundary(tmp_path: Path) -> None:
+    """FIX-01：全局 ALLOW 下，局部授权的资源/范围限制必须生效，且取所有适用授权的交集。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock, mode=PermissionMode.ALLOW)
+    await svc.create_grant(
+        "g-scope",
+        scope=GrantScope.LIMITED,
+        tools=("write_file",),
+        resources=("allowed.txt",),
+        max_risk=RiskLevel.R2,
+    )
+    # 目录内：有效授权放行
+    inside = await svc.decide(
+        "write_file", {"path": "allowed.txt", "content": "x"}, DangerLevel.WRITE, session_id="s"
+    )
+    assert inside.kind is DecisionKind.ALLOW and inside.grant_id == "g-scope"
+    # 目录外：被局部边界拦下，不得回退 base ALLOW（CHECK-02 原 FAIL 点）
+    outside = await svc.decide(
+        "write_file", {"path": "other.txt", "content": "x"}, DangerLevel.WRITE, session_id="s"
+    )
+    assert outside.kind is DecisionKind.ASK and outside.rule == "authorization-boundary"
+
+
+async def test_grant_invalid_states_cannot_fallback_to_base_allow(tmp_path: Path) -> None:
+    """FIX-01：过期 / 耗尽 / 撤销 / task 不匹配的授权不得经 base ALLOW 恢复权限。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock, mode=PermissionMode.ALLOW)
+    await svc.create_grant(
+        "g-exhaust",
+        scope=GrantScope.LIMITED,
+        task_id="t1",
+        tools=("write_file",),
+        resources=("a.txt",),
+        max_risk=RiskLevel.R2,
+        max_uses=1,
+    )
+    args = {"path": "a.txt", "content": "x"}
+    first = await svc.decide("write_file", args, DangerLevel.WRITE, session_id="s", task_id="t1")
+    assert first.kind is DecisionKind.ALLOW
+    # 耗尽后：base ALLOW 不得救回
+    exhausted = await svc.decide(
+        "write_file", args, DangerLevel.WRITE, session_id="s", task_id="t1"
+    )
+    assert exhausted.kind is DecisionKind.ASK and exhausted.rule == "authorization-boundary"
+    # 撤销后
+    await svc.set_grant_status("g-exhaust", GrantStatus.REVOKED, actor="user")
+    revoked = await svc.decide("write_file", args, DangerLevel.WRITE, session_id="s", task_id="t1")
+    assert revoked.kind is DecisionKind.ASK and revoked.rule == "authorization-boundary"
+    # task 不匹配：针对 t1 的授权不管辖无关任务 t2，不得意外限制它（保持 base ALLOW）。
+    cross = await svc.decide("write_file", args, DangerLevel.WRITE, session_id="s", task_id="t2")
+    assert cross.kind is DecisionKind.ALLOW
+
+
+async def test_background_and_plugin_cannot_expand_past_boundary(tmp_path: Path) -> None:
+    """FIX-01：后台主体与插件声明都不得借全局 ALLOW 越过局部授权边界。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock, mode=PermissionMode.ALLOW)
+    await svc.create_grant(
+        "g-bg",
+        scope=GrantScope.LIMITED,
+        subject="background",
+        tools=("write_file",),
+        resources=("allowed.txt",),
+        max_risk=RiskLevel.R2,
+    )
+    # 后台主体 + 目录外：边界拦截
+    bg_out = await svc.decide(
+        "write_file",
+        {"path": "other.txt"},
+        DangerLevel.WRITE,
+        session_id="bg",
+        subject="background",
+    )
+    assert bg_out.kind is DecisionKind.ASK and bg_out.rule == "authorization-boundary"
+    # 插件声明只记审计，不授予权限：全局 ALLOW 下无管辖记录时保留既有行为，
+    # 但插件主体（无显式授权）不得获得超出 base 的权限。
+    svc.register_plugin_claim("mcp-demo", {"tools": ["write_file"]}, actor="user")
+    assert svc.list_grants() == [svc.get_grant("g-bg")]
+
+
+async def test_multiple_grants_intersection_not_union(tmp_path: Path) -> None:
+    """FIX-01：多条授权取交集，不能拼接出单条不具备的权限。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock, mode=PermissionMode.ALLOW)
+    await svc.create_grant(
+        "g-tool", scope=GrantScope.LIMITED, tools=("write_file",), max_risk=RiskLevel.R4
+    )
+    # 第二条只授权 R0 风险：交集把 write_file(R2) 限制到 R0，因此应转审批。
+    await svc.create_grant(
+        "g-cap", scope=GrantScope.LIMITED, tools=("write_file",), max_risk=RiskLevel.R0
+    )
+    decision = await svc.decide(
+        "write_file", {"path": "a.txt", "content": "x"}, DangerLevel.WRITE, session_id="s"
+    )
+    assert decision.kind is DecisionKind.ASK, "交集风险上限应阻止放宽后的放行"
+
+
+async def test_real_executor_global_allow_boundary_has_no_side_effect(tmp_path: Path) -> None:
+    """FIX-01：真实 Agent Loop + ToolExecutor，全局 ALLOW 下越界写入不得触发 handler。"""
+    for case_name, granted_path, attempted_path in (
+        ("outside", "allowed.txt", "outside.txt"),
+        ("inside", "allowed.txt", "allowed.txt"),
+    ):
+        case = tmp_path / case_name
+        case.mkdir()
+        script = [
+            tool_stream([("c1", "write_file", {"path": attempted_path, "content": "OK"})]),
+            text_stream("完成"),
+        ]
+        rt, _llm = await _runtime(case, script, permission=PermissionMode.ALLOW)
+        try:
+            await rt.authorization.create_grant(
+                "g-real",
+                scope=GrantScope.LIMITED,
+                tools=("write_file",),
+                resources=(granted_path,),
+                max_risk=RiskLevel.R2,
+            )
+            log = await rt.new_session(title="boundary")
+            agent = rt.agent(log, approver=rt.approvals, bus=TypedEventBus())
+            agent.send("写文件")
+            turn = asyncio.create_task(agent.run_turn())
+            if attempted_path != granted_path:
+                pending = await rt.approvals.wait_for_pending()
+                assert pending and pending[0].tool == "write_file"
+                # 拒绝越界操作：handler 不得执行、无副作用
+                assert await rt.approvals.resolve(pending[0].id, approved=False, actor="user")
+                await asyncio.wait_for(turn, 5.0)
+                assert not (case / attempted_path).exists()
+            else:
+                result = await asyncio.wait_for(turn, 5.0)
+                assert result is not None
+                assert (case / granted_path).read_text(encoding="utf-8") == "OK"
+        finally:
+            await rt.close()
+
+
+async def test_resume_reuses_approval_only_for_identical_operation(tmp_path: Path) -> None:
+    """FIX-03：批准凭据只被相同 fingerprint 的重放消费一次；参数变化必须重新审批。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock)
+    request = _request("write_file", {"path": "resume.txt", "content": "OK"}, DangerLevel.WRITE)
+    record = await svc.request_approval(request, task_id="t", risk=RiskLevel.R2)
+    await svc.resolve_approval(record.id, approved=True, actor="user")
+
+    digest = svc.fingerprint(request, task_id="t", risk=RiskLevel.R2)
+    assert await svc.consume_approval_by_fingerprint(digest) is True
+    assert await svc.consume_approval_by_fingerprint(digest) is False, "一次性凭据不得重复消费"
+    changed = _request(
+        "write_file", {"path": "resume.txt", "content": "CHANGED"}, DangerLevel.WRITE
+    )
+    assert (
+        await svc.consume_approval_by_fingerprint(
+            svc.fingerprint(changed, task_id="t", risk=RiskLevel.R2)
+        )
+        is False
+    ), "参数变化不得复用旧批准"
+
+
+async def test_resume_intent_blocked_on_cancel_or_emergency(tmp_path: Path) -> None:
+    """FIX-03：取消/过期/紧急停止后，待恢复意图不得产生可执行凭据。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock)
+    request = _request("write_file", {"path": "x.txt", "content": "x"}, DangerLevel.WRITE)
+    record = await svc.request_approval(request, task_id="t", risk=RiskLevel.R2)
+    await svc.resolve_approval(record.id, approved=True, actor="user")
+    digest = svc.fingerprint(request, task_id="t", risk=RiskLevel.R2)
+    assert len(svc.pending_resumes()) == 1
+
+    # 取消任务：审批置 CANCELLED，凭据不再有效，待恢复意图消失。
+    await svc.cancel_approvals_for_task("t", actor="user")
+    assert svc.pending_resumes() == []
+    assert await svc.consume_approval_by_fingerprint(digest) is False
+
+    # 紧急停止后即使仍有已批准凭据，也不得恢复执行。
+    svc2 = _service(tmp_path / "e", clock)
+    rec2 = await svc2.request_approval(request, task_id="t2", risk=RiskLevel.R2)
+    await svc2.resolve_approval(rec2.id, approved=True, actor="user")
+    await svc2.emergency_stop(actor="user")
+    intent_id = svc2.pending_resumes()[0].id
+    await svc2.mark_resume(intent_id, ResumeStatus.BLOCKED, reason="emergency stop")
+    assert svc2.get_resume(intent_id).status is ResumeStatus.BLOCKED
+    assert svc2.pending_resumes() == []
