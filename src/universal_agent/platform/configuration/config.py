@@ -189,6 +189,30 @@ class Settings(StrictModel):
     proactive_authorized_refs: tuple[str, ...] = ()
     # 独立认知模型配置（`UA_PROACTIVE_LLM_*`）；为空时共享主模型。
     proactive_llm: dict[str, str] = Field(default_factory=dict)
+    # —— Heartbeat 周期性主动认知检查（TASK-06）——
+    # 复用统一调度器（`ScheduleKind.HEARTBEAT`）与既有主会话/记忆/审批；无符合条件
+    # 任务时零模型调用。配置值在装配层汇总为 `HeartbeatConfig` 并再次校验。
+    heartbeat_enabled: bool = True
+    heartbeat_min_interval_s: float = 60.0
+    heartbeat_max_interval_s: float = 604_800.0
+    heartbeat_default_interval_s: float = 3_600.0
+    heartbeat_max_check_duration_s: float = 120.0
+    heartbeat_max_tokens_per_check: int = 32_000
+    heartbeat_max_tokens_per_day: int = 200_000
+    heartbeat_max_checks_per_day: int = 48
+    heartbeat_max_concurrent_checks: int = 1
+    # `yield`（交互时让位）/ `parallel`（允许并行）/ `dynamic`（按资源与优先级，默认）。
+    heartbeat_resource_policy: str = "dynamic"
+    heartbeat_max_history_per_task: int = 50
+    heartbeat_max_history: int = 2_000
+    heartbeat_max_changes_per_task: int = 100
+    heartbeat_max_tasks: int = 200
+    # 通知意图门禁（与 TASK-05 口径一致：免打扰窗口/冷却/每日上限）。
+    heartbeat_notification_daily_limit: int = 3
+    heartbeat_notification_cooldown_s: float = 86_400.0
+    heartbeat_dnd_start: str | None = None
+    heartbeat_dnd_end: str | None = None
+    heartbeat_timezone: str = "UTC"
     # —— Context 2.0（UA-2：任务工作记忆 / 任务状态 / 混合回查 / 硬上限）——
     # 主开关：开启后每轮维护任务归属、约束、决策、失败与证据索引，在 system 注入
     # 有界的任务状态事实提示，并注册只读回查工具（task_recall）与模型笔记工具（task_note）。
@@ -594,6 +618,91 @@ class Settings(StrictModel):
             proactive_llm={
                 key: value for key, value in merged.items() if key.startswith("UA_PROACTIVE_LLM_")
             },
+            heartbeat_enabled=(
+                merged.get("UA_HEARTBEAT_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            heartbeat_min_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MIN_INTERVAL_S"),
+                fallback=60.0,
+                name="UA_HEARTBEAT_MIN_INTERVAL_S",
+            ),
+            heartbeat_max_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MAX_INTERVAL_S"),
+                fallback=604_800.0,
+                name="UA_HEARTBEAT_MAX_INTERVAL_S",
+            ),
+            heartbeat_default_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_DEFAULT_INTERVAL_S"),
+                fallback=3_600.0,
+                name="UA_HEARTBEAT_DEFAULT_INTERVAL_S",
+            ),
+            heartbeat_max_check_duration_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MAX_CHECK_DURATION_S"),
+                fallback=120.0,
+                name="UA_HEARTBEAT_MAX_CHECK_DURATION_S",
+            ),
+            heartbeat_max_tokens_per_check=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TOKENS_PER_CHECK"),
+                fallback=32_000,
+                name="UA_HEARTBEAT_MAX_TOKENS_PER_CHECK",
+            ),
+            heartbeat_max_tokens_per_day=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TOKENS_PER_DAY"),
+                fallback=200_000,
+                name="UA_HEARTBEAT_MAX_TOKENS_PER_DAY",
+            ),
+            heartbeat_max_checks_per_day=_nonnegative_int(
+                merged.get("UA_HEARTBEAT_MAX_CHECKS_PER_DAY"),
+                fallback=48,
+                name="UA_HEARTBEAT_MAX_CHECKS_PER_DAY",
+            ),
+            heartbeat_max_concurrent_checks=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_CONCURRENT_CHECKS"),
+                fallback=1,
+                name="UA_HEARTBEAT_MAX_CONCURRENT_CHECKS",
+            ),
+            heartbeat_resource_policy=(merged.get("UA_HEARTBEAT_RESOURCE_POLICY") or "dynamic")
+            .strip()
+            .lower(),
+            heartbeat_max_history_per_task=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_HISTORY_PER_TASK"),
+                fallback=50,
+                name="UA_HEARTBEAT_MAX_HISTORY_PER_TASK",
+            ),
+            heartbeat_max_history=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_HISTORY"),
+                fallback=2_000,
+                name="UA_HEARTBEAT_MAX_HISTORY",
+            ),
+            heartbeat_max_changes_per_task=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_CHANGES_PER_TASK"),
+                fallback=100,
+                name="UA_HEARTBEAT_MAX_CHANGES_PER_TASK",
+            ),
+            heartbeat_max_tasks=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TASKS"),
+                fallback=200,
+                name="UA_HEARTBEAT_MAX_TASKS",
+            ),
+            heartbeat_notification_daily_limit=_nonnegative_int(
+                merged.get("UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT"),
+                fallback=3,
+                name="UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT",
+            ),
+            heartbeat_notification_cooldown_s=_nonnegative_float(
+                merged.get("UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S"),
+                fallback=86_400.0,
+                name="UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S",
+            ),
+            heartbeat_dnd_start=_optional_hhmm(
+                merged.get("UA_HEARTBEAT_DND_START"), name="UA_HEARTBEAT_DND_START"
+            ),
+            heartbeat_dnd_end=_optional_hhmm(
+                merged.get("UA_HEARTBEAT_DND_END"), name="UA_HEARTBEAT_DND_END"
+            ),
+            heartbeat_timezone=_timezone_name(
+                merged.get("UA_HEARTBEAT_TIMEZONE", "UTC"), name="UA_HEARTBEAT_TIMEZONE"
+            ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
             ),
@@ -666,6 +775,25 @@ class Settings(StrictModel):
         if (settings.proactive_dnd_start is None) != (settings.proactive_dnd_end is None):
             raise ConfigError(
                 "UA_PROACTIVE_DND_START and UA_PROACTIVE_DND_END must be configured together"
+            )
+        if settings.heartbeat_min_interval_s > settings.heartbeat_max_interval_s:
+            raise ConfigError("UA_HEARTBEAT_MIN_INTERVAL_S must be <= UA_HEARTBEAT_MAX_INTERVAL_S")
+        if not (
+            settings.heartbeat_min_interval_s
+            <= settings.heartbeat_default_interval_s
+            <= settings.heartbeat_max_interval_s
+        ):
+            raise ConfigError(
+                "UA_HEARTBEAT_DEFAULT_INTERVAL_S must be within "
+                "[UA_HEARTBEAT_MIN_INTERVAL_S, UA_HEARTBEAT_MAX_INTERVAL_S]"
+            )
+        if (settings.heartbeat_dnd_start is None) != (settings.heartbeat_dnd_end is None):
+            raise ConfigError(
+                "UA_HEARTBEAT_DND_START and UA_HEARTBEAT_DND_END must be configured together"
+            )
+        if settings.heartbeat_resource_policy not in {"yield", "parallel", "dynamic"}:
+            raise ConfigError(
+                "UA_HEARTBEAT_RESOURCE_POLICY must be one of yield, parallel, dynamic"
             )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings

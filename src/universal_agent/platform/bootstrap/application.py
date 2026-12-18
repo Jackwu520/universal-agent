@@ -71,11 +71,19 @@ from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
+from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.extensions.capabilities.contracts.types import ToolDefinition, ToolImage
+from universal_agent.extensions.capabilities.contracts.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolImage,
+)
 from universal_agent.extensions.capabilities.skills.install import build_skill_tools
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry, SkillSource
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
+from universal_agent.extensions.capabilities.tools.definitions.heartbeat import (
+    build_heartbeat_tools,
+)
 from universal_agent.extensions.capabilities.tools.definitions.reminder import (
     build_reminder_tools,
 )
@@ -129,6 +137,7 @@ from universal_agent.extensions.worlds.news.providers import (
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
+from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.platform.configuration.config import (
@@ -156,6 +165,10 @@ from universal_agent.security.policy.permission import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
+# 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
+_HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
@@ -245,6 +258,7 @@ class Runtime:
         home_bridge: HomeEventBridge | None = None,
         mock_home_store: MockHomeStore | None = None,
         proactive: ProactiveEngine | None = None,
+        heartbeat: HeartbeatService | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -292,6 +306,9 @@ class Runtime:
         # 主动认知决策引擎（TASK-05）：被动消费统一调度器的触发记录，本身没有后台循环；
         # 是否启用由 Settings.proactive_enabled 决定，禁用时为 None。
         self.proactive = proactive
+        # 心跳主动认知（TASK-06）：复用统一调度器的 HEARTBEAT 触发与既有主会话；
+        # 由 `build_heartbeat_service` 在 Runtime 构造完成后装配并 `recover()`。
+        self.heartbeat = heartbeat
         # 统一生命周期：所有常驻后台组件（提醒、任务驱动、后续 UA-2 组件）都从这里
         # 登记与启停，避免每个入口各自调用组件.start() 长出多套启动顺序。
         self.lifecycle = RuntimeLifecycle()
@@ -755,7 +772,7 @@ class Runtime:
         )
         if proactive is not None:
             proactive.attach(reminders.scheduler)
-        return cls(
+        runtime = cls(
             settings,
             llm=registry,
             store=session_store,
@@ -780,6 +797,13 @@ class Runtime:
             mock_home_store=mock_home_store,
             proactive=proactive,
         )
+        # TASK-06：心跳服务挂到统一调度器（有绑定任务的 HEARTBEAT 触发才接管；
+        # 未绑定的继续委托既有 ProactiveEngine，保持 TASK-05 行为不变）。
+        runtime.heartbeat = build_heartbeat_service(runtime)
+        if runtime.heartbeat is not None:
+            runtime.tools.extend(build_heartbeat_tools())
+            await runtime.heartbeat.recover()
+        return runtime
 
     # ——— 运行时能力开关 ———
 
@@ -1340,6 +1364,24 @@ class Runtime:
         # 仍是不可突破的上限）。
         if permission_grant is not None:
             mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
+
+        # 心跳检查回合的工具执行前有效性守卫：任务在检查期间被用户暂停/取消/改配置/
+        # 撤权后，尚未执行的工具调用（含审批等待后与子代理委派）一律拒绝，防止旧检查
+        # 继续产生新副作用。非心跳回合 active_check() 为 None，守卫直接放行；两个心跳
+        # 控制工具由服务层自身按最新任务状态校验并返回结构化错误码。
+        heartbeat = self.heartbeat
+
+        def _validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
+            if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
+                return None
+            active = heartbeat.active_check()
+            if active is None:
+                return None
+            reason = heartbeat.tool_execution_block_reason(active)
+            if reason is None:
+                return None
+            return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
+
         executor = ToolExecutor(
             registry,
             Policy(mode=mode),
@@ -1360,6 +1402,7 @@ class Runtime:
             # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
             unattended_exec_guard=background
             and not self.settings.task_driver_allow_unattended_exec,
+            validity_guard=_validity_guard if heartbeat is not None else None,
         )
         services: dict[str, object] = {
             "execution": self.execution,
@@ -1369,6 +1412,10 @@ class Runtime:
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:
             services["reminders"] = self.reminders
+        # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
+        # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
+        if self.heartbeat is not None:
+            services["heartbeat"] = self.heartbeat
         # 刻意**不**把 `exec_jobs` 放进服务袋：三件 shell 工具在 `build_default_tools` 里
         # 已经共享同一个注册表，再开一条 services 通路就有两个真相，而分歧的表现是
         # "模型拿到的 job_id 读不到输出"——离装配点很远。将来浏览器/桌面通道需要它时，
@@ -1693,6 +1740,9 @@ class Runtime:
         if self.proactive is not None:
             with contextlib.suppress(Exception):
                 await self.proactive.aclose()
+        if self.heartbeat is not None:
+            with contextlib.suppress(Exception):
+                await self.heartbeat.aclose()
         await self.llm.aclose()
         await self.store.close()
 

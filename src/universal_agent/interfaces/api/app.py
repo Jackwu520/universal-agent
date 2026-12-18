@@ -18,17 +18,19 @@ import contextlib
 import hmac
 import ipaddress
 import json
+import logging
 import mimetypes
 import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from universal_agent.agent.context.session import commands
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
@@ -51,6 +53,16 @@ from universal_agent.agent.kernel.types.goal import (
 from universal_agent.agent.kernel.types.ids import SessionId
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
+from universal_agent.agent.runtime.heartbeat.contracts import (
+    HeartbeatBudget,
+    HeartbeatCheckRequest,
+    HeartbeatNotificationPref,
+    HeartbeatRunResult,
+    HeartbeatScheduleMode,
+    ResourcePolicy,
+    ScheduleOwner,
+)
+from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.agent.runtime.state.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
@@ -64,7 +76,7 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_TURN_START,
     NoticeRaised,
 )
-from universal_agent.agent.runtime.task.driver import assess_task
+from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
@@ -85,6 +97,8 @@ from universal_agent.security.policy.permission import (
     ApprovalRequest,
     PermissionMode,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -264,6 +278,120 @@ class SettingsPatch(BaseModel):
     safety_margin_tokens: int | None = None
 
 
+class HeartbeatTaskCreate(BaseModel):
+    """创建长期关注任务（用户控制面）。"""
+
+    title: str = Field(min_length=1, max_length=120)
+    objective: str = Field(min_length=1, max_length=2_000)
+    exploration_directions: list[str] = Field(default_factory=list)
+    authorization_ref: str | None = None
+    scope: str | None = None
+    schedule_mode: str | None = None
+    interval_seconds: float | None = None
+    next_check_at: str | None = None
+    resource_policy: str | None = None
+    priority: str = "normal"
+    budget: dict[str, Any] | None = None
+    notification: dict[str, Any] | None = None
+
+
+class HeartbeatTaskPatch(BaseModel):
+    """修改任务配置/调度时间：仅显式出现的字段生效（`model_fields_set`）。"""
+
+    title: str | None = None
+    objective: str | None = None
+    exploration_directions: list[str] | None = None
+    authorization_ref: str | None = None
+    schedule_mode: str | None = None
+    interval_seconds: float | None = None
+    next_check_at: str | None = None
+    resource_policy: str | None = None
+    priority: str | None = None
+    budget: dict[str, Any] | None = None
+    notification: dict[str, Any] | None = None
+    agent_schedule_allowed: bool | None = None
+    schedule_owner: str | None = None
+    reason: str | None = None
+
+
+class HeartbeatAction(BaseModel):
+    reason: str | None = None
+
+
+class HeartbeatAutonomy(BaseModel):
+    enabled: bool
+    reason: str | None = None
+
+
+_HEARTBEAT_NOT_FOUND_CODES = frozenset({"task_not_found"})
+_HEARTBEAT_CONFLICT_CODES = frozenset(
+    {
+        "task_not_active",
+        "task_cancelled",
+        "task_paused",
+        "user_schedule_priority",
+        "config_version_mismatch",
+        "agent_cannot_resume_user_paused_task",
+    }
+)
+
+
+def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
+    """把服务层稳定错误码映射为 HTTP 状态（404 不存在 / 409 状态冲突 / 400 校验）。"""
+    if exc.code in _HEARTBEAT_NOT_FOUND_CODES:
+        status = 404
+    elif exc.code in _HEARTBEAT_CONFLICT_CODES:
+        status = 409
+    else:
+        status = 400
+    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+
+def _parse_api_time(value: str) -> datetime:
+    """解析 ISO 8601 预约时间；无时区按 UTC 处理，非法格式抛 HeartbeatError。"""
+    raw = (value or "").strip()
+    if not raw:
+        raise HeartbeatError("invalid_next_check_at", "next_check_at must not be empty")
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise HeartbeatError(
+            "invalid_next_check_at", f"next_check_at must be ISO 8601: {value!r}"
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _parse_heartbeat_budget(raw: dict[str, Any] | None) -> HeartbeatBudget:
+    try:
+        return HeartbeatBudget(**(raw or {}))
+    except ValidationError as exc:
+        raise HeartbeatError("invalid_budget", str(exc)) from exc
+
+
+def _parse_heartbeat_notification(raw: dict[str, Any] | None) -> HeartbeatNotificationPref:
+    try:
+        return HeartbeatNotificationPref(**(raw or {}))
+    except ValidationError as exc:
+        raise HeartbeatError("invalid_notification", str(exc)) from exc
+
+
+class HeartbeatModeParseError(ValueError):
+    """调度模式/策略/归属字面量非法。"""
+
+
+def _heartbeat_enum(enum_type: Any, value: Any, *, field: str) -> Any:
+    if isinstance(value, enum_type):
+        return value
+    try:
+        return enum_type(value)
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in enum_type)
+        raise HeartbeatModeParseError(f"{field} must be one of: {allowed}") from exc
+
+
 class ApprovalBroker:
     """把"工具在等审批"变成可查询、可答复的状态。"""
 
@@ -313,6 +441,9 @@ class AppState:
         # 常驻 Agent——两条路要在"建"这一步串起来，才能保证只有一个写入者。
         self.create_locks: dict[str, asyncio.Lock] = {}
         self.runners: dict[str, Agent] = {}
+        # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
+        # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
+        self.interactive_sessions: set[str] = set()
         # 常驻 Agent：session_id → (log, agent)。**log 必须一起缓存**，原因见 `_resident`。
         self.residents: OrderedDict[str, tuple[SessionLog, Agent]] = OrderedDict()
         # 装配换过（目前只有换工作区）但当时**正在跑 turn** 的会话。它们的 Agent 已经
@@ -349,6 +480,12 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings)
         state.runtime = rt
+        # TASK-06：API 进程内把心跳执行宿主接到与用户消息同一把每会话锁与常驻 Agent 上，
+        # 并接入交互探针；用户实时交互时后台心跳按资源策略让位。
+        heartbeat = getattr(rt, "heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.set_runner(_HeartbeatApiRunner(state))
+            heartbeat.set_interaction_probe(_heartbeat_interaction_probe)
         try:
             # 同一个 Runtime/App 被重复进入 lifespan（测试或嵌入式）且上一轮已完整
             # 停止时，重建登记表再启动；否则保留原生命周期（首次进入为 IDLE）。
@@ -396,6 +533,27 @@ def create_app(
         if state.runtime is None:  # pragma: no cover - lifespan 保证
             raise HTTPException(status_code=503, detail="runtime not ready")
         return state.runtime
+
+    def get_heartbeat() -> Any:
+        heartbeat = getattr(get_runtime(), "heartbeat", None)
+        if heartbeat is None:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "heartbeat_unavailable", "message": "heartbeat is not configured"},
+            )
+        return heartbeat
+
+    def _heartbeat_interaction_probe(session_id: str | None) -> bool:
+        """用户是否正在实时交互：实时请求期间或该会话回合锁被占用。
+
+        心跳自身执行时会持有会话锁，但它只在检查开始前调用本探针，并在自身占用
+        之前判断，所以不会把自己当成用户交互而永远让位。
+        """
+        if state.interactive_sessions:
+            return True
+        if session_id is None:
+            return False
+        return state.lock(session_id).locked()
 
     @api.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -944,6 +1102,118 @@ def create_app(
             agent.cancel(cause, reason=reason)
             return True
 
+    class _HeartbeatApiRunner:
+        """心跳检查执行宿主：与用户消息、任务驱动共用同一把每会话锁和常驻 Agent。
+
+        不新开执行通道：仍走 `_resident` 建的既有 Agent（工具执行器、Security 审批、
+        记忆/上下文装配完全一致），以 `background=True` 套用无人值守执行守卫，并以
+        可信内部来源（driver）落盘检查指令。首次检查创建任务主会话并回传 session_id，
+        之后复用同一主会话（任务 ↔ 主会话一一对应）。
+        """
+
+        def __init__(self, app_state: AppState) -> None:
+            self._state = app_state
+
+        async def _deliver(
+            self, session_id: str, request: HeartbeatCheckRequest
+        ) -> HeartbeatRunResult:
+            app_state = self._state
+            rt = app_state.runtime
+            if rt is None:
+                return HeartbeatRunResult(
+                    status="failed", session_id=session_id, detail="runtime_unavailable"
+                )
+            bus = TypedEventBus()
+            log, agent = await _resident(
+                rt,
+                session_id,
+                permission=None,
+                max_steps=None,
+                bus=bus,
+                background=True,
+            )
+            app_state.runners[session_id] = agent
+            try:
+                agent.send(request.prompt, source=DRIVER_INBOX_SOURCE)
+                result = await agent.run_turn()
+            finally:
+                if app_state.runners.get(session_id) is agent:
+                    app_state.runners.pop(session_id, None)
+                with contextlib.suppress(Exception):
+                    await log.flush(durable=True)
+            if result is None:
+                return HeartbeatRunResult(
+                    status="busy", session_id=session_id, detail="turn_not_started"
+                )
+            if result.error is not None and not result.text:
+                return HeartbeatRunResult(
+                    status="failed",
+                    session_id=session_id,
+                    tokens_input=result.usage.input_tokens,
+                    tokens_output=result.usage.output_tokens,
+                    steps=result.steps,
+                    detail=f"turn_error: {result.error}",
+                )
+            return HeartbeatRunResult(
+                status="completed",
+                text=result.text or "",
+                tokens_input=result.usage.input_tokens,
+                tokens_output=result.usage.output_tokens,
+                steps=result.steps,
+                session_id=session_id,
+            )
+
+        async def run_check(self, request: HeartbeatCheckRequest) -> HeartbeatRunResult:
+            app_state = self._state
+            rt = app_state.runtime
+            if rt is None:
+                return HeartbeatRunResult(status="failed", detail="runtime_unavailable")
+            session_id = request.session_id
+            created = False
+            try:
+                if session_id is None:
+                    log = await rt.new_session(title=f"心跳：{request.task_title}"[:80])
+                    session_id = str(log.session_id)
+                    created = True
+                    # 模型执行前立刻绑定主会话：超时/取消时宿主无法返回结果，否则
+                    # 任务侧仍为 session_id=None，下一次检查会再建第二个主会话。
+                    if request.session_binder is not None:
+                        try:
+                            await request.session_binder(session_id)
+                        except Exception:
+                            _LOGGER.exception(
+                                "heartbeat session binding failed (task=%s session=%s)",
+                                request.task_id,
+                                session_id,
+                            )
+                lock = app_state.lock(session_id)
+                if lock.locked():
+                    return HeartbeatRunResult(
+                        status="busy",
+                        session_id=session_id,
+                        session_created=created,
+                        detail="session_busy",
+                    )
+                async with lock:
+                    result = await self._deliver(session_id, request)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return HeartbeatRunResult(
+                    status="failed",
+                    session_id=session_id,
+                    session_created=created,
+                    detail=f"{type(exc).__name__}: {exc}"[:500],
+                )
+            if created and result.status == "completed":
+                result = result.model_copy(update={"session_created": True})
+            if result.session_id is None:
+                result = result.model_copy(update={"session_id": session_id})
+            return result
+
+        async def aclose(self) -> None:
+            return None
+
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, payload: SendMessage) -> dict[str, Any]:
         rt = get_runtime()
@@ -951,19 +1221,24 @@ def create_app(
         if lock.locked():
             raise HTTPException(status_code=409, detail="session is already running a turn")
         async with lock:
-            log, agent = await _resident(
-                rt, session_id, permission=payload.permission, max_steps=payload.max_steps
-            )
-            command = commands.parse(payload.text)
-            if command is not None:
-                # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
-                return await _run_command(log, command)
-            state.runners[session_id] = agent
+            # 用户实时请求在场：心跳交互探针据此让位（结束即移除，不把后台自己算进来）。
+            state.interactive_sessions.add(session_id)
             try:
-                agent.send(payload.text)
-                result = await agent.run_turn()
+                log, agent = await _resident(
+                    rt, session_id, permission=payload.permission, max_steps=payload.max_steps
+                )
+                command = commands.parse(payload.text)
+                if command is not None:
+                    # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
+                    return await _run_command(log, command)
+                state.runners[session_id] = agent
+                try:
+                    agent.send(payload.text)
+                    result = await agent.run_turn()
+                finally:
+                    state.runners.pop(session_id, None)
             finally:
-                state.runners.pop(session_id, None)
+                state.interactive_sessions.discard(session_id)
         if result is None:  # pragma: no cover - 输入非空必然有 turn
             raise HTTPException(status_code=500, detail="turn did not run")
         return result.model_dump(mode="json")
@@ -979,28 +1254,32 @@ def create_app(
 
         async def run_turn() -> Any:
             async with lock:
-                # 必须在锁内取常驻 Agent。若在锁外取，两个并发请求会各自拿到同一份旧快照；
-                # 前一个 turn 写完后，后一个仍从旧 seq 继续追加，事件流出现重复 seq，
-                # 整个会话再也无法读取。
-                log, agent = await _resident(
-                    rt,
-                    session_id,
-                    permission=payload.permission,
-                    max_steps=payload.max_steps,
-                    bus=bus,
-                )
-                command = commands.parse(payload.text)
-                if command is not None:
-                    # 命令不经过模型：省一次调用，而且结果可预测——`/goal clear`
-                    # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
-                    await _run_command(log, command, bus=bus)
-                    return "command"
-                state.runners[session_id] = agent
+                state.interactive_sessions.add(session_id)
                 try:
-                    agent.send(payload.text)
-                    return await agent.run_turn()
+                    # 必须在锁内取常驻 Agent。若在锁外取，两个并发请求会各自拿到同一份旧快照；
+                    # 前一个 turn 写完后，后一个仍从旧 seq 继续追加，事件流出现重复 seq，
+                    # 整个会话再也无法读取。
+                    log, agent = await _resident(
+                        rt,
+                        session_id,
+                        permission=payload.permission,
+                        max_steps=payload.max_steps,
+                        bus=bus,
+                    )
+                    command = commands.parse(payload.text)
+                    if command is not None:
+                        # 命令不经过模型：省一次调用，而且结果可预测——`/goal clear`
+                        # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
+                        await _run_command(log, command, bus=bus)
+                        return "command"
+                    state.runners[session_id] = agent
+                    try:
+                        agent.send(payload.text)
+                        return await agent.run_turn()
+                    finally:
+                        state.runners.pop(session_id, None)
                 finally:
-                    state.runners.pop(session_id, None)
+                    state.interactive_sessions.discard(session_id)
 
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
@@ -1177,6 +1456,211 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
         return {"deleted": True}
+
+    # —— 心跳长期关注任务管理（TASK-06）：稳定后端 API，前后端解耦，本期不做管理前端 ——
+    # 与既有敏感控制面一致：管理接口只接受本机回环请求（本部署无身份鉴权；回环限制不等于鉴权）。
+    _HEARTBEAT_LOOPBACK = [Depends(_require_loopback_client)]
+
+    @api.get("/heartbeat/status", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_status() -> dict[str, Any]:
+        """心跳运行状态：开关、配置、任务计数、在途检查数。"""
+        return cast(dict[str, Any], get_heartbeat().status())
+
+    @api.get("/heartbeat/tasks", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_list_tasks(status: str | None = None) -> list[dict[str, Any]]:
+        """任务列表（含调度、授权范围、预算消耗、最近历史与修改记录）。"""
+        hb = get_heartbeat()
+        items: list[dict[str, Any]] = []
+        for task in hb.list_tasks():
+            if status is not None and task.status.value != status:
+                continue
+            detail = hb.describe_task(task.task_id)
+            if detail is not None:
+                items.append(cast(dict[str, Any], detail))
+        return items
+
+    @api.post("/heartbeat/tasks", status_code=201, dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_create_task(payload: HeartbeatTaskCreate) -> dict[str, Any]:
+        """用户创建长期关注任务：目标/授权方向/调度模式/预算/通知偏好。"""
+        hb = get_heartbeat()
+        try:
+            mode = (
+                _heartbeat_enum(HeartbeatScheduleMode, payload.schedule_mode, field="schedule_mode")
+                if payload.schedule_mode is not None
+                else HeartbeatScheduleMode.AGENT
+            )
+            policy = (
+                _heartbeat_enum(ResourcePolicy, payload.resource_policy, field="resource_policy")
+                if payload.resource_policy is not None
+                else None
+            )
+            budget = _parse_heartbeat_budget(payload.budget) if payload.budget is not None else None
+            notification = (
+                _parse_heartbeat_notification(payload.notification)
+                if payload.notification is not None
+                else None
+            )
+            next_at = _parse_api_time(payload.next_check_at) if payload.next_check_at else None
+            task = await hb.create_task(
+                title=payload.title,
+                objective=payload.objective,
+                exploration_directions=payload.exploration_directions,
+                authorization_ref=payload.authorization_ref,
+                scope=payload.scope,
+                schedule_mode=mode,
+                interval_seconds=payload.interval_seconds,
+                next_check_at=next_at,
+                resource_policy=policy,
+                priority=payload.priority,
+                budget=budget,
+                notification=notification,
+                actor="user",
+            )
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_request", "message": str(exc)}
+            ) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.get("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_get_task(task_id: str) -> dict[str, Any]:
+        """任务详情：授权范围、调度与归属、上次/下次执行、预算消耗、历史、修改记录。"""
+        detail = get_heartbeat().describe_task(task_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "task_not_found", "message": f"unknown heartbeat task {task_id!r}"},
+            )
+        return cast(dict[str, Any], detail)
+
+    @api.patch("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_patch_task(task_id: str, payload: HeartbeatTaskPatch) -> dict[str, Any]:
+        """用户修改任务配置或调度时间：用户手动设置优先，Agent 不得覆盖。"""
+        hb = get_heartbeat()
+        kwargs: dict[str, Any] = {
+            "actor": "user",
+            "reason": (payload.reason or "user_update")[:200],
+        }
+        try:
+            fields = payload.model_fields_set - {"reason"}
+            for name in sorted(fields):
+                value = getattr(payload, name)
+                if name == "budget":
+                    kwargs["budget"] = _parse_heartbeat_budget(value)
+                elif name == "notification":
+                    kwargs["notification"] = _parse_heartbeat_notification(value)
+                elif name == "next_check_at":
+                    kwargs["next_check_at"] = (
+                        _parse_api_time(value) if isinstance(value, str) else None
+                    )
+                elif name == "schedule_mode":
+                    if value is None:
+                        raise HeartbeatError(
+                            "invalid_schedule_mode", "schedule_mode cannot be null"
+                        )
+                    kwargs[name] = _heartbeat_enum(HeartbeatScheduleMode, value, field=name)
+                elif name == "resource_policy":
+                    kwargs[name] = (
+                        None
+                        if value is None
+                        else _heartbeat_enum(ResourcePolicy, value, field=name)
+                    )
+                elif name == "schedule_owner":
+                    if value is None:
+                        raise HeartbeatError(
+                            "invalid_schedule_owner", "schedule_owner cannot be null"
+                        )
+                    kwargs[name] = _heartbeat_enum(ScheduleOwner, value, field=name)
+                elif name in ("title", "objective", "priority", "exploration_directions"):
+                    if value is None:
+                        raise HeartbeatError(f"invalid_{name}", f"{name} cannot be null")
+                    kwargs[name] = value
+                elif name == "agent_schedule_allowed":
+                    if not isinstance(value, bool):
+                        raise HeartbeatError(
+                            "invalid_agent_schedule_allowed", "agent_schedule_allowed must be bool"
+                        )
+                    kwargs[name] = value
+                elif name in ("interval_seconds", "authorization_ref"):
+                    kwargs[name] = value
+            task = await hb.update_task(task_id, **kwargs)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_request", "message": str(exc)}
+            ) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/pause", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_pause_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_paused")[:200]
+        try:
+            task = await hb.pause_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/resume", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_resume_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_resumed")[:200]
+        try:
+            task = await hb.resume_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/cancel", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_cancel_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_cancelled")[:200]
+        try:
+            task = await hb.cancel_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_run_now(task_id: str) -> dict[str, Any]:
+        """立即执行一次检查（仍受预算/并发/授权门禁，不改变既定下一次调度）。"""
+        hb = get_heartbeat()
+        try:
+            record = await hb.run_now(task_id, actor="user")
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return {
+            "check": record.model_dump(mode="json"),
+            "task": hb.describe_task(task_id),
+        }
+
+    @api.post("/heartbeat/tasks/{task_id}/autonomy", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_set_autonomy(task_id: str, payload: HeartbeatAutonomy) -> dict[str, Any]:
+        """开关该任务的 Agent 自主调度（关闭后 Agent 不能自主预约下一次检查）。"""
+        hb = get_heartbeat()
+        reason = (
+            payload.reason
+            or ("user_enable_autonomy" if payload.enabled else "user_disable_autonomy")
+        )[:200]
+        try:
+            task = await hb.update_task(
+                task_id,
+                agent_schedule_allowed=payload.enabled,
+                actor="user",
+                reason=reason,
+            )
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.get("/skills")
     async def skills() -> list[dict[str, Any]]:

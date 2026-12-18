@@ -17,6 +17,8 @@
      或通过 `confirm/skip/cancel/fail_trigger` 显式处理。
    - 消费者返回 `None`/`PROCESSED` → 确认；`SKIPPED` → 跳过；`CANCELLED` → 取消；
      `FAILED` → 异常；抛异常 → 记录 `FAILED` 并把错误写入 `last_error`（不自动重试）。
+   - 事件触发（`origin=EVENT`）：交给 `register_event_consumer` 注册的消费者；未注册、
+     或未通过其 `accepts` 认领过滤的触发记录保持 `PENDING`，不会被越权消费或吞掉。
 
 调度器本身**不知道模型、工具、Goal 或外部世界**：它只回答"何时触发"。触发之后
 TASK/HEARTBEAT 是否调模型、建目标、执行外部操作由未来授权消费者决定，本期不存在
@@ -116,6 +118,9 @@ class UnifiedScheduler:
         # 供未来 Proactive / Task 模块在重新核实授权后消费；与时间触发共用同一派发
         # 契约（TriggerConsumer / TriggerOutcome 归一化 / 失败隔离 / 终态迁移）。
         self._event_consumer: TriggerConsumer | None = None
+        # 可选的认领过滤：返回 False 的事件触发不交给该消费者，保持 PENDING（例如
+        # Heartbeat 只认领载荷里绑定了心跳任务的事件，无关事件继续等待合法消费者）。
+        self._event_consumer_accepts: Callable[[TriggerRecord], bool] | None = None
 
     @property
     def scheduler_store(self) -> SchedulerStore:
@@ -128,9 +133,19 @@ class UnifiedScheduler:
     def register_consumer(self, kind: ScheduleKind, consumer: TriggerConsumer) -> None:
         self._consumers[kind] = consumer
 
-    def register_event_consumer(self, consumer: TriggerConsumer) -> None:
-        """注册外部事件触发的下游消费者（与时间触发同一 `TriggerConsumer` 契约）。"""
+    def register_event_consumer(
+        self,
+        consumer: TriggerConsumer,
+        *,
+        accepts: Callable[[TriggerRecord], bool] | None = None,
+    ) -> None:
+        """注册外部事件触发的下游消费者（与时间触发同一 `TriggerConsumer` 契约）。
+
+        `accepts` 为可选的认领过滤：只对返回 True 的事件触发调用消费者；被拒绝认领的
+        触发记录保持 `PENDING`（等同于没有消费者），不会被错误吞掉或标记终态。
+        """
         self._event_consumer = consumer
+        self._event_consumer_accepts = accepts
 
     # ------------------------------------------------------------ 生命周期
 
@@ -422,6 +437,15 @@ class UnifiedScheduler:
                 consumer = self._event_consumer
                 if consumer is None:
                     continue
+                accepts = self._event_consumer_accepts
+                if accepts is not None:
+                    try:
+                        claimed = bool(accepts(fresh_trigger))
+                    except Exception:
+                        _LOGGER.exception("event consumer filter failed: %s", fresh_trigger.id)
+                        claimed = False
+                    if not claimed:
+                        continue
                 await self._run_consumer(consumer, fresh_trigger, now)
                 continue
             schedule_id = fresh_trigger.schedule_id

@@ -15,10 +15,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -743,8 +745,11 @@ class _DeterministicOpenAiServer:
     适配器发请求、解析 SSE。脚本只控制模型输出（确定性），不 mock 任何恢复/执行环节。
     """
 
-    def __init__(self, responses: list[str]) -> None:
-        self._responses = list(responses)
+    def __init__(
+        self,
+        responses: list[str] | Callable[[dict[str, Any], int], str],
+    ) -> None:
+        self._responses = responses if callable(responses) else list(responses)
         self._lock = threading.Lock()
         self.requests: list[dict[str, Any]] = []
         owner = self
@@ -761,7 +766,10 @@ class _DeterministicOpenAiServer:
                 with owner._lock:
                     owner.requests.append(payload)
                     index = len(owner.requests) - 1
-                    if index < len(owner._responses):
+                    if callable(owner._responses):
+                        # 响应工厂：按请求内容（消息历史）决定确定性输出。
+                        body = owner._responses(payload, index)
+                    elif index < len(owner._responses):
                         body = owner._responses[index]
                     else:
                         # 脚本外的额外调用：返回普通文本，让断言能从请求计数发现问题，
@@ -1959,3 +1967,823 @@ def test_t05_17_18_real_backend_restart_recovers_decisions_cooldown_and_crash_bo
         _stop_backend(backend2)
     finally:
         _kill(backend2.proc)
+
+
+def test_t06_17_real_backend_restart_recovers_heartbeat_task_and_session(
+    tmp_path: Path,
+) -> None:
+    """T06-17/T06-08：真实独立后端进程停止/重启后心跳任务、调度、历史与主会话恢复。
+
+    **真实边界**：真实 uvicorn 独立后端进程、真实 HTTP API、真实统一调度后台循环
+    （`UA_SCHEDULER_POLL_S` 轮询）与真实磁盘持久化（`data/heartbeat/*.json`、调度状态）。
+    **模拟边界**：模型侧使用本地回环的确定性 OpenAI 兼容 SSE 服务（`_DeterministicOpenAiServer`），
+    脚本化输出固定的 `heartbeat_report` 工具调用 + 收尾文本；这不是真实模型推理，只验证
+    后端进程/心跳服务的真实接线与跨进程恢复语义。
+    """
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    data_dir = home / "data"
+
+    check_script: list[str] = []
+    for _ in range(16):
+        check_script.append(
+            _sse_tool_call(
+                "call_report",
+                "heartbeat_report",
+                {"outcome": "suggest", "summary": "检查日志变化", "suggestion": "建议查看异常日志"},
+            )
+        )
+        check_script.append(_sse_text("本轮心跳检查结束"))
+    model = _DeterministicOpenAiServer(check_script)
+    try:
+        env = {
+            "UA_LLM_BASE_URL": model.base_url,
+            "UA_LLM_API_KEY": "test-key",
+            "UA_LLM_MODEL": "deterministic-model",
+            "UA_PERMISSION": "allow",
+            "UA_TASK_DRIVER": "0",
+            "UA_SCHEDULER_POLL_S": "0.1",
+            "UA_EVENT_POLL_S": "60",
+            "UA_HEARTBEAT_ENABLED": "1",
+            "UA_HEARTBEAT_MIN_INTERVAL_S": "0.25",
+            "UA_HEARTBEAT_MAX_INTERVAL_S": "3600",
+            "UA_HEARTBEAT_DEFAULT_INTERVAL_S": "0.5",
+            "UA_HEARTBEAT_MAX_CHECK_DURATION_S": "15",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_CHECK": "4000",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_DAY": "100000",
+            "UA_HEARTBEAT_MAX_CHECKS_PER_DAY": "100",
+            "UA_HEARTBEAT_MAX_CONCURRENT_CHECKS": "1",
+            "UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT": "10",
+            "UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S": "0",
+        }
+
+        # ---------- 后端 1：创建任务并按固定周期真实触发 ----------
+        backend1 = _start_backend(home, extra_env=env)
+        try:
+            created = httpx.post(
+                f"{backend1.url}/heartbeat/tasks",
+                json={
+                    "title": "真实进程长期关注",
+                    "objective": "持续关注错误日志变化",
+                    "exploration_directions": ["检查日志"],
+                    "schedule_mode": "fixed",
+                    "interval_seconds": 0.5,
+                },
+                timeout=5,
+            )
+            assert created.status_code == 201, created.text
+            task_id = created.json()["task"]["task_id"]
+
+            def _completed_checks(url: str) -> list[dict[str, Any]]:
+                detail = httpx.get(f"{url}/heartbeat/tasks/{task_id}", timeout=5)
+                if detail.status_code != 200:
+                    return []
+                history = detail.json().get("history", [])
+                return [row for row in history if row.get("status") == "completed"]
+
+            first_completed = _wait_until(
+                lambda: rows if len(rows := _completed_checks(backend1.url)) >= 2 else None,
+                what="heartbeat checks executed by real backend process",
+                timeout=30.0,
+            )
+            assert len(model.requests) >= 4, "每次检查应走过报告工具调用 + 收尾两轮模型请求"
+            detail1 = httpx.get(f"{backend1.url}/heartbeat/tasks/{task_id}", timeout=5).json()
+            session_id = detail1["task"]["session_id"]
+            assert session_id is not None
+            first_record = min(first_completed, key=lambda row: row["started_at"])
+            assert "session_created" in first_record["policy_notes"]
+            assert detail1["status"] == "active"
+            assert detail1["task"]["next_check_at"] is not None
+            assert detail1["schedule"]["schedule_status"] == "active"
+            sessions1 = httpx.get(f"{backend1.url}/sessions", timeout=5).json()
+            assert [meta["session_id"] for meta in sessions1] == [session_id]
+            checks_before_stop = len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+            requests_before_restart = len(model.requests)
+            _stop_backend(backend1)
+        finally:
+            _kill(backend1.proc)
+
+        assert server.running_instance(data_dir) is None
+
+        # ---------- 后端 2：重启后无需重新创建任务，按计划继续复用同一主会话 ----------
+        backend2 = _start_backend(home, extra_env=env)
+        try:
+
+            def _resumed_checks(url: str) -> list[dict[str, Any]] | None:
+                rows = _completed_checks(url)
+                if len(rows) <= len(first_completed):
+                    return None
+                return rows
+
+            resumed = _wait_until(
+                lambda: _resumed_checks(backend2.url),
+                what="heartbeat resumed after backend restart",
+                timeout=30.0,
+            )
+            assert len(model.requests) > requests_before_restart
+            detail2 = httpx.get(f"{backend2.url}/heartbeat/tasks/{task_id}", timeout=5).json()
+            assert detail2["status"] == "active"
+            assert detail2["task"]["session_id"] == session_id, "重启后必须继续复用同一主会话"
+            # 旧历史跨进程保留（不丢失已完成的检查记录）。
+            assert any(row["check_id"] == first_record["check_id"] for row in resumed)
+            new_records = [row for row in resumed if row["check_id"] != first_record["check_id"]]
+            assert new_records
+            for row in new_records:
+                if row["check_id"] not in {r["check_id"] for r in first_completed}:
+                    assert "session_created" not in row["policy_notes"]
+            sessions2 = httpx.get(f"{backend2.url}/sessions", timeout=5).json()
+            assert [meta["session_id"] for meta in sessions2] == [session_id]
+            assert len(_read_json_list(data_dir / "heartbeat" / "checks.json")) > checks_before_stop
+
+            # ---------- 用户取消：持久化取消状态 ----------
+            cancelled = httpx.post(
+                f"{backend2.url}/heartbeat/tasks/{task_id}/cancel",
+                json={"reason": "用户取消关注"},
+                timeout=5,
+            )
+            assert cancelled.status_code == 200, cancelled.text
+            assert cancelled.json()["status"] == "cancelled"
+            assert cancelled.json()["task"]["next_check_at"] is None
+            _stop_backend(backend2)
+        finally:
+            _kill(backend2.proc)
+
+        checks_after_cancel = len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+        requests_after_cancel = len(model.requests)
+
+        # ---------- 后端 3：重启后已取消任务不复活、不再触发模型 ----------
+        backend3 = _start_backend(home, extra_env=env)
+        try:
+            detail3 = _wait_until(
+                lambda: (
+                    body
+                    if (
+                        resp := httpx.get(f"{backend3.url}/heartbeat/tasks/{task_id}", timeout=5)
+                    ).status_code
+                    == 200
+                    and (body := resp.json())
+                    else None
+                ),
+                what="cancelled heartbeat task persisted across restart",
+                timeout=20.0,
+            )
+            assert detail3["status"] == "cancelled"
+            assert detail3["task"]["next_check_at"] is None
+            # 超过一个固定周期，确认不再有新的检查/模型调用。
+            time.sleep(1.2)
+            assert len(model.requests) == requests_after_cancel, "取消后重启不得再调用模型"
+            assert (
+                len(_read_json_list(data_dir / "heartbeat" / "checks.json")) == checks_after_cancel
+            )
+            status3 = httpx.get(f"{backend3.url}/heartbeat/status", timeout=5).json()
+            assert status3["tasks"] == {"active": 0, "paused": 0, "cancelled": 1}
+            _stop_backend(backend3)
+        finally:
+            _kill(backend3.proc)
+    finally:
+        model.close()
+
+
+def test_t06_17_real_backend_full_heartbeat_lifecycle(tmp_path: Path) -> None:
+    """CHECK-01/T06-17：真实独立后端 15 步完整生命周期验证。
+
+    **真实边界**：真实 uvicorn 独立后端进程（3 次真实启动/停止）、真实 HTTP API、
+    真实统一调度轮询循环（`UA_SCHEDULER_POLL_S`）、真实磁盘持久化与重启恢复链路。
+    **确定性边界**：模型侧使用本地回环 OpenAI 兼容 SSE 服务（`_DeterministicOpenAiServer`
+    的响应工厂），按请求消息历史脚本化输出 `heartbeat_schedule` / `heartbeat_report` /
+    收尾文本；不 mock 后端进程、调度器、持久化与恢复。
+
+    覆盖步骤：①创建任务 ②首次检查 ③Agent 自主预约并给出理由 ④用户 API 查看预约/理由/
+    来源/历史 ⑤用户改期 ⑥旧预约失效 ⑦停止真实后端 ⑧重启后按用户时间继续执行 ⑨旧预约
+    不重复触发 ⑩复用同一任务与主会话 ⑪暂停 ⑫等待原定触发时间不再唤醒模型 ⑬恢复并继续
+    检查 ⑭取消 ⑮再次重启不复活。
+    """
+    home = tmp_path / "home"
+    (home / "workspace").mkdir(parents=True)
+    data_dir = home / "data"
+
+    lifecycle: dict[str, Any] = {
+        "checks": 0,
+        "scheduled": [],
+        "schedule_rejections": [],
+        "heartbeat_requests": 0,
+        "compaction_requests": 0,
+    }
+    lifecycle_lock = threading.Lock()
+    # 每次检查开头模型尝试自主预约的偏移（秒）。第 1 次给出旧预约（随后被用户改期作废）；
+    # 第 2 次（重启后按用户时间执行）因用户时间优先会被服务层拒绝；第 3 次（随后由系统
+    # 兜底间隔触发）给出暂停后要跨过的原定时间；第 4 次（恢复后）给出取消后要跨过的
+    # 原定时间；之后的检查用长间隔避免额外扰动。
+    schedule_offsets = (11.0, 11.0, 10.0, 5.0)
+
+    def responder(payload: dict[str, Any], index: int) -> str:
+        messages = payload.get("messages") or []
+        last = messages[-1] if messages else {}
+        content = str(last.get("content") or "")
+        if last.get("role") == "user" and "即将被压缩成摘要" in content:
+            # 会话历史增长后，既有的上下文压缩（Context/Compaction）会借用同一模型做摘要：
+            # 这是确定性系统调用，单独计数，不混入心跳检查的模型请求数（也不改其实现）。
+            with lifecycle_lock:
+                lifecycle["compaction_requests"] += 1
+            return _sse_text(
+                "【进展】\n- 心跳任务已连续完成多轮检查，未发现新异常。\n"
+                "【未完成】\n- 继续按计划关注日志变化。\n"
+                "【关键上下文】\n- 长期关注任务与会话保持不变。"
+            )
+        with lifecycle_lock:
+            lifecycle["heartbeat_requests"] += 1
+        if last.get("role") == "tool":
+            tool_call_id = str(last.get("tool_call_id") or "")
+            with lifecycle_lock:
+                check_index = lifecycle.get("active_check_index")
+                if tool_call_id == "call_schedule" and "被拒绝" in content:
+                    lifecycle["schedule_rejections"].append(
+                        {"check_index": check_index, "content": content}
+                    )
+            if tool_call_id == "call_schedule":
+                # 预约成功或按用户时间优先被拒绝后，都继续提交本轮报告。
+                return _sse_tool_call(
+                    "call_report",
+                    "heartbeat_report",
+                    {
+                        "outcome": "continue",
+                        "summary": "检查了日志，未发现新异常",
+                        "suggestion": "继续按计划关注日志变化",
+                        "direction": "检查日志",
+                    },
+                )
+            return _sse_text("本轮心跳检查结束")
+        match = re.search(r"task_id=(hb_[0-9a-f]+)", content)
+        if match is None:
+            return _sse_text("未找到 task_id，本轮不预约")
+        with lifecycle_lock:
+            check_index = int(lifecycle["checks"])
+            lifecycle["checks"] = check_index + 1
+            lifecycle["active_check_index"] = check_index
+            offset_s = (
+                schedule_offsets[check_index] if check_index < len(schedule_offsets) else 600.0
+            )
+            reason = (
+                "首次检查后计划复查" if check_index == 0 else f"第{check_index + 1}次检查后计划复查"
+            )
+            next_at = datetime.now(UTC) + timedelta(seconds=offset_s)
+            lifecycle["scheduled"].append(
+                {
+                    "check_index": check_index,
+                    "next_at": next_at.isoformat(),
+                    "offset_s": offset_s,
+                    "reason": reason,
+                }
+            )
+        return _sse_tool_call(
+            "call_schedule",
+            "heartbeat_schedule",
+            {"task_id": match.group(1), "next_at": next_at.isoformat(), "reason": reason},
+        )
+
+    model = _DeterministicOpenAiServer(responder)
+    backend1: Backend | None = None
+    backend2: Backend | None = None
+    backend3: Backend | None = None
+
+    def _detail(url: str, task_id: str) -> dict[str, Any]:
+        resp = httpx.get(f"{url}/heartbeat/tasks/{task_id}", timeout=5)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def _completed(detail: dict[str, Any]) -> list[dict[str, Any]]:
+        return [row for row in detail.get("history", []) if row.get("status") == "completed"]
+
+    def _trigger_rows() -> list[dict[str, Any]]:
+        return _read_json_list(data_dir / "scheduler" / "triggers.json")
+
+    def _schedule_map() -> dict[str, dict[str, Any]]:
+        rows = _read_json_list(data_dir / "scheduler" / "schedules.json")
+        return {row["id"]: row for row in rows}
+
+    def _sleep_until(moment: datetime, *, margin_s: float = 1.5) -> None:
+        remaining = (moment - datetime.now(UTC)).total_seconds() + margin_s
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def _scheduled_at(check_index: int) -> datetime:
+        return _dt(
+            next(
+                item["next_at"]
+                for item in lifecycle["scheduled"]
+                if item["check_index"] == check_index
+            )
+        )
+
+    try:
+        env = {
+            "UA_LLM_BASE_URL": model.base_url,
+            "UA_LLM_API_KEY": "test-key",
+            "UA_LLM_MODEL": "deterministic-model",
+            "UA_PERMISSION": "allow",
+            "UA_TASK_DRIVER": "0",
+            "UA_SCHEDULER_POLL_S": "0.1",
+            "UA_EVENT_POLL_S": "60",
+            "UA_HEARTBEAT_ENABLED": "1",
+            "UA_HEARTBEAT_MIN_INTERVAL_S": "0.5",
+            "UA_HEARTBEAT_MAX_INTERVAL_S": "3600",
+            "UA_HEARTBEAT_DEFAULT_INTERVAL_S": "1.0",
+            "UA_HEARTBEAT_MAX_CHECK_DURATION_S": "15",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_CHECK": "4000",
+            "UA_HEARTBEAT_MAX_TOKENS_PER_DAY": "100000",
+            "UA_HEARTBEAT_MAX_CHECKS_PER_DAY": "100",
+            "UA_HEARTBEAT_MAX_CONCURRENT_CHECKS": "1",
+            "UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT": "10",
+            "UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S": "0",
+        }
+
+        # ---------- 后端 1：①用户创建 ②首次检查 ③Agent 自主预约 ④查看 ⑤用户改期 ----------
+        backend1 = _start_backend(home, extra_env=env)
+        created = httpx.post(
+            f"{backend1.url}/heartbeat/tasks",
+            json={
+                "title": "真实后端完整生命周期",
+                "objective": "持续关注错误日志变化并在异常时提醒",
+                "exploration_directions": ["检查日志"],
+                "schedule_mode": "agent",
+                "interval_seconds": 1.0,
+            },
+            timeout=5,
+        )
+        assert created.status_code == 201, created.text
+        created_detail = created.json()
+        task_id = created_detail["task"]["task_id"]
+        assert created_detail["status"] == "active"
+        assert created_detail["schedule"]["mode"] == "agent"
+        assert created_detail["schedule"]["owner"] == "system"
+
+        first_detail = _wait_until(
+            lambda: (
+                detail
+                if (detail := _detail(backend1.url, task_id))["schedule"]["owner"] == "agent"
+                and detail["schedule"]["last_schedule_reason"] == "首次检查后计划复查"
+                and len(_completed(detail)) >= 1
+                else None
+            ),
+            what="first check completed with agent reservation",
+            timeout=30.0,
+        )
+        session_id = first_detail["task"]["session_id"]
+        assert session_id
+        first_record = sorted(_completed(first_detail), key=lambda row: row["started_at"])[0]
+        assert first_record["trigger_origin"] == "schedule"
+        assert first_record["trigger_id"] is not None
+        assert first_record["outcome"] == "continue"
+        assert first_record["direction"] == "检查日志"
+        assert "session_created" in first_record["policy_notes"]
+        assert "default_outcome_continue" not in first_record["policy_notes"]
+        assert "stale_result_ignored" not in first_record["policy_notes"]
+        requests_after_first = lifecycle["heartbeat_requests"]
+        assert requests_after_first == 3, "首次检查应经历 schedule + report + 收尾三次模型请求"
+        assert len(model.requests) == 3, "首次检查期间不应有其他模型请求"
+
+        # ④用户视角：预约时间、理由、来源（agent）与历史都能通过 API 看到。
+        old_schedule = first_detail["schedule"]
+        old_reserve_at = _dt(old_schedule["next_check_at"])
+        old_schedule_id = old_schedule["schedule_id"]
+        old_schedule_version = old_schedule["schedule_version"]
+        agent_change = next(
+            (
+                change
+                for change in first_detail["changes"]
+                if change["field"] == "next_check_at" and change["source"] == "agent"
+            ),
+            None,
+        )
+        assert agent_change is not None, "预约来源应可在修改记录中追溯为 agent"
+        assert agent_change["reason"] == "首次检查后计划复查"
+        assert _dt(agent_change["new_value"]) == old_reserve_at
+        config_version_after_first = first_detail["config_version"]
+        schedule_after_first = _schedule_map()[old_schedule_id]
+        assert schedule_after_first["status"] == "active"
+        assert _dt(schedule_after_first["next_fire_at"]) == old_reserve_at
+        assert schedule_after_first["version"] == old_schedule_version
+        assert schedule_after_first["payload"]["config_version"] == config_version_after_first
+
+        # ⑤用户在首次检查后改期：用户时间优先，且必须早于旧 Agent 预约。
+        user_time = datetime.now(UTC) + timedelta(seconds=5)
+        assert user_time < old_reserve_at
+        patched = httpx.patch(
+            f"{backend1.url}/heartbeat/tasks/{task_id}",
+            json={"next_check_at": user_time.isoformat(), "reason": "用户改到 5 秒后检查"},
+            timeout=5,
+        )
+        assert patched.status_code == 200, patched.text
+        patch_detail = patched.json()
+        config_version_after_patch = patch_detail["config_version"]
+        assert config_version_after_patch == config_version_after_first + 1
+        assert patch_detail["schedule"]["owner"] == "user"
+        assert patch_detail["schedule"]["last_schedule_reason"] == "用户改到 5 秒后检查"
+        assert (
+            abs((_dt(patch_detail["schedule"]["next_check_at"]) - user_time).total_seconds()) < 0.01
+        )
+        assert abs((_dt(patch_detail["task"]["next_check_at"]) - user_time).total_seconds()) < 0.01
+        new_schedule_id = patch_detail["schedule"]["schedule_id"]
+        new_schedule_version = patch_detail["schedule"]["schedule_version"]
+        assert new_schedule_id == old_schedule_id
+        assert new_schedule_version == old_schedule_version + 1
+        assert (
+            abs(
+                (_dt(patch_detail["schedule"]["schedule_next_fire_at"]) - user_time).total_seconds()
+            )
+            < 0.01
+        )
+        first_trigger_id = first_record["trigger_id"]
+        first_trigger_row = next(row for row in _trigger_rows() if row["id"] == first_trigger_id)
+        assert first_trigger_row["status"] == "processed"
+        assert first_trigger_row["origin"] == "schedule"
+        assert first_trigger_row["payload"]["config_version"] == config_version_after_first
+
+        # ⑥旧预约失效：调度定义版本已递增，下一次触发时间已被用户时间替换。
+        schedule_after_patch = _schedule_map()[new_schedule_id]
+        assert schedule_after_patch["version"] == new_schedule_version
+        assert _dt(schedule_after_patch["next_fire_at"]) == user_time
+        assert schedule_after_patch["payload"]["config_version"] == config_version_after_patch
+        assert old_schedule_version != new_schedule_version
+        assert old_reserve_at != _dt(schedule_after_patch["next_fire_at"])
+
+        # ⑦停止真实后端（在用户改期之后、用户时间到达之前）。
+        _stop_backend(backend1)
+        backend1 = None
+        assert server.running_instance(data_dir) is None
+
+        # ---------- 后端 2：⑧按用户时间继续 ⑨旧预约不重复触发 ⑩复用同一会话 ----------
+        backend2 = _start_backend(home, extra_env=env)
+
+        # 用户时间触发的检查（第 2 次）：期间 Agent 预约因用户时间优先被拒绝，
+        # 随后由系统兜底间隔（interval_seconds=1.0）触发第 3 次检查并成功自主预约。
+        third_detail = _wait_until(
+            lambda: (
+                detail
+                if (detail := _detail(backend2.url, task_id))["schedule"]["owner"] == "agent"
+                and (detail["schedule"]["last_schedule_reason"] or "").startswith("第3次")
+                and len(_completed(detail)) >= 3
+                else None
+            ),
+            what="user-time check and follow-up fallback check completed after restart",
+            timeout=30.0,
+        )
+        ordered = sorted(_completed(third_detail), key=lambda row: row["started_at"])
+        second_record, third_record = ordered[1], ordered[2]
+        assert second_record["trigger_origin"] == "schedule"
+        assert second_record["config_version"] == config_version_after_patch
+        assert second_record["outcome"] == "continue"
+        assert "session_created" not in second_record["policy_notes"]
+        assert _dt(second_record["started_at"]) >= user_time - timedelta(seconds=0.05)
+        assert third_detail["task"]["session_id"] == session_id
+        assert len(lifecycle["schedule_rejections"]) == 1
+        rejection = lifecycle["schedule_rejections"][0]
+        assert rejection["check_index"] == 1
+        assert "user_schedule_priority" in rejection["content"], (
+            "用户手动改期后，Agent 在本次检查中不得覆盖用户预约"
+        )
+        requests_after_restart_checks = lifecycle["heartbeat_requests"]
+        assert requests_after_restart_checks == 9, "3 次检查 × 3 次心跳模型请求"
+        assert (
+            len(model.requests) == requests_after_restart_checks + lifecycle["compaction_requests"]
+        )
+        second_trigger_row = next(
+            row for row in _trigger_rows() if row["id"] == second_record["trigger_id"]
+        )
+        assert second_trigger_row["status"] == "processed"
+        assert second_trigger_row["schedule_id"] == new_schedule_id
+        assert second_trigger_row["schedule_version"] == new_schedule_version
+        assert second_trigger_row["payload"]["config_version"] == config_version_after_patch
+        assert abs((_dt(second_trigger_row["scheduled_for"]) - user_time).total_seconds()) < 0.5
+        third_trigger_row = next(
+            row for row in _trigger_rows() if row["id"] == third_record["trigger_id"]
+        )
+        assert third_trigger_row["status"] == "processed"
+        assert third_trigger_row["schedule_id"] != new_schedule_id
+        assert third_record["config_version"] == config_version_after_patch
+        assert third_detail["schedule"]["owner"] == "agent"
+
+        # ⑨等待越过旧 Agent 预约时间：不得出现旧预约定时触发，也不得新增检查/模型调用。
+        paused_crossing_time = _scheduled_at(2)
+        assert paused_crossing_time > old_reserve_at
+        triggers_before_old_reserve_wait = {row["id"] for row in _trigger_rows()}
+        _sleep_until(old_reserve_at, margin_s=1.2)
+        detail_at_old_reserve = _detail(backend2.url, task_id)
+        assert len(_completed(detail_at_old_reserve)) == 3
+        assert lifecycle["heartbeat_requests"] == requests_after_restart_checks
+        assert len(model.requests) == requests_after_restart_checks
+        assert {row["id"] for row in _trigger_rows()} == triggers_before_old_reserve_wait
+        assert not any(
+            row["schedule_id"] == old_schedule_id
+            and row["schedule_version"] == old_schedule_version
+            for row in _trigger_rows()
+        ), "旧版本预约不得产生触发记录"
+
+        # ⑪用户暂停。
+        paused = httpx.post(
+            f"{backend2.url}/heartbeat/tasks/{task_id}/pause",
+            json={"reason": "用户暂停"},
+            timeout=5,
+        )
+        assert paused.status_code == 200, paused.text
+        pause_detail = paused.json()
+        assert pause_detail["status"] == "paused"
+        assert pause_detail["task"]["next_check_at"] is None
+        assert pause_detail["schedule"]["next_check_at"] is None
+        assert pause_detail["schedule"]["schedule_status"] == "paused"
+        config_version_paused = pause_detail["config_version"]
+        assert config_version_paused == config_version_after_patch + 1
+
+        # ⑫等待原定触发时间（第 3 次检查的 Agent 预约时间）并越过：暂停后不得唤醒模型。
+        triggers_before_pause_wait = {row["id"] for row in _trigger_rows()}
+        _sleep_until(paused_crossing_time, margin_s=1.5)
+        detail_after_pause_wait = _detail(backend2.url, task_id)
+        assert len(_completed(detail_after_pause_wait)) == 3
+        assert lifecycle["heartbeat_requests"] == requests_after_restart_checks
+        assert len(model.requests) == requests_after_restart_checks
+        assert {row["id"] for row in _trigger_rows()} == triggers_before_pause_wait
+        pause_status = httpx.get(f"{backend2.url}/heartbeat/status", timeout=5).json()
+        assert pause_status["inflight_checks"] == 0
+
+        # ⑬用户恢复：继续按恢复后的计划执行，复用同一会话。
+        resumed = httpx.post(
+            f"{backend2.url}/heartbeat/tasks/{task_id}/resume",
+            json={"reason": "用户恢复"},
+            timeout=5,
+        )
+        assert resumed.status_code == 200, resumed.text
+        resume_detail = resumed.json()
+        assert resume_detail["status"] == "active"
+        assert resume_detail["task"]["next_check_at"] is not None
+        config_version_resumed = resume_detail["config_version"]
+        assert config_version_resumed == config_version_paused + 1
+        fourth_detail = _wait_until(
+            lambda: (
+                detail
+                if (detail := _detail(backend2.url, task_id))["schedule"]["owner"] == "agent"
+                and (detail["schedule"]["last_schedule_reason"] or "").startswith("第4次")
+                and len(_completed(detail)) >= 4
+                else None
+            ),
+            what="fourth check executed after resume",
+            timeout=30.0,
+        )
+        fourth_record = sorted(_completed(fourth_detail), key=lambda row: row["started_at"])[3]
+        assert fourth_record["trigger_origin"] == "schedule"
+        assert fourth_record["config_version"] == config_version_resumed
+        assert fourth_record["outcome"] == "continue"
+        assert fourth_detail["task"]["session_id"] == session_id
+        requests_after_resume = lifecycle["heartbeat_requests"]
+        assert requests_after_resume == 12, "4 次检查 × 3 次心跳模型请求"
+        # 会话历史增长后既有的上下文压缩会追加确定性摘要请求（单独计数，并在证据中记录）。
+        assert len(model.requests) == requests_after_resume + lifecycle["compaction_requests"]
+
+        # ⑭用户取消：任务终态、定时定义取消。
+        schedule_id_before_cancel = fourth_detail["schedule"]["schedule_id"]
+        assert schedule_id_before_cancel
+        cancelled = httpx.post(
+            f"{backend2.url}/heartbeat/tasks/{task_id}/cancel",
+            json={"reason": "用户取消长期关注"},
+            timeout=5,
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        cancel_detail = cancelled.json()
+        assert cancel_detail["status"] == "cancelled"
+        assert cancel_detail["task"]["next_check_at"] is None
+        assert cancel_detail["schedule"]["schedule_id"] is None
+        assert cancel_detail["schedule"]["schedule_status"] is None
+        config_version_cancelled = cancel_detail["config_version"]
+        assert config_version_cancelled == config_version_resumed + 1
+        cancelled_schedule = _schedule_map()[schedule_id_before_cancel]
+        assert cancelled_schedule["status"] == "cancelled"
+        checks_before_final_restart = len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+        requests_before_final_restart = len(model.requests)
+        heartbeat_requests_before_final_restart = lifecycle["heartbeat_requests"]
+
+        _stop_backend(backend2)
+        backend2 = None
+
+        # ---------- 后端 3：⑮再次重启确认不复活 ----------
+        backend3 = _start_backend(home, extra_env=env)
+        detail3 = _wait_until(
+            lambda: (
+                detail
+                if (detail := _detail(backend3.url, task_id))["status"] == "cancelled"
+                else None
+            ),
+            what="cancelled task persisted across second restart",
+            timeout=20.0,
+        )
+        assert detail3["task"]["next_check_at"] is None
+        assert detail3["schedule"]["schedule_id"] is None
+        scheduled_before_cancel = _scheduled_at(3)
+        triggers_before_final_wait = {row["id"] for row in _trigger_rows()}
+        _sleep_until(scheduled_before_cancel, margin_s=1.5)
+        detail3_after_wait = _detail(backend3.url, task_id)
+        assert detail3_after_wait["status"] == "cancelled"
+        assert len(_completed(detail3_after_wait)) == 4
+        assert len(model.requests) == requests_before_final_restart
+        assert lifecycle["heartbeat_requests"] == heartbeat_requests_before_final_restart
+        assert (
+            len(_read_json_list(data_dir / "heartbeat" / "checks.json"))
+            == checks_before_final_restart
+        )
+        assert {row["id"] for row in _trigger_rows()} == triggers_before_final_wait
+        status3 = httpx.get(f"{backend3.url}/heartbeat/status", timeout=5).json()
+        assert status3["tasks"] == {"active": 0, "paused": 0, "cancelled": 1}
+        assert status3["inflight_checks"] == 0
+        sessions = httpx.get(f"{backend3.url}/sessions", timeout=5).json()
+        assert [meta["session_id"] for meta in sessions] == [session_id]
+
+        final_detail = _detail(backend3.url, task_id)
+        final_history = sorted(_completed(final_detail), key=lambda row: row["started_at"])
+        assert [row["task_id"] for row in final_history] == [task_id] * 4
+        assert [row["config_version"] for row in final_history] == [
+            config_version_after_first,
+            config_version_after_patch,
+            config_version_after_patch,
+            config_version_resumed,
+        ]
+        assert len(lifecycle["scheduled"]) == 4
+
+        evidence = {
+            "check": "CHECK-01",
+            "test": "test_t06_17_real_backend_full_heartbeat_lifecycle",
+            "task_id": task_id,
+            "session_id": session_id,
+            "model": {
+                "requests_total": len(model.requests),
+                "heartbeat_requests_total": lifecycle["heartbeat_requests"],
+                "compaction_summary_requests_total": lifecycle["compaction_requests"],
+                "requests_per_completed_check": 3,
+                "requests_after_first_check": requests_after_first,
+                "requests_after_restart_checks": requests_after_restart_checks,
+                "requests_after_resume_check": requests_after_resume,
+                "requests_before_final_restart": requests_before_final_restart,
+                "attempted_reservations": list(lifecycle["scheduled"]),
+                "schedule_rejections": list(lifecycle["schedule_rejections"]),
+            },
+            "steps": {
+                "01_create_task": {
+                    "status": created_detail["status"],
+                    "schedule_mode": created_detail["schedule"]["mode"],
+                    "config_version": created_detail["config_version"],
+                    "initial_next_check_at": created_detail["schedule"]["next_check_at"],
+                },
+                "02_first_check": {
+                    "check_id": first_record["check_id"],
+                    "trigger_id": first_record["trigger_id"],
+                    "trigger_origin": first_record["trigger_origin"],
+                    "schedule_id": first_record["schedule_id"],
+                    "config_version": first_record["config_version"],
+                    "outcome": first_record["outcome"],
+                    "policy_notes": first_record["policy_notes"],
+                },
+                "03_agent_reservation": {
+                    "owner": old_schedule["owner"],
+                    "next_check_at": old_schedule["next_check_at"],
+                    "reason": old_schedule["last_schedule_reason"],
+                    "source": agent_change["source"],
+                    "schedule_id": old_schedule_id,
+                    "schedule_version": old_schedule_version,
+                    "schedule_next_fire_at": old_schedule["schedule_next_fire_at"],
+                },
+                "04_user_view": {
+                    "schedule": old_schedule,
+                    "changes_count": len(first_detail["changes"]),
+                    "history_count": len(first_detail["history"]),
+                    "authorization": first_detail["authorization"],
+                },
+                "05_user_reschedule": {
+                    "user_time": user_time.isoformat(),
+                    "config_version": config_version_after_patch,
+                    "schedule_owner": patch_detail["schedule"]["owner"],
+                    "schedule_version": new_schedule_version,
+                    "schedule_next_fire_at": patch_detail["schedule"]["schedule_next_fire_at"],
+                },
+                "06_old_reservation_invalidated": {
+                    "old_schedule_version": old_schedule_version,
+                    "new_schedule_version": new_schedule_version,
+                    "old_next_fire_at": old_reserve_at.isoformat(),
+                    "new_next_fire_at": patch_detail["schedule"]["schedule_next_fire_at"],
+                    "stored_schedule_status": schedule_after_patch["status"],
+                    "stored_schedule_version": schedule_after_patch["version"],
+                },
+                "07_stop_backend1": {"stopped": True, "running_instance": None},
+                "08_restart_executes_user_time": {
+                    "check_id": second_record["check_id"],
+                    "trigger_id": second_record["trigger_id"],
+                    "trigger_origin": second_record["trigger_origin"],
+                    "schedule_id": second_record["schedule_id"],
+                    "config_version": second_record["config_version"],
+                    "started_at": second_record["started_at"],
+                    "requested_user_time": user_time.isoformat(),
+                    "trigger_scheduled_for": second_trigger_row["scheduled_for"],
+                    "trigger_schedule_version": second_trigger_row["schedule_version"],
+                    "trigger_payload_config_version": second_trigger_row["payload"][
+                        "config_version"
+                    ],
+                    "agent_schedule_rejected_during_user_schedule": rejection,
+                    "fallback_followup_check_id": third_record["check_id"],
+                    "fallback_followup_trigger_reason": third_trigger_row["payload"].get("reason"),
+                },
+                "09_old_reservation_no_duplicate": {
+                    "old_reserve_at": old_reserve_at.isoformat(),
+                    "waited_until": (old_reserve_at + timedelta(seconds=1.2)).isoformat(),
+                    "model_requests": len(model.requests),
+                    "completed_checks": 3,
+                    "new_triggers": 0,
+                },
+                "10_same_task_and_session": {
+                    "task_id_consistent": True,
+                    "session_id": session_id,
+                    "sessions": [session_id],
+                },
+                "11_pause": {
+                    "status": pause_detail["status"],
+                    "config_version": config_version_paused,
+                    "next_check_at": pause_detail["schedule"]["next_check_at"],
+                    "schedule_status": pause_detail["schedule"]["schedule_status"],
+                },
+                "12_pause_no_wake_past_scheduled_time": {
+                    "scheduled_time_crossed": paused_crossing_time.isoformat(),
+                    "model_requests": len(model.requests),
+                    "completed_checks": 3,
+                    "inflight_checks": pause_status["inflight_checks"],
+                },
+                "13_resume_and_check": {
+                    "status": resume_detail["status"],
+                    "config_version": config_version_resumed,
+                    "check_id": fourth_record["check_id"],
+                    "trigger_id": fourth_record["trigger_id"],
+                    "trigger_origin": fourth_record["trigger_origin"],
+                    "schedule_id": fourth_record["schedule_id"],
+                    "record_config_version": fourth_record["config_version"],
+                    "model_requests": requests_after_resume,
+                },
+                "14_cancel": {
+                    "status": cancel_detail["status"],
+                    "config_version": config_version_cancelled,
+                    "next_check_at": cancel_detail["task"]["next_check_at"],
+                    "schedule_id": cancel_detail["schedule"]["schedule_id"],
+                    "cancelled_schedule_status": cancelled_schedule["status"],
+                },
+                "15_second_restart_no_revive": {
+                    "status": detail3["status"],
+                    "next_check_at": detail3["task"]["next_check_at"],
+                    "completed_checks": 4,
+                    "model_requests": len(model.requests),
+                    "checks_file_count": len(
+                        _read_json_list(data_dir / "heartbeat" / "checks.json")
+                    ),
+                    "tasks": status3["tasks"],
+                    "inflight_checks": status3["inflight_checks"],
+                    "sessions": [session_id],
+                },
+            },
+            "history": final_history,
+            "scheduler": {
+                "schedules": [
+                    {
+                        "id": row["id"],
+                        "kind": row["kind"],
+                        "status": row["status"],
+                        "version": row["version"],
+                        "next_fire_at": row.get("next_fire_at"),
+                        "fire_count": row.get("fire_count"),
+                        "payload": row.get("payload"),
+                    }
+                    for row in _read_json_list(data_dir / "scheduler" / "schedules.json")
+                ],
+                "triggers": [
+                    {
+                        "id": row["id"],
+                        "origin": row["origin"],
+                        "schedule_id": row.get("schedule_id"),
+                        "schedule_version": row.get("schedule_version"),
+                        "scheduled_for": row["scheduled_for"],
+                        "status": row["status"],
+                        "payload": row.get("payload"),
+                    }
+                    for row in _trigger_rows()
+                    if row.get("payload", {}).get("heartbeat_task_id") == task_id
+                ],
+            },
+        }
+        evidence_path = tmp_path / "check01_evidence.json"
+        rendered = json.dumps(evidence, ensure_ascii=False, indent=2)
+        evidence_path.write_text(rendered, encoding="utf-8")
+        extra_evidence = os.environ.get("UA_CHECK01_EVIDENCE")
+        if extra_evidence:
+            target = Path(extra_evidence)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(rendered, encoding="utf-8")
+
+        _stop_backend(backend3)
+        backend3 = None
+    finally:
+        for backend in (backend1, backend2, backend3):
+            if backend is not None:
+                _kill(backend.proc)
+        model.close()
