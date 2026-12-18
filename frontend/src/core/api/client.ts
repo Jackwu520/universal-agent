@@ -284,7 +284,7 @@ export const api = {
   /** 跨会话任务聚合（后端有界扫描 + 偏移分页；旧后端 404 → 调用方回退）。 */
   tasks: (params: { status?: string; goalId?: string; limit?: number; cursor?: string } = {}) =>
     request<TasksPage>(
-      `/tasks${qs({
+      `/task-views${qs({
         status: params.status,
         goal_id: params.goalId,
         limit: params.limit,
@@ -294,7 +294,7 @@ export const api = {
 
   task: (sessionId: string) =>
     request<TaskAggregateItem & { recovery?: RecoveryView }>(
-      `/tasks/${encodeURIComponent(sessionId)}`,
+      `/task-views/${encodeURIComponent(sessionId)}`,
     ),
 
   subagents: (sessionId: string, signal?: AbortSignal) =>

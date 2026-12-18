@@ -368,7 +368,7 @@ def register_task_routes(
 
     # —— 任务聚合查询 ——
 
-    @router.get("/tasks")
+    @router.get("/task-views")
     async def list_tasks(
         status: str | None = Query(default=None),
         goal_id: str | None = Query(default=None),
@@ -428,7 +428,7 @@ def register_task_routes(
             "next_cursor": next_cursor,
         }
 
-    @router.get("/tasks/{session_id}")
+    @router.get("/task-views/{session_id}")
     async def get_task(session_id: str) -> dict[str, Any]:
         rt = deps.get_runtime()
         log = await deps.open_session(rt, session_id)

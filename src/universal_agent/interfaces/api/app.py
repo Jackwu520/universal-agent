@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -861,8 +862,47 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings)
         state.runtime = rt
+
+        # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
+        # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。
+        async def _record_notice(payload_: Any) -> None:
+            data = payload_.model_dump(mode="json") if isinstance(payload_, BaseModel) else payload_
+            if isinstance(data, dict):
+                state.notice_history.add(EVENT_NOTICE, data)
+
+        unsubscribe_notice = rt.notice_bus.on(EVENT_NOTICE, _record_notice)
         # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
         state.broker = rt.approvals
+        # FE 产品接口层：审批事件同时写入进程内通知历史（/notices/history 回看）。
+        # 叠加在 TASK-09 的统一通知 hook 之上，不替换、不影响持久化通知链路。
+        _base_approval_event = rt.approvals._on_approval_event
+
+        async def _approval_event_with_history(record: Any, kind: str) -> None:
+            if _base_approval_event is not None:
+                result = _base_approval_event(record, kind)
+                if inspect.isawaitable(result):
+                    await result
+            event_type = {
+                "requested": EVENT_APPROVAL_REQUESTED,
+                "approved": EVENT_APPROVAL_DECIDED,
+                "rejected": EVENT_APPROVAL_DECIDED,
+            }.get(kind)
+            if event_type:
+                state.notice_history.add(
+                    event_type,
+                    {
+                        "session_id": record.session_id,
+                        "tool": record.tool,
+                        "tool_call_id": record.tool_call_id,
+                        "approval_id": record.tool_call_id,
+                        "danger": str(record.danger),
+                        "must_confirm": bool(record.must_confirm),
+                        "approved": kind == "approved",
+                        "by": "user" if kind != "rejected" else "timeout",
+                    },
+                )
+
+        rt.approvals._on_approval_event = _approval_event_with_history
         # FIX-03：重启后批准原审批时，原 turn 的 future 已随进程消失。用回调把这次
         # 批准转成一次自动续跑（复用统一任务体系与每会话锁），无需用户重发消息。
         rt.approvals._on_resume_needed = lambda record: asyncio.create_task(
@@ -881,6 +921,7 @@ def create_app(
                 rt.reset_lifecycle()
             # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
             # 轮次共用每会话锁，不会出现两个执行者。
+            lifecycle_already_running = rt.lifecycle.state is LifecycleState.RUNNING
             if state.settings.task_driver:
                 driver = PersistentTaskDriver(
                     rt,
@@ -898,7 +939,13 @@ def create_app(
                 )
             # 提醒（事件生产）已在 Runtime 装配时登记；统一从这里启动，重复调用幂等。
             await rt.lifecycle.start()
+            # 外部传入的 Runtime 可能已处于 RUNNING（测试/嵌入式装配），此时 lifecycle.start()
+            # 是幂等的、不会启动新注册的组件。对刚注册的 driver 单独补启动，避免"装配了却
+            # 不运行"的静默失效；关闭时由 rt.close() 统一停止，不重复注册。
+            if lifecycle_already_running and state.driver is not None:
+                await state.driver.start()
         except BaseException:
+            unsubscribe_notice()
             state.driver = None
             state.runtime = None
             with contextlib.suppress(Exception):
@@ -907,6 +954,7 @@ def create_app(
         try:
             yield
         finally:
+            unsubscribe_notice()
             # 统一关闭：Runtime.close 先停生命周期（先拒收新任务，再事件生产 → 任务执行），
             # 再释放执行器/MCP/存储等资源。关闭期间后台驱动不会再开新轮次。
             try:
@@ -2786,7 +2834,7 @@ def create_app(
     )
     register_memory_routes(api, deps)
     # 后端已实现 /tasks 与 /heartbeat/*（统一任务/生命周期管理），前端镜像版本仅保留其余能力。
-    register_task_routes(api, deps, exclude_prefixes=("/tasks",))
+    register_task_routes(api, deps)
     register_ops_routes(api, deps, exclude_prefixes=("/heartbeat",))
     _mount_ui(api, state.settings.ui_dir, admin_token)
 

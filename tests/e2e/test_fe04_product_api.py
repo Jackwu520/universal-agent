@@ -39,6 +39,14 @@ from universal_agent.security.policy.permission import PermissionMode
 SELECTION = ModelSelection(provider="fake", model="m")
 LOOPBACK = ("127.0.0.1", 51234)
 
+
+def _test_client(app, **kwargs):
+    """FIX-02：管理接口需要本机管理凭据；测试从 app state 读取并注入 header。"""
+    hdr = dict(kwargs.pop("headers", {}))
+    hdr.setdefault("x-ua-control-token", app.state.admin_token)
+    return TestClient(app, client=LOOPBACK, headers=hdr, **kwargs)
+
+
 # 1x1 像素 PNG（合法图片，用于附件上传测试）
 TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
@@ -149,7 +157,7 @@ def test_runtime_info_settings_budget_and_ua2_degrade(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             info = client.get("/runtime/info")
             assert info.status_code == 200
             body = info.json()
@@ -189,7 +197,7 @@ def test_session_task_memory_and_context_on_old_backend(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = client.post("/sessions", json={"title": "ctx"}).json()["session_id"]
             ctx = client.get(f"/sessions/{sid}/context")
             assert ctx.status_code == 200
@@ -219,13 +227,13 @@ def test_tasks_aggregate_filter_paginate_and_errors(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             s1 = client.post("/sessions", json={"title": "one"}).json()["session_id"]
             s2 = client.post("/sessions", json={"title": "two"}).json()["session_id"]
             s3 = client.post("/sessions", json={"title": "three"}).json()["session_id"]
             _seed_goal(runtime, s2, objective="写报告")
 
-            first = client.get("/tasks", params={"limit": 2})
+            first = client.get("/task-views", params={"limit": 2})
             assert first.status_code == 200
             body = first.json()
             assert body["total"] == 3
@@ -255,7 +263,7 @@ def test_tasks_aggregate_filter_paginate_and_errors(tmp_path: Path) -> None:
                 "reverify",
             }
 
-            second = client.get("/tasks", params={"limit": 2, "cursor": body["next_cursor"]})
+            second = client.get("/task-views", params={"limit": 2, "cursor": body["next_cursor"]})
             assert second.status_code == 200
             second_body = second.json()
             assert second_body["next_cursor"] is None
@@ -263,27 +271,27 @@ def test_tasks_aggregate_filter_paginate_and_errors(tmp_path: Path) -> None:
             assert seen == {s1, s2, s3}
 
             # goal_id 筛选
-            by_goal = client.get("/tasks", params={"goal_id": "g1"}).json()
+            by_goal = client.get("/task-views", params={"goal_id": "g1"}).json()
             assert by_goal["total"] == 1
             assert by_goal["items"][0]["session_id"] == s2
             assert by_goal["items"][0]["task_status"] == "active"
 
             # status 筛选
-            no_goal = client.get("/tasks", params={"status": "no_goal"}).json()
+            no_goal = client.get("/task-views", params={"status": "no_goal"}).json()
             assert {e["session_id"] for e in no_goal["items"]} == {s1, s3}
 
             # 非法参数
-            bad_status = client.get("/tasks", params={"status": "bogus"})
+            bad_status = client.get("/task-views", params={"status": "bogus"})
             assert bad_status.status_code == 400
             assert bad_status.json()["detail"]["code"] == "INVALID_STATUS"
-            bad_cursor = client.get("/tasks", params={"cursor": "abc"})
+            bad_cursor = client.get("/task-views", params={"cursor": "abc"})
             assert bad_cursor.status_code == 400
             assert bad_cursor.json()["detail"]["code"] == "INVALID_CURSOR"
-            assert client.get("/tasks", params={"cursor": "-1"}).status_code == 400
-            assert client.get("/tasks", params={"limit": 0}).status_code == 422
+            assert client.get("/task-views", params={"cursor": "-1"}).status_code == 400
+            assert client.get("/task-views", params={"limit": 0}).status_code == 422
 
             # 单个任务详情带恢复诊断
-            detail = client.get(f"/tasks/{s2}")
+            detail = client.get(f"/task-views/{s2}")
             assert detail.status_code == 200
             d = detail.json()
             assert d["session_id"] == s2
@@ -315,7 +323,7 @@ def test_goal_pause_resume_clear_and_cas_conflicts(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = client.post("/sessions", json={"title": "ctl"}).json()["session_id"]
             _seed_goal(runtime, sid, objective="写报告")
             goal = client.get(f"/sessions/{sid}").json()["goal"]
@@ -389,7 +397,7 @@ def test_goal_reverify_rejects_wrong_content_then_passes(tmp_path: Path) -> None
     app = create_app(settings, runtime=runtime)
     try:
         (tmp_path / "result.txt").write_text("WRONG", encoding="utf-8")
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             # 未完成（active）的目标不能重新核验
             s_active = client.post("/sessions", json={"title": "active"}).json()["session_id"]
             _seed_goal(runtime, s_active, objective="还没做完")
@@ -451,7 +459,7 @@ def test_cancel_legacy_shape_and_scope_driver_pauses_goal(tmp_path: Path) -> Non
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = client.post("/sessions", json={"title": "cancel"}).json()["session_id"]
             _seed_goal(runtime, sid, objective="长任务")
 
@@ -498,7 +506,7 @@ def test_approval_metadata_fields_and_cross_session_isolation(tmp_path: Path) ->
     )
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = "s_appr_0001"
             pending = _wait_for(
                 lambda: client.get(f"/sessions/{sid}/approvals").json() or None,
@@ -610,7 +618,7 @@ def test_session_events_replay_is_whitelisted_and_sanitized(tmp_path: Path) -> N
     secret_system = "TOP-SECRET-SYSTEM-PROMPT"
     secret_dev = "TOP-SECRET-DEVELOPER-BODY"
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = client.post("/sessions", json={"title": "ev"}).json()["session_id"]
 
             async def seed() -> None:
@@ -711,7 +719,7 @@ def test_memory_crud_scope_and_loopback_guard(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             listing = client.get("/memories")
             assert listing.status_code == 200
             body = listing.json()
@@ -791,7 +799,7 @@ def test_experience_lifecycle_and_reviews(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             created = client.post(
                 "/experiences",
                 json={
@@ -895,7 +903,7 @@ def test_reminders_crud_and_jobs_inventory(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             listed = client.get("/reminders")
             assert listed.status_code == 200, listed.text
             assert listed.json()["items"] == []
@@ -958,7 +966,7 @@ def test_attachment_upload_download_and_validation(tmp_path: Path) -> None:
     runtime, _ = _runtime(settings, [])
     app = create_app(settings, runtime=runtime)
     try:
-        with TestClient(app, client=LOOPBACK) as client:
+        with _test_client(app) as client:
             sid = client.post("/sessions", json={"title": "att"}).json()["session_id"]
             uploaded = client.post(
                 f"/sessions/{sid}/attachments",

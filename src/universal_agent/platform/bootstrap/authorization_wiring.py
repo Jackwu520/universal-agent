@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from datetime import timedelta
 from typing import Any
 
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
@@ -172,8 +173,16 @@ class UnifiedApprovalBroker:
                     "must_confirm": must_confirm,
                     "rememberable": not must_confirm,
                     "rememberable_known": True,
-                    "requested_at": None,
-                    "timeout_at": None,
+                    "requested_at": item.created_at.isoformat() if item.created_at else None,
+                    "timeout_at": (
+                        item.expires_at.isoformat()
+                        if item.expires_at
+                        else (
+                            (item.created_at + timedelta(seconds=3600)).isoformat()
+                            if item.created_at
+                            else None
+                        )
+                    ),
                 }
             )
         return result
