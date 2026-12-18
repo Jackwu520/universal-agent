@@ -36,12 +36,62 @@ const apiMocks = vi.hoisted(() => ({
   switchWorkspace: vi.fn(),
   tree: vi.fn(),
   file: vi.fn(),
+  // FE-04 新增产品接口层方法（App 挂载/任务中心/操作台/通知中心会用到）
+  runtimeInfo: vi.fn(),
+  noticesHistory: vi.fn(),
+  ackNotices: vi.fn(),
+  tasks: vi.fn(),
+  task: vi.fn(),
+  subagents: vi.fn(),
+  memories: vi.fn(),
+  sessionContext: vi.fn(),
+  sessionTaskMemory: vi.fn(),
 }))
 
 const streamMocks = vi.hoisted(() => ({
   streamTurn: vi.fn(),
   streamNotices: vi.fn(),
+  streamSessionEvents: vi.fn(),
 }))
+
+const RUNTIME_INFO = {
+  backend: 'main',
+  workspace: '/repo',
+  notice_bus: true,
+  generated_at: '2026-12-17T10:00:00.000Z',
+  llm_budget: null,
+  features: {
+    tasks: true,
+    approvals: true,
+    notices_push: true,
+    notices_history: true,
+    reminders: true,
+    memories: true,
+    jobs: true,
+    managed_jobs: false,
+    attachments: true,
+    multimodal_send: true,
+    subagents: true,
+    task_recovery: true,
+    event_replay: true,
+    heartbeat: false,
+    scheduler: false,
+    event_rules: false,
+    proactive: false,
+    task_memory: false,
+    context_2_0: false,
+    runtime_lifecycle: false,
+  },
+}
+
+const EMPTY_TASKS_PAGE = {
+  items: [],
+  total: 0,
+  scanned: 1,
+  truncated: false,
+  errors: 0,
+  next_cursor: null,
+}
 
 vi.mock('../src/core/api/client', () => {
   class ApiError extends Error {
@@ -71,6 +121,7 @@ vi.mock('../src/core/api/client', () => {
 vi.mock('../src/core/api/stream', () => ({
   streamTurn: streamMocks.streamTurn,
   streamNotices: streamMocks.streamNotices,
+  streamSessionEvents: streamMocks.streamSessionEvents,
   sendMessage: vi.fn(),
   readSSE: vi.fn(),
 }))
@@ -192,6 +243,7 @@ beforeEach(() => {
   for (const mock of Object.values(apiMocks)) mock.mockReset()
   streamMocks.streamTurn.mockReset()
   streamMocks.streamNotices.mockReset()
+  streamMocks.streamSessionEvents.mockReset()
 
   stubMedia()
   apiMocks.listSessions.mockResolvedValue([META])
@@ -205,6 +257,25 @@ beforeEach(() => {
   apiMocks.tree.mockResolvedValue({
     path: '.',
     entries: [{ name: 'README.md', path: 'README.md', isDir: false, size: 42 }],
+  })
+  // FE-04：后端能力探测 / 通知历史 / 任务聚合 / 操作台数据
+  apiMocks.runtimeInfo.mockResolvedValue(RUNTIME_INFO)
+  apiMocks.noticesHistory.mockResolvedValue({
+    items: [],
+    last_id: 0,
+    ack_id: 0,
+    unread: 0,
+    persistent: false,
+  })
+  apiMocks.ackNotices.mockResolvedValue({ acked: 0, last_id: 0, unread: 0 })
+  apiMocks.tasks.mockResolvedValue(EMPTY_TASKS_PAGE)
+  apiMocks.memories.mockResolvedValue({
+    items: [],
+    total: 0,
+    limit: 100,
+    next_cursor: null,
+    scopes: ['global', 'workspace'],
+    persistent: true,
   })
   // 通知长连接挂起不返回：测试只关注会话与对话流。
   streamMocks.streamNotices.mockImplementation(() => new Promise(() => undefined))
@@ -239,9 +310,12 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     window.history.replaceState({}, '', '/?view=tasks')
     render(<App />)
     expect(screen.getByRole('heading', { level: 2, name: '任务中心' })).toBeInTheDocument()
-    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalledWith('s1', expect.anything()))
     expect(await screen.findByText('还没有带目标的任务')).toBeInTheDocument()
-    expect(apiMocks.getSession.mock.calls.every((call) => call[0] === 's1')).toBe(true)
+    // FE-04：优先走 /tasks 聚合接口（旧后端没有该端点时由 taskService 回退为按会话组合）
+    await waitFor(() => expect(apiMocks.tasks).toHaveBeenCalled())
+    expect(screen.getByText(/聚合接口 · 已扫描 1 个会话/)).toBeInTheDocument()
+    // 任务视图不自动打开会话：不会把任何会话详情当作「当前会话」加载
+    expect(apiMocks.getSession).not.toHaveBeenCalled()
 
     // 从顶栏目的地切回对话：回到空屏起手式
     fireEvent.click(screen.getByRole('button', { name: '对话' }))
@@ -352,5 +426,107 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '工作区文件' })).not.toBeInTheDocument(),
     )
+  })
+
+  it('?view=ops：统一操作台可达（顶栏目的地 + 侧栏入口）；通知中心展示后端历史并上报已读游标', async () => {
+    window.history.replaceState({}, '', '/?view=ops')
+    apiMocks.noticesHistory.mockResolvedValue({
+      items: [
+        {
+          id: 1,
+          at: TS,
+          type: 'agent/notice',
+          source: 'reminder',
+          text: '该喝水了',
+          session_id: 's1',
+        },
+      ],
+      last_id: 1,
+      ack_id: 0,
+      unread: 1,
+      persistent: false,
+    })
+    render(<App />)
+    expect(screen.getByRole('heading', { level: 2, name: '操作台' })).toBeInTheDocument()
+    expect(await screen.findByText('没有符合条件的记忆。')).toBeInTheDocument()
+    expect(apiMocks.runtimeInfo).toHaveBeenCalled()
+    expect(apiMocks.memories).toHaveBeenCalled()
+    // 顶栏目的地与侧栏导航都提供「操作台」入口
+    expect(screen.getAllByRole('button', { name: '操作台' }).length).toBeGreaterThanOrEqual(2)
+
+    const noticeBtn = await screen.findByRole('button', { name: /通知中心（1 条未读）/ })
+    fireEvent.click(noticeBtn)
+    const panel = await screen.findByRole('dialog', { name: '通知中心' })
+    expect(within(panel).getByText('该喝水了')).toBeInTheDocument()
+    expect(panel.textContent).toContain('后端历史')
+    await waitFor(() => expect(apiMocks.ackNotices).toHaveBeenCalledWith(1))
+
+    fireEvent.click(screen.getByRole('button', { name: '对话' }))
+    expect(screen.getByText('要做什么？')).toBeInTheDocument()
+  })
+
+  it('审批推送 task/approval-requested：立即触发即时轮询、生成通知，must_confirm=true 时隐藏「本会话全部允许」', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    let onFrame: ((frame: StreamFrame) => void) | null = null
+    streamMocks.streamNotices.mockImplementation(
+      async ({ onFrame: cb }: { onFrame: (frame: StreamFrame) => void }) => {
+        onFrame = cb
+        return new Promise(() => undefined)
+      },
+    )
+    let pending: ApprovalRequest[] = []
+    apiMocks.approvals.mockImplementation(async () => pending)
+    render(<App />)
+    expect(await screen.findByText('帮我看看 README')).toBeInTheDocument()
+    await waitFor(() => expect(onFrame).not.toBeNull())
+
+    pending = [{ ...APPROVAL, must_confirm: true, rememberable: true, rememberable_known: true }]
+    onFrame!({
+      type: 'task/approval-requested',
+      data: { tool: 'shell', danger: 'exec', session_id: 's1', must_confirm: true },
+    } as unknown as StreamFrame)
+
+    // 不必等 3s 定时轮询：推送直接触发即时刷新并弹出审批对话框
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('需要确认工具调用')).toBeInTheDocument()
+    expect(within(dialog).getByText('必须逐次确认')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: '本会话全部允许' })).not.toBeInTheDocument()
+    expect(await screen.findByText(/工具 shell 请求授权/)).toBeInTheDocument()
+  })
+
+  it('元信息未知的审批：全自动档位不自动批准；只允许本次明确允许（不传记忆授权）', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    // 空会话事件：不覆盖 URL 里的 permission=allow 档位
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([APPROVAL])
+    render(<App />)
+    const dialog = await screen.findByRole('dialog')
+    expect(within(dialog).getByText('审批元信息未知')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: '本会话全部允许' })).not.toBeInTheDocument()
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(apiMocks.decide).not.toHaveBeenCalled()
+    fireEvent.click(within(dialog).getByRole('button', { name: '允许' }))
+    await waitFor(() =>
+      expect(apiMocks.decide).toHaveBeenCalledWith('s1', 'call_1', true, undefined),
+    )
+  })
+
+  it('全自动档位只自动批准后端明确 must_confirm=false 的请求', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    apiMocks.approvals.mockResolvedValue([
+      { ...APPROVAL, must_confirm: false, rememberable: true, rememberable_known: true },
+    ])
+    apiMocks.decide.mockResolvedValue({ resolved: true })
+    render(<App />)
+    await waitFor(() =>
+      expect(apiMocks.decide).toHaveBeenCalledWith(
+        's1',
+        'call_1',
+        true,
+        'allowed by permission=allow',
+      ),
+    )
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })

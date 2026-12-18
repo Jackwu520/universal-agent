@@ -218,6 +218,10 @@ describe('ApprovalDialog（审批与拒绝）', () => {
     danger: 'exec',
     reason: 'mode=ask exec tool needs approval',
     arguments: { command: 'rm -rf build' },
+    // FE-04：只有后端明确 rememberable=true 且 must_confirm=false 才展示「本会话全部允许」。
+    must_confirm: false,
+    rememberable: true,
+    rememberable_known: true,
   }
 
   it('展示工具、原因与参数；拒绝 / 允许 / 本会话全部允许分别回传正确参数', () => {

@@ -110,12 +110,27 @@ describe('ApprovalDialog：must_confirm 必须逐次确认', () => {
     expect(onDecide).toHaveBeenCalledWith(true, false)
   })
 
-  it('must_confirm 未提供 / false：保留「本会话全部允许」并传 applyToSession=true', () => {
+  it('must_confirm=false 且 rememberable=true：展示「本会话全部允许」并传 applyToSession=true', () => {
     const onDecide = vi.fn()
-    render(<ApprovalDialog request={pending()} queued={1} onDecide={onDecide} />)
+    render(
+      <ApprovalDialog
+        request={pending({ must_confirm: false, rememberable: true, rememberable_known: true })}
+        queued={1}
+        onDecide={onDecide}
+      />,
+    )
     expect(screen.queryByRole('note')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '本会话全部允许' }))
     expect(onDecide).toHaveBeenCalledWith(true, true)
+  })
+
+  it('元信息未知（must_confirm/rememberable 缺失）：隐藏「本会话全部允许」，只允许本次明确审批', () => {
+    const onDecide = vi.fn()
+    render(<ApprovalDialog request={pending()} queued={1} onDecide={onDecide} />)
+    expect(screen.getByRole('note').textContent).toContain('审批元信息未知')
+    expect(screen.queryByRole('button', { name: '本会话全部允许' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '允许' }))
+    expect(onDecide).toHaveBeenCalledWith(true, false)
   })
 })
 
