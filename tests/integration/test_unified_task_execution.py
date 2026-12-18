@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -115,6 +117,154 @@ async def test_deterministic_three_file_execution_with_evidence(tmp_path: Path) 
         assert {"evidence satisfied: A", "evidence satisfied: B", "evidence satisfied: C"} <= set(
             task.stage_results
         )
+    finally:
+        await rt.close()
+
+
+async def test_independent_steps_execute_concurrently_and_c_waits(tmp_path: Path) -> None:
+    """A/B 用不同资源：两个真实工具处理器必须同时进入；C 只在 A/B 完成后可执行。"""
+    script = [
+        tool_stream(
+            [
+                ("c1", "write_file", {"path": "a.txt", "content": "A"}),
+                ("c2", "write_file", {"path": "b.txt", "content": "B"}),
+            ]
+        ),
+        tool_stream([("c3", "write_file", {"path": "c.txt", "content": "A+B"})]),
+        text_stream("完成"),
+    ]
+    rt, llm = await _runtime(tmp_path, script)
+    original = rt.tools.require("write_file")
+    active = 0
+    peak = 0
+    started: list[str] = []
+    c_seen: list[tuple[PlanStepStatus, PlanStepStatus]] = []
+    barrier = asyncio.Event()
+    svc = rt.unified_tasks
+
+    async def probe(ctx: Any, args: Any) -> Any:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        started.append(str(args.path))
+        if str(args.path) == "c.txt":
+            task = svc.get("parallel")
+            assert task is not None
+            c_seen.append((task.plan.steps[0].status, task.plan.steps[1].status))
+        if len(started) >= 2:
+            barrier.set()
+        await asyncio.wait_for(barrier.wait(), 2.0)
+        active -= 1
+        return await original.handler(ctx, args)
+
+    rt.tools.register(replace(original, handler=probe), replace=True)
+    try:
+        svc.create("parallel", "并发任务", "A/B 并行，C 汇总", actor=TaskActor.USER)
+        svc.set_plan(
+            "parallel",
+            [
+                PlanStep(id="A", title="写 A", evidence=(_exists("a.txt"),), resource="a.txt"),
+                PlanStep(id="B", title="写 B", evidence=(_exists("b.txt"),), resource="b.txt"),
+                PlanStep(
+                    id="C",
+                    title="汇总 C",
+                    depends_on=("A", "B"),
+                    evidence=(_exists("c.txt"),),
+                    resource="c.txt",
+                ),
+            ],
+            mode=PlanMode.DAG,
+        )
+        log = await rt.new_session(title="parallel")
+        svc.activate_for_session("parallel", str(log.session_id))
+        agent = rt.agent(log, bus=TypedEventBus())
+        agent.send("执行可执行步骤")
+        first = await agent.run_turn()
+        assert first is not None and first.reason == "completed"
+        assert peak == 2, "独立步骤的写文件处理器必须真实重叠执行"
+        assert started[:2] == ["a.txt", "b.txt"]
+
+        # C 的处理器启动时，A/B 必须由程序依据真实证据推进为 DONE。
+        assert c_seen == [(PlanStepStatus.DONE, PlanStepStatus.DONE)]
+        task = svc.get("parallel")
+        assert task is not None
+        assert [step.status for step in task.plan.steps] == [
+            PlanStepStatus.DONE,
+            PlanStepStatus.DONE,
+            PlanStepStatus.DONE,
+        ]
+        assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "A"
+        assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "B"
+        assert (tmp_path / "c.txt").read_text(encoding="utf-8") == "A+B"
+        assert len(llm.requests) == 3
+    finally:
+        await rt.close()
+
+
+async def test_conflicting_resource_writes_are_serialized(tmp_path: Path) -> None:
+    """同一 resource 的两个步骤不得并发落盘；程序应把它们分到不同批次。"""
+    script = [
+        tool_stream(
+            [
+                ("c1", "write_file", {"path": "shared.txt", "content": "first"}),
+                ("c2", "write_file", {"path": "shared.txt", "content": "second"}),
+            ]
+        ),
+        text_stream("完成"),
+    ]
+    rt, _llm = await _runtime(tmp_path, script)
+    original = rt.tools.require("write_file")
+    active = 0
+    peak = 0
+    trace: list[tuple[str, str]] = []
+
+    async def probe(ctx: Any, args: Any) -> Any:
+        nonlocal active, peak
+        trace.append(("start", str(args.content)))
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        trace.append(("end", str(args.content)))
+        active -= 1
+        return await original.handler(ctx, args)
+
+    rt.tools.register(replace(original, handler=probe), replace=True)
+    try:
+        svc = rt.unified_tasks
+        svc.create("conflict", "冲突任务", "同文件写入串行", actor=TaskActor.USER)
+        svc.set_plan(
+            "conflict",
+            [
+                PlanStep(
+                    id="A",
+                    title="写第一版",
+                    evidence=(_exists("shared.txt"),),
+                    resource="shared.txt",
+                ),
+                PlanStep(
+                    id="B",
+                    title="写第二版",
+                    evidence=(_exists("shared.txt"),),
+                    resource="shared.txt",
+                ),
+            ],
+            mode=PlanMode.DAG,
+        )
+        assert len(svc.parallel_ready_steps("conflict")) == 2
+        log = await rt.new_session(title="conflict")
+        svc.activate_for_session("conflict", str(log.session_id))
+        agent = rt.agent(log, bus=TypedEventBus())
+        agent.send("执行可执行步骤")
+        result = await agent.run_turn()
+        assert result is not None and result.reason == "completed"
+        assert peak == 1, "同一资源的写入不得并发"
+        assert trace == [
+            ("start", "first"),
+            ("end", "first"),
+            ("start", "second"),
+            ("end", "second"),
+        ]
+        assert (tmp_path / "shared.txt").read_text(encoding="utf-8") == "second"
     finally:
         await rt.close()
 
