@@ -1,0 +1,119 @@
+/* ============================================================================
+   Universal Agent 控制台样式 · 值班簿 / Operator's Ledger
+   ----------------------------------------------------------------------------
+   纸面三阶（paper / surface / sunken）+ 墨色三阶 + 松烟绿（可交互）+ 朱砂（印章、
+   审批、危险）+ 琥珀（运行中）。宋体用于标题与结论，等宽用于记账数据，正文用黑体。
+   主题挂在 <html data-theme="light|dark"> 上（index.html 首帧内联脚本先定主题）。
+   目录：
+     1. 令牌          2. 基础与工具类    3. 外框布局        4. 侧栏
+     5. 顶栏          6. 目标条          7. 计划条          8. 错误条
+     9. 对话体        10. Markdown        11. 工具账目       12. 内联图表
+     13. 输入台与权限 14. 按钮 / 徽标     15. 浮层与对话框   16. 设置 / 能力开关
+     17. 右侧面板     18. 工作区 / 代码   19. Virtual Home   20. 动效
+     21. 响应式
+   ========================================================================== */
+
+/* ============================================================================
+   1. 令牌
+   ========================================================================== */
+
+:root {
+  --serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STZhongsong", "华文中宋",
+    "STSong", "华文宋体", "SimSun", serif;
+  --sans: "Noto Sans SC", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  /* 鲸鱼娘皮肤 · 亮色：蓝白纸面 + 皇家蓝主色 + 玫红蝴蝶结 + 金饰 */
+  --paper: #eef3fb;
+  --surface: #ffffff;
+  --sunken: #e3ecfa;
+  --code-bg: #e8f0fc;
+  --ink: #15264a;
+  --ink-2: #40567f;
+  --ink-3: #687c9f;
+  --rule: #d0def3;
+  --rule-2: #b4c8e8;
+  --moss: #2f5bb7;
+  --moss-deep: #23479a;
+  --moss-soft: #e1ecff;
+  --moss-ink: #23479a;
+  --on-moss: #ffffff;
+  --seal: #c25672;
+  --seal-soft: #fae8ee;
+  --amber: #a3751f;
+  --amber-soft: #f7edd6;
+  --ok: #2a7a8f;
+  --danger: #b8324b;
+  --info: #2f6fc4;
+  --hover: rgba(28, 60, 128, 0.06);
+  --shadow-1: 0 1px 0 rgba(21, 38, 74, 0.05);
+  --overlay: rgba(9, 20, 44, 0.55);
+  /* 语法高亮：只映射语义，双主题自动跟随 */
+  --hl-keyword: #b04a7a;
+  --hl-string: #2f6b9a;
+  --hl-number: #96631a;
+  --hl-comment: #7a8bab;
+  --hl-func: #2f5bb7;
+  --hl-type: #6a4a9a;
+  --accent: var(--moss);
+  --success: #2f7f9f;
+  --danger-ink: var(--danger);
+  /* 鲸鱼娘皮肤专用令牌 */
+  --whale-navy: #1b315c;
+  --whale-deep: #122448;
+  --whale-blue: #3f74cf;
+  --whale-sky: #8fc7f0;
+  --whale-cyan: #3fb8c9;
+  --whale-gold: #c9a25a;
+  --lace: #ffffff;
+}
+
+:root,
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  /* 鲸鱼娘皮肤 · 暗色：深海夜蓝 + 冰蓝字 + 蕾丝白 */
+  --paper: #0c1832;
+  --surface: #132548;
+  --sunken: #081327;
+  --code-bg: #0a1a38;
+  --ink: #eef4ff;
+  --ink-2: #b6c9e9;
+  --ink-3: #7f96bf;
+  --rule: #243c68;
+  --rule-2: #365389;
+  --moss: #85b7ff;
+  --moss-deep: #a9ccff;
+  --moss-soft: #18305c;
+  --moss-ink: #cfe2ff;
+  --on-moss: #0b1a36;
+  --seal: #f09ab0;
+  --seal-soft: #3a1f30;
+  --amber: #e9bd63;
+  --amber-soft: #33270f;
+  --ok: #7fd6c8;
+  --danger: #f48fa2;
+  --info: #8cc8f5;
+  --hover: rgba(170, 205, 255, 0.08);
+  --shadow-1: 0 1px 0 rgba(0, 0, 0, 0.3);
+  --overlay: rgba(3, 8, 20, 0.68);
+  --hl-keyword: #f0a3b8;
+  --hl-string: #9cc7f0;
+  --hl-number: #e9c37a;
+  --hl-comment: #6e84ad;
+  --hl-func: #8fc7f0;
+  --hl-type: #c9b3ea;
+  --accent: var(--moss);
+  --success: #6fc9d6;
+  --danger-ink: var(--danger);
+  --whale-navy: #1b315c;
+  --whale-deep: #0e1e3d;
+  --whale-blue: #4f86d9;
+  --whale-sky: #9cc7f0;
+  --whale-cyan: #59d8d2;
+  --whale-gold: #d9b46a;
+  --lace: #e8f1ff;
+}

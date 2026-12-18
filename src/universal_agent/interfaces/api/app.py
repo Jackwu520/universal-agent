@@ -24,11 +24,11 @@ import re
 import secrets
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
@@ -90,6 +90,25 @@ from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, asses
 from universal_agent.agent.runtime.task.service import TaskManagementError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
+
+# FE 产品接口层（补齐新后端尚未覆盖的产品 API）
+from universal_agent.interfaces.api.product_support import (
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
+    NOTICE_STREAM_EVENTS,
+    ApiDeps,
+    NoticeHistory,
+)
+from universal_agent.interfaces.api.product_views import (
+    approval_payload,
+    recovery_view,
+    sanitize_event_data,
+    settings_with_budget,
+    task_projection,
+)
+from universal_agent.interfaces.api.routes_memory import register_memory_routes
+from universal_agent.interfaces.api.routes_ops import register_ops_routes
+from universal_agent.interfaces.api.routes_tasks import register_task_routes
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
 from universal_agent.platform.bootstrap.notification_wiring import (
@@ -123,6 +142,20 @@ from universal_agent.security.policy.permission import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# `/stream` 中从落盘会话事件转发的白名单（前端产品接口层使用）。
+_SESSION_EVENT_FRAMES = frozenset(
+    {
+        "goal/change",
+        "todo/update",
+        "approval/asked",
+        "approval/decided",
+        "developer/message",
+        "task/lifecycle",
+        "task/memory",
+        "context/diagnostic",
+    }
+)
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -527,31 +560,115 @@ def _heartbeat_enum(enum_type: Any, value: Any, *, field: str) -> Any:
 
 
 class ApprovalBroker:
-    """把"工具在等审批"变成可查询、可答复的状态。"""
+    """把"工具在等审批"变成可查询、可答复的状态（带产品元信息与事件推送）。"""
 
     def __init__(self) -> None:
         self._pending: dict[str, asyncio.Future[ApprovalOutcome]] = {}
         self._requests: dict[str, ApprovalRequest] = {}
         self._by_session: dict[str, set[str]] = {}
+        self._meta: dict[str, dict[str, Any]] = {}
+        # 由 create_app 装配：通知总线 + 审批超时秒数（与执行器同一份配置）。
+        self._emit: Any = None
+        self._timeout_s: float = 300.0
+
+    def bind(
+        self,
+        *,
+        timeout_s: float,
+        emit: Any | None = None,
+    ) -> None:
+        self._timeout_s = float(timeout_s)
+        self._emit = emit
+
+    def _notify(self, event_type: str, data: dict[str, Any]) -> None:
+        emit = self._emit
+        if emit is None:
+            return
+        try:
+            emit(event_type, data)
+        except Exception:  # pragma: no cover - 推送失败不影响审批本身
+            pass
 
     async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ApprovalOutcome] = loop.create_future()
+        now = datetime.now(UTC)
+        must_confirm = bool(getattr(request, "must_confirm", False))
+        meta = {
+            "requested_at": now.isoformat(timespec="seconds"),
+            "timeout_at": (now + timedelta(seconds=self._timeout_s)).isoformat(timespec="seconds"),
+            "must_confirm": must_confirm,
+            # 只有后端明确允许记忆授权（非强制逐次确认）才允许"本会话全部允许"。
+            "rememberable": not must_confirm,
+        }
         self._pending[request.tool_call_id] = future
         self._requests[request.tool_call_id] = request
+        self._meta[request.tool_call_id] = meta
         self._by_session.setdefault(request.session_id, set()).add(request.tool_call_id)
+        self._notify(
+            EVENT_APPROVAL_REQUESTED,
+            approval_payload(request, meta),
+        )
         try:
-            return await future
-        finally:
-            self._pending.pop(request.tool_call_id, None)
-            self._requests.pop(request.tool_call_id, None)
-            bucket = self._by_session.get(request.session_id)
-            if bucket is not None:
-                bucket.discard(request.tool_call_id)
+            outcome = await future
+        except asyncio.CancelledError:
+            # 执行器超时（wait_for）或轮次取消：审批生命周期结束，明确通知界面关闭弹窗。
+            decided: dict[str, Any] = {
+                "session_id": request.session_id,
+                "approval_id": request.tool_call_id,
+                "tool_call_id": request.tool_call_id,
+                "tool": request.tool,
+                "approved": False,
+                "note": "cancelled or timed out",
+                "by": "timeout",
+                "decided_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            }
+            self._cleanup(request.tool_call_id, request.session_id)
+            self._notify(EVENT_APPROVAL_DECIDED, decided)
+            raise
+        except BaseException:
+            self._cleanup(request.tool_call_id, request.session_id)
+            raise
+        decided = {
+            "session_id": request.session_id,
+            "approval_id": request.tool_call_id,
+            "tool_call_id": request.tool_call_id,
+            "tool": request.tool,
+            "approved": outcome.approved,
+            "note": outcome.note,
+            "by": "user",
+            "decided_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
+        self._cleanup(request.tool_call_id, request.session_id)
+        self._notify(EVENT_APPROVAL_DECIDED, decided)
+        return outcome
+
+    def _cleanup(self, call_id: str, session_id: str) -> None:
+        self._pending.pop(call_id, None)
+        self._requests.pop(call_id, None)
+        self._meta.pop(call_id, None)
+        bucket = self._by_session.get(session_id)
+        if bucket is not None:
+            bucket.discard(call_id)
 
     def pending(self, session_id: str) -> list[ApprovalRequest]:
         ids = self._by_session.get(session_id, set())
         return [self._requests[call_id] for call_id in sorted(ids) if call_id in self._requests]
+
+    def pending_meta(self, call_id: str) -> dict[str, Any] | None:
+        return self._meta.get(call_id)
+
+    def pending_payloads(self, session_id: str) -> list[dict[str, Any]]:
+        return [
+            approval_payload(item, self._meta.get(item.tool_call_id))
+            for item in self.pending(session_id)
+        ]
+
+    def all_pending_payloads(self) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for session_id in sorted(self._by_session):
+            result.extend(self.pending_payloads(session_id))
+        return result
 
     def resolve(self, call_id: str, decision: ApprovalDecision) -> bool:
         future = self._pending.get(call_id)
@@ -562,12 +679,34 @@ class ApprovalBroker:
         )
         return True
 
+    def resolve_for_session(self, session_id: str, call_id: str, decision: Any) -> bool:
+        """按会话绑定答复：跨会话的 call_id 不得被另一个会话的请求放行。"""
+        request = self._requests.get(call_id)
+        if request is None or request.session_id != session_id:
+            return False
+        return self.resolve(call_id, decision)
+
+    def reject_for_session(self, session_id: str, call_id: str, *, note: str = "") -> bool:
+        """按会话绑定拒绝（用于取消任务时清掉该会话的待审批请求）。"""
+        request = self._requests.get(call_id)
+        if request is None or request.session_id != session_id:
+            return False
+        future = self._pending.get(call_id)
+        if future is None or future.done():
+            return False
+        future.set_result(ApprovalOutcome(approved=False, note=note or "rejected"))
+        return True
+
 
 class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.runtime: Runtime | None = None
         self.broker: Any = ApprovalBroker()
+        # 进程内通知历史（有界，不落盘）：只服务通知中心回看，不是第二套通知存储。
+        self.notice_history = NoticeHistory()
+        # 通知中心已读游标（进程内偏好，不落盘；重启后归零）。
+        self.notice_ack_id = 0
         self.locks: dict[str, asyncio.Lock] = {}
         # 常驻 Agent 的**创建**互斥，与 `locks`（一轮一条）刻意分开：
         # `/messages` 与 `/stream` 已经持有 turn 锁再进来，若复用同一把锁就是自己等
@@ -839,18 +978,23 @@ def create_app(
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
 
-            async def forward(payload_: Any) -> None:
-                data = (
-                    payload_.model_dump(mode="json")
-                    if isinstance(payload_, BaseModel)
-                    else payload_
-                )
-                frame = json.dumps(
-                    {"type": "agent/notice", "data": data}, ensure_ascii=False, default=str
-                )
-                await queue.put(f"data: {frame}\n\n")
+            def forward_for(event_type: str) -> Any:
+                async def forward(payload_: Any) -> None:
+                    data = (
+                        payload_.model_dump(mode="json")
+                        if isinstance(payload_, BaseModel)
+                        else payload_
+                    )
+                    frame = json.dumps(
+                        {"type": event_type, "data": data}, ensure_ascii=False, default=str
+                    )
+                    await queue.put(f"data: {frame}\n\n")
 
-            unsubscribe = rt.notice_bus.on(EVENT_NOTICE, forward)
+                return forward
+
+            unsubscribers = [
+                rt.notice_bus.on(name, forward_for(name)) for name in NOTICE_STREAM_EVENTS
+            ]
             try:
                 while True:
                     try:
@@ -862,7 +1006,8 @@ def create_app(
                         continue
                     yield chunk.encode("utf-8")
             finally:
-                unsubscribe()
+                for unsubscribe in unsubscribers:
+                    unsubscribe()
 
         return StreamingResponse(generator(), media_type="text/event-stream")
 
@@ -891,7 +1036,7 @@ def create_app(
         函数名不叫 `settings`：那会遮住 `create_app(settings)` 的参数，
         于是所有用到参数的闭包都拿到一个函数——mypy 也会报 no-redef。
         """
-        return get_runtime().settings_view()
+        return settings_with_budget(get_runtime())
 
     @api.patch("/settings")
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
@@ -937,7 +1082,7 @@ def create_app(
 
         update_env_file(path, updates)
         rt.reload_llm(candidate)
-        return rt.settings_view()
+        return settings_with_budget(rt)
 
     @api.get("/worlds")
     async def worlds() -> list[dict[str, Any]]:
@@ -983,15 +1128,13 @@ def create_app(
             # `verification` 字段随目标快照一起返回：未通过核验的完成声明不能被展示成
             # "已完成"。
             "goal": goal_of(log.events),
-            # 任务相位投影：区分 `complete`（核验通过）与 `unverified`（仅有完成声明）。
-            "task": {
-                "status": str(assessment.status),
-                "drivable": assessment.drivable,
-                "reason": assessment.reason,
-                "completion_verified": None
-                if assessment.completion is None
-                else assessment.completion.verified,
-            },
+            # 任务相位投影：区分 `complete`（核验通过）与 `unverified`（仅有完成声明）；
+            # 同时带目标 ID/修订、轮次、核验结论与证据，供任务中心直接渲染。
+            "task": task_projection(log, rt, assessment),
+            # 恢复诊断：中断原因、未定论工具调用、可采取的恢复动作。
+            "recovery": recovery_view(log, rt, assessment),
+            # 该会话当前待审批请求（含完整元信息、参数脱敏）。
+            "pending_approvals": state.broker.pending_payloads(session_id),
         }
 
     @api.post("/sessions/{session_id}/goal")
@@ -1494,7 +1637,12 @@ def create_app(
         return result.model_dump(mode="json")
 
     @api.post("/sessions/{session_id}/stream")
-    async def stream(session_id: str, payload: SendMessage, request: Request) -> StreamingResponse:
+    async def stream(
+        session_id: str,
+        payload: SendMessage,
+        request: Request,
+        after_seq: int = Query(default=-1, ge=-1),
+    ) -> StreamingResponse:
         rt = get_runtime()
         lock = state.lock(session_id)
         if lock.locked():
@@ -1533,6 +1681,35 @@ def create_app(
 
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
+            # 落盘控制事件（goal/change、todo/update、approval/*、task/* 等）不走 Runtime
+            # 广播总线，只能在流内按 seq 增量补帧（白名单 + 脱敏）。
+            cursor = after_seq
+
+            def flush_control_frames() -> list[bytes]:
+                nonlocal cursor
+                cached = state.residents.get(session_id)
+                if cached is None:
+                    return []
+                events = cached[0].events
+                frames: list[bytes] = []
+                for event in list(events):
+                    if event.seq <= cursor:
+                        continue
+                    name = str(event.type)
+                    if name not in _SESSION_EVENT_FRAMES:
+                        cursor = event.seq
+                        continue
+                    frame = json.dumps(
+                        {
+                            "type": name,
+                            "data": sanitize_event_data(name, event.data),
+                        },
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    frames.append(f"data: {frame}\n\n".encode())
+                    cursor = event.seq
+                return frames
 
             def forward_for(event_name: str) -> Any:
                 async def forward(payload_: Any) -> None:
@@ -1554,6 +1731,8 @@ def create_app(
             task = asyncio.create_task(run_turn())
             try:
                 while True:
+                    for control_frame in flush_control_frames():
+                        yield control_frame
                     try:
                         chunk = await asyncio.wait_for(queue.get(), timeout=0.2)
                     except TimeoutError:
@@ -1561,6 +1740,8 @@ def create_app(
                         # 顺序反过来的话，一个**很快**的请求（斜杠命令、命中缓存的回答）
                         # 会在第一条帧入队之前就被断开检查判死：任务取消、队列作废、
                         # 用户看到一个 200 的空响应，而他明明发了话。
+                        for control_frame in flush_control_frames():
+                            yield control_frame
                         if queue.empty() and task.done():
                             break
                         if queue.empty() and await request.is_disconnected():
@@ -1569,6 +1750,9 @@ def create_app(
                         yield b": keepalive\n\n"
                         continue
                     yield chunk.encode("utf-8")
+                # 收尾：把本轮末尾刚写入的控制事件补完（例如 turn-end 前的 goal/change）。
+                for control_frame in flush_control_frames():
+                    yield control_frame
                 with contextlib.suppress(BaseException):
                     await task
                 # 任务抛异常时以前是静默的：帧队列空、状态码 200、用户看到一条空回复，
@@ -1590,14 +1774,6 @@ def create_app(
                     task.cancel()
 
         return StreamingResponse(generator(), media_type="text/event-stream")
-
-    @api.post("/sessions/{session_id}/cancel")
-    async def cancel(session_id: str) -> dict[str, bool]:
-        agent = state.runners.get(session_id)
-        if agent is None:
-            return {"cancelled": False}
-        agent.cancel(CancelCause.USER, reason="http cancel")
-        return {"cancelled": True}
 
     @api.get("/sessions/{session_id}/status")
     async def session_status(session_id: str) -> dict[str, Any]:
@@ -2602,6 +2778,22 @@ def create_app(
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
 
+    # —— FE 产品接口层：补齐新后端尚未覆盖的产品 API ——
+    async def _resident_adapter(
+        rt: Runtime, session_id: str, **kwargs: Any
+    ) -> tuple[SessionLog, Agent]:
+        return await _resident(rt, session_id, **kwargs)
+
+    deps = ApiDeps(
+        state=state,
+        get_runtime=get_runtime,
+        resident=_resident_adapter,
+        open_session=_open,
+    )
+    register_memory_routes(api, deps)
+    # 后端已实现 /tasks 与 /heartbeat/*（统一任务/生命周期管理），前端镜像版本仅保留其余能力。
+    register_task_routes(api, deps, exclude_prefixes=("/tasks",))
+    register_ops_routes(api, deps, exclude_prefixes=("/heartbeat",))
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

@@ -151,6 +151,24 @@ class UnifiedApprovalBroker:
             self._on_resume_needed(record)
         return True
 
+    async def reject_for_session(
+        self, session_id: str, call_id: str | None, *, note: str = ""
+    ) -> bool:
+        """FE 产品接口层兼容：取消会话时在途审批按"拒绝"处理。
+
+        委托统一 resolve(approved=False)，保留 TASK-08 的审计、撤权、步骤释放与
+        TASK-09 审批通知语义；不回退到旧 ApprovalBroker 的进程内 future 逻辑。
+        """
+        for record in self.pending(session_id):
+            if call_id is None or record.tool_call_id == call_id or record.id == call_id:
+                return await self.resolve(
+                    record.id,
+                    approved=False,
+                    actor="user",
+                    note=note or "rejected",
+                )
+        return False
+
     async def wait_for_pending(self, *, wait_s: float = 2.0) -> list[ApprovalRecord]:
         await asyncio.wait_for(self._pending_event.wait(), wait_s)
         return self.pending()
