@@ -1840,7 +1840,7 @@ def create_app(
     async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
         # 兼容产品接口层：返回完整元信息（arguments 脱敏 / rememberable / 时间戳），
         # 同时保留后端 id/risk/task_id 供授权管理与审计使用。
-        payloads = state.broker.pending_payloads(session_id)
+        payloads: list[dict[str, Any]] = list(state.broker.pending_payloads(session_id))
         records = state.broker.pending(session_id)
         for payload, item in zip(payloads, records, strict=False):
             payload["id"] = item.id
