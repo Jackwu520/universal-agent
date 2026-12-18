@@ -64,6 +64,11 @@ _LOGGER = logging.getLogger(__name__)
 # 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
 ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
 
+# 执行前有效性守卫：收到 (ToolContext, 工具名) 返回非空原因时拒绝执行且不产生副作用。
+# 用于心跳检查回合：任务被暂停/取消/配置或授权变更后，尚未执行的工具调用必须被阻止
+# （包括等待审批期间发生的撤权——审批返回通过后、真正执行前会再次校验）。
+ValidityGuard = Callable[[ToolContext, str], str | None]
+
 
 class ToolRun(StrictModel):
     tool_call_id: str
@@ -115,6 +120,7 @@ class ToolExecutor:
         bus: TypedEventBus | None = None,
         replay_guard: ReplayGuard | None = None,
         unattended_exec_guard: bool = False,
+        validity_guard: ValidityGuard | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -140,6 +146,7 @@ class ToolExecutor:
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
+        self._validity_guard = validity_guard
 
     @property
     def registry(self) -> ToolRegistry:
@@ -157,6 +164,18 @@ class ToolExecutor:
         """
         self._turn = turn
         self._approved.clear()
+
+    def _validity_block(self, tool_name: str, ctx: ToolContext) -> str | None:
+        """调用外部注入的执行前守卫；守卫自身异常按 fail-closed 处理。"""
+        guard = self._validity_guard
+        if guard is None:
+            return None
+        try:
+            reason = guard(ctx, tool_name)
+        except Exception as exc:
+            _LOGGER.exception("validity guard failed for %s: %s", tool_name, exc)
+            return f"execution validity check failed: {type(exc).__name__}"
+        return reason or None
 
     # —— 单次执行 ——
 
@@ -189,6 +208,15 @@ class ToolExecutor:
                 call,
                 _failed(ErrorCode.TOOL_INVALID_ARGUMENTS, _format_validation(exc)),
                 Decision(kind=DecisionKind.DENY, reason="invalid arguments"),
+                started,
+            )
+
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
                 started,
             )
 
@@ -254,6 +282,17 @@ class ToolExecutor:
                     return self._finish(call, approval[0], approval[1], started)
                 if reusable:
                     self._approved.add(approval_key)
+
+        # 审批等待/钩子执行可能跨越 await：真正执行前再次校验有效性（撤权/暂停/取消后
+        # 即使审批已通过也不得产生新的外部副作用）。
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
 
         outcome, execution = await self._execute(definition, args, ctx)
         outcome = self._validate_output(definition, outcome)

@@ -459,6 +459,65 @@ async def test_heartbeat_api_unavailable_when_service_not_configured(tmp_path: P
             assert response.json()["detail"]["code"] == "heartbeat_unavailable"
 
 
+async def test_heartbeat_api_first_check_timeout_binds_session_and_reuses(tmp_path: Path) -> None:
+    """API 宿主（_HeartbeatApiRunner）：首次检查超时前已绑定主会话，重试与重启复用。"""
+    clock = _ManualClock(START)
+    settings = _settings(tmp_path, heartbeat_max_check_duration_s=0.15)
+    llm = FakeLlm([text_stream("首次挂起"), text_stream("第二次完成")], delay=30.0)
+    async with _client(tmp_path, clock=clock, llm=llm, settings=settings) as (client, _rt, _l, _c):
+        created = await client.post(
+            "/heartbeat/tasks",
+            json={
+                "title": "API 首次超时绑定",
+                "objective": "观察",
+                "schedule_mode": "agent",
+                "interval_seconds": 5.0,
+            },
+        )
+        assert created.status_code == 201, created.text
+        task_id = created.json()["task"]["task_id"]
+
+        first = await client.post(f"/heartbeat/tasks/{task_id}/run-now")
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["check"]["status"] == "timeout"
+        assert "session_created" in first_body["check"]["policy_notes"]
+        session_id = first_body["task"]["task"]["session_id"]
+        assert session_id is not None, "API 宿主必须在模型执行前绑定主会话"
+        session_dirs = [child for child in settings.session_dir.iterdir() if child.is_dir()]
+        assert len(session_dirs) == 1
+        assert session_dirs[0].name == session_id
+
+        llm._delay = 0.0
+        second = await client.post(f"/heartbeat/tasks/{task_id}/run-now")
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert second_body["check"]["status"] == "completed"
+        assert "session_created" not in second_body["check"]["policy_notes"]
+        assert second_body["task"]["task"]["session_id"] == session_id
+        assert len([c for c in settings.session_dir.iterdir() if c.is_dir()]) == 1
+
+    # 重启（新 Runtime + 新应用，同 data_dir）：复用持久化的主会话，不再新建。
+    clock2 = _ManualClock(clock.now())
+    llm2 = FakeLlm([text_stream("重启后完成")])
+    async with _client(tmp_path, clock=clock2, llm=llm2, settings=settings) as (
+        client2,
+        _rt2,
+        _l2,
+        _c2,
+    ):
+        detail = (await client2.get(f"/heartbeat/tasks/{task_id}")).json()
+        assert detail["task"]["session_id"] == session_id
+        third = await client2.post(f"/heartbeat/tasks/{task_id}/run-now")
+        assert third.status_code == 200, third.text
+        third_body = third.json()
+        assert third_body["check"]["status"] == "completed"
+        assert third_body["task"]["task"]["session_id"] == session_id
+        assert "session_created" not in third_body["check"]["policy_notes"]
+        assert llm2.calls == 1
+        assert len([c for c in settings.session_dir.iterdir() if c.is_dir()]) == 1
+
+
 async def test_heartbeat_api_yields_while_user_message_turn_is_running(tmp_path: Path) -> None:
     """API 交互探针：用户消息回合进行中，到期的后台心跳按 dynamic 策略让位（不调模型）。"""
     clock = _ManualClock(START)

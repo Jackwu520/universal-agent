@@ -18,6 +18,7 @@ import contextlib
 import hmac
 import ipaddress
 import json
+import logging
 import mimetypes
 import re
 from collections import OrderedDict
@@ -96,6 +97,8 @@ from universal_agent.security.policy.permission import (
     ApprovalRequest,
     PermissionMode,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -1172,6 +1175,17 @@ def create_app(
                     log = await rt.new_session(title=f"心跳：{request.task_title}"[:80])
                     session_id = str(log.session_id)
                     created = True
+                    # 模型执行前立刻绑定主会话：超时/取消时宿主无法返回结果，否则
+                    # 任务侧仍为 session_id=None，下一次检查会再建第二个主会话。
+                    if request.session_binder is not None:
+                        try:
+                            await request.session_binder(session_id)
+                        except Exception:
+                            _LOGGER.exception(
+                                "heartbeat session binding failed (task=%s session=%s)",
+                                request.task_id,
+                                session_id,
+                            )
                 lock = app_state.lock(session_id)
                 if lock.locked():
                     return HeartbeatRunResult(

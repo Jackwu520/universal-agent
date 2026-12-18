@@ -73,7 +73,11 @@ from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.extensions.capabilities.contracts.types import ToolDefinition, ToolImage
+from universal_agent.extensions.capabilities.contracts.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolImage,
+)
 from universal_agent.extensions.capabilities.skills.install import build_skill_tools
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry, SkillSource
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
@@ -161,6 +165,10 @@ from universal_agent.security.policy.permission import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
+# 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
+_HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
@@ -1356,6 +1364,24 @@ class Runtime:
         # 仍是不可突破的上限）。
         if permission_grant is not None:
             mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
+
+        # 心跳检查回合的工具执行前有效性守卫：任务在检查期间被用户暂停/取消/改配置/
+        # 撤权后，尚未执行的工具调用（含审批等待后与子代理委派）一律拒绝，防止旧检查
+        # 继续产生新副作用。非心跳回合 active_check() 为 None，守卫直接放行；两个心跳
+        # 控制工具由服务层自身按最新任务状态校验并返回结构化错误码。
+        heartbeat = self.heartbeat
+
+        def _validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
+            if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
+                return None
+            active = heartbeat.active_check()
+            if active is None:
+                return None
+            reason = heartbeat.tool_execution_block_reason(active)
+            if reason is None:
+                return None
+            return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
+
         executor = ToolExecutor(
             registry,
             Policy(mode=mode),
@@ -1376,6 +1402,7 @@ class Runtime:
             # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
             unattended_exec_guard=background
             and not self.settings.task_driver_allow_unattended_exec,
+            validity_guard=_validity_guard if heartbeat is not None else None,
         )
         services: dict[str, object] = {
             "execution": self.execution,

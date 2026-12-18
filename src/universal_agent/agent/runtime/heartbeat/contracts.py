@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time
 from enum import StrEnum
 from typing import Any, Literal
@@ -378,6 +379,9 @@ class HeartbeatCheckRequest(StrictModel):
     timeout_s: float = Field(gt=0)
     # 本次检查的 Token 输出上限提示（服务层按全局/任务预算取更严者）。
     max_tokens: int | None = Field(default=None, ge=1)
+    # 首次检查新建主会话后、进入模型执行前的即时绑定回调：超时/异常/取消时执行宿主
+    # 无法返回结果，必须由宿主在会话创建成功后立刻回调服务落盘，避免主会话丢失。
+    session_binder: Callable[[str], Awaitable[None]] | None = Field(default=None, exclude=True)
 
 
 class HeartbeatRunResult(StrictModel):

@@ -95,6 +95,17 @@ class RuntimeHeartbeatRunner:
             log = await rt.new_session(title=f"心跳：{request.task_title}"[:80])
             session_id = str(log.session_id)
             created = True
+            # 模型执行前立刻绑定主会话：超时/取消时宿主无法返回结果，否则任务侧
+            # 仍为 session_id=None，下一次检查会再建第二个主会话。
+            if request.session_binder is not None:
+                try:
+                    await request.session_binder(session_id)
+                except Exception:
+                    _LOGGER.exception(
+                        "heartbeat session binding failed (task=%s session=%s)",
+                        request.task_id,
+                        session_id,
+                    )
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         if lock.locked():
             return HeartbeatRunResult(
