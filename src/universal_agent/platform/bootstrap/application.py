@@ -349,8 +349,7 @@ class Runtime:
                             trigger.dedupe_key,
                             name=str(trigger.subject or trigger.schedule_id or trigger.id),
                             objective=str(
-                                trigger.payload.get("objective")
-                                or f"执行调度触发 {trigger.id}"
+                                trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"
                             ),
                             authorization_ref=trigger.payload.get("authorization_ref"),
                             actor=TaskActor.SYSTEM,
@@ -372,17 +371,14 @@ class Runtime:
                             f"event:{trigger.dedupe_key}",
                             name=str(trigger.subject or trigger.event_type or trigger.id),
                             objective=str(
-                                trigger.payload.get("objective")
-                                or f"执行事件触发 {trigger.id}"
+                                trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"
                             ),
                             authorization_ref=trigger.payload.get("authorization_ref"),
                             actor=TaskActor.SYSTEM,
                         )
                     return outcome
 
-                scheduler.register_event_consumer(
-                    _consume_event_trigger, accepts=previous_accepts
-                )
+                scheduler.register_event_consumer(_consume_event_trigger, accepts=previous_accepts)
         # 外部事件触发服务（TASK-04）：权威状态在 data_dir/events/，触发记录复用
         # TASK-03 的 SchedulerStore；启停同样由统一生命周期管理。
         self.events = events
