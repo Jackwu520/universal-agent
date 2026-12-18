@@ -104,6 +104,12 @@ class Decision(StrictModel):
     # 就不该为第二盏灯再问一遍。高风险动作由 `Rule.remember=False` 或
     # `ToolDefinition.always_confirm=True` 单独收紧，不是写死在某处判断。
     remember: bool = True
+    # 统一授权扩展字段：普通 Policy 不使用，默认空值保持既有行为。
+    risk: str | None = None
+    grant_id: str | None = None
+    approval_id: str | None = None
+    task_id: str | None = None
+    must_confirm: bool = False
 
 
 class Rule(StrictModel):
@@ -143,6 +149,11 @@ class ApprovalRequest(StrictModel):
     # 强制确认：重放守卫 / `always_confirm` / 后台执行守卫触发的审批必须逐次确认，
     # 不能被审批器里的"本会话/本轮全部允许"自动批准，也不能被审批记忆复用。
     must_confirm: bool = False
+    # 统一授权扩展：持久化审批 ID、风险等级、任务与授权依据。
+    approval_id: str | None = None
+    risk: str | None = None
+    task_id: str | None = None
+    grant_id: str | None = None
 
 
 class ApprovalOutcome(StrictModel):
@@ -173,6 +184,19 @@ class Policy:
     @property
     def rules(self) -> tuple[Rule, ...]:
         return self._rules
+
+    async def check_async(
+        self, tool: str, arguments: dict[str, Any], danger: DangerLevel
+    ) -> Decision:
+        """异步判定入口：统一授权服务用它读取持久化状态并原子消费限次授权。
+
+        默认策略没有异步状态，直接转调 `check`，既有调用方行为不变。
+        """
+        return self.check(tool, arguments, danger)
+
+    def peek(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
+        """只读预判：用于同批次并行可行性判断，不得消耗次数或写审计。"""
+        return self.check(tool, arguments, danger)
 
     def check(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
         for rule in reversed(self._rules):

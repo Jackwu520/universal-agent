@@ -147,6 +147,7 @@ from universal_agent.extensions.worlds.news.providers import (
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
+from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
@@ -169,6 +170,8 @@ from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
+from universal_agent.security.authorization.policy import UnifiedAuthorizationPolicy
+from universal_agent.security.authorization.service import AuthorizationService
 from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -302,6 +305,11 @@ class Runtime:
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
+        # 统一授权：所有执行通道共用同一事实源与审批等待器，不新建权限系统。
+        self.authorization = AuthorizationService(
+            settings.data_dir / "authorization.json", clock=self.clock
+        )
+        self.approvals = UnifiedApprovalBroker(self.authorization, tasks=self.unified_tasks)
         self._connectors = list(connectors)
         # 必须持有 MCP client 的引用：`ToolDefinition` 的 handler 是闭包，
         # client 被 GC 之后工具就全部变成 "is not running"，而报错会出现在
@@ -1334,6 +1342,7 @@ class Runtime:
         max_steps: int | None = None,
         background: bool = False,
         permission_grant: PermissionGrant | None = None,
+        subject: str | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -1348,6 +1357,7 @@ class Runtime:
             config=config,
             background=background,
             permission_grant=permission_grant,
+            subject=subject,
         )
         created = Agent(
             log=log,
@@ -1423,6 +1433,7 @@ class Runtime:
         config: AgentConfig | None,
         background: bool = False,
         permission_grant: PermissionGrant | None = None,
+        subject: str | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1492,11 +1503,34 @@ class Runtime:
             unified_reason = self.unified_tasks.tool_execution_block_reason(ctx.session_id)
             if unified_reason is not None:
                 return f"{unified_reason}; tool execution blocked"
+            active_task = self.unified_tasks.current_for_session(ctx.session_id)
+            auth_reason = self.authorization.tool_execution_block_reason(
+                ctx.session_id,
+                task_id=active_task.id if active_task is not None else None,
+            )
+            if auth_reason is not None:
+                return f"{auth_reason}; tool execution blocked"
             return None
 
+        base_policy = Policy(mode=mode)
+        current_task = self.unified_tasks.current_for_session(str(log.session_id))
+        default_subject = (
+            current_task.source.value
+            if current_task is not None and current_task.source is TaskSource.PROACTIVE
+            else "background"
+            if background
+            else "user"
+        )
+        auth_policy: Policy = UnifiedAuthorizationPolicy(
+            self.authorization,
+            session_id=str(log.session_id),
+            base=base_policy,
+            task_id=current_task.id if current_task is not None else None,
+            subject=subject or default_subject,
+        )
         executor = ToolExecutor(
             registry,
-            Policy(mode=mode),
+            auth_policy,
             approver=approver,
             approval_timeout_s=self.settings.approval_timeout_s,
             clock=self.clock,
@@ -1515,6 +1549,13 @@ class Runtime:
             unattended_exec_guard=background
             and not self.settings.task_driver_allow_unattended_exec,
             validity_guard=_validity_guard,
+            audit=lambda _event, tool, arguments, decision: self.authorization.audit_tool_execution(
+                tool,
+                arguments,
+                decision,
+                session_id=str(log.session_id),
+                task_id=current_task.id if current_task is not None else None,
+            ),
         )
         services: dict[str, object] = {
             "execution": self.execution,
@@ -1607,6 +1648,7 @@ class Runtime:
         profile: str = "default",
         allow_subagents: bool = True,
         background: bool = False,
+        subject: str | None = None,
     ) -> None:
         """给常驻 Agent 换上**这一次请求**的参数。
 
@@ -1625,6 +1667,7 @@ class Runtime:
             max_steps=max_steps,
             config=None,
             background=background,
+            subject=subject,
         )
         # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
         # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
@@ -1704,6 +1747,7 @@ class Runtime:
                 tools=child_registry,
                 permission_grant=permission_grant,
                 background=background,
+                subject=f"subagent:{child_task_id or child_log.session_id}",
             )
             agent.send(request.prompt)
             result = await _run_child(agent)

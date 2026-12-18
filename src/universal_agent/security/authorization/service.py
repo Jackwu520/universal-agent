@@ -1,0 +1,868 @@
+"""统一授权服务：风险分级、授权生命周期、持久化审批、撤权与审计。
+
+唯一判定入口仍是 `ToolExecutor`；本服务只给它三样东西：判定（Policy 的扩展）、
+审批凭据（Approver 的扩展）与执行前有效性结论（validity_guard 的扩展）。
+不新建执行器、任务驱动或调度器。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from collections.abc import Mapping
+from datetime import timedelta
+from fnmatch import fnmatchcase
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.security.authorization.contracts import (
+    RISK_RANK,
+    ApprovalDecisionScope,
+    ApprovalRecord,
+    ApprovalStatus,
+    ApprovalToken,
+    AuditEvent,
+    AuditKind,
+    AuthorizationDecision,
+    AuthorizationGrant,
+    GrantScope,
+    GrantStatus,
+    RiskLevel,
+)
+from universal_agent.security.policy.permission import (
+    ApprovalRequest,
+    DangerLevel,
+    DecisionKind,
+    PermissionMode,
+    Policy,
+)
+
+_SENSITIVE = (
+    "api_key",
+    "apikey",
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "credential",
+    "private_key",
+    "authorization",
+    "card_number",
+    "iban",
+    "payment",
+)
+_PAYMENT_HINTS = ("pay", "payment", "transfer", "checkout", "refund", "purchase")
+_EXTERNAL_HINTS = ("message", "send", "email", "sms", "webhook", "upload", "publish")
+_DESTRUCTIVE_HINTS = ("delete", "remove", "rm", "install", "uninstall", "format", "reset")
+_READ_TOOLS = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "glob_files",
+        "grep",
+        "recall",
+        "experience_search",
+        "task_manage",
+        "task_plan",
+    }
+)
+
+
+def _redact(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: ("***" if str(key).lower() in _SENSITIVE else _redact(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact(item) for item in value]
+    return value
+
+
+def _text(arguments: Mapping[str, Any]) -> str:
+    return json.dumps(_redact(arguments), ensure_ascii=False, sort_keys=True, default=str)
+
+
+class AuthorizationService:
+    """授权事实源。所有写操作在实例锁内完成，避免限次授权并发超额。"""
+
+    def __init__(
+        self,
+        path: Path,
+        clock: Clock | None = None,
+        policy: Policy | None = None,
+        *,
+        approval_ttl_s: float = 3600.0,
+    ) -> None:
+        self._path = path
+        self._clock = clock or SystemClock()
+        self._policy = policy or Policy(mode=PermissionMode.ASK)
+        self._approval_ttl_s = approval_ttl_s
+        self._lock = asyncio.Lock()
+        self._grants: dict[str, AuthorizationGrant] = {}
+        self._approvals: dict[str, ApprovalRecord] = {}
+        self._tokens: dict[str, ApprovalToken] = {}
+        self._audit: list[AuditEvent] = []
+        self._emergency = False
+        self._deny_rules: tuple[str, ...] = ()
+        self._session_grants: dict[str, str] = {}
+        self._cancelled_approvals: set[str] = set()
+        self._load()
+
+    # —— 持久化 ——
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for item in raw.get("grants", []):
+            try:
+                grant = AuthorizationGrant.model_validate(item)
+            except Exception:
+                continue
+            self._grants[grant.id] = grant
+        for item in raw.get("approvals", []):
+            try:
+                approval = ApprovalRecord.model_validate(item)
+            except Exception:
+                continue
+            self._approvals[approval.id] = approval
+            if approval.status is ApprovalStatus.PENDING:
+                self._cancelled_approvals.discard(approval.id)
+        for item in raw.get("tokens", []):
+            try:
+                token = ApprovalToken.model_validate(item)
+            except Exception:
+                continue
+            self._tokens[token.id] = token
+        for item in raw.get("audit", []):
+            try:
+                self._audit.append(AuditEvent.model_validate(item))
+            except Exception:
+                continue
+        self._emergency = bool(raw.get("emergency", False))
+        self._deny_rules = tuple(str(item) for item in raw.get("deny_rules", []))
+        self._audit.append(
+            AuditEvent(
+                id=self._new_id("aud"),
+                at=self._clock.now(),
+                kind=AuditKind.RECOVERED,
+                actor="system",
+                detail={
+                    "grants": len(self._grants),
+                    "pending_approvals": sum(
+                        1 for a in self._approvals.values() if a.status is ApprovalStatus.PENDING
+                    ),
+                },
+            )
+        )
+        self._save()
+
+    def _save(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "grants": [g.model_dump(mode="json") for g in self._grants.values()],
+            "approvals": [a.model_dump(mode="json") for a in self._approvals.values()],
+            "tokens": [t.model_dump(mode="json") for t in self._tokens.values()],
+            "audit": [e.model_dump(mode="json") for e in self._audit[-500:]],
+            "emergency": self._emergency,
+            "deny_rules": list(self._deny_rules),
+        }
+        temp = self._path.with_suffix(self._path.suffix + ".tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, self._path)
+
+    def _new_id(self, prefix: str) -> str:
+        return f"{prefix}_{uuid4().hex[:12]}"
+
+    def _record_audit(
+        self,
+        kind: AuditKind,
+        *,
+        actor: str = "system",
+        session_id: str | None = None,
+        task_id: str | None = None,
+        tool: str | None = None,
+        resource: str | None = None,
+        grant_id: str | None = None,
+        approval_id: str | None = None,
+        decision: str | None = None,
+        risk: RiskLevel | None = None,
+        reason: str = "",
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._audit.append(
+            AuditEvent(
+                id=self._new_id("aud"),
+                at=self._clock.now(),
+                kind=kind,
+                actor=actor,
+                session_id=session_id,
+                task_id=task_id,
+                tool=tool,
+                resource=resource,
+                grant_id=grant_id,
+                approval_id=approval_id,
+                decision=decision,
+                risk=risk,
+                reason=reason,
+                detail=dict(_redact(detail or {})),
+            )
+        )
+        self._audit = self._audit[-500:]
+
+    # —— 风险分级 ——
+
+    def classify(self, tool: str, danger: DangerLevel, arguments: Mapping[str, Any]) -> RiskLevel:
+        name = tool.lower()
+        text = f"{name} {_text(arguments)}".lower()
+        if any(hint in text for hint in _PAYMENT_HINTS) or (
+            any(hint in name for hint in _EXTERNAL_HINTS) and any(k in text for k in _SENSITIVE)
+        ):
+            return RiskLevel.R4
+        if danger is DangerLevel.READ:
+            if any(key in text for key in _SENSITIVE) or any(h in name for h in _EXTERNAL_HINTS):
+                return RiskLevel.R3
+            return RiskLevel.R0 if tool in _READ_TOOLS else RiskLevel.R1
+        if danger is DangerLevel.WRITE:
+            path = str(arguments.get("path", ""))
+            if path.startswith(("/", "~", "..")) or "windows" in path.lower():
+                return RiskLevel.R3
+            return RiskLevel.R2
+        if any(hint in name for hint in _DESTRUCTIVE_HINTS):
+            return RiskLevel.R3
+        return RiskLevel.R3  # EXEC / 未知：保守
+
+    # —— 授权生命周期 ——
+
+    async def create_grant(
+        self,
+        grant_id: str,
+        *,
+        scope: GrantScope,
+        actor: str = "user",
+        name: str = "",
+        tools: tuple[str, ...] = (),
+        resources: tuple[str, ...] = (),
+        actions: tuple[str, ...] = (),
+        max_risk: RiskLevel = RiskLevel.R2,
+        mode: PermissionMode = PermissionMode.ASK,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        subject: str | None = None,
+        expires_at: Any = None,
+        max_uses: int | None = None,
+        reason: str = "",
+    ) -> AuthorizationGrant:
+        if scope is GrantScope.LONG_TERM and RISK_RANK[max_risk] >= RISK_RANK[RiskLevel.R4]:
+            raise ValueError("long-term grant cannot cover R4")
+        now = self._clock.now()
+        async with self._lock:
+            grant = AuthorizationGrant(
+                id=grant_id,
+                name=name,
+                scope=scope,
+                status=GrantStatus.ACTIVE,
+                mode=mode,
+                tools=tuple(tools),
+                resources=tuple(resources),
+                actions=tuple(actions),
+                max_risk=max_risk,
+                session_id=session_id,
+                task_id=task_id,
+                subject=subject,
+                expires_at=expires_at,
+                max_uses=max_uses,
+                actor=actor,
+                reason=reason,
+                created_at=now,
+                updated_at=now,
+            )
+            self._grants[grant.id] = grant
+            self._record_audit(
+                AuditKind.GRANT_CREATED, actor=actor, grant_id=grant.id, reason=reason
+            )
+            self._save()
+            return grant
+
+    async def update_grant(self, grant_id: str, **changes: Any) -> AuthorizationGrant:
+        async with self._lock:
+            grant = self._grants.get(grant_id)
+            if grant is None:
+                raise KeyError(grant_id)
+            allowed = {
+                "name",
+                "tools",
+                "resources",
+                "actions",
+                "max_risk",
+                "expires_at",
+                "max_uses",
+                "subject",
+                "task_id",
+                "session_id",
+            }
+            unknown = set(changes) - allowed
+            if unknown:
+                raise ValueError(f"unsupported grant fields: {sorted(unknown)}")
+            grant = grant.model_copy(update={**changes, "updated_at": self._clock.now()})
+            self._grants[grant_id] = grant
+            self._record_audit(AuditKind.GRANT_UPDATED, grant_id=grant_id, detail=changes)
+            self._save()
+            return grant
+
+    async def set_grant_status(
+        self, grant_id: str, status: GrantStatus, *, actor: str
+    ) -> AuthorizationGrant:
+        async with self._lock:
+            grant = self._grants.get(grant_id)
+            if grant is None:
+                raise KeyError(grant_id)
+            grant = grant.model_copy(update={"status": status, "updated_at": self._clock.now()})
+            self._grants[grant_id] = grant
+            kind = (
+                AuditKind.GRANT_REVOKED
+                if status is GrantStatus.REVOKED
+                else AuditKind.GRANT_DISABLED
+            )
+            self._record_audit(kind, actor=actor, grant_id=grant_id, reason=status.value)
+            self._save()
+            return grant
+
+    def list_grants(self) -> list[AuthorizationGrant]:
+        return sorted(self._grants.values(), key=lambda item: item.id)
+
+    def get_grant(self, grant_id: str) -> AuthorizationGrant | None:
+        return self._grants.get(grant_id)
+
+    def list_tokens(self) -> list[ApprovalToken]:
+        return sorted(self._tokens.values(), key=lambda item: item.id)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "emergency": self._emergency,
+            "grants": [g.model_dump(mode="json") for g in self.list_grants()],
+            "approvals": [
+                a.model_dump(mode="json")
+                for a in sorted(self._approvals.values(), key=lambda item: item.id)
+            ],
+            "audit": [e.model_dump(mode="json") for e in self._audit[-200:]],
+        }
+
+    # —— 授权判定 ——
+
+    def _expire(self) -> None:
+        now = self._clock.now()
+        for grant in list(self._grants.values()):
+            if grant.status is GrantStatus.ACTIVE and grant.expires_at is not None:
+                if grant.expires_at <= now:
+                    self._grants[grant.id] = grant.model_copy(
+                        update={"status": GrantStatus.EXPIRED, "updated_at": now}
+                    )
+        for approval in list(self._approvals.values()):
+            if approval.status is ApprovalStatus.PENDING and approval.expires_at is not None:
+                if approval.expires_at <= now:
+                    self._approvals[approval.id] = approval.model_copy(
+                        update={"status": ApprovalStatus.EXPIRED, "resolved_at": now}
+                    )
+                    self._cancelled_approvals.add(approval.id)
+
+    def _match_grant(
+        self,
+        grant: AuthorizationGrant,
+        tool: str,
+        arguments: Mapping[str, Any],
+        risk: RiskLevel,
+        *,
+        session_id: str,
+        task_id: str | None,
+        subject: str | None,
+    ) -> bool:
+        if grant.status is not GrantStatus.ACTIVE:
+            return False
+        if grant.session_id is not None and grant.session_id != session_id:
+            return False
+        if grant.task_id is not None and grant.task_id != task_id:
+            return False
+        if grant.subject is not None and grant.subject != subject:
+            return False
+        if grant.tools and not any(fnmatchcase(tool, pattern) for pattern in grant.tools):
+            return False
+        if grant.actions and not any(
+            fnmatchcase(str(subject), pattern) for pattern in grant.actions
+        ):
+            return False
+        if grant.resources:
+            values = [str(v) for v in arguments.values() if isinstance(v, (str, int, float))]
+            if not any(
+                fnmatchcase(value, pattern) for value in values for pattern in grant.resources
+            ):
+                return False
+        if RISK_RANK[risk] > RISK_RANK[grant.max_risk]:
+            return False
+        if grant.scope is GrantScope.LONG_TERM and risk is RiskLevel.R4:
+            return False
+        if grant.max_uses is not None and grant.used >= grant.max_uses:
+            return False
+        return True
+
+    def _evaluate(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+        *,
+        session_id: str,
+        task_id: str | None,
+        subject: str | None,
+        consume: bool,
+        mode: PermissionMode | None = None,
+    ) -> AuthorizationDecision:
+        risk = self.classify(tool, danger, arguments)
+        self._expire()
+        if self._emergency:
+            return AuthorizationDecision(
+                kind=DecisionKind.DENY,
+                reason="global emergency stop is active",
+                rule="emergency-stop",
+                risk=risk,
+            )
+        if any(fnmatchcase(tool, pattern) for pattern in self._deny_rules):
+            return AuthorizationDecision(
+                kind=DecisionKind.DENY,
+                reason="global deny rule",
+                rule="global-deny",
+                risk=risk,
+            )
+        base_policy = self._policy if mode is None else Policy(mode=mode, rules=self._policy.rules)
+        base = base_policy.check(tool, dict(arguments), danger)
+        if base.kind is DecisionKind.DENY:
+            return AuthorizationDecision(
+                kind=DecisionKind.DENY, reason=base.reason, rule=base.rule, risk=risk
+            )
+        grant = next(
+            (
+                item
+                for item in self._grants.values()
+                if self._match_grant(
+                    item,
+                    tool,
+                    arguments,
+                    risk,
+                    session_id=session_id,
+                    task_id=task_id,
+                    subject=subject,
+                )
+            ),
+            None,
+        )
+        if subject == "proactive" and grant is None and RISK_RANK[risk] >= RISK_RANK[RiskLevel.R2]:
+            # 主动意图不能靠全局 ALLOW 自动获得写权限；必须绑定用户授权。
+            return AuthorizationDecision(
+                kind=DecisionKind.ASK,
+                reason="proactive task needs explicit authorization",
+                rule="proactive-gate",
+                risk=risk,
+                remember=False,
+            )
+        if risk is RiskLevel.R4 or (risk is RiskLevel.R3 and base.kind is not DecisionKind.ALLOW):
+            # R4 必须逐次确认；R3 在全局 ALLOW（用户已显式授权）下沿用既有行为，
+            # 其余档位必须走持久化审批。授权只能缩小范围，不能跳过确认。
+            return AuthorizationDecision(
+                kind=DecisionKind.ASK,
+                reason=f"risk {risk.value} requires approval",
+                rule="risk-gate",
+                remember=False,
+                risk=risk,
+                grant_id=grant.id if grant is not None else None,
+                must_confirm=risk is RiskLevel.R4 or not base.remember,
+            )
+        if grant is not None:
+            if consume:
+                used = grant.used + 1
+                status = (
+                    GrantStatus.EXHAUSTED
+                    if grant.max_uses is not None and used >= grant.max_uses
+                    else GrantStatus.ACTIVE
+                )
+                self._grants[grant.id] = grant.model_copy(
+                    update={"used": used, "status": status, "updated_at": self._clock.now()}
+                )
+                self._session_grants[session_id] = grant.id
+                self._record_audit(
+                    AuditKind.TOOL_DECIDED,
+                    tool=tool,
+                    session_id=session_id,
+                    task_id=task_id,
+                    grant_id=grant.id,
+                    risk=risk,
+                    decision="allow",
+                    reason="matched authorization grant",
+                )
+                self._save()
+            return AuthorizationDecision(
+                kind=DecisionKind.ALLOW,
+                reason=f"matched grant {grant.id}",
+                rule="authorization-grant",
+                risk=risk,
+                grant_id=grant.id,
+            )
+        if base.kind is DecisionKind.ALLOW:
+            return AuthorizationDecision(
+                kind=DecisionKind.ALLOW, reason=base.reason, rule=base.rule, risk=risk
+            )
+        return AuthorizationDecision(
+            kind=DecisionKind.ASK,
+            reason=base.reason,
+            rule=base.rule,
+            remember=base.remember,
+            risk=risk,
+            must_confirm=False,
+        )
+
+    async def decide(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+        *,
+        session_id: str,
+        task_id: str | None = None,
+        subject: str | None = None,
+        consume: bool = True,
+        mode: PermissionMode | None = None,
+    ) -> AuthorizationDecision:
+        """决定 ALLOW / ASK / DENY；原子消费限次授权在实例锁内完成。"""
+        async with self._lock:
+            return self._evaluate(
+                tool,
+                arguments,
+                danger,
+                session_id=session_id,
+                task_id=task_id,
+                subject=subject,
+                consume=consume,
+                mode=mode,
+            )
+
+    def peek_decide(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+        *,
+        session_id: str,
+        task_id: str | None = None,
+        subject: str | None = None,
+        mode: PermissionMode | None = None,
+    ) -> AuthorizationDecision:
+        """同步只读预判：同批并行判断用，不消耗次数、不写审计。"""
+        return self._evaluate(
+            tool,
+            arguments,
+            danger,
+            session_id=session_id,
+            task_id=task_id,
+            subject=subject,
+            consume=False,
+            mode=mode,
+        )
+
+    # —— 审批 ——
+
+    @staticmethod
+    def fingerprint(request: ApprovalRequest, *, task_id: str | None, risk: RiskLevel) -> str:
+        raw = "|".join(
+            (
+                request.session_id,
+                task_id or "",
+                request.tool,
+                request.tool_call_id,
+                str(risk.value),
+                _text(request.arguments),
+            )
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    async def request_approval(
+        self,
+        request: ApprovalRequest,
+        *,
+        task_id: str | None = None,
+        risk: RiskLevel | None = None,
+        version: int = 1,
+    ) -> ApprovalRecord:
+        level = risk or self.classify(request.tool, request.danger, request.arguments)
+        digest = self.fingerprint(request, task_id=task_id, risk=level)
+        async with self._lock:
+            self._expire()
+            existing = next(
+                (
+                    item
+                    for item in self._approvals.values()
+                    if item.fingerprint == digest and item.status is ApprovalStatus.PENDING
+                ),
+                None,
+            )
+            if existing is not None:
+                return existing
+            now = self._clock.now()
+            record = ApprovalRecord(
+                id=self._new_id("apr"),
+                fingerprint=digest,
+                session_id=request.session_id,
+                tool_call_id=request.tool_call_id,
+                task_id=task_id,
+                tool=request.tool,
+                arguments=dict(_redact(request.arguments)),
+                danger=str(request.danger),
+                risk=level,
+                reason=request.reason,
+                must_confirm=request.must_confirm,
+                created_at=now,
+                expires_at=now + timedelta(seconds=self._approval_ttl_s),
+                version=version,
+            )
+            self._approvals[record.id] = record
+            self._record_audit(
+                AuditKind.APPROVAL_REQUESTED,
+                session_id=request.session_id,
+                task_id=task_id,
+                tool=request.tool,
+                approval_id=record.id,
+                risk=level,
+                reason=request.reason,
+            )
+            self._save()
+            return record
+
+    async def resolve_approval(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        actor: str,
+        scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE,
+        note: str | None = None,
+        version: int | None = None,
+    ) -> ApprovalToken | None:
+        async with self._lock:
+            record = self._approvals.get(approval_id)
+            if record is None or record.status is not ApprovalStatus.PENDING:
+                return None
+            if version is not None and version != record.version:
+                return None
+            now = self._clock.now()
+            if record.expires_at is not None and record.expires_at <= now:
+                self._approvals[approval_id] = record.model_copy(
+                    update={"status": ApprovalStatus.EXPIRED, "resolved_at": now}
+                )
+                self._save()
+                return None
+            status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+            self._approvals[approval_id] = record.model_copy(
+                update={
+                    "status": status,
+                    "decision_scope": scope,
+                    "note": note,
+                    "resolved_at": now,
+                }
+            )
+            token: ApprovalToken | None = None
+            if approved:
+                token = ApprovalToken(
+                    id=self._new_id("atok"),
+                    approval_id=approval_id,
+                    fingerprint=record.fingerprint,
+                    created_at=now,
+                )
+                self._tokens[token.id] = token
+            self._record_audit(
+                AuditKind.APPROVAL_APPROVED if approved else AuditKind.APPROVAL_REJECTED,
+                actor=actor,
+                session_id=record.session_id,
+                task_id=record.task_id,
+                tool=record.tool,
+                approval_id=approval_id,
+                risk=record.risk,
+                reason=note or "",
+                detail={"scope": scope.value},
+            )
+            self._save()
+            return token
+
+    async def consume_token(self, token_id: str, fingerprint: str) -> bool:
+        async with self._lock:
+            token = self._tokens.get(token_id)
+            if token is None or token.consumed or token.fingerprint != fingerprint:
+                return False
+            record = self._approvals.get(token.approval_id)
+            if record is None or record.status is not ApprovalStatus.APPROVED:
+                return False
+            self._tokens[token_id] = token.model_copy(update={"consumed": True})
+            self._approvals[record.id] = record.model_copy(
+                update={"status": ApprovalStatus.CONSUMED}
+            )
+            self._save()
+            return True
+
+    def pending_approvals(self, session_id: str | None = None) -> list[ApprovalRecord]:
+        return [
+            item
+            for item in sorted(self._approvals.values(), key=lambda value: value.id)
+            if item.status is ApprovalStatus.PENDING
+            and (session_id is None or item.session_id == session_id)
+        ]
+
+    def get_approval(self, approval_id: str) -> ApprovalRecord | None:
+        return self._approvals.get(approval_id)
+
+    def find_pending_by_call(self, tool_call_id: str) -> ApprovalRecord | None:
+        return next(
+            (
+                item
+                for item in self._approvals.values()
+                if item.tool_call_id == tool_call_id and item.status is ApprovalStatus.PENDING
+            ),
+            None,
+        )
+
+    def cancelled_approvals_for_task(self, task_id: str) -> list[ApprovalRecord]:
+        return [
+            item
+            for item in self._approvals.values()
+            if item.task_id == task_id and item.status is ApprovalStatus.CANCELLED
+        ]
+
+    async def cancel_approvals_for_task(self, task_id: str, *, actor: str) -> int:
+        count = 0
+        async with self._lock:
+            for item in list(self._approvals.values()):
+                if item.task_id == task_id and item.status is ApprovalStatus.PENDING:
+                    self._approvals[item.id] = item.model_copy(
+                        update={
+                            "status": ApprovalStatus.CANCELLED,
+                            "resolved_at": self._clock.now(),
+                        }
+                    )
+                    self._cancelled_approvals.add(item.id)
+                    self._record_audit(
+                        AuditKind.APPROVAL_CANCELLED,
+                        actor=actor,
+                        approval_id=item.id,
+                        task_id=task_id,
+                        reason="task cancelled",
+                    )
+                    count += 1
+            if count:
+                self._save()
+        return count
+
+    # —— 撤权 / 紧急停止 ——
+
+    async def emergency_stop(self, *, actor: str) -> None:
+        async with self._lock:
+            self._emergency = True
+            self._record_audit(
+                AuditKind.EMERGENCY_STOP, actor=actor, reason="global emergency stop"
+            )
+            self._save()
+
+    async def emergency_resume(self, *, actor: str) -> None:
+        async with self._lock:
+            self._emergency = False
+            self._record_audit(AuditKind.EMERGENCY_RESUME, actor=actor, reason="global resume")
+            self._save()
+
+    @property
+    def emergency(self) -> bool:
+        return self._emergency
+
+    def tool_execution_block_reason(
+        self, session_id: str, *, task_id: str | None = None
+    ) -> str | None:
+        if self._emergency:
+            return "global emergency stop is active"
+        grant_id = self._session_grants.get(session_id)
+        if grant_id is not None:
+            grant = self._grants.get(grant_id)
+            if grant is not None and grant.status is not GrantStatus.ACTIVE:
+                return f"authorization grant {grant_id} is {grant.status.value}"
+        for item in self._approvals.values():
+            if (
+                item.session_id == session_id
+                and item.id in self._cancelled_approvals
+                and item.status in (ApprovalStatus.CANCELLED, ApprovalStatus.EXPIRED)
+            ):
+                return f"approval {item.id} is no longer valid"
+        return None
+
+    def audit_tool_execution(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        decision: str,
+        *,
+        session_id: str,
+        task_id: str | None = None,
+        risk: RiskLevel | None = None,
+    ) -> None:
+        """由 ToolExecutor 在每次落定结果时回调；敏感参数统一脱敏。"""
+        self._record_audit(
+            AuditKind.TOOL_EXECUTED,
+            actor="system",
+            session_id=session_id,
+            task_id=task_id,
+            tool=tool,
+            decision=decision,
+            risk=risk,
+            detail={"arguments": dict(arguments)},
+        )
+        self._save()
+
+    async def add_deny_rule(self, pattern: str, *, actor: str) -> tuple[str, ...]:
+        """全局禁止规则优先于任何局部授权，模型工具无法调用本方法。"""
+        async with self._lock:
+            if pattern not in self._deny_rules:
+                self._deny_rules = (*self._deny_rules, pattern)
+                self._record_audit(
+                    AuditKind.GRANT_UPDATED,
+                    actor=actor,
+                    reason=f"global deny rule added: {pattern}",
+                )
+                self._save()
+            return self._deny_rules
+
+    async def remove_deny_rule(self, pattern: str, *, actor: str) -> tuple[str, ...]:
+        async with self._lock:
+            self._deny_rules = tuple(item for item in self._deny_rules if item != pattern)
+            self._record_audit(
+                AuditKind.GRANT_UPDATED,
+                actor=actor,
+                reason=f"global deny rule removed: {pattern}",
+            )
+            self._save()
+            return self._deny_rules
+
+    @property
+    def deny_rules(self) -> tuple[str, ...]:
+        return self._deny_rules
+
+    def register_plugin_claim(
+        self, plugin_id: str, claims: Mapping[str, Any], *, actor: str
+    ) -> None:
+        """插件只能声明所需权限；声明本身不授予任何执行能力。"""
+        self._record_audit(
+            AuditKind.PLUGIN_CLAIM,
+            actor=actor,
+            reason=f"plugin {plugin_id} declared requirements (not granted)",
+            detail={"plugin": plugin_id, "claims": dict(claims)},
+        )
+        self._save()

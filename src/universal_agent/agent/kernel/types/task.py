@@ -83,6 +83,7 @@ class PlanStepStatus(StrEnum):
     PENDING = "pending"
     READY = "ready"
     RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
     DONE = "done"
     FAILED = "failed"
     SKIPPED = "skipped"
@@ -117,6 +118,7 @@ class PlanStep(BaseModel):
     session_id: str | None = None
     evidence: tuple[AcceptanceCondition, ...] = ()
     resource: str | None = Field(default=None, max_length=_SHORT_MAX)
+    approval_id: str | None = Field(default=None, max_length=_SHORT_MAX)
 
 
 class ExecutionPlan(BaseModel):

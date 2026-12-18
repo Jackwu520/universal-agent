@@ -102,6 +102,12 @@ from universal_agent.platform.configuration.config import (
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.security.authorization.contracts import (
+    ApprovalDecisionScope,
+    GrantScope,
+    GrantStatus,
+    RiskLevel,
+)
 from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -306,6 +312,46 @@ class HomeAction(BaseModel):
 class ApprovalDecision(BaseModel):
     approved: bool
     note: str | None = None
+    scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
+    version: int | None = None
+
+
+class GrantCreate(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = ""
+    scope: GrantScope
+    tools: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+    max_risk: RiskLevel = RiskLevel.R2
+    session_id: str | None = None
+    task_id: str | None = None
+    subject: str | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    reason: str = ""
+
+
+class GrantUpdate(BaseModel):
+    name: str | None = None
+    tools: tuple[str, ...] | None = None
+    resources: tuple[str, ...] | None = None
+    actions: tuple[str, ...] | None = None
+    max_risk: RiskLevel | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    subject: str | None = None
+    task_id: str | None = None
+    session_id: str | None = None
+
+
+class DenyRuleRequest(BaseModel):
+    pattern: str = Field(min_length=1, max_length=200)
+
+
+class PluginClaimRequest(BaseModel):
+    plugin_id: str = Field(min_length=1, max_length=120)
+    claims: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorldToggle(BaseModel):
@@ -491,7 +537,7 @@ class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.runtime: Runtime | None = None
-        self.broker = ApprovalBroker()
+        self.broker: Any = ApprovalBroker()
         self.locks: dict[str, asyncio.Lock] = {}
         # 常驻 Agent 的**创建**互斥，与 `locks`（一轮一条）刻意分开：
         # `/messages` 与 `/stream` 已经持有 turn 锁再进来，若复用同一把锁就是自己等
@@ -538,6 +584,8 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings)
         state.runtime = rt
+        # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
+        state.broker = rt.approvals
         # TASK-06：API 进程内把心跳执行宿主接到与用户消息同一把每会话锁与常驻 Agent 上，
         # 并接入交互探针；用户实时交互时后台心跳按资源策略让位。
         heartbeat = getattr(rt, "heartbeat", None)
@@ -1470,23 +1518,134 @@ def create_app(
 
     @api.get("/sessions/{session_id}/approvals")
     async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+        records = state.broker.pending(session_id)
         return [
             {
+                "id": item.id,
                 "tool_call_id": item.tool_call_id,
                 "tool": item.tool,
-                "danger": str(item.danger),
+                "danger": item.danger,
+                "risk": item.risk.value,
                 "reason": item.reason,
                 "arguments": item.arguments,
+                "task_id": item.task_id,
+                "must_confirm": item.must_confirm,
             }
-            for item in state.broker.pending(session_id)
+            for item in records
         ]
 
     @api.post("/sessions/{session_id}/approvals/{call_id}")
     async def decide(session_id: str, call_id: str, payload: ApprovalDecision) -> JSONResponse:
-        _ = session_id
-        if not state.broker.resolve(call_id, payload):
+        record = state.broker.get(call_id)
+        if record is None:
+            record = state.broker.service.find_pending_by_call(call_id)
+        if record is None or record.session_id != session_id:
             raise HTTPException(status_code=404, detail="no pending approval with that id")
-        return JSONResponse({"resolved": True})
+        resolved = await state.broker.resolve(
+            record.id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": record.id})
+
+    # —— 统一授权管理（可信用户入口；回环限制不是身份鉴权）——
+
+    @api.get("/authz")
+    async def authz_snapshot() -> dict[str, Any]:
+        return cast(dict[str, Any], state.broker.snapshot())
+
+    @api.get("/authz/grants")
+    async def list_grants() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.service.list_grants()]
+
+    @api.post("/authz/grants")
+    async def create_grant(payload: GrantCreate) -> dict[str, Any]:
+        grant = await state.broker.service.create_grant(
+            payload.id,
+            scope=payload.scope,
+            actor="user",
+            name=payload.name,
+            tools=payload.tools,
+            resources=payload.resources,
+            actions=payload.actions,
+            max_risk=payload.max_risk,
+            session_id=payload.session_id,
+            task_id=payload.task_id,
+            subject=payload.subject,
+            expires_at=payload.expires_at,
+            max_uses=payload.max_uses,
+            reason=payload.reason,
+        )
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.patch("/authz/grants/{grant_id}")
+    async def update_grant(grant_id: str, payload: GrantUpdate) -> dict[str, Any]:
+        changes = {key: value for key, value in payload.model_dump().items() if value is not None}
+        try:
+            grant = await state.broker.service.update_grant(grant_id, **changes)
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/grants/{grant_id}/revoke")
+    async def revoke_grant(grant_id: str) -> dict[str, Any]:
+        try:
+            grant = await state.broker.service.set_grant_status(
+                grant_id, GrantStatus.REVOKED, actor="user"
+            )
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/deny-rules")
+    async def add_deny_rule(payload: DenyRuleRequest) -> dict[str, Any]:
+        rules = await state.broker.service.add_deny_rule(payload.pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.delete("/authz/deny-rules/{pattern}")
+    async def remove_deny_rule(pattern: str) -> dict[str, Any]:
+        rules = await state.broker.service.remove_deny_rule(pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.get("/authz/approvals")
+    async def list_approvals() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.pending()]
+
+    @api.post("/authz/approvals/{approval_id}/decide")
+    async def decide_approval(approval_id: str, payload: ApprovalDecision) -> JSONResponse:
+        resolved = await state.broker.resolve(
+            approval_id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": approval_id})
+
+    @api.post("/authz/plugin-claims")
+    async def plugin_claims(payload: PluginClaimRequest) -> dict[str, bool]:
+        state.broker.service.register_plugin_claim(payload.plugin_id, payload.claims, actor="user")
+        return {"recorded": True}
+
+    @api.post("/authz/emergency-stop")
+    async def emergency_stop() -> dict[str, bool]:
+        await state.broker.service.emergency_stop(actor="user")
+        return {"emergency": True}
+
+    @api.post("/authz/emergency-resume")
+    async def emergency_resume() -> dict[str, bool]:
+        await state.broker.service.emergency_resume(actor="user")
+        return {"emergency": False}
 
     @api.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, payload: RenameSession) -> dict[str, Any]:
@@ -2124,6 +2283,8 @@ def create_app(
                 task = service.resume(task_id, actor=TaskActor.USER)
             elif action == "cancel":
                 task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
+                # 任务取消必须同时撤回等待中的审批与排队中的执行。
+                await get_runtime().approvals.cancel_for_task(task_id, actor="user")
             elif action == "archive":
                 task = service.archive(task_id, actor=TaskActor.USER)
             else:
