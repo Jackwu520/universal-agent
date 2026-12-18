@@ -153,7 +153,8 @@ def test_runtime_info_settings_budget_and_ua2_degrade(tmp_path: Path) -> None:
             info = client.get("/runtime/info")
             assert info.status_code == 200
             body = info.json()
-            assert body["backend"] == "main"
+            # 合并后：前端产品接口层跑在新后端（UA-2 统一架构）上，能力探测如实反映。
+            assert body["backend"] == "ua-2"
             features = body["features"]
             assert features["tasks"] is True
             assert features["approvals"] is True
@@ -161,11 +162,11 @@ def test_runtime_info_settings_budget_and_ua2_degrade(tmp_path: Path) -> None:
             assert features["notices_history"] is True
             assert features["managed_jobs"] is False
             assert features["multimodal_send"] is False
-            # 旧后端（main）没有 UA-2 运行时服务：如实为 False
-            assert features["heartbeat"] is False
-            assert features["scheduler"] is False
-            assert features["event_rules"] is False
-            assert features["proactive"] is False
+            # 新后端具备 heartbeat/scheduler/event_rules/proactive 全部 UA-2 能力。
+            assert features["heartbeat"] is True
+            assert features["scheduler"] is True
+            assert features["event_rules"] is True
+            assert features["proactive"] is True
             assert body["workspace"] == str(tmp_path)
             assert body["notice_bus"] is True
 
@@ -175,13 +176,10 @@ def test_runtime_info_settings_budget_and_ua2_degrade(tmp_path: Path) -> None:
             assert isinstance(budget, dict)
             assert "context_window" in budget and "max_output_tokens" in budget
 
-            # UA-2 专属能力：旧后端明确 503 降级，不假装可用
+            # 合并后 UA-2 能力已接入：这些路由返回 200，不再 503 降级。
             for path in ("/heartbeat/status", "/schedules", "/events/rules", "/proactive/status"):
                 resp = client.get(path)
-                assert resp.status_code == 503, (path, resp.text)
-                detail = resp.json()["detail"]
-                assert detail["code"] == "FEATURE_UNAVAILABLE"
-                assert detail["feature"]
+                assert resp.status_code == 200, (path, resp.text)
     finally:
         asyncio.run(runtime.close())
 
