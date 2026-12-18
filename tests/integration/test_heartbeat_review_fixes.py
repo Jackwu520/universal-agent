@@ -598,19 +598,29 @@ async def test_fix01_run_now_cancel_during_notification_keeps_cancelled(tmp_path
 async def test_fix02_first_check_timeout_binds_session_and_reuses(tmp_path: Path) -> None:
     """首次检查模型执行超时：主会话在执行前已绑定，第二次检查复用同一主会话。"""
     clock = FrozenClock(START)
-    settings = _settings(tmp_path, heartbeat_max_check_duration_s=0.15)
-    llm = FakeLlm([text_stream("首次检查挂起的内容"), text_stream("第二次检查完成")], delay=30.0)
-    async with _runtime(tmp_path, clock=clock, llm=llm, settings=settings) as (rt, cfg):
+    # 全局预算保持正常值：超时由任务级 budget 控制，避免"成功那次"也受极短
+    # 墙钟预算影响而在全量套件负载下抖动。门控保证超时发生在模型已启动之后，
+    # 不依赖 sleep 碰运气（与相邻连续超时测试同一确定性模式）。
+    llm = _GatedFakeLlm(
+        [text_stream("首次检查挂起的内容"), text_stream("第二次检查完成")],
+        gates={0},
+    )
+    async with _runtime(tmp_path, clock=clock, llm=llm) as (rt, cfg):
         task = await rt.heartbeat.create_task(
             title="首次超时绑定",
             objective="观察",
             schedule_mode="agent",
             interval_seconds=5.0,
+            budget=HeartbeatBudget(max_duration_s=0.15),
         )
         original_next = task.next_check_at
         assert original_next is not None
 
-        first = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
+        first_run = asyncio.create_task(rt.heartbeat.run_now(task.task_id))
+        # 模型已启动意味着 session_binder 已在执行前完成；此后门控不放行，
+        # 任务级 0.15s 预算必然到期，得到确定性的 TIMEOUT。
+        await asyncio.wait_for(llm.started[0].wait(), 2.0)
+        first = await asyncio.wait_for(first_run, 5.0)
         assert first.status is CheckStatus.TIMEOUT
         detail = _detail(rt, task.task_id)
         session_id = detail["task"]["session_id"]
@@ -621,8 +631,10 @@ async def test_fix02_first_check_timeout_binds_session_and_reuses(tmp_path: Path
         assert len(_session_dirs(cfg)) == 1
         assert llm.calls == 1
 
-        # 第二次检查正常完成：复用同一主会话，不创建第二个会话。
-        llm._delay = 0.0
+        # 恢复预算后第二次检查正常完成：复用同一主会话，不创建第二个会话。
+        await rt.heartbeat.update_task(
+            task.task_id, budget=HeartbeatBudget(), reason="test:restore_budget"
+        )
         second = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
         assert second.status is CheckStatus.COMPLETED
         detail2 = _detail(rt, task.task_id)
@@ -716,23 +728,31 @@ async def test_fix02_first_check_model_exception_binds_and_reuses_session(tmp_pa
 async def test_fix02_timeout_then_restart_reuses_bound_session(tmp_path: Path) -> None:
     """首次检查超时后重启：恢复的任务携带已绑定主会话，重启后检查直接复用。"""
     clock = FrozenClock(START)
-    settings = _settings(tmp_path, heartbeat_max_check_duration_s=0.15)
-    llm = FakeLlm([text_stream("挂起")], delay=30.0)
-    async with _runtime(tmp_path, clock=clock, llm=llm, settings=settings) as (rt, _cfg):
+    # 全局预算保持正常值：超时由任务级 budget + 门控确定性制造；重启后恢复
+    # 正常预算，避免"成功那次"也受极短墙钟预算影响而在全量套件负载下抖动。
+    llm = _GatedFakeLlm([text_stream("挂起")], gates={0})
+    async with _runtime(tmp_path, clock=clock, llm=llm) as (rt, _cfg):
         task = await rt.heartbeat.create_task(
             title="超时后重启",
             objective="观察",
             schedule_mode="agent",
             interval_seconds=5.0,
+            budget=HeartbeatBudget(max_duration_s=0.15),
         )
-        first = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
+        first_run = asyncio.create_task(rt.heartbeat.run_now(task.task_id))
+        await asyncio.wait_for(llm.started[0].wait(), 2.0)
+        first = await asyncio.wait_for(first_run, 5.0)
         assert first.status is CheckStatus.TIMEOUT
         session_id = _detail(rt, task.task_id)["task"]["session_id"]
         assert session_id is not None
+        # 恢复预算后重启：重启后的成功检查不再受极短预算影响。
+        await rt.heartbeat.update_task(
+            task.task_id, budget=HeartbeatBudget(), reason="test:restore_budget"
+        )
 
     clock2 = FrozenClock(clock.now())
     llm2 = FakeLlm([text_stream("重启后检查完成")])
-    async with _runtime(tmp_path, clock=clock2, llm=llm2, settings=settings) as (rt2, cfg2):
+    async with _runtime(tmp_path, clock=clock2, llm=llm2) as (rt2, cfg2):
         restored = _detail(rt2, task.task_id)
         assert restored["task"]["session_id"] == session_id
         assert restored["status"] == "active"
@@ -1048,23 +1068,27 @@ async def test_fix03_user_reschedule_during_manual_check_still_applies(tmp_path:
 async def test_fix03_manual_timeout_and_exception_do_not_change_plan(tmp_path: Path) -> None:
     """手动检查超时/异常：既定计划、归属与配置版本保持不变，原计划仍正常触发。"""
     clock = FrozenClock(START)
-    settings = _settings(tmp_path, heartbeat_max_check_duration_s=0.15)
-    llm = FakeLlm(
+    # 全局预算保持正常值：超时由任务级 budget + 门控确定性制造；异常路径用真实
+    # RuntimeError，不依赖 delay 与极短墙钟预算在全量负载下碰运气。
+    llm = _GatedFakeLlm(
         [text_stream("手动挂起"), RuntimeError("manual boom"), text_stream("按原计划检查")],
-        delay=30.0,
+        gates={0},
     )
-    async with _runtime(tmp_path, clock=clock, llm=llm, settings=settings) as (rt, _cfg):
+    async with _runtime(tmp_path, clock=clock, llm=llm) as (rt, _cfg):
         task = await rt.heartbeat.create_task(
             title="手动超时异常",
             objective="观察",
             schedule_mode="fixed",
             interval_seconds=5.0,
+            budget=HeartbeatBudget(max_duration_s=0.5),
         )
         plan = task.next_check_at
         schedule_id = task.schedule_id
         assert plan == START + timedelta(seconds=5)
 
-        timed_out = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
+        first_run = asyncio.create_task(rt.heartbeat.run_now(task.task_id))
+        await asyncio.wait_for(llm.started[0].wait(), 2.0)
+        timed_out = await asyncio.wait_for(first_run, 5.0)
         assert timed_out.status is CheckStatus.TIMEOUT
         detail = _detail(rt, task.task_id)
         assert detail["config_version"] == 1
@@ -1073,8 +1097,8 @@ async def test_fix03_manual_timeout_and_exception_do_not_change_plan(tmp_path: P
         assert detail["schedule"]["owner"] == "system"
         assert detail["schedule"]["schedule_next_fire_at"] == plan.isoformat()
 
-        # 异常路径：第二次手动检查模型抛错，计划仍不变。
-        llm._delay = 0.0
+        # 异常路径：第二次手动检查模型抛错（script[1] 真实 RuntimeError，不依赖
+        # delay）；0.5s 任务级预算足够完成，计划与配置版本仍不变。
         failed = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
         assert failed.status is CheckStatus.FAILED
         detail2 = _detail(rt, task.task_id)
