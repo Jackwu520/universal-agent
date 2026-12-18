@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition
+from universal_agent.agent.kernel.types.goal import AcceptanceCondition, GoalAcceptance
 from universal_agent.agent.kernel.types.task import (
     AutonomyConfig,
     ExecutionPlan,
@@ -43,6 +43,7 @@ from universal_agent.agent.kernel.types.task import (
     UnifiedTask,
     UnifiedTaskStatus,
 )
+from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
 
 TERMINAL = frozenset(
     {
@@ -107,6 +108,9 @@ class UnifiedTaskService:
         self.path = path
         self._clock = clock or SystemClock()
         self._tasks: dict[str, UnifiedTask] = {}
+        # 真实控制回调：由 bootstrap 注册，暂停/取消/撤权不只是改记录。
+        self._cancel_callbacks: dict[str, Callable[[str, str], None]] = {}
+        self._revoked_refs: set[str] = set()
         self._load()
         self.recover_interrupted()
 
@@ -192,6 +196,144 @@ class UnifiedTaskService:
     def history(self, task_id: str) -> tuple[TaskHistoryEntry, ...]:
         return self._get(task_id).history
 
+    def find_by_heartbeat(self, heartbeat_task_id: str) -> UnifiedTask | None:
+        return next(
+            (
+                task
+                for task in self._tasks.values()
+                if task.links.heartbeat_task_id == heartbeat_task_id
+            ),
+            None,
+        )
+
+    # —— 真实执行控制与当前任务 ——
+
+    def register_control(self, session_id: str, cancel: Callable[[str, str], None]) -> None:
+        """注册宿主取消通道；由 bootstrap 注入，服务不 import 平台层。"""
+        self._cancel_callbacks[session_id] = cancel
+
+    def unregister_control(self, session_id: str) -> None:
+        self._cancel_callbacks.pop(session_id, None)
+
+    def revoke_authorization(self, authorization_ref: str) -> None:
+        """撤权后所有引用该授权的未终态任务不得再进入执行。"""
+        if authorization_ref:
+            self._revoked_refs.add(authorization_ref)
+
+    def current_for_session(self, session_id: str) -> UnifiedTask | None:
+        """当前会话的活动任务：一个主会话最多一个，状态以最后更新时间裁决。"""
+        candidates = [
+            task
+            for task in self._tasks.values()
+            if task.links.primary_session_id == session_id
+            and task.status
+            in (
+                UnifiedTaskStatus.PENDING,
+                UnifiedTaskStatus.ACTIVE,
+                UnifiedTaskStatus.PAUSED,
+                UnifiedTaskStatus.BLOCKED,
+            )
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda task: (task.updated_at, task.revision))
+
+    def activate_for_session(self, task_id: str, session_id: str) -> UnifiedTask:
+        """用户已启动的任务由程序激活并绑定主会话，模型无需重复管理调用。"""
+        task = self._get(task_id)
+        self._mutable(task)
+        if task.links.authorization_ref in self._revoked_refs:
+            raise TaskManagementError("TASK_FORBIDDEN", "authorization was revoked")
+        if (
+            task.source in (TaskSource.PROACTIVE, TaskSource.MODEL)
+            and not task.links.authorization_ref
+        ):
+            raise TaskManagementError(
+                "TASK_FORBIDDEN", "unauthorized proactive/model task cannot be activated"
+            )
+        self.bind_session(task_id, session_id)
+        if task.status is UnifiedTaskStatus.PENDING:
+            task.status = UnifiedTaskStatus.ACTIVE
+            self._touch(task, "activate", TaskActor.SYSTEM, detail=session_id)
+            self._save()
+        return task
+
+    def tool_execution_block_reason(self, session_id: str) -> str | None:
+        """执行前最终校验：复用 TASK-06 守卫入口，统一任务状态也在此生效。"""
+        task = self.current_for_session(session_id)
+        if task is None:
+            return None
+        if task.links.authorization_ref in self._revoked_refs:
+            return "unified task authorization was revoked"
+        if task.status is UnifiedTaskStatus.PAUSED:
+            return "unified task is paused"
+        if task.status is UnifiedTaskStatus.CANCELLED:
+            return "unified task is cancelled"
+        if task.status is UnifiedTaskStatus.ARCHIVED:
+            return "unified task is archived"
+        return None
+
+    def advance_from_evidence(
+        self, task_id: str, *, workspace: Path | None
+    ) -> tuple[UnifiedTask, list[str]]:
+        """用实际工作区证据推进步骤：工具成功本身不构成完成证明。"""
+        task = self._get(task_id)
+        ready = {step.id for step in self.ready_steps(task_id)}
+        advanced: list[str] = []
+        steps = list(task.plan.steps)
+        for index, step in enumerate(steps):
+            if not step.evidence:
+                continue
+            if step.status not in (
+                PlanStepStatus.RUNNING,
+                PlanStepStatus.READY,
+                PlanStepStatus.PENDING,
+            ):
+                continue
+            if step.status is PlanStepStatus.PENDING and step.id not in ready:
+                continue
+            outcome = evaluate_acceptance(
+                GoalAcceptance(conditions=list(step.evidence)), workspace=workspace
+            )
+            if not outcome.passed:
+                continue
+            steps[index] = step.model_copy(
+                update={"status": PlanStepStatus.DONE, "result": "; ".join(outcome.evidence)}
+            )
+            advanced.append(step.id)
+        if advanced:
+            task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
+            task.stage_results = (
+                *task.stage_results,
+                *(f"evidence satisfied: {s}" for s in advanced),
+            )[-200:]
+            task.progress = self._progress(task)
+            self._touch(task, "evidence_advance", TaskActor.SYSTEM, detail=",".join(advanced))
+            self._save()
+        return task, advanced
+
+    def parallel_ready_steps(self, task_id: str) -> list[list[PlanStep]]:
+        """返回可并行的批次；resource 相同的步骤被分到不同批次保守串行。"""
+        batches: list[list[PlanStep]] = []
+        used: list[set[str]] = []
+        for step in self.ready_steps(task_id):
+            if step.resource is None:
+                if not batches:
+                    batches.append([])
+                    used.append(set())
+                batches[0].append(step)
+                continue
+            index = next(
+                (i for i, occupied in enumerate(used) if step.resource not in occupied), None
+            )
+            if index is None:
+                batches.append([step])
+                used.append({step.resource})
+            else:
+                batches[index].append(step)
+                used[index].add(step.resource)
+        return batches
+
     # —— 创建与任务书 ——
 
     def create(
@@ -233,7 +375,8 @@ class UnifiedTaskService:
                     )
                 inherited_ref = parent.links.authorization_ref
 
-        authorized = actor is TaskActor.USER or inherited_ref is not None
+        # SYSTEM 是装配层可信入口（driver / spawner），不是模型自我提权。
+        authorized = actor in (TaskActor.USER, TaskActor.SYSTEM) or inherited_ref is not None
         status = (
             UnifiedTaskStatus.ACTIVE
             if authorized and source in (TaskSource.USER, TaskSource.SUBAGENT, TaskSource.SCHEDULE)
@@ -588,6 +731,16 @@ class UnifiedTaskService:
                 child.autonomy.enabled = False
                 self._touch(child, "cancel_propagated", actor, reason)
         self._save()
+        # 真实取消：通知宿主 CancelToken，排队中的工具由执行前守卫再次拒绝。
+        for target in (task, *(self._tasks.get(cid) for cid in task.links.child_ids)):
+            if target is None:
+                continue
+            session_id = target.links.primary_session_id
+            if session_id is None:
+                continue
+            callback = self._cancel_callbacks.get(session_id)
+            if callback is not None:
+                callback(session_id, reason or "unified task cancelled")
         return task
 
     def archive(self, task_id: str, *, actor: TaskActor = TaskActor.USER) -> UnifiedTask:

@@ -56,6 +56,7 @@ from universal_agent.agent.kernel.types.task import (
     PlanStep,
     TaskActor,
     TaskCategory,
+    TaskSource,
     TaskVerification,
     UnifiedTaskStatus,
 )
@@ -1579,6 +1580,17 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail={"code": "invalid_request", "message": str(exc)}
             ) from exc
+        # 用户明确创建的长期关注任务同时登记为统一任务，后续暂停/取消/恢复共享同一控制面。
+        unified, _created = get_runtime().unified_tasks.ensure_triggered(
+            f"u-{task.task_id}",
+            TaskSource.SCHEDULE,
+            f"heartbeat:{task.task_id}",
+            name=task.title,
+            objective=task.objective,
+            authorization_ref=task.authorization_ref,
+            actor=TaskActor.SYSTEM,
+        )
+        get_runtime().unified_tasks.ensure_heartbeat_link(unified.id, task.task_id)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.get("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1661,6 +1673,12 @@ def create_app(
             task = await hb.pause_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
+            except TaskManagementError:
+                pass
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/resume", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1673,6 +1691,12 @@ def create_app(
             task = await hb.resume_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.resume(unified.id, actor=TaskActor.USER)
+            except TaskManagementError:
+                pass
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/cancel", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1685,6 +1709,9 @@ def create_app(
             task = await hb.cancel_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
@@ -2036,6 +2063,9 @@ def create_app(
             )
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
+        if payload.session_id:
+            # 用户明确启动：程序完成激活与主会话绑定，模型不必再调管理接口。
+            get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
         return {"task": task.model_dump(mode="json")}
 
     @api.patch("/tasks/{task_id}/brief")

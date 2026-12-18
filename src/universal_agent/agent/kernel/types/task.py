@@ -102,7 +102,11 @@ class TaskBrief(BaseModel):
 
 
 class PlanStep(BaseModel):
-    """执行计划中的一个节点。`depends_on` 只引用同一计划内的步骤 ID。"""
+    """执行计划中的一个节点。`depends_on` 只引用同一计划内的步骤 ID。
+
+    `evidence` 是程序判定这一步是否真正完成的**可靠证据**（现有 AcceptanceCondition
+    契约，读实际工作区），不是模型自述；`resource` 是冲突键，键相同的步骤不得并行。
+    """
 
     id: str = Field(min_length=1, max_length=_SHORT_MAX)
     title: str = Field(min_length=1, max_length=_TEXT_MAX)
@@ -111,6 +115,8 @@ class PlanStep(BaseModel):
     result: str | None = Field(default=None, max_length=_TEXT_MAX)
     failure: str | None = Field(default=None, max_length=_TEXT_MAX)
     session_id: str | None = None
+    evidence: tuple[AcceptanceCondition, ...] = ()
+    resource: str | None = Field(default=None, max_length=_SHORT_MAX)
 
 
 class ExecutionPlan(BaseModel):
@@ -212,6 +218,8 @@ class UnifiedTaskService(Protocol):
     """
 
     def get(self, task_id: str) -> UnifiedTask | None: ...
+
+    def current_for_session(self, session_id: str) -> UnifiedTask | None: ...
 
     def list_tasks(self, **filters: Any) -> list[UnifiedTask]: ...
 

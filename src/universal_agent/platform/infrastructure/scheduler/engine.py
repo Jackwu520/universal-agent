@@ -133,6 +133,10 @@ class UnifiedScheduler:
     def register_consumer(self, kind: ScheduleKind, consumer: TriggerConsumer) -> None:
         self._consumers[kind] = consumer
 
+    def get_consumer(self, kind: ScheduleKind) -> TriggerConsumer | None:
+        """读取当前消费者，供组合根叠加统一任务入口而不丢掉既有消费者。"""
+        return self._consumers.get(kind)
+
     def register_event_consumer(
         self,
         consumer: TriggerConsumer,
@@ -146,6 +150,12 @@ class UnifiedScheduler:
         """
         self._event_consumer = consumer
         self._event_consumer_accepts = accepts
+
+    def get_event_consumer(
+        self,
+    ) -> tuple[TriggerConsumer | None, Callable[[TriggerRecord], bool] | None]:
+        """读取当前事件消费者与认领过滤，供组合根叠加而不丢掉既有消费者。"""
+        return self._event_consumer, self._event_consumer_accepts
 
     # ------------------------------------------------------------ 生命周期
 

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from universal_agent.agent.intelligence.contracts.types import JsonValue
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
 from universal_agent.agent.kernel.types.task import (
     PlanMode,
     PlanStep,
@@ -103,12 +104,47 @@ def _render(task: UnifiedTask) -> JsonValue:
     )
 
 
+def _state_hint(service: UnifiedTaskService, session_id: str) -> str:
+    """失败时给出可执行状态，减少模型重复 list/get 的无效请求。"""
+    task = service.current_for_session(session_id)
+    if task is None:
+        return "当前会话没有活动统一任务"
+    ready = service.ready_steps(task.id)
+    steps = "、".join(step.id for step in ready) or "无"
+    return (
+        f"当前任务 {task.id}（{task.status.value}），可执行步骤：{steps}，"
+        f"阻塞：{task.failures[-1] if task.failures else '无'}"
+    )
+
+
+def _evidence(raw: object) -> tuple[AcceptanceCondition, ...]:
+    result: list[AcceptanceCondition] = []
+    for item in cast(list[Any], raw or []):
+        if not isinstance(item, dict):
+            continue
+        kind_value = str(item.get("kind") or AcceptanceKind.FILE_EXISTS.value)
+        try:
+            kind = AcceptanceKind(kind_value)
+        except ValueError:
+            continue
+        path = str(item.get("path") or "")
+        if not path:
+            continue
+        value = item.get("value")
+        result.append(
+            AcceptanceCondition(kind=kind, path=path, value=None if value is None else str(value))
+        )
+    return tuple(result)
+
+
 def build_unified_task_tools() -> list[ToolDefinition]:
     async def task_manage(ctx: ToolContext, args: TaskManageArgs) -> ToolOutcome:
         service = _service(ctx)
         if service is None:
             return _fail("unified task service is not available in this context")
         action = str(args.action)
+        current = service.current_for_session(ctx.session_id)
+        task_id = args.task_id or (current.id if current is not None else "")
         try:
             if action == "list":
                 tasks = service.list_tasks()
@@ -117,40 +153,40 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                     value=cast(JsonValue, {"tasks": [_render(task) for task in tasks]}),
                 )
             if action == "get":
-                task = service.get(args.task_id)
+                task = service.get(task_id)
                 if task is None:
-                    return _fail(f"no task {args.task_id!r}")
+                    return _fail(f"no task {task_id!r}")
                 return ToolOutcome(content=f"task {task.id}", value=_render(task))
             if action == "create":
                 task = service.create(
-                    args.task_id,
-                    args.name or args.task_id,
+                    args.task_id or args.name,
+                    args.name or args.task_id or "model-task",
                     args.objective,
                     actor=TaskActor.MODEL,
                 )
                 return ToolOutcome(content=f"created {task.id}", value=_render(task))
             if action == "bind_session":
-                task = service.bind_session(args.task_id, args.session_id)
+                task = service.bind_session(task_id, args.session_id)
                 return ToolOutcome(content=f"bound {task.id}", value=_render(task))
             if action == "pause":
-                task = service.pause(args.task_id, actor=TaskActor.MODEL, reason=args.reason)
+                task = service.pause(task_id, actor=TaskActor.MODEL, reason=args.reason)
                 return ToolOutcome(content=f"paused {task.id}", value=_render(task))
             if action == "resume":
-                task = service.resume(args.task_id, actor=TaskActor.MODEL)
+                task = service.resume(task_id, actor=TaskActor.MODEL)
                 return ToolOutcome(content=f"resumed {task.id}", value=_render(task))
             if action == "cancel":
-                task = service.cancel(args.task_id, actor=TaskActor.MODEL, reason=args.reason)
+                task = service.cancel(task_id, actor=TaskActor.MODEL, reason=args.reason)
                 return ToolOutcome(content=f"cancelled {task.id}", value=_render(task))
             if action == "archive":
-                task = service.archive(args.task_id, actor=TaskActor.MODEL)
+                task = service.archive(task_id, actor=TaskActor.MODEL)
                 return ToolOutcome(content=f"archived {task.id}", value=_render(task))
             if action == "declare_complete":
                 # 模型只能声明；verified 由核验器/用户决定，工具不暴露这个开关。
                 verification = TaskVerification(verified=False, reason=args.reason)
-                task = service.complete(args.task_id, verification, actor=TaskActor.MODEL)
+                task = service.complete(task_id, verification, actor=TaskActor.MODEL)
                 return ToolOutcome(content=f"declared {task.id}", value=_render(task))
             if action == "propose_autonomy":
-                task = service.propose_autonomy(args.task_id, args.direction)
+                task = service.propose_autonomy(task_id, args.direction)
                 return ToolOutcome(content=f"proposed {task.id}", value=_render(task))
         except ValueError as exc:
             forbidden = getattr(exc, "code", "") in {
@@ -158,7 +194,7 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                 "TASK_ARCHIVED",
                 "TASK_CANCELLED",
             }
-            return _fail(str(exc), forbidden=forbidden)
+            return _fail(f"{exc}；{_state_hint(service, ctx.session_id)}", forbidden=forbidden)
         return _fail(f"unsupported action {action!r}")
 
     async def task_plan(ctx: ToolContext, args: TaskPlanArgs) -> ToolOutcome:
@@ -166,9 +202,11 @@ def build_unified_task_tools() -> list[ToolDefinition]:
         if service is None:
             return _fail("unified task service is not available in this context")
         action = str(args.action)
+        current = service.current_for_session(ctx.session_id)
+        task_id = args.task_id or (current.id if current is not None else "")
         try:
             if action == "ready":
-                ready = service.ready_steps(args.task_id)
+                ready = service.ready_steps(task_id)
                 return ToolOutcome(
                     content=f"ready: {len(ready)}",
                     value=cast(
@@ -185,26 +223,30 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                         depends_on=tuple(
                             str(dep) for dep in cast(list[Any], step.get("depends_on", []))
                         ),
+                        evidence=_evidence(step.get("evidence", [])),
+                        resource=(
+                            None if step.get("resource") is None else str(step.get("resource"))
+                        ),
                     )
                     for step in args.steps
                 )
                 task = (
-                    service.set_plan(args.task_id, steps, mode=mode)
+                    service.set_plan(task_id, steps, mode=mode)
                     if action == "set"
-                    else service.replan(args.task_id, steps, mode=mode)
+                    else service.replan(task_id, steps, mode=mode)
                 )
                 return ToolOutcome(content=f"plan {action} {task.id}", value=_render(task))
             if action == "start":
-                task = service.start_step(args.task_id, args.step_id, session_id=ctx.session_id)
+                task = service.start_step(task_id, args.step_id, session_id=ctx.session_id)
                 return ToolOutcome(content=f"started {args.step_id}", value=_render(task))
             if action == "advance":
-                task = service.advance_step(args.task_id, args.step_id, args.result)
+                task = service.advance_step(task_id, args.step_id, args.result)
                 return ToolOutcome(content=f"advanced {args.step_id}", value=_render(task))
             if action == "fail":
-                task = service.fail_step(args.task_id, args.step_id, args.reason or "failed")
+                task = service.fail_step(task_id, args.step_id, args.reason or "failed")
                 return ToolOutcome(content=f"failed {args.step_id}", value=_render(task))
         except ValueError as exc:
-            return _fail(str(exc))
+            return _fail(f"{exc}；{_state_hint(service, ctx.session_id)}")
         return _fail(f"unsupported action {action!r}")
 
     return [

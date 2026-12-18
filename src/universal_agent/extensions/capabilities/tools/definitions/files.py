@@ -170,6 +170,8 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             args_model=WriteFileArgs,
             handler=write_file,
             danger=DangerLevel.WRITE,
+            # 只写自己声明的路径；同一批并发写由上层计划的 resource 冲突键保守串行。
+            concurrency_safe=True,
         ),
         ToolDefinition(
             name="edit_file",
