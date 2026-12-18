@@ -1,0 +1,173 @@
+"""统一审批接线：把持久化审批凭据接到现有 Approver 与统一任务步骤。
+
+`ToolExecutor` 只认识 `Approver.approve`；这里让它调用 `AuthorizationService`
+创建/复用审批记录，等待来自可信用户入口的答复，并把结果同步回任务步骤。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import logging
+from typing import Any
+
+from universal_agent.agent.runtime.task.service import UnifiedTaskService
+from universal_agent.security.authorization.contracts import (
+    ApprovalDecisionScope,
+    ApprovalRecord,
+    ApprovalStatus,
+    RiskLevel,
+)
+from universal_agent.security.authorization.service import AuthorizationService
+from universal_agent.security.policy.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class UnifiedApprovalBroker:
+    """进程内等待 + 持久化事实源；重启后新 turn 会重新挂上等待。"""
+
+    def __init__(
+        self,
+        service: AuthorizationService,
+        *,
+        tasks: UnifiedTaskService | None = None,
+        on_resume_needed: Any = None,
+        on_approval_event: Any = None,
+    ) -> None:
+        self._service = service
+        self._tasks = tasks
+        self._waiting: dict[str, asyncio.Future[ApprovalOutcome]] = {}
+        self._pending_event = asyncio.Event()
+        # FIX-03：重启后批准原审批时没有 in-process future 可唤醒，由这个回调
+        # 触发自动续跑（复用统一任务/PersistentTaskDriver）。
+        self._on_resume_needed = on_resume_needed
+        # TASK-09：审批请求/状态变化 → 统一通知的回调（由 bootstrap 注入）。
+        # 签名 (record, event_kind) -> None（可 await）；通知失败不影响审批主流程。
+        self._on_approval_event = on_approval_event
+
+    async def _notify(self, record: Any, kind: str) -> None:
+        if self._on_approval_event is None:
+            return
+        try:
+            result = self._on_approval_event(record, kind)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            # 通知是旁路，失败不能影响审批/执行主流程。
+            _LOGGER.exception("approval notification hook failed")
+
+    @property
+    def service(self) -> AuthorizationService:
+        return self._service
+
+    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+        risk = (
+            RiskLevel(request.risk)
+            if request.risk in {item.value for item in RiskLevel}
+            else self._service.classify(request.tool, request.danger, request.arguments)
+        )
+        task_id = request.task_id
+        version = 1
+        if task_id is not None and self._tasks is not None:
+            task = self._tasks.get(task_id)
+            if task is not None:
+                version = task.revision
+        # FIX-03：重放同一操作时，若先前批准仍有效且未消费，直接复用，不重复审批。
+        # fingerprint 覆盖参数/任务/调用/risk，任何变化都会失配并新建审批。
+        digest = self._service.fingerprint(request, task_id=task_id, risk=risk)
+        if await self._service.consume_approval_by_fingerprint(digest):
+            return ApprovalOutcome(approved=True, note="resume reused prior approval")
+        record = await self._service.request_approval(
+            request, task_id=task_id, risk=risk, version=version
+        )
+        # TASK-09：审批请求 → 持久化通知（P1，待审批走可信入口）。
+        await self._notify(record, "requested")
+        if task_id is not None and self._tasks is not None:
+            resource = next(
+                (
+                    str(value)
+                    for key, value in request.arguments.items()
+                    if key in ("path", "target", "resource")
+                ),
+                None,
+            )
+            self._tasks.mark_step_awaiting_approval(task_id, record.id, resource=resource)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[ApprovalOutcome] = loop.create_future()
+        self._waiting[record.id] = future
+        self._pending_event.set()
+        try:
+            return await future
+        finally:
+            self._waiting.pop(record.id, None)
+            if not self._waiting:
+                self._pending_event.clear()
+
+    async def resolve(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        actor: str,
+        scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE,
+        note: str | None = None,
+        version: int | None = None,
+    ) -> bool:
+        existing = self._service.get_approval(approval_id)
+        if existing is None or existing.status is not ApprovalStatus.PENDING:
+            return False
+        await self._service.resolve_approval(
+            approval_id,
+            approved=approved,
+            actor=actor,
+            scope=scope,
+            note=note,
+            version=None,
+        )
+        record = self._service.get_approval(approval_id)
+        if record is None or record.status not in (
+            ApprovalStatus.APPROVED,
+            ApprovalStatus.REJECTED,
+        ):
+            return False
+        # TASK-09：审批状态变化 → 持久化通知。
+        await self._notify(record, "approved" if approved else "rejected")
+        if self._tasks is not None and record.task_id is not None:
+            self._tasks.release_step_approval(
+                approval_id, approved=approved, reason=note or "approval rejected"
+            )
+        future = self._waiting.get(approval_id)
+        if future is not None and not future.done():
+            future.set_result(
+                ApprovalOutcome(approved=approved, note=note or f"{scope.value} approval")
+            )
+        elif approved and self._on_resume_needed is not None:
+            # FIX-03：本进程没有等待中的原 turn（典型的强杀重启场景）。批准已持久化，
+            # 由回调驱动自动续跑原任务，无需用户重新发送消息。
+            self._on_resume_needed(record)
+        return True
+
+    async def wait_for_pending(self, *, wait_s: float = 2.0) -> list[ApprovalRecord]:
+        await asyncio.wait_for(self._pending_event.wait(), wait_s)
+        return self.pending()
+
+    def pending(self, session_id: str | None = None) -> list[ApprovalRecord]:
+        return self._service.pending_approvals(session_id)
+
+    def get(self, approval_id: str) -> ApprovalRecord | None:
+        return self._service.get_approval(approval_id)
+
+    async def cancel_for_task(self, task_id: str, *, actor: str) -> int:
+        count = await self._service.cancel_approvals_for_task(task_id, actor=actor)
+        for approval in self._service.cancelled_approvals_for_task(task_id):
+            future = self._waiting.get(approval.id)
+            if future is not None and not future.done():
+                future.set_result(ApprovalOutcome(approved=False, note="approval cancelled"))
+        return count
+
+    def snapshot(self) -> dict[str, Any]:
+        return self._service.snapshot()

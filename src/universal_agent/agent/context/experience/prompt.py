@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from universal_agent.agent.context.experience.digest import ExperienceDigest
 from universal_agent.agent.context.experience.origin import origin_seqs_from_digest
 
@@ -57,6 +59,39 @@ INSTRUCTIONS = """\
 """
 
 
+TASK_END_INSTRUCTIONS = """\
+一个任务刚刚结束或释放。你在后台读这个任务留存的事实记录，判断里面有没有值得留下的可复用经验。
+用户看不到你的回复，所以不要写开场白、总结或提问——你的产出只有工具调用。
+
+判断标准：有没有一条**可复用**的结论（solution / procedure / pitfall 都可以）。
+- text 写"该怎么做 / 别怎么做"，不写流水账。
+- observed 必须是材料里的原文，逐字复制，6~300 个字，不要改写、概括或拼接；服务端会做子串核对。
+- seqs 只填下面列出的可引用 seq；填别的会被服务端整条拒绝。
+- conditions 写适用条件；推断出来的原因放 inference，不要写成定论。
+- 最多写两条。没有值得留的就不调用任何工具——空手而归是正常结果。
+- 只调用 experience_write。你不能确认、修改或删除已有经验，那些要等用户裁决。
+"""
+
+
+def render_task_end_prompt(
+    *,
+    headline: str,
+    lines: Sequence[str],
+    seqs: Sequence[int],
+) -> str:
+    """任务终态经验提炼的提示词：任务事实材料 + 可引用 seq 清单。"""
+    citable = ", ".join(str(seq) for seq in seqs) if seqs else "（无）"
+    body = "\n".join(lines) if lines else "（没有可提炼的记录）"
+    return (
+        f"{TASK_END_INSTRUCTIONS}\n"
+        "---\n\n"
+        f"任务：{headline}\n\n"
+        f"{body}\n\n"
+        "---\n\n"
+        f"可引用的 seq（只能填这些，逗号分隔）：{citable}\n"
+    )
+
+
 def render_extract_prompt(digest: ExperienceDigest) -> str:
     """指令 + 证据材料 + 可引用 seq 清单。
 
@@ -78,4 +113,9 @@ def render_extract_prompt(digest: ExperienceDigest) -> str:
     )
 
 
-__all__ = ["INSTRUCTIONS", "render_extract_prompt"]
+__all__ = [
+    "INSTRUCTIONS",
+    "TASK_END_INSTRUCTIONS",
+    "render_extract_prompt",
+    "render_task_end_prompt",
+]

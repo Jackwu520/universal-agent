@@ -13,6 +13,7 @@
 """
 
 from universal_agent.extensions.worlds.home.caps import build_home_tools
+from universal_agent.extensions.worlds.home.events import HomeEventBridge
 from universal_agent.extensions.worlds.home.mock import MockHomeStore, build_mock_home_tools
 from universal_agent.extensions.worlds.home.model import (
     Entity,
@@ -27,6 +28,7 @@ __all__ = [
     "EntityState",
     "EntityType",
     "HomeError",
+    "HomeEventBridge",
     "HomeSnapshot",
     "MockHomeStore",
     "build_home_tools",

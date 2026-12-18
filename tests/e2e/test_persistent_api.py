@@ -37,6 +37,13 @@ SELECTION = ModelSelection(provider="fake", model="m")
 SESSION = "s_persist_0001"
 
 
+def _admin_client(app: Any) -> TestClient:
+    """FIX-02：管理/审批接口要求本机回环 + 管理凭据；测试从装配注入的值读取。"""
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    client.headers.update({"x-ua-control-token": app.state.admin_token})
+    return client
+
+
 def _settings(
     tmp_path: Path,
     *,
@@ -149,7 +156,7 @@ def test_service_keeps_working_after_user_leaves(tmp_path: Path) -> None:
         ],
     )
 
-    with TestClient(create_app(settings, runtime=runtime)) as client:
+    with _admin_client(create_app(settings, runtime=runtime)) as client:
         body = _wait_goal(client, "complete")
 
     goal = body["goal"]
@@ -175,7 +182,7 @@ def test_cancel_endpoint_stops_background_round_and_pauses_goal(tmp_path: Path) 
         delay=0.05,
     )
 
-    with TestClient(create_app(settings, runtime=runtime)) as client:
+    with _admin_client(create_app(settings, runtime=runtime)) as client:
         _wait_running(client)
         # 同一条串行通道：后台轮次持有锁时用户发消息/删会话都被明确拒绝。
         assert (
@@ -200,7 +207,7 @@ def test_restart_resumes_goal_after_service_stops(tmp_path: Path) -> None:
         [text_stream("慢" * 600, chunk_size=1)],
         delay=0.05,
     )
-    with TestClient(create_app(settings, runtime=runtime1)) as client:
+    with _admin_client(create_app(settings, runtime=runtime1)) as client:
         _wait_running(client)
     # 退出 with 块即服务停机（driver.stop → disposed 中止 → 目标保持 active）。
 
@@ -211,7 +218,7 @@ def test_restart_resumes_goal_after_service_stops(tmp_path: Path) -> None:
             text_stream("这次完成了"),
         ],
     )
-    with TestClient(create_app(settings, runtime=runtime2)) as client:
+    with _admin_client(create_app(settings, runtime=runtime2)) as client:
         body = _wait_goal(client, "complete")
 
     goal = body["goal"]
@@ -238,7 +245,7 @@ def test_background_round_waits_for_http_approval_then_writes(tmp_path: Path) ->
         ],
     )
 
-    with TestClient(create_app(settings, runtime=runtime)) as client:
+    with _admin_client(create_app(settings, runtime=runtime)) as client:
         pending = _wait_for(
             lambda: client.get(f"/sessions/{SESSION}/approvals").json() or None,
             what="pending approval",
@@ -269,7 +276,7 @@ def test_background_round_blocks_safely_when_approval_denied(tmp_path: Path) -> 
         ],
     )
 
-    with TestClient(create_app(settings, runtime=runtime)) as client:
+    with _admin_client(create_app(settings, runtime=runtime)) as client:
         pending = _wait_for(
             lambda: client.get(f"/sessions/{SESSION}/approvals").json() or None,
             what="pending approval",

@@ -15,19 +15,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hmac
 import ipaddress
 import json
+import logging
 import mimetypes
 import re
+import secrets
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from universal_agent.agent.context.session import commands
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
@@ -48,8 +52,27 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationState,
 )
 from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.agent.kernel.types.task import (
+    PlanMode,
+    PlanStep,
+    TaskActor,
+    TaskCategory,
+    TaskSource,
+    TaskVerification,
+    UnifiedTaskStatus,
+)
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
+from universal_agent.agent.runtime.heartbeat.contracts import (
+    HeartbeatBudget,
+    HeartbeatCheckRequest,
+    HeartbeatNotificationPref,
+    HeartbeatRunResult,
+    HeartbeatScheduleMode,
+    ResourcePolicy,
+    ScheduleOwner,
+)
+from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.agent.runtime.state.events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
@@ -63,10 +86,17 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_TURN_START,
     NoticeRaised,
 )
-from universal_agent.agent.runtime.task.driver import assess_task
+from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
+from universal_agent.agent.runtime.task.service import TaskManagementError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
+from universal_agent.platform.bootstrap.notification_wiring import (
+    EVENT_NOTIFICATION,
+    emit_security_notice,
+    emit_task_notice,
+)
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundBody,
@@ -77,12 +107,22 @@ from universal_agent.platform.configuration.config import (
     update_env_file,
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
+from universal_agent.platform.infrastructure.notifications.contracts import NoticeAction
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.security.authorization.contracts import (
+    ApprovalDecisionScope,
+    GrantScope,
+    GrantStatus,
+    ResumeStatus,
+    RiskLevel,
+)
 from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # 广播事件名 → 前端可判断的类型标签。顺序无关，只是把"有哪些事件"集中声明一次。
 _STREAM_EVENTS = (
@@ -151,6 +191,54 @@ _HIDDEN_DIRS = {
     # 运行数据（会话 / 记忆 / spill）。文件面板是给人看项目内容的，不是浏览器的 F12。
     ".ua",
 }
+
+
+class CreateUnifiedTaskRequest(BaseModel):
+    """用户/可信入口创建统一任务；权威验收条件只能从这里写入。"""
+
+    task_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=240)
+    objective: str = Field(min_length=1, max_length=2_000)
+    description: str = ""
+    category: TaskCategory = TaskCategory.IMMEDIATE
+    priority: int = Field(default=50, ge=0, le=100)
+    requirements: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    deliverables: list[str] = Field(default_factory=list)
+    conditions: list[AcceptanceCondition] = Field(default_factory=list)
+    authorization_ref: str | None = None
+    session_id: str | None = None
+
+
+class AmendUnifiedTaskRequest(BaseModel):
+    objective: str | None = Field(default=None, max_length=2_000)
+    requirements: list[str] | None = None
+    constraints: list[str] | None = None
+    deliverables: list[str] | None = None
+    conditions: list[AcceptanceCondition] | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+    reason: str = ""
+
+
+class UnifiedTaskControlRequest(BaseModel):
+    reason: str = ""
+
+
+class UnifiedTaskAutonomyRequest(BaseModel):
+    enabled: bool
+    direction: str | None = None
+    max_rounds: int | None = Field(default=None, ge=0)
+
+
+class UnifiedTaskVerifyRequest(BaseModel):
+    verified: bool
+    reason: str = ""
+    evidence: list[str] = Field(default_factory=list)
+
+
+class UnifiedTaskPlanRequest(BaseModel):
+    steps: list[PlanStep]
+    mode: PlanMode | None = None
 
 
 class NewSession(BaseModel):
@@ -232,6 +320,68 @@ class HomeAction(BaseModel):
 class ApprovalDecision(BaseModel):
     approved: bool
     note: str | None = None
+    scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
+    version: int | None = None
+
+
+class NoticeFeedbackRequest(BaseModel):
+    action: str = Field(min_length=1, max_length=64)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class NoticePreferencesRequest(BaseModel):
+    master_enabled: bool | None = None
+    channels_enabled: dict[str, bool] | None = None
+    types_enabled: dict[str, bool] | None = None
+    dnd_start: str | None = None
+    dnd_end: str | None = None
+    timezone: str | None = None
+    similar_cooldown_s: float | None = None
+    proactive_daily_limit: int | None = None
+    tasks_enabled: dict[str, bool] | None = None
+    dnd_bypass_types: list[str] | None = None
+    digest_enabled: bool | None = None
+    digest_time: str | None = None
+    digest_period_days: int | None = None
+    digest_scope: list[str] | None = None
+
+
+class GrantCreate(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = ""
+    scope: GrantScope
+    tools: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+    max_risk: RiskLevel = RiskLevel.R2
+    session_id: str | None = None
+    task_id: str | None = None
+    subject: str | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    reason: str = ""
+
+
+class GrantUpdate(BaseModel):
+    name: str | None = None
+    tools: tuple[str, ...] | None = None
+    resources: tuple[str, ...] | None = None
+    actions: tuple[str, ...] | None = None
+    max_risk: RiskLevel | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    subject: str | None = None
+    task_id: str | None = None
+    session_id: str | None = None
+
+
+class DenyRuleRequest(BaseModel):
+    pattern: str = Field(min_length=1, max_length=200)
+
+
+class PluginClaimRequest(BaseModel):
+    plugin_id: str = Field(min_length=1, max_length=120)
+    claims: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorldToggle(BaseModel):
@@ -260,6 +410,120 @@ class SettingsPatch(BaseModel):
     context_window: int | None = None
     max_output_tokens: int | None = None
     safety_margin_tokens: int | None = None
+
+
+class HeartbeatTaskCreate(BaseModel):
+    """创建长期关注任务（用户控制面）。"""
+
+    title: str = Field(min_length=1, max_length=120)
+    objective: str = Field(min_length=1, max_length=2_000)
+    exploration_directions: list[str] = Field(default_factory=list)
+    authorization_ref: str | None = None
+    scope: str | None = None
+    schedule_mode: str | None = None
+    interval_seconds: float | None = None
+    next_check_at: str | None = None
+    resource_policy: str | None = None
+    priority: str = "normal"
+    budget: dict[str, Any] | None = None
+    notification: dict[str, Any] | None = None
+
+
+class HeartbeatTaskPatch(BaseModel):
+    """修改任务配置/调度时间：仅显式出现的字段生效（`model_fields_set`）。"""
+
+    title: str | None = None
+    objective: str | None = None
+    exploration_directions: list[str] | None = None
+    authorization_ref: str | None = None
+    schedule_mode: str | None = None
+    interval_seconds: float | None = None
+    next_check_at: str | None = None
+    resource_policy: str | None = None
+    priority: str | None = None
+    budget: dict[str, Any] | None = None
+    notification: dict[str, Any] | None = None
+    agent_schedule_allowed: bool | None = None
+    schedule_owner: str | None = None
+    reason: str | None = None
+
+
+class HeartbeatAction(BaseModel):
+    reason: str | None = None
+
+
+class HeartbeatAutonomy(BaseModel):
+    enabled: bool
+    reason: str | None = None
+
+
+_HEARTBEAT_NOT_FOUND_CODES = frozenset({"task_not_found"})
+_HEARTBEAT_CONFLICT_CODES = frozenset(
+    {
+        "task_not_active",
+        "task_cancelled",
+        "task_paused",
+        "user_schedule_priority",
+        "config_version_mismatch",
+        "agent_cannot_resume_user_paused_task",
+    }
+)
+
+
+def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
+    """把服务层稳定错误码映射为 HTTP 状态（404 不存在 / 409 状态冲突 / 400 校验）。"""
+    if exc.code in _HEARTBEAT_NOT_FOUND_CODES:
+        status = 404
+    elif exc.code in _HEARTBEAT_CONFLICT_CODES:
+        status = 409
+    else:
+        status = 400
+    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+
+def _parse_api_time(value: str) -> datetime:
+    """解析 ISO 8601 预约时间；无时区按 UTC 处理，非法格式抛 HeartbeatError。"""
+    raw = (value or "").strip()
+    if not raw:
+        raise HeartbeatError("invalid_next_check_at", "next_check_at must not be empty")
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise HeartbeatError(
+            "invalid_next_check_at", f"next_check_at must be ISO 8601: {value!r}"
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _parse_heartbeat_budget(raw: dict[str, Any] | None) -> HeartbeatBudget:
+    try:
+        return HeartbeatBudget(**(raw or {}))
+    except ValidationError as exc:
+        raise HeartbeatError("invalid_budget", str(exc)) from exc
+
+
+def _parse_heartbeat_notification(raw: dict[str, Any] | None) -> HeartbeatNotificationPref:
+    try:
+        return HeartbeatNotificationPref(**(raw or {}))
+    except ValidationError as exc:
+        raise HeartbeatError("invalid_notification", str(exc)) from exc
+
+
+class HeartbeatModeParseError(ValueError):
+    """调度模式/策略/归属字面量非法。"""
+
+
+def _heartbeat_enum(enum_type: Any, value: Any, *, field: str) -> Any:
+    if isinstance(value, enum_type):
+        return value
+    try:
+        return enum_type(value)
+    except ValueError as exc:
+        allowed = ", ".join(item.value for item in enum_type)
+        raise HeartbeatModeParseError(f"{field} must be one of: {allowed}") from exc
 
 
 class ApprovalBroker:
@@ -303,7 +567,7 @@ class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.runtime: Runtime | None = None
-        self.broker = ApprovalBroker()
+        self.broker: Any = ApprovalBroker()
         self.locks: dict[str, asyncio.Lock] = {}
         # 常驻 Agent 的**创建**互斥，与 `locks`（一轮一条）刻意分开：
         # `/messages` 与 `/stream` 已经持有 turn 锁再进来，若复用同一把锁就是自己等
@@ -311,6 +575,9 @@ class AppState:
         # 常驻 Agent——两条路要在"建"这一步串起来，才能保证只有一个写入者。
         self.create_locks: dict[str, asyncio.Lock] = {}
         self.runners: dict[str, Agent] = {}
+        # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
+        # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
+        self.interactive_sessions: set[str] = set()
         # 常驻 Agent：session_id → (log, agent)。**log 必须一起缓存**，原因见 `_resident`。
         self.residents: OrderedDict[str, tuple[SessionLog, Agent]] = OrderedDict()
         # 装配换过（目前只有换工作区）但当时**正在跑 turn** 的会话。它们的 Agent 已经
@@ -318,6 +585,8 @@ class AppState:
         self.stale: set[str] = set()
         # 持续任务驱动（服务生命周期内存在）。关闭 `task_driver` 时为 None。
         self.driver: PersistentTaskDriver | None = None
+        # FIX-02：管理面凭据（create_app 注入）。不写日志、不进模型上下文/工具返回。
+        self.admin_token: str = ""
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self.locks.setdefault(session_id, asyncio.Lock())
@@ -326,45 +595,236 @@ class AppState:
         return self.create_locks.setdefault(session_id, asyncio.Lock())
 
 
-def create_app(settings: Settings | None = None, *, runtime: Runtime | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    runtime: Runtime | None = None,
+    control_token: str | None = None,
+    request_stop: Callable[[], None] | None = None,
+) -> FastAPI:
+    """创建 HTTP 应用。
+
+    `control_token` / `request_stop` 只由独立后端入口传入：前者启用唯一一个
+    本机控制面停止端点（仍要求回环请求 + 令牌），后者把"停止"接到 uvicorn 的
+    `should_exit`。测试与嵌入式调用不传，控制端点不存在。
+    """
     state = AppState(settings or Settings.load())
+
+    # FIX-02：管理面凭据。独立后端形态复用 control_token（与 /control/stop 同源，
+    # 已写入数据目录 backend.json，该文件在工作区之外，普通工作区读文件工具拿不到）；
+    # 嵌入式/测试形态不传 control_token，这里生成一次性随机值，不写盘、不打日志。
+    # 两条传递通道：header `x-ua-control-token`（脚本/测试）与 HttpOnly cookie
+    # `ua_admin`（同源前端）。cookie 由 SPA 响应设置，前端无需持有明文凭据。
+    admin_token = control_token or secrets.token_urlsafe(32)
+    state.admin_token = admin_token
+
+    def _require_admin(request: Request) -> None:
+        """管理面守卫：本机回环 + 管理凭据（header 或 HttpOnly cookie 二选一）。
+
+        认证失败一律 403，不静默降级到"无凭据放行"。凭据本身不出现在响应体、
+        日志与模型上下文；前端由 SPA 响应写入的 cookie 自动携带，无需显示明文。
+        """
+        _require_loopback_client(request)
+        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+        if not presented or not hmac.compare_digest(presented, admin_token):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ADMIN_TOKEN_INVALID",
+                    "message": "管理操作需要本机回环请求与有效管理凭据",
+                },
+            )
+
+    _ADMIN = [Depends(_require_admin)]
+
+    async def _resume_approval_execution(record: Any) -> None:
+        """FIX-03：批准原审批后自动续跑原操作（重启恢复的核心）。
+
+        重新校验顺序体现任务书的边界：任务状态、紧急停止、参数指纹、授权有效性。
+        任一项不满足就把恢复意图标记 BLOCKED 并留审计，绝不执行。校验通过后注入
+        一条 developer 续跑指令并跑一轮；模型重新发出同一工具调用时，broker 用
+        fingerprint 复用已批准凭据，不重复审批。
+        """
+        rt = state.runtime
+        if rt is None:
+            return
+        session_id = record.session_id
+        task_id = record.task_id
+        # 1) 紧急停止：任何恢复都不得越过全局停止。
+        if rt.authorization.emergency:
+            for intent in rt.authorization.pending_resumes_for_approval(record.id):
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
+                )
+            return
+        # 2) 任务状态：被取消/归档的任务不得续跑。
+        if task_id is not None:
+            task = rt.unified_tasks.get(task_id)
+            if task is not None and task.status.value in ("cancelled", "archived"):
+                for intent in rt.authorization.pending_resumes_for_approval(record.id):
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
+                    )
+                return
+        # 3) 参数/授权变化：pending_resumes 已过滤"approval 仍 APPROVED、凭据未消费、
+        #    未过期、fingerprint 匹配"；这里再取一次作为执行前最终校验。
+        intents = rt.authorization.pending_resumes_for_approval(record.id)
+        if not intents:
+            return
+        # 4) 会话独占 + 续跑（复用统一任务体系的每会话锁与常驻 Agent）。
+        async with state.lock(session_id):
+            try:
+                _log, agent = await _resident(rt, session_id, rebind=True)
+            except Exception:
+                for intent in intents:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="session unavailable"
+                    )
+                return
+            if agent.status is not AgentStatus.IDLE:
+                # 会话正忙：不抢写，留待下次 driver 扫描或用户交互再推进。
+                return
+            lines = [
+                "上一步操作已获用户批准，请继续执行原任务。",
+                f"操作：{record.tool}",
+            ]
+            if task_id is not None:
+                lines[0] = f"统一任务 {task_id}：上一步操作已获批准，请继续完成原任务。"
+            if record.tool_call_id:
+                lines.append(f"原工具调用标识：{record.tool_call_id}")
+            agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+            await agent.run_turn()
+        # 5) 结果核验：turn 结束后把仍 PENDING 的意图标记为已执行（工具已在 turn 内
+        #    经 fingerprint 复用凭据落地；副作用证据由任务步骤与工具结果负责）。
+        for intent in intents:
+            current = rt.authorization.get_resume(intent.id)
+            if current is not None and current.status is ResumeStatus.PENDING:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.EXECUTED, reason="auto-resume turn completed"
+                )
+        # TASK-09：恢复执行完成也生成统一任务完成通知（去重键按任务+会话稳定）。
+        notifier = getattr(rt, "notifications", None)
+        if notifier is not None:
+            from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+
+            await emit_task_notice(
+                notifier,
+                task_id=task_id or record.id,
+                session_id=session_id,
+                type_=NoticeType.TASK_COMPLETED,
+                title="恢复任务已完成",
+                body=f"审批后自动续跑的操作 {record.tool} 已完成",
+            )
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        state.runtime = runtime or await Runtime.create(state.settings)
-        # 主动提醒：服务启动即开始轮询。用户不发消息时也能到点触发。
-        if state.runtime.reminders is not None:
-            state.runtime.reminders.start()
-        # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
-        # 轮次共用每会话锁，不会出现两个执行者。
-        if state.settings.task_driver:
-            state.driver = PersistentTaskDriver(
-                state.runtime,
-                _ApiTaskHost(state),
-                poll_interval_s=state.settings.task_driver_poll_s,
-                max_concurrent_rounds=state.settings.task_driver_max_concurrent,
-            )
-            state.driver.start()
+        # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
+        # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
+        rt = runtime or await Runtime.create(state.settings)
+        state.runtime = rt
+        # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
+        state.broker = rt.approvals
+        # FIX-03：重启后批准原审批时，原 turn 的 future 已随进程消失。用回调把这次
+        # 批准转成一次自动续跑（复用统一任务体系与每会话锁），无需用户重发消息。
+        rt.approvals._on_resume_needed = lambda record: asyncio.create_task(
+            _resume_approval_execution(record)
+        )
+        # TASK-06：API 进程内把心跳执行宿主接到与用户消息同一把每会话锁与常驻 Agent 上，
+        # 并接入交互探针；用户实时交互时后台心跳按资源策略让位。
+        heartbeat = getattr(rt, "heartbeat", None)
+        if heartbeat is not None:
+            heartbeat.set_runner(_HeartbeatApiRunner(state))
+            heartbeat.set_interaction_probe(_heartbeat_interaction_probe)
+        try:
+            # 同一个 Runtime/App 被重复进入 lifespan（测试或嵌入式）且上一轮已完整
+            # 停止时，重建登记表再启动；否则保留原生命周期（首次进入为 IDLE）。
+            if rt.lifecycle.state in (LifecycleState.STOPPED, LifecycleState.FAILED):
+                rt.reset_lifecycle()
+            # 持续任务驱动：服务在线时，active 目标的会话由后台续跑；用户发消息与该
+            # 轮次共用每会话锁，不会出现两个执行者。
+            if state.settings.task_driver:
+                driver = PersistentTaskDriver(
+                    rt,
+                    _ApiTaskHost(state),
+                    poll_interval_s=state.settings.task_driver_poll_s,
+                    max_concurrent_rounds=state.settings.task_driver_max_concurrent,
+                )
+                state.driver = driver
+                rt.lifecycle.register(
+                    "task-driver",
+                    ServicePhase.TASK_EXECUTION,
+                    start=driver.start,
+                    stop=driver.stop,
+                    begin_shutdown=driver.begin_shutdown,
+                )
+            # 提醒（事件生产）已在 Runtime 装配时登记；统一从这里启动，重复调用幂等。
+            await rt.lifecycle.start()
+        except BaseException:
+            state.driver = None
+            state.runtime = None
+            with contextlib.suppress(Exception):
+                await rt.close()
+            raise
         try:
             yield
         finally:
-            # 先停驱动（取消在途轮次、目标保留 active），再关运行时资源。
-            if state.driver is not None:
-                await state.driver.stop()
+            # 统一关闭：Runtime.close 先停生命周期（先拒收新任务，再事件生产 → 任务执行），
+            # 再释放执行器/MCP/存储等资源。关闭期间后台驱动不会再开新轮次。
+            try:
+                await rt.close()
+            finally:
                 state.driver = None
-            await state.runtime.close()
-            state.runtime = None
+                state.runtime = None
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
+    api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
 
     def get_runtime() -> Runtime:
         if state.runtime is None:  # pragma: no cover - lifespan 保证
             raise HTTPException(status_code=503, detail="runtime not ready")
         return state.runtime
 
+    def get_heartbeat() -> Any:
+        heartbeat = getattr(get_runtime(), "heartbeat", None)
+        if heartbeat is None:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "heartbeat_unavailable", "message": "heartbeat is not configured"},
+            )
+        return heartbeat
+
+    def _heartbeat_interaction_probe(session_id: str | None) -> bool:
+        """用户是否正在实时交互：实时请求期间或该会话回合锁被占用。
+
+        心跳自身执行时会持有会话锁，但它只在检查开始前调用本探针，并在自身占用
+        之前判断，所以不会把自己当成用户交互而永远让位。
+        """
+        if state.interactive_sessions:
+            return True
+        if session_id is None:
+            return False
+        return state.lock(session_id).locked()
+
     @api.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    if control_token:
+
+        @api.post("/control/stop")
+        async def control_stop(request: Request) -> dict[str, str]:
+            """显式停止独立后端：仅本机回环 + 控制令牌，由 uvicorn 走正常 lifespan 收尾。"""
+            _require_loopback_client(request)
+            presented = request.headers.get("x-ua-control-token", "")
+            if not hmac.compare_digest(presented, control_token):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "CONTROL_TOKEN_INVALID", "message": "控制令牌不匹配"},
+                )
+            if request_stop is None:  # pragma: no cover - 仅防御装配错误
+                raise HTTPException(status_code=503, detail="shutdown is not wired")
+            request_stop()
+            return {"status": "stopping"}
 
     @api.get("/notices")
     async def notices(request: Request) -> StreamingResponse:
@@ -892,6 +1352,118 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             agent.cancel(cause, reason=reason)
             return True
 
+    class _HeartbeatApiRunner:
+        """心跳检查执行宿主：与用户消息、任务驱动共用同一把每会话锁和常驻 Agent。
+
+        不新开执行通道：仍走 `_resident` 建的既有 Agent（工具执行器、Security 审批、
+        记忆/上下文装配完全一致），以 `background=True` 套用无人值守执行守卫，并以
+        可信内部来源（driver）落盘检查指令。首次检查创建任务主会话并回传 session_id，
+        之后复用同一主会话（任务 ↔ 主会话一一对应）。
+        """
+
+        def __init__(self, app_state: AppState) -> None:
+            self._state = app_state
+
+        async def _deliver(
+            self, session_id: str, request: HeartbeatCheckRequest
+        ) -> HeartbeatRunResult:
+            app_state = self._state
+            rt = app_state.runtime
+            if rt is None:
+                return HeartbeatRunResult(
+                    status="failed", session_id=session_id, detail="runtime_unavailable"
+                )
+            bus = TypedEventBus()
+            log, agent = await _resident(
+                rt,
+                session_id,
+                permission=None,
+                max_steps=None,
+                bus=bus,
+                background=True,
+            )
+            app_state.runners[session_id] = agent
+            try:
+                agent.send(request.prompt, source=DRIVER_INBOX_SOURCE)
+                result = await agent.run_turn()
+            finally:
+                if app_state.runners.get(session_id) is agent:
+                    app_state.runners.pop(session_id, None)
+                with contextlib.suppress(Exception):
+                    await log.flush(durable=True)
+            if result is None:
+                return HeartbeatRunResult(
+                    status="busy", session_id=session_id, detail="turn_not_started"
+                )
+            if result.error is not None and not result.text:
+                return HeartbeatRunResult(
+                    status="failed",
+                    session_id=session_id,
+                    tokens_input=result.usage.input_tokens,
+                    tokens_output=result.usage.output_tokens,
+                    steps=result.steps,
+                    detail=f"turn_error: {result.error}",
+                )
+            return HeartbeatRunResult(
+                status="completed",
+                text=result.text or "",
+                tokens_input=result.usage.input_tokens,
+                tokens_output=result.usage.output_tokens,
+                steps=result.steps,
+                session_id=session_id,
+            )
+
+        async def run_check(self, request: HeartbeatCheckRequest) -> HeartbeatRunResult:
+            app_state = self._state
+            rt = app_state.runtime
+            if rt is None:
+                return HeartbeatRunResult(status="failed", detail="runtime_unavailable")
+            session_id = request.session_id
+            created = False
+            try:
+                if session_id is None:
+                    log = await rt.new_session(title=f"心跳：{request.task_title}"[:80])
+                    session_id = str(log.session_id)
+                    created = True
+                    # 模型执行前立刻绑定主会话：超时/取消时宿主无法返回结果，否则
+                    # 任务侧仍为 session_id=None，下一次检查会再建第二个主会话。
+                    if request.session_binder is not None:
+                        try:
+                            await request.session_binder(session_id)
+                        except Exception:
+                            _LOGGER.exception(
+                                "heartbeat session binding failed (task=%s session=%s)",
+                                request.task_id,
+                                session_id,
+                            )
+                lock = app_state.lock(session_id)
+                if lock.locked():
+                    return HeartbeatRunResult(
+                        status="busy",
+                        session_id=session_id,
+                        session_created=created,
+                        detail="session_busy",
+                    )
+                async with lock:
+                    result = await self._deliver(session_id, request)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return HeartbeatRunResult(
+                    status="failed",
+                    session_id=session_id,
+                    session_created=created,
+                    detail=f"{type(exc).__name__}: {exc}"[:500],
+                )
+            if created and result.status == "completed":
+                result = result.model_copy(update={"session_created": True})
+            if result.session_id is None:
+                result = result.model_copy(update={"session_id": session_id})
+            return result
+
+        async def aclose(self) -> None:
+            return None
+
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, payload: SendMessage) -> dict[str, Any]:
         rt = get_runtime()
@@ -899,19 +1471,24 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
         if lock.locked():
             raise HTTPException(status_code=409, detail="session is already running a turn")
         async with lock:
-            log, agent = await _resident(
-                rt, session_id, permission=payload.permission, max_steps=payload.max_steps
-            )
-            command = commands.parse(payload.text)
-            if command is not None:
-                # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
-                return await _run_command(log, command)
-            state.runners[session_id] = agent
+            # 用户实时请求在场：心跳交互探针据此让位（结束即移除，不把后台自己算进来）。
+            state.interactive_sessions.add(session_id)
             try:
-                agent.send(payload.text)
-                result = await agent.run_turn()
+                log, agent = await _resident(
+                    rt, session_id, permission=payload.permission, max_steps=payload.max_steps
+                )
+                command = commands.parse(payload.text)
+                if command is not None:
+                    # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
+                    return await _run_command(log, command)
+                state.runners[session_id] = agent
+                try:
+                    agent.send(payload.text)
+                    result = await agent.run_turn()
+                finally:
+                    state.runners.pop(session_id, None)
             finally:
-                state.runners.pop(session_id, None)
+                state.interactive_sessions.discard(session_id)
         if result is None:  # pragma: no cover - 输入非空必然有 turn
             raise HTTPException(status_code=500, detail="turn did not run")
         return result.model_dump(mode="json")
@@ -927,28 +1504,32 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
 
         async def run_turn() -> Any:
             async with lock:
-                # 必须在锁内取常驻 Agent。若在锁外取，两个并发请求会各自拿到同一份旧快照；
-                # 前一个 turn 写完后，后一个仍从旧 seq 继续追加，事件流出现重复 seq，
-                # 整个会话再也无法读取。
-                log, agent = await _resident(
-                    rt,
-                    session_id,
-                    permission=payload.permission,
-                    max_steps=payload.max_steps,
-                    bus=bus,
-                )
-                command = commands.parse(payload.text)
-                if command is not None:
-                    # 命令不经过模型：省一次调用，而且结果可预测——`/goal clear`
-                    # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
-                    await _run_command(log, command, bus=bus)
-                    return "command"
-                state.runners[session_id] = agent
+                state.interactive_sessions.add(session_id)
                 try:
-                    agent.send(payload.text)
-                    return await agent.run_turn()
+                    # 必须在锁内取常驻 Agent。若在锁外取，两个并发请求会各自拿到同一份旧快照；
+                    # 前一个 turn 写完后，后一个仍从旧 seq 继续追加，事件流出现重复 seq，
+                    # 整个会话再也无法读取。
+                    log, agent = await _resident(
+                        rt,
+                        session_id,
+                        permission=payload.permission,
+                        max_steps=payload.max_steps,
+                        bus=bus,
+                    )
+                    command = commands.parse(payload.text)
+                    if command is not None:
+                        # 命令不经过模型：省一次调用，而且结果可预测——`/goal clear`
+                        # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
+                        await _run_command(log, command, bus=bus)
+                        return "command"
+                    state.runners[session_id] = agent
+                    try:
+                        agent.send(payload.text)
+                        return await agent.run_turn()
+                    finally:
+                        state.runners.pop(session_id, None)
                 finally:
-                    state.runners.pop(session_id, None)
+                    state.interactive_sessions.discard(session_id)
 
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
@@ -1079,25 +1660,267 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             "pending_next_step": agent.inbox.pending(InboxKind.NEXT_STEP),
         }
 
-    @api.get("/sessions/{session_id}/approvals")
+    @api.get("/sessions/{session_id}/approvals", dependencies=_ADMIN)
     async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+        records = state.broker.pending(session_id)
         return [
             {
+                "id": item.id,
                 "tool_call_id": item.tool_call_id,
                 "tool": item.tool,
-                "danger": str(item.danger),
+                "danger": item.danger,
+                "risk": item.risk.value,
                 "reason": item.reason,
                 "arguments": item.arguments,
+                "task_id": item.task_id,
+                "must_confirm": item.must_confirm,
             }
-            for item in state.broker.pending(session_id)
+            for item in records
         ]
 
-    @api.post("/sessions/{session_id}/approvals/{call_id}")
+    @api.post("/sessions/{session_id}/approvals/{call_id}", dependencies=_ADMIN)
     async def decide(session_id: str, call_id: str, payload: ApprovalDecision) -> JSONResponse:
-        _ = session_id
-        if not state.broker.resolve(call_id, payload):
+        record = state.broker.get(call_id)
+        if record is None:
+            record = state.broker.service.find_pending_by_call(call_id)
+        if record is None or record.session_id != session_id:
             raise HTTPException(status_code=404, detail="no pending approval with that id")
-        return JSONResponse({"resolved": True})
+        resolved = await state.broker.resolve(
+            record.id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": record.id})
+
+    # —— 统一授权管理（FIX-02：本机回环 + 管理凭据；不是跨设备身份鉴权）——
+
+    @api.get("/authz", dependencies=_ADMIN)
+    async def authz_snapshot() -> dict[str, Any]:
+        return cast(dict[str, Any], state.broker.snapshot())
+
+    @api.get("/authz/grants", dependencies=_ADMIN)
+    async def list_grants() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.service.list_grants()]
+
+    @api.post("/authz/grants", dependencies=_ADMIN)
+    async def create_grant(payload: GrantCreate) -> dict[str, Any]:
+        grant = await state.broker.service.create_grant(
+            payload.id,
+            scope=payload.scope,
+            actor="user",
+            name=payload.name,
+            tools=payload.tools,
+            resources=payload.resources,
+            actions=payload.actions,
+            max_risk=payload.max_risk,
+            session_id=payload.session_id,
+            task_id=payload.task_id,
+            subject=payload.subject,
+            expires_at=payload.expires_at,
+            max_uses=payload.max_uses,
+            reason=payload.reason,
+        )
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.patch("/authz/grants/{grant_id}", dependencies=_ADMIN)
+    async def update_grant(grant_id: str, payload: GrantUpdate) -> dict[str, Any]:
+        changes = {key: value for key, value in payload.model_dump().items() if value is not None}
+        try:
+            grant = await state.broker.service.update_grant(grant_id, **changes)
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/grants/{grant_id}/revoke", dependencies=_ADMIN)
+    async def revoke_grant(grant_id: str) -> dict[str, Any]:
+        try:
+            grant = await state.broker.service.set_grant_status(
+                grant_id, GrantStatus.REVOKED, actor="user"
+            )
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/deny-rules", dependencies=_ADMIN)
+    async def add_deny_rule(payload: DenyRuleRequest) -> dict[str, Any]:
+        rules = await state.broker.service.add_deny_rule(payload.pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.delete("/authz/deny-rules/{pattern}", dependencies=_ADMIN)
+    async def remove_deny_rule(pattern: str) -> dict[str, Any]:
+        rules = await state.broker.service.remove_deny_rule(pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.get("/authz/approvals", dependencies=_ADMIN)
+    async def list_approvals() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.pending()]
+
+    @api.post("/authz/approvals/{approval_id}/decide", dependencies=_ADMIN)
+    async def decide_approval(approval_id: str, payload: ApprovalDecision) -> JSONResponse:
+        resolved = await state.broker.resolve(
+            approval_id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": approval_id})
+
+    @api.post("/authz/plugin-claims", dependencies=_ADMIN)
+    async def plugin_claims(payload: PluginClaimRequest) -> dict[str, bool]:
+        state.broker.service.register_plugin_claim(payload.plugin_id, payload.claims, actor="user")
+        return {"recorded": True}
+
+    async def _emit_security(title: str, body: str) -> None:
+        """安全事件通知是旁路；失败不得回滚管理操作。"""
+        notifier = getattr(get_runtime(), "notifications", None)
+        if notifier is None:
+            return
+        try:
+            await emit_security_notice(notifier, title=title, body=body)
+        except Exception:
+            _LOGGER.exception("security notification failed")
+
+    @api.post("/authz/emergency-stop", dependencies=_ADMIN)
+    async def emergency_stop() -> dict[str, bool]:
+        await state.broker.service.emergency_stop(actor="user")
+        await _emit_security("紧急停止已启用", "所有自主执行已被管理员停止")
+        return {"emergency": True}
+
+    @api.post("/authz/emergency-resume", dependencies=_ADMIN)
+    async def emergency_resume() -> dict[str, bool]:
+        await state.broker.service.emergency_resume(actor="user")
+        await _emit_security("紧急停止已解除", "管理员已恢复自主执行")
+        return {"emergency": False}
+
+    # —— TASK-09 统一通知中心（用户侧查询/反馈；管理配置走 _ADMIN）——
+
+    def _notifier() -> Any:
+        notifier = getattr(get_runtime(), "notifications", None)
+        if notifier is None:
+            raise HTTPException(status_code=503, detail="notification service unavailable")
+        return notifier
+
+    @api.get("/notifications")
+    async def list_notifications(
+        source: str | None = None,
+        type: str | None = None,
+        priority_min: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """查询通知历史（多端可同步查询同一份持久化状态）。"""
+        from universal_agent.platform.infrastructure.notifications.contracts import NoticePriority
+
+        pmin = NoticePriority(priority_min) if priority_min is not None else None
+        notes = _notifier().list_notifications(source=source, type_=type, priority_min=pmin)
+        return [n.model_dump(mode="json") for n in notes]
+
+    @api.get("/notifications/stream")
+    async def notification_stream(request: Request) -> StreamingResponse:
+        """统一通知实时流：复用 notice_bus + SSE 机制，与既有 /notices 并行不互相计数。"""
+        rt = get_runtime()
+
+        async def generator() -> AsyncIterator[bytes]:
+            queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def forward(payload_: Any) -> None:
+                data = (
+                    payload_.model_dump(mode="json")
+                    if isinstance(payload_, BaseModel)
+                    else payload_
+                )
+                frame = json.dumps(
+                    {"type": EVENT_NOTIFICATION, "data": data}, ensure_ascii=False, default=str
+                )
+                await queue.put(f"data: {frame}\n\n")
+
+            unsubscribe = rt.notice_bus.on(EVENT_NOTIFICATION, forward)
+            try:
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
+                    except TimeoutError:
+                        if await request.is_disconnected():
+                            break
+                        yield b": keepalive\n\n"
+                        continue
+                    yield chunk.encode("utf-8")
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(generator(), media_type="text/event-stream")
+
+    @api.get("/notifications/{note_id}")
+    async def get_notification(note_id: str) -> dict[str, Any]:
+        note = _notifier().get_notification(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail="notification not found")
+        return cast(dict[str, Any], note.model_dump(mode="json"))
+
+    @api.post("/notifications/{note_id}/feedback")
+    async def notification_feedback(
+        note_id: str, payload: NoticeFeedbackRequest
+    ) -> dict[str, bool]:
+        """用户反馈/交互动作：只记录意图，业务变更回原系统执行，不绕过权限。"""
+        try:
+            action = NoticeAction(payload.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid notice action") from exc
+        ok = _notifier().feedback(note_id, action, payload.payload)
+        if not ok:
+            raise HTTPException(status_code=404, detail="notification not found or no-op")
+        return {"ok": True}
+
+    @api.post("/notifications/{note_id}/resend", dependencies=_ADMIN)
+    async def notification_resend(note_id: str) -> dict[str, bool]:
+        """手动重发失败通知（管理操作）。"""
+        ok = await _notifier().retry_failed(note_id)
+        if not ok:
+            raise HTTPException(status_code=409, detail="notification not resendable")
+        return {"ok": True}
+
+    @api.post("/notifications/tick", dependencies=_ADMIN)
+    async def notification_tick() -> dict[str, int]:
+        """手动触发一次通知维护（正常由既有 UnifiedScheduler 周期调用）。"""
+        return cast(dict[str, int], await _notifier().tick())
+
+    @api.get("/notifications/config", dependencies=_ADMIN)
+    async def notification_config() -> dict[str, Any]:
+        notifier = _notifier()
+        return {
+            "preferences": notifier.preferences().model_dump(mode="json"),
+            "channels": [c.model_dump(mode="json") for c in notifier.list_channels()],
+        }
+
+    @api.patch("/notifications/config", dependencies=_ADMIN)
+    async def update_notification_config(payload: NoticePreferencesRequest) -> dict[str, Any]:
+        from universal_agent.platform.infrastructure.notifications.store import (
+            NotificationPreferences,
+        )
+
+        notifier = _notifier()
+        current = notifier.preferences().model_dump()
+        updates = payload.model_dump(exclude_none=True)
+        merged = {**current, **updates}
+        prefs = NotificationPreferences.model_validate(merged)
+        notifier.set_preferences(prefs)
+        return {"ok": True, "preferences": prefs.model_dump(mode="json")}
+
+    @api.post("/notifications/channels/{name}/toggle", dependencies=_ADMIN)
+    async def toggle_notification_channel(name: str, enabled: bool = True) -> dict[str, bool]:
+        ok = _notifier().enable_channel(name, enabled)
+        if not ok:
+            raise HTTPException(status_code=404, detail="channel not registered")
+        return {"ok": True}
 
     @api.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, payload: RenameSession) -> dict[str, Any]:
@@ -1125,6 +1948,237 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
         return {"deleted": True}
+
+    # —— 心跳长期关注任务管理（TASK-06）：稳定后端 API，前后端解耦，本期不做管理前端 ——
+    # 与既有敏感控制面一致：管理接口只接受本机回环请求（本部署无身份鉴权；回环限制不等于鉴权）。
+    _HEARTBEAT_LOOPBACK = [Depends(_require_loopback_client)]
+
+    @api.get("/heartbeat/status", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_status() -> dict[str, Any]:
+        """心跳运行状态：开关、配置、任务计数、在途检查数。"""
+        return cast(dict[str, Any], get_heartbeat().status())
+
+    @api.get("/heartbeat/tasks", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_list_tasks(status: str | None = None) -> list[dict[str, Any]]:
+        """任务列表（含调度、授权范围、预算消耗、最近历史与修改记录）。"""
+        hb = get_heartbeat()
+        items: list[dict[str, Any]] = []
+        for task in hb.list_tasks():
+            if status is not None and task.status.value != status:
+                continue
+            detail = hb.describe_task(task.task_id)
+            if detail is not None:
+                items.append(cast(dict[str, Any], detail))
+        return items
+
+    @api.post("/heartbeat/tasks", status_code=201, dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_create_task(payload: HeartbeatTaskCreate) -> dict[str, Any]:
+        """用户创建长期关注任务：目标/授权方向/调度模式/预算/通知偏好。"""
+        hb = get_heartbeat()
+        try:
+            mode = (
+                _heartbeat_enum(HeartbeatScheduleMode, payload.schedule_mode, field="schedule_mode")
+                if payload.schedule_mode is not None
+                else HeartbeatScheduleMode.AGENT
+            )
+            policy = (
+                _heartbeat_enum(ResourcePolicy, payload.resource_policy, field="resource_policy")
+                if payload.resource_policy is not None
+                else None
+            )
+            budget = _parse_heartbeat_budget(payload.budget) if payload.budget is not None else None
+            notification = (
+                _parse_heartbeat_notification(payload.notification)
+                if payload.notification is not None
+                else None
+            )
+            next_at = _parse_api_time(payload.next_check_at) if payload.next_check_at else None
+            task = await hb.create_task(
+                title=payload.title,
+                objective=payload.objective,
+                exploration_directions=payload.exploration_directions,
+                authorization_ref=payload.authorization_ref,
+                scope=payload.scope,
+                schedule_mode=mode,
+                interval_seconds=payload.interval_seconds,
+                next_check_at=next_at,
+                resource_policy=policy,
+                priority=payload.priority,
+                budget=budget,
+                notification=notification,
+                actor="user",
+            )
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_request", "message": str(exc)}
+            ) from exc
+        # 用户明确创建的长期关注任务同时登记为统一任务，后续暂停/取消/恢复共享同一控制面。
+        unified, _created = get_runtime().unified_tasks.ensure_triggered(
+            f"u-{task.task_id}",
+            TaskSource.SCHEDULE,
+            f"heartbeat:{task.task_id}",
+            name=task.title,
+            objective=task.objective,
+            authorization_ref=task.authorization_ref,
+            actor=TaskActor.SYSTEM,
+        )
+        get_runtime().unified_tasks.ensure_heartbeat_link(unified.id, task.task_id)
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.get("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_get_task(task_id: str) -> dict[str, Any]:
+        """任务详情：授权范围、调度与归属、上次/下次执行、预算消耗、历史、修改记录。"""
+        detail = get_heartbeat().describe_task(task_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "task_not_found", "message": f"unknown heartbeat task {task_id!r}"},
+            )
+        return cast(dict[str, Any], detail)
+
+    @api.patch("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_patch_task(task_id: str, payload: HeartbeatTaskPatch) -> dict[str, Any]:
+        """用户修改任务配置或调度时间：用户手动设置优先，Agent 不得覆盖。"""
+        hb = get_heartbeat()
+        kwargs: dict[str, Any] = {
+            "actor": "user",
+            "reason": (payload.reason or "user_update")[:200],
+        }
+        try:
+            fields = payload.model_fields_set - {"reason"}
+            for name in sorted(fields):
+                value = getattr(payload, name)
+                if name == "budget":
+                    kwargs["budget"] = _parse_heartbeat_budget(value)
+                elif name == "notification":
+                    kwargs["notification"] = _parse_heartbeat_notification(value)
+                elif name == "next_check_at":
+                    kwargs["next_check_at"] = (
+                        _parse_api_time(value) if isinstance(value, str) else None
+                    )
+                elif name == "schedule_mode":
+                    if value is None:
+                        raise HeartbeatError(
+                            "invalid_schedule_mode", "schedule_mode cannot be null"
+                        )
+                    kwargs[name] = _heartbeat_enum(HeartbeatScheduleMode, value, field=name)
+                elif name == "resource_policy":
+                    kwargs[name] = (
+                        None
+                        if value is None
+                        else _heartbeat_enum(ResourcePolicy, value, field=name)
+                    )
+                elif name == "schedule_owner":
+                    if value is None:
+                        raise HeartbeatError(
+                            "invalid_schedule_owner", "schedule_owner cannot be null"
+                        )
+                    kwargs[name] = _heartbeat_enum(ScheduleOwner, value, field=name)
+                elif name in ("title", "objective", "priority", "exploration_directions"):
+                    if value is None:
+                        raise HeartbeatError(f"invalid_{name}", f"{name} cannot be null")
+                    kwargs[name] = value
+                elif name == "agent_schedule_allowed":
+                    if not isinstance(value, bool):
+                        raise HeartbeatError(
+                            "invalid_agent_schedule_allowed", "agent_schedule_allowed must be bool"
+                        )
+                    kwargs[name] = value
+                elif name in ("interval_seconds", "authorization_ref"):
+                    kwargs[name] = value
+            task = await hb.update_task(task_id, **kwargs)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail={"code": "invalid_request", "message": str(exc)}
+            ) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/pause", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_pause_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_paused")[:200]
+        try:
+            task = await hb.pause_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
+            except TaskManagementError:
+                pass
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/resume", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_resume_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_resumed")[:200]
+        try:
+            task = await hb.resume_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.resume(unified.id, actor=TaskActor.USER)
+            except TaskManagementError:
+                pass
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/cancel", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_cancel_task(
+        task_id: str, payload: HeartbeatAction | None = None
+    ) -> dict[str, Any]:
+        hb = get_heartbeat()
+        reason = ((payload.reason if payload is not None else None) or "user_cancelled")[:200]
+        try:
+            task = await hb.cancel_task(task_id, actor="user", reason=reason)
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
+
+    @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_run_now(task_id: str) -> dict[str, Any]:
+        """立即执行一次检查（仍受预算/并发/授权门禁，不改变既定下一次调度）。"""
+        hb = get_heartbeat()
+        try:
+            record = await hb.run_now(task_id, actor="user")
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return {
+            "check": record.model_dump(mode="json"),
+            "task": hb.describe_task(task_id),
+        }
+
+    @api.post("/heartbeat/tasks/{task_id}/autonomy", dependencies=_HEARTBEAT_LOOPBACK)
+    async def heartbeat_set_autonomy(task_id: str, payload: HeartbeatAutonomy) -> dict[str, Any]:
+        """开关该任务的 Agent 自主调度（关闭后 Agent 不能自主预约下一次检查）。"""
+        hb = get_heartbeat()
+        reason = (
+            payload.reason
+            or ("user_enable_autonomy" if payload.enabled else "user_disable_autonomy")
+        )[:200]
+        try:
+            task = await hb.update_task(
+                task_id,
+                agent_schedule_allowed=payload.enabled,
+                actor="user",
+                reason=reason,
+            )
+        except HeartbeatError as exc:
+            raise _heartbeat_http_error(exc) from exc
+        return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.get("/skills")
     async def skills() -> list[dict[str, Any]]:
@@ -1375,15 +2429,190 @@ def create_app(settings: Settings | None = None, *, runtime: Runtime | None = No
 
         return StreamingResponse(generator(), media_type="text/event-stream")
 
-    _mount_ui(api, state.settings.ui_dir)
+    # —— 统一任务管理接口 ——
+    # 用户/设备侧的可查询、可修改、可关闭入口。所有写操作都要求回环调用；
+    # 这不是身份鉴权（本部署没有登录体系），只是降低误暴露面。
+
+    def _task_error(exc: TaskManagementError) -> HTTPException:
+        conflict = {
+            "TASK_EXISTS",
+            "TASK_STALE",
+            "TASK_CONFLICT",
+            "TASK_FORBIDDEN",
+            "TASK_ARCHIVED",
+            "TASK_CANCELLED",
+        }
+        return HTTPException(
+            status_code=409 if exc.code in conflict else 400,
+            detail={"code": exc.code, "message": exc.message},
+        )
+
+    @api.get("/tasks")
+    async def list_unified_tasks(
+        request: Request,
+        status: UnifiedTaskStatus | None = None,
+        category: TaskCategory | None = None,
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        tasks = get_runtime().unified_tasks.list_tasks(status=status, category=category)
+        return {"tasks": [task.model_dump(mode="json") for task in tasks]}
+
+    @api.get("/tasks/{task_id}")
+    async def get_unified_task(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        task = get_runtime().unified_tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        return {"task": task.model_dump(mode="json")}
+
+    @api.get("/tasks/{task_id}/history")
+    async def get_unified_task_history(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            history = get_runtime().unified_tasks.history(task_id)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"history": [entry.model_dump(mode="json") for entry in history]}
+
+    @api.post("/tasks")
+    async def create_unified_task(
+        payload: CreateUnifiedTaskRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.create(
+                payload.task_id,
+                payload.name,
+                payload.objective,
+                description=payload.description,
+                category=payload.category,
+                priority=payload.priority,
+                requirements=payload.requirements,
+                constraints=payload.constraints,
+                deliverables=payload.deliverables,
+                acceptance=payload.conditions,
+                authorization_ref=payload.authorization_ref,
+                session_id=payload.session_id,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        if payload.session_id:
+            # 用户明确启动：程序完成激活与主会话绑定，模型不必再调管理接口。
+            get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
+        return {"task": task.model_dump(mode="json")}
+
+    @api.patch("/tasks/{task_id}/brief")
+    async def amend_unified_task(
+        task_id: str, payload: AmendUnifiedTaskRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.amend_brief(
+                task_id,
+                objective=payload.objective,
+                requirements=payload.requirements,
+                constraints=payload.constraints,
+                deliverables=payload.deliverables,
+                acceptance=payload.conditions,
+                expected_revision=payload.expected_revision,
+                reason=payload.reason,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/plan")
+    async def set_unified_task_plan(
+        task_id: str, payload: UnifiedTaskPlanRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.set_plan(
+                task_id, payload.steps, mode=payload.mode, actor=TaskActor.USER
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.get("/tasks/{task_id}/ready")
+    async def ready_unified_task_steps(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            steps = get_runtime().unified_tasks.ready_steps(task_id)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"steps": [step.model_dump(mode="json") for step in steps]}
+
+    @api.post("/tasks/{task_id}/control/{action}")
+    async def control_unified_task(
+        task_id: str, action: str, payload: UnifiedTaskControlRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        service = get_runtime().unified_tasks
+        try:
+            if action == "pause":
+                task = service.pause(task_id, actor=TaskActor.USER, reason=payload.reason)
+            elif action == "resume":
+                task = service.resume(task_id, actor=TaskActor.USER)
+            elif action == "cancel":
+                task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
+                # 任务取消必须同时撤回等待中的审批与排队中的执行。
+                await get_runtime().approvals.cancel_for_task(task_id, actor="user")
+            elif action == "archive":
+                task = service.archive(task_id, actor=TaskActor.USER)
+            else:
+                raise HTTPException(status_code=404, detail="unknown task control action")
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/autonomy")
+    async def set_unified_task_autonomy(
+        task_id: str, payload: UnifiedTaskAutonomyRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.set_autonomy(
+                task_id,
+                enabled=payload.enabled,
+                direction=payload.direction,
+                max_rounds=payload.max_rounds,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/verify")
+    async def verify_unified_task(
+        task_id: str, payload: UnifiedTaskVerifyRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        verification = TaskVerification(
+            verified=payload.verified,
+            reason=payload.reason,
+            evidence=tuple(payload.evidence),
+            source=TaskActor.USER,
+        )
+        try:
+            task = get_runtime().unified_tasks.complete(task_id, verification, actor=TaskActor.USER)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api
 
 
-def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
+def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
     catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
+    FIX-02：首次加载页面时把管理凭据写入 HttpOnly cookie，同源前端的审批/管理
+    fetch 自动携带，前端源码无需持有明文凭据。
     """
     if ui_dir is None:
         return
@@ -1404,8 +2633,14 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
             and candidate.is_file()
             and candidate.resolve().is_relative_to(ui_dir.resolve())
         ):
-            return FileResponse(candidate)
-        return FileResponse(index)
+            response = FileResponse(candidate)
+        else:
+            response = FileResponse(index)
+        if admin_token:
+            # HttpOnly：前端 JS 读不到凭据，同源 fetch 会自动带上；Secure 只在 https
+            # 下设置（本机 http 部署不加，否则浏览器不会存）。
+            response.set_cookie("ua_admin", admin_token, httponly=True, samesite="strict", path="/")
+        return response
 
 
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:

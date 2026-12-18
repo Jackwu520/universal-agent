@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -143,6 +144,98 @@ class Settings(StrictModel):
     # 授权开关**，默认关闭；只有明确设置 `UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC=1`
     # 才允许后台自动执行 EXEC/DESTRUCTIVE 工具。
     task_driver_allow_unattended_exec: bool = False
+    # —— 统一调度器（TASK-03：REMINDER / TASK / HEARTBEAT 共用）——
+    # 调度轮询间隔（秒）。与提醒原有 1s 默认保持一致。
+    scheduler_poll_s: float = 1.0
+    # 触发记录终态历史的全局保留上限（超过后淘汰最旧，避免无限累积）。
+    scheduler_max_history: int = 1000
+    # 单条调度定义最多保留的 PENDING 触发记录数（超过后最旧的转 SKIPPED）。
+    scheduler_max_pending: int = 200
+    # —— 外部事件触发（TASK-04）——
+    # 事件服务轮询间隔（秒）。
+    event_poll_s: float = 1.0
+    # 单轮最多处理的事件数（高密度事件的有界处理）。
+    event_max_events_per_tick: int = 100
+    # 待处理事件背压上限（超过后拒绝新事件，避免无限堆积）。
+    event_max_pending: int = 500
+    # 事件台账保留上限（含待处理与已处理历史）。
+    event_max_events: int = 1000
+    # —— 主动认知决策引擎（TASK-05）——
+    # 是否把 Proactive Engine 挂到统一调度器上消费 TASK / HEARTBEAT / EVENT 触发。
+    # 关闭后触发记录保持 PENDING 不消费（与 TASK-04 接入前一致）。
+    proactive_enabled: bool = True
+    # 单个触发进入模型认知路径后的资源预算（见 TASK-05 §5.6 初始默认）。
+    proactive_max_model_requests: int = 2
+    proactive_max_read_queries: int = 2
+    proactive_total_timeout_s: float = 30.0
+    proactive_input_token_budget: int = 4096
+    proactive_max_output_tokens: int = 512
+    # 注意力与打扰控制：每日普通建议上限、同类建议冷却、拒绝后再建议窗口、
+    # 已解决事项保留窗口；免打扰窗口为本地时区 `HH:MM` 起止（需成对配置）。
+    proactive_daily_suggestion_limit: int = 3
+    proactive_cooldown_s: float = 86400.0
+    proactive_rejection_cooldown_s: float = 604800.0
+    proactive_resolved_retention_s: float = 604800.0
+    proactive_dnd_start: str | None = None
+    proactive_dnd_end: str | None = None
+    proactive_timezone: str = "UTC"
+    # 决策有效期与触发最大可接受延迟（过期触发直接拒绝，不进模型）。
+    proactive_decision_ttl_s: float = 3600.0
+    proactive_trigger_max_age_s: float = 300.0
+    # 持久化有界保留。
+    proactive_max_decisions: int = 500
+    proactive_max_budget_entries: int = 200
+    # 显式登记的主动执行授权引用（逗号分隔）。未登记的引用不能作为 EXECUTE 依据。
+    proactive_authorized_refs: tuple[str, ...] = ()
+    # 独立认知模型配置（`UA_PROACTIVE_LLM_*`）；为空时共享主模型。
+    proactive_llm: dict[str, str] = Field(default_factory=dict)
+    # —— Heartbeat 周期性主动认知检查（TASK-06）——
+    # 复用统一调度器（`ScheduleKind.HEARTBEAT`）与既有主会话/记忆/审批；无符合条件
+    # 任务时零模型调用。配置值在装配层汇总为 `HeartbeatConfig` 并再次校验。
+    heartbeat_enabled: bool = True
+    heartbeat_min_interval_s: float = 60.0
+    heartbeat_max_interval_s: float = 604_800.0
+    heartbeat_default_interval_s: float = 3_600.0
+    heartbeat_max_check_duration_s: float = 120.0
+    heartbeat_max_tokens_per_check: int = 32_000
+    heartbeat_max_tokens_per_day: int = 200_000
+    heartbeat_max_checks_per_day: int = 48
+    heartbeat_max_concurrent_checks: int = 1
+    # `yield`（交互时让位）/ `parallel`（允许并行）/ `dynamic`（按资源与优先级，默认）。
+    heartbeat_resource_policy: str = "dynamic"
+    heartbeat_max_history_per_task: int = 50
+    heartbeat_max_history: int = 2_000
+    heartbeat_max_changes_per_task: int = 100
+    heartbeat_max_tasks: int = 200
+    # 通知意图门禁（与 TASK-05 口径一致：免打扰窗口/冷却/每日上限）。
+    heartbeat_notification_daily_limit: int = 3
+    heartbeat_notification_cooldown_s: float = 86_400.0
+    heartbeat_dnd_start: str | None = None
+    heartbeat_dnd_end: str | None = None
+    heartbeat_timezone: str = "UTC"
+    # —— Context 2.0（UA-2：任务工作记忆 / 任务状态 / 混合回查 / 硬上限）——
+    # 主开关：开启后每轮维护任务归属、约束、决策、失败与证据索引，在 system 注入
+    # 有界的任务状态事实提示，并注册只读回查工具（task_recall）与模型笔记工具（task_note）。
+    # `Settings.load()` 从环境/配置加载时默认开启（产品默认上下文能力）；需要旧行为做
+    # 对照时显式设 `UA_CONTEXT_2_0=0`，或直接构造 `AgentConfig(context_2_0=False)`，
+    # 不为实验维护产品分支。直接构造 `Settings(...)` 的默认保持关闭：继承既有嵌入
+    # 调用与测试的旧行为，要启用就显式传 `context_2_0=True`（或走 `Settings.load`）。
+    context_2_0: bool = False
+    # 动态任务信息块（当前步骤相关的决策/失败/待确认/产物）开关。关闭时只保留核心块。
+    context_dynamic: bool = True
+    # 任务回查/笔记工具（task_recall / task_note）开关。关闭时装配层不注册这两个工具。
+    context_recall: bool = True
+    # 任务状态核心块 / 动态块的字符预算（超出部分不注入，可用 task_recall 展开）。
+    task_state_core_chars: int = 800
+    task_state_dynamic_chars: int = 1_200
+    # 未知模型窗口时的保守 token 窗口（0 = 不启用）。`Settings.load()` 默认 8192：
+    # 模型未声明窗口时不能直接跳过预算保护，按保守窗口计算输入预算并在判定里标注
+    # `conservative`。直接构造 `Settings(...)` / `AgentConfig` 的默认仍为 0
+    # （旧行为逐字不变）。
+    conservative_window_tokens: int = 0
+    # 无 Goal 静默轻量任务的过期轮数（0 = 不过期）。超过该轮数没有新的用户消息时，
+    # 轻量任务按确定性策略过期清理（不释放用户文件与审计日志，重启不复活）。
+    lightweight_task_ttl_turns: int = 0
     # —— 超时总账（G10）——
     # 整轮总时长上限（秒）。**None = 关闭**，行为与引入前逐字一致。
     # 它挡的是"网关卡住 / 工具慢 / 步数太多"的**总和**：只靠 `httpx.Timeout` 时，
@@ -372,6 +465,35 @@ class Settings(StrictModel):
             safety_margin_tokens=safety_margin_tokens,
             compact_at=compact_at,
             compact_keep=compact_keep,
+            context_2_0=(
+                merged.get("UA_CONTEXT_2_0", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            context_dynamic=(
+                merged.get("UA_CONTEXT_DYNAMIC", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            context_recall=(
+                merged.get("UA_CONTEXT_RECALL", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            task_state_core_chars=_positive_int(
+                merged.get("UA_CONTEXT_TASK_STATE_CORE_CHARS"),
+                fallback=800,
+                name="UA_CONTEXT_TASK_STATE_CORE_CHARS",
+            ),
+            task_state_dynamic_chars=_positive_int(
+                merged.get("UA_CONTEXT_TASK_STATE_DYNAMIC_CHARS"),
+                fallback=1_200,
+                name="UA_CONTEXT_TASK_STATE_DYNAMIC_CHARS",
+            ),
+            conservative_window_tokens=_nonnegative_int(
+                merged.get("UA_CONTEXT_CONSERVATIVE_WINDOW_TOKENS"),
+                fallback=8_192,
+                name="UA_CONTEXT_CONSERVATIVE_WINDOW_TOKENS",
+            ),
+            lightweight_task_ttl_turns=_nonnegative_int(
+                merged.get("UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS"),
+                fallback=0,
+                name="UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS",
+            ),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
             task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
             task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
@@ -379,6 +501,207 @@ class Settings(StrictModel):
             task_driver_allow_unattended_exec=(
                 merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC", "0").lower()
                 in {"1", "true", "yes"}
+            ),
+            scheduler_poll_s=_positive_float(
+                merged.get("UA_SCHEDULER_POLL_S"),
+                fallback=1.0,
+                name="UA_SCHEDULER_POLL_S",
+            ),
+            scheduler_max_history=_positive_int(
+                merged.get("UA_SCHEDULER_MAX_HISTORY"),
+                fallback=1000,
+                name="UA_SCHEDULER_MAX_HISTORY",
+            ),
+            scheduler_max_pending=_positive_int(
+                merged.get("UA_SCHEDULER_MAX_PENDING"),
+                fallback=200,
+                name="UA_SCHEDULER_MAX_PENDING",
+            ),
+            event_poll_s=_positive_float(
+                merged.get("UA_EVENT_POLL_S"),
+                fallback=1.0,
+                name="UA_EVENT_POLL_S",
+            ),
+            event_max_events_per_tick=_positive_int(
+                merged.get("UA_EVENT_MAX_EVENTS_PER_TICK"),
+                fallback=100,
+                name="UA_EVENT_MAX_EVENTS_PER_TICK",
+            ),
+            event_max_pending=_positive_int(
+                merged.get("UA_EVENT_MAX_PENDING"),
+                fallback=500,
+                name="UA_EVENT_MAX_PENDING",
+            ),
+            event_max_events=_positive_int(
+                merged.get("UA_EVENT_MAX_EVENTS"),
+                fallback=1000,
+                name="UA_EVENT_MAX_EVENTS",
+            ),
+            proactive_enabled=(
+                merged.get("UA_PROACTIVE_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            proactive_max_model_requests=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_MODEL_REQUESTS"),
+                fallback=2,
+                name="UA_PROACTIVE_MAX_MODEL_REQUESTS",
+            ),
+            proactive_max_read_queries=_nonnegative_int(
+                merged.get("UA_PROACTIVE_MAX_READ_QUERIES"),
+                fallback=2,
+                name="UA_PROACTIVE_MAX_READ_QUERIES",
+            ),
+            proactive_total_timeout_s=_positive_float(
+                merged.get("UA_PROACTIVE_TOTAL_TIMEOUT_S"),
+                fallback=30.0,
+                name="UA_PROACTIVE_TOTAL_TIMEOUT_S",
+            ),
+            proactive_input_token_budget=_positive_int(
+                merged.get("UA_PROACTIVE_INPUT_TOKEN_BUDGET"),
+                fallback=4096,
+                name="UA_PROACTIVE_INPUT_TOKEN_BUDGET",
+            ),
+            proactive_max_output_tokens=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_OUTPUT_TOKENS"),
+                fallback=512,
+                name="UA_PROACTIVE_MAX_OUTPUT_TOKENS",
+            ),
+            proactive_daily_suggestion_limit=_nonnegative_int(
+                merged.get("UA_PROACTIVE_DAILY_SUGGESTION_LIMIT"),
+                fallback=3,
+                name="UA_PROACTIVE_DAILY_SUGGESTION_LIMIT",
+            ),
+            proactive_cooldown_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_COOLDOWN_S"),
+                fallback=86400.0,
+                name="UA_PROACTIVE_COOLDOWN_S",
+            ),
+            proactive_rejection_cooldown_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_REJECTION_COOLDOWN_S"),
+                fallback=604800.0,
+                name="UA_PROACTIVE_REJECTION_COOLDOWN_S",
+            ),
+            proactive_resolved_retention_s=_nonnegative_float(
+                merged.get("UA_PROACTIVE_RESOLVED_RETENTION_S"),
+                fallback=604800.0,
+                name="UA_PROACTIVE_RESOLVED_RETENTION_S",
+            ),
+            proactive_dnd_start=_optional_hhmm(
+                merged.get("UA_PROACTIVE_DND_START"), name="UA_PROACTIVE_DND_START"
+            ),
+            proactive_dnd_end=_optional_hhmm(
+                merged.get("UA_PROACTIVE_DND_END"), name="UA_PROACTIVE_DND_END"
+            ),
+            proactive_timezone=_timezone_name(
+                merged.get("UA_PROACTIVE_TIMEZONE", "UTC"), name="UA_PROACTIVE_TIMEZONE"
+            ),
+            proactive_decision_ttl_s=_positive_float(
+                merged.get("UA_PROACTIVE_DECISION_TTL_S"),
+                fallback=3600.0,
+                name="UA_PROACTIVE_DECISION_TTL_S",
+            ),
+            proactive_trigger_max_age_s=_positive_float(
+                merged.get("UA_PROACTIVE_TRIGGER_MAX_AGE_S"),
+                fallback=300.0,
+                name="UA_PROACTIVE_TRIGGER_MAX_AGE_S",
+            ),
+            proactive_max_decisions=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_DECISIONS"),
+                fallback=500,
+                name="UA_PROACTIVE_MAX_DECISIONS",
+            ),
+            proactive_max_budget_entries=_positive_int(
+                merged.get("UA_PROACTIVE_MAX_BUDGET_ENTRIES"),
+                fallback=200,
+                name="UA_PROACTIVE_MAX_BUDGET_ENTRIES",
+            ),
+            proactive_authorized_refs=_authorized_refs(merged.get("UA_PROACTIVE_AUTHORIZED_REFS")),
+            proactive_llm={
+                key: value for key, value in merged.items() if key.startswith("UA_PROACTIVE_LLM_")
+            },
+            heartbeat_enabled=(
+                merged.get("UA_HEARTBEAT_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            ),
+            heartbeat_min_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MIN_INTERVAL_S"),
+                fallback=60.0,
+                name="UA_HEARTBEAT_MIN_INTERVAL_S",
+            ),
+            heartbeat_max_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MAX_INTERVAL_S"),
+                fallback=604_800.0,
+                name="UA_HEARTBEAT_MAX_INTERVAL_S",
+            ),
+            heartbeat_default_interval_s=_positive_float(
+                merged.get("UA_HEARTBEAT_DEFAULT_INTERVAL_S"),
+                fallback=3_600.0,
+                name="UA_HEARTBEAT_DEFAULT_INTERVAL_S",
+            ),
+            heartbeat_max_check_duration_s=_positive_float(
+                merged.get("UA_HEARTBEAT_MAX_CHECK_DURATION_S"),
+                fallback=120.0,
+                name="UA_HEARTBEAT_MAX_CHECK_DURATION_S",
+            ),
+            heartbeat_max_tokens_per_check=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TOKENS_PER_CHECK"),
+                fallback=32_000,
+                name="UA_HEARTBEAT_MAX_TOKENS_PER_CHECK",
+            ),
+            heartbeat_max_tokens_per_day=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TOKENS_PER_DAY"),
+                fallback=200_000,
+                name="UA_HEARTBEAT_MAX_TOKENS_PER_DAY",
+            ),
+            heartbeat_max_checks_per_day=_nonnegative_int(
+                merged.get("UA_HEARTBEAT_MAX_CHECKS_PER_DAY"),
+                fallback=48,
+                name="UA_HEARTBEAT_MAX_CHECKS_PER_DAY",
+            ),
+            heartbeat_max_concurrent_checks=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_CONCURRENT_CHECKS"),
+                fallback=1,
+                name="UA_HEARTBEAT_MAX_CONCURRENT_CHECKS",
+            ),
+            heartbeat_resource_policy=(merged.get("UA_HEARTBEAT_RESOURCE_POLICY") or "dynamic")
+            .strip()
+            .lower(),
+            heartbeat_max_history_per_task=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_HISTORY_PER_TASK"),
+                fallback=50,
+                name="UA_HEARTBEAT_MAX_HISTORY_PER_TASK",
+            ),
+            heartbeat_max_history=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_HISTORY"),
+                fallback=2_000,
+                name="UA_HEARTBEAT_MAX_HISTORY",
+            ),
+            heartbeat_max_changes_per_task=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_CHANGES_PER_TASK"),
+                fallback=100,
+                name="UA_HEARTBEAT_MAX_CHANGES_PER_TASK",
+            ),
+            heartbeat_max_tasks=_positive_int(
+                merged.get("UA_HEARTBEAT_MAX_TASKS"),
+                fallback=200,
+                name="UA_HEARTBEAT_MAX_TASKS",
+            ),
+            heartbeat_notification_daily_limit=_nonnegative_int(
+                merged.get("UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT"),
+                fallback=3,
+                name="UA_HEARTBEAT_NOTIFICATION_DAILY_LIMIT",
+            ),
+            heartbeat_notification_cooldown_s=_nonnegative_float(
+                merged.get("UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S"),
+                fallback=86_400.0,
+                name="UA_HEARTBEAT_NOTIFICATION_COOLDOWN_S",
+            ),
+            heartbeat_dnd_start=_optional_hhmm(
+                merged.get("UA_HEARTBEAT_DND_START"), name="UA_HEARTBEAT_DND_START"
+            ),
+            heartbeat_dnd_end=_optional_hhmm(
+                merged.get("UA_HEARTBEAT_DND_END"), name="UA_HEARTBEAT_DND_END"
+            ),
+            heartbeat_timezone=_timezone_name(
+                merged.get("UA_HEARTBEAT_TIMEZONE", "UTC"), name="UA_HEARTBEAT_TIMEZONE"
             ),
             turn_timeout_s=_optional_seconds(
                 merged.get("UA_TURN_TIMEOUT_S"), name="UA_TURN_TIMEOUT_S"
@@ -447,6 +770,31 @@ class Settings(StrictModel):
             env_file=base / ".env",
             llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},
         )
+        if settings.event_max_pending > settings.event_max_events:
+            raise ConfigError("UA_EVENT_MAX_PENDING must be <= UA_EVENT_MAX_EVENTS")
+        if (settings.proactive_dnd_start is None) != (settings.proactive_dnd_end is None):
+            raise ConfigError(
+                "UA_PROACTIVE_DND_START and UA_PROACTIVE_DND_END must be configured together"
+            )
+        if settings.heartbeat_min_interval_s > settings.heartbeat_max_interval_s:
+            raise ConfigError("UA_HEARTBEAT_MIN_INTERVAL_S must be <= UA_HEARTBEAT_MAX_INTERVAL_S")
+        if not (
+            settings.heartbeat_min_interval_s
+            <= settings.heartbeat_default_interval_s
+            <= settings.heartbeat_max_interval_s
+        ):
+            raise ConfigError(
+                "UA_HEARTBEAT_DEFAULT_INTERVAL_S must be within "
+                "[UA_HEARTBEAT_MIN_INTERVAL_S, UA_HEARTBEAT_MAX_INTERVAL_S]"
+            )
+        if (settings.heartbeat_dnd_start is None) != (settings.heartbeat_dnd_end is None):
+            raise ConfigError(
+                "UA_HEARTBEAT_DND_START and UA_HEARTBEAT_DND_END must be configured together"
+            )
+        if settings.heartbeat_resource_policy not in {"yield", "parallel", "dynamic"}:
+            raise ConfigError(
+                "UA_HEARTBEAT_RESOURCE_POLICY must be one of yield, parallel, dynamic"
+            )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings
 
@@ -655,6 +1003,99 @@ def refresh_model_budget(settings: Settings, env: Mapping[str, str]) -> Settings
             "safety_margin_tokens": safety_margin_tokens,
         }
     )
+
+
+def _positive_float(raw: str | None, *, fallback: float, name: str) -> float:
+    """解析正浮点配置；空值回落默认，非法值启动即失败（不静默降级）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive number") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive number")
+    return value
+
+
+def _positive_int(raw: str | None, *, fallback: int, name: str) -> int:
+    """解析正整数配置；空值回落默认，非法值启动即失败（不静默降级）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer") from exc
+    if value < 1:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer")
+    return value
+
+
+def _nonnegative_int(raw: str | None, *, fallback: int, name: str) -> int:
+    """解析非负整数配置（0 有语义，例如关闭只读查询或每日建议上限）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative integer") from exc
+    if value < 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative integer")
+    return value
+
+
+def _nonnegative_float(raw: str | None, *, fallback: float, name: str) -> float:
+    """解析非负浮点配置（0 表示关闭该窗口/冷却，不允许 NaN/Inf）。"""
+    if raw is None or not raw.strip():
+        return fallback
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ConfigError(f"invalid {name}={raw!r}; expected a non-negative number")
+    return value
+
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _optional_hhmm(raw: str | None, *, name: str) -> str | None:
+    """解析可选的本地时间 `HH:MM`；非法格式启动即失败，不静默忽略免打扰。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if not _HHMM_RE.match(text):
+        raise ConfigError(f"invalid {name}={raw!r}; expected HH:MM (00:00-23:59)")
+    return text
+
+
+def _timezone_name(raw: str | None, *, name: str) -> str:
+    """校验 IANA 时区名；未知时区启动即失败（否则免打扰窗口会按错误时间生效）。"""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    text = (raw or "").strip() or "UTC"
+    try:
+        ZoneInfo(text)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ConfigError(f"invalid {name}={raw!r}; unknown timezone") from exc
+    return text
+
+
+def _authorized_refs(raw: str | None) -> tuple[str, ...]:
+    """解析逗号分隔的主动执行授权引用（去空白、去重、限长）。"""
+    refs: list[str] = []
+    for part in (raw or "").split(","):
+        ref = part.strip()
+        if not ref:
+            continue
+        if len(ref) > 128:
+            raise ConfigError(
+                "invalid UA_PROACTIVE_AUTHORIZED_REFS entry: ref too long (max 128 chars)"
+            )
+        if ref not in refs:
+            refs.append(ref)
+    return tuple(refs)
 
 
 def _resolve(base: Path, raw: str) -> Path:

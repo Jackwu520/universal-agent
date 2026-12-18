@@ -1,0 +1,270 @@
+"""统一任务的数据契约：任务书、执行计划、依赖图与生命周期。
+
+这个文件只放**形状与不变量**，不放执行逻辑。它和 Goal / Todo / TaskMemory 的分工：
+
+- `Goal` 回答"这件事怎样算做完、现在还算不算在做"，验收条件只有用户入口能改；
+- `TodoItem` 回答一个 turn 内的短清单；
+- `TaskMemory` 是会话事件折叠出的任务工作记忆；
+- 本文件的 `UnifiedTask` 是跨会话的**管理投影**：把用户任务书、模型执行计划、
+  一任务一主会话、父子任务、后台触发引用与恢复审计收在一个实体里。
+
+模型可以改自己的执行计划，不能改用户任务书里的原文与权威验收条件；模型声明完成
+不能写入 `verified=True`。这些边界在契约里可见，在服务层强制执行。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from enum import StrEnum
+from typing import Any, Protocol, runtime_checkable
+
+from pydantic import BaseModel, Field, model_validator
+
+from universal_agent.agent.kernel.types.goal import AcceptanceCondition
+
+_TASK_ID_MAX = 64
+_TEXT_MAX = 2_000
+_SHORT_MAX = 240
+_MAX_STEPS = 64
+_MAX_HISTORY = 200
+_ACCEPTANCE_MAX = 20
+
+
+class UnifiedTaskStatus(StrEnum):
+    """统一任务状态。相位与调度分离：状态只描述"现在算什么"。"""
+
+    PENDING = "pending"
+    ACTIVE = "active"
+    PAUSED = "paused"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    ARCHIVED = "archived"
+
+
+class TaskCategory(StrEnum):
+    """任务类别，决定默认规划粒度，不决定执行权限。"""
+
+    IMMEDIATE = "immediate"
+    MULTI_STEP = "multi_step"
+    CONTINUOUS = "continuous"
+    PERIODIC = "periodic"
+    EXPLORATION = "exploration"
+    COLLABORATION = "collaboration"
+
+
+class TaskSource(StrEnum):
+    """来源同时是权限标签：PROACTIVE/MODEL 不能自己获得外部执行授权。"""
+
+    USER = "user"
+    MODEL = "model"
+    PROACTIVE = "proactive"
+    SCHEDULE = "schedule"
+    SUBAGENT = "subagent"
+
+
+class TaskActor(StrEnum):
+    """操作者身份。默认值一律取最小权限的 MODEL。"""
+
+    USER = "user"
+    MODEL = "model"
+    SYSTEM = "system"
+
+
+class PlanMode(StrEnum):
+    """渐进式规划：简单任务不强制生成 DAG。"""
+
+    DIRECT = "direct"
+    LIGHTWEIGHT = "lightweight"
+    DAG = "dag"
+
+
+class PlanStepStatus(StrEnum):
+    PENDING = "pending"
+    READY = "ready"
+    RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
+    DONE = "done"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class TaskBrief(BaseModel):
+    """任务书：用户希望完成什么。模型工具不能改写 `objective/acceptance`。"""
+
+    objective: str = Field(min_length=1, max_length=_TEXT_MAX)
+    requirements: list[str] = Field(default_factory=list, max_length=50)
+    constraints: list[str] = Field(default_factory=list, max_length=50)
+    deliverables: list[str] = Field(default_factory=list, max_length=50)
+    acceptance: list[AcceptanceCondition] = Field(default_factory=list, max_length=_ACCEPTANCE_MAX)
+    source: TaskSource = TaskSource.USER
+    revision: int = Field(default=1, ge=1)
+    updated_at: str = ""
+
+
+class PlanStep(BaseModel):
+    """执行计划中的一个节点。`depends_on` 只引用同一计划内的步骤 ID。
+
+    `evidence` 是程序判定这一步是否真正完成的**可靠证据**（现有 AcceptanceCondition
+    契约，读实际工作区），不是模型自述；`resource` 是冲突键，键相同的步骤不得并行。
+    """
+
+    id: str = Field(min_length=1, max_length=_SHORT_MAX)
+    title: str = Field(min_length=1, max_length=_TEXT_MAX)
+    depends_on: tuple[str, ...] = ()
+    status: PlanStepStatus = PlanStepStatus.PENDING
+    result: str | None = Field(default=None, max_length=_TEXT_MAX)
+    failure: str | None = Field(default=None, max_length=_TEXT_MAX)
+    session_id: str | None = None
+    evidence: tuple[AcceptanceCondition, ...] = ()
+    resource: str | None = Field(default=None, max_length=_SHORT_MAX)
+    approval_id: str | None = Field(default=None, max_length=_SHORT_MAX)
+
+
+class ExecutionPlan(BaseModel):
+    """执行计划：由模型自主创建、调整、合并；用户任务书不随计划变化。"""
+
+    mode: PlanMode = PlanMode.DIRECT
+    steps: tuple[PlanStep, ...] = Field(default_factory=tuple, max_length=_MAX_STEPS)
+    revision: int = Field(default=1, ge=1)
+    invalidated: bool = False
+    invalidated_reason: str = ""
+
+    @model_validator(mode="after")
+    def _check_steps(self) -> ExecutionPlan:
+        ids = [step.id for step in self.steps]
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate plan step id")
+        known = set(ids)
+        for step in self.steps:
+            if any(dep not in known for dep in step.depends_on):
+                raise ValueError(f"unknown dependency in plan step {step.id!r}")
+        return self
+
+
+class TaskLinks(BaseModel):
+    """与既有子系统的引用关系；不复制它们的状态。"""
+
+    workspace: str = ""
+    primary_session_id: str | None = None
+    parent_id: str | None = None
+    child_ids: tuple[str, ...] = ()
+    schedule_id: str | None = None
+    heartbeat_task_id: str | None = None
+    authorization_ref: str | None = None
+    trigger_key: str | None = None
+    event_refs: tuple[str, ...] = ()
+
+
+class AutonomyConfig(BaseModel):
+    """自主任务配置。默认关闭；候选意图不能自动获得执行权限。"""
+
+    enabled: bool = False
+    direction: str = Field(default="", max_length=_TEXT_MAX)
+    max_rounds: int = Field(default=0, ge=0)
+    updated_by: TaskActor = TaskActor.USER
+    updated_at: str = ""
+
+
+class TaskVerification(BaseModel):
+    """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。"""
+
+    verified: bool = False
+    reason: str = Field(default="", max_length=_TEXT_MAX)
+    source: TaskActor = TaskActor.SYSTEM
+    evidence: tuple[str, ...] = ()
+
+
+class TaskHistoryEntry(BaseModel):
+    action: str
+    actor: TaskActor
+    reason: str = ""
+    at: str = ""
+    detail: str = ""
+
+
+class UnifiedTask(BaseModel):
+    """跨会话的统一任务投影。"""
+
+    id: str = Field(min_length=1, max_length=_TASK_ID_MAX)
+    name: str = Field(min_length=1, max_length=_SHORT_MAX)
+    description: str = Field(default="", max_length=_TEXT_MAX)
+    category: TaskCategory = TaskCategory.IMMEDIATE
+    source: TaskSource = TaskSource.USER
+    status: UnifiedTaskStatus = UnifiedTaskStatus.PENDING
+    priority: int = Field(default=50, ge=0, le=100)
+    brief: TaskBrief
+    plan: ExecutionPlan = Field(default_factory=ExecutionPlan)
+    links: TaskLinks = Field(default_factory=TaskLinks)
+    autonomy: AutonomyConfig = Field(default_factory=AutonomyConfig)
+    progress: float = Field(default=0.0, ge=0.0, le=1.0)
+    stage_results: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    verification: TaskVerification | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    revision: int = Field(default=1, ge=1)
+    history: tuple[TaskHistoryEntry, ...] = Field(default_factory=tuple, max_length=_MAX_HISTORY)
+
+    @property
+    def authoritative(self) -> bool:
+        return self.source is TaskSource.USER and bool(self.brief.acceptance)
+
+
+@runtime_checkable
+class UnifiedTaskService(Protocol):
+    """工具看到的统一任务服务形状。
+
+    实现放在 `agent/runtime/task/service.py`，由装配处塞进 `ToolContext.services`。
+    工具层不能 import runtime，因此这里只声明签名；默认身份一律是最小权限的 MODEL。
+    """
+
+    def get(self, task_id: str) -> UnifiedTask | None: ...
+
+    def current_for_session(self, session_id: str) -> UnifiedTask | None: ...
+
+    def list_tasks(self, **filters: Any) -> list[UnifiedTask]: ...
+
+    def bind_session(self, task_id: str, session_id: str) -> UnifiedTask: ...
+
+    def create(self, task_id: str, name: str, objective: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def amend_brief(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def set_plan(
+        self,
+        task_id: str,
+        steps: Sequence[PlanStep],
+        *,
+        mode: PlanMode | None = None,
+        actor: TaskActor = TaskActor.MODEL,
+        reason: str = "",
+    ) -> UnifiedTask: ...
+
+    def ready_steps(self, task_id: str) -> list[PlanStep]: ...
+
+    def start_step(self, task_id: str, step_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def advance_step(
+        self, task_id: str, step_id: str, result: str, **kwargs: Any
+    ) -> UnifiedTask: ...
+
+    def fail_step(self, task_id: str, step_id: str, reason: str) -> UnifiedTask: ...
+
+    def replan(self, task_id: str, steps: Sequence[PlanStep], **kwargs: Any) -> UnifiedTask: ...
+
+    def pause(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def resume(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def cancel(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def archive(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def complete(
+        self, task_id: str, verification: TaskVerification, **kwargs: Any
+    ) -> UnifiedTask: ...
+
+    def propose_autonomy(self, task_id: str, direction: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def set_autonomy(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...

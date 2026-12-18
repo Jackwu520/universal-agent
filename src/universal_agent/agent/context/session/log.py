@@ -20,6 +20,7 @@ from universal_agent.agent.context.session.events import (
     ApprovalAskedData,
     ApprovalDecidedData,
     CompactionData,
+    ContextDiagnosticData,
     ContextTrimmedData,
     GoalChangeData,
     LlmRetryData,
@@ -30,6 +31,8 @@ from universal_agent.agent.context.session.events import (
     StepStartData,
     SurfaceOp,
     SurfaceReplace,
+    TaskLifecycleData,
+    TaskMemoryData,
     TodoUpdateData,
     ToolCallData,
     ToolResultData,
@@ -365,6 +368,8 @@ class SessionLog:
         model: str | None = None,
         provider: str | None = None,
         usage: Usage | None = None,
+        task_id: str | None = None,
+        degraded: bool = False,
     ) -> SessionEvent:
         """写入压缩记录：一条摘要消息 + 它遮蔽的区间。
 
@@ -382,7 +387,12 @@ class SessionLog:
             model=model,
             provider=provider,
             usage=usage.model_dump(mode="json") if usage is not None else None,
+            task_id=task_id,
+            degraded=degraded,
         ).model_dump(mode="json", exclude_none=True)
+        if not degraded:
+            # 保持旧日志形状：未降级时不写入 `degraded: false`。
+            payload.pop("degraded", None)
         return self.append(
             SessionEventType.COMPACTION,
             payload,
@@ -396,6 +406,8 @@ class SessionLog:
         end_seq: int,
         before_chars: int,
         units: int,
+        reason: str | None = None,
+        note: str | None = None,
     ) -> SessionEvent:
         """写入预算裁剪：一句"更早的 N 组已省略" + 它遮蔽的区间。
 
@@ -406,11 +418,19 @@ class SessionLog:
 
         用 `developer` 而不是 `user` 承载这句话：它不是用户说的，是系统对历史的
         注解。适配器会把 developer 降级成 system（旧网关不认这个角色），位置不变。
+
+        `reason="task_boundary"` 用于任务切换后的归档：替换旧任务对话，避免旧指令
+        经近期消息回流；`units`/`before_chars` 仍按旧口径记录被归档的消息量。
         """
-        body = (
-            f"【上下文预算】更早的 {units} 组消息已省略（约 {before_chars} 字），"
-            "以便这一步放得下。需要其中的细节请用工具重新读取，不要凭印象复述。"
-        )
+        if reason == "task_boundary":
+            prefix = "【任务边界】上一个任务的对话已归档，不再作为当前任务的指令。"
+            suffix = "需要旧任务里的可共享事实时，请用任务回查工具或重新询问用户，不要凭印象沿用。"
+            body = note or f"{prefix}{suffix}"
+        else:
+            body = (
+                f"【上下文预算】更早的 {units} 组消息已省略（约 {before_chars} 字），"
+                "以便这一步放得下。需要其中的细节请用工具重新读取，不要凭印象复述。"
+            )
         message = DeveloperMessage(content=[TextBlock(text=body)])
         payload = ContextTrimmedData(
             message=message,
@@ -419,12 +439,62 @@ class SessionLog:
             before_chars=before_chars,
             after_chars=len(body),
             units=units,
-        ).model_dump(mode="json")
+            reason=reason,
+        ).model_dump(mode="json", exclude_none=True)
         return self.append(
             SessionEventType.CONTEXT_TRIMMED,
             payload,
             surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
         )
+
+    # —— 任务工作记忆（Context 2.0） ——
+
+    def task_memory(
+        self,
+        record: TaskMemoryData | dict[str, Any],
+    ) -> SessionEvent:
+        """写入一次任务记忆记录操作（put / supersede / retire / share / conflict）。"""
+        payload = (
+            record.model_dump(mode="json", exclude_none=True)
+            if isinstance(record, TaskMemoryData)
+            else dict(record)
+        )
+        return self.append(SessionEventType.TASK_MEMORY, payload)
+
+    def task_lifecycle(
+        self,
+        data: TaskLifecycleData | dict[str, Any],
+    ) -> SessionEvent:
+        """写入一次任务生命周期事件（边界切换、绑定 Goal、暂停恢复、完成、释放）。"""
+        payload = (
+            data.model_dump(mode="json", exclude_none=True)
+            if isinstance(data, TaskLifecycleData)
+            else dict(data)
+        )
+        return self.append(SessionEventType.TASK_LIFECYCLE, payload)
+
+    def context_diagnostic(
+        self,
+        *,
+        turn: int | None = None,
+        step: int | None = None,
+        task_id: str | None = None,
+        reason: str | None = None,
+        counts: dict[str, int] | None = None,
+        budget: dict[str, JsonValue] | None = None,
+        notes: Sequence[str] | None = None,
+    ) -> SessionEvent:
+        """写入一条不含敏感正文的上下文诊断。"""
+        payload = ContextDiagnosticData(
+            turn=turn,
+            step=step,
+            task_id=task_id,
+            reason=reason,
+            counts=dict(counts or {}),
+            budget=dict(budget or {}),
+            notes=list(notes or []),
+        ).model_dump(mode="json", exclude_none=True)
+        return self.append(SessionEventType.CONTEXT_DIAGNOSTIC, payload)
 
     # —— 观测 ——
 

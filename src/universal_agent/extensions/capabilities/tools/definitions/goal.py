@@ -183,6 +183,9 @@ def build_goal_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="get_goal",
+            priority=4,
+            category="goal",
+            always_visible=True,
             description=(
                 "读当前目标（跨多轮的长任务用什么算做完）。目标不在提示词里，"
                 '需要确认"现在到底在做什么"时读一次。返回里带 revision，改之前必须先读它。'
@@ -196,6 +199,9 @@ def build_goal_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="update_goal",
+            priority=5,
+            category="goal",
+            always_visible=True,
             description=(
                 "维护当前目标。create 只在用户给出**跨多轮、有明确完成标志**的长任务时用；"
                 "做完用 complete（只是完成声明，系统会按用户设定的权威验收条件独立核验）；"

@@ -116,6 +116,12 @@ ORIGIN_EXCLUDED_TYPES: dict[SessionEventType, str] = {
     SessionEventType.STEP_END: "骨架事件，理由同上",
     SessionEventType.LLM_RETRY: "模型调用重试，与工具执行无关；拿它当经历证据会把网络抖动写成经验",
     SessionEventType.SESSION_CREATED: "会话元信息，不指向任何一次执行",
+    SessionEventType.TASK_MEMORY: (
+        "任务工作记忆的投影事件（程序登记或模型笔记），是派生索引而非执行事实；"
+        "证据应指向原始工具结果或用户消息"
+    ),
+    SessionEventType.TASK_LIFECYCLE: "任务边界控制面事件，只记录归属切换/释放，不承载执行结果",
+    SessionEventType.CONTEXT_DIAGNOSTIC: "上下文装配与预算诊断记录，纯观测信息，不能当证据",
 }
 
 # 哪种信号允许证据跨轮、跨几轮。**必须逐条给，不能统一放宽**：

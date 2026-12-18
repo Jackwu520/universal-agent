@@ -11,6 +11,7 @@ from universal_agent.security.policy.permission import (
     Policy,
     Rule,
 )
+from universal_agent.security.policy.proactive import ProactiveAuthorizer
 
 __all__ = [
     "ApprovalOutcome",
@@ -21,5 +22,6 @@ __all__ = [
     "DecisionKind",
     "PermissionMode",
     "Policy",
+    "ProactiveAuthorizer",
     "Rule",
 ]

@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -25,7 +26,9 @@ from universal_agent.agent.intelligence.contracts.types import (
     AssistantMessage,
     ImageBlock,
     Message,
+    ReasoningBlock,
     TextBlock,
+    ToolCallBlock,
     ToolResultMessage,
 )
 
@@ -37,6 +40,10 @@ IMAGE_CHARS = 8_000
 # 的"动作后的屏幕"）；更早的画面既贵又不再指导下一步。
 KEEP_IMAGES = 2
 _IMAGE_PLACEHOLDER = "（更早的截图已省略：请求里只保留最近两张画面）"
+# 硬上限的最后手段：当前任务组本身超预算时，按字符截断单条消息正文（保留头尾与
+# 截断标记）；详细原文仍在会话日志（`seq:<编号>`）与工作区文件里，可回查。
+_TRUNCATION_MIN_CHARS = 24
+_TRUNCATION_HEAD_RATIO = 2 / 3
 
 
 def group_units(messages: Sequence[Message]) -> list[list[Message]]:
@@ -104,14 +111,31 @@ def keep_last_images(message: Message, keep: int) -> Message:
 
 
 def estimate_chars(messages: Sequence[Message]) -> int:
+    """估算消息真正发出去时的字符占用（含协议包装，宁可略高不可低估）。
+
+    先前的实现只按 `len(text)` 加固定 24 字估算结构：角色前缀、工具调用
+    `<tool_call name=...>{json}</tool_call>` 包装、tool 消息的 `tool_call_id`
+    都没算进去，于是一次带 9 个工具往返的请求实测比估算多出几百字，
+    `max_chars` 这个"硬上限"实际被突破。这里把每一项按线上格式显式计入，
+    使 `max_chars` 对完整请求文本成立（工具 schema 仍由调用方单独核算）。
+    """
     total = 0
     for message in messages:
-        total += 24  # 角色/结构的固定开销，低估会让长会话反复超限
+        role_overhead = len(getattr(message, "role", "")) + 3  # "[role] "
+        total += max(24, role_overhead)  # 角色/结构的固定开销，低估会让长会话反复超限
         total += len(message.text)
         total += IMAGE_CHARS * count_images(message)
         if isinstance(message, AssistantMessage):
             for call in message.tool_calls:
-                total += len(call.name) + len(str(call.arguments))
+                try:
+                    args_text = json.dumps(call.arguments, ensure_ascii=False)
+                except Exception:
+                    args_text = str(call.arguments)
+                # "\n<tool_call name=" + name + ">" + args + "</tool_call>"
+                total += len(call.name) + len(args_text) + len("\n<tool_call name=></tool_call>")
+        elif isinstance(message, ToolResultMessage):
+            # " tool_call_id=" + id
+            total += len(message.tool_call_id) + len(" tool_call_id=")
     return total
 
 
@@ -151,16 +175,32 @@ class BuiltContext:
     task_chars: int = 0
     # 裁剪后仍在上下文里的、当前任务**之前**的消息字符数。
     history_chars: int = 0
+    # 为了满足 max_chars 硬上限而截断（不是整组丢弃）的消息量。
+    truncated_chars: int = 0
+    truncated_seqs: tuple[int, ...] = ()
 
     @property
     def trimmed(self) -> bool:
         return self.dropped_units > 0
 
+    @property
+    def truncated(self) -> bool:
+        return self.truncated_chars > 0
+
 
 class ContextBuilder:
-    def __init__(self, *, max_chars: int = 160_000, min_units: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        max_chars: int = 160_000,
+        min_units: int = 2,
+        recall_hint: bool = False,
+    ) -> None:
         self._max_chars = max_chars
         self._min_units = min_units
+        # 仅当任务回查工具真的可用时才在截断标记里点名 task_recall，
+        # 避免给模型推荐一个当前装配里根本不存在的工具。
+        self._recall_hint = recall_hint
 
     @property
     def max_chars(self) -> int:
@@ -217,12 +257,24 @@ class ContextBuilder:
         # 没有可保护的东西，按原规则照常裁。
         task_index = _last_user_unit(units)
         dropped: list[list[tuple[int, Message]]] = []
-        while total > budget and len(units) > self._min_units and task_index != 0:
+        # 硬上限：优先整组裁掉最旧的历史，但不再因为 `task_index == 0` 就完全停手——
+        # 只要还剩不止一个组，就能从头部裁；当前任务组最终必须留下。
+        while total > budget and len(units) > 1 and (task_index is None or task_index != 0):
             removed = units.pop(0)
             total -= _unit_chars(removed)
             dropped.append(removed)
             if task_index is not None and task_index > 0:
                 task_index -= 1
+
+        # 剩下来的组仍然超预算：说明当前任务组自身（本轮多条工具往返或超大工具结果）
+        # 就超过了 `max_chars`。从最旧的组/消息开始截断正文，保留头尾与回查提示，
+        # 让 `max_chars` 真正成为请求字符上限，而不是"大致接近"。
+        truncated_chars = 0
+        truncated_seqs: list[int] = []
+        if total > budget:
+            units, total, truncated_chars, truncated_seqs = _truncate_units(
+                units, total, budget, recall_hint=self._recall_hint
+            )
 
         messages: list[Message] = []
         if system is not None:
@@ -247,7 +299,174 @@ class ContextBuilder:
             summary_chars=summary_chars,
             task_chars=task_chars,
             history_chars=max(0, remaining - task_chars),
+            truncated_chars=truncated_chars,
+            truncated_seqs=tuple(truncated_seqs),
         )
+
+
+def _truncation_marker(seq: int, removed: int, *, recall_hint: bool = False) -> str:
+    if recall_hint:
+        return (
+            f"…（中间已截断 {removed} 字；完整原文可用 task_recall 查 seq:{seq} 或重新读取原文件）…"
+        )
+    return f"…（中间已截断 {removed} 字；原消息 seq:{seq}，可在会话日志回查或重新读取原文件）…"
+
+
+def _truncate_message(
+    message: Message, seq: int, target_chars: int, *, recall_hint: bool = False
+) -> Message:
+    """把消息文本压到 `target_chars` 以内（保留头尾与回查标记），图片块原样保留。"""
+    text = message.text
+    if len(text) <= target_chars:
+        return message
+    # 标记长度随 removed 位数变化，迭代一次让最终长度落在目标内。
+    removed = len(text) - target_chars
+    marker = _truncation_marker(seq, removed, recall_hint=recall_hint)
+    keep = max(1, target_chars - len(marker))
+    removed = len(text) - keep
+    marker = _truncation_marker(seq, removed, recall_hint=recall_hint)
+    keep = max(1, target_chars - len(marker))
+    head = int(keep * _TRUNCATION_HEAD_RATIO)
+    tail = keep - head
+    new_text = text[:head] + marker + (text[-tail:] if tail > 0 else "")
+    blocks: list[object] = [TextBlock(text=new_text)]
+    blocks.extend(block for block in message.content if not isinstance(block, TextBlock))
+    return message.model_copy(update={"content": blocks})
+
+
+def _shrink_json_values(value: object, limit: int) -> object:
+    """递归截断 JSON 结构里的长字符串，保持结构合法；用于历史工具调用参数的预览。"""
+    if isinstance(value, str):
+        if len(value) <= limit:
+            return value
+        head = max(1, int(limit * _TRUNCATION_HEAD_RATIO))
+        tail = max(0, limit - head)
+        return value[:head] + "…（参数已截断）…" + (value[-tail:] if tail > 0 else "")
+    if isinstance(value, list):
+        return [_shrink_json_values(item, limit) for item in value]
+    if isinstance(value, dict):
+        return {key: _shrink_json_values(item, limit) for key, item in value.items()}
+    return value
+
+
+def _truncate_tool_call_args(message: Message, excess: int) -> Message:
+    """把历史 assistant 消息里的工具调用参数压到更短（只影响请求视图，不改日志）。
+
+    参数通常是 write_file 的整段正文——在历史里它既贵又已被工具结果/产物取代。
+    按超出量逐步收紧字符串上限，保留头尾与合法 JSON 结构；原文仍在会话日志
+    （`seq:<编号>`）里可回查。绝不触碰当步尚未执行的实时参数。
+    """
+    if not isinstance(message, AssistantMessage) or not message.tool_calls:
+        return message
+    old_cost = estimate_chars([message])
+    current = message
+    # 逐档缩短字符串上限，直到总估算降到 old_cost - excess 以下或无法再减。
+    for limit in (480, 240, 120, 60, 24, 8):
+        calls: list[TextBlock | ReasoningBlock | ToolCallBlock] = []
+        for block in current.content:
+            if isinstance(block, ToolCallBlock) and block.type == "tool_call":
+                shrunk = _shrink_json_values(block.arguments, limit)
+                calls.append(
+                    block.model_copy(
+                        update={
+                            "arguments": shrunk if isinstance(shrunk, dict) else block.arguments
+                        }
+                    )
+                )
+            else:
+                calls.append(block)
+        candidate = current.model_copy(update={"content": calls})
+        new_cost = estimate_chars([candidate])
+        current = candidate
+        if new_cost <= old_cost - excess:
+            break
+    return current
+
+
+def _truncate_units(
+    units: list[list[tuple[int, Message]]],
+    total: int,
+    budget: int,
+    *,
+    recall_hint: bool = False,
+) -> tuple[list[list[tuple[int, Message]]], int, int, list[int]]:
+    """把剩余消息组压进预算：从最旧组、组内最旧消息开始截断，绝不丢弃 user 消息。
+
+    当前任务指令（最新一条 user 消息）**最后**才允许截断：预算紧张时它一旦被压成头尾
+    片段，模型会丢失"要做什么"的关键要求（真实验证中出现过只保留 100 余字任务说明、
+    模型反复重读 SPEC 的现象）。因此顺序是：非 user（工具结果/assistant）→ 更早的
+    user 消息 → 历史工具调用参数 → 最后才截当前任务指令；只有前几步都压不下来时才动它，
+    硬上限仍然成立。
+    """
+    truncated_chars = 0
+    truncated_seqs: list[int] = []
+    latest_user_seq: int | None = None
+    for unit in units:
+        for seq, message in unit:
+            if message.role == "user":
+                latest_user_seq = seq
+
+    def _truncate_text_messages(*, allow_user: bool, only_latest: bool | None = None) -> bool:
+        nonlocal total, truncated_chars
+        for unit in units:
+            for message_index, (seq, message) in enumerate(unit):
+                if total <= budget:
+                    return True
+                is_user = message.role == "user"
+                if not allow_user and is_user:
+                    continue
+                if allow_user and only_latest is not None:
+                    if only_latest and seq != latest_user_seq:
+                        continue
+                    if not only_latest and seq == latest_user_seq:
+                        continue
+                text = message.text
+                if len(text) <= _TRUNCATION_MIN_CHARS:
+                    continue
+                excess = total - budget
+                target = max(_TRUNCATION_MIN_CHARS, len(text) - excess)
+                if target >= len(text):
+                    continue
+                new_message = _truncate_message(message, seq, target, recall_hint=recall_hint)
+                old_cost = estimate_chars([message])
+                new_cost = estimate_chars([new_message])
+                if new_cost >= old_cost:
+                    continue
+                unit[message_index] = (seq, new_message)
+                total -= old_cost - new_cost
+                truncated_chars += max(0, old_cost - new_cost)
+                if seq not in truncated_seqs:
+                    truncated_seqs.append(seq)
+        return total <= budget
+
+    # 1) 先只截非 user 消息（工具结果/assistant 文本）。
+    if _truncate_text_messages(allow_user=False):
+        return units, total, truncated_chars, truncated_seqs
+    # 2) 仍不够再截更早的 user 消息（保留当前任务指令完整）。
+    if _truncate_text_messages(allow_user=True, only_latest=False):
+        return units, total, truncated_chars, truncated_seqs
+    # 3) 文本截完仍超：历史工具调用参数（如 write_file 正文）占了大头，按需收紧。
+    if total > budget:
+        for unit in units:
+            for message_index, (seq, message) in enumerate(unit):
+                if total <= budget:
+                    break
+                if not (isinstance(message, AssistantMessage) and message.tool_calls):
+                    continue
+                old_cost = estimate_chars([message])
+                new_message = _truncate_tool_call_args(message, total - budget)
+                new_cost = estimate_chars([new_message])
+                if new_cost >= old_cost:
+                    continue
+                unit[message_index] = (seq, new_message)
+                total -= old_cost - new_cost
+                truncated_chars += max(0, old_cost - new_cost)
+                if seq not in truncated_seqs:
+                    truncated_seqs.append(seq)
+    # 4) 最后兜底才截当前任务指令，保证 max_chars 仍是硬上限。
+    if total > budget:
+        _truncate_text_messages(allow_user=True, only_latest=True)
+    return units, total, truncated_chars, truncated_seqs
 
 
 def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:

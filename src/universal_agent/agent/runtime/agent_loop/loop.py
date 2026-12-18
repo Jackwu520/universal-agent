@@ -26,9 +26,10 @@ from __future__ import annotations
 import functools
 import logging
 import platform as platform_module
+import re
 import secrets
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -38,12 +39,20 @@ from pydantic import Field
 from universal_agent.agent.context.builder.builder import BuiltContext, ContextBuilder
 from universal_agent.agent.context.builder.compact import (
     Compactor,
+    carry_protected,
     carry_unfinished,
     compress_summary,
     summary_body,
 )
+from universal_agent.agent.context.builder.task_state import (
+    RenderedTaskState,
+    TaskStateBudgetError,
+    render_task_state,
+)
 from universal_agent.agent.context.experience.watch import ExperienceWatcher, ExtractHook
+from universal_agent.agent.context.retrieval.hybrid import render_recall_page, search_records
 from universal_agent.agent.context.session.events import (
+    SessionEvent,
     SessionEventType,
     SurfaceReplace,
     TurnEndReason,
@@ -52,7 +61,14 @@ from universal_agent.agent.context.session.events import (
 from universal_agent.agent.context.session.goal import SessionGoalService
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import latest_todos
+from universal_agent.agent.context.session.repair import TOOL_OUTCOME_UNKNOWN
 from universal_agent.agent.context.session.surface import fold_surface_nodes
+from universal_agent.agent.context.session.task_memory import (
+    TaskMemoryService,
+    TaskRecord,
+    TaskSnapshot,
+    _goal_is_active,
+)
 from universal_agent.agent.intelligence.contracts.fold import fold_chunks
 from universal_agent.agent.intelligence.contracts.meter import TokenMeter, effective_input_budget
 from universal_agent.agent.intelligence.contracts.types import (
@@ -94,6 +110,7 @@ from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode, as_agent_error
 from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
 from universal_agent.agent.runtime.agent.inbox import (
     InboxItem,
@@ -129,8 +146,16 @@ from universal_agent.agent.runtime.state.events import (
     TurnStopDecision,
     TurnStopGate,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolOutcome
+from universal_agent.extensions.capabilities.contracts.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
+)
+from universal_agent.extensions.capabilities.tools.definitions.tool_discovery import (
+    ensure_tool_discovery_tools,
+)
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
+from universal_agent.security.policy.permission import Decision, DecisionKind
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -209,6 +234,31 @@ class AgentConfig:
     # 谁先到谁结束——步数上限回答"还能试几次"，时间上限回答"这一轮已经花了多久"。
     # 生产装配见 `platform/bootstrap` 的 `_turn_deps`（唯一接线方向 Settings → AgentConfig）。
     turn_timeout_s: float | None = None
+    # —— Context 2.0（任务工作记忆 / 任务状态 / 混合回查 / 压缩保护）——
+    # **默认 False**：关闭时事件流、system 文本与压缩/裁剪行为与引入前逐字一致，
+    # 旧会话与既有断言不受影响；开启后才写任务记忆/生命周期/诊断事件并注入任务状态块。
+    context_2_0: bool = False
+    # 动态任务信息块（有效决策/失败记录/待确认/产物引用）是否随核心块注入 system；
+    # 关闭时只保留核心任务状态，回查工具仍可手动取回动态信息。
+    context_dynamic: bool = True
+    # 任务回查/笔记工具（task_recall / task_note）是否可用。关闭时装配层不注册这两个
+    # 工具，服务端入口也返回 TOOL_BLOCKED；核心任务状态与约束抽取不受此开关影响。
+    context_recall: bool = True
+    # 任务状态核心块 / 动态块的字符上限（起点配额；实际按可用预算打包，超出明说条数）。
+    task_state_core_chars: int = 800
+    task_state_dynamic_chars: int = 1_200
+    # 未知窗口时的保守 token 窗口（**独立 opt-in，0 = 关闭**）。开启后即使模型未声明
+    # 上下文窗口，也按该保守值执行发前预算判定，并在判定原因里标注 `conservative`——
+    # 任务书要求不能因为窗口未知就直接跳过保护。
+    conservative_window_tokens: int = 0
+    # 无 Goal 的静默轻量任务在连续 N 轮没有新消息后自动过期清理（0 = 不过期）。
+    lightweight_task_ttl_turns: int = 0
+    # 轻量工具发现与按需加载（Context 2.0）。`tool_discovery=False` 回到"全量工具定义
+    # 直接提供 + 紧预算按优先级精简"的兼容路径；`tool_discovery_threshold` 是直接提供
+    # 全量定义的注册工具数上限（常用小工具集直接全给；超过后只常驻必要工具 + 发现入口，
+    # 其余按需 search/load）。
+    tool_discovery: bool = True
+    tool_discovery_threshold: int = 32
 
 
 class AgentStatus(StrEnum):
@@ -317,7 +367,10 @@ class Agent:
         # 显式注入的 context 不许被 `rebind` 覆盖：它是调用方刻意给的装配，
         # 而 rebind 换的是"每轮参数"，两者不是一回事。
         self._context_injected = context is not None
-        self._context = context or ContextBuilder(max_chars=self._config.max_chars)
+        self._context = context or ContextBuilder(
+            max_chars=self._config.max_chars,
+            recall_hint=bool(self._config.context_2_0 and self._config.context_recall),
+        )
         self._bus = bus or TypedEventBus()
         self._selection = selection
         self._sources = tuple(sources)
@@ -332,6 +385,39 @@ class Agent:
         # 子代理各持自己的 log，于是目标天然隔离——父代理的目标不会漏进子代理。
         self._goal = SessionGoalService(log, clock=self._clock)
         self._services.setdefault("goal", self._goal)
+        # 任务工作记忆（Context 2.0）：与 log 一对一，与 goal 同理由 Agent 自己造；
+        # 工具通过 `services["task_memory"]` / `services["task_recall"]` 访问，
+        # 工具层不 import session（分层约束）。开关关闭时服务仍存在但不写事件。
+        self._task_memory = TaskMemoryService(log, clock=self._clock)
+        self._services.setdefault("task_memory", self._task_memory)
+        self._services.setdefault("task_recall", self._recall_task_memory)
+        # —— 轻量工具发现/按需加载（Context 2.0）——
+        # 只在开启时幂等注册发现入口（tool_search/tool_load）；关闭时注册表与旧行为逐字一致。
+        # 已加载工具集合是会话内状态：任务切换/撤销后重建，卸载的工具按注册表实时过滤。
+        self._loaded_tools: set[str] = set()
+        self._discovery_query_count = 0
+        self._compaction_stats: dict[str, int] = {"success": 0, "degraded": 0, "failed": 0}
+        self._last_compaction_end_seq: int | None = None
+        self._source_failures: list[str] = []
+        if self._config.context_2_0 and self._config.tool_discovery:
+            try:
+                ensure_tool_discovery_tools(self._executor.registry)
+            except Exception:
+                _LOGGER.warning(
+                    "tool discovery registration failed (session=%s)",
+                    self.session_id,
+                    exc_info=True,
+                )
+        self._services.setdefault("tool_discover", self._tool_discover)
+        self._services.setdefault("tool_load", self._tool_load)
+        # 任务状态块缓存：信息未变（任务记录/目标/计划/请求焦点都没变）时复用上次渲染。
+        self._task_state_cache: tuple[tuple[object, ...], RenderedTaskState] | None = None
+        self._task_state_note: str | None = None
+        self._task_dynamic_note: str | None = None
+        # 本轮用户原话（动态块的相关性焦点）；只在 `_run_turn` 开头重置。
+        self._turn_user_text = ""
+        # 诊断事件指纹：状态没变时不每步重复写同一条。
+        self._diag_sig: tuple[object, ...] | None = None
         # 后台经验提炼。装配层给的是"模式 + 怎么开子会话 + 共同的取消令牌"，去重、
         # 单飞、冷却都由 Watcher 自己管。没给就一个都不建——`off` 在装配层就已经被
         # 过滤掉了，这里只是兜底，保证 `agent/runtime` 不因为一个可选能力而要求它存在。
@@ -394,6 +480,11 @@ class Agent:
     @property
     def session_id(self) -> str:
         return str(self._log.session_id)
+
+    @property
+    def task_memory(self) -> TaskMemoryService:
+        """任务工作记忆服务（只读投影 + 生命周期/笔记写入入口，供运行时与测试观测）。"""
+        return self._task_memory
 
     @property
     def inbox(self) -> SteeringInbox:
@@ -476,20 +567,33 @@ class Agent:
             self._llm = llm
         if executor is not None:
             self._executor = executor
+            # 换了执行器（权限档位/注册表可能不同）：旧的按需加载集合不能沿用。
+            self._loaded_tools.clear()
         if bus is not None:
             self._bus = bus
         if services is not None:
-            # `goal` 由 Agent 自己造（与 log 一对一），装配层传进来的不能顶掉它。
+            # `goal` / 任务记忆由 Agent 自己造（与 log 一对一），装配层传进来的不能顶掉它们。
             merged = dict(services)
             merged.setdefault("goal", self._goal)
+            merged.setdefault("task_memory", self._task_memory)
+            merged.setdefault("task_recall", self._recall_task_memory)
             self._services = merged
             # 提炼的装配也跟着换：父日志、权限档位、审批通道都变了。去重与冷却**不换**。
             self._bind_watcher()
         if config is not None:
             self._config = config
             self._compactor = _compactor_for(config)
+            # 任务状态缓存由配置与日志派生的键控制；配置换了（例如 `context_2_0` 开关
+            # 或块预算变化）直接清掉，旧的渲染结果不能跨配置复用。
+            self._task_state_cache = None
+            self._task_state_note = None
+            self._task_dynamic_note = None
+            self._loaded_tools.clear()
             if not self._context_injected:
-                self._context = ContextBuilder(max_chars=config.max_chars)
+                self._context = ContextBuilder(
+                    max_chars=config.max_chars,
+                    recall_hint=bool(config.context_2_0 and config.context_recall),
+                )
             # 与 `_compactor` 同一个模式：换配置就换掉所有**由配置派生**的对象。
             # 不换的后果很具体：窗口从 0 改成 4000 之后，meter 仍按"没有窗口"算压力，
             # 发前检查于是永远不触发——配置写着 4000，行为却是关的。
@@ -503,6 +607,15 @@ class Agent:
             self._last_estimated_input = None
             self._last_guard_decision = None
             self._last_guard_window = None
+        if self._config.context_2_0 and self._config.tool_discovery:
+            try:
+                ensure_tool_discovery_tools(self._executor.registry)
+            except Exception:
+                _LOGGER.warning(
+                    "tool discovery registration failed on rebind (session=%s)",
+                    self.session_id,
+                    exc_info=True,
+                )
 
     def _bind_watcher(self) -> None:
         """按当前服务袋装配（或换绑）后台提炼。
@@ -563,21 +676,21 @@ class Agent:
         finally:
             self._running = False
 
-    def _admit(self, item: InboxItem) -> None:
-        """把一条输入写成日志里的事实。
+    def _admit(self, item: InboxItem) -> SessionEvent:
+        """把一条输入写成日志里的事实，返回落盘的事件。
 
         分派只看**可信来源白名单**，不看 `source != "user"`：`source` 由调用方填写，
         把"不是 user"当成"是内部指令"等于让任何一个外部事件都能提权成 developer。
         """
         if is_internal_instruction(item):
-            self._log.developer_message(item.text, source=item.source)
-        else:
-            self._log.user_message(item.text)
+            return self._log.developer_message(item.text, source=item.source)
+        return self._log.user_message(item.text)
 
     async def _run_turn(self, items: list[InboxItem]) -> TurnResult:
+        admitted: list[tuple[SessionEvent, InboxItem]] = []
         try:
             for item in items:
-                self._admit(item)
+                admitted.append((self._admit(item), item))
         except Exception:
             # 写不进日志等于用户的话没成为事实：放回队列，让调用方看见错误。
             self._inbox.return_items(items)
@@ -610,6 +723,9 @@ class Agent:
             task_id=turn_task_id(items),
             trigger=turn_trigger(items),
         )
+        # Context 2.0：任务归属、用户约束抽取、Goal 同步与跨任务归档。开关关闭时
+        # 整个函数是空操作——事件流与引入前逐字一致。
+        self._prepare_task_turn(admitted, turn=turn)
         await self._log.flush(durable=True)
         await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
@@ -661,6 +777,14 @@ class Agent:
                 interrupted=result.interrupted,
             ),
         )
+        # 正式 Goal 经程序核验通过后收敛任务：写一条任务生命周期记录并释放临时状态；
+        # 经验提炼仍走既有 `ExperienceWatcher`（受已有的 `experience_extract` 配置控制）。
+        if self._finish_task_turn(turn=result.turn):
+            await self._log.flush(durable=True)
+        # 非正常结束（被步数/预算/异常/取消挡住）也要留下"上次停在哪"的事实：
+        # 下一次合法续跑能看到停止原因、已验证进度、待办与未决副作用。
+        if self._record_turn_outcome(result):
+            await self._log.flush(durable=True)
         # 后台提炼只在 turn **彻底收尾之后**看：日志已经 flush、`turn/end` 已经广播，
         # 此刻检测到的东西与用户看到的那一轮完全一致。同步调用、内部只建任务不 await，
         # 所以它既不拖慢这一轮的返回，也不会把异常抛回主循环。
@@ -668,7 +792,798 @@ class Agent:
             self._watcher.after_turn(turn=result.turn, events=self._log.events)
         return result
 
+    # —— Context 2.0：任务边界 / 任务状态 / 回查 ——
+
+    def _prepare_task_turn(
+        self,
+        admitted: Sequence[tuple[SessionEvent, InboxItem]],
+        *,
+        turn: int,
+    ) -> None:
+        """轮初的任务记忆维护：过期清理 → 终态核验收敛 → 任务边界 → 约束/Goal 登记。
+
+        全部包在防御性边界里：任务记忆是辅助信息，它的内部错误不能把这一轮本身弄挂；
+        出错时记 WARNING（日志既有事实不变），下一轮还能继续。
+        """
+        if not self._config.context_2_0:
+            return
+        try:
+            tm = self._task_memory
+            goal = self._goal.get()
+            user_pairs = [
+                (event.seq, item.text)
+                for event, item in admitted
+                if event.type is SessionEventType.USER_MESSAGE
+            ]
+            user_seq = user_pairs[0][0] if user_pairs else None
+            user_text = "\n\n".join(text for _, text in user_pairs).strip()
+            self._turn_user_text = user_text
+
+            # 崩溃/强杀恢复：修复补出的 interrupted turn/end 在进程内没有对应的
+            # turn_outcome（当时进程已死），下一次合法续跑开始前先从已核实事件补登。
+            self._backfill_interrupted_outcome()
+            ttl = self._config.lightweight_task_ttl_turns
+            if ttl > 0:
+                tm.expire_silent_lightweight(current_turn=turn, ttl_turns=ttl)
+            # 目标已核验通过：把对应任务收敛为 complete（幂等）。
+            if self._goal_verified(goal):
+                snap = tm.snapshot
+                if snap.current() and snap.current_goal_id == getattr(goal, "id", None):
+                    tm.finish(
+                        "complete",
+                        reason="goal_verified",
+                        goal_verified=True,
+                        turn=turn,
+                    )
+            # 用户明确结束轻量任务：释放临时状态，不把这一句“结束任务”本身当成新任务。
+            snap = tm.snapshot
+            if (
+                user_text
+                and snap.current()
+                and snap.current_origin == "lightweight"
+                and _is_user_end_signal(user_text)
+            ):
+                if snap.current_task_id is not None:
+                    self._deliver_task_experience(
+                        snapshot=snap,
+                        task_id=snap.current_task_id,
+                        origin=snap.current_origin or "lightweight",
+                        reason="user_ended_lightweight",
+                        turn=turn,
+                    )
+                tm.finish("release", reason="user_ended_lightweight", turn=turn)
+                self._reset_task_runtime()
+                tm.mark_turn_seen(turn)
+                return
+            # 内部指令轮（无用户消息、无活动 Goal、也无活动任务）不自行开新任务。
+            if not user_text and not _goal_is_active(goal) and tm.current_task_id is None:
+                return
+            boundary = tm.begin_turn(
+                turn=turn,
+                user_seq=user_seq,
+                user_text=user_text,
+                goal=goal,
+            )
+            switched = (
+                boundary.previous_task_id is not None
+                and boundary.previous_task_id != boundary.task_id
+            )
+            if switched:
+                # 任务边界：旧任务近期消息归档（不只隔离索引，也防止旧指令经近期消息回流）。
+                boundary_seq = user_seq if user_seq is not None else self._log.next_seq
+                tm.archive_previous_messages(
+                    boundary_seq=boundary_seq,
+                    previous_task_id=boundary.previous_task_id,
+                    current_task_id=boundary.task_id,
+                    turn=turn,
+                )
+                # 任务切换：上一个任务按需加载的工具集合与渲染缓存不得带进新任务。
+                self._reset_task_runtime()
+            for seq, text in user_pairs:
+                tm.register_user_constraints(text, user_seq=seq, turn=turn)
+            tm.sync_goal(goal if _goal_is_active(goal) else None, turn=turn)
+            tm.mark_turn_seen(turn)
+        except Exception:
+            _LOGGER.warning(
+                "task memory update failed (session=%s turn=%s)",
+                self.session_id,
+                turn,
+                exc_info=True,
+            )
+
+    def _finish_task_turn(self, *, turn: int) -> bool:
+        """轮末：正式 Goal 经程序核验通过后把任务收敛为 complete。返回是否写了事件。"""
+        if not self._config.context_2_0:
+            return False
+        try:
+            goal = self._goal.get()
+            if not self._goal_verified(goal):
+                return False
+            snap = self._task_memory.snapshot
+            if not snap.current() or snap.current_goal_id != getattr(goal, "id", None):
+                return False
+            if snap.current_task_id is not None:
+                # 先按释放前的投影构造终态经验材料，再释放正文（取消/过期不在这里触发）。
+                self._deliver_task_experience(
+                    snapshot=snap,
+                    task_id=snap.current_task_id,
+                    origin=snap.current_origin or "goal",
+                    reason="goal_verified",
+                    turn=turn,
+                )
+            finished = self._task_memory.finish(
+                "complete",
+                reason="goal_verified",
+                goal_verified=True,
+                turn=turn,
+            )
+            if finished:
+                self._reset_task_runtime()
+            return finished
+        except Exception:
+            _LOGGER.warning(
+                "task memory finish failed (session=%s turn=%s)",
+                self.session_id,
+                turn,
+                exc_info=True,
+            )
+            return False
+
+    def _reset_task_runtime(self) -> None:
+        """任务边界/终态时释放临时运行时状态：发现模式按需加载集合与任务状态缓存。
+
+        任务结束后这些临时状态不再注入新任务；历史记录本身由任务记忆按保留策略管理。
+        """
+        self._loaded_tools.clear()
+        self._task_state_cache = None
+        self._task_state_note = None
+        self._task_dynamic_note = None
+
+    def _record_turn_outcome(self, result: TurnResult) -> bool:
+        """把非正常结束（步数耗尽/预算/异常/取消）写进任务记忆，供下次合法续跑看见。
+
+        仅 Context 2.0 且当前任务仍活动时生效；取消只记事实（不自动续跑、不重试
+        未决副作用）；幂等由 `register_turn_outcome` 保证（同 turn 只写一次）。
+        """
+        if not self._config.context_2_0:
+            return False
+        reason = str(getattr(result, "reason", "") or "")
+        if reason == str(TurnEndReason.COMPLETED):
+            return False
+        try:
+            snap = self._task_memory.snapshot
+            task_id = snap.current_task_id if snap.current() else None
+            if task_id is None or task_id in snap.released or task_id in snap.terminal:
+                return False
+            todos = [item for item in latest_todos(self._log.events) if isinstance(item, dict)]
+            done = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) == TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            pending = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) != TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            effects = self._pending_side_effects(turn=result.turn)
+            error = getattr(result, "error", None) or {}
+            code = str(error.get("code") or "") or None
+            message = str(error.get("message") or "") or None
+            if reason == str(TurnEndReason.ABORTED) and not message:
+                cause = getattr(result, "cancel_cause", None)
+                if cause:
+                    message = f"cancelled by user ({cause})"
+            created = self._task_memory.register_turn_outcome(
+                turn=result.turn,
+                reason=reason or "interrupted",
+                steps=int(getattr(result, "steps", 0) or 0),
+                error_code=code,
+                error_message=message,
+                done_todos=done,
+                pending_todos=pending,
+                pending_side_effects=effects,
+                source_seq=(self._log.next_seq - 1) if self._log.next_seq > 0 else None,
+            )
+            return bool(created)
+        except Exception:
+            _LOGGER.warning(
+                "task turn outcome registration failed (session=%s turn=%s)",
+                self.session_id,
+                result.turn,
+                exc_info=True,
+            )
+            return False
+
+    def _backfill_interrupted_outcome(self) -> int:
+        """崩溃/强杀恢复：把修复补出的非正常 turn/end 幂等补登为任务记忆。
+
+        `repair()` 只补写 `tool/result(TOOL_OUTCOME_UNKNOWN)` 与 `turn/end(interrupted)`，
+        不认识任务记忆；进程在工具执行中被杀时 `_record_turn_outcome` 来不及运行。
+        所以恢复后的第一次合法续跑要从已核实事件补登（停止原因、步骤数、已完成/待办、
+        未决副作用），下一次请求才看得到。幂等由 `register_turn_outcome` 保证。
+        """
+        if not self._config.context_2_0:
+            return 0
+        try:
+            events = self._log.events
+            last_end = None
+            for event in events:
+                if event.type is SessionEventType.TURN_END:
+                    last_end = event
+            if last_end is None:
+                return 0
+            data = last_end.data if isinstance(last_end.data, Mapping) else {}
+            reason = str(data.get("reason") or "")
+            if not reason or reason == str(TurnEndReason.COMPLETED):
+                return 0
+            turn = data.get("turn")
+            if not isinstance(turn, int) or isinstance(turn, bool):
+                return 0
+            snap = self._task_memory.snapshot
+            task_id = snap.current_task_id if snap.current() else None
+            if task_id is None or task_id in snap.released or task_id in snap.terminal:
+                return 0
+            for existing in snap.records.values():
+                if (
+                    existing.task_id == task_id
+                    and existing.source.type == "turn_outcome"
+                    and existing.source.turn == turn
+                ):
+                    return 0
+            steps = sum(
+                1
+                for event in events
+                if event.type is SessionEventType.STEP_START and event.data.get("turn") == turn
+            )
+            calls: dict[str, str] = {}
+            for event in events:
+                if event.type is SessionEventType.TOOL_CALL and event.data.get("turn") == turn:
+                    call_id = event.data.get("tool_call_id")
+                    if isinstance(call_id, str) and call_id:
+                        calls[call_id] = str(event.data.get("name") or "")
+            effects: list[str] = []
+            for event in events:
+                if event.type is not SessionEventType.TOOL_RESULT:
+                    continue
+                if str(event.data.get("code") or "") != TOOL_OUTCOME_UNKNOWN:
+                    continue
+                message = event.data.get("message")
+                call_id = message.get("tool_call_id") if isinstance(message, Mapping) else None
+                if not isinstance(call_id, str) or call_id not in calls:
+                    continue
+                name = calls[call_id]
+                definition = self._executor.registry.get(name)
+                if (
+                    definition is not None
+                    and str(getattr(definition, "danger", "")).lower() == "read"
+                ):
+                    continue
+                effects.append(f"{name}[{call_id}]")
+            todos = [item for item in latest_todos(events) if isinstance(item, dict)]
+            done = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) == TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            pending = [
+                str(item.get("content", "")).strip()
+                for item in todos
+                if str(item.get("status", "")) != TodoStatus.COMPLETED.value
+                and str(item.get("content", "")).strip()
+            ]
+            error_raw = data.get("error")
+            error = error_raw if isinstance(error_raw, dict) else {}
+            code = str(error.get("code") or "") or None
+            message_text = str(error.get("message") or "") or None
+            if reason == str(TurnEndReason.ABORTED) and not message_text:
+                cause = data.get("cancel_cause")
+                if cause:
+                    message_text = f"cancelled by user ({cause})"
+            created = self._task_memory.register_turn_outcome(
+                turn=turn,
+                reason=reason,
+                steps=steps,
+                error_code=code,
+                error_message=message_text,
+                done_todos=done,
+                pending_todos=pending,
+                pending_side_effects=effects,
+                source_seq=last_end.seq,
+            )
+            return len(created)
+        except Exception:
+            _LOGGER.warning(
+                "interrupted turn outcome backfill failed (session=%s)",
+                self.session_id,
+                exc_info=True,
+            )
+            return 0
+
+    def _pending_side_effects(self, *, turn: int) -> list[str]:
+        """本 turn 内已发起但没有对应结果的工具调用（只列可能改变外部状态的工具）。
+
+        这些调用在中断前是否已经生效未知：记进任务记忆后，下次续跑应先核实再决定
+        是否重试，不能盲目重放。
+        """
+        calls: dict[str, str] = {}
+        results: set[str] = set()
+        for event in self._log.events:
+            data = event.data
+            if event.type is SessionEventType.TOOL_CALL:
+                if data.get("turn") != turn:
+                    continue
+                call_id = str(data.get("tool_call_id") or "")
+                if call_id:
+                    calls[call_id] = str(data.get("name") or "")
+            elif event.type is SessionEventType.TOOL_RESULT:
+                message = data.get("message")
+                call_id = ""
+                if isinstance(message, dict):
+                    call_id = str(message.get("tool_call_id") or "")
+                if not call_id:
+                    call_id = str(data.get("tool_call_id") or "")
+                if call_id:
+                    results.add(call_id)
+        pending: list[str] = []
+        for call_id, name in calls.items():
+            if call_id in results:
+                continue
+            definition = self._executor.registry.get(name)
+            if definition is not None and str(getattr(definition, "danger", "")).lower() == "read":
+                continue
+            pending.append(f"{name}[{call_id}]")
+        return pending
+
+    def _deliver_task_experience(
+        self,
+        *,
+        snapshot: TaskSnapshot,
+        task_id: str,
+        origin: str,
+        reason: str,
+        turn: int,
+    ) -> bool:
+        """任务终态后按配置把可复用事实送入既有 Experience 候选提炼流程。
+
+        只在 `context_2_0` 开启且 `experience_extract` 已装配（非 off）时生效；
+        `ask` 只记日志；取消/过期不调用本函数（不默认提炼）。候选必须经来源校验，
+        这里只提供任务记录与可引用的原始事件 seq，不直接写长期记忆。
+        """
+        if not self._config.context_2_0 or self._watcher is None:
+            return False
+        try:
+            from universal_agent.agent.context.experience.origin import (
+                ORIGIN_EVENT_TYPES,
+                seq_turns,
+            )
+
+            records = [
+                record
+                for record in snapshot.task_records(task_id)
+                if record.current and record.text.strip()
+            ]
+            if not records:
+                return False
+            events = self._log.events
+            by_seq = {event.seq: event for event in events}
+            turns = seq_turns(events)
+            allowed: set[int] = set()
+            lines: list[str] = []
+            for record in records:
+                text = " ".join(record.text.split())
+                seq = record.source.seq
+                ref = "无 seq"
+                if seq is not None and seq in by_seq and by_seq[seq].type in ORIGIN_EVENT_TYPES:
+                    allowed.add(seq)
+                    ref = f"seq={seq}"
+                lines.append(
+                    f"- [{record.id}] {record.kind}：{text[:200]}（作者={record.author}，{ref}）"
+                )
+            terminal = [
+                event.seq
+                for event in events
+                if turns.get(event.seq) == turn and event.type in ORIGIN_EVENT_TYPES
+            ]
+            if terminal:
+                allowed.add(terminal[-1])
+            if not any(turns.get(seq) == turn for seq in allowed):
+                return False
+            earliest = min(turns.get(seq, turn) for seq in allowed)
+            span = max(0, turn - earliest)
+            goal = self._goal.get()
+            headline = str(getattr(goal, "objective", "") or "").strip()
+            if not headline:
+                goal_records = [record for record in records if record.kind == "goal"]
+                if goal_records:
+                    headline = goal_records[0].text
+                else:
+                    headline = self._turn_user_text or task_id
+            return self._watcher.after_task_end(
+                turn=turn,
+                task_id=task_id,
+                origin=origin,
+                reason=reason,
+                span=span,
+                headline=headline[:300],
+                lines=lines[:40],
+                seqs=sorted(allowed),
+            )
+        except Exception:
+            _LOGGER.warning(
+                "task experience delivery failed (session=%s task=%s)",
+                self.session_id,
+                task_id,
+                exc_info=True,
+            )
+            return False
+
+    @staticmethod
+    def _goal_verified(goal: object | None) -> bool:
+        if goal is None:
+            return False
+        if not bool(getattr(goal, "finished", False)):
+            return False
+        verification = getattr(goal, "verification", None)
+        state = getattr(verification, "state", None)
+        return str(state or "").lower() == "verified"
+
+    def _original_task_request(self, snap: TaskSnapshot) -> tuple[str | None, int | None]:
+        """任务原始请求（无正式 Goal 时核心块引用它，不改写用户要求）。"""
+        seq = snap.current_source_seq
+        if seq is not None:
+            for event in self._log.events:
+                if event.seq != seq:
+                    continue
+                if event.type is SessionEventType.USER_MESSAGE:
+                    try:
+                        return event.message().text, seq
+                    except Exception:
+                        break
+                break
+        if self._turn_user_text:
+            return self._turn_user_text, seq
+        return None, seq
+
+    def _render_task_state_notes(self) -> tuple[str | None, str | None]:
+        """渲染核心任务状态块与动态信息块；信息不变时复用缓存。
+
+        返回 `(core, dynamic)`；未启用或当前没有活动任务时两者都是 None。
+        核心块每次任务请求都保留；动态块受 `context_dynamic` 开关与字符预算约束。
+        """
+        if not self._config.context_2_0:
+            return None, None
+        try:
+            tm = self._task_memory
+            snap = tm.snapshot
+            task_id = snap.current_task_id if snap.current() else None
+            if task_id is None or task_id in snap.released or task_id in snap.terminal:
+                self._task_state_cache = None
+                return None, None
+            goal = self._goal.get()
+            raw_todos = [item for item in latest_todos(self._log.events) if isinstance(item, dict)]
+            todos = [TodoItem.model_validate(item) for item in raw_todos]
+            request_text, request_seq = self._original_task_request(snap)
+            focus = self._turn_user_text or (request_text or "")
+            todo_sig = tuple(
+                (str(item.get("content", "")), str(item.get("status", ""))) for item in raw_todos
+            )
+            key: tuple[object, ...] = (
+                task_id,
+                snap.last_seq,
+                getattr(goal, "id", None),
+                getattr(goal, "revision", None),
+                getattr(goal, "phase", None),
+                todo_sig,
+                request_seq,
+                request_text,
+                focus,
+                self._config.task_state_core_chars,
+                self._config.task_state_dynamic_chars,
+                self._config.context_dynamic,
+            )
+            cached = self._task_state_cache
+            if cached is not None and cached[0] == key:
+                rendered = cached[1]
+            else:
+                rendered = render_task_state(
+                    snap,
+                    current_task_id=task_id,
+                    origin=snap.current_origin,
+                    goal=goal,
+                    todos=todos,
+                    user_request=request_text,
+                    user_request_seq=request_seq,
+                    focus_text=focus,
+                    max_core_chars=self._config.task_state_core_chars,
+                    max_dynamic_chars=self._config.task_state_dynamic_chars,
+                )
+                self._task_state_cache = (key, rendered)
+            core = rendered.core
+            dynamic = rendered.dynamic if self._config.context_dynamic else None
+            self._task_state_note = core
+            self._task_dynamic_note = dynamic
+            return core, dynamic
+        except TaskStateBudgetError as exc:
+            # 最低必要内容（任务标识）都装不下：明确报错，不静默丢掉任务状态后照发。
+            _LOGGER.warning(
+                "task state does not fit minimum core budget (session=%s): %s",
+                self.session_id,
+                exc,
+            )
+            self._task_state_cache = None
+            self._task_state_note = None
+            self._task_dynamic_note = None
+            self._log_context_diagnostic(
+                reason="task_state_budget_exceeded",
+                counts={"core_chars": 0, "core_budget": int(self._config.task_state_core_chars)},
+                notes=[str(exc)],
+            )
+            raise
+        except Exception:
+            _LOGGER.warning(
+                "task state rendering failed (session=%s)", self.session_id, exc_info=True
+            )
+            return None, None
+
+    def _recall_task_memory(
+        self,
+        *,
+        query: str = "",
+        record_id: str | None = None,
+        kinds: Sequence[str] | None = None,
+        include_history: bool = False,
+        limit: int = 5,
+        offset: int = 0,
+        task: str | None = None,
+        **_ignored: object,
+    ) -> dict[str, object]:
+        """`task_recall` 工具的服务端实现：校验任务范围后做混合检索与分页渲染。
+
+        返回工具层约定的 Mapping（content / is_error / code / value）。不跨任务取数：
+        其他任务的记录只有被用户明确标为共享（`shared=True`）才可见；已释放任务不可命中。
+        """
+        if not self._config.context_2_0 or not self._config.context_recall:
+            return {
+                "content": "任务回查未启用（Context 2.0 开关或回查开关关闭）。",
+                "is_error": True,
+                "code": "TOOL_BLOCKED",
+            }
+        raw = self._recall_raw_event(query=query, record_id=record_id, offset=offset)
+        if raw is not None:
+            return raw
+        snap = self._task_memory.snapshot
+        current = snap.current_task_id if snap.current() else None
+        explicit = (task or "").strip() or None
+        target_task = explicit
+
+        def _allow_target_task(record: TaskRecord) -> bool:
+            return record.shared and record.task_id == target_task
+
+        def _allow_shared_only(record: TaskRecord) -> bool:
+            return bool(record.shared)
+
+        allowed: Callable[[TaskRecord], bool] | None
+        scope: str | None
+        if explicit is not None and explicit != current:
+            allowed = _allow_target_task
+            scope = explicit
+        elif current is not None:
+            allowed = None
+            scope = current
+        else:
+            # 没有活动任务：只回查共享记录，避免把旧任务的临时记录混进来。
+            allowed = _allow_shared_only
+            scope = explicit
+        page = search_records(
+            list(snap.records.values()),
+            query,
+            current_task=scope,
+            include_history=include_history,
+            kinds=kinds,
+            record_id=record_id,
+            limit=limit,
+            offset=offset,
+            released=snap.released,
+            allowed=allowed,
+        )
+        content = render_recall_page(page)
+        value = {
+            "task_id": page.task_id,
+            "total": page.total,
+            "next_offset": page.next_offset,
+            "record_ids": [hit.id for hit in page.hits],
+        }
+        return {
+            "content": content,
+            "is_error": False,
+            "value": value,
+        }
+
+    _RAW_EVENT_TYPES = frozenset(
+        {
+            SessionEventType.TOOL_RESULT,
+            SessionEventType.USER_MESSAGE,
+            SessionEventType.ASSISTANT_MESSAGE,
+        }
+    )
+    _RAW_PAGE_CHARS = 1_200
+    _RAW_SECRET_RE = re.compile(
+        r"(?i)\b(api[_-]?key|secret|password|access[_-]?token|auth[_-]?token)\b(\s*[:=]\s*)"
+        r"(['\"]?)[A-Za-z0-9._\-/+]{12,}"
+    )
+
+    def _recall_raw_event(
+        self,
+        *,
+        query: str,
+        record_id: str | None,
+        offset: int,
+    ) -> dict[str, object] | None:
+        """按 `seq:<编号>` 取回被截断消息的原始片段（有界分页、同任务范围）。
+
+        不是 `seq:` 引用返回 None，交给记录检索处理。只允许取回模型本来就收到过的
+        消息/工具结果，且必须属于当前任务（任务边界之前归档的旧任务事件不返回原文）。
+        每页 `_RAW_PAGE_CHARS` 字符，`offset` 是页序号；正文中的疑似凭据会被掩码。
+        """
+        ref = (record_id or "").strip() or (query or "").strip()
+        match = re.fullmatch(r"seq:(\d+)", ref, flags=re.IGNORECASE)
+        if not match:
+            return None
+        seq = int(match.group(1))
+        task_id = self._task_memory.current_task_id
+        if task_id is None:
+            return {
+                "content": "当前没有活动任务，不能按事件编号回查原文（不会跨任务取数）。",
+                "is_error": False,
+                "value": {"seq": seq, "task_id": None},
+            }
+        event = next((item for item in self._log.events if item.seq == seq), None)
+        if event is None:
+            return {
+                "content": f"没有找到 seq:{seq} 对应的事件。",
+                "is_error": False,
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+            }
+        if event.type not in self._RAW_EVENT_TYPES:
+            return {
+                "content": f"seq:{seq} 是控制面事件（{event.type}），不提供原文回查。",
+                "is_error": False,
+                "value": {"seq": seq, "task_id": task_id, "event_type": str(event.type)},
+            }
+        boundary = self._task_archive_boundary()
+        snap = self._task_memory.snapshot
+        if seq <= boundary and seq != snap.current_source_seq:
+            return {
+                "content": (
+                    f"seq:{seq} 属于已归档的旧任务，不在当前任务（{task_id}）的回查范围内；"
+                    "不会跨任务取回旧任务原文。可回头查看用户明确共享的事实或询问用户。"
+                ),
+                "is_error": False,
+                "value": {"seq": seq, "task_id": task_id, "archived": True},
+            }
+        try:
+            message = event.message()
+        except Exception:
+            return {
+                "content": f"seq:{seq} 的事件内容无法读取（记录已损坏或格式不兼容）。",
+                "is_error": False,
+                "value": {"seq": seq, "task_id": task_id, "corrupt": True},
+            }
+        text = getattr(message, "text", "") or ""
+        text = self._RAW_SECRET_RE.sub(r"\1\2\3***", text)
+        if not text:
+            return {
+                "content": f"seq:{seq} 没有可回查的文本内容。",
+                "is_error": False,
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+            }
+        total = len(text)
+        pages = max(1, (total + self._RAW_PAGE_CHARS - 1) // self._RAW_PAGE_CHARS)
+        page = max(0, min(offset, pages - 1))
+        start = page * self._RAW_PAGE_CHARS
+        end = min(total, start + self._RAW_PAGE_CHARS)
+        next_offset = page + 1 if page + 1 < pages else None
+        header = (
+            f"任务回查（任务 {task_id}；原始事件 seq:{seq} · {event.type} · 共 {total} 字符，"
+            f"本页 {start}-{end}，第 {page + 1}/{pages} 页）"
+        )
+        parts = [header, "", text[start:end]]
+        if next_offset is not None:
+            parts.append(f"\n（还有后续内容；继续查看请用 offset={next_offset}）")
+        return {
+            "content": "\n".join(parts),
+            "is_error": False,
+            "value": {
+                "seq": seq,
+                "task_id": task_id,
+                "event_type": str(event.type),
+                "total_chars": total,
+                "next_offset": next_offset,
+            },
+        }
+
+    def _task_archive_boundary(self) -> int:
+        """最近一次任务边界归档遮蔽的末端 seq（没有则 -1）。"""
+        boundary = -1
+        for event in self._log.events:
+            if event.type is not SessionEventType.CONTEXT_TRIMMED:
+                continue
+            if event.data.get("reason") != "task_boundary":
+                continue
+            raw = event.data.get("end_seq")
+            if isinstance(raw, int):
+                boundary = max(boundary, raw)
+        return boundary
+
+    def _log_context_diagnostic(
+        self,
+        *,
+        reason: str,
+        counts: dict[str, int],
+        notes: Sequence[str] = (),
+        budget: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """写一条不含敏感正文的上下文诊断（仅 Context 2.0 开启时；同状态去重）。"""
+        if not self._config.context_2_0:
+            return
+        prompt = self._last_prompt
+        decision = self._last_guard_decision
+        budget_payload: dict[str, JsonValue] = dict(budget or {})
+        if decision is not None:
+            budget_payload.update(
+                {
+                    "guard_enabled": bool(decision.enabled),
+                    "input_budget": int(decision.input_budget),
+                    "output_reserve": int(decision.output_reserve),
+                    "safety_margin": int(decision.safety_margin),
+                    "estimated_input": (
+                        int(self._last_estimated_input)
+                        if self._last_estimated_input is not None
+                        else -1
+                    ),
+                }
+            )
+        counts = dict(counts)
+        if prompt is not None:
+            counts.setdefault("system_chars", prompt.chars)
+            counts.setdefault("system_degraded", len(prompt.degraded))
+        sig: tuple[object, ...] = (
+            reason,
+            tuple(sorted(counts.items())),
+            tuple(sorted((str(k), str(v)) for k, v in budget_payload.items())),
+            tuple(notes),
+        )
+        if self._diag_sig == sig:
+            return
+        self._diag_sig = sig
+        self._log.context_diagnostic(
+            turn=self._log.last_turn(),
+            step=self._steps or None,
+            task_id=self._task_memory.current_task_id,
+            reason=reason,
+            counts=counts,
+            budget=budget_payload,
+            notes=list(notes),
+        )
+
     # —— 单个 turn 的驱动 ——
+
+    def _compaction_is_current_task(self, event: SessionEvent) -> bool:
+        """这条压缩摘要是否属于当前任务（Context 2.0）。
+
+        任务切换后旧任务的摘要不得作为当前任务的摘要注入/继承——只隔离索引不够，
+        摘要里可能带着旧任务的指令与口径。旧日志/未记录 task_id 的压缩视为通用可见。
+        """
+        if not self._config.context_2_0:
+            return True
+        recorded = event.data.get("task_id")
+        if recorded is None:
+            return True
+        return recorded == self._task_memory.current_task_id
 
     def _visible_summary_seq(self) -> int | None:
         """当前可见的那份摘要，它的节点身份 seq 就是最后一条 compaction 事件的 seq。
@@ -678,7 +1593,9 @@ class Agent:
         事件类型是日志的事实。
         """
         for event in reversed(self._log.events):
-            if event.type is SessionEventType.COMPACTION:
+            if event.type is SessionEventType.COMPACTION and self._compaction_is_current_task(
+                event
+            ):
                 return event.seq
         return None
 
@@ -689,7 +1606,9 @@ class Agent:
         节点身份 seq 会得到 start > end 的非法区间（见 `Compactor.plan`）。
         """
         for event in reversed(self._log.events):
-            if event.type is SessionEventType.COMPACTION:
+            if event.type is SessionEventType.COMPACTION and self._compaction_is_current_task(
+                event
+            ):
                 if isinstance(event.surface, SurfaceReplace):
                     return event.surface.start_seq
                 return None
@@ -702,6 +1621,8 @@ class Agent:
         """
         for event in reversed(self._log.events):
             if event.type is not SessionEventType.COMPACTION:
+                continue
+            if not self._compaction_is_current_task(event):
                 continue
             raw = event.data.get("message")
             if not isinstance(raw, dict):
@@ -726,6 +1647,8 @@ class Agent:
         """
         for event in reversed(self._log.events):
             if event.type is not SessionEventType.COMPACTION:
+                continue
+            if not self._compaction_is_current_task(event):
                 continue
             if not is_message_event(event):
                 return None
@@ -753,7 +1676,22 @@ class Agent:
             updates["context_window"] = self._config.context_window_tokens
         if base.max_output_tokens is None and self._config.max_output_tokens > 0:
             updates["max_output_tokens"] = int(self._config.max_output_tokens)
-        return base.model_copy(update=updates) if updates else base
+        merged = base.model_copy(update=updates) if updates else base
+        if (
+            self._config.context_2_0
+            and merged.context_window is None
+            and self._config.conservative_window_tokens > 0
+        ):
+            # 未知窗口 + 显式保守窗口开关（Context 2.0）：不能用"窗口未知"直接跳过保护。
+            # 记录来源为 conservative，判定原因里能看到这一取值是保守假设而非模型声明。
+            merged = merged.model_copy(
+                update={
+                    "context_window": int(self._config.conservative_window_tokens),
+                    "source": "conservative",
+                    "note": "declared window unknown; using configured conservative window",
+                }
+            )
+        return merged
 
     def _compactor_for_spec(self, spec: CallSpec) -> Compactor | None:
         """本次调用实际生效的压缩器：摘要输入/输出预算与 `_summary_budget_decision` 同源。
@@ -804,6 +1742,15 @@ class Agent:
             "context_pressure": snap.context_pressure,
         }
 
+    def compaction_stats(self) -> dict[str, object]:
+        """压缩结果分类计数（成功 / 降级 / 失败）与最近一次压缩事件序号，供观测与报告。"""
+        return {
+            "success": int(self._compaction_stats["success"]),
+            "degraded": int(self._compaction_stats["degraded"]),
+            "failed": int(self._compaction_stats["failed"]),
+            "last_compaction_seq": self._last_compaction_end_seq,
+        }
+
     def _safe_estimate(
         self,
         messages: Sequence[Message],
@@ -834,6 +1781,7 @@ class Agent:
         *,
         turn: int,
         step: int,
+        allow_compact: bool = True,
     ) -> _PresendOutcome:
         """发请求前的 token 预算闸门（C1-B，M14）。
 
@@ -870,6 +1818,15 @@ class Agent:
         self._last_estimated_input = estimated
         if estimated <= decision.input_budget:
             return _PresendOutcome(status=_PresendStatus.OK, decision=decision, estimated=estimated)
+        if not allow_compact:
+            # 本 turn 已经强制压过一次；提示词仍超预算时不再压第二次（有界），
+            # Context 2.0 调用方会把这里当作「发送前预算不足」明确失败，不发出超预算请求。
+            return _PresendOutcome(
+                status=_PresendStatus.FAIL,
+                decision=decision,
+                estimated=estimated,
+                reason="already compacted once in this turn; still over budget",
+            )
 
         _LOGGER.warning(
             "prompt estimated at %s tokens > input budget %s "
@@ -955,10 +1912,41 @@ class Agent:
         失败一律放弃：摘要没生成出来却遮蔽了原文，等于把历史删了还假装压过。
         此时日志里少一条 compaction 事件，下一轮会再试——比让整个 turn 失败合理。
         """
-        compactor = self._compactor_for_spec(spec)
+        compactor_config = self._config
+        if self._config.context_2_0:
+            # 压缩只针对消息历史，而阈值却是按整个 `max_chars` 算的。Context 2.0 的
+            # 任务状态块让 system 变长后，`compact_at * max_chars` 可能永远高于
+            # "system 之后真正留给历史的空间"，于是压缩永不触发、只剩裁剪把历史
+            # 一刀刀切掉（小窗口下决策/约束因此丢失）。按可用消息预算折算阈值与
+            # 保留量；system 很小时与旧口径一致。
+            try:
+                system_chars = self._system_prompt(spec).chars
+                available = self._config.max_chars - system_chars
+                if 0 < available < self._config.max_chars:
+                    compactor_config = replace(self._config, max_chars=available)
+            except Exception:
+                compactor_config = self._config
+        compactor = _compactor_for(
+            compactor_config,
+            capability=self._effective_capability(spec),
+        )
         if compactor is None:
             return False
         if not force and turn < self._compact_resume_turn:
+            return False
+        if (
+            force
+            and self._last_compaction_end_seq is not None
+            and self._log.next_seq <= self._last_compaction_end_seq
+        ):
+            # 距上次压缩没有任何新增事件：重复强制压缩只会重写同一段历史并多花一次调用。
+            _LOGGER.info(
+                "compaction skipped: no new events since last compaction "
+                "(seq=%s session=%s turn=%s)",
+                self._last_compaction_end_seq,
+                self.session_id,
+                turn,
+            )
             return False
         nodes = fold_surface_nodes(self._log.events)
         plan = compactor.plan(
@@ -986,6 +1974,19 @@ class Agent:
                 summary_budget.reason,
             )
             return False
+        # 当前任务状态（程序维护的核心/动态块）交给摘要器与确定性降级：新事实能否定
+        # 过期进展，被替代决定仅作历史；降级摘要也能从已核实状态重建要点。
+        task_state_text: str | None = None
+        if self._config.context_2_0:
+            try:
+                self._render_task_state_notes()
+            except Exception:
+                self._task_state_note = None
+                self._task_dynamic_note = None
+            parts_state = [
+                part for part in (self._task_state_note, self._task_dynamic_note) if part
+            ]
+            task_state_text = "\n\n".join(parts_state) if parts_state else None
         try:
             result = await compactor.summarize(
                 plan,
@@ -993,10 +1994,12 @@ class Agent:
                 spec=spec,
                 cancel=self._cancel,
                 session_id=self.session_id,
+                task_state=task_state_text,
             )
         except Cancelled:
             raise
         except Exception as exc:
+            self._compaction_stats["failed"] += 1
             if isinstance(exc, AgentError) and exc.code is ErrorCode.CONTEXT_OVERFLOW:
                 # 摘要请求被网关判为装不下：预算/窗口配置问题，不落冷却，独立 WARNING。
                 _LOGGER.warning(
@@ -1024,13 +2027,22 @@ class Agent:
         if result.usage.total() > 0:
             self._meter.record(result.usage)
 
-        # 机器校验：上一份摘要里"未完成"的条目，新摘要必须继承。
+        # 机器校验：上一份摘要里"未完成"与"关键决定"的条目，新摘要必须继承。
         # 模型读到的只是一段文字，它没有"这件事真的结束了"的证据，所以很容易把
         # 没做完的写成进展——而这条丢失在日志里看不出来，只表现为任务永远不被捡起。
-        summary, restored = carry_unfinished(self._visible_summary_body(), result.summary)
+        # Context 2.0 把保护范围从【未完成】扩到【关键决定】（被替代的旧方案、硬约束）。
+        previous_body = self._visible_summary_body() if self._config.context_2_0 else None
+        if previous_body is not None:
+            summary, restored = carry_protected(
+                previous_body,
+                result.summary,
+                context_text=task_state_text or "",
+            )
+        else:
+            summary, restored = carry_unfinished(previous_body, result.summary)
         if restored:
             _LOGGER.warning(
-                "compaction restored %d unfinished items (session=%s turn=%s): %s",
+                "compaction restored %d protected items (session=%s turn=%s): %s",
                 len(restored),
                 self.session_id,
                 turn,
@@ -1050,6 +2062,10 @@ class Agent:
             self._compact_resume_turn = turn + _COMPACT_COOLDOWN_TURNS
             return False
 
+        if result.degraded:
+            self._compaction_stats["degraded"] += 1
+        else:
+            self._compaction_stats["success"] += 1
         event = self._log.compaction(
             summary,
             start_seq=plan.start_seq,
@@ -1058,8 +2074,35 @@ class Agent:
             model=spec.model,
             provider=spec.provider,
             usage=result.usage,
+            task_id=(self._task_memory.current_task_id if self._config.context_2_0 else None),
+            degraded=result.degraded,
         )
+        self._last_compaction_end_seq = self._log.next_seq
         await self._log.flush(durable=True)
+        if result.degraded:
+            degrade_reason = result.degraded_reason or "max_tokens"
+            _LOGGER.warning(
+                "compaction degraded to a deterministic summary after summarizer %s "
+                "(session=%s turn=%s before_chars=%s after_chars=%s)",
+                degrade_reason,
+                self.session_id,
+                turn,
+                plan.before_chars,
+                event.data.get("after_chars"),
+            )
+            recorded_after = event.data.get("after_chars")
+            after_chars = recorded_after if isinstance(recorded_after, int) else len(summary)
+            self._log_context_diagnostic(
+                reason="compaction_degraded",
+                counts={
+                    "before_chars": int(plan.before_chars),
+                    "after_chars": after_chars,
+                    "units": int(plan.units),
+                },
+                notes=[
+                    f"reason={degrade_reason}; deterministic summary used (no extra model call)"
+                ],
+            )
         after = event.data.get("after_chars")
         await self._bus.emit(
             EVENT_COMPACTED,
@@ -1164,6 +2207,369 @@ class Agent:
         keep = set(allowed)
         return [spec for spec in specs if spec.name in keep]
 
+    # 小窗口精简工具定义时的保留优先级：先保任务执行必需与安全相关工具，世界/扩展
+    # 类工具靠后。只影响“这一轮声明哪些工具给模型”，权限链与执行器策略不变。
+    _TOOL_PRIORITY: tuple[str, ...] = (
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "get_goal",
+        "update_goal",
+        "glob",
+        "grep",
+        "shell",
+        "shell_output",
+        "shell_kill",
+        "todo_write",
+        "task_recall",
+        "task_note",
+        "task",
+    )
+
+    def _fit_tool_specs(
+        self,
+        specs: list[ToolSchema],
+        spec: CallSpec,
+        messages: Sequence[Message],
+    ) -> list[ToolSchema]:
+        """把工具 schema 压进声明的输入预算（Context 2.0 小窗口按需精简）。
+
+        为什么必须做：全部工具 schema 的固定开销在 8K 窗口下可能超过整个输入预算，
+        不精简的话任何任务都无法发出（除非删工具定义，那会改变产品能力）。这里在
+        **每次请求前**按当前消息实际占用算出剩余额度，按优先级保留必要工具；被精简
+        的工具不会出现在本次请求的工具声明里（模型不会误以为自己能调），执行器的
+        权限策略与白名单完全不受影响。未声明窗口（预算未启用）时原样返回。
+        """
+        if not self._config.context_2_0 or not specs:
+            return specs
+        decision = self._input_budget_decision(spec)
+        if not decision.enabled:
+            # 未声明窗口时不做 token 裁剪；发现模式（大工具集）仍按注册元数据选择声明集合。
+            if not self._discovery_active(len(specs)):
+                return specs
+            fitted = self._discovery_select(specs)
+            return fitted
+        parts = self._meter.estimate_parts(messages, specs)
+        tool_tokens = int(parts.get("tools", 0))
+        message_tokens = sum(int(v) for k, v in parts.items() if k != "tools")
+        # 预留少量余量给 provider 模板/工具调用包裹，避免刚好卡在边界。
+        reserve = max(64, min(256, decision.input_budget // 20))
+        allowance = decision.input_budget - message_tokens - reserve
+        if allowance <= 0:
+            # 消息本身已占满预算：不声明工具也装不下，交给发前闸门明确报预算不足。
+            self._log_context_diagnostic(
+                reason="tools_trimmed",
+                counts={
+                    "tools_total": len(specs),
+                    "tools_sent": 0,
+                    "tool_tokens_total": tool_tokens,
+                    "tool_tokens_sent": 0,
+                    "message_tokens": message_tokens,
+                    "discovery_mode": 0,
+                },
+                budget={"input_budget": decision.input_budget, "allowance": 0},
+                notes=["no room for tool schemas; message alone exceeds input budget"],
+            )
+            return []
+        discovery = self._discovery_active(len(specs))
+        if not discovery and tool_tokens <= allowance:
+            return specs
+        pool = self._discovery_select(specs) if discovery else specs
+        by_name = {tool.name: tool for tool in pool}
+        order_key = self._tool_order_key()
+        ordered_names = sorted(
+            (tool.name for tool in pool),
+            key=lambda name: order_key(name),
+        )
+        # 紧预算下先保"说了要给"的集合，避免被逐 step 增长的对话历史挤掉：
+        # 发现模式常驻 tool_search/tool_load（否则模型无法继续发现）；活跃 Goal 的
+        # update_goal/get_goal（收尾必需）；已 tool_load 的工具（已承诺下一次提供定义）。
+        must_have: list[str] = []
+        if discovery:
+            must_have.extend(name for name in ("tool_search", "tool_load") if name in by_name)
+        goal = self._goal.get()
+        if goal is not None and not getattr(goal, "finished", False):
+            must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
+        if discovery:
+            must_have.extend(name for name in sorted(self._loaded_tools) if name in by_name)
+        must_have = list(dict.fromkeys(must_have))
+        must_set = set(must_have)
+        ordered = must_have + [name for name in ordered_names if name not in must_set]
+        chosen: dict[str, int] = {}
+        used = 0
+        for name in ordered:
+            tool = by_name[name]
+            cost = int(self._meter.estimate_parts([], [tool]).get("tools", 0))
+            if used + cost > allowance:
+                continue
+            chosen[name] = cost
+            used += cost
+        fitted = [tool for tool in pool if tool.name in chosen]
+        omitted = [tool.name for tool in pool if tool.name not in chosen]
+        catalog_chars = 0
+        if discovery:
+            resident_names = {tool.name for tool in pool}
+            rest = [
+                tool
+                for tool in specs
+                if tool.name not in resident_names and tool.name not in self._loaded_tools
+            ]
+            catalog_chars = len(self._tool_catalog_text(rest, already=set()))
+        self._log_context_diagnostic(
+            reason="tools_trimmed",
+            counts={
+                "tools_total": len(specs),
+                "tools_pool": len(pool),
+                "tools_sent": len(fitted),
+                "tool_tokens_total": int(self._meter.estimate_parts([], specs).get("tools", 0)),
+                "tool_tokens_sent": used,
+                "message_tokens": message_tokens,
+                "catalog_chars": catalog_chars,
+                "discovery_mode": 1 if discovery else 0,
+            },
+            budget={"input_budget": decision.input_budget, "allowance": allowance},
+            notes=[
+                f"omitted={','.join(omitted[:12])}",
+                f"loaded={','.join(sorted(self._loaded_tools)) or '-'}",
+            ],
+        )
+        return fitted
+
+    # —— 轻量工具发现/按需加载（Context 2.0）——
+
+    def _discovery_active(self, total_tools: int) -> bool:
+        return bool(
+            self._config.context_2_0
+            and self._config.tool_discovery
+            and total_tools > max(1, int(self._config.tool_discovery_threshold))
+        )
+
+    def _tool_order_key(self) -> Callable[[str], tuple[int, int, str]]:
+        """按注册元数据（priority/always_visible）排序，核心不维护具体产品工具名清单。"""
+
+        def key(name: str) -> tuple[int, int, str]:
+            definition = self._executor.registry.get(name)
+            if definition is not None:
+                return (
+                    0 if definition.always_visible else 2,
+                    int(definition.priority),
+                    name,
+                )
+            if name in self._TOOL_PRIORITY:
+                return (1, self._TOOL_PRIORITY.index(name), name)
+            return (3, 50, name)
+
+        return key
+
+    def _discovery_select(self, specs: list[ToolSchema]) -> list[ToolSchema]:
+        """发现模式下的声明候选：常驻工具 + 已加载工具（实时按注册表过滤）。"""
+        available = {tool.name: tool for tool in specs}
+        selected: set[str] = set()
+        for definition in self._executor.registry.catalog():
+            if definition.name in available and definition.always_visible:
+                selected.add(definition.name)
+        # 已加载集合可能含被卸载/撤销的工具：每次请求按当前注册表重新过滤。
+        for name in sorted(self._loaded_tools):
+            if name in available and self._executor.registry.get(name) is not None:
+                selected.add(name)
+        goal = self._goal.get()
+        if goal is not None and not getattr(goal, "finished", False):
+            for name in ("get_goal", "update_goal"):
+                if name in available:
+                    selected.add(name)
+        if not selected:
+            # 极端情况下（测试直接传入非注册 schema）：保底给优先级表内的常驻工具。
+            selected = {name for name in self._TOOL_PRIORITY if name in available}
+        return [tool for tool in specs if tool.name in selected]
+
+    def _tool_catalog_source(self) -> SourceBlock | None:
+        """发现模式下注入 system 的有界能力目录（只有名字与一行短描述，不是完整定义）。
+
+        没有它模型不知道"还有哪些能力可发现"；有它但不能无界膨胀——最多 60 条，
+        超出只给计数与 tool_search 提示。关闭按需加载时不注入，旧路径提示词逐字不变。
+        """
+        if not self._config.context_2_0 or not self._config.tool_discovery:
+            return None
+        try:
+            specs = self._tool_specs()
+        except Exception:
+            return None
+        if not self._discovery_active(len(specs)):
+            return None
+        resident_names = {tool.name for tool in self._discovery_select(specs)}
+        rest = [
+            tool
+            for tool in specs
+            if tool.name not in resident_names and tool.name not in self._loaded_tools
+        ]
+        if not rest:
+            return None
+        body = self._tool_catalog_text(rest, already=set())
+        if not body:
+            return None
+        return SourceBlock(
+            name="tool_catalog",
+            title="可用工具能力目录（按需加载：先用 tool_search 查找，再用 tool_load 加载完整参数定义）",
+            body=body,
+        )
+
+    def _tool_catalog_text(self, specs: Sequence[ToolSchema], *, already: set[str]) -> str:
+        """能力目录的简短描述（有界）：一行一个工具，避免把完整参数定义塞进提示。"""
+        lines: list[str] = []
+        for tool in sorted(specs, key=lambda item: item.name)[:60]:
+            if tool.name in already:
+                continue
+            first = " ".join((tool.description or "").split())[:96]
+            lines.append(f"- {tool.name}: {first}")
+        if len(specs) > 60:
+            lines.append(f"…（另有 {len(specs) - 60} 个工具，可用 tool_search 按关键词查找）")
+        return "\n".join(lines)
+
+    def _tool_discover(self, *, query: str = "", limit: int = 8) -> dict[str, object]:
+        """`tool_search` 的服务端实现：按注册元数据有界搜索，不泄露未注册工具。"""
+        if not (self._config.context_2_0 and self._config.tool_discovery):
+            return {
+                "content": "工具发现未启用（按需加载开关关闭）。",
+                "is_error": True,
+                "code": "TOOL_BLOCKED",
+            }
+        self._discovery_query_count += 1
+        catalog = [
+            definition
+            for definition in self._executor.registry.catalog()
+            if definition.name not in ("tool_search", "tool_load")
+        ]
+        allowed = set(self._tool_specs_by_names())
+        catalog = [item for item in catalog if item.name in allowed]
+        terms = [part for part in re.split(r"[\s,，、]+", (query or "").strip().lower()) if part]
+        scored: list[tuple[int, int, int, ToolDefinition]] = []
+        for definition in catalog:
+            haystack = " ".join(
+                [
+                    definition.name,
+                    definition.category,
+                    definition.description,
+                ]
+            ).lower()
+            if terms:
+                hits = sum(1 for term in terms if term in haystack)
+                if hits == 0:
+                    continue
+            else:
+                hits = 1
+            scored.append(
+                (
+                    -hits,
+                    0 if definition.always_visible else 1,
+                    int(definition.priority),
+                    definition,
+                )
+            )
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3].name))
+        limit = max(1, min(int(limit), 20))
+        picked = [item[3] for item in scored[:limit]]
+        loaded = sorted(name for name in self._loaded_tools if name in allowed)
+        always = sorted(item.name for item in catalog if item.always_visible)
+        if not picked:
+            content = (
+                f"没有找到匹配 {query!r} 的工具能力；可以换关键词再搜，或直接说明你需要做什么。"
+                f"（当前会话共 {len(catalog)} 个可发现能力）"
+            )
+            return {
+                "content": content,
+                "is_error": False,
+                "value": {"matches": [], "total": len(catalog), "query": query},
+            }
+        lines = [
+            f"找到 {len(picked)} 个能力（共 {len(catalog)} 个；用 tool_load 加载完整参数定义）："
+        ]
+        for item in picked:
+            mark = "已加载" if item.name in self._loaded_tools else "按需加载"
+            desc = " ".join((item.description or "").split())[:120]
+            lines.append(f"- {item.name} [{item.category}/{mark}]: {desc}")
+        if always:
+            lines.append("常驻已可用：" + ", ".join(always[:20]))
+        if loaded:
+            lines.append("已加载：" + ", ".join(loaded))
+        return {
+            "content": "\n".join(lines),
+            "is_error": False,
+            "value": {
+                "matches": [item.name for item in picked],
+                "total": len(catalog),
+                "query": query,
+                "loaded": loaded,
+            },
+        }
+
+    def _tool_load(self, *, names: Sequence[str] | None = None) -> dict[str, object]:
+        """`tool_load` 的服务端实现：把存在的工具加入下一次请求的完整定义集合。"""
+        if not (self._config.context_2_0 and self._config.tool_discovery):
+            return {
+                "content": "工具按需加载未启用（发现开关关闭）。",
+                "is_error": True,
+                "code": "TOOL_BLOCKED",
+            }
+        requested = [str(name).strip() for name in (names or []) if str(name).strip()]
+        if not requested:
+            return {
+                "content": "tool_load 需要至少一个工具名（先用 tool_search 查找）。",
+                "is_error": True,
+                "code": "TOOL_INVALID_ARGUMENTS",
+            }
+        if len(requested) > 12:
+            requested = requested[:12]
+        allowed = set(self._tool_specs_by_names())
+        loaded: list[str] = []
+        missing: list[str] = []
+        for name in requested:
+            definition = self._executor.registry.get(name)
+            if definition is None or name not in allowed:
+                missing.append(name)
+                continue
+            if name in ("tool_search", "tool_load"):
+                missing.append(name)
+                continue
+            self._loaded_tools.add(name)
+            loaded.append(name)
+        # 同名冲突/卸载：`loaded` 中已被卸载或不再允许的工具立刻从集合剔除。
+        self._loaded_tools = {
+            name
+            for name in self._loaded_tools
+            if self._executor.registry.get(name) is not None and name in allowed
+        }
+        if not loaded:
+            return {
+                "content": (
+                    "没有加载任何工具："
+                    + ", ".join(missing)
+                    + " 不存在、已卸载或当前未授权声明；可用 tool_search 重新查找。"
+                ),
+                "is_error": True,
+                "code": "TOOL_NOT_FOUND",
+                "value": {"loaded": [], "missing": missing},
+            }
+        parts = [f"已加载：{', '.join(loaded)}（下一次请求起提供完整参数定义）"]
+        if missing:
+            parts.append(f"未加载：{', '.join(missing)}（不存在、已卸载或未授权）")
+        return {
+            "content": "；".join(parts),
+            "is_error": False,
+            "value": {
+                "loaded": loaded,
+                "missing": missing,
+                "all_loaded": sorted(self._loaded_tools),
+            },
+        }
+
+    def _tool_specs_by_names(self) -> list[str]:
+        """经过技能等来源收窄后本次会话允许声明的工具名。"""
+        names = list(self._executor.registry.names)
+        for source in self._sources:
+            names = source.filter_tools(names)
+        return names
+
     async def _drive(self, turn: int, spec: CallSpec, texts: Sequence[str]) -> TurnResult:
         tool_specs = self._tool_specs()
         usage = Usage()
@@ -1232,25 +2638,78 @@ class Agent:
                     self._admit(item)
 
                 messages = self._messages(spec)
+                step_specs = self._fit_tool_specs(tool_specs, spec, messages)
                 # —— 发前闸门（C1-B，M13）——
                 # 顺序是 `_messages → 有效输入预算判定 → 必要时强制压 → 重建并重估
                 # → build_request`。压完必须重新装配并**再次估算**（T06），否则压得
                 # 不够也会被当成"已处理"；压后仍超只记 WARNING 并照发（D5），不在
                 # 这里终止 turn。未声明窗口时闸门返回 SKIP 且不调用 `estimate`，
                 # 默认路径零成本。`presend_compacted` 先置位：本 turn 只压一次。
-                if not presend_compacted:
-                    presend_compacted = True
+                # Context 2.0：每一步都做发前预算判定（turn 内后续步追加的工具结果也会把请求
+                # 推过预算）；强制压缩仍限制为本 turn 最多一次——压过仍装不下就不再压，交给下面
+                # 的 FAIL 分支。旧行为（Context 2.0 关闭）保持不变：仍只在本 turn 第一步判定一次。
+                if not presend_compacted or self._config.context_2_0:
                     outcome = await self._presend_gate(
                         spec,
                         messages,
-                        tool_specs,
+                        step_specs,
                         turn=turn,
                         step=step,
+                        allow_compact=not presend_compacted,
                     )
+                    if self._config.context_2_0:
+                        if outcome.compacted:
+                            presend_compacted = True
+                    else:
+                        presend_compacted = True
                     if outcome.messages is not None:
                         messages = outcome.messages
+                    if (
+                        outcome.status is _PresendStatus.FAIL
+                        and self._config.context_2_0
+                        and outcome.decision is not None
+                    ):
+                        # Context 2.0：装不下时发送前明确失败，禁止静默丢弃或把超预算请求
+                        # 发出去赌 400。估算值、预算与原因都写进错误与诊断。
+                        cap = self._effective_capability(spec)
+                        estimated = int(outcome.estimated or 0)
+                        decision = outcome.decision
+                        self._log.step_end(turn, step, finish="error")
+                        self._log_context_diagnostic(
+                            reason="budget_exceeded_before_send",
+                            counts={
+                                "estimated_input": estimated,
+                                "messages": len(messages),
+                                "tools": len(step_specs),
+                            },
+                            budget={
+                                "input_budget": decision.input_budget,
+                                "output_reserve": decision.output_reserve,
+                                "safety_margin": decision.safety_margin,
+                                "window": cap.context_window,
+                            },
+                            notes=[str(outcome.reason or "")],
+                        )
+                        return TurnResult(
+                            turn=turn,
+                            reason=TurnEndReason.ERROR,
+                            steps=step,
+                            text="".join(parts),
+                            usage=usage,
+                            error={
+                                "code": str(ErrorCode.CONTEXT_OVERFLOW),
+                                "message": (
+                                    "上下文预算不足，请求未发送：估算输入 "
+                                    f"{estimated} tokens 超过有效输入预算 "
+                                    f"{decision.input_budget}（窗口 "
+                                    f"{cap.context_window}，输出预留 "
+                                    f"{decision.output_reserve}，安全余量 "
+                                    f"{decision.safety_margin}；{outcome.reason}）"
+                                ),
+                            },
+                        )
                 request = self._llm.build_request(
-                    spec, messages, tool_specs, session_id=self.session_id
+                    spec, messages, step_specs, session_id=self.session_id
                 )
 
                 chunks: list[StreamChunk] = []
@@ -1472,7 +2931,42 @@ class Agent:
             cancel=self._cancel,
             services=self._services,
         )
-        runs = await self._executor.run_batch(list(calls), ctx)
+        allowed_names = set(self._tool_specs_by_names())
+        # 来源收窄（技能/扩展撤权）后移除的工具不再执行：即使模型仍发出同名调用，
+        # 也直接以 TOOL_DENIED 记为未执行，不进入执行器。未知工具仍交给执行器按
+        # 原有 TOOL_NOT_FOUND 处理；未被来源过滤的调用继续走原 Policy 权限链。
+        runnable = [
+            call
+            for call in calls
+            if call.name in allowed_names or self._executor.registry.get(call.name) is None
+        ]
+        run_by_id: dict[str, ToolRun] = {}
+        if runnable:
+            for completed in await self._executor.run_batch(runnable, ctx):
+                run_by_id[completed.tool_call_id] = completed
+        runs: list[ToolRun] = []
+        for call in calls:
+            resolved = run_by_id.get(call.id)
+            if resolved is None:
+                resolved = ToolRun(
+                    tool_call_id=call.id,
+                    name=call.name,
+                    outcome=ToolOutcome(
+                        content=(
+                            f"{ErrorCode.TOOL_DENIED}: 工具 {call.name} 当前未授权或已被移除，未执行。"
+                        ),
+                        is_error=True,
+                        code=str(ErrorCode.TOOL_DENIED),
+                    ),
+                    decision=Decision(
+                        kind=DecisionKind.DENY,
+                        reason="tool removed by active context sources",
+                        rule="context-source-filter",
+                    ),
+                    duration_ms=0,
+                    execution=ToolExecution.NOT_EXECUTED,
+                )
+            runs.append(resolved)
         for run, call in zip(runs, calls, strict=True):
             # `run.arguments` 只有被 `tools/pre-execute` 改写过时才有值。不记的话，
             # "沙箱到底把它改成了什么"在日志里永远没有答案，而重放时会用原始参数
@@ -1487,7 +2981,7 @@ class Agent:
                 ],
                 is_error=run.outcome.is_error,
             )
-            self._log.tool_result(
+            result_event = self._log.tool_result(
                 message,
                 code=run.outcome.code,
                 duration_ms=run.duration_ms,
@@ -1501,6 +2995,26 @@ class Agent:
                 execution=run.execution,
             )
             self._persist_state_change(run, turn=turn, step=step)
+            if self._config.context_2_0:
+                try:
+                    self._task_memory.register_tool_result(
+                        tool=run.name,
+                        tool_call_id=call.id,
+                        seq=result_event.seq,
+                        is_error=run.outcome.is_error,
+                        code=run.outcome.code,
+                        content=run.outcome.content,
+                        arguments=effective,
+                        turn=turn,
+                        step=step,
+                    )
+                except Exception:
+                    _LOGGER.warning(
+                        "task memory tool registration failed (session=%s tool=%s)",
+                        self.session_id,
+                        run.name,
+                        exc_info=True,
+                    )
             # 漂移检测吃的是"模型看到的东西"：工具名 + 参数 + 是否报错 + 报错正文。
             # 用**实际执行**的参数：钩子把两次不同的调用改写成同一个，那不是"换了
             # 一次新尝试"；反过来同一个调用被改写成了不同的两个，那才是。
@@ -1675,7 +3189,36 @@ class Agent:
                 before_chars=built.dropped_chars,
                 units=built.dropped_units,
             )
+            self._log_context_diagnostic(
+                reason="trimmed",
+                counts={
+                    "dropped_units": built.dropped_units,
+                    "dropped_chars": built.dropped_chars,
+                },
+                notes=[f"start_seq={start_seq} end_seq={end_seq}"],
+            )
             built = self._context.build(self._surface_nodes(summary_seq), summary=summary)
+        if built.truncated:
+            # 硬上限触发：超大消息被头尾截断（完整原文可按 seq 回查）。
+            self._log_context_diagnostic(
+                reason="truncated",
+                counts={
+                    "truncated_chars": built.truncated_chars,
+                    "truncated_units": len(built.truncated_seqs),
+                },
+                notes=[f"seq={','.join(str(seq) for seq in built.truncated_seqs[:8])}"],
+            )
+        self._log_context_diagnostic(
+            reason="assembled",
+            counts={
+                "messages": len(built.messages),
+                "system_chars": built.system_chars,
+                "summary_chars": built.summary_chars,
+                "task_chars": built.task_chars,
+                "history_chars": built.history_chars,
+            },
+            budget={"max_chars": self._config.max_chars},
+        )
         self._report_context_usage(built)
         self._warn_if_system_too_large(built)
         return list(built.messages)
@@ -1733,11 +3276,24 @@ class Agent:
 
         不滤就会注入两遍：一份来自 surface，一份来自事件。滤掉之后即便裁剪已经把
         这个 seq 遮蔽了，过滤也只是空操作，摘要仍然在。
+
+        Context 2.0：其他任务的压缩摘要节点也一并滤掉（任务切换后旧摘要不得回流）。
         """
+        hidden_summary_seqs = (
+            {
+                event.seq
+                for event in self._log.events
+                if event.type is SessionEventType.COMPACTION
+                and not self._compaction_is_current_task(event)
+            }
+            if self._config.context_2_0
+            else set()
+        )
         return [
             node
             for node in fold_surface_nodes(self._log.events)
-            if summary_seq is None or node[0] != summary_seq
+            if (summary_seq is None or node[0] != summary_seq)
+            and node[0] not in hidden_summary_seqs
         ]
 
     def _report_context_usage(self, built: BuiltContext) -> None:
@@ -1923,10 +3479,48 @@ class Agent:
         # 那个来源叫什么名字"；而预算降级必须认得出哪一段是技能、哪一段是记忆。
         # 一处统一填，比让每个来源自己记得填更可靠。
         blocks: list[SourceBlock] = []
+        failures: list[str] = []
         for source in self._sources:
-            block = source.contribute()
+            try:
+                block = source.contribute()
+            except Exception as exc:
+                # 扩展来源（技能/记忆/经验）失败不能拖垮整个 turn；明确记录不可用，
+                # 不用另一套数据静默顶替（权威记忆后端失效不双写/不切库）。
+                label = str(getattr(source, "name", type(source).__name__))
+                failures.append(label)
+                _LOGGER.warning(
+                    "context source failed (session=%s source=%s): %s",
+                    self.session_id,
+                    label,
+                    type(exc).__name__,
+                    exc_info=True,
+                )
+                continue
             if block is not None:
                 blocks.append(replace(block, name=source.name))
+        self._source_failures = failures
+        catalog = self._tool_catalog_source()
+        if catalog is not None:
+            blocks.append(catalog)
+        if failures:
+            blocks.append(
+                SourceBlock(
+                    title="上下文来源不可用",
+                    body=(
+                        "以下上下文来源本轮读取失败、未注入："
+                        + "、".join(failures)
+                        + "。内置能力仍可用；不会用另一套数据静默替代不可用的权威来源。"
+                    ),
+                )
+            )
+            self._log_context_diagnostic(
+                reason="source_failed",
+                counts={"failed_sources": len(failures), "sources": len(self._sources)},
+                notes=[f"failed={','.join(failures)}"],
+            )
+        # 任务状态块按需渲染（信息不变时复用缓存）。开关关闭时返回 (None, None)，
+        # prompt 的形状与引入前逐字一致。
+        task_state_note, task_dynamic_note = self._render_task_state_notes()
         prompt = self._prompt.build(
             PromptContext(
                 cwd=str(self._log.meta.cwd or ""),
@@ -1943,6 +3537,8 @@ class Agent:
                 drift_note=self._drift_note,
                 plan_note=self._plan_note(),
                 step_notes=self._step_notes,
+                task_state_note=task_state_note,
+                task_dynamic_note=task_dynamic_note,
             ),
             system_budget=system_budget_for(self._config.max_chars),
         )
@@ -2049,6 +3645,24 @@ def _step_blocked(step: int, exc: BaseException) -> dict[str, JsonValue]:
         "code": code,
         "message": f"step {step} blocked by {EVENT_AGENT_PRE_STEP}: {type(exc).__name__}: {exc}",
     }
+
+
+_END_TASK_RE = re.compile(
+    r"(结束|取消|终止|放弃|关闭)(当前|这个|该)?任务"
+    r"|任务(就)?(到此结束|结束|取消|终止)"
+    r"|到此为止"
+)
+
+
+def _is_user_end_signal(text: str) -> bool:
+    """用户是否明确表示结束当前（轻量）任务。
+
+    只在短句里识别：长段需求里提到“结束任务”通常是在描述需求，不是结束指令。
+    """
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 80:
+        return False
+    return bool(_END_TASK_RE.search(stripped))
 
 
 def _failure_detail(exc: BaseException | None) -> str:

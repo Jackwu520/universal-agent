@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -40,7 +41,7 @@ from universal_agent.agent.intelligence.contracts.types import (
 from universal_agent.agent.intelligence.routing.registry import CallSpec, LlmRegistry
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
 
 # 摘要输入里每条消息的截断长度。工具结果常把结论放在尾部（测试的 "37 passed"、
 # 堆栈的最后一行异常），所以超预算时保留头尾两段而不是只留首行；正文是最多 400 字。
@@ -68,19 +69,29 @@ SUMMARY_PROMPT = """下面是一个编程智能体与用户的对话记录，即
 请输出一段不超过 {limit} 字的摘要，严格按下面三段组织，段标题逐字保留：
 
 【进展】
-- 已确认的目标、已做出的决定、被否决的方案及原因、改过哪些文件、验证结果如何。
+- 已确认的目标、已做出的决定、改过哪些文件、验证结果如何。
 【未完成】
 - 尚未完成的事项。已经做完的不要写进这一段。
 【关键决定】
-- 后续必须遵守、而压缩之后从对话里再也读不到的信息（接口约定、路径、口径、命名）。
+- 后续必须遵守、而压缩之后从对话里再也读不到的信息（用户硬约束、现行口径、接口约定、路径、命名、仍生效的决定）。
+- 被替代/作废的旧决定只作为历史注明"已替代：X → Y"，不得再写成现行要求。
 
-不要写：寒暄、重复的思考、完整的工具输出、代码原文、你的评价。
-不要写用户的长期规矩（例如"不要动某个目录"）：它们由记忆单独注入，写进来只会重复。
+修订与证据规则（必须遵守）：
+- 【既有摘要】是**可更新概述**，不是不可改写的原文：新对话里用户的最新明确修订
+  可以否定其中过期的进展或旧要求；被新事实/新决定否定的条目不要继续当作现行事实，
+  但不要无故丢失仍有效的未完成事项、约束与来源（seq/记录号/文件路径）。
+- 用户改了要求，不等于产物已经完成；文件已存在、测试已通过也不等于新要求已落实。
+  "要求已改""磁盘仍是旧实现""迁移/重写/重验待完成"要分开写清楚。
+- 没有证据就在【进展】里写"未验证"，不要因为对话里出现过一次尝试就宣称完成；
+  工具结果里的失败记录、测试通过数与未决问题要如实保留。
+
+不要写：寒暄、重复的思考、完整的工具输出、代码原文、系统提示原文、你的评价。
+不要写用户的长期规矩：它们由记忆单独注入，写进来只会重复。
 不要重述当前任务的原文和执行计划清单：前者就在本轮对话里，后者在系统提示里；
 只写"压缩之后从别处读不到"的部分（当时的判断依据、被否决的方案、踩过的坑）。
 用中文陈述句，不要"以下是摘要"这类前言。
 
-【既有摘要（必须完整继承）】
+【既有摘要（可更新：保留仍有效项，修正被否定项，注明替代关系）】
 {carried}
 
 【新的对话记录】
@@ -199,6 +210,201 @@ def section_items(text: str, header: str) -> list[str]:
     return items
 
 
+# 过期/被否定线索：出现这些词的行若与被继承条目指向同一对象，就不再无条件回填。
+_STALE_LINE_RE = re.compile(
+    r"(已被替代|被替代|已作废|已取消|已废弃|不再生效|不再使用|已替换|已改为|改用|改成|"
+    r"已完成|已创建|已写入|已通过|已修复|已删除|已完成迁移|已存在|已就绪)"
+)
+_ITEM_KEY_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{1,}|[\u4e00-\u9fff]{2,4}")
+
+
+def _item_tokens(text: str) -> set[str]:
+    joined = " ".join((text or "").lower().split())
+    return set(_ITEM_KEY_TOKEN_RE.findall(joined))
+
+
+def _item_is_stale(item: str, context_text: str) -> bool:
+    """条目本身已被标注替代/作废，或上下文中有同对象的"已替代/已完成"新事实。"""
+    if any(marker in item for marker in ("已被替代", "已作废", "已取消", "已废弃", "不再生效")):
+        return True
+    tokens = _item_tokens(item)
+    if not tokens:
+        return False
+    for line in context_text.splitlines():
+        if line.strip() == f"- {item}" or line.strip() == item:
+            continue
+        if not _STALE_LINE_RE.search(line):
+            continue
+        if tokens & _item_tokens(line):
+            return True
+    return False
+
+
+def carry_protected(
+    previous: str | None,
+    summary: str,
+    *,
+    context_text: str = "",
+    max_items: int = 24,
+) -> tuple[str, list[str]]:
+    """有界、条件化地补回上一份摘要中仍有效的【未完成】/【关键决定】条目。
+
+    与旧实现的关键区别（任务书 03）：
+    - **不再无条件逐字回填**：新摘要里出现"改为/已替代/已完成/已创建/已通过…"等
+      否定线索、且与被继承条目指向同一对象时，该旧条目不得再作为现行事实补回；
+    - 条目自身带"已被替代/已作废"的只作历史，不补；
+    - 单段总数（已有 + 补回）不超过 `max_items` 条，避免摘要再压缩时逐次膨胀；补回幂等。
+    """
+    if not previous:
+        return summary, []
+    restored: list[str] = []
+    lines = summary.splitlines()
+    missing_by_header: dict[str, list[str]] = {}
+    context = summary + "\n" + context_text
+    for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
+        wanted = section_items(previous, header)
+        missing: list[str] = []
+        for item in wanted:
+            if item in summary:
+                continue
+            if _item_is_stale(item, context):
+                continue
+            missing.append(item)
+        existing_count = len(section_items(summary, header))
+        budget = max(0, max_items - existing_count)
+        missing = missing[:budget]
+        if missing:
+            missing_by_header[header] = missing
+    if not missing_by_header:
+        return summary, []
+    for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
+        missing_items = missing_by_header.get(header)
+        if not missing_items:
+            continue
+        restored.extend(missing_items)
+        inserted = False
+        for index, line in enumerate(lines):
+            if line.strip() == header:
+                lines[index + 1 : index + 1] = [f"- {item}" for item in missing_items]
+                inserted = True
+                break
+        if not inserted:
+            block = header + "\n" + "\n".join(f"- {item}" for item in missing_items)
+            lines.extend(["", *block.splitlines()])
+    return "\n".join(lines), restored
+
+
+def deterministic_summary(
+    plan: CompactionPlan,
+    limit: int,
+    *,
+    task_state: str | None = None,
+    reason: str = "max_tokens",
+) -> str:
+    """确定性降级摘要（不追加模型调用）：截断/超时/空输出/无效摘要时使用。
+
+    来源只取已核实的任务状态（目标/待办/约束/阻塞）、上一份摘要里**仍有效**的
+    条目，以及对话记录里带约束/决定/失败/验证线索的有界摘录；不锁存被替代的旧
+    决定、不复制大段代码或系统提示，首行明确标注降级原因与"未经模型改写"。
+    """
+    reason_label = {
+        "max_tokens": "摘要输出触顶",
+        "timeout": "摘要调用超时",
+        "empty": "摘要输出为空",
+        "invalid": "摘要格式无效",
+        "error": "摘要调用失败",
+    }.get(reason, reason)
+    context_text = (task_state or "") + "\n" + plan.transcript
+    protected_items: dict[str, list[str]] = {
+        SECTION_UNFINISHED: [],
+        SECTION_DECISIONS: [],
+    }
+    if plan.carried:
+        for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
+            for item in section_items(plan.carried, header):
+                if _item_is_stale(item, context_text):
+                    continue
+                protected_items[header].append(_clip(item, 200))
+    markers = (
+        "必须",
+        "禁止",
+        "不要",
+        "不得",
+        "决定",
+        "改用",
+        "改成",
+        "约束",
+        "验收",
+        "passed",
+        "failed",
+        "通过",
+        "失败",
+        "错误",
+        "未完成",
+        "TODO",
+        "已写入",
+        "已创建",
+    )
+    extracted: list[str] = []
+    seen: set[str] = set()
+    for raw in plan.transcript.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("```") or line.startswith("[system]"):
+            continue
+        # 不把大段代码/长行搬进摘要：只留有界摘录行。
+        if len(line) > 240 and not any(marker in line for marker in markers):
+            continue
+        is_user = line.startswith(("[user]", "[developer]"))
+        if is_user or any(marker in line for marker in markers):
+            clipped = line if len(line) <= 180 else line[:179] + "…"
+            if clipped in seen:
+                continue
+            seen.add(clipped)
+            extracted.append("- " + clipped)
+    extracted = extracted[-12:]
+    marker = (
+        f"（摘要生成降级：{reason_label}；以下为程序从任务状态与对话记录确定性摘录，未经模型改写）"
+    )
+    progress: list[str] = [
+        f"- {marker}",
+        *extracted,
+    ]
+    state_lines = [
+        line.strip()
+        for line in (task_state or "").splitlines()
+        if line.strip() and not line.strip().startswith("任务：")
+    ]
+    if state_lines:
+        # 任务状态里的当前事实（约束/子任务/待确认/运行记录）最多带回 8 行。
+        progress.append("- 当前任务状态（程序记录）：")
+        progress.extend("- " + _clip(line, 160) for line in state_lines[:8])
+    sections: list[str] = [
+        "【进展】\n" + "\n".join(progress[:16]),
+    ]
+    unfinished = protected_items[SECTION_UNFINISHED][:6]
+    if unfinished:
+        sections.append(SECTION_UNFINISHED + "\n" + "\n".join(f"- {item}" for item in unfinished))
+    else:
+        sections.append(
+            SECTION_UNFINISHED + "\n- （见对话记录与任务状态；未验证事项不要当作已完成）"
+        )
+    decisions = protected_items[SECTION_DECISIONS][:6]
+    if decisions:
+        sections.append(SECTION_DECISIONS + "\n" + "\n".join(f"- {item}" for item in decisions))
+    else:
+        sections.append(SECTION_DECISIONS + "\n- （见任务状态中的现行约束与决定）")
+    text = "\n".join(sections)
+    if len(text) > limit:
+        text, _ = compress_summary(text, limit)
+        if "摘要生成降级" not in text:
+            # 降级标记不可被压缩丢掉：否则降级摘要看起来和正常摘要没有区别。
+            budget = max(0, limit - len(marker) - 1)
+            if len(text) > budget:
+                text = (text[:budget] + "…") if budget > 0 else ""
+            text = marker + ("\n" + text if text else "")
+    return text
+
+
 def carry_unfinished(previous: str | None, summary: str) -> tuple[str, list[str]]:
     """把上一份摘要里的【未完成】条目补进新摘要，返回 (摘要, 被补回的条目)。
 
@@ -259,6 +465,10 @@ class CompactionPlan:
 class CompactionResult:
     summary: str
     usage: Usage
+    # 确定性降级生成（触顶/超时/空输出/无效摘要）时为 True；调用方据此记诊断与告警。
+    degraded: bool = False
+    # 降级原因：max_tokens / timeout / empty / invalid / error；未降级为 None。
+    degraded_reason: str | None = None
 
 
 def _group(nodes: Sequence[tuple[int, Message]]) -> list[list[tuple[int, Message]]]:
@@ -488,24 +698,22 @@ class Compactor:
         spec: CallSpec,
         cancel: CancelToken | None = None,
         session_id: str | None = None,
+        task_state: str | None = None,
     ) -> CompactionResult:
         """生成摘要。失败抛 `CompactionError`，由调用方决定"放弃这次压缩"。
 
         `session_id` 不是可选项：它决定请求能不能被网关路由。漏传的后果不是降级，
         而是一个 400——而压缩失败只会让上下文变长，不会让任何测试变红，所以这个参数
         必须从调用方显式传进来（见 D-030）。
+
+        降级（任务书 03）：截断/超时/空输出/无效摘要不再直接失败或让旧历史继续膨胀，
+        统一转为**有界确定性降级摘要**（来自任务状态与对话摘录），标注原因且不追加
+        模型调用；重试仍由 `RetryPolicy` 有界约束。
         """
-        # 摘要长度按被压缩内容的比例定，而不是永远写 1800 字。
-        # 否则压 2000 字符的历史会得到一篇 1100 字的摘要——比省下来的还长。
-        limit = min(self._summary_chars, max(240, plan.before_chars // 4))
-        carried = plan.carried or "（无，这是本会话的第一次压缩）"
-        prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
         # 摘要输出上限只能收窄、不能放宽：旧实现 `max(base, summary_tokens)` 会在
         # 调用方把 `UA_LLM_MAX_TOKENS` 配得很大时把输出预留顶出窗口（P2-04）。
-        # 现在取三者最小：
-        #   1) 调用方配置的 `max_tokens`（若有）——不能被摘要请求擅自抬高；
-        #   2) `summary_tokens`——已由 `__init__` 按 `input_token_budget` 夹过；
-        #   3) 模型声明的输出上限 `capability.max_output_tokens`（若有）。
+        # 取三者最小：配置的 max_tokens、summary_tokens（已按 input_budget 夹过）、
+        # 模型声明的输出上限；支持/声明推理占输出配额时再为正文收紧一点。
         params = dict(spec.params)
         configured = params.get("max_tokens")
         base = configured if isinstance(configured, int) and configured > 0 else 0
@@ -513,8 +721,26 @@ class Compactor:
         cap = spec.capability
         if cap is not None and cap.max_output_tokens:
             summary_limit = min(summary_limit, cap.max_output_tokens)
+        if cap is not None and cap.reasoning_in_output is True:
+            summary_limit = max(1, int(summary_limit * 0.75))
         params["max_tokens"] = max(1, min(base, summary_limit) if base > 0 else summary_limit)
+        # 只在调用方已经启用推理参数时，对摘要请求单独收紧推理开销（不新增全局参数、
+        # 不擅自改写未配置该参数的模型）；该限制只作用于本次摘要副本。
+        for key in ("reasoning_effort", "reasoning"):
+            if key in params and isinstance(params[key], str) and params[key] != "low":
+                params[key] = "low"
         summary_spec = spec.model_copy(update={"params": params})
+
+        # 摘要正文预算（字符）同时受配置 summary_chars、本次 max_tokens 与
+        # 已有摘要长度约束；不因为「旧摘要很长」就无限抬高（改为增量保留有效项）。
+        carried_len = len(plan.carried or "")
+        char_cap = tokens_to_chars(int(params["max_tokens"]))
+        base_limit = min(self._summary_chars, max(240, plan.before_chars // 4))
+        # 摘要不得比上一份更短（否则连续压缩会逐次丢失仍有效条目），但受配置上限
+        # 与本次输出 token 折算的字符上限约束；超限部分交给摘要器/保护块取舍。
+        limit = min(max(base_limit, min(carried_len, self._summary_chars)), max(240, char_cap))
+        carried = plan.carried or "（无，这是本会话的第一次压缩）"
+        prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
 
         request = llm.build_request(
             summary_spec,
@@ -523,20 +749,77 @@ class Compactor:
         )
         opener = functools.partial(llm.adapter_for(spec.provider).stream, request, cancel=cancel)
         chunks: list[StreamChunk] = []
-        async for chunk in stream_with_retry(opener, self._retry, cancel=cancel):
-            chunks.append(chunk)
+
+        def _degrade(reason: str, usage: Usage | None = None) -> CompactionResult:
+            if not plan.transcript.strip() and not plan.carried:
+                raise CompactionError(
+                    f"summarizer degraded ({reason}) and no transcript to degrade from"
+                )
+            degraded = deterministic_summary(plan, limit, task_state=task_state, reason=reason)
+            return CompactionResult(
+                summary=degraded,
+                usage=usage or Usage(),
+                degraded=True,
+                degraded_reason=reason,
+            )
+
+        try:
+            async for chunk in stream_with_retry(opener, self._retry, cancel=cancel):
+                chunks.append(chunk)
+        except Cancelled:
+            raise
+        except AgentError as exc:
+            if exc.code is ErrorCode.CONTEXT_OVERFLOW:
+                # 摘要请求装不进窗口是配置/预算问题，保留给调用方单独告警（不落冷却）。
+                raise
+            code = str(getattr(exc, "code", "") or "")
+            if "TIMEOUT" in code.upper():
+                return _degrade("timeout")
+            # 网关/提供方硬失败不写降级摘要：保持"失败即不压缩、旧历史完整"的旧不变量，
+            # 由调用方记为失败并保留原文；只有截断/超时/空输出/无效结构/错误 finish 才降级。
+            raise
+        except TimeoutError:
+            return _degrade("timeout")
 
         folded = fold_chunks(chunks)
         text = folded.message.text.strip()
+        usage = folded.usage or Usage()
         if folded.finish is FinishReason.MAX_TOKENS:
             # 截断的摘要比没有摘要更危险：它看起来完整，却在中途停止记录事实。
-            raise CompactionError("summarizer hit max_tokens; summary would be truncated")
+            return _degrade("max_tokens", usage)
         if folded.finish is FinishReason.ERROR:
             detail = folded.error.message if folded.error else "unknown"
+            if plan.transcript.strip() or plan.carried:
+                return _degrade("error", usage)
             raise CompactionError(f"summarizer returned an error finish: {detail}")
         if not text:
-            raise CompactionError("summarizer returned an empty summary")
-        return CompactionResult(summary=text[: self._summary_chars], usage=folded.usage or Usage())
+            return _degrade("empty", usage)
+        final = text
+        has_sections = any(head in final for head in _SECTION_HEADS)
+        if (
+            has_sections
+            and not any(
+                section_items(final, header) for header in (SECTION_UNFINISHED, SECTION_DECISIONS)
+            )
+            and not section_items(final, "【进展】")
+        ):
+            # 有段标题但所有段都为空：结构无效，转确定性降级摘要。
+            return _degrade("invalid", usage)
+        # 只有按约定分段输出时才做逻辑压缩：没有段标题的自由文本被 `compress_summary`
+        # 当成单个可丢弃块会整段消失（只剩一片省略注记），那比超长摘要更糟。
+        if len(final) > limit and has_sections:
+            # 只通过受保护段落保留逻辑压缩，避免把【未完成】/【关键决定】从中间切断。
+            final, _ = compress_summary(final, limit)
+        return CompactionResult(summary=final, usage=usage)
 
 
-__all__ = ["CompactionError", "CompactionPlan", "CompactionResult", "Compactor"]
+__all__ = [
+    "CompactionError",
+    "CompactionPlan",
+    "CompactionResult",
+    "Compactor",
+    "carry_protected",
+    "carry_unfinished",
+    "compress_summary",
+    "deterministic_summary",
+]

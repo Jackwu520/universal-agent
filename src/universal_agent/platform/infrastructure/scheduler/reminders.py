@@ -1,41 +1,29 @@
-"""主动提醒：持久化 + 到点触发。
+"""主动提醒（兼容外壳）：旧提醒 API 委托统一调度存储与引擎。
 
-设计边界（与项目其他部分一致）：
+TASK-03 起，提醒不再是独立的一套定时器：它只是统一调度体系里的
+`ScheduleKind.REMINDER` 类别，与 `TASK` / `HEARTBEAT` 共用同一套调度定义、
+时间计算、持久化触发记录与单循环引擎（`contracts.py` / `store.py` / `engine.py`）。
 
-- **调度不进 Agent Core**：这里是 platform/infrastructure 层的独立服务，Agent 只通过
-  `ToolExecutor` 的工具间接访问它，循环本身完全不知道提醒的存在。
-- **不建第二个 Agent**：到点后只做一件事——往现有事件总线发 `agent/notice`。
-  通知是"给人看的一句话"，不是模型说的话，因此不落进会话事实层、不污染上下文。
-- **持久化是唯一事实**：提醒写在 `data_dir/reminders.json`（原子替换写），进程重启后
-  重建。完成的时刻写进同一个文件，因此"重启后重复通知"在数据结构上就不可能。
+本模块保留旧的公开面（`Reminder` / `ReminderKind` / `ReminderNotice` /
+`ReminderStore` / `ReminderScheduler` / `EVENT_NOTICE` / `POLL_INTERVAL_S`），
+行为与升级前保持一致：
 
-安全：触发通知**不调用任何工具**，因此不存在"定时器绕过权限执行付款/删文件"的路径。
-提醒文本里若要求做敏感动作，仍必须由用户在对话里发起、走正常 ToolExecutor 审批。
+- 旧 `data_dir/reminders.json` 仍在原位置被读取（首次迁移到统一库）并被兼容投影
+  写回，旧读取方/工具看到的状态不变；历史已完成的提醒迁移为 `COMPLETED`，
+  **不会重发**。
+- 一次性 / 周期语义不变：一次性触发后 `done=True`；周期按原定时刻推进，不漂移。
+- 触发前先把触发记录与调度推进落盘，重启后不重复触发已完成的提醒。
+- 通知仍然只发 `notice_bus` 的 `EVENT_NOTICE`（`agent/notice`），调度器不调用任何
+  工具或模型；普通提醒不调用 LLM。
+- 普通提醒仍不提供可靠投递保证（`emit` 后进程被杀可能丢通知）：触发记录标
+  `PROCESSED` 只表示已派发到事件总线，可靠通知投递是 TASK-09 的范围。
 
-=== 投递保证（加 ID 不等于解决丢事件） ===
-
-**保证**：同一条提醒的同一个 `due_at` 至多**尝试**投递一次。`mark_fired` 先落盘再
-emit，所以重启之后不会重发一条已经标记过的提醒。
-
-**不保证**：`mark_fired` 已落盘、`emit` 尚未派发时进程被杀，这条通知**永久丢失**。
-重启后 `due_at` 已经推进（周期）或 `done=True`（一次性），没有任何地方记得"有一条
-通知本该发出去"。`ReminderNotice` 上的 `reminder_id` / `fire_count` 解决的是**消费方
-能否认出这是什么、是不是重复**，不是投递可靠性。把这两件事混为一谈，就会得出
-"加了 ID 所以不会丢"这个错误结论。
-
-**P1-B 的可靠投递接口**（本期只定契约，不实现）：把待发通知写进**与 `mark_fired`
-同一次原子写**的队列（`reminders.json` 每条记录带 `pending_notice`），投递成功后单独
-`ack` 清除。这样崩溃窗口从"落盘与 emit 之间"缩到"ack 之前"，重启时可以重放未 ack
-的通知。边界：本期不改 `reminders.json` 的字段、不加任何重放逻辑——那是 P1-B 的工作，
-它需要先有"投递回执"的概念，而现在只有"广播出去了"。
+`ReminderStore.mark_fired` / `due_now` 仍保留为存储层直调方法（测试/旧调用方
+可用）；正常运行时由 `UnifiedScheduler` 推进。
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import json
-import logging
 import secrets
 import uuid
 from datetime import datetime, timedelta
@@ -48,52 +36,27 @@ from pydantic import Field
 from universal_agent.agent.intelligence.contracts.types import StrictModel
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.clock import sleep as clock_sleep
-
-_LOGGER = logging.getLogger(__name__)
-
-# 事件名与 notice 载荷刻意**不 import agent/runtime**：那条依赖是逆流边（RANK 6），
-# 分层守门会红。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；
-# 事件名与前端约定一致，SSE 转发 model_dump 后与 runtime 的 NoticeRaised 完全同形。
-EVENT_NOTICE = "agent/notice"
-
-
-class ReminderNotice(StrictModel):
-    """到点提醒的通知载荷。
-
-    **身份与批次**：`reminder_id` 是提醒的稳定身份（跨轮次、跨重启都不变）；
-    `fire_count` 是这条提醒的第几次触发（从 1 开始）。两者合起来（`fire_key`）
-    是消费方做**幂等去重**的键——同一条提醒被投递两次时，那是同一个 `fire_key`。
-
-    **三个时刻必须分清**，混用会让"为什么晚了 40 分钟"永远查不出来：
-
-    - `scheduled_for`：**原本**该响的时刻，即 `mark_fired` 之前的 `due_at`。
-      周期提醒的 `due_at` 在触发瞬间就推进到下一次了，所以它只能从这个快照里取。
-    - `fired_at`：**实际**尝试通知的时刻。它总是 `>= scheduled_for`，差值就是调度延迟
-      （轮询间隔 + 事件循环繁忙）。
-    - `next_due_at`：下一次该响的时刻。一次性提醒为 `None`（没有下一次了）。
-
-    **这些字段不提供投递保证。** 见模块文档"投递保证"一节：ID 让消费方能认出
-    "这是什么、是不是重复"，但 `mark_fired` 已落盘而 `emit` 未达的那个窗口，
-    加多少个字段都补不上。
-    """
-
-    text: str
-    source: str = "reminder"
-    reminder_id: str = Field(min_length=1)
-    fire_count: int = Field(ge=1)
-    scheduled_for: datetime
-    fired_at: datetime
-    next_due_at: datetime | None = None
-
-    @property
-    def fire_key(self) -> str:
-        """去重键：`<reminder_id>#<fire_count>`。"""
-        return f"{self.reminder_id}#{self.fire_count}"
-
+from universal_agent.platform.infrastructure.scheduler.contracts import (
+    EVENT_NOTICE,
+    MissedPolicy,
+    ReminderNotice,
+    ScheduleDefinition,
+    ScheduleKind,
+    ScheduleStatus,
+    ScheduleTiming,
+    ScheduleType,
+    TriggerRecord,
+    to_utc,
+)
+from universal_agent.platform.infrastructure.scheduler.engine import (
+    POLL_INTERVAL_S,
+    TriggerConsumer,
+    UnifiedScheduler,
+)
+from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
 
 # 轮询间隔。取 1s 是"够快且开销可忽略"的折中：提醒的粒度是分钟，没人要求毫秒级。
-POLL_INTERVAL_S = 1.0
+# 注：常量定义在 engine.py，这里重导出保持旧导入路径可用。
 
 
 class ReminderKind(StrEnum):
@@ -132,43 +95,67 @@ class Reminder(StrictModel):
         return cls.model_validate(raw)
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+def _to_reminder(schedule: ScheduleDefinition) -> Reminder:
+    """把一条 REMINDER 调度定义投影回旧 `Reminder` 模型（兼容视图）。"""
+    timing = schedule.timing
+    due_at = schedule.next_fire_at
+    if due_at is None:
+        due_at = timing.run_at or timing.first_fire_at or schedule.created_at
+    interval: timedelta | None = None
+    if timing.type is ScheduleType.FIXED_INTERVAL and timing.interval_seconds is not None:
+        interval = timedelta(seconds=timing.interval_seconds)
+    return Reminder(
+        id=schedule.id,
+        text=str(schedule.payload.get("text", "")),
+        kind=(
+            ReminderKind.ONCE if timing.type is ScheduleType.ONE_SHOT else ReminderKind.RECURRING
+        ),
+        due_at=due_at,
+        created_at=schedule.created_at,
+        interval=interval,
+        done=schedule.status is ScheduleStatus.COMPLETED,
+        last_fired_at=schedule.last_fired_at,
+        fire_count=schedule.fire_count,
+    )
 
 
 class ReminderStore:
-    """提醒的持久化存储。所有写操作同步落盘（数据量小，调用方在 to_thread 里跑）。"""
+    """提醒的兼容存储：写读统一 `SchedulerStore`，对外仍是旧 `Reminder` API。"""
 
-    def __init__(self, path: Path, *, clock: Clock | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        clock: Clock | None = None,
+        max_history: int = 1000,
+        max_pending_per_schedule: int = 200,
+    ) -> None:
         self.path = path
         self._clock = clock or SystemClock()
-        self._reminders: dict[str, Reminder] = {}
-        self._loaded = False
+        scheduler_dir = path.parent / "scheduler"
+        self._scheduler = SchedulerStore(
+            schedules_path=scheduler_dir / "schedules.json",
+            triggers_path=scheduler_dir / "triggers.json",
+            legacy_reminders_path=path,
+            clock=self._clock,
+            max_history=max_history,
+            max_pending_per_schedule=max_pending_per_schedule,
+        )
+
+    @property
+    def scheduler_store(self) -> SchedulerStore:
+        """底层统一调度存储（高级接入 / 测试观测用）。"""
+        return self._scheduler
+
+    @property
+    def load_errors(self) -> tuple[str, ...]:
+        return self._scheduler.load_errors
 
     # —— 加载 / 保存 ——
 
     def load(self) -> None:
-        """首次访问时读取；文件不存在 = 空。损坏则拒绝启动（fail-closed）。"""
-        if self._loaded:
-            return
-        self._loaded = True
-        if not self.path.exists():
-            return
-        raw = json.loads(self.path.read_text(encoding="utf-8") or "[]")
-        if not isinstance(raw, list):
-            raise ValueError(f"reminders file must be a JSON array: {self.path}")
-        for item in raw:
-            reminder = Reminder.model_validate(item)
-            self._reminders[reminder.id] = reminder
-
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = [r.model_dump(mode="json") for r in self._reminders.values()]
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        """首次访问时读取；损坏则拒绝启动（fail-closed）。"""
+        self._scheduler.load()
 
     @staticmethod
     def _new_id() -> str:
@@ -189,35 +176,68 @@ class ReminderStore:
             raise ValueError("reminder text must not be empty")
         if kind is ReminderKind.RECURRING and (interval is None or interval.total_seconds() <= 0):
             raise ValueError("recurring reminder requires a positive interval")
-        reminder = Reminder(
+        due_utc = to_utc(due_at)
+        if kind is ReminderKind.ONCE:
+            timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_utc)
+        else:
+            assert interval is not None
+            timing = ScheduleTiming(
+                type=ScheduleType.FIXED_INTERVAL,
+                first_fire_at=due_utc,
+                interval_seconds=interval.total_seconds(),
+            )
+        now = to_utc(self._clock.now())
+        schedule = ScheduleDefinition(
             id=self._new_id(),
-            text=text.strip(),
-            kind=kind,
-            due_at=due_at,
-            interval=interval,
-            created_at=self._clock.now(),
+            kind=ScheduleKind.REMINDER,
+            scope="local",
+            timezone="UTC",
+            timing=timing,
+            status=ScheduleStatus.ACTIVE,
+            next_fire_at=due_utc,
+            missed_policy=MissedPolicy.COALESCE,
+            payload={"text": text.strip()},
+            version=1,
+            created_at=now,
+            updated_at=now,
         )
-        self._reminders[reminder.id] = reminder
-        self._save()
-        return reminder
+        stored = self._scheduler.add_schedule(schedule)
+        return _to_reminder(stored)
 
     def get(self, reminder_id: str) -> Reminder | None:
         self.load()
-        return self._reminders.get(reminder_id)
+        schedule = self._scheduler.get_schedule(reminder_id)
+        if (
+            schedule is None
+            or schedule.kind is not ScheduleKind.REMINDER
+            or schedule.status is ScheduleStatus.CANCELLED
+        ):
+            return None
+        return _to_reminder(schedule)
 
     def all(self, *, include_done: bool = False) -> list[Reminder]:
         self.load()
-        items = sorted(self._reminders.values(), key=lambda r: r.due_at)
-        return items if include_done else [r for r in items if not r.done]
+        items = [
+            _to_reminder(schedule)
+            for schedule in self._scheduler.list_schedules(kind=ScheduleKind.REMINDER)
+            if schedule.status is not ScheduleStatus.CANCELLED
+        ]
+        if not include_done:
+            items = [r for r in items if not r.done]
+        items.sort(key=lambda r: r.due_at)
+        return items
 
     def cancel(self, reminder_id: str) -> bool:
-        """删除提醒（取消）。返回是否真的删掉了。"""
+        """取消提醒（对外语义仍是删除/不再出现）。返回是否真的取消了。"""
         self.load()
-        if reminder_id not in self._reminders:
+        schedule = self._scheduler.get_schedule(reminder_id)
+        if (
+            schedule is None
+            or schedule.kind is not ScheduleKind.REMINDER
+            or schedule.status is ScheduleStatus.CANCELLED
+        ):
             return False
-        del self._reminders[reminder_id]
-        self._save()
-        return True
+        return self._scheduler.cancel_schedule(reminder_id, now=self._clock.now())
 
     def update(
         self,
@@ -227,63 +247,105 @@ class ReminderStore:
         due_at: datetime | None = None,
     ) -> Reminder:
         self.load()
-        reminder = self._reminders.get(reminder_id)
-        if reminder is None:
+        schedule = self._scheduler.get_schedule(reminder_id)
+        if (
+            schedule is None
+            or schedule.kind is not ScheduleKind.REMINDER
+            or schedule.status is ScheduleStatus.CANCELLED
+        ):
             raise KeyError(reminder_id)
         changes: dict[str, Any] = {}
         if text is not None:
             if not text.strip():
                 raise ValueError("reminder text must not be empty")
-            changes["text"] = text.strip()
+            payload = dict(schedule.payload)
+            payload["text"] = text.strip()
+            changes["payload"] = payload
         if due_at is not None:
-            changes["due_at"] = due_at
+            due_utc = to_utc(due_at)
+            if schedule.timing.type is ScheduleType.ONE_SHOT:
+                new_timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_utc)
+            else:
+                assert schedule.timing.interval_seconds is not None
+                new_timing = ScheduleTiming(
+                    type=ScheduleType.FIXED_INTERVAL,
+                    first_fire_at=due_utc,
+                    interval_seconds=schedule.timing.interval_seconds,
+                )
+            changes["timing"] = new_timing
+            changes["next_fire_at"] = due_utc
             # 改时间后视为重新排程：清掉完成标记与触发计数，允许它再次触发。
-            changes["done"] = False
+            changes["status"] = ScheduleStatus.ACTIVE
             changes["last_fired_at"] = None
             changes["fire_count"] = 0
-        reminder = reminder.model_copy(update=changes)
-        self._reminders[reminder_id] = reminder
-        self._save()
-        return reminder
+        if not changes:
+            return _to_reminder(schedule)
+        now = to_utc(self._clock.now())
+        changes["version"] = schedule.version + 1
+        changes["updated_at"] = now
+        updated = schedule.model_copy(update=changes)
+        self._scheduler.put_schedule(
+            updated,
+            cancel_pending_detail="schedule_modified",
+            now=now,
+        )
+        return _to_reminder(updated)
 
     # —— 触发（由调度器调用）——
 
     def mark_fired(self, reminder_id: str, *, fired_at: datetime) -> Reminder | None:
-        """标记一次触发：一次性标记完成；周期推进到下一次。返回更新后的提醒。"""
+        """存储层直调：标记一次触发（一次性完成；周期推进到下一次）。"""
         self.load()
-        reminder = self._reminders.get(reminder_id)
-        if reminder is None:
+        schedule = self._scheduler.get_schedule(reminder_id)
+        if schedule is None or schedule.kind is not ScheduleKind.REMINDER:
             return None
-        changes: dict[str, Any] = {
-            "last_fired_at": fired_at,
-            "fire_count": reminder.fire_count + 1,
-        }
-        if reminder.kind is ReminderKind.ONCE:
-            changes["done"] = True
-        elif reminder.interval is not None:
-            # 基于"原定时刻"推进而非 fired_at：即使轮询晚了几秒，下次也不会越推越晚。
-            next_due = reminder.due_at
-            now = fired_at
-            while next_due <= now:
-                next_due += reminder.interval
-            changes["due_at"] = next_due
-        reminder = reminder.model_copy(update=changes)
-        self._reminders[reminder_id] = reminder
-        self._save()
-        return reminder
+        moment = to_utc(fired_at)
+        if schedule.timing.type is ScheduleType.ONE_SHOT:
+            updated = self._scheduler.advance_schedule(
+                reminder_id,
+                next_fire_at=None,
+                complete=True,
+                fired_count=1,
+                fired_at=moment,
+                now=moment,
+            )
+            return _to_reminder(updated)
+        interval = schedule.timing.interval_seconds
+        assert interval is not None
+        next_due = schedule.next_fire_at or schedule.timing.first_fire_at or moment
+        # 基于"原定时刻"推进而非 fired_at：即使轮询晚了几秒，下次也不会越推越晚。
+        while next_due <= moment:
+            next_due += timedelta(seconds=interval)
+        updated = self._scheduler.advance_schedule(
+            reminder_id,
+            next_fire_at=next_due,
+            complete=False,
+            fired_count=1,
+            fired_at=moment,
+            now=moment,
+        )
+        return _to_reminder(updated)
 
     def due_now(self, *, now: datetime) -> list[Reminder]:
         self.load()
-        return [r for r in self._reminders.values() if not r.done and r.due_at <= now]
+        moment = to_utc(now)
+        items = [
+            _to_reminder(schedule)
+            for schedule in self._scheduler.list_schedules(
+                kind=ScheduleKind.REMINDER, status=ScheduleStatus.ACTIVE
+            )
+            if schedule.next_fire_at is not None and schedule.next_fire_at <= moment
+        ]
+        items.sort(key=lambda r: r.due_at)
+        return items
 
 
 class ReminderScheduler:
-    """后台轮询调度器：到点把提醒内容作为 notice 发到事件总线。
+    """提醒调度（兼容外壳）：后台轮询委托统一 `UnifiedScheduler`。
 
     - 单进程 asyncio 任务；`start()` 幂等，`stop()` 可重复调用。
-    - 每个提醒在同一轮里只触发一次；触发状态立即落盘，崩溃重启也不会重发已完成的。
-    - 通知失败（emit 的 handler 抛错）由总线的 `failures` 记录，不假装成功：
-      `last_error` 保留最后一次失败，供工具/测试观测。
+    - 到点只把提醒内容作为 `agent/notice` 发到事件总线，不调用任何工具/模型。
+    - 通知失败（emit 的 handler 抛错）由总线 `failures` 记录并反映到 `last_error`。
     """
 
     def __init__(
@@ -295,75 +357,58 @@ class ReminderScheduler:
         interval_s: float = POLL_INTERVAL_S,
     ) -> None:
         self._store = store
-        self._bus = bus
-        self._clock = clock or SystemClock()
-        self._interval_s = interval_s
-        self._task: asyncio.Task[None] | None = None
-        self._running = False
-        self.last_error: str | None = None
-        self.fired_count = 0
+        self._engine = UnifiedScheduler(
+            store.scheduler_store,
+            bus,
+            clock=clock or SystemClock(),
+            interval_s=interval_s,
+        )
 
     @property
     def store(self) -> ReminderStore:
         return self._store
 
+    @property
+    def scheduler(self) -> UnifiedScheduler:
+        """底层统一调度引擎（TASK / HEARTBEAT 接入与观测用）。"""
+        return self._engine
+
+    @property
+    def last_error(self) -> str | None:
+        return self._engine.last_error
+
+    @property
+    def fired_count(self) -> int:
+        return self._engine.fired_count
+
+    @property
+    def _task(self) -> Any:
+        return self._engine._task
+
+    @property
+    def _running(self) -> bool:
+        return self._engine._running
+
+    def register_consumer(self, kind: ScheduleKind, consumer: TriggerConsumer) -> None:
+        self._engine.register_consumer(kind, consumer)
+
     def start(self) -> None:
-        if self._task is not None and not self._task.done():
-            return
-        self._running = True
-        self._task = asyncio.create_task(self._loop(), name="reminder-scheduler")
+        self._engine.start()
 
     async def stop(self) -> None:
-        self._running = False
-        task = self._task
-        self._task = None
-        if task is None:
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await self._engine.stop()
 
     async def tick(self) -> int:
-        """跑一次到期检查，返回本次触发了多少条。测试可直接调用，不依赖轮询。"""
-        now = self._clock.now()
-        due = await asyncio.to_thread(self._store.due_now, now=now)
-        fired = 0
-        for reminder in due:
-            # 先落"已触发"再通知：通知失败也不会让同一条在下一轮重复触发。
-            updated = await asyncio.to_thread(self._store.mark_fired, reminder.id, fired_at=now)
-            if updated is None:
-                continue  # 已被别处取消
-            notice = ReminderNotice(
-                text=updated.text,
-                reminder_id=updated.id,
-                fire_count=updated.fire_count,
-                # 原计划时刻取 mark_fired **之前**的快照：周期提醒的 due_at 在调用中
-                # 已被推到下一次，用 updated.due_at 会把"计划 9:00 响"记成"计划 10:00 响"。
-                scheduled_for=reminder.due_at,
-                fired_at=now,
-                next_due_at=None if updated.done else updated.due_at,
-            )
-            try:
-                await self._bus.emit(EVENT_NOTICE, notice)
-            except Exception as exc:  # emit 本身隔离 handler 异常，这里防的是极端情况
-                self.last_error = str(exc)
-                _LOGGER.exception("failed to emit reminder notice: %s", reminder.id)
-                continue
-            fired += 1
-            self.fired_count += 1
-            # emit 是隔离派发：handler 失败会被记进 bus.failures，但不会抛到这里。
-            # 为了"通知失败不假装成功"，把总线失败也反映出来。
-            if self._bus.failures:
-                self.last_error = self._bus.failures[-1].error.__class__.__name__
-        return fired
+        """跑一次到期检查，返回本次新触发（落盘）了多少条。"""
+        return await self._engine.tick()
 
-    async def _loop(self) -> None:
-        while self._running:
-            try:
-                await self.tick()
-            except Exception:
-                _LOGGER.exception("reminder scheduler tick failed")
-            await clock_sleep(self._clock, self._interval_s)
+    def list_triggers(
+        self,
+        *,
+        schedule_id: str | None = None,
+        kind: ScheduleKind | None = None,
+    ) -> list[TriggerRecord]:
+        return self._engine.list_triggers(schedule_id=schedule_id, kind=kind)
 
 
 __all__ = [

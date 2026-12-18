@@ -157,6 +157,52 @@ def _workspace_for(log: SessionLog, runtime: Runtime) -> Path | None:
     return Path(workspace) if workspace else None
 
 
+async def execute_unified_task_round(
+    *,
+    runtime: Runtime,
+    log: SessionLog,
+    agent: Agent,
+    task: object,
+    session_id: str,
+) -> RoundReport:
+    """统一任务的一轮续跑：沿用同一个 Agent Loop，不新建规划器或执行器。
+
+    程序只做三件事：算可执行步骤、注入必要状态、用实际证据推进步骤；
+    理解、决策和工具调用仍由模型在既有 Loop 内完成。
+    """
+    service = runtime.unified_tasks
+    task_id = str(getattr(task, "id", ""))
+    # 程序完成绑定，不让模型为了"能开始干活"先调 bind_session/resume。
+    service.activate_for_session(task_id, session_id)
+    workspace = _workspace_for(log, runtime)
+    current, advanced = service.advance_from_evidence(task_id, workspace=workspace)
+    if current.status.value in ("completed", "cancelled", "archived"):
+        return RoundReport(False, detail=f"unified task is {current.status.value}")
+    if agent.status is not AgentStatus.IDLE or agent.inbox.pending() > 0:
+        return RoundReport(False, detail="agent busy")
+    ready = service.ready_steps(task_id)
+    if current.plan.steps and not ready:
+        return RoundReport(False, detail=f"no ready step (advanced={','.join(advanced)})")
+
+    lines = [f"统一任务 {task_id}：{current.brief.objective}"]
+    if ready:
+        lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
+    if current.failures:
+        lines.append(f"上一轮阻塞：{current.failures[-1]}")
+    agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+    try:
+        await agent.run_turn()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # 与 Goal 路径一致：异常不空转
+        return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
+    finished, advanced = service.advance_from_evidence(task_id, workspace=workspace)
+    return RoundReport(
+        True,
+        detail=f"unified task {task_id}; advanced={','.join(advanced)}; progress={finished.progress}",
+    )
+
+
 async def execute_driven_round(
     *,
     runtime: Runtime,
@@ -172,8 +218,17 @@ async def execute_driven_round(
     """
     workspace = _workspace_for(log, runtime)
     assessment = assess_task(log.events, workspace=workspace)
+    unified = runtime.unified_tasks.current_for_session(session_id)
+    if assessment.status is not TaskStatus.ACTIVE and (
+        unified is None or unified.status.value not in ("active", "blocked")
+    ):
+        detail = f"not drivable: {assessment.status}"
+        return RoundReport(False, detail=detail)
     if assessment.status is not TaskStatus.ACTIVE:
-        return RoundReport(False, detail=f"not drivable: {assessment.status}")
+        assert unified is not None
+        return await execute_unified_task_round(
+            runtime=runtime, log=log, agent=agent, task=unified, session_id=session_id
+        )
     goal = assessment.goal
     if goal is None:
         return RoundReport(False, detail="no goal")
@@ -264,6 +319,37 @@ async def _apply_followup(
         bus = runtime.notice_bus
         if bus is not None:
             await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
+    # TASK-09：任务完成/失败/阻塞显式产出统一通知（先持久化）。
+    # 已有 followup.notice 经 notice_bus 桥接也会生成通知；这里按状态类型补充精确分类，
+    # 去重键按 (task, type, session) 稳定，重复事件不会重复创建。
+    notifications = getattr(runtime, "notifications", None)
+    if notifications is not None:
+        from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
+        from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+
+        task_notice_type: NoticeType | None = None
+        if (
+            followup.disposition is RoundDisposition.BLOCK
+            or followup.disposition is RoundDisposition.WAIT_BLOCKED
+        ):
+            task_notice_type = NoticeType.TASK_BLOCKED
+        elif followup.disposition is RoundDisposition.COMPLETE_UNVERIFIED:
+            task_notice_type = NoticeType.TASK_FAILED
+        elif followup.disposition is RoundDisposition.COMPLETE:
+            task_notice_type = NoticeType.TASK_COMPLETED
+        if task_notice_type is not None:
+            task_id = getattr(runtime.unified_tasks, "current_for_session", lambda _s: None)(
+                session_id
+            )
+            task_ref = getattr(task_id, "task_id", None) if task_id is not None else None
+            await emit_task_notice(
+                notifications,
+                task_id=task_ref or goal_id,
+                session_id=session_id,
+                type_=task_notice_type,
+                title=f"任务{task_notice_type.value}",
+                body=followup.notice or followup.reason or "任务状态更新",
+            )
 
 
 async def _record_verification(
@@ -443,10 +529,18 @@ class PersistentTaskDriver:
         self._stop_event.clear()
         self._loop_task = asyncio.create_task(self._loop(), name="task-driver")
 
-    async def stop(self) -> None:
-        """停止驱动：不再开始新轮次，取消在途轮次（goal 保留 active 供重启续跑）。"""
+    def begin_shutdown(self) -> None:
+        """同步拒收新轮次：立即置停止标记并唤醒等待中的循环（不等待在途轮次）。
+
+        `stop()` 会调用它；统一生命周期在 await 任何组件停止之前先调它，
+        保证关闭窗口里扫描循环不会再开出新轮次。
+        """
         self._stopping = True
         self._stop_event.set()
+
+    async def stop(self) -> None:
+        """停止驱动：不再开始新轮次，取消在途轮次（goal 保留 active 供重启续跑）。"""
+        self.begin_shutdown()
         for session_id in list(self._inflight):
             self._host.cancel_active(
                 session_id, cause=CancelCause.DISPOSED, reason="task driver stopping"
@@ -500,7 +594,12 @@ class PersistentTaskDriver:
                     )
                     continue
                 assessment = assess_task(log.events, workspace=_workspace_for(log, self._runtime))
-                if not assessment.drivable:
+                unified = self._runtime.unified_tasks.current_for_session(session_id)
+                unified_ready = unified is not None and unified.status.value in (
+                    "active",
+                    "blocked",
+                )
+                if not assessment.drivable and not unified_ready:
                     continue
                 task = asyncio.create_task(
                     self._run_session(session_id), name=f"task-driver:{session_id}"

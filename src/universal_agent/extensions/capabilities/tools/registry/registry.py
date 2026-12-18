@@ -85,6 +85,10 @@ class ToolRegistry:
         )
         return [selected[name].schema() for name in sorted(selected)]
 
+    def catalog(self) -> list[ToolDefinition]:
+        """按名称排序的全部注册定义（供发现目录/元数据排序使用，不复制 schema）。"""
+        return [self._tools[name] for name in sorted(self._tools)]
+
     def subset(self, names: Sequence[str]) -> ToolRegistry:
         registry = ToolRegistry()
         for name in names:

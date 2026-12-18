@@ -54,6 +54,11 @@ class SessionEventType(StrEnum):
     GOAL_CHANGE = "goal/change"
     COMPACTION = "compaction"
     CONTEXT_TRIMMED = "context/trimmed"
+    # 任务工作记忆（Context 2.0）：程序/模型登记的任务记录、跨任务边界的生命周期
+    # 与不含敏感正文的上下文诊断。三者都是控制面事件，不直接成为 surface 消息。
+    TASK_MEMORY = "task/memory"
+    TASK_LIFECYCLE = "task/lifecycle"
+    CONTEXT_DIAGNOSTIC = "context/diagnostic"
     SYSTEM_MESSAGE = "system/message"
     DEVELOPER_MESSAGE = "developer/message"
     USER_MESSAGE = "user/message"
@@ -318,6 +323,11 @@ class CompactionData(StrictModel):
     # 摘要请求实际走的 provider（与 model 一起构成请求级模型归因）。
     provider: str | None = None
     usage: dict[str, JsonValue] | None = None
+    # 摘要所属任务（Context 2.0）：任务边界切换后旧任务的摘要不得回流到新任务。
+    # 旧日志没有该字段 → None，按"当前任务可见"兼容处理。
+    task_id: str | None = None
+    # 摘要由确定性降级生成（例如摘要器输出触顶被截断）时为 True，供审计区分。
+    degraded: bool = False
 
 
 class ContextTrimmedData(StrictModel):
@@ -338,6 +348,76 @@ class ContextTrimmedData(StrictModel):
     before_chars: int
     after_chars: int
     units: int
+    # 裁剪原因（Context 2.0）：`budget` 缺省为旧行为；`task_boundary` 表示切换任务后
+    # 归档上一任务的对话，避免旧指令经近期消息/摘要回流。旧日志无该字段读取为 None。
+    reason: str | None = None
+
+
+class TaskMemoryData(StrictModel):
+    """一条任务工作记忆记录的写入事件（Context 2.0）。
+
+    记录不直接进 surface：它是控制面事实，由投影按任务归属折叠成当前有效集合，
+    再由装配层按预算注入 system。每次写入携带稳定 `record_id`、版本与来源，
+    替代关系显式写 `supersedes`，旧记录保留为历史版本而不删除。
+    """
+
+    record_id: str
+    task_id: str
+    kind: str
+    text: str
+    author: str = "program"  # program | user | model
+    source: dict[str, JsonValue] = Field(default_factory=dict)
+    status: str = "active"  # active | superseded | retired | deprecated
+    version: int = 1
+    supersedes: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+    conflicts_with: list[str] = Field(default_factory=list)
+    shared: bool = False
+    # 是否经过程序核验（用户原文 / 正式 Goal / 验收 / 程序执行的工具证据）。
+    # 模型笔记恒为 False，不能靠自报把未核验陈述升级为已核验事实。
+    verified: bool = False
+    operation: str = "put"  # put | supersede | retire | share | conflict | redact
+    turn: int | None = None
+    step: int | None = None
+    created_at: str | None = None
+
+
+class TaskLifecycleData(StrictModel):
+    """任务生命周期事件（Context 2.0）：任务边界、暂停恢复、完成、释放。
+
+    `operation` 闭集：start / switch / bind_goal / pause / resume / complete /
+    release / expire / cancel / share。`task_id` 稳定不变：正式任务用 Goal 标识，
+    无 Goal 的持续任务用 `lt-<起始用户消息 seq>` 的轻量标识。
+    """
+
+    task_id: str
+    operation: str
+    reason: str | None = None
+    goal_id: str | None = None
+    goal_revision: int | None = None
+    previous_task_id: str | None = None
+    origin: str | None = None  # goal | lightweight
+    source_seq: int | None = None
+    turn: int | None = None
+    goal_verified: bool | None = None
+    record_ids: list[str] = Field(default_factory=list)
+
+
+class ContextDiagnosticData(StrictModel):
+    """不含敏感正文的上下文诊断（Context 2.0）。
+
+    只记录计数与预算数字，不落用户正文、文件内容或密钥：用于解释这一步为什么
+    选入了某类信息、移出了什么、哪里降级、预算被谁占用。
+    """
+
+    turn: int | None = None
+    step: int | None = None
+    task_id: str | None = None
+    reason: str | None = None
+    counts: dict[str, int] = Field(default_factory=dict)
+    budget: dict[str, JsonValue] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
 
 
 def message_payload(message: Message) -> dict[str, Any]:

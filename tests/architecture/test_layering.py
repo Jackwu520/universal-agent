@@ -79,6 +79,11 @@ BACK_EDGES: dict[tuple[str, str], str] = {
         "入口点调用组合根：cli/api/desktop 的 main() 必须知道 Runtime.create 在哪。"
         "这是 main() 模式，不是分层倒置——bootstrap 反向不 import 任何 interface。"
     ),
+    ("platform/events", "platform/infrastructure"): (
+        "TASK-04 外部事件触发复用统一触发契约与存储（TriggerRecord / TriggerStatus / "
+        "SchedulerStore / UnifiedScheduler 派发契约），避免为事件触发重复实现触发"
+        "状态机与幂等机制；两者同属 platform 基础设施层（同 RANK 3），不是跨层逆流。"
+    ),
 }
 
 # 跨分区规则：agent 只能看 extensions 的「契约」，不能看实现。

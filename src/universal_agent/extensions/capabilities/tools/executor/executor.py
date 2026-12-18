@@ -64,6 +64,11 @@ _LOGGER = logging.getLogger(__name__)
 # 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
 ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
 
+# 执行前有效性守卫：收到 (ToolContext, 工具名) 返回非空原因时拒绝执行且不产生副作用。
+# 用于心跳检查回合：任务被暂停/取消/配置或授权变更后，尚未执行的工具调用必须被阻止
+# （包括等待审批期间发生的撤权——审批返回通过后、真正执行前会再次校验）。
+ValidityGuard = Callable[[ToolContext, str], str | None]
+
 
 class ToolRun(StrictModel):
     tool_call_id: str
@@ -99,6 +104,14 @@ class _StageFailure(Exception):
         self.execution = execution
 
 
+class _ValidityBlocked(Exception):
+    """执行协程在 handler 真正开始前发现任务已失效，拒绝本次调用。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -115,6 +128,8 @@ class ToolExecutor:
         bus: TypedEventBus | None = None,
         replay_guard: ReplayGuard | None = None,
         unattended_exec_guard: bool = False,
+        validity_guard: ValidityGuard | None = None,
+        audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -140,6 +155,8 @@ class ToolExecutor:
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
+        self._validity_guard = validity_guard
+        self._audit = audit
 
     @property
     def registry(self) -> ToolRegistry:
@@ -157,6 +174,18 @@ class ToolExecutor:
         """
         self._turn = turn
         self._approved.clear()
+
+    def _validity_block(self, tool_name: str, ctx: ToolContext) -> str | None:
+        """调用外部注入的执行前守卫；守卫自身异常按 fail-closed 处理。"""
+        guard = self._validity_guard
+        if guard is None:
+            return None
+        try:
+            reason = guard(ctx, tool_name)
+        except Exception as exc:
+            _LOGGER.exception("validity guard failed for %s: %s", tool_name, exc)
+            return f"execution validity check failed: {type(exc).__name__}"
+        return reason or None
 
     # —— 单次执行 ——
 
@@ -192,6 +221,15 @@ class ToolExecutor:
                 started,
             )
 
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
+
         try:
             arguments, args = await self._pre_execute(call, definition, ctx, args)
         except _StageFailure as failure:
@@ -200,7 +238,7 @@ class ToolExecutor:
             )
 
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
-        decision = self._policy.check(definition.name, arguments, definition.danger)
+        decision = await self._policy.check_async(definition.name, arguments, definition.danger)
         if decision.kind is DecisionKind.DENY:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
@@ -215,7 +253,9 @@ class ToolExecutor:
         if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
             decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
         # 必须逐次确认的情形：重放守卫、always_confirm、后台无人值守执行守卫。
-        must_confirm = forced_replay is not None or definition.always_confirm
+        must_confirm = (
+            forced_replay is not None or definition.always_confirm or decision.must_confirm
+        )
         # 后台执行守卫：ALLOW 档位只代表"用户允许前台放行"，不代表允许后台无人值守
         # 自动跑宿主机命令。OS 级沙盒未接入前一律降级为逐次确认，无审批人则拒绝。
         if (
@@ -255,7 +295,30 @@ class ToolExecutor:
                 if reusable:
                     self._approved.add(approval_key)
 
-        outcome, execution = await self._execute(definition, args, ctx)
+        # 审批等待/钩子执行可能跨越 await：真正执行前再次校验有效性（撤权/暂停/取消后
+        # 即使审批已通过也不得产生新的外部副作用）。
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
+
+        try:
+            outcome, execution = await self._execute(definition, args, ctx)
+        except _ValidityBlocked as exc:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.reason),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=exc.reason,
+                    rule="execution-validity-guard",
+                ),
+                started,
+            )
         outcome = self._validate_output(definition, outcome)
         outcome = await self._post_execute(call, definition, ctx, outcome)
         outcome = await self._maybe_spill(outcome, definition, call, ctx)
@@ -375,13 +438,50 @@ class ToolExecutor:
 
         P-005 的 fail-closed：并行化猜错的代价是数据竞争，而数据竞争在日志里看起来像
         "模型自己改错了文件"，几乎无法归因。慢一点是可接受代价。
+        另外按写目标的 `path` 分组：同一路径的写入/编辑保守串行，与统一任务计划的
+        `resource` 冲突键同口径；不同路径仍并行。
         """
-        if len(calls) > 1 and all(self._parallelizable(call) for call in calls):
-            return list(await asyncio.gather(*(self.run(call, ctx) for call in calls)))
-        results: list[ToolRun] = []
-        for call in calls:
-            results.append(await self.run(call, ctx))
-        return results
+        if len(calls) <= 1:
+            return [await self.run(call, ctx) for call in calls]
+        if not all(self._parallelizable(call) for call in calls):
+            return [await self.run(call, ctx) for call in calls]
+
+        batches: list[list[int]] = []
+        occupied: list[set[str]] = []
+        for index, call in enumerate(calls):
+            key = self._write_conflict_key(call)
+            if key is None:
+                if not batches:
+                    batches.append([])
+                    occupied.append(set())
+                batches[0].append(index)
+                continue
+            target = next((i for i, keys in enumerate(occupied) if key not in keys), None)
+            if target is None:
+                batches.append([index])
+                occupied.append({key})
+            else:
+                batches[target].append(index)
+                occupied[target].add(key)
+
+        results: list[ToolRun | None] = [None] * len(calls)
+        for batch in batches:
+            runs = await asyncio.gather(*(self.run(calls[index], ctx) for index in batch))
+            for index, run in zip(batch, runs, strict=True):
+                results[index] = run
+        return [run for run in results if run is not None]
+
+    def _write_conflict_key(self, call: ToolCallBlock) -> str | None:
+        definition = self._registry.get(call.name)
+        if definition is None or definition.danger not in (
+            DangerLevel.WRITE,
+            DangerLevel.DESTRUCTIVE,
+        ):
+            return None
+        path = call.arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        return f"write:{path}"
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:
         definition = self._registry.get(call.name)
@@ -397,7 +497,7 @@ class ToolExecutor:
             definition.args_model.model_validate(call.arguments)
         except ValidationError:
             return False
-        decision = self._policy.check(definition.name, call.arguments, definition.danger)
+        decision = self._policy.peek(definition.name, call.arguments, definition.danger)
         return decision.kind is DecisionKind.ALLOW
 
     # —— 内部 ——
@@ -438,6 +538,10 @@ class ToolExecutor:
             danger=definition.danger,
             reason=decision.reason,
             must_confirm=must_confirm,
+            approval_id=decision.approval_id,
+            risk=decision.risk,
+            task_id=decision.task_id,
+            grant_id=decision.grant_id,
         )
         if self._on_ask is not None:
             await self._on_ask(request)
@@ -555,9 +659,21 @@ class ToolExecutor:
         副作用范围无法确定（可能写了一半、进程起了一部分），保守记为 `PARTIAL`：
         重放守卫不会把它当作"已安全结束"的证明。
         """
+
+        async def invoke() -> ToolOutcome:
+            # 原子执行准入：本协程由 `_guard` 调度的 task 首次步进时执行。
+            # 校验与 handler 调用之间没有任何 await 点，因此关闭了"第二次前置校验
+            # 通过 → 任务首次调度"之间状态被取消/暂停/撤权的窗口。
+            blocked = self._validity_block(definition.name, ctx)
+            if blocked is not None:
+                raise _ValidityBlocked(blocked)
+            return await definition.handler(ctx, args)
+
         try:
-            outcome = await self._guard(definition.handler(ctx, args), definition, ctx.cancel)
+            outcome = await self._guard(invoke(), definition, ctx.cancel)
         except Cancelled:
+            raise
+        except _ValidityBlocked:
             raise
         except ToolError as exc:
             return _failed(exc.code, exc.message), ToolExecution.PARTIAL
@@ -622,6 +738,13 @@ class ToolExecutor:
         arguments: dict[str, JsonValue] | None = None,
         execution: ToolExecution = ToolExecution.NOT_EXECUTED,
     ) -> ToolRun:
+        if self._audit is not None:
+            self._audit(
+                "tool_executed",
+                call.name,
+                dict(arguments if arguments is not None else call.arguments),
+                decision.kind.value,
+            )
         return ToolRun(
             tool_call_id=call.id,
             name=call.name,
