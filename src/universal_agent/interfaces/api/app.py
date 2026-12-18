@@ -1838,21 +1838,15 @@ def create_app(
 
     @api.get("/sessions/{session_id}/approvals", dependencies=_ADMIN)
     async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+        # 兼容产品接口层：返回完整元信息（arguments 脱敏 / rememberable / 时间戳），
+        # 同时保留后端 id/risk/task_id 供授权管理与审计使用。
+        payloads = state.broker.pending_payloads(session_id)
         records = state.broker.pending(session_id)
-        return [
-            {
-                "id": item.id,
-                "tool_call_id": item.tool_call_id,
-                "tool": item.tool,
-                "danger": item.danger,
-                "risk": item.risk.value,
-                "reason": item.reason,
-                "arguments": item.arguments,
-                "task_id": item.task_id,
-                "must_confirm": item.must_confirm,
-            }
-            for item in records
-        ]
+        for payload, item in zip(payloads, records, strict=False):
+            payload["id"] = item.id
+            payload["risk"] = item.risk.value
+            payload["task_id"] = item.task_id
+        return payloads
 
     @api.post("/sessions/{session_id}/approvals/{call_id}", dependencies=_ADMIN)
     async def decide(session_id: str, call_id: str, payload: ApprovalDecision) -> JSONResponse:

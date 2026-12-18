@@ -92,6 +92,12 @@ def _text(arguments: Mapping[str, Any]) -> str:
 class AuthorizationService:
     """授权事实源。所有写操作在实例锁内完成，避免限次授权并发超额。"""
 
+    @staticmethod
+    def redact_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """公开脱敏入口：供产品接口层展示审批参数，复用审计同一套敏感词规则。"""
+        redacted = _redact(arguments)
+        return dict(redacted) if isinstance(redacted, Mapping) else {}
+
     def __init__(
         self,
         path: Path,

@@ -151,6 +151,40 @@ class UnifiedApprovalBroker:
             self._on_resume_needed(record)
         return True
 
+    def pending_payloads(self, session_id: str) -> list[dict[str, Any]]:
+        """FE 产品接口层兼容：审批条目的完整产品元信息（参数脱敏）。
+
+        事实源仍是统一审批服务；不引入第二套审批存储，也不反向依赖 interfaces 层。
+        """
+        redact_arguments = self._service.redact_arguments
+        result: list[dict[str, Any]] = []
+        for item in self.pending(session_id):
+            must_confirm = bool(getattr(item, "must_confirm", False))
+            result.append(
+                {
+                    "approval_id": item.tool_call_id,
+                    "session_id": item.session_id,
+                    "tool_call_id": item.tool_call_id,
+                    "tool": item.tool,
+                    "arguments": redact_arguments(item.arguments or {}),
+                    "danger": str(item.danger),
+                    "reason": item.reason,
+                    "must_confirm": must_confirm,
+                    "rememberable": not must_confirm,
+                    "rememberable_known": True,
+                    "requested_at": None,
+                    "timeout_at": None,
+                }
+            )
+        return result
+
+    def all_pending_payloads(self) -> list[dict[str, Any]]:
+        sessions = {record.session_id for record in self.pending()}
+        result: list[dict[str, Any]] = []
+        for session_id in sorted(sessions):
+            result.extend(self.pending_payloads(session_id))
+        return result
+
     async def reject_for_session(
         self, session_id: str, call_id: str | None, *, note: str = ""
     ) -> bool:
