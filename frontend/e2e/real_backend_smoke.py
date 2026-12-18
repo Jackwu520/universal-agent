@@ -63,7 +63,7 @@ def pick_history_session() -> str | None:
         return explicit
     try:
         sessions = api_json("/sessions")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         print(f"[warn] 读取 /sessions 失败：{exc}", file=sys.stderr)
         return None
     for meta in sessions:
@@ -72,7 +72,7 @@ def pick_history_session() -> str | None:
             continue
         try:
             detail = api_json(f"/sessions/{sid}")
-        except Exception:  # noqa: BLE001
+        except Exception:
             continue
         if detail.get("events"):
             return sid
@@ -248,9 +248,7 @@ def main() -> int:
             {
                 "shots": len(report["shots"]),
                 "errors": len(report["errors"]),
-                "overflow": [
-                    shot["file"] for shot in report["shots"] if shot.get("overflowX")
-                ],
+                "overflow": [shot["file"] for shot in report["shots"] if shot.get("overflowX")],
                 "history_session": report.get("history_session"),
                 "out": str(OUT),
             },

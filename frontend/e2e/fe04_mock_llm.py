@@ -115,9 +115,7 @@ def pick_script(model: str, messages: list[dict[str, Any]]) -> tuple[str, int]:
         return "chat", 0
     if name not in SCRIPTS:
         return "chat", 0
-    step = sum(
-        1 for message in messages[last_index + 1 :] if message.get("role") == "assistant"
-    )
+    step = sum(1 for message in messages[last_index + 1 :] if message.get("role") == "assistant")
     return name, step
 
 
@@ -144,7 +142,7 @@ def make_handler(state: MockState):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _write(self, payload: bytes) -> bool:
@@ -155,12 +153,12 @@ def make_handler(state: MockState):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("content-length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8"))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 body = {}
             model = body.get("model") or ""
             messages = body.get("messages") or []
@@ -260,7 +258,7 @@ def make_handler(state: MockState):
             self._write(b"data: [DONE]\n\n")
             state.record(entry)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             payload = json.dumps({"object": "list", "data": []}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

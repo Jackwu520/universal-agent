@@ -33,7 +33,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("UA_FE_URL", "http://127.0.0.1:57801").rstrip("/")
 OUT = Path(os.environ.get("UA_E2E_OUT", str(Path(__file__).resolve().parent / "out" / "align")))
@@ -73,9 +73,9 @@ def main() -> int:
         page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
         page.on(
             "console",
-            lambda m: console_errors.append(f"console.{m.type}: {m.text}")
-            if m.type == "error"
-            else None,
+            lambda m: (
+                console_errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+            ),
         )
 
         def shot(name: str):
@@ -91,7 +91,9 @@ def main() -> int:
             "() => new URLSearchParams(window.location.search).get('session')"
         )
         check("新建会话并进入对话（URL 带 session）", bool(session_id), str(session_id))
-        check("无目标时显示「设定目标」入口", page.get_by_role("button", name="设定目标").is_visible())
+        check(
+            "无目标时显示「设定目标」入口", page.get_by_role("button", name="设定目标").is_visible()
+        )
         shot("01-chat-empty-goal.png")
 
         # 2) 打开目标编辑器 → 校验错误不发请求
@@ -117,12 +119,18 @@ def main() -> int:
 
         detail = api_json(f"/sessions/{session_id}")
         goal = detail.get("goal") or {}
-        check("后端已落盘目标（id/objective/created_by=user）", goal.get("id") == "g1" and goal.get("objective") == OBJ and goal.get("created_by") == "user")
+        check(
+            "后端已落盘目标（id/objective/created_by=user）",
+            goal.get("id") == "g1"
+            and goal.get("objective") == OBJ
+            and goal.get("created_by") == "user",
+        )
         acceptance = goal.get("acceptance") or {}
         check(
             "后端已落盘权威验收条件（file_exists/out-alignment.txt，来源 user:api）",
             acceptance.get("source") == "user:api"
-            and acceptance.get("conditions") == [{"kind": "file_exists", "path": "out-alignment.txt", "value": None}],
+            and acceptance.get("conditions")
+            == [{"kind": "file_exists", "path": "out-alignment.txt", "value": None}],
             json.dumps(acceptance, ensure_ascii=False),
         )
         bar_text = page.locator(".goal").inner_text()
@@ -133,7 +141,10 @@ def main() -> int:
         # 4) 展开目标详情：验收条件 / 核验结论 / 创建者
         page.get_by_role("button", name="展开目标详情").click()
         full = page.locator(".goal__full").inner_text()
-        check("展开后可见权威验收条件与核验结论", "权威验收条件" in full and "out-alignment.txt" in full and "核验结论" in full)
+        check(
+            "展开后可见权威验收条件与核验结论",
+            "权威验收条件" in full and "out-alignment.txt" in full and "核验结论" in full,
+        )
         check("展开后可见创建者 用户", "创建者 用户" in full)
         shot("04-chat-goal-expanded.png")
 
@@ -170,9 +181,14 @@ def main() -> int:
         dialog.wait_for(state="visible")
         dialog.get_by_label("目标内容").fill("   ")
         dialog.get_by_role("button", name="保存修改").click()
-        check("修订空目标被前端拦住", "目标内容不能为空" in dialog.get_by_role("alert").inner_text())
+        check(
+            "修订空目标被前端拦住", "目标内容不能为空" in dialog.get_by_role("alert").inner_text()
+        )
         dialog.get_by_role("button", name="取消").click()
-        check("取消后未改动后端目标", (api_json(f"/sessions/{session_id}").get("goal") or {}).get("revision") == 2)
+        check(
+            "取消后未改动后端目标",
+            (api_json(f"/sessions/{session_id}").get("goal") or {}).get("revision") == 2,
+        )
 
         # 7) 真实发送斜杠命令 `/help`：走 /stream → agent/notice（不调用模型）
         composer = page.get_by_label("输入消息")
@@ -193,7 +209,10 @@ def main() -> int:
         items = panel.locator(".noticecenter__item")
         check("通知中心记录到通知（命令来源）", items.count() >= 1, f"count={items.count()}")
         if items.count() >= 1:
-            check("通知条目带来源标签", "命令" in items.first.inner_text() or "通知" in items.first.inner_text())
+            check(
+                "通知条目带来源标签",
+                "命令" in items.first.inner_text() or "通知" in items.first.inner_text(),
+            )
         shot("06-notice-center.png")
         page.keyboard.press("Escape")
 
@@ -211,7 +230,11 @@ def main() -> int:
         guard = page.get_by_label("上下文预算保护")
         guard.wait_for(state="visible", timeout=10000)
         guard_text = guard.inner_text()
-        check("设置页展示 token_guard 未启用与原因", "未启用" in guard_text and "context window unknown" in guard_text, guard_text.replace("\n", " ")[:120])
+        check(
+            "设置页展示 token_guard 未启用与原因",
+            "未启用" in guard_text and "context window unknown" in guard_text,
+            guard_text.replace("\n", " ")[:120],
+        )
         page.locator('input[placeholder="例如 128000"]').fill("128000")
         shot("08-settings-token-guard-before.png")
         page.get_by_role("button", name="保存", exact=True).click()
@@ -220,7 +243,11 @@ def main() -> int:
             timeout=15000,
         )
         guard_text = guard.inner_text()
-        check("保存后 token_guard 已启用且窗口=128000", "已启用" in guard_text and "窗口：128000" in guard_text, guard_text.replace("\n", " ")[:140])
+        check(
+            "保存后 token_guard 已启用且窗口=128000",
+            "已启用" in guard_text and "窗口：128000" in guard_text,
+            guard_text.replace("\n", " ")[:140],
+        )
         server_settings = api_json("/settings")
         tg = server_settings.get("token_guard") or {}
         check(
@@ -229,7 +256,10 @@ def main() -> int:
             json.dumps(tg, ensure_ascii=False),
         )
         detail = api_json(f"/sessions/{session_id}")
-        check("模型/预算切换后目标仍连续（仍为 revision 2）", (detail.get("goal") or {}).get("revision") == 2)
+        check(
+            "模型/预算切换后目标仍连续（仍为 revision 2）",
+            (detail.get("goal") or {}).get("revision") == 2,
+        )
         shot("09-settings-token-guard-after.png")
 
         # 10b) 高级 › 技能清单：真实读取 /skills 与 /skills/errors
@@ -256,8 +286,15 @@ def main() -> int:
         runtime = inspector.locator(".runtime")
         runtime.wait_for(state="visible")
         runtime_text = runtime.inner_text()
-        check("运行信息展示上下文预算（已启用/窗口）", "上下文预算" in runtime_text and "128000" in runtime_text, runtime_text.replace("\n", " ")[:160])
-        check("运行信息包含缓存写 / 重试等指标", "缓存写" in runtime_text and "模型重试" in runtime_text)
+        check(
+            "运行信息展示上下文预算（已启用/窗口）",
+            "上下文预算" in runtime_text and "128000" in runtime_text,
+            runtime_text.replace("\n", " ")[:160],
+        )
+        check(
+            "运行信息包含缓存写 / 重试等指标",
+            "缓存写" in runtime_text and "模型重试" in runtime_text,
+        )
         shot("10-inspector-runtime.png")
 
         # 12) 任务中心：目标与验收条件来自后端投影
@@ -273,8 +310,16 @@ def main() -> int:
         detail_pane = page.locator(".taskdetail")
         detail_pane.wait_for(state="visible")
         detail_text = detail_pane.inner_text()
-        check("任务详情展示权威验收条件", "权威验收条件" in detail_text and "file_exists" in detail_text and "file_contains" in detail_text)
-        check("任务详情区分核验结论（尚无核验结论）", "核验结论" in detail_text and "尚无核验结论" in detail_text)
+        check(
+            "任务详情展示权威验收条件",
+            "权威验收条件" in detail_text
+            and "file_exists" in detail_text
+            and "file_contains" in detail_text,
+        )
+        check(
+            "任务详情区分核验结论（尚无核验结论）",
+            "核验结论" in detail_text and "尚无核验结论" in detail_text,
+        )
         shot("11-task-center.png")
         page.get_by_role("button", name="打开会话").click()
         page.wait_for_selector(".goal", timeout=10000)
@@ -284,10 +329,15 @@ def main() -> int:
         theme_btn = page.locator(".topbar__theme")
         check("主题切换按钮仍可用", theme_btn.is_visible())
         theme_btn.click()
-        check("点击后 data-theme 切换", page.evaluate("() => document.documentElement.dataset.theme") in ("light", "dark"))
+        check(
+            "点击后 data-theme 切换",
+            page.evaluate("() => document.documentElement.dataset.theme") in ("light", "dark"),
+        )
         theme_btn.click()
 
-        check("全程无 console/page 错误", len(console_errors) == 0, " | ".join(console_errors)[:200])
+        check(
+            "全程无 console/page 错误", len(console_errors) == 0, " | ".join(console_errors)[:200]
+        )
         context.close()
         browser.close()
 
@@ -298,7 +348,9 @@ def main() -> int:
         "console_errors": console_errors,
         "ok": all(item["ok"] for item in checks),
     }
-    (OUT / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (OUT / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     failed = [item["name"] for item in checks if not item["ok"]]
     print(f"\n{len(checks) - len(failed)}/{len(checks)} checks passed")
     if failed:

@@ -57,7 +57,7 @@ def make_handler(state: ProxyState):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, format: str, *args) -> None:  # noqa: A002
+        def log_message(self, format: str, *args) -> None:
             return
 
         def _forward(self) -> None:
@@ -76,7 +76,7 @@ def make_handler(state: ProxyState):
                         stream = bool(payload.get("stream"))
                         tools = len(payload.get("tools") or [])
                         messages = len(payload.get("messages") or [])
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
             rel = self.path[len("/v1") :] if self.path.startswith("/v1") else self.path
@@ -100,7 +100,9 @@ def make_handler(state: ProxyState):
                 "messages": messages,
             }
             try:
-                with state.client.stream(self.command, url, content=body, headers=headers) as response:
+                with state.client.stream(
+                    self.command, url, content=body, headers=headers
+                ) as response:
                     entry["upstream_status"] = response.status_code
                     self.send_response(response.status_code)
                     for key, value in response.headers.items():
@@ -124,10 +126,10 @@ def make_handler(state: ProxyState):
                         try:
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             pass
                     entry["bytes"] = total
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 entry["error"] = f"{type(exc).__name__}: {exc}"
                 try:
                     payload = json.dumps({"error": {"message": entry["error"]}}).encode("utf-8")
@@ -136,7 +138,7 @@ def make_handler(state: ProxyState):
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             entry["duration_ms"] = int((time.monotonic() - started) * 1000)
             state.record(entry)
