@@ -197,7 +197,7 @@ async def test_scheduler_task_trigger_creates_one_unified_task(tmp_path: Path) -
                 first_fire_at=first,
                 interval_seconds=600.0,
             ),
-            payload={"objective": "定时执行统一任务"},
+            payload={"unified_task": True, "objective": "定时执行统一任务"},
         )
         if isinstance(rt.clock, FrozenClock):
             rt.clock.advance(60)

@@ -334,50 +334,55 @@ class Runtime:
                     TriggerStatus.FAILED,
                 )
 
-            async def _consume_task_trigger(trigger: TriggerRecord) -> Any:
-                if previous_task_consumer is not None:
+            # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
+            # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
+            if previous_task_consumer is not None:
+
+                async def _consume_task_trigger(trigger: TriggerRecord) -> Any:
                     outcome = await previous_task_consumer(trigger)
                     if _blocks(outcome):
                         return outcome
-                self.unified_tasks.ensure_triggered(
-                    _trigger_task_id("sch", trigger),
-                    TaskSource.SCHEDULE,
-                    trigger.dedupe_key,
-                    name=str(trigger.subject or trigger.schedule_id or trigger.id),
-                    objective=str(trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"),
-                    authorization_ref=trigger.payload.get("authorization_ref"),
-                    actor=TaskActor.SYSTEM,
-                )
-                return TriggerStatus.PROCESSED
+                    if trigger.payload.get("unified_task"):
+                        self.unified_tasks.ensure_triggered(
+                            _trigger_task_id("sch", trigger),
+                            TaskSource.SCHEDULE,
+                            trigger.dedupe_key,
+                            name=str(trigger.subject or trigger.schedule_id or trigger.id),
+                            objective=str(
+                                trigger.payload.get("objective")
+                                or f"执行调度触发 {trigger.id}"
+                            ),
+                            authorization_ref=trigger.payload.get("authorization_ref"),
+                            actor=TaskActor.SYSTEM,
+                        )
+                    return outcome
 
-            def _accepts_event(trigger: TriggerRecord) -> bool:
-                if previous_event_consumer is None:
-                    # 没有既有事件消费者时，统一任务只认领显式带标记的触发。
-                    return bool(trigger.payload.get("unified_task"))
-                return True if previous_accepts is None else previous_accepts(trigger)
+                scheduler.register_consumer(ScheduleKind.TASK, _consume_task_trigger)
 
-            async def _consume_event_trigger(trigger: TriggerRecord) -> Any:
-                claimed = previous_accepts(trigger) if previous_accepts is not None else True
-                outcome: Any = None
-                if previous_event_consumer is not None and claimed:
+            if previous_event_consumer is not None:
+
+                async def _consume_event_trigger(trigger: TriggerRecord) -> Any:
                     outcome = await previous_event_consumer(trigger)
                     if _blocks(outcome):
                         return outcome
-                if not trigger.payload.get("unified_task"):
-                    return outcome if claimed else TriggerStatus.PROCESSED
-                self.unified_tasks.ensure_triggered(
-                    _trigger_task_id("evt", trigger),
-                    TaskSource.SCHEDULE,
-                    f"event:{trigger.dedupe_key}",
-                    name=str(trigger.subject or trigger.event_type or trigger.id),
-                    objective=str(trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"),
-                    authorization_ref=trigger.payload.get("authorization_ref"),
-                    actor=TaskActor.SYSTEM,
-                )
-                return TriggerStatus.PROCESSED
+                    if trigger.payload.get("unified_task"):
+                        self.unified_tasks.ensure_triggered(
+                            _trigger_task_id("evt", trigger),
+                            TaskSource.SCHEDULE,
+                            f"event:{trigger.dedupe_key}",
+                            name=str(trigger.subject or trigger.event_type or trigger.id),
+                            objective=str(
+                                trigger.payload.get("objective")
+                                or f"执行事件触发 {trigger.id}"
+                            ),
+                            authorization_ref=trigger.payload.get("authorization_ref"),
+                            actor=TaskActor.SYSTEM,
+                        )
+                    return outcome
 
-            scheduler.register_consumer(ScheduleKind.TASK, _consume_task_trigger)
-            scheduler.register_event_consumer(_consume_event_trigger, accepts=_accepts_event)
+                scheduler.register_event_consumer(
+                    _consume_event_trigger, accepts=previous_accepts
+                )
         # 外部事件触发服务（TASK-04）：权威状态在 data_dir/events/，触发记录复用
         # TASK-03 的 SchedulerStore；启停同样由统一生命周期管理。
         self.events = events
