@@ -92,6 +92,10 @@ from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
+from universal_agent.platform.bootstrap.notification_wiring import (
+    emit_security_notice,
+    emit_task_notice,
+)
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundBody,
@@ -102,6 +106,7 @@ from universal_agent.platform.configuration.config import (
     update_env_file,
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
+from universal_agent.platform.infrastructure.notifications.contracts import NoticeAction
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.security.authorization.contracts import (
     ApprovalDecisionScope,
@@ -316,6 +321,28 @@ class ApprovalDecision(BaseModel):
     note: str | None = None
     scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
     version: int | None = None
+
+
+class NoticeFeedbackRequest(BaseModel):
+    action: str = Field(min_length=1, max_length=64)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class NoticePreferencesRequest(BaseModel):
+    master_enabled: bool | None = None
+    channels_enabled: dict[str, bool] | None = None
+    types_enabled: dict[str, bool] | None = None
+    dnd_start: str | None = None
+    dnd_end: str | None = None
+    timezone: str | None = None
+    similar_cooldown_s: float | None = None
+    proactive_daily_limit: int | None = None
+    tasks_enabled: dict[str, bool] | None = None
+    dnd_bypass_types: list[str] | None = None
+    digest_enabled: bool | None = None
+    digest_time: str | None = None
+    digest_period_days: int | None = None
+    digest_scope: list[str] | None = None
 
 
 class GrantCreate(BaseModel):
@@ -674,6 +701,19 @@ def create_app(
                 await rt.authorization.mark_resume(
                     intent.id, ResumeStatus.EXECUTED, reason="auto-resume turn completed"
                 )
+        # TASK-09：恢复执行完成也生成统一任务完成通知（去重键按任务+会话稳定）。
+        notifier = getattr(rt, "notifications", None)
+        if notifier is not None:
+            from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+
+            await emit_task_notice(
+                notifier,
+                task_id=task_id or record.id,
+                session_id=session_id,
+                type_=NoticeType.TASK_COMPLETED,
+                title="恢复任务已完成",
+                body=f"审批后自动续跑的操作 {record.tool} 已完成",
+            )
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -1740,15 +1780,111 @@ def create_app(
         state.broker.service.register_plugin_claim(payload.plugin_id, payload.claims, actor="user")
         return {"recorded": True}
 
+    async def _emit_security(title: str, body: str) -> None:
+        """安全事件通知是旁路；失败不得回滚管理操作。"""
+        notifier = getattr(get_runtime(), "notifications", None)
+        if notifier is None:
+            return
+        try:
+            await emit_security_notice(notifier, title=title, body=body)
+        except Exception:
+            _LOGGER.exception("security notification failed")
+
     @api.post("/authz/emergency-stop", dependencies=_ADMIN)
     async def emergency_stop() -> dict[str, bool]:
         await state.broker.service.emergency_stop(actor="user")
+        await _emit_security("紧急停止已启用", "所有自主执行已被管理员停止")
         return {"emergency": True}
 
     @api.post("/authz/emergency-resume", dependencies=_ADMIN)
     async def emergency_resume() -> dict[str, bool]:
         await state.broker.service.emergency_resume(actor="user")
+        await _emit_security("紧急停止已解除", "管理员已恢复自主执行")
         return {"emergency": False}
+
+    # —— TASK-09 统一通知中心（用户侧查询/反馈；管理配置走 _ADMIN）——
+
+    def _notifier() -> Any:
+        notifier = getattr(get_runtime(), "notifications", None)
+        if notifier is None:
+            raise HTTPException(status_code=503, detail="notification service unavailable")
+        return notifier
+
+    @api.get("/notifications")
+    async def list_notifications(
+        source: str | None = None,
+        type: str | None = None,
+        priority_min: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """查询通知历史（多端可同步查询同一份持久化状态）。"""
+        from universal_agent.platform.infrastructure.notifications.contracts import NoticePriority
+
+        pmin = NoticePriority(priority_min) if priority_min is not None else None
+        notes = _notifier().list_notifications(source=source, type_=type, priority_min=pmin)
+        return [n.model_dump(mode="json") for n in notes]
+
+    @api.get("/notifications/{note_id}")
+    async def get_notification(note_id: str) -> dict[str, Any]:
+        note = _notifier().get_notification(note_id)
+        if note is None:
+            raise HTTPException(status_code=404, detail="notification not found")
+        return cast(dict[str, Any], note.model_dump(mode="json"))
+
+    @api.post("/notifications/{note_id}/feedback")
+    async def notification_feedback(
+        note_id: str, payload: NoticeFeedbackRequest
+    ) -> dict[str, bool]:
+        """用户反馈/交互动作：只记录意图，业务变更回原系统执行，不绕过权限。"""
+        try:
+            action = NoticeAction(payload.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid notice action") from exc
+        ok = _notifier().feedback(note_id, action, payload.payload)
+        if not ok:
+            raise HTTPException(status_code=404, detail="notification not found or no-op")
+        return {"ok": True}
+
+    @api.post("/notifications/{note_id}/resend", dependencies=_ADMIN)
+    async def notification_resend(note_id: str) -> dict[str, bool]:
+        """手动重发失败通知（管理操作）。"""
+        ok = await _notifier().retry_failed(note_id)
+        if not ok:
+            raise HTTPException(status_code=409, detail="notification not resendable")
+        return {"ok": True}
+
+    @api.post("/notifications/tick", dependencies=_ADMIN)
+    async def notification_tick() -> dict[str, int]:
+        """手动触发一次通知维护（正常由既有 UnifiedScheduler 周期调用）。"""
+        return cast(dict[str, int], await _notifier().tick())
+
+    @api.get("/notifications/config", dependencies=_ADMIN)
+    async def notification_config() -> dict[str, Any]:
+        notifier = _notifier()
+        return {
+            "preferences": notifier.preferences().model_dump(mode="json"),
+            "channels": [c.model_dump(mode="json") for c in notifier.list_channels()],
+        }
+
+    @api.patch("/notifications/config", dependencies=_ADMIN)
+    async def update_notification_config(payload: NoticePreferencesRequest) -> dict[str, Any]:
+        from universal_agent.platform.infrastructure.notifications.store import (
+            NotificationPreferences,
+        )
+
+        notifier = _notifier()
+        current = notifier.preferences().model_dump()
+        updates = payload.model_dump(exclude_none=True)
+        merged = {**current, **updates}
+        prefs = NotificationPreferences.model_validate(merged)
+        notifier.set_preferences(prefs)
+        return {"ok": True, "preferences": prefs.model_dump(mode="json")}
+
+    @api.post("/notifications/channels/{name}/toggle", dependencies=_ADMIN)
+    async def toggle_notification_channel(name: str, enabled: bool = True) -> dict[str, bool]:
+        ok = _notifier().enable_channel(name, enabled)
+        if not ok:
+            raise HTTPException(status_code=404, detail="channel not registered")
+        return {"ok": True}
 
     @api.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, payload: RenameSession) -> dict[str, Any]:

@@ -319,6 +319,37 @@ async def _apply_followup(
         bus = runtime.notice_bus
         if bus is not None:
             await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
+    # TASK-09：任务完成/失败/阻塞显式产出统一通知（先持久化）。
+    # 已有 followup.notice 经 notice_bus 桥接也会生成通知；这里按状态类型补充精确分类，
+    # 去重键按 (task, type, session) 稳定，重复事件不会重复创建。
+    notifications = getattr(runtime, "notifications", None)
+    if notifications is not None:
+        from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
+        from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+
+        task_notice_type: NoticeType | None = None
+        if (
+            followup.disposition is RoundDisposition.BLOCK
+            or followup.disposition is RoundDisposition.WAIT_BLOCKED
+        ):
+            task_notice_type = NoticeType.TASK_BLOCKED
+        elif followup.disposition is RoundDisposition.COMPLETE_UNVERIFIED:
+            task_notice_type = NoticeType.TASK_FAILED
+        elif followup.disposition is RoundDisposition.COMPLETE:
+            task_notice_type = NoticeType.TASK_COMPLETED
+        if task_notice_type is not None:
+            task_id = getattr(runtime.unified_tasks, "current_for_session", lambda _s: None)(
+                session_id
+            )
+            task_ref = getattr(task_id, "task_id", None) if task_id is not None else None
+            await emit_task_notice(
+                notifications,
+                task_id=task_ref or goal_id,
+                session_id=session_id,
+                type_=task_notice_type,
+                title=f"任务{task_notice_type.value}",
+                body=followup.notice or followup.reason or "任务状态更新",
+            )
 
 
 async def _record_verification(

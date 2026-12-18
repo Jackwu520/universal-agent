@@ -26,7 +26,7 @@ import copy
 import hashlib
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -139,6 +139,7 @@ class ProactiveEngine:
         workspace: str = "",
         device_id: str = "local",
         fault_hook: Callable[[DecisionRecord], None] | None = None,
+        on_decision: Callable[[DecisionRecord], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._clock = clock
@@ -153,6 +154,8 @@ class ProactiveEngine:
         self._workspace = workspace
         self._device_id = device_id
         self._fault_hook = fault_hook
+        # TASK-09：产出侧决策落盘后的通知回调。引擎只做决策，通知失败不影响决策。
+        self._on_decision = on_decision
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------ 只读属性
@@ -936,6 +939,12 @@ class ProactiveEngine:
             stored, _ = self._store.commit_decision(record, attention=attention_update)
         if self._fault_hook is not None:
             self._fault_hook(stored)
+        if self._on_decision is not None:
+            try:
+                await self._on_decision(stored)
+            except Exception:
+                # 通知是旁路；决策已权威落盘，通知失败不能回滚决策或影响触发消费。
+                _LOGGER.exception("proactive decision notification hook failed")
         return self._outcome_for(stored)
 
     # ------------------------------------------------------------ 旧决策失效校验与反馈

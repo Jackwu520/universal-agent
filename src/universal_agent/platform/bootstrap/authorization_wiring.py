@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 from typing import Any
 
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
@@ -22,6 +24,8 @@ from universal_agent.security.policy.permission import (
     ApprovalRequest,
 )
 
+_LOGGER = logging.getLogger(__name__)
+
 
 class UnifiedApprovalBroker:
     """进程内等待 + 持久化事实源；重启后新 turn 会重新挂上等待。"""
@@ -32,6 +36,7 @@ class UnifiedApprovalBroker:
         *,
         tasks: UnifiedTaskService | None = None,
         on_resume_needed: Any = None,
+        on_approval_event: Any = None,
     ) -> None:
         self._service = service
         self._tasks = tasks
@@ -40,6 +45,20 @@ class UnifiedApprovalBroker:
         # FIX-03：重启后批准原审批时没有 in-process future 可唤醒，由这个回调
         # 触发自动续跑（复用统一任务/PersistentTaskDriver）。
         self._on_resume_needed = on_resume_needed
+        # TASK-09：审批请求/状态变化 → 统一通知的回调（由 bootstrap 注入）。
+        # 签名 (record, event_kind) -> None（可 await）；通知失败不影响审批主流程。
+        self._on_approval_event = on_approval_event
+
+    async def _notify(self, record: Any, kind: str) -> None:
+        if self._on_approval_event is None:
+            return
+        try:
+            result = self._on_approval_event(record, kind)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            # 通知是旁路，失败不能影响审批/执行主流程。
+            _LOGGER.exception("approval notification hook failed")
 
     @property
     def service(self) -> AuthorizationService:
@@ -65,6 +84,8 @@ class UnifiedApprovalBroker:
         record = await self._service.request_approval(
             request, task_id=task_id, risk=risk, version=version
         )
+        # TASK-09：审批请求 → 持久化通知（P1，待审批走可信入口）。
+        await self._notify(record, "requested")
         if task_id is not None and self._tasks is not None:
             resource = next(
                 (
@@ -113,6 +134,8 @@ class UnifiedApprovalBroker:
             ApprovalStatus.REJECTED,
         ):
             return False
+        # TASK-09：审批状态变化 → 持久化通知。
+        await self._notify(record, "approved" if approved else "rejected")
         if self._tasks is not None and record.task_id is not None:
             self._tasks.release_step_approval(
                 approval_id, approved=approved, reason=note or "approval rejected"

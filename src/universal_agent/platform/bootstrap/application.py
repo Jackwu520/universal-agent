@@ -22,7 +22,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -150,6 +150,10 @@ from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
 from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
+from universal_agent.platform.bootstrap.notification_wiring import (
+    build_notification_service,
+    emit_proactive_notice,
+)
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.platform.configuration.config import (
     Settings,
@@ -162,6 +166,8 @@ from universal_agent.platform.infrastructure.execution.local import LocalExecuti
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleKind,
+    ScheduleTiming,
+    ScheduleType,
     TriggerRecord,
     TriggerStatus,
 )
@@ -407,6 +413,9 @@ class Runtime:
         self.reset_lifecycle()
         # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
         self.notice_bus = notice_bus or TypedEventBus()
+        # TASK-09 统一通知服务：由 create() 装配并注入（桥接既有 notice_bus 产出点）。
+        # 直接构造 Runtime（单元测试）时不装配，调用方需判空。
+        self.notifications: Any = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -898,6 +907,96 @@ class Runtime:
         if runtime.heartbeat is not None:
             runtime.tools.extend(build_heartbeat_tools())
             await runtime.heartbeat.recover()
+        # TASK-09 统一通知：桥接既有 notice_bus 产出点（提醒/心跳/任务/命令），
+        # 先持久化再投递；重启后恢复未完成的投递。桌面/第三方渠道由调用方注入。
+        runtime.notifications = build_notification_service(
+            settings.data_dir, notice_bus, clock=clock
+        )
+        await runtime.notifications.recover()
+        # 审批请求/状态变化 → 统一通知（旁路，不影响审批主流程）。
+        from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
+        from universal_agent.platform.infrastructure.notifications.contracts import (
+            NoticePriority,
+            NoticeType,
+        )
+
+        notifier = runtime.notifications
+
+        async def _approval_event(record: Any, kind: str) -> None:
+            if notifier is None:
+                return
+            type_map = {
+                "requested": NoticeType.APPROVAL_REQUESTED,
+                "approved": NoticeType.APPROVAL_APPROVED,
+                "rejected": NoticeType.APPROVAL_REJECTED,
+            }
+            await emit_approval_notice(
+                notifier,
+                approval_id=record.id,
+                session_id=record.session_id,
+                task_id=record.task_id,
+                title=f"审批{kind}",
+                body=f"工具 {record.tool} 的审批{('请求' if kind == 'requested' else '已' + ('批准' if kind == 'approved' else '拒绝'))}",
+                type_=type_map.get(kind, NoticeType.APPROVAL_REQUESTED),
+            )
+
+        runtime.approvals._on_approval_event = _approval_event
+
+        # TASK-09：主动认知决策 → 统一通知。产出侧已完成 DND/冷却/每日上限并计数，
+        # 这里只消费判定结果，不重复建调度器、不重复限流。
+        async def _proactive_decision(record: Any) -> None:
+            if notifier is None or getattr(record.decision, "value", "") == "IGNORE":
+                return
+            decision_value = getattr(record.decision, "value", "")
+            if decision_value == "ASK":
+                notice_type = NoticeType.PROACTIVE_QUESTION
+                priority = NoticePriority.P1
+            else:
+                notice_type = NoticeType.PROACTIVE_SUGGESTION
+                priority_name = getattr(record.priority, "name", "P3")
+                priority = NoticePriority[
+                    priority_name if priority_name in NoticePriority.__members__ else "P3"
+                ]
+            body = (record.suggestion or record.reason or "主动认知有一条新结果")[:2_000]
+            await emit_proactive_notice(
+                notifier,
+                decision_id=record.decision_id,
+                decision=decision_value,
+                priority=priority,
+                type_=notice_type,
+                title=f"主动认知：{decision_value}",
+                body=body,
+                cooldown_key=getattr(record, "cooldown_key", None),
+            )
+
+        if runtime.proactive is not None:
+            runtime.proactive._on_decision = _proactive_decision
+
+        # TASK-09：通知维护复用既有 UnifiedScheduler；不新建后台循环/调度器。
+        scheduler = runtime.scheduler
+        if scheduler is not None:
+
+            async def _notification_tick(trigger: TriggerRecord) -> tuple[TriggerStatus, str]:
+                if notifier is None:
+                    return TriggerStatus.SKIPPED, "notification_unavailable"
+                await notifier.tick()
+                return TriggerStatus.PROCESSED, "notification_tick"
+
+            scheduler.register_consumer(ScheduleKind.NOTIFICATION, _notification_tick)
+            schedule_id = "notify-maintenance"
+            if scheduler.get_schedule(schedule_id) is None:
+                first_fire = runtime.clock.now() + timedelta(seconds=30)
+                scheduler.create_schedule(
+                    kind=ScheduleKind.NOTIFICATION,
+                    timing=ScheduleTiming(
+                        type=ScheduleType.FIXED_INTERVAL,
+                        first_fire_at=first_fire,
+                        interval_seconds=30.0,
+                    ),
+                    schedule_id=schedule_id,
+                    scope="local",
+                    payload={"purpose": "notification_retry_snooze_digest_prune"},
+                )
         return runtime
 
     # ——— 运行时能力开关 ———

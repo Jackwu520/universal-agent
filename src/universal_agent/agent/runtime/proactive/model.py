@@ -269,7 +269,9 @@ def parse_model_output(text: str) -> tuple[ModelDecisionDraft | None, str | None
     try:
         draft = ModelDecisionDraft.model_validate(decoded)
     except ValidationError as exc:
-        first = exc.errors()[0] if exc.errors() else {"loc": (), "msg": "validation error"}
+        first: dict[str, Any] = (
+            dict(exc.errors()[0]) if exc.errors() else {"loc": (), "msg": "validation error"}
+        )
         loc = ".".join(str(part) for part in first.get("loc", ()))
         return None, f"invalid_output: {loc}: {first.get('msg', 'invalid')}"
     return draft, None

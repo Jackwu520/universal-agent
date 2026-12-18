@@ -45,6 +45,8 @@ class ScheduleKind(StrEnum):
     REMINDER = "reminder"
     TASK = "task"
     HEARTBEAT = "heartbeat"
+    # TASK-09：通知中心维护（重试/稍后提醒/汇总），复用同一调度器，不新建后台循环。
+    NOTIFICATION = "notification"
 
 
 class ScheduleType(StrEnum):
