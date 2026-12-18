@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from datetime import timedelta
 from typing import Any
 
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
@@ -150,6 +151,66 @@ class UnifiedApprovalBroker:
             # 由回调驱动自动续跑原任务，无需用户重新发送消息。
             self._on_resume_needed(record)
         return True
+
+    def pending_payloads(self, session_id: str) -> list[dict[str, Any]]:
+        """FE 产品接口层兼容：审批条目的完整产品元信息（参数脱敏）。
+
+        事实源仍是统一审批服务；不引入第二套审批存储，也不反向依赖 interfaces 层。
+        """
+        redact_arguments = self._service.redact_arguments
+        result: list[dict[str, Any]] = []
+        for item in self.pending(session_id):
+            must_confirm = bool(getattr(item, "must_confirm", False))
+            result.append(
+                {
+                    "approval_id": item.tool_call_id,
+                    "session_id": item.session_id,
+                    "tool_call_id": item.tool_call_id,
+                    "tool": item.tool,
+                    "arguments": redact_arguments(item.arguments or {}),
+                    "danger": str(item.danger),
+                    "reason": item.reason,
+                    "must_confirm": must_confirm,
+                    "rememberable": not must_confirm,
+                    "rememberable_known": True,
+                    "requested_at": item.created_at.isoformat() if item.created_at else None,
+                    "timeout_at": (
+                        item.expires_at.isoformat()
+                        if item.expires_at
+                        else (
+                            (item.created_at + timedelta(seconds=3600)).isoformat()
+                            if item.created_at
+                            else None
+                        )
+                    ),
+                }
+            )
+        return result
+
+    def all_pending_payloads(self) -> list[dict[str, Any]]:
+        sessions = {record.session_id for record in self.pending()}
+        result: list[dict[str, Any]] = []
+        for session_id in sorted(sessions):
+            result.extend(self.pending_payloads(session_id))
+        return result
+
+    async def reject_for_session(
+        self, session_id: str, call_id: str | None, *, note: str = ""
+    ) -> bool:
+        """FE 产品接口层兼容：取消会话时在途审批按"拒绝"处理。
+
+        委托统一 resolve(approved=False)，保留 TASK-08 的审计、撤权、步骤释放与
+        TASK-09 审批通知语义；不回退到旧 ApprovalBroker 的进程内 future 逻辑。
+        """
+        for record in self.pending(session_id):
+            if call_id is None or record.tool_call_id == call_id or record.id == call_id:
+                return await self.resolve(
+                    record.id,
+                    approved=False,
+                    actor="user",
+                    note=note or "rejected",
+                )
+        return False
 
     async def wait_for_pending(self, *, wait_s: float = 2.0) -> list[ApprovalRecord]:
         await asyncio.wait_for(self._pending_event.wait(), wait_s)

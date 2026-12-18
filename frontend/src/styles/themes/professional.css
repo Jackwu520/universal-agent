@@ -1,0 +1,356 @@
+/* ============================================================================
+   Professional 主题皮肤（FE-01 §3.1）
+   ----------------------------------------------------------------------------
+   只覆盖语义令牌与鲸鱼娘专属装饰，不复制任何业务组件样式：
+     · 中性灰阶 + 单一克制的蓝色主色，低饱和、高对比，适合长时间读代码/文档；
+     · 标题不再用宋体（--serif 指向无衬线），等宽仍留给代码与数据；
+     · 去掉顶栏蕾丝/金线、侧栏海军蓝渐变与气泡点阵，改为平直分栏；
+     · 圆角更小、阴影更轻，层级靠边框与留白表达。
+   与 Whale Atelier 共存：<html data-skin="whale|professional" data-theme="light|dark">。
+   本文件必须在 base.css 之后加载（见 styles/index.css）。
+   ========================================================================== */
+
+:root[data-skin='professional'] {
+  --pro-radius: 8px;
+  --pro-radius-sm: 6px;
+  --pro-space-1: 4px;
+  --pro-space-2: 8px;
+  --pro-space-3: 12px;
+  --pro-space-4: 16px;
+  --serif: "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+    system-ui, sans-serif;
+  --sans: "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
+    system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
+}
+
+:root[data-skin='professional'][data-theme='light'] {
+  color-scheme: light;
+  --paper: #f6f7f9;
+  --surface: #ffffff;
+  --sunken: #eef0f3;
+  --code-bg: #f3f5f8;
+  --ink: #161a20;
+  --ink-2: #414955;
+  --ink-3: #69727f;
+  --rule: #e1e5ea;
+  --rule-2: #cbd2db;
+  --moss: #1f5fd1;
+  --moss-deep: #1749a8;
+  --moss-soft: #e9f0fd;
+  --moss-ink: #1749a8;
+  --on-moss: #ffffff;
+  --seal: #9a4b2f;
+  --seal-soft: #f7ece7;
+  --amber: #946200;
+  --amber-soft: #fbf1d9;
+  --ok: #0f6b52;
+  --danger: #c02b2b;
+  --info: #1f5fd1;
+  --hover: rgba(22, 32, 48, 0.055);
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --overlay: rgba(15, 23, 35, 0.42);
+  --hl-keyword: #8b3a62;
+  --hl-string: #1f5f8b;
+  --hl-number: #8a5a12;
+  --hl-comment: #76808f;
+  --hl-func: #1f5fd1;
+  --hl-type: #5b3f96;
+  --accent: var(--moss);
+  --success: #0f6b52;
+  --danger-ink: var(--danger);
+  --whale-navy: #222a36;
+  --whale-deep: #161a20;
+  --whale-blue: #1f5fd1;
+  --whale-sky: #9db9ea;
+  --whale-cyan: #2a8e9e;
+  --whale-gold: #9a7b3c;
+  --lace: #ffffff;
+}
+
+:root[data-skin='professional'][data-theme='dark'] {
+  color-scheme: dark;
+  --paper: #0f1216;
+  --surface: #161a20;
+  --sunken: #0a0d11;
+  --code-bg: #12161c;
+  --ink: #e7eaef;
+  --ink-2: #a9b2bf;
+  --ink-3: #7b8593;
+  --rule: #252b34;
+  --rule-2: #343c48;
+  --moss: #6ea8fe;
+  --moss-deep: #93beff;
+  --moss-soft: #1a2942;
+  --moss-ink: #cfe0ff;
+  --on-moss: #0b1424;
+  --seal: #d19a7f;
+  --seal-soft: #2c211c;
+  --amber: #d7a94e;
+  --amber-soft: #30270f;
+  --ok: #4cc2a5;
+  --danger: #f07171;
+  --info: #7ab0ff;
+  --hover: rgba(255, 255, 255, 0.055);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --overlay: rgba(0, 0, 0, 0.6);
+  --hl-keyword: #e89ab4;
+  --hl-string: #94c3e8;
+  --hl-number: #e3bb76;
+  --hl-comment: #6e7887;
+  --hl-func: #8ab8f8;
+  --hl-type: #bfa8e6;
+  --accent: var(--moss);
+  --success: #4cc2a5;
+  --danger-ink: var(--danger);
+  --whale-navy: #222a36;
+  --whale-deep: #10141a;
+  --whale-blue: #6ea8fe;
+  --whale-sky: #3f5f8f;
+  --whale-cyan: #4aa8b8;
+  --whale-gold: #b7974f;
+  --lace: #e7eaef;
+}
+
+/* —— 顶栏：纯色，去掉蕾丝扇边与彩虹线、换成方角标识 —— */
+:root[data-skin='professional'] .topbar {
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+}
+
+:root[data-skin='professional'] .topbar::before,
+:root[data-skin='professional'] .topbar::after {
+  content: none;
+}
+
+:root[data-skin='professional'] .topbar__seal {
+  border-radius: 6px;
+  background: var(--moss);
+  border: 0;
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .topbar__seal::before {
+  content: "UA";
+  color: var(--on-moss);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+:root[data-skin='professional'] .topbar__destbtn.is-on,
+:root[data-skin='professional'][data-theme='dark'] .topbar__destbtn.is-on {
+  color: var(--moss);
+}
+
+:root[data-skin='professional'] .topbar__destbtn.is-on::after {
+  background: var(--moss);
+  height: 2px;
+  border-radius: 0;
+}
+
+/* —— 侧栏：与纸面同色系，靠右边框分隔 —— */
+:root[data-skin='professional'] .sidebar {
+  --paper: var(--surface);
+  --surface: var(--paper);
+  --sunken: var(--sunken);
+  --ink: #161a20;
+  --ink-2: #414955;
+  --ink-3: #69727f;
+  --rule: #e1e5ea;
+  --rule-2: #cbd2db;
+  --moss: #1f5fd1;
+  --moss-deep: #1749a8;
+  --moss-soft: #e9f0fd;
+  --moss-ink: #1749a8;
+  --on-moss: #ffffff;
+  --seal: #9a4b2f;
+  --seal-soft: #f7ece7;
+  --amber: #946200;
+  --hover: rgba(22, 32, 48, 0.055);
+  background: var(--surface);
+  border-right: 1px solid var(--rule);
+  box-shadow: none;
+  color: var(--ink);
+}
+
+:root[data-skin='professional'][data-theme='dark'] .sidebar {
+  --paper: #161a20;
+  --surface: #12161b;
+  --sunken: #0a0d11;
+  --ink: #e7eaef;
+  --ink-2: #a9b2bf;
+  --ink-3: #7b8593;
+  --rule: #252b34;
+  --rule-2: #343c48;
+  --moss: #6ea8fe;
+  --moss-deep: #93beff;
+  --moss-soft: #1a2942;
+  --moss-ink: #cfe0ff;
+  --on-moss: #0b1424;
+  --seal: #d19a7f;
+  --seal-soft: #2c211c;
+  --amber: #d7a94e;
+  --hover: rgba(255, 255, 255, 0.055);
+  background: var(--surface);
+}
+
+:root[data-skin='professional'] .sidebar::before {
+  content: none;
+}
+
+:root[data-skin='professional'] .sidebar .sidebar__eyebrow,
+:root[data-skin='professional'] .sidebar .session-group__label,
+:root[data-skin='professional'] .sidebar__footer {
+  color: var(--ink-3);
+}
+
+:root[data-skin='professional'] .sidebar .newchat {
+  height: 34px;
+  border-radius: var(--pro-radius);
+  border: 1px solid transparent;
+  background: var(--moss);
+  color: var(--on-moss);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .sidebar .newchat svg {
+  color: var(--on-moss);
+}
+
+:root[data-skin='professional'] .sidebar .newchat:hover {
+  background: var(--moss-deep);
+  border-color: transparent;
+}
+
+:root[data-skin='professional'] .sidebar .searchbox {
+  border-bottom-color: var(--rule);
+}
+
+:root[data-skin='professional'] .sidebar .searchbox__input {
+  color: var(--ink);
+}
+
+:root[data-skin='professional'] .sidebar .session-item {
+  border-radius: var(--pro-radius-sm);
+  color: var(--ink-2);
+}
+
+:root[data-skin='professional'] .sidebar .session-item:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+:root[data-skin='professional'] .sidebar .session-item.active {
+  background: var(--moss-soft);
+  color: var(--moss-ink);
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .sidebar .session-item.active::before {
+  width: 2px;
+  border-radius: 0;
+  background: var(--moss);
+}
+
+:root[data-skin='professional'] .sidebar .session-group__label::after {
+  background: var(--rule);
+}
+
+:root[data-skin='professional'] .sidebar__footer {
+  border-top-color: var(--rule);
+}
+
+:root[data-skin='professional'] .sidebar__action {
+  color: var(--ink-2);
+}
+
+:root[data-skin='professional'] .sidebar__action:hover {
+  color: var(--moss);
+}
+
+/* —— 主区域：纯纸面 —— */
+:root[data-skin='professional'] .main {
+  background: var(--paper);
+  background-image: none;
+}
+
+/* —— 空状态：不用鲸鱼娘头像，改素色标记 —— */
+:root[data-skin='professional'] .empty__mark,
+:root[data-skin='professional'][data-theme='dark'] .empty__mark {
+  border-radius: var(--pro-radius);
+  border: 1px solid var(--rule-2);
+  background: var(--moss-soft);
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .empty__prompt:hover {
+  border-color: var(--rule-2);
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-skin='professional'] .empty__prompt:hover::before {
+  color: var(--moss);
+}
+
+/* —— 消息：去掉头像图与圆润气泡，换克制边框 —— */
+:root[data-skin='professional'] .msg__avatar {
+  border-radius: 6px;
+  border: 1px solid var(--rule-2);
+  background: var(--moss-soft);
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .msg--user::before {
+  border-color: var(--rule-2);
+  background: var(--surface);
+}
+
+:root[data-skin='professional'] .bubble--user {
+  border: 1px solid var(--rule);
+  border-left: 1px solid var(--rule);
+  border-radius: var(--pro-radius);
+  background: var(--moss-soft);
+  box-shadow: none;
+}
+
+:root[data-skin='professional'] .bubble--reasoning {
+  border-left-color: var(--rule-2);
+  border-radius: var(--pro-radius-sm);
+}
+
+/* —— 输入台与弹窗：平面、细边框 —— */
+:root[data-skin='professional'] .composer__box {
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-1);
+}
+
+:root[data-skin='professional'] .composer__send {
+  background: var(--moss);
+  color: var(--on-moss);
+}
+
+:root[data-skin='professional'] .composer__send:hover {
+  background: var(--moss-deep);
+}
+
+:root[data-skin='professional'] .composer__send:disabled {
+  background: var(--rule-2);
+  color: var(--ink-3);
+}
+
+:root[data-skin='professional'] .dialog,
+:root[data-skin='professional'] .modal__box,
+:root[data-skin='professional'] .drawer {
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 18px 48px rgba(10, 16, 28, 0.28);
+}
+
+:root[data-skin='professional'] .settings2__tab.is-on {
+  color: var(--moss);
+  background: var(--moss-soft);
+}
