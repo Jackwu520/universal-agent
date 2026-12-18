@@ -30,10 +30,16 @@ import pytest
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.intelligence.contracts.types import LlmRequest, StreamChunk
+from universal_agent.agent.intelligence.contracts.types import (
+    LlmRequest,
+    StreamChunk,
+    ToolCallBlock,
+)
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.cancel import CancelToken
 from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.extensions.capabilities.contracts.types import (
@@ -41,6 +47,8 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolDefinition,
     ToolOutcome,
 )
+from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
+from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
 from universal_agent.platform.configuration.config import Settings
@@ -49,7 +57,9 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
+    DecisionKind,
     PermissionMode,
+    Policy,
 )
 
 START = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
@@ -1104,6 +1114,70 @@ def _install_probe(rt: Runtime, tmp_path: Path) -> tuple[list[str], Path]:
 
 def _probe_call(label: str = "write") -> tuple[str, str, dict[str, Any]]:
     return ("call_probe", "probe_tool", {"label": label})
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        ("cancel", "task_cancelled"),
+        ("pause", "task_paused"),
+        (
+            "revoke",
+            "heartbeat check is no longer valid (config_version_mismatch); tool execution blocked",
+        ),
+    ],
+)
+async def test_fix04_queue_window_blocks_handler(tmp_path: Path, action: str, reason: str) -> None:
+    """第二次前置校验刚通过就取消/暂停/撤权：handler 排队期间的窗口必须关闭。"""
+    loop = asyncio.get_running_loop()
+    calls: list[str] = []
+    flag = tmp_path / f"queue_window_{action}.txt"
+    state = {"changed": False, "checks": 0}
+
+    async def handler(ctx: ToolContext, args: _ProbeArgs) -> ToolOutcome:
+        calls.append(args.label)
+        flag.write_text(args.label, encoding="utf-8")
+        return ToolOutcome(content="executed")
+
+    def apply_change() -> None:
+        state["changed"] = True
+
+    def validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
+        state["checks"] += 1
+        if state["checks"] == 2:
+            # run() 第二次前置校验刚通过；call_soon 排在执行 task 首次步进之前，
+            # 精确复现"校验通过 → handler 排队 → 状态变更"的异步窗口。
+            loop.call_soon(apply_change)
+        return reason if state["changed"] else None
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolDefinition(
+            name="probe_tool",
+            description="排队窗口探针：只有真正执行才会产生副作用",
+            args_model=_ProbeArgs,
+            handler=handler,
+            danger=DangerLevel.WRITE,
+            timeout_s=5.0,
+        )
+    )
+    executor = ToolExecutor(
+        registry, Policy(mode=PermissionMode.ALLOW), validity_guard=validity_guard
+    )
+    executor.begin_turn(1)
+    run = await executor.run(
+        ToolCallBlock(id=f"queue-{action}", name="probe_tool", arguments={"label": action}),
+        ToolContext(session_id="s_queue", turn=1, step=1),
+    )
+
+    assert state["checks"] == 3, "handler 首次步进必须再做一次原子准入校验"
+    assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert run.execution is ToolExecution.NOT_EXECUTED
+    assert run.decision.kind is DecisionKind.DENY
+    assert run.decision.rule == "execution-validity-guard"
+    assert run.decision.reason == reason
+    assert calls == [], "排队期间状态变更不得让 handler 运行"
+    assert not flag.exists(), "不得产生任何文件副作用"
 
 
 async def test_fix04_tool_executes_normally_without_revocation(tmp_path: Path) -> None:

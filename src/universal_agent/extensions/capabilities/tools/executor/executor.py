@@ -104,6 +104,14 @@ class _StageFailure(Exception):
         self.execution = execution
 
 
+class _ValidityBlocked(Exception):
+    """执行协程在 handler 真正开始前发现任务已失效，拒绝本次调用。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -294,7 +302,19 @@ class ToolExecutor:
                 started,
             )
 
-        outcome, execution = await self._execute(definition, args, ctx)
+        try:
+            outcome, execution = await self._execute(definition, args, ctx)
+        except _ValidityBlocked as exc:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.reason),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=exc.reason,
+                    rule="execution-validity-guard",
+                ),
+                started,
+            )
         outcome = self._validate_output(definition, outcome)
         outcome = await self._post_execute(call, definition, ctx, outcome)
         outcome = await self._maybe_spill(outcome, definition, call, ctx)
@@ -594,9 +614,21 @@ class ToolExecutor:
         副作用范围无法确定（可能写了一半、进程起了一部分），保守记为 `PARTIAL`：
         重放守卫不会把它当作"已安全结束"的证明。
         """
+
+        async def invoke() -> ToolOutcome:
+            # 原子执行准入：本协程由 `_guard` 调度的 task 首次步进时执行。
+            # 校验与 handler 调用之间没有任何 await 点，因此关闭了"第二次前置校验
+            # 通过 → 任务首次调度"之间状态被取消/暂停/撤权的窗口。
+            blocked = self._validity_block(definition.name, ctx)
+            if blocked is not None:
+                raise _ValidityBlocked(blocked)
+            return await definition.handler(ctx, args)
+
         try:
-            outcome = await self._guard(definition.handler(ctx, args), definition, ctx.cancel)
+            outcome = await self._guard(invoke(), definition, ctx.cancel)
         except Cancelled:
+            raise
+        except _ValidityBlocked:
             raise
         except ToolError as exc:
             return _failed(exc.code, exc.message), ToolExecution.PARTIAL
