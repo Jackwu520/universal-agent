@@ -51,6 +51,15 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationState,
 )
 from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.agent.kernel.types.task import (
+    PlanMode,
+    PlanStep,
+    TaskActor,
+    TaskCategory,
+    TaskSource,
+    TaskVerification,
+    UnifiedTaskStatus,
+)
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
 from universal_agent.agent.runtime.heartbeat.contracts import (
@@ -77,6 +86,7 @@ from universal_agent.agent.runtime.state.events import (
     NoticeRaised,
 )
 from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
+from universal_agent.agent.runtime.task.service import TaskManagementError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 from universal_agent.platform.bootstrap.application import Runtime
@@ -167,6 +177,54 @@ _HIDDEN_DIRS = {
     # 运行数据（会话 / 记忆 / spill）。文件面板是给人看项目内容的，不是浏览器的 F12。
     ".ua",
 }
+
+
+class CreateUnifiedTaskRequest(BaseModel):
+    """用户/可信入口创建统一任务；权威验收条件只能从这里写入。"""
+
+    task_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=240)
+    objective: str = Field(min_length=1, max_length=2_000)
+    description: str = ""
+    category: TaskCategory = TaskCategory.IMMEDIATE
+    priority: int = Field(default=50, ge=0, le=100)
+    requirements: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    deliverables: list[str] = Field(default_factory=list)
+    conditions: list[AcceptanceCondition] = Field(default_factory=list)
+    authorization_ref: str | None = None
+    session_id: str | None = None
+
+
+class AmendUnifiedTaskRequest(BaseModel):
+    objective: str | None = Field(default=None, max_length=2_000)
+    requirements: list[str] | None = None
+    constraints: list[str] | None = None
+    deliverables: list[str] | None = None
+    conditions: list[AcceptanceCondition] | None = None
+    expected_revision: int | None = Field(default=None, ge=1)
+    reason: str = ""
+
+
+class UnifiedTaskControlRequest(BaseModel):
+    reason: str = ""
+
+
+class UnifiedTaskAutonomyRequest(BaseModel):
+    enabled: bool
+    direction: str | None = None
+    max_rounds: int | None = Field(default=None, ge=0)
+
+
+class UnifiedTaskVerifyRequest(BaseModel):
+    verified: bool
+    reason: str = ""
+    evidence: list[str] = Field(default_factory=list)
+
+
+class UnifiedTaskPlanRequest(BaseModel):
+    steps: list[PlanStep]
+    mode: PlanMode | None = None
 
 
 class NewSession(BaseModel):
@@ -1522,6 +1580,17 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail={"code": "invalid_request", "message": str(exc)}
             ) from exc
+        # 用户明确创建的长期关注任务同时登记为统一任务，后续暂停/取消/恢复共享同一控制面。
+        unified, _created = get_runtime().unified_tasks.ensure_triggered(
+            f"u-{task.task_id}",
+            TaskSource.SCHEDULE,
+            f"heartbeat:{task.task_id}",
+            name=task.title,
+            objective=task.objective,
+            authorization_ref=task.authorization_ref,
+            actor=TaskActor.SYSTEM,
+        )
+        get_runtime().unified_tasks.ensure_heartbeat_link(unified.id, task.task_id)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.get("/heartbeat/tasks/{task_id}", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1604,6 +1673,12 @@ def create_app(
             task = await hb.pause_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
+            except TaskManagementError:
+                pass
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/resume", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1616,6 +1691,12 @@ def create_app(
             task = await hb.resume_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            try:
+                get_runtime().unified_tasks.resume(unified.id, actor=TaskActor.USER)
+            except TaskManagementError:
+                pass
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/cancel", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1628,6 +1709,9 @@ def create_app(
             task = await hb.cancel_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
+        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
+        if unified is not None:
+            get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
@@ -1910,6 +1994,177 @@ def create_app(
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(generator(), media_type="text/event-stream")
+
+    # —— 统一任务管理接口 ——
+    # 用户/设备侧的可查询、可修改、可关闭入口。所有写操作都要求回环调用；
+    # 这不是身份鉴权（本部署没有登录体系），只是降低误暴露面。
+
+    def _task_error(exc: TaskManagementError) -> HTTPException:
+        conflict = {
+            "TASK_EXISTS",
+            "TASK_STALE",
+            "TASK_CONFLICT",
+            "TASK_FORBIDDEN",
+            "TASK_ARCHIVED",
+            "TASK_CANCELLED",
+        }
+        return HTTPException(
+            status_code=409 if exc.code in conflict else 400,
+            detail={"code": exc.code, "message": exc.message},
+        )
+
+    @api.get("/tasks")
+    async def list_unified_tasks(
+        request: Request,
+        status: UnifiedTaskStatus | None = None,
+        category: TaskCategory | None = None,
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        tasks = get_runtime().unified_tasks.list_tasks(status=status, category=category)
+        return {"tasks": [task.model_dump(mode="json") for task in tasks]}
+
+    @api.get("/tasks/{task_id}")
+    async def get_unified_task(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        task = get_runtime().unified_tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        return {"task": task.model_dump(mode="json")}
+
+    @api.get("/tasks/{task_id}/history")
+    async def get_unified_task_history(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            history = get_runtime().unified_tasks.history(task_id)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"history": [entry.model_dump(mode="json") for entry in history]}
+
+    @api.post("/tasks")
+    async def create_unified_task(
+        payload: CreateUnifiedTaskRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.create(
+                payload.task_id,
+                payload.name,
+                payload.objective,
+                description=payload.description,
+                category=payload.category,
+                priority=payload.priority,
+                requirements=payload.requirements,
+                constraints=payload.constraints,
+                deliverables=payload.deliverables,
+                acceptance=payload.conditions,
+                authorization_ref=payload.authorization_ref,
+                session_id=payload.session_id,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        if payload.session_id:
+            # 用户明确启动：程序完成激活与主会话绑定，模型不必再调管理接口。
+            get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
+        return {"task": task.model_dump(mode="json")}
+
+    @api.patch("/tasks/{task_id}/brief")
+    async def amend_unified_task(
+        task_id: str, payload: AmendUnifiedTaskRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.amend_brief(
+                task_id,
+                objective=payload.objective,
+                requirements=payload.requirements,
+                constraints=payload.constraints,
+                deliverables=payload.deliverables,
+                acceptance=payload.conditions,
+                expected_revision=payload.expected_revision,
+                reason=payload.reason,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/plan")
+    async def set_unified_task_plan(
+        task_id: str, payload: UnifiedTaskPlanRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.set_plan(
+                task_id, payload.steps, mode=payload.mode, actor=TaskActor.USER
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.get("/tasks/{task_id}/ready")
+    async def ready_unified_task_steps(task_id: str, request: Request) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            steps = get_runtime().unified_tasks.ready_steps(task_id)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"steps": [step.model_dump(mode="json") for step in steps]}
+
+    @api.post("/tasks/{task_id}/control/{action}")
+    async def control_unified_task(
+        task_id: str, action: str, payload: UnifiedTaskControlRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        service = get_runtime().unified_tasks
+        try:
+            if action == "pause":
+                task = service.pause(task_id, actor=TaskActor.USER, reason=payload.reason)
+            elif action == "resume":
+                task = service.resume(task_id, actor=TaskActor.USER)
+            elif action == "cancel":
+                task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
+            elif action == "archive":
+                task = service.archive(task_id, actor=TaskActor.USER)
+            else:
+                raise HTTPException(status_code=404, detail="unknown task control action")
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/autonomy")
+    async def set_unified_task_autonomy(
+        task_id: str, payload: UnifiedTaskAutonomyRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.set_autonomy(
+                task_id,
+                enabled=payload.enabled,
+                direction=payload.direction,
+                max_rounds=payload.max_rounds,
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/verify")
+    async def verify_unified_task(
+        task_id: str, payload: UnifiedTaskVerifyRequest, request: Request
+    ) -> dict[str, Any]:
+        _require_loopback_client(request)
+        verification = TaskVerification(
+            verified=payload.verified,
+            reason=payload.reason,
+            evidence=tuple(payload.evidence),
+            source=TaskActor.USER,
+        )
+        try:
+            task = get_runtime().unified_tasks.complete(task_id, verification, actor=TaskActor.USER)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
 
     _mount_ui(api, state.settings.ui_dir)
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -70,9 +71,15 @@ from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigErr
 from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
+from universal_agent.agent.kernel.types.task import TaskActor, TaskSource, TaskVerification
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
+from universal_agent.agent.runtime.task.runtime import (
+    UnifiedTaskProgressHook,
+    UnifiedTaskSource,
+)
+from universal_agent.agent.runtime.task.service import UnifiedTaskService
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -94,6 +101,9 @@ from universal_agent.extensions.capabilities.tools.definitions.task import (
 )
 from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
     build_task_memory_tools,
+)
+from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
+    build_unified_task_tools,
 )
 from universal_agent.extensions.capabilities.tools.definitions.visual import build_visual_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
@@ -149,6 +159,11 @@ from universal_agent.platform.events import EventStore, EventTriggerService
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.platform.infrastructure.scheduler.contracts import (
+    ScheduleKind,
+    TriggerRecord,
+    TriggerStatus,
+)
 from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
 from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderScheduler,
@@ -259,6 +274,7 @@ class Runtime:
         mock_home_store: MockHomeStore | None = None,
         proactive: ProactiveEngine | None = None,
         heartbeat: HeartbeatService | None = None,
+        unified_tasks: UnifiedTaskService | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -282,6 +298,10 @@ class Runtime:
         self._attachments = attachments
         self.home_store = home_store
         self.clock = clock or SystemClock()
+        # 统一任务投影：跨会话只有一份，工具/API/后台驱动看到同一个真相。
+        self.unified_tasks = unified_tasks or UnifiedTaskService(
+            settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
+        )
         self._connectors = list(connectors)
         # 必须持有 MCP client 的引用：`ToolDefinition` 的 handler 是闭包，
         # client 被 GC 之后工具就全部变成 "is not running"，而报错会出现在
@@ -295,6 +315,70 @@ class Runtime:
         self._world_state = settings.data_dir / "worlds.json"
         # 主动提醒调度器：组合根持有引用；是否启动由统一生命周期决定，不在 create() 里自动跑。
         self.reminders = reminders
+        # 后台触发统一入口：只消费明确标为 TASK 的调度与带 unified_task 载荷的事件。
+        # REMINDER / HEARTBEAT 不在这里建任务，也不额外调用模型。
+        scheduler = self.scheduler
+        if scheduler is not None:
+            previous_task_consumer = scheduler.get_consumer(ScheduleKind.TASK)
+            previous_event_consumer, previous_accepts = scheduler.get_event_consumer()
+
+            def _trigger_task_id(prefix: str, trigger: TriggerRecord) -> str:
+                digest = hashlib.sha1(trigger.dedupe_key.encode("utf-8")).hexdigest()[:12]
+                return f"{prefix}-{digest}"
+
+            def _blocks(outcome: Any) -> bool:
+                status = outcome[0] if isinstance(outcome, tuple) else outcome
+                return status in (
+                    TriggerStatus.SKIPPED,
+                    TriggerStatus.CANCELLED,
+                    TriggerStatus.FAILED,
+                )
+
+            # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
+            # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
+            if previous_task_consumer is not None:
+
+                async def _consume_task_trigger(trigger: TriggerRecord) -> Any:
+                    outcome = await previous_task_consumer(trigger)
+                    if _blocks(outcome):
+                        return outcome
+                    if trigger.payload.get("unified_task"):
+                        self.unified_tasks.ensure_triggered(
+                            _trigger_task_id("sch", trigger),
+                            TaskSource.SCHEDULE,
+                            trigger.dedupe_key,
+                            name=str(trigger.subject or trigger.schedule_id or trigger.id),
+                            objective=str(
+                                trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"
+                            ),
+                            authorization_ref=trigger.payload.get("authorization_ref"),
+                            actor=TaskActor.SYSTEM,
+                        )
+                    return outcome
+
+                scheduler.register_consumer(ScheduleKind.TASK, _consume_task_trigger)
+
+            if previous_event_consumer is not None:
+
+                async def _consume_event_trigger(trigger: TriggerRecord) -> Any:
+                    outcome = await previous_event_consumer(trigger)
+                    if _blocks(outcome):
+                        return outcome
+                    if trigger.payload.get("unified_task"):
+                        self.unified_tasks.ensure_triggered(
+                            _trigger_task_id("evt", trigger),
+                            TaskSource.SCHEDULE,
+                            f"event:{trigger.dedupe_key}",
+                            name=str(trigger.subject or trigger.event_type or trigger.id),
+                            objective=str(
+                                trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"
+                            ),
+                            authorization_ref=trigger.payload.get("authorization_ref"),
+                            actor=TaskActor.SYSTEM,
+                        )
+                    return outcome
+
+                scheduler.register_event_consumer(_consume_event_trigger, accepts=previous_accepts)
         # 外部事件触发服务（TASK-04）：权威状态在 data_dir/events/，触发记录复用
         # TASK-03 的 SchedulerStore；启停同样由统一生命周期管理。
         self.events = events
@@ -403,6 +487,9 @@ class Runtime:
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
         tools.extend(build_default_tools(execution, jobs=exec_jobs))
+        # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
+        # 权限收窄仍由 ToolExecutor + Policy 决定，工具本身不提供绕过审批的通路。
+        tools.extend(build_unified_task_tools())
         # Context 2.0 的只读回查与模型笔记工具：两个开关都开才注册（关闭时模型看不到
         # 工具名，也就不会声称自己能回查）；会话层的服务由 Agent 自己按 log 构造。
         if settings.context_2_0 and settings.context_recall:
@@ -1280,6 +1367,13 @@ class Runtime:
                 # profile 的 prompt 片段排在技能与记忆之前：它定义"我是谁、能做什么"，
                 # 而技能与记忆是"怎么做"和"记得什么"。
                 *([StaticSource(spec.title, spec.prompt)] if spec.prompt else []),
+                # 统一任务状态按需注入：没有活动任务时 contribute() 返回 None，
+                # 普通聊天不会多付一个字的提示词成本。
+                UnifiedTaskSource(
+                    self.unified_tasks,
+                    str(log.session_id),
+                    Path(log.meta.cwd or self.settings.workspace),
+                ),
                 *sources,
             ],
             services=services,
@@ -1296,6 +1390,20 @@ class Runtime:
             else (),
             config=cfg,
         )
+        # 统一任务的真实控制：取消/撤权走既有 CancelToken；进度由工具事件驱动的
+        # hook 根据工作区证据推进，不在这里另起执行循环。
+        task_workspace = Path(log.meta.cwd or self.settings.workspace)
+        if bus is not None:
+            bus.on_any(
+                UnifiedTaskProgressHook(
+                    self.unified_tasks, str(log.session_id), task_workspace
+                ).handle
+            )
+
+        def _cancel_unified(_session_id: str, reason: str) -> None:
+            created.cancel(CancelCause.USER, reason=reason)
+
+        self.unified_tasks.register_control(str(log.session_id), _cancel_unified)
         # 只记顶层 Agent（子代理 `tools` 非 None，且很快回收，不该覆盖快照）。
         if tools is None:
             self._last_agent_ref = weakref.ref(created)
@@ -1375,12 +1483,16 @@ class Runtime:
             if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
                 return None
             active = heartbeat.active_check()
-            if active is None:
-                return None
-            reason = heartbeat.tool_execution_block_reason(active)
-            if reason is None:
-                return None
-            return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
+            if active is not None:
+                reason = heartbeat.tool_execution_block_reason(active)
+                if reason is not None:
+                    return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
+            # 统一任务的暂停/取消/撤权复用同一道执行前最终校验：
+            # 排队中的 handler 首次步进时才读，和 TASK-06 FIX-04 的窗口关闭方式一致。
+            unified_reason = self.unified_tasks.tool_execution_block_reason(ctx.session_id)
+            if unified_reason is not None:
+                return f"{unified_reason}; tool execution blocked"
+            return None
 
         executor = ToolExecutor(
             registry,
@@ -1402,12 +1514,13 @@ class Runtime:
             # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
             unattended_exec_guard=background
             and not self.settings.task_driver_allow_unattended_exec,
-            validity_guard=_validity_guard if heartbeat is not None else None,
+            validity_guard=_validity_guard,
         )
         services: dict[str, object] = {
             "execution": self.execution,
             "memory": self.memory,
             "skills": self.skills,
+            "unified_task": self.unified_tasks,
         }
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:
@@ -1550,6 +1663,21 @@ class Runtime:
                 cwd=parent_log.meta.cwd,
                 parent_session=str(parent_log.session_id),
             )
+            # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
+            parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
+            child_task_id: str | None = None
+            if parent_task is not None and parent_task.status.value in ("active", "blocked"):
+                child_task_id = f"{parent_task.id}-sub-{len(parent_task.links.child_ids) + 1}"
+                self.unified_tasks.create(
+                    child_task_id,
+                    request.title,
+                    request.prompt,
+                    source=TaskSource.SUBAGENT,
+                    parent_id=parent_task.id,
+                    session_id=str(child_log.session_id),
+                    authorization_ref=parent_task.links.authorization_ref,
+                    actor=TaskActor.SYSTEM,
+                )
             # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
             # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。
             if request.capabilities:
@@ -1580,12 +1708,27 @@ class Runtime:
             agent.send(request.prompt)
             result = await _run_child(agent)
             if result is None:  # pragma: no cover - 输入非空必然有 turn
+                if child_task_id is not None and parent_task is not None:
+                    self.unified_tasks.report_child(
+                        parent_task.id, child_task_id, "turn did not run", ok=False
+                    )
                 return SubagentResult(
                     session_id=str(child_log.session_id),
                     text="",
                     reason="error",
                     steps=0,
                     error="turn did not run",
+                )
+            if child_task_id is not None and parent_task is not None:
+                ok = str(result.reason) == "completed"
+                verification = TaskVerification(
+                    verified=ok,
+                    reason=f"subagent result: {result.reason}",
+                    evidence=(str(child_log.session_id),),
+                )
+                self.unified_tasks.complete(child_task_id, verification, actor=TaskActor.SYSTEM)
+                self.unified_tasks.report_child(
+                    parent_task.id, child_task_id, result.text or str(result.reason), ok=ok
                 )
             return SubagentResult(
                 session_id=str(child_log.session_id),

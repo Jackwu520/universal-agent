@@ -40,7 +40,7 @@ from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.cancel import CancelToken
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus
+from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus, HeartbeatBudget
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
@@ -636,15 +636,18 @@ async def test_fix02_first_check_timeout_binds_session_and_reuses(tmp_path: Path
 async def test_fix02_three_consecutive_timeouts_keep_single_session(tmp_path: Path) -> None:
     """连续三次首次检查超时只创建一个主会话，第四次正常完成仍复用。"""
     clock = FrozenClock(START)
-    settings = _settings(tmp_path, heartbeat_max_check_duration_s=0.15)
-    llm = FakeLlm(
+    # 全局预算保持正常值：超时只由任务级 budget 控制，避免"成功那次"也受
+    # 极短墙钟预算影响而在全量套件负载下抖动。模型门控保证超时发生在
+    # 主会话绑定且模型已开始之后，不依赖 sleep 碰运气。
+    settings = _settings(tmp_path)
+    llm = _GatedFakeLlm(
         [
             text_stream("挂起1"),
             text_stream("挂起2"),
             text_stream("挂起3"),
             text_stream("第四次完成"),
         ],
-        delay=30.0,
+        gates={0, 1, 2},
     )
     async with _runtime(tmp_path, clock=clock, llm=llm, settings=settings) as (rt, cfg):
         task = await rt.heartbeat.create_task(
@@ -652,10 +655,15 @@ async def test_fix02_three_consecutive_timeouts_keep_single_session(tmp_path: Pa
             objective="观察",
             schedule_mode="agent",
             interval_seconds=5.0,
+            budget=HeartbeatBudget(max_duration_s=0.5),
         )
         session_ids: list[str | None] = []
-        for _ in range(3):
-            record = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
+        for index in range(3):
+            running = asyncio.create_task(rt.heartbeat.run_now(task.task_id))
+            # 模型已启动意味着 session_binder 已在执行前完成；此后门控不再放行，
+            # 任务级 0.5s 预算必然到期，得到确定性的 TIMEOUT。
+            await asyncio.wait_for(llm.started[index].wait(), 2.0)
+            record = await asyncio.wait_for(running, 5.0)
             assert record.status is CheckStatus.TIMEOUT
             session_ids.append(_detail(rt, task.task_id)["task"]["session_id"])
         assert session_ids[0] is not None
@@ -663,7 +671,10 @@ async def test_fix02_three_consecutive_timeouts_keep_single_session(tmp_path: Pa
         assert len(_session_dirs(cfg)) == 1
         assert llm.calls == 3
 
-        llm._delay = 0.0
+        # 恢复全局预算后再跑正常完成路径：与超时路径的时序完全解耦。
+        await rt.heartbeat.update_task(
+            task.task_id, budget=HeartbeatBudget(), reason="test:restore_budget"
+        )
         fourth = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
         assert fourth.status is CheckStatus.COMPLETED
         detail = _detail(rt, task.task_id)

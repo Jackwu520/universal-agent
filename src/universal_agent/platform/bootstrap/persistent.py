@@ -157,6 +157,52 @@ def _workspace_for(log: SessionLog, runtime: Runtime) -> Path | None:
     return Path(workspace) if workspace else None
 
 
+async def execute_unified_task_round(
+    *,
+    runtime: Runtime,
+    log: SessionLog,
+    agent: Agent,
+    task: object,
+    session_id: str,
+) -> RoundReport:
+    """统一任务的一轮续跑：沿用同一个 Agent Loop，不新建规划器或执行器。
+
+    程序只做三件事：算可执行步骤、注入必要状态、用实际证据推进步骤；
+    理解、决策和工具调用仍由模型在既有 Loop 内完成。
+    """
+    service = runtime.unified_tasks
+    task_id = str(getattr(task, "id", ""))
+    # 程序完成绑定，不让模型为了"能开始干活"先调 bind_session/resume。
+    service.activate_for_session(task_id, session_id)
+    workspace = _workspace_for(log, runtime)
+    current, advanced = service.advance_from_evidence(task_id, workspace=workspace)
+    if current.status.value in ("completed", "cancelled", "archived"):
+        return RoundReport(False, detail=f"unified task is {current.status.value}")
+    if agent.status is not AgentStatus.IDLE or agent.inbox.pending() > 0:
+        return RoundReport(False, detail="agent busy")
+    ready = service.ready_steps(task_id)
+    if current.plan.steps and not ready:
+        return RoundReport(False, detail=f"no ready step (advanced={','.join(advanced)})")
+
+    lines = [f"统一任务 {task_id}：{current.brief.objective}"]
+    if ready:
+        lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
+    if current.failures:
+        lines.append(f"上一轮阻塞：{current.failures[-1]}")
+    agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+    try:
+        await agent.run_turn()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # 与 Goal 路径一致：异常不空转
+        return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
+    finished, advanced = service.advance_from_evidence(task_id, workspace=workspace)
+    return RoundReport(
+        True,
+        detail=f"unified task {task_id}; advanced={','.join(advanced)}; progress={finished.progress}",
+    )
+
+
 async def execute_driven_round(
     *,
     runtime: Runtime,
@@ -172,8 +218,17 @@ async def execute_driven_round(
     """
     workspace = _workspace_for(log, runtime)
     assessment = assess_task(log.events, workspace=workspace)
+    unified = runtime.unified_tasks.current_for_session(session_id)
+    if assessment.status is not TaskStatus.ACTIVE and (
+        unified is None or unified.status.value not in ("active", "blocked")
+    ):
+        detail = f"not drivable: {assessment.status}"
+        return RoundReport(False, detail=detail)
     if assessment.status is not TaskStatus.ACTIVE:
-        return RoundReport(False, detail=f"not drivable: {assessment.status}")
+        assert unified is not None
+        return await execute_unified_task_round(
+            runtime=runtime, log=log, agent=agent, task=unified, session_id=session_id
+        )
     goal = assessment.goal
     if goal is None:
         return RoundReport(False, detail="no goal")
@@ -508,7 +563,12 @@ class PersistentTaskDriver:
                     )
                     continue
                 assessment = assess_task(log.events, workspace=_workspace_for(log, self._runtime))
-                if not assessment.drivable:
+                unified = self._runtime.unified_tasks.current_for_session(session_id)
+                unified_ready = unified is not None and unified.status.value in (
+                    "active",
+                    "blocked",
+                )
+                if not assessment.drivable and not unified_ready:
                     continue
                 task = asyncio.create_task(
                     self._run_session(session_id), name=f"task-driver:{session_id}"

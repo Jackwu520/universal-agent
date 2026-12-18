@@ -434,13 +434,50 @@ class ToolExecutor:
 
         P-005 的 fail-closed：并行化猜错的代价是数据竞争，而数据竞争在日志里看起来像
         "模型自己改错了文件"，几乎无法归因。慢一点是可接受代价。
+        另外按写目标的 `path` 分组：同一路径的写入/编辑保守串行，与统一任务计划的
+        `resource` 冲突键同口径；不同路径仍并行。
         """
-        if len(calls) > 1 and all(self._parallelizable(call) for call in calls):
-            return list(await asyncio.gather(*(self.run(call, ctx) for call in calls)))
-        results: list[ToolRun] = []
-        for call in calls:
-            results.append(await self.run(call, ctx))
-        return results
+        if len(calls) <= 1:
+            return [await self.run(call, ctx) for call in calls]
+        if not all(self._parallelizable(call) for call in calls):
+            return [await self.run(call, ctx) for call in calls]
+
+        batches: list[list[int]] = []
+        occupied: list[set[str]] = []
+        for index, call in enumerate(calls):
+            key = self._write_conflict_key(call)
+            if key is None:
+                if not batches:
+                    batches.append([])
+                    occupied.append(set())
+                batches[0].append(index)
+                continue
+            target = next((i for i, keys in enumerate(occupied) if key not in keys), None)
+            if target is None:
+                batches.append([index])
+                occupied.append({key})
+            else:
+                batches[target].append(index)
+                occupied[target].add(key)
+
+        results: list[ToolRun | None] = [None] * len(calls)
+        for batch in batches:
+            runs = await asyncio.gather(*(self.run(calls[index], ctx) for index in batch))
+            for index, run in zip(batch, runs, strict=True):
+                results[index] = run
+        return [run for run in results if run is not None]
+
+    def _write_conflict_key(self, call: ToolCallBlock) -> str | None:
+        definition = self._registry.get(call.name)
+        if definition is None or definition.danger not in (
+            DangerLevel.WRITE,
+            DangerLevel.DESTRUCTIVE,
+        ):
+            return None
+        path = call.arguments.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        return f"write:{path}"
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:
         definition = self._registry.get(call.name)
