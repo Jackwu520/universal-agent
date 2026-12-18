@@ -270,7 +270,7 @@ export function ExperiencePanel() {
       </div>
 
       {loading && items.length === 0 && <p className="ops__empty">正在读取经验…</p>}
-      {!loading && items.length === 0 && <p className="ops__empty">没有符合条件的经验。</p>}
+      {!loading && items.length === 0 && !error && <p className="ops__empty">没有符合条件的经验。</p>}
 
       <ul className="ops__list">
         {items.map((item) => {
@@ -349,6 +349,7 @@ export function ExperiencePanel() {
             className="dialog ops__dialog"
             role="dialog"
             aria-modal="true"
+            aria-label="经验来源与证据"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="dialog__head">

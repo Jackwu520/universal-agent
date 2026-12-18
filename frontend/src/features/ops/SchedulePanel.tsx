@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import { api, errorText, isFeatureUnavailable } from '../../core/api/client'
+import { api, errorText, isEndpointUnavailable, isFeatureUnavailable } from '../../core/api/client'
 import type {
   EventRuleView,
   HeartbeatStatusView,
@@ -65,7 +65,8 @@ export function SchedulePanel() {
       setReminders(res.items)
       setRemFeatureError(null)
     } catch (err) {
-      if (isFeatureUnavailable(err)) setRemFeatureError('reminders')
+      // 旧后端没有提醒接口（404 或 SPA 回退页）：如实显示不可用，不渲染成「没有提醒」。
+      if (isFeatureUnavailable(err) || isEndpointUnavailable(err)) setRemFeatureError('reminders')
       else setError(errorText(err))
     }
   }, [includeDone])

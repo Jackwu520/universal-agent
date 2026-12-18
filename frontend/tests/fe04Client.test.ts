@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { api } from '../src/core/api/client'
+import { ApiError, api, isEndpointUnavailable, isFeatureUnavailable } from '../src/core/api/client'
 import { readSSE, streamSessionEvents, streamTurn } from '../src/core/api/stream'
 
 function jsonResponse(data: unknown): Response {
@@ -130,6 +130,29 @@ describe('FE-04 产品 API 客户端', () => {
     )
     await capture('/sessions/s1/task-memory', () => api.sessionTaskMemory('s1'))
     await capture('/sessions/s1/context', () => api.sessionContext('s1'))
+  })
+
+  it('旧后端 SPA 回退页（200 + HTML）识别为接口不可用，而不是把解析错误抛给界面', async () => {
+    const html = '<!doctype html><html><body>SPA</body></html>'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => {
+          throw new SyntaxError(`Unexpected token '<'`)
+        },
+        text: async () => html,
+      } as unknown as Response),
+    )
+    const err = await api.memories({ limit: 100 }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).code).toBe('ENDPOINT_UNAVAILABLE')
+    expect(isEndpointUnavailable(err)).toBe(true)
+    expect(isFeatureUnavailable(err)).toBe(false)
+    expect((err as ApiError).message).toContain('未提供该接口')
+    expect((err as ApiError).message).toContain('不可用')
   })
 })
 

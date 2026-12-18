@@ -292,7 +292,7 @@ export function MemoryPanel() {
       </div>
 
       {loading && items.length === 0 && <p className="ops__empty">正在读取记忆…</p>}
-      {!loading && items.length === 0 && <p className="ops__empty">没有符合条件的记忆。</p>}
+      {!loading && items.length === 0 && !error && <p className="ops__empty">没有符合条件的记忆。</p>}
 
       <ul className="ops__list">
         {items.map((item) => (
@@ -404,6 +404,7 @@ export function MemoryPanel() {
             className="dialog ops__dialog"
             role="dialog"
             aria-modal="true"
+            aria-label="记忆详情"
             onClick={(event) => event.stopPropagation()}
           >
             <div className="dialog__head">

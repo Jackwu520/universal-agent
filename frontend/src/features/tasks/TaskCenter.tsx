@@ -117,13 +117,6 @@ export function TaskCenter({
   }, [reload, refreshToken])
 
   // 轻量轮询：任务中心要能看到后台运行/审批/核验的最新后端状态（8 秒，页面隐藏时停）。
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void reload()
-    }, 8000)
-    return () => window.clearInterval(timer)
-  }, [reload])
-
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return
     setLoadingMore(true)
@@ -131,7 +124,7 @@ export function TaskCenter({
       const page = await api.tasks({ limit: PAGE_SIZE, cursor: nextCursor })
       const byId = new Map(sessions.map((item) => [item.session_id, item]))
       const extra = page.items
-        .filter((item) => item.goal_id !== null || item.task_status !== 'no_goal' || item.running)
+        .filter((item) => item.goal_id !== null || item.task_status !== 'no_goal' || item.running || item.driver_inflight)
         .map((item) => aggregateToView(item, byId.get(item.session_id)))
       setTasks((prev) => {
         const seen = new Set(prev.map((item) => item.sessionId))
@@ -155,7 +148,8 @@ export function TaskCenter({
       return
     }
     if (target.sessionId !== selectedId) setSelectedId(target.sessionId)
-    setDetail(target)
+    // 列表轮询刷新时不要用聚合项覆盖完整详情（会丢失 acceptance / todo / 恢复诊断）。
+    setDetail((prev) => (prev && prev.sessionId === target.sessionId ? prev : target))
   }, [tasks, selectedId, currentId])
 
   const refreshDetail = useCallback(async (id: string) => {
@@ -177,6 +171,16 @@ export function TaskCenter({
     if (!selectedId) return
     void refreshDetail(selectedId)
   }, [selectedId, refreshDetail, refreshToken])
+
+  // 轻量轮询：任务列表与当前详情一起同步后端状态（8 秒，页面隐藏时停）。
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      void reload()
+      if (selectedId) void refreshDetail(selectedId)
+    }, 8000)
+    return () => window.clearInterval(timer)
+  }, [reload, refreshDetail, selectedId])
 
   const visible = useMemo(
     () => tasks.filter((task) => matchesFilter(task, filter)),
@@ -393,7 +397,7 @@ export function TaskCenter({
               className={`taskcard${selectedId === task.sessionId ? ' is-on' : ''}`}
               onClick={() => {
                 setSelectedId(task.sessionId)
-                setDetail(task)
+                setDetail((prev) => (prev && prev.sessionId === task.sessionId ? prev : task))
                 setNotice(null)
                 setDetailError(null)
               }}

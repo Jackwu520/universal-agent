@@ -101,7 +101,18 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (!response.ok) throw await toApiError(response)
   if (response.status === 204) return undefined as T
-  return (await response.json()) as T
+  try {
+    return (await response.json()) as T
+  } catch {
+    // 旧后端没有 SPA 的 catch-all 之外的 FE-04 路由时，未知 GET 路径会落到静态回退页
+    // （200 + `index.html`）。这不是有效 API 应答：明确报「接口未提供/能力不可用」，
+    // 而不是把 `Unexpected token '<'` 抛给操作台。
+    throw new ApiError(
+      response.status,
+      '当前后端未提供该接口（能力不可用：旧后端不支持此路由，或该接口尚未上线）',
+      { code: ENDPOINT_UNAVAILABLE },
+    )
+  }
 }
 
 /** 把非 2xx 响应转成 ApiError；`/stream` 与 `/notices` 也复用它，保证错误文案一致。 */
@@ -139,6 +150,21 @@ function qs(params: Record<string, string | number | boolean | null | undefined>
 /** FE-04：后端 503 FEATURE_UNAVAILABLE（旧后端 / UA-2 能力缺失）判定。 */
 export function isFeatureUnavailable(err: unknown): boolean {
   return err instanceof ApiError && err.status === 503 && err.code === 'FEATURE_UNAVAILABLE'
+}
+
+/** 非 2xx 的 HTML 回退页 / 200 的 SPA 回退页：说明该路由在当前后端不存在。 */
+export const ENDPOINT_UNAVAILABLE = 'ENDPOINT_UNAVAILABLE'
+
+/** 接口不支持（旧后端缺路由、未上线接口或明确 503 未装配）：界面应如实降级而非报原始解析错。 */
+export function isEndpointUnavailable(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    (err.code === ENDPOINT_UNAVAILABLE ||
+      err.status === 404 ||
+      err.status === 405 ||
+      err.status === 501 ||
+      isFeatureUnavailable(err))
+  )
 }
 
 export const api = {
