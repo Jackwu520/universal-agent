@@ -129,6 +129,7 @@ class ToolExecutor:
         replay_guard: ReplayGuard | None = None,
         unattended_exec_guard: bool = False,
         validity_guard: ValidityGuard | None = None,
+        audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -155,6 +156,7 @@ class ToolExecutor:
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
         self._validity_guard = validity_guard
+        self._audit = audit
 
     @property
     def registry(self) -> ToolRegistry:
@@ -236,7 +238,7 @@ class ToolExecutor:
             )
 
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
-        decision = self._policy.check(definition.name, arguments, definition.danger)
+        decision = await self._policy.check_async(definition.name, arguments, definition.danger)
         if decision.kind is DecisionKind.DENY:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
@@ -251,7 +253,9 @@ class ToolExecutor:
         if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
             decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
         # 必须逐次确认的情形：重放守卫、always_confirm、后台无人值守执行守卫。
-        must_confirm = forced_replay is not None or definition.always_confirm
+        must_confirm = (
+            forced_replay is not None or definition.always_confirm or decision.must_confirm
+        )
         # 后台执行守卫：ALLOW 档位只代表"用户允许前台放行"，不代表允许后台无人值守
         # 自动跑宿主机命令。OS 级沙盒未接入前一律降级为逐次确认，无审批人则拒绝。
         if (
@@ -493,7 +497,7 @@ class ToolExecutor:
             definition.args_model.model_validate(call.arguments)
         except ValidationError:
             return False
-        decision = self._policy.check(definition.name, call.arguments, definition.danger)
+        decision = self._policy.peek(definition.name, call.arguments, definition.danger)
         return decision.kind is DecisionKind.ALLOW
 
     # —— 内部 ——
@@ -534,6 +538,10 @@ class ToolExecutor:
             danger=definition.danger,
             reason=decision.reason,
             must_confirm=must_confirm,
+            approval_id=decision.approval_id,
+            risk=decision.risk,
+            task_id=decision.task_id,
+            grant_id=decision.grant_id,
         )
         if self._on_ask is not None:
             await self._on_ask(request)
@@ -730,6 +738,13 @@ class ToolExecutor:
         arguments: dict[str, JsonValue] | None = None,
         execution: ToolExecution = ToolExecution.NOT_EXECUTED,
     ) -> ToolRun:
+        if self._audit is not None:
+            self._audit(
+                "tool_executed",
+                call.name,
+                dict(arguments if arguments is not None else call.arguments),
+                decision.kind.value,
+            )
         return ToolRun(
             tool_call_id=call.id,
             name=call.name,

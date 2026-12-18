@@ -21,6 +21,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
@@ -102,6 +103,13 @@ from universal_agent.platform.configuration.config import (
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.security.authorization.contracts import (
+    ApprovalDecisionScope,
+    GrantScope,
+    GrantStatus,
+    ResumeStatus,
+    RiskLevel,
+)
 from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -306,6 +314,46 @@ class HomeAction(BaseModel):
 class ApprovalDecision(BaseModel):
     approved: bool
     note: str | None = None
+    scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
+    version: int | None = None
+
+
+class GrantCreate(BaseModel):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = ""
+    scope: GrantScope
+    tools: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+    max_risk: RiskLevel = RiskLevel.R2
+    session_id: str | None = None
+    task_id: str | None = None
+    subject: str | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    reason: str = ""
+
+
+class GrantUpdate(BaseModel):
+    name: str | None = None
+    tools: tuple[str, ...] | None = None
+    resources: tuple[str, ...] | None = None
+    actions: tuple[str, ...] | None = None
+    max_risk: RiskLevel | None = None
+    expires_at: datetime | None = None
+    max_uses: int | None = None
+    subject: str | None = None
+    task_id: str | None = None
+    session_id: str | None = None
+
+
+class DenyRuleRequest(BaseModel):
+    pattern: str = Field(min_length=1, max_length=200)
+
+
+class PluginClaimRequest(BaseModel):
+    plugin_id: str = Field(min_length=1, max_length=120)
+    claims: dict[str, Any] = Field(default_factory=dict)
 
 
 class WorldToggle(BaseModel):
@@ -491,7 +539,7 @@ class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.runtime: Runtime | None = None
-        self.broker = ApprovalBroker()
+        self.broker: Any = ApprovalBroker()
         self.locks: dict[str, asyncio.Lock] = {}
         # 常驻 Agent 的**创建**互斥，与 `locks`（一轮一条）刻意分开：
         # `/messages` 与 `/stream` 已经持有 turn 锁再进来，若复用同一把锁就是自己等
@@ -509,6 +557,8 @@ class AppState:
         self.stale: set[str] = set()
         # 持续任务驱动（服务生命周期内存在）。关闭 `task_driver` 时为 None。
         self.driver: PersistentTaskDriver | None = None
+        # FIX-02：管理面凭据（create_app 注入）。不写日志、不进模型上下文/工具返回。
+        self.admin_token: str = ""
 
     def lock(self, session_id: str) -> asyncio.Lock:
         return self.locks.setdefault(session_id, asyncio.Lock())
@@ -532,12 +582,112 @@ def create_app(
     """
     state = AppState(settings or Settings.load())
 
+    # FIX-02：管理面凭据。独立后端形态复用 control_token（与 /control/stop 同源，
+    # 已写入数据目录 backend.json，该文件在工作区之外，普通工作区读文件工具拿不到）；
+    # 嵌入式/测试形态不传 control_token，这里生成一次性随机值，不写盘、不打日志。
+    # 两条传递通道：header `x-ua-control-token`（脚本/测试）与 HttpOnly cookie
+    # `ua_admin`（同源前端）。cookie 由 SPA 响应设置，前端无需持有明文凭据。
+    admin_token = control_token or secrets.token_urlsafe(32)
+    state.admin_token = admin_token
+
+    def _require_admin(request: Request) -> None:
+        """管理面守卫：本机回环 + 管理凭据（header 或 HttpOnly cookie 二选一）。
+
+        认证失败一律 403，不静默降级到"无凭据放行"。凭据本身不出现在响应体、
+        日志与模型上下文；前端由 SPA 响应写入的 cookie 自动携带，无需显示明文。
+        """
+        _require_loopback_client(request)
+        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+        if not presented or not hmac.compare_digest(presented, admin_token):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ADMIN_TOKEN_INVALID",
+                    "message": "管理操作需要本机回环请求与有效管理凭据",
+                },
+            )
+
+    _ADMIN = [Depends(_require_admin)]
+
+    async def _resume_approval_execution(record: Any) -> None:
+        """FIX-03：批准原审批后自动续跑原操作（重启恢复的核心）。
+
+        重新校验顺序体现任务书的边界：任务状态、紧急停止、参数指纹、授权有效性。
+        任一项不满足就把恢复意图标记 BLOCKED 并留审计，绝不执行。校验通过后注入
+        一条 developer 续跑指令并跑一轮；模型重新发出同一工具调用时，broker 用
+        fingerprint 复用已批准凭据，不重复审批。
+        """
+        rt = state.runtime
+        if rt is None:
+            return
+        session_id = record.session_id
+        task_id = record.task_id
+        # 1) 紧急停止：任何恢复都不得越过全局停止。
+        if rt.authorization.emergency:
+            for intent in rt.authorization.pending_resumes_for_approval(record.id):
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
+                )
+            return
+        # 2) 任务状态：被取消/归档的任务不得续跑。
+        if task_id is not None:
+            task = rt.unified_tasks.get(task_id)
+            if task is not None and task.status.value in ("cancelled", "archived"):
+                for intent in rt.authorization.pending_resumes_for_approval(record.id):
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
+                    )
+                return
+        # 3) 参数/授权变化：pending_resumes 已过滤"approval 仍 APPROVED、凭据未消费、
+        #    未过期、fingerprint 匹配"；这里再取一次作为执行前最终校验。
+        intents = rt.authorization.pending_resumes_for_approval(record.id)
+        if not intents:
+            return
+        # 4) 会话独占 + 续跑（复用统一任务体系的每会话锁与常驻 Agent）。
+        async with state.lock(session_id):
+            try:
+                _log, agent = await _resident(rt, session_id, rebind=True)
+            except Exception:
+                for intent in intents:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="session unavailable"
+                    )
+                return
+            if agent.status is not AgentStatus.IDLE:
+                # 会话正忙：不抢写，留待下次 driver 扫描或用户交互再推进。
+                return
+            lines = [
+                "上一步操作已获用户批准，请继续执行原任务。",
+                f"操作：{record.tool}",
+            ]
+            if task_id is not None:
+                lines[0] = f"统一任务 {task_id}：上一步操作已获批准，请继续完成原任务。"
+            if record.tool_call_id:
+                lines.append(f"原工具调用标识：{record.tool_call_id}")
+            agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+            await agent.run_turn()
+        # 5) 结果核验：turn 结束后把仍 PENDING 的意图标记为已执行（工具已在 turn 内
+        #    经 fingerprint 复用凭据落地；副作用证据由任务步骤与工具结果负责）。
+        for intent in intents:
+            current = rt.authorization.get_resume(intent.id)
+            if current is not None and current.status is ResumeStatus.PENDING:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.EXECUTED, reason="auto-resume turn completed"
+                )
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings)
         state.runtime = rt
+        # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
+        state.broker = rt.approvals
+        # FIX-03：重启后批准原审批时，原 turn 的 future 已随进程消失。用回调把这次
+        # 批准转成一次自动续跑（复用统一任务体系与每会话锁），无需用户重发消息。
+        rt.approvals._on_resume_needed = lambda record: asyncio.create_task(
+            _resume_approval_execution(record)
+        )
         # TASK-06：API 进程内把心跳执行宿主接到与用户消息同一把每会话锁与常驻 Agent 上，
         # 并接入交互探针；用户实时交互时后台心跳按资源策略让位。
         heartbeat = getattr(rt, "heartbeat", None)
@@ -586,6 +736,7 @@ def create_app(
                 state.runtime = None
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
+    api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
 
     def get_runtime() -> Runtime:
         if state.runtime is None:  # pragma: no cover - lifespan 保证
@@ -1468,25 +1619,136 @@ def create_app(
             "pending_next_step": agent.inbox.pending(InboxKind.NEXT_STEP),
         }
 
-    @api.get("/sessions/{session_id}/approvals")
+    @api.get("/sessions/{session_id}/approvals", dependencies=_ADMIN)
     async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+        records = state.broker.pending(session_id)
         return [
             {
+                "id": item.id,
                 "tool_call_id": item.tool_call_id,
                 "tool": item.tool,
-                "danger": str(item.danger),
+                "danger": item.danger,
+                "risk": item.risk.value,
                 "reason": item.reason,
                 "arguments": item.arguments,
+                "task_id": item.task_id,
+                "must_confirm": item.must_confirm,
             }
-            for item in state.broker.pending(session_id)
+            for item in records
         ]
 
-    @api.post("/sessions/{session_id}/approvals/{call_id}")
+    @api.post("/sessions/{session_id}/approvals/{call_id}", dependencies=_ADMIN)
     async def decide(session_id: str, call_id: str, payload: ApprovalDecision) -> JSONResponse:
-        _ = session_id
-        if not state.broker.resolve(call_id, payload):
+        record = state.broker.get(call_id)
+        if record is None:
+            record = state.broker.service.find_pending_by_call(call_id)
+        if record is None or record.session_id != session_id:
             raise HTTPException(status_code=404, detail="no pending approval with that id")
-        return JSONResponse({"resolved": True})
+        resolved = await state.broker.resolve(
+            record.id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": record.id})
+
+    # —— 统一授权管理（FIX-02：本机回环 + 管理凭据；不是跨设备身份鉴权）——
+
+    @api.get("/authz", dependencies=_ADMIN)
+    async def authz_snapshot() -> dict[str, Any]:
+        return cast(dict[str, Any], state.broker.snapshot())
+
+    @api.get("/authz/grants", dependencies=_ADMIN)
+    async def list_grants() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.service.list_grants()]
+
+    @api.post("/authz/grants", dependencies=_ADMIN)
+    async def create_grant(payload: GrantCreate) -> dict[str, Any]:
+        grant = await state.broker.service.create_grant(
+            payload.id,
+            scope=payload.scope,
+            actor="user",
+            name=payload.name,
+            tools=payload.tools,
+            resources=payload.resources,
+            actions=payload.actions,
+            max_risk=payload.max_risk,
+            session_id=payload.session_id,
+            task_id=payload.task_id,
+            subject=payload.subject,
+            expires_at=payload.expires_at,
+            max_uses=payload.max_uses,
+            reason=payload.reason,
+        )
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.patch("/authz/grants/{grant_id}", dependencies=_ADMIN)
+    async def update_grant(grant_id: str, payload: GrantUpdate) -> dict[str, Any]:
+        changes = {key: value for key, value in payload.model_dump().items() if value is not None}
+        try:
+            grant = await state.broker.service.update_grant(grant_id, **changes)
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc)) from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/grants/{grant_id}/revoke", dependencies=_ADMIN)
+    async def revoke_grant(grant_id: str) -> dict[str, Any]:
+        try:
+            grant = await state.broker.service.set_grant_status(
+                grant_id, GrantStatus.REVOKED, actor="user"
+            )
+        except KeyError as exc:
+            raise HTTPException(404, detail="unknown grant") from exc
+        return cast(dict[str, Any], grant.model_dump(mode="json"))
+
+    @api.post("/authz/deny-rules", dependencies=_ADMIN)
+    async def add_deny_rule(payload: DenyRuleRequest) -> dict[str, Any]:
+        rules = await state.broker.service.add_deny_rule(payload.pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.delete("/authz/deny-rules/{pattern}", dependencies=_ADMIN)
+    async def remove_deny_rule(pattern: str) -> dict[str, Any]:
+        rules = await state.broker.service.remove_deny_rule(pattern, actor="user")
+        return {"deny_rules": list(rules)}
+
+    @api.get("/authz/approvals", dependencies=_ADMIN)
+    async def list_approvals() -> list[dict[str, Any]]:
+        return [item.model_dump(mode="json") for item in state.broker.pending()]
+
+    @api.post("/authz/approvals/{approval_id}/decide", dependencies=_ADMIN)
+    async def decide_approval(approval_id: str, payload: ApprovalDecision) -> JSONResponse:
+        resolved = await state.broker.resolve(
+            approval_id,
+            approved=payload.approved,
+            actor="user",
+            scope=payload.scope,
+            note=payload.note,
+            version=payload.version,
+        )
+        if not resolved:
+            raise HTTPException(409, detail="approval is no longer valid")
+        return JSONResponse({"resolved": True, "approval_id": approval_id})
+
+    @api.post("/authz/plugin-claims", dependencies=_ADMIN)
+    async def plugin_claims(payload: PluginClaimRequest) -> dict[str, bool]:
+        state.broker.service.register_plugin_claim(payload.plugin_id, payload.claims, actor="user")
+        return {"recorded": True}
+
+    @api.post("/authz/emergency-stop", dependencies=_ADMIN)
+    async def emergency_stop() -> dict[str, bool]:
+        await state.broker.service.emergency_stop(actor="user")
+        return {"emergency": True}
+
+    @api.post("/authz/emergency-resume", dependencies=_ADMIN)
+    async def emergency_resume() -> dict[str, bool]:
+        await state.broker.service.emergency_resume(actor="user")
+        return {"emergency": False}
 
     @api.patch("/sessions/{session_id}")
     async def rename_session(session_id: str, payload: RenameSession) -> dict[str, Any]:
@@ -2124,6 +2386,8 @@ def create_app(
                 task = service.resume(task_id, actor=TaskActor.USER)
             elif action == "cancel":
                 task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
+                # 任务取消必须同时撤回等待中的审批与排队中的执行。
+                await get_runtime().approvals.cancel_for_task(task_id, actor="user")
             elif action == "archive":
                 task = service.archive(task_id, actor=TaskActor.USER)
             else:
@@ -2166,15 +2430,17 @@ def create_app(
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
 
-    _mount_ui(api, state.settings.ui_dir)
+    _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api
 
 
-def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
+def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
     catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
+    FIX-02：首次加载页面时把管理凭据写入 HttpOnly cookie，同源前端的审批/管理
+    fetch 自动携带，前端源码无需持有明文凭据。
     """
     if ui_dir is None:
         return
@@ -2195,8 +2461,14 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None) -> None:
             and candidate.is_file()
             and candidate.resolve().is_relative_to(ui_dir.resolve())
         ):
-            return FileResponse(candidate)
-        return FileResponse(index)
+            response = FileResponse(candidate)
+        else:
+            response = FileResponse(index)
+        if admin_token:
+            # HttpOnly：前端 JS 读不到凭据，同源 fetch 会自动带上；Secure 只在 https
+            # 下设置（本机 http 部署不加，否则浏览器不会存）。
+            response.set_cookie("ua_admin", admin_token, httponly=True, samesite="strict", path="/")
+        return response
 
 
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:

@@ -612,6 +612,76 @@ class UnifiedTaskService:
         self._save()
         return task
 
+    def mark_step_awaiting_approval(
+        self, task_id: str, approval_id: str, *, resource: str | None = None
+    ) -> str | None:
+        """把受影响步骤标为等待审批；其余步骤保持 READY 可继续执行。"""
+        task = self._get(task_id)
+        steps = list(task.plan.steps)
+        ready = {step.id for step in self.ready_steps(task_id)}
+        index = next(
+            (
+                i
+                for i, step in enumerate(steps)
+                if step.status is PlanStepStatus.RUNNING
+                and (resource is None or step.resource == resource)
+            ),
+            None,
+        )
+        if index is None:
+            index = next(
+                (
+                    i
+                    for i, step in enumerate(steps)
+                    if step.status is PlanStepStatus.PENDING
+                    and step.id in ready
+                    and (resource is None or step.resource == resource)
+                ),
+                None,
+            )
+        if index is None:
+            return None
+        steps[index] = steps[index].model_copy(
+            update={
+                "status": PlanStepStatus.AWAITING_APPROVAL,
+                "approval_id": approval_id,
+            }
+        )
+        task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
+        self._touch(task, "await_approval", TaskActor.SYSTEM, detail=approval_id)
+        self._save()
+        return steps[index].id
+
+    def release_step_approval(
+        self, approval_id: str, *, approved: bool, reason: str = ""
+    ) -> tuple[str, str] | None:
+        """审批结束后释放步骤：批准继续 RUNNING，拒绝回到 PENDING 供重规划。"""
+        for task in self._tasks.values():
+            steps = list(task.plan.steps)
+            index = next(
+                (i for i, step in enumerate(steps) if step.approval_id == approval_id), None
+            )
+            if index is None:
+                continue
+            step = steps[index]
+            steps[index] = step.model_copy(
+                update={
+                    "status": (PlanStepStatus.RUNNING if approved else PlanStepStatus.PENDING),
+                    "approval_id": None,
+                    "failure": None if approved else (reason or "approval rejected"),
+                }
+            )
+            task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
+            self._touch(
+                task,
+                "release_approval",
+                TaskActor.SYSTEM,
+                detail=f"{approval_id}:{step.id}",
+            )
+            self._save()
+            return task.id, step.id
+        return None
+
     def replan(
         self, task_id: str, steps: Sequence[PlanStep], *, mode: PlanMode | None = None
     ) -> UnifiedTask:

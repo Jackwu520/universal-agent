@@ -44,11 +44,18 @@ async def runtime_for(tmp_path: Path, script: list[object]) -> Runtime:
     return await Runtime.create(settings_for(tmp_path), llm=registry)
 
 
+def _admin_client(app: object) -> TestClient:
+    """FIX-02：管理/审批接口要求本机回环 + 管理凭据；测试从装配注入的值读取。"""
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    client.headers.update({"x-ua-control-token": app.state.admin_token})  # type: ignore[attr-defined]
+    return client
+
+
 @pytest.fixture
 def client(tmp_path: Path):
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as test_client:
+    with _admin_client(app) as test_client:
         yield test_client
 
 
@@ -61,7 +68,7 @@ def asyncio_run(coro):
 def test_stream_frames_carry_event_type(tmp_path: Path) -> None:
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
         frames: list[dict[str, object]] = []
         with client.stream(
@@ -117,7 +124,7 @@ def test_skills_endpoint_lists_loaded_skills(tmp_path: Path) -> None:
     )
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("x")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         skills = client.get("/skills").json()
 
     assert skills == [
@@ -169,7 +176,7 @@ def test_permission_travels_from_request_to_turn_start(tmp_path: Path) -> None:
     """档位必须随请求到进程内，且落在 turn/start 上——否则事后说不清"当时凭什么放行"。"""
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
         frames = _collect(client, session_id, "hi", permission="readonly")
         started = next(frame for frame in frames if frame["type"] == "agent/turn-start")
@@ -192,7 +199,7 @@ def test_readonly_denies_write_without_asking(tmp_path: Path) -> None:
     ]
     runtime = asyncio_run(runtime_for(tmp_path, script))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
         frames = _collect(client, session_id, "写个文件", permission="readonly")
 
@@ -206,7 +213,7 @@ def test_readonly_denies_write_without_asking(tmp_path: Path) -> None:
 def test_unknown_permission_is_rejected(tmp_path: Path) -> None:
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
         response = client.post(
             f"/sessions/{session_id}/stream", json={"text": "hi", "permission": "yolo"}
@@ -420,7 +427,7 @@ def test_session_detail_exposes_goal(tmp_path: Path) -> None:
         )
     )
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         session_id = client.post("/sessions", json={"title": "s"}).json()["session_id"]
         with client.stream(
             "POST", f"/sessions/{session_id}/stream", json={"text": "改登录页"}
@@ -448,7 +455,7 @@ def test_skills_errors_endpoint_reports_broken_files(tmp_path: Path) -> None:
 
     runtime = asyncio_run(runtime_for(tmp_path, [text_stream("x")]))
     app = create_app(settings_for(tmp_path), runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         skills = client.get("/skills").json()
         errors = client.get("/skills/errors").json()
 
@@ -479,7 +486,7 @@ def test_workspace_switch_allowlist_and_effect(tmp_path: Path) -> None:
     runtime = asyncio_run(Runtime.create(configured, llm=registry))
 
     app = create_app(configured, runtime=runtime)
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         options = client.get("/workspaces").json()
         assert [item["path"] for item in options["options"]] == [
             str(tmp_path.resolve()),
@@ -501,7 +508,7 @@ def test_workspace_switch_allowlist_and_effect(tmp_path: Path) -> None:
     assert runtime.settings.workspace == second.resolve()
 
     # 切走之后必须还能切回来：白名单是构造时冻结的，不能跟着 settings.workspace 漂移。
-    with TestClient(app) as client:
+    with _admin_client(app) as client:
         back = client.post("/workspace/switch", json={"path": str(tmp_path)})
         assert back.status_code == 200
         assert runtime.execution.workspace.root == tmp_path.resolve()

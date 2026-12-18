@@ -1,0 +1,206 @@
+"""统一授权的数据契约：风险等级、授权、审批与审计事件。
+
+这里只定义"是什么"，不定义"谁来决定"。判定与持久化在 `service.py`，
+执行接入在 `platform/bootstrap`。契约放在 security 分区内，避免 runtime
+或 interfaces 反向定义安全语义。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
+from pydantic import Field
+
+from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.security.policy.permission import DecisionKind, PermissionMode
+
+
+class RiskLevel(StrEnum):
+    """风险等级：R0 最低，R4 最高；未知一律按 R3 处理。"""
+
+    R0 = "R0"
+    R1 = "R1"
+    R2 = "R2"
+    R3 = "R3"
+    R4 = "R4"
+
+
+RISK_RANK: dict[RiskLevel, int] = {
+    RiskLevel.R0: 0,
+    RiskLevel.R1: 1,
+    RiskLevel.R2: 2,
+    RiskLevel.R3: 3,
+    RiskLevel.R4: 4,
+}
+
+
+class GrantScope(StrEnum):
+    ONCE = "once"
+    TASK = "task"
+    TIMED = "timed"
+    LIMITED = "limited"
+    LONG_TERM = "long_term"
+
+
+class GrantStatus(StrEnum):
+    ACTIVE = "active"
+    DISABLED = "disabled"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+    EXHAUSTED = "exhausted"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    CONSUMED = "consumed"
+
+
+class ApprovalDecisionScope(StrEnum):
+    ONCE = "once"
+    TASK = "task"
+    TIMED = "timed"
+
+
+class AuditKind(StrEnum):
+    GRANT_CREATED = "grant_created"
+    GRANT_UPDATED = "grant_updated"
+    GRANT_DISABLED = "grant_disabled"
+    GRANT_REVOKED = "grant_revoked"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_APPROVED = "approval_approved"
+    APPROVAL_REJECTED = "approval_rejected"
+    APPROVAL_CANCELLED = "approval_cancelled"
+    APPROVAL_EXPIRED = "approval_expired"
+    TOOL_DECIDED = "tool_decided"
+    TOOL_EXECUTED = "tool_executed"
+    EMERGENCY_STOP = "emergency_stop"
+    EMERGENCY_RESUME = "emergency_resume"
+    PLUGIN_CLAIM = "plugin_claim"
+    RECOVERED = "recovered"
+    # FIX-03：审批恢复执行的审计事件
+    RESUME_SCHEDULED = "resume_scheduled"
+    RESUME_EXECUTED = "resume_executed"
+    RESUME_BLOCKED = "resume_blocked"
+
+
+class AuthorizationGrant(StrictModel):
+    id: str = Field(min_length=1, max_length=120)
+    name: str = Field(default="", max_length=200)
+    scope: GrantScope
+    status: GrantStatus = GrantStatus.ACTIVE
+    mode: PermissionMode = PermissionMode.ASK
+    #  glob 匹配工具名、路径/资源参数与动作；空元组表示不限制该维度。
+    tools: tuple[str, ...] = ()
+    resources: tuple[str, ...] = ()
+    actions: tuple[str, ...] = ()
+    # 允许自动放行的最高风险；长期授权不得覆盖 R4。
+    max_risk: RiskLevel = RiskLevel.R2
+    session_id: str | None = None
+    task_id: str | None = None
+    subject: str | None = None  # user / schedule / subagent:<id> 等执行主体标签
+    expires_at: datetime | None = None
+    max_uses: int | None = Field(default=None, ge=1)
+    used: int = 0
+    actor: str = "user"
+    reason: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+
+class ApprovalRecord(StrictModel):
+    id: str = Field(min_length=1, max_length=120)
+    fingerprint: str = Field(min_length=1, max_length=200)
+    session_id: str
+    tool_call_id: str | None = None
+    task_id: str | None = None
+    tool: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    danger: str
+    risk: RiskLevel
+    reason: str
+    must_confirm: bool = False
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    decision_scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
+    grant_id: str | None = None
+    note: str | None = None
+    created_at: datetime
+    expires_at: datetime | None = None
+    resolved_at: datetime | None = None
+    version: int = 1
+
+
+class ApprovalToken(StrictModel):
+    id: str
+    approval_id: str
+    fingerprint: str
+    created_at: datetime
+    consumed: bool = False
+
+
+class ResumeStatus(StrEnum):
+    """审批恢复执行的状态。"""
+
+    PENDING = "pending"  # 已批准、待重新驱动原操作
+    EXECUTED = "executed"  # 已重新驱动并完成核验
+    BLOCKED = "blocked"  # 重新校验未通过，禁止执行
+    INVALIDATED = "invalidated"  # 参数/授权变化，旧意图作废
+
+
+class ResumeIntent(StrictModel):
+    """FIX-03：审批通过后恢复执行所需的最小操作信息。
+
+    审批等待发生在工具 handler 之前（ToolExecutor._ask 在 _execute 之前），
+    因此"等待审批"时操作**尚未执行**，可以安全重放。本记录只保存重放所需的
+    最小信息，不复制会话历史、不复制完整任务成果。
+    """
+
+    id: str
+    approval_id: str
+    fingerprint: str
+    session_id: str
+    task_id: str | None = None
+    tool_call_id: str | None = None
+    tool: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    danger: str
+    risk: RiskLevel
+    version: int = 1
+    status: ResumeStatus = ResumeStatus.PENDING
+    reason: str = ""
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class AuditEvent(StrictModel):
+    id: str
+    at: datetime
+    kind: AuditKind
+    actor: str
+    session_id: str | None = None
+    task_id: str | None = None
+    tool: str | None = None
+    resource: str | None = None
+    grant_id: str | None = None
+    approval_id: str | None = None
+    decision: str | None = None
+    risk: RiskLevel | None = None
+    reason: str = ""
+    detail: dict[str, object] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationDecision:
+    kind: DecisionKind
+    reason: str
+    rule: str | None = None
+    remember: bool = True
+    risk: RiskLevel = RiskLevel.R3
+    grant_id: str | None = None
+    approval_id: str | None = None
+    must_confirm: bool = False
