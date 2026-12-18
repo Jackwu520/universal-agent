@@ -73,6 +73,7 @@ from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
+from universal_agent.agent.runtime.task.service import UnifiedTaskService
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -94,6 +95,9 @@ from universal_agent.extensions.capabilities.tools.definitions.task import (
 )
 from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
     build_task_memory_tools,
+)
+from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
+    build_unified_task_tools,
 )
 from universal_agent.extensions.capabilities.tools.definitions.visual import build_visual_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
@@ -259,6 +263,7 @@ class Runtime:
         mock_home_store: MockHomeStore | None = None,
         proactive: ProactiveEngine | None = None,
         heartbeat: HeartbeatService | None = None,
+        unified_tasks: UnifiedTaskService | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -282,6 +287,10 @@ class Runtime:
         self._attachments = attachments
         self.home_store = home_store
         self.clock = clock or SystemClock()
+        # 统一任务投影：跨会话只有一份，工具/API/后台驱动看到同一个真相。
+        self.unified_tasks = unified_tasks or UnifiedTaskService(
+            settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
+        )
         self._connectors = list(connectors)
         # 必须持有 MCP client 的引用：`ToolDefinition` 的 handler 是闭包，
         # client 被 GC 之后工具就全部变成 "is not running"，而报错会出现在
@@ -403,6 +412,9 @@ class Runtime:
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
         tools.extend(build_default_tools(execution, jobs=exec_jobs))
+        # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
+        # 权限收窄仍由 ToolExecutor + Policy 决定，工具本身不提供绕过审批的通路。
+        tools.extend(build_unified_task_tools())
         # Context 2.0 的只读回查与模型笔记工具：两个开关都开才注册（关闭时模型看不到
         # 工具名，也就不会声称自己能回查）；会话层的服务由 Agent 自己按 log 构造。
         if settings.context_2_0 and settings.context_recall:
@@ -1408,6 +1420,7 @@ class Runtime:
             "execution": self.execution,
             "memory": self.memory,
             "skills": self.skills,
+            "unified_task": self.unified_tasks,
         }
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:

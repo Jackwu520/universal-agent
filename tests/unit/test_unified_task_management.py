@@ -1,0 +1,374 @@
+"""TASK-07 统一任务管理与规划的确定性验收。
+
+覆盖任务书/计划分离、渐进式 DAG、一任务一主会话、子代理协作、后台触发幂等、
+主动任务授权、恢复安全与管理接口边界。所有场景用 FrozenClock + 临时目录，无真实等待。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
+from universal_agent.agent.kernel.types.task import (
+    PlanMode,
+    PlanStep,
+    PlanStepStatus,
+    TaskActor,
+    TaskSource,
+    TaskVerification,
+    UnifiedTaskStatus,
+)
+from universal_agent.agent.runtime.task.service import (
+    TaskManagementError,
+    UnifiedTaskService,
+)
+from universal_agent.extensions.capabilities.contracts.types import ToolContext
+from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
+    build_unified_task_tools,
+)
+
+START = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
+
+
+def _svc(tmp_path: Path, clock: FrozenClock | None = None) -> UnifiedTaskService:
+    return UnifiedTaskService(tmp_path / "unified_tasks.json", clock=clock or FrozenClock(START))
+
+
+def _step(step_id: str, *deps: str) -> PlanStep:
+    return PlanStep(id=step_id, title=f"step {step_id}", depends_on=deps)
+
+
+def _condition(path: str = "artifact.txt") -> AcceptanceCondition:
+    return AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path=path)
+
+
+def _user_task(svc: UnifiedTaskService, task_id: str = "t1") -> None:
+    svc.create(
+        task_id,
+        task_id,
+        f"完成 {task_id}",
+        acceptance=[_condition()],
+    )
+
+
+def test_simple_task_needs_no_complex_plan(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    task = svc.create("simple", "简单任务", "把文件写好")
+    assert task.status is UnifiedTaskStatus.ACTIVE
+    assert task.plan.mode is PlanMode.DIRECT
+    assert task.plan.steps == ()
+    done = svc.complete("simple", TaskVerification(verified=True, reason="file exists"))
+    assert done.status is UnifiedTaskStatus.COMPLETED
+    assert done.verification is not None and done.verification.verified
+
+
+def test_complex_task_splits_and_keeps_making_progress(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc, "complex")
+    svc.set_plan("complex", [_step("a"), _step("b", "a"), _step("c", "b")], mode=PlanMode.DAG)
+    for step_id in ("a", "b", "c"):
+        svc.start_step("complex", step_id)
+        svc.advance_step("complex", step_id, f"{step_id} done")
+    task = svc.get("complex")
+    assert task is not None
+    assert task.progress == 1.0
+    assert task.stage_results == ("a done", "b done", "c done")
+    assert task.status is UnifiedTaskStatus.ACTIVE  # 完成仍需核验
+
+
+def test_dependency_order_is_respected(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b", "a"), _step("c", "b")], mode=PlanMode.DAG)
+    assert [s.id for s in svc.ready_steps("t1")] == ["a"]
+    svc.start_step("t1", "a")
+    svc.advance_step("t1", "a", "ok")
+    assert [s.id for s in svc.ready_steps("t1")] == ["b"]
+    with pytest.raises(TaskManagementError) as exc:
+        svc.start_step("t1", "c")
+    assert exc.value.code == "TASK_CONFLICT"
+
+
+def test_independent_steps_can_run_in_parallel(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b"), _step("join", "a", "b")], mode=PlanMode.DAG)
+    assert [s.id for s in svc.ready_steps("t1")] == ["a", "b"]
+    svc.start_step("t1", "a", session_id="session-a")
+    svc.start_step("t1", "b", session_id="session-b")
+    svc.advance_step("t1", "a", "a ok")
+    assert [s.id for s in svc.ready_steps("t1")] == []
+    svc.advance_step("t1", "b", "b ok")
+    assert [s.id for s in svc.ready_steps("t1")] == ["join"]
+
+
+def test_cycles_and_invalid_references_are_rejected(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    before = svc.get("t1")
+    assert before is not None
+    with pytest.raises(TaskManagementError) as cycle:
+        svc.set_plan("t1", [_step("a", "b"), _step("b", "a")], mode=PlanMode.DAG)
+    assert cycle.value.code == "TASK_INVALID_PLAN"
+    with pytest.raises(TaskManagementError) as missing:
+        svc.set_plan("t1", [_step("a", "ghost")], mode=PlanMode.DAG)
+    assert missing.value.code == "TASK_INVALID_PLAN"
+    after = svc.get("t1")
+    assert after is not None and after.plan == before.plan
+
+
+def test_brief_change_invalidates_plan_but_preserves_user_acceptance(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b", "a")], mode=PlanMode.LIGHTWEIGHT)
+    original = svc.get("t1")
+    assert original is not None
+    original_revision = original.brief.revision
+    amended = svc.amend_brief(
+        "t1",
+        objective="改成新的交付目标",
+        acceptance=[_condition("new_artifact.txt")],
+        reason="用户改需求",
+    )
+    assert amended.brief.objective == "改成新的交付目标"
+    assert amended.brief.acceptance[0].path == "new_artifact.txt"
+    assert amended.brief.revision == original_revision + 1
+    assert amended.plan.invalidated is True
+    assert svc.ready_steps("t1") == []
+    with pytest.raises(TaskManagementError) as exc:
+        svc.amend_brief("t1", objective="模型偷改", actor=TaskActor.MODEL)
+    assert exc.value.code == "TASK_FORBIDDEN"
+
+
+def test_pause_resume_cancel_archive(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    assert svc.pause("t1").status is UnifiedTaskStatus.PAUSED
+    assert svc.resume("t1").status is UnifiedTaskStatus.ACTIVE
+    cancelled = svc.cancel("t1", reason="用户取消")
+    assert cancelled.status is UnifiedTaskStatus.CANCELLED
+    assert cancelled.autonomy.enabled is False
+    archived = svc.archive("t1")
+    assert archived.status is UnifiedTaskStatus.ARCHIVED
+    with pytest.raises(TaskManagementError) as exc:
+        svc.set_plan("t1", [_step("x")])
+    assert exc.value.code == "TASK_ARCHIVED"
+
+
+def test_restart_recovery_never_retries_unknown_side_effect(tmp_path: Path) -> None:
+    clock = FrozenClock(START)
+    svc = _svc(tmp_path, clock)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a")])
+    svc.start_step("t1", "a", session_id="s1")
+
+    recovered = _svc(tmp_path, clock)
+    assert recovered.recover_interrupted() == 0  # 构造时已恢复一次
+    task = recovered.get("t1")
+    assert task is not None
+    assert task.status is UnifiedTaskStatus.BLOCKED
+    assert task.plan.steps[0].status is PlanStepStatus.FAILED
+    assert "result unknown" in (task.plan.steps[0].failure or "")
+    assert recovered.ready_steps("t1") == []
+    assert any(entry.action == "recover" for entry in task.history)
+
+
+def test_one_primary_session_and_task_context_isolation(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc, "t1")
+    _user_task(svc, "t2")
+    svc.bind_session("t1", "session-1")
+    assert svc.bind_session("t1", "session-1").links.primary_session_id == "session-1"
+    with pytest.raises(TaskManagementError) as exc:
+        svc.bind_session("t1", "session-2")
+    assert exc.value.code == "TASK_CONFLICT"
+    svc.bind_session("t2", "session-3")
+    assert svc.get("t1") is not None and svc.get("t2") is not None
+    assert svc.get("t1").links.primary_session_id != svc.get("t2").links.primary_session_id
+
+
+def test_subagent_result_returned_without_permission_broadening(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    svc.create(
+        "parent",
+        "父任务",
+        "整合结果",
+        authorization_ref="auth:parent",
+    )
+    with pytest.raises(TaskManagementError) as exc:
+        svc.create(
+            "child-bad",
+            "越权子任务",
+            "扩大授权",
+            parent_id="parent",
+            authorization_ref="auth:broader",
+        )
+    assert exc.value.code == "TASK_FORBIDDEN"
+    child = svc.create(
+        "child",
+        "子任务",
+        "独立调查",
+        source=TaskSource.SUBAGENT,
+        parent_id="parent",
+        session_id="child-session",
+    )
+    assert child.links.authorization_ref == "auth:parent"
+    assert child.links.parent_id == "parent"
+    parent = svc.report_child("parent", "child", "调查完成", ok=True)
+    assert any("child: 调查完成" in result for result in parent.stage_results)
+    failed = svc.report_child("parent", "child", "子任务失败", ok=False)
+    assert failed.status is UnifiedTaskStatus.BLOCKED
+
+
+def test_local_replan_after_step_failure(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b", "a"), _step("c", "b")], mode=PlanMode.DAG)
+    svc.start_step("t1", "a")
+    svc.advance_step("t1", "a", "a ok")
+    svc.start_step("t1", "b")
+    blocked = svc.fail_step("t1", "b", "模型调用失败")
+    assert blocked.status is UnifiedTaskStatus.BLOCKED
+
+    replanned = svc.replan("t1", [_step("b2", "a"), _step("c", "b2")], mode=PlanMode.DAG)
+    assert replanned.status is UnifiedTaskStatus.ACTIVE
+    assert [s.id for s in replanned.plan.steps] == ["a", "b2", "c"]
+    assert replanned.plan.steps[0].status is PlanStepStatus.DONE
+    assert "模型调用失败" in replanned.failures
+
+
+def test_trigger_idempotency_across_background_systems(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    scheduler, created = svc.ensure_triggered(
+        "sched-1", TaskSource.SCHEDULE, "schedule:42", name="周期任务", objective="定时检查"
+    )
+    assert created is True
+    event, again = svc.ensure_triggered(
+        "evt-1", TaskSource.SCHEDULE, "schedule:42", name="重复触发", objective="不应生效"
+    )
+    assert again is False and event.id == scheduler.id
+    heartbeat, hb_created = svc.ensure_triggered(
+        "hb-1", TaskSource.SCHEDULE, "heartbeat:9", name="心跳任务", objective="检查进度"
+    )
+    assert hb_created is True and heartbeat.id != scheduler.id
+
+
+def test_unauthorized_proactive_task_has_no_execution_path(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    svc.create(
+        "proactive",
+        "主动探索",
+        "收集方向信息",
+        source=TaskSource.PROACTIVE,
+        actor=TaskActor.MODEL,
+    )
+    task = svc.get("proactive")
+    assert task is not None and task.status is UnifiedTaskStatus.PENDING
+    svc.set_plan("proactive", [_step("scan")], mode=PlanMode.DIRECT)
+    assert svc.ready_steps("proactive") == []
+    svc.propose_autonomy("proactive", "探索日志异常")
+    assert svc.get("proactive").autonomy.enabled is False
+    with pytest.raises(TaskManagementError) as exc:
+        svc.set_autonomy("proactive", enabled=True)
+    assert exc.value.code == "TASK_FORBIDDEN"
+
+
+def test_model_declaration_cannot_bypass_verification(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    declared = svc.complete(
+        "t1",
+        TaskVerification(verified=True, reason="模型自称完成", source=TaskActor.MODEL),
+        actor=TaskActor.MODEL,
+    )
+    assert declared.verification is not None
+    assert declared.verification.verified is False
+    assert declared.status is UnifiedTaskStatus.ACTIVE
+    verified = svc.complete("t1", TaskVerification(verified=True, reason="核验通过"))
+    assert verified.status is UnifiedTaskStatus.COMPLETED
+
+
+def test_user_can_query_modify_and_close_autonomy(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    svc.create("auto", "自主任务", "持续观察", authorization_ref="auth:auto")
+    svc.propose_autonomy("auto", "观察异常", actor=TaskActor.MODEL)
+    enabled = svc.set_autonomy("auto", enabled=True, direction="观察性能", max_rounds=3)
+    assert enabled.autonomy.enabled is True
+    assert enabled.autonomy.direction == "观察性能"
+    assert enabled.status is UnifiedTaskStatus.ACTIVE
+    closed = svc.set_autonomy("auto", enabled=False)
+    assert closed.autonomy.enabled is False
+    assert any(entry.action == "set_autonomy" for entry in svc.history("auto"))
+
+
+def test_history_query_and_archive_stops_proactive_execution(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a")])
+    svc.start_step("t1", "a")
+    svc.advance_step("t1", "a", "done")
+    svc.complete("t1", TaskVerification(verified=True, reason="核验通过"))
+    svc.archive("t1")
+    archived = svc.get("t1")
+    assert archived is not None and archived.status is UnifiedTaskStatus.ARCHIVED
+    assert svc.ready_steps("t1") == []
+    actions = [entry.action for entry in svc.history("t1")]
+    assert {"create", "set_plan", "start_step", "advance_step", "complete", "archive"} <= set(
+        actions
+    )
+
+
+def test_existing_goal_acceptance_contract_is_reused(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    task = svc.create("goal", "复用目标契约", "交付文件", acceptance=[_condition("goal.txt")])
+    assert task.brief.acceptance[0].kind is AcceptanceKind.FILE_EXISTS
+    assert task.authoritative is True
+    with pytest.raises(TaskManagementError) as exc:
+        svc.amend_brief("goal", acceptance=[], actor=TaskActor.MODEL)
+    assert exc.value.code == "TASK_FORBIDDEN"
+
+
+async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = ToolContext(
+        session_id="session-1",
+        turn=1,
+        step=1,
+        services={"unified_task": svc},
+    )
+
+    declared = await tools["task_manage"].handler(
+        ctx, tools["task_manage"].args_model(action="declare_complete", task_id="t1")
+    )
+    assert declared.is_error is False
+    assert svc.get("t1").verification.verified is False
+
+    cycle = await tools["task_plan"].handler(
+        ctx,
+        tools["task_plan"].args_model(
+            task_id="t1",
+            action="set",
+            mode="dag",
+            steps=[
+                {"id": "a", "depends_on": ["b"]},
+                {"id": "b", "depends_on": ["a"]},
+            ],
+        ),
+    )
+    assert cycle.is_error is True
+    assert svc.get("t1").plan.steps == ()
+
+    forbidden = await tools["task_manage"].handler(
+        ctx,
+        tools["task_manage"].args_model(
+            action="create", task_id="t2", objective="模型自建权威任务"
+        ),
+    )
+    assert forbidden.is_error is False  # 模型可以建轻量任务，但不能设定用户验收条件
+    assert svc.get("t2").brief.acceptance == []
