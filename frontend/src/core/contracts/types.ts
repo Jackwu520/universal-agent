@@ -112,11 +112,34 @@ export type BackendTaskStatus =
   | 'exhausted'
   | 'needs_repair'
 
+/** 后端给出的可执行操作提示（与 `/tasks` 列表项、`/tasks/{id}` 的 actions 同名同义）。 */
+export interface TaskActions {
+  pause: boolean
+  resume: boolean
+  clear: boolean
+  cancel_turn: boolean
+  cancel_driver: boolean
+  confirm: boolean
+  reverify: boolean
+}
+
 export interface TaskProjection {
   status: BackendTaskStatus
   drivable: boolean
   reason: string | null
   completion_verified: boolean | null
+  /** FE-04 产品接口层追加字段（旧后端没有，读取时一律可选）。 */
+  goal_id?: string | null
+  phase?: GoalPhase | null
+  revision?: number | null
+  round_no?: number | null
+  max_rounds?: number | null
+  verification_state?: VerificationState | null
+  verification_source?: string | null
+  verification_reason?: string | null
+  evidence?: string[]
+  blocker?: string | null
+  actions?: TaskActions
 }
 
 export interface SessionDetail {
@@ -129,6 +152,10 @@ export interface SessionDetail {
   goal?: Goal | null
   /** 任务相位投影：区分 complete（核验通过）与 unverified（仅有完成声明）。 */
   task?: TaskProjection
+  /** FE-04：任务恢复诊断（中断原因、未定论工具调用、可恢复动作）。 */
+  recovery?: RecoveryView | null
+  /** FE-04：后端当前挂起的待审批数量（只计数，不带参数）。 */
+  pending_approvals?: number
 }
 
 /** `GET /sessions/{id}/status`：这个会话现在在忙吗，inbox 里压着几条。 */
@@ -280,14 +307,21 @@ export interface ApprovalRequest {
   danger: string
   reason: string
   arguments: Record<string, JsonValue>
+  /** FE-04 审批元信息：后端 `GET /sessions/{id}/approvals` 现在直接返回完整字段。 */
+  approval_id?: string
+  session_id?: string
   /**
    * 必须逐次人工确认（重放守卫 / always_confirm / 后台执行守卫）。
    *
-   * 后端 `GET /sessions/{id}/approvals` 目前**不返回**该字段（APPROVAL-META-01），
-   * 但会话事件 `approval/asked` 里有；前端在轮询到待审批项时用事件补齐，
-   * 补齐不到时保守按 false 处理（不臆造）。
+   * FE-04 起后端直接返回；字段缺失/未知时前端按保守策略处理：
+   * 不自动批准、不扩大授权（不显示「本会话全部允许」）、仅本次明确审批。
    */
   must_confirm?: boolean
+  /** 只有后端明确允许记忆授权时才为 true；未知视为不允许。 */
+  rememberable?: boolean
+  rememberable_known?: boolean
+  requested_at?: string | null
+  timeout_at?: string | null
 }
 
 export interface ToolOutcome {
@@ -309,8 +343,9 @@ export type StreamChunk =
   | { type: 'usage'; usage: Usage }
   | { type: 'finish'; reason: string; error?: { code: string; message: string } | null }
 
-/** SSE 帧：`{ type: "agent/chunk", data: {...} }`。 */
+/** SSE 帧：`{ type: "agent/chunk", data: {...} }`；`id` 来自 `id:` 行（事件 seq，用于断线续传）。 */
 export interface StreamFrame<T = unknown> {
+  id?: string
   type: string
   data: T
 }
@@ -452,6 +487,8 @@ export interface SettingsView {
   images: boolean
   config_path: string
   token_guard?: TokenGuardView | null
+  /** FE-04 SETTINGS-BUDGET-RAW-01：后端原始 LLM 预算视图。 */
+  llm_budget?: LlmBudget | null
 }
 
 export interface SettingsPatch {
@@ -524,4 +561,523 @@ export interface UsageView {
     turns: number
   }
   read_at: string
+}
+
+// ————————————————— FE-04 产品接口层契约 —————————————————
+
+/** 后端原始 LLM 预算视图（SETTINGS-BUDGET-RAW-01）。 */
+export interface LlmBudget {
+  context_window: number | null
+  max_output_tokens: number | null
+  safety_margin_tokens: number | null
+  source: string
+  enabled: boolean | null
+  reason: string | null
+  effective_input_budget: number | null
+  output_reserve: number | null
+}
+
+export interface RecoveryNote {
+  code: string
+  tool: string
+  arguments: JsonValue
+}
+
+/** 任务恢复诊断（`GET /sessions/{id}/recovery` 与 `GET /sessions/{id}` 的 recovery）。 */
+export interface RecoveryView {
+  pending_turn: number | null
+  needs_repair: boolean
+  notes: RecoveryNote[]
+  tool_outcome_unknown: number
+  tool_not_started: number
+  can_resume: boolean
+  can_reverify: boolean
+  message: string
+}
+
+/** `GET /tasks` 聚合列表项 / `GET /tasks/{session_id}`。 */
+export interface TaskAggregateItem {
+  session_id: string
+  title: string | null
+  cwd: string | null
+  parent_session: string | null
+  created_at: string
+  updated_at: string
+  goal_id: string | null
+  objective: string | null
+  phase: GoalPhase | null
+  task_status: BackendTaskStatus
+  drivable: boolean
+  reason: string | null
+  round_no: number | null
+  max_rounds: number | null
+  rounds_started: number
+  revision: number | null
+  blocker: string | null
+  completion_verified: boolean | null
+  verification_state: VerificationState | null
+  verification_source: string | null
+  verification_reason: string | null
+  pending_approvals: number
+  running: boolean
+  driver_inflight: boolean
+  open_turn: number | null
+  actions: TaskActions
+  recovery?: RecoveryView
+  // 子代理扩展字段（`GET /sessions/{id}/subagents`）
+  summary?: string
+  tool_calls?: number
+  started_at?: string | null
+  ended_at?: string | null
+  status?: string
+  role?: string
+}
+
+export interface TasksPage {
+  items: TaskAggregateItem[]
+  total: number
+  scanned: number
+  truncated: boolean
+  errors: number
+  next_cursor: string | null
+}
+
+export interface SubagentsView {
+  parent_session_id: string
+  count: number
+  items: TaskAggregateItem[]
+}
+
+export interface GoalControlResult {
+  goal: Goal | null
+  task: TaskProjection
+  cleared?: boolean
+  previous_goal_id?: string | null
+}
+
+export interface ReverifyResult {
+  goal: Goal | null
+  task: TaskProjection
+  verified: boolean
+  reason: string
+  evidence: string[]
+}
+
+export interface CancelResult {
+  cancelled: boolean
+  scope?: 'turn' | 'driver' | 'all'
+  driver_inflight?: boolean
+  driver_stopped?: boolean
+  goal_paused?: boolean
+  goal?: Goal | null
+  approvals_rejected?: number
+}
+
+export interface ReplayEvent {
+  seq: number
+  ts: string | null
+  type: string
+  data: Record<string, JsonValue>
+}
+
+export interface ReplayEventsView {
+  session_id: string
+  latest_seq: number
+  after_seq: number
+  has_more: boolean
+  events: ReplayEvent[]
+}
+
+export interface AttachmentUploadResult {
+  attachment_id: string
+  session_id: string
+  name: string
+  mime: string
+  size: number
+  sha256: string
+  width: number
+  height: number
+  url: string
+  multimodal_send: boolean
+  note?: string
+}
+
+// —— 通知历史（进程内有界缓冲，`persistent: false`） ——
+
+export interface NoticeHistoryItem {
+  id: number
+  type: string
+  text: string
+  source: string
+  at: string | number
+  session_id?: string | null
+  data?: Record<string, JsonValue> | null
+}
+
+export interface NoticeHistoryView {
+  items: NoticeHistoryItem[]
+  last_id: number
+  ack_id: number
+  unread: number
+  persistent: boolean
+  note?: string
+}
+
+export interface NoticeAckResult {
+  acked: number
+  last_id: number
+  unread: number
+}
+
+// —— 后台作业（本进程 shell 句柄） ——
+
+export interface JobHandleView {
+  id: string
+  command: string
+  cwd: string | null
+  pid: number | null
+  status: string
+  running: boolean
+  exit_code: number | null
+  elapsed_s: number
+  duration_ms: number
+  stdout_size: number
+  stderr_size: number
+}
+
+export interface JobsView {
+  items: JobHandleView[]
+  count: number
+  available: boolean
+  persistent: boolean
+  managed_jobs_available: boolean
+  note?: string
+}
+
+// —— 运行时能力画像 ——
+
+export interface RuntimeFeatures {
+  tasks: boolean
+  approvals: boolean
+  notices_push: boolean
+  notices_history: boolean
+  reminders: boolean
+  memories: boolean
+  jobs: boolean
+  managed_jobs: boolean
+  attachments: boolean
+  multimodal_send: boolean
+  subagents: boolean
+  task_recovery: boolean
+  event_replay: boolean
+  heartbeat: boolean
+  scheduler: boolean
+  event_rules: boolean
+  proactive: boolean
+  task_memory: boolean
+  context_2_0: boolean
+  runtime_lifecycle: boolean
+}
+
+export interface RuntimeInfo {
+  backend: 'ua-2' | 'main' | string
+  features: RuntimeFeatures
+  llm_budget: LlmBudget | null
+  workspace: string
+  notice_bus: boolean
+  generated_at: string
+}
+
+// —— 提醒（复用 ReminderStore） ——
+
+export interface ReminderView {
+  id: string
+  text: string
+  kind: string
+  due_at: string
+  created_at: string
+  interval_seconds?: number | null
+  done: boolean
+  last_fired_at?: string | null
+  fire_count: number
+}
+
+export interface ReminderList {
+  items: ReminderView[]
+  count: number
+  now: string
+  persistent: boolean
+}
+
+// —— 记忆与经历（复用 MemoryStore，前端只读/受限写入） ——
+
+export type MemoryKind = 'fact' | 'rule' | 'preference'
+
+export type ExperienceType = 'solution' | 'procedure' | 'pitfall'
+
+export type ExperienceStatus = 'candidate' | 'confirmed' | 'rejected'
+
+export interface AppliesToView {
+  tools: string[]
+  worlds: string[]
+  os: string[]
+  paths: string[]
+}
+
+export interface ExperienceOrigin {
+  session_id: string
+  seqs: number[]
+  turn?: number | null
+}
+
+export interface ExperienceMetaView {
+  type: ExperienceType | null
+  status: ExperienceStatus
+  conditions: string[]
+  applies_to: AppliesToView
+  origin: ExperienceOrigin[]
+  evidence: { successes: number; failures: number }
+  observed: string
+  inference: string
+  updated_at?: string | null
+}
+
+export interface MemoryRecordView {
+  id: string
+  text: string
+  tags: string[]
+  created: string
+  updated_at?: string
+  kind: MemoryKind | 'experience' | string
+  scope: string
+  source: string
+  supersedes?: string | null
+  experience?: ExperienceMetaView | null
+  active: boolean
+}
+
+export interface MemoryListPage {
+  items: MemoryRecordView[]
+  total: number
+  limit: number
+  next_cursor: string | null
+  scopes: string[]
+  persistent: boolean
+  storage?: string
+  include_inactive_applies?: boolean
+}
+
+export interface MemoryCreateInput {
+  text: string
+  tags?: string[]
+  kind?: MemoryKind
+  scope?: string
+  supersedes?: string
+}
+
+export interface MemoryPatchInput {
+  text?: string
+  tags?: string[]
+  kind?: MemoryKind
+}
+
+export interface MemoryDeleteResult {
+  deleted: boolean
+  memory_id: string
+  tombstone: boolean
+}
+
+export interface ExperienceTraceEntry {
+  session_id: string
+  seq: number
+  turn: number | null
+  exists: boolean
+  type: string | null
+  ts: string | null
+}
+
+export interface ExperienceRecordView extends MemoryRecordView {
+  experience: ExperienceMetaView | null
+}
+
+export interface ExperienceDetailView extends ExperienceRecordView {
+  trace?: ExperienceTraceEntry[]
+  origin_sessions?: string[]
+}
+
+export interface ExperienceListPage {
+  items: ExperienceRecordView[]
+  total: number
+  limit: number
+  next_cursor: string | null
+  scopes: string[]
+}
+
+export interface ExperienceCreateInput {
+  text: string
+  type?: 'solution' | 'procedure' | 'pitfall'
+  conditions?: string[]
+  applies_to?: Partial<AppliesToView>
+  observed?: string
+  inference?: string
+  tags?: string[]
+  scope?: string
+}
+
+export interface ExperiencePatchInput {
+  text?: string
+  type?: 'solution' | 'procedure' | 'pitfall'
+  conditions?: string[]
+  applies_to?: Partial<AppliesToView>
+}
+
+// —— UA-2 候选后端：心跳 / 调度 / 事件规则 / 主动决策（缺失时后端 503 FEATURE_UNAVAILABLE） ——
+
+export interface HeartbeatTaskView {
+  task_id: string
+  title: string
+  objective: string
+  status: string
+  schedule_mode?: string
+  next_check_at?: string | null
+  last_check_at?: string | null
+  last_outcome?: string | null
+  last_result_summary?: string | null
+  [key: string]: unknown
+}
+
+export interface HeartbeatTaskDetail {
+  task: HeartbeatTaskView
+  status: string
+  objective: string
+  authorization?: Record<string, unknown>
+  schedule?: Record<string, unknown>
+  effective_policy?: string
+  usage?: Record<string, unknown>
+  history?: Array<Record<string, unknown>>
+  changes?: Array<Record<string, unknown>>
+  config_version?: number
+}
+
+export interface HeartbeatStatusView {
+  enabled: boolean
+  scope?: string
+  tasks?: { active: number; paused: number; cancelled: number }
+  inflight_checks?: number
+  config?: Record<string, unknown>
+}
+
+export interface ScheduleView {
+  id: string
+  kind?: string
+  status?: string
+  scope?: string
+  timezone?: string
+  next_fire_at?: string | null
+  last_fired_at?: string | null
+  fire_count?: number
+  version?: number
+  timing?: Record<string, unknown>
+  payload?: Record<string, unknown>
+  created_at?: string
+  updated_at?: string
+  [key: string]: unknown
+}
+
+export interface TriggerView {
+  id: string
+  origin?: string
+  schedule_id?: string | null
+  schedule_kind?: string | null
+  rule_id?: string | null
+  event_type?: string | null
+  subject?: string | null
+  trigger_reason?: string
+  scheduled_for?: string
+  fired_at?: string
+  fire_count?: number
+  status?: string
+  detail?: string | null
+  [key: string]: unknown
+}
+
+export interface EventRuleView {
+  id: string
+  event_types?: string[]
+  sources?: string[] | null
+  subjects?: string[] | null
+  scope?: string
+  status?: string
+  intent?: string
+  version?: number
+  cooldown_seconds?: number
+  created_at?: string
+  updated_at?: string
+  [key: string]: unknown
+}
+
+export interface ProactiveDecisionView {
+  decision_id: string
+  trigger_id?: string
+  trigger_origin?: string
+  decision?: string
+  priority?: string
+  reason?: string
+  suggestion?: string | null
+  proposed_action?: Record<string, unknown> | null
+  scope?: string
+  requires_approval?: boolean
+  status?: string
+  created_at?: string
+  expires_at?: string | null
+  decision_source?: string
+  suppressed_by?: string | null
+  policy_notes?: string[]
+  [key: string]: unknown
+}
+
+export interface ProactiveStatusView {
+  enabled: boolean
+  decisions_total: number
+  by_kind: Record<string, number>
+  by_status: Record<string, number>
+  state?: Record<string, unknown> | null
+  generated_at: string
+}
+
+// —— 会话任务记忆 / 上下文运行信息（只读投影） ——
+
+export interface TaskMemoryRow {
+  seq: number
+  type?: string
+  ts?: string
+  data?: Record<string, JsonValue>
+  [key: string]: unknown
+}
+
+export interface TaskMemoryView {
+  session_id: string
+  context_2_0: boolean
+  current_task_id: string | null
+  active: Array<Record<string, unknown>>
+  records: TaskMemoryRow[]
+  lifecycle: TaskMemoryRow[]
+}
+
+export interface SessionContextView {
+  session_id: string
+  context_2_0: boolean
+  context_dynamic: boolean
+  context_recall: boolean
+  budgets: {
+    task_state_core_chars?: number | null
+    task_state_dynamic_chars?: number | null
+    lightweight_task_ttl_turns?: number | null
+    conservative_window_tokens?: number | null
+  }
+  token_guard: Record<string, unknown>
+  compactions: Array<Record<string, unknown>>
+  trims: Array<Record<string, unknown>>
+  diagnostics: Array<Record<string, unknown>>
+  note?: string
 }

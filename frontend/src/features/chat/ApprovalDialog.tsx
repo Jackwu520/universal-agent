@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+
 import type { ApprovalRequest } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
@@ -19,13 +21,41 @@ const DANGER_CLASS: Record<string, string> = {
  * 三个按钮而不是两个：拒绝 / 允许 / 本会话全部允许。少了第三个，一次多步任务会弹出
  * 十几次同样的框，人就开始无脑点"允许"——那等于没有审批。
  *
- * 例外：`must_confirm`（重放守卫 / always_confirm / 后台执行守卫）必须逐次人工确认，
- * 后端不会把它记为“本会话已批准”。此时不显示「本会话全部允许」（显示了也只是
- * 一个无效按钮），并明确告知原因，避免用户误以为批量放行生效。
+ * 安全门控（FE-04 APPROVAL-META-01 / APPROVAL-PUSH-01）：
+ * - `must_confirm=true`：必须逐次人工确认，后端不会记为“本会话已批准”。不显示
+ *   「本会话全部允许」，并明确告知强制原因。
+ * - 元信息未知（`must_confirm` / `rememberable` 缺失，例如旧后端）：保守处理——
+ *   不自动批准、不扩大授权、只允许本次明确允许/拒绝，隐藏「本会话全部允许」。
+ * - 只有后端明确 `rememberable=true` 且 `must_confirm=false` 才渲染「本会话全部允许」。
+ * - `timeout_at` 到期后禁用按钮并提示等待后端重新同步（超时由后端裁决为拒绝/取消）。
  */
 export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProps) {
   const badge = DANGER_CLASS[request.danger] ?? 'badge--neutral'
   const mustConfirm = request.must_confirm === true
+  const metaKnown =
+    typeof request.must_confirm === 'boolean' || request.rememberable_known === true
+  const unknownMeta = !metaKnown
+  const rememberAllowed =
+    request.must_confirm === false &&
+    request.rememberable === true &&
+    request.rememberable_known !== false
+  const timeoutAt = request.timeout_at ? new Date(request.timeout_at).getTime() : NaN
+  const hasTimeout = Number.isFinite(timeoutAt)
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!hasTimeout) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasTimeout, timeoutAt])
+
+  const expired = hasTimeout && now >= timeoutAt
+  const remaining = hasTimeout ? Math.max(0, Math.ceil((timeoutAt - now) / 1000)) : null
+
+  const decide = (approved: boolean, applyToSession: boolean) => {
+    if (expired) return
+    onDecide(approved, applyToSession)
+  }
 
   return (
     <div className="backdrop">
@@ -55,12 +85,61 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             <div>{request.reason || '策略要求人工确认'}</div>
           </div>
 
+          {(request.approval_id || request.requested_at || hasTimeout) && (
+            <div className="kv approval-meta">
+              <div className="kv__key">审批信息</div>
+              <div className="approval-meta__grid">
+                {request.approval_id && (
+                  <span>
+                    审批 ID：<code>{request.approval_id}</code>
+                  </span>
+                )}
+                {request.requested_at && (
+                  <span>发起：{formatClock(request.requested_at)}</span>
+                )}
+                {hasTimeout && (
+                  <span>
+                    超时：{formatClock(request.timeout_at)}
+                    {remaining !== null && !expired ? `（剩余 ${remaining}s）` : ''}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {mustConfirm && (
             <div className="kv approval-must-confirm" role="note">
               <div className="kv__key">必须逐次确认</div>
               <div>
                 这次调用受安全守卫保护（重放守卫 / 后台无人值守守卫 / 始终确认），
                 必须由你本次明确允许或拒绝，不能使用“本会话全部允许”跳过。
+              </div>
+            </div>
+          )}
+
+          {!mustConfirm && unknownMeta && (
+            <div className="kv approval-must-confirm" role="note">
+              <div className="kv__key">审批元信息未知</div>
+              <div>
+                后端没有提供这次调用的授权范围（must_confirm / rememberable）。
+                为避免扩大授权，只能本次明确允许或拒绝，不提供“本会话全部允许”，也不会被自动批准。
+              </div>
+            </div>
+          )}
+
+          {!mustConfirm && !unknownMeta && !rememberAllowed && (
+            <div className="kv approval-must-confirm" role="note">
+              <div className="kv__key">不支持记忆授权</div>
+              <div>后端明确这次调用不能被记为“本会话已批准”，请本次明确允许或拒绝。</div>
+            </div>
+          )}
+
+          {expired && (
+            <div className="kv approval-must-confirm" role="note">
+              <div className="kv__key">已超时</div>
+              <div>
+                这次审批已超过后端给出的等待时间，后端可能已按超时处理；按钮已禁用，
+                等待界面与后端状态重新同步。
               </div>
             </div>
           )}
@@ -72,19 +151,30 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
         </div>
 
         <div className="dialog__foot">
-          <button className="btn" onClick={() => onDecide(false, false)} type="button">
+          <button
+            className="btn"
+            onClick={() => decide(false, false)}
+            type="button"
+            disabled={expired}
+          >
             拒绝
           </button>
-          {!mustConfirm && (
-            <button className="btn" onClick={() => onDecide(true, true)} type="button">
+          {rememberAllowed && (
+            <button
+              className="btn"
+              onClick={() => decide(true, true)}
+              type="button"
+              disabled={expired}
+            >
               本会话全部允许
             </button>
           )}
           <button
             className="btn btn--primary"
-            onClick={() => onDecide(true, false)}
+            onClick={() => decide(true, false)}
             type="button"
             autoFocus
+            disabled={expired}
           >
             允许
           </button>
@@ -92,4 +182,12 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
       </div>
     </div>
   )
+}
+
+function formatClock(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }

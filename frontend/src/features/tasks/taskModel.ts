@@ -11,8 +11,10 @@
 import type {
   ApprovalRequest,
   Goal,
+  RecoveryView,
   SessionMeta,
   SessionStatus,
+  TaskActions,
   TaskProjection,
   Todo,
 } from '../../core/contracts/types'
@@ -48,6 +50,18 @@ export interface TaskView {
   /** 可以停止：仅当会话确实在跑（`POST /cancel` 是真实接口）。 */
   canStop: boolean
   exportable: boolean
+  /** FE-04：后端给出的可执行操作提示（`/tasks` 的 actions，缺省时按相位保守推导）。 */
+  actions: TaskActions
+  /** FE-04：后端恢复诊断（中断原因/未定论工具/可恢复动作）。 */
+  recovery: RecoveryView | null
+  /** 后端报告的在途待审批数量（聚合接口只给计数）。 */
+  pendingApprovals: number
+  canPause: boolean
+  canResume: boolean
+  canClear: boolean
+  canReverify: boolean
+  canCancelDriver: boolean
+  canCancelTurn: boolean
 }
 
 export interface TaskSignals {
@@ -55,6 +69,18 @@ export interface TaskSignals {
   projection: TaskProjection | null
   status: SessionStatus | null
   approvals: ApprovalRequest[]
+  /** 聚合接口返回的在途待审批计数（不构造假的 ApprovalRequest）。 */
+  pendingApprovals?: number
+  /** 聚合接口返回的进程内运行标记（会话未驻留内存时 status 查询拿不到它）。 */
+  running?: boolean
+}
+
+export interface TaskExtra {
+  actions?: TaskActions
+  recovery?: RecoveryView | null
+  pendingApprovals?: number
+  running?: boolean
+  driverInflight?: boolean
 }
 
 export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
@@ -86,8 +112,8 @@ export const TASK_STATUS_TONE: Record<TaskUiStatus, string> = {
 /** 把后端信号映射成界面状态。顺序即优先级，避免「正在跑却显示已完成」。 */
 export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   const { goal, projection, status, approvals } = signals
-  const running = status?.status === 'running'
-  const pending = approvals.length > 0
+  const running = status?.status === 'running' || signals.running === true
+  const pending = approvals.length > 0 || (signals.pendingApprovals ?? 0) > 0
   if (!goal && (!projection || projection.status === 'no_goal')) {
     return running ? 'running' : 'no_goal'
   }
@@ -117,6 +143,26 @@ export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   }
 }
 
+/** 没有后端 actions 时的保守推导（与后端 task_projection 的规则一致，只少运行态标志）。 */
+export function fallbackActions(
+  goal: Goal | null,
+  projection: TaskProjection | null,
+  running: boolean,
+  driverInflight = false,
+): TaskActions {
+  const phase = goal?.phase ?? projection?.phase ?? null
+  const vstate = goal?.verification?.state ?? projection?.verification_state ?? null
+  return {
+    pause: phase === 'active',
+    resume: phase === 'paused' || phase === 'blocked',
+    clear: goal !== null,
+    cancel_turn: running,
+    cancel_driver: driverInflight || phase === 'active',
+    confirm: phase === 'complete' && (vstate === 'declared' || vstate === 'unverified'),
+    reverify: phase === 'complete' && vstate !== null && vstate !== 'verified',
+  }
+}
+
 export function buildTaskView(
   meta: SessionMeta,
   goal: Goal | null,
@@ -124,9 +170,18 @@ export function buildTaskView(
   todos: Todo[],
   status: SessionStatus | null,
   approvals: ApprovalRequest[],
+  extra: TaskExtra = {},
 ): TaskView {
-  const state = deriveTaskStatus({ goal, projection, status, approvals })
-  const running = status?.status === 'running'
+  const running = status?.status === 'running' || extra.running === true
+  const pendingApprovals = extra.pendingApprovals ?? approvals.length
+  const state = deriveTaskStatus({
+    goal,
+    projection,
+    status,
+    approvals,
+    pendingApprovals,
+    running,
+  })
   const verification = verificationSummary(goal, projection)
   const verifiable =
     goal !== null &&
@@ -145,8 +200,9 @@ export function buildTaskView(
         : state === 'exhausted'
           ? projection?.reason || `已达到最大轮次上限（${goal?.max_rounds ?? 0} 轮）`
           : state === 'interrupted'
-            ? '上一轮被中断，等待恢复或继续'
+            ? extra.recovery?.message || '上一轮被中断，等待恢复或继续'
             : null
+  const actions = extra.actions ?? fallbackActions(goal, projection, running, extra.driverInflight)
   return {
     sessionId: meta.session_id,
     meta,
@@ -162,6 +218,15 @@ export function buildTaskView(
     canConfirm,
     canStop: running,
     exportable: goal !== null || todos.length > 0,
+    actions,
+    recovery: extra.recovery ?? null,
+    pendingApprovals,
+    canPause: actions.pause,
+    canResume: actions.resume,
+    canClear: actions.clear,
+    canReverify: actions.reverify,
+    canCancelDriver: actions.cancel_driver,
+    canCancelTurn: running || actions.cancel_turn,
   }
 }
 
@@ -206,8 +271,14 @@ export function confirmConflictMessage(code: string | null): string {
       return '这个目标已经通过核验，无需重复确认。'
     case 'GOAL_STATE_CONFLICT':
       return '只有「已完成但尚未核验」的目标可以人工确认，当前状态已变化。'
+    case 'GOAL_PAUSED':
+    case 'GOAL_NOT_FOUND':
+      return '目标不存在或状态已变化，操作未生效；已刷新，请核对后重试。'
+    case 'SCHEDULE_STATE_CONFLICT':
+    case 'RULE_STATE_CONFLICT':
+      return '当前状态不支持这个操作（可能已取消或已变更），状态未修改。'
     default:
-      return '确认未通过后端校验，状态未修改，请刷新后重试。'
+      return '操作未通过后端校验，状态未修改，请刷新后重试。'
   }
 }
 

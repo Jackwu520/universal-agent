@@ -1,6 +1,6 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
- * ?view=home|tasks · ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
+ * ?view=home|tasks|ops · ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
  * 只做读写与解析，不持有 React 状态；App 在状态变化时调用 replaceState（不塞历史记录）。
@@ -9,13 +9,19 @@
 import type { PermissionMode, SessionEvent } from '../core/contracts/types'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 
-export type View = 'chat' | 'tasks' | 'home'
+export type View = 'chat' | 'tasks' | 'ops' | 'home'
 
 export function readView(): View {
   const view = new URLSearchParams(window.location.search).get('view')
   if (view === 'home') return 'home'
   if (view === 'tasks') return 'tasks'
+  if (view === 'ops') return 'ops'
   return 'chat'
+}
+
+/** 非 chat 视图（任务中心 / 操作台 / 家里）不显示文件抽屉与目录浏览。 */
+function isNonChatView(view: string | null): boolean {
+  return view === 'home' || view === 'tasks' || view === 'ops'
 }
 
 /** 旧链接 `?view=code&file=…` 与新的 `?file=…` 一样：在对话里滑出文件抽屉。 */
@@ -23,7 +29,7 @@ export function readFileFromUrl(): string | null {
   // 手机上不提供文件预览（方案 A）：直接忽略地址里的文件参数。
   if (window.matchMedia('(max-width: 720px)').matches) return null
   const params = new URLSearchParams(window.location.search)
-  if (params.get('view') === 'home' || params.get('view') === 'tasks') return null
+  if (isNonChatView(params.get('view'))) return null
   const file = params.get('file')
   return file && file.trim() ? file : null
 }
@@ -33,7 +39,7 @@ export function readBrowseFromUrl(): boolean {
   if (window.matchMedia('(max-width: 720px)').matches) return false
   const params = new URLSearchParams(window.location.search)
   const view = params.get('view')
-  if (view === 'home' || view === 'tasks') return false
+  if (isNonChatView(view)) return false
   return params.get('browse') === '1'
 }
 

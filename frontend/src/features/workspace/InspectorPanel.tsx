@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 
-import type { Metrics, JsonValue, SettingsView } from '../../core/contracts/types'
+import type { Metrics, JsonValue, RuntimeInfo, SettingsView } from '../../core/contracts/types'
 import type { ChatItem } from '../../core/state/chat'
 import { verificationSourceLabel } from '../../core/state/goal'
 import type { TaskView } from '../tasks/taskModel'
@@ -28,6 +28,8 @@ interface InspectorPanelProps {
   settings: SettingsView | null
   connection: ConnectionInfo
   workspace: string | null
+  /** FE-04：后端运行信息（/runtime/info），缺失时按旧后端展示。 */
+  runtimeInfo?: RuntimeInfo | null
   onOpenFile: (path: string) => void
   onStop: () => void
 }
@@ -68,6 +70,7 @@ export function InspectorPanel({
   settings,
   connection,
   workspace,
+  runtimeInfo,
   onOpenFile,
   onStop,
 }: InspectorPanelProps) {
@@ -187,6 +190,16 @@ export function InspectorPanel({
               <dt>模型</dt>
               <dd>{settings ? `${settings.provider} · ${settings.model}` : '读取中…'}</dd>
             </div>
+            {runtimeInfo && (
+              <div>
+                <dt>后端</dt>
+                <dd>
+                  {runtimeInfo.backend === 'ua-2' ? 'UA-2 候选后端' : 'main 后端'} ·{' '}
+                  {Object.values(runtimeInfo.features).filter(Boolean).length}/
+                  {Object.keys(runtimeInfo.features).length} 项产品能力可用
+                </dd>
+              </div>
+            )}
             <div>
               <dt>工作区</dt>
               <dd className="runtime__mono">{workspace ?? '—'}</dd>
@@ -250,6 +263,24 @@ export function InspectorPanel({
                 </dd>
               </div>
             )}
+            {settings?.llm_budget && (
+              <div>
+                <dt>LLM 预算（原始）</dt>
+                <dd>
+                  {settings.llm_budget.enabled === false ? (
+                    <>未启用：{settings.llm_budget.reason || '未知原因'}</>
+                  ) : (
+                    <>
+                      窗口 {settings.llm_budget.context_window ?? '—'} · 输出上限{' '}
+                      {settings.llm_budget.max_output_tokens ?? '—'} · 输入预算{' '}
+                      {settings.llm_budget.effective_input_budget ?? '—'} · 输出预留{' '}
+                      {settings.llm_budget.output_reserve ?? '—'}
+                      {settings.llm_budget.source ? ` · 来源 ${settings.llm_budget.source}` : ''}
+                    </>
+                  )}
+                </dd>
+              </div>
+            )}
             <div>
               <dt>前端渲染</dt>
               <dd>{items.length} 条时间线条目</dd>
@@ -258,6 +289,39 @@ export function InspectorPanel({
         )}
       </div>
     </aside>
+  )
+}
+
+function RecoveryNote({ task }: { task: TaskView }) {
+  const recovery = task.recovery
+  if (!recovery) return null
+  const show =
+    recovery.needs_repair ||
+    recovery.notes.length > 0 ||
+    recovery.can_resume ||
+    recovery.can_reverify ||
+    Boolean(recovery.message)
+  if (!show) return null
+  return (
+    <div className="inspector__verify">
+      恢复诊断：
+      {recovery.needs_repair ? <b>需要修复</b> : '无需修复'}
+      {recovery.pending_turn !== null && recovery.pending_turn !== undefined
+        ? ` · 挂起轮次 ${recovery.pending_turn}`
+        : ''}
+      {recovery.message ? ` — ${recovery.message}` : ''}
+      {recovery.notes.length > 0 && (
+        <div className="inspector__meta">
+          未完成调用：
+          {recovery.notes.map((note) => `${note.tool || note.code}（${note.code}）`).join('、')}
+        </div>
+      )}
+      {recovery.tool_outcome_unknown > 0 && (
+        <div className="inspector__meta">
+          结果未知的工具调用 {recovery.tool_outcome_unknown} 个（不会自动重放）
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -322,6 +386,7 @@ function TaskTab({ task, onStop }: { task: TaskView | null; onStop: () => void }
           </ul>
         </>
       )}
+      {task.recovery && <RecoveryNote task={task} />}
       {task.verification && (
         <div className="inspector__verify">
           核验：<b>{task.verification.state}</b>（{verificationSourceLabel(task.verification.source)}） ·{' '}

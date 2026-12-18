@@ -1,13 +1,14 @@
 /**
  * 通知中心：把 `/notices` 长连接推来的通知留在界面上可回看。
  *
- * 后端只推瞬时事件（没有通知历史接口），toast 5 秒就消失；后台任务完成/暂停/阻塞、
- * 提醒触发、核验等待人工确认这些通知一旦没看见就没了。这里只在本页会话内保留
- * 最近若干条（刷新后清空），不是第二套通知存储——不持久化、不重放、不据此改任务状态。
+ * FE-04 起优先使用后端通知历史 `GET /notices/history`（进程内有界缓冲，最多 200 条，
+ * 重启清空，`persistent: false` 如实标注）；旧后端没有该接口时回退到本页内存记录，
+ * 不伪造持久化。已读状态由 `POST /notices/ack` 记录在后端（进程内）。
  */
 
 import { useEffect, useRef, useState } from 'react'
 
+import type { NoticeHistoryItem } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
 export interface NoticeRecord {
@@ -22,7 +23,27 @@ export interface NoticeRecord {
 
 interface NoticeCenterProps {
   items: NoticeRecord[]
-  onClear: () => void
+  /** 后端通知历史；`historyAvailable` 为 true 时优先展示它（权威去重）。 */
+  history?: NoticeHistoryItem[]
+  historyAvailable?: boolean
+  ackId?: number
+  unread?: number
+  persistent?: boolean
+  historyNote?: string
+  onAck?: (lastId?: number) => void
+  onClear?: () => void
+  onOpenSession?: (id: string) => void
+}
+
+interface Row {
+  key: string
+  id: number
+  text: string
+  source: string
+  at: number
+  type: string
+  sessionId: string | null
+  hint?: string
 }
 
 const SOURCE_LABEL: Record<string, string> = {
@@ -31,6 +52,11 @@ const SOURCE_LABEL: Record<string, string> = {
   driver: '后台任务',
   error: '错误',
   turn: '对话',
+  approval: '审批',
+  task: '任务',
+  schedule: '调度',
+  notice: '通知',
+  system: '系统',
 }
 
 function sourceLabel(source: string): string {
@@ -40,16 +66,68 @@ function sourceLabel(source: string): string {
 
 function clock(at: number): string {
   const date = new Date(at)
+  if (Number.isNaN(date.getTime())) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
-export function NoticeCenter({ items, onClear }: NoticeCenterProps) {
+function toMillis(value: string | number | undefined | null): number {
+  if (typeof value === 'number') return value
+  if (!value) return 0
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? 0 : parsed
+}
+
+function historyRows(history: NoticeHistoryItem[]): Row[] {
+  return history.map((item) => ({
+    key: `h-${item.id}`,
+    id: item.id,
+    text: item.text,
+    source: item.source,
+    at: toMillis(item.at),
+    type: item.type,
+    sessionId: item.session_id ?? null,
+  }))
+}
+
+function localRows(items: NoticeRecord[]): Row[] {
+  return items.map((item) => ({
+    key: `l-${item.id}`,
+    id: item.id,
+    text: item.text,
+    source: item.source,
+    at: item.at,
+    type: item.hint ?? '',
+    sessionId: null,
+  }))
+}
+
+export function NoticeCenter({
+  items,
+  history = [],
+  historyAvailable = false,
+  ackId = 0,
+  unread: backendUnread,
+  persistent = false,
+  historyNote,
+  onAck,
+  onClear,
+  onOpenSession,
+}: NoticeCenterProps) {
   const [open, setOpen] = useState(false)
   const [seenAt, setSeenAt] = useState(0)
+  const [sourceFilter, setSourceFilter] = useState<string>('all')
   const rootRef = useRef<HTMLDivElement>(null)
 
-  const unread = items.filter((item) => item.id > seenAt).length
+  const rows = historyAvailable ? historyRows(history) : localRows(items)
+  const unread = historyAvailable
+    ? (backendUnread ?? rows.filter((row) => row.id > ackId).length)
+    : items.filter((item) => item.id > seenAt).length
+
+  const sources = Array.from(new Set(rows.map((row) => row.source || '')))
+  const visibleRows = rows.filter(
+    (row) => sourceFilter === 'all' || (row.source || '') === sourceFilter,
+  )
 
   useEffect(() => {
     if (!open) return
@@ -70,7 +148,14 @@ export function NoticeCenter({ items, onClear }: NoticeCenterProps) {
   const toggle = () => {
     setOpen((prev) => {
       const next = !prev
-      if (next && items.length > 0) setSeenAt(items[items.length - 1].id)
+      if (next) {
+        if (historyAvailable) {
+          const lastId = rows.length > 0 ? rows[rows.length - 1].id : 0
+          if (lastId > 0) onAck?.(lastId)
+        } else if (items.length > 0) {
+          setSeenAt(items[items.length - 1].id)
+        }
+      }
       return next
     })
   }
@@ -83,7 +168,7 @@ export function NoticeCenter({ items, onClear }: NoticeCenterProps) {
         onClick={toggle}
         aria-label={unread > 0 ? `通知中心（${unread} 条未读）` : '通知中心'}
         aria-expanded={open}
-        title="通知中心：提醒、后台任务与命令通知"
+        title="通知中心：审批、任务、调度、提醒与命令通知"
       >
         <Icon name="alert" size={17} />
         {unread > 0 && <span className="noticecenter__dot" aria-hidden="true" />}
@@ -91,32 +176,75 @@ export function NoticeCenter({ items, onClear }: NoticeCenterProps) {
       {open && (
         <div className="noticecenter__panel" role="dialog" aria-label="通知中心">
           <div className="noticecenter__head">
-            <span>通知（本次打开页面期间）</span>
-            {items.length > 0 && (
+            <span>
+              通知{historyAvailable ? '（后端历史）' : '（本次打开页面期间）'}
+              {unread > 0 ? ` · ${unread} 条未读` : ''}
+            </span>
+            {!historyAvailable && items.length > 0 && (
               <button type="button" className="btn btn--ghost btn--tiny" onClick={onClear}>
                 清空
               </button>
             )}
           </div>
-          {items.length === 0 ? (
+          {sources.length > 1 && (
+            <div className="noticecenter__filters" role="tablist" aria-label="通知来源筛选">
+              <button
+                type="button"
+                className={`noticecenter__filter${sourceFilter === 'all' ? ' is-on' : ''}`}
+                onClick={() => setSourceFilter('all')}
+              >
+                全部
+              </button>
+              {sources.map((source) => (
+                <button
+                  key={source || 'other'}
+                  type="button"
+                  className={`noticecenter__filter${sourceFilter === source ? ' is-on' : ''}`}
+                  onClick={() => setSourceFilter(source)}
+                >
+                  {sourceLabel(source)}
+                </button>
+              ))}
+            </div>
+          )}
+          {visibleRows.length === 0 ? (
             <p className="noticecenter__empty">
-              还没有通知。后台任务完成、提醒触发与斜杠命令结果会出现在这里。
+              还没有通知。审批请求、任务状态变化、调度触发与提醒会出现在这里。
             </p>
           ) : (
             <ul className="noticecenter__list">
-              {[...items].reverse().map((item) => (
-                <li key={item.id} className="noticecenter__item" title={item.hint}>
+              {[...visibleRows].reverse().map((row) => (
+                <li
+                  key={row.key}
+                  className={`noticecenter__item${
+                    historyAvailable && row.id > ackId ? ' is-unread' : ''
+                  }${row.sessionId && onOpenSession ? ' is-link' : ''}`}
+                  title={row.hint || row.type || undefined}
+                  onClick={
+                    row.sessionId && onOpenSession
+                      ? () => {
+                          setOpen(false)
+                          onOpenSession(row.sessionId as string)
+                        }
+                      : undefined
+                  }
+                >
                   <div className="noticecenter__meta">
-                    <span className="tag">{sourceLabel(item.source)}</span>
-                    <span className="noticecenter__time">{clock(item.at)}</span>
+                    <span className="tag">{sourceLabel(row.source)}</span>
+                    <span className="noticecenter__time">{clock(row.at)}</span>
                   </div>
-                  <div className="noticecenter__text">{item.text}</div>
+                  <div className="noticecenter__text">{row.text}</div>
                 </li>
               ))}
             </ul>
           )}
           <p className="noticecenter__hint">
-            通知由后端推送；刷新页面后不保留历史（后端暂无通知历史接口）。
+            {historyAvailable
+              ? persistent
+                ? '通知历史由后端持久化。'
+                : historyNote ||
+                  '通知历史保存在后端服务进程内（最多 200 条，重启清空）；持久化通知由后端后续提供。'
+              : '通知由后端推送；刷新页面后不保留历史（当前后端暂无通知历史接口）。'}
           </p>
         </div>
       )}

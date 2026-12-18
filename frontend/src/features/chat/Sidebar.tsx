@@ -4,7 +4,7 @@ import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import { WorkspaceSwitcher } from '../workspace/WorkspaceSwitcher'
 
-export type SidebarView = 'chat' | 'tasks'
+export type SidebarView = 'chat' | 'tasks' | 'ops'
 
 interface SidebarProps {
   sessions: SessionMeta[]
@@ -18,6 +18,8 @@ interface SidebarProps {
   onDelete: (id: string) => void
   /** 左侧导航 —— 任务中心（TASK-05 / TASK-07）。 */
   onOpenTasks: () => void
+  /** FE-04：统一操作台（记忆 / 经验 / 调度 / 后台作业 / 运行与上下文）。 */
+  onOpenOps?: () => void
   /** 工作区切换成功后让文件树缓存失效。 */
   onWorkspaceSwitched: () => void
   /** 设置对话框由 App 持有：侧栏底部这一枚按钮与顶栏齿轮指向同一个入口。 */
@@ -35,6 +37,7 @@ export function Sidebar({
   onRename,
   onDelete,
   onOpenTasks,
+  onOpenOps,
   onWorkspaceSwitched,
   onOpenSettings,
 }: SidebarProps) {
@@ -124,6 +127,17 @@ export function Sidebar({
             <Icon name="zap" size={15} />
             <span>任务中心</span>
           </button>
+          {onOpenOps && (
+            <button
+              type="button"
+              className={`sidenav__item${view === 'ops' ? ' is-on' : ''}`}
+              aria-current={view === 'ops' ? 'page' : undefined}
+              onClick={onOpenOps}
+            >
+              <Icon name="sliders" size={15} />
+              <span>操作台</span>
+            </button>
+          )}
         </nav>
       </div>
 

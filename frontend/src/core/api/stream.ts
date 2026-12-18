@@ -27,12 +27,20 @@ export async function readSSE(
     while (boundary !== null) {
       const rawFrame = buffer.slice(0, boundary.index)
       buffer = buffer.slice(boundary.index + boundary.length)
+      let frameId: string | undefined
       for (const line of rawFrame.split(/\r?\n/)) {
+        // 事件 id（SSE 断线续传用）：`id: 42`。没有 id 的帧（/stream、/notices）保持 undefined。
+        if (line.startsWith('id:')) {
+          const raw = line.slice(3).trim()
+          if (raw) frameId = raw
+          continue
+        }
         if (!line.startsWith('data:')) continue
         const payload = line.slice(5).trim()
         if (!payload) continue
         try {
-          onFrame(JSON.parse(payload) as StreamFrame)
+          const parsed = JSON.parse(payload) as StreamFrame
+          onFrame(frameId !== undefined ? { ...parsed, id: frameId } : parsed)
         } catch {
           // 单帧坏掉不该中断整轮对话：丢掉它，后面的 token 还能继续渲染。
         }
@@ -63,15 +71,19 @@ export async function streamTurn(
     onFrame,
     permission,
     signal,
+    afterSeq,
   }: {
     onFrame: (frame: StreamFrame) => void
     permission?: PermissionMode
     signal?: AbortSignal
+    /** FE-04：只补发该 seq 之后的控制帧（重连补洞用）。 */
+    afterSeq?: number
   },
 ): Promise<void> {
   let response: Response
+  const query = afterSeq !== undefined && afterSeq >= 0 ? `?after_seq=${afterSeq}` : ''
   try {
-    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream`, {
+    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, permission: permission ?? null }),
@@ -83,6 +95,45 @@ export async function streamTurn(
     throw new ApiError(0, OFFLINE_HINT)
   }
   if (!response.ok) throw await toApiError(response)
+  await readSSE(response, onFrame)
+}
+
+/**
+ * 会话事件 SSE（`GET /sessions/{id}/events/stream`）：只含白名单内的产品事件，
+ * 每帧带 `id: <seq>`。断线后用 `afterSeq` 或 `Last-Event-ID` 从上次 seq 续传。
+ */
+export async function streamSessionEvents(
+  sessionId: string,
+  {
+    afterSeq = -1,
+    follow = true,
+    onFrame,
+    onOpen,
+    signal,
+  }: {
+    afterSeq?: number
+    follow?: boolean
+    onFrame: (frame: StreamFrame) => void
+    onOpen?: () => void
+    signal?: AbortSignal
+  },
+): Promise<void> {
+  let response: Response
+  const query = `?after_seq=${afterSeq}${follow ? '' : '&follow=false'}`
+  try {
+    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/events/stream${query}`, {
+      headers: {
+        Accept: 'text/event-stream',
+        ...(afterSeq >= 0 ? { 'Last-Event-ID': String(afterSeq) } : {}),
+      },
+      signal,
+    })
+  } catch (exc) {
+    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
+    throw new ApiError(0, OFFLINE_HINT)
+  }
+  if (!response.ok) throw await toApiError(response)
+  onOpen?.()
   await readSSE(response, onFrame)
 }
 

@@ -7,8 +7,11 @@ import type {
   ApprovalRequest,
   Goal,
   Metrics,
+  NoticeHistoryView,
   NoticePayload,
   PermissionMode,
+  RecoveryView,
+  RuntimeInfo,
   SessionDetail,
   SessionMeta,
   SettingsView,
@@ -41,6 +44,7 @@ import { Sidebar, type SidebarView } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
 import { HomeApp } from '../features/home/HomeApp'
+import { OpsCenter } from '../features/ops/OpsCenter'
 import { SettingsDialog, type SettingsTab } from '../features/settings/SettingsDialog'
 import { TaskCenter } from '../features/tasks/TaskCenter'
 import { buildTaskView, type TaskView } from '../features/tasks/taskModel'
@@ -70,6 +74,44 @@ const PROMPTS = [
 ]
 
 const INSPECTOR_KEY = 'ua.inspector.open'
+
+/** 产品通知流里会推动界面状态同步的结构化事件（与后端 NOTICE_STREAM_EVENTS 白名单对齐）。 */
+const PRODUCT_NOTICE_TYPES = new Set([
+  'task/approval-requested',
+  'task/approval-decided',
+  'task/changed',
+  'schedule/changed',
+])
+
+/** 把结构化产品事件转成通知中心的一条人话通知（字段已在后端脱敏，前端只挑展示字段）。 */
+function productNotice(frame: StreamFrame): NoticePayload | null {
+  const data = (frame.data ?? {}) as Record<string, unknown>
+  const text = typeof data.text === 'string' ? data.text : ''
+  if (frame.type === 'task/approval-requested') {
+    const tool = String(data.tool ?? '工具')
+    const danger = typeof data.danger === 'string' && data.danger ? ` · ${data.danger}` : ''
+    const must = data.must_confirm === true ? '（必须逐次确认）' : ''
+    return { text: text || `工具 ${tool} 请求授权${danger}${must}`, source: 'approval' }
+  }
+  if (frame.type === 'task/approval-decided') {
+    const tool = String(data.tool ?? '工具')
+    const verdict =
+      data.approved === true ? '已允许' : data.by === 'user' ? '已拒绝' : '已超时/取消'
+    return { text: text || `工具 ${tool} 的授权请求${verdict}`, source: 'approval' }
+  }
+  if (frame.type === 'task/changed') {
+    const message = typeof data.message === 'string' && data.message ? data.message : ''
+    const status = String(data.task_status ?? 'changed')
+    return { text: text || message || `任务状态更新：${status}`, source: 'task' }
+  }
+  if (frame.type === 'schedule/changed') {
+    return {
+      text: text || `调度 ${String(data.schedule_id ?? '')} 状态变更：${String(data.status ?? '')}`,
+      source: 'schedule',
+    }
+  }
+  return null
+}
 
 function defaultInspectorOpen(): boolean {
   try {
@@ -124,6 +166,13 @@ export default function App() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [resync, setResync] = useState('')
   const flashTimer = useRef<number | null>(null)
+  // FE-04：后端能力探测（/runtime/info）、后端通知历史（/notices/history）与审批推送触发的即时轮询。
+  const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
+  const [noticeHistory, setNoticeHistory] = useState<NoticeHistoryView | null>(null)
+  const [approvalPushTick, setApprovalPushTick] = useState(0)
+  // 当前会话的恢复诊断与后端挂起审批计数（来自 GET /sessions/{id}，只做展示）。
+  const [recovery, setRecovery] = useState<RecoveryView | null>(null)
+  const [pendingApprovals, setPendingApprovals] = useState(0)
   // 通知中心：本轮页面打开期间收到的通知（仅内存，不冒充后端的通知历史）。
   const [noticeLog, setNoticeLog] = useState<NoticeRecord[]>([])
   const noticeSeq = useRef(0)
@@ -350,6 +399,46 @@ export default function App() {
     void refreshSessions()
   }, [refreshSessions])
 
+  // FE-04：启动时探测后端能力（/runtime/info）并拉一次后端通知历史（老后端 404 时保持为空）。
+  const loadRuntimeInfo = useCallback(async () => {
+    try {
+      setRuntimeInfo(await api.runtimeInfo())
+    } catch {
+      setRuntimeInfo(null)
+    }
+  }, [])
+
+  const refetchNoticeHistory = useCallback(async () => {
+    try {
+      setNoticeHistory(await api.noticesHistory({ limit: 50 }))
+    } catch {
+      // 旧后端没有 /notices/history：通知中心继续用本页内存记录，不伪造历史。
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadRuntimeInfo()
+    void refetchNoticeHistory()
+  }, [loadRuntimeInfo, refetchNoticeHistory])
+
+  const ackNotices = useCallback(async (lastId?: number) => {
+    try {
+      const res = await api.ackNotices(lastId)
+      setNoticeHistory((prev) =>
+        prev
+          ? {
+              ...prev,
+              ack_id: res.last_id,
+              last_id: Math.max(prev.last_id, res.last_id),
+              unread: res.unread,
+            }
+          : prev,
+      )
+    } catch {
+      // 旧后端没有通知确认接口：本地已读仍然生效，不报错打断阅读。
+    }
+  }, [])
+
   /** 把后端会话详情套用到界面（hydrate 的单一入口，刷新/重同步都走这里）。 */
   const applyDetail = useCallback((detail: SessionDetail) => {
     dispatch({ type: 'hydrate', events: detail.events })
@@ -357,6 +446,8 @@ export default function App() {
     setTodos(detail.todos ?? [])
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
+    setRecovery(detail.recovery ?? null)
+    setPendingApprovals(detail.pending_approvals ?? 0)
     for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
       approvalMetaRef.current.set(callId, mustConfirm)
     }
@@ -382,6 +473,8 @@ export default function App() {
       const seq = ++openSeq.current
       setStreaming(false)
       setApprovals([])
+      setRecovery(null)
+      setPendingApprovals(0)
       approvalMetaRef.current = new Map()
       setError(null)
       setResync('')
@@ -539,8 +632,17 @@ export default function App() {
         let list = await api.approvals(currentId)
         if (cancelled) return
         if (list.length > 0) {
-          // `/approvals` 不含 must_confirm（APPROVAL-META-01）：从会话事件激活一次补齐。
-          if (list.some((item) => !approvalMetaRef.current.has(item.tool_call_id))) {
+          // 旧后端的 `/approvals` 不含 must_confirm（APPROVAL-META-01）：仅在字段缺失时
+          // 从会话事件补齐；新后端直接返回完整元信息（must_confirm / rememberable / 超时）。
+          const needsMeta = list.some(
+            (item) =>
+              typeof item.must_confirm !== 'boolean' ||
+              typeof item.rememberable !== 'boolean',
+          )
+          if (
+            needsMeta &&
+            list.some((item) => !approvalMetaRef.current.has(item.tool_call_id))
+          ) {
             try {
               const detail = await api.getSession(currentId)
               if (cancelled) return
@@ -554,7 +656,8 @@ export default function App() {
           list = enrichApprovals(list, approvalMetaRef.current)
           // 只有明确 must_confirm=false 的请求才允许被“全自动”档位自动批准；
           // must_confirm=true（重放守卫 / 后台无人值守守卫 / 始终确认）或元信息未知 →
-          // 必须由用户逐次确认，不能被自动放行。
+          // 必须由用户逐次确认，不能被自动放行。rememberable 未知也不影响单次自动批准，
+          // 但不会被记为“本会话已批准”（记忆授权只走显式点击）。
           const auto =
             permission === 'allow'
               ? list.filter((item) => item.must_confirm === false)
@@ -584,15 +687,20 @@ export default function App() {
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [streaming, currentId, permission])
+  }, [streaming, currentId, permission, approvalPushTick])
 
   const decide = useCallback(
     async (approved: boolean, applyToSession: boolean) => {
       const target = approvals[0]
       if (!target || !currentId) return
-      // must_confirm 的调用必须逐次确认：即便调用方传了 applyToSession 也不扩大权限档位，
-      // 且不带“本会话已批准”备注——与后端“本会话全部允许不会跳过守卫”的裁决一致。
-      const apply = approved && applyToSession && target.must_confirm !== true
+      // must_confirm 的调用必须逐次确认：即便调用方传了 applyToSession 也不扩大权限档位；
+      // “本会话全部允许”只在后端明确 rememberable=true 且 must_confirm=false 时才生效。
+      const apply =
+        approved &&
+        applyToSession &&
+        target.must_confirm === false &&
+        target.rememberable === true &&
+        target.rememberable_known !== false
       if (apply) setPermission('allow')
       setApprovals((prev) => prev.slice(1))
       try {
@@ -634,6 +742,8 @@ export default function App() {
           setTodos([])
           setGoal(null)
           setTaskProjection(null)
+          setRecovery(null)
+          setPendingApprovals(0)
         }
         await refreshSessions()
         broadcastSessionsChanged()
@@ -644,33 +754,65 @@ export default function App() {
     [currentId, refreshSessions],
   )
 
-  // —— 常驻通知（/notices）：主动提醒 / 后台任务事件；断线自动重连并重同步 ——
+  // —— 常驻通知（/notices）：主动提醒 / 后台任务事件 / 审批推送；断线自动重连并重同步 ——
   const onNoticeFrame = useCallback(
     (frame: StreamFrame) => {
-      if (frame.type !== 'agent/notice') return
-      const data = (frame.data ?? {}) as NoticePayload & { session_id?: string; sessionId?: string }
-      if (data.text) showFlash(data.text)
-      pushNotice(data, 'notices')
-      void refreshSessions()
-      const target = data.session_id ?? data.sessionId
       const id = currentIdRef.current
-      if (id && !streaming && (!target || target === id)) {
-        void refreshCurrentDetail(id)
+      if (frame.type === 'agent/notice') {
+        const data = (frame.data ?? {}) as NoticePayload & { session_id?: string; sessionId?: string }
+        if (data.text) showFlash(data.text)
+        pushNotice(data, 'notices')
+        void refreshSessions()
+        const target = data.session_id ?? data.sessionId
+        if (id && !streaming && (!target || target === id)) {
+          void refreshCurrentDetail(id)
+        }
+        setRefreshToken((prev) => prev + 1)
+        void refetchNoticeHistory()
+        return
       }
-      setRefreshToken((prev) => prev + 1)
+      if (!PRODUCT_NOTICE_TYPES.has(frame.type)) return
+      const data = (frame.data ?? {}) as Record<string, unknown>
+      const payload = productNotice(frame)
+      if (payload) {
+        if (payload.text) showFlash(payload.text)
+        pushNotice(payload, 'notices')
+      }
+      const sessionId = typeof data.session_id === 'string' ? data.session_id : null
+      if (frame.type === 'task/approval-requested' || frame.type === 'task/approval-decided') {
+        // 审批新请求 / 决定 / 超时：立即推一次轮询（不必等下一次定时器）。
+        setApprovalPushTick((prev) => prev + 1)
+        setRefreshToken((prev) => prev + 1)
+        if (id && (sessionId === null || sessionId === id)) void refreshCurrentDetail(id)
+      } else if (frame.type === 'task/changed') {
+        void refreshSessions()
+        if (id && (!sessionId || sessionId === id) && !streaming) void refreshCurrentDetail(id)
+        setRefreshToken((prev) => prev + 1)
+      } else if (frame.type === 'schedule/changed') {
+        setRefreshToken((prev) => prev + 1)
+      }
+      void refetchNoticeHistory()
     },
-    [pushNotice, refreshCurrentDetail, refreshSessions, showFlash, streaming],
+    [
+      pushNotice,
+      refetchNoticeHistory,
+      refreshCurrentDetail,
+      refreshSessions,
+      showFlash,
+      streaming,
+    ],
   )
 
   const onReconnect = useCallback(() => {
     void refreshSessions()
+    void refetchNoticeHistory()
     setRefreshToken((prev) => prev + 1)
     const id = currentIdRef.current
     if (id && !streaming) {
       void refreshCurrentDetail(id)
       setResync(`通知连接已恢复 · ${new Date().toLocaleTimeString()} 重新同步会话`)
     }
-  }, [refreshCurrentDetail, refreshSessions, streaming])
+  }, [refetchNoticeHistory, refreshCurrentDetail, refreshSessions, streaming])
 
   const notices = useNotices({ onFrame: onNoticeFrame, onReconnect })
 
@@ -720,8 +862,13 @@ export default function App() {
       pending_next_turn: 0,
       pending_next_step: 0,
     }
-    return buildTaskView(currentMeta, goal, taskProjection, todos, status, approvals)
-  }, [currentMeta, goal, taskProjection, todos, streaming, approvals])
+    return buildTaskView(currentMeta, goal, taskProjection, todos, status, approvals, {
+      actions: taskProjection?.actions,
+      recovery,
+      pendingApprovals,
+      running: streaming,
+    })
+  }, [currentMeta, goal, taskProjection, todos, streaming, approvals, recovery, pendingApprovals])
 
   // 角色此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
   const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
@@ -732,7 +879,8 @@ export default function App() {
   else if (streaming) fishMood = 'streaming'
   else if (doneUntil > Date.now()) fishMood = 'done'
 
-  const sidebarView: SidebarView = view === 'tasks' ? 'tasks' : 'chat'
+  const sidebarView: SidebarView =
+    view === 'tasks' ? 'tasks' : view === 'ops' ? 'ops' : 'chat'
 
   return (
     <div className={`app${view === 'home' ? ' app--home' : ''}`}>
@@ -771,6 +919,14 @@ export default function App() {
           >
             任务
           </button>
+          <button
+            type="button"
+            className={`topbar__destbtn${view === 'ops' ? ' is-on' : ''}`}
+            aria-current={view === 'ops' ? 'page' : undefined}
+            onClick={() => switchView('ops')}
+          >
+            操作台
+          </button>
           {(worldEnabled === true || view === 'home') && (
             <button
               type="button"
@@ -785,7 +941,15 @@ export default function App() {
 
         {/* 手机顶栏只留「☰ + 标题 + 设置」；桌面的标题在对话列自己的页眉里。 */}
         <h1 className="topbar__title">
-          {view === 'home' ? '家里' : view === 'tasks' ? '任务中心' : currentId ? title : '新对话'}
+          {view === 'home'
+            ? '家里'
+            : view === 'tasks'
+              ? '任务中心'
+              : view === 'ops'
+                ? '操作台'
+                : currentId
+                  ? title
+                  : '新对话'}
         </h1>
         <span className="topbar__spacer" />
 
@@ -813,7 +977,23 @@ export default function App() {
               <Icon name="folder" size={17} />
             </button>
           )}
-          <NoticeCenter items={noticeLog} onClear={() => setNoticeLog([])} />
+          <NoticeCenter
+            items={noticeLog}
+            history={noticeHistory?.items ?? []}
+            historyAvailable={noticeHistory !== null}
+            ackId={noticeHistory?.ack_id ?? 0}
+            unread={noticeHistory?.unread}
+            persistent={noticeHistory?.persistent ?? false}
+            historyNote={noticeHistory?.note}
+            onAck={(lastId) => {
+              void ackNotices(lastId)
+            }}
+            onClear={() => setNoticeLog([])}
+            onOpenSession={(id) => {
+              switchView('chat')
+              void openSession(id)
+            }}
+          />
           <button
             className="icon-btn topbar__theme"
             onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
@@ -864,6 +1044,10 @@ export default function App() {
               setNavOpen(false)
               switchView('tasks')
             }}
+            onOpenOps={() => {
+              setNavOpen(false)
+              switchView('ops')
+            }}
             onWorkspaceSwitched={onWorkspaceSwitched}
             onOpenSettings={() => openSettings('model')}
           />
@@ -890,6 +1074,8 @@ export default function App() {
                 void openSession(id)
               }}
             />
+          ) : view === 'ops' ? (
+            <OpsCenter sessions={sessions} currentId={currentId} />
           ) : (
             <>
               {currentId && (
@@ -1000,6 +1186,7 @@ export default function App() {
               resync: resync || notices.lastError || '',
             }}
             workspace={workspacePath}
+            runtimeInfo={runtimeInfo}
             onOpenFile={openFile}
             onStop={() => void stop()}
           />

@@ -1,11 +1,40 @@
 import type {
   ApprovalRequest,
+  AttachmentUploadResult,
+  CancelResult,
   ConfirmCompletionResult,
+  EventRuleView,
+  ExperienceCreateInput,
+  ExperienceDetailView,
+  ExperienceListPage,
+  ExperiencePatchInput,
+  ExperienceRecordView,
   FilePreview,
   GoalAmendInput,
+  GoalControlResult,
   GoalCreateInput,
   GoalMutationResult,
+  HeartbeatStatusView,
+  HeartbeatTaskDetail,
   InboxReceipt,
+  JobsView,
+  MemoryCreateInput,
+  MemoryDeleteResult,
+  MemoryListPage,
+  MemoryPatchInput,
+  MemoryRecordView,
+  NoticeAckResult,
+  NoticeHistoryView,
+  ProactiveDecisionView,
+  ProactiveStatusView,
+  RecoveryView,
+  ReminderList,
+  ReminderView,
+  ReplayEventsView,
+  ReverifyResult,
+  RuntimeInfo,
+  ScheduleView,
+  SessionContextView,
   SessionDetail,
   SessionMeta,
   SessionStatus,
@@ -13,8 +42,13 @@ import type {
   SettingsView,
   SkillError,
   SkillInfo,
+  SubagentsView,
+  TaskAggregateItem,
+  TaskMemoryView,
+  TasksPage,
   ToolInfo,
   TreeResponse,
+  TriggerView,
   UsageView,
   WorldInfo,
   WorkspacesView,
@@ -89,6 +123,22 @@ export async function toApiError(response: Response): Promise<ApiError> {
     // 非 JSON 错误体（代理返回的 HTML）就用原文。
   }
   return new ApiError(response.status, text || response.statusText, detail)
+}
+
+/** 拼查询串：跳过 undefined / null / 空串，避免把 "undefined" 发给后端。 */
+function qs(params: Record<string, string | number | boolean | null | undefined>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue
+    search.set(key, String(value))
+  }
+  const text = search.toString()
+  return text ? `?${text}` : ''
+}
+
+/** FE-04：后端 503 FEATURE_UNAVAILABLE（旧后端 / UA-2 能力缺失）判定。 */
+export function isFeatureUnavailable(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 503 && err.code === 'FEATURE_UNAVAILABLE'
 }
 
 export const api = {
@@ -169,8 +219,441 @@ export const api = {
   deleteSession: (id: string) =>
     request<{ deleted: boolean }>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  cancel: (id: string) =>
-    request<{ cancelled: boolean }>(`/sessions/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+  /**
+   * 取消会话。无 `scope` 时保持旧形状（仅 `{cancelled}`），带 scope 时返回扩展字段：
+   * turn=停止当前前台轮次；driver=停止后台驱动；all=两者并拒绝待审批。
+   */
+  cancel: (id: string, scope?: 'turn' | 'driver' | 'all') =>
+    request<CancelResult>(`/sessions/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+      ...(scope ? { body: JSON.stringify({ scope }) } : {}),
+    }),
+
+  /** 目标控制（CAS：带 goal_id + revision；409 code 见 confirmConflictMessage）。 */
+  pauseGoal: (id: string, goalId: string, revision: number, note?: string) =>
+    request<GoalControlResult>(`/sessions/${encodeURIComponent(id)}/goal/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ goal_id: goalId, revision, note: note ?? null }),
+    }),
+
+  resumeGoal: (id: string, goalId: string, revision: number, note?: string) =>
+    request<GoalControlResult>(`/sessions/${encodeURIComponent(id)}/goal/resume`, {
+      method: 'POST',
+      body: JSON.stringify({ goal_id: goalId, revision, note: note ?? null }),
+    }),
+
+  clearGoal: (id: string, goalId: string, revision: number, note?: string) =>
+    request<GoalControlResult>(`/sessions/${encodeURIComponent(id)}/goal/clear`, {
+      method: 'POST',
+      body: JSON.stringify({ goal_id: goalId, revision, note: note ?? null }),
+    }),
+
+  /** 人工触发重新核验：绕过已落盘结论重跑核验器（仅对已声明完成且未通过核验的目标）。 */
+  reverifyGoal: (id: string, goalId: string, revision: number) =>
+    request<ReverifyResult>(`/sessions/${encodeURIComponent(id)}/goal/reverify`, {
+      method: 'POST',
+      body: JSON.stringify({ goal_id: goalId, revision }),
+    }),
+
+  /** 跨会话任务聚合（后端有界扫描 + 偏移分页；旧后端 404 → 调用方回退）。 */
+  tasks: (params: { status?: string; goalId?: string; limit?: number; cursor?: string } = {}) =>
+    request<TasksPage>(
+      `/tasks${qs({
+        status: params.status,
+        goal_id: params.goalId,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+    ),
+
+  task: (sessionId: string) =>
+    request<TaskAggregateItem & { recovery?: RecoveryView }>(
+      `/tasks/${encodeURIComponent(sessionId)}`,
+    ),
+
+  subagents: (sessionId: string, signal?: AbortSignal) =>
+    request<SubagentsView>(`/sessions/${encodeURIComponent(sessionId)}/subagents`, { signal }),
+
+  recovery: (sessionId: string, signal?: AbortSignal) =>
+    request<{ session_id: string; task: unknown; recovery: RecoveryView }>(
+      `/sessions/${encodeURIComponent(sessionId)}/recovery`,
+      { signal },
+    ),
+
+  /** 按 seq 增量回放白名单内的产品事件（断线/轮询补洞）。 */
+  events: (
+    sessionId: string,
+    params: { afterSeq?: number; limit?: number; signal?: AbortSignal } = {},
+  ) =>
+    request<ReplayEventsView>(
+      `/sessions/${encodeURIComponent(sessionId)}/events${qs({
+        after_seq: params.afterSeq,
+        limit: params.limit,
+      })}`,
+      { signal: params.signal },
+    ),
+
+  /** 上传图片附件（仅回环；附件入库，当前后端不把它随消息发送）。 */
+  uploadAttachment: (
+    sessionId: string,
+    input: { name?: string; mime?: string; dataBase64: string },
+  ) =>
+    request<AttachmentUploadResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: input.name ?? null,
+          mime: input.mime ?? 'image/png',
+          data_base64: input.dataBase64,
+        }),
+      },
+    ),
+
+  // —— 通知历史 / 后台作业 / 运行信息（FE-04） ——
+
+  runtimeInfo: (signal?: AbortSignal) =>
+    request<RuntimeInfo>('/runtime/info', { signal }),
+
+  noticesHistory: (params: { since?: number; limit?: number } = {}, signal?: AbortSignal) =>
+    request<NoticeHistoryView>(
+      `/notices/history${qs({ since: params.since, limit: params.limit })}`,
+      { signal },
+    ),
+
+  ackNotices: (lastId?: number) =>
+    request<NoticeAckResult>('/notices/ack', {
+      method: 'POST',
+      body: JSON.stringify({ last_id: lastId ?? null }),
+    }),
+
+  jobs: (signal?: AbortSignal) => request<JobsView>('/jobs', { signal }),
+
+  cancelJob: (jobId: string) =>
+    request<{ cancelled: boolean; job_id: string }>(
+      `/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' },
+    ),
+
+  reminders: (includeDone = false, signal?: AbortSignal) =>
+    request<ReminderList>(`/reminders${qs({ include_done: includeDone ? true : undefined })}`, {
+      signal,
+    }),
+
+  createReminder: (input: {
+    text: string
+    due_at: string
+    kind?: 'once' | 'recurring'
+    interval_seconds?: number
+  }) =>
+    request<{ reminder: ReminderView }>('/reminders', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  patchReminder: (id: string, patch: { text?: string; due_at?: string }) =>
+    request<{ reminder: ReminderView }>(`/reminders/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteReminder: (id: string) =>
+    request<{ cancelled: boolean; reminder_id: string }>(
+      `/reminders/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  // —— 记忆与经历（复用 MemoryStore；写入仅回环） ——
+
+  memories: (
+    params: {
+      kind?: string
+      scope?: string
+      q?: string
+      includeInactive?: boolean
+      limit?: number
+      cursor?: string
+    } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<MemoryListPage>(
+      `/memories${qs({
+        kind: params.kind,
+        scope: params.scope,
+        q: params.q,
+        include_inactive: params.includeInactive ? true : undefined,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  createMemory: (input: MemoryCreateInput) =>
+    request<{ memory: MemoryRecordView }>('/memories', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  memory: (id: string, signal?: AbortSignal) =>
+    request<{ memory: MemoryRecordView }>(`/memories/${encodeURIComponent(id)}`, { signal }),
+
+  patchMemory: (id: string, patch: MemoryPatchInput) =>
+    request<{ memory: MemoryRecordView }>(`/memories/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteMemory: (id: string) =>
+    request<MemoryDeleteResult>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  experiences: (
+    params: { status?: string; expType?: string; scope?: string; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<ExperienceListPage>(
+      `/experiences${qs({
+        status: params.status,
+        exp_type: params.expType,
+        scope: params.scope,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  createExperience: (input: ExperienceCreateInput) =>
+    request<{ experience: ExperienceRecordView; status: string }>('/experiences', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  experience: (id: string, trace = true, signal?: AbortSignal) =>
+    request<{ experience: ExperienceDetailView }>(
+      `/experiences/${encodeURIComponent(id)}${qs({ trace })}`,
+      { signal },
+    ),
+
+  patchExperience: (id: string, patch: ExperiencePatchInput) =>
+    request<{ experience: ExperienceRecordView }>(`/experiences/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  confirmExperience: (id: string) =>
+    request<{ experience: ExperienceRecordView; status: string }>(
+      `/experiences/${encodeURIComponent(id)}/confirm`,
+      { method: 'POST' },
+    ),
+
+  rejectExperience: (id: string) =>
+    request<{ experience: ExperienceRecordView; status: string }>(
+      `/experiences/${encodeURIComponent(id)}/reject`,
+      { method: 'POST' },
+    ),
+
+  deleteExperience: (id: string) =>
+    request<MemoryDeleteResult>(`/experiences/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // —— 会话任务记忆 / 上下文运行信息（只读投影） ——
+
+  sessionTaskMemory: (sessionId: string, signal?: AbortSignal) =>
+    request<TaskMemoryView>(`/sessions/${encodeURIComponent(sessionId)}/task-memory`, {
+      signal,
+    }),
+
+  sessionContext: (sessionId: string, signal?: AbortSignal) =>
+    request<SessionContextView>(`/sessions/${encodeURIComponent(sessionId)}/context`, { signal }),
+
+  // —— UA-2 候选后端：心跳 / 调度 / 事件规则 / 主动服务（缺失时 503 FEATURE_UNAVAILABLE） ——
+
+  heartbeatStatus: (signal?: AbortSignal) =>
+    request<HeartbeatStatusView>('/heartbeat/status', { signal }),
+
+  heartbeatTasks: (status?: string, signal?: AbortSignal) =>
+    request<HeartbeatTaskDetail[]>(
+      `/heartbeat/tasks${qs({ status })}`,
+      { signal },
+    ),
+
+  createHeartbeatTask: (input: Record<string, unknown>) =>
+    request<Record<string, unknown>>('/heartbeat/tasks', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  heartbeatTask: (id: string) =>
+    request<HeartbeatTaskDetail>(`/heartbeat/tasks/${encodeURIComponent(id)}`),
+
+  patchHeartbeatTask: (id: string, patch: Record<string, unknown>) =>
+    request<Record<string, unknown>>(`/heartbeat/tasks/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  heartbeatAction: (id: string, action: 'pause' | 'resume' | 'cancel' | 'run-now', reason?: string) =>
+    request<Record<string, unknown>>(
+      `/heartbeat/tasks/${encodeURIComponent(id)}/${action}`,
+      { method: 'POST', body: JSON.stringify({ reason: reason ?? null }) },
+    ),
+
+  heartbeatAutonomy: (id: string, enabled: boolean, reason?: string) =>
+    request<Record<string, unknown>>(
+      `/heartbeat/tasks/${encodeURIComponent(id)}/autonomy`,
+      { method: 'POST', body: JSON.stringify({ enabled, reason: reason ?? null }) },
+    ),
+
+  schedules: (
+    params: {
+      kind?: string
+      status?: string
+      includeCancelled?: boolean
+      limit?: number
+      cursor?: string
+    } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: ScheduleView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+      now: string
+    }>(
+      `/schedules${qs({
+        kind: params.kind,
+        status: params.status,
+        include_cancelled: params.includeCancelled === false ? false : undefined,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  schedule: (id: string) =>
+    request<{ schedule: ScheduleView }>(`/schedules/${encodeURIComponent(id)}`),
+
+  scheduleAction: (id: string, action: 'pause' | 'resume' | 'cancel') =>
+    request<Record<string, unknown>>(`/schedules/${encodeURIComponent(id)}/${action}`, {
+      method: 'POST',
+    }),
+
+  triggers: (
+    params: {
+      scheduleId?: string
+      kind?: string
+      status?: string
+      origin?: string
+      ruleId?: string
+      limit?: number
+      cursor?: string
+    } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: TriggerView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+      now?: string
+    }>(
+      `/triggers${qs({
+        schedule_id: params.scheduleId,
+        kind: params.kind,
+        status: params.status,
+        origin: params.origin,
+        rule_id: params.ruleId,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  scheduleTriggers: (
+    id: string,
+    params: { limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: TriggerView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+      now?: string
+    }>(`/schedules/${encodeURIComponent(id)}/triggers${qs(params)}`, { signal }),
+
+  eventRules: (
+    params: { status?: string; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: EventRuleView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+    }>(`/events/rules${qs(params)}`, { signal }),
+
+  eventRule: (ruleId: string) =>
+    request<{ rule: EventRuleView }>(`/events/rules/${encodeURIComponent(ruleId)}`),
+
+  eventRuleAction: (ruleId: string, action: 'pause' | 'resume' | 'cancel') =>
+    request<Record<string, unknown>>(
+      `/events/rules/${encodeURIComponent(ruleId)}/${action}`,
+      { method: 'POST' },
+    ),
+
+  eventTriggers: (
+    params: { ruleId?: string; status?: string; limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: TriggerView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+    }>(
+      `/events/triggers${qs({
+        rule_id: params.ruleId,
+        status: params.status,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  proactiveStatus: (signal?: AbortSignal) =>
+    request<ProactiveStatusView>('/proactive/status', { signal }),
+
+  proactiveDecisions: (
+    params: {
+      decisionOf?: string
+      status?: string
+      triggerId?: string
+      limit?: number
+      cursor?: string
+    } = {},
+    signal?: AbortSignal,
+  ) =>
+    request<{
+      items: ProactiveDecisionView[]
+      total: number
+      limit: number
+      next_cursor: string | null
+      enabled: boolean
+    }>(
+      `/proactive/decisions${qs({
+        decision_of: params.decisionOf,
+        status: params.status,
+        trigger_id: params.triggerId,
+        limit: params.limit,
+        cursor: params.cursor,
+      })}`,
+      { signal },
+    ),
+
+  proactiveDecision: (decisionId: string) =>
+    request<{ decision: ProactiveDecisionView }>(
+      `/proactive/decisions/${encodeURIComponent(decisionId)}`,
+    ),
 
   approvals: (id: string) =>
     request<ApprovalRequest[]>(`/sessions/${encodeURIComponent(id)}/approvals`),
