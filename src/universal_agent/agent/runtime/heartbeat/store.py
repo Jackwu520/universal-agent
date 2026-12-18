@@ -119,8 +119,13 @@ class HeartbeatStore:
                 ) from exc
         return parsed
 
-    def load(self) -> None:
-        """加载全部状态；损坏即抛错（fail-closed）。可重复调用。"""
+    def load(self, *, recover_interrupted: bool = False) -> None:
+        """加载全部状态；损坏即抛错（fail-closed）。可重复调用。
+
+        `recover_interrupted=True` 只在服务启动恢复（`HeartbeatService.recover`）时使用：
+        把上个进程遗留的 `RUNNING` 检查记录标为 `INTERRUPTED`。普通读取/刷新不得开启
+        该选项——否则并发期间其他任务读取状态会把仍在执行的检查误标为中断。
+        """
         with self._lock:
             self._load_errors = []
             try:
@@ -139,17 +144,18 @@ class HeartbeatStore:
                 raise
             now = self._clock.now()
             changed = False
-            for index, record in enumerate(checks):
-                if record.status is CheckStatus.RUNNING:
-                    checks[index] = record.model_copy(
-                        update={
-                            "status": CheckStatus.INTERRUPTED,
-                            "finished_at": now,
-                            "detail": record.detail or "interrupted_by_restart",
-                            "policy_notes": (*record.policy_notes, "interrupted_on_restart"),
-                        }
-                    )
-                    changed = True
+            if recover_interrupted:
+                for index, record in enumerate(checks):
+                    if record.status is CheckStatus.RUNNING:
+                        checks[index] = record.model_copy(
+                            update={
+                                "status": CheckStatus.INTERRUPTED,
+                                "finished_at": now,
+                                "detail": record.detail or "interrupted_by_restart",
+                                "policy_notes": (*record.policy_notes, "interrupted_on_restart"),
+                            }
+                        )
+                        changed = True
             self._tasks = {task.task_id: task for task in tasks}
             self._checks = checks
             self._changes = changes

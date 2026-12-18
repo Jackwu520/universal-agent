@@ -207,16 +207,24 @@ class HeartbeatService:
     # ------------------------------------------------------------ 装配
 
     def attach(self, scheduler: Any | None = None) -> None:
-        """注册到统一调度器：HEARTBEAT 时间触发与事件触发；未绑定任务的触发委托既有消费者。"""
+        """注册到统一调度器：HEARTBEAT 时间触发与事件触发；未绑定任务的触发委托既有消费者。
+
+        事件消费者契约（与 TASK-04/05 对齐）：
+
+        - 全局心跳关闭（`config.enabled=False`）时不接管事件消费者：Proactive 开启时保持
+          既有 Proactive 消费路径，Proactive 关闭时事件触发保持 `PENDING`；
+        - Proactive 开启（存在 `fallback_event`）：由本服务接管事件槽位，未绑定心跳任务的
+          事件显式委托回 ProactiveEngine（行为与 TASK-05 一致）；
+        - Proactive 关闭：不抢占事件槽位；存在 EVENT / COMBINED 任务时才按需注册，并且
+          只认领载荷绑定心跳任务的事件（`accepts` 过滤），无关事件保持 `PENDING`。
+        """
         target = scheduler or self._scheduler
         if target is None:
             raise HeartbeatError("scheduler_missing", "no scheduler to attach")
         self._scheduler = target
         target.register_consumer(ScheduleKind.HEARTBEAT, self.consume)
-        # 事件触发消费者：存在 Proactive 兜底时立即接管（未绑定任务的 EVENT 触发继续委托
-        # ProactiveEngine，保持 TASK-05 行为）。Proactive 未启用时不抢占事件消费者：
-        # 没有事件型心跳任务时事件触发必须保持 PENDING（TASK-04/05 既有契约），
-        # 直到创建 EVENT / COMBINED 任务时才按需注册（见 `_ensure_event_consumer`）。
+        if not self._config.enabled:
+            return
         if self._fallback_event is not None:
             self._register_event_consumer(target)
 
@@ -226,12 +234,27 @@ class HeartbeatService:
         scheduler = target or self._scheduler
         if scheduler is None:
             raise HeartbeatError("scheduler_missing", "no scheduler to attach")
-        scheduler.register_event_consumer(self.consume)
+        # Proactive 存在时接管全部事件并委托未绑定项；否则只认领绑定心跳任务的事件。
+        accepts = None if self._fallback_event is not None else self._claims_event
+        scheduler.register_event_consumer(self.consume, accepts=accepts)
         self._event_consumer_registered = True
 
     def _ensure_event_consumer(self) -> None:
+        if not self._config.enabled:
+            return
         if not self._event_consumer_registered and self._scheduler is not None:
             self._register_event_consumer(self._scheduler)
+
+    def _needs_event_consumer(self) -> bool:
+        """是否存在需要事件消费者的持久化任务：只有 EVENT / COMBINED 接受事件触发。"""
+        return any(
+            task.schedule_mode in (HeartbeatScheduleMode.EVENT, HeartbeatScheduleMode.COMBINED)
+            for task in self._store.list_tasks()
+        )
+
+    def _claims_event(self, trigger: TriggerRecord) -> bool:
+        """事件消费者认领过滤（Proactive 关闭时）：只认领载荷绑定了心跳任务的事件。"""
+        return self._event_task_id(trigger) is not None
 
     async def aclose(self) -> None:
         self._closed = True
@@ -250,15 +273,24 @@ class HeartbeatService:
 
     # ------------------------------------------------------------ 触发消费
 
+    def _event_task_id(self, trigger: TriggerRecord) -> str | None:
+        """从事件触发载荷提取绑定的心跳任务 id（规则 intent_payload 嵌套或顶层）。"""
+        payload = trigger.payload if isinstance(trigger.payload, dict) else {}
+        task_id: Any = None
+        nested = payload.get("intent_payload")
+        if isinstance(nested, dict):
+            task_id = nested.get("heartbeat_task_id")
+        if task_id is None:
+            task_id = payload.get("heartbeat_task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        return task_id
+
     def _task_for_trigger(self, trigger: TriggerRecord) -> HeartbeatTask | None:
         payload = trigger.payload if isinstance(trigger.payload, dict) else {}
         task_id: Any = None
         if trigger.origin is TriggerOrigin.EVENT:
-            nested = payload.get("intent_payload")
-            if isinstance(nested, dict):
-                task_id = nested.get("heartbeat_task_id")
-            if task_id is None:
-                task_id = payload.get("heartbeat_task_id")
+            task_id = self._event_task_id(trigger)
         else:
             task_id = payload.get("heartbeat_task_id")
             if task_id is None and trigger.schedule_id is not None:
@@ -302,6 +334,13 @@ class HeartbeatService:
                 return (TriggerStatus.CANCELLED, "heartbeat_disabled")
             if fresh.status is not HeartbeatTaskStatus.ACTIVE:
                 return (TriggerStatus.CANCELLED, f"task_{fresh.status.value}")
+            if trigger.origin is TriggerOrigin.EVENT and fresh.schedule_mode not in (
+                HeartbeatScheduleMode.EVENT,
+                HeartbeatScheduleMode.COMBINED,
+            ):
+                # 调度模式约束：只有 event / combined 接受外部事件触发；fixed / idle /
+                # agent 任务即使被事件规则错误绑定也不得被事件唤醒模型。
+                return (TriggerStatus.SKIPPED, "mode_not_event_capable")
             if trigger.scope != fresh.scope or fresh.scope != self._scope:
                 return (TriggerStatus.SKIPPED, "scope_mismatch")
             if trigger.origin is TriggerOrigin.SCHEDULE:
@@ -327,7 +366,12 @@ class HeartbeatService:
             return (TriggerStatus.PROCESSED, f"check:{record.status.value}:{record.check_id}")
 
     def _within_min_interval(self, task: HeartbeatTask, now: datetime) -> bool:
-        """最小检查间隔门禁：防止同任务定时与事件触发同时命中导致重复模型调用。"""
+        """最小检查间隔门禁：防止同任务定时与事件触发同时命中导致重复模型调用。
+
+        以上一次检查的**结束**时间（`finished_at`，缺失时退回 `started_at`）计算：这样
+        一次检查执行期间排队等待的第二个重叠触发在锁释放后必然落入间隔内被跳过，
+        不会因检查本身耗时超过最小间隔而重复执行第二轮检查。
+        """
         latest = self._latest_attempt_at(task.task_id)
         if latest is None:
             return False
@@ -342,8 +386,9 @@ class HeartbeatService:
                 CheckStatus.FAILED,
                 CheckStatus.TIMEOUT,
             ):
-                if latest is None or record.started_at > latest:
-                    latest = record.started_at
+                when = record.finished_at or record.started_at
+                if latest is None or when > latest:
+                    latest = when
         return latest
 
     # ------------------------------------------------------------ 预算与策略计算
@@ -505,7 +550,11 @@ class HeartbeatService:
 
     async def recover(self) -> None:
         """启动/重启恢复：对齐任务与调度定义；已取消任务绝不复活。"""
-        self._store.load()
+        self._store.load(recover_interrupted=True)
+        # 事件消费者随持久化的 EVENT / COMBINED 任务恢复：Proactive 关闭时重启后事件
+        # 仍能被对应心跳任务消费（否则绑定事件会永远停在 PENDING）。
+        if self._needs_event_consumer():
+            self._ensure_event_consumer()
         now = self._now()
         for task in self._store.list_tasks():
             schedule = self._scheduler.get_schedule(task.schedule_id) if task.schedule_id else None
@@ -749,10 +798,10 @@ class HeartbeatService:
                 task = task.model_copy(
                     update={"schedule_id": schedule_id, "last_schedule_reason": "task_created"}
                 )
-        if not schedule_mode.has_timed_schedule or schedule_mode.agent_schedulable:
-            # EVENT / COMBINED 任务依赖外部事件触发：Proactive 未启用时在此按需接管事件消费者。
-            if self._fallback_event is None:
-                self._ensure_event_consumer()
+        if schedule_mode in (HeartbeatScheduleMode.EVENT, HeartbeatScheduleMode.COMBINED):
+            # EVENT / COMBINED 任务依赖外部事件触发：Proactive 未启用时在此按需接管事件
+            # 消费者（带认领过滤，只消费绑定心跳任务的事件）。
+            self._ensure_event_consumer()
         self._store.add_task(task)
         self._add_change(
             task.task_id,
@@ -1000,6 +1049,19 @@ class HeartbeatService:
             elif interval_changed and old_owner is ScheduleOwner.USER:
                 # 用户锁定的下次时间不被间隔修改覆盖，只记录新间隔。
                 need_rearm = False
+            if (
+                not need_rearm
+                and updates.get("agent_schedule_allowed") is False
+                and updated.schedule_owner is ScheduleOwner.AGENT
+                and new_mode.has_timed_schedule
+            ):
+                # 用户关闭自主调度：撤销 Agent 已落在任务上的预约，回到系统默认间隔，
+                # 旧模型结果（即使先于本次修改落地）也不能继续保留自主预约。
+                need_rearm = True
+                arm_target = now + timedelta(
+                    seconds=new_interval or self._config.default_interval_s
+                )
+                arm_owner = ScheduleOwner.SYSTEM
 
             rearmed = False
             if (
@@ -1049,6 +1111,9 @@ class HeartbeatService:
                 updated = updated.model_copy(update={"schedule_id": synced_id})
 
             self._store.put_task(updated)
+            if new_mode in (HeartbeatScheduleMode.EVENT, HeartbeatScheduleMode.COMBINED):
+                # 切换到事件模式：Proactive 未启用时按需接管事件消费者（带认领过滤）。
+                self._ensure_event_consumer()
             for field_name, old_val, new_val in changes:
                 self._add_change(
                     task_id,
@@ -1572,6 +1637,9 @@ class HeartbeatService:
                 reason="authorization_invalid",
                 now=now,
             )
+            # 授权失效时零模型跳过，但定时计划必须继续补排：否则一次性触发消耗后
+            # 任务会停在过去时间；用户重新授权（不依赖改配置）即可自动恢复检查。
+            await self._after_skipped(task, reason="authorization_invalid", now=now, manual=manual)
             return record
         if len(self._inflight) >= self._config.max_concurrent_checks:
             record = self._record_skip(
@@ -1810,11 +1878,18 @@ class HeartbeatService:
         direction: str | None = None
         outcome: CheckOutcome | None = None
         detail = failure[1][:1_000] if failure is not None else None
+        # 以最新持久化任务为准：检查执行期间用户可能已暂停/取消/改配置/撤权。
+        fresh = self._store.get_task(task.task_id) or task
+        stale = fresh.config_version != active.config_version
         if failure is not None:
             notes.append(f"status:{failure[0].value}")
         else:
             draft = active.report
-            if draft is not None:
+            if stale:
+                # 用户在检查执行期间修改了任务配置或状态：在途检查的模型结论已过期，
+                # 不写回任务投影、不触发通知，也不能借旧配置的授权方向继续生效。
+                notes.append("stale_result_ignored")
+            elif draft is not None:
                 outcome = draft.outcome
                 summary = draft.summary
                 suggestion = draft.suggestion
@@ -1825,12 +1900,12 @@ class HeartbeatService:
                 notes.append("default_outcome_continue")
             if direction is not None and not any(
                 allowed.casefold() == direction.casefold()
-                for allowed in task.exploration_directions
+                for allowed in fresh.exploration_directions
             ):
-                # 服务层权威复核：任何绕过工具校验的结论也不能越出授权方向。
+                # 服务层权威复核：任何绕过工具校验的结论也不能越出最新授权方向。
                 notes.append("direction_not_authorized")
                 direction = None
-            if result is not None:
+            if result is not None and not stale:
                 if result.session_created:
                     notes.append("session_created")
                 if result.session_id and task.session_id and result.session_id != task.session_id:
@@ -1854,15 +1929,15 @@ class HeartbeatService:
         )
         self._store.put_usage(updated_usage)
 
-        # 通知意图（免打扰/冷却/每日上限/关闭/摘要模式），只发既有 notice 广播。
+        # 通知意图（免打扰/冷却/每日上限/关闭/摘要模式），只发既有 notice 广播；
+        # 配置在检查期间被修改时（stale）不发出基于过期结论的通知。
         notification: dict[str, Any] | None = None
-        if notify:
+        if notify and not stale:
             notification = await self._maybe_notify(
-                task, outcome=outcome, suggestion=suggestion, summary=summary, now=now
+                fresh, outcome=outcome, suggestion=suggestion, summary=summary, now=now
             )
 
         # 任务状态投影与下一次调度。
-        fresh = self._store.get_task(task.task_id) or task
         updates: dict[str, Any] = {
             "last_check_id": record.check_id,
             "last_check_at": now,
@@ -1870,7 +1945,9 @@ class HeartbeatService:
         }
         if bound_session != task.session_id:
             updates["session_id"] = bound_session
-        if outcome is not None:
+        if stale:
+            pass
+        elif outcome is not None:
             updates["last_outcome"] = outcome
             updates["last_result_summary"] = (suggestion or summary or "")[:600] or None
         elif failure is not None and failure[0] is not CheckStatus.INTERRUPTED:
