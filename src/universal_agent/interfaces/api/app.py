@@ -943,7 +943,7 @@ def create_app(
             # 是幂等的、不会启动新注册的组件。对刚注册的 driver 单独补启动，避免"装配了却
             # 不运行"的静默失效；关闭时由 rt.close() 统一停止，不重复注册。
             if lifecycle_already_running and state.driver is not None:
-                await state.driver.start()
+                state.driver.start()
         except BaseException:
             unsubscribe_notice()
             state.driver = None
