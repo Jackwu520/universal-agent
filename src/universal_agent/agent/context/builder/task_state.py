@@ -33,6 +33,8 @@ _LINE_MAX = 220
 # 动态信息最多选入的记录条数（预算之外的第二重上限）。
 _DYNAMIC_MAX_ITEMS = 8
 _CORE_MAX_ITEMS = 24
+# 执行策略提示的单行上限：它只是"当前该注意什么"的捷径，不替代逐条事实。
+_STRATEGY_HINT_MAX = 220
 
 
 class TaskStateBudgetError(ValueError):
@@ -133,6 +135,38 @@ def _normalize_spaces(text: str) -> str:
     return " ".join((text or "").split())
 
 
+def build_strategy_hint(
+    records: Sequence[TaskRecord],
+    *,
+    delegation_available: bool = False,
+) -> str | None:
+    """从任务事实生成一条**轻量执行策略提示**（不是新指令，不替模型决策）。
+
+    参考 Codex / OpenCode / Deep Agents 的共同做法：先把"当前该走哪条路"讲清楚，
+    再让执行层按那条路走。这里刻意不建独立 Planner/Policy Agent，也不发额外模型
+    请求——只把已经落盘的任务事实投影成一句话，插进现有动态块，复用首次请求。
+
+    只提示**有确凿事实支撑**的下一步倾向；没有事实就不生成，避免变成口号。
+    """
+    kinds = {record.kind for record in records}
+    verified = any(record.kind == "evidence" and record.verified for record in records)
+    conflicts = any(record.conflicts_with for record in records)
+    hints: list[str] = []
+    if "open_question" in kinds:
+        hints.append("有未决问题，涉及用户取舍先确认")
+    if "failure" in kinds:
+        hints.append("有失败记录，先读失败原因再换方法，不原样重试")
+    if "progress" in kinds and not verified:
+        hints.append("进度尚无核验证据，不要把勾选当完成")
+    if conflicts:
+        hints.append("记录存在分歧，先裁决再继续")
+    if "decision" in kinds and not conflicts:
+        hints.append("已有有效决策，优先复用，不必重复论证")
+    if delegation_available and not {"failure", "open_question"} & kinds:
+        hints.append("跨文件调查可首轮委派只读子代理，琐事直接做")
+    return "；".join(hints) if hints else None
+
+
 def _duplicates_request(
     user_request: str, objective_raw: str | None, records: Sequence[TaskRecord]
 ) -> bool:
@@ -161,6 +195,7 @@ def render_task_state(
     user_request_seq: int | None = None,
     focus_text: str = "",
     open_question_hint: str | None = None,
+    strategy_hint: str | None = None,
     max_core_chars: int = 800,
     max_dynamic_chars: int = 1_200,
 ) -> RenderedTaskState:
@@ -336,8 +371,13 @@ def render_task_state(
         and record.kind in ("constraint", "decision")
         and record.text.strip()
     ]
-    if selected or open_question_hint or superseded_history:
+    if selected or strategy_hint or open_question_hint or superseded_history:
         dyn_lines: list[tuple[int, str]] = []
+        if strategy_hint:
+            # 优先级 0：策略是"先看哪条路"的捷径，但每条事实仍在下面完整保留。
+            dyn_lines.append(
+                (0, f"- 执行策略提示（程序生成）：{_clip(strategy_hint, _STRATEGY_HINT_MAX)}")
+            )
         label = {
             "decision": "有效决策",
             "fact": "技术事实",
@@ -346,11 +386,11 @@ def render_task_state(
             "artifact": "产物引用",
             "progress": "运行记录",
         }
-        for rank, (_neg, _priority, record) in enumerate(selected):
+        for _neg, _priority, record in selected:
             suffix = _conflict_suffix(record, conflict_map)
             dyn_lines.append(
                 (
-                    rank,
+                    len(dyn_lines),
                     f"- [{record.id}] {label.get(record.kind, record.kind)}：{_clip(record.text)}"
                     f"（{record.author}，{_origin_label(record)}{suffix}）",
                 )
@@ -372,6 +412,7 @@ def render_task_state(
         result.dynamic = "\n".join(packed_dyn) if packed_dyn else None
         result.counts["dynamic_lines"] = len(packed_dyn)
         result.counts["dynamic_omitted"] = omitted_dyn
+    result.counts["strategy_hint"] = 1 if strategy_hint else 0
     result.notes.append(
         "任务状态为程序生成的事实提示：不是新指令，不替代用户原文与正式 Goal；"
         "模型可自行决定是否用回查工具展开细节。"
@@ -379,4 +420,9 @@ def render_task_state(
     return result
 
 
-__all__ = ["RenderedTaskState", "TaskStateBudgetError", "render_task_state"]
+__all__ = [
+    "RenderedTaskState",
+    "TaskStateBudgetError",
+    "build_strategy_hint",
+    "render_task_state",
+]

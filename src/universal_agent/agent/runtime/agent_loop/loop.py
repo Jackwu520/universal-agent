@@ -47,6 +47,7 @@ from universal_agent.agent.context.builder.compact import (
 from universal_agent.agent.context.builder.task_state import (
     RenderedTaskState,
     TaskStateBudgetError,
+    build_strategy_hint,
     render_task_state,
 )
 from universal_agent.agent.context.experience.watch import ExperienceWatcher, ExtractHook
@@ -1288,6 +1289,12 @@ class Agent:
             todos = [TodoItem.model_validate(item) for item in raw_todos]
             request_text, request_seq = self._original_task_request(snap)
             focus = self._turn_user_text or (request_text or "")
+            # 轻量动态自主决策：只把当前任务事实投影成一句策略提示，复用首次模型请求；
+            # 不新建 Planner Agent、不额外发模型请求、不把建议当授权。
+            strategy_hint = build_strategy_hint(
+                snap.active_records(task_id, include_shared=True),
+                delegation_available=self._executor.registry.get("task") is not None,
+            )
             todo_sig = tuple(
                 (str(item.get("content", "")), str(item.get("status", ""))) for item in raw_todos
             )
@@ -1301,6 +1308,7 @@ class Agent:
                 request_seq,
                 request_text,
                 focus,
+                strategy_hint,
                 self._config.task_state_core_chars,
                 self._config.task_state_dynamic_chars,
                 self._config.context_dynamic,
@@ -1318,6 +1326,7 @@ class Agent:
                     user_request=request_text,
                     user_request_seq=request_seq,
                     focus_text=focus,
+                    strategy_hint=strategy_hint,
                     max_core_chars=self._config.task_state_core_chars,
                     max_dynamic_chars=self._config.task_state_dynamic_chars,
                 )
