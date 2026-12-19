@@ -131,7 +131,8 @@ class NotificationService:
     def register_channel(self, channel: NotificationChannel) -> None:
         cfg = self._store.get_channel(channel.name)
         if cfg is None:
-            trusted = bool(getattr(channel, "_trusted", True))
+            # fail-closed：未显式标注可信的渠道拿不到敏感正文。
+            trusted = bool(getattr(channel, "_trusted", False))
             cfg = ChannelConfig(
                 name=channel.name,
                 enabled=True,

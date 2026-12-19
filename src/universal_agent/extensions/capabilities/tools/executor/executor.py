@@ -84,6 +84,39 @@ class ToolRun(StrictModel):
     execution: ToolExecution = ToolExecution.EXECUTED
 
 
+# 同轮审批复用时用于区分"目标"的参数名。覆盖文件/命令/网络/消息类写工具；
+# 未命中任何键的工具（如无目标参数的家居控制）资源指纹为空，保持旧行为。
+_APPROVAL_RESOURCE_KEYS = (
+    "path",
+    "file",
+    "filename",
+    "file_path",
+    "src",
+    "dst",
+    "target",
+    "url",
+    "command",
+    "argv",
+    "to",
+    "recipient",
+    "destination",
+)
+
+
+def _approval_resource_key(arguments: dict[str, JsonValue]) -> str:
+    """从工具实参提取"操作目标"的规范化指纹。
+
+    只取资源类键的字符串/标量值，不含密钥等敏感字段（敏感值由审批指纹负责）。
+    同一个工具在同一轮内换目标时，指纹不同 → 重新审批。
+    """
+    parts = [
+        f"{key}={arguments[key]}"
+        for key in _APPROVAL_RESOURCE_KEYS
+        if key in arguments and isinstance(arguments[key], (str, int, float))
+    ]
+    return "|".join(parts)
+
+
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
     return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
 
@@ -149,7 +182,11 @@ class ToolExecutor:
         # 声明变严时必然重新询问。
         self._remember = remember_approvals
         self._turn = -1
-        self._approved: set[tuple[str, DangerLevel]] = set()
+        # 同轮审批记忆键：工具名 + 危险等级 + 资源指纹。
+        # 资源指纹把"批准写 README.md"与"写敏感路径"区分开——只按名字+危险等级
+        # 复用会让同轮内任意换目标都免审批。无明确资源参数的工具（如家居控制）指纹
+        # 为空，行为与旧版一致（D-033"开第二盏灯不必再问"）。
+        self._approved: set[tuple[str, DangerLevel, str]] = set()
         self._replay_guard = replay_guard
         # 后台无人值守执行守卫：OS 级沙盒接入之前，后台驱动轮次即使处于 ALLOW 档位，
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
@@ -278,7 +315,11 @@ class ToolExecutor:
                 and forced_replay is None
                 and not must_confirm
             )
-            approval_key = (definition.name, definition.danger)
+            approval_key = (
+                definition.name,
+                definition.danger,
+                _approval_resource_key(arguments),
+            )
             if reusable and approval_key in self._approved:
                 decision = Decision(
                     kind=DecisionKind.ALLOW,

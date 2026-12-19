@@ -28,7 +28,9 @@ class CallbackChannel(NotificationChannel):
         deliver_fn: Callable[[Notification, str], Awaitable[DeliveryOutcome]],
         *,
         supports_confirmation: bool = False,
-        trusted: bool = True,
+        # 默认不可信：第三方渠道必须显式 trusted=True 才拿得到敏感正文。
+        # 旧默认 True 会让按文档接入的渠道 fail-open 外泄 SENSITIVE 通知。
+        trusted: bool = False,
     ) -> None:
         self._name = name
         self._deliver_fn = deliver_fn

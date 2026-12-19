@@ -193,6 +193,9 @@ class TurnResult(StrictModel):
     error: dict[str, JsonValue] | None = None
     cancel_cause: str | None = None
     interrupted: bool = False
+    # 非 COMPLETED 结束时 text 可能是"写到一半"的产物。消费者应据此渲染未完成提示，
+    # 而不是把 text 当成品答案。（由 _run_turn 统一按 reason 计算。）
+    partial: bool = False
 
 
 class _StepBlocked(Exception):
@@ -763,6 +766,16 @@ class Agent:
                 interrupted=True,
             )
 
+        # 统一出口：非 COMPLETED 的 text 一律标 partial，消费者不得当成品答案。
+        # 步数耗尽用专用错误码，不再落到 UNKNOWN。
+        if result.reason is not TurnEndReason.COMPLETED:
+            result = result.model_copy(update={"partial": True})
+            err = dict(result.error) if result.error else None
+            if err is not None and err.get("code") == str(ErrorCode.UNKNOWN):
+                msg = str(err.get("message", ""))
+                if "step budget exhausted" in msg:
+                    err["code"] = str(ErrorCode.TURN_STEP_BUDGET_EXHAUSTED)
+                    result = result.model_copy(update={"error": err})
         self._log.turn_end(
             turn,
             result.reason,
@@ -781,6 +794,7 @@ class Agent:
                 error=result.error,
                 cancel_cause=result.cancel_cause,
                 interrupted=result.interrupted,
+                partial=result.partial,
             ),
         )
         # 正式 Goal 经程序核验通过后收敛任务：写一条任务生命周期记录并释放临时状态；

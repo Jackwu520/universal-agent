@@ -115,6 +115,9 @@ class PlanStep(BaseModel):
     status: PlanStepStatus = PlanStepStatus.PENDING
     result: str | None = Field(default=None, max_length=_TEXT_MAX)
     failure: str | None = Field(default=None, max_length=_TEXT_MAX)
+    # 模型声明的完成结果——**不等于已完成**。只有 SYSTEM/USER 的权威核验
+    # （advance_from_evidence）才能把 status 置 DONE；MODEL 的 advance 只写这里。
+    declared_result: str | None = Field(default=None, max_length=_TEXT_MAX)
     session_id: str | None = None
     evidence: tuple[AcceptanceCondition, ...] = ()
     resource: str | None = Field(default=None, max_length=_SHORT_MAX)

@@ -440,6 +440,8 @@ export interface TurnFinishedPayload {
   error: Record<string, JsonValue> | null
   cancel_cause: string | null
   interrupted: boolean
+  /** 非 completed 结束时 text 为半成品，不应被当作完整答案。 */
+  partial?: boolean
 }
 
 

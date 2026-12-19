@@ -618,3 +618,41 @@ async def test_resume_intent_blocked_on_cancel_or_emergency(tmp_path: Path) -> N
     await svc2.mark_resume(intent_id, ResumeStatus.BLOCKED, reason="emergency stop")
     assert svc2.get_resume(intent_id).status is ResumeStatus.BLOCKED
     assert svc2.pending_resumes() == []
+
+
+async def test_fingerprint_binds_sensitive_argument_values(tmp_path: Path) -> None:
+    """P1-6：审批指纹必须绑定敏感实参本身。
+
+    脱敏只用于展示/审计；若用它算指纹，token=A 与 token=B 会得到同一指纹，
+    一次批准就能放行不同密钥/收款参数的操作。
+    """
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock)
+    a = _request("http_request", {"url": "https://api.example", "token": "KEY_A"}, DangerLevel.EXEC)
+    b = _request("http_request", {"url": "https://api.example", "token": "KEY_B"}, DangerLevel.EXEC)
+    fa = svc.fingerprint(a, task_id="t", risk=RiskLevel.R2)
+    fb = svc.fingerprint(b, task_id="t", risk=RiskLevel.R2)
+    assert fa != fb, "敏感值变化必须改变指纹，否则一次批准会放行不同密钥"
+
+    # 展示层仍脱敏：审批条目里看不到明文密钥。
+    shown = svc.redact_arguments(a.arguments)
+    assert shown["token"] == "***" and shown["url"] == "https://api.example"
+
+
+async def test_resolve_approval_cas_rejects_stale_version(tmp_path: Path) -> None:
+    """P1-8：审批版本（任务 revision）变化时旧版本批准必须失败。"""
+    clock = FrozenClock(START)
+    svc = _service(tmp_path, clock)
+    record = await svc.request_approval(
+        _request("write_file", {"path": "x.txt"}, DangerLevel.WRITE),
+        task_id="t",
+        risk=RiskLevel.R2,
+        version=1,
+    )
+    # 用过期版本解析：CAS 拒绝，返回 None，审批仍是 PENDING。
+    stale = await svc.resolve_approval(record.id, approved=True, actor="user", version=99)
+    assert stale is None
+    assert svc.get_approval(record.id).status is ApprovalStatus.PENDING
+    # 正确版本可批准。
+    ok = await svc.resolve_approval(record.id, approved=True, actor="user", version=1)
+    assert ok is not None and svc.get_approval(record.id).status is ApprovalStatus.APPROVED

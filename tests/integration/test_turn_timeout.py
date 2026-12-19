@@ -367,3 +367,33 @@ async def test_agent_returns_to_idle_after_a_timeout(tmp_path: Path) -> None:
     assert result.error["code"] == str(ErrorCode.TURN_TIMEOUT)
     assert 0 < result.steps < 5, "跑满 max_steps 说明不是被时间掐掉的"
     assert agent.status is AgentStatus.IDLE
+
+
+async def test_step_budget_exhaustion_marks_partial_with_dedicated_code(tmp_path: Path) -> None:
+    """P1-4：步数耗尽不得把半截文本当正常结果返回。
+
+    - `reason=BLOCKED` 且 `partial=True`（调用方不得当成品答案）；
+    - `error.code` 用专用码，不再是 UNKNOWN。
+    """
+    config = AgentConfig(
+        max_steps=1,
+        retry=RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0),
+    )
+    harness = Harness(
+        tmp_path,
+        [
+            tool_stream([("call_a", "nap", {"seconds": 0.01})]),
+            tool_stream([("call_b", "nap", {"seconds": 0.01})]),
+        ],
+        config=config,
+    )
+    agent, _adapter, _log, _bus = await harness.build()
+    agent.send("做两件事")
+    result = await agent.run_turn()
+
+    assert result is not None
+    assert result.reason is TurnEndReason.BLOCKED
+    assert result.partial is True, "非完成结束必须标 partial"
+    assert result.error is not None
+    assert result.error["code"] == str(ErrorCode.TURN_STEP_BUDGET_EXHAUSTED)
+    assert "UNKNOWN" != str(result.error["code"])

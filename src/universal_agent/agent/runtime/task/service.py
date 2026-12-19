@@ -518,9 +518,16 @@ class UnifiedTaskService:
         chosen = mode or (PlanMode.DIRECT if len(steps) <= 1 else PlanMode.LIGHTWEIGHT)
         validated = _validate_plan_steps(steps, chosen)
         # 模型提交的计划必须是未执行状态：模型不能靠提交一个 DONE 步骤伪造进展。
+        # evidence（验收条件）即使由模型提出，也只作为"待核验条件"保存——真正的
+        # DONE 由 advance_from_evidence 读**实际工作区**裁决，模型无法自证。
         validated = tuple(
             step.model_copy(
-                update={"status": PlanStepStatus.PENDING, "result": None, "failure": None}
+                update={
+                    "status": PlanStepStatus.PENDING,
+                    "result": None,
+                    "failure": None,
+                    "declared_result": None,
+                }
             )
             for step in validated
         )
@@ -577,7 +584,7 @@ class UnifiedTaskService:
         return task
 
     def advance_step(
-        self, task_id: str, step_id: str, result: str, *, actor: TaskActor = TaskActor.MODEL
+        self, task_id: str, step_id: str, result: str, *, actor: TaskActor = TaskActor.SYSTEM
     ) -> UnifiedTask:
         task = self._get(task_id)
         steps = list(task.plan.steps)
@@ -586,6 +593,19 @@ class UnifiedTaskService:
             raise TaskManagementError("TASK_NOT_FOUND", f"no plan step {step_id!r}")
         if steps[index].status not in (PlanStepStatus.RUNNING, PlanStepStatus.READY):
             raise TaskManagementError("TASK_CONFLICT", f"step {step_id!r} is not running")
+        if actor is TaskActor.MODEL:
+            # 模型只能"声明"完成，不能自证完成：记录声明与阶段结果，但步骤保持
+            # RUNNING、progress 不推进。真正的 DONE 由 advance_from_evidence
+            # 读取工作区权威证据后裁决（见 driver 的 execute_unified_task_round）。
+            steps[index] = steps[index].model_copy(
+                update={"declared_result": result, "result": None}
+            )
+            task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
+            task.stage_results = (*task.stage_results, f"declared by model: {result}")[-200:]
+            self._touch(task, "advance_step_declared", actor, detail=step_id)
+            self._save()
+            return task
+        # SYSTEM/USER 的显式推进视为权威：置 DONE 并推进进度。
         steps[index] = steps[index].model_copy(
             update={"status": PlanStepStatus.DONE, "result": result, "failure": None}
         )

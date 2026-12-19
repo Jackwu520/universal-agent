@@ -1842,12 +1842,16 @@ class Runtime:
                 )
             if child_task_id is not None and parent_task is not None:
                 ok = str(result.reason) == "completed"
+                # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
+                # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
+                # evidence 只指向会话 id（执行痕迹），不构成对结论正确性的证明。
                 verification = TaskVerification(
-                    verified=ok,
-                    reason=f"subagent result: {result.reason}",
+                    verified=False,
+                    reason=f"declared by subagent (turn {result.reason}); awaiting parent verification",
                     evidence=(str(child_log.session_id),),
                 )
                 self.unified_tasks.complete(child_task_id, verification, actor=TaskActor.SYSTEM)
+                # report_child 的 ok 表达"子代理执行是否顺利"，不是"结论已核验"。
                 self.unified_tasks.report_child(
                     parent_task.id, child_task_id, result.text or str(result.reason), ok=ok
                 )
