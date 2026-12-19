@@ -560,7 +560,7 @@ def resume_execution_evidence(
             # 旧日志 None / UNKNOWN / PARTIAL / NOT_EXECUTED 一律不算成功证据。
             continue
         code = event.data.get("code")
-        if isinstance(code, str) and code:
+        if code not in (None, ""):
             continue
         return f"tool/result seq={event.seq} execution=executed"
     return None
@@ -906,8 +906,8 @@ def create_app(
             await agent.run_turn()
         # 5) 结果核验：凭据消费只证明"批准被复用"（发生在工具执行前的 approve 阶段），
         #    **不能单独作为成功依据**。工具没调用、失败、超时、只执行了一部分时，
-        #    都不标 EXECUTED、不发完成通知、也不在这里盲目重发副作用（保持 PENDING，
-        #    由下一次 driver 扫描重新校验后再决定）。
+        #    都不标 EXECUTED、不发完成通知、也不在这里盲目重发副作用（保持 PENDING；
+        #    恢复意图只在用户再次批准时由回调触发，没有后台自动重试循环）。
         #    唯一可信证据是本次续跑轮次新增的 tool/result：tool_call_id 匹配、非错误、
         #    且执行阶段为 EXECUTED（见 resume_execution_evidence）。
         executed: list[str] = []
