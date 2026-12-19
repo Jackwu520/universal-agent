@@ -365,6 +365,32 @@ def test_existing_goal_acceptance_contract_is_reused(tmp_path: Path) -> None:
     assert exc.value.code == "TASK_FORBIDDEN"
 
 
+async def test_task_manage_get_exposes_stage_results_on_demand(tmp_path: Path) -> None:
+    """策略提示只看最近三条，但 get 必须能取回更早的前置结论。"""
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step(f"s{i}") for i in range(5)])
+    for index in range(5):
+        svc.start_step("t1", f"s{index}")
+        svc.advance_step("t1", f"s{index}", f"result-{index}", actor=TaskActor.SYSTEM)
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = ToolContext(
+        session_id="session-1",
+        turn=1,
+        step=1,
+        services={"unified_task": svc},
+    )
+    got = await tools["task_manage"].handler(
+        ctx, tools["task_manage"].args_model(action="get", task_id="t1")
+    )
+    assert got.is_error is False
+    assert isinstance(got.value, dict)
+    assert [item for item in got.value["stage_results"] if item.startswith("result-")] == [
+        f"result-{index}" for index in range(5)
+    ]
+    assert any(step["result"] == "result-4" for step in got.value["plan"]["steps"])
+
+
 async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:
     svc = _svc(tmp_path)
     _user_task(svc)
