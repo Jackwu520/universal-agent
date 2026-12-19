@@ -49,6 +49,37 @@ async def spawn(command: str, workdir: Path) -> asyncio.subprocess.Process:
     )
 
 
+async def spawn_argv(argv: list[str], workdir: Path) -> asyncio.subprocess.Process:
+    """按结构化参数启动一个程序，完全不经过 shell 解析。
+
+    与 `spawn()` 共用同一套进程组设置，所以取消、整树终止、输出管道的行为
+    完全一致；区别只在**参数如何到达程序**：这里是一个 argv 数组，空格、中文、
+    `$`、`"` 都是普通字符，不再被任何一层 cmd/bash 重新解释。
+
+    Git / Python / java 这类固定程序都应走这里。空 argv 直接拒绝——
+    `create_subprocess_exec()` 会给一个很难懂的 `IndexError`。
+    """
+    if not argv:
+        raise ValueError("argv must contain at least the program name")
+    if os.name == "nt":
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(workdir),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=_CREATE_NEW_PROCESS_GROUP,
+        )
+    return await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=str(workdir),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
 async def terminate(proc: asyncio.subprocess.Process) -> None:
     """终止整个进程树，并等它真的退出。
 
@@ -83,4 +114,4 @@ async def terminate(proc: asyncio.subprocess.Process) -> None:
         proc.kill()
 
 
-__all__ = ["spawn", "terminate"]
+__all__ = ["spawn", "spawn_argv", "terminate"]

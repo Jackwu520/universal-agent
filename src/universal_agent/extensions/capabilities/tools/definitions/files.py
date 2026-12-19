@@ -11,6 +11,7 @@ import re
 
 from pydantic import BaseModel, Field
 
+from universal_agent.agent.intelligence.contracts.types import JsonValue
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
@@ -62,6 +63,14 @@ class ListDirArgs(BaseModel):
 class GlobArgs(BaseModel):
     pattern: str = Field(description="glob 模式，如 **/*.py")
     limit: int = Field(default=200, ge=1, le=2000)
+    group_by_dir: bool = Field(
+        default=False,
+        description=(
+            "按直接父目录分组计数，返回每个目录的匹配数而不是逐个列路径。"
+            "适合回答「每个目录有多少个 .py」这类统计，避免退回 shell 用 find|wc。"
+            "分组模式统计全部匹配，limit 只限制输出的目录条数。"
+        ),
+    )
 
 
 class GrepArgs(BaseModel):
@@ -130,6 +139,19 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         return ToolOutcome(content="\n".join(entries) or "(empty)", value={"count": len(entries)})
 
     async def glob_files(ctx: ToolContext, args: GlobArgs) -> ToolOutcome:
+        if args.group_by_dir:
+            counts = await execution.glob_grouped(args.pattern)
+            ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            lines = [f"{directory}: {count}" for directory, count in ordered[: args.limit]]
+            lines.append(f"合计 {sum(counts.values())} 个匹配，分布在 {len(counts)} 个目录")
+            # JsonValue 的 dict 分支是不变的：`dict[str, int]` 放不进去，逐项写一遍。
+            groups: dict[str, JsonValue] = {}
+            for directory, count in counts.items():
+                groups[directory] = count
+            return ToolOutcome(
+                content="\n".join(lines),
+                value={"count": sum(counts.values()), "groups": groups},
+            )
         matches = await execution.glob(args.pattern, limit=args.limit)
         return ToolOutcome(
             content="\n".join(matches) or "(no match)", value={"count": len(matches)}
@@ -199,7 +221,11 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             priority=6,
             category="search_files",
             always_visible=True,
-            description="按 glob 模式查找文件，如 **/*.py。",
+            description=(
+                "按 glob 模式查找文件，如 **/*.py。"
+                "设 group_by_dir=true 可按父目录统计数量（回答「每个目录几个 py」），"
+                "不必退回 shell 拼 find|wc。"
+            ),
             args_model=GlobArgs,
             handler=glob_files,
             danger=DangerLevel.READ,

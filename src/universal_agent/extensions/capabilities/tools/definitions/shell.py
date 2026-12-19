@@ -26,10 +26,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.agent.kernel.types.cancel import CancelToken
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -41,7 +43,13 @@ from universal_agent.platform.infrastructure.execution.handles import (
     ExecRegistry,
     OutputSlice,
 )
-from universal_agent.platform.infrastructure.execution.local import LocalExecution
+from universal_agent.platform.infrastructure.execution.local import ExecError, LocalExecution
+from universal_agent.platform.infrastructure.execution.shells import (
+    ShellEnvironment,
+    ShellKind,
+    detect_shell_environment,
+    shell_argv,
+)
 from universal_agent.security.policy.permission import DangerLevel
 
 # 一次读取的展示上限下限：太小的分页会让模型为了看清一条报错而翻十次。
@@ -64,6 +72,31 @@ class ShellArgs(BaseModel):
             "预计跑很久的命令（扫描磁盘、装依赖、全量测试）先给 30 左右，转后台后再轮询输出。"
         ),
     )
+    shell: ShellKind = Field(
+        default=ShellKind.AUTO,
+        description=(
+            "用哪个解释器执行 command。auto=本机默认（Windows cmd / POSIX sh，兼容旧行为）；"
+            "也可显式选 cmd / powershell / bash / sh。显式选择时直接以 argv 启动解释器，"
+            "不再经过外层 cmd，适合必须写 bash 语法或多一层会被吃掉引号的场景。"
+        ),
+    )
+
+
+class ExecArgvArgs(BaseModel):
+    argv: list[str] = Field(
+        min_length=1,
+        description=(
+            "程序与参数组成的数组，逐项给出，例如 ['git', 'status', '--short']。"
+            "参数不经任何 shell 解析：空格、中文、$、引号都是普通字符。"
+        ),
+    )
+    cwd: str | None = Field(default=None, description="工作目录（相对工作区根），默认根目录")
+    timeout_s: float = Field(
+        default=120.0,
+        ge=0,
+        le=600,
+        description="最多等多少秒。0 = 不等待，立刻转后台；语义与 shell 完全相同。",
+    )
 
 
 class ShellOutputArgs(BaseModel):
@@ -83,6 +116,29 @@ class ShellKillArgs(BaseModel):
     job_id: str = Field(description="要终止的 job_id")
 
 
+def _exit_class(exit_code: int) -> str:
+    """把退出码分成三类，避免把"进程跑起来后崩了"误报成"没被允许启动"。
+
+    - `crash`：Windows 的 NTSTATUS（最高位为 1，如 `0xC0000409`）、POSIX 的
+      负信号码与 shell 约定的 `128+n`。这些都是**进程已经拿到控制权**之后的
+      异常退出，通常来自可执行文件本身或其依赖（实例：Oracle javapath shim
+      查 MSI 失败后 `__fastfail`），不是权限问题。
+    - `launch_denied`：其余退出码（普通小正整数）。这只是**候选**，
+      还要配合"零输出 + 极短耗时"才下结论；不满足时交给模型自己判断。
+
+    **权限策略的拒绝不在这里**：那发生在 `ToolExecutor` 的权限判定阶段，进程根本
+    没启动，返回的是带 `TOOL_BLOCKED` 的 `ToolOutcome`，不会走到这条提示。
+    """
+    if exit_code < 0:
+        return "crash"
+    unsigned = exit_code & 0xFFFFFFFF
+    if unsigned >= 0x80000000:
+        return "crash"
+    if 128 <= exit_code <= 192:
+        return "crash"
+    return "launch_denied"
+
+
 def _blocked_hint(result: ExecResult) -> list[str]:
     """识别"子进程根本没被允许启动"，并明确劝止重试。
 
@@ -91,11 +147,18 @@ def _blocked_hint(result: ExecResult) -> list[str]:
     命令内容毫无关系，重试只会把一次控件糟蹋成五次工具调用，最后得出"这个环境不可用"
     这种既正确又没用的结论。
 
-    判据是三者同时成立：非零退出、stdout 与 stderr 都为空、耗时极短。真实程序失败
-    几乎总会说点什么（哪怕只有一个换行），因为失败信息是它自己写的；而进程在拿到
-    控制权之前被掐断时，一个字都写不出来，耗时也只有进程创建那几十毫秒。
+    判据是四者同时成立：普通小退出码、stdout 与 stderr 都为空、耗时极短、
+    且不是进程异常退出码。真实程序失败几乎总会说点什么（哪怕只有一个换行），
+    因为失败信息是它自己写的；而进程在拿到控制权之前被掐断时，一个字都写不出来，
+    耗时也只有进程创建那几十毫秒。
+
+    审计 §12 的 R4：旧版把 `0xC0000409`（NTSTATUS fast-fail）也算进来，给出的
+    "子进程未被允许启动 / 别重试 / 换环境"方向完全错误。这里只做**判据修正**，
+    不新增针对某一种报错的提示——异常退出时干脆不提示，让退出码自己说话。
     """
     if result.exit_code == 0 or result.timed_out:
+        return []
+    if _exit_class(result.exit_code) != "launch_denied":
         return []
     if result.stdout.strip() or result.stderr.strip():
         return []
@@ -122,7 +185,7 @@ _CMD_MISUSE_SIGNS = (
 )
 
 
-def _syntax_hint(result: ExecResult, command: str) -> list[str]:
+def _syntax_hint(result: ExecResult, command: str, shell: ShellKind = ShellKind.AUTO) -> list[str]:
     """识别"bash 语法撞上 cmd.exe"，并直接给出改法。
 
     `_shell_syntax_note()` 是**预防**（写在工具描述里，靠模型读到并照做）；
@@ -134,6 +197,10 @@ def _syntax_hint(result: ExecResult, command: str) -> list[str]:
     会让模型去改一个本来没问题的写法。
     """
     if os.name != "nt" or result.exit_code == 0:
+        return []
+    # 显式选了 bash/sh 时，';' 是合法的，不能再说"本机 shell 是 cmd"。
+    # AUTO 在 Windows 上就是 cmd，所以默认值仍需提示。
+    if shell not in (ShellKind.AUTO, ShellKind.CMD):
         return []
     if ";" not in command and "`" not in command:
         return []
@@ -196,8 +263,8 @@ def _recommend(handle: ExecHandle, out: OutputSlice, err: OutputSlice) -> list[s
     return tips
 
 
-def _shell_syntax_note() -> str:
-    """告诉模型"这里是哪个 shell"。
+def _shell_syntax_note(env: ShellEnvironment | None = None) -> str:
+    """告诉模型"实际执行的是哪个 shell"，并给出三条有序的执行策略。
 
     不写这段的代价是实测出来的：模型按 bash 习惯写
     `curl ... ; echo `exit=$?``，而 Windows 上调的是 `%COMSPEC%`（cmd.exe），
@@ -208,35 +275,69 @@ def _shell_syntax_note() -> str:
 
     两次失败都被读成了"networking 有问题"，而真实原因是"换了 shell 却没换语法"。
     所以这里必须把差异写在工具描述里——模型看不到我们用的是 cmd。
+
+    审计 §12 后新增两件事：一是从**运行时探测**取实际 shell（不再靠 `os.name` 猜）；
+    二是把执行策略排成"原生工具 → exec_argv → shell"，让模型在不需要 shell 语法时
+    根本不进这条最容易出错的路径。
     """
-    if os.name != "nt":
-        return "Shell 是 /bin/sh 语义：`;` 串联、`$?` 取退出码、反引号做命令替换。"
+    env = env or detect_shell_environment()
+    strategy = (
+        "执行方式按优先级选：① 读/写/搜文件用原生文件工具；"
+        "② 调固定程序（git/python/java/node 等）用 exec_argv 传参数数组，"
+        "参数不经 shell；③ 只有需要管道、重定向、通配或 shell 变量时才用 shell。"
+    )
+    if env.default is not ShellKind.CMD:
+        return (
+            f"Shell 是 {env.default_path}（/bin/sh 语义）："
+            "`;` 串联、`$?` 取退出码、反引号做命令替换。"
+            f"可用解释器：{', '.join(env.available_names)}；"
+            "需要别的语法可传 shell='bash' 等显式指定。\n" + strategy
+        )
+    names = ", ".join(env.available_names)
     return (
-        "⚠ 本机 shell 是 %COMSPEC%（Windows 上是 cmd.exe），**不是 bash**：\n"
+        f"⚠ 本机 shell 是 {env.default_path}（cmd.exe），**不是 bash**：\n"
         "- 串联命令用 `&` 或 `&&`，**不要用 `;`**——cmd 把 `;` 当参数分隔，"
         "命令会收到畸形参数（实战踩过：`curl URL; echo x` 让 curl 把 `echo`、`x` "
         "当成额外的 URL 去解析，输出一堆 `URL rejected` / `unknown host`，"
         "看起来像网络故障）。\n"
         "- 退出码用 `%errorlevel%`，不是 `$?`；反引号不做命令替换。\n"
-        '- 需要 bash/POSIX 语法就显式跑 `bash -lc "..."`（装了 Git Bash 时可用），'
-        "并把内部引号换成 `'` 以免和 cmd 的引号规则打架。"
+        f"- 可用解释器：{names}。需要 bash/POSIX 语法时传 shell='bash'："
+        "解释器会以 argv 直接启动，不再套一层 cmd，"
+        "所以 `$d`、`$?` 和反斜杠不会被外层吃掉。\n" + strategy
     )
 
 
 def build_shell_tools(
-    execution: LocalExecution, jobs: ExecRegistry | None = None
+    execution: LocalExecution,
+    jobs: ExecRegistry | None = None,
+    shell_env: ShellEnvironment | None = None,
 ) -> list[ToolDefinition]:
-    """装配 `shell` / `shell_output` / `shell_kill`。
+    """装配 `shell` / `exec_argv` / `shell_output` / `shell_kill`。
 
-    三件共用**同一个** `ExecRegistry`。分成三次 `build_*` 调用再各自 new 一个注册表，
-    会让 `shell_output` 永远找不到 `shell` 开的句柄，而现象是"模型说这个 job 不存在"。
+    四件共用**同一个** `ExecRegistry`。分成多次 `build_*` 调用再各自 new 一个注册表，
+    会让 `shell_output` 永远找不到 `shell` / `exec_argv` 开的句柄，而现象是
+    "模型说这个 job 不存在"。
+
+    `shell_env` 可注入以便测试固定环境；不传就现场探测一次。工具描述据此动态生成，
+    不再用 `os.name` 猜 shell 方言。
     """
     registry = jobs or ExecRegistry()
+    env = shell_env or detect_shell_environment()
 
-    async def shell(ctx: ToolContext, args: ShellArgs) -> ToolOutcome:
-        handle = await execution.start(args.command, cwd=args.cwd)
+    async def _finish(
+        handle: ExecHandle,
+        *,
+        timeout_s: float,
+        cancel: CancelToken | None,
+        hint_builder: Callable[[ExecResult], list[str]] | None = None,
+    ) -> ToolOutcome:
+        """两种启动方式共用的"等待 → 前台结果 / 转后台"生命周期。
+
+        `hint_builder` 只在前台结束时调用：语法提示依赖本次的退出码与输出，
+        后台快照阶段没有意义。这样 shell 与 exec_argv 不必各复制一份生命周期。
+        """
         try:
-            finished = await handle.wait(timeout_s=args.timeout_s, cancel=ctx.cancel)
+            finished = await handle.wait(timeout_s=timeout_s, cancel=cancel)
         except BaseException:
             # 两条取消路径都要收尸：`Cancelled`（用户按了停止）与 `asyncio.CancelledError`
             # （executor 掐掉本任务）。句柄刻意不自杀，谁取消谁负责杀——漏掉一条就是
@@ -257,7 +358,8 @@ def build_shell_tools(
                     "[输出超出上限，中段已省略；需要完整内容请把命令结果写进文件再 read_file]"
                 )
             chunks.extend(_blocked_hint(result))
-            chunks.extend(_syntax_hint(result, args.command))
+            if hint_builder is not None:
+                chunks.extend(hint_builder(result))
             return ToolOutcome(
                 content="\n".join(chunks),
                 is_error=result.exit_code != 0,
@@ -287,7 +389,7 @@ def build_shell_tools(
             )
 
         lines = [
-            f"[未结束] {args.timeout_s:g}s 内没有退出，已转入后台，进程仍在运行。",
+            f"[未结束] {timeout_s:g}s 内没有退出，已转入后台，进程仍在运行。",
             f"job_id: {handle.id}   pid: {handle.pid}   cwd: {handle.cwd}   "
             f"已运行 {handle.elapsed_s:.1f}s",
             "输出是「到目前为止」的快照，进程还在写；不要因此判断命令失败。",
@@ -310,6 +412,36 @@ def build_shell_tools(
                 "next_stderr_offset": err.offset,
             },
         )
+
+    async def shell(ctx: ToolContext, args: ShellArgs) -> ToolOutcome:
+        # AUTO -> 原样走 %COMSPEC% / /bin/sh，老调用逐字兼容。
+        # 显式解释器 -> argv 直接启动，不经过 cmd 这一层。
+        argv: list[str] | None = None
+        if args.shell is not ShellKind.AUTO:
+            try:
+                argv = shell_argv(args.shell, env, args.command)
+            except ExecError as exc:
+                return ToolOutcome(
+                    content=str(exc),
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
+                )
+        handle = (
+            await execution.start_argv(argv, cwd=args.cwd)
+            if argv is not None
+            else await execution.start(args.command, cwd=args.cwd)
+        )
+        effective = args.shell if args.shell is not ShellKind.AUTO else env.default
+        return await _finish(
+            handle,
+            timeout_s=args.timeout_s,
+            cancel=ctx.cancel,
+            hint_builder=lambda r: _syntax_hint(r, args.command, effective),
+        )
+
+    async def exec_argv(ctx: ToolContext, args: ExecArgvArgs) -> ToolOutcome:
+        handle = await execution.start_argv(args.argv, cwd=args.cwd)
+        return await _finish(handle, timeout_s=args.timeout_s, cancel=ctx.cancel)
 
     async def shell_output(ctx: ToolContext, args: ShellOutputArgs) -> ToolOutcome:
         handle = registry.get(args.job_id)
@@ -399,7 +531,7 @@ def build_shell_tools(
                 "之后的输出用 shell_output 读、不想要了用 shell_kill。"
                 "预计很慢的命令把 timeout_s 设小一点（如 30）直接转后台，不要靠调大超时硬等。\n"
                 "cwd 只能在当前工作区内；要访问工作区外的绝对路径（如 C:\\），"
-                "直接写进命令里。\n" + _shell_syntax_note()
+                "直接写进命令里。\n" + _shell_syntax_note(env)
             ),
             args_model=ShellArgs,
             handler=shell,
@@ -410,12 +542,33 @@ def build_shell_tools(
             world="computer",
         ),
         ToolDefinition(
+            name="exec_argv",
+            priority=8,
+            category="shell",
+            always_visible=True,
+            description=(
+                "按 argv 数组直接启动一个程序，参数**不经过任何 shell 解析**："
+                "空格、中文、$、引号都是普通字符。"
+                "固定程序（git / python / java / node 等）优先用这个，而不是拼命令字符串。"
+                "在 timeout_s 内结束就直接返回结果；没结束会**转入后台**并返回 job_id，"
+                "用 shell_output / shell_kill 读输出或终止（与 shell 同一套后台句柄）。\n"
+                "cwd 只能在当前工作区内。需要管道、重定向、通配符时才改用 shell。"
+            ),
+            args_model=ExecArgvArgs,
+            handler=exec_argv,
+            danger=DangerLevel.EXEC,
+            # 与 shell 同理：后台化由工具自己的 timeout_s 控制，外层不要再掐一次。
+            timeout_s=None,
+            world="computer",
+        ),
+        ToolDefinition(
             name="shell_output",
             priority=9,
             category="shell",
             always_visible=True,
             description=(
-                "读取后台命令的输出。传上一次返回的 next_stdout_offset / next_stderr_offset "
+                "读取后台命令（shell 或 exec_argv 启动的）的输出。"
+                "传上一次返回的 next_stdout_offset / next_stderr_offset "
                 "就能从上次读到的地方继续（进程不受影响）。"
                 "返回里带 status：running 表示还在跑，exited 表示已结束。"
             ),
@@ -435,8 +588,8 @@ def build_shell_tools(
             category="shell",
             always_visible=True,
             description=(
-                "终止一条后台命令的整个进程树（含它的子进程），并返回最后的输出片段。"
-                "确认这条命令不需要了再用。"
+                "终止一条后台命令（shell 或 exec_argv 启动的）的整个进程树（含子进程），"
+                "并返回最后的输出片段。确认这条命令不需要了再用。"
             ),
             args_model=ShellKillArgs,
             handler=shell_kill,
@@ -447,6 +600,7 @@ def build_shell_tools(
 
 
 __all__ = [
+    "ExecArgvArgs",
     "ShellArgs",
     "ShellKillArgs",
     "ShellOutputArgs",

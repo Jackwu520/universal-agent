@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from pathlib import Path
 
 from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
@@ -24,7 +25,7 @@ from universal_agent.agent.kernel.types.cancel import CancelToken
 from universal_agent.platform.infrastructure.execution.base import ExecResult
 from universal_agent.platform.infrastructure.execution.handles import ExecHandle
 from universal_agent.platform.infrastructure.execution.output import truncate_middle
-from universal_agent.platform.infrastructure.execution.process import spawn
+from universal_agent.platform.infrastructure.execution.process import spawn, spawn_argv
 
 
 class ExecError(AgentError):
@@ -132,6 +133,22 @@ class LocalExecution:
         matches = await asyncio.to_thread(lambda: sorted(self._workspace.root.glob(pattern)))
         return [self._workspace.display(p) for p in matches[:limit]]
 
+    async def glob_grouped(self, pattern: str, *, max_files: int = 20_000) -> dict[str, int]:
+        """按**直接父目录**统计匹配数，返回 `{显示路径: 数量}`。
+
+        审计 §12 的 R3：`find <dir> -name '*.py' | wc -l` 这种"每个目录多少个 py"
+        以前没有原生等价物，模型只能退回 shell，于是踩进 cmd/bash 双层转义。
+        分组统计要遍历全部匹配，不能套 `glob()` 的 `limit`——只数前 200 个就
+        会给出错误的答案；改用独立的 `max_files` 上限兜底，超过上限时只统计前
+        `max_files` 个（这是防御性上限，正常仓库不会触及）。
+        """
+        matches = await asyncio.to_thread(lambda: sorted(self._workspace.root.glob(pattern)))
+        counts: dict[str, int] = {}
+        for path in matches[:max_files]:
+            parent = self._workspace.display(path.parent)
+            counts[parent] = counts.get(parent, 0) + 1
+        return counts
+
     # —— 进程 ——
 
     async def start(self, command: str, *, cwd: str | None = None) -> ExecHandle:
@@ -151,6 +168,23 @@ class LocalExecution:
             max_output_chars=self._max_output,
         )
 
+    async def start_argv(self, argv: list[str], *, cwd: str | None = None) -> ExecHandle:
+        """按 argv 数组启动程序，返回同一类句柄。
+
+        `ExecHandle.command` 只用于展示、日志与 job 列表，`shlex.join` 的 POSIX
+        引号在 Windows 上读起来可能不习惯，但**绝不参与执行**——真正的参数在
+        `proc` 里已经是分开的字符串。宁可展示得朴素一点，也不要为了好看再拼
+        一次命令行：那正是这次要消灭的转义风险的来源。
+        """
+        workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
+        proc = await spawn_argv(argv, workdir)
+        return ExecHandle(
+            shlex.join(argv),
+            self._workspace.display(workdir),
+            proc,
+            max_output_chars=self._max_output,
+        )
+
     async def run(
         self,
         command: str,
@@ -164,6 +198,27 @@ class LocalExecution:
         需要"超时不杀"的调用方用 `start()` 自己决定——那是 `shell` 工具的路径。
         """
         handle = await self.start(command, cwd=cwd)
+        return await self._wait_and_close(handle, timeout_s=timeout_s, cancel=cancel)
+
+    async def run_argv(
+        self,
+        argv: list[str],
+        *,
+        cwd: str | None = None,
+        timeout_s: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> ExecResult:
+        """`run()` 的结构化参数版本，超时/取消/收尸口径逐字一致。"""
+        handle = await self.start_argv(argv, cwd=cwd)
+        return await self._wait_and_close(handle, timeout_s=timeout_s, cancel=cancel)
+
+    @staticmethod
+    async def _wait_and_close(
+        handle: ExecHandle,
+        *,
+        timeout_s: float | None,
+        cancel: CancelToken | None,
+    ) -> ExecResult:
         try:
             finished = await handle.wait(timeout_s=timeout_s, cancel=cancel)
         except BaseException:  # 取消或异常：收尸后原样抛出，不留孤儿进程
