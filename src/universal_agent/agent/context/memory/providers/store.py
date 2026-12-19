@@ -436,6 +436,28 @@ def tokenize(text: str) -> list[str]:
 _SEARCH_MIN_OVERLAP: tuple[tuple[int, int], ...] = ((6, 2), (10, 3))
 
 
+# P1-2：受控同义词表。只覆盖"用户换一种说法问同一件事"的高频改写，不做通用同义词
+# 词典、不接向量模型——那会把检索层的确定性换成不可归因的相似度。新增词条必须有
+# 明确的一对一语义，且只在**查询侧**扩展，记录正文不被改写。
+_QUERY_SYNONYMS: tuple[tuple[str, str], ...] = (
+    ("连不上", "连接失败 断开 无法连接"),
+    ("连上", "连接 恢复"),
+    ("外设", "设备 串口 USB"),
+    ("怎么弄", "如何处理 方法"),
+    ("不好使", "失败 不可用 异常"),
+    ("用不了", "失败 不可用 异常"),
+)
+
+
+def expand_query(text: str) -> str:
+    """把常见口语改写展开成同义说法，保留原词（原词命中仍参与打分加权）。"""
+    expanded = text
+    for phrase, synonyms in _QUERY_SYNONYMS:
+        if phrase in expanded:
+            expanded = expanded.replace(phrase, f"{phrase} {synonyms}")
+    return expanded
+
+
 def min_overlap(tokens: int) -> int:
     """查询有 `tokens` 个词时，至少命中几个才算相关。
 
@@ -824,8 +846,9 @@ class MemoryStore:
         terms = tokenize(query)
         if not terms:
             return []
-        wanted = set(terms)
-        required = min_overlap(len(wanted))
+        base = set(terms)
+        wanted = set(tokenize(expand_query(query)))
+        required = min_overlap(len(base))  # 闸门按原词长度，扩展不得抬高门槛
         scored: list[tuple[float, MemoryRecord]] = []
         for record in pool:
             meta = record.experience
@@ -833,10 +856,12 @@ class MemoryStore:
                 continue
             if not applies_to_gap(meta.applies_to, requested)[0]:
                 continue
-            overlap = len(wanted & set(tokenize(searchable_text(record))))
+            body = set(tokenize(searchable_text(record)))
+            overlap = len(wanted & body)
             if overlap < required:
                 continue
-            scored.append((overlap / (len(wanted) ** 0.5), record))
+            direct = len(base & body)
+            scored.append((overlap / (len(wanted) ** 0.5) + direct * 0.5, record))
         # 同分按写入时间新的在前：两条经验都对时，后来那条通常是对前一条的修正。
         scored.sort(key=lambda item: (item[0], item[1].created), reverse=True)
         return [record for _, record in scored[:limit]]
@@ -1053,8 +1078,11 @@ class MemoryStore:
             # 空串、纯标点、单个汉字：没有可用的查询词。返回全部等于"这次检索没有
             # 条件"，而调用方会把它当成"这些都相关"。
             return []
-        wanted = set(terms)
-        required = min_overlap(len(wanted))
+        base = set(terms)
+        wanted = set(tokenize(expand_query(query)))
+        # 闸门按原始查询长度算：同义词扩展不能把短查询抬成长查询，
+        # 否则恰好补上同义词的那条反而因为 required 变高被拒。
+        required = min_overlap(len(base))
         scored: list[tuple[float, MemoryRecord]] = []
         for record in pool:
             body = set(tokenize(searchable_text(record)))
@@ -1063,8 +1091,9 @@ class MemoryStore:
             # （有几条就返回几条），"不相关"与"相关但排后面"就无法区分。
             if overlap < required:
                 continue
-            # 命中率优先于命中量：一条短笔记命中 3 个词，比一条长笔记命中 4/50 个词更相关。
-            score = overlap / (len(wanted) ** 0.5)
+            # 命中率优先于命中量；原词命中额外加权，避免泛同义词把无关记录顶到前面。
+            direct = len(base & body)
+            score = overlap / (len(wanted) ** 0.5) + direct * 0.5
             scored.append((score, record))
         scored.sort(key=lambda item: (item[0], item[1].created), reverse=True)
         return [record for _, record in scored[:limit]]

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
@@ -407,3 +408,18 @@ def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) ->
     }
     settings = Settings.load(workspace=tmp_path, dotenv=False, env=env)
     assert settings.workspaces == (first.resolve(), second.resolve())
+
+
+def test_imbalanced_output_reserve_warns_before_requests_fail(tmp_path: Path, caplog) -> None:
+    """P1-3：还没吃满窗口但比例失衡时提前告警，字段指向明确。"""
+    with caplog.at_level(
+        logging.WARNING, logger="universal_agent.platform.configuration.config"
+    ):
+        settings = _settings(
+            tmp_path,
+            UA_LLM_CONTEXT_WINDOW="8k",
+            UA_LLM_MAX_OUTPUT_TOKENS="5k",
+        )
+    assert settings.context_window == 8_000
+    assert any("配置一致性告警" in record.message for record in caplog.records)
+    assert any("UA_LLM_MAX_OUTPUT_TOKENS" in record.message for record in caplog.records)

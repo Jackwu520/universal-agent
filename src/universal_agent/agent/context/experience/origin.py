@@ -502,8 +502,9 @@ def build_origin_verifier(
     换成 Digest 给的轮次（同样来自真实事件，不是模型填的），窗口按信号种类给
     （`origin_turn_span`）。
 
-    主对话的 `experience_write` 传的是默认值：`fixed_turn=None`、`span=0`，也就是
-    **仍然严格单轮**。这条路径一个字都没变。
+    主对话的 `experience_write` 由装配层传 `span=1`（见 `MAIN_SESSION_ORIGIN_SPAN`）：
+    允许引用上一轮事件，但 `verify_origin` 的锚点仍要求至少一条证据落在当前轮，
+    跨会话引用依旧被拒。子会话的窗口仍由各自的 `fixed_turn`/`span` 决定。
     """
 
     async def verify(
