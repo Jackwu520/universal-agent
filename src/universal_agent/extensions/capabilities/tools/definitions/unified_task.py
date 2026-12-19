@@ -78,6 +78,13 @@ def _fail(message: str, *, forbidden: bool = False) -> ToolOutcome:
     )
 
 
+_TASK_RESULT_CLIP = 240
+
+
+def _clip(text: str, limit: int = _TASK_RESULT_CLIP) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def _render(task: UnifiedTask) -> JsonValue:
     dump: dict[str, Any] = task.model_dump(mode="json")
     return cast(
@@ -92,10 +99,18 @@ def _render(task: UnifiedTask) -> JsonValue:
                 "mode": dump["plan"]["mode"],
                 "revision": dump["plan"]["revision"],
                 "steps": [
-                    {"id": s["id"], "status": s["status"], "depends_on": s["depends_on"]}
+                    {
+                        "id": s["id"],
+                        "status": s["status"],
+                        "depends_on": s["depends_on"],
+                        "result": _clip(s["result"] or ""),
+                        "declared_result": _clip(s["declared_result"] or ""),
+                        "failure": _clip(s["failure"] or ""),
+                    }
                     for s in dump["plan"]["steps"]
                 ],
             },
+            "stage_results": [_clip(str(item)) for item in dump["stage_results"][-20:]],
             "progress": dump["progress"],
             "primary_session": dump["links"]["primary_session_id"],
             "authorization_ref": dump["links"]["authorization_ref"],
@@ -258,7 +273,8 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             name="task_manage",
             description=(
                 "统一任务管理：列出/查看任务、创建轻量任务、绑定主会话、暂停/恢复/取消/归档、"
-                "声明完成或提议自主探索方向。模型不能修改用户任务书与验收条件，"
+                "声明完成或提议自主探索方向。get 会返回近期 stage_results 与步骤结果，"
+                "可按需取回超过策略提示上限的前置结论。模型不能修改用户任务书与验收条件，"
                 "声明完成也不等于核验通过。"
             ),
             args_model=TaskManageArgs,

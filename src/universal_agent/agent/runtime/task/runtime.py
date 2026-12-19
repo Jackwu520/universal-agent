@@ -43,6 +43,10 @@ class UnifiedTaskSource(ContextSource):
             lines.append(f"可执行步骤：{steps}")
         elif task.failures:
             lines.append(f"阻塞原因：{task.failures[-1]}")
+        if task.stage_results:
+            # 下游节点需要拿到前置节点/子代理的结论，不能要求模型为每个依赖反复 list/get。
+            recent = "；".join(task.stage_results[-3:])
+            lines.append(f"近期步骤结果：{recent}")
         if task.plan.invalidated:
             lines.append(f"计划已失效：{task.plan.invalidated_reason}")
         return SourceBlock(title="当前任务状态", body="\n".join(lines)[:_MAX_TASK_BLOCK])

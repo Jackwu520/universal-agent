@@ -71,7 +71,12 @@ from universal_agent.agent.kernel.exceptions.errors import AgentError, ConfigErr
 from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
-from universal_agent.agent.kernel.types.task import TaskActor, TaskSource, TaskVerification
+from universal_agent.agent.kernel.types.task import (
+    PlanStepStatus,
+    TaskActor,
+    TaskSource,
+    TaskVerification,
+)
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
@@ -1826,111 +1831,183 @@ class Runtime:
             )
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
+            step_id = request.step_id
             child_task_id: str | None = None
-            if parent_task is not None and parent_task.status.value in ("active", "blocked"):
-                child_task_id = f"{parent_task.id}-sub-{len(parent_task.links.child_ids) + 1}"
-                self.unified_tasks.create(
-                    child_task_id,
-                    request.title,
-                    request.prompt,
-                    source=TaskSource.SUBAGENT,
-                    parent_id=parent_task.id,
-                    session_id=str(child_log.session_id),
-                    authorization_ref=parent_task.links.authorization_ref,
-                    actor=TaskActor.SYSTEM,
-                )
-            # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
-            # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。
-            if request.capabilities:
-                names = select(registry.names, request.capabilities)
-                child_registry = registry.subset(names)
-            else:
-                child_registry = registry
 
-            # 只读强制（执行层，不依赖 prompt，也不依赖模型自觉）：
-            # 1) 权限档位收窄到 READONLY —— ToolExecutor 的 Policy 会拒绝一切非 READ 工具，
-            #    即使子代理在 prompt 里被诱导去写文件/执行命令，也会 fail-closed；
-            # 2) 注册表裁到只读子集 —— 让模型一开始就看不到写工具，少一轮无效尝试。
-            # 二者叠加才算"执行层强制"：只做 2 模型仍能通过别的工具写，只做 1 模型会反复撞墙。
-            child_permission = permission
-            if request.readonly:
-                child_permission = narrow_permission(
-                    narrow_permission(self.settings.permission, permission),
-                    PermissionMode.READONLY,
-                )
-                read_names = tuple(
-                    d.name for d in child_registry.catalog() if d.danger is DangerLevel.READ
-                )
-                child_registry = child_registry.subset(read_names)
-
-            child_cancel = cancel.child() if cancel is not None else None
-            relay = (
-                _RelayApprover(approver, str(parent_log.session_id))
-                if approver is not None
-                else None
-            )
-            # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
-            # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
-            # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
-            # 预算：子代理共享父任务的 max_chars 口径（上下文各自独立，预算上限同源）。
-            agent = self.agent(
-                child_log,
-                approver=relay,
-                permission=child_permission,
-                cancel=child_cancel,
-                allow_subagents=False,  # 默认禁止递归创建子代理
-                profile=profile,
-                tools=child_registry,
-                permission_grant=permission_grant,
-                background=background,
-                # P1-9：不再传部分 AgentConfig（那会让整份配置退回默认值）。
-                # 只覆盖 max_chars，其余预算/上下文/超时/compact/retry 完整继承父配置。
-                config=None,
-                max_chars_override=max_chars if request.readonly else None,
-                subject=f"subagent:{child_task_id or child_log.session_id}",
-            )
-            agent.send(request.prompt)
-            # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
-            # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。写任务不取闸门，串行。
-            if request.readonly:
-                async with parallel_gate:
-                    result = await _run_child(agent)
-            else:
-                result = await _run_child(agent)
-            if result is None:  # pragma: no cover - 输入非空必然有 turn
+            def _abort_bound(reason: str) -> None:
+                """异常/取消/超时后释放已占用的 DAG 节点，并如实回传子任务失败。"""
+                if step_id is not None and parent_task is not None:
+                    current = self.unified_tasks.get(parent_task.id)
+                    step = (
+                        next((s for s in current.plan.steps if s.id == step_id), None)
+                        if current is not None
+                        else None
+                    )
+                    if (
+                        step is not None
+                        and step.status is PlanStepStatus.RUNNING
+                        and step.session_id == str(child_log.session_id)
+                    ):
+                        with contextlib.suppress(BaseException):
+                            self.unified_tasks.fail_step(parent_task.id, step_id, reason)
                 if child_task_id is not None and parent_task is not None:
+                    child = self.unified_tasks.get(child_task_id)
+                    if child is not None and child.status.value not in (
+                        "completed",
+                        "cancelled",
+                        "archived",
+                    ):
+                        with contextlib.suppress(BaseException):
+                            self.unified_tasks.complete(
+                                child_task_id,
+                                TaskVerification(
+                                    verified=False,
+                                    reason=f"aborted: {reason}",
+                                    evidence=(str(child_log.session_id),),
+                                ),
+                                actor=TaskActor.SYSTEM,
+                            )
+                    with contextlib.suppress(BaseException):
+                        self.unified_tasks.report_child(
+                            parent_task.id, child_task_id, reason, ok=False
+                        )
+
+            try:
+                if step_id:
+                    # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
+                    # 防止子代理结论误写别人的 DAG 或写入已完成/失败节点。
+                    if parent_task is None or parent_task.status.value not in ("active", "blocked"):
+                        raise ValueError("step_id requires an active or blocked unified task")
+                    if step_id not in {
+                        s.id for s in self.unified_tasks.ready_steps(parent_task.id)
+                    }:
+                        raise ValueError(f"plan step {step_id!r} is not ready")
+                    self.unified_tasks.start_step(
+                        parent_task.id, step_id, session_id=str(child_log.session_id)
+                    )
+                if parent_task is not None and parent_task.status.value in ("active", "blocked"):
+                    child_task_id = f"{parent_task.id}-sub-{len(parent_task.links.child_ids) + 1}"
+                    self.unified_tasks.create(
+                        child_task_id,
+                        request.title,
+                        request.prompt,
+                        source=TaskSource.SUBAGENT,
+                        parent_id=parent_task.id,
+                        session_id=str(child_log.session_id),
+                        authorization_ref=parent_task.links.authorization_ref,
+                        actor=TaskActor.SYSTEM,
+                    )
+                # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
+                # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。
+                if request.capabilities:
+                    names = select(registry.names, request.capabilities)
+                    child_registry = registry.subset(names)
+                else:
+                    child_registry = registry
+
+                # 只读强制（执行层，不依赖 prompt，也不依赖模型自觉）：
+                # 1) 权限档位收窄到 READONLY —— ToolExecutor 的 Policy 会拒绝一切非 READ 工具，
+                #    即使子代理在 prompt 里被诱导去写文件/执行命令，也会 fail-closed；
+                # 2) 注册表裁到只读子集 —— 让模型一开始就看不到写工具，少一轮无效尝试。
+                # 二者叠加才算"执行层强制"：只做 2 模型仍能通过别的工具写，只做 1 模型会反复撞墙。
+                child_permission = permission
+                if request.readonly:
+                    child_permission = narrow_permission(
+                        narrow_permission(self.settings.permission, permission),
+                        PermissionMode.READONLY,
+                    )
+                    read_names = tuple(
+                        d.name for d in child_registry.catalog() if d.danger is DangerLevel.READ
+                    )
+                    child_registry = child_registry.subset(read_names)
+
+                child_cancel = cancel.child() if cancel is not None else None
+                relay = (
+                    _RelayApprover(approver, str(parent_log.session_id))
+                    if approver is not None
+                    else None
+                )
+                # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
+                # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
+                # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
+                # 预算：子代理共享父任务的 max_chars 口径（上下文各自独立，预算上限同源）。
+                agent = self.agent(
+                    child_log,
+                    approver=relay,
+                    permission=child_permission,
+                    cancel=child_cancel,
+                    allow_subagents=False,  # 默认禁止递归创建子代理
+                    profile=profile,
+                    tools=child_registry,
+                    permission_grant=permission_grant,
+                    background=background,
+                    # P1-9：不再传部分 AgentConfig（那会让整份配置退回默认值）。
+                    # 只覆盖 max_chars，其余预算/上下文/超时/compact/retry 完整继承父配置。
+                    config=None,
+                    max_chars_override=max_chars if request.readonly else None,
+                    subject=f"subagent:{child_task_id or child_log.session_id}",
+                )
+                agent.send(request.prompt)
+                # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
+                # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。写任务不取闸门，串行。
+                if request.readonly:
+                    async with parallel_gate:
+                        result = await _run_child(agent)
+                else:
+                    result = await _run_child(agent)
+                if result is None:  # pragma: no cover - 输入非空必然有 turn
+                    reason = "turn did not run"
+                    _abort_bound(reason)
+                    return SubagentResult(
+                        session_id=str(child_log.session_id),
+                        text="",
+                        reason="error",
+                        steps=0,
+                        error=reason,
+                    )
+                if child_task_id is not None and parent_task is not None:
+                    ok = str(result.reason) == "completed"
+                    if step_id:
+                        # 写回触发它的 DAG 节点：成功只记声明态，失败只失败该节点；
+                        # 两者都不冒充程序核验通过，也不放大父任务权限。
+                        if ok:
+                            self.unified_tasks.advance_step(
+                                parent_task.id,
+                                step_id,
+                                result.text or str(result.reason),
+                                actor=TaskActor.MODEL,
+                            )
+                        else:
+                            self.unified_tasks.fail_step(
+                                parent_task.id,
+                                step_id,
+                                _error_message(result.error) or str(result.reason),
+                            )
+                    # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
+                    # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
+                    # evidence 只指向会话 id（执行痕迹），不构成对结论正确性的证明。
+                    verification = TaskVerification(
+                        verified=False,
+                        reason=f"declared by subagent (turn {result.reason}); awaiting parent verification",
+                        evidence=(str(child_log.session_id),),
+                    )
+                    self.unified_tasks.complete(child_task_id, verification, actor=TaskActor.SYSTEM)
+                    # report_child 的 ok 表达"子代理执行是否顺利"，不是"结论已核验"。
                     self.unified_tasks.report_child(
-                        parent_task.id, child_task_id, "turn did not run", ok=False
+                        parent_task.id, child_task_id, result.text or str(result.reason), ok=ok
                     )
                 return SubagentResult(
                     session_id=str(child_log.session_id),
-                    text="",
-                    reason="error",
-                    steps=0,
-                    error="turn did not run",
+                    text=result.text,
+                    reason=str(result.reason),
+                    steps=result.steps,
+                    error=_error_message(result.error),
                 )
-            if child_task_id is not None and parent_task is not None:
-                ok = str(result.reason) == "completed"
-                # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
-                # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
-                # evidence 只指向会话 id（执行痕迹），不构成对结论正确性的证明。
-                verification = TaskVerification(
-                    verified=False,
-                    reason=f"declared by subagent (turn {result.reason}); awaiting parent verification",
-                    evidence=(str(child_log.session_id),),
-                )
-                self.unified_tasks.complete(child_task_id, verification, actor=TaskActor.SYSTEM)
-                # report_child 的 ok 表达"子代理执行是否顺利"，不是"结论已核验"。
-                self.unified_tasks.report_child(
-                    parent_task.id, child_task_id, result.text or str(result.reason), ok=ok
-                )
-            return SubagentResult(
-                session_id=str(child_log.session_id),
-                text=result.text,
-                reason=str(result.reason),
-                steps=result.steps,
-                error=_error_message(result.error),
-            )
+            except BaseException as exc:
+                # CancelledError / TimeoutError / 子会话装配异常都必须释放已占用节点。
+                reason = f"subagent aborted: {type(exc).__name__}: {exc}"
+                _abort_bound(reason)
+                raise
 
         return spawn
 

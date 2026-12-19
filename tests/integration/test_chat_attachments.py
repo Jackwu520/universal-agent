@@ -13,6 +13,7 @@ import pytest
 from universal_agent.agent.intelligence.contracts.types import ImageBlock
 from universal_agent.agent.runtime.agent.inbox import InboxItem, SteeringInbox
 from universal_agent.extensions.capabilities.attachments import (
+    AttachmentError,
     ChatAttachmentStore,
     classify,
 )
@@ -78,21 +79,17 @@ def test_image_kept_as_is(store: ChatAttachmentStore) -> None:
 
 
 def test_unsupported_format_rejected(store: ChatAttachmentStore) -> None:
-    from universal_agent.extensions.worlds.mobile.resources.model import MobileError
-
-    with pytest.raises(MobileError) as exc:
+    with pytest.raises(AttachmentError) as exc:
         store.save(b"MZ", "bad.exe", None)
     assert "不支持" in str(exc.value)
     assert "PDF" in str(exc.value)  # 错误带支持列表，而非单一提示
 
 
 def test_empty_and_oversize_rejected(store: ChatAttachmentStore) -> None:
-    from universal_agent.extensions.worlds.mobile.resources.model import MobileError
-
-    with pytest.raises(MobileError):
+    with pytest.raises(AttachmentError):
         store.save(b"", "a.txt", None)
     small = ChatAttachmentStore(store.root, store.root.parent, max_bytes=5)
-    with pytest.raises(MobileError):
+    with pytest.raises(AttachmentError):
         small.save(b"123456", "a.txt", None)
 
 

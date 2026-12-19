@@ -22,6 +22,7 @@ from universal_agent.agent.kernel.types.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
+from universal_agent.agent.runtime.task.runtime import UnifiedTaskSource
 from universal_agent.agent.runtime.task.service import (
     TaskManagementError,
     UnifiedTaskService,
@@ -224,6 +225,24 @@ def test_subagent_result_returned_without_permission_broadening(tmp_path: Path) 
     assert failed.status is UnifiedTaskStatus.BLOCKED
 
 
+def test_late_child_failure_does_not_revive_cancelled_parent(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    svc.create("parent", "父任务", "取消后等待子任务收尾", actor=TaskActor.USER)
+    svc.create(
+        "child",
+        "子任务",
+        "迟到失败",
+        source=TaskSource.SUBAGENT,
+        parent_id="parent",
+        session_id="child-session",
+    )
+    svc.cancel("parent", reason="user stopped")
+    after = svc.report_child("parent", "child", "cancelled child", ok=False)
+    assert after.status is UnifiedTaskStatus.CANCELLED
+    assert any("child: cancelled child" in item for item in after.stage_results)
+    assert after.failures == ()
+
+
 def test_local_replan_after_step_failure(tmp_path: Path) -> None:
     svc = _svc(tmp_path)
     _user_task(svc)
@@ -239,6 +258,38 @@ def test_local_replan_after_step_failure(tmp_path: Path) -> None:
     assert [s.id for s in replanned.plan.steps] == ["a", "b2", "c"]
     assert replanned.plan.steps[0].status is PlanStepStatus.DONE
     assert "模型调用失败" in replanned.failures
+
+
+def test_failed_node_does_not_block_independent_ready_node(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan(
+        "t1",
+        [_step("a"), _step("b", "a"), _step("independent")],
+        mode=PlanMode.DAG,
+    )
+    svc.start_step("t1", "a")
+    blocked = svc.fail_step("t1", "a", "a failed")
+    assert blocked.status is UnifiedTaskStatus.BLOCKED
+    assert [s.id for s in svc.ready_steps("t1")] == ["independent"]
+    # BLOCKED 不代表整张图停摆：与失败节点无关的就绪步骤仍可启动。
+    resumed = svc.start_step("t1", "independent", session_id="s-independent")
+    step = next(s for s in resumed.plan.steps if s.id == "independent")
+    assert step.status is PlanStepStatus.RUNNING
+    assert step.session_id == "s-independent"
+
+
+def test_task_context_includes_recent_stage_results(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b", "a")], mode=PlanMode.DAG)
+    svc.bind_session("t1", "session-1")
+    svc.start_step("t1", "a")
+    svc.advance_step("t1", "a", "前置结论")
+
+    block = UnifiedTaskSource(svc, "session-1", tmp_path).contribute()
+    assert block is not None
+    assert "近期步骤结果：前置结论" in block.body
 
 
 def test_trigger_idempotency_across_background_systems(tmp_path: Path) -> None:
@@ -330,6 +381,32 @@ def test_existing_goal_acceptance_contract_is_reused(tmp_path: Path) -> None:
     with pytest.raises(TaskManagementError) as exc:
         svc.amend_brief("goal", acceptance=[], actor=TaskActor.MODEL)
     assert exc.value.code == "TASK_FORBIDDEN"
+
+
+async def test_task_manage_get_exposes_stage_results_on_demand(tmp_path: Path) -> None:
+    """策略提示只看最近三条，但 get 必须能取回更早的前置结论。"""
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step(f"s{i}") for i in range(5)])
+    for index in range(5):
+        svc.start_step("t1", f"s{index}")
+        svc.advance_step("t1", f"s{index}", f"result-{index}", actor=TaskActor.SYSTEM)
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = ToolContext(
+        session_id="session-1",
+        turn=1,
+        step=1,
+        services={"unified_task": svc},
+    )
+    got = await tools["task_manage"].handler(
+        ctx, tools["task_manage"].args_model(action="get", task_id="t1")
+    )
+    assert got.is_error is False
+    assert isinstance(got.value, dict)
+    assert [item for item in got.value["stage_results"] if item.startswith("result-")] == [
+        f"result-{index}" for index in range(5)
+    ]
+    assert any(step["result"] == "result-4" for step in got.value["plan"]["steps"])
 
 
 async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:

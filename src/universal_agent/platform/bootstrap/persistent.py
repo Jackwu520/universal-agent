@@ -189,6 +189,8 @@ async def execute_unified_task_round(
         lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
     if current.failures:
         lines.append(f"上一轮阻塞：{current.failures[-1]}")
+    if current.stage_results:
+        lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
     agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
     try:
         await agent.run_turn()

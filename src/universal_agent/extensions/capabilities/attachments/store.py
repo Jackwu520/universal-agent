@@ -25,7 +25,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.worlds.mobile.resources.model import MobileError
+
+
+class AttachmentError(Exception):
+    """能力层附件失败：保留 status/message，避免 capabilities 反向依赖 worlds。"""
+
+    def __init__(self, status: ActionStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
 
 # 扩展名 → 规范 mime。白名单之外一律拒绝——"不支持的格式明确提示"。
 _TEXT_EXTENSIONS: dict[str, str] = {
@@ -142,7 +151,7 @@ def _extract_text(path: Path, ext: str) -> str:
         try:
             from pypdf import PdfReader
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 "PDF 解析需要 pypdf（pip install pypdf），当前未安装",
             ) from exc
@@ -154,7 +163,7 @@ def _extract_text(path: Path, ext: str) -> str:
         try:
             from docx import Document
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 "Word 解析需要 python-docx（pip install python-docx），当前未安装",
             ) from exc
@@ -169,7 +178,7 @@ def _extract_text(path: Path, ext: str) -> str:
         try:
             from openpyxl import load_workbook  # type: ignore[import-untyped]
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 "Excel 解析需要 openpyxl（pip install openpyxl），当前未安装",
             ) from exc
@@ -182,7 +191,7 @@ def _extract_text(path: Path, ext: str) -> str:
         wb.close()
         return "\n".join(rows)
 
-    raise MobileError(ActionStatus.FAILED, f"不支持抽取文本的格式：{ext}")
+    raise AttachmentError(ActionStatus.FAILED, f"不支持抽取文本的格式：{ext}")
 
 
 def _write_atomic(target: Path, data: bytes) -> None:
@@ -208,14 +217,14 @@ class ChatAttachmentStore:
     def save(self, raw: bytes, name: str, mime: str | None = None) -> StoredAttachment:
         kind = classify(name, mime)
         if kind is None:
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 f"不支持的附件格式：{name or '(无文件名)'}。支持：{SUPPORTED_FORMATS_HINT}",
             )
         if not raw:
-            raise MobileError(ActionStatus.FAILED, "附件内容为空")
+            raise AttachmentError(ActionStatus.FAILED, "附件内容为空")
         if len(raw) > self._max_bytes:
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 f"附件 {len(raw) / (1024 * 1024):.1f} MB 超过上限 "
                 f"{self._max_bytes / (1024 * 1024):.1f} MB",
@@ -228,7 +237,7 @@ class ChatAttachmentStore:
         # 主文件：哈希命名 + 白名单扩展名。父目录断言挡住穿越。
         primary = (self._root / f"{stem}{kind.ext}").resolve()
         if primary.parent != self._root:
-            raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{primary}")
+            raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{primary}")
         if not (primary.exists() and primary.stat().st_size == len(raw)):
             _write_atomic(primary, raw)
 
@@ -245,7 +254,7 @@ class ChatAttachmentStore:
                 text = text[:MAX_EXTRACTED_CHARS] + "\n\n[文本已截断，原文更大]"
             sidecar = (self._root / f"{stem}.txt").resolve()
             if sidecar.parent != self._root:
-                raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{sidecar}")
+                raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{sidecar}")
             _write_atomic(sidecar, text.encode("utf-8"))
             text_path = self._relative(sidecar)
             extracted = True
@@ -267,7 +276,7 @@ class ChatAttachmentStore:
     def _relative(self, path: Path) -> str:
         resolved = path.resolve()
         if not resolved.is_relative_to(self._workspace):
-            raise MobileError(
+            raise AttachmentError(
                 ActionStatus.FAILED,
                 "附件目录不在工作区内，agent 的 read_file 无法读取；请检查 UA_DATA_DIR 配置",
             )

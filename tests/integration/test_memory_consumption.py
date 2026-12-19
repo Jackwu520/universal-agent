@@ -84,6 +84,12 @@ def _tool_texts(request: LlmRequest) -> list[str]:
     return [message.text for message in request.messages if isinstance(message, ToolResultMessage)]
 
 
+def _tool_body(text: str) -> str:
+    """去掉模型可见工具结果的 [seq=N] 定位前缀，保留原始正文。"""
+    prefix, sep, rest = text.partition("] ")
+    return rest if prefix.startswith("[seq=") and sep else text
+
+
 def _seed_experience(store: MemoryStore, text: str, *, status: str = "confirmed") -> str:
     """直接落一条经历并推到目标状态。
 
@@ -177,7 +183,7 @@ async def test_a_candidate_experience_is_invisible_everywhere(tmp_path: Path) ->
         await agent.run_turn()
 
         assert EXPERIENCE not in _system(fake.requests[0])
-        assert _tool_texts(fake.requests[1]) == ["(no matching confirmed experience)"]
+        assert _tool_body(_tool_texts(fake.requests[1])[0]) == "(no matching confirmed experience)"
         assert candidate not in _tool_texts(fake.requests[1])[0]
 
         # 确认之后同一个查询立刻能找到——对照组成立，说明上面不是"整个检索都没生效"。
@@ -227,7 +233,7 @@ async def test_update_and_forget_reach_every_consumer(tmp_path: Path) -> None:
         assert "禁止修改 dist/ 与 build/ 目录" in second
         assert RULE not in second, "旧规则还在注入"
         # `[-1]` 而不是 `[0]`：请求里带的是**整段历史**，第 0 条工具结果是上一轮的。
-        assert _tool_texts(fake.requests[3])[-1] == "(no matching memory)"
+        assert _tool_body(_tool_texts(fake.requests[3])[-1]) == "(no matching memory)"
     finally:
         await runtime.close()
 

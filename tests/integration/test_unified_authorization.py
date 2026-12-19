@@ -666,7 +666,9 @@ def test_resume_execution_evidence_requires_real_successful_tool_result() -> Non
     from universal_agent.agent.kernel.types.execution import ToolExecution
     from universal_agent.interfaces.api.app import resume_execution_evidence
 
-    def event(seq: int, *, call_id: str, error: bool, execution: str | None, code: str | None = None):
+    def event(
+        seq: int, *, call_id: str, error: bool, execution: str | None, code: str | None = None
+    ):
         data: dict[str, Any] = {
             "message": {"tool_call_id": call_id, "is_error": error},
             "execution": execution,
@@ -680,7 +682,13 @@ def test_resume_execution_evidence_requires_real_successful_tool_result() -> Non
         event(11, call_id="c1", error=True, execution=ToolExecution.EXECUTED.value),
         event(12, call_id="c1", error=False, execution=ToolExecution.PARTIAL.value),
         event(13, call_id="c1", error=False, execution=None),
-        event(14, call_id="c1", error=False, execution=ToolExecution.EXECUTED.value, code="TOOL_FAILED"),
+        event(
+            14,
+            call_id="c1",
+            error=False,
+            execution=ToolExecution.EXECUTED.value,
+            code="TOOL_FAILED",
+        ),
         event(16, call_id="c1", error=False, execution=ToolExecution.NOT_EXECUTED.value),
         event(17, call_id="c1", error=False, execution=ToolExecution.UNKNOWN.value),
         event(18, call_id="other", error=False, execution=ToolExecution.EXECUTED.value),

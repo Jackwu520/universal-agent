@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import universal_agent.platform.bootstrap.application as application
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.kernel.events.bus import TypedEventBus
@@ -302,7 +304,11 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
                 (
                     "c1",
                     "task",
-                    {"description": "写子任务文件", "prompt": "写 child.txt 内容为 child-content"},
+                    {
+                        "description": "写子任务文件",
+                        "prompt": "写 child.txt 内容为 child-content",
+                        "step_id": "write",
+                    },
                 )
             ]
         ),
@@ -314,6 +320,11 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
     try:
         svc = rt.unified_tasks
         svc.create("parent", "父任务", "委派子任务", actor=TaskActor.USER)
+        svc.set_plan(
+            "parent",
+            [PlanStep(id="write", title="写子任务文件")],
+            mode=PlanMode.LIGHTWEIGHT,
+        )
         log = await rt.new_session(title="parent")
         svc.activate_for_session("parent", str(log.session_id))
         agent = rt.agent(log, bus=TypedEventBus())
@@ -332,6 +343,63 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
         assert child.verification is not None and child.verification.verified is False
         assert "declared by subagent" in child.verification.reason
         assert any(child.id in item for item in parent.stage_results)
+        # step_id 把子代理完成写回触发它的 DAG 节点：成功也只是声明态，不冒充核验通过。
+        write_step = next(s for s in parent.plan.steps if s.id == "write")
+        assert write_step.status is PlanStepStatus.RUNNING
+        assert "子任务完成" in (write_step.declared_result or "")
+        assert write_step.session_id == child.links.primary_session_id
+    finally:
+        await rt.close()
+
+
+async def test_subagent_cancel_cleans_bound_dag_step(tmp_path: Path, monkeypatch: Any) -> None:
+    """审阅补充：子代理被取消时不能把 DAG 节点永久留在 RUNNING。"""
+    script = [
+        tool_stream(
+            [
+                (
+                    "c1",
+                    "task",
+                    {
+                        "description": "取消中的子任务",
+                        "prompt": "读文件后返回",
+                        "step_id": "write",
+                    },
+                )
+            ]
+        )
+    ]
+
+    async def _cancelled(_agent: object) -> None:
+        raise asyncio.CancelledError("forced cancel")
+
+    monkeypatch.setattr(application, "_run_child", _cancelled)
+    rt, _llm = await _runtime(tmp_path, script)
+    try:
+        svc = rt.unified_tasks
+        svc.create("parent", "父任务", "取消清理", actor=TaskActor.USER)
+        svc.set_plan(
+            "parent",
+            [PlanStep(id="write", title="取消中的步骤")],
+            mode=PlanMode.LIGHTWEIGHT,
+        )
+        log = await rt.new_session(title="parent")
+        svc.activate_for_session("parent", str(log.session_id))
+        agent = rt.agent(log, bus=TypedEventBus())
+        agent.send("委派子代理")
+        with contextlib.suppress(asyncio.CancelledError):
+            await agent.run_turn()
+
+        parent = svc.get("parent")
+        assert parent is not None and len(parent.links.child_ids) == 1
+        step = next(s for s in parent.plan.steps if s.id == "write")
+        assert step.status is PlanStepStatus.FAILED
+        assert "CancelledError" in (step.failure or "")
+        assert any("forced cancel" in item for item in parent.stage_results)
+        child = svc.get(parent.links.child_ids[0])
+        assert child is not None
+        assert child.verification is not None and child.verification.verified is False
+        assert "aborted" in child.verification.reason
     finally:
         await rt.close()
 

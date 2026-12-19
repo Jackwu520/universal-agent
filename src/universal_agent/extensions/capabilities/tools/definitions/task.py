@@ -48,6 +48,9 @@ class SubagentRequest:
     # glob 列表，如 ("home_*",)。None = 继承父代理的全部工具。
     # 工具只负责原样传下去，裁剪发生在装配层——因为"哪些工具存在"只有那一层知道。
     capabilities: tuple[str, ...] | None = None
+    # 当前统一任务里的计划步骤 id。装配层用它把子会话/子任务绑定到对应 DAG 节点，
+    # 完成后把结论写回该节点（声明态，不冒充核验通过）。None = 普通独立委派。
+    step_id: str | None = None
     # 只读子代理：装配层用 PermissionMode.READONLY 在**执行层**强制它只能调用 READ 工具，
     # 并把注册表裁到只读子集。即便 prompt 让它写，写工具也会被执行器拒绝（fail-closed）。
     # 只读子代理可并行（受全局并发上限约束）；写子代理一律串行。
@@ -95,6 +98,13 @@ class TaskArgs(BaseModel):
             "需要改文件的实现任务用 false（默认），会串行执行。"
         ),
     )
+    step_id: str | None = Field(
+        default=None,
+        description=(
+            "当前统一任务中的计划步骤 id（可选）。DAG 节点委派给子代理时传它，"
+            "完成后结论会写回该节点；不传则只作为独立子会话/子任务。"
+        ),
+    )
 
 
 def _clip(text: str, limit: int = _REPLY_CLIP) -> str:
@@ -131,6 +141,7 @@ def build_task_tool() -> ToolDefinition:
             turn=ctx.turn,
             capabilities=tuple(args.capabilities) if args.capabilities else None,
             readonly=args.readonly,
+            step_id=args.step_id,
         )
         result = await spawner(request, ctx.cancel)
         return ToolOutcome(
@@ -159,6 +170,7 @@ def build_task_tool() -> ToolDefinition:
             "【用法】同时在一条消息里发多个 readonly=true 的 task 就会并行（上限由配置控制）；"
             "要改文件的实现任务用 readonly=false，会串行执行。子代理看不到当前对话，prompt 必须自包含。"
             "判定要委派后，第一条动作就发 task，不要先自己列目录/搜索；探索交给子代理。"
+            "DAG 节点委派时传 step_id，完成后结论写回该节点（仍不等于核验通过）。"
             "子代理继承当前权限档位，它内部的写操作仍会按档位审批。"
         ),
         args_model=TaskArgs,
