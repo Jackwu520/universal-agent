@@ -1420,3 +1420,112 @@
     flex: 1 1 100%;
   }
 }
+
+/* —— 聊天附件：输入框 chips / 拖拽 / 上传按钮 —— */
+.composer__box {
+  flex-wrap: wrap;
+}
+
+.composer__box--drop {
+  border-color: var(--moss);
+  box-shadow: 0 0 0 3px var(--moss-soft);
+  background: var(--moss-soft);
+}
+
+.composer__attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 100%;
+  padding: 2px 0 6px;
+}
+
+.composer__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
+  height: 26px;
+  padding: 0 4px 0 9px;
+  border-radius: 999px;
+  background: var(--moss-soft);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.composer__chip--error {
+  background: var(--red-soft, var(--amber-soft));
+  color: var(--red, var(--amber));
+}
+
+.composer__chip--uploading {
+  opacity: 0.75;
+}
+
+.composer__chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__chip-state {
+  color: var(--ink-3);
+  font-size: 11px;
+  flex: none;
+}
+
+.composer__chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--ink-3);
+  font-size: 15px;
+  line-height: 1;
+  flex: none;
+}
+
+.composer__chip-remove:hover {
+  background: var(--rule-2);
+  color: var(--ink);
+}
+
+.composer__file-input {
+  display: none;
+}
+
+.composer__notice {
+  flex: 0 0 100%;
+  margin-top: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.composer__attach {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--rule-2);
+  color: var(--ink-2);
+  background: transparent;
+  font-size: 12px;
+}
+
+.composer__attach:hover:not(:disabled) {
+  border-color: var(--moss);
+  color: var(--moss);
+}
+
+.composer__attach:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

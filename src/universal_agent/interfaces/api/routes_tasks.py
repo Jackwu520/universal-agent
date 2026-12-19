@@ -34,6 +34,10 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationState,
 )
 from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
+from universal_agent.extensions.capabilities.attachments import (
+    ChatAttachmentStore,
+    StoredAttachment,
+)
 from universal_agent.interfaces.api.product_support import (
     ApiDeps,
     emit_product_event,
@@ -58,7 +62,7 @@ _MAX_TASK_SCAN = 400
 # 会话事件回放单次上限。
 _MAX_EVENT_REPLAY = 2_000
 
-_ATTACHMENT_ID_RE = re.compile(r"^view-[0-9a-f]{16}$")
+_ATTACHMENT_ID_RE = re.compile(r"^(?:att|view)-[0-9a-f]{16}$")
 
 
 class GoalControlRequest(BaseModel):
@@ -83,8 +87,45 @@ class CancelRequest(BaseModel):
 
 class AttachmentUpload(BaseModel):
     name: str | None = Field(default=None, max_length=200)
-    mime: str = Field(default="image/png", max_length=100)
-    data_base64: str = Field(min_length=1, max_length=16_000_000)
+    mime: str = Field(default="application/octet-stream", max_length=100)
+    data_base64: str = Field(min_length=1, max_length=30_000_000)
+
+
+def _chat_attachment_store(rt: Any) -> ChatAttachmentStore:
+    """从 runtime 的 settings 现造附件 store（无状态，可每次造；目录是共享的）。
+
+    不塞进 Runtime 构造器：那会碰十几个测试与装配点，而这里真正需要的只是两个
+    路径常量。目录由 `settings.attachments_dir` 给出，与手机截图共用同一个根。
+    """
+    settings = getattr(rt, "settings", None)
+    if settings is None:
+        raise feature_unavailable("attachments", "当前装配没有 settings")
+    workspace = getattr(settings, "workspace", None)
+    attachments_dir = getattr(settings, "attachments_dir", None)
+    if workspace is None or attachments_dir is None:
+        raise feature_unavailable("attachments", "当前装配缺少工作区或附件目录配置")
+    return ChatAttachmentStore(attachments_dir, workspace)
+
+
+def _attachment_view(
+    session_id: str, stored: StoredAttachment, *, multimodal_send: bool
+) -> dict[str, Any]:
+    """把落盘结果转成前端/API 都能用的引用。"""
+    return {
+        "attachment_id": stored.attachment_id,
+        "session_id": session_id,
+        "name": stored.name,
+        "mime": stored.mime,
+        "category": stored.category,
+        "size": stored.size,
+        "sha256": stored.sha256,
+        "workspace_path": stored.workspace_path,
+        "text_path": stored.text_path,
+        "extracted": stored.extracted,
+        "preview": stored.preview,
+        "url": f"/sessions/{session_id}/attachments/{stored.attachment_id}",
+        "multimodal_send": multimodal_send,
+    }
 
 
 def _goal_conflict(exc: Exception, current: Any) -> HTTPException:
@@ -567,7 +608,7 @@ def register_task_routes(
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
-    # —— 附件上传（图片；发送给模型的多模态输入仍需后端 Inbox 支持，见报告） ——
+    # —— 附件上传（全格式：文本/文档/图片；落盘到工作区，agent 用 read_file 按需读取） ——
 
     @router.post("/sessions/{session_id}/attachments", status_code=201)
     async def upload_attachment(
@@ -576,35 +617,26 @@ def register_task_routes(
         require_loopback(request, what="上传附件")
         rt = deps.get_runtime()
         await deps.open_session(rt, session_id)
-        store = getattr(rt, "_attachments", None)
-        if store is None:
-            raise feature_unavailable("attachments", "当前装配没有附件存储")
+        store = _chat_attachment_store(rt)
         try:
             raw = base64.b64decode(payload.data_base64, validate=True)
         except Exception as exc:
             raise error_bad_request(
                 "ATTACHMENT_INVALID_BASE64", "附件内容不是合法的 base64"
             ) from exc
-        if not raw:
-            raise error_bad_request("ATTACHMENT_EMPTY", "附件内容为空")
         try:
-            ref = await asyncio.to_thread(store.save_image, raw, payload.mime)
+            stored = await asyncio.to_thread(
+                store.save, raw, payload.name or "attachment", payload.mime
+            )
         except Exception as exc:
-            raise error_bad_request("ATTACHMENT_INVALID_IMAGE", f"附件不是有效图片：{exc}") from exc
-        attachment_id = f"view-{ref.sha256[:16]}"
-        return {
-            "attachment_id": attachment_id,
-            "session_id": session_id,
-            "name": payload.name or f"{attachment_id}.jpg",
-            "mime": "image/jpeg",
-            "size": ref.bytes,
-            "sha256": ref.sha256,
-            "width": ref.width,
-            "height": ref.height,
-            "url": f"/sessions/{session_id}/attachments/{attachment_id}",
-            "multimodal_send": False,
-            "note": "附件已保存；当前后端 Inbox 只接受文本，发送图片给模型仍需后端支持（BACKEND_DEPENDENCY）",
-        }
+            # MobileError.message 已带"支持格式/上限"等可操作提示，原样回给前端。
+            raise error_bad_request(
+                "ATTACHMENT_REJECTED", str(getattr(exc, "message", None) or exc)
+            ) from exc
+        # 图片在发送时走多模态链路（SendMessage.attachments → ImageBlock）。
+        return _attachment_view(
+            session_id, stored, multimodal_send=stored.category == "image"
+        )
 
     @router.get("/sessions/{session_id}/attachments/{attachment_id}")
     async def get_attachment(session_id: str, attachment_id: str) -> Response:
@@ -612,13 +644,19 @@ def register_task_routes(
             raise error_bad_request("INVALID_ATTACHMENT_ID", "附件标识格式不合法")
         rt = deps.get_runtime()
         await deps.open_session(rt, session_id)
-        store = getattr(rt, "_attachments", None)
-        if store is None:
-            raise feature_unavailable("attachments", "当前装配没有附件存储")
-        target = (store.root / f"{attachment_id}.jpg").resolve()
-        if target.parent != store.root or not target.is_file():
+        store = _chat_attachment_store(rt)
+        # 哈希命名 + 白名单扩展名：找到唯一匹配的主文件，绝不按调用方给的路径拼。
+        matches = list(store.root.glob(f"{attachment_id}.*"))
+        if len(matches) != 1 or not matches[0].is_file():
             raise HTTPException(status_code=404, detail="attachment not found")
-        return Response(content=target.read_bytes(), media_type="image/jpeg")
+        target = matches[0].resolve()
+        if target.parent != store.root:
+            raise HTTPException(status_code=404, detail="attachment not found")
+        from universal_agent.extensions.capabilities.attachments.store import classify
+
+        kind = classify(target.name, None)
+        media_type = kind.mime if kind else "application/octet-stream"
+        return Response(content=target.read_bytes(), media_type=media_type)
 
     # 合并适配：后端 main 已提供 /tasks 系列（统一任务接口），剔除重复路由。
     if exclude_prefixes:

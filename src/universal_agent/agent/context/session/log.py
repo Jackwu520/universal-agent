@@ -48,6 +48,7 @@ from universal_agent.agent.context.session.surface import fold_surface
 from universal_agent.agent.intelligence.contracts.types import (
     AssistantMessage,
     DeveloperMessage,
+    ImageBlock,
     JsonValue,
     Message,
     SystemMessage,
@@ -188,8 +189,15 @@ class SessionLog:
             return None
         return None
 
-    def user_message(self, text: str) -> SessionEvent:
-        message = UserMessage(content=[TextBlock(text=text)])
+    def user_message(self, text: str, images: Sequence[ImageBlock] = ()) -> SessionEvent:
+        """落一条用户消息。`images` 默认空，纯文本输入与从前逐字一致。
+
+        图片以 `ImageBlock` 形式进 content：日志只存 `file://` 路径，编码推迟到
+        发请求那一刻（见 `openai_compat._image_url`），避免 base64 撑爆 JSONL。
+        """
+        blocks: list[TextBlock | ImageBlock] = [TextBlock(text=text)]
+        blocks.extend(images)
+        message = UserMessage(content=blocks)
         return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
 
     def developer_message(self, text: str, *, source: str | None = None) -> SessionEvent:

@@ -975,31 +975,34 @@ def test_attachment_upload_download_and_validation(tmp_path: Path) -> None:
             assert uploaded.status_code == 201, uploaded.text
             body = uploaded.json()
             aid = body["attachment_id"]
-            assert aid.startswith("view-") and len(aid) == len("view-") + 16
+            # 附件升级为全格式：哈希命名前缀 att-，保留原 mime，图片走多模态。
+            assert aid.startswith("att-") and len(aid) == len("att-") + 16
             assert body["session_id"] == sid
-            assert body["mime"] == "image/jpeg"
+            assert body["mime"] == "image/png"
+            assert body["category"] == "image"
             assert body["size"] > 0
-            assert body["width"] >= 1 and body["height"] >= 1
-            assert body["multimodal_send"] is False
+            assert body["text_path"] is None
+            assert body["multimodal_send"] is True
             assert body["url"] == f"/sessions/{sid}/attachments/{aid}"
 
             downloaded = client.get(body["url"])
             assert downloaded.status_code == 200
-            assert downloaded.headers["content-type"].startswith("image/jpeg")
+            assert downloaded.headers["content-type"].startswith("image/png")
             assert len(downloaded.content) == body["size"]
 
-            # 非法 base64 / 空内容 / 非图片
+            # 非法 base64 / 空内容
             bad = client.post(f"/sessions/{sid}/attachments", json={"data_base64": "!!!not-b64"})
             assert bad.status_code == 400
             assert bad.json()["detail"]["code"] == "ATTACHMENT_INVALID_BASE64"
             empty = client.post(f"/sessions/{sid}/attachments", json={"data_base64": ""})
             assert empty.status_code in (400, 422)
-            not_image = client.post(
+            # 非白名单格式被明确拒绝（不再限定为图片）
+            unsupported = client.post(
                 f"/sessions/{sid}/attachments",
-                json={"data_base64": base64.b64encode(b"plain text").decode()},
+                json={"name": "bad.exe", "data_base64": base64.b64encode(b"MZ").decode()},
             )
-            assert not_image.status_code == 400
-            assert not_image.json()["detail"]["code"] == "ATTACHMENT_INVALID_IMAGE"
+            assert unsupported.status_code == 400
+            assert unsupported.json()["detail"]["code"] == "ATTACHMENT_REJECTED"
 
             # 标识格式与路径穿越防护
             assert client.get(f"/sessions/{sid}/attachments/../../etc/passwd").status_code in (

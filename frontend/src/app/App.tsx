@@ -5,6 +5,7 @@ import { api, errorText } from '../core/api/client'
 import { streamTurn } from '../core/api/stream'
 import type {
   ApprovalRequest,
+  AttachmentRef,
   Goal,
   Metrics,
   NoticeHistoryView,
@@ -517,7 +518,7 @@ export default function App() {
   }, [sessions, currentId, openSession])
 
   const send = useCallback(
-    async (text: string) => {
+    async (text: string, attachments: AttachmentRef[] = []) => {
       // 没有选中会话也能发：空屏上打了第一个字，就该把会话建出来再发。
       let id = currentId
       if (!id) {
@@ -545,6 +546,7 @@ export default function App() {
       let sawTurnEnd = false
       try {
         await streamTurn(id, text, {
+          attachments,
           onFrame: (frame: StreamFrame) => {
             if (frame.type === 'agent/turn-end') sawTurnEnd = true
             if (frame.type === 'agent/notice') {
@@ -1158,6 +1160,7 @@ export default function App() {
                 streaming={streaming}
                 // 空屏也要能打字：发送时会自动建会话（见 `send`）。
                 disabled={false}
+                sessionId={currentId}
                 permission={permission}
                 fishMood={fishMood}
                 avatarId={appearance.avatarId}

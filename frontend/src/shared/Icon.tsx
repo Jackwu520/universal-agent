@@ -53,6 +53,9 @@ const PATHS: Record<string, ReactNode> = {
     </>
   ),
   arrowUp: <path d="M12 19V5m0 0-6 6m6-6 6 6" />,
+  paperclip: (
+    <path d="M21.4 11.6 12.5 20.5a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5" />
+  ),
   stop: <rect x="7" y="7" width="10" height="10" rx="2" />,
   check: <path d="m4.5 12.5 5 5 10-11" />,
   refresh: (
