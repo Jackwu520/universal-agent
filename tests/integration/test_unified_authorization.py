@@ -681,6 +681,9 @@ def test_resume_execution_evidence_requires_real_successful_tool_result() -> Non
         event(12, call_id="c1", error=False, execution=ToolExecution.PARTIAL.value),
         event(13, call_id="c1", error=False, execution=None),
         event(14, call_id="c1", error=False, execution=ToolExecution.EXECUTED.value, code="TOOL_FAILED"),
+        event(16, call_id="c1", error=False, execution=ToolExecution.NOT_EXECUTED.value),
+        event(17, call_id="c1", error=False, execution=ToolExecution.UNKNOWN.value),
+        event(18, call_id="other", error=False, execution=ToolExecution.EXECUTED.value),
     ]
     # 旧调用成功 / 本轮失败 / 部分执行 / 无执行阶段 / 带错误码：都不算成功证据。
     assert resume_execution_evidence(ev, since_seq=10, tool_call_id="c1") is None
