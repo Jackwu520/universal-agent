@@ -696,3 +696,10 @@ async def test_main_session_origin_allows_one_prior_turn(tmp_path: Path) -> None
     # 整组都来自上一轮：即便放宽一轮，也拒绝（轮次锚点不能空口兑现）。
     with pytest.raises(OriginRejected):
         await relaxed(session_id="s_main", seqs=(first[2],), turn=2)
+
+    # 工具描述必须告诉模型"可以引用上一轮"（P1-1 的实现口径），否则模型会
+    # 因描述里的"必须属于本轮"而拒绝引用，原始问题仍在。
+    tools = _tools(MemoryStore(tmp_path / "memory.jsonl"), build_origin_verifier(sessions))
+    seqs_desc = tools["experience_write"].args_model.model_fields["seqs"].description or ""
+    assert "上一轮" in seqs_desc
+    assert "至少有一条属于本轮" in seqs_desc

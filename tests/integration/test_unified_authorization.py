@@ -656,3 +656,36 @@ async def test_resolve_approval_cas_rejects_stale_version(tmp_path: Path) -> Non
     # 正确版本可批准。
     ok = await svc.resolve_approval(record.id, approved=True, actor="user", version=1)
     assert ok is not None and svc.get_approval(record.id).status is ApprovalStatus.APPROVED
+
+
+def test_resume_execution_evidence_requires_real_successful_tool_result() -> None:
+    """审批恢复：凭据消费不能单独作为 EXECUTED 依据（必须有本轮成功 tool/result）。"""
+    from types import SimpleNamespace
+
+    from universal_agent.agent.context.session.events import SessionEventType
+    from universal_agent.agent.kernel.types.execution import ToolExecution
+    from universal_agent.interfaces.api.app import resume_execution_evidence
+
+    def event(seq: int, *, call_id: str, error: bool, execution: str | None, code: str | None = None):
+        data: dict[str, Any] = {
+            "message": {"tool_call_id": call_id, "is_error": error},
+            "execution": execution,
+        }
+        if code is not None:
+            data["code"] = code
+        return SimpleNamespace(type=SessionEventType.TOOL_RESULT, seq=seq, data=data)
+
+    ev = [
+        event(10, call_id="old", error=False, execution=ToolExecution.EXECUTED.value),
+        event(11, call_id="c1", error=True, execution=ToolExecution.EXECUTED.value),
+        event(12, call_id="c1", error=False, execution=ToolExecution.PARTIAL.value),
+        event(13, call_id="c1", error=False, execution=None),
+        event(14, call_id="c1", error=False, execution=ToolExecution.EXECUTED.value, code="TOOL_FAILED"),
+    ]
+    # 旧调用成功 / 本轮失败 / 部分执行 / 无执行阶段 / 带错误码：都不算成功证据。
+    assert resume_execution_evidence(ev, since_seq=10, tool_call_id="c1") is None
+    # 只有"本轮、同一调用、非错误、执行完成、无失败码"才算。
+    ev.append(event(15, call_id="c1", error=False, execution=ToolExecution.EXECUTED.value))
+    assert "seq=15" in (resume_execution_evidence(ev, since_seq=10, tool_call_id="c1") or "")
+    # 没有 tool_call_id 的意图无法核验，保守不执行。
+    assert resume_execution_evidence(ev, since_seq=10, tool_call_id=None) is None
