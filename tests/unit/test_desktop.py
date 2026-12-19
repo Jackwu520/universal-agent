@@ -138,3 +138,16 @@ def test_run_edge_app_reports_handoff_when_browser_exits_at_once(
     monkeypatch.setattr(desktop, "find_browser", lambda: Path(sys.executable))
     # 拿 python 自己冒充浏览器：它不认识 --app，会立刻以非零码退出。
     assert desktop.run_edge_app("http://127.0.0.1:1", home=tmp_path) is True
+
+
+def test_default_ui_dir_points_to_repo_frontend_dist() -> None:
+    """源码态默认 UI 目录必须是仓库根下的 frontend/dist。
+
+    这里从 config 模块自身位置推期望值，避免把仓库路径写死；之前多退了一层，
+    指到 <repo>/src/frontend/dist，导致根路径 404 且没有任何启动报错。
+    """
+    from universal_agent.platform.configuration import config as config_module
+    from universal_agent.platform.configuration.config import _default_ui_dir
+
+    expected = Path(config_module.__file__).resolve().parents[4] / "frontend" / "dist"
+    assert _default_ui_dir() == (expected if expected.is_dir() else None)
