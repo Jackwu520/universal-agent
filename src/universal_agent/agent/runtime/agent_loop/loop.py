@@ -2813,6 +2813,11 @@ class Agent:
                 )
 
                 async def _trace_attempt(attempt: int, ctx: LlmTraceContext = trace_ctx) -> None:
+                    # 每次真正的 HTTP 请求一个新 id：重试不能复用同一 id，否则 detail/raw
+                    # 只能取到第一条，前端也会因重复 key 错乱。attempt 与 retry_group 保留
+                    # 归因关系（同一逻辑请求的多次物理请求）。
+                    if attempt > 1:
+                        ctx.request_id = new_llm_request_id()
                     ctx.attempt = attempt
 
                 chunks: list[StreamChunk] = []

@@ -21,6 +21,7 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
+from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
 from universal_agent.agent.kernel.exceptions.errors import LlmError
 from universal_agent.platform.infrastructure.observability.llm_trace import (
     CATEGORIES,
@@ -179,6 +180,10 @@ def test_sanitize_redacts_credentials(tmp_path: Path) -> None:
     assert record["request"]["authorization"] == "[REDACTED]"
     assert record["request"]["api_key"] == "[REDACTED]"
     assert record["request"]["messages"][0]["cookie"] == "[REDACTED]"
+    # request_config 是 payload 顶层去掉 messages/tools，也必须脱敏——
+    # 只脱 request 会漏掉这里的凭据键。
+    assert record["request_config"]["authorization"] == "[REDACTED]"
+    assert record["request_config"]["api_key"] == "[REDACTED]"
     assert "sk-secret" not in json.dumps(record, ensure_ascii=False)
 
 
@@ -471,3 +476,63 @@ async def test_disabled_trace_does_not_affect_stream() -> None:
 
     chunks = [chunk async for chunk in adapter.stream(make_request())]
     assert chunks[-1].type == "finish"
+
+
+async def test_retry_chain_records_distinct_request_ids(tmp_path: Path) -> None:
+    """重试必须产生独立 request_id，否则 detail/raw 只能取到第一条。
+
+    复现 Agent Loop 的真实链路：on_attempt 回调在每次 HTTP 请求前更新 ctx，
+    重试时换发新 id（与 loop.py 的 _trace_attempt 一致），同一 retry_group 归因。
+    """
+    from universal_agent.agent.intelligence.contracts.types import new_llm_request_id
+
+    store = LlmTraceStore(make_config(tmp_path))
+    config = OpenAiCompatConfig(
+        base_url="https://gateway.test/v1",
+        api_key=SecretStr("sk-test"),
+    )
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, content=b'{"error":"slow down"}')
+        return httpx.Response(
+            200,
+            content=sse_body(
+                [{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}]
+            ),
+        )
+
+    adapter = OpenAiCompatAdapter(config, transport=httpx.MockTransport(handler))
+    adapter._trace_store = store
+    req = make_request(retry_group="rg_retry_test")
+    ctx = req.trace_context
+    assert ctx is not None
+
+    async def on_attempt(attempt: int) -> None:
+        if attempt > 1:
+            ctx.request_id = new_llm_request_id()
+        ctx.attempt = attempt
+
+    chunks = [
+        chunk
+        async for chunk in stream_with_retry(
+            lambda: adapter.stream(req),
+            RetryPolicy(max_attempts=3, base_delay=0.0, max_delay=0.0),
+            on_attempt=on_attempt,
+        )
+    ]
+    assert chunks[-1].type == "finish"
+
+    page = store.list_requests(retry_group="rg_retry_test")
+    assert page["total"] == 2, "两次 HTTP 请求应产生两条独立记录"
+    ids = {row["request_id"] for row in page["items"]}
+    assert len(ids) == 2, "request_id 不得在重试间复用"
+    attempts = sorted(row["attempt"] for row in page["items"])
+    assert attempts == [1, 2]
+    for row in page["items"]:
+        # 每条记录都能通过 detail/raw 访问到（id 唯一）。
+        assert store.get(row["request_id"]) is not None
+        assert store.raw_json(row["request_id"]) is not None
