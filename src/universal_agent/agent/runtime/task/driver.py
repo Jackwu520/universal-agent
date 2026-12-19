@@ -620,7 +620,7 @@ def decide_after_round(
         if code == ErrorCode.TURN_STOPPED and tool_calls_so_far > 0:
             pass
         elif (
-            code == ErrorCode.UNKNOWN
+            code in (ErrorCode.UNKNOWN, ErrorCode.TURN_STEP_BUDGET_EXHAUSTED)
             and "step budget exhausted" in message
             and tool_calls_so_far > 0
         ):

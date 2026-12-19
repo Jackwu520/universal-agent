@@ -348,6 +348,29 @@ async def test_active_goal_with_progress_continues_next_round(tmp_path: Path) ->
     assert "1 次工具调用" in (followup.reason or "")
 
 
+async def test_step_budget_exhaustion_continues_next_round(tmp_path: Path) -> None:
+    """步数预算耗尽是"本轮未收敛"，不是目标失败；下一轮换预算继续。"""
+    log = await _new_log(tmp_path)
+    goal = _goal()
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    seq = _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.tool_call("c1", "read_file", {"path": "a.txt"}, turn=1, step=1)
+    _tool_result(log, "c1", "ok")
+    log.step_end(1, 1, finish="tool_calls")
+    log.turn_end(
+        1,
+        TurnEndReason.BLOCKED,
+        error={
+            "code": str(ErrorCode.TURN_STEP_BUDGET_EXHAUSTED),
+            "message": "step budget exhausted (2)",
+        },
+    )
+    followup = driver.decide_after_round(log.events, round_start_seq=seq, goal_id="g1")
+    assert followup.disposition is driver.RoundDisposition.CONTINUE
+
+
 async def test_denied_tool_blocks_with_authorization_reason(tmp_path: Path) -> None:
     log = await _new_log(tmp_path)
     goal = _goal()
