@@ -38,6 +38,7 @@ from universal_agent.agent.context.session import commands
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of, latest_todos
+from universal_agent.agent.intelligence.contracts.types import ImageBlock
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ConfigError, SessionError
@@ -283,8 +284,25 @@ class RenameSession(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class AttachmentRef(BaseModel):
+    """一条已上传附件的引用（前端从 `/attachments` 的响应原样带回）。
+
+    只带标识与元数据，不带字节：后端按 id 在磁盘上重新定位，绝不信任调用方
+    传来的路径——那样等于把任意路径读的能力交给前端。
+    """
+
+    attachment_id: str = Field(min_length=1, max_length=64)
+    name: str | None = Field(default=None, max_length=200)
+    category: str | None = Field(default=None, max_length=20)
+    mime: str | None = Field(default=None, max_length=100)
+    text_path: str | None = Field(default=None, max_length=500)
+    workspace_path: str | None = Field(default=None, max_length=500)
+
+
 class SendMessage(BaseModel):
     text: str = Field(min_length=1)
+    # 随消息一起发送的附件引用（聊天窗口粘贴/上传）。默认空，纯文本输入不变。
+    attachments: list[AttachmentRef] = Field(default_factory=list, max_length=20)
     # 每轮显式声明权限档位，而不是读服务端那份全局配置：同一进程里可以一个会话
     # 在只读分析、另一个在全自动重构，互不影响。非法值由 pydantic 拦成 422。
     permission: PermissionMode | None = None
@@ -1655,6 +1673,79 @@ def create_app(
         async def aclose(self) -> None:
             return None
 
+    _ATTACHMENT_ID_RE = re.compile(r"^(?:att|view)-[0-9a-f]{16}$")
+
+    def _prepare_attachments(
+        rt: Runtime, session_id: str, refs: list[AttachmentRef]
+    ) -> tuple[str, tuple[ImageBlock, ...]]:
+        """把已上传的附件引用变成「注入文本 + 图片块」。
+
+        安全：id 白名单正则 + 磁盘上重新定位 + 父目录断言，调用方给的路径一律
+        不采信。注入文本告诉 agent 文件的工作区路径与文本旁路，让它用现成的
+        `read_file` 按需读取；图片转成 `ImageBlock` 走既有多模态链路。
+        """
+        if not refs:
+            return "", ()
+        from universal_agent.extensions.capabilities.attachments import ChatAttachmentStore
+
+        settings = getattr(rt, "settings", None)
+        workspace = getattr(settings, "workspace", None)
+        attachments_dir = getattr(settings, "attachments_dir", None)
+        if workspace is None or attachments_dir is None:
+            raise HTTPException(status_code=503, detail="attachments 未配置")
+        store = ChatAttachmentStore(attachments_dir, workspace)
+        root = store.root
+
+        lines: list[str] = [
+            "用户随消息附带了以下文件（已保存到工作区）。请用 read_file 读取需要的路径来分析；"
+            "图片已作为附图附上，可直接查看。",
+        ]
+        images: list[ImageBlock] = []
+        seen: set[str] = set()
+        for ref in refs:
+            aid = ref.attachment_id
+            if not _ATTACHMENT_ID_RE.match(aid) or aid in seen:
+                raise HTTPException(status_code=400, detail=f"非法或重复的附件标识：{aid}")
+            seen.add(aid)
+            matches = [p for p in root.glob(f"{aid}.*") if p.is_file()]
+            # 一个 id 可能有主文件 + .txt 旁路。旁路固定是 `{aid}.txt`；
+            # 注意纯文本 .txt 附件的**主文件本身**就是 `{aid}.txt`——此时它就是唯一匹配，
+            # 不能把它当旁路滤掉（否则误报"附件不存在"）。
+            primary = next((p for p in matches if p.name != f"{aid}.txt"), None) or next(
+                (p for p in matches if p.name == f"{aid}.txt"), None
+            )
+            if primary is None:
+                raise HTTPException(status_code=404, detail=f"附件不存在：{aid}")
+            if primary.resolve().parent != root:
+                raise HTTPException(status_code=400, detail=f"附件路径越界：{aid}")
+            label = ref.name or primary.name
+            rel = primary.resolve().relative_to(workspace.resolve()).as_posix()
+            is_image = primary.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+            if is_image:
+                lines.append(
+                    f"- 图片「{label}」：工作区路径 `{rel}`（已作为附图附上，可直接看图）"
+                )
+                images.append(
+                    ImageBlock(
+                        media_type=ref.mime or "image/jpeg",
+                        url=primary.resolve().as_uri(),
+                    )
+                )
+            else:
+                # 文档类给文本旁路优先；纯文本类主文件就是可读文本，直接用自己。
+                sidecar = root / f"{aid}.txt"
+                has_sidecar = sidecar.is_file() and sidecar.resolve() != primary.resolve()
+                read_path = (
+                    sidecar.resolve().relative_to(workspace.resolve()).as_posix()
+                    if has_sidecar
+                    else rel
+                )
+                lines.append(
+                    f"- 文件「{label}」：原文 `{rel}`；建议读取 `{read_path}`"
+                    + ("（已从二进制抽取的文本）" if has_sidecar else "")
+                )
+        return "\n".join(lines), tuple(images)
+
     @api.post("/sessions/{session_id}/messages")
     async def send_message(session_id: str, payload: SendMessage) -> dict[str, Any]:
         rt = get_runtime()
@@ -1672,9 +1763,11 @@ def create_app(
                 if command is not None:
                     # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
                     return await _run_command(log, command)
+                inject, images = _prepare_attachments(rt, session_id, payload.attachments)
+                combined = f"{inject}\n\n{payload.text}" if inject else payload.text
                 state.runners[session_id] = agent
                 try:
-                    agent.send(payload.text)
+                    agent.send(combined, images=images)
                     result = await agent.run_turn()
                 finally:
                     state.runners.pop(session_id, None)
@@ -1718,9 +1811,11 @@ def create_app(
                         # 让模型解释"好的我清掉了"只是多一层可能出错的转述。
                         await _run_command(log, command, bus=bus)
                         return "command"
+                    inject, images = _prepare_attachments(rt, session_id, payload.attachments)
+                    combined = f"{inject}\n\n{payload.text}" if inject else payload.text
                     state.runners[session_id] = agent
                     try:
-                        agent.send(payload.text)
+                        agent.send(combined, images=images)
                         return await agent.run_turn()
                     finally:
                         state.runners.pop(session_id, None)

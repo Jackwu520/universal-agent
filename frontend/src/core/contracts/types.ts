@@ -688,15 +688,22 @@ export interface ReplayEventsView {
   events: ReplayEvent[]
 }
 
-export interface AttachmentUploadResult {
+/** 已上传附件的引用。发送时把 attachment_id + 元数据带回后端，字节留在磁盘上。 */
+export interface AttachmentRef {
   attachment_id: string
-  session_id: string
   name: string
   mime: string
+  category: 'text' | 'document' | 'image'
+  text_path: string | null
+  workspace_path: string
+}
+
+export interface AttachmentUploadResult extends AttachmentRef {
+  session_id: string
   size: number
   sha256: string
-  width: number
-  height: number
+  extracted: boolean
+  preview: string | null
   url: string
   multimodal_send: boolean
   note?: string

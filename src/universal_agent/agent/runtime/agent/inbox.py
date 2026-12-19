@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from universal_agent.agent.intelligence.contracts.types import ImageBlock
+
 
 class InboxKind(StrEnum):
     NEXT_TURN = "next_turn"
@@ -50,6 +52,10 @@ class InboxItem:
     # 里也不会有 task_id——"这一轮属于某个任务"因此是一个有信息量的信号，
     # 而不是一个每条记录都有的字段。
     task_id: str | None = None
+    # 用户随消息附上的图片（聊天窗口粘贴/上传的截图）。默认空，所以纯文本输入
+    # 的行为逐字不变。图片用 `file://` 引用落盘文件，编码推迟到发请求那一刻
+    # （见 openai_compat._image_url），日志里只存路径不存 base64。
+    images: tuple[ImageBlock, ...] = ()
 
 
 def is_internal_instruction(item: InboxItem) -> bool:
@@ -105,6 +111,7 @@ class SteeringInbox:
         kind: InboxKind = InboxKind.NEXT_TURN,
         source: str = "user",
         task_id: str | None = None,
+        images: tuple[ImageBlock, ...] = (),
     ) -> InboxItem:
         item = InboxItem(
             id=f"in_{secrets.token_hex(4)}",
@@ -112,6 +119,7 @@ class SteeringInbox:
             kind=kind,
             source=source,
             task_id=task_id,
+            images=images,
         )
         (self._step if kind is InboxKind.NEXT_STEP else self._turn).append(item)
         return item

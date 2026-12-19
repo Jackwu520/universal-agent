@@ -319,18 +319,18 @@ export const api = {
       { signal: params.signal },
     ),
 
-  /** 上传图片附件（仅回环；附件入库，当前后端不把它随消息发送）。 */
+  /** 上传附件（全格式：文本/文档/图片；仅回环）。落盘后返回可随消息发送的引用。 */
   uploadAttachment: (
     sessionId: string,
-    input: { name?: string; mime?: string; dataBase64: string },
+    input: { name: string; mime: string; dataBase64: string },
   ) =>
     request<AttachmentUploadResult>(
       `/sessions/${encodeURIComponent(sessionId)}/attachments`,
       {
         method: 'POST',
         body: JSON.stringify({
-          name: input.name ?? null,
-          mime: input.mime ?? 'image/png',
+          name: input.name,
+          mime: input.mime,
           data_base64: input.dataBase64,
         }),
       },

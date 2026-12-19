@@ -509,6 +509,7 @@ class Agent:
         kind: InboxKind = InboxKind.NEXT_TURN,
         source: str = "user",
         task_id: str | None = None,
+        images: tuple[ImageBlock, ...] = (),
     ) -> InboxItem:
         """入队并**唤醒**一轮。`source` 决定它落盘时是用户原话还是内部指令。
 
@@ -518,8 +519,12 @@ class Agent:
 
         `task_id` 只被记录，不校验任务是否存在：本阶段还没有 Task 状态机，
         凭空拒绝一个"查不到的任务"会让调用方以为任务系统已经在了。
+
+        `images` 是随消息附上的图片块（聊天窗口粘贴/上传）。默认空，纯文本输入
+        与从前逐字一致。图片路径在 `_admit` 里转成 `ImageBlock` 落进 user 消息，
+        由既有 `openai_compat` 多模态链路发给模型。
         """
-        return self._inbox.push(text, kind=kind, source=source, task_id=task_id)
+        return self._inbox.push(text, kind=kind, source=source, task_id=task_id, images=images)
 
     def steer(self, text: str) -> InboxItem:
         return self._inbox.push(text, kind=InboxKind.NEXT_STEP)
@@ -685,7 +690,7 @@ class Agent:
         """
         if is_internal_instruction(item):
             return self._log.developer_message(item.text, source=item.source)
-        return self._log.user_message(item.text)
+        return self._log.user_message(item.text, images=item.images)
 
     async def _run_turn(self, items: list[InboxItem]) -> TurnResult:
         admitted: list[tuple[SessionEvent, InboxItem]] = []

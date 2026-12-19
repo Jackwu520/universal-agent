@@ -1,4 +1,4 @@
-import type { PermissionMode, StreamFrame } from '../contracts/types'
+import type { AttachmentRef, PermissionMode, StreamFrame } from '../contracts/types'
 import { ApiError, OFFLINE_HINT, toApiError } from './client'
 
 /**
@@ -72,12 +72,15 @@ export async function streamTurn(
     permission,
     signal,
     afterSeq,
+    attachments,
   }: {
     onFrame: (frame: StreamFrame) => void
     permission?: PermissionMode
     signal?: AbortSignal
     /** FE-04：只补发该 seq 之后的控制帧（重连补洞用）。 */
     afterSeq?: number
+    /** 随消息发送的附件引用（已上传，字节留在后端磁盘上）。 */
+    attachments?: AttachmentRef[]
   },
 ): Promise<void> {
   let response: Response
@@ -86,7 +89,11 @@ export async function streamTurn(
     response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, permission: permission ?? null }),
+      body: JSON.stringify({
+        text,
+        permission: permission ?? null,
+        attachments: attachments ?? [],
+      }),
       signal,
     })
   } catch (exc) {
