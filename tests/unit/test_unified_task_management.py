@@ -225,6 +225,24 @@ def test_subagent_result_returned_without_permission_broadening(tmp_path: Path) 
     assert failed.status is UnifiedTaskStatus.BLOCKED
 
 
+def test_late_child_failure_does_not_revive_cancelled_parent(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    svc.create("parent", "父任务", "取消后等待子任务收尾", actor=TaskActor.USER)
+    svc.create(
+        "child",
+        "子任务",
+        "迟到失败",
+        source=TaskSource.SUBAGENT,
+        parent_id="parent",
+        session_id="child-session",
+    )
+    svc.cancel("parent", reason="user stopped")
+    after = svc.report_child("parent", "child", "cancelled child", ok=False)
+    assert after.status is UnifiedTaskStatus.CANCELLED
+    assert any("child: cancelled child" in item for item in after.stage_results)
+    assert after.failures == ()
+
+
 def test_local_replan_after_step_failure(tmp_path: Path) -> None:
     svc = _svc(tmp_path)
     _user_task(svc)

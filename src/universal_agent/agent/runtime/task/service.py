@@ -762,7 +762,8 @@ class UnifiedTaskService:
         if child.links.parent_id != task_id:
             raise TaskManagementError("TASK_FORBIDDEN", "not a child of this task")
         task.stage_results = (*task.stage_results, f"{child_id}: {result}")[-200:]
-        if not ok:
+        # 迟到的子任务失败不能把已取消/暂停/已完成的父任务复活为 BLOCKED。
+        if not ok and task.status in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
             task.status = UnifiedTaskStatus.BLOCKED
             task.failures = (*task.failures, f"child {child_id} failed: {result}")[-200:]
         self._touch(task, "child_result", TaskActor.SYSTEM, detail=child_id)
@@ -785,10 +786,7 @@ class UnifiedTaskService:
             child = self._tasks.get(child_id)
             if child is None or child.status in TERMINAL:
                 continue
-            if (
-                child.status is UnifiedTaskStatus.PAUSED
-                and not child.pause_from_parent
-            ):
+            if child.status is UnifiedTaskStatus.PAUSED and not child.pause_from_parent:
                 continue
             child.status = UnifiedTaskStatus.PAUSED
             child.pause_from_parent = True
