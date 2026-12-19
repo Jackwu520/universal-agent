@@ -1069,3 +1069,20 @@ def test_rule_update_and_forget_are_reflected_under_pressure(tmp_path: Path) -> 
     after = build().text
     assert "已放宽为只读" not in after
     assert "禁止修改第 1 个目录下的任何文件（长期有效）" in after
+
+
+@pytest.mark.asyncio
+async def test_rebind_keeps_tool_discovery_services(tmp_path: Path) -> None:
+    """rebind 换每轮 services 时不能丢掉 Agent 自持的 tool_load/tool_discover。
+
+    否则 model 想用 experience_write 等按需工具时会先 tool_load，而 handler 报
+    "未装配"，经验写入卡在工具发现而非 span 校验。
+    """
+    agent, _fake, _log = await _Harness(tmp_path).build()
+    assert callable(agent._services.get("tool_load"))
+    assert callable(agent._services.get("tool_discover"))
+
+    # 模拟装配层传入每轮 services（memory/attachments 等），不带发现服务。
+    agent.rebind(services={"memory": object(), "attachments": object()})
+    assert callable(agent._services.get("tool_load")), "rebind 后 tool_load 服务丢失"
+    assert callable(agent._services.get("tool_discover")), "rebind 后 tool_discover 服务丢失"

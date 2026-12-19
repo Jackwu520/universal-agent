@@ -587,6 +587,12 @@ class Agent:
             merged.setdefault("goal", self._goal)
             merged.setdefault("task_memory", self._task_memory)
             merged.setdefault("task_recall", self._recall_task_memory)
+            # 工具发现/按需加载与 goal、task_memory 一样由 Agent 自己持有：装配层
+            # 传入的 services（memory/attachments/…）若覆盖掉它们，tool_load 会在
+            # rebind 后的轮次里报"未装配"，模型拿不到按需工具的完整 schema——
+            # 经验写入等能力就卡在这一步，而不是自身的 span 校验。
+            merged.setdefault("tool_discover", self._tool_discover)
+            merged.setdefault("tool_load", self._tool_load)
             self._services = merged
             # 提炼的装配也跟着换：父日志、权限档位、审批通道都变了。去重与冷却**不换**。
             self._bind_watcher()
