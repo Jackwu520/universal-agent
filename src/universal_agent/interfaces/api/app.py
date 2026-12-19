@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from universal_agent.agent.context.session import commands
+from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of, latest_todos
@@ -43,6 +44,7 @@ from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.kernel.events.bus import TypedEventBus
 from universal_agent.agent.kernel.exceptions.errors import ConfigError, SessionError
 from universal_agent.agent.kernel.types.cancel import CancelCause
+from universal_agent.agent.kernel.types.execution import ToolExecution
 from universal_agent.agent.kernel.types.goal import (
     AcceptanceCondition,
     GoalAction,
@@ -522,6 +524,48 @@ _HEARTBEAT_CONFLICT_CODES = frozenset(
 )
 
 
+def resume_execution_evidence(
+    events: Any,
+    *,
+    since_seq: int,
+    tool_call_id: str | None,
+) -> str | None:
+    """从续跑轮次的新增事件里找真实执行证据；找不到就返回 None（不得标 EXECUTED）。
+
+    凭据消费发生在**工具执行前**的审批放行阶段（broker.approve →
+    consume_approval_by_fingerprint），只证明"模型重发了同一调用且复用了批准"，
+    不证明工具有没有跑、跑成没跑成。真正的执行证据只能是工具执行后落盘的
+    `tool/result` 事件：
+
+    - seq 必须大于续跑前的水位：排除原 turn 里那次"等待审批、未执行"的旧结果；
+    - tool_call_id 必须匹配（同一调用）：否则别的工具成功不能替它作证；
+    - 结果必须非错误，且执行阶段不是 NOT_EXECUTED/PARTIAL/UNKNOWN；
+      旧日志没有 `execution` 字段时保守回退：只凭 is_error=False 不足以证明
+      副作用真的发生，按"未证实"处理（fail-closed）。
+
+    返回证据描述字符串（供审计 reason），无证据返回 None。
+    """
+    if not tool_call_id:
+        return None
+    for event in events:
+        if event.type is not SessionEventType.TOOL_RESULT or event.seq <= since_seq:
+            continue
+        raw = event.data.get("message")
+        if not isinstance(raw, dict) or raw.get("tool_call_id") != tool_call_id:
+            continue
+        if raw.get("is_error") is True:
+            continue
+        execution = event.data.get("execution")
+        if execution not in (ToolExecution.EXECUTED.value, ToolExecution.EXECUTED):
+            # 旧日志 None / UNKNOWN / PARTIAL / NOT_EXECUTED 一律不算成功证据。
+            continue
+        code = event.data.get("code")
+        if isinstance(code, str) and code:
+            continue
+        return f"tool/result seq={event.seq} execution=executed"
+    return None
+
+
 def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
     """把服务层稳定错误码映射为 HTTP 状态（404 不存在 / 409 状态冲突 / 400 校验）。"""
     if exc.code in _HEARTBEAT_NOT_FOUND_CODES:
@@ -848,6 +892,8 @@ def create_app(
             if agent.status is not AgentStatus.IDLE:
                 # 会话正忙：不抢写，留待下次 driver 扫描或用户交互再推进。
                 return
+            # 证据水位：只认这次续跑轮次新增的 tool/result，排除"等待审批"那次旧调用。
+            baseline_seq = _log.next_seq
             lines = [
                 "上一步操作已获用户批准，请继续执行原任务。",
                 f"操作：{record.tool}",
@@ -858,29 +904,27 @@ def create_app(
                 lines.append(f"原工具调用标识：{record.tool_call_id}")
             agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
             await agent.run_turn()
-        # 5) 结果核验：只有"凭据已被消费"才证明原工具调用真的在 turn 内复用了批准
-        #    凭据并执行。凭据未被消费说明模型没重发该调用/调用失败/turn 被中止——
-        #    此时保持 PENDING 供后续重试，**绝不**标 EXECUTED，也**绝不**发完成通知。
-        #    （consume_approval_by_fingerprint 成功时会把 token 标 consumed，
-        #      pending_resumes 随即不再返回该意图，故可用它作真实执行证据。）
-        still_pending = {
-            item.id
-            for item in rt.authorization.pending_resumes(session_id=session_id)
-        }
+        # 5) 结果核验：凭据消费只证明"批准被复用"（发生在工具执行前的 approve 阶段），
+        #    **不能单独作为成功依据**。工具没调用、失败、超时、只执行了一部分时，
+        #    都不标 EXECUTED、不发完成通知、也不在这里盲目重发副作用（保持 PENDING，
+        #    由下一次 driver 扫描重新校验后再决定）。
+        #    唯一可信证据是本次续跑轮次新增的 tool/result：tool_call_id 匹配、非错误、
+        #    且执行阶段为 EXECUTED（见 resume_execution_evidence）。
         executed: list[str] = []
         for intent in intents:
-            if intent.id in still_pending:
-                # 凭据未消费 = 没有真实执行证据；留 PENDING 供下次扫描重试。
-                continue
             current = rt.authorization.get_resume(intent.id)
-            if current is not None and current.status is ResumeStatus.PENDING:
-                # 凭据消费即真实执行证据（模型重发了该调用且复用了批准凭据）。
-                # turn 的结束原因不作为额外门槛：工具可能在多步 turn 中先执行、
-                # 之后 turn 才因别的原因结束，那是两件事。
-                await rt.authorization.mark_resume(
-                    intent.id, ResumeStatus.EXECUTED, reason="approval token consumed by tool"
-                )
-                executed.append(intent.id)
+            if current is None or current.status is not ResumeStatus.PENDING:
+                continue
+            evidence = resume_execution_evidence(
+                _log.events, since_seq=baseline_seq, tool_call_id=intent.tool_call_id
+            )
+            if evidence is None:
+                # 没有真实执行证据：不标 EXECUTED、不发通知、不重复副作用。
+                continue
+            await rt.authorization.mark_resume(
+                intent.id, ResumeStatus.EXECUTED, reason=evidence
+            )
+            executed.append(intent.id)
         # TASK-09：只对确有执行证据的意图发"恢复任务已完成"通知；一个都没执行时不发，
         #    避免"操作没做却收到已完成"的假完成。文案也弱化为"续跑轮次已结束"。
         notifier = getattr(rt, "notifications", None)
@@ -893,7 +937,7 @@ def create_app(
                 session_id=session_id,
                 type_=NoticeType.TASK_COMPLETED,
                 title="恢复任务已完成",
-                body=f"审批后自动续跑的操作 {record.tool} 已执行，凭据已消费",
+                body=f"审批后自动续跑的操作 {record.tool} 已有成功执行证据",
             )
 
     @contextlib.asynccontextmanager
