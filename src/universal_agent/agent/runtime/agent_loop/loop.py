@@ -161,6 +161,27 @@ from universal_agent.security.policy.permission import Decision, DecisionKind
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _annotate_tool_result_seq(node: tuple[int, Message]) -> tuple[int, Message]:
+    """把日志 seq 标到模型可见的工具结果上，供经验/证据引用定位。
+
+    只改模型可见的渲染副本，不写回事件日志：日志仍是唯一事实源，重放时不会
+    把定位前缀当成工具原始输出。重复折叠时按前缀判重，避免 `[seq=N]` 叠加。
+    """
+    seq, message = node
+    if not isinstance(message, ToolResultMessage):
+        return node
+    content = list(message.content)
+    if not content or not isinstance(content[0], TextBlock):
+        return node
+    prefix = f"[seq={seq}] "
+    first = content[0]
+    if first.text.startswith(prefix):
+        return node
+    content[0] = first.model_copy(update={"text": prefix + first.text})
+    return seq, message.model_copy(update={"content": content})
+
+
 # 压不动之后停几轮再试。3 轮足够让新消息把收益重新变得可观，又不至于让上下文失控。
 _COMPACT_COOLDOWN_TURNS = 3
 # 摘要必须比原文小到这个比例以下才算"压动了"。0.6 是经验值：
@@ -3313,6 +3334,11 @@ class Agent:
         这个 seq 遮蔽了，过滤也只是空操作，摘要仍然在。
 
         Context 2.0：其他任务的压缩摘要节点也一并滤掉（任务切换后旧摘要不得回流）。
+
+        工具结果在模型可见文本前标注 `[seq=N]`：经验写入等工具要求模型引用真实
+        事件序号，而事件正文里本来没有这个编号。模型此前只能猜，于是把 turn/start
+        当成工具结果引用。标注只是定位前缀，不是证据正文——`observed` 仍要从原文
+        逐字摘录，不能把 `[seq=N]` 一起抄进去。
         """
         hidden_summary_seqs = (
             {
@@ -3325,7 +3351,7 @@ class Agent:
             else set()
         )
         return [
-            node
+            _annotate_tool_result_seq(node)
             for node in fold_surface_nodes(self._log.events)
             if (summary_seq is None or node[0] != summary_seq)
             and node[0] not in hidden_summary_seqs

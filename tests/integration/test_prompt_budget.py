@@ -37,6 +37,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     Message,
     SystemMessage,
     TextBlock,
+    ToolResultMessage,
     UserMessage,
 )
 from universal_agent.agent.intelligence.prompting import prompt as prompt_module
@@ -62,7 +63,11 @@ from universal_agent.agent.intelligence.routing.registry import LlmRegistry, Mod
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
+from universal_agent.agent.runtime.agent_loop.loop import (
+    Agent,
+    AgentConfig,
+    _annotate_tool_result_seq,
+)
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
@@ -1089,3 +1094,24 @@ async def test_rebind_keeps_tool_discovery_services(tmp_path: Path) -> None:
     assert agent._services["attachments"] is attachments
     assert callable(agent._services.get("tool_load")), "rebind 后 tool_load 服务丢失"
     assert callable(agent._services.get("tool_discover")), "rebind 后 tool_discover 服务丢失"
+
+
+def test_tool_result_seq_is_visible_to_model_without_mutating_log() -> None:
+    """工具结果要带可引用的 seq，且重复折叠不能叠加前缀。
+
+    经验写入要求至少一条本轮证据，模型此前看不到工具结果的事件序号，只能猜
+    turn/start 这类非法事件。定位前缀只加在模型可见副本上，日志正文保持原样。
+    """
+    original = ToolResultMessage(
+        tool_call_id="call_1", content=[TextBlock(text="项目代号：XR-EXP-CLEAN-42")]
+    )
+    seq, annotated = _annotate_tool_result_seq((33, original))
+    assert seq == 33
+    assert annotated.text == "[seq=33] 项目代号：XR-EXP-CLEAN-42"
+    assert original.text == "项目代号：XR-EXP-CLEAN-42", "不得改写日志里的原始消息"
+
+    _, again = _annotate_tool_result_seq((33, annotated))
+    assert again.text == "[seq=33] 项目代号：XR-EXP-CLEAN-42", "重复折叠叠加了前缀"
+
+    user = (3, UserMessage(content=[TextBlock(text="hi")]))
+    assert _annotate_tool_result_seq(user) is user
