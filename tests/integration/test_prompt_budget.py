@@ -1083,6 +1083,9 @@ async def test_rebind_keeps_tool_discovery_services(tmp_path: Path) -> None:
     assert callable(agent._services.get("tool_discover"))
 
     # 模拟装配层传入每轮 services（memory/attachments 等），不带发现服务。
-    agent.rebind(services={"memory": object(), "attachments": object()})
+    memory, attachments = object(), object()
+    agent.rebind(services={"memory": memory, "attachments": attachments})
+    assert agent._services["memory"] is memory
+    assert agent._services["attachments"] is attachments
     assert callable(agent._services.get("tool_load")), "rebind 后 tool_load 服务丢失"
     assert callable(agent._services.get("tool_discover")), "rebind 后 tool_discover 服务丢失"
