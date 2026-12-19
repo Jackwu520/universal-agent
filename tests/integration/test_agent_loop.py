@@ -145,7 +145,9 @@ async def test_tool_call_round_trip(tmp_path: Path) -> None:
     second = fake.requests[1]
     tool_messages = [m for m in second.messages if m.role == "tool"]
     assert len(tool_messages) == 1
-    assert tool_messages[0].text == "hello"
+    # 工具结果带 [seq=N] 定位前缀，正文仍是原始输出；seq 供经验引用核对。
+    assert tool_messages[0].text.endswith("hello")
+    assert tool_messages[0].text.startswith("[seq=")
     assert tool_messages[0].tool_call_id == "c1"
 
 
