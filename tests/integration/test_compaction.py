@@ -696,7 +696,9 @@ async def test_system_over_budget_only_warns(
 
     # 预算宽裕时不报：一条每轮都出现的告警等于没有告警。
     caplog.clear()
-    roomy = Harness(tmp_path / "roomy", [text_stream("好的")], history=0, compaction=False)
+    roomy = Harness(
+        tmp_path / "roomy", [text_stream("好的")], history=0, compaction=False, max_chars=2_400
+    )
     agent2, _fake2, _log2 = await roomy.build()
     with caplog.at_level(logging.WARNING, logger=logger):
         agent2._messages(agent2._llm.prepare(SELECTION))

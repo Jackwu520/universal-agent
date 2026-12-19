@@ -239,11 +239,11 @@ async def test_stop_with_tool_calls_runs_the_tools_before_stopping(tmp_path: Pat
     assert result.steps == 1
 
 
-async def test_step_budget_exhaustion_stays_unknown(tmp_path: Path) -> None:
-    """守护：`max_steps` 耗尽的错误码仍是 `UNKNOWN`，不许被顺手并入 `TURN_STOPPED`。
+async def test_step_budget_exhaustion_has_distinct_code(tmp_path: Path) -> None:
+    """守护：`max_steps` 耗尽使用独立错误码，不许被顺手并入 `TURN_STOPPED` 或 `UNKNOWN`。
 
     两条路的收尾都是 `BLOCKED`，但归因不同：一个是"策略叫停"（下一步改策略），
-    一个是"预算用尽"（下一步加预算）。合并会让人只能看 message 猜。
+    一个是"预算用尽"（下一步加预算）。独立错误码让归因不靠 message 猜测。
     """
     harness = Harness(
         tmp_path,
@@ -262,7 +262,7 @@ async def test_step_budget_exhaustion_stays_unknown(tmp_path: Path) -> None:
     assert result.reason is TurnEndReason.BLOCKED
     assert result.steps == 2
     assert result.error is not None
-    assert result.error["code"] == str(ErrorCode.UNKNOWN)
+    assert result.error["code"] == str(ErrorCode.TURN_STEP_BUDGET_EXHAUSTED)
     assert "step budget exhausted (2)" in result.error["message"]
     assert log.events[-1].data["reason"] == str(TurnEndReason.BLOCKED)
 

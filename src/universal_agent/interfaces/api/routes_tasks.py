@@ -633,14 +633,12 @@ def register_task_routes(
                 store.save, raw, payload.name or "attachment", payload.mime
             )
         except Exception as exc:
-            # MobileError.message 已带"支持格式/上限"等可操作提示，原样回给前端。
+            # AttachmentError.message 已带"支持格式/上限"等可操作提示，原样回给前端。
             raise error_bad_request(
                 "ATTACHMENT_REJECTED", str(getattr(exc, "message", None) or exc)
             ) from exc
         # 图片在发送时走多模态链路（SendMessage.attachments → ImageBlock）。
-        return _attachment_view(
-            session_id, stored, multimodal_send=stored.category == "image"
-        )
+        return _attachment_view(session_id, stored, multimodal_send=stored.category == "image")
 
     @router.get("/sessions/{session_id}/attachments/{attachment_id}")
     async def get_attachment(session_id: str, attachment_id: str) -> Response:

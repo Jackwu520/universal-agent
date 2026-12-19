@@ -909,6 +909,7 @@ async def test_conflict_is_logged_once_and_again_after_it_comes_back(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """同一状态不许每步刷屏；但它恢复之后再次冲突，必须能重新记一条。"""
+    caplog.clear()
     source = _Toggle()
     source.lines = 30
     agent, _fake, _log = await _Harness(tmp_path, max_chars=2_000, sources=(source,)).build()
@@ -923,7 +924,7 @@ async def test_conflict_is_logged_once_and_again_after_it_comes_back(
         agent._messages(spec)
         assert conflicts() == 1, "内容没变却又记了一条"
 
-        source.lines = 5  # 冲突消失
+        source.lines = 4  # 冲突消失（留出门禁临时目录长度差异的余量）
         agent._messages(spec)
         assert agent._last_prompt.over_budget is False
         assert conflicts() == 1

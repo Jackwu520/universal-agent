@@ -2,6 +2,7 @@
 
 from universal_agent.extensions.capabilities.attachments.store import (
     SUPPORTED_FORMATS_HINT,
+    AttachmentError,
     ChatAttachmentStore,
     StoredAttachment,
     classify,
@@ -9,6 +10,7 @@ from universal_agent.extensions.capabilities.attachments.store import (
 
 __all__ = [
     "SUPPORTED_FORMATS_HINT",
+    "AttachmentError",
     "ChatAttachmentStore",
     "StoredAttachment",
     "classify",

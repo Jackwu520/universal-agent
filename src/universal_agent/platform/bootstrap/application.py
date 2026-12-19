@@ -1981,7 +1981,7 @@ class Runtime:
                             self.unified_tasks.fail_step(
                                 parent_task.id,
                                 step_id,
-                                result.error or str(result.reason),
+                                _error_message(result.error) or str(result.reason),
                             )
                     # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
                     # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
