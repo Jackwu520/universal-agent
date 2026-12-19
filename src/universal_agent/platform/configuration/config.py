@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -29,6 +30,7 @@ from universal_agent.agent.kernel.exceptions.errors import ConfigError
 from universal_agent.security.policy.permission import PermissionMode
 
 DEFAULT_DATA_DIR = ".ua"
+_LOGGER = logging.getLogger(__name__)
 
 
 def load_dotenv(path: Path) -> dict[str, str]:
@@ -432,6 +434,18 @@ class Settings(StrictModel):
             fallback=0,
             name="UA_LLM_SAFETY_MARGIN_TOKENS",
         )
+        # P1-3：输出预留吃满窗口时 _clamp_budget 会抛 ConfigError；在还没吃满但
+        # 比例失衡时提前告警，避免"小窗口模型照抄大窗口配置"直到发请求才 400。
+        reserve = _output_reserve(max_output_tokens, merged)
+        if window > 0 and reserve > window * 0.5:
+            _LOGGER.warning(
+                "配置一致性告警：输出预留 %d token 占窗口 UA_LLM_CONTEXT_WINDOW=%d 的 %.0f%%，"
+                "留给输入的空间很小；换小窗口模型时请同步调低 UA_LLM_MAX_OUTPUT_TOKENS/"
+                "UA_LLM_MAX_TOKENS",
+                reserve,
+                window,
+                100.0 * reserve / window,
+            )
         compact_at = _ratio(merged.get("UA_COMPACT_AT"), fallback=0.6, name="UA_COMPACT_AT")
         compact_keep = _ratio(merged.get("UA_COMPACT_KEEP"), fallback=0.35, name="UA_COMPACT_KEEP")
         if compact_keep >= compact_at:

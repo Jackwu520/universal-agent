@@ -2645,7 +2645,7 @@ def create_app(
         if store is None:
             raise HTTPException(
                 status_code=503,
-                detail="home world 未启用（需 UA_HOME_WORLD=mqtt 且 broker 可达）",
+                detail="home world 未启用（UA_HOME_WORLD 需为 mock/mqtt/ha 之一）",
             )
         return store
 

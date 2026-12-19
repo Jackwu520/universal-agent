@@ -253,3 +253,20 @@ def test_exclude_still_applies_before_scoring(tmp_path: Path, query: str) -> Non
     store.remember("部署用 uvicorn", kind="fact")
 
     assert store.search(query, exclude=("fact",)) == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["外设连不上怎么弄", "USB 设备连接失败", "串口连不上", "怎么弄才能连上"],
+)
+def test_reworded_query_recalls_known_fact(tmp_path: Path, query: str) -> None:
+    """P1-2：用户换说法问同一件事时，受控同义词应补上召回。"""
+    store = _store_with(tmp_path, "USB 转串口恢复连接", *_RECENT_NOISE)
+    assert [r.text for r in store.search(query)] == ["USB 转串口恢复连接"]
+
+
+def test_synonym_expansion_does_not_bring_back_unrelated_noise(tmp_path: Path) -> None:
+    """同义词只能在查询侧补召回，不能把"最近写入但无关"的记录也拉回来。"""
+    store = _store_with(tmp_path, *_RECENT_NOISE)
+    assert store.search("外设连不上怎么弄") == []
+    assert store.search("量子色动力学的重整化群方程") == []

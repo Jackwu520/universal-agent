@@ -219,7 +219,9 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
             "jobs": getattr(rt, "exec_jobs", None) is not None,
             "managed_jobs": False,
             "attachments": getattr(rt, "_attachments", None) is not None,
-            "multimodal_send": False,
+            # 这里表示的是"图片附件能走 SendMessage → ImageBlock 的多模态链路"，
+            # 由附件装配决定；不承诺每个模型都支持视觉输入。
+            "multimodal_send": getattr(rt, "_attachments", None) is not None,
             "subagents": True,
             "task_recovery": True,
             "event_replay": True,

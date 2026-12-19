@@ -674,3 +674,25 @@ async def test_a_legacy_experience_is_readable_and_not_backfilled(tmp_path: Path
 
     # 读取（load → 回放）不改写文件：旧行逐字还在。
     assert path.read_text(encoding="utf-8") == _LEGACY_LINE + "\n"
+
+
+async def test_main_session_origin_allows_one_prior_turn(tmp_path: Path) -> None:
+    """P1-1：主会话可引用上一轮证据，但仍须至少一条证据落在本轮。"""
+    sessions = _store(tmp_path)
+    log = await _session(sessions, "s_main")
+    first = await _turn(log, turn=1, call_id="c1", text="3 passed")
+    second = await _turn(log, turn=2, call_id="c2", text="4 passed")
+    seqs = (first[2], second[2])  # 两轮的 tool/result
+
+    strict = build_origin_verifier(sessions, span=0)
+    relaxed = build_origin_verifier(sessions, span=1)
+    with pytest.raises(OriginRejected):
+        await strict(session_id="s_main", seqs=seqs, turn=2)
+
+    (origin,) = await relaxed(session_id="s_main", seqs=seqs, turn=2)
+    assert origin.turn == 2
+    assert origin.seqs == tuple(sorted(seqs))
+
+    # 整组都来自上一轮：即便放宽一轮，也拒绝（轮次锚点不能空口兑现）。
+    with pytest.raises(OriginRejected):
+        await relaxed(session_id="s_main", seqs=(first[2],), turn=2)

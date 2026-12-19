@@ -197,6 +197,10 @@ _HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
 
+# P1-1：主会话"把上一轮学到的记下来"是自然表达，旧的 span=0 会 100% 拒绝。
+# 只放宽一轮，且 verify_origin 仍要求至少一条证据落在当前轮；子会话不共用这个值。
+MAIN_SESSION_ORIGIN_SPAN = 1
+
 
 def _replay_guard_for(
     log: SessionLog,
@@ -266,6 +270,9 @@ class Runtime:
         spill: SpillStore,
         attachments: AttachmentStore | None = None,
         home_store: MqttHomeStore | None = None,
+        # I-01：当前激活的家居 store，可能是 mqtt/mock/ha 任一种。前端 `/api/home/*`
+        # 只读这个字段，不能只认 mqtt，否则默认 mock 模式下家居页恒 503。
+        active_home_store: Any | None = None,
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
         mcp_clients: Sequence[McpStdioClient] = (),
@@ -304,7 +311,7 @@ class Runtime:
         self.execution = execution
         self.spill = spill
         self._attachments = attachments
-        self.home_store = home_store
+        self.home_store = active_home_store if active_home_store is not None else home_store
         self.clock = clock or SystemClock()
         # 统一任务投影：跨会话只有一份，工具/API/后台驱动看到同一个真相。
         self.unified_tasks = unified_tasks or UnifiedTaskService(
@@ -516,7 +523,9 @@ class Runtime:
             build_memory_tools(
                 memory,
                 scope=memory_scope,
-                verify_origin=build_origin_verifier(session_store),
+                # P1-1：主会话经验允许回看 1 轮（仍须至少一条证据落在本轮，见
+                # verify_origin 的锚点校验）；子会话仍按各自 scope/span 严格装配。
+                verify_origin=build_origin_verifier(session_store, span=MAIN_SESSION_ORIGIN_SPAN),
                 # 引用校验与来源校验必须成对装配：只装一个，`experience_write`
                 # 会以"另一个没配置"为由拒绝写入——那是可见的失败，比静默不校验好。
                 verify_evidence=build_evidence_verifier(session_store),
@@ -532,12 +541,14 @@ class Runtime:
         worlds: list[WorldGroup] = []
         home_store: MqttHomeStore | None = None
         mock_home_store: MockHomeStore | None = None
+        active_home_store: Any | None = None
         # Proactive 只读 world 查询绑定的当前家居观察器（与工具看到的是同一份世界状态）。
         home_observer: Callable[[], Any] | None = None
         if settings.home_world == "mock":
             # 保留 mock 设备表引用：既是工具操作的那一份内存状态，也是受控事件生产者
             # （HomeEventBridge）的观察源——工具操作与事件观察必须看同一份状态。
             mock_home_store = MockHomeStore()
+            active_home_store = mock_home_store
             home_observer = mock_home_store.observe
             worlds.append(
                 WorldGroup(
@@ -557,6 +568,7 @@ class Runtime:
             # 连不上**就让启动失败**，不静默降级到 mock：用户以为在控制真设备，
             # 实际在操作内存里的假灯，是比启动失败严重得多的错误。
             home_store.start()
+            active_home_store = home_store
             home_observer = home_store.observe
             worlds.append(
                 WorldGroup(
@@ -574,6 +586,7 @@ class Runtime:
             # `/api/states` 直接报错，若静默降级成"0 个实体"，模型会回答"你家里没有设备"。
             count = ha_store.probe()
             _LOGGER.info("home world: Home Assistant %s（%d 个实体）", settings.ha_url, count)
+            active_home_store = ha_store
             home_observer = ha_store.observe
             worlds.append(
                 WorldGroup(
@@ -887,6 +900,7 @@ class Runtime:
             spill=spill,
             attachments=attachments,
             home_store=home_store,
+            active_home_store=active_home_store,
             clock=clock,
             connectors=connectors,
             mcp_clients=mcp_clients,
@@ -1272,7 +1286,7 @@ class Runtime:
                 # 工具是**整体重建**的，所以校验器必须一起给：漏传不会有任何报错，
                 # 只会在下一次 `experience_write` 时说"校验器没装配"——症状离装配点很远。
                 # `self.store` 不跟着工作区走（`session_dir` 在 `data_dir` 下），原样传回。
-                verify_origin=build_origin_verifier(self.store),
+                verify_origin=build_origin_verifier(self.store, span=MAIN_SESSION_ORIGIN_SPAN),
                 verify_evidence=build_evidence_verifier(self.store),
             ),
             replace=True,
@@ -2045,7 +2059,8 @@ class Runtime:
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):
             await self._close_extract()
-        if self.home_store is not None:
+        # mock/ha store 没有 close()：只有真正持有连接的对象才需要收尾。
+        if self.home_store is not None and hasattr(self.home_store, "close"):
             self.home_store.close()
         for connector in self._connectors:
             await connector.aclose()

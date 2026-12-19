@@ -1055,3 +1055,18 @@ async def test_t04_17_pending_event_queue_backpressure(tmp_path: Path) -> None:
     result = await service.publish(_event("evt_q_after"))
     assert result.status is PublishStatus.ACCEPTED
     assert await service.tick() == 1
+
+
+async def test_mock_home_world_exposes_active_store_to_api(tmp_path: Path) -> None:
+    """I-01：默认 mock 家居页不能再 503——Runtime 暴露当前激活的 store。"""
+    settings = _runtime_settings(tmp_path)
+    llm = FakeLlm([])
+    registry = LlmRegistry()
+    registry.register(llm, name="fake", make_default=SELECTION)
+    runtime = await Runtime.create(settings, llm=registry)
+    try:
+        assert runtime.mock_home_store is not None
+        assert runtime.home_store is runtime.mock_home_store
+        assert hasattr(runtime.home_store, "observe")
+    finally:
+        await runtime.close()

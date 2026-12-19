@@ -169,7 +169,9 @@ def test_runtime_info_settings_budget_and_ua2_degrade(tmp_path: Path) -> None:
             assert features["notices_push"] is True
             assert features["notices_history"] is True
             assert features["managed_jobs"] is False
-            assert features["multimodal_send"] is False
+            # 新语义：图片附件走 SendMessage → ImageBlock 的多模态链路，由附件装配决定；
+            # 不再硬编码 False（旧 flag 与实际上传能力相反）。
+            assert features["multimodal_send"] is True
             # 新后端具备 heartbeat/scheduler/event_rules/proactive 全部 UA-2 能力。
             assert features["heartbeat"] is True
             assert features["scheduler"] is True
