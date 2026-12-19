@@ -26,7 +26,7 @@ def register_llm_trace_routes(
     def store() -> LlmTraceStore:
         runtime = deps.get_runtime()
         trace = getattr(runtime, "llm_trace_store", None)
-        if trace is None:
+        if not isinstance(trace, LlmTraceStore):
             raise HTTPException(status_code=503, detail={"code": "LLM_TRACE_UNAVAILABLE"})
         return trace
 

@@ -21,9 +21,14 @@ from typing import Any
 
 from universal_agent.agent.intelligence.contracts.meter import chars_to_tokens
 from universal_agent.agent.intelligence.contracts.types import (
+    FinishChunk,
     LlmRequest,
     LlmTraceContext,
+    ReasoningDelta,
     StreamChunk,
+    TextDelta,
+    ToolCallDelta,
+    UsageChunk,
     new_llm_request_id,
 )
 
@@ -305,50 +310,45 @@ class LlmTraceHandle:
 
     def on_chunk(self, chunk: StreamChunk) -> None:
         try:
-            kind = getattr(chunk, "type", "")
-            if kind == "text-delta" and getattr(chunk, "text", ""):
+            # 用联合类型收窄而不是 getattr：既让 mypy 满意，也避免拼错字段名时静默漏记。
+            if isinstance(chunk, (TextDelta, ReasoningDelta)):
+                if chunk.text:
+                    if self.record["first_token_ms"] is None:
+                        self.record["first_token_ms"] = int(
+                            (time.perf_counter() - self._started) * 1000
+                        )
+                    if isinstance(chunk, TextDelta):
+                        self._text_parts.append(chunk.text)
+                    else:
+                        self._reasoning_parts.append(chunk.text)
+            elif isinstance(chunk, ToolCallDelta):
                 if self.record["first_token_ms"] is None:
                     self.record["first_token_ms"] = int(
                         (time.perf_counter() - self._started) * 1000
                     )
-                self._text_parts.append(str(chunk.text))
-            elif kind == "reasoning-delta" and getattr(chunk, "text", ""):
-                if self.record["first_token_ms"] is None:
-                    self.record["first_token_ms"] = int(
-                        (time.perf_counter() - self._started) * 1000
-                    )
-                self._reasoning_parts.append(str(chunk.text))
-            elif kind == "tool-call-delta":
-                if self.record["first_token_ms"] is None:
-                    self.record["first_token_ms"] = int(
-                        (time.perf_counter() - self._started) * 1000
-                    )
-                index = int(getattr(chunk, "index", 0) or 0)
                 call = self._tool_calls.setdefault(
-                    index, {"id": None, "name": None, "arguments": ""}
+                    chunk.index, {"id": None, "name": None, "arguments": ""}
                 )
-                if getattr(chunk, "id", None):
-                    call["id"] = str(chunk.id)
-                if getattr(chunk, "name", None):
-                    call["name"] = str(chunk.name)
-                call["arguments"] += str(getattr(chunk, "arguments_delta", "") or "")
-            elif kind == "usage":
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    self._usage = {
-                        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
-                        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
-                        "cache_read_tokens": int(getattr(usage, "cache_read_tokens", 0) or 0),
-                        "cache_write_tokens": int(getattr(usage, "cache_write_tokens", 0) or 0),
-                        "reasoning_tokens": int(getattr(usage, "reasoning_tokens", 0) or 0),
-                    }
-            elif kind == "finish":
-                self.record["response"]["finish_reason"] = str(getattr(chunk, "reason", "") or "")
-                error = getattr(chunk, "error", None)
-                if error is not None:
+                if chunk.id:
+                    call["id"] = chunk.id
+                if chunk.name:
+                    call["name"] = chunk.name
+                call["arguments"] += chunk.arguments_delta
+            elif isinstance(chunk, UsageChunk):
+                usage = chunk.usage
+                self._usage = {
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                }
+            elif isinstance(chunk, FinishChunk):
+                self.record["response"]["finish_reason"] = str(chunk.reason)
+                if chunk.error is not None:
                     self.record["error"] = {
-                        "code": str(getattr(error, "code", "") or ""),
-                        "message": str(getattr(error, "message", "") or ""),
+                        "code": str(chunk.error.code or ""),
+                        "message": str(chunk.error.message or ""),
                     }
         except Exception:  # 追踪失败不得影响模型调用
             self.record.setdefault("notes", []).append("trace chunk failed")
