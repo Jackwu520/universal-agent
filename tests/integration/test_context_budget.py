@@ -412,9 +412,7 @@ def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) ->
 
 def test_imbalanced_output_reserve_warns_before_requests_fail(tmp_path: Path, caplog) -> None:
     """P1-3：还没吃满窗口但比例失衡时提前告警，字段指向明确。"""
-    with caplog.at_level(
-        logging.WARNING, logger="universal_agent.platform.configuration.config"
-    ):
+    with caplog.at_level(logging.WARNING, logger="universal_agent.platform.configuration.config"):
         settings = _settings(
             tmp_path,
             UA_LLM_CONTEXT_WINDOW="8k",

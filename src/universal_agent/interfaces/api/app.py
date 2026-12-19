@@ -921,9 +921,7 @@ def create_app(
             if evidence is None:
                 # 没有真实执行证据：不标 EXECUTED、不发通知、不重复副作用。
                 continue
-            await rt.authorization.mark_resume(
-                intent.id, ResumeStatus.EXECUTED, reason=evidence
-            )
+            await rt.authorization.mark_resume(intent.id, ResumeStatus.EXECUTED, reason=evidence)
             executed.append(intent.id)
         # TASK-09：只对确有执行证据的意图发"恢复任务已完成"通知；一个都没执行时不发，
         #    避免"操作没做却收到已完成"的假完成。文案也弱化为"续跑轮次已结束"。
@@ -1788,9 +1786,7 @@ def create_app(
             rel = primary.resolve().relative_to(workspace.resolve()).as_posix()
             is_image = primary.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
             if is_image:
-                lines.append(
-                    f"- 图片「{label}」：工作区路径 `{rel}`（已作为附图附上，可直接看图）"
-                )
+                lines.append(f"- 图片「{label}」：工作区路径 `{rel}`（已作为附图附上，可直接看图）")
                 images.append(
                     ImageBlock(
                         media_type=ref.mime or "image/jpeg",
