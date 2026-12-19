@@ -633,6 +633,7 @@ export interface TaskAggregateItem {
   ended_at?: string | null
   status?: string
   role?: string
+  readonly?: boolean
 }
 
 export interface TasksPage {

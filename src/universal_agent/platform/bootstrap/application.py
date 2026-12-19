@@ -21,7 +21,7 @@ import os
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -180,6 +180,7 @@ from universal_agent.security.policy.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,
+    DangerLevel,
     PermissionGrant,
     PermissionMode,
     Policy,
@@ -1343,6 +1344,7 @@ class Runtime:
         title: str | None = None,
         cwd: str | Path | None = None,
         parent_session: str | None = None,
+        readonly: bool = False,
     ) -> SessionLog:
         return await SessionLog.create(
             self.store,
@@ -1351,6 +1353,7 @@ class Runtime:
             title=title,
             cwd=str(cwd or self.settings.workspace),
             parent_session=parent_session,
+            readonly=readonly,
         )
 
     async def open_session(self, session_id: str) -> SessionLog:
@@ -1420,6 +1423,7 @@ class Runtime:
         background: bool = False,
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
+        max_chars_override: int | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -1435,6 +1439,7 @@ class Runtime:
             background=background,
             permission_grant=permission_grant,
             subject=subject,
+            max_chars_override=max_chars_override,
         )
         created = Agent(
             log=log,
@@ -1511,6 +1516,7 @@ class Runtime:
         background: bool = False,
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
+        max_chars_override: int | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1654,6 +1660,10 @@ class Runtime:
         # 子代理能力是**按需注入**的：子代理自己的 services 里没有它，于是 `task` 工具
         # 在子代理里会明确返回"不可用"。这比一个 max_depth 计数器可靠——计数器漏减一次
         # 就是无限递归，而"服务不存在"没有状态可以搞错。
+        # 预算口径：子代理共享父任务的 max_chars（上下文仍各自独立）。
+        max_chars_for_children = (
+            config.max_chars if config is not None else self.settings.max_prompt_chars
+        )
         if allow_subagents:
             # 把**当前这个 Agent 的**注册表往下传，而不是 self.tools（全量）。
             # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
@@ -1668,6 +1678,8 @@ class Runtime:
                 profile=profile,
                 permission_grant=permission_grant,
                 background=background,
+                max_parallel=self.settings.subagent_max_parallel,
+                max_chars=max_chars_for_children,
             )
         # 后台提炼只装配给**顶层** Agent。判据是 `tools is None`：`_make_spawner`
         # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
@@ -1711,6 +1723,11 @@ class Runtime:
             # 其余字段保留默认值——只改时间口径，不动重试次数与退避。
             retry=RetryPolicy(request_timeout_s=self.settings.llm_request_timeout_s),
         )
+        # 子代理共享父任务的 max_chars 口径，但**其余配置仍完整来自 Settings**。
+        # 不要传部分 AgentConfig 进来——`config or AgentConfig(...)` 会让整份配置
+        # 退回默认值（丢掉 context_2_0/窗口/超时/compact/retry），且难归因。
+        if max_chars_override is not None:
+            cfg = replace(cfg, max_chars=max_chars_override)
         return executor, services, cfg
 
     def rebind_agent(
@@ -1769,19 +1786,29 @@ class Runtime:
         profile: str,
         permission_grant: PermissionGrant | None = None,
         background: bool = False,
+        max_parallel: int = 1,
+        max_chars: int | None = None,
     ) -> SubagentSpawner:
         """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
 
         闭包而不是类：它捕获的三样东西（父日志、审批通道、档位）都是这次装配的局部状态，
         单独建一个类只会多一层无实质内容的样板。
+
+        `max_parallel` 是**只读子代理**的并发上限（写任务永远串行），用闭包内的 Semaphore
+        在装配层强制；`max_chars` 让子代理共享父任务的输出预算口径（上下文仍各自独立）。
         """
+
+        # 只读子代理的并发闸门：只包住 readonly 子代理；写任务不取这个信号量。
+        parallel_gate = asyncio.Semaphore(max(1, max_parallel))
 
         async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
             child_log = await self.new_session(
-                # 前缀让侧栏一眼看出这是子会话；标题本身由模型给，通常就是任务名。
-                title=f"↳ {request.title}",
+                # 前缀让侧栏一眼看出这是子会话；[只读] 让前端与用户直接看到并发/只读属性，
+                # 无需新增事件或前端字段（复用既有 title 展示位）。
+                title=f"↳ [只读] {request.title}" if request.readonly else f"↳ {request.title}",
                 cwd=parent_log.meta.cwd,
                 parent_session=str(parent_log.session_id),
+                readonly=request.readonly,
             )
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
@@ -1805,6 +1832,23 @@ class Runtime:
                 child_registry = registry.subset(names)
             else:
                 child_registry = registry
+
+            # 只读强制（执行层，不依赖 prompt，也不依赖模型自觉）：
+            # 1) 权限档位收窄到 READONLY —— ToolExecutor 的 Policy 会拒绝一切非 READ 工具，
+            #    即使子代理在 prompt 里被诱导去写文件/执行命令，也会 fail-closed；
+            # 2) 注册表裁到只读子集 —— 让模型一开始就看不到写工具，少一轮无效尝试。
+            # 二者叠加才算"执行层强制"：只做 2 模型仍能通过别的工具写，只做 1 模型会反复撞墙。
+            child_permission = permission
+            if request.readonly:
+                child_permission = narrow_permission(
+                    narrow_permission(self.settings.permission, permission),
+                    PermissionMode.READONLY,
+                )
+                read_names = tuple(
+                    d.name for d in child_registry.catalog() if d.danger is DangerLevel.READ
+                )
+                child_registry = child_registry.subset(read_names)
+
             child_cancel = cancel.child() if cancel is not None else None
             relay = (
                 _RelayApprover(approver, str(parent_log.session_id))
@@ -1814,20 +1858,31 @@ class Runtime:
             # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
             # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
             # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
+            # 预算：子代理共享父任务的 max_chars 口径（上下文各自独立，预算上限同源）。
             agent = self.agent(
                 child_log,
                 approver=relay,
-                permission=permission,
+                permission=child_permission,
                 cancel=child_cancel,
-                allow_subagents=False,
+                allow_subagents=False,  # 默认禁止递归创建子代理
                 profile=profile,
                 tools=child_registry,
                 permission_grant=permission_grant,
                 background=background,
+                # P1-9：不再传部分 AgentConfig（那会让整份配置退回默认值）。
+                # 只覆盖 max_chars，其余预算/上下文/超时/compact/retry 完整继承父配置。
+                config=None,
+                max_chars_override=max_chars if request.readonly else None,
                 subject=f"subagent:{child_task_id or child_log.session_id}",
             )
             agent.send(request.prompt)
-            result = await _run_child(agent)
+            # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
+            # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。写任务不取闸门，串行。
+            if request.readonly:
+                async with parallel_gate:
+                    result = await _run_child(agent)
+            else:
+                result = await _run_child(agent)
             if result is None:  # pragma: no cover - 输入非空必然有 turn
                 if child_task_id is not None and parent_task is not None:
                     self.unified_tasks.report_child(

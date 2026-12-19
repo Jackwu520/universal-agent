@@ -9,8 +9,13 @@
   主对话只留一句结论，但"它到底怎么查的"随时能点进去看。
 - **失败可归因**。子代理跑挂了不会污染父对话的历史，父只看到"未完成 + 原因"。
 
-刻意不做的事：不做并行（`concurrency_safe=False`）。两个子代理同时改同一个工作区，
-出问题后日志里看起来像"模型自己改错了文件"，几乎无法归因。慢一点是可接受代价。
+并行策略（受控，不是全局并发安全）：
+- `readonly=true` 的子代理由装配层以 PermissionMode.READONLY 在**执行层**强制只读，
+  注册表也裁到只读子集；它们可以在同一批次并行，并发数由 `subagent_max_parallel` 限制。
+- `readonly=false`（写任务）保持串行：两个子代理同时改同一工作区会数据竞争，
+  出问题后日志里看起来像"模型自己改错了文件"，几乎无法归因。
+- 工具本身 `concurrency_safe=False`；并行资格由 `parallel_when`/`danger_when` 按参数细化，
+  绝不把整个 task 标成并发安全。
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ class SubagentRequest:
     # glob 列表，如 ("home_*",)。None = 继承父代理的全部工具。
     # 工具只负责原样传下去，裁剪发生在装配层——因为"哪些工具存在"只有那一层知道。
     capabilities: tuple[str, ...] | None = None
+    # 只读子代理：装配层用 PermissionMode.READONLY 在**执行层**强制它只能调用 READ 工具，
+    # 并把注册表裁到只读子集。即便 prompt 让它写，写工具也会被执行器拒绝（fail-closed）。
+    # 只读子代理可并行（受全局并发上限约束）；写子代理一律串行。
+    readonly: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +85,14 @@ class TaskArgs(BaseModel):
         description=(
             '只把这些工具交给子代理（glob，如 ["home_*"]）。不填则继承当前 Agent 的工具集。'
             "子代理不会得到比你更多的工具。"
+        ),
+    )
+    readonly: bool = Field(
+        default=False,
+        description=(
+            "只读子代理：只能读文件/搜索/查询，不能写文件或执行命令（由执行层强制）。"
+            "调查、梳理、资料分析类任务用 true——这类子代理可并行，快且不会改坏工作区。"
+            "需要改文件的实现任务用 false（默认），会串行执行。"
         ),
     )
 
@@ -113,6 +130,7 @@ def build_task_tool() -> ToolDefinition:
             parent_session=ctx.session_id,
             turn=ctx.turn,
             capabilities=tuple(args.capabilities) if args.capabilities else None,
+            readonly=args.readonly,
         )
         result = await spawner(request, ctx.cancel)
         return ToolOutcome(
@@ -123,24 +141,36 @@ def build_task_tool() -> ToolDefinition:
                 "session_id": result.session_id,
                 "reason": result.reason,
                 "steps": result.steps,
+                "readonly": args.readonly,
             },
         )
 
     return ToolDefinition(
         name="task",
-        priority=14,
+        # 前移到 shell 之前：让模型在"自己扫一堆文件"之前先看到委派选项。
+        priority=8,
         category="delegation",
         always_visible=True,
         description=(
-            "把一个可以独立完成、且会产生大量中间输出的子任务交给子代理，只拿回结论。"
-            "适合：跨多个文件的调查/梳理、独立的实现任务。不适合：需要和用户来回确认的事、"
-            "一两次工具调用就能完成的琐事。子代理看不到当前对话，prompt 必须自包含。"
+            "把可独立完成、会产生大量中间输出的子任务交给子代理，只拿回结论。"
+            "【适合委派】跨多个文件/模块的调查梳理、独立资料分析、需要读很多文件再归纳的事——"
+            "这类任务用 readonly=true，只读子代理可并行，快且不碰工作区。"
+            "【不适合】需要和用户来回确认的事、一两次工具调用就能完成的琐事——直接自己做，别委派。"
+            "【用法】同时在一条消息里发多个 readonly=true 的 task 就会并行（上限由配置控制）；"
+            "要改文件的实现任务用 readonly=false，会串行执行。子代理看不到当前对话，prompt 必须自包含。"
             "子代理继承当前权限档位，它内部的写操作仍会按档位审批。"
         ),
         args_model=TaskArgs,
         handler=task,
         danger=DangerLevel.EXEC,
+        # 整体仍非并发安全（写任务串行）——只在 readonly=true 时按参数放行并行。
         concurrency_safe=False,
+        parallel_when=lambda arguments: arguments.get("readonly") is True,
+        # 只读子代理的"派发"动作本身不写任何东西，按 READ 对待（ASK 模式自动放行、可并行）；
+        # 子代理内部的任何写仍由它自己的执行器以 READONLY 档位拦截。
+        danger_when=lambda arguments: (
+            DangerLevel.READ if arguments.get("readonly") is True else DangerLevel.EXEC
+        ),
         # 子代理要跑完自己的 turn（最多 max_steps 个 step），比普通工具长得多。
         timeout_s=1_800.0,
     )

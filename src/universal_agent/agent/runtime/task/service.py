@@ -774,6 +774,20 @@ class UnifiedTaskService:
             raise TaskManagementError("TASK_CONFLICT", f"cannot pause {task.status.value} task")
         task.status = UnifiedTaskStatus.PAUSED
         self._touch(task, "pause", actor, reason)
+        # 与 cancel 对称：暂停父任务后，非终态子任务也不再被后台驱动（T-02）。
+        # 已由用户单独暂停的子任务保留其暂停来源，父恢复时不得误放开。
+        for child_id in task.links.child_ids:
+            child = self._tasks.get(child_id)
+            if child is None or child.status in TERMINAL:
+                continue
+            if (
+                child.status is UnifiedTaskStatus.PAUSED
+                and not child.pause_from_parent
+            ):
+                continue
+            child.status = UnifiedTaskStatus.PAUSED
+            child.pause_from_parent = True
+            self._touch(child, "pause_propagated", actor, reason)
         self._save()
         return task
 
@@ -790,6 +804,17 @@ class UnifiedTaskService:
             )
         task.status = UnifiedTaskStatus.ACTIVE
         self._touch(task, "resume", actor)
+        # 只恢复"因父暂停而连带暂停"的子任务；用户单独暂停的子任务保持原状。
+        for child_id in task.links.child_ids:
+            child = self._tasks.get(child_id)
+            if (
+                child is not None
+                and child.status is UnifiedTaskStatus.PAUSED
+                and child.pause_from_parent
+            ):
+                child.status = UnifiedTaskStatus.ACTIVE
+                child.pause_from_parent = False
+                self._touch(child, "resume_propagated", actor)
         self._save()
         return task
 

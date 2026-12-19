@@ -49,6 +49,8 @@ class SessionMeta(StrictModel):
     created: datetime
     cwd: str | None = None
     parent_session: str | None = None
+    # 子代理会话的只读标记（结构化字段，不编码进 title——标题可被用户/模型改动）。
+    readonly: bool = False
     format_version: int = FORMAT_VERSION
 
 
