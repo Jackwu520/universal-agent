@@ -1826,6 +1826,17 @@ class Runtime:
             )
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
+            step_id = request.step_id
+            if step_id:
+                # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
+                # 防止子代理结论误写别人的 DAG 或写入已完成/失败节点。
+                if parent_task is None or parent_task.status.value not in ("active", "blocked"):
+                    raise ValueError("step_id requires an active or blocked unified task")
+                if step_id not in {s.id for s in self.unified_tasks.ready_steps(parent_task.id)}:
+                    raise ValueError(f"plan step {step_id!r} is not ready")
+                self.unified_tasks.start_step(
+                    parent_task.id, step_id, session_id=str(child_log.session_id)
+                )
             child_task_id: str | None = None
             if parent_task is not None and parent_task.status.value in ("active", "blocked"):
                 child_task_id = f"{parent_task.id}-sub-{len(parent_task.links.child_ids) + 1}"
@@ -1911,6 +1922,22 @@ class Runtime:
                 )
             if child_task_id is not None and parent_task is not None:
                 ok = str(result.reason) == "completed"
+                if step_id:
+                    # 写回触发它的 DAG 节点：成功只记声明态，失败只失败该节点；
+                    # 两者都不冒充程序核验通过，也不放大父任务权限。
+                    if ok:
+                        self.unified_tasks.advance_step(
+                            parent_task.id,
+                            step_id,
+                            result.text or str(result.reason),
+                            actor=TaskActor.MODEL,
+                        )
+                    else:
+                        self.unified_tasks.fail_step(
+                            parent_task.id,
+                            step_id,
+                            result.error or str(result.reason),
+                        )
                 # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
                 # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
                 # evidence 只指向会话 id（执行痕迹），不构成对结论正确性的证明。

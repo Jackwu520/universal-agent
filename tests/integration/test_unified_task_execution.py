@@ -302,7 +302,11 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
                 (
                     "c1",
                     "task",
-                    {"description": "写子任务文件", "prompt": "写 child.txt 内容为 child-content"},
+                    {
+                        "description": "写子任务文件",
+                        "prompt": "写 child.txt 内容为 child-content",
+                        "step_id": "write",
+                    },
                 )
             ]
         ),
@@ -314,6 +318,11 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
     try:
         svc = rt.unified_tasks
         svc.create("parent", "父任务", "委派子任务", actor=TaskActor.USER)
+        svc.set_plan(
+            "parent",
+            [PlanStep(id="write", title="写子任务文件")],
+            mode=PlanMode.LIGHTWEIGHT,
+        )
         log = await rt.new_session(title="parent")
         svc.activate_for_session("parent", str(log.session_id))
         agent = rt.agent(log, bus=TypedEventBus())
@@ -332,6 +341,11 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
         assert child.verification is not None and child.verification.verified is False
         assert "declared by subagent" in child.verification.reason
         assert any(child.id in item for item in parent.stage_results)
+        # step_id 把子代理完成写回触发它的 DAG 节点：成功也只是声明态，不冒充核验通过。
+        write_step = next(s for s in parent.plan.steps if s.id == "write")
+        assert write_step.status is PlanStepStatus.RUNNING
+        assert "子任务完成" in (write_step.declared_result or "")
+        assert write_step.session_id == child.links.primary_session_id
     finally:
         await rt.close()
 

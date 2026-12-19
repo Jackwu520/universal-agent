@@ -545,7 +545,12 @@ class UnifiedTaskService:
 
     def ready_steps(self, task_id: str) -> list[PlanStep]:
         task = self._get(task_id)
-        if task.status is not UnifiedTaskStatus.ACTIVE or task.plan.invalidated:
+        # BLOCKED 只表示"至少有一个步骤失败/等待核验"，不代表整个 DAG 都不可执行。
+        # 失败节点的下游仍因依赖不满足而不 ready；与失败无关的独立节点继续可跑。
+        if (
+            task.status not in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED)
+            or task.plan.invalidated
+        ):
             return []
         done = {s.id for s in task.plan.steps if s.status is PlanStepStatus.DONE}
         return [
@@ -566,8 +571,8 @@ class UnifiedTaskService:
     ) -> UnifiedTask:
         task = self._get(task_id)
         self._mutable(task)
-        if task.status is not UnifiedTaskStatus.ACTIVE:
-            raise TaskManagementError("TASK_CONFLICT", "task is not active")
+        if task.status not in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
+            raise TaskManagementError("TASK_CONFLICT", "task is not active or blocked")
         ready = {step.id for step in self.ready_steps(task_id)}
         steps = list(task.plan.steps)
         index = next((i for i, s in enumerate(steps) if s.id == step_id), None)

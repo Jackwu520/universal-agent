@@ -22,6 +22,7 @@ from universal_agent.agent.kernel.types.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
+from universal_agent.agent.runtime.task.runtime import UnifiedTaskSource
 from universal_agent.agent.runtime.task.service import (
     TaskManagementError,
     UnifiedTaskService,
@@ -239,6 +240,38 @@ def test_local_replan_after_step_failure(tmp_path: Path) -> None:
     assert [s.id for s in replanned.plan.steps] == ["a", "b2", "c"]
     assert replanned.plan.steps[0].status is PlanStepStatus.DONE
     assert "模型调用失败" in replanned.failures
+
+
+def test_failed_node_does_not_block_independent_ready_node(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan(
+        "t1",
+        [_step("a"), _step("b", "a"), _step("independent")],
+        mode=PlanMode.DAG,
+    )
+    svc.start_step("t1", "a")
+    blocked = svc.fail_step("t1", "a", "a failed")
+    assert blocked.status is UnifiedTaskStatus.BLOCKED
+    assert [s.id for s in svc.ready_steps("t1")] == ["independent"]
+    # BLOCKED 不代表整张图停摆：与失败节点无关的就绪步骤仍可启动。
+    resumed = svc.start_step("t1", "independent", session_id="s-independent")
+    step = next(s for s in resumed.plan.steps if s.id == "independent")
+    assert step.status is PlanStepStatus.RUNNING
+    assert step.session_id == "s-independent"
+
+
+def test_task_context_includes_recent_stage_results(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a"), _step("b", "a")], mode=PlanMode.DAG)
+    svc.bind_session("t1", "session-1")
+    svc.start_step("t1", "a")
+    svc.advance_step("t1", "a", "前置结论")
+
+    block = UnifiedTaskSource(svc, "session-1", tmp_path).contribute()
+    assert block is not None
+    assert "近期步骤结果：前置结论" in block.body
 
 
 def test_trigger_idempotency_across_background_systems(tmp_path: Path) -> None:
