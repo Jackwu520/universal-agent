@@ -146,7 +146,8 @@ def build_strategy_hint(
     再让执行层按那条路走。这里刻意不建独立 Planner/Policy Agent，也不发额外模型
     请求——只把已经落盘的任务事实投影成一句话，插进现有动态块，复用首次请求。
 
-    只提示**有确凿事实支撑**的下一步倾向；没有事实就不生成，避免变成口号。
+    只提示有确凿事实支撑的下一步倾向（"当前是否具备委派能力"本身也是装配事实）；
+    没有事实就不生成口号。所有文案都是固定字符串，不插值记录正文。
     """
     kinds = {record.kind for record in records}
     verified = any(record.kind == "evidence" and record.verified for record in records)
@@ -161,7 +162,7 @@ def build_strategy_hint(
     if conflicts:
         hints.append("记录存在分歧，先裁决再继续")
     if "decision" in kinds and not conflicts:
-        hints.append("已有有效决策，优先复用，不必重复论证")
+        hints.append("已有决策记录（可能含模型笔记），供参考，不必重复论证")
     if delegation_available and not {"failure", "open_question"} & kinds:
         hints.append("跨文件调查可首轮委派只读子代理，琐事直接做")
     return "；".join(hints) if hints else None
