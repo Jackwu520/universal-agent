@@ -167,6 +167,16 @@ class ToolDefinition:
     # 并行执行的唯一依据：这个工具不会与同批次的其它工具互相干扰。
     # 默认 False 是刻意的（P-005 fail-closed）——猜错的代价是数据竞争，而不是慢一点。
     concurrency_safe: bool = False
+    # 按**参数**细粒度判定并行，用于"工具整体非并发安全，但某些参数组合安全"的场景
+    # （如 `task(readonly=true)` 可并行、`task` 写任务仍串行）。None = 只看 concurrency_safe。
+    # 它只放宽"这一批能不能并行"的判定，权限/审批/合法性校验仍逐次执行，安全底线不降级。
+    # 返回 True 仍需满足 danger 与策略放行（见 executor._parallelizable）。
+    parallel_when: Callable[[dict[str, JsonValue]], bool] | None = None
+    # 按**参数**细化危险等级，用于"工具整体有副作用，但某些参数组合是纯读"的场景
+    # （如 `task(readonly=true)` 派发只读子代理，派发动作本身不写）。None = 用静态 danger。
+    # 降级只在工具明确声明时发生；子代理内部的写操作仍由它自己的执行层按权限档位拦截，
+    # 这里降的是"派发"这一动作，不是放行子代理去写。
+    danger_when: Callable[[dict[str, JsonValue]], DangerLevel] | None = None
     timeout_s: float | None = 120.0
     source: str = "builtin"
     # 外部来源（MCP server / Connector）自带 JSON Schema，且往往比 pydantic 生成的更贴近服务端约束。

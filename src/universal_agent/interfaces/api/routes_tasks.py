@@ -48,6 +48,7 @@ from universal_agent.interfaces.api.product_support import (
 )
 from universal_agent.interfaces.api.product_views import (
     count_tool_calls,
+    first_user_text,
     last_assistant_summary,
     product_event_view,
     recovery_view,
@@ -493,12 +494,15 @@ def register_task_routes(
                 item = serialize_task(rt, state, log)
             except Exception:
                 continue
-            item["summary"] = last_assistant_summary(log.events)
+            item["summary"] = last_assistant_summary(log.events)  # 子代理最终结果
+            item["objective"] = first_user_text(log.events)  # 委派时写的任务描述
             item["tool_calls"] = count_tool_calls(log.events)
             item["started_at"] = item["created_at"]
             item["ended_at"] = None if item["running"] else item["updated_at"]
             item["status"] = "running" if item["running"] else item["task_status"]
             item["role"] = "subagent"
+            # 只读标记来自会话的结构化字段，不从标题反推（标题可被用户/模型改动）。
+            item["readonly"] = bool(getattr(meta, "readonly", False))
             items.append(item)
         items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
         return {"parent_session_id": session_id, "count": len(items), "items": items}

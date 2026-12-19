@@ -275,7 +275,9 @@ class ToolExecutor:
             )
 
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
-        decision = await self._policy.check_async(definition.name, arguments, definition.danger)
+        # 危险等级也按改写后的参数细化（task(readonly=true) 派发只读子代理 → READ）。
+        danger = self._effective_danger(definition, arguments)
+        decision = await self._policy.check_async(definition.name, arguments, danger)
         if decision.kind is DecisionKind.DENY:
             return self._finish(
                 call, _failed(ErrorCode.TOOL_DENIED, decision.reason), decision, started
@@ -284,7 +286,7 @@ class ToolExecutor:
         # 去比对"结果未知的旧调用"。只读工具没有副作用，永远不拦。
         forced_replay = (
             self._replay_guard(definition.name, call.arguments)
-            if self._replay_guard is not None and definition.danger is not DangerLevel.READ
+            if self._replay_guard is not None and danger is not DangerLevel.READ
             else None
         )
         if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
@@ -298,7 +300,7 @@ class ToolExecutor:
         if (
             self._unattended_exec_guard
             and decision.kind is DecisionKind.ALLOW
-            and definition.danger in (DangerLevel.EXEC, DangerLevel.DESTRUCTIVE)
+            and danger in (DangerLevel.EXEC, DangerLevel.DESTRUCTIVE)
         ):
             decision = Decision(
                 kind=DecisionKind.ASK,
@@ -315,9 +317,11 @@ class ToolExecutor:
                 and forced_replay is None
                 and not must_confirm
             )
+            # 合并两路改进：用 _effective_danger 的有效档位（只读子代理 danger 降级），
+            # 同时绑定资源目标（批准写 a.txt 不放行 b.txt）。
             approval_key = (
                 definition.name,
-                definition.danger,
+                danger,
                 _approval_resource_key(arguments),
             )
             if reusable and approval_key in self._approved:
@@ -329,7 +333,13 @@ class ToolExecutor:
             else:
                 # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
                 approval = await self._ask(
-                    call, definition, ctx, decision, arguments, must_confirm=must_confirm
+                    call,
+                    definition,
+                    ctx,
+                    decision,
+                    arguments,
+                    danger=danger,
+                    must_confirm=must_confirm,
                 )
                 if approval is not None:
                     return self._finish(call, approval[0], approval[1], started)
@@ -526,9 +536,17 @@ class ToolExecutor:
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:
         definition = self._registry.get(call.name)
-        if definition is None or not definition.concurrency_safe or call.arguments_error:
+        if definition is None or call.arguments_error:
             return False
-        if self._unattended_exec_guard and definition.danger in (
+        # 并行资格：默认只看 concurrency_safe；工具可用 parallel_when 按参数细粒度
+        # 放宽（如 task(readonly=true)），但 danger / 守卫 / 策略三道闸仍逐项生效。
+        safe = definition.concurrency_safe or (
+            definition.parallel_when is not None and definition.parallel_when(call.arguments)
+        )
+        if not safe:
+            return False
+        danger = self._effective_danger(definition, call.arguments)
+        if self._unattended_exec_guard and danger in (
             DangerLevel.EXEC,
             DangerLevel.DESTRUCTIVE,
         ):
@@ -538,8 +556,21 @@ class ToolExecutor:
             definition.args_model.model_validate(call.arguments)
         except ValidationError:
             return False
-        decision = self._policy.peek(definition.name, call.arguments, definition.danger)
+        decision = self._policy.peek(definition.name, call.arguments, danger)
         return decision.kind is DecisionKind.ALLOW
+
+    def _effective_danger(
+        self, definition: ToolDefinition, arguments: dict[str, JsonValue]
+    ) -> DangerLevel:
+        """本次调用的**实际**危险等级：工具声明了 `danger_when` 时按参数细化。
+
+        降级只发生在工具自己明确声明的只读参数组合上（当前只有 `task(readonly=true)`），
+        且被降的动作是"派发只读子代理"本身——子代理内部的任何写仍由它自己的执行器按权限
+        档位拦截。静态 danger 保持不变，注册表/日志/审批记忆的口径因此不分裂。
+        """
+        if definition.danger_when is not None:
+            return definition.danger_when(arguments)
+        return definition.danger
 
     # —— 内部 ——
 
@@ -551,6 +582,7 @@ class ToolExecutor:
         decision: Decision,
         arguments: dict[str, JsonValue],
         *,
+        danger: DangerLevel | None = None,
         must_confirm: bool = False,
     ) -> tuple[ToolOutcome, Decision] | None:
         """返回 None 表示已批准，返回 (outcome, decision) 表示被拒/超时。
@@ -576,7 +608,7 @@ class ToolExecutor:
             tool_call_id=call.id,
             tool=definition.name,
             arguments=arguments,
-            danger=definition.danger,
+            danger=danger or definition.danger,
             reason=decision.reason,
             must_confirm=must_confirm,
             approval_id=decision.approval_id,

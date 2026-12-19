@@ -1799,6 +1799,14 @@ def create_app(
             raise HTTPException(status_code=500, detail="turn did not run")
         return result.model_dump(mode="json")
 
+    def _log_detached_turn_error(fut: asyncio.Future[Any]) -> None:
+        """SSE 断线后 turn 在后台收尾：异常记日志，不静默吞掉。"""
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            _LOGGER.warning("detached turn failed after SSE disconnect: %s", exc)
+
     @api.post("/sessions/{session_id}/stream")
     async def stream(
         session_id: str,
@@ -1910,7 +1918,10 @@ def create_app(
                         if queue.empty() and task.done():
                             break
                         if queue.empty() and await request.is_disconnected():
-                            task.cancel()
+                            # P1-11：连接断开 ≠ 用户取消。turn 生命周期与 SSE 连接解耦：
+                            # 这里只停止向这条已断的连接推帧，让 run_turn 在后台继续跑完，
+                            # 事件照常落盘。用户刷新/切网后可用 after_seq 补洞续收；
+                            # 真正的"停止生成"走显式取消 API（agent.cancel），不走断线。
                             break
                         yield b": keepalive\n\n"
                         continue
@@ -1935,8 +1946,12 @@ def create_app(
             finally:
                 for unsubscribe in unsubscribers:
                     unsubscribe()
+                # P1-11：不因 SSE 连接结束而取消在途 turn。turn 是会话级事实，不是
+                # 连接级副作用；断线后让它跑完并通过 session log 供重连补洞。
+                # 仅当 generator 自身被外部强制关闭（如整个服务 shutdown）时才需要
+                # 让 task 自然结束——这里不主动 cancel，避免误杀用户正在生成的回答。
                 if not task.done():
-                    task.cancel()
+                    task.add_done_callback(_log_detached_turn_error)
 
         return StreamingResponse(generator(), media_type="text/event-stream")
 

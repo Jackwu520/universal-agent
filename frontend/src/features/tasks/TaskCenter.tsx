@@ -665,12 +665,19 @@ function TaskDetail({
           <ul className="taskdetail__list">
             {subagents.map((item) => (
               <li key={item.session_id}>
-                <code>{item.session_id}</code> · {item.summary || item.objective || item.title || '子任务'}
+                <code>{item.session_id}</code>
+                {item.readonly ? ' · 只读' : ''}
                 <span className="taskdetail__faint">
                   {' '}
                   · {item.status || item.task_status}
                   {typeof item.tool_calls === 'number' ? ` · ${item.tool_calls} 次工具调用` : ''}
                 </span>
+                {item.objective && (
+                  <div className="taskdetail__sub">任务：{item.objective}</div>
+                )}
+                {item.summary && (
+                  <div className="taskdetail__reason">结果：{item.summary}</div>
+                )}
               </li>
             ))}
           </ul>

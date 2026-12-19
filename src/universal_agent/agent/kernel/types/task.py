@@ -204,6 +204,8 @@ class UnifiedTask(BaseModel):
     stage_results: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
     verification: TaskVerification | None = None
+    # 子任务因父任务暂停而被连带暂停（resume 时只恢复这些，不误恢复用户单独暂停的）。
+    pause_from_parent: bool = False
     created_at: str = ""
     updated_at: str = ""
     revision: int = Field(default=1, ge=1)

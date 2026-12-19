@@ -266,6 +266,28 @@ def last_assistant_summary(events: Any, limit: int = _CLIP) -> str:
     return ""
 
 
+def first_user_text(events: Any, limit: int = 240) -> str:
+    """会话第一条用户消息：子代理里就是委派时写的任务描述（prompt）。"""
+    for event in events:
+        if event.type is not SessionEventType.USER_MESSAGE:
+            continue
+        raw = event.data.get("message")
+        if not isinstance(raw, dict):
+            continue
+        content = raw.get("content")
+        if not isinstance(content, list):
+            continue
+        parts = [
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        text = " ".join(part.strip() for part in parts if part.strip())
+        if text:
+            return text if len(text) <= limit else text[: limit - 1] + "…"
+    return ""
+
+
 def count_tool_calls(events: Any) -> int:
     return sum(1 for event in events if event.type is SessionEventType.TOOL_CALL)
 

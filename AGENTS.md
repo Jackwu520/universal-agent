@@ -99,6 +99,7 @@ src/universal_agent/
 - **读取纪律**：先读 `state/CURRENT.md` → `MAP.md` / `MAP_INDEX.md` → `git diff --stat` / `git log -1 -- <file>` → 带 `offset/limit` 读必要区间。同一文件同一轮不重复整读未变化内容；两个 worktree 的同名文件用 `git diff` 对比，不各读一遍。
 - **实现与复核分离**：实施 Agent 只写；复核 Agent 只读只验、不改代码。未复核不得设 `ACCEPTED`。
 - **子 Agent 默认后台运行**（除下一步立即依赖其结论外），主 Agent 等待期做只读准备或下一阶段设计；子 Agent 只回传「结论表 ≤ 2 KB + 证据路径」，原始日志落盘不回传。
+- **自主委派判据**（面向模型的 `task` 工具，与上一条的"阶段制双 Agent 协作"是两回事）：跨多文件/模块的调查梳理、独立资料分析、需要读很多文件再归纳的任务，**主动**用 `task(readonly=true)` 委派——只读子代理可并行（上限 `UA_SUBAGENT_MAX_PARALLEL`，默认 3），不碰工作区；要改文件的实现任务用 `readonly=false`，串行。需要和用户来回确认、或一两次工具调用就能完成的琐事**直接做，不要委派**。委派 prompt 必须自包含（子代理看不到当前对话）。**一旦判断要委派，第一条动作就发 task，不要先自己 list_dir/shell 探索**——探索交给子代理，否则中间结果留在主对话里，违背委派初衷。这条是引导不是强制：不要求每个复杂任务都分工，判断权在主 Agent。
 - **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 同 cache_key（commit + 工作区 + 脚本/配置指纹绑定）的 L2 完整证据；只独立重跑受影响子集与新增断言，不重复跑全量。合并后复核以 `gate.py merged` 在 main 上的证据为准。
 - **机械操作脚本化**：junit 汇总、Git 快照、状态渲染、证据清单与密钥扫描、报告路径检查、会话耗时统计，一律用 `E:/ua-extras/scripts/eng/` 下的确定性脚本，不手工拼临时解析命令。
 
