@@ -347,6 +347,14 @@ class Settings(StrictModel):
     news_timeout_s: float = 12.0
     log_level: str = "INFO"
     json_logs: bool = False
+    # —— LLM 请求追踪（本地诊断，不进模型上下文）——
+    # 默认关闭；`UA_DEBUG=1` 的开发环境默认开启，生产可用 UA_LLM_TRACE=0/1 显式覆盖。
+    llm_trace_enabled: bool = False
+    llm_trace_dir: Path | None = None
+    llm_trace_max_records: int = 500
+    llm_trace_max_bytes: int = 50_000_000
+    llm_trace_retention_days: int = 14
+    llm_trace_max_chars_per_field: int = 100_000
     llm: dict[str, str] = Field(default_factory=dict)
 
     @property
@@ -785,6 +793,26 @@ class Settings(StrictModel):
             news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
+            llm_trace_enabled=(
+                merged.get(
+                    "UA_LLM_TRACE",
+                    "1" if merged.get("UA_DEBUG", "0").lower() in {"1", "true", "yes"} else "0",
+                ).lower()
+                not in {"0", "false", "no", "off"}
+            ),
+            llm_trace_dir=(
+                _resolve(base, str(merged["UA_LLM_TRACE_DIR"]))
+                if merged.get("UA_LLM_TRACE_DIR")
+                else None
+            ),
+            llm_trace_max_records=max(1, int(merged.get("UA_LLM_TRACE_MAX_RECORDS") or 500)),
+            llm_trace_max_bytes=max(
+                100_000, int(merged.get("UA_LLM_TRACE_MAX_BYTES") or 50_000_000)
+            ),
+            llm_trace_retention_days=max(1, int(merged.get("UA_LLM_TRACE_RETENTION_DAYS") or 14)),
+            llm_trace_max_chars_per_field=max(
+                2_000, int(merged.get("UA_LLM_TRACE_MAX_CHARS") or 100_000)
+            ),
             env_file=base / ".env",
             llm={key: value for key, value in merged.items() if key.startswith("UA_LLM_")},
         )

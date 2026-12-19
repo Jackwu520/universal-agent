@@ -82,6 +82,7 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_CHUNK,
     EVENT_COMPACTED,
     EVENT_DRIFT,
+    EVENT_LLM_TRACE,
     EVENT_NOTICE,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
@@ -110,6 +111,7 @@ from universal_agent.interfaces.api.product_views import (
     settings_with_budget,
     task_projection,
 )
+from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
 from universal_agent.interfaces.api.routes_ops import register_ops_routes
 from universal_agent.interfaces.api.routes_tasks import register_task_routes
@@ -174,6 +176,7 @@ _STREAM_EVENTS = (
     EVENT_DRIFT,
     # 命令结果是"给人看的一句话"，不落盘，只能靠这条广播抵达界面。
     EVENT_NOTICE,
+    EVENT_LLM_TRACE,
     EVENT_TURN_END,
 )
 
@@ -3008,6 +3011,7 @@ def create_app(
     # 后端已实现 /tasks 与 /heartbeat/*（统一任务/生命周期管理），前端镜像版本仅保留其余能力。
     register_task_routes(api, deps)
     register_ops_routes(api, deps, exclude_prefixes=("/heartbeat",))
+    register_llm_trace_routes(api, deps, _require_admin)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

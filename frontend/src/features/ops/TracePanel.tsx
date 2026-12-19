@@ -1,0 +1,300 @@
+import { useCallback, useEffect, useState } from 'react'
+
+import { api, errorText } from '../../core/api/client'
+import type {
+  LlmTraceDetail,
+  LlmTraceDiff,
+  LlmTraceStatus,
+  LlmTraceSummary,
+} from '../../core/contracts/types'
+import { LLM_TRACE_EVENT } from '../../shared/bus'
+
+type DetailTab = 'context' | 'raw' | 'response' | 'diff'
+
+const ROLE_OPTIONS = [
+  { value: '', label: '全部身份' },
+  { value: 'primary', label: '主代理' },
+  { value: 'subagent', label: '子代理' },
+]
+
+function shortId(value: string): string {
+  return value.length > 18 ? `${value.slice(0, 12)}…${value.slice(-6)}` : value
+}
+
+function formatMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '—'
+  return value >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value}ms`
+}
+
+function statusClass(status: string): string {
+  return status === 'ok' ? 'is-ok' : status === 'error' ? 'is-error' : 'is-warn'
+}
+
+/**
+ * 模型请求追踪：直接读取最终发往 Provider 的请求快照。
+ * 列表与详情分开取，大上下文按选择加载；实时只订阅现有 SSE 转发出来的 window 事件。
+ */
+export function TracePanel({ currentId }: { currentId: string | null }) {
+  const [status, setStatus] = useState<LlmTraceStatus | null>(null)
+  const [rows, setRows] = useState<LlmTraceSummary[]>([])
+  const [total, setTotal] = useState(0)
+  const [role, setRole] = useState('')
+  const [turn, setTurn] = useState('')
+  const [step, setStep] = useState('')
+  const [offset, setOffset] = useState(0)
+  const [selected, setSelected] = useState<LlmTraceDetail | null>(null)
+  const [tab, setTab] = useState<DetailTab>('context')
+  const [diff, setDiff] = useState<LlmTraceDiff | null>(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [tick, setTick] = useState(0)
+
+  const limit = 20
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const [nextStatus, page] = await Promise.all([
+        api.llmTraceStatus(),
+        api.llmTraceRequests({
+          session_id: currentId ?? undefined,
+          role: role || undefined,
+          turn_id: turn ? Number(turn) : undefined,
+          step_id: step ? Number(step) : undefined,
+          limit,
+          offset,
+        }),
+      ])
+      setStatus(nextStatus)
+      setRows(page.items)
+      setTotal(page.total)
+    } catch (err) {
+      setError(errorText(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [currentId, role, turn, step, offset])
+
+  useEffect(() => {
+    void load()
+  }, [load, tick])
+
+  useEffect(() => {
+    const refresh = () => setTick((value) => value + 1)
+    window.addEventListener(LLM_TRACE_EVENT, refresh)
+    return () => window.removeEventListener(LLM_TRACE_EVENT, refresh)
+  }, [])
+
+  const openDetail = useCallback(async (requestId: string) => {
+    setError('')
+    try {
+      const detail = await api.llmTraceDetail(requestId)
+      setSelected(detail)
+      setTab('context')
+      setDiff(null)
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [])
+
+  const loadDiff = useCallback(async () => {
+    if (!selected || rows.length < 2) return
+    const index = rows.findIndex((row) => row.request_id === selected.request_id)
+    const before = rows[index + 1]
+    if (!before) {
+      setError('没有更早的相邻请求可对比')
+      return
+    }
+    try {
+      setDiff(await api.llmTraceCompare(before.request_id, selected.request_id))
+      setTab('diff')
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [selected, rows])
+
+  const exportTrace = useCallback(async () => {
+    setError('')
+    try {
+      const query = currentId ? `?session_id=${encodeURIComponent(currentId)}` : ''
+      const response = await fetch(`/llm-trace/export${query}`)
+      if (!response.ok) throw new Error(`导出失败：HTTP ${response.status}`)
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'llm-trace.json'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [currentId])
+
+  const copyRaw = useCallback(async () => {
+    if (!selected) return
+    try {
+      const response = await fetch(
+        `/llm-trace/requests/${encodeURIComponent(selected.request_id)}/raw`,
+      )
+      const text = await response.text()
+      await navigator.clipboard.writeText(text)
+    } catch (err) {
+      setError(errorText(err))
+    }
+  }, [selected])
+
+  return (
+    <div className="trace">
+      <header className="ops__hint">
+        {status?.enabled ? (
+          <>
+            追踪已开启 · 记录 {status.records}/{status.max_records} · 保留 {status.retention_days} 天 ·
+            <code>{status.path}</code>
+          </>
+        ) : (
+          <>追踪未开启：设置 <code>UA_LLM_TRACE=1</code> 后重启后端。当前 Agent 执行不受影响。</>
+        )}
+      </header>
+      <div className="ops__tools">
+        <select value={role} onChange={(event) => { setRole(event.target.value); setOffset(0) }}>
+          {ROLE_OPTIONS.map((item) => (
+            <option key={item.value} value={item.value}>{item.label}</option>
+          ))}
+        </select>
+        <input
+          aria-label="轮次"
+          placeholder="轮次"
+          value={turn}
+          onChange={(event) => { setTurn(event.target.value); setOffset(0) }}
+        />
+        <input
+          aria-label="步骤"
+          placeholder="步骤"
+          value={step}
+          onChange={(event) => { setStep(event.target.value); setOffset(0) }}
+        />
+        <button type="button" onClick={() => void load()} disabled={loading}>刷新</button>
+        <button type="button" onClick={() => void exportTrace()}>导出脱敏 JSON</button>
+      </div>
+      {error && <p className="ops__error">{error}</p>}
+
+      <div className="trace__layout">
+        <section className="trace__list" aria-label="请求列表">
+          {rows.map((row) => (
+            <button
+              key={row.request_id}
+              type="button"
+              className={`trace__row${selected?.request_id === row.request_id ? ' is-on' : ''}`}
+              onClick={() => void openDetail(row.request_id)}
+            >
+              <span className="trace__rowTop">
+                <b>{shortId(row.request_id)}</b>
+                <span className={statusClass(row.status)}>{row.status}</span>
+              </span>
+              <span className="trace__rowMeta">
+                {row.agent_role} · 轮{row.turn_id ?? '—'} 步{row.step_id ?? '—'} · {row.model}
+              </span>
+              <span className="trace__rowMeta">
+                {formatMs(row.duration_ms)} · 估算 {row.estimated_input_tokens} tok · 实际{' '}
+                {row.input_tokens}+{row.output_tokens} tok · 工具 {row.tool_calls}
+              </span>
+            </button>
+          ))}
+          {!loading && rows.length === 0 && <p className="ops__hint">当前会话还没有请求记录。</p>}
+          <div className="trace__pager">
+            <button type="button" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>
+              上一页
+            </button>
+            <span>{offset + 1}–{Math.min(offset + limit, total)} / {total}</span>
+            <button
+              type="button"
+              disabled={offset + limit >= total}
+              onClick={() => setOffset(offset + limit)}
+            >
+              下一页
+            </button>
+          </div>
+        </section>
+
+        <section className="trace__detail" aria-label="请求详情">
+          {!selected && <p className="ops__hint">选择左侧请求查看完整上下文。</p>}
+          {selected && (
+            <>
+              <div className="ops__tools">
+                <button type="button" className={tab === 'context' ? 'is-on' : ''} onClick={() => setTab('context')}>上下文分类</button>
+                <button type="button" className={tab === 'raw' ? 'is-on' : ''} onClick={() => setTab('raw')}>原始请求</button>
+                <button type="button" className={tab === 'response' ? 'is-on' : ''} onClick={() => setTab('response')}>响应</button>
+                <button type="button" onClick={() => void loadDiff()}>与上一请求对比</button>
+                <button type="button" onClick={() => void copyRaw()}>复制脱敏 JSON</button>
+              </div>
+              <dl className="ops__grid">
+                <dt>request_id</dt><dd className="ops__mono">{selected.request_id}</dd>
+                <dt>父子会话</dt><dd>{selected.parent_session_id ?? '主会话'}</dd>
+                <dt>任务</dt><dd>{selected.task_id ?? '—'}</dd>
+                <dt>重试</dt><dd>第 {selected.attempt} 次 · 组 {selected.retry_group ?? '—'}</dd>
+                <dt>首 Token</dt><dd>{formatMs(selected.first_token_ms)}</dd>
+                <dt>错误</dt><dd>{selected.error ? `${selected.error.code}: ${selected.error.message}` : '无'}</dd>
+              </dl>
+
+              {tab === 'context' && (
+                <table className="trace__table">
+                  <thead>
+                    <tr><th>来源</th><th>字符</th><th>Token 估算</th><th>来源明细</th></tr>
+                  </thead>
+                  <tbody>
+                    {selected.context.map((row) => (
+                      <tr key={row.category}>
+                        <td>{row.label}</td>
+                        <td>{row.chars}</td>
+                        <td>{row.tokens_estimate}（估算）</td>
+                        <td className="ops__mono">{row.sources.join('、') || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {tab === 'raw' && (
+                <pre className="trace__pre">{JSON.stringify(selected.request, null, 2)}</pre>
+              )}
+              {tab === 'response' && (
+                <>
+                  <h4>返回文本</h4>
+                  <pre className="trace__pre">{selected.response.text || '（空）'}</pre>
+                  <h4>工具调用</h4>
+                  <pre className="trace__pre">{JSON.stringify(selected.response.tool_calls, null, 2)}</pre>
+                  <p className="ops__hint">
+                    结束原因：{selected.response.finish_reason ?? '—'} · Provider 实际用量：
+                    {JSON.stringify(selected.tokens.provider)}
+                  </p>
+                </>
+              )}
+              {tab === 'diff' && diff && (
+                <>
+                  <p className="ops__hint">{diff.note}</p>
+                  <table className="trace__table">
+                    <thead><tr><th>来源</th><th>字符变化</th><th>Token 变化（估算）</th></tr></thead>
+                    <tbody>
+                      {diff.categories.map((row) => (
+                        <tr key={row.category}>
+                          <td>{row.label}</td>
+                          <td>{row.chars_before} → {row.chars_after}</td>
+                          <td>{row.tokens_before} → {row.tokens_after}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p className="ops__hint">
+                    消息 {diff.messages.before} → {diff.messages.after} · 新增工具：
+                    {diff.tools_added.join('、') || '无'} · 移除工具：{diff.tools_removed.join('、') || '无'}
+                  </p>
+                </>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+    </div>
+  )
+}

@@ -350,6 +350,87 @@ export interface StreamFrame<T = unknown> {
   data: T
 }
 
+/** 模型请求追踪：列表只给摘要，完整快照按 request_id 单独取。 */
+export interface LlmTraceStatus {
+  enabled: boolean
+  path: string
+  records: number
+  max_records: number
+  max_bytes: number
+  retention_days: number
+  last_request_at: string | null
+  categories: Array<{ key: string; label: string }>
+}
+
+export interface LlmTraceSummary {
+  request_id: string
+  session_id: string | null
+  turn_id: number | null
+  step_id: number | null
+  task_id: string | null
+  agent_role: string
+  parent_session_id: string | null
+  model: string
+  provider: string
+  status: string
+  attempt: number
+  retry_group: string | null
+  duration_ms: number | null
+  first_token_ms: number | null
+  estimated_input_tokens: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  tool_calls: number
+  error: { code: string; message: string } | null
+  started_at: string
+}
+
+export interface LlmTraceContextRow {
+  category: string
+  label: string
+  chars: number
+  tokens_estimate: number
+  sources: string[]
+  estimated: boolean
+}
+
+export interface LlmTraceDetail extends LlmTraceSummary {
+  source: string
+  request_config: Record<string, unknown>
+  request: Record<string, unknown>
+  context: LlmTraceContextRow[]
+  response: {
+    text: string
+    reasoning: string
+    tool_calls: Array<Record<string, unknown>>
+    finish_reason: string | null
+  }
+  tokens: {
+    estimated_input: number
+    estimated: boolean
+    provider: Record<string, number>
+  }
+  notes: string[]
+}
+
+export interface LlmTraceDiff {
+  before: LlmTraceSummary
+  after: LlmTraceSummary
+  categories: Array<{
+    category: string
+    label: string
+    chars_before: number
+    chars_after: number
+    tokens_before: number
+    tokens_after: number
+  }>
+  messages: { before: number; after: number }
+  tools_added: string[]
+  tools_removed: string[]
+  note: string
+}
+
 /**
  * 权限档位。界面上只给三档——四档里 `deny` 是无人值守的兜底默认，
  * 一个人坐在屏幕前不需要"什么都不许做"这个按钮。

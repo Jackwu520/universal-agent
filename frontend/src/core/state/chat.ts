@@ -27,6 +27,7 @@ import type {
   Usage,
   WidgetBlock,
 } from '../contracts/types'
+import { LLM_TRACE_EVENT } from '../../shared/bus'
 
 export interface UserItem {
   key: string
@@ -561,6 +562,13 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
         turns: { ...state.turns, [payload.turn]: meta },
         finished: true,
       }
+    }
+    case 'agent/llm-trace': {
+      // 追踪面板通过 window 事件刷新；不进入聊天状态，也不进入模型上下文。
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(LLM_TRACE_EVENT, { detail: frame.data }))
+      }
+      return state
     }
     default:
       return state
