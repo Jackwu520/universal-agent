@@ -2011,8 +2011,8 @@ class Runtime:
           有个更权威的父会话"这件事在接口上表达不出来。
         - `fixed_turn` / `span`：子会话的 `ToolContext.turn` 是它自己的第 1 轮，
           拿去核对父会话的结果是"每一组证据都不在第 1 轮"——安全，但一条也写不进来。
-          轮次因此换成 Digest 给的（同样来自真实事件），窗口按信号种类给。主对话那条
-          路径不受影响：它用的是默认值，仍然严格单轮。
+          轮次因此换成 Digest 给的（同样来自真实事件），窗口按信号种类给。主对话走
+          另一条装配（`MAIN_SESSION_ORIGIN_SPAN=1`），这里不共用。
         """
         registry = ToolRegistry()
         definitions = build_memory_tools(
