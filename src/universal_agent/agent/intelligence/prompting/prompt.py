@@ -294,6 +294,9 @@ class PromptContext:
     provider: str
     now: str
     platform: str
+    # 运行时探测到的实际 shell 方言与可用解释器。工具描述里也有一份，
+    # 这里再给一次是因为模型在长会话里常常只回看 system，不会重读工具 schema。
+    shell_info: str | None = None
     tools_note: str | None = None
     # **刻意不含目标原文**：把目标每轮写进 prompt，就是"用户换了话题、模型还在
     # 讲老主题"的成因。这里只说"有一个目标、它是什么状态"，要内容请调 `get_goal`。
@@ -359,6 +362,8 @@ class PromptBuilder:
             f"当前时间：{ctx.now}",
             f"模型：{ctx.provider}/{ctx.model}",
         ]
+        if ctx.shell_info:
+            env.append(ctx.shell_info)
         if ctx.tools_note:
             env.append(ctx.tools_note)
         parts.append(PromptPart("env", "运行环境", "\n".join(env)))

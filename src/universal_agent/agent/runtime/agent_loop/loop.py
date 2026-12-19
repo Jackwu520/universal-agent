@@ -155,6 +155,7 @@ from universal_agent.extensions.capabilities.tools.definitions.tool_discovery im
     ensure_tool_discovery_tools,
 )
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
+from universal_agent.platform.infrastructure.execution.shells import detect_shell_environment
 from universal_agent.security.policy.permission import Decision, DecisionKind
 
 _LOGGER = logging.getLogger(__name__)
@@ -3531,6 +3532,10 @@ class Agent:
                 # 一天一变是可接受的代价；"现在几点"属于 per-step 上下文，见 ENGINE_GAP §5。
                 now=self._clock.now().strftime("%Y-%m-%d"),
                 platform=f"{platform_module.system()} {platform_module.release()}",
+                # 与工具描述共用同一个探测入口：模型在 system 里看到的 shell
+                # 必须与 shell 工具真正使用的解释器一致，否则又回到"换了 shell
+                # 没换语法"的老坑（审计 §12 R2）。
+                shell_info=detect_shell_environment().describe(),
                 sources=tuple(blocks),
                 extra_rules=self._extra_rules,
                 goal_note=self._goal_note(),
