@@ -109,6 +109,12 @@ class LlmRegistry:
             if make_default.capability is not None:
                 self._capabilities[key] = make_default.capability
 
+    def set_trace_store(self, store: Any | None) -> None:
+        """把旁路追踪器注入所有支持它的适配器；关闭时传 None 即完全静默。"""
+        for adapter in self._adapters.values():
+            if hasattr(adapter, "_trace_store"):
+                adapter._trace_store = store
+
     def set_default(self, selection: ModelSelection) -> None:
         self._default = selection
         if selection.capability is not None:
@@ -166,6 +172,7 @@ class LlmRegistry:
         tools: list[ToolSchema] | None = None,
         *,
         session_id: str | None = None,
+        trace_context: Any | None = None,
     ) -> LlmRequest:
         params = spec.params
         return LlmRequest(
@@ -176,6 +183,7 @@ class LlmRegistry:
             max_tokens=params.get("max_tokens"),
             tool_choice=params.get("tool_choice"),
             session_id=session_id,
+            trace_context=trace_context,
         )
 
     async def aclose(self) -> None:

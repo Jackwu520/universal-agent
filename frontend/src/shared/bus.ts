@@ -10,6 +10,9 @@
  */
 export const OPEN_FILE_EVENT = 'ua:open-file'
 
+/** 模型请求追踪列表的实时刷新信号， reframes 现有 SSE 帧，不新建实时通道。 */
+export const LLM_TRACE_EVENT = 'ua:llm-trace'
+
 /** 请求在右侧文件抽屉里打开某个工作区相对路径。没人监听时什么都不发生。 */
 export function requestOpenFile(path: string): void {
   window.dispatchEvent(new CustomEvent<string>(OPEN_FILE_EVENT, { detail: path }))

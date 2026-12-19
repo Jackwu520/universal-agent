@@ -56,10 +56,17 @@ async def stream_with_retry(
     *,
     cancel: CancelToken | None = None,
     on_retry: RetryHook | None = None,
+    on_attempt: Callable[[int], Awaitable[None]] | None = None,
 ) -> AsyncIterator[StreamChunk]:
     attempt = 0
     while True:
         attempt += 1
+        # 每次真正的 HTTP 请求前通知一次；追踪用它把重试拆成独立 request_id。
+        if on_attempt is not None:
+            try:
+                await on_attempt(attempt)
+            except Exception:
+                pass
         emitted = False
         # 每次 attempt 一个**独立的**截止时刻：重试意味着重开一条流，
         # 而不是继续花掉上一条流剩下的额度。

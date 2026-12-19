@@ -18,6 +18,10 @@ import type {
   HeartbeatTaskDetail,
   InboxReceipt,
   JobsView,
+  LlmTraceDetail,
+  LlmTraceDiff,
+  LlmTraceStatus,
+  LlmTraceSummary,
   MemoryCreateInput,
   MemoryDeleteResult,
   MemoryListPage,
@@ -489,6 +493,31 @@ export const api = {
 
   sessionContext: (sessionId: string, signal?: AbortSignal) =>
     request<SessionContextView>(`/sessions/${encodeURIComponent(sessionId)}/context`, { signal }),
+
+  // —— 模型请求追踪（管理面：本机回环 + 管理凭据）——
+
+  llmTraceStatus: (signal?: AbortSignal) =>
+    request<LlmTraceStatus>('/llm-trace/status', { signal }),
+
+  llmTraceRequests: (
+    filters: {
+      session_id?: string
+      role?: string
+      turn_id?: number
+      step_id?: number
+      task_id?: string
+      retry_group?: string
+      limit?: number
+      offset?: number
+    } = {},
+    signal?: AbortSignal,
+  ) => request<{ total: number; items: LlmTraceSummary[] }>(`/llm-trace/requests${qs(filters)}`, { signal }),
+
+  llmTraceDetail: (requestId: string, signal?: AbortSignal) =>
+    request<LlmTraceDetail>(`/llm-trace/requests/${encodeURIComponent(requestId)}`, { signal }),
+
+  llmTraceCompare: (before: string, after: string, signal?: AbortSignal) =>
+    request<LlmTraceDiff>(`/llm-trace/compare${qs({ before, after })}`, { signal }),
 
   // —— UA-2 候选后端：心跳 / 调度 / 事件规则 / 主动服务（缺失时 503 FEATURE_UNAVAILABLE） ——
 

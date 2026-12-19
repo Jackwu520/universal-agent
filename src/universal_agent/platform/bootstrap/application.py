@@ -168,6 +168,7 @@ from universal_agent.platform.configuration.config import (
 from universal_agent.platform.events import EventStore, EventTriggerService
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+from universal_agent.platform.infrastructure.observability.llm_trace import LlmTraceStore
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleKind,
@@ -303,6 +304,11 @@ class Runtime:
             path.resolve() for path in (settings.workspace, *settings.workspaces)
         )
         self.llm = llm
+        # LLM 请求追踪：默认关闭；开启时只旁路写本地 JSONL，不进模型上下文。
+        self.llm_trace_store = LlmTraceStore.from_settings(settings)
+        self.llm.set_trace_store(
+            self.llm_trace_store if self.llm_trace_store.config.enabled else None
+        )
         self.store = store
         self.tools = tools
         self.skills = skills
@@ -1106,6 +1112,10 @@ class Runtime:
         settings = refresh_model_budget(self.settings, source)
         self.llm = llm
         self.settings = settings
+        self.llm_trace_store = LlmTraceStore.from_settings(settings)
+        self.llm.set_trace_store(
+            self.llm_trace_store if self.llm_trace_store.config.enabled else None
+        )
 
     async def usage_view(self) -> dict[str, Any]:
         """远端额度 + 本地实际消耗的 token。

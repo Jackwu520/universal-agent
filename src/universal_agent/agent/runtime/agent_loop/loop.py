@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import platform as platform_module
@@ -33,6 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from pydantic import Field
 
@@ -77,6 +79,8 @@ from universal_agent.agent.intelligence.contracts.types import (
     FinishReason,
     ImageBlock,
     JsonValue,
+    LlmTraceContext,
+    LlmTraceSection,
     Message,
     StreamChunk,
     StrictModel,
@@ -85,6 +89,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     ToolSchema,
     Usage,
+    new_llm_request_id,
 )
 from universal_agent.agent.intelligence.prompting.prompt import (
     BuiltPrompt,
@@ -129,6 +134,7 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_CHUNK,
     EVENT_COMPACTED,
     EVENT_DRIFT,
+    EVENT_LLM_TRACE,
     EVENT_STEP_START,
     EVENT_TOOL_FINISH,
     EVENT_TOOL_START,
@@ -463,6 +469,11 @@ class Agent:
         # 上一次装配出来的 system 明细（分节字符数、被降级了哪几节）。`_messages`
         # 用它记账，`_warn_if_system_too_large` 用它判断"降级是否已经尽力"。
         self._last_prompt: BuiltPrompt | None = None
+        # LLM 请求追踪的身份：子会话由 parent_session 标记，主代理不需要伪造父子关系。
+        self._trace_parent_session: str | None = (
+            str(log.meta.parent_session) if getattr(log.meta, "parent_session", None) else None
+        )
+        self._trace_role = "subagent" if self._trace_parent_session else "primary"
         # 上一次的记账指纹，只为了一件事：同一份上下文不要每一步都写一条相同的日志。
         self._usage_key: tuple[object, ...] | None = None
         # 上一次报过的预算状态 `(是否仍超, 降级了哪几节)`。降级与超限是两件事：
@@ -2764,9 +2775,50 @@ class Agent:
                                 ),
                             },
                         )
-                request = self._llm.build_request(
-                    spec, messages, step_specs, session_id=self.session_id
+                # 追踪身份在这里生成：它随 LlmRequest 一路走到 Provider 最终发送点，
+                # 保证记录的是实际 body，而不是 Context Builder 的中间产物。
+                sections = tuple(
+                    LlmTraceSection(
+                        key=part.key,
+                        title=part.title,
+                        body=part.body,
+                        chars=part.chars,
+                        priority=part.priority,
+                    )
+                    for part in (self._last_prompt.parts if self._last_prompt is not None else ())
                 )
+                trace_ctx = LlmTraceContext(
+                    request_id=new_llm_request_id(),
+                    session_id=self.session_id,
+                    turn_id=turn,
+                    step_id=step,
+                    task_id=(
+                        self._task_memory.current_task_id if self._config.context_2_0 else None
+                    ),
+                    agent_role=self._trace_role,
+                    parent_session_id=self._trace_parent_session,
+                    source="agent_loop",
+                    provider=spec.provider,
+                    attempt=1,
+                    retry_group=f"rg_{secrets.token_hex(6)}",
+                    sections=sections,
+                    notify=self._trace_notify,
+                )
+                request = self._llm.build_request(
+                    spec,
+                    messages,
+                    step_specs,
+                    session_id=self.session_id,
+                    trace_context=trace_ctx,
+                )
+
+                async def _trace_attempt(attempt: int, ctx: LlmTraceContext = trace_ctx) -> None:
+                    # 每次真正的 HTTP 请求一个新 id：重试不能复用同一 id，否则 detail/raw
+                    # 只能取到第一条，前端也会因重复 key 错乱。attempt 与 retry_group 保留
+                    # 归因关系（同一逻辑请求的多次物理请求）。
+                    if attempt > 1:
+                        ctx.request_id = new_llm_request_id()
+                    ctx.attempt = attempt
 
                 chunks: list[StreamChunk] = []
                 try:
@@ -2780,6 +2832,7 @@ class Agent:
                         self._config.retry,
                         cancel=self._cancel,
                         on_retry=functools.partial(self._on_retry, turn=turn, step=step),
+                        on_attempt=_trace_attempt,
                     ):
                         chunks.append(chunk)
                         await self._bus.emit(
@@ -3650,6 +3703,13 @@ class Agent:
             f"goal_id {goal.id}）。内容用 get_goal 读。"
             "用户换了话题、或目标已作废时，用 update_goal 的 clear 结束它。"
         )
+
+    def _trace_notify(self, summary: dict[str, Any]) -> None:
+        """把请求摘要推给本轮已有的 SSE 总线，不新建实时通道。"""
+        try:
+            asyncio.get_running_loop().create_task(self._bus.emit(EVENT_LLM_TRACE, summary))
+        except Exception:
+            pass
 
     async def _on_retry(self, record: RetryRecord, turn: int, step: int) -> None:
         self._log.llm_retry(

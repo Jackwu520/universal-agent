@@ -14,6 +14,7 @@ OpenAI 的 `prompt_tokens` 含缓存，换算在 `openai_compat` 里做减法（
 
 from __future__ import annotations
 
+import uuid
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -273,6 +274,45 @@ class ToolSchema(StrictModel):
     parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object", "properties": {}})
 
 
+class LlmTraceSection(StrictModel):
+    """已注入的一段上下文的来源与规模。由 Context Builder 的真实分节投影而来。"""
+
+    key: str
+    title: str = ""
+    body: str = ""
+    category: str = ""
+    chars: int = 0
+    priority: int = 0
+
+
+class LlmTraceContext(StrictModel):
+    """一次最终发往 Provider 的请求的可归因身份。
+
+    这里只放**事实标识**，不放诊断回调或不可序列化对象：追踪层失败不能被回调拖垮，
+    也不能把诊断记录重新注入模型上下文。
+    """
+
+    request_id: str
+    session_id: str | None = None
+    turn_id: int | None = None
+    step_id: int | None = None
+    task_id: str | None = None
+    agent_role: str = "primary"
+    parent_session_id: str | None = None
+    source: str = "agent_loop"
+    provider: str = ""
+    attempt: int = 1
+    retry_group: str | None = None
+    sections: tuple[LlmTraceSection, ...] = ()
+    # 运行内回调，不落盘、不进消息：由 Agent Loop 注入，用来把请求摘要推给现有 SSE 总线。
+    notify: Any = Field(default=None, exclude=True)
+
+
+def new_llm_request_id() -> str:
+    """每次实际 HTTP 请求一个新 id；Provider 重试不会复用。"""
+    return f"llmreq_{uuid.uuid4().hex}"
+
+
 class LlmRequest(StrictModel):
     model: str
     messages: list[Message] = Field(default_factory=list)
@@ -283,6 +323,8 @@ class LlmRequest(StrictModel):
     # 某些网关要求会话黏性路由头（本项目 .env 里的 UA_LLM_SESSION_HEADER 就是）。
     # 放在请求上而不是配置上：它是每会话的值，不是每 provider 的值。
     session_id: str | None = None
+    # 可选追踪身份。它随请求一起走到最终发送点，确保记录的是**实际发送**的那一份。
+    trace_context: LlmTraceContext | None = None
 
 
 # —————————————————————————— 便捷构造 ——————————————————————————

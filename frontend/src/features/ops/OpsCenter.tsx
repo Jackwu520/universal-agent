@@ -7,8 +7,9 @@ import { JobsPanel } from './JobsPanel'
 import { MemoryPanel } from './MemoryPanel'
 import { RuntimePanel } from './RuntimePanel'
 import { SchedulePanel } from './SchedulePanel'
+import { TracePanel } from './TracePanel'
 
-export type OpsTab = 'memory' | 'experience' | 'schedule' | 'jobs' | 'runtime'
+export type OpsTab = 'memory' | 'experience' | 'schedule' | 'jobs' | 'runtime' | 'trace'
 
 const TABS: Array<{ key: OpsTab; label: string; icon: IconName }> = [
   { key: 'memory', label: '记忆', icon: 'sliders' },
@@ -16,6 +17,7 @@ const TABS: Array<{ key: OpsTab; label: string; icon: IconName }> = [
   { key: 'schedule', label: '调度与提醒', icon: 'zap' },
   { key: 'jobs', label: '后台作业', icon: 'loader' },
   { key: 'runtime', label: '运行与上下文', icon: 'panel' },
+  { key: 'trace', label: '模型请求', icon: 'panel' },
 ]
 
 /**
@@ -64,6 +66,7 @@ export function OpsCenter({
         {tab === 'schedule' && <SchedulePanel />}
         {tab === 'jobs' && <JobsPanel />}
         {tab === 'runtime' && <RuntimePanel sessions={sessions} currentId={currentId} />}
+        {tab === 'trace' && <TracePanel currentId={currentId} />}
       </div>
     </div>
   )

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ipaddress
 import json
@@ -52,7 +53,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     UserMessage,
 )
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
 
 # 我们自己分配块下标：推理 0、正文 1、工具 n+2。provider 不提供稳定下标，
 # 固定槽位让折叠器不必猜顺序，也让 UI 能稳定地区分"思考"与"回答"。
@@ -95,8 +96,11 @@ class OpenAiCompatAdapter:
         *,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        trace_store: Any | None = None,
     ) -> None:
         self._config = config
+        # 追踪器只在最终发请求处旁路记录；None 时与引入前逐字一致。
+        self._trace_store = trace_store
         self._owns_client = client is None
         # 环回地址绝不能走代理：httpx 默认 `trust_env=True`，在 Windows 上会读到系统代理
         # 设置，本地 Ollama 的请求被代理转手后返回 **502 且响应体为空**——看不出是代理问题，
@@ -124,7 +128,8 @@ class OpenAiCompatAdapter:
             headers[self._config.session_header] = request.session_id
         return headers
 
-    def _payload(self, request: LlmRequest) -> dict[str, Any]:
+    def build_payload(self, request: LlmRequest) -> dict[str, Any]:
+        """真正提交给 Provider 的 JSON body。追踪记录复用这份，杜绝"记录与发送不一致"。"""
         payload: dict[str, Any] = {
             "model": request.model,
             "messages": to_openai_messages(request.messages),
@@ -143,6 +148,10 @@ class OpenAiCompatAdapter:
             payload["max_tokens"] = request.max_tokens
         return payload
 
+    def _payload(self, request: LlmRequest) -> dict[str, Any]:
+        """兼容旧内部调用名；语义与 `build_payload` 完全相同。"""
+        return self.build_payload(request)
+
     # —— 流 ——
 
     async def stream(
@@ -151,28 +160,49 @@ class OpenAiCompatAdapter:
         if cancel is not None:
             cancel.raise_if_cancelled()
 
+        # 追踪使用与真正 HTTP body 同一个 payload；begin 失败返回 None，不影响发送。
+        payload = self.build_payload(request)
+        handle = (
+            self._trace_store.begin(request, payload) if self._trace_store is not None else None
+        )
         url = self._config.base_url.rstrip("/") + "/chat/completions"
         try:
-            async with self._client.stream(
-                "POST",
-                url,
-                json=self._payload(request),
-                headers=self._headers(request),
-                timeout=httpx.Timeout(self._config.timeout, connect=10.0),
-            ) as response:
-                if response.status_code >= 400:
-                    body = (await response.aread()).decode("utf-8", "replace")
-                    raise http_error(response.status_code, body)
-                async for chunk in self._parse(response, cancel):
-                    yield chunk
-        except httpx.TimeoutException as exc:
-            raise LlmError(
-                "llm request timed out", code=ErrorCode.LLM_TIMEOUT, retryable=True
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise LlmError(
-                f"llm transport error: {exc}", code=ErrorCode.LLM_HTTP_ERROR, retryable=True
-            ) from exc
+            try:
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=self._headers(request),
+                    timeout=httpx.Timeout(self._config.timeout, connect=10.0),
+                ) as response:
+                    if response.status_code >= 400:
+                        body = (await response.aread()).decode("utf-8", "replace")
+                        raise http_error(response.status_code, body)
+                    async for chunk in self._parse(response, cancel):
+                        if handle is not None:
+                            handle.on_chunk(chunk)
+                        yield chunk
+                if handle is not None:
+                    handle.finish()
+            except httpx.TimeoutException as exc:
+                if handle is not None:
+                    handle.finish(error=exc)
+                raise LlmError(
+                    "llm request timed out", code=ErrorCode.LLM_TIMEOUT, retryable=True
+                ) from exc
+            except httpx.HTTPError as exc:
+                if handle is not None:
+                    handle.finish(error=exc)
+                raise LlmError(
+                    f"llm transport error: {exc}", code=ErrorCode.LLM_HTTP_ERROR, retryable=True
+                ) from exc
+        except BaseException as exc:
+            if handle is not None:
+                handle.finish(
+                    error=exc,
+                    cancelled=isinstance(exc, (asyncio.CancelledError, Cancelled)),
+                )
+            raise
 
     async def _parse(
         self, response: httpx.Response, cancel: CancelToken | None
