@@ -327,7 +327,10 @@ async def test_subagent_delegation_links_parent_and_reports_result(tmp_path: Pat
         assert child is not None
         assert child.links.parent_id == "parent"
         assert child.links.primary_session_id != str(log.session_id)
-        assert child.verification is not None and child.verification.verified is True
+        # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实（S-03）。
+        # verified 必须由父任务核验器/用户给出；这里只应留下声明态。
+        assert child.verification is not None and child.verification.verified is False
+        assert "declared by subagent" in child.verification.reason
         assert any(child.id in item for item in parent.stage_results)
     finally:
         await rt.close()

@@ -372,3 +372,33 @@ async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:
     )
     assert forbidden.is_error is False  # 模型可以建轻量任务，但不能设定用户验收条件
     assert svc.get("t2").brief.acceptance == []
+
+
+def test_model_advance_only_declares_step_completion(tmp_path: Path) -> None:
+    """P1-5：模型 advance 只能声明步骤完成，不能自证 DONE/进度。"""
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a")])
+    svc.start_step("t1", "a")
+
+    declared = svc.advance_step("t1", "a", "model says done", actor=TaskActor.MODEL)
+    step = declared.plan.steps[0]
+    assert step.status is PlanStepStatus.RUNNING, "模型声明不得把步骤标 DONE"
+    assert step.declared_result == "model says done"
+    assert step.result is None
+    assert declared.progress == 0.0, "模型声明不得推进进度"
+
+    # 权威核验（SYSTEM）才置 DONE。
+    verified = svc.advance_step("t1", "a", "verified", actor=TaskActor.SYSTEM)
+    assert verified.plan.steps[0].status is PlanStepStatus.DONE
+    assert verified.progress == 1.0
+
+
+def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
+    """service 默认 actor=SYSTEM 是内部权威原语，只有模型工具显式传 MODEL 才降级为声明。"""
+    svc = _svc(tmp_path)
+    _user_task(svc)
+    svc.set_plan("t1", [_step("a")])
+    svc.start_step("t1", "a")
+    done = svc.advance_step("t1", "a", "ok")
+    assert done.plan.steps[0].status is PlanStepStatus.DONE

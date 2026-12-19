@@ -36,6 +36,8 @@ class ErrorCode(StrEnum):
 
     # —— 上下文压缩 ——
     COMPACT_FAILED = "COMPACT_FAILED"
+    # 步数/预算耗尽：不是 UNKNOWN，明确告诉调用方"这轮是被闸门挡住而非模型答完"。
+    TURN_STEP_BUDGET_EXHAUSTED = "TURN_STEP_BUDGET_EXHAUSTED"
     # 请求本身没写错，只是装不下。与 `LLM_HTTP_ERROR` 分开是因为它的下一步是
     # "压缩后再发一次"而不是"放弃这一轮"；合成一个码，`_drive` 就只能整轮失败。
     CONTEXT_OVERFLOW = "CONTEXT_OVERFLOW"

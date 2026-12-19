@@ -240,8 +240,12 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                 task = service.start_step(task_id, args.step_id, session_id=ctx.session_id)
                 return ToolOutcome(content=f"started {args.step_id}", value=_render(task))
             if action == "advance":
-                task = service.advance_step(task_id, args.step_id, args.result)
-                return ToolOutcome(content=f"advanced {args.step_id}", value=_render(task))
+                # 模型只能声明步骤完成，不能自证：service 以 actor=MODEL 记录声明，
+                # 步骤保持 RUNNING，真正的 DONE 由 advance_from_evidence 读工作区裁决。
+                task = service.advance_step(
+                    task_id, args.step_id, args.result, actor=TaskActor.MODEL
+                )
+                return ToolOutcome(content=f"declared {args.step_id}", value=_render(task))
             if action == "fail":
                 task = service.fail_step(task_id, args.step_id, args.reason or "failed")
                 return ToolOutcome(content=f"failed {args.step_id}", value=_render(task))

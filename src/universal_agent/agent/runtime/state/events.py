@@ -78,6 +78,8 @@ class TurnFinished(StrictModel):
     error: dict[str, JsonValue] | None = None
     cancel_cause: str | None = None
     interrupted: bool = False
+    # 非 COMPLETED 结束时 text 为半成品，前端据此渲染"未完成"提示。
+    partial: bool = False
 
 
 class Compacted(StrictModel):

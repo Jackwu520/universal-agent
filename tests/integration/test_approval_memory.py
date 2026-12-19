@@ -101,12 +101,17 @@ async def test_same_tool_asked_once_per_turn(tmp_path: Path) -> None:
     executor, approver = build(tmp_path)
     executor.begin_turn(1)
 
+    # 同一目标（a.txt）本轮复用授权：只问一次。
     await executor.run(write("c1", "a.txt"), ctx())
-    await executor.run(write("c2", "b.txt"), ctx())
-    await executor.run(write("c3", "c.txt"), ctx())
-
+    await executor.run(write("c2", "a.txt"), ctx())
     assert len(approver.requests) == 1
-    # 三份文件都真的写了——记忆不是"跳过执行"，是"跳过询问"。
+
+    # 不同目标必须重新审批：批准写 a.txt 不能放行写 b.txt/c.txt（S-05 资源绑定）。
+    await executor.run(write("c3", "b.txt"), ctx())
+    await executor.run(write("c4", "c.txt"), ctx())
+    assert len(approver.requests) == 3
+
+    # 记忆不是"跳过执行"，是"跳过询问"——四份文件都真的写了。
     assert all((tmp_path / name).exists() for name in ("a.txt", "b.txt", "c.txt"))
 
 

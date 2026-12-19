@@ -127,7 +127,7 @@ class UnifiedApprovalBroker:
             actor=actor,
             scope=scope,
             note=note,
-            version=None,
+            version=version,
         )
         record = self._service.get_approval(approval_id)
         if record is None or record.status not in (

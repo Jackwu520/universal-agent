@@ -824,9 +824,15 @@ def create_app(
                         intent.id, ResumeStatus.BLOCKED, reason="task not active"
                     )
                 return
-        # 3) 参数/授权变化：pending_resumes 已过滤"approval 仍 APPROVED、凭据未消费、
-        #    未过期、fingerprint 匹配"；这里再取一次作为执行前最终校验。
-        intents = rt.authorization.pending_resumes_for_approval(record.id)
+        # 3) 参数/授权变化：用 pending_resumes 做执行前最终校验——它会过滤
+        #    "approval 仍 APPROVED、凭据未消费、未过期、fingerprint 匹配"。
+        #    注意不能用 pending_resumes_for_approval：那个方法只筛 status+approval_id，
+        #    不做授权/过期/凭据校验（撤权或过期后的旧意图会漏进来）。
+        intents = [
+            item
+            for item in rt.authorization.pending_resumes(session_id=session_id)
+            if item.approval_id == record.id
+        ]
         if not intents:
             return
         # 4) 会话独占 + 续跑（复用统一任务体系的每会话锁与常驻 Agent）。
@@ -852,17 +858,33 @@ def create_app(
                 lines.append(f"原工具调用标识：{record.tool_call_id}")
             agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
             await agent.run_turn()
-        # 5) 结果核验：turn 结束后把仍 PENDING 的意图标记为已执行（工具已在 turn 内
-        #    经 fingerprint 复用凭据落地；副作用证据由任务步骤与工具结果负责）。
+        # 5) 结果核验：只有"凭据已被消费"才证明原工具调用真的在 turn 内复用了批准
+        #    凭据并执行。凭据未被消费说明模型没重发该调用/调用失败/turn 被中止——
+        #    此时保持 PENDING 供后续重试，**绝不**标 EXECUTED，也**绝不**发完成通知。
+        #    （consume_approval_by_fingerprint 成功时会把 token 标 consumed，
+        #      pending_resumes 随即不再返回该意图，故可用它作真实执行证据。）
+        still_pending = {
+            item.id
+            for item in rt.authorization.pending_resumes(session_id=session_id)
+        }
+        executed: list[str] = []
         for intent in intents:
+            if intent.id in still_pending:
+                # 凭据未消费 = 没有真实执行证据；留 PENDING 供下次扫描重试。
+                continue
             current = rt.authorization.get_resume(intent.id)
             if current is not None and current.status is ResumeStatus.PENDING:
+                # 凭据消费即真实执行证据（模型重发了该调用且复用了批准凭据）。
+                # turn 的结束原因不作为额外门槛：工具可能在多步 turn 中先执行、
+                # 之后 turn 才因别的原因结束，那是两件事。
                 await rt.authorization.mark_resume(
-                    intent.id, ResumeStatus.EXECUTED, reason="auto-resume turn completed"
+                    intent.id, ResumeStatus.EXECUTED, reason="approval token consumed by tool"
                 )
-        # TASK-09：恢复执行完成也生成统一任务完成通知（去重键按任务+会话稳定）。
+                executed.append(intent.id)
+        # TASK-09：只对确有执行证据的意图发"恢复任务已完成"通知；一个都没执行时不发，
+        #    避免"操作没做却收到已完成"的假完成。文案也弱化为"续跑轮次已结束"。
         notifier = getattr(rt, "notifications", None)
-        if notifier is not None:
+        if notifier is not None and executed:
             from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
 
             await emit_task_notice(
@@ -871,7 +893,7 @@ def create_app(
                 session_id=session_id,
                 type_=NoticeType.TASK_COMPLETED,
                 title="恢复任务已完成",
-                body=f"审批后自动续跑的操作 {record.tool} 已完成",
+                body=f"审批后自动续跑的操作 {record.tool} 已执行，凭据已消费",
             )
 
     @contextlib.asynccontextmanager

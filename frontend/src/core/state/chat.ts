@@ -342,14 +342,17 @@ export function rebuild(events: SessionEvent[]): {
         const id = asNumber(event.data.turn) ?? currentTurn
         const reason = asString(event.data.reason) || 'completed'
         const status = statusOfReason(reason)
+        const partial = event.data.partial === true
         const prev = turns[id] ?? makeTurn(id, 'incomplete', null)
+        // 非 completed 且有半截文本时，明确标注"回答未完成"——避免把半成品当成品答案。
+        const partialNote = partial && status !== 'done' ? '（回答未完成时中断，上方内容可能不完整）' : ''
         turns = {
           ...turns,
           [id]: {
             ...prev,
             status,
             reason,
-            error: status === 'done' || status === 'stopped' ? '' : describeTurnError(event.data.error, errorFallback(reason)),
+            error: status === 'done' || status === 'stopped' ? '' : partialNote + describeTurnError(event.data.error, errorFallback(reason)),
             endedAt: parseTs(event.ts),
             steps: Math.max(prev.steps, currentStep),
           },

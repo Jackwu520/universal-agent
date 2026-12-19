@@ -86,7 +86,18 @@ def _redact(value: Any) -> Any:
 
 
 def _text(arguments: Mapping[str, Any]) -> str:
+    """展示/风险分类用的脱敏文本。绝不用于安全判定键。"""
     return json.dumps(_redact(arguments), ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _canonical_text(arguments: Mapping[str, Any]) -> str:
+    """审批指纹专用的规范化文本：**不脱敏**。
+
+    脱敏会把命中 `_SENSITIVE` 的键名值统一替换为 ``***``，若用它计算指纹，
+    则"除敏感值外相同、敏感值不同"的两个调用会得到同一个指纹——一次批准
+    就能放行不同 token/密钥/收款参数的操作。指纹是安全判定键，必须覆盖原始实参。
+    """
+    return json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
 
 
 class AuthorizationService:
@@ -662,7 +673,7 @@ class AuthorizationService:
                 request.tool,
                 request.tool_call_id,
                 str(risk.value),
-                _text(request.arguments),
+                _canonical_text(request.arguments),
             )
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
