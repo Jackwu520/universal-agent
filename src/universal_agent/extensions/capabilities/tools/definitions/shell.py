@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.cancel import CancelToken
 from universal_agent.extensions.capabilities.contracts.types import (
+    ResultPolicy,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
@@ -528,6 +529,7 @@ def build_shell_tools(
             # 两层超时数值相近时必然冲突，而冲突的结果是"命令被外层掐死但句柄还活着"。
             timeout_s=None,
             world="computer",
+            result_policy=ResultPolicy.LOG,
         ),
         ToolDefinition(
             name="exec_argv",
@@ -549,6 +551,7 @@ def build_shell_tools(
             # 与 shell 同理：后台化由工具自己的 timeout_s 控制，外层不要再掐一次。
             timeout_s=None,
             world="computer",
+            result_policy=ResultPolicy.LOG,
         ),
         ToolDefinition(
             name="shell_output",
@@ -571,6 +574,7 @@ def build_shell_tools(
             # 游标反而被埋在文件里。同 `read_file` 的理由。
             spillable=False,
             world="computer",
+            result_policy=ResultPolicy.LOG,
         ),
         ToolDefinition(
             name="shell_kill",

@@ -32,6 +32,16 @@ from universal_agent.security.policy.permission import DangerLevel
 T = TypeVar("T")
 
 
+class ResultPolicy(StrEnum):
+    """工具结果的第一层呈现策略；只进执行层元数据，不进模型工具 Schema。"""
+
+    AUTO = "auto"
+    LOG = "log"
+    JSON = "json"
+    FILE = "file"
+    TEXT = "text"
+
+
 class ActionStatus(StrEnum):
     """一次动作的结局。五个值不是"错误分类"，而是**五种不同的下一步**。
 
@@ -289,6 +299,9 @@ class ToolDefinition:
     priority: int = 50
     category: str = "general"
     always_visible: bool = False
+    # 执行层的结果治理策略：只决定"给模型看什么"，不进入 schema()，
+    # 所以它不会增加一个字符的工具定义，也不改变权限/参数契约。
+    result_policy: ResultPolicy = ResultPolicy.AUTO
 
     def schema(self) -> ToolSchema:
         # `parameters` 有值（MCP / Connector 自带）就用它，原样透传：那是服务端的契约，

@@ -138,6 +138,10 @@ class Settings(StrictModel):
     # 工具结果累积超过它就在 step 边界集中压一次，避免长任务里历史一路涨到吃满窗口。
     # 建议设在 `max_prompt_chars × compact_at` 的 1/4 ~ 1/3（如 300k 预算设 60k~80k）。
     tool_result_compact_chars: int = 0
+    # 第一层结果治理预算（字符，0 = 关闭）：单条结果超过它就有界化并外置全文；
+    # 批次预算按调用数摊到每次调用，约束"一批工具结果合计"不超过实际上下文预算。
+    tool_result_single_chars: int = 0
+    tool_result_batch_chars: int = 0
     approval_timeout_s: float = 300.0
     # —— 持续任务驱动（UA-1）——
     # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
@@ -482,6 +486,16 @@ class Settings(StrictModel):
             fallback=0,
             name="UA_TOOL_RESULT_COMPACT_CHARS",
         )
+        tool_result_single_chars = _nonnegative_int(
+            merged.get("UA_TOOL_RESULT_SINGLE_CHARS"),
+            fallback=0,
+            name="UA_TOOL_RESULT_SINGLE_CHARS",
+        )
+        tool_result_batch_chars = _nonnegative_int(
+            merged.get("UA_TOOL_RESULT_BATCH_CHARS"),
+            fallback=0,
+            name="UA_TOOL_RESULT_BATCH_CHARS",
+        )
         settings = cls(
             workspace=base,
             workspaces=_workspaces(merged.get("UA_WORKSPACES"), base=base),
@@ -511,6 +525,8 @@ class Settings(StrictModel):
             compact_at=compact_at,
             compact_keep=compact_keep,
             tool_result_compact_chars=tool_result_compact_chars,
+            tool_result_single_chars=tool_result_single_chars,
+            tool_result_batch_chars=tool_result_batch_chars,
             context_2_0=(
                 merged.get("UA_CONTEXT_2_0", "1").lower() not in {"0", "false", "no", "off"}
             ),

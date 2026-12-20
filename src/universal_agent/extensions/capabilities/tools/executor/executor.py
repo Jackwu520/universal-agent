@@ -23,6 +23,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 
 from pydantic import ValidationError
@@ -38,6 +39,11 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolDefinition,
     ToolError,
     ToolOutcome,
+)
+from universal_agent.extensions.capabilities.tools.executor.result_digest import (
+    build_digest,
+    render_header,
+    repeat_read_fingerprint,
 )
 from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
 from universal_agent.extensions.capabilities.tools.executor.stages import (
@@ -163,6 +169,8 @@ class ToolExecutor:
         unattended_exec_guard: bool = False,
         validity_guard: ValidityGuard | None = None,
         audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
+        result_budget_chars: int = 0,
+        result_batch_budget_chars: int = 0,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -194,6 +202,12 @@ class ToolExecutor:
         self._unattended_exec_guard = unattended_exec_guard
         self._validity_guard = validity_guard
         self._audit = audit
+        # 第一层结果治理预算：0 = 关闭（旧行为）。单条预算管"一个结果别太长"，
+        # 批次预算管"一次并行调用的合计别太长"；两者都不替代第二层历史压缩。
+        self._result_budget_chars = max(0, int(result_budget_chars))
+        self._result_batch_budget_chars = max(0, int(result_batch_budget_chars))
+        # 重复读取指标：只计数，不去重、不替换模型明确请求的原文。
+        self._repeat_read_counts: dict[str, int] = {}
 
     @property
     def registry(self) -> ToolRegistry:
@@ -226,7 +240,18 @@ class ToolExecutor:
 
     # —— 单次执行 ——
 
-    async def run(self, call: ToolCallBlock, ctx: ToolContext) -> ToolRun:
+    async def run(
+        self,
+        call: ToolCallBlock,
+        ctx: ToolContext,
+        *,
+        result_budget_chars: int | None = None,
+    ) -> ToolRun:
+        """执行一个工具调用。
+
+        ``result_budget_chars`` 是执行层覆盖值：批次执行时会把批次预算摊到每次调用，
+        让"同一批工具结果合计"也有硬上限；单次调用时 None 表示用实例级预算。
+        """
         started = self._clock.monotonic()
         definition = self._registry.get(call.name)
         if definition is None:
@@ -372,7 +397,7 @@ class ToolExecutor:
             )
         outcome = self._validate_output(definition, outcome)
         outcome = await self._post_execute(call, definition, ctx, outcome)
-        outcome = await self._maybe_spill(outcome, definition, call, ctx)
+        outcome = await self._govern_result(outcome, definition, call, ctx, result_budget_chars)
         rewritten = None if arguments == call.arguments else arguments
         return self._finish(
             call, outcome, decision, started, arguments=rewritten, execution=execution
@@ -484,6 +509,21 @@ class ToolExecutor:
 
     # —— 批量执行 ——
 
+    def _batch_result_budget(self, count: int) -> int | None:
+        """批次预算摊到每次调用，保证"一批结果的合计"有硬上限。
+
+        单条预算和批次预算都开时取更严者；只开批次时也能生效。短结果用不满自己的
+        份额不会回补——宁可少放一点，也不让某一次长结果吃掉整批预算。
+        """
+        if count <= 0:
+            return None
+        batch = self._result_batch_budget_chars
+        if batch <= 0:
+            return None
+        per_call = max(1, batch // count)
+        single = self._result_budget_chars
+        return per_call if single <= 0 else min(single, per_call)
+
     async def run_batch(self, calls: Sequence[ToolCallBlock], ctx: ToolContext) -> list[ToolRun]:
         """同批次工具：只有**全部** `concurrency_safe` 且**全部**自动放行才并行。
 
@@ -492,10 +532,11 @@ class ToolExecutor:
         另外按写目标的 `path` 分组：同一路径的写入/编辑保守串行，与统一任务计划的
         `resource` 冲突键同口径；不同路径仍并行。
         """
+        budget = self._batch_result_budget(len(calls))
         if len(calls) <= 1:
-            return [await self.run(call, ctx) for call in calls]
+            return [await self.run(call, ctx, result_budget_chars=budget) for call in calls]
         if not all(self._parallelizable(call) for call in calls):
-            return [await self.run(call, ctx) for call in calls]
+            return [await self.run(call, ctx, result_budget_chars=budget) for call in calls]
 
         batches: list[list[int]] = []
         occupied: list[set[str]] = []
@@ -517,7 +558,9 @@ class ToolExecutor:
 
         results: list[ToolRun | None] = [None] * len(calls)
         for batch in batches:
-            runs = await asyncio.gather(*(self.run(calls[index], ctx) for index in batch))
+            runs = await asyncio.gather(
+                *(self.run(calls[index], ctx, result_budget_chars=budget) for index in batch)
+            )
             for index, run in zip(batch, runs, strict=True):
                 results[index] = run
         return [run for run in results if run is not None]
@@ -660,6 +703,122 @@ class ToolExecutor:
             ),
         )
 
+    async def _govern_result(
+        self,
+        outcome: ToolOutcome,
+        definition: ToolDefinition,
+        call: ToolCallBlock,
+        ctx: ToolContext,
+        budget_override: int | None,
+    ) -> ToolOutcome:
+        """第一层结果治理：原文先落盘，再回一个有界、可回查的视图。
+
+        ``result_budget_chars=0`` 走旧 `_maybe_spill` 路径，保证未接线时行为逐字不变。
+        预算开启后，这里对**所有**工具生效，包括 `spillable=False` 的分页工具与
+        失败结果——它们恰恰是长日志最容易失控的地方。
+
+        三个不变量：
+
+        1. 返回给模型的文本不超过本调用预算（头 + 正文一起算）；
+        2. 只要做了治理，就先尝试把完整原文写到 SpillStore；失败必须如实说明，
+           不能一边截断一边宣称"全文已落盘"；
+        3. 治理头带前后字符数、外置路径、回查方式；追踪面板按工具结果分类原样展示。
+        """
+        budget = self._result_budget_chars if budget_override is None else budget_override
+        if budget <= 0:
+            return await self._maybe_spill(outcome, definition, call, ctx)
+
+        fingerprint = repeat_read_fingerprint(definition.name, call.arguments)
+        repeat_count = self._repeat_read_counts.get(fingerprint, 0) + 1
+        self._repeat_read_counts[fingerprint] = repeat_count
+
+        content = outcome.content
+        if len(content) <= budget:
+            # 短结果一个字都不动：治理元数据不能变成每条结果的固定税。
+            return outcome
+
+        digest = build_digest(
+            content,
+            policy=definition.result_policy,
+            # 头最多 240 字，正文预算再留一点余量；render_header 还会按总预算二次收紧。
+            budget_chars=max(1, budget - 240),
+            tool=definition.name,
+            arguments=call.arguments,
+            value=outcome.value,
+            is_error=outcome.is_error,
+            code=outcome.code,
+        )
+
+        store = self._spill
+        source_path = call.arguments.get("path")
+        already_persisted = (
+            store is not None and isinstance(source_path, str) and store.is_spill_path(source_path)
+        )
+        spill_path: str | None = None
+        spill_ref: Any = None
+        spill_ok = True
+        note = ""
+
+        if store is not None and not already_persisted:
+            spill_ref = await store.write(
+                content,
+                session_id=ctx.session_id,
+                call_id=call.id,
+                tool=call.name,
+            )
+            if spill_ref is None:
+                spill_ok = False
+                note = "外置失败，未保存完整原文"
+            else:
+                spill_path = spill_ref.path
+        elif already_persisted:
+            # 读 spill 文件的结果不再二次落盘，否则模型每读一次就多一层嵌套文件。
+            spill_path = source_path if isinstance(source_path, str) else None
+            note = "原文文件已存在，未重复落盘"
+        else:
+            spill_ok = False
+            note = "未配置外置存储，未保存完整原文"
+
+        if note:
+            digest = replace(digest, note=note)
+        header = render_header(
+            digest,
+            spill_path=spill_path,
+            spill_ok=spill_ok,
+            repeat_count=repeat_count,
+            budget_chars=budget,
+        )
+        bounded = header + digest.body
+        if len(bounded) > budget:
+            bounded = bounded[:budget]
+
+        # 非 dict 的 value 不能丢：保留到 `$result_value`，避免治理把业务载荷吃掉。
+        value = outcome.value if isinstance(outcome.value, dict) else {}
+        merged: dict[str, JsonValue] = dict(value)
+        if not isinstance(outcome.value, dict) and outcome.value is not None:
+            merged["$result_value"] = outcome.value
+        if spill_ref is not None:
+            # `$spill` 用 `$` 前缀：工具自己的字段不会这么命名，协议字段与业务字段不会撞。
+            merged["$spill"] = {
+                "path": spill_ref.path,
+                "chars": spill_ref.chars,
+                "bytes": spill_ref.bytes,
+            }
+        merged["$result_governance"] = {
+            "policy": digest.policy.value,
+            "before_chars": digest.original_chars,
+            "after_chars": digest.returned_chars,
+            "omitted_chars": digest.omitted_chars,
+            "total_chars": len(bounded),
+            "budget_chars": budget,
+            "spill_path": spill_path,
+            "spill_ok": spill_ok,
+            "recall": digest.recall,
+            "repeat_count": repeat_count,
+            "note": note,
+        }
+        return outcome.model_copy(update={"content": bounded, "value": merged})
+
     async def _maybe_spill(
         self,
         outcome: ToolOutcome,
@@ -667,12 +826,7 @@ class ToolExecutor:
         call: ToolCallBlock,
         ctx: ToolContext,
     ) -> ToolOutcome:
-        """超长结果落盘，回给模型的是"预览 + 去哪儿拿"。
-
-        放在 executor 而不是各个工具里：这是**所有工具共有的呈现策略**。
-        让每个工具自己判断"我要不要落盘"，等于让二十个实现各自决定一次阈值，
-        而漏掉的那一个恰好是输出最长的那个（`grep` 全仓）。
-        """
+        """预算关闭时的旧落盘路径：只处理成功且声明 spillable 的工具。"""
         store = self._spill
         if (
             store is None
@@ -692,7 +846,6 @@ class ToolExecutor:
             return outcome
         preview = store.preview(outcome.content)
         value = outcome.value if isinstance(outcome.value, dict) else {}
-        # `$spill` 用 `$` 前缀：工具自己的字段不会这么命名，协议字段与业务字段不会撞。
         merged: dict[str, JsonValue] = {
             **value,
             "$spill": {"path": ref.path, "chars": ref.chars, "bytes": ref.bytes},

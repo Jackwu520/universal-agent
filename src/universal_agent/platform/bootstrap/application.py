@@ -1676,6 +1676,24 @@ class Runtime:
                 session_id=str(log.session_id),
                 task_id=current_task.id if current_task is not None else None,
             ),
+            # 第一层结果治理按实际上下文预算裁剪：单条不超过预算的 2%，
+            # 一批不超过预算的 8%；0 表示配置显式关闭。
+            result_budget_chars=(
+                min(
+                    self.settings.tool_result_single_chars,
+                    max(1, self.settings.max_prompt_chars // 50),
+                )
+                if self.settings.tool_result_single_chars > 0
+                else 0
+            ),
+            result_batch_budget_chars=(
+                min(
+                    self.settings.tool_result_batch_chars,
+                    max(1, self.settings.max_prompt_chars // 12),
+                )
+                if self.settings.tool_result_batch_chars > 0
+                else 0
+            ),
         )
         services: dict[str, object] = {
             "execution": self.execution,

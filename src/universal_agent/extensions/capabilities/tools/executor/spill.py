@@ -58,6 +58,21 @@ class SpillStore:
     def should_spill(self, content: str) -> bool:
         return len(content) > self._max_inline
 
+    def is_spill_path(self, path: str) -> bool:
+        """判断 read_file 的目标是否为本治理层写出的 spill 文件。
+
+        读 spill 文件的结果如果再次落盘，会形成"读文件→落盘→再读"的嵌套链，
+        模型永远拿不到原始内容。这里只认本 store 根目录下的路径。
+        """
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = self._workspace / candidate
+        try:
+            candidate.resolve().relative_to(self._root.resolve())
+        except (ValueError, OSError):
+            return False
+        return True
+
     async def write(
         self, content: str, *, session_id: str, call_id: str, tool: str
     ) -> SpillRef | None:

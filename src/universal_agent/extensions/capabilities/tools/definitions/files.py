@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from universal_agent.agent.intelligence.contracts.types import JsonValue
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import (
+    ResultPolicy,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
@@ -180,8 +181,10 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             handler=read_file,
             danger=DangerLevel.READ,
             concurrency_safe=True,
-            # 它已经有 offset/limit：落盘只会让模型"读全文又被落盘"，见工具卡死循环。
+            # 它已经有 offset/limit：旧 spill 路径不再重复落盘，避免"读 spill 文件又落盘"死循环。
+            # 第一层治理仍会按 FILE 策略把超长结果有界化，原文位置永不丢失。
             spillable=False,
+            result_policy=ResultPolicy.FILE,
         ),
         ToolDefinition(
             name="write_file",
