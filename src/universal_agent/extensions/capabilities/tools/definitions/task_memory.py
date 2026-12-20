@@ -194,7 +194,8 @@ def build_task_note_tool() -> ToolDefinition:
         name="task_note",
         priority=13,
         category="task_memory",
-        always_visible=True,
+        # 按需发现：写笔记是低频能力，回查(task_recall)常驻、写入按需。
+        always_visible=False,
         description=(
             "登记一条带来源的任务笔记（技术事实、决策理由、失败记录、待确认项）。"
             "只能补充陈述，不能改写用户原文、正式 Goal、验收条件或程序核验结果；"

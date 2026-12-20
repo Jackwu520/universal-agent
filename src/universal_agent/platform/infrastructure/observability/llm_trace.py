@@ -52,6 +52,9 @@ _CATEGORY_LABELS: dict[str, str] = {
     "history_summary": "历史对话及摘要",
     "current_task": "当前任务与规划",
     "long_term_memory": "长期记忆",
+    # 项目约定（AGENTS.md/CLAUDE.md）与长期记忆来源不同：前者是仓库随代码提交的规则，
+    # 后者是运行时沉淀的经验。分开统计才能回答"这 6K 到底是记忆还是项目规范"。
+    "agents_md": "项目约定 AGENTS.md",
     "experience": "经验记录",
     "skill": "Skill",
     "tool_definitions": "工具定义",
@@ -71,7 +74,7 @@ _PART_CATEGORY: dict[str, str] = {
     "task_state": "current_task",
     "task_dynamic": "current_task",
     "memory": "long_term_memory",
-    "agents_md": "long_term_memory",
+    "agents_md": "agents_md",
     "profile": "long_term_memory",
     "skills": "skill",
     "experience": "experience",

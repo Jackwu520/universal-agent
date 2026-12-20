@@ -545,7 +545,8 @@ def build_shell_tools(
             name="exec_argv",
             priority=8,
             category="shell",
-            always_visible=True,
+            # 按需发现：shell 常驻覆盖基础执行，argv 变体按需加载。
+            always_visible=False,
             description=(
                 "按 argv 数组直接启动一个程序，参数**不经过任何 shell 解析**："
                 "空格、中文、$、引号都是普通字符。"
@@ -565,7 +566,8 @@ def build_shell_tools(
             name="shell_output",
             priority=9,
             category="shell",
-            always_visible=True,
+            # 按需发现：后台任务需要读输出时由 tool_search/tool_load 加载。
+            always_visible=False,
             description=(
                 "读取后台命令（shell 或 exec_argv 启动的）的输出。"
                 "传上一次返回的 next_stdout_offset / next_stderr_offset "
@@ -586,7 +588,8 @@ def build_shell_tools(
             name="shell_kill",
             priority=10,
             category="shell",
-            always_visible=True,
+            # 按需发现：终止后台命令的低频工具，按需加载。
+            always_visible=False,
             description=(
                 "终止一条后台命令（shell 或 exec_argv 启动的）的整个进程树（含子进程），"
                 "并返回最后的输出片段。确认这条命令不需要了再用。"

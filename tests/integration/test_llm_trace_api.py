@@ -103,7 +103,9 @@ def test_trace_status_and_list_and_detail(trace_app) -> None:
         status = client.get("/llm-trace/status", headers=headers).json()
         assert status["enabled"] is True
         assert status["records"] == 2
-        assert len(status["categories"]) == 11
+        assert len(status["categories"]) == 12
+        # AGENTS.md 与长期记忆必须分栏统计（不能把项目规范混进记忆里）。
+        assert any(cat["key"] == "agents_md" for cat in status["categories"])
 
         page = client.get("/llm-trace/requests", headers=headers).json()
         assert page["total"] == 2

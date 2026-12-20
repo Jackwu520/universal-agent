@@ -220,7 +220,9 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             name="glob",
             priority=6,
             category="search_files",
-            always_visible=True,
+            # 按需发现：搜索类工具由 tool_search 索引，模型需要时 tool_load 加载。
+            # 常驻集只留 read_file/list_dir/shell 等环境感知的最小集（方案 C 激进瘦身）。
+            always_visible=False,
             description=(
                 "按 glob 模式查找文件，如 **/*.py。"
                 "设 group_by_dir=true 可按父目录统计数量（回答「每个目录几个 py」），"
@@ -235,7 +237,8 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             name="grep",
             priority=7,
             category="search_files",
-            always_visible=True,
+            # 按需发现：同 glob，避免简单问答也背上搜索工具 schema。
+            always_visible=False,
             description="在工作区内按正则搜索文本，返回 路径:行号: 内容。",
             args_model=GrepArgs,
             handler=grep,

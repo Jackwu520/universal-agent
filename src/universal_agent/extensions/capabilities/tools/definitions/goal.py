@@ -201,6 +201,8 @@ def build_goal_tools() -> list[ToolDefinition]:
             name="update_goal",
             priority=5,
             category="goal",
+            # 常驻：紧预算下也必须能收尾正式 Goal（真实模型验收 s1 回归）。
+            # 计划要求"保证必要的任务管理可达"——update_goal 是目标收尾的唯一入口。
             always_visible=True,
             description=(
                 "维护当前目标。create 只在用户给出**跨多轮、有明确完成标志**的长任务时用；"

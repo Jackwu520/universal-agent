@@ -161,7 +161,8 @@ def build_task_tool() -> ToolDefinition:
         # 前移到 shell 之前：让模型在"自己扫一堆文件"之前先看到委派选项。
         priority=8,
         category="delegation",
-        always_visible=True,
+        # 按需发现：子代理委派是低频高级能力，tool_search 索引，模型判断需要时加载。
+        always_visible=False,
         description=(
             "把可独立完成、会产生大量中间输出的子任务交给子代理，只拿回结论。"
             "【适合委派】跨多个文件/模块的调查梳理、独立资料分析、需要读很多文件再归纳的事——"

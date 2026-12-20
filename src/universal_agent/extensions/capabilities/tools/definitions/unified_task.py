@@ -282,7 +282,8 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             danger=DangerLevel.WRITE,
             priority=16,
             category="planning",
-            always_visible=True,
+            # 按需发现：任务管理属"当前任务已加载"类别，有任务时按需加载，不全局常驻。
+            always_visible=False,
         ),
         ToolDefinition(
             name="task_plan",
@@ -295,6 +296,7 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             danger=DangerLevel.WRITE,
             priority=17,
             category="planning",
-            always_visible=True,
+            # 按需发现：渐进式规划是复杂任务才用的能力，tool_search 索引。
+            always_visible=False,
         ),
     ]
