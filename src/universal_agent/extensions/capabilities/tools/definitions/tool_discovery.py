@@ -122,9 +122,8 @@ def build_tool_search_tool() -> ToolDefinition:
     return ToolDefinition(
         name="tool_search",
         description=(
-            "按关键词发现本会话已注册但未直接展示的工具能力，返回简短描述与工具名；"
-            "需要调用时用 tool_load 加载完整参数定义。若已明确知道工具名或只需少量结果，"
-            "可传 auto_load=true 直接加载完整 schema，省去一次往返。"
+            "按关键词发现已注册但未展示的工具，返回工具名与短描述。"
+            "需要调用时用 tool_load 加载完整 schema；明确工具名或命中≤3 可传 auto_load=true 直接加载。"
             "发现/加载不等于授权，执行仍按权限审批。"
         ),
         args_model=ToolSearchArgs,

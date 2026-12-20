@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolOutcome
+from universal_agent.extensions.capabilities.contracts.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
+)
 from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
     TaskNoteArgs,
     TaskRecallArgs,
@@ -14,6 +20,7 @@ from universal_agent.extensions.capabilities.tools.definitions.task_memory impor
     build_task_note_tool,
     build_task_recall_tool,
 )
+from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
 from universal_agent.security.policy.permission import DangerLevel
 
 
@@ -29,8 +36,44 @@ def test_tool_definitions_metadata() -> None:
     # 回查只读、可并发；笔记会写会话日志，不能声明为并发安全。
     assert recall.danger is DangerLevel.READ and recall.concurrency_safe is True
     assert note.danger is DangerLevel.READ and note.concurrency_safe is False
-    assert "只读" in recall.description and "当前生效记录优先" in recall.description
+    assert "只读" in recall.description and "历史版本会标注" in recall.description
     assert "不能改写用户原文" in note.description
+
+
+async def _noop_handler(ctx: ToolContext, args: object) -> ToolOutcome:
+    return ToolOutcome(content="")
+
+
+def test_derived_schema_drops_presentation_only_keys() -> None:
+    """Pydantic 推导的 schema 去掉 title/$defs，但保留约束。"""
+    parameters = build_todo_tool().schema().parameters
+    assert "title" not in json.dumps(parameters, ensure_ascii=False)
+    assert "$defs" not in parameters
+    todos = parameters["properties"]["todos"]
+    assert todos["maxItems"] == 20
+    assert todos["items"]["properties"]["status"]["enum"] == [
+        "pending",
+        "in_progress",
+        "completed",
+    ]
+
+
+def test_external_parameters_are_passed_through_untouched() -> None:
+    """MCP/Connector 自带 schema 是服务端契约，不做任何裁剪。"""
+    external = {
+        "type": "object",
+        "title": "External",
+        "properties": {"x": {"type": "string", "title": "X"}},
+        "$defs": {"d": {"type": "string"}},
+    }
+    tool = ToolDefinition(
+        name="ext",
+        description="",
+        args_model=TaskRecallArgs,
+        handler=_noop_handler,
+        parameters=external,
+    )
+    assert tool.schema().parameters == external
 
 
 def test_args_validation_bounds() -> None:

@@ -282,28 +282,19 @@ def _shell_syntax_note(env: ShellEnvironment | None = None) -> str:
     """
     env = env or detect_shell_environment()
     strategy = (
-        "执行方式按优先级选：① 读/写/搜文件用原生文件工具；"
-        "② 调固定程序（git/python/java/node 等）用 exec_argv 传参数数组，"
-        "参数不经 shell；③ 只有需要管道、重定向、通配或 shell 变量时才用 shell。"
+        "执行优先级：文件工具 > exec_argv（固定程序传参数数组）> shell（仅管道/重定向/通配/变量）。"
     )
+    names = ", ".join(env.available_names)
     if env.default is not ShellKind.CMD:
         return (
-            f"Shell 是 {env.default_path}（/bin/sh 语义）："
-            "`;` 串联、`$?` 取退出码、反引号做命令替换。"
-            f"可用解释器：{', '.join(env.available_names)}；"
-            "需要别的语法可传 shell='bash' 等显式指定。\n" + strategy
+            f"本机 shell 是 {env.default_path}（POSIX）：用 ; 串联、$? 取退出码、反引号做替换。"
+            f"可用解释器：{names}。需要别的语法可传 shell='bash'。\n" + strategy
         )
-    names = ", ".join(env.available_names)
     return (
-        f"⚠ 本机 shell 是 {env.default_path}（cmd.exe），**不是 bash**：\n"
-        "- 串联命令用 `&` 或 `&&`，**不要用 `;`**——cmd 把 `;` 当参数分隔，"
-        "命令会收到畸形参数（实战踩过：`curl URL; echo x` 让 curl 把 `echo`、`x` "
-        "当成额外的 URL 去解析，输出一堆 `URL rejected` / `unknown host`，"
-        "看起来像网络故障）。\n"
-        "- 退出码用 `%errorlevel%`，不是 `$?`；反引号不做命令替换。\n"
-        f"- 可用解释器：{names}。需要 bash/POSIX 语法时传 shell='bash'："
-        "解释器会以 argv 直接启动，不再套一层 cmd，"
-        "所以 `$d`、`$?` 和反斜杠不会被外层吃掉。\n" + strategy
+        f"本机 shell 是 {env.default_path}（cmd.exe，不是 bash）：串联用 & 或 &&，不要用 ;；"
+        "退出码用 %errorlevel%，不是 $?；反引号不做替换。"
+        f"可用解释器：{names}。需要 bash/POSIX 语法传 shell='bash'（argv 直启，不套 cmd）。\n"
+        + strategy
     )
 
 
@@ -525,13 +516,10 @@ def build_shell_tools(
             category="shell",
             always_visible=True,
             description=(
-                "执行非交互式 shell 命令并返回 stdout/stderr/退出码。"
-                "没有 TTY：不要用 vim/top/需要交互输入的命令。\n"
-                "在 timeout_s 内结束就直接返回结果；没结束会**转入后台继续跑**并返回 job_id，"
-                "之后的输出用 shell_output 读、不想要了用 shell_kill。"
-                "预计很慢的命令把 timeout_s 设小一点（如 30）直接转后台，不要靠调大超时硬等。\n"
-                "cwd 只能在当前工作区内；要访问工作区外的绝对路径（如 C:\\），"
-                "直接写进命令里。\n" + _shell_syntax_note(env)
+                "执行非交互式 shell 命令，返回 stdout/stderr/退出码。无 TTY，禁用 vim/top 等交互命令。\n"
+                "timeout_s 内结束直接返回；未结束转后台并返回 job_id，用 shell_output 读、shell_kill 终止。"
+                "慢命令建议 timeout_s=30 直接转后台。\n"
+                "cwd 限工作区内；工作区外绝对路径写进命令。\n" + _shell_syntax_note(env)
             ),
             args_model=ShellArgs,
             handler=shell,

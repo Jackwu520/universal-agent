@@ -11,10 +11,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
@@ -157,6 +158,87 @@ def _drop_root_docstring(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
+def _strip_titles(node: Any) -> Any:
+    """递归删掉 JSON Schema 的 `title` 注解。
+
+    `title` 是 Pydantic 从字段名/类名生成的展示标签；function calling 只认
+    `name`/`description`/`parameters`，模型执行也不读它。实测 11 个常驻工具
+    合计 951 字符，纯噪音。外部 MCP schema 不走这里，保持服务端契约原样。
+    """
+    if isinstance(node, dict):
+        return {key: _strip_titles(value) for key, value in node.items() if key != "title"}
+    if isinstance(node, list):
+        return [_strip_titles(value) for value in node]
+    return node
+
+
+def _has_internal_ref(node: Any) -> bool:
+    if isinstance(node, dict):
+        if isinstance(node.get("$ref"), str) and str(node["$ref"]).startswith("#/$defs/"):
+            return True
+        return any(_has_internal_ref(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_internal_ref(value) for value in node)
+    return False
+
+
+def _inline_defs(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """把小型 `$defs` 内联到引用处；有循环或残留引用时放弃，保持原 schema。
+
+    Pydantic 为枚举/嵌套模型生成 `$defs` + `$ref`，这层间接对模型没有意义，
+    但会多出 `$defs` 包裹和 `$ref` 字符串。只在结果**确实变小**时才采用
+    （见 `_compact_tool_parameters`），避免某些工具反而膨胀。
+    """
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict) or not defs:
+        return None
+
+    def resolve(node: Any, stack: frozenset[str]) -> Any:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                key = ref[len("#/$defs/") :]
+                target = defs.get(key)
+                if isinstance(target, dict) and key not in stack:
+                    merged: dict[str, Any] = {}
+                    for def_key, def_value in target.items():
+                        merged[def_key] = resolve(def_value, stack | {key})
+                    for sibling_key, sibling_value in node.items():
+                        if sibling_key == "$ref":
+                            continue
+                        if (
+                            sibling_key == "description"
+                            and isinstance(merged.get("description"), str)
+                            and isinstance(sibling_value, str)
+                        ):
+                            merged[sibling_key] = f"{merged[sibling_key]} {sibling_value}"
+                        else:
+                            merged[sibling_key] = resolve(sibling_value, stack | {key})
+                    return merged
+            return {key: resolve(value, stack) for key, value in node.items()}
+        if isinstance(node, list):
+            return [resolve(value, stack) for value in node]
+        return node
+
+    result = resolve(schema, frozenset())
+    if not isinstance(result, dict) or _has_internal_ref(result):
+        return None
+    result.pop("$defs", None)
+    return result
+
+
+def _compact_tool_parameters(schema: dict[str, Any]) -> dict[str, Any]:
+    """只压缩 Pydantic 推导出的参数 schema；不改外部服务端的契约。"""
+    cleaned = cast(dict[str, Any], _strip_titles(schema))
+    inlined = _inline_defs(cleaned)
+    if inlined is None:
+        return cleaned
+    def size(value: dict[str, Any]) -> int:
+        return len(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+
+    return inlined if size(inlined) < size(cleaned) else cleaned
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
@@ -222,7 +304,9 @@ class ToolDefinition:
         return ToolSchema(
             name=self.name,
             description=self.description,
-            parameters=_drop_root_docstring(self.args_model.model_json_schema()),
+            parameters=_compact_tool_parameters(
+                _drop_root_docstring(self.args_model.model_json_schema())
+            ),
         )
 
 

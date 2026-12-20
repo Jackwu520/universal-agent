@@ -176,10 +176,9 @@ def build_task_recall_tool() -> ToolDefinition:
         category="task_memory",
         always_visible=True,
         description=(
-            "只读回查当前任务的工作记忆（目标、约束、决策、失败记录、证据与产物引用），"
-            "支持记录号、自然语言关键词、文件路径与错误码；有界分页。"
-            "当前生效记录优先，被替代/撤销的历史版本会标注；证据只返回出处定位，"
-            "读取文件内容仍用现有文件工具并遵守同样的权限与工作区限制。"
+            "只读回查当前任务的工作记忆（目标/约束/决策/失败/证据/产物），"
+            "支持记录号、关键词、路径、错误码与分页。历史版本会标注；"
+            "证据仅给定位，读文件仍用文件工具。"
         ),
         args_model=TaskRecallArgs,
         handler=_task_recall,

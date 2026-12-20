@@ -205,14 +205,11 @@ def build_goal_tools() -> list[ToolDefinition]:
             # 计划要求"保证必要的任务管理可达"——update_goal 是目标收尾的唯一入口。
             always_visible=True,
             description=(
-                "维护当前目标。create 只在用户给出**跨多轮、有明确完成标志**的长任务时用；"
-                "做完用 complete（只是完成声明，系统会按用户设定的权威验收条件独立核验）；"
-                "卡在外部条件上用 block 并说明原因；"
-                "不能修改用户目标原文或验收条件（edit 仅可调整轮数预算）；"
-                "不能清除用户创建的目标或已完成/未核验的目标——"
-                "如用户换了话题，请提示用户用 /goal clear。"
-                "create 之外的 action 都必须带 revision（先 get_goal）。"
-                '常驻的"这次要做什么"用这个，分几步用 todo_write，两者不重复。'
+                "维护当前目标。create 仅用于跨多轮且有明确完成标志的长任务；"
+                "complete 只是声明，系统按权威验收条件独立核验；block 需说明外部原因。"
+                "不能改用户目标原文/验收条件，不能清用户目标或已完成/未核验目标"
+                "（换话题请提示 /goal clear）。除 create 外都要先 get_goal 取 revision。"
+                "分几步用 todo_write，两者不重复。"
             ),
             args_model=UpdateGoalArgs,
             handler=update_goal,

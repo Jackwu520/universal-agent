@@ -79,9 +79,8 @@ def build_todo_tool() -> ToolDefinition:
         category="plan",
         always_visible=True,
         description=(
-            "维护本次任务的计划清单（会话内状态，不写文件）。"
-            "任务需要 3 步以上、或用户给了多条要求时，先列计划；每完成一步就重发整张表更新状态。"
-            "同一时间只保留一项 in_progress。一两步就能做完的琐事不要用。"
+            "维护会话内计划清单（不写文件）。3 步以上或多条要求时先列计划；"
+            "每完成一步重发整张表更新，同一时间只保留一项 in_progress。一两步的琐事不用。"
         ),
         args_model=TodoWriteArgs,
         handler=todo_write,
