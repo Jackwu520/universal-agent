@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import { ApiError, api } from '../../core/api/client'
+import {
+  ApiError,
+  api,
+  readToolState,
+  TOOL_STATE_KEYS,
+  TOOL_STATE_LABELS,
+} from '../../core/api/client'
 import type {
   Metrics,
   SettingsPatch,
@@ -896,6 +902,11 @@ function ToolSection() {
       <div className="adv__cards">
         {error ? <div className="small cap__error">{error}</div> : null}
         {!tools && !error ? <div className="small faint">展开后读取…</div> : null}
+        {tools && (
+          <p className="small faint">
+            工具态六栏只读后端字段，缺字段显示 unknown（不按来源/风险推断）；线上搜索未验证（NOT_RUN）。
+          </p>
+        )}
         {tools?.map((tool) => (
           <div className="card" key={tool.name}>
             <div className="card__title">
@@ -908,6 +919,17 @@ function ToolSection() {
                 <span className="tag">{tool.source}</span>
               </div>
             )}
+            <div className="card__tags tool-state">
+              {TOOL_STATE_KEYS.map((key) => (
+                <span
+                  className="tag"
+                  key={key}
+                  title={`${TOOL_STATE_LABELS[key]}：后端字段，缺失显示 unknown`}
+                >
+                  {TOOL_STATE_LABELS[key]}：{readToolState(tool, key)}
+                </span>
+              ))}
+            </div>
           </div>
         ))}
       </div>

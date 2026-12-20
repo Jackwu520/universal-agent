@@ -153,7 +153,9 @@ def _extract_text(path: Path, ext: str) -> str:
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
             raise AttachmentError(
                 ActionStatus.FAILED,
-                "PDF 解析需要 pypdf（pip install pypdf），当前未安装",
+                "PDF 解析缺少可选依赖 pypdf：请安装 "
+                "pip install \"universal-agent[documents]\"（或单独 pip install \"pypdf>=4.2\"）；"
+                "未安装时不会静默返回空正文",
             ) from exc
         reader = PdfReader(str(path))
         parts = [page.extract_text() or "" for page in reader.pages]
@@ -165,7 +167,9 @@ def _extract_text(path: Path, ext: str) -> str:
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
             raise AttachmentError(
                 ActionStatus.FAILED,
-                "Word 解析需要 python-docx（pip install python-docx），当前未安装",
+                "Word 解析缺少可选依赖 python-docx：请安装 "
+                "pip install \"universal-agent[documents]\"（或单独 pip install \"python-docx>=1.1\"）；"
+                "未安装时不会静默返回空正文",
             ) from exc
         doc = Document(str(path))
         parts = [p.text for p in doc.paragraphs]
@@ -180,7 +184,9 @@ def _extract_text(path: Path, ext: str) -> str:
         except ImportError as exc:  # pragma: no cover - 依赖缺失路径
             raise AttachmentError(
                 ActionStatus.FAILED,
-                "Excel 解析需要 openpyxl（pip install openpyxl），当前未安装",
+                "Excel 解析缺少可选依赖 openpyxl：请安装 "
+                "pip install \"universal-agent[documents]\"（或单独 pip install \"openpyxl>=3.1\"）；"
+                "未安装时不会静默返回空正文",
             ) from exc
         wb = load_workbook(str(path), read_only=True, data_only=True)
         rows: list[str] = []

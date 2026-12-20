@@ -15,6 +15,22 @@ const API_ROUTES = [
   '/usage',
   '/worlds',
   '/api',
+  // 以下前缀与 frontend/src/core/api/client.ts 的请求一一对应；此前开发态
+  // 只代理上面那批，FE-04 之后新增的路由在 dev 下会返回 SPA 回退页，
+  // 表现成"能力不可用"，与正式态不一致。
+  '/runtime',
+  '/jobs',
+  '/reminders',
+  '/memories',
+  '/experiences',
+  '/llm-trace',
+  '/heartbeat',
+  '/schedules',
+  '/triggers',
+  '/events',
+  '/proactive',
+  '/task-views',
+  '/workspaces',
 ]
 
 export default defineConfig({

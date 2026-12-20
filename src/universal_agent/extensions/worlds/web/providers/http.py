@@ -152,11 +152,23 @@ class HttpFetchProvider:
         if cancel is not None:
             cancel.raise_if_cancelled()
 
+        # follow_redirects=True 会自动跟随跳转，但初始 URL 的私网校验覆盖不到
+        # 跳转目标。这里对**最终地址**再复核一次，挡住"公开 URL → 本机管理面"
+        # 的重定向；final_url 无论如何都记在错误上，便于排查是哪一跳出的界。
+        final_url = str(response.url)
+        if not self.allow_private and is_private_url(final_url):
+            error = WebError(
+                f"重定向目标被边界拒绝：{final_url.split('?')[0]}；原始 URL：{url}",
+                status=ActionStatus.FAILED,
+            )
+            error.final_url = final_url  # type: ignore[attr-defined]
+            raise error
+
         text = self.decode(response.content, response.encoding)
         extracted = extract(text, max_chars=50_000)
         return WebPage(
             url=url,
-            final_url=str(response.url),
+            final_url=final_url,
             status_code=response.status_code,
             title=extracted.title,
             text=extracted.text,

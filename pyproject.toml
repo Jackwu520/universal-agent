@@ -50,6 +50,9 @@ mqtt = ["paho-mqtt>=2.1"]
 # 网页正文提取的精度升级。不装也能用（stdlib HTMLParser），装了 extract() 自动改走它。
 # 不设为必装依赖：通用 Agent 的只读抓取不该为一个采集库付出安装成本。
 web = ["trafilatura>=1.12"]
+# 聊天附件的二进制文档抽取（PDF/Word/Excel）。必选依赖不带上它：纯文本/图片
+# 附件零成本可用；装了这一组才抽取文档正文，缺依赖时附件层会明确报补救方法。
+documents = ["pypdf>=4.2", "python-docx>=1.1", "openpyxl>=3.1"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",

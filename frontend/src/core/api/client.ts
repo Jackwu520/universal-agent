@@ -171,6 +171,61 @@ export function isEndpointUnavailable(err: unknown): boolean {
   )
 }
 
+/**
+ * 工具态六栏：只读后端 `/tools` 返回的字段（以及未来后端可能补充的同名字段）
+ * 并展示；缺字段一律 `unknown`，不按 world/source/danger 推断任何状态。
+ */
+export type ToolStateKey =
+  | 'installed'
+  | 'allowed'
+  | 'started'
+  | 'discoverable'
+  | 'declared'
+  | 'called'
+
+export const TOOL_STATE_LABELS: Record<ToolStateKey, string> = {
+  installed: '已安装',
+  allowed: '已允许',
+  started: '已启动',
+  discoverable: '可发现',
+  declared: '本请求已声明',
+  called: '实际调用',
+}
+
+export const TOOL_STATE_KEYS: readonly ToolStateKey[] = [
+  'installed',
+  'allowed',
+  'started',
+  'discoverable',
+  'declared',
+  'called',
+]
+
+const TOOL_STATE_FIELDS: Record<ToolStateKey, readonly string[]> = {
+  installed: ['installed'],
+  allowed: ['allowed'],
+  started: ['started'],
+  discoverable: ['discoverable'],
+  declared: ['declared_in_request', 'declared'],
+  called: ['called', 'invoked'],
+}
+
+function formatState(value: unknown): string {
+  if (typeof value === 'boolean') return value ? 'yes' : 'no'
+  if (typeof value === 'number' || typeof value === 'string') return String(value)
+  return 'unknown'
+}
+
+/** 读后端字段；字段不存在时返回 `unknown`，绝不编造。 */
+export function readToolState(tool: ToolInfo, key: ToolStateKey): string {
+  const record = tool as unknown as Record<string, unknown>
+  for (const field of TOOL_STATE_FIELDS[key]) {
+    const value = record[field]
+    if (value !== undefined && value !== null) return formatState(value)
+  }
+  return 'unknown'
+}
+
 export const api = {
   health: () => request<{ status: string }>('/healthz'),
 

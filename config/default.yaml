@@ -90,3 +90,11 @@ UA_WEB_TIMEOUT: 8
 UA_WEB_MAX_CHARS: 8000
 UA_WEB_ALLOW_PRIVATE: false   # 默认拒绝私网；布尔开关（on/off 均可），模型不该能抓 127.0.0.1
 UA_WEB_USER_AGENT: "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+
+# —— Web 搜索适配（D6）——
+UA_WEB_SEARCH_PROVIDER: local  # local（本地固定响应/零外发） | http（外部端点） | none（不注册）
+UA_WEB_SEARCH_ENDPOINT:        # http 模式的端点；空 = 不完整配置，装配层降级为本地固定响应
+UA_WEB_SEARCH_KEY_ENV:         # 只写环境变量名（如 UA_SEARCH_API_KEY），绝不写密钥本身
+UA_WEB_SEARCH_TIMEOUT: 8
+UA_WEB_SEARCH_MAX_RESULTS: 5   # 默认 5，上限 10
+UA_WEB_SEARCH_ALLOW_OUTBOUND: false  # 零外发授权时只走本地固定响应，不发起网络请求
