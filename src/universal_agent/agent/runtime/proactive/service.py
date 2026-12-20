@@ -169,6 +169,10 @@ class ProactiveEngine:
         return self._store
 
     @property
+    def trigger_store(self) -> SchedulerStore:
+        return self._trigger_store
+
+    @property
     def authorizer(self) -> ProactiveAuthorizer:
         return self._authorizer
 
@@ -966,6 +970,69 @@ class ProactiveEngine:
             return record
         updated = self._store.invalidate(decision_id, reason=stale_reason, at=now)
         return updated if updated is not None else record
+
+    # ------------------------------------------------------------ 应用层执行门禁（独立于 PROCESSED）
+
+    def should_execute(
+        self, trigger: TriggerRecord
+    ) -> tuple[bool, str, DecisionRecord | None]:
+        """是否允许把这次触发映射为可执行统一任务。
+
+        `PROCESSED` 只表示"决策已落盘"，不是执行许可。本方法按 `trigger_id`
+        从权威决策存储读回决策（不解析面向人的 detail 字符串），要求：
+        EXECUTE + 有效授权引用 + 未撤销/未过期/版本一致（由 `verify_decision`
+        统一裁定）+ 决策与触发的 scope/方向一致。返回 (allowed, reason, decision)。
+        """
+        decision = self._store.get_by_trigger(trigger.id)
+        if decision is None:
+            return False, "decision_missing", None
+        if decision.decision is not DecisionKind.EXECUTE:
+            return False, f"decision_{decision.decision.value.lower()}", decision
+        if decision.status is not DecisionStatus.ACTIVE:
+            return False, f"decision_inactive:{decision.status.value}", decision
+        if not decision.authorization_ref:
+            return False, "authorization_ref_missing", decision
+        if decision.trigger_id != trigger.id or decision.scope != trigger.scope:
+            return False, "decision_trigger_scope_mismatch", decision
+        verified = self.verify_decision(decision.decision_id)
+        if verified.status is not DecisionStatus.ACTIVE:
+            return False, f"decision_stale:{verified.stale_reason or 'unknown'}", decision
+        if not self._authorizer.is_authorized(verified.authorization_ref or ""):
+            return False, "authorization_revoked", decision
+        declared = self._decision_direction(decision)
+        actual = self._trigger_direction(trigger)
+        if declared is not None and actual is not None and declared != actual:
+            return False, "task_direction_mismatch", decision
+        return True, "ok", verified
+
+    def required_version(self, trigger: TriggerRecord) -> str | None:
+        """认领记录应钉住的规则/调度版本（无版本则为 None）。"""
+        if trigger.origin is TriggerOrigin.EVENT:
+            return f"rule:{trigger.rule_version}" if trigger.rule_version is not None else None
+        return (
+            f"schedule:{trigger.schedule_version}"
+            if trigger.schedule_version is not None
+            else None
+        )
+
+    @staticmethod
+    def _direction(value: object) -> str | None:
+        return value.strip().lower()[:200] if isinstance(value, str) and value.strip() else None
+
+    def _decision_direction(self, record: DecisionRecord) -> str | None:
+        action = record.proposed_action or {}
+        for key in ("direction", "intent", "objective"):
+            found = self._direction(action.get(key))
+            if found is not None:
+                return found
+        return None
+
+    def _trigger_direction(self, trigger: TriggerRecord) -> str | None:
+        for key in ("direction", "intent"):
+            found = self._direction(trigger.payload.get(key))
+            if found is not None:
+                return found
+        return None
 
     def _stale_reason(self, record: DecisionRecord, now: datetime) -> str | None:
         if record.expires_at is not None and now > record.expires_at:

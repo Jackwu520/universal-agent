@@ -87,6 +87,46 @@ class DecisionStatus(StrEnum):
     STALE = "stale"
 
 
+class DecisionClaimStatus(StrEnum):
+    """决策→执行任务的认领状态；两个中断点都可对被对账，不等于执行许可。
+
+    `TASK_CREATED` / `SESSION_CREATED` 是崩溃/中断的可恢复检查点；只有 `BOUND`
+    才表示会话绑定已提交。`BLOCKED` 表示决策非 EXECUTE 或已失效，仅作标记，
+    不删除任何任务或用户数据。
+    """
+
+    TASK_CREATED = "task_created"
+    SESSION_CREATED = "session_created"
+    BOUND = "bound"
+    BLOCKED = "blocked"
+
+
+class DecisionClaim(StrictModel):
+    """一次触发到唯一执行任务的认领关系（先持久化，再创建会话）。
+
+    `trigger_id` 是幂等键：同一次触发只能认领一个任务；`decision_id` 与
+    `required_version` 把认领关系钉在当时的权威决策/规则版本上，后续对账可
+    发现"任务已建但决策非 EXECUTE / 决策已失效"的历史误映射。
+    """
+
+    claim_id: str = Field(min_length=1, max_length=200)
+    decision_id: str = Field(min_length=1, max_length=64)
+    trigger_id: str = Field(min_length=1, max_length=128)
+    task_id: str = Field(min_length=1, max_length=64)
+    task_key: str = Field(min_length=1, max_length=256)
+    required_version: str | None = Field(default=None, max_length=64)
+    status: DecisionClaimStatus = DecisionClaimStatus.TASK_CREATED
+    block_reason: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=128)
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def _claim_aware(cls, value: datetime) -> datetime:
+        return to_utc(value)
+
+
 class QueryKind(StrEnum):
     """受限只读查询白名单（TASK-05 §5.5）。"""
 
@@ -310,6 +350,8 @@ def new_decision_id() -> str:
 __all__ = [
     "MODEL_DECISION_KEYS",
     "BudgetUsage",
+    "DecisionClaim",
+    "DecisionClaimStatus",
     "DecisionKind",
     "DecisionRecord",
     "DecisionSource",

@@ -79,6 +79,10 @@ from universal_agent.agent.kernel.types.task import (
 )
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
+from universal_agent.agent.runtime.proactive.contracts import (
+    DecisionClaim,
+    DecisionClaimStatus,
+)
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.task.runtime import (
     UnifiedTaskProgressHook,
@@ -409,6 +413,76 @@ class Runtime:
                     TriggerStatus.FAILED,
                 )
 
+            def _claim_and_ensure(
+                trigger: TriggerRecord,
+                *,
+                task_id: str,
+                source: TaskSource,
+                external_ref: str,
+                name: str,
+                objective: str,
+            ) -> None:
+                """决策分流门禁：PROCESSED 只是决策已落盘，不是执行许可。
+
+                按 trigger_id 读权威决策（不解析面向人的 detail），只有 EXECUTE
+                且 `verify_decision` 通过才建任务；先持久化认领关系，再建任务
+                （会话尚未创建），两个中断点都可对账。
+                """
+                engine = self.proactive
+                if engine is None:
+                    return
+                allowed, reason, decision = engine.should_execute(trigger)
+                version = engine.required_version(trigger)
+                now = self.clock.now()
+                claim = DecisionClaim(
+                    claim_id=f"claim:{trigger.id}",
+                    decision_id=decision.decision_id if decision is not None else "decision_missing",
+                    trigger_id=trigger.id,
+                    task_id=task_id,
+                    task_key=f"{source.value}:{external_ref}",
+                    required_version=version,
+                    status=(
+                        DecisionClaimStatus.TASK_CREATED if allowed else DecisionClaimStatus.BLOCKED
+                    ),
+                    block_reason=None if allowed else reason,
+                    created_at=now,
+                    updated_at=now,
+                )
+                stored, created = engine.store.commit_claim(claim)
+                if (
+                    stored.decision_id != claim.decision_id
+                    or stored.task_id != task_id
+                    or stored.required_version != version
+                ):
+                    # 同一次触发已认领到别的决策/任务/版本：不扩权、不重建。
+                    return
+                if not created and allowed and stored.status is DecisionClaimStatus.BLOCKED:
+                    engine.store.update_claim(
+                        trigger.id,
+                        status=DecisionClaimStatus.TASK_CREATED,
+                        block_reason="",
+                        at=now,
+                    )
+                if not allowed or decision is None:
+                    # IGNORE / NOTIFY / ASK / 已失效：只留审计认领，不建可执行任务。
+                    if not created and stored.status is not DecisionClaimStatus.BLOCKED:
+                        engine.store.update_claim(
+                            trigger.id,
+                            status=DecisionClaimStatus.BLOCKED,
+                            block_reason=reason,
+                            at=now,
+                        )
+                    return
+                self.unified_tasks.ensure_triggered(
+                    task_id,
+                    source,
+                    external_ref,
+                    name=name,
+                    objective=objective,
+                    authorization_ref=decision.authorization_ref,
+                    actor=TaskActor.SYSTEM,
+                )
+
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
             if previous_task_consumer is not None:
@@ -418,16 +492,15 @@ class Runtime:
                     if _blocks(outcome):
                         return outcome
                     if trigger.payload.get("unified_task"):
-                        self.unified_tasks.ensure_triggered(
-                            _trigger_task_id("sch", trigger),
-                            TaskSource.SCHEDULE,
-                            trigger.dedupe_key,
+                        _claim_and_ensure(
+                            trigger,
+                            task_id=_trigger_task_id("sch", trigger),
+                            source=TaskSource.SCHEDULE,
+                            external_ref=trigger.dedupe_key,
                             name=str(trigger.subject or trigger.schedule_id or trigger.id),
                             objective=str(
                                 trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"
                             ),
-                            authorization_ref=trigger.payload.get("authorization_ref"),
-                            actor=TaskActor.SYSTEM,
                         )
                     return outcome
 
@@ -440,16 +513,15 @@ class Runtime:
                     if _blocks(outcome):
                         return outcome
                     if trigger.payload.get("unified_task"):
-                        self.unified_tasks.ensure_triggered(
-                            _trigger_task_id("evt", trigger),
-                            TaskSource.SCHEDULE,
-                            f"event:{trigger.dedupe_key}",
+                        _claim_and_ensure(
+                            trigger,
+                            task_id=_trigger_task_id("evt", trigger),
+                            source=TaskSource.SCHEDULE,
+                            external_ref=f"event:{trigger.dedupe_key}",
                             name=str(trigger.subject or trigger.event_type or trigger.id),
                             objective=str(
                                 trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"
                             ),
-                            authorization_ref=trigger.payload.get("authorization_ref"),
-                            actor=TaskActor.SYSTEM,
                         )
                     return outcome
 
@@ -521,6 +593,130 @@ class Runtime:
         不会因此自动创建 Goal 或执行外部操作。
         """
         return self.reminders.scheduler if self.reminders is not None else None
+
+    def reconcile_triggered_tasks(self) -> list[dict[str, Any]]:
+        """有界对账历史 PROCESSED 记录：只标记原因，不删除任务或用户数据。
+
+        覆盖两个中断点：`task_created_session_unbound`（任务已建、会话未绑定）与
+        `session_created_binding_uncommitted`（会话已建、绑定未提交）。决策非
+        EXECUTE 或已失效的认领标为 `blocked_no_execution`，没有会话的草稿不执行。
+        """
+        engine = self.proactive
+        if engine is None:
+            return []
+        now = self.clock.now()
+        # 历史 PROCESSED 记录（分流门禁上线前建的任务）没有认领关系：按 trigger
+        # 的去重键找回至多一个任务，补一条只读认领用于标记/对账，不删除任何数据。
+        known = {claim.trigger_id for claim in engine.store.list_claims()}
+        tasks = self.unified_tasks.list_tasks()
+        for decision in engine.store.list_decisions():
+            if decision.trigger_id in known:
+                continue
+            trigger = engine.trigger_store.get_trigger(decision.trigger_id)
+            if trigger is None:
+                continue
+            keys = {
+                f"{TaskSource.SCHEDULE.value}:{trigger.dedupe_key}",
+                f"{TaskSource.SCHEDULE.value}:event:{trigger.dedupe_key}",
+            }
+            task = next((t for t in tasks if t.links.trigger_key in keys), None)
+            if task is None:
+                continue
+            version = engine.required_version(trigger)
+            engine.store.commit_claim(
+                DecisionClaim(
+                    claim_id=f"claim:{trigger.id}",
+                    decision_id=decision.decision_id,
+                    trigger_id=trigger.id,
+                    task_id=task.id,
+                    task_key=str(task.links.trigger_key),
+                    required_version=version,
+                    status=DecisionClaimStatus.TASK_CREATED,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            known.add(decision.trigger_id)
+        rows: list[dict[str, Any]] = []
+        for claim in engine.store.list_claims():
+            row: dict[str, Any] = {
+                "trigger_id": claim.trigger_id,
+                "decision_id": claim.decision_id,
+                "task_id": claim.task_id,
+                "claim_status": claim.status.value,
+                "block_reason": claim.block_reason,
+                "required_version": claim.required_version,
+            }
+            trigger = engine.trigger_store.get_trigger(claim.trigger_id)
+            if trigger is not None:
+                allowed, reason, _ = engine.should_execute(trigger)
+                if not allowed and claim.status is not DecisionClaimStatus.BLOCKED:
+                    engine.store.update_claim(
+                        claim.trigger_id,
+                        status=DecisionClaimStatus.BLOCKED,
+                        block_reason=reason,
+                        at=now,
+                    )
+                    row["claim_status"] = DecisionClaimStatus.BLOCKED.value
+                    row["block_reason"] = reason
+            task = self.unified_tasks.get(claim.task_id)
+            if task is None:
+                row["task_status"] = "missing"
+                row["checkpoint"] = "task_missing"
+                rows.append(row)
+                continue
+            row["task_status"] = task.status.value
+            session_id = task.links.primary_session_id
+            if claim.status is DecisionClaimStatus.BLOCKED:
+                row["checkpoint"] = "blocked_no_execution"
+            elif session_id is None:
+                if claim.status is not DecisionClaimStatus.TASK_CREATED:
+                    engine.store.update_claim(
+                        claim.trigger_id, status=DecisionClaimStatus.TASK_CREATED, at=now
+                    )
+                    row["claim_status"] = DecisionClaimStatus.TASK_CREATED.value
+                row["checkpoint"] = "task_created_session_unbound"
+            elif claim.status is not DecisionClaimStatus.BOUND:
+                engine.store.update_claim(
+                    claim.trigger_id,
+                    status=DecisionClaimStatus.SESSION_CREATED,
+                    session_id=session_id,
+                    at=now,
+                )
+                row["claim_status"] = DecisionClaimStatus.SESSION_CREATED.value
+                row["checkpoint"] = "session_created_binding_uncommitted"
+            else:
+                row["checkpoint"] = "bound"
+            rows.append(row)
+        return rows
+
+    def commit_decision_claim_binding(self, trigger_id: str, session_id: str) -> bool:
+        """会话创建后提交绑定；决策失效则拒绝并标记原因，不删除已建任务。"""
+        engine = self.proactive
+        if engine is None:
+            return False
+        trigger = engine.trigger_store.get_trigger(trigger_id)
+        if trigger is None:
+            return False
+        allowed, reason, _ = engine.should_execute(trigger)
+        if not allowed:
+            engine.store.update_claim(
+                trigger_id,
+                status=DecisionClaimStatus.BLOCKED,
+                block_reason=reason,
+                at=self.clock.now(),
+            )
+            return False
+        claim = engine.store.get_claim(trigger_id)
+        if claim is None or claim.status is DecisionClaimStatus.BLOCKED:
+            return False
+        updated = engine.store.update_claim(
+            trigger_id,
+            status=DecisionClaimStatus.BOUND,
+            session_id=session_id,
+            at=self.clock.now(),
+        )
+        return updated is not None
 
     @classmethod
     async def create(

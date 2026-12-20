@@ -22,13 +22,15 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from pydantic import Field, field_validator
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
 from universal_agent.agent.runtime.proactive.contracts import (
     BudgetUsage,
+    DecisionClaim,
+    DecisionClaimStatus,
     DecisionRecord,
     DecisionStatus,
 )
@@ -87,15 +89,19 @@ class ProactiveStore:
         *,
         max_decisions: int = 500,
         max_budget_entries: int = 200,
+        max_claims: int = 500,
     ) -> None:
         self._dir = Path(data_dir)
         self._decisions_path = self._dir / "decisions.json"
         self._state_path = self._dir / "state.json"
+        self._claims_path = self._dir / "claims.json"
         self._max_decisions = max(1, max_decisions)
         self._max_budget_entries = max(1, max_budget_entries)
+        self._max_claims = max(1, max_claims)
         self._lock = threading.RLock()
         self._loaded = False
         self._decisions: list[DecisionRecord] = []
+        self._claims: list[DecisionClaim] = []
         self._state = ProactiveAttentionState()
         self.load_errors = 0
 
@@ -106,6 +112,10 @@ class ProactiveStore:
     @property
     def state_path(self) -> Path:
         return self._state_path
+
+    @property
+    def claims_path(self) -> Path:
+        return self._claims_path
 
     # ------------------------------------------------------------ 读写
 
@@ -133,6 +143,20 @@ class ProactiveStore:
                 except Exception:
                     # 单条损坏记录跳过并计数，不连带丢弃其余合法历史。
                     self.load_errors += 1
+        claims: list[DecisionClaim] = []
+        if self._claims_path.exists():
+            try:
+                raw_claims = json.loads(self._claims_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise ProactiveStateError(f"invalid proactive claims file: {exc}") from exc
+            if not isinstance(raw_claims, list):
+                raise ProactiveStateError("proactive claims file must contain a JSON array")
+            for item in raw_claims:
+                try:
+                    claims.append(DecisionClaim.model_validate(item))
+                except Exception:
+                    # 单条损坏的认领记录跳过并计数，不连带丢弃其余历史。
+                    self.load_errors += 1
         state = ProactiveAttentionState()
         if self._state_path.exists():
             try:
@@ -141,6 +165,7 @@ class ProactiveStore:
             except Exception as exc:
                 raise ProactiveStateError(f"invalid proactive state file: {exc}") from exc
         self._decisions = decisions
+        self._claims = claims
         self._state = state
         self._loaded = True
 
@@ -156,6 +181,18 @@ class ProactiveStore:
             self._state_path,
             json.dumps(self._state.model_dump(mode="json"), ensure_ascii=False, indent=2),
         )
+
+    def _save_claims_unlocked(self) -> None:
+        payload = [claim.model_dump(mode="json") for claim in self._claims]
+        _atomic_write_text(
+            self._claims_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+    def _prune_claims_unlocked(self) -> None:
+        overflow = len(self._claims) - self._max_claims
+        if overflow > 0:
+            del self._claims[:overflow]
 
     def _prune_decisions_unlocked(self) -> None:
         overflow = len(self._decisions) - self._max_decisions
@@ -270,6 +307,69 @@ class ProactiveStore:
                 )
                 self._decisions[index] = updated
                 self._save_decisions_unlocked()
+                return updated
+            return None
+
+    # ------------------------------------------------------------ 决策认领关系（先落盘再建会话）
+
+    def get_claim(self, trigger_id: str) -> DecisionClaim | None:
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            return next((c for c in self._claims if c.trigger_id == trigger_id), None)
+
+    def get_claim_by_task(self, task_id: str) -> DecisionClaim | None:
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            return next((c for c in self._claims if c.task_id == task_id), None)
+
+    def list_claims(self) -> list[DecisionClaim]:
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            return [claim.model_copy(deep=True) for claim in self._claims]
+
+    def commit_claim(self, claim: DecisionClaim) -> tuple[DecisionClaim, bool]:
+        """按 trigger_id 幂等认领：同一次触发只映射一个任务，不覆盖既有绑定。"""
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            for existing in self._claims:
+                if existing.trigger_id == claim.trigger_id:
+                    return existing, False
+            self._claims.append(claim)
+            self._prune_claims_unlocked()
+            self._save_claims_unlocked()
+            return claim, True
+
+    def update_claim(
+        self,
+        trigger_id: str,
+        *,
+        status: DecisionClaimStatus | None = None,
+        session_id: str | None = None,
+        block_reason: str | None = None,
+        required_version: str | None = None,
+        at: datetime | None = None,
+    ) -> DecisionClaim | None:
+        """更新认领检查点；`BLOCKED` 只写原因，绝不删除任务或决策。"""
+        with self._lock:
+            self._ensure_loaded_unlocked()
+            for index, claim in enumerate(self._claims):
+                if claim.trigger_id != trigger_id:
+                    continue
+                patch: dict[str, Any] = {
+                    "updated_at": to_utc(at) if at is not None else utc_now()
+                }
+                if status is not None:
+                    patch["status"] = status
+                if session_id is not None:
+                    patch["session_id"] = session_id
+                if block_reason is not None:
+                    # 空串显式清空旧的阻断原因（从 BLOCKED 恢复为可执行认领时用）。
+                    patch["block_reason"] = block_reason[:256] or None
+                if required_version is not None:
+                    patch["required_version"] = required_version
+                updated = claim.model_copy(update=patch)
+                self._claims[index] = updated
+                self._save_claims_unlocked()
                 return updated
             return None
 
