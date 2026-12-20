@@ -565,11 +565,18 @@ class Compactor:
         nodes: Sequence[tuple[int, Message]],
         *,
         force: bool = False,
+        threshold_override: int | None = None,
+        keep_override: int | None = None,
         carried_seq: int | None = None,
         carried_start_seq: int | None = None,
         carried: str | None = None,
     ) -> CompactionPlan | None:
         """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
+
+        `threshold_override` 是"工具结果压力"这类独立触发线：调用方判定压力已到，
+        用更低的字符阈值复用同一套压缩逻辑。保留量仍用 `self._keep`（正常 from-tail
+        保留），不随覆盖阈值收紧——这与 `force`（上游 400）刻意不同：压力触发时
+        上下文还没满，应当尽量多留近期原文，而不是像 force 那样把保留量砍半。
 
         `force=True` 只在一种情况下传进来：上游已经用 400 明确说装不下了。
         此时**本地估算说没超也不作数**——估算按字符算，网关按 token 算，
@@ -606,12 +613,22 @@ class Compactor:
             # 少于三组：最坏情况就是全留，压了也没收益，反而多花一次调用。
             return None
         total = sum(_unit_chars(unit) for unit in units)
-        if not force and total <= self._threshold:
+        threshold = self._threshold if threshold_override is None else threshold_override
+        if not force and total <= threshold:
             return None
 
-        # 强制压缩时把保留量收紧到一半：上游说装不下，再按原比例留 35% 可能还是装不下，
-        # 结果就是压了一次、重发还是 400，白花一次摘要调用。
-        keep_budget = self._keep if not force else min(self._keep, max(1, total // 2))
+        # 保留量优先级：压力触发的显式覆盖 > force 的收紧 > 常规 keep。
+        # 压力压缩必须用独立保留量：全局 compact_keep×max_chars（如 0.4×300k=120k）
+        # 可能比压力阈值（90k）还大——压完仍高于阈值，等于白压一次。用阈值的一半
+        # 作保留量，压完能真正降下来，才有"折叠旧结果"的实际收益。
+        if keep_override is not None:
+            keep_budget = keep_override
+        elif force:
+            # 强制压缩时把保留量收紧到一半：上游说装不下，再按原比例留 35% 可能还是装不下，
+            # 结果就是压了一次、重发还是 400，白花一次摘要调用。
+            keep_budget = min(self._keep, max(1, total // 2))
+        else:
+            keep_budget = self._keep
 
         # 从尾部往前保留：越靠近现在的消息越重要，这不是权衡，是上下文的本义。
         kept = 0

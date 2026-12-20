@@ -134,6 +134,10 @@ class Settings(StrictModel):
     # 只有 25% 预算的净增长空间：档位调大时这两个值若不跟着走，压缩还会一样频繁。
     compact_at: float = 0.6
     compact_keep: float = 0.35
+    # 工具结果累积压力阈值（字符）。0 = 关闭（默认，行为不变）；>0 时，单 turn 内
+    # 工具结果累积超过它就在 step 边界集中压一次，避免长任务里历史一路涨到吃满窗口。
+    # 建议设在 `max_prompt_chars × compact_at` 的 1/4 ~ 1/3（如 300k 预算设 60k~80k）。
+    tool_result_compact_chars: int = 0
     approval_timeout_s: float = 300.0
     # —— 持续任务驱动（UA-1）——
     # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
@@ -473,6 +477,11 @@ class Settings(StrictModel):
             raise ConfigError(
                 f"UA_COMPACT_KEEP={compact_keep} must be smaller than UA_COMPACT_AT={compact_at}"
             )
+        tool_result_compact_chars = _nonnegative_int(
+            merged.get("UA_TOOL_RESULT_COMPACT_CHARS"),
+            fallback=0,
+            name="UA_TOOL_RESULT_COMPACT_CHARS",
+        )
         settings = cls(
             workspace=base,
             workspaces=_workspaces(merged.get("UA_WORKSPACES"), base=base),
@@ -501,6 +510,7 @@ class Settings(StrictModel):
             safety_margin_tokens=safety_margin_tokens,
             compact_at=compact_at,
             compact_keep=compact_keep,
+            tool_result_compact_chars=tool_result_compact_chars,
             context_2_0=(
                 merged.get("UA_CONTEXT_2_0", "1").lower() not in {"0", "false", "no", "off"}
             ),

@@ -38,7 +38,11 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
-from universal_agent.agent.context.builder.builder import BuiltContext, ContextBuilder
+from universal_agent.agent.context.builder.builder import (
+    BuiltContext,
+    ContextBuilder,
+    estimate_chars,
+)
 from universal_agent.agent.context.builder.compact import (
     Compactor,
     carry_protected,
@@ -249,6 +253,13 @@ class AgentConfig:
     compaction: bool = True
     compact_at: float = 0.6
     compact_keep: float = 0.35
+    # 工具结果压力阈值（字符）。**默认 0 = 关闭**，行为与引入前逐字一致。
+    # >0 时，单 turn 内可见历史里的工具结果累积字符一旦超过它，就在 step 边界
+    # 集中压一次（复用现有 Compactor，不新建压缩器）。它比 `compact_at × max_chars`
+    # 小得多：后者对 300k 预算是 210k，而联网调研 30 步就能堆到 66k——等到 210k
+    # 早已把窗口吃满。压完写 compaction 事件、建立新稳定前缀；每 turn 最多因压力
+    # 压一次，避免反复改写同一批旧结果。
+    tool_result_compact_chars: int = 0
     # 模型上下文窗口（token）。**默认 0 = 关闭**，压缩仍只由 `compact_at × max_chars`
     # 的字符口径触发——与引入本字段之前逐字一致（见 DEC-002 口径 A）。
     # 只有 > 0（或 `CallSpec.capability` 显式声明了窗口）时才在发请求前按 token
@@ -508,6 +519,11 @@ class Agent:
         # 压缩冷却：失败或收益不足时跳过若干轮。没有它，一次配置错误会让每个 turn
         # 都重试一次注定失败的摘要调用——日志里全是同一行 warning，而上下文一点没短。
         self._compact_resume_turn = 0
+        # 工具结果压力压缩的基线：上次因压力压缩**之后**可见的工具结果字符数。
+        # 触发条件是"相对基线又新增了 threshold"，而不是"绝对超过 threshold"——
+        # 后者会在压完后（仍留着 keep 量）立刻再次触发，反复改写同一批旧结果。
+        # 基线制保证每次压的都是**新攒出来的**旧结果，符合"避免反复修改旧结果"。
+        self._tr_pressure_baseline = 0
         self._compactor = _compactor_for(self._config)
         # token 记账 + 发前估算。没声明窗口时它照样逐步 `record`（成本是一次字段加法），
         # 但 `_drive` 里的发前闸门整段跳过——默认路径零估算、零事件、零额外调用。
@@ -642,6 +658,8 @@ class Agent:
         if config is not None:
             self._config = config
             self._compactor = _compactor_for(config)
+            # 压力阈值换了就重置基线，让新阈值从当前历史重新起算。
+            self._tr_pressure_baseline = 0
             # 任务状态缓存由配置与日志派生的键控制；配置换了（例如 `context_2_0` 开关
             # 或块预算变化）直接清掉，旧的渲染结果不能跨配置复用。
             self._task_state_cache = None
@@ -1979,7 +1997,68 @@ class Agent:
             reason=f"still {reestimated} > {decision.input_budget} after compaction",
         )
 
-    async def _maybe_compact(self, spec: CallSpec, turn: int, *, force: bool = False) -> bool:
+    def _tool_result_chars(self) -> int:
+        """当前可见历史里工具结果的累积字符（含 `[seq=N]` 定位前缀与协议包装）。
+
+        用 `fold_surface_nodes` 而不是原始 events：被裁剪/压缩遮蔽的旧结果不再计入
+        压力——否则压过一次之后压力永远不降，每 turn 都会再压一遍。口径与
+        `ContextBuilder` 同源（`estimate_chars`），也与追踪面板的 `tool_results` 分类
+        一致，便于用面板数据对齐阈值。
+        """
+        return sum(
+            estimate_chars([message])
+            for _, message in fold_surface_nodes(self._log.events)
+            if isinstance(message, ToolResultMessage)
+        )
+
+    async def _compact_if_tool_pressure(self, spec: CallSpec, turn: int) -> bool:
+        """工具结果相对上次压缩后又新增了一整个阈值，才集中压一次。返回是否真压掉。
+
+        这是"近期结果保留原文、旧信息适时折叠"的触发器：正常追加式历史不碰，只有
+        压力线到了才复用现有 `Compactor` 折叠最早的一段。阈值、保留量、摘要生成、
+        carried 保护、warm prefix 与持久化全部走 `_maybe_compact` 的既有路径，不新建
+        压缩器、不新建存储。
+
+        触发线是"相对基线新增 threshold"，不是"绝对超过 threshold"：压缩后近期
+        keep 量仍在视野里，若按绝对线判断会立刻再次触发、反复改写同一批旧结果。
+        基线制让每次压的都是新攒出来的旧结果——既不让上下文无界增长，也不按固定
+        轮次删结果。摘要失败/收益不足时 `_maybe_compact` 自行放弃并记冷却，基线不动，
+        下一 step 再试。
+        """
+        threshold = self._config.tool_result_compact_chars
+        if threshold <= 0:
+            return False
+        chars = self._tool_result_chars()
+        if chars <= self._tr_pressure_baseline + threshold:
+            return False
+        self._log_context_diagnostic(
+            reason="tool_result_pressure",
+            counts={
+                "tool_result_chars": chars,
+                "baseline": self._tr_pressure_baseline,
+                "threshold": threshold,
+            },
+        )
+        # 保留量取阈值的一半：全局 compact_keep×max_chars（0.4×300k=120k）比压力阈值
+        # （90k）还大，压完仍超线等于白压。用阈值一半保留近期原文，折叠更早的结果。
+        keep = max(1, threshold // 2)
+        compacted = await self._maybe_compact(
+            spec, turn, threshold_override=threshold, keep_override=keep
+        )
+        if compacted:
+            # 压缩后重算基线：被折叠的旧结果已退出视野，剩下的就是新的起算点。
+            self._tr_pressure_baseline = self._tool_result_chars()
+        return compacted
+
+    async def _maybe_compact(
+        self,
+        spec: CallSpec,
+        turn: int,
+        *,
+        force: bool = False,
+        threshold_override: int | None = None,
+        keep_override: int | None = None,
+    ) -> bool:
         """超过阈值就把最早的一段换成摘要。返回是否真的压掉了东西。
 
         `force=True` 用于"上游已经 400 说装不下"这种情况：跳过阈值与冷却。
@@ -2027,9 +2106,15 @@ class Agent:
             )
             return False
         nodes = fold_surface_nodes(self._log.events)
+        # 压缩摘要里的工具结果也要带 `[seq=N]` 定位前缀：与 `_surface_nodes` 给模型
+        # 可见文本标注同理。摘要会淘汰早期原文，若摘要正文里没有 seq，模型压缩后
+        # 就失去回查索引——`task_recall` 按 seq 回查时无从下手。标注只改渲染副本。
+        nodes = [_annotate_tool_result_seq(node) for node in nodes]
         plan = compactor.plan(
             nodes,
             force=force,
+            threshold_override=threshold_override,
+            keep_override=keep_override,
             carried_seq=self._visible_summary_seq(),
             carried_start_seq=self._visible_summary_start_seq(),
             # 正文从事件读：裁剪可能已经把摘要节点遮蔽掉了，那时按 seq 在 targets 里
@@ -3091,6 +3176,12 @@ class Agent:
                     self._turn_stop_notes = stop.notes
 
                 await self._run_tools(calls, turn, step)
+
+                # 工具结果压力：本步执行完、历史已追加后再判定。压掉的是**更早**的
+                # 一段（from-tail 保留），刚产出的结果仍在近期保留区，不影响本步产出。
+                # 压缩失败会自行放弃并留冷却；这里的返回值不驱动控制流，只是让类型
+                # 检查明确"调用被 await 过"。
+                await self._compact_if_tool_pressure(spec, turn)
 
                 if stop.decision is TurnStopDecision.STOP:
                     return TurnResult(

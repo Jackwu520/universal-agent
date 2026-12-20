@@ -1737,6 +1737,8 @@ class Runtime:
             max_chars=self.settings.max_prompt_chars,
             compact_at=self.settings.compact_at,
             compact_keep=self.settings.compact_keep,
+            # 工具结果压力阈值：单 turn 内工具结果累积超过它就在 step 边界集中压一次。
+            tool_result_compact_chars=self.settings.tool_result_compact_chars,
             # Context 2.0：全部单向接线（Settings → AgentConfig），Agent 不读 Settings。
             context_2_0=self.settings.context_2_0,
             context_dynamic=self.settings.context_dynamic,

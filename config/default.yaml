@@ -22,6 +22,7 @@ UA_MAX_PROMPT_CHARS: 160000   # 支持 300k 这种档位写法
 UA_LLM_CONTEXT_WINDOW: 0      # 模型真实窗口；0 = 不夹取
 UA_COMPACT_AT: 0.6            # 预算用到 60% 触发压缩
 UA_COMPACT_KEEP: 0.35         # 压缩后保留 35%（必须小于 compact_at）
+UA_TOOL_RESULT_COMPACT_CHARS: 0  # 工具结果压力阈值(字符)；0=关闭，>0 时单 turn 内超阈值集中压一次
 
 # —— 路径 ——
 UA_DATA_DIR: .ua              # 会话、附件、世界状态都落在这里
