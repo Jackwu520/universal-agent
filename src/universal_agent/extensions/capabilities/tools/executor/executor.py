@@ -178,6 +178,7 @@ class ToolExecutor:
         result_batch_budget_chars: int = 0,
         max_parallel: int = 0,
         full_auto_no_ask: bool = False,
+        allow_external_tools: bool = False,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -212,6 +213,10 @@ class ToolExecutor:
         # 不再弹审批窗。默认 False 保持库语义与既有测试不变；只有装配层按配置显式
         # 打开才生效。注意 DENY 不受影响——readonly/deny 档位与显式拒绝仍然拒绝。
         self._full_auto_no_ask = full_auto_no_ask
+        # 外部工具独立显式授权：与“能力组启用”是两件事。默认关闭，且不参与
+        # full_auto_no_ask 的 ASK→ALLOW 升级——浏览器/外部文档/代码索引工具的
+        # 真实权限边界不在 UA 内，不能靠全自动档位推定用户已授权。
+        self._allow_external_tools = allow_external_tools
         self._validity_guard = validity_guard
         self._audit = audit
         # 第一层结果治理预算：0 = 关闭（旧行为）。单条预算管"一个结果别太长"，
@@ -308,6 +313,15 @@ class ToolExecutor:
                 call,
                 _failed(ErrorCode.TOOL_DENIED, blocked),
                 Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
+
+        if definition.requires_external_authorization and not self._allow_external_tools:
+            reason = "外部工具未显式授权（UA_ALLOW_EXTERNAL_TOOLS=0）"
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, reason),
+                Decision(kind=DecisionKind.DENY, reason=reason, rule="external-authorization"),
                 started,
             )
 
