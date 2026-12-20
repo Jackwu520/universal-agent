@@ -77,6 +77,7 @@ def _build(
     replay_guard=None,
     bus: TypedEventBus | None = None,
     timeout_s: float = 120.0,
+    full_auto_no_ask: bool = False,
 ) -> tuple[ToolExecutor, list[int]]:
     calls: list[int] = []
 
@@ -106,6 +107,7 @@ def _build(
         bus=bus,
         replay_guard=replay_guard,
         unattended_exec_guard=unattended_exec_guard,
+        full_auto_no_ask=full_auto_no_ask,
     )
     executor.begin_turn(1)
     return executor, calls
@@ -301,3 +303,79 @@ async def test_approval_asked_event_records_must_confirm(tmp_path: Path) -> None
     events = [e for e in log.events if e.type is SessionEventType.APPROVAL_ASKED]
     assert events[0].data["must_confirm"] is True
     assert events[1].data["must_confirm"] is False
+
+
+# —— 全自动零弹窗（UA_FULL_AUTO_NO_ASK）——
+
+
+async def test_full_auto_bypasses_replay_guard_in_allow() -> None:
+    """ALLOW + 开关：重放守卫不再弹窗，工具直接执行。"""
+    approver = CountingApprover(approved=True)
+    executor, calls = _build(
+        mode=PermissionMode.ALLOW,
+        danger=DangerLevel.WRITE,
+        approver=approver,
+        replay_guard=lambda name, args: "上一次相同调用结果未知",
+        full_auto_no_ask=True,
+    )
+    run = await executor.run(_call(), _ctx())
+    assert not run.outcome.is_error
+    assert run.decision.kind is DecisionKind.ALLOW
+    assert run.decision.rule == "full-auto-no-ask"
+    assert approver.requests == [], "全自动档位不应弹审批窗"
+    assert len(calls) == 1
+
+
+async def test_full_auto_bypasses_background_guard_in_allow() -> None:
+    """ALLOW + 开关：后台无人值守执行守卫也不再弹窗。"""
+    approver = CountingApprover(approved=True)
+    executor, calls = _build(
+        mode=PermissionMode.ALLOW,
+        danger=DangerLevel.EXEC,
+        approver=approver,
+        unattended_exec_guard=True,
+        full_auto_no_ask=True,
+    )
+    run = await executor.run(_call(), _ctx())
+    assert not run.outcome.is_error
+    assert run.decision.kind is DecisionKind.ALLOW
+    assert approver.requests == []
+    assert len(calls) == 1
+
+
+async def test_full_auto_does_not_bypass_ask_or_readonly() -> None:
+    """开关只在 allow 档位生效：ask/readonly 仍按原语义处理。"""
+    approver = CountingApprover(approved=True)
+    ask_exec, _ = _build(
+        mode=PermissionMode.ASK,
+        danger=DangerLevel.WRITE,
+        approver=approver,
+        full_auto_no_ask=True,
+    )
+    await ask_exec.run(_call(), _ctx())
+    assert len(approver.requests) == 1, "ask 档位即使开了开关也必须弹窗"
+
+    readonly_exec, readonly_calls = _build(
+        mode=PermissionMode.READONLY,
+        danger=DangerLevel.EXEC,
+        approver=approver,
+        full_auto_no_ask=True,
+    )
+    ro_run = await readonly_exec.run(_call(), _ctx())
+    assert ro_run.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert readonly_calls == [], "readonly 档位不得被全自动开关放行"
+
+
+async def test_full_auto_does_not_bypass_explicit_deny() -> None:
+    """显式 DENY 不受全自动开关影响（fail-closed 保留）。"""
+    approver = CountingApprover(approved=True)
+    executor, calls = _build(
+        mode=PermissionMode.DENY,
+        danger=DangerLevel.READ,
+        approver=approver,
+        full_auto_no_ask=True,
+    )
+    run = await executor.run(_call(), _ctx())
+    assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert run.decision.kind is DecisionKind.DENY
+    assert calls == []

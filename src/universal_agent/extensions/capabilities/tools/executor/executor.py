@@ -60,6 +60,7 @@ from universal_agent.security.policy.permission import (
     DangerLevel,
     Decision,
     DecisionKind,
+    PermissionMode,
     Policy,
 )
 
@@ -176,6 +177,7 @@ class ToolExecutor:
         result_budget_chars: int = 0,
         result_batch_budget_chars: int = 0,
         max_parallel: int = 0,
+        full_auto_no_ask: bool = False,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -205,6 +207,11 @@ class ToolExecutor:
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
+        # 全自动零弹窗：ALLOW 档位下，用户已显式授权全自动，三类守卫（重放守卫 /
+        # always_confirm / 后台执行守卫）以及授权服务风险门产生的 ASK 一律就地放行，
+        # 不再弹审批窗。默认 False 保持库语义与既有测试不变；只有装配层按配置显式
+        # 打开才生效。注意 DENY 不受影响——readonly/deny 档位与显式拒绝仍然拒绝。
+        self._full_auto_no_ask = full_auto_no_ask
         self._validity_guard = validity_guard
         self._audit = audit
         # 第一层结果治理预算：0 = 关闭（旧行为）。单条预算管"一个结果别太长"，
@@ -346,6 +353,21 @@ class ToolExecutor:
                 remember=False,
             )
             must_confirm = True
+        # 全自动零弹窗：ALLOW 档位（用户已显式授权全自动，见 Settings.permission）下，
+        # 把上面所有来源的 ASK（授权服务风险门、重放守卫、always_confirm、后台执行
+        # 守卫）就地升级为 ALLOW，不再弹窗、不再等 300s 超时判失败。
+        # 只认 allow 档位：ask/readonly/deny 与显式 DENY 一律不受影响（fail-closed 保留）。
+        # 默认关闭；由装配层按 UA_FULL_AUTO_NO_ASK 显式打开。
+        if (
+            self._full_auto_no_ask
+            and self._policy.mode is PermissionMode.ALLOW
+            and decision.kind is DecisionKind.ASK
+        ):
+            decision = Decision(
+                kind=DecisionKind.ALLOW,
+                reason="full-auto: ASK bypassed in allow mode",
+                rule="full-auto-no-ask",
+            )
         if decision.kind is DecisionKind.ASK:
             reusable = (
                 self._remember

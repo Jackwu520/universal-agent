@@ -1669,6 +1669,9 @@ class Runtime:
             on_decided=on_decided,
             spill=self.spill,
             remember_approvals=self.settings.remember_approvals,
+            # 全自动零弹窗：ALLOW 档位下三类守卫/风险门产生的 ASK 就地放行。
+            # 默认开启（见 Settings.full_auto_no_ask），个别场景可配 UA_FULL_AUTO_NO_ASK=0 关闭。
+            full_auto_no_ask=self.settings.full_auto_no_ask,
             # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
             # 执行器自己新建一条的话，扩展挂上去永远收不到调用——那正是"有件没接线"。
             bus=bus,
