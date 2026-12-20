@@ -143,6 +143,11 @@ class Settings(StrictModel):
     tool_result_single_chars: int = 6_000
     tool_result_batch_chars: int = 24_000
     approval_timeout_s: float = 300.0
+    # 全自动零弹窗：permission=allow（用户已显式授权全自动）时，把三类守卫
+    # （重放守卫 / always_confirm / 后台执行守卫）与授权服务风险门产生的 ASK
+    # 就地放行，不再弹窗、不再等超时判失败。默认开启以匹配默认 ALLOW 档位；
+    # 设为 0 可恢复"全自动下仍逐次确认"的严格行为。DENY/readonly 不受影响。
+    full_auto_no_ask: bool = True
     # —— 持续任务驱动（UA-1）——
     # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
     # 关闭后驱动不启动（目标仍可被手动操作），用于脚本化测试或不希望自动续跑的部署。
@@ -576,6 +581,9 @@ class Settings(StrictModel):
                 not in {"0", "false", "no", "off"}
             ),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
+            full_auto_no_ask=(
+                merged.get("UA_FULL_AUTO_NO_ASK", "1").lower() not in {"0", "false", "no"}
+            ),
             task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
             task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
             task_driver_max_concurrent=int(merged.get("UA_TASK_DRIVER_MAX_CONCURRENT") or 1),
