@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -133,6 +135,31 @@ def _approval_resource_key(arguments: dict[str, JsonValue]) -> str:
         if key in arguments and isinstance(arguments[key], (str, int, float))
     ]
     return "|".join(parts)
+
+
+# 会参与路径归一化的资源键；`url`/`command`/`argv`/`to`/`recipient` 不是文件路径，
+# 不做 realpath 解析（URL 的 "/" 不是目录分隔符，命令字符串也不该被当路径）。
+_PATH_RESOURCE_KEYS = frozenset(
+    {"path", "file", "filename", "file_path", "src", "dst", "target", "destination"}
+)
+# 无法解析真实路径时的保守冲突键：让所有"边界不确定"的写调用彼此串行，
+# 而不是被当成无冲突键而一起并行。
+_UNRESOLVED_RESOURCE_KEY = "write:__unresolved_resource__"
+
+
+def _resolve_conflict_path(value: str) -> str | None:
+    """把路径解析成规范真实路径，用于冲突键收敛；失败返回 None。
+
+    解析符号链接与常见别名（`..`、`.`、Windows 反斜杠、`~`），让"同一真实目标
+    的不同写法"落到同一个键上；同时以 POSIX 形式输出，跨平台一致。
+    """
+    try:
+        resolved = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    text = resolved.as_posix()
+    # Windows 文件系统大小写不敏感：不过滤大小写会让同一文件的两种写法逃过冲突。
+    return text.casefold() if os.name == "nt" else text
 
 
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
@@ -731,8 +758,19 @@ class ToolExecutor:
                         occupied.append(set())
                     groups[0].append(index)
                     continue
+                # 真实路径无法解析：边界不可判定，独占一组与其他调用串行（组间本就
+                # 顺序 await）。既不让这类调用并入别组，也不让别的调用并入它所在的组。
+                if _UNRESOLVED_RESOURCE_KEY in keys:
+                    groups.append([index])
+                    occupied.append(set(keys))
+                    continue
                 target = next(
-                    (i for i, taken in enumerate(occupied) if keys.isdisjoint(taken)), None
+                    (
+                        i
+                        for i, taken in enumerate(occupied)
+                        if _UNRESOLVED_RESOURCE_KEY not in taken and keys.isdisjoint(taken)
+                    ),
+                    None,
                 )
                 if target is None:
                     groups.append([index])
@@ -769,7 +807,11 @@ class ToolExecutor:
         只对通过 `_parallelizable` 的调用取冲突键，而这些调用要么 `concurrency_safe`
         为真（工具自己承诺无干扰），要么是只读参数组合，因此保守放宽不会引入写竞争。
 
-        父子路径：把 `path` 的每个祖先目录也作为键，避免"写 a/ 与写 a/b.txt"同时跑。
+        路径类资源先解析真实路径（`Path.resolve()`）：符号链接、`..`、`.`、`~`、
+        Windows 反斜杠这些别名收敛到同一键，避免"同一目标两种写法"逃过冲突。
+        每个祖先目录也作为键，覆盖"写 a/ 与写 a/b.txt"的父子冲突。真实路径无法
+        解析时给出统一哨兵键，让所有边界不确定的写调用彼此串行（fail-closed）。
+        非路径资源（URL/命令/收件人）仍按原值指纹，不做 realpath。
         """
         definition = self._registry.get(call.name)
         if definition is None:
@@ -782,14 +824,21 @@ class ToolExecutor:
             value = call.arguments.get(key)
             if not isinstance(value, str) or not value:
                 continue
-            keys.add(f"write:{key}={value}")
-            # 父子路径：Windows 反斜杠与 POSIX 正斜杠都归一化。
-            normalized = value.replace("\\", "/").strip("/")
-            parts = [p for p in normalized.split("/") if p]
-            prefix = ""
-            for part in parts:
-                prefix = f"{prefix}/{part}" if prefix else part
-                keys.add(f"path:{prefix}")
+            if key in _PATH_RESOURCE_KEYS:
+                real = _resolve_conflict_path(value)
+                if real is None:
+                    keys.add(_UNRESOLVED_RESOURCE_KEY)
+                    continue
+                # 精确键落在真实路径上：别名相同则键相同 → 必串行。
+                keys.add(f"write:path={real}")
+                # 父子冲突：真实路径的每个祖先目录都作为键。
+                prefix = ""
+                for part in (seg for seg in real.split("/") if seg):
+                    prefix = f"{prefix}/{part}" if prefix else part
+                    keys.add(f"path:{prefix}")
+            else:
+                # URL / 命令 / 收件人等非路径资源：保持原值精确指纹。
+                keys.add(f"write:{key}={value}")
         return keys
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:

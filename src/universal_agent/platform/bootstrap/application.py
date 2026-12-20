@@ -156,7 +156,8 @@ from universal_agent.extensions.worlds.news.providers import (
     RssNewsProvider,
 )
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
-from universal_agent.extensions.worlds.web.providers import HttpFetchProvider
+from universal_agent.extensions.worlds.web.providers import HttpFetchProvider, WebSearchProvider
+from universal_agent.extensions.worlds.web.providers.http import is_private_url
 from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
@@ -367,6 +368,11 @@ class Runtime:
         # 共用这一份 Lock 字典（键是 session_id）。不同会话互不阻塞，仍可并行。
         # 它是进程内的 asyncio.Lock，不是跨进程文件锁（单进程 V1 假设不变）。
         self.session_locks: dict[str, asyncio.Lock] = {}
+        # 写型子代理全局串行闸门：进程内单例、跨所有 spawner 闭包共享。
+        # task 工具与后台经验提炼（_make_extract_spawner 直调 spawner）都取这把锁，
+        # 因此即便绕过 executor 的 parallel_when，写子代理也不会并发改工作区。
+        # 只读子代理不取它，继续按 subagent_max_parallel 并行。
+        self._subagent_write_lock = asyncio.Lock()
         # 统一授权：所有执行通道共用同一事实源与审批等待器，不新建权限系统。
         self.authorization = AuthorizationService(
             settings.data_dir / "authorization.json", clock=self.clock
@@ -738,6 +744,9 @@ class Runtime:
             )
         # `llm` 注入点：测试用假 provider，生产用环境变量装配。
         registry = llm or LlmRegistry.from_env(settings.llm, transport=transport)
+        # C5（D11）：从 Settings 注入模型请求并发上限（UA_LLM_MAX_PARALLEL）。
+        # 0 = 不限制；正整数 = 全 Runtime（主/子/摘要/提炼/主动/心跳）共享的在途 stream 上限。
+        registry.set_max_parallel(settings.llm_max_parallel)
         workspace = Workspace(settings.workspace)
         execution = LocalExecution(workspace, max_output_chars=settings.shell_max_output_chars)
         # 落盘目录固定在工作区内的 `.ua/spill`：模型已经有 read_file，能直接读回全文。
@@ -1007,6 +1016,44 @@ class Runtime:
             )
         elif settings.web_provider not in {"", "off"}:
             raise ValueError(f"unknown UA_WEB_PROVIDER {settings.web_provider!r}; known: http, off")
+
+        # 搜索适配（D6）：只有 provider=http + 配置完整 + 显式外发授权才接外部服务；
+        # 否则本地固定响应（零外发）或干脆不注册 web_search。线上搜索一律 NOT_RUN。
+        search_mode = settings.web_search_provider
+        search_status = "not-registered"
+        endpoint_ok = bool(settings.web_search_endpoint.strip()) and not is_private_url(
+            settings.web_search_endpoint
+        )
+        if search_mode == "http" and endpoint_ok and settings.web_search_allow_outbound:
+            seam.register(
+                WebSearchProvider(
+                    mode="http",
+                    endpoint=settings.web_search_endpoint,
+                    key_env=settings.web_search_key_env,
+                    timeout_s=settings.web_search_timeout_s,
+                    allow_private=settings.web_allow_private,
+                    max_results=settings.web_search_max_results,
+                    user_agent=settings.web_user_agent,
+                )
+            )
+            search_status = "http-endpoint (NOT_RUN: 线上未验证)"
+        elif search_mode == "none":
+            search_status = "disabled (no web_search tool)"
+        else:
+            # local（默认 / 无配置）以及 http 配置不完整 / 未授权外发，都降级到
+            # 本地固定响应：链路可验证，但绝不发起网络请求。
+            seam.register(
+                WebSearchProvider(mode="local", max_results=settings.web_search_max_results)
+            )
+            if search_mode == "http":
+                search_status = (
+                    "http-config-incomplete → local-fixture"
+                    if not endpoint_ok
+                    else "outbound-not-authorized → local-fixture"
+                )
+            else:
+                search_status = "local-fixture (NOT_RUN)"
+
         web_definitions = build_web_tools(seam)
         if web_definitions:
             worlds.append(
@@ -1015,7 +1062,8 @@ class Runtime:
                     label="网页",
                     detail=(
                         f"匿名 HTTP 抓取（{settings.web_timeout_s:g}s / "
-                        f"{settings.web_max_chars} 字，不执行 JS、不带登录态）"
+                        f"{settings.web_max_chars} 字，不执行 JS、不带登录态）；"
+                        f"搜索：{search_status}"
                     ),
                     definitions=tuple(web_definitions),
                 )
@@ -1403,6 +1451,11 @@ class Runtime:
         source = env if env is not None else self._llm_env()
         llm = LlmRegistry.from_env(source)
         settings = refresh_model_budget(self.settings, source)
+        # C5（D11）：reload 后复用同一个 Runtime 级额度，避免主链与常驻主动链各持一把闸门。
+        shared = getattr(self.llm, "concurrency", None)
+        if shared is not None:
+            llm.attach_concurrency(shared)
+        llm.concurrency.set_max_parallel(settings.llm_max_parallel)
         self.llm = llm
         self.settings = settings
         self.llm_trace_store = LlmTraceStore.from_settings(settings)
@@ -2363,6 +2416,19 @@ class Runtime:
         parallel_gate = asyncio.Semaphore(max(1, max_parallel))
 
         async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
+            # 不可逆门禁：写型子代理会改工作区，属于不可逆动作。一旦登记处持久化
+            # 降级（JSONL 追加失败），重启后无法判定其结果，故拒绝启动新写子代理。
+            # 只读子代理无副作用，不受约束，继续并行。getattr 兼容外部注入的旧 registry。
+            if not request.readonly:
+                can_start = getattr(self.subagent_runs, "can_start_new_irreversible", None)
+                if can_start is not None and not can_start():
+                    return SubagentResult(
+                        session_id="",
+                        text="",
+                        reason="blocked",
+                        steps=0,
+                        error="subagent persistence degraded: new irreversible actions paused",
+                    )
             child_log = await self.new_session(
                 # 前缀让侧栏一眼看出这是子会话；[只读] 让前端与用户直接看到并发/只读属性，
                 # 无需新增事件或前端字段（复用既有 title 展示位）。
@@ -2493,12 +2559,16 @@ class Runtime:
                 )
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
-                # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。写任务不取闸门，串行。
+                # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。
+                # 写型子代理走进程级写锁：与 executor 的 parallel_when 是同一目标的
+                # 两道闸（task 派发在批次层已串行，extract spawner 直调靠这里兜底），
+                # 不引入第二套调度器；子代理 allow_subagents=False，不会重入此锁。
                 if request.readonly:
                     async with parallel_gate:
                         result = await _run_child(agent)
                 else:
-                    result = await _run_child(agent)
+                    async with self._subagent_write_lock:
+                        result = await _run_child(agent)
                 if result is None:  # pragma: no cover - 输入非空必然有 turn
                     reason = "turn did not run"
                     _abort_bound(reason)
