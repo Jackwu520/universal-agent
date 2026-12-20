@@ -71,6 +71,30 @@ def test_tool_call_arguments_are_assembled_from_deltas() -> None:
     assert folded.finish is FR.TOOL_CALLS
 
 
+def test_empty_name_delta_does_not_erase_tool_name() -> None:
+    """真实网关流式下发：工具名只在首个 delta 给全，后续 delta 的 name 是空串。
+
+    空串不是 None，若判定写成 `is not None`，会把已拿到的名字冲成 ""，
+    折叠出的 ToolCallBlock 跑到 Tool Runtime 就变成 TOOL_NOT_FOUND。
+    """
+    chunks = [
+        BlockStart(index=2, kind="tool_call"),
+        ToolCallDelta(index=2, id="c1", name="read_file", arguments_delta='{"path":'),
+        ToolCallDelta(index=2, name="", arguments_delta=' "a.txt"}'),
+        ToolCallDelta(index=2, name="", arguments_delta=""),
+        BlockEnd(index=2),
+        FinishChunk(reason=FR.TOOL_CALLS),
+    ]
+
+    folded = fold_chunks(chunks)
+
+    calls = folded.message.tool_calls
+    assert len(calls) == 1
+    assert calls[0].name == "read_file"
+    assert calls[0].arguments == {"path": "a.txt"}
+    assert calls[0].arguments_error is None
+
+
 def test_unclosed_tool_call_is_dropped_on_max_tokens() -> None:
     """半截 JSON 不是工具调用。丢掉它，别让 Tool Runtime 去猜。"""
     chunks = tool_stream([("call_1", "shell", {"cmd": "rm -rf /tmp/x"})], close=False)
