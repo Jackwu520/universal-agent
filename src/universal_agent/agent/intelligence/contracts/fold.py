@@ -88,7 +88,10 @@ def fold_chunks(chunks: Iterable[StreamChunk]) -> FoldedStream:
             builder = _builder_for(builders, chunk.index, "tool_call")
             if chunk.id is not None:
                 builder.call_id = chunk.id
-            if chunk.name is not None:
+            # 工具名只在首个 delta 给全，后续 delta 常带空串 ""。空串不是 None，
+            # 若用 `is not None` 会把已拿到的名字冲成 ""，导致 TOOL_NOT_FOUND。
+            # 与 llm_trace 层保持一致：只在真值名字到达时覆盖。
+            if chunk.name:
                 builder.name = chunk.name
             builder.arguments.append(chunk.arguments_delta)
         elif isinstance(chunk, BlockEnd):
