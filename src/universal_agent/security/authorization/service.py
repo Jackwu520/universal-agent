@@ -34,6 +34,7 @@ from universal_agent.security.authorization.contracts import (
     ResumeIntent,
     ResumeStatus,
     RiskLevel,
+    TASK_TERMINAL_STATUSES,
 )
 from universal_agent.security.policy.permission import (
     ApprovalRequest,
@@ -131,6 +132,9 @@ class AuthorizationService:
         self._session_grants: dict[str, str] = {}
         self._cancelled_approvals: set[str] = set()
         self._resume_intents: dict[str, ResumeIntent] = {}
+        # F05：终态任务按显式 task_id 可见。current_for_session 只返回活动任务，
+        # 这里补一张终态表，执行前守卫据此识别 CANCELLED/ARCHIVED。
+        self._terminal_tasks: dict[str, str] = {}
         self._load()
 
     # —— 持久化 ——
@@ -173,6 +177,10 @@ class AuthorizationService:
                 self._audit.append(AuditEvent.model_validate(item))
             except Exception:
                 continue
+        for task_id, status in raw.get("terminal_tasks", {}).items():
+            normalized = str(status).lower()
+            if normalized in TASK_TERMINAL_STATUSES:
+                self._terminal_tasks[str(task_id)] = normalized
         self._emergency = bool(raw.get("emergency", False))
         self._deny_rules = tuple(str(item) for item in raw.get("deny_rules", []))
         self._audit.append(
@@ -201,6 +209,7 @@ class AuthorizationService:
             "emergency": self._emergency,
             "deny_rules": list(self._deny_rules),
             "resume_intents": [r.model_dump(mode="json") for r in self._resume_intents.values()],
+            "terminal_tasks": dict(self._terminal_tasks),
         }
         temp = self._path.with_suffix(self._path.suffix + ".tmp")
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -534,7 +543,10 @@ class AuthorizationService:
                 subject=subject,
             )
         ]
-        grant = matching[0] if applicable and len(matching) == len(applicable) else None
+        # F04：granted 是「全部 applicable 均满足约束」时那批真正放行的授权。
+        # 不只消费第一条——applicable 的限次约束按其定义一并记账。
+        granted = matching if applicable and len(matching) == len(applicable) else []
+        grant = granted[0] if granted else None
         has_boundary = bool(applicable)
         if subject == "proactive" and grant is None and RISK_RANK[risk] >= RISK_RANK[RiskLevel.R2]:
             # 主动意图不能靠全局 ALLOW 自动获得写权限；必须绑定用户授权。
@@ -557,17 +569,23 @@ class AuthorizationService:
                 grant_id=grant.id if grant is not None else None,
                 must_confirm=risk is RiskLevel.R4 or not base.remember,
             )
-        if grant is not None:
+        if granted:
             if consume:
-                used = grant.used + 1
-                status = (
-                    GrantStatus.EXHAUSTED
-                    if grant.max_uses is not None and used >= grant.max_uses
-                    else GrantStatus.ACTIVE
-                )
-                self._grants[grant.id] = grant.model_copy(
-                    update={"used": used, "status": status, "updated_at": self._clock.now()}
-                )
+                # 全部 applicable 限次授权在同一把实例锁内一次性计算并写入，
+                # 最后一次 _save 落盘：杜绝「只扣第一条」与并发下的超额放行。
+                # 拒绝/超时/取消根本走不到本分支 → 自然不消费额度；结果未知
+                # 也不在这里退还，避免不限次重试绕过限次（见 decide 文档）。
+                now = self._clock.now()
+                for item in granted:
+                    used = item.used + 1
+                    status = (
+                        GrantStatus.EXHAUSTED
+                        if item.max_uses is not None and used >= item.max_uses
+                        else GrantStatus.ACTIVE
+                    )
+                    self._grants[item.id] = item.model_copy(
+                        update={"used": used, "status": status, "updated_at": now}
+                    )
                 self._session_grants[session_id] = grant.id
                 self._record_audit(
                     AuditKind.TOOL_DECIDED,
@@ -577,7 +595,7 @@ class AuthorizationService:
                     grant_id=grant.id,
                     risk=risk,
                     decision="allow",
-                    reason="matched authorization grant",
+                    reason=f"matched {len(granted)} authorization grant(s)",
                 )
                 self._save()
             return AuthorizationDecision(
@@ -626,7 +644,14 @@ class AuthorizationService:
         consume: bool = True,
         mode: PermissionMode | None = None,
     ) -> AuthorizationDecision:
-        """决定 ALLOW / ASK / DENY；原子消费限次授权在实例锁内完成。"""
+        """最终准入：决定 ALLOW / ASK / DENY，并在实例锁内原子消费全部适用限次授权。
+
+        与 `peek_decide`（授权预判）的边界：预判同步只读、不扣额度、不写审计；
+        本方法一旦返回 ALLOW 即视为已准入，额度在此刻扣减。因此调用方必须把
+        执行前有效性校验放在判定之前（ToolExecutor 已在 check_async 前守卫）；
+        准入之后的拒绝 / 审批超时 / 执行前取消不由本服务退还额度，结果未知也
+        不自动退还重试——否则同一 grant 可被无限次重试绕过限次。
+        """
         async with self._lock:
             return self._evaluate(
                 tool,
@@ -650,7 +675,10 @@ class AuthorizationService:
         subject: str | None = None,
         mode: PermissionMode | None = None,
     ) -> AuthorizationDecision:
-        """同步只读预判：同批并行判断用，不消耗次数、不写审计。"""
+        """授权预判（非最终准入）：同步只读，同批并行判断用，不扣额度、不写审计。
+
+        预判返回 ALLOW 不代表已获得额度；真正准入必须再走 `decide`。
+        """
         return self._evaluate(
             tool,
             arguments,
@@ -1023,11 +1051,96 @@ class AuthorizationService:
     def emergency(self) -> bool:
         return self._emergency
 
+    async def mark_task_terminal(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        session_id: str | None = None,
+        actor: str = "system",
+    ) -> None:
+        """登记终态任务（CANCELLED / ARCHIVED），供执行前守卫按 ID 拦截。
+
+        幂等；不改授权额度、不消费审批。终态任务仍可按显式 task_id 命中——
+        这正是 `current_for_session` 只返回活动任务时缺失的可见性（F05）。
+        由宿主在任务转终态时调用；本服务不 import runtime 层。
+        """
+        normalized = str(status).lower()
+        if normalized not in TASK_TERMINAL_STATUSES:
+            raise ValueError(f"not a terminal task status: {status}")
+        async with self._lock:
+            if self._terminal_tasks.get(task_id) == normalized:
+                return
+            self._terminal_tasks[task_id] = normalized
+            self._record_audit(
+                AuditKind.TASK_TERMINAL,
+                actor=actor,
+                session_id=session_id,
+                task_id=task_id,
+                reason=f"task entered terminal state {normalized}",
+            )
+            self._save()
+
+    def mark_task_terminal_sync(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        session_id: str | None = None,
+        actor: str = "system",
+    ) -> None:
+        """同步版终态登记，供任务服务在同步状态迁移中调用。
+
+        与 `mark_task_terminal` 写入同一份 `_terminal_tasks`；不在事件循环内
+        抢占 `_lock`（字典赋值在 CPython 下是原子的，审计与落盘沿用同一实例）。
+        """
+        normalized = str(status).lower()
+        if normalized not in TASK_TERMINAL_STATUSES:
+            return
+        if self._terminal_tasks.get(task_id) == normalized:
+            return
+        self._terminal_tasks[task_id] = normalized
+        self._record_audit(
+            AuditKind.TASK_TERMINAL,
+            actor=actor,
+            session_id=session_id,
+            task_id=task_id,
+            reason=f"task entered terminal state {normalized}",
+        )
+        self._save()
+
+    async def clear_task_terminal(self, task_id: str, *, actor: str = "system") -> None:
+        """任务被显式重建/恢复时清除终态标记；不改额度。"""
+        async with self._lock:
+            if self._terminal_tasks.pop(task_id, None) is not None:
+                self._record_audit(
+                    AuditKind.TASK_TERMINAL,
+                    actor=actor,
+                    task_id=task_id,
+                    reason="terminal marker cleared",
+                )
+                self._save()
+
+    def task_terminal_reason(
+        self, task_id: str | None, *, session_id: str | None = None
+    ) -> str | None:
+        """按显式 task_id 查终态；命中返回明确拒绝原因，未命中返回 None。
+
+        `session_id` 仅作预留过滤位，当前按 task_id 全局唯一命中。
+        """
+        if task_id is None:
+            return None
+        status = self._terminal_tasks.get(task_id)
+        return f"unified task is {status}" if status is not None else None
+
     def tool_execution_block_reason(
         self, session_id: str, *, task_id: str | None = None
     ) -> str | None:
         if self._emergency:
             return "global emergency stop is active"
+        terminal = self.task_terminal_reason(task_id, session_id=session_id)
+        if terminal is not None:
+            return terminal
         grant_id = self._session_grants.get(session_id)
         if grant_id is not None:
             grant = self._grants.get(grant_id)

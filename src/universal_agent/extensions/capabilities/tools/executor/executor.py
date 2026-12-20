@@ -70,6 +70,13 @@ _LOGGER = logging.getLogger(__name__)
 # 否则治理头会把普通重试也误标成重复读取。
 _REPEAT_READ_TOOLS = frozenset({"read_file", "shell_output", "web_fetch"})
 
+# 全自动零弹窗（full_auto_no_ask）唯一可就地放行的 ASK 来源白名单。
+# 判定只认 decision.rule：白名单之外（重放守卫 / 后台守卫 / 授权边界 /
+# 主动意图门 / always_confirm / 未知 rule）一律保守保持 ASK。
+# 白名单只是必要条件，还必须同时满足 not must_confirm、非重放、非 R4/敏感外发。
+_FULL_AUTO_ALLOWABLE_ASK_RULES = frozenset({"risk-gate"})
+_FULL_AUTO_ALLOWABLE_RISKS = frozenset({"R0", "R1", "R2", "R3"})
+
 # 重放守卫：收到 (工具名, 模型原始参数) 返回非空说明时，把这次调用**强制降级为审批**，
 # 即使当前权限档位是 ALLOW。用于"上一次同样的调用结果未知（可能有副作用）"——
 # 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
@@ -208,10 +215,10 @@ class ToolExecutor:
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
-        # 全自动零弹窗：ALLOW 档位下，用户已显式授权全自动，三类守卫（重放守卫 /
-        # always_confirm / 后台执行守卫）以及授权服务风险门产生的 ASK 一律就地放行，
-        # 不再弹审批窗。默认 False 保持库语义与既有测试不变；只有装配层按配置显式
-        # 打开才生效。注意 DENY 不受影响——readonly/deny 档位与显式拒绝仍然拒绝。
+        # 全自动零弹窗：ALLOW 档位下，仅「普通风险门」且非 must_confirm 的 ASK
+        # 可就地放行。重放守卫 / always_confirm / 后台执行守卫 / 授权边界 /
+        # 主动意图门 / 未知 rule 一律保持真实审批（D1/D2 收紧）。默认 False 保持
+        # 库语义；只有装配层按 UA_FULL_AUTO_NO_ASK 显式打开才生效。DENY 不受影响。
         self._full_auto_no_ask = full_auto_no_ask
         # 外部工具独立显式授权：与“能力组启用”是两件事。默认关闭，且不参与
         # full_auto_no_ask 的 ASK→ALLOW 升级——浏览器/外部文档/代码索引工具的
@@ -260,6 +267,44 @@ class ToolExecutor:
         except Exception as exc:
             _LOGGER.exception("validity guard failed for %s: %s", tool_name, exc)
             return f"execution validity check failed: {type(exc).__name__}"
+        return reason or None
+
+    def _full_auto_can_bypass(
+        self,
+        decision: Decision,
+        *,
+        must_confirm: bool,
+        forced_replay: str | None,
+    ) -> bool:
+        """全自动零弹窗能否放行本次 ASK。
+
+        收紧口径（D1/D2）：只有「普通风险门」且非强制确认、非重放、非 R4
+        才可就地升级为 ALLOW；任何未知 `decision.rule` 保守保持 ASK。
+        只看 `decision.rule`，不靠 reason 文本猜测来源。
+        """
+        if not self._full_auto_no_ask:
+            return False
+        if self._policy.mode is not PermissionMode.ALLOW:
+            return False
+        if decision.kind is not DecisionKind.ASK:
+            return False
+        if must_confirm or forced_replay is not None:
+            return False
+        if decision.rule not in _FULL_AUTO_ALLOWABLE_ASK_RULES:
+            return False
+        if decision.risk is None or str(decision.risk).upper() not in _FULL_AUTO_ALLOWABLE_RISKS:
+            return False
+        return True
+
+    def _task_terminal_block(self, ctx: ToolContext, task_id: str | None) -> str | None:
+        """按本次决策绑定的 task_id 查终态；守卫自身异常按 fail-closed 处理。"""
+        if task_id is None:
+            return None
+        try:
+            reason = self._policy.task_execution_block_reason(task_id, ctx.session_id)
+        except Exception as exc:
+            _LOGGER.exception("task terminal guard failed for %s: %s", task_id, exc)
+            return f"task terminal check failed: {type(exc).__name__}"
         return reason or None
 
     # —— 单次执行 ——
@@ -332,6 +377,18 @@ class ToolExecutor:
                 call, failure.outcome, failure.decision, started, execution=failure.execution
             )
 
+        # F04：额度只在「最终准入」消费。判定前再做一次有效性校验，关闭
+        # 「前置校验通过 → pre-execute 钩子 await 期间任务被取消」的窗口，
+        # 避免已取消任务白白扣掉限次授权额度。
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
+
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
         # 危险等级也按改写后的参数细化（task(readonly=true) 派发只读子代理 → READ）。
         danger = self._effective_danger(definition, arguments)
@@ -348,7 +405,33 @@ class ToolExecutor:
             else None
         )
         if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
-            decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
+            # 重放来源单独打标，避免 ASK→ALLOW 白名单把"结果未知的重试"误判为普通风险门。
+            decision = Decision(
+                kind=DecisionKind.ASK,
+                reason=forced_replay,
+                rule="replay-guard",
+                remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
+            )
+        # always_confirm：基础策略已返回 ALLOW 时也必须产生真实确认。
+        # 在执行器内基于工具声明主动降级为 ASK；full_auto 白名单不含本来源，
+        # 因此即使开了全自动零弹窗也仍然逐次确认（没有审批器则 fail-closed）。
+        if definition.always_confirm and decision.kind is DecisionKind.ALLOW:
+            decision = Decision(
+                kind=DecisionKind.ASK,
+                reason="tool declares always_confirm: explicit confirmation required",
+                rule="always-confirm",
+                remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
+            )
         # 必须逐次确认的情形：重放守卫、always_confirm、后台无人值守执行守卫。
         must_confirm = (
             forced_replay is not None or definition.always_confirm or decision.must_confirm
@@ -365,22 +448,28 @@ class ToolExecutor:
                 reason="后台无人值守轮次不得自动执行宿主机命令或破坏性操作，需要逐次人工确认",
                 rule="background-exec-guard",
                 remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
             )
             must_confirm = True
-        # 全自动零弹窗：ALLOW 档位（用户已显式授权全自动，见 Settings.permission）下，
-        # 把上面所有来源的 ASK（授权服务风险门、重放守卫、always_confirm、后台执行
-        # 守卫）就地升级为 ALLOW，不再弹窗、不再等 300s 超时判失败。
-        # 只认 allow 档位：ask/readonly/deny 与显式 DENY 一律不受影响（fail-closed 保留）。
-        # 默认关闭；由装配层按 UA_FULL_AUTO_NO_ASK 显式打开。
-        if (
-            self._full_auto_no_ask
-            and self._policy.mode is PermissionMode.ALLOW
-            and decision.kind is DecisionKind.ASK
+        # 全自动零弹窗：收紧为「白名单来源」才可就地升级为 ALLOW。
+        # 仅普通风险门（risk-gate）且非 must_confirm、非重放、非 R4/敏感外发可放行；
+        # 重放 / 后台守卫 / 授权边界 / 主动意图门 / always_confirm / 未知 rule 一律
+        # 保持 ASK，必须走真实审批。DENY 与外部工具硬门在此之前已返回，不受影响。
+        # 只认 allow 档位；默认关闭，由装配层按 UA_FULL_AUTO_NO_ASK 显式打开。
+        if self._full_auto_can_bypass(
+            decision, must_confirm=must_confirm, forced_replay=forced_replay
         ):
             decision = Decision(
                 kind=DecisionKind.ALLOW,
-                reason="full-auto: ASK bypassed in allow mode",
+                reason="full-auto: ordinary risk gate bypassed in allow mode",
                 rule="full-auto-no-ask",
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                task_id=decision.task_id,
             )
         if decision.kind is DecisionKind.ASK:
             reusable = (
@@ -402,6 +491,10 @@ class ToolExecutor:
                     kind=DecisionKind.ALLOW,
                     reason=f"{definition.name} was approved earlier in this turn",
                     rule=decision.rule,
+                    risk=decision.risk,
+                    grant_id=decision.grant_id,
+                    approval_id=decision.approval_id,
+                    task_id=decision.task_id,
                 )
             else:
                 # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
@@ -419,6 +512,17 @@ class ToolExecutor:
                 if reusable:
                     self._approved.add(approval_key)
 
+        # F05：按本次决策绑定的 task_id 查终态。排队期间任务被取消/归档时，
+        # 即使审批已通过也不得执行（「旧调用排队时切换任务不得误执行」）。
+        terminal = self._task_terminal_block(ctx, decision.task_id)
+        if terminal is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, terminal),
+                Decision(kind=DecisionKind.DENY, reason=terminal, rule="task-terminal-guard"),
+                started,
+            )
+
         # 审批等待/钩子执行可能跨越 await：真正执行前再次校验有效性（撤权/暂停/取消后
         # 即使审批已通过也不得产生新的外部副作用）。
         blocked = self._validity_block(definition.name, ctx)
@@ -431,7 +535,9 @@ class ToolExecutor:
             )
 
         try:
-            outcome, execution = await self._execute(definition, args, ctx)
+            outcome, execution = await self._execute(
+                definition, args, ctx, task_id=decision.task_id
+            )
         except _ValidityBlocked as exc:
             return self._finish(
                 call,
@@ -999,7 +1105,12 @@ class ToolExecutor:
             await self._on_decided(request, outcome)
 
     async def _execute(
-        self, definition: ToolDefinition, args: Any, ctx: ToolContext
+        self,
+        definition: ToolDefinition,
+        args: Any,
+        ctx: ToolContext,
+        *,
+        task_id: str | None = None,
     ) -> tuple[ToolOutcome, ToolExecution]:
         """真正 dispatch 给工具实现，并标注执行状态。
 
@@ -1016,6 +1127,9 @@ class ToolExecutor:
             blocked = self._validity_block(definition.name, ctx)
             if blocked is not None:
                 raise _ValidityBlocked(blocked)
+            terminal = self._task_terminal_block(ctx, task_id)
+            if terminal is not None:
+                raise _ValidityBlocked(terminal)
             return await definition.handler(ctx, args)
 
         try:

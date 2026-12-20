@@ -312,8 +312,8 @@ async def test_approval_asked_event_records_must_confirm(tmp_path: Path) -> None
 # —— 全自动零弹窗（UA_FULL_AUTO_NO_ASK）——
 
 
-async def test_full_auto_bypasses_replay_guard_in_allow() -> None:
-    """ALLOW + 开关：重放守卫不再弹窗，工具直接执行。"""
+async def test_full_auto_does_not_bypass_replay_guard_in_allow() -> None:
+    """安全裁决 D1：重放守卫属于必须逐次确认的来源，零弹窗不得覆盖。"""
     approver = CountingApprover(approved=True)
     executor, calls = _build(
         mode=PermissionMode.ALLOW,
@@ -323,15 +323,13 @@ async def test_full_auto_bypasses_replay_guard_in_allow() -> None:
         full_auto_no_ask=True,
     )
     run = await executor.run(_call(), _ctx())
-    assert not run.outcome.is_error
-    assert run.decision.kind is DecisionKind.ALLOW
-    assert run.decision.rule == "full-auto-no-ask"
-    assert approver.requests == [], "全自动档位不应弹审批窗"
-    assert len(calls) == 1
+    assert run.decision.rule != "full-auto-no-ask", "重放守卫不得被零弹窗翻转"
+    assert len(approver.requests) == 1, "重放守卫必须弹审批窗"
+    assert len(calls) == 1, "批准后可实际执行一次"
 
 
-async def test_full_auto_bypasses_background_guard_in_allow() -> None:
-    """ALLOW + 开关：后台无人值守执行守卫也不再弹窗。"""
+async def test_full_auto_does_not_bypass_background_guard_in_allow() -> None:
+    """安全裁决 D1/D2：后台无人值守守卫不得被零弹窗覆盖。"""
     approver = CountingApprover(approved=True)
     executor, calls = _build(
         mode=PermissionMode.ALLOW,
@@ -341,10 +339,9 @@ async def test_full_auto_bypasses_background_guard_in_allow() -> None:
         full_auto_no_ask=True,
     )
     run = await executor.run(_call(), _ctx())
-    assert not run.outcome.is_error
-    assert run.decision.kind is DecisionKind.ALLOW
-    assert approver.requests == []
-    assert len(calls) == 1
+    assert run.decision.rule != "full-auto-no-ask", "后台执行守卫不得被零弹窗翻转"
+    assert len(approver.requests) == 1, "后台宿主机命令必须弹审批窗"
+    assert len(calls) == 1, "批准后可实际执行一次"
 
 
 async def test_full_auto_does_not_bypass_ask_or_readonly() -> None:

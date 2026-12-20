@@ -35,6 +35,11 @@ RISK_RANK: dict[RiskLevel, int] = {
     RiskLevel.R4: 4,
 }
 
+# 统一任务的终态取值（与 agent.kernel.types.task.UnifiedTaskStatus 对齐）。
+# 终态任务仍须能按显式 task_id 命中：current_for_session 只返回活动任务，
+# 执行前守卫靠这张表识别 CANCELLED/ARCHIVED，防止排队中的旧调用误执行。
+TASK_TERMINAL_STATUSES = frozenset({"cancelled", "archived"})
+
 
 class GrantScope(StrEnum):
     ONCE = "once"
@@ -87,6 +92,8 @@ class AuditKind(StrEnum):
     RESUME_SCHEDULED = "resume_scheduled"
     RESUME_EXECUTED = "resume_executed"
     RESUME_BLOCKED = "resume_blocked"
+    # F05：任务进入终态（CANCELLED/ARCHIVED），执行前守卫据此拒绝旧调用
+    TASK_TERMINAL = "task_terminal"
 
 
 class AuthorizationGrant(StrictModel):

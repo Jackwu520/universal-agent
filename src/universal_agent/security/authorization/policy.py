@@ -55,6 +55,10 @@ class UnifiedAuthorizationPolicy(Policy):
         self._subject = subject
         self._base_mode = base.mode if base is not None else PermissionMode.ASK
 
+    def task_execution_block_reason(self, task_id: str | None, session_id: str) -> str | None:
+        """执行前按显式 task_id 查终态；未绑定任务时返回 None。"""
+        return self._service.task_terminal_reason(task_id, session_id=session_id)
+
     async def check_async(
         self, tool: str, arguments: dict[str, Any], danger: DangerLevel
     ) -> Decision:

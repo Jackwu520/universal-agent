@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -44,6 +45,8 @@ from universal_agent.agent.kernel.types.task import (
     UnifiedTaskStatus,
 )
 from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
+
+_LOGGER = logging.getLogger(__name__)
 
 TERMINAL = frozenset(
     {
@@ -110,6 +113,9 @@ class UnifiedTaskService:
         self._tasks: dict[str, UnifiedTask] = {}
         # 真实控制回调：由 bootstrap 注册，暂停/取消/撤权不只是改记录。
         self._cancel_callbacks: dict[str, Callable[[str, str], None]] = {}
+        # 终态登记回调：由 bootstrap 接到授权服务，使排队中的旧调用在 handler 前被拒。
+        # 回调签名 (task_id, status, session_id) -> None；异常不得影响任务状态落盘。
+        self._terminal_callbacks: list[Callable[[str, str, str | None], None]] = []
         self._revoked_refs: set[str] = set()
         self._load()
         self.recover_interrupted()
@@ -214,6 +220,21 @@ class UnifiedTaskService:
 
     def unregister_control(self, session_id: str) -> None:
         self._cancel_callbacks.pop(session_id, None)
+
+    def register_terminal_callback(
+        self, callback: Callable[[str, str, str | None], None]
+    ) -> None:
+        """登记任务终态回调（授权服务据此拒绝排队中的旧调用）。"""
+        if callback not in self._terminal_callbacks:
+            self._terminal_callbacks.append(callback)
+
+    def _notify_terminal(self, task: UnifiedTask) -> None:
+        session_id = task.links.primary_session_id
+        for callback in tuple(self._terminal_callbacks):
+            try:
+                callback(task.id, str(task.status.value), session_id)
+            except Exception:  # 审计旁路：终态登记失败不能回滚任务状态
+                _LOGGER.exception("task terminal callback failed for %s", task.id)
 
     def revoke_authorization(self, authorization_ref: str) -> None:
         """撤权后所有引用该授权的未终态任务不得再进入执行。"""
@@ -842,12 +863,14 @@ class UnifiedTaskService:
         ]
         task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
         self._touch(task, "cancel", actor, reason)
+        self._notify_terminal(task)
         for child_id in task.links.child_ids:
             child = self._tasks.get(child_id)
             if child is not None and child.status not in TERMINAL:
                 child.status = UnifiedTaskStatus.CANCELLED
                 child.autonomy.enabled = False
                 self._touch(child, "cancel_propagated", actor, reason)
+                self._notify_terminal(child)
         self._save()
         # 真实取消：通知宿主 CancelToken，排队中的工具由执行前守卫再次拒绝。
         for target in (task, *(self._tasks.get(cid) for cid in task.links.child_ids)):
@@ -871,6 +894,7 @@ class UnifiedTaskService:
         task.status = UnifiedTaskStatus.ARCHIVED
         task.autonomy.enabled = False
         self._touch(task, "archive", actor)
+        self._notify_terminal(task)
         self._save()
         return task
 
@@ -888,6 +912,7 @@ class UnifiedTaskService:
             verification = verification.model_copy(update={"verified": False})
         if verification.verified:
             task.status = UnifiedTaskStatus.COMPLETED
+            self._notify_terminal(task)
         task.verification = verification
         self._touch(
             task,
