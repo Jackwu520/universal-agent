@@ -31,7 +31,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
@@ -122,7 +122,6 @@ from universal_agent.platform.bootstrap.lifecycle import LifecycleState, Service
 from universal_agent.platform.bootstrap.notification_wiring import (
     EVENT_NOTIFICATION,
     emit_security_notice,
-    emit_task_notice,
 )
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,

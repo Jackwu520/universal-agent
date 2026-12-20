@@ -22,6 +22,7 @@ from uuid import uuid4
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.security.authorization.contracts import (
     RISK_RANK,
+    TASK_TERMINAL_STATUSES,
     ApprovalDecisionScope,
     ApprovalRecord,
     ApprovalStatus,
@@ -35,7 +36,6 @@ from universal_agent.security.authorization.contracts import (
     ResumeIntent,
     ResumeStatus,
     RiskLevel,
-    TASK_TERMINAL_STATUSES,
 )
 from universal_agent.security.policy.permission import (
     ApprovalRequest,

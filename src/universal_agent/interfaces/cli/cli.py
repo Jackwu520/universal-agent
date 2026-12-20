@@ -212,7 +212,7 @@ def _writer_lock_guard(settings: Settings, command: str) -> Iterator[None]:
             file=sys.stderr,
             flush=True,
         )
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     try:
         yield
     finally:

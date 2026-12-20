@@ -116,7 +116,7 @@ def test_policy_metadata_not_in_model_schema(tmp_path: Path) -> None:
 
 async def test_oversized_result_bounded_and_full_text_spilled(tmp_path: Path) -> None:
     """超长结果：返回有界，完整原文落盘，治理头带前后大小与回查路径。"""
-    executor, store = _build(tmp_path, single=800)
+    executor, _store = _build(tmp_path, single=800)
     run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
 
     assert len(run.outcome.content) <= 800

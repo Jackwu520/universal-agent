@@ -40,7 +40,6 @@ from universal_agent.agent.kernel.types.task import (
     TaskCategory,
     TaskHistoryEntry,
     TaskLinks,
-    TaskNotifyState,
     TaskRunState,
     TaskSource,
     TaskVerification,

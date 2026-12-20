@@ -33,8 +33,8 @@ from universal_agent.extensions.worlds.web.model import (
     clip_snippet,
     normalize_hit_url,
 )
-from universal_agent.extensions.worlds.web.seam import SEARCH, WebError
 from universal_agent.extensions.worlds.web.providers.http import is_private_url
+from universal_agent.extensions.worlds.web.seam import SEARCH, WebError
 
 # 本地固定响应：明确标注"非真实搜索结果"，避免模型把样本当成线上证据。
 _LOCAL_FIXTURE: tuple[WebHit, ...] = (

@@ -175,9 +175,9 @@ def evaluate_acceptance(
 
 
 __all__ = [
-    "AcceptanceOutcome",
     "FRESHNESS_CREATED_THIS_ROUND",
     "FRESHNESS_PREEXISTING",
     "FRESHNESS_UNKNOWN",
+    "AcceptanceOutcome",
     "evaluate_acceptance",
 ]
