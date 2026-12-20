@@ -131,6 +131,9 @@ def test_classify_context_uses_real_sections() -> None:
     sections = (
         LlmTraceSection(key="memory", title="长期记忆", body="用户偏好", chars=4),
         LlmTraceSection(
+            key="agents_md", title="项目约定（AGENTS.md）", body="本仓库禁止改 dist/", chars=9
+        ),
+        LlmTraceSection(
             key="strategy", title="策略", body="执行策略提示（程序生成）先查再答", chars=20
         ),
         LlmTraceSection(key="experience", title="经验", body="上次用 read_file", chars=10),
@@ -139,6 +142,8 @@ def test_classify_context_uses_real_sections() -> None:
     rows = {row["category"]: row for row in classify_context(sample_payload(), sections)}
     assert rows["long_term_memory"]["chars"] > 0
     assert "prompt:memory" in str(rows["long_term_memory"]["sources"])
+    assert rows["agents_md"]["chars"] > 0
+    assert "prompt:agents_md" in str(rows["agents_md"]["sources"])
     assert rows["strategy_hint"]["chars"] > 0
     assert rows["experience"]["chars"] > 0
 

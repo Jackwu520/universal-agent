@@ -38,6 +38,7 @@ CATEGORIES: tuple[str, ...] = (
     "history_summary",
     "current_task",
     "long_term_memory",
+    "agents_md",
     "experience",
     "skill",
     "tool_definitions",

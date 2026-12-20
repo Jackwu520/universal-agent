@@ -283,6 +283,10 @@ class UnifiedTaskPlanRequest(BaseModel):
 
 class NewSession(BaseModel):
     title: str | None = None
+    # 个人会话：不加载项目 AGENTS.md。聊天 UI 新建的会话默认置 True，
+    # 避免默认 cwd 恰好是服务安装仓库时无端继承其项目规范；真正进入项目工作
+    # （切换工作区后再建会话）不传或传 False，规则完整加载。
+    personal: bool = False
 
 
 class RenameSession(BaseModel):
@@ -1240,7 +1244,7 @@ def create_app(
 
     @api.post("/sessions")
     async def create_session(payload: NewSession) -> dict[str, Any]:
-        log = await get_runtime().new_session(title=payload.title)
+        log = await get_runtime().new_session(title=payload.title, personal=payload.personal)
         return log.meta.model_dump(mode="json")
 
     @api.get("/sessions/{session_id}")

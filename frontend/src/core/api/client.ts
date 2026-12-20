@@ -179,7 +179,7 @@ export const api = {
   createSession: (title?: string) =>
     request<SessionMeta>('/sessions', {
       method: 'POST',
-      body: JSON.stringify({ title: title ?? null }),
+      body: JSON.stringify({ title: title ?? null, personal: true }),
     }),
 
   getSession: (id: string, signal?: AbortSignal) =>

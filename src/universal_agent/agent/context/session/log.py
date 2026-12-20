@@ -93,6 +93,7 @@ class SessionLog:
         cwd: str | None = None,
         parent_session: str | None = None,
         readonly: bool = False,
+        personal: bool = False,
     ) -> SessionLog:
         meta = new_meta(session_id, created=clock.now(), title=title, cwd=cwd)
         update: dict[str, object] = {}
@@ -100,6 +101,8 @@ class SessionLog:
             update["parent_session"] = parent_session
         if readonly:
             update["readonly"] = True
+        if personal:
+            update["personal"] = True
         if update:
             meta = meta.model_copy(update=update)
         await store.create(meta)

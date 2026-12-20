@@ -1374,6 +1374,7 @@ class Runtime:
         cwd: str | Path | None = None,
         parent_session: str | None = None,
         readonly: bool = False,
+        personal: bool = False,
     ) -> SessionLog:
         return await SessionLog.create(
             self.store,
@@ -1383,6 +1384,7 @@ class Runtime:
             cwd=str(cwd or self.settings.workspace),
             parent_session=parent_session,
             readonly=readonly,
+            personal=personal,
         )
 
     async def open_session(self, session_id: str) -> SessionLog:
@@ -1478,7 +1480,13 @@ class Runtime:
             sources=[
                 # 项目约定排第一：技能与记忆回答"怎么做"和"记得什么"，
                 # 而 AGENTS.md 回答"这个仓库是什么、别碰哪里"，它是其余一切的前提。
-                AgentsMdSource(log.meta.cwd or self.settings.workspace),
+                # 个人会话（meta.personal=true）不加载项目约定；其余场景（CLI/桌面/显式
+                # 项目工作）照常完整加载，规则不弱化。判据落在会话上，而非工作区路径。
+                *(
+                    []
+                    if getattr(log.meta, "personal", False)
+                    else [AgentsMdSource(log.meta.cwd or self.settings.workspace)]
+                ),
                 SkillSource(self.skills),
                 MemorySource(self.memory, scope=self._memory_scope),
                 # 存在性提示紧跟记忆：它回答"这里还有一类你可能忘了问的东西"。
@@ -1842,6 +1850,8 @@ class Runtime:
                 cwd=parent_log.meta.cwd,
                 parent_session=str(parent_log.session_id),
                 readonly=request.readonly,
+                # 个人会话的子代理同样不加载项目约定（作用域随父会话继承）。
+                personal=getattr(parent_log.meta, "personal", False),
             )
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))

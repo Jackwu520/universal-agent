@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from pydantic import Field
 
@@ -2467,10 +2467,10 @@ class Agent:
         return [tool for tool in specs if tool.name in selected]
 
     def _tool_catalog_source(self) -> SourceBlock | None:
-        """发现模式下注入 system 的有界能力目录（只有名字与一行短描述，不是完整定义）。
+        """发现模式下注入 system 的轻量能力目录（按能力分组、只列工具名，不是完整定义）。
 
-        没有它模型不知道"还有哪些能力可发现"；有它但不能无界膨胀——最多 60 条，
-        超出只给计数与 tool_search 提示。关闭按需加载时不注入，旧路径提示词逐字不变。
+        没有它模型不知道"还有哪些能力可发现"；有它但不能无界膨胀——按组聚合工具名，
+        完整描述留在注册中心按需检索。关闭按需加载时不注入，旧路径提示词逐字不变。
         """
         if not self._config.context_2_0 or not self._config.tool_discovery:
             return None
@@ -2497,16 +2497,92 @@ class Agent:
             body=body,
         )
 
+    # 能力目录的分组标签。只做"哪一类能力"的粗分组，让模型知道去 tool_search 找什么；
+    # 完整描述与参数留在注册中心，按需检索/加载，绝不在这里逐条铺开（旧版 60 条 ×96 字 = 6K）。
+    # 前四组是任务执行的关键能力，名字必须显式出现在目录里，避免模型误以为不存在。
+    _CATALOG_GROUP_LABELS: ClassVar[dict[str, str]] = {
+        "planning": "任务规划与执行",
+        "plan": "任务规划与执行",
+        "delegation": "子代理委派",
+        "task_memory": "任务记忆",
+        "goal": "目标管理",
+        "search_files": "文件搜索",
+        "files": "文件读写",
+        "shell": "命令执行",
+        "discovery": "工具发现",
+        "memory": "长期记忆",
+        "experience": "经验记录",
+        "reminder": "提醒",
+        "heartbeat": "心跳检查",
+        "home": "智能家居",
+        "mobile": "手机设备",
+        "web": "网页抓取",
+        "music": "音乐播放",
+        "news": "新闻资讯",
+        "visual": "图表绘制",
+    }
+    _CATALOG_GROUP_ORDER: ClassVar[tuple[str, ...]] = (
+        "planning",
+        "plan",
+        "delegation",
+        "task_memory",
+        "goal",
+        "search_files",
+        "files",
+        "shell",
+        "memory",
+        "experience",
+        "reminder",
+        "heartbeat",
+        "home",
+        "mobile",
+        "web",
+        "music",
+        "news",
+        "visual",
+        "discovery",
+    )
+
+    def _tool_group_meta(self) -> dict[str, tuple[str, str]]:
+        """name -> (category, world)，供能力目录分组。取不到元数据时回退到 general。"""
+        meta: dict[str, tuple[str, str]] = {}
+        try:
+            for definition in self._executor.registry.catalog():
+                meta[definition.name] = (definition.category, definition.world or "")
+        except Exception:
+            pass
+        return meta
+
     def _tool_catalog_text(self, specs: Sequence[ToolSchema], *, already: set[str]) -> str:
-        """能力目录的简短描述（有界）：一行一个工具，避免把完整参数定义塞进提示。"""
-        lines: list[str] = []
-        for tool in sorted(specs, key=lambda item: item.name)[:60]:
+        """轻量能力目录（有界）：按能力分组、每组只列工具名，不列描述。
+
+        描述属于注册中心，按需经 tool_search 检索、tool_load 加载完整 schema。
+        关键能力（规划/子代理/任务记忆）单独成组并显式列出工具名，保证可发现性。
+        """
+        meta = self._tool_group_meta()
+        grouped: dict[str, list[str]] = {}
+        total = 0
+        for tool in sorted(specs, key=lambda item: item.name):
             if tool.name in already:
                 continue
-            first = " ".join((tool.description or "").split())[:96]
-            lines.append(f"- {tool.name}: {first}")
-        if len(specs) > 60:
-            lines.append(f"…（另有 {len(specs) - 60} 个工具，可用 tool_search 按关键词查找）")
+            total += 1
+            category, world = meta.get(tool.name, ("general", ""))
+            # 内置工具按 category 分组；world 工具（category=general）按其 world 分组。
+            key = category if category != "general" else (world or "general")
+            grouped.setdefault(key, []).append(tool.name)
+
+        def group_rank(key: str) -> int:
+            try:
+                return self._CATALOG_GROUP_ORDER.index(key)
+            except ValueError:
+                return len(self._CATALOG_GROUP_ORDER)
+
+        lines: list[str] = []
+        for key in sorted(grouped, key=group_rank):
+            label = self._CATALOG_GROUP_LABELS.get(key, key)
+            lines.append(f"- {label}：{'、'.join(grouped[key])}")
+        if total > 60:
+            lines.append(f"（共 {total} 个可发现工具，用 tool_search 按关键词检索完整能力）")
         return "\n".join(lines)
 
     def _tool_discover(self, *, query: str = "", limit: int = 8) -> dict[str, object]:

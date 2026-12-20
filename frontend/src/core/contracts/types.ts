@@ -70,6 +70,7 @@ export interface SessionMeta {
   created: string
   cwd: string | null
   parent_session: string | null
+  personal?: boolean
   format_version: number
 }
 

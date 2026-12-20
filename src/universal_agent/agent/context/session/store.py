@@ -51,6 +51,10 @@ class SessionMeta(StrictModel):
     parent_session: str | None = None
     # 子代理会话的只读标记（结构化字段，不编码进 title——标题可被用户/模型改动）。
     readonly: bool = False
+    # 个人会话：不加载项目 AGENTS.md。默认 False 保持 CLI/桌面/项目工作兼容；
+    # 从聊天 UI 新建的会话由前端显式置 True，避免默认 cwd 落在服务安装仓库时
+    # 无端继承那份项目规范。判据在会话上，切换工作区进入项目后新建的会话仍可置 False。
+    personal: bool = False
     format_version: int = FORMAT_VERSION
 
 
