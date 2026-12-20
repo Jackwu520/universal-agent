@@ -392,3 +392,37 @@ def test_mcp_env_can_extend_the_parent_path(monkeypatch: pytest.MonkeyPatch) -> 
     assert client._env["PATH"] == "/opt/platform-tools:/usr/bin:/bin"
     # 引用不存在的变量换成空串，而不是留下字面量 `${...}` 让子进程去猜。
     assert client._env["EMPTY"] == "-x"
+
+
+def test_mcp_description_override_replaces_body_keeps_note() -> None:
+    """description_overrides 只替换上游描述正文，安全 note 后缀必须保留。"""
+    client = McpStdioClient([sys.executable, "-c", "pass"], name="serena")
+    info = McpToolInfo(
+        name="find_symbol",
+        description="A very long upstream description with examples and repeated return-value prose. " * 10,
+        input_schema={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+    )
+    short = "按名称路径模式查找代码符号，返回符号及位置。"
+    definition = build_tool_definitions(
+        client,
+        [info],
+        prefix="serena",
+        note="安全边界：只做只读查询。",
+        description_overrides={"find_symbol": short},
+    )[0]
+    assert definition.description.startswith(short)
+    assert "upstream description" not in definition.description
+    assert "安全边界" in definition.description
+    # 参数 schema 不受影响
+    assert definition.schema().parameters["properties"]["q"]["type"] == "string"
+    assert definition.schema().parameters["required"] == ["q"]
+
+
+def test_mcp_description_override_unknown_tool_is_noop() -> None:
+    """override 里没有的工具名保持上游描述，不影响其它工具。"""
+    client = McpStdioClient([sys.executable, "-c", "pass"], name="serena")
+    info = McpToolInfo(name="get_config", description="upstream text", input_schema={})
+    definition = build_tool_definitions(
+        client, [info], note="", description_overrides={"other_tool": "x"}
+    )[0]
+    assert definition.description == "upstream text"

@@ -634,6 +634,7 @@ def build_tool_definitions(
     prefix: str | None = None,
     image_sink: ImageSink | None = None,
     note: str | None = None,
+    description_overrides: Mapping[str, str] | None = None,
     danger: DangerLevel = DangerLevel.EXEC,
     danger_by_tool: Mapping[str, DangerLevel] | None = None,
     world: str | None = None,
@@ -652,6 +653,7 @@ def build_tool_definitions(
                 namespace,
                 image_sink=image_sink,
                 note=note,
+                description_override=(description_overrides or {}).get(info.name),
                 danger=(danger_by_tool or {}).get(info.name, danger),
                 world=world,
                 timeout_s=timeout_s,
@@ -682,6 +684,7 @@ def _tool_for(
     *,
     image_sink: ImageSink | None = None,
     note: str | None = None,
+    description_override: str | None = None,
     danger: DangerLevel = DangerLevel.EXEC,
     world: str | None = None,
     timeout_s: float | None = None,
@@ -694,7 +697,8 @@ def _tool_for(
     base = original if original.startswith(f"{namespace}_") else f"{namespace}_{original}"
     args_model = _checked_model_for(info, client_name=client.name, model_name=f"{base}Args")
     suffix = "" if note == "" else (note or DEFAULT_NOTE)
-    description = info.description or f"MCP tool {original} from {client.name}"
+    # override 只替换上游描述正文；安全边界 suffix 始终照常追加，不受影响。
+    description = description_override or info.description or f"MCP tool {original} from {client.name}"
     if suffix:
         description = f"{description}\n\n{suffix}"
 
@@ -803,6 +807,10 @@ class McpServerSpec(StrictModel):
     world: str | None = None
     # `None` = 用 `DEFAULT_NOTE`；`""` = 不加任何提示。
     note: str | None = None
+    # 按工具覆盖上游返回的 description（key 是上游原始工具名，非 namespace 后的名字）。
+    # 只精简措辞、不改参数 schema：上游文档常有大段示例/返回值复述，占用模型上下文。
+    # 这是薄适配层——不改上游源码，`note` 安全边界仍会照常追加在后面。
+    description_overrides: dict[str, str] = Field(default_factory=dict)
     include: list[str] | None = None
     exclude: list[str] = Field(default_factory=list)
     # 启动失败是否让整个 Agent 起不来。默认 False：MCP 是可选配件，
@@ -846,6 +854,7 @@ async def load_mcp_server(
             prefix=spec.prefix,
             image_sink=image_sink,
             note=spec.note,
+            description_overrides=spec.description_overrides,
             danger=spec.danger,
             danger_by_tool=spec.danger_by_tool,
             world=spec.world,

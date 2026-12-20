@@ -169,14 +169,27 @@ def _drop_root_docstring(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _strip_titles(node: Any) -> Any:
-    """递归删掉 JSON Schema 的 `title` 注解。
+    """递归删掉 JSON Schema 的 `title` **注解**，保留同名参数。
 
     `title` 是 Pydantic 从字段名/类名生成的展示标签；function calling 只认
     `name`/`description`/`parameters`，模型执行也不读它。实测 11 个常驻工具
     合计 951 字符，纯噪音。外部 MCP schema 不走这里，保持服务端契约原样。
+
+    判别依据（不能只看键名）：JSON Schema 规范里 `title` 注解的**值一定是字符串**
+    （如 `"Title"` / `"BarArgs"`）；而 `properties` 里一个恰好叫 `title` 的参数，
+    或 `$defs` 里一个叫 `title` 的定义，其值是 schema 对象（dict）。所以只在
+    `key == "title" and isinstance(value, str)` 时删除。旧实现删掉所有 `title`
+    键，把 `chart_bar`/`chart_line`/`diagram_flow` 的合法参数 `title` 一起删了，
+    导致 schema 的 `required` 里还有 `title`、`properties` 里却没有——展示给模型
+    的 schema 与实际校验用的 `args_model` 不一致（正是 `schema()` 明令禁止的）。
+    按值类型判别天然覆盖嵌套对象，无需对 `properties`/`$defs` 特殊处理。
     """
     if isinstance(node, dict):
-        return {key: _strip_titles(value) for key, value in node.items() if key != "title"}
+        return {
+            key: _strip_titles(value)
+            for key, value in node.items()
+            if not (key == "title" and isinstance(value, str))
+        }
     if isinstance(node, list):
         return [_strip_titles(value) for value in node]
     return node
