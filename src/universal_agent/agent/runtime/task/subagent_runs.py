@@ -218,6 +218,7 @@ class SubagentRunRegistry:
             self._done[run_id].set()
             self._tasks.pop(run_id, None)
             self._tokens.pop(run_id, None)
+            self._parent_tokens.pop(run_id, None)
             relay = getattr(self, "_relays", {}).pop(run_id, None)
             if relay is not None and not relay.done():
                 relay.cancel()

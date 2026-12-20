@@ -291,3 +291,32 @@ async def test_restart_recovery_marks_unknown(tmp_path: Path) -> None:
     assert restored is not None
     assert restored.state is SubagentRunState.UNKNOWN
     await registry.shutdown()
+
+
+# ——— TASK-06：并发重叠 vs 耗时之和 ———
+
+
+def test_concurrency_summary_distinguishes_overlap_from_sum() -> None:
+    from universal_agent.platform.infrastructure.observability.llm_trace import (
+        _concurrency_summary,
+    )
+
+    # 两个请求完全重叠 1s：耗时之和 2000ms，墙钟跨度 1000ms，重叠 1000ms，峰值 2。
+    rows = [
+        {"started_ts": 100.0, "duration_ms": 1000},
+        {"started_ts": 100.0, "duration_ms": 1000},
+    ]
+    summary = _concurrency_summary(rows)
+    assert summary["sum_duration_ms"] == 2000
+    assert summary["wall_span_ms"] == 1000
+    assert summary["overlap_ms"] == 1000
+    assert summary["peak_concurrent"] == 2
+
+    # 串行两个请求：之和 == 墙钟，重叠 0，峰值 1。
+    serial = [
+        {"started_ts": 100.0, "duration_ms": 1000},
+        {"started_ts": 101.0, "duration_ms": 1000},
+    ]
+    summary2 = _concurrency_summary(serial)
+    assert summary2["overlap_ms"] == 0
+    assert summary2["peak_concurrent"] == 1

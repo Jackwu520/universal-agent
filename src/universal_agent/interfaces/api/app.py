@@ -2349,6 +2349,9 @@ def create_app(
         except SessionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
+        # TASK-04：会话锁统一到 runtime.session_locks 后，这里也要清；
+        # 上面已确认锁未被持有，删除条目不会导致两个 Lock 对象并存。
+        rt.session_locks.pop(session_id, None)
         return {"deleted": True}
 
     # —— 心跳长期关注任务管理（TASK-06）：稳定后端 API，前后端解耦，本期不做管理前端 ——

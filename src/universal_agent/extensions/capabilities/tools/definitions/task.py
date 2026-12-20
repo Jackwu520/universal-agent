@@ -132,7 +132,7 @@ class TaskArgs(BaseModel):
         description=(
             "执行模式：blocking（默认，等待子代理完成并拿回结论）或 "
             "background（提交后立即返回 run_id，主代理继续做别的事；"
-            "之后用 task_status 查询、task_wait 等待）。"
+            "之后用 task_status 查询（传 wait=true 可等待并取回结果）。"
             "写入型子代理（readonly=false）一律阻塞，避免写入并发竞争。"
         ),
     )
@@ -209,7 +209,7 @@ def build_task_tool() -> ToolDefinition:
             return ToolOutcome(
                 content=(
                     f"后台子代理已提交（run_id={record.run_id}），主任务可继续执行。"
-                    f"之后用 task_status 查询、task_wait 等待结果。完整结论在子会话里。"
+                    f"之后用 task_status 查询（wait=true 等待并取回结果）。完整结论在子会话里。"
                 ),
                 is_error=False,
                 value={
@@ -252,7 +252,7 @@ def build_task_tool() -> ToolDefinition:
             "DAG 节点委派时传 step_id，完成后结论写回该节点（仍不等于核验通过）。"
             "子代理继承当前权限档位，它内部的写操作仍会按档位审批。"
             "【后台模式】多个独立只读调查可传 mode=background 立即拿到 run_id 继续做别的，"
-            "再用 task_status/task_wait 取结果；写入型（readonly=false）强制阻塞。"
+            "再用 task_status 取结果（wait=true 等待）；写入型（readonly=false）强制阻塞。"
         ),
         args_model=TaskArgs,
         handler=task,
