@@ -419,6 +419,55 @@ class LlmTraceHandle:
         }
 
 
+def _concurrency_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """从原始时间戳派生并发指标（TASK-06）。
+
+    - ``sum_duration_ms``：各请求耗时之和——并行段会被重复计入。
+    - ``wall_span_ms``：最早开始到最晚结束的墙钟跨度——真实耗时下界。
+    - ``overlap_ms``：可确认的并发重叠时间 = 耗时之和 − 墙钟跨度（下界估计，
+      仅当请求区间连续覆盖时精确；有空档时它仍反映"被重复计入的并行时间"）。
+    - ``peak_concurrent``：扫描开始/结束事件得到的并发峰值。
+    全部是纯计算，不引入额外模型请求，也不改任何落盘记录。
+    """
+    intervals: list[tuple[float, float]] = []
+    total = 0
+    for row in rows:
+        start = row.get("started_ts")
+        duration = row.get("duration_ms")
+        if not isinstance(start, (int, float)) or not isinstance(duration, (int, float)):
+            continue
+        intervals.append((float(start), float(start) + float(duration) / 1000.0))
+        total += int(duration)
+    if not intervals:
+        return {
+            "requests": 0,
+            "sum_duration_ms": 0,
+            "wall_span_ms": 0,
+            "overlap_ms": 0,
+            "peak_concurrent": 0,
+        }
+    earliest = min(item[0] for item in intervals)
+    latest = max(item[1] for item in intervals)
+    wall_ms = int((latest - earliest) * 1000)
+    events: list[tuple[float, int]] = []
+    for start, end in intervals:
+        events.append((start, 1))
+        events.append((end, -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+    current = 0
+    peak = 0
+    for _, delta in events:
+        current += delta
+        peak = max(peak, current)
+    return {
+        "requests": len(intervals),
+        "sum_duration_ms": total,
+        "wall_span_ms": wall_ms,
+        "overlap_ms": max(0, total - wall_ms),
+        "peak_concurrent": peak,
+    }
+
+
 class LlmTraceStore:
     """本地 JSONL 追踪存储。读接口只返回脱敏后的副本。"""
 
@@ -461,6 +510,8 @@ class LlmTraceStore:
                 "model": str(payload.get("model") or request.model),
                 "attempt": ctx.attempt if ctx is not None else 1,
                 "retry_group": ctx.retry_group if ctx is not None else None,
+                # TASK-06：工具发现额外请求次数（累计），供面板区分发现开销。
+                "discovery_queries": ctx.discovery_queries if ctx is not None else 0,
                 "status": "running",
                 "started_at": _utc_now(),
                 "started_ts": time.time(),
@@ -570,10 +621,13 @@ class LlmTraceStore:
                 "status",
                 "attempt",
                 "retry_group",
+                "discovery_queries",
                 "duration_ms",
                 "first_token_ms",
                 "error",
                 "started_at",
+                # TASK-06：并发派生指标需要原始时间戳（list_requests._concurrency_summary 用）。
+                "started_ts",
             )
         } | {
             "estimated_input_tokens": tokens.get("estimated_input", 0),
@@ -612,7 +666,14 @@ class LlmTraceStore:
                 continue
             filtered.append(self._summary(row))
         filtered.reverse()
-        return {"total": len(filtered), "items": filtered[offset : offset + limit]}
+        # TASK-06：并发重叠 vs 耗时之和——纯函数按原始时间戳派生，无额外模型调用。
+        # 面板可据此区分"墙钟跨度"（含并行重叠）与"各请求耗时累加"（会重复计并行段）。
+        concurrency = _concurrency_summary(filtered)
+        return {
+            "total": len(filtered),
+            "items": filtered[offset : offset + limit],
+            "concurrency": concurrency,
+        }
 
     def get(self, request_id: str) -> dict[str, Any] | None:
         for row in self._records():

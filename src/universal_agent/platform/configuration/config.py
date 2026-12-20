@@ -330,6 +330,12 @@ class Settings(StrictModel):
     # 只读子代理并行上限。>1 才能让同一批 `task(readonly=true)` 并发；写任务仍串行。
     # 由 spawner 的 Semaphore 在**执行层**强制，模型无法越过；设为 1 即退回完全串行。
     subagent_max_parallel: int = 3
+    # TASK-04：工具并发上限。0 = 不额外限制（保持既有并发行为）；>0 时 ToolExecutor
+    # 用信号量约束并行批次内的同时在途调用数。默认 0，不盲目扩大也不盲目收紧。
+    tool_max_parallel: int = 0
+    # TASK-04：模型服务并发上限。0 = 关闭（默认，不引入全局串行瓶颈）；>0 时预留，
+    # 当前 Provider 侧不设全局闸门——无实际限流证据前不增加串行等待（见审计报告 §5）。
+    llm_max_parallel: int = 0
     # —— Web 世界（W0 只读抓取）——
     # 用哪个 provider。当前只有 `http`（httpx 匿名抓取）；没有 provider 时 web 工具
     # 根本不注册，模型不会声称自己能上网。
@@ -822,6 +828,8 @@ class Settings(StrictModel):
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
             shell_max_jobs=int(merged.get("UA_SHELL_MAX_JOBS") or 8),
             subagent_max_parallel=max(1, int(merged.get("UA_SUBAGENT_MAX_PARALLEL") or 3)),
+            tool_max_parallel=max(0, int(merged.get("UA_TOOL_MAX_PARALLEL") or 0)),
+            llm_max_parallel=max(0, int(merged.get("UA_LLM_MAX_PARALLEL") or 0)),
             web_provider=(merged.get("UA_WEB_PROVIDER") or "http").strip(),
             web_timeout_s=float(merged.get("UA_WEB_TIMEOUT") or 8.0),
             web_max_chars=int(merged.get("UA_WEB_MAX_CHARS") or 8_000),

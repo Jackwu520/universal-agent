@@ -3009,6 +3009,7 @@ class Agent:
                     provider=spec.provider,
                     attempt=1,
                     retry_group=f"rg_{secrets.token_hex(6)}",
+                    discovery_queries=self._discovery_query_count,
                     sections=sections,
                     notify=self._trace_notify,
                 )

@@ -85,6 +85,7 @@ from universal_agent.agent.runtime.task.runtime import (
     UnifiedTaskSource,
 )
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
+from universal_agent.agent.runtime.task.subagent_runs import SubagentRunRegistry
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,
@@ -296,6 +297,7 @@ class Runtime:
         proactive: ProactiveEngine | None = None,
         heartbeat: HeartbeatService | None = None,
         unified_tasks: UnifiedTaskService | None = None,
+        subagent_runs: SubagentRunRegistry | None = None,
     ) -> None:
         self.settings = settings
         # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -328,6 +330,15 @@ class Runtime:
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
+        # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
+        # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
+        self.subagent_runs = subagent_runs or SubagentRunRegistry(
+            path=settings.data_dir / "subagent_runs.jsonl"
+        )
+        # TASK-04：同一会话的运行互斥边界——API turn、PersistentTaskDriver、心跳
+        # 共用这一份 Lock 字典（键是 session_id）。不同会话互不阻塞，仍可并行。
+        # 它是进程内的 asyncio.Lock，不是跨进程文件锁（单进程 V1 假设不变）。
+        self.session_locks: dict[str, asyncio.Lock] = {}
         # 统一授权：所有执行通道共用同一事实源与审批等待器，不新建权限系统。
         self.authorization = AuthorizationService(
             settings.data_dir / "authorization.json", clock=self.clock
@@ -1694,12 +1705,18 @@ class Runtime:
                 if self.settings.tool_result_batch_chars > 0
                 else 0
             ),
+            # TASK-04：工具并发上限（0 = 不额外限制）。
+            max_parallel=self.settings.tool_max_parallel,
         )
         services: dict[str, object] = {
             "execution": self.execution,
             "memory": self.memory,
             "skills": self.skills,
             "unified_task": self.unified_tasks,
+            # 后台子代理登记处；`task` 工具的 background 模式与状态/等待工具共用它。
+            # 子代理自身 services 里同样有它——但子代理默认 allow_subagents=False，
+            # 拿不到 spawner，因此无法再派后台子代理（递归边界不变）。
+            "subagent_runs": self.subagent_runs,
         }
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:
@@ -2202,6 +2219,10 @@ class Runtime:
         if self.heartbeat is not None:
             with contextlib.suppress(Exception):
                 await self.heartbeat.aclose()
+        # 后台子代理先于 MCP/文件句柄收尾：它们是独立 asyncio.Task，不挂在 turn 树上，
+        # 必须在事件循环关闭前显式取消并等待，否则会把半开的 turn 留在会话日志里。
+        with contextlib.suppress(Exception):
+            await self.subagent_runs.shutdown()
         await self.llm.aclose()
         await self.store.close()
 

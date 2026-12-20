@@ -26,6 +26,11 @@ UA_TOOL_RESULT_COMPACT_CHARS: 0  # 第二层历史压力阈值(字符)；0=关�
 UA_TOOL_RESULT_SINGLE_CHARS: 6000   # 第一层单条结果预算(字符)；0=关闭，>0 时有界化并外置全文
 UA_TOOL_RESULT_BATCH_CHARS: 24000   # 第一层批次合计预算(字符)；0=关闭，>0 时按调用数摊到每次调用
 
+# —— 执行并发（TASK-04）——
+UA_SUBAGENT_MAX_PARALLEL: 3   # 只读子代理并发上限；写任务仍串行
+UA_TOOL_MAX_PARALLEL: 0      # 工具并发上限；0=不额外限制，>0 时并行批次受信号量约束
+UA_LLM_MAX_PARALLEL: 0       # 模型服务并发上限；0=关闭（无实际限流证据前不加全局串行瓶颈）
+
 # —— 路径 ——
 UA_DATA_DIR: .ua              # 会话、附件、世界状态都落在这里
 UA_SKILLS_DIR: .ua/skills

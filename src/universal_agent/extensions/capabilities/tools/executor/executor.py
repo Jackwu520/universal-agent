@@ -175,6 +175,7 @@ class ToolExecutor:
         audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
         result_budget_chars: int = 0,
         result_batch_budget_chars: int = 0,
+        max_parallel: int = 0,
     ) -> None:
         self._registry = registry
         self._policy = policy
@@ -212,6 +213,13 @@ class ToolExecutor:
         self._result_batch_budget_chars = max(0, int(result_batch_budget_chars))
         # 重复读取指标：只计数，不去重、不替换模型明确请求的原文。
         self._repeat_read_counts: dict[str, int] = {}
+        # TASK-04：工具并发上限。0 = 不额外限制（保持既有行为）；>0 时并行批次
+        # 内的每个调用都要先取信号量，防止上游工具数为所欲为地打满资源。
+        self._parallel_gate = (
+            asyncio.Semaphore(max(1, int(max_parallel)))
+            if max_parallel and max_parallel > 0
+            else None
+        )
 
     @property
     def registry(self) -> ToolRegistry:
@@ -531,57 +539,116 @@ class ToolExecutor:
         return per_call if single <= 0 else min(single, per_call)
 
     async def run_batch(self, calls: Sequence[ToolCallBlock], ctx: ToolContext) -> list[ToolRun]:
-        """同批次工具：只有**全部** `concurrency_safe` 且**全部**自动放行才并行。
+        """同批次工具按**兼容批次**调度：可并行的成组并行，其余逐个串行。
 
-        P-005 的 fail-closed：并行化猜错的代价是数据竞争，而数据竞争在日志里看起来像
-        "模型自己改错了文件"，几乎无法归因。慢一点是可接受代价。
-        另外按写目标的 `path` 分组：同一路径的写入/编辑保守串行，与统一任务计划的
-        `resource` 冲突键同口径；不同路径仍并行。
+        旧实现是"全或无"——只要批次里有一个不可并行工具（如 ASK 审批、写工具、
+        非 concurrency_safe），整批就退化成串行。真实的模型批次常常是混合的
+        （几个 read_file + 一个 shell），一个慢工具会拖住本来能并行的只读调用。
+
+        新实现把每个调用先判定并行资格（`_parallelizable`），再按**冲突键**分组：
+        - 只读调用ConflictKey 为空，永远可以并进同一组；
+        - 写/危险调用按规范化后的资源键分组，同资源（含父子路径）串行、不同资源并行；
+        - 无并行资格或资源边界无法确定的调用各自单独串行执行（fail-closed）。
+
+        安全底线逐项保留：分组只决定"能不能同时跑"，每个调用仍走完整的
+        `run()`（参数校验 → 权限 → 审批 → 取消 → 超时 → 结果治理）。结果按
+        `tool_call_id` 归位，与输入顺序一一对应，不因为并行而错位。
         """
         budget = self._batch_result_budget(len(calls))
         if len(calls) <= 1:
             return [await self.run(call, ctx, result_budget_chars=budget) for call in calls]
-        if not all(self._parallelizable(call) for call in calls):
-            return [await self.run(call, ctx, result_budget_chars=budget) for call in calls]
-
-        batches: list[list[int]] = []
-        occupied: list[set[str]] = []
-        for index, call in enumerate(calls):
-            key = self._write_conflict_key(call)
-            if key is None:
-                if not batches:
-                    batches.append([])
-                    occupied.append(set())
-                batches[0].append(index)
-                continue
-            target = next((i for i, keys in enumerate(occupied) if key not in keys), None)
-            if target is None:
-                batches.append([index])
-                occupied.append({key})
-            else:
-                batches[target].append(index)
-                occupied[target].add(key)
 
         results: list[ToolRun | None] = [None] * len(calls)
-        for batch in batches:
-            runs = await asyncio.gather(
-                *(self.run(calls[index], ctx, result_budget_chars=budget) for index in batch)
-            )
-            for index, run in zip(batch, runs, strict=True):
-                results[index] = run
+
+        # 第一遍：按"连续可并行段"切分，保持输入顺序语义。
+        # 段内可并行，段间串行——这样混合批次里 [read,read,read,shell] 的前三个
+        # 仍能并行，而不会被末尾的 shell 拖成全批串行。
+        segments: list[tuple[bool, list[int]]] = []
+        for index, call in enumerate(calls):
+            parallel = self._parallelizable(call)
+            if segments and segments[-1][0] is parallel:
+                segments[-1][1].append(index)
+            else:
+                segments.append((parallel, [index]))
+
+        for parallel, indices in segments:
+            if not parallel:
+                for index in indices:
+                    results[index] = await self.run(
+                        call=calls[index], ctx=ctx, result_budget_chars=budget
+                    )
+                continue
+            # 可并行段内再按冲突键二次分组：同批内任意两个调用冲突键不相交。
+            groups: list[list[int]] = []
+            occupied: list[set[str]] = []
+            for index in indices:
+                keys = self._conflict_keys(calls[index])
+                if not keys:
+                    if not groups:
+                        groups.append([])
+                        occupied.append(set())
+                    groups[0].append(index)
+                    continue
+                target = next(
+                    (i for i, taken in enumerate(occupied) if keys.isdisjoint(taken)), None
+                )
+                if target is None:
+                    groups.append([index])
+                    occupied.append(set(keys))
+                else:
+                    groups[target].append(index)
+                    occupied[target].update(keys)
+            for group in groups:
+                if len(group) == 1:
+                    index = group[0]
+                    results[index] = await self.run(calls[index], ctx, result_budget_chars=budget)
+                    continue
+                runs = await asyncio.gather(
+                    *(self._run_gated(calls[index], ctx, budget) for index in group)
+                )
+                for index, run in zip(group, runs, strict=True):
+                    results[index] = run
         return [run for run in results if run is not None]
 
-    def _write_conflict_key(self, call: ToolCallBlock) -> str | None:
+    async def _run_gated(
+        self, call: ToolCallBlock, ctx: ToolContext, budget: int | None
+    ) -> ToolRun:
+        """并行批次内执行：有并发上限时先取信号量，否则直接跑。"""
+        if self._parallel_gate is None:
+            return await self.run(call, ctx, result_budget_chars=budget)
+        async with self._parallel_gate:
+            return await self.run(call, ctx, result_budget_chars=budget)
+
+    def _conflict_keys(self, call: ToolCallBlock) -> set[str]:
+        """返回本次调用的**资源冲突键**集合；空集表示无副作用/边界不可判定。
+
+        判定口径与审批资源键（`_approval_resource_key`）、统一任务计划 `resource`
+        一致：只有能明确识别的目标才参与冲突判断。无法识别时返回空集——但调用方
+        只对通过 `_parallelizable` 的调用取冲突键，而这些调用要么 `concurrency_safe`
+        为真（工具自己承诺无干扰），要么是只读参数组合，因此保守放宽不会引入写竞争。
+
+        父子路径：把 `path` 的每个祖先目录也作为键，避免"写 a/ 与写 a/b.txt"同时跑。
+        """
         definition = self._registry.get(call.name)
-        if definition is None or definition.danger not in (
-            DangerLevel.WRITE,
-            DangerLevel.DESTRUCTIVE,
-        ):
-            return None
-        path = call.arguments.get("path")
-        if not isinstance(path, str) or not path:
-            return None
-        return f"write:{path}"
+        if definition is None:
+            return set()
+        danger = self._effective_danger(definition, call.arguments)
+        if danger is DangerLevel.READ:
+            return set()
+        keys: set[str] = set()
+        for key in _APPROVAL_RESOURCE_KEYS:
+            value = call.arguments.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            keys.add(f"write:{key}={value}")
+            # 父子路径：Windows 反斜杠与 POSIX 正斜杠都归一化。
+            normalized = value.replace("\\", "/").strip("/")
+            parts = [p for p in normalized.split("/") if p]
+            prefix = ""
+            for part in parts:
+                prefix = f"{prefix}/{part}" if prefix else part
+                keys.add(f"path:{prefix}")
+        return keys
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:
         definition = self._registry.get(call.name)

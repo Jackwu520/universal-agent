@@ -798,6 +798,11 @@ class AppState:
         self.admin_token: str = ""
 
     def lock(self, session_id: str) -> asyncio.Lock:
+        # TASK-04：Runtime 在线时统一用它的会话锁字典——API turn、后台驱动、
+        # 心跳三者共用同一把 per-session Lock，防止同会话并发写入/状态覆盖。
+        # 无 Runtime（纯单元测试）时退回本地字典，行为与旧实现一致。
+        if self.runtime is not None:
+            return self.runtime.session_locks.setdefault(session_id, asyncio.Lock())
         return self.locks.setdefault(session_id, asyncio.Lock())
 
     def create_lock(self, session_id: str) -> asyncio.Lock:
@@ -2344,6 +2349,10 @@ def create_app(
         except SessionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
+        # TASK-04：会话锁统一到 runtime.session_locks。这里**刻意不删**共享锁条目：
+        # 上面的 locked() 检查与 store.delete() 之间有 await，期间可能有新 turn 占用该锁；
+        # 若此刻 pop，新 turn 持有的旧 Lock 与后续新建的 Lock 会并存，反而破坏互斥。
+        # 一个未使用的空 Lock 只是常量级内存，远小于双锁带来的状态覆盖风险。
         return {"deleted": True}
 
     # —— 心跳长期关注任务管理（TASK-06）：稳定后端 API，前后端解耦，本期不做管理前端 ——
