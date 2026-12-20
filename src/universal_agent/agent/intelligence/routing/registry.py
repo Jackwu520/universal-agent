@@ -15,7 +15,11 @@ from typing import Any, Literal
 import httpx
 from pydantic import Field, SecretStr
 
-from universal_agent.agent.intelligence.contracts.adapter import LlmAdapter
+from universal_agent.agent.intelligence.contracts.adapter import (
+    ConcurrencyLimitedAdapter,
+    LlmAdapter,
+    LlmConcurrency,
+)
 from universal_agent.agent.intelligence.contracts.types import (
     LlmRequest,
     Message,
@@ -80,11 +84,14 @@ class CallSpec(StrictModel):
 
 
 class LlmRegistry:
-    def __init__(self) -> None:
+    def __init__(self, concurrency: LlmConcurrency | None = None) -> None:
         self._adapters: dict[str, LlmAdapter] = {}
         self._capabilities: dict[str, ModelCapability] = {}
         self._default: ModelSelection | None = None
         self._generation = 0
+        # C5（D11）：Runtime 级共享额度。默认不限制；装配层从 Settings 注入上限。
+        self._concurrency = concurrency or LlmConcurrency()
+        self._limited_adapters: dict[str, ConcurrencyLimitedAdapter] = {}
 
     # —— 注册 ——
 
@@ -126,11 +133,39 @@ class LlmRegistry:
             raise ConfigError("no default model selection configured")
         return self._default
 
+    # —— 模型请求并发额度（C5 / D11）——
+
+    @property
+    def concurrency(self) -> LlmConcurrency:
+        """Runtime 级共享额度对象；`reload_llm()` 把它转交给新 registry。"""
+        return self._concurrency
+
+    def set_max_parallel(self, max_parallel: int | None) -> None:
+        """装配期从 Settings 注入上限；0 / None = 不限制。"""
+        self._concurrency.set_max_parallel(max_parallel)
+        self._limited_adapters.clear()
+
+    def attach_concurrency(self, limiter: LlmConcurrency) -> None:
+        """复用已有的共享额度对象（reload 后主链与常驻主动链仍共用一把闸门）。"""
+        self._concurrency = limiter
+        self._limited_adapters.clear()
+
+    def concurrency_snapshot(self) -> dict[str, int | float]:
+        """排队/在途/耗时快照，供诊断；不改变任何公开返回类型。"""
+        return self._concurrency.snapshot()
+
     def adapter_for(self, provider: str) -> LlmAdapter:
         adapter = self._adapters.get(provider)
         if adapter is None:
             raise ConfigError(f"unknown llm provider: {provider}")
-        return adapter
+        if not self._concurrency.limited:
+            # 0 = 不限制：返回原适配器，保持既有身份/行为完全不变。
+            return adapter
+        wrapped = self._limited_adapters.get(provider)
+        if wrapped is None:
+            wrapped = ConcurrencyLimitedAdapter(adapter, self._concurrency)
+            self._limited_adapters[provider] = wrapped
+        return wrapped
 
     def capability_for(self, provider: str) -> ModelCapability:
         """按 3.2 的优先级解析 provider 的能力。

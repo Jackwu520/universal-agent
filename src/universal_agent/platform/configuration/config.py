@@ -365,8 +365,9 @@ class Settings(StrictModel):
     # TASK-04：工具并发上限。0 = 不额外限制（保持既有并发行为）；>0 时 ToolExecutor
     # 用信号量约束并行批次内的同时在途调用数。默认 0，不盲目扩大也不盲目收紧。
     tool_max_parallel: int = 0
-    # TASK-04：模型服务并发上限。0 = 关闭（默认，不引入全局串行瓶颈）；>0 时预留，
-    # 当前 Provider 侧不设全局闸门——无实际限流证据前不增加串行等待（见审计报告 §5）。
+    # TASK-04 声明、C5（D11）接线：模型服务并发上限。0 = 不限制（默认，不引入全局
+    # 串行瓶颈）；>0 时由 LlmRegistry 的共享额度约束同时真实在途的 stream() 请求数，
+    # 覆盖主/子/摘要/提炼/主动/心跳；等待工具/审批/子代理/重试退避期间不占槽。
     llm_max_parallel: int = 0
     # —— Web 世界（W0 只读抓取）——
     # 用哪个 provider。当前只有 `http`（httpx 匿名抓取）；没有 provider 时 web 工具
@@ -378,6 +379,18 @@ class Settings(StrictModel):
     # 默认拒绝私网地址：模型不该能随手抓 127.0.0.1 的本机服务。
     # 打开只影响字面量私网地址与 localhost，不做 DNS rebinding 防护。
     web_allow_private: bool = False
+    # —— Web 搜索适配（D6）——
+    # `local` = 本地固定响应（默认，零外发，只验证适配器链路）；
+    # `http` = 走 UA_WEB_SEARCH_ENDPOINT，且必须显式授权外发、配置完整才生效；
+    # `none` = 不注册 web_search。线上服务未指定时一律 local，线上搜索标 NOT_RUN。
+    web_search_provider: str = "local"
+    web_search_endpoint: str = ""
+    # 只存**环境变量名**，不存密钥本身；provider 运行时按这个名字从环境取值。
+    web_search_key_env: str = ""
+    web_search_timeout_s: float = 8.0
+    web_search_max_results: int = 5
+    # 零外发授权时不发起任何网络请求；只有显式开启且 provider=http 才允许。
+    web_search_allow_outbound: bool = False
     # —— 音乐世界（M0：读当前曲目 / 搜歌 / 送到能播的页面）——
     # `kugou` 走真客户端（读窗口标题 + 搜歌接口）；`fake` 是离线样本，用来验证
     # "配置 → 工具 → 请求"这条链路而不碰任何真实播放器；`off` 则整组不注册。
@@ -505,6 +518,15 @@ class Settings(StrictModel):
             "model_concurrency": self.llm_max_parallel,
             "tool_concurrency": self.tool_max_parallel,
             "mcp_status": mcp_status,
+            # 搜索适配：脱敏。不回显 endpoint URL 与密钥值，只显示是否配置 /
+            # key 的环境变量名 / 外发授权状态；线上搜索一律 NOT_RUN。
+            "web_search": {
+                "provider": self.web_search_provider,
+                "endpoint": "configured" if self.web_search_endpoint else "not-configured",
+                "key_env": self.web_search_key_env or "not-configured",
+                "outbound": "authorized" if self.web_search_allow_outbound else "not-authorized",
+                "live_status": "NOT_RUN",
+            },
         }
 
     @classmethod
@@ -932,6 +954,23 @@ class Settings(StrictModel):
                 default=False,
                 name="UA_WEB_ALLOW_PRIVATE",
             ),
+            web_search_provider=(merged.get("UA_WEB_SEARCH_PROVIDER") or "local").strip().lower(),
+            web_search_endpoint=(merged.get("UA_WEB_SEARCH_ENDPOINT") or "").strip(),
+            web_search_key_env=(merged.get("UA_WEB_SEARCH_KEY_ENV") or "").strip(),
+            web_search_timeout_s=_positive_float(
+                merged.get("UA_WEB_SEARCH_TIMEOUT"),
+                fallback=8.0,
+                name="UA_WEB_SEARCH_TIMEOUT",
+            ),
+            web_search_max_results=max(
+                1,
+                min(int(merged.get("UA_WEB_SEARCH_MAX_RESULTS") or 5), 10),
+            ),
+            web_search_allow_outbound=_bool_env(
+                merged.get("UA_WEB_SEARCH_ALLOW_OUTBOUND"),
+                default=False,
+                name="UA_WEB_SEARCH_ALLOW_OUTBOUND",
+            ),
             music_provider=(merged.get("UA_MUSIC_PROVIDER") or "off").strip().lower(),
             news_provider=(merged.get("UA_NEWS_PROVIDER") or "rss").strip().lower(),
             news_feeds=tuple(
@@ -993,6 +1032,11 @@ class Settings(StrictModel):
         if settings.heartbeat_resource_policy not in {"yield", "parallel", "dynamic"}:
             raise ConfigError(
                 "UA_HEARTBEAT_RESOURCE_POLICY must be one of yield, parallel, dynamic"
+            )
+        if settings.web_search_provider not in {"local", "http", "none"}:
+            raise ConfigError(
+                f"invalid UA_WEB_SEARCH_PROVIDER={settings.web_search_provider!r}; "
+                "expected one of ['local', 'http', 'none']"
             )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
         return settings
