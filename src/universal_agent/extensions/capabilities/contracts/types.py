@@ -281,6 +281,9 @@ class ToolDefinition:
     # 高风险动作：即使本 turn 内已经批准过同名工具，也要再问一次。
     # 不是"更危险"的同义词——`danger` 描述后果强度，这个描述"能否复用一次授权"。
     always_confirm: bool = False
+    # 外部工具（MCP / Connector）即使所在能力组已启用，也必须有独立的显式授权。
+    # 这是执行层硬门：不受 full_auto_no_ask 的 ASK→ALLOW 就地放行影响。
+    requires_external_authorization: bool = False
     # 结果超长时是否落盘。默认可以；`read_file` 这类**本身可分页**的工具要关掉它——
     # 否则模型读一次落盘文件，读到的结果又被落盘一次，永远拿不到全文。
     spillable: bool = True

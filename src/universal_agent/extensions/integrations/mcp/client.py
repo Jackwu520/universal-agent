@@ -56,7 +56,9 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -568,6 +570,63 @@ def _diagnostic(message: str) -> str:
     return flat if len(flat) <= 300 else f"{flat[:300]}…"
 
 
+def _file_uri_path(uri: str) -> Path | None:
+    """把 file:// URI 转成本地路径；UNC / 非 file 一律拒绝。"""
+    parsed = urlparse(uri)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    raw = unquote(parsed.path)
+    # Windows 的 file:///E:/x 会多一个前导斜杠，去掉它才是真实盘符路径。
+    if re.match(r"^/[A-Za-z]:[/\\]", raw):
+        raw = raw[1:]
+    return Path(raw)
+
+
+def _within_roots(path: Path, roots: Sequence[str]) -> bool:
+    resolved = path.resolve()
+    for root in roots:
+        allowed = Path(root).expanduser().resolve()
+        try:
+            if resolved.is_relative_to(allowed):
+                return True
+        except AttributeError:  # Python < 3.9 的兜底；当前环境用不到，但兼容不花钱。
+            if str(resolved).startswith(str(allowed) + os.sep):
+                return True
+    return False
+
+
+def _guard_mcp_payload(
+    payload: Mapping[str, Any],
+    *,
+    allowed_uri_roots: Sequence[str],
+    allow_remote_uris: bool,
+) -> ToolOutcome | None:
+    """外部工具发出前的资源边界检查。
+
+    只做一件事：URI 类参数不得越界。它不判断命令语义、不替代权限档位——那是
+    `ToolExecutor` 的职责。这里挡的是“MCP server 自己不认工作区边界”的情况。
+    """
+    for value in payload.values():
+        if not isinstance(value, str):
+            continue
+        lowered = value.lower()
+        if lowered.startswith("file://"):
+            path = _file_uri_path(value)
+            if not allowed_uri_roots or path is None or not _within_roots(path, allowed_uri_roots):
+                return ToolOutcome(
+                    content=f"外部工具资源越界：file:// 路径不在允许的根目录内：{value}",
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_DENIED),
+                )
+        elif lowered.startswith(("http://", "https://", "data:")) and not allow_remote_uris:
+            return ToolOutcome(
+                content=f"外部工具资源越界：该服务未开启远程 URI：{value}",
+                is_error=True,
+                code=str(ErrorCode.TOOL_DENIED),
+            )
+    return None
+
+
 def build_tool_definitions(
     client: McpStdioClient,
     tools: Sequence[McpToolInfo],
@@ -579,8 +638,11 @@ def build_tool_definitions(
     danger_by_tool: Mapping[str, DangerLevel] | None = None,
     world: str | None = None,
     timeout_s: float | None = None,
+    allowed_uri_roots: Sequence[str] | None = None,
+    allow_remote_uris: bool = False,
 ) -> list[ToolDefinition]:
     namespace = prefix or client.name
+    roots = tuple(allowed_uri_roots or ())
     definitions: list[ToolDefinition] = []
     for info in tools:
         try:
@@ -593,6 +655,8 @@ def build_tool_definitions(
                 danger=(danger_by_tool or {}).get(info.name, danger),
                 world=world,
                 timeout_s=timeout_s,
+                allowed_uri_roots=roots,
+                allow_remote_uris=allow_remote_uris,
             )
         except ParameterSchemaError as exc:
             # 工具级故障隔离：坏 Schema 只淘汰它自己，其他合法工具照常可用。
@@ -621,6 +685,8 @@ def _tool_for(
     danger: DangerLevel = DangerLevel.EXEC,
     world: str | None = None,
     timeout_s: float | None = None,
+    allowed_uri_roots: Sequence[str] = (),
+    allow_remote_uris: bool = False,
 ) -> ToolDefinition:
     original = info.name
     # 工具已经叫 `phone_tap` 又配了 prefix=phone 时不要再叠一层：`phone_phone_tap`
@@ -634,6 +700,13 @@ def _tool_for(
 
     async def handler(ctx: ToolContext, args: Any) -> ToolOutcome:
         payload = args.model_dump()
+        denied = _guard_mcp_payload(
+            payload,
+            allowed_uri_roots=allowed_uri_roots,
+            allow_remote_uris=allow_remote_uris,
+        )
+        if denied is not None:
+            return denied
         result = await client.call_tool(original, payload, timeout_s=timeout_s)
         images, notes = _materialize_images(result.images, image_sink)
         return ToolOutcome(
@@ -660,6 +733,7 @@ def _tool_for(
         parameters=info.input_schema,
         source=f"mcp:{client.name}",
         world=world,
+        requires_external_authorization=True,
     )
 
 
@@ -710,6 +784,8 @@ class McpServerSpec(StrictModel):
 
     name: str
     command: list[str]
+    # 默认不注册：外部工具的真实权限边界由配置显式确认，不能靠“装了就能用”。
+    enabled: bool = False
     env: dict[str, str] = Field(default_factory=dict)
     # 允许子进程看到父进程的**全部**环境变量。默认关：那是把 `OPENAI_API_KEY`
     # 这类密钥白送给第三方进程。开关放在配置里，让"我要这么做"是个明确的选择。
@@ -732,6 +808,10 @@ class McpServerSpec(StrictModel):
     # 启动失败是否让整个 Agent 起不来。默认 False：MCP 是可选配件，
     # 与"手机没插不该让 Agent 起不来"同一个理由。
     required: bool = False
+    # 资源边界薄适配：file:// 参数必须落在这些根目录内。空 = 只允许非文件 URI。
+    # 这不是第二套权限系统，只是在 MCP 工具调用发出前复用一次路径/来源校验。
+    allowed_uri_roots: list[str] = Field(default_factory=list)
+    allow_remote_uris: bool = False
     # 允许在配置里写 `"_comment": "..."`。**这不是装饰**：StrictModel 禁未知字段，
     # 而人往 JSON 里加注释是本能反应，一次就撞 `Extra inputs are not permitted`，
     # 报错还来自 pydantic，看不出是自己手写的那行注释。
@@ -770,6 +850,8 @@ async def load_mcp_server(
             danger_by_tool=spec.danger_by_tool,
             world=spec.world,
             timeout_s=spec.timeout_s,
+            allowed_uri_roots=spec.allowed_uri_roots,
+            allow_remote_uris=spec.allow_remote_uris,
         )
     except BaseException:
         # 列不出工具或构建阶段意外失败就没人会用到这个进程，留着它只是泄漏。

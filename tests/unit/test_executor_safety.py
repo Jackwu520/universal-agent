@@ -78,6 +78,8 @@ def _build(
     bus: TypedEventBus | None = None,
     timeout_s: float = 120.0,
     full_auto_no_ask: bool = False,
+    requires_external_authorization: bool = False,
+    allow_external_tools: bool = False,
 ) -> tuple[ToolExecutor, list[int]]:
     calls: list[int] = []
 
@@ -95,6 +97,7 @@ def _build(
             danger=danger,
             always_confirm=always_confirm,
             timeout_s=timeout_s,
+            requires_external_authorization=requires_external_authorization,
         )
     )
     executor = ToolExecutor(
@@ -108,6 +111,7 @@ def _build(
         replay_guard=replay_guard,
         unattended_exec_guard=unattended_exec_guard,
         full_auto_no_ask=full_auto_no_ask,
+        allow_external_tools=allow_external_tools,
     )
     executor.begin_turn(1)
     return executor, calls
@@ -379,3 +383,30 @@ async def test_full_auto_does_not_bypass_explicit_deny() -> None:
     assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
     assert run.decision.kind is DecisionKind.DENY
     assert calls == []
+
+
+async def test_external_tool_requires_explicit_authorization() -> None:
+    """external 工具即使处于 allow 全自动，没有独立授权也必须 fail-closed。"""
+    executor, calls = _build(
+        mode=PermissionMode.ALLOW,
+        danger=DangerLevel.EXEC,
+        full_auto_no_ask=True,
+        requires_external_authorization=True,
+    )
+    run = await executor.run(_call(), _ctx())
+    assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert run.decision.rule == "external-authorization"
+    assert calls == []
+
+
+async def test_external_tool_runs_after_explicit_authorization() -> None:
+    executor, calls = _build(
+        mode=PermissionMode.ALLOW,
+        danger=DangerLevel.READ,
+        full_auto_no_ask=True,
+        requires_external_authorization=True,
+        allow_external_tools=True,
+    )
+    run = await executor.run(_call(), _ctx())
+    assert run.outcome.code is None
+    assert calls == [1]
