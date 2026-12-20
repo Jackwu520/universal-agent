@@ -538,6 +538,7 @@ def resume_execution_evidence(
     *,
     since_seq: int,
     tool_call_id: str | None,
+    since_ts: datetime | None = None,
 ) -> str | None:
     """从续跑轮次的新增事件里找真实执行证据；找不到就返回 None（不得标 EXECUTED）。
 
@@ -559,6 +560,10 @@ def resume_execution_evidence(
     for event in events:
         if event.type is not SessionEventType.TOOL_RESULT or event.seq <= since_seq:
             continue
+        if since_ts is not None:
+            ts = getattr(event, "ts", None)
+            if ts is not None and ts < since_ts:
+                continue
         raw = event.data.get("message")
         if not isinstance(raw, dict) or raw.get("tool_call_id") != tool_call_id:
             continue
@@ -573,6 +578,44 @@ def resume_execution_evidence(
             continue
         return f"tool/result seq={event.seq} execution=executed"
     return None
+
+
+def resume_dispatch_state(
+    events: Any,
+    *,
+    tool_call_id: str | None,
+    since_ts: datetime | None = None,
+    since_seq: int = 0,
+) -> str:
+    """B5：判断获批调用在日志中处于哪个阶段（fail-closed）。
+
+    返回 ``NO_CALL``/``NOT_STARTED`` 表示有明确"未执行"证据，可安全接续；
+    ``UNKNOWN``/``ATTEMPTED`` 表示可能已有副作用，禁止自动重放。
+    """
+    if not tool_call_id:
+        return "UNKNOWN"
+    seen_call = False
+    started = False
+    has_result = False
+    for event in events:
+        if event.seq <= since_seq:
+            continue
+        if since_ts is not None:
+            ts = getattr(event, "ts", None)
+            if ts is not None and ts < since_ts:
+                continue
+        data = event.data if isinstance(event.data, dict) else {}
+        if data.get("tool_call_id") != tool_call_id:
+            continue
+        if event.type is SessionEventType.TOOL_CALL:
+            seen_call = True
+        elif event.type is SessionEventType.TOOL_START:
+            started = True
+        elif event.type is SessionEventType.TOOL_RESULT:
+            has_result = True
+    if has_result or started:
+        return "UNKNOWN"
+    return "NOT_STARTED" if seen_call else "NO_CALL"
 
 
 def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
@@ -854,38 +897,68 @@ def create_app(
     _ADMIN = [Depends(_require_admin)]
 
     async def _resume_approval_execution(record: Any) -> None:
-        """FIX-03：批准原审批后自动续跑原操作（重启恢复的核心）。
+        """FIX-03 + B5：批准原审批后的受控续跑。
 
-        重新校验顺序体现任务书的边界：任务状态、紧急停止、参数指纹、授权有效性。
-        任一项不满足就把恢复意图标记 BLOCKED 并留审计，绝不执行。校验通过后注入
-        一条 developer 续跑指令并跑一轮；模型重新发出同一工具调用时，broker 用
-        fingerprint 复用已批准凭据，不重复审批。
+        顺序：绑定校验 → 既有证据核验 → 副作用阶段判定 → 才决定是否驱动新轮次。
+        结果未知、失败通知、已成功未落盘都不重放工具，只补状态或只重试通知。
         """
         rt = state.runtime
         if rt is None:
             return
         session_id = record.session_id
         task_id = record.task_id
-        # 1) 紧急停止：任何恢复都不得越过全局停止。
-        if rt.authorization.emergency:
-            for intent in rt.authorization.pending_resumes_for_approval(record.id):
-                await rt.authorization.mark_resume(
-                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
-                )
-            return
-        # 2) 任务状态：被取消/归档的任务不得续跑。
-        if task_id is not None:
-            task = rt.unified_tasks.get(task_id)
-            if task is not None and task.status.value in ("cancelled", "archived"):
-                for intent in rt.authorization.pending_resumes_for_approval(record.id):
-                    await rt.authorization.mark_resume(
-                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
-                    )
+        notifier = getattr(rt, "notifications", None)
+
+        async def _notify_executed(intent: Any, evidence: str) -> None:
+            """通知失败只重试通知；dedupe 键含任务/审批版本/事件/渠道。"""
+            if notifier is None:
                 return
-        # 3) 参数/授权变化：用 pending_resumes 做执行前最终校验——它会过滤
-        #    "approval 仍 APPROVED、凭据未消费、未过期、fingerprint 匹配"。
-        #    注意不能用 pending_resumes_for_approval：那个方法只筛 status+approval_id，
-        #    不做授权/过期/凭据校验（撤权或过期后的旧意图会漏进来）。
+            from universal_agent.platform.infrastructure.notifications.contracts import (
+                DeliveryState,
+                NoticeAction,
+                NoticePriority,
+                NoticeRequest,
+                NoticeSource,
+                NoticeType,
+                build_dedupe_key,
+            )
+
+            dedupe_key = build_dedupe_key(
+                NoticeSource.TASK,
+                NoticeType.TASK_COMPLETED,
+                task_id=task_id or record.id,
+                session_id=session_id,
+                approval_id=record.id,
+                event_id=intent.id,
+                discriminator=(
+                    f"resume:{getattr(record, 'version', 1)}:"
+                    f"{getattr(intent, 'version', 1)}:"
+                    f"{getattr(intent, 'rule_version', '')}:inapp"
+                ),
+            )
+            created = await notifier.raise_notice(
+                NoticeRequest(
+                    source=NoticeSource.TASK,
+                    type=NoticeType.TASK_COMPLETED,
+                    title="恢复任务已完成",
+                    body=f"审批后操作 {record.tool} 已有成功执行证据（{evidence}）",
+                    priority=NoticePriority.P2,
+                    task_id=task_id or record.id,
+                    session_id=session_id,
+                    approval_id=record.id,
+                    event_id=intent.id,
+                    channels=["inapp"],
+                    actions=[NoticeAction.VIEW_TASK, NoticeAction.CONTINUE_TASK],
+                    attention={"status": "emitted", "source": "resume_approval"},
+                )
+            )
+            if created is not None:
+                return
+            store = getattr(notifier, "_store", None)
+            existing = store.get_by_dedupe(dedupe_key) if store is not None else None
+            if existing is not None and existing.delivery is DeliveryState.FAILED:
+                await notifier.retry_failed(existing.id)
+
         intents = [
             item
             for item in rt.authorization.pending_resumes(session_id=session_id)
@@ -893,39 +966,90 @@ def create_app(
         ]
         if not intents:
             return
-        # 4) 会话独占 + 续跑（复用统一任务体系的每会话锁与常驻 Agent）。
+        # 1) 绑定校验：version/过期时间/规则版本缺一不可，失配即拒绝（不默许）。
+        bound: list[Any] = []
+        for intent in intents:
+            error = rt.authorization.resume_binding_error(intent)
+            if error is not None:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason=f"resume binding rejected: {error}"
+                )
+                continue
+            bound.append(intent)
+        if not bound:
+            return
+        # 2) 紧急停止 / 任务状态：被取消、归档的任务不得续跑。
+        if rt.authorization.emergency:
+            for intent in bound:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
+                )
+            return
+        if task_id is not None:
+            task = rt.unified_tasks.get(task_id)
+            if task is not None and task.status.value in ("cancelled", "archived"):
+                for intent in bound:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
+                    )
+                return
         async with state.lock(session_id):
             try:
                 _log, agent = await _resident(rt, session_id, rebind=True)
             except Exception:
-                for intent in intents:
+                for intent in bound:
                     await rt.authorization.mark_resume(
                         intent.id, ResumeStatus.BLOCKED, reason="session unavailable"
                     )
                 return
+            # 3) 既有成功证据：已执行但未落盘时只补状态 + 通知，禁止再次执行。
+            remaining: list[Any] = []
+            for intent in bound:
+                current = rt.authorization.get_resume(intent.id)
+                if current is None or current.status is not ResumeStatus.PENDING:
+                    continue
+                evidence = resume_execution_evidence(
+                    _log.events,
+                    since_seq=0,
+                    tool_call_id=intent.tool_call_id,
+                    since_ts=intent.created_at,
+                )
+                if evidence is not None:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.EXECUTED, reason=evidence
+                    )
+                    await _notify_executed(intent, evidence)
+                    continue
+                # 4) 副作用阶段：有 start 或任何结果都视为未知/已尝试，禁止自动重放。
+                dispatch = resume_dispatch_state(
+                    _log.events,
+                    tool_call_id=intent.tool_call_id,
+                    since_ts=intent.created_at,
+                )
+                if dispatch in ("UNKNOWN", "ATTEMPTED"):
+                    await rt.authorization.mark_resume(
+                        intent.id,
+                        ResumeStatus.BLOCKED,
+                        reason=f"outcome unknown ({dispatch}); verify idempotency before retry",
+                    )
+                    continue
+                remaining.append(intent)
+            if not remaining:
+                return
             if agent.status is not AgentStatus.IDLE:
                 # 会话正忙：不抢写，留待下次 driver 扫描或用户交互再推进。
                 return
-            # 证据水位：只认这次续跑轮次新增的 tool/result，排除"等待审批"那次旧调用。
+            # 5) 仅对明确未执行的调用注入续跑指令；证据水位排除等待审批那次旧调用。
             baseline_seq = _log.next_seq
-            lines = [
-                "上一步操作已获用户批准，请继续执行原任务。",
-                f"操作：{record.tool}",
-            ]
+            lines = ["上一步操作已获用户批准，请继续执行原任务。", f"操作：{record.tool}"]
             if task_id is not None:
                 lines[0] = f"统一任务 {task_id}：上一步操作已获批准，请继续完成原任务。"
             if record.tool_call_id:
                 lines.append(f"原工具调用标识：{record.tool_call_id}")
             agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
             await agent.run_turn()
-        # 5) 结果核验：凭据消费只证明"批准被复用"（发生在工具执行前的 approve 阶段），
-        #    **不能单独作为成功依据**。工具没调用、失败、超时、只执行了一部分时，
-        #    都不标 EXECUTED、不发完成通知、也不在这里盲目重发副作用（保持 PENDING；
-        #    恢复意图只在用户再次批准时由回调触发，没有后台自动重试循环）。
-        #    唯一可信证据是本次续跑轮次新增的 tool/result：tool_call_id 匹配、非错误、
-        #    且执行阶段为 EXECUTED（见 resume_execution_evidence）。
-        executed: list[str] = []
-        for intent in intents:
+        # 6) 续跑后核验：凭据消费不等于执行成功；没有真实 tool/result 就不标 EXECUTED。
+        for intent in remaining:
             current = rt.authorization.get_resume(intent.id)
             if current is None or current.status is not ResumeStatus.PENDING:
                 continue
@@ -933,24 +1057,9 @@ def create_app(
                 _log.events, since_seq=baseline_seq, tool_call_id=intent.tool_call_id
             )
             if evidence is None:
-                # 没有真实执行证据：不标 EXECUTED、不发通知、不重复副作用。
                 continue
             await rt.authorization.mark_resume(intent.id, ResumeStatus.EXECUTED, reason=evidence)
-            executed.append(intent.id)
-        # TASK-09：只对确有执行证据的意图发"恢复任务已完成"通知；一个都没执行时不发，
-        #    避免"操作没做却收到已完成"的假完成。文案也弱化为"续跑轮次已结束"。
-        notifier = getattr(rt, "notifications", None)
-        if notifier is not None and executed:
-            from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
-
-            await emit_task_notice(
-                notifier,
-                task_id=task_id or record.id,
-                session_id=session_id,
-                type_=NoticeType.TASK_COMPLETED,
-                title="恢复任务已完成",
-                body=f"审批后自动续跑的操作 {record.tool} 已有成功执行证据",
-            )
+            await _notify_executed(intent, evidence)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -2596,6 +2705,12 @@ def create_app(
         unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
         if unified is not None:
             get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
+        await get_runtime().approvals.cancel_for_task_settlement(
+            unified.id if unified is not None else task_id,
+            reason,
+            actor="user",
+            subagent_runs=getattr(get_runtime(), "subagent_runs", None),
+        )
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
@@ -3023,16 +3138,25 @@ def create_app(
             elif action == "resume":
                 task = service.resume(task_id, actor=TaskActor.USER)
             elif action == "cancel":
-                task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
-                # 任务取消必须同时撤回等待中的审批与排队中的执行。
-                await get_runtime().approvals.cancel_for_task(task_id, actor="user")
+                cancel_reason = (payload.reason or "user cancelled")[:200]
+                task = service.cancel(task_id, actor=TaskActor.USER, reason=cancel_reason)
+                # B5：任务取消同时撤回审批/grant/token/resume，并级联子代理登记处。
+                settlement = await get_runtime().approvals.cancel_for_task_settlement(
+                    task_id,
+                    cancel_reason,
+                    actor="user",
+                    subagent_runs=getattr(get_runtime(), "subagent_runs", None),
+                )
             elif action == "archive":
                 task = service.archive(task_id, actor=TaskActor.USER)
             else:
                 raise HTTPException(status_code=404, detail="unknown task control action")
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
-        return {"task": task.model_dump(mode="json")}
+        response = {"task": task.model_dump(mode="json")}
+        if action == "cancel":
+            response["cancellation"] = settlement
+        return response
 
     @api.post("/tasks/{task_id}/autonomy")
     async def set_unified_task_autonomy(

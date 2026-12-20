@@ -123,6 +123,8 @@ class AuthorizationGrant(StrictModel):
 class ApprovalRecord(StrictModel):
     id: str = Field(min_length=1, max_length=120)
     fingerprint: str = Field(min_length=1, max_length=200)
+    # B5：不含过期时间的稳定查找键（仅用于重放定位，不承载授权判定）。
+    lookup_fingerprint: str | None = None
     session_id: str
     tool_call_id: str | None = None
     task_id: str | None = None
@@ -140,14 +142,19 @@ class ApprovalRecord(StrictModel):
     expires_at: datetime | None = None
     resolved_at: datetime | None = None
     version: int = 1
+    # B5：规则版本。审批指纹据此绑定策略版本；旧记录缺省为 None，保持可读。
+    rule_version: str | None = None
 
 
 class ApprovalToken(StrictModel):
     id: str
     approval_id: str
     fingerprint: str
+    lookup_fingerprint: str | None = None
     created_at: datetime
     consumed: bool = False
+    # B5：取消/撤权时标记作废；旧记录缺省为 False，保持可读。
+    revoked: bool = False
 
 
 class ResumeStatus(StrEnum):
@@ -178,6 +185,10 @@ class ResumeIntent(StrictModel):
     danger: str
     risk: RiskLevel
     version: int = 1
+    # B5：恢复意图绑定原审批的 version / 过期时间 / 规则版本。缺省 None 兼容旧记录，
+    # 但校验路径要求新增绑定齐全，缺失即拒绝恢复（不默许）。
+    approval_expires_at: datetime | None = None
+    rule_version: str | None = None
     status: ResumeStatus = ResumeStatus.PENDING
     reason: str = ""
     created_at: datetime

@@ -31,9 +31,14 @@ from universal_agent.agent.context.session.events import (
     TurnEndData,
     TurnEndReason,
     int_field,
+    message_payload,
 )
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
+from universal_agent.agent.intelligence.contracts.types import (
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.agent.kernel.exceptions.errors import SessionError
 from universal_agent.agent.kernel.types.execution import ToolExecution
 
@@ -219,6 +224,49 @@ class RepairAction:
     note: str
 
 
+_APPROVAL_WAIT_AUDIT = (
+    "中断发生在审批等待：审批请求与后续裁决记录原样保留，授权未被恢复或默许；"
+    "恢复时必须重新核验有效期/版本/规则版本，由用户显式裁决。"
+)
+
+
+def _pending_approval_calls(events: Sequence[SessionEvent]) -> list[str]:
+    """找出仍停在 APPROVAL_ASKED、没有 APPROVAL_DECIDED 的工具调用（P0 审计用）。"""
+    asked: list[str] = []
+    decided: set[str] = set()
+    for event in events:
+        call_id = event.data.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        if event.type is SessionEventType.APPROVAL_ASKED:
+            if call_id not in asked:
+                asked.append(call_id)
+        elif event.type is SessionEventType.APPROVAL_DECIDED:
+            decided.add(call_id)
+    return [call_id for call_id in asked if call_id not in decided]
+
+
+def _approval_wait_audit_action(events: Sequence[SessionEvent]) -> RepairAction | None:
+    """补一条只读审计事件；不写 APPROVAL_DECIDED，不消费/恢复任何授权。"""
+    pending = _pending_approval_calls(events)
+    if not pending:
+        return None
+    text = f"{_APPROVAL_WAIT_AUDIT} 待裁决调用：{', '.join(sorted(pending))}"
+    for event in events:
+        raw = event.data.get("message")
+        if event.type is SessionEventType.SYSTEM_MESSAGE and isinstance(raw, dict):
+            content = raw.get("content")
+            if isinstance(content, list) and any(
+                isinstance(block, dict) and block.get("text") == text for block in content
+            ):
+                return None
+    return RepairAction(
+        type=SessionEventType.SYSTEM_MESSAGE,
+        data={"message": message_payload(SystemMessage(content=[TextBlock(text=text)]))},
+        note="approval wait interrupted; audit preserved, authorization not resumed",
+    )
+
+
 def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
     open_turn: int | None = None
     open_step: tuple[int, int] | None = None
@@ -273,6 +321,9 @@ def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
                 resolved.add(message.tool_call_id)
 
     actions: list[RepairAction] = []
+    approval_audit = _approval_wait_audit_action(events)
+    if approval_audit is not None:
+        actions.append(approval_audit)
     for call_id, (turn, step) in calls.items():
         if call_id in resolved:
             continue

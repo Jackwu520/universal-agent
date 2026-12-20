@@ -55,6 +55,8 @@ class SubagentRunState(StrEnum):
 class SubagentRunRecord(StrictModel):
     run_id: str
     parent_session: str
+    # B5：可选任务关联，供任务取消/撤权时精确级联。旧记录缺省 None，保持可读。
+    task_id: str | None = None
     child_session: str = ""
     title: str = ""
     state: SubagentRunState = SubagentRunState.QUEUED
@@ -70,6 +72,7 @@ class SubagentRunRecord(StrictModel):
         return {
             "run_id": self.run_id,
             "parent_session": self.parent_session,
+            "task_id": self.task_id,
             "child_session": self.child_session,
             "title": self.title,
             "state": self.state.value,
@@ -107,9 +110,32 @@ class SubagentRunRegistry:
         title: str,
         body: SubagentBody,
         parent_cancel: CancelToken | None = None,
+        task_id: str | None = None,
+        allow_unknown_resubmit: bool = False,
     ) -> SubagentRunRecord:
+        """提交后台运行。B5：显式 task_id 一旦存在 UNKNOWN 旧运行，默认拒绝重派。
+
+        重启后的 UNKNOWN 必须经人工核验产物/回执后显式放行，不能由重启或恢复流程
+        自动再派一次，避免重复副作用。
+        """
+        if task_id is not None and not allow_unknown_resubmit:
+            unknown = next(
+                (
+                    item
+                    for item in self._records.values()
+                    if item.task_id == task_id and item.state is SubagentRunState.UNKNOWN
+                ),
+                None,
+            )
+            if unknown is not None:
+                raise RuntimeError(
+                    f"subagent run {unknown.run_id} has unknown outcome; "
+                    "verify idempotency key/receipt before resubmit"
+                )
         run_id = f"subrun_{secrets.token_hex(5)}"
-        record = SubagentRunRecord(run_id=run_id, parent_session=parent_session, title=title)
+        record = SubagentRunRecord(
+            run_id=run_id, parent_session=parent_session, title=title, task_id=task_id
+        )
         self._records[run_id] = record
         self._done[run_id] = asyncio.Event()
         token = CancelToken()
@@ -161,17 +187,65 @@ class SubagentRunRegistry:
                     waiter.cancel()
         return [self._records[rid] for rid in run_ids if rid in self._records]
 
-    def cancel(self, run_id: str, cause: CancelCause = CancelCause.USER) -> bool:
+    def cancel(
+        self,
+        run_id: str,
+        cause: CancelCause = CancelCause.USER,
+        reason: str | None = None,
+    ) -> bool:
         token = self._tokens.get(run_id)
         if token is None:
             record = self._records.get(run_id)
             if record is None or record.state.terminal:
                 return False
             # 已恢复但无运行态（重启后）：直接落取消终态。
-            self._set_terminal(run_id, SubagentRunState.CANCELLED, reason="cancelled")
+            self._set_terminal(run_id, SubagentRunState.CANCELLED, reason=reason or "cancelled")
             return True
-        token.cancel(cause)
+        token.cancel(cause, reason=reason)
         return True
+
+    def cancel_for_task(
+        self,
+        task_id: str,
+        reason: str = "task cancelled",
+        *,
+        cause: CancelCause = CancelCause.USER,
+    ) -> dict[str, Any]:
+        """B5：按任务显式取消/撤权所有关联子代理运行，返回结算清单。
+
+        UNKNOWN 运行保留原 error（未知证据）但状态转 CANCELLED，且不会被自动重派；
+        COMPLETED/FAILED 不改写，历史结果与审计原样保留。
+        """
+        cancelled: list[str] = []
+        preserved_unknown: list[str] = []
+        skipped: list[str] = []
+        for record in list(self._records.values()):
+            matched = record.task_id == task_id or (
+                record.task_id is None and record.parent_session == task_id
+            )
+            if not matched:
+                continue
+            if record.state is SubagentRunState.UNKNOWN:
+                self._set_terminal(
+                    record.run_id,
+                    SubagentRunState.CANCELLED,
+                    reason=reason,
+                    error=record.error,
+                )
+                cancelled.append(record.run_id)
+                preserved_unknown.append(record.run_id)
+            elif self.cancel(record.run_id, cause, reason=reason):
+                cancelled.append(record.run_id)
+            else:
+                skipped.append(record.run_id)
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "reason": reason,
+            "cancelled": cancelled,
+            "preserved_unknown": preserved_unknown,
+            "skipped_terminal": skipped,
+        }
 
     # —— 内部 ——
 
@@ -204,7 +278,10 @@ class SubagentRunRegistry:
             )
         except asyncio.CancelledError:
             self._set_terminal(
-                run_id, SubagentRunState.CANCELLED, reason="cancelled", finished=datetime.now(UTC)
+                run_id,
+                SubagentRunState.CANCELLED,
+                reason=token.reason or "cancelled",
+                finished=datetime.now(UTC),
             )
         except Exception as exc:  # 后台任务必须吞掉异常并记成失败
             self._set_terminal(
@@ -278,6 +355,7 @@ class SubagentRunRegistry:
                     update={
                         "state": SubagentRunState.UNKNOWN,
                         "error": "进程重启时运行未结束，结果未知（不自动重跑）",
+                        "reason": "restart outcome unknown; explicit verification required",
                         "finished": datetime.now(UTC),
                     }
                 )
