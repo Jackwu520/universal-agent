@@ -383,6 +383,7 @@ export interface LlmTraceSummary {
   output_tokens: number
   cache_read_tokens: number
   tool_calls: number
+  tool_names: string[]
   error: { code: string; message: string } | null
   started_at: string
 }

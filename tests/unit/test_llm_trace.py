@@ -12,9 +12,13 @@ import pytest
 from pydantic import SecretStr
 
 from universal_agent.agent.intelligence.contracts.types import (
+    BlockStart,
+    FinishChunk,
+    FinishReason,
     LlmRequest,
     LlmTraceContext,
     LlmTraceSection,
+    ToolCallDelta,
     user_text,
 )
 from universal_agent.agent.intelligence.providers.openai_compat import (
@@ -312,6 +316,26 @@ def test_filtering_and_pagination(tmp_path: Path) -> None:
     page = store.list_requests(limit=2, offset=1)
     assert page["total"] == 3
     assert len(page["items"]) == 2
+
+
+def test_summary_exposes_tool_names_from_response(tmp_path: Path) -> None:
+    """列表摘要带出本轮实际调用的工具名，前端无需逐条点开详情。"""
+    store = LlmTraceStore(make_config(tmp_path))
+    handle = store.begin(make_request(), sample_payload())
+    assert handle is not None
+    handle.on_chunk(BlockStart(index=2, kind="tool_call"))
+    handle.on_chunk(ToolCallDelta(index=2, id="c1", name="read_file", arguments_delta="{}"))
+    handle.on_chunk(ToolCallDelta(index=2, name="", arguments_delta=""))
+    handle.on_chunk(BlockStart(index=3, kind="tool_call"))
+    handle.on_chunk(ToolCallDelta(index=3, id="c2", name="shell", arguments_delta="{}"))
+    handle.on_chunk(FinishChunk(reason=FinishReason.TOOL_CALLS))
+    handle.finish()
+
+    page = store.list_requests()
+    assert page["total"] == 1
+    row = page["items"][0]
+    assert row["tool_calls"] == 2
+    assert row["tool_names"] == ["read_file", "shell"]
 
 
 def test_diff_and_export(tmp_path: Path) -> None:
