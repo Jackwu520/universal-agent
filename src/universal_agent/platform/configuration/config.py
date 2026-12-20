@@ -83,6 +83,30 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
     tmp.replace(path)
 
 
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def _bool_env(raw: str | None, *, default: bool, name: str) -> bool:
+    """统一布尔配置解析：真/假集合闭集，未知串启动即失败。
+
+    安全敏感开关不能把拼错的值解释成"更宽松"：旧代码里 `off` 有时落真、
+    未知串有时落真/假，取决于当时用了哪个集合。这里所有开关共用一个口径，
+    空串才回落默认值（`.env` 里 `KEY=` 的常见写法），非法值报配置错误。
+    """
+    text = (raw or "").strip().lower()
+    if not text:
+        return default
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    raise ConfigError(
+        f"invalid {name}={raw!r}; expected one of "
+        f"{sorted(_TRUE_VALUES | _FALSE_VALUES)}"
+    )
+
+
 class Settings(StrictModel):
     workspace: Path
     # 允许在 UI 里切换的工作区白名单。**当前 workspace 总是隐含在名单里**，即使这里为空。
@@ -441,6 +465,48 @@ class Settings(StrictModel):
             return
         self.memory_file = workspace / relative
 
+    def diagnostic_view(self) -> dict[str, object]:
+        """脱敏的有效配置诊断视图：只给策略与档位，不给路径/密钥/原始环境。
+
+        字段只取自 `Settings` 已有字段或由它们确定性派生；没有对应配置源的项
+        明确写 `unknown` / `not-configured`，不编造、不回显原始环境变量。
+        """
+        mode = getattr(self.permission, "value", str(self.permission))
+        background_policy = (
+            "disabled"
+            if not self.task_driver
+            else "unattended-allowed"
+            if self.task_driver_allow_unattended_exec
+            else "confirm-required"
+        )
+        if self.mcp_servers_file is None:
+            mcp_status = "not-configured"
+        else:
+            mcp_status = "configured" if self.mcp_servers_file.exists() else "configured-missing"
+        return {
+            "runtime_version_source": "unknown",
+            "effective_permission_mode": mode,
+            "full_auto_no_ask": self.full_auto_no_ask,
+            "allow_external_tools": self.allow_external_tools,
+            "background_execution_policy": background_policy,
+            "scope": self.device_id,
+            "model_alias": self.llm.get("UA_LLM_MODEL") or "not-configured",
+            "gateway_alias": self.llm.get("UA_LLM_PROVIDER") or "not-configured",
+            "effective_context_window": self.context_window,
+            "effective_context_window_source": (
+                "explicit" if self.context_window > 0 else "not-configured"
+            ),
+            "output_reserve": _output_reserve(self.max_output_tokens, self.llm),
+            "compaction_policy": {
+                "compact_at": self.compact_at,
+                "compact_keep": self.compact_keep,
+                "tool_result_compact_chars": self.tool_result_compact_chars,
+            },
+            "model_concurrency": self.llm_max_parallel,
+            "tool_concurrency": self.tool_max_parallel,
+            "mcp_status": mcp_status,
+        }
+
     @classmethod
     def load(
         cls,
@@ -541,14 +607,14 @@ class Settings(StrictModel):
             tool_result_compact_chars=tool_result_compact_chars,
             tool_result_single_chars=tool_result_single_chars,
             tool_result_batch_chars=tool_result_batch_chars,
-            context_2_0=(
-                merged.get("UA_CONTEXT_2_0", "1").lower() not in {"0", "false", "no", "off"}
+            context_2_0=_bool_env(
+                merged.get("UA_CONTEXT_2_0"), default=True, name="UA_CONTEXT_2_0"
             ),
-            context_dynamic=(
-                merged.get("UA_CONTEXT_DYNAMIC", "1").lower() not in {"0", "false", "no", "off"}
+            context_dynamic=_bool_env(
+                merged.get("UA_CONTEXT_DYNAMIC"), default=True, name="UA_CONTEXT_DYNAMIC"
             ),
-            context_recall=(
-                merged.get("UA_CONTEXT_RECALL", "1").lower() not in {"0", "false", "no", "off"}
+            context_recall=_bool_env(
+                merged.get("UA_CONTEXT_RECALL"), default=True, name="UA_CONTEXT_RECALL"
             ),
             task_state_core_chars=_positive_int(
                 merged.get("UA_CONTEXT_TASK_STATE_CORE_CHARS"),
@@ -575,27 +641,34 @@ class Settings(StrictModel):
                 fallback=32,
                 name="UA_TOOL_DISCOVERY_THRESHOLD",
             ),
-            split_dynamic_sections=(
-                merged.get("UA_SPLIT_DYNAMIC_SECTIONS", "0").lower()
-                not in {"0", "false", "no", "off"}
+            split_dynamic_sections=_bool_env(
+                merged.get("UA_SPLIT_DYNAMIC_SECTIONS"),
+                default=False,
+                name="UA_SPLIT_DYNAMIC_SECTIONS",
             ),
-            summary_warm_prefix=(
-                merged.get("UA_SUMMARY_WARM_PREFIX", "0").lower()
-                not in {"0", "false", "no", "off"}
+            summary_warm_prefix=_bool_env(
+                merged.get("UA_SUMMARY_WARM_PREFIX"),
+                default=False,
+                name="UA_SUMMARY_WARM_PREFIX",
             ),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
-            full_auto_no_ask=(
-                merged.get("UA_FULL_AUTO_NO_ASK", "1").lower() not in {"0", "false", "no"}
+            full_auto_no_ask=_bool_env(
+                merged.get("UA_FULL_AUTO_NO_ASK"), default=True, name="UA_FULL_AUTO_NO_ASK"
             ),
-            allow_external_tools=(
-                merged.get("UA_ALLOW_EXTERNAL_TOOLS", "0").lower() not in {"0", "false", "no"}
+            allow_external_tools=_bool_env(
+                merged.get("UA_ALLOW_EXTERNAL_TOOLS"),
+                default=False,
+                name="UA_ALLOW_EXTERNAL_TOOLS",
             ),
-            task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),
+            task_driver=_bool_env(
+                merged.get("UA_TASK_DRIVER"), default=True, name="UA_TASK_DRIVER"
+            ),
             task_driver_poll_s=float(merged.get("UA_TASK_DRIVER_POLL_S") or 1.0),
             task_driver_max_concurrent=int(merged.get("UA_TASK_DRIVER_MAX_CONCURRENT") or 1),
-            task_driver_allow_unattended_exec=(
-                merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC", "0").lower()
-                in {"1", "true", "yes"}
+            task_driver_allow_unattended_exec=_bool_env(
+                merged.get("UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC"),
+                default=False,
+                name="UA_TASK_DRIVER_ALLOW_UNATTENDED_EXEC",
             ),
             scheduler_poll_s=_positive_float(
                 merged.get("UA_SCHEDULER_POLL_S"),
@@ -632,8 +705,8 @@ class Settings(StrictModel):
                 fallback=1000,
                 name="UA_EVENT_MAX_EVENTS",
             ),
-            proactive_enabled=(
-                merged.get("UA_PROACTIVE_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            proactive_enabled=_bool_env(
+                merged.get("UA_PROACTIVE_ENABLED"), default=True, name="UA_PROACTIVE_ENABLED"
             ),
             proactive_max_model_requests=_positive_int(
                 merged.get("UA_PROACTIVE_MAX_MODEL_REQUESTS"),
@@ -713,8 +786,8 @@ class Settings(StrictModel):
             proactive_llm={
                 key: value for key, value in merged.items() if key.startswith("UA_PROACTIVE_LLM_")
             },
-            heartbeat_enabled=(
-                merged.get("UA_HEARTBEAT_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+            heartbeat_enabled=_bool_env(
+                merged.get("UA_HEARTBEAT_ENABLED"), default=True, name="UA_HEARTBEAT_ENABLED"
             ),
             heartbeat_min_interval_s=_positive_float(
                 merged.get("UA_HEARTBEAT_MIN_INTERVAL_S"),
@@ -831,12 +904,16 @@ class Settings(StrictModel):
             mobile_vision_session_header=(
                 merged.get("UA_MOBILE_VISION_SESSION_HEADER") or ""
             ).strip(),
-            mobile_vision_auto=(
-                merged.get("UA_MOBILE_VISION_AUTO", "0").lower() in {"1", "true", "yes"}
+            mobile_vision_auto=_bool_env(
+                merged.get("UA_MOBILE_VISION_AUTO"),
+                default=False,
+                name="UA_MOBILE_VISION_AUTO",
             ),
-            llm_images=(merged.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"}),
-            remember_approvals=(
-                merged.get("UA_REMEMBER_APPROVALS", "1").lower() not in {"0", "false", "no"}
+            llm_images=_bool_env(
+                merged.get("UA_LLM_IMAGES"), default=False, name="UA_LLM_IMAGES"
+            ),
+            remember_approvals=_bool_env(
+                merged.get("UA_REMEMBER_APPROVALS"), default=True, name="UA_REMEMBER_APPROVALS"
             ),
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
@@ -850,8 +927,10 @@ class Settings(StrictModel):
             web_user_agent=(
                 merged.get("UA_WEB_USER_AGENT") or "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
             ).strip(),
-            web_allow_private=(
-                merged.get("UA_WEB_ALLOW_PRIVATE", "0").lower() in {"1", "true", "yes"}
+            web_allow_private=_bool_env(
+                merged.get("UA_WEB_ALLOW_PRIVATE"),
+                default=False,
+                name="UA_WEB_ALLOW_PRIVATE",
             ),
             music_provider=(merged.get("UA_MUSIC_PROVIDER") or "off").strip().lower(),
             news_provider=(merged.get("UA_NEWS_PROVIDER") or "rss").strip().lower(),
@@ -864,13 +943,15 @@ class Settings(StrictModel):
             news_limit=int(merged.get("UA_NEWS_LIMIT") or 10),
             news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
-            json_logs=(merged.get("UA_JSON_LOGS", "").lower() in {"1", "true", "yes"}),
-            llm_trace_enabled=(
-                merged.get(
-                    "UA_LLM_TRACE",
-                    "1" if merged.get("UA_DEBUG", "0").lower() in {"1", "true", "yes"} else "0",
-                ).lower()
-                not in {"0", "false", "no", "off"}
+            json_logs=_bool_env(
+                merged.get("UA_JSON_LOGS"), default=False, name="UA_JSON_LOGS"
+            ),
+            llm_trace_enabled=_bool_env(
+                merged.get("UA_LLM_TRACE"),
+                default=_bool_env(
+                    merged.get("UA_DEBUG"), default=False, name="UA_DEBUG"
+                ),
+                name="UA_LLM_TRACE",
             ),
             llm_trace_dir=(
                 _resolve(base, str(merged["UA_LLM_TRACE_DIR"]))
@@ -929,7 +1010,7 @@ def _home_world(env: Mapping[str, str]) -> str:
     if env.get("UA_HA_TOKEN") and not raw:
         # 只配了 token 没写 UA_HOME_WORLD：意图很明显，不要让它悄悄跑在 mock 上。
         return "ha"
-    if env.get("UA_MOCK_WORLD", "1").lower() in {"0", "false", "no"}:
+    if not _bool_env(env.get("UA_MOCK_WORLD"), default=True, name="UA_MOCK_WORLD"):
         return "off"
     return "mock"
 
