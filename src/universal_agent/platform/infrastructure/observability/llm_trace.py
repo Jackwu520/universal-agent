@@ -626,6 +626,8 @@ class LlmTraceStore:
                 "first_token_ms",
                 "error",
                 "started_at",
+                # TASK-06：并发派生指标需要原始时间戳（list_requests._concurrency_summary 用）。
+                "started_ts",
             )
         } | {
             "estimated_input_tokens": tokens.get("estimated_input", 0),

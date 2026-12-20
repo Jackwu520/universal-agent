@@ -2349,9 +2349,10 @@ def create_app(
         except SessionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
-        # TASK-04：会话锁统一到 runtime.session_locks 后，这里也要清；
-        # 上面已确认锁未被持有，删除条目不会导致两个 Lock 对象并存。
-        rt.session_locks.pop(session_id, None)
+        # TASK-04：会话锁统一到 runtime.session_locks。这里**刻意不删**共享锁条目：
+        # 上面的 locked() 检查与 store.delete() 之间有 await，期间可能有新 turn 占用该锁；
+        # 若此刻 pop，新 turn 持有的旧 Lock 与后续新建的 Lock 会并存，反而破坏互斥。
+        # 一个未使用的空 Lock 只是常量级内存，远小于双锁带来的状态覆盖风险。
         return {"deleted": True}
 
     # —— 心跳长期关注任务管理（TASK-06）：稳定后端 API，前后端解耦，本期不做管理前端 ——

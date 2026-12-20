@@ -320,3 +320,46 @@ def test_concurrency_summary_distinguishes_overlap_from_sum() -> None:
     summary2 = _concurrency_summary(serial)
     assert summary2["overlap_ms"] == 0
     assert summary2["peak_concurrent"] == 1
+
+
+def test_list_requests_exposes_real_concurrency(tmp_path: Path) -> None:
+    """端到端：list_requests 的 concurrency 字段必须由原始时间戳真实派生，不能恒为 0。"""
+    import json
+
+    from universal_agent.platform.infrastructure.observability.llm_trace import (
+        LlmTraceConfig,
+        LlmTraceStore,
+    )
+
+    root = tmp_path / "trace"
+    root.mkdir()
+    rows = [
+        {
+            "request_id": "r1",
+            "session_id": "s1",
+            "started_ts": 100.0,
+            "duration_ms": 1000,
+            "response": {"tool_calls": []},
+            "tokens": {"provider": {}},
+        },
+        {
+            "request_id": "r2",
+            "session_id": "s1",
+            "started_ts": 100.0,
+            "duration_ms": 1000,
+            "response": {"tool_calls": []},
+            "tokens": {"provider": {}},
+        },
+    ]
+    (root / "requests.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in rows), encoding="utf-8"
+    )
+    store = LlmTraceStore(LlmTraceConfig(enabled=True, root=root))
+    result = store.list_requests()
+    concurrency = result["concurrency"]
+    assert result["total"] == 2 and len(result["items"]) == 2
+    assert concurrency["requests"] == 2
+    assert concurrency["sum_duration_ms"] == 2000
+    assert concurrency["wall_span_ms"] == 1000
+    assert concurrency["overlap_ms"] == 1000
+    assert concurrency["peak_concurrent"] == 2
