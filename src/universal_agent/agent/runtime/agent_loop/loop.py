@@ -2578,9 +2578,18 @@ class Agent:
                 return len(self._CATALOG_GROUP_ORDER)
 
         lines: list[str] = []
+        general_count = 0
         for key in sorted(grouped, key=group_rank):
+            names = grouped[key]
+            # 未归类的长尾工具（图表/经验/记忆/提醒等）只给计数：它们靠 tool_search
+            # 按关键词发现即可，逐个列名只会把目录重新撑大。关键能力组均显式列名。
+            if key == "general":
+                general_count = len(names)
+                continue
             label = self._CATALOG_GROUP_LABELS.get(key, key)
-            lines.append(f"- {label}：{'、'.join(grouped[key])}")
+            lines.append(f"- {label}：{'、'.join(names)}")
+        if general_count:
+            lines.append(f"- 其他能力（图表/经验/记忆/提醒等）{general_count} 项：用 tool_search 检索")
         if total > 60:
             lines.append(f"（共 {total} 个可发现工具，用 tool_search 按关键词检索完整能力）")
         return "\n".join(lines)
