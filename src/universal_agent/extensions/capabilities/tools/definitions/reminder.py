@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -38,7 +38,7 @@ _ISO_HINT = "ISO 8601，如 2026-12-13T09:00:00（不带时区按本机时区）
 class ReminderCreateArgs(BaseModel):
     text: str = Field(description="提醒内容，一句话说清要提醒什么")
     due_at: str = Field(description=f"触发时间，{_ISO_HINT}")
-    kind: str = Field(
+    kind: Literal["once", "recurring"] = Field(
         default="once",
         description="once=一次性；recurring=周期性。周期性必须给 interval_minutes。",
     )

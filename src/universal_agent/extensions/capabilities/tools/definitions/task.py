@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -127,7 +127,7 @@ class TaskArgs(BaseModel):
             "完成后结论会写回该节点；不传则只作为独立子会话/子任务。"
         ),
     )
-    mode: str = Field(
+    mode: Literal["blocking", "background"] = Field(
         default="blocking",
         description=(
             "执行模式：blocking（默认，等待子代理完成并拿回结论）或 "
@@ -243,16 +243,13 @@ def build_task_tool() -> ToolDefinition:
         always_visible=False,
         description=(
             "把可独立完成、会产生大量中间输出的子任务交给子代理，只拿回结论。"
-            "【适合委派】跨多个文件/模块的调查梳理、独立资料分析、需要读很多文件再归纳的事——"
-            "这类任务用 readonly=true，只读子代理可并行，快且不碰工作区。"
-            "【不适合】需要和用户来回确认的事、一两次工具调用就能完成的琐事——直接自己做，别委派。"
-            "【用法】同时在一条消息里发多个 readonly=true 的 task 就会并行（上限由配置控制）；"
-            "要改文件的实现任务用 readonly=false，会串行执行。子代理看不到当前对话，prompt 必须自包含。"
-            "判定要委派后，第一条动作就发 task，不要先自己列目录/搜索；探索交给子代理。"
-            "DAG 节点委派时传 step_id，完成后结论写回该节点（仍不等于核验通过）。"
-            "子代理继承当前权限档位，它内部的写操作仍会按档位审批。"
-            "【后台模式】多个独立只读调查可传 mode=background 立即拿到 run_id 继续做别的，"
-            "再用 task_status 取结果（wait=true 等待）；写入型（readonly=false）强制阻塞。"
+            "【适合】跨文件/模块的调查梳理、独立资料分析、需读很多文件再归纳——用 readonly=true，可并行、不碰工作区。"
+            "【不适合】需和用户来回确认的事、一两次调用就能完成的琐事——自己做。"
+            "【用法】一条消息里发多个 readonly=true 的 task 即并行；改文件的任务用 readonly=false，串行。"
+            "子代理看不到当前对话，prompt 必须自包含。"
+            "DAG 节点委派传 step_id，结论写回该节点（不等于核验通过）；子代理继承当前权限档位。"
+            "【后台】多个独立只读调查传 mode=background 立即拿 run_id，再用 task_status 取结果（wait=true 等待）；"
+            "写入型强制阻塞。"
         ),
         args_model=TaskArgs,
         handler=task,

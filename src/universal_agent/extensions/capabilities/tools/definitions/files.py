@@ -39,8 +39,15 @@ _SKIP_DIRS = {
 
 class ReadFileArgs(BaseModel):
     path: str = Field(description="相对工作区根目录的文件路径")
-    offset: int = Field(default=1, ge=1, description="起始行号（1 基）")
-    limit: int = Field(default=600, ge=1, le=MAX_READ_LINES, description="最多读取的行数")
+    offset: int = Field(
+        default=1, ge=1, description="起始行号（1 基）；续读时设为上次读到的下一行"
+    )
+    limit: int = Field(
+        default=600,
+        ge=1,
+        le=MAX_READ_LINES,
+        description=f"本次最多读取的行数（1~{MAX_READ_LINES}）。超限会标注截断，用 offset 续读。",
+    )
 
 
 class WriteFileArgs(BaseModel):
@@ -176,7 +183,11 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             priority=0,
             category="files",
             always_visible=True,
-            description="读取工作区内文件，返回带行号的内容。大文件用 offset/limit 分页。",
+            description=(
+                "读取工作区内文件，返回带行号的内容。大文件用 offset/limit 分页："
+                f"单次最多 {MAX_READ_LINES} 行、约 400000 字符，超出会标注截断，"
+                "按提示增大 offset 续读。原文始终可回查。"
+            ),
             args_model=ReadFileArgs,
             handler=read_file,
             danger=DangerLevel.READ,

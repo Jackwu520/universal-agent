@@ -57,8 +57,10 @@ class HeartbeatReportArgs(BaseModel):
 
     outcome: str = Field(
         description=(
-            "本轮结论：continue=继续探索有进展；postpone=暂不处理；"
-            "suggest=向用户提出建议；no_action=本轮无需动作"
+            "本轮结论，只能是以下四个值之一："
+            "continue=继续探索有进展；postpone=暂不处理；"
+            "suggest=向用户提出建议；no_action=本轮无需动作。"
+            "传其它值会被拒绝并记录，下一次检查会提示你改正。"
         )
     )
     summary: str = Field(default="", description="本轮检查实际看到了什么/做了什么（基于证据）")
