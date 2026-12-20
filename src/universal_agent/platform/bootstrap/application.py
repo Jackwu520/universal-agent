@@ -21,7 +21,7 @@ import os
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -204,6 +204,10 @@ _HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
 
+# MCP 热禁用时给在途 tools/call 的有界收敛窗口。超时后仍会 close()，由 client
+# 取消未完成请求并终止子进程——不让一个不听话的 server 把管理操作永久挂住。
+MCP_DRAIN_TIMEOUT_S = 5.0
+
 # P1-1：主会话"把上一轮学到的记下来"是自然表达，旧的 span=0 会 100% 拒绝。
 # 只放宽一轮，且 verify_origin 仍要求至少一条证据落在当前轮；子会话不共用这个值。
 MAIN_SESSION_ORIGIN_SPAN = 1
@@ -263,6 +267,24 @@ class WorldGroup:
         return tuple(sanitize_tool_name(d.name) for d in self.definitions)
 
 
+@dataclass(slots=True)
+class _McpServerRecord:
+    """一个 MCP server 的运行时真相：配置 + 准入状态 + 唯一 client。
+
+    `lock` 让同一 server 的启用/禁用串行，避免双击时出现两个子进程；不同 server
+    之间互不阻塞。`enabled` 是**当前已准入并已装载工具**的状态，不等于配置默认值。
+    """
+
+    name: str
+    world_name: str
+    spec: McpServerSpec
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    client: McpStdioClient | None = None
+    definitions: tuple[ToolDefinition, ...] = ()
+    enabled: bool = False
+    last_error: str | None = None
+
+
 class Runtime:
     def __init__(
         self,
@@ -283,6 +305,8 @@ class Runtime:
         clock: Clock | None = None,
         connectors: Sequence[HttpConnector] = (),
         mcp_clients: Sequence[McpStdioClient] = (),
+        mcp_records: Sequence[_McpServerRecord] = (),
+        mcp_image_sink: ImageSink | None = None,
         vision: OpenAiVisionLocator | None = None,
         exec_jobs: ExecRegistry | None = None,
         # 记忆作用域与 store 一样，必须是**装配期注入、全局只有一份**的东西；
@@ -343,12 +367,21 @@ class Runtime:
         self.authorization = AuthorizationService(
             settings.data_dir / "authorization.json", clock=self.clock
         )
+        # 任务转终态时登记到授权服务：排队中的旧调用在 handler 前被拒绝。
+        self.unified_tasks.register_terminal_callback(
+            lambda task_id, status, session_id: self.authorization.mark_task_terminal_sync(
+                task_id, status, session_id=session_id
+            )
+        )
         self.approvals = UnifiedApprovalBroker(self.authorization, tasks=self.unified_tasks)
         self._connectors = list(connectors)
         # 必须持有 MCP client 的引用：`ToolDefinition` 的 handler 是闭包，
         # client 被 GC 之后工具就全部变成 "is not running"，而报错会出现在
         # 第一次调用时——离装配点很远，非常难查。
         self._mcp_clients = list(mcp_clients)
+        self._mcp_records: dict[str, _McpServerRecord] = {rec.name: rec for rec in mcp_records}
+        self._mcp_image_sink = mcp_image_sink
+        self._runtime_closed = False
         self._vision = vision
         # 与 `_mcp_clients` 同样的理由：不持有引用，`close()` 就收不掉后台进程。
         self.exec_jobs = exec_jobs or ExecRegistry()
@@ -692,34 +725,77 @@ class Runtime:
 
         # MCP server：与 Connector 并列的"外部工具来源"，区别只在传输方式
         # （进程 + JSON-RPC vs HTTP）。附图走同一个附件目录。
-        image_sink = _mcp_image_sink(attachments)
+        #
+        # 两阶段许可：管理员总开关 > server.enabled > worlds.json。低优先级只能
+        # 否决，不能把高层关掉的东西重新打开；没过门的只登记"已配置但未启动"，
+        # 不建 client、不起子进程、不注册任何工具。
+        image_sink = _mcp_image_sink(attachments) if attachments is not None else None
+        saved_worlds = _load_world_state(settings.data_dir)
         mcp_clients: list[McpStdioClient] = []
+        mcp_records: dict[str, _McpServerRecord] = {}
         for raw in _load_mcp_servers(settings.mcp_servers_file):
             spec = McpServerSpec.model_validate(raw)
+            world_name = f"mcp:{spec.name}"
+            record = _McpServerRecord(name=spec.name, world_name=world_name, spec=spec)
+            mcp_records[spec.name] = record
+            gate_reason = _mcp_startup_gate_reason(
+                settings, spec, saved_worlds.get(world_name, True)
+            )
+            if gate_reason is not None:
+                record.last_error = gate_reason
+                worlds.append(
+                    WorldGroup(
+                        name=world_name,
+                        label=f"MCP · {spec.name}",
+                        detail=f"已配置但未启动：{gate_reason}",
+                        definitions=(),
+                        enabled=False,
+                        available=False,
+                    )
+                )
+                continue
             try:
-                client, mcp_definitions = await load_mcp_server(spec, image_sink=image_sink)
+                client, mcp_definitions = await load_mcp_server(
+                    spec,
+                    image_sink=image_sink,
+                    # 热禁用后连上一轮已带到提示词里的工具也立刻拒绝调用。
+                    admission_check=lambda rec=record: bool(
+                        rec.enabled and settings.allow_external_tools
+                    ),
+                )
             except (AgentError, OSError, ValueError) as exc:
                 # 默认**不**让 Agent 起不来：MCP 是可选配件。但日志必须是 ERROR 级，
                 # 因为静默少装几个工具的现象是"模型说它没有这个能力"——最难查的一种。
                 if spec.required:
                     raise
+                detail = f"启动失败：{exc}"
+                record.last_error = detail
                 _LOGGER.error("mcp server %r 启动失败，它的工具将不可用：%s", spec.name, exc)
+                worlds.append(
+                    WorldGroup(
+                        name=world_name,
+                        label=f"MCP · {spec.name}",
+                        detail=detail,
+                        definitions=(),
+                        enabled=False,
+                        available=False,
+                    )
+                )
                 continue
+            record.client = client
+            record.definitions = tuple(mcp_definitions)
+            record.enabled = True
             mcp_clients.append(client)
             # 每个 MCP server 自成一组，可以在前端整体关掉。这不只是省 token：
             # 同一件事常常有内置实现和 MCP 实现两套（`mobile_*` 与 `phone_*`），
             # 同时在场时模型会随机挑一套，行为变得不可预测。
             worlds.append(
                 WorldGroup(
-                    name=f"mcp:{spec.name}",
+                    name=world_name,
                     label=f"MCP · {spec.name}",
-                    detail=(
-                        f"{len(mcp_definitions)} 个外部工具（进程 + JSON-RPC，"
-                        f"{'默认启用' if spec.enabled else '默认关闭'}"
-                        "）"
-                    ),
+                    detail=f"{len(mcp_definitions)} 个外部工具（进程 + JSON-RPC，已启动）",
                     definitions=tuple(mcp_definitions),
-                    enabled=spec.enabled,
+                    enabled=True,
                 )
             )
 
@@ -843,10 +919,13 @@ class Runtime:
         # 用户上次的选择优先于配置默认值：`.env` 决定"装哪种实现"，`worlds.json`
         # 记住"模型看不看得到"。两者分开，改配置不会悄悄推翻用户点过的开关。
         # 必须放在**所有**世界都装完之后（含 MCP）：否则 MCP 组永远读不到用户的选择。
-        saved = _load_world_state(settings.data_dir)
         for group in worlds:
-            if group.name in saved:
-                group.enabled = saved[group.name]
+            # MCP 的开关已在自己的装配块里按"管理员 > server.enabled > worlds.json"
+            # 判过；这里的通用覆盖不能反过来让低优先级偏好翻案。
+            if group.name.startswith("mcp:"):
+                continue
+            if group.name in saved_worlds:
+                group.enabled = saved_worlds[group.name]
         for group in worlds:
             if group.enabled:
                 names = tools.extend(group.definitions)
@@ -931,6 +1010,8 @@ class Runtime:
             clock=clock,
             connectors=connectors,
             mcp_clients=mcp_clients,
+            mcp_records=list(mcp_records.values()),
+            mcp_image_sink=image_sink,
             vision=vision,
             exec_jobs=exec_jobs,
             worlds=worlds,
@@ -1328,8 +1409,9 @@ class Runtime:
 
         不带 `definitions`：那是 30 万个字符的参数 schema，前端用不到。
         """
-        return [
-            {
+        result: list[dict[str, Any]] = []
+        for group in self.worlds.values():
+            item: dict[str, Any] = {
                 "name": group.name,
                 "label": group.label,
                 "detail": group.detail,
@@ -1337,8 +1419,12 @@ class Runtime:
                 "available": group.available,
                 "tool_count": len(group.definitions),
             }
-            for group in self.worlds.values()
-        ]
+            if group.name.startswith("mcp:"):
+                record = self._mcp_records.get(group.name[4:])
+                if record is not None:
+                    item.update(self._mcp_status_unlocked(record))
+            result.append(item)
+        return result
 
     def set_world_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
         """整体开关一组工具。返回该组的新状态。
@@ -1349,6 +1435,12 @@ class Runtime:
         group = self.worlds.get(name)
         if group is None:
             raise KeyError(f"unknown world {name!r}; known: {', '.join(self.worlds) or '(none)'}")
+        if name.startswith("mcp:"):
+            # MCP 关掉要撤销工具、排空在途请求并终止子进程，必须 await；
+            # 同步接口只管"模型看不看得见"，不能假装完成了进程级开关。
+            raise RuntimeError(
+                f"MCP server 必须调用 await runtime.set_mcp_server_enabled({name[4:]!r}, {enabled!r})"
+            )
         if enabled and not group.available:
             # 装不起来的组不该被"开启"：那只会让模型看到 0 个工具，然后说它不会做。
             raise ValueError(f"{name} 不可用：{group.detail}")
@@ -1370,11 +1462,196 @@ class Runtime:
         )
         return next(item for item in self.world_status() if item["name"] == name)
 
+    # —— MCP 两阶段开关 / 热切换 ——
+
+    def _resolve_mcp_record(self, name: str) -> _McpServerRecord:
+        record = self._mcp_records.get(name)
+        if record is None:
+            record = self._mcp_records.get(name[4:] if name.startswith("mcp:") else name)
+        if record is None:
+            known = ", ".join(self._mcp_records) or "(none)"
+            raise KeyError(f"unknown MCP server {name!r}; known: {known}")
+        return record
+
+    def _mcp_status_unlocked(self, record: _McpServerRecord) -> dict[str, Any]:
+        """读状态，不抢 record.lock：供同步投影与已持锁的热切换复用。"""
+        group = self.worlds.get(record.world_name)
+        return {
+            "startup_allowed": bool(
+                self.settings.allow_external_tools and record.spec.enabled
+            ),
+            "admitted": record.enabled,
+            "registered": bool(group is not None and group.enabled),
+            "client_state": record.client.state() if record.client is not None else "stopped",
+            "last_error": record.last_error,
+        }
+
+    def mcp_server_status(self, name: str) -> dict[str, Any]:
+        """单台 MCP server 的管理面状态；不启动 client，也不调用模型。"""
+        record = self._resolve_mcp_record(name)
+        group = self.worlds.get(record.world_name)
+        return {
+            "name": record.name,
+            "world": record.world_name,
+            "enabled": record.enabled,
+            "detail": group.detail if group is not None else "",
+            **self._mcp_status_unlocked(record),
+        }
+
+    def mcp_server_statuses(self) -> list[dict[str, Any]]:
+        return [self.mcp_server_status(name) for name in self._mcp_records]
+
+    def _detach_mcp_client(self, client: McpStdioClient) -> None:
+        self._mcp_clients = [existing for existing in self._mcp_clients if existing is not client]
+
+    def _unregister_mcp_tools(self, record: _McpServerRecord) -> None:
+        group = self.worlds.get(record.world_name)
+        names = set(group.tool_names()) if group is not None else set()
+        names.update(sanitize_tool_name(definition.name) for definition in record.definitions)
+        for tool_name in names:
+            self.tools.unregister(tool_name)
+
+    async def set_mcp_server_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
+        """有界热切换一台 MCP server；同一台串行，失败返回带 reason 的状态。
+
+        禁用顺序：撤准入/撤工具 → 有界等在途请求 → close 子进程。启用只创建一份
+        client 并登记工具。管理员总开关与 `server.enabled` 不能被本方法翻案。
+        """
+        record = self._resolve_mcp_record(name)
+        before = self.mcp_server_status(record.name)
+        if enabled and self._runtime_closed:
+            return {**before, "ok": False, "changed": False, "reason": "Runtime 已关闭"}
+        if enabled and not self.settings.allow_external_tools:
+            return {
+                **before,
+                "ok": False,
+                "changed": False,
+                "reason": "管理员总开关 UA_ALLOW_EXTERNAL_TOOLS 关闭，不能启用",
+            }
+        if enabled and not record.spec.enabled:
+            return {
+                **before,
+                "ok": False,
+                "changed": False,
+                "reason": "server.enabled=false，不能启用",
+            }
+
+        async with record.lock:
+            group = self.worlds.get(record.world_name)
+            if not enabled:
+                # 1) 先停止准入（handler 里的门 + 注册表）；2) 有界排空；3) 最后收进程。
+                record.enabled = False
+                self._unregister_mcp_tools(record)
+                if group is not None:
+                    group.definitions = ()
+                    group.enabled = False
+                    group.available = self._mcp_status_unlocked(record)["startup_allowed"]
+                    group.detail = "已禁用（工具与会话可见性已撤销，子进程已停止）"
+                client = record.client
+                record.client = None
+                record.definitions = ()
+                drained = True
+                if client is not None:
+                    self._detach_mcp_client(client)
+                    drained = await client.wait_idle(MCP_DRAIN_TIMEOUT_S)
+                    if not drained:
+                        _LOGGER.warning(
+                            "mcp server %r 禁用时仍有在途请求超过 %.1fs，强制关闭子进程",
+                            record.name,
+                            MCP_DRAIN_TIMEOUT_S,
+                        )
+                    try:
+                        await client.close()
+                    except Exception as exc:  # 收尾不能把管理调用变成 500
+                        record.last_error = f"关闭失败：{exc}"
+                        _LOGGER.warning("mcp server %r 关闭失败：%s", record.name, exc)
+                self._save_world_state()
+                status = self.mcp_server_status(record.name)
+                return {
+                    **status,
+                    "ok": True,
+                    "changed": before["admitted"] or before["registered"],
+                    "drained": drained,
+                }
+
+            if before["admitted"] and before["client_state"] == "ready":
+                return {**before, "ok": True, "changed": False, "drained": True}
+            # 残留的失败/半开 client 必须先收掉，保证同一时刻只有一份子进程。
+            stale = record.client
+            if stale is not None:
+                self._detach_mcp_client(stale)
+                with contextlib.suppress(Exception):
+                    await stale.close()
+                record.client = None
+            record.enabled = False
+            try:
+                client, definitions = await load_mcp_server(
+                    record.spec,
+                    image_sink=self._mcp_image_sink,
+                    admission_check=lambda rec=record: bool(
+                        rec.enabled and self.settings.allow_external_tools
+                    ),
+                )
+            except (AgentError, OSError, ValueError) as exc:
+                detail = f"启动失败：{exc}"
+                record.last_error = detail
+                if group is not None:
+                    group.detail = detail
+                    group.definitions = ()
+                    group.enabled = False
+                    group.available = True  # 允许重试，不把一次失败写成永久不可用
+                self._save_world_state()
+                if record.spec.required:
+                    # 与启动语义一致：required server 起不来是配置错误，不能静默降级。
+                    raise
+                return {
+                    **self.mcp_server_status(record.name),
+                    "ok": False,
+                    "changed": False,
+                    "reason": detail,
+                }
+            record.client = client
+            record.definitions = tuple(definitions)
+            record.enabled = True
+            record.last_error = None
+            self._mcp_clients.append(client)
+            if group is None:
+                group = WorldGroup(
+                    name=record.world_name,
+                    label=f"MCP · {record.name}",
+                    detail="",
+                    definitions=tuple(definitions),
+                )
+                self.worlds[record.world_name] = group
+            group.definitions = tuple(definitions)
+            group.enabled = True
+            group.available = True
+            group.detail = f"{len(definitions)} 个外部工具（进程 + JSON-RPC，已启动）"
+            for definition in definitions:
+                self.tools.register(definition, replace=True)
+            self._save_world_state()
+            return {
+                **self.mcp_server_status(record.name),
+                "ok": True,
+                "changed": True,
+                "drained": True,
+            }
+
     def _save_world_state(self) -> None:
         """把开关状态写盘。失败只记日志：写不进去不该让一次点击变成 500。"""
         try:
             self._world_state.parent.mkdir(parents=True, exist_ok=True)
-            payload = {name: group.enabled for name, group in self.worlds.items()}
+            payload: dict[str, bool] = {}
+            for name, group in self.worlds.items():
+                if name.startswith("mcp:"):
+                    record = self._mcp_records.get(name[4:])
+                    # 管理员或配置层禁用时，不把结果写成用户偏好：否则总开关一打开，
+                    # 低优先级的 worlds.json 会反过来把 server 永久摁住。
+                    if record is not None and (
+                        not self.settings.allow_external_tools or not record.spec.enabled
+                    ):
+                        continue
+                payload[name] = group.enabled
             self._world_state.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -2200,6 +2477,16 @@ class Runtime:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
+        self._runtime_closed = True
+        # 与热切换串行：先把 record 里的 client 交给统一的回收列表，避免 close 与
+        # set_mcp_server_enabled 各收一次、或切换刚创建新进程就没人收。
+        for record in self._mcp_records.values():
+            async with record.lock:
+                client = record.client
+                record.client = None
+                record.enabled = False
+                if client is not None:
+                    self._detach_mcp_client(client)
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
         await self.lifecycle.stop()
@@ -2362,6 +2649,23 @@ def _load_world_state(data_dir: Path) -> dict[str, bool]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): bool(v) for k, v in raw.items()}
+
+
+def _mcp_startup_gate_reason(
+    settings: Settings, spec: McpServerSpec, preference: bool
+) -> str | None:
+    """两阶段许可的失败原因；None = 允许启动。
+
+    优先级写死在这里：管理员总开关 > server.enabled > worlds.json。后两者都只能
+    否决，不能把前一层禁用的 server 重新打开。
+    """
+    if not settings.allow_external_tools:
+        return "管理员总开关关闭（UA_ALLOW_EXTERNAL_TOOLS=false）"
+    if not spec.enabled:
+        return "server.enabled=false"
+    if not preference:
+        return "用户偏好关闭（worlds.json）"
+    return None
 
 
 def _load_connectors(path: Path | None) -> list[dict[str, Any]]:
