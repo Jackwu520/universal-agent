@@ -289,7 +289,8 @@ def _digest_json(content: str, *, budget: int) -> tuple[str, list[str], str]:
                 break
         if not removed:
             break
-    return _clip(body, budget), [], "全文=read_file(spill_path)"
+    # 具体路径由 render_header 的 spill_path 给出；这里不写占位符，避免无外置时误导。
+    return _clip(body, budget), [], ""
 
 
 def _json_summary(value: JsonValue, *, depth: int) -> dict[str, JsonValue]:

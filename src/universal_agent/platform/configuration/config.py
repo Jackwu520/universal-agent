@@ -140,8 +140,8 @@ class Settings(StrictModel):
     tool_result_compact_chars: int = 0
     # 第一层结果治理预算（字符，0 = 关闭）：单条结果超过它就有界化并外置全文；
     # 批次预算按调用数摊到每次调用，约束"一批工具结果合计"不超过实际上下文预算。
-    tool_result_single_chars: int = 0
-    tool_result_batch_chars: int = 0
+    tool_result_single_chars: int = 6_000
+    tool_result_batch_chars: int = 24_000
     approval_timeout_s: float = 300.0
     # —— 持续任务驱动（UA-1）——
     # API 服务是否随生命周期启动后台任务驱动：目标仍是 active 的会话会自动续跑。
@@ -488,12 +488,12 @@ class Settings(StrictModel):
         )
         tool_result_single_chars = _nonnegative_int(
             merged.get("UA_TOOL_RESULT_SINGLE_CHARS"),
-            fallback=0,
+            fallback=6_000,
             name="UA_TOOL_RESULT_SINGLE_CHARS",
         )
         tool_result_batch_chars = _nonnegative_int(
             merged.get("UA_TOOL_RESULT_BATCH_CHARS"),
-            fallback=0,
+            fallback=24_000,
             name="UA_TOOL_RESULT_BATCH_CHARS",
         )
         settings = cls(
