@@ -65,6 +65,10 @@ from universal_agent.security.policy.permission import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# 只对这些工具记录"重复读取"指标；写工具与子代理派发不算读取，
+# 否则治理头会把普通重试也误标成重复读取。
+_REPEAT_READ_TOOLS = frozenset({"read_file", "shell_output", "web_fetch"})
+
 # 重放守卫：收到 (工具名, 模型原始参数) 返回非空说明时，把这次调用**强制降级为审批**，
 # 即使当前权限档位是 ALLOW。用于"上一次同样的调用结果未知（可能有副作用）"——
 # 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
@@ -728,9 +732,11 @@ class ToolExecutor:
         if budget <= 0:
             return await self._maybe_spill(outcome, definition, call, ctx)
 
-        fingerprint = repeat_read_fingerprint(definition.name, call.arguments)
-        repeat_count = self._repeat_read_counts.get(fingerprint, 0) + 1
-        self._repeat_read_counts[fingerprint] = repeat_count
+        repeat_count = 0
+        if definition.name in _REPEAT_READ_TOOLS:
+            fingerprint = repeat_read_fingerprint(definition.name, call.arguments)
+            repeat_count = self._repeat_read_counts.get(fingerprint, 0) + 1
+            self._repeat_read_counts[fingerprint] = repeat_count
 
         content = outcome.content
         if len(content) <= budget:
@@ -751,8 +757,11 @@ class ToolExecutor:
 
         store = self._spill
         source_path = call.arguments.get("path")
-        already_persisted = (
-            store is not None and isinstance(source_path, str) and store.is_spill_path(source_path)
+        # read_file 的原文就在源路径；spill 文件也是已落盘原文。两种情况都不再复制，
+        # 否则"读 spill 文件"会被再落盘一次，形成嵌套链。
+        already_persisted = isinstance(source_path, str) and (
+            definition.name == "read_file"
+            or (store is not None and store.is_spill_path(source_path))
         )
         spill_path: str | None = None
         spill_ref: Any = None

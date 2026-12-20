@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -50,6 +51,7 @@ def _build(
     policy: ResultPolicy = ResultPolicy.TEXT,
     is_error: bool = False,
     spill_root: Path | None = None,
+    tool_name: str = "dump",
 ) -> tuple[ToolExecutor, SpillStore]:
     async def dump(ctx: ToolContext, args: DumpArgs) -> ToolOutcome:
         text = "\n".join(f"line {i:05d} " + "x" * 40 for i in range(args.size // 50))
@@ -58,7 +60,7 @@ def _build(
     registry = ToolRegistry()
     registry.register(
         ToolDefinition(
-            name="dump",
+            name=tool_name,
             description="emit a lot of text",
             args_model=DumpArgs,
             handler=dump,
@@ -98,6 +100,16 @@ async def test_short_result_untouched_with_budget_on(tmp_path: Path) -> None:
     run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 200}), _ctx())
     assert "结果治理" not in run.outcome.content
     assert run.outcome.value == {"rows": 4}
+
+
+def test_policy_metadata_not_in_model_schema(tmp_path: Path) -> None:
+    """执行层策略元数据不进入模型工具 Schema，不增加一个字符的工具定义。"""
+    executor, _ = _build(tmp_path, single=800, policy=ResultPolicy.LOG)
+    definition = executor.registry.get("dump")
+    assert definition is not None
+    encoded = json.dumps(definition.schema().parameters, ensure_ascii=False)
+    assert "result_policy" not in encoded
+    assert "policy" not in encoded
 
 
 async def test_oversized_result_bounded_and_full_text_spilled(tmp_path: Path) -> None:
@@ -187,8 +199,8 @@ async def test_spill_failure_is_honest(tmp_path: Path) -> None:
 
 async def test_repeat_read_is_counted_not_deduplicated(tmp_path: Path) -> None:
     """重复读取只计数：第二次仍返回治理后的真实结果，不用"已读过"替代原文。"""
-    executor, _ = _build(tmp_path, single=800)
-    call = ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000})
+    executor, _ = _build(tmp_path, single=800, tool_name="read_file")
+    call = ToolCallBlock(id="c1", name="read_file", arguments={"size": 20_000})
     first = await executor.run(call, _ctx())
     second = await executor.run(call, _ctx())
 
