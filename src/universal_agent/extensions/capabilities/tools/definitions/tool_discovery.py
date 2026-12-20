@@ -29,6 +29,13 @@ from universal_agent.security.policy.permission import DangerLevel
 class ToolSearchArgs(BaseModel):
     query: str = Field(default="", description="能力关键词；为空时列出目录概览（有界）。")
     limit: int = Field(default=8, ge=1, le=20, description="最多返回多少条能力描述。")
+    auto_load: bool = Field(
+        default=False,
+        description=(
+            "搜索即加载：明确指定工具名、或高度确定（命中很少）时，直接提供其完整参数定义，"
+            "省去再次调用 tool_load 的往返；不影响继续搜索其他能力。"
+        ),
+    )
 
 
 class ToolLoadArgs(BaseModel):
@@ -55,7 +62,7 @@ async def _tool_search(ctx: ToolContext, args: ToolSearchArgs) -> ToolOutcome:
             code=ErrorCode.TOOL_BLOCKED,
         )
     try:
-        result = await _call(search, query=args.query, limit=args.limit)
+        result = await _call(search, query=args.query, limit=args.limit, auto_load=args.auto_load)
     except ValueError as exc:
         return ToolOutcome(
             content=f"工具发现参数不合法：{exc}",
@@ -116,7 +123,9 @@ def build_tool_search_tool() -> ToolDefinition:
         name="tool_search",
         description=(
             "按关键词发现本会话已注册但未直接展示的工具能力，返回简短描述与工具名；"
-            "需要调用时用 tool_load 加载完整参数定义（发现不等于授权，执行仍按权限审批）。"
+            "需要调用时用 tool_load 加载完整参数定义。若已明确知道工具名或只需少量结果，"
+            "可传 auto_load=true 直接加载完整 schema，省去一次往返。"
+            "发现/加载不等于授权，执行仍按权限审批。"
         ),
         args_model=ToolSearchArgs,
         handler=_tool_search,

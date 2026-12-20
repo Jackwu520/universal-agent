@@ -2497,51 +2497,33 @@ class Agent:
             body=body,
         )
 
-    # 能力目录的分组标签。只做"哪一类能力"的粗分组，让模型知道去 tool_search 找什么；
-    # 完整描述与参数留在注册中心，按需检索/加载，绝不在这里逐条铺开（旧版 60 条 ×96 字 = 6K）。
-    # 前四组是任务执行的关键能力，名字必须显式出现在目录里，避免模型误以为不存在。
-    _CATALOG_GROUP_LABELS: ClassVar[dict[str, str]] = {
-        "planning": "任务规划与执行",
-        "plan": "任务规划与执行",
-        "delegation": "子代理委派",
-        "task_memory": "任务记忆",
-        "goal": "目标管理",
-        "search_files": "文件搜索",
-        "files": "文件读写",
-        "shell": "命令执行",
-        "discovery": "工具发现",
-        "memory": "长期记忆",
-        "experience": "经验记录",
-        "reminder": "提醒",
-        "heartbeat": "心跳检查",
-        "home": "智能家居",
-        "mobile": "手机设备",
-        "web": "网页抓取",
-        "music": "音乐播放",
-        "news": "新闻资讯",
-        "visual": "图表绘制",
-    }
-    _CATALOG_GROUP_ORDER: ClassVar[tuple[str, ...]] = (
-        "planning",
-        "plan",
-        "delegation",
-        "task_memory",
-        "goal",
-        "search_files",
-        "files",
-        "shell",
-        "memory",
-        "experience",
-        "reminder",
-        "heartbeat",
-        "home",
-        "mobile",
-        "web",
-        "music",
-        "news",
-        "visual",
-        "discovery",
+    # L0 初始能力目录：7 个语义能力域，只给"能力范围"，不枚举全部非常驻工具。
+    # 每个域用 (category 命中集, world 命中集, 工具名前缀) 描述，按已注册工具的元数据
+    # 动态归类——新工具只要命中任一规则即自动归入，未命中的进"其他能力"兜底域。
+    # 这样目录体积只与"域的数量"相关，不随工具数量线性膨胀。
+    _CATALOG_DOMAINS: ClassVar[
+        tuple[tuple[str, frozenset[str], frozenset[str], tuple[str, ...]], ...]
+    ] = (
+        ("文件与代码", frozenset({"files", "search_files"}), frozenset(), ()),
+        ("命令执行", frozenset({"shell"}), frozenset(), ()),
+        (
+            "任务规划与子代理",
+            frozenset({"planning", "plan", "delegation", "goal"}),
+            frozenset(),
+            (),
+        ),
+        ("记忆与历史", frozenset({"task_memory", "memory", "experience"}), frozenset(), ()),
+        ("网络与信息检索", frozenset(), frozenset({"web", "news"}), ()),
+        ("定时与主动任务", frozenset(), frozenset(), ("reminder_", "heartbeat_")),
+        (
+            "设备与外部服务",
+            frozenset(),
+            frozenset({"mobile", "home", "music", "computer"}),
+            ("chart_", "diagram_", "install_"),
+        ),
     )
+    # 域内工具数超过阈值时只给计数 + tool_search 提示，不逐个列名。
+    _CATALOG_DOMAIN_LIST_LIMIT: ClassVar[int] = 8
 
     def _tool_group_meta(self) -> dict[str, tuple[str, str]]:
         """name -> (category, world)，供能力目录分组。取不到元数据时回退到 general。"""
@@ -2554,48 +2536,57 @@ class Agent:
         return meta
 
     def _tool_catalog_text(self, specs: Sequence[ToolSchema], *, already: set[str]) -> str:
-        """轻量能力目录（有界）：按能力分组、每组只列工具名，不列描述。
+        """L0 轻量能力目录（有界）：只列 7 个语义能力域 + 发现入口，不枚举全部工具。
 
-        描述属于注册中心，按需经 tool_search 检索、tool_load 加载完整 schema。
-        关键能力（规划/子代理/任务记忆）单独成组并显式列出工具名，保证可发现性。
+        每个域按已注册工具的 category/world/前缀动态归类。关键能力域（任务规划与子代理、
+        记忆与历史、文件与代码、命令执行）域内工具数少时显式列名以保证可发现；长尾域
+        （设备与外部服务等）工具多时只给计数。完整描述与参数留在注册中心，按需经
+        tool_search 检索、tool_load 加载。目录体积只与域数量相关，不随工具数线性膨胀。
         """
         meta = self._tool_group_meta()
-        grouped: dict[str, list[str]] = {}
-        total = 0
+        buckets: dict[str, list[str]] = {label: [] for label, _, _, _ in self._CATALOG_DOMAINS}
+        other: list[str] = []
         for tool in sorted(specs, key=lambda item: item.name):
             if tool.name in already:
                 continue
-            total += 1
             category, world = meta.get(tool.name, ("general", ""))
-            # 内置工具按 category 分组；world 工具（category=general）按其 world 分组。
-            key = category if category != "general" else (world or "general")
-            grouped.setdefault(key, []).append(tool.name)
-
-        def group_rank(key: str) -> int:
-            try:
-                return self._CATALOG_GROUP_ORDER.index(key)
-            except ValueError:
-                return len(self._CATALOG_GROUP_ORDER)
+            domain = self._domain_of(tool.name, category, world)
+            if domain is None:
+                other.append(tool.name)
+            else:
+                buckets[domain].append(tool.name)
 
         lines: list[str] = []
-        general_count = 0
-        for key in sorted(grouped, key=group_rank):
-            names = grouped[key]
-            # 未归类的长尾工具（图表/经验/记忆/提醒等）只给计数：它们靠 tool_search
-            # 按关键词发现即可，逐个列名只会把目录重新撑大。关键能力组均显式列名。
-            if key == "general":
-                general_count = len(names)
+        for label, _, _, _ in self._CATALOG_DOMAINS:
+            names = buckets[label]
+            if not names:
                 continue
-            label = self._CATALOG_GROUP_LABELS.get(key, key)
-            lines.append(f"- {label}：{'、'.join(names)}")
-        if general_count:
-            lines.append(f"- 其他能力（图表/经验/记忆/提醒等）{general_count} 项：用 tool_search 检索")
-        if total > 60:
-            lines.append(f"（共 {total} 个可发现工具，用 tool_search 按关键词检索完整能力）")
+            if len(names) > self._CATALOG_DOMAIN_LIST_LIMIT:
+                lines.append(f"- {label}（{len(names)} 项）：用 tool_search 检索")
+            else:
+                lines.append(f"- {label}：{'、'.join(names)}")
+        if other:
+            lines.append(f"- 其他能力（{len(other)} 项）：用 tool_search 检索")
         return "\n".join(lines)
 
-    def _tool_discover(self, *, query: str = "", limit: int = 8) -> dict[str, object]:
-        """`tool_search` 的服务端实现：按注册元数据有界搜索，不泄露未注册工具。"""
+    @classmethod
+    def _domain_of(cls, name: str, category: str, world: str) -> str | None:
+        """把一个工具归到 7 个语义域之一；未命中返回 None（进兜底域）。"""
+        for label, categories, worlds, prefixes in cls._CATALOG_DOMAINS:
+            if category in categories or (world and world in worlds):
+                return label
+            if prefixes and name.startswith(prefixes):
+                return label
+        return None
+
+    def _tool_discover(
+        self, *, query: str = "", limit: int = 8, auto_load: bool = False
+    ) -> dict[str, object]:
+        """`tool_search` 的服务端实现：按注册元数据有界搜索，不泄露未注册工具。
+
+        auto_load 开启时（L1→L2 合并）：精确工具名命中、或命中数很少（高度确定）时，
+        直接加载完整 schema，省去一次 tool_load 往返；命中多时保持显式加载，不误加载。
+        """
         if not (self._config.context_2_0 and self._config.tool_discovery):
             return {
                 "content": "工具发现未启用（按需加载开关关闭）。",
@@ -2649,6 +2640,24 @@ class Agent:
                 "is_error": False,
                 "value": {"matches": [], "total": len(catalog), "query": query},
             }
+        # L1→L2 合并：明确指定工具名，或高度确定（命中很少）时直接加载完整 schema，
+        # 省去一次 tool_load 往返。命中多时保持显式加载，避免误加载一批工具。
+        auto_names: list[str] = []
+        normalized = re.sub(r"[\s_]+", "", (query or "").lower())
+        exact = [
+            item.name
+            for item in picked
+            if re.sub(r"[\s_]+", "", item.name.lower()) == normalized and normalized
+        ]
+        if exact:
+            auto_names = exact[:1]
+        elif auto_load and len(picked) <= 3:
+            auto_names = [item.name for item in picked if not item.always_visible]
+        newly_loaded: list[str] = []
+        if auto_names:
+            newly_loaded, _ = self._apply_load(auto_names)
+            loaded = sorted(name for name in self._loaded_tools if name in allowed)
+
         lines = [
             f"找到 {len(picked)} 个能力（共 {len(catalog)} 个；用 tool_load 加载完整参数定义）："
         ]
@@ -2656,6 +2665,11 @@ class Agent:
             mark = "已加载" if item.name in self._loaded_tools else "按需加载"
             desc = " ".join((item.description or "").split())[:120]
             lines.append(f"- {item.name} [{item.category}/{mark}]: {desc}")
+        if newly_loaded:
+            lines.append(
+                f"已自动加载完整参数定义：{', '.join(newly_loaded)}（下一次请求可直接调用）；"
+                "仍可继续 tool_search 探索其他能力。"
+            )
         if always:
             lines.append("常驻已可用：" + ", ".join(always[:20]))
         if loaded:
@@ -2668,8 +2682,36 @@ class Agent:
                 "total": len(catalog),
                 "query": query,
                 "loaded": loaded,
+                "auto_loaded": newly_loaded,
             },
         }
+
+    def _apply_load(self, requested: Sequence[str]) -> tuple[list[str], list[str]]:
+        """把工具名加入 `_loaded_tools`。返回 (loaded, missing)，供 tool_load 与搜索即加载共用。
+
+        只接受已注册、当前允许声明、且非发现入口自身的名字；同名冲突/卸载会立刻从集合剔除。
+        执行权限不在此改变——加载只是"下一次请求提供完整 schema"，执行仍逐次走 Security 审批。
+        """
+        allowed = set(self._tool_specs_by_names())
+        loaded: list[str] = []
+        missing: list[str] = []
+        for name in requested:
+            if name in ("tool_search", "tool_load"):
+                missing.append(name)
+                continue
+            definition = self._executor.registry.get(name)
+            if definition is None or name not in allowed:
+                missing.append(name)
+                continue
+            self._loaded_tools.add(name)
+            loaded.append(name)
+        # 同名冲突/卸载：`loaded` 中已被卸载或不再允许的工具立刻从集合剔除。
+        self._loaded_tools = {
+            name
+            for name in self._loaded_tools
+            if self._executor.registry.get(name) is not None and name in allowed
+        }
+        return loaded, missing
 
     def _tool_load(self, *, names: Sequence[str] | None = None) -> dict[str, object]:
         """`tool_load` 的服务端实现：把存在的工具加入下一次请求的完整定义集合。"""
@@ -2686,27 +2728,7 @@ class Agent:
                 "is_error": True,
                 "code": "TOOL_INVALID_ARGUMENTS",
             }
-        if len(requested) > 12:
-            requested = requested[:12]
-        allowed = set(self._tool_specs_by_names())
-        loaded: list[str] = []
-        missing: list[str] = []
-        for name in requested:
-            definition = self._executor.registry.get(name)
-            if definition is None or name not in allowed:
-                missing.append(name)
-                continue
-            if name in ("tool_search", "tool_load"):
-                missing.append(name)
-                continue
-            self._loaded_tools.add(name)
-            loaded.append(name)
-        # 同名冲突/卸载：`loaded` 中已被卸载或不再允许的工具立刻从集合剔除。
-        self._loaded_tools = {
-            name
-            for name in self._loaded_tools
-            if self._executor.registry.get(name) is not None and name in allowed
-        }
+        loaded, missing = self._apply_load(requested[:12])
         if not loaded:
             return {
                 "content": (
