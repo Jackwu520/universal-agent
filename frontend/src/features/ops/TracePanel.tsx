@@ -199,6 +199,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
               <span className="trace__rowMeta">
                 {formatMs(row.duration_ms)} · 估算 {row.estimated_input_tokens} tok · 实际{' '}
                 {row.input_tokens}+{row.output_tokens} tok · 工具 {row.tool_calls}
+                {row.tool_names && row.tool_names.length > 0 && `：${row.tool_names.join('、')}`}
               </span>
             </button>
           ))}

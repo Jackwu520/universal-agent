@@ -606,6 +606,14 @@ class LlmTraceStore:
     def _summary(record: Mapping[str, Any]) -> dict[str, Any]:
         tokens = record.get("tokens") or {}
         provider = tokens.get("provider") or {}
+        calls = (record.get("response") or {}).get("tool_calls") or []
+        # 列表直接展示本轮实际调用的工具名，省得逐条点开详情看。
+        # 名字可能因流式丢失去空，过滤掉空串，只留真实名字。
+        tool_names = [
+            str(c.get("name"))
+            for c in calls
+            if isinstance(c, Mapping) and c.get("name")
+        ]
         return {
             key: record.get(key)
             for key in (
@@ -634,7 +642,8 @@ class LlmTraceStore:
             "input_tokens": provider.get("input_tokens", 0),
             "output_tokens": provider.get("output_tokens", 0),
             "cache_read_tokens": provider.get("cache_read_tokens", 0),
-            "tool_calls": len((record.get("response") or {}).get("tool_calls") or []),
+            "tool_calls": len(calls),
+            "tool_names": tool_names,
         }
 
     def list_requests(
