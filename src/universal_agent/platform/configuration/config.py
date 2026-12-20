@@ -230,6 +230,15 @@ class Settings(StrictModel):
     # 任务状态核心块 / 动态块的字符预算（超出部分不注入，可用 task_recall 展开）。
     task_state_core_chars: int = 800
     task_state_dynamic_chars: int = 1_200
+    # —— 上下文成本优化（开关式，均默认保守）——
+    # 工具按需发现：注册工具数超过该阈值时才进入"常驻最小集 + tool_search/tool_load"
+    # 模式。默认 32（= 既有行为：小工具集全给）。想让 1+1 这类轻任务更省，可调低到 10 左右。
+    tool_discovery_threshold: int = 32
+    # 段级增量：把只活一步的瞬时节（drift/steps）从 system 移到 user 快照以稳定前缀。
+    # 默认关闭——它会改变瞬时节的注入位置与既有测试契约，详见 AgentConfig 注释。
+    split_dynamic_sections: bool = False
+    # 摘要 warm prefix：逐字重放上一轮 system 使摘要调用命中 KV cache。默认关闭。
+    summary_warm_prefix: bool = False
     # 未知模型窗口时的保守 token 窗口（0 = 不启用）。`Settings.load()` 默认 8192：
     # 模型未声明窗口时不能直接跳过预算保护，按保守窗口计算输入预算并在判定里标注
     # `conservative`。直接构造 `Settings(...)` / `AgentConfig` 的默认仍为 0
@@ -518,6 +527,19 @@ class Settings(StrictModel):
                 merged.get("UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS"),
                 fallback=0,
                 name="UA_CONTEXT_LIGHTWEIGHT_TTL_TURNS",
+            ),
+            tool_discovery_threshold=_positive_int(
+                merged.get("UA_TOOL_DISCOVERY_THRESHOLD"),
+                fallback=32,
+                name="UA_TOOL_DISCOVERY_THRESHOLD",
+            ),
+            split_dynamic_sections=(
+                merged.get("UA_SPLIT_DYNAMIC_SECTIONS", "0").lower()
+                not in {"0", "false", "no", "off"}
+            ),
+            summary_warm_prefix=(
+                merged.get("UA_SUMMARY_WARM_PREFIX", "0").lower()
+                not in {"0", "false", "no", "off"}
             ),
             approval_timeout_s=float(merged.get("UA_APPROVAL_TIMEOUT") or 300),
             task_driver=(merged.get("UA_TASK_DRIVER", "1").lower() in {"1", "true", "yes"}),

@@ -1737,6 +1737,10 @@ class Runtime:
             task_state_dynamic_chars=self.settings.task_state_dynamic_chars,
             conservative_window_tokens=self.settings.conservative_window_tokens,
             lightweight_task_ttl_turns=self.settings.lightweight_task_ttl_turns,
+            # 上下文成本优化开关：Settings → AgentConfig 单向接线，默认值均保持旧行为。
+            tool_discovery_threshold=self.settings.tool_discovery_threshold,
+            split_dynamic_sections=self.settings.split_dynamic_sections,
+            summary_warm_prefix=self.settings.summary_warm_prefix,
             # 模型窗口 token 数。`0`（默认）= **未声明**，此时发前估算整段跳过，
             # 压缩仍只由 `compact_at × max_chars` 的字符口径触发——行为与引入该字段前一致。
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
