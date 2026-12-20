@@ -106,7 +106,9 @@ class Settings(StrictModel):
     mcp_servers_file: Path | None = None
     # 前端构建产物目录。None = 未构建（API 照常可用，只是没有页面）。
     ui_dir: Path | None = None
-    permission: PermissionMode = PermissionMode.ASK
+    # 用户明确要求：默认全自动。仍可通过 UA_PERMISSION=ask/readonly/deny 收窄；
+    # 前台请求只能把档位往更严方向改，不能突破这里设置的上限。
+    permission: PermissionMode = PermissionMode.ALLOW
     # —— 经历的后台提炼（E1-4）——
     # `off` = 不启动（连 Watcher 都不建）；`allow` = 自动提炼并把结果写成 candidate；
     # `ask` = 检测到就记一条日志、**不自动提炼**（后台子会话没有可用的审批通道，
@@ -1209,7 +1211,7 @@ def _optional_path(base: Path, raw: str | None) -> Path | None:
 
 def _permission(raw: str | None) -> PermissionMode:
     if not raw:
-        return PermissionMode.ASK
+        return PermissionMode.ALLOW
     try:
         return PermissionMode(raw)
     except ValueError as exc:

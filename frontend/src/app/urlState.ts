@@ -60,7 +60,8 @@ export function readPermission(): PermissionMode {
   } catch {
     // 隐私模式：回默认档位
   }
-  return 'ask'
+  // 用户明确要求：新会话默认全自动。旧会话仍以该会话最后一轮记录的档位为准。
+  return 'allow'
 }
 
 export function isPermission(value: unknown): value is PermissionMode {

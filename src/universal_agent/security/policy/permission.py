@@ -38,7 +38,7 @@ class DangerLevel(StrEnum):
 
 class PermissionMode(StrEnum):
     ASK = "ask"  # 默认：只读放行，其余询问
-    ALLOW = "allow"  # 全放行（仅在用户显式选择时）
+    ALLOW = "allow"  # 全放行（产品默认档；仍可被系统配置收窄）
     READONLY = "readonly"  # 只允许只读工具
     DENY = "deny"  # 全拒（无人值守默认）
 

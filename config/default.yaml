@@ -11,7 +11,7 @@
 # 每个键都在 `config.py` 里真的被读到。加一个假键，测试就红。
 
 # —— 权限与步数 ——
-UA_PERMISSION: ask            # ask | allow | readonly | deny
+UA_PERMISSION: allow          # ask | allow | readonly | deny（默认全自动）
 UA_MAX_STEPS: 24              # 一个 turn 内最多几步；耗尽返回 BLOCKED
 UA_APPROVAL_TIMEOUT: 300      # 等人类点"允许"的秒数
 UA_REMEMBER_APPROVALS: true   # 同一 turn 内同名工具批过一次就不再问
