@@ -36,6 +36,8 @@ from universal_agent.security.policy.permission import DangerLevel, PermissionMo
 
 class DumpArgs(BaseModel):
     size: int = 20_000
+    path: str = "source.txt"
+    limit: int = 600
 
 
 def _ctx() -> ToolContext:
@@ -224,6 +226,26 @@ async def test_spill_path_not_respilled(tmp_path: Path) -> None:
 
     assert store.is_spill_path(spill_path) is True
     assert store.is_spill_path("some/normal/file.txt") is False
+
+
+async def test_read_file_keeps_original_path_for_recall(tmp_path: Path) -> None:
+    """read_file 的原文定位指向源路径而非复制文件，重启后仍可按路径回查。"""
+    executor, _ = _build(tmp_path, single=800, tool_name="read_file", policy=ResultPolicy.FILE)
+    run = await executor.run(
+        ToolCallBlock(
+            id="c1",
+            name="read_file",
+            arguments={"path": "src/sample.txt", "offset": 1, "limit": 600, "size": 20_000},
+        ),
+        _ctx(),
+    )
+    value = run.outcome.value
+    assert isinstance(value, dict)
+    spill = value["$spill"]
+    assert isinstance(spill, dict)
+    assert spill["path"] == "src/sample.txt"
+    assert spill["existing"] is True
+    assert "src/sample.txt" in value["$result_governance"]["recall"]
 
 
 def test_digest_header_cap_never_eats_body() -> None:

@@ -401,7 +401,9 @@ class ToolExecutor:
             )
         outcome = self._validate_output(definition, outcome)
         outcome = await self._post_execute(call, definition, ctx, outcome)
-        outcome = await self._govern_result(outcome, definition, call, ctx, result_budget_chars)
+        outcome = await self._govern_result(
+            outcome, definition, call, ctx, result_budget_chars, arguments
+        )
         rewritten = None if arguments == call.arguments else arguments
         return self._finish(
             call, outcome, decision, started, arguments=rewritten, execution=execution
@@ -714,6 +716,7 @@ class ToolExecutor:
         call: ToolCallBlock,
         ctx: ToolContext,
         budget_override: int | None,
+        arguments: dict[str, JsonValue],
     ) -> ToolOutcome:
         """第一层结果治理：原文先落盘，再回一个有界、可回查的视图。
 
@@ -734,7 +737,7 @@ class ToolExecutor:
 
         repeat_count = 0
         if definition.name in _REPEAT_READ_TOOLS:
-            fingerprint = repeat_read_fingerprint(definition.name, call.arguments)
+            fingerprint = repeat_read_fingerprint(definition.name, arguments)
             repeat_count = self._repeat_read_counts.get(fingerprint, 0) + 1
             self._repeat_read_counts[fingerprint] = repeat_count
 
@@ -749,14 +752,14 @@ class ToolExecutor:
             # 头最多 240 字，正文预算再留一点余量；render_header 还会按总预算二次收紧。
             budget_chars=max(1, budget - 240),
             tool=definition.name,
-            arguments=call.arguments,
+            arguments=arguments,
             value=outcome.value,
             is_error=outcome.is_error,
             code=outcome.code,
         )
 
         store = self._spill
-        source_path = call.arguments.get("path")
+        source_path = arguments.get("path")
         # read_file 的原文就在源路径；spill 文件也是已落盘原文。两种情况都不再复制，
         # 否则"读 spill 文件"会被再落盘一次，形成嵌套链。
         already_persisted = isinstance(source_path, str) and (
@@ -812,6 +815,14 @@ class ToolExecutor:
                 "path": spill_ref.path,
                 "chars": spill_ref.chars,
                 "bytes": spill_ref.bytes,
+            }
+        elif already_persisted and spill_path:
+            # 原文已在源路径：追踪面板也要能看到同一个定位符，重启后仍可按路径回查。
+            merged["$spill"] = {
+                "path": spill_path,
+                "chars": len(content),
+                "bytes": len(content.encode("utf-8")),
+                "existing": True,
             }
         merged["$result_governance"] = {
             "policy": digest.policy.value,
