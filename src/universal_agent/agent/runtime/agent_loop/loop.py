@@ -1425,6 +1425,52 @@ class Agent:
             )
             return None, None
 
+    # task_recall 来源类型：区分"事件原文/外置快照/预览/当前文件"，让模型不把
+    # 当前文件内容误读成历史观察、也不把历史观察当成当前文件真相。只新增字段，
+    # 现有 seq/path/tool/version/status 一律不动。
+    _RECALL_SOURCE_KINDS = ("event_raw", "spill_snapshot", "preview", "current_file", "record")
+
+    @classmethod
+    def _recall_source_kind(
+        cls,
+        source: Mapping[str, object],
+        *,
+        status: str = "active",
+        event_raw: bool = False,
+    ) -> str:
+        """按已有出处字段推断来源类型；判不出来落 `record`（任务记录，非文件真相）。"""
+        if event_raw:
+            return "event_raw"
+        source_type = str(source.get("type") or "")
+        if source_type in ("preview", "snapshot", "spill_snapshot"):
+            return "preview" if source_type == "preview" else "spill_snapshot"
+        if source.get("path") and source.get("tool"):
+            # 有 path + tool：当时那次工具观察留下的快照（外置或已登记），不是当前文件。
+            return "spill_snapshot"
+        if source.get("path"):
+            return "current_file"
+        if source.get("seq") and source_type == "tool_result":
+            return "event_raw"
+        if source.get("quote"):
+            return "preview"
+        return "record"
+
+    @staticmethod
+    def _recall_source_caveat(kind: str) -> str:
+        """给模型的一句来源说明：当前文件不得冒充历史观察，源文件已变要明说。"""
+        if kind == "current_file":
+            return (
+                "来源=当前文件：此处只反映该文件当前内容，不是历史观察；"
+                "若源文件已改且无快照，无法还原当时内容，请以现读为准。"
+            )
+        if kind == "event_raw":
+            return "来源=事件原文：当时那次事件的逐字文本，可能已被后续修订。"
+        if kind == "spill_snapshot":
+            return "来源=外置快照：当时那次工具观察的落盘快照，不等于当前文件。"
+        if kind == "preview":
+            return "来源=预览：仅为片段，非完整原文。"
+        return "来源=任务记录：程序登记的事实条目。"
+
     def _recall_task_memory(
         self,
         *,
@@ -1487,11 +1533,20 @@ class Agent:
             allowed=allowed,
         )
         content = render_recall_page(page)
+        # 来源类型与 record_ids 一一对齐；只新增字段，旧字段保持不变。
+        source_types = [
+            self._recall_source_kind(hit.source or {}, status=hit.status) for hit in page.hits
+        ]
+        caveats = list(dict.fromkeys(self._recall_source_caveat(kind) for kind in source_types))
+        if page.hits and caveats:
+            content = "\n".join([content, "", "【来源说明】", *(f"- {note}" for note in caveats)])
         value = {
             "task_id": page.task_id,
             "total": page.total,
             "next_offset": page.next_offset,
             "record_ids": [hit.id for hit in page.hits],
+            "source_types": source_types,
+            "source_caveats": caveats,
         }
         return {
             "content": content,
@@ -1535,20 +1590,25 @@ class Agent:
             return {
                 "content": "当前没有活动任务，不能按事件编号回查原文（不会跨任务取数）。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": None},
+                "value": {"seq": seq, "task_id": None, "source_type": "event_raw"},
             }
         event = next((item for item in self._log.events if item.seq == seq), None)
         if event is None:
             return {
                 "content": f"没有找到 seq:{seq} 对应的事件。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
             }
         if event.type not in self._RAW_EVENT_TYPES:
             return {
                 "content": f"seq:{seq} 是控制面事件（{event.type}），不提供原文回查。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "event_type": str(event.type)},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "event_type": str(event.type),
+                    "source_type": "event_raw",
+                },
             }
         boundary = self._task_archive_boundary()
         snap = self._task_memory.snapshot
@@ -1559,7 +1619,7 @@ class Agent:
                     "不会跨任务取回旧任务原文。可回头查看用户明确共享的事实或询问用户。"
                 ),
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "archived": True},
+                "value": {"seq": seq, "task_id": task_id, "archived": True, "source_type": "event_raw"},
             }
         try:
             message = event.message()
@@ -1567,7 +1627,7 @@ class Agent:
             return {
                 "content": f"seq:{seq} 的事件内容无法读取（记录已损坏或格式不兼容）。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "corrupt": True},
+                "value": {"seq": seq, "task_id": task_id, "corrupt": True, "source_type": "event_raw"},
             }
         text = getattr(message, "text", "") or ""
         text = self._RAW_SECRET_RE.sub(r"\1\2\3***", text)
@@ -1575,7 +1635,7 @@ class Agent:
             return {
                 "content": f"seq:{seq} 没有可回查的文本内容。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
             }
         total = len(text)
         pages = max(1, (total + self._RAW_PAGE_CHARS - 1) // self._RAW_PAGE_CHARS)
@@ -1590,6 +1650,7 @@ class Agent:
         parts = [header, "", text[start:end]]
         if next_offset is not None:
             parts.append(f"\n（还有后续内容；继续查看请用 offset={next_offset}）")
+        parts.append(f"\n【来源说明】\n- {self._recall_source_caveat('event_raw')}")
         return {
             "content": "\n".join(parts),
             "is_error": False,
@@ -1599,6 +1660,8 @@ class Agent:
                 "event_type": str(event.type),
                 "total_chars": total,
                 "next_offset": next_offset,
+                "source_type": "event_raw",
+                "source_caveat": self._recall_source_caveat("event_raw"),
             },
         }
 
@@ -2050,6 +2113,38 @@ class Agent:
             self._tr_pressure_baseline = self._tool_result_chars()
         return compacted
 
+    def _requirements_projection(self) -> str:
+        """从统一任务读 B-1 的 requirements_version/normalized，投影成两行供压缩用。
+
+        只用于**压缩摘要与 carry_protected 的判定上下文**，不进 system prompt，
+        因此不改变默认 prompt 行为；没有统一任务/没有要求版本时返回空串，下游
+        `current_requirements` 读到 (None, "") 后逐字退回旧行为。格式与
+        `task_state.render_task_state` 的 B-1 投影逐字对齐，靠常量对齐、不反向 import。
+        """
+        if not self._config.context_2_0:
+            return ""
+        service = self._services.get("unified_task")
+        if service is None:
+            return ""
+        try:
+            task = service.current_for_session(self.session_id)  # type: ignore[attr-defined]
+        except Exception:
+            return ""
+        if task is None:
+            return ""
+        version = getattr(task, "requirements_version", None)
+        normalized = getattr(task, "requirements_normalized", None)
+        source_seq = getattr(task, "requirements_source_seq", None)
+        bits: list[str] = []
+        if version is not None:
+            head = f"要求版本 v{version}"
+            if source_seq is not None:
+                head += f"（来源 seq={source_seq}）"
+            bits.append(head)
+        if normalized:
+            bits.append(f"规范化要求（权威摘要）：{normalized}")
+        return "\n".join(bits)
+
     async def _maybe_compact(
         self,
         spec: CallSpec,
@@ -2149,6 +2244,11 @@ class Agent:
             parts_state = [
                 part for part in (self._task_state_note, self._task_dynamic_note) if part
             ]
+            # C3：把当前有效要求投影并进"压缩专用"上下文（不进 system prompt）。摘要
+            # 生成器与 carry_protected/降级摘要据此抑制已作废版本的旧方案复活。
+            requirements = self._requirements_projection()
+            if requirements:
+                parts_state.append(requirements)
             task_state_text = "\n\n".join(parts_state) if parts_state else None
         try:
             result = await compactor.summarize(
@@ -2949,6 +3049,7 @@ class Agent:
                         cap = self._effective_capability(spec)
                         estimated = int(outcome.estimated or 0)
                         decision = outcome.decision
+                        over_by = max(0, estimated - int(decision.input_budget))
                         self._log.step_end(turn, step, finish="error")
                         self._log_context_diagnostic(
                             reason="budget_exceeded_before_send",
@@ -2979,7 +3080,9 @@ class Agent:
                                     f"{decision.input_budget}（窗口 "
                                     f"{cap.context_window}，输出预留 "
                                     f"{decision.output_reserve}，安全余量 "
-                                    f"{decision.safety_margin}；{outcome.reason}）"
+                                    f"{decision.safety_margin}；{outcome.reason}）。"
+                                    f"缺口约 {over_by} tokens；缩小方向：减少本轮工具声明、"
+                                    f"压缩更早历史、或缩短本轮输入后重试"
                                 ),
                             },
                         )
