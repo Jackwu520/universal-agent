@@ -252,6 +252,11 @@ class BuiltPrompt:
     后者说"动完还是放不下"。这两个属性都是从 `chars` / `budget` 派生的——把它们存成
     字段就有两份真相，而其中一份迟早会忘记更新。最坏的形态正是"降级了、却仍然超"：
     以前只有 `degraded` 有人看，于是"删光了普通说明也塞不进去"被报成了"已适配预算"。
+
+    `runtime_snapshot` 是被移出 system 的"只活一步"瞬时节（drift / steps）的文本。
+    它们每步都变，留在 system 里会让整条前缀每步作废（system 在最前面，代价最大）。
+    分离后 system 前缀在多数步骤间字节稳定，快照由调用方作为 user 角色注入——
+    system 仍是单例，折叠 / 压缩 / 预算体系完全不变。空串表示没有瞬时节。
     """
 
     message: SystemMessage
@@ -259,6 +264,7 @@ class BuiltPrompt:
     degraded: tuple[str, ...] = ()
     chars: int = 0
     budget: int = 0
+    runtime_snapshot: str = ""
 
     @property
     def text(self) -> str:
@@ -323,14 +329,31 @@ class PromptContext:
 
 
 class PromptBuilder:
-    def build(self, ctx: PromptContext, *, system_budget: int | None = None) -> BuiltPrompt:
+    def build(
+        self,
+        ctx: PromptContext,
+        *,
+        system_budget: int | None = None,
+        split_dynamic: bool = False,
+    ) -> BuiltPrompt:
         """组装 system，并在 `system_budget` 之内按优先级让位。
 
         额度是**每次传进来**的，不做成 builder 的字段：`Agent.__init__` 里
         `self._prompt` 只造一次，而 `max_chars` 会随 `reconfigure` 变——把额度存进
         builder，换配置后它就是旧值，而且没有任何地方会报错。
+
+        `split_dynamic=True` 时把"只活一步"的瞬时节（drift / steps）从 system 移到
+        `runtime_snapshot`：它们每步都变，留在 system 会让整条前缀每步作废。system
+        仍是单例，只是内容更稳定；快照由调用方作为 user 消息注入。关闭时行为逐字不变。
         """
         parts = self._parts(ctx)
+        runtime_snapshot = ""
+        if split_dynamic:
+            transient = {"drift", "steps"}
+            moved = [part for part in parts if part.key in transient]
+            parts = [part for part in parts if part.key not in transient]
+            if moved:
+                runtime_snapshot = "\n\n".join(part.text for part in moved)
         budget = system_budget or 0
         kept, degraded = _fit(parts, budget)
         text = "\n\n".join(part.text for part in kept)
@@ -340,6 +363,7 @@ class PromptBuilder:
             degraded=degraded,
             chars=len(text),
             budget=budget,
+            runtime_snapshot=runtime_snapshot,
         )
 
     # —— 内部 ——

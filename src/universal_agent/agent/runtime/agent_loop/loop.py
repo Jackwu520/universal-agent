@@ -89,6 +89,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     ToolSchema,
     Usage,
+    UserMessage,
     new_llm_request_id,
 )
 from universal_agent.agent.intelligence.prompting.prompt import (
@@ -291,6 +292,16 @@ class AgentConfig:
     # 其余按需 search/load）。
     tool_discovery: bool = True
     tool_discovery_threshold: int = 32
+    # 段级增量：把"只活一步"的瞬时节（drift / steps）从 system 移到 user 快照，
+    # 让 system 前缀在多数步骤间字节稳定（前缀缓存命中）。system 仍是单例，
+    # 折叠 / 压缩 / 预算体系不变。默认关闭：瞬时节进 system 与日志是既有契约
+    # （见 test_stages/test_turn_stopping/test_drift），开启前需同步这些断言；
+    # 且收益依赖网关前缀缓存，100 万窗口下收益有限。设 True 开启。
+    split_dynamic_sections: bool = False
+    # 摘要 warm prefix：把上一轮真实入院的 system 逐字放在摘要请求最前，命中 KV 缓存。
+    # 默认关闭——它改变摘要请求的消息结构（首条从 UserMessage 变 SystemMessage），
+    # 且收益依赖网关真的按前缀缓存计费。网关支持缓存时设 True 开启。
+    summary_warm_prefix: bool = False
 
 
 class AgentStatus(StrEnum):
@@ -2062,6 +2073,11 @@ class Agent:
                 cancel=self._cancel,
                 session_id=self.session_id,
                 task_state=task_state_text,
+                # warm prefix：用上一轮真实入院的 system 文本作前缀，让摘要调用命中
+                # 主对话的 KV 缓存。默认关闭，None 时 summarize 保持旧形状逐字不变。
+                system_prefix=(
+                    self._admitted_system if self._config.summary_warm_prefix else None
+                ),
             )
         except Cancelled:
             raise
@@ -3330,7 +3346,19 @@ class Agent:
         )
         self._report_context_usage(built)
         self._warn_if_system_too_large(built)
-        return list(built.messages)
+        messages = list(built.messages)
+        # 段级增量：把从 system 移出的瞬时节作为 user 快照注入。位置在 system（以及
+        # 可能的摘要）之后、历史之前——它是"这一步的当下指令"，不该混进可裁剪的历史，
+        # 也不能让 system 前缀因它而每步变化。不进 surface、不写日志：它可由本步状态
+        # 重算，重放时一致。system 仍是单例，折叠/压缩/预算体系完全不动。
+        snapshot = self._last_prompt.runtime_snapshot if self._last_prompt is not None else ""
+        if snapshot:
+            insert_at = 1 if messages and messages[0].role == "system" else 0
+            messages.insert(
+                insert_at,
+                UserMessage(content=[TextBlock(text=f"[运行时快照·仅本步有效]\n{snapshot}")]),
+            )
+        return messages
 
     def _trimmed_range(self, dropped_seqs: Sequence[int]) -> tuple[int, int]:
         """把一批被丢弃的节点折成一个合法的 `surface.replace` 区间。
@@ -3659,6 +3687,7 @@ class Agent:
                 task_dynamic_note=task_dynamic_note,
             ),
             system_budget=system_budget_for(self._config.max_chars),
+            split_dynamic=self._config.split_dynamic_sections,
         )
         self._last_prompt = prompt
         return prompt

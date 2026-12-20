@@ -33,6 +33,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     FinishReason,
     Message,
     StreamChunk,
+    SystemMessage,
     TextBlock,
     ToolResultMessage,
     Usage,
@@ -699,6 +700,7 @@ class Compactor:
         cancel: CancelToken | None = None,
         session_id: str | None = None,
         task_state: str | None = None,
+        system_prefix: str | None = None,
     ) -> CompactionResult:
         """生成摘要。失败抛 `CompactionError`，由调用方决定"放弃这次压缩"。
 
@@ -709,6 +711,12 @@ class Compactor:
         降级（任务书 03）：截断/超时/空输出/无效摘要不再直接失败或让旧历史继续膨胀，
         统一转为**有界确定性降级摘要**（来自任务状态与对话摘录），标注原因且不追加
         模型调用；重试仍由 `RetryPolicy` 有界约束。
+
+        `system_prefix` 是 warm prefix 优化：传入本会话上一轮真实入院的 system 文本，
+        摘要请求会把它逐字放在最前面，使这次辅助调用成为主对话的**字节前缀**——
+        provider 的 KV cache 认前缀，于是 system + 工具那一段命中缓存，只有末尾的
+        压缩指令与摘要输出按未缓存计费。不传时行为与旧版逐字一致（纯 UserMessage）。
+        传的是"已记录的文本"而不是"当前重新组装的 system"：差一个字节前缀就不匹配。
         """
         # 摘要输出上限只能收窄、不能放宽：旧实现 `max(base, summary_tokens)` 会在
         # 调用方把 `UA_LLM_MAX_TOKENS` 配得很大时把输出预留顶出窗口（P2-04）。
@@ -742,9 +750,15 @@ class Compactor:
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
         prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
 
+        # warm prefix：system 逐字重放上一轮入院文本，使摘要请求命中主对话的 KV 缓存。
+        # 只在有真实前缀时加这条 system；没有就保持旧形状（单条 UserMessage）。
+        summary_messages: list[Message] = []
+        if system_prefix:
+            summary_messages.append(SystemMessage(content=[TextBlock(text=system_prefix)]))
+        summary_messages.append(UserMessage(content=[TextBlock(text=prompt)]))
         request = llm.build_request(
             summary_spec,
-            [UserMessage(content=[TextBlock(text=prompt)])],
+            summary_messages,
             session_id=session_id,
         )
         opener = functools.partial(llm.adapter_for(spec.provider).stream, request, cancel=cancel)
