@@ -261,6 +261,8 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
               )}
               {tab === 'response' && (
                 <>
+                  <h4>思考过程</h4>
+                  <pre className="trace__pre">{selected.response.reasoning || '（无）'}</pre>
                   <h4>返回文本</h4>
                   <pre className="trace__pre">{selected.response.text || '（空）'}</pre>
                   <h4>工具调用</h4>
