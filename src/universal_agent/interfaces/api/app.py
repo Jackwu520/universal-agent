@@ -28,6 +28,7 @@ from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -108,6 +109,7 @@ from universal_agent.interfaces.api.product_views import (
     approval_payload,
     recovery_view,
     sanitize_event_data,
+    settings_diagnostic_view,
     settings_with_budget,
     task_projection,
 )
@@ -1107,6 +1109,28 @@ def create_app(
             request_stop()
             return {"status": "stopping"}
 
+    @api.get("/api/admin/session")
+    async def admin_session(request: Request) -> Response:
+        """可信管理初始化入口：回环 + 服务端生成的控制凭据，才下发 HttpOnly cookie。
+
+        静态资源读取不再自动获得管理权（见 `_mount_ui`）。桌面端/脚本持有 backend.json
+        里的控制令牌，用 `x-ua-control-token` 显式换发 cookie；浏览器前端在首页文档
+        导航时由 `_mount_ui` 走同一 cookie 下发逻辑，两者都不需要账户系统。
+        """
+        _require_loopback_client(request)
+        presented = request.headers.get("x-ua-control-token", "")
+        if not presented or not hmac.compare_digest(presented, admin_token):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ADMIN_TOKEN_INVALID",
+                    "message": "管理会话初始化需要本机回环请求与有效控制凭据",
+                },
+            )
+        response = JSONResponse({"status": "ok"})
+        _set_admin_cookie(response, admin_token, request)
+        return response
+
     @api.get("/notices")
     async def notices(request: Request) -> StreamingResponse:
         """会话外的通知长连接（主动提醒 / 命令结果 / 错误）。
@@ -1180,7 +1204,16 @@ def create_app(
         """
         return settings_with_budget(get_runtime())
 
-    @api.patch("/settings")
+    @api.get("/settings/effective")
+    async def get_settings_effective() -> dict[str, Any]:
+        """脱敏有效配置诊断（策略/档位，无完整路径/密钥/Cookie/原始环境）。
+
+        接线点：具体字段由 config.py 的 `Settings.diagnostic_view()` 提供；该函数
+        缺席时只回 `available=false`，不回退到会泄露信息的 `settings_with_budget`。
+        """
+        return settings_diagnostic_view(get_runtime())
+
+    @api.patch("/settings", dependencies=[Depends(_require_trusted_origin)])
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
         """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
         rt = get_runtime()
@@ -1231,11 +1264,22 @@ def create_app(
         """可开关的能力组。前端用它画开关，不自己拼工具清单。"""
         return get_runtime().world_status()
 
-    @api.post("/worlds/{name}")
+    @api.post("/worlds/{name}", dependencies=[Depends(_require_trusted_origin)])
     async def set_world(name: str, payload: WorldToggle) -> dict[str, Any]:
-        """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。"""
+        """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。
+
+        MCP 组需要停止/启动子进程，走 Runtime 的异步实现，并串行化在同一
+        Server 上；其他世界沿用原有同步开关。
+        """
+        runtime = get_runtime()
         try:
-            return get_runtime().set_world_enabled(name, payload.enabled)
+            if name.startswith("mcp:"):
+                server = name.split(":", 1)[1]
+                result = await runtime.set_mcp_server_enabled(server, payload.enabled)
+                if not result.get("ok", True):
+                    raise HTTPException(status_code=409, detail=result.get("reason", "mcp toggle failed"))
+                return result
+            return runtime.set_world_enabled(name, payload.enabled)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1247,7 +1291,7 @@ def create_app(
         metas = await get_runtime().list_sessions()
         return [meta.model_dump(mode="json") for meta in metas]
 
-    @api.post("/sessions")
+    @api.post("/sessions", dependencies=[Depends(_require_trusted_origin)])
     async def create_session(payload: NewSession) -> dict[str, Any]:
         log = await get_runtime().new_session(title=payload.title, personal=payload.personal)
         return log.meta.model_dump(mode="json")
@@ -2618,10 +2662,26 @@ def create_app(
         options = rt.workspace_options()
         return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
 
-    @api.post("/workspace/switch")
+    @api.post("/workspace/switch", dependencies=[Depends(_require_trusted_origin)])
     async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
-        """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。"""
+        """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。
+
+        忙时明确拒绝（409）并列出占用者，而不是静默切换——运行中换工作区会让在途
+        任务/记忆/文件工具/附件/spill/子代理指向新旧两个根目录。真正的切换动作在
+        application.py（`Runtime.switch_workspace`，另一 Agent 负责），这里只做 API
+        层在途占用守卫。
+        """
         rt = get_runtime()
+        occupants = _workspace_occupants(state)
+        if occupants:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WORKSPACE_BUSY",
+                    "message": "工作区忙：仍有在途任务/会话占用当前工作区，拒绝切换",
+                    "occupants": occupants,
+                },
+            )
         try:
             result = rt.switch_workspace(payload.path)
         except ConfigError as exc:
@@ -3034,8 +3094,9 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
     catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
-    FIX-02：首次加载页面时把管理凭据写入 HttpOnly cookie，同源前端的审批/管理
-    fetch 自动携带，前端源码无需持有明文凭据。
+    D9：管理 cookie 只在"可信初始化入口"下发——(1) 首页文档导航（见
+    `_is_app_document_request`）；(2) 显式 `/api/admin/session`（回环 + 控制凭据）。
+    **静态资源/任意 dist 文件读取一律不再 set_cookie**，杜绝"看个 js 就拿到管理权"。
     """
     if ui_dir is None:
         return
@@ -3048,7 +3109,7 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
         api.mount("/assets", StaticFiles(directory=assets), name="assets")
 
     @api.get("/{full_path:path}", include_in_schema=False)
-    def spa(full_path: str) -> FileResponse:
+    def spa(full_path: str, request: Request) -> FileResponse:
         candidate = ui_dir / full_path
         # 只允许命中 dist 内的真实文件，避免用 `../` 读出构建目录之外的东西。
         if (
@@ -3056,13 +3117,13 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
             and candidate.is_file()
             and candidate.resolve().is_relative_to(ui_dir.resolve())
         ):
-            response = FileResponse(candidate)
-        else:
-            response = FileResponse(index)
-        if admin_token:
-            # HttpOnly：前端 JS 读不到凭据，同源 fetch 会自动带上；Secure 只在 https
-            # 下设置（本机 http 部署不加，否则浏览器不会存）。
-            response.set_cookie("ua_admin", admin_token, httponly=True, samesite="strict", path="/")
+            # 静态资源：不携带任何管理 cookie（D9）。
+            return FileResponse(candidate)
+        response = FileResponse(index)
+        # 首页文档导航是可信初始化入口：浏览器前端靠它自动拿到 HttpOnly cookie，
+        # 无需持有明文凭据，也不需要账户系统。
+        if admin_token and _is_app_document_request(request):
+            _set_admin_cookie(response, admin_token, request)
         return response
 
 
@@ -3103,6 +3164,110 @@ def _require_loopback_client(request: Request) -> None:
                 ),
             },
         )
+
+
+def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
+    """只在可信初始化入口下发管理 cookie。
+
+    HttpOnly + SameSite=strict 保持不变；Secure 只在 https 请求下设置——本机 http
+    部署若加 Secure，浏览器不会存，前端管理请求会全部 403。
+    """
+    response.set_cookie(
+        "ua_admin",
+        token,
+        httponly=True,
+        samesite="strict",
+        path="/",
+        secure=(request.url.scheme == "https"),
+    )
+
+
+def _is_app_document_request(request: Request) -> bool:
+    """是否浏览器对应用首页的顶层文档导航（可信初始化），而非静态资源读取。
+
+    静态资源请求（js/css/img/favicon/任意 dist 文件）的 `Accept` 不含 text/html，
+    `Sec-Fetch-Dest` 也不是 document——它们不再自动获得管理 cookie，堵住 D9。
+    """
+    if "text/html" not in request.headers.get("accept", ""):
+        return False
+    dest = request.headers.get("sec-fetch-dest")
+    if dest is not None and dest != "document":
+        return False
+    mode = request.headers.get("sec-fetch-mode")
+    if mode is not None and mode != "navigate":
+        return False
+    client = request.client
+    return client is not None and _is_loopback_host(client.host)
+
+
+def _require_trusted_origin(request: Request) -> None:
+    """状态修改端点的 CSRF 守卫：带浏览器来源头时必须是回环来源；无来源头放行。
+
+    服务只绑定回环地址，CLI/脚本/TestClient 不发送 Origin/Referer，因此"无头放行"
+    不会打断既有合法路径；跨站表单/fetch 带来的 `Origin: https://evil` 会被挡住。
+    这是 D3/D9 的取舍端点：直接要求 admin 会让现有浏览器前端与回环脚本拿到 403，
+    故这里用来源头校验替代；审批 / llm-trace 等真正敏感面仍走 `_require_admin`。
+    """
+    raw = request.headers.get("origin") or request.headers.get("referer")
+    if not raw:
+        return
+    try:
+        host = urlparse(raw).hostname or ""
+    except ValueError:
+        host = ""
+    if not _is_loopback_host(host):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "UNTRUSTED_ORIGIN",
+                "message": "状态修改请求必须来自本机回环来源（Origin/Referer）",
+            },
+        )
+
+
+def _workspace_occupants(state: Any) -> list[dict[str, str]]:
+    """返回阻止工作区切换的在途占用者（会话/任务）；空列表表示空闲。
+
+    只认"正在跑"的信号：交互 turn、锁持有、运行中的常驻 Agent、后台驱动在途项。
+    空闲常驻 Agent 不算占用——它们会在 `switch_workspace` 后的 `_drop_idle_residents`
+    里被丢弃并按新装配重建。
+    """
+    occupants: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(sid: str, reason: str) -> None:
+        if sid not in seen:
+            seen.add(sid)
+            occupants.append({"session_id": sid, "reason": reason})
+
+    for sid in sorted(getattr(state, "interactive_sessions", ()) or ()):
+        add(sid, "interactive-turn")
+    for sid in sorted(getattr(state, "stale", ()) or ()):
+        add(sid, "pending-turn")
+    for sid in sorted(getattr(state, "runners", {}) or {}):
+        add(sid, "active-agent")
+    for sid, cached in (getattr(state, "residents", {}) or {}).items():
+        try:
+            if cached[1].status is AgentStatus.RUNNING:
+                add(sid, "running-resident")
+        except Exception:  # pragma: no cover - 缓存结构异常按占用处理，保守拒绝
+            add(sid, "resident-unknown")
+    runtime = getattr(state, "runtime", None)
+    lock_maps = [getattr(state, "locks", {}) or {}]
+    if runtime is not None:
+        lock_maps.append(getattr(runtime, "session_locks", {}) or {})
+    for lock_map in lock_maps:
+        for sid, lock in lock_map.items():
+            try:
+                if lock.locked():
+                    add(sid, "session-lock")
+            except Exception:  # pragma: no cover
+                pass
+    driver = getattr(state, "driver", None)
+    if driver is not None:
+        for sid in getattr(driver, "inflight", ()) or ():
+            add(str(sid), "background-task")
+    return occupants
 
 
 def _session_workspace(log: Any, runtime: Runtime) -> Path | None:

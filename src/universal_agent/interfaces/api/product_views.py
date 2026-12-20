@@ -338,6 +338,23 @@ def settings_with_budget(runtime: Any) -> dict[str, Any]:
     return view
 
 
+def settings_diagnostic_view(runtime: Any) -> dict[str, Any]:
+    """`GET /settings/effective`：脱敏有效配置，由 `Settings.diagnostic_view()` 提供。
+
+    函数本身由 config.py 提供；这里只做接线与兜底——即使旧版本 Settings 没有该方法，
+    也只回一个"不可用"标记，绝不回显完整路径/密钥/Cookie/原始环境变量。
+    """
+    settings = getattr(runtime, "settings", None)
+    provider = getattr(settings, "diagnostic_view", None)
+    if not callable(provider):
+        return {"available": False, "reason": "diagnostic_view unavailable"}
+    view = provider()
+    return {**view, "available": True} if isinstance(view, dict) else {
+        "available": False,
+        "reason": "diagnostic_view returned non-dict",
+    }
+
+
 def serialize_memory(record: MemoryRecord, *, retired: set[str]) -> dict[str, Any]:
     data = record.model_dump(mode="json")
     data["active"] = record.id not in retired

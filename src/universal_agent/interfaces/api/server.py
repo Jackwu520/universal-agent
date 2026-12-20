@@ -14,11 +14,13 @@
 随机令牌（写在数据目录的 `backend.json`）与回环客户端校验。它不是身份鉴权，
 只是避免本机网页/误触调用，且只应在受信任的本机环境使用。
 
-**单写者约束（尽力而为，不是跨进程锁）**：`probe_backend` 区分"无后端 / 健康运行 /
-残留或不可达"。CLI 写入口（`chat` / `run`）在同一 data_dir 已有健康后端或状态
-不确定时拒绝直接执行；`--force-new` 只用于清理失效/残留文件，不会在同一 data_dir
-启动第二个写入后端。检查与绑定之间仍存在并发启动竞态（GATE-5 未批），不声称通用
-多进程安全。
+**单写者约束**：按**规范化 data_dir** 持有 OS 级独占写者锁（Windows `msvcrt.locking`
+/ POSIX `fcntl.flock`），从启动前一直持有到进程停止；异常退出由 OS 自动释放。
+锁文件只是 rendezvous 点，端口/PID/healthz 仍只作探测，不参与所有权判定。第二个
+写入后端要么复用现有健康实例、要么明确拒绝，绝不覆盖控制文件。CLI 写入口
+（`chat` / `run`）共享同一所有权契约：先按 probe 契约拒绝已有后端/残留态，再
+非阻塞抢同一把锁；抢不到就拒绝写入，不抢目录。锁是**进程级、按 data_dir** 的，
+不引入跨 Runtime 的全局锁，同一 Runtime 内部会话/模型/工具/子代理并发不受影响。
 """
 
 from __future__ import annotations
@@ -34,10 +36,16 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+if os.name == "nt":  # pragma: no cover - 平台分支
+    import msvcrt
+else:  # pragma: no cover - 平台分支
+    import fcntl
 
 if TYPE_CHECKING:  # pragma: no cover - 只为类型检查，运行时不导入
     import uvicorn
@@ -47,8 +55,86 @@ from universal_agent.platform.configuration.config import Settings, load_dotenv
 APP_NAME = "UniversalAgent"
 PORT_FILE = "ui-port"
 CONTROL_FILE = "backend.json"
+# 独占锁的 rendezvous 点。文件本身不承载状态，只作为 OS 锁的载体；异常退出由 OS
+# 自动释放，留下的空文件在下次启动时被直接复用，不需要"清理"。
+WRITER_LOCK_FILE = "writer.lock"
 
 _log = logging.getLogger("universal_agent.server")
+
+
+class WriterBusyError(RuntimeError):
+    """同一 data_dir 已有活跃写者持有独占锁；调用方必须拒绝写入而非抢目录。"""
+
+
+@dataclass(frozen=True, slots=True)
+class WriterLock:
+    """一次成功获取的独占写者锁（持有 fd；释放即进程内注销所有权）。"""
+
+    fd: int
+    path: Path
+
+
+def normalize_data_dir(data_dir: Path) -> Path:
+    """统一 data_dir 的键：符号链接/相对路径/`.` 段都折叠成同一个绝对路径。"""
+    return Path(data_dir).expanduser().resolve()
+
+
+def writer_lock_path(data_dir: Path) -> Path:
+    return normalize_data_dir(data_dir) / WRITER_LOCK_FILE
+
+
+def _acquire_fd(fd: int) -> None:
+    """非阻塞拿独占锁；拿不到就抛 `WriterBusyError`（不等待、不覆盖）。"""
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.fstat(fd).st_size < 1:
+        # Windows 的字节范围锁需要一个可锁字节；写入占位符（内容无语义）。
+        os.write(fd, b"\0")
+        os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        if os.name == "nt":  # pragma: no cover - 平台分支
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:  # pragma: no cover - 平台分支
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise WriterBusyError(f"独占写者锁已被持有（fd={fd}）") from exc
+
+
+def _release_fd(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        if os.name == "nt":  # pragma: no cover - 平台分支
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - 平台分支
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def acquire_writer_lock(data_dir: Path) -> WriterLock:
+    """按规范化 data_dir 抢独占写者锁。调用方负责在结束时 `release_writer_lock`。"""
+    path = writer_lock_path(data_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _acquire_fd(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return WriterLock(fd=fd, path=path)
+
+
+def release_writer_lock(lock: WriterLock) -> None:
+    """释放独占锁并关 fd；异常退出时 OS 也会自动释放，不留死锁。"""
+    _release_fd(lock.fd)
+    with contextlib.suppress(OSError):
+        os.close(lock.fd)
+
+
+@contextmanager
+def exclusive_writer(data_dir: Path) -> Iterator[WriterLock]:
+    """持有独占写者锁至 with 块结束——用于后端进程全生命周期。"""
+    lock = acquire_writer_lock(data_dir)
+    try:
+        yield lock
+    finally:
+        release_writer_lock(lock)
 
 
 # —— 桌面/安装形态的路径与设置（桌面启动器与后端进程共用）——
@@ -442,9 +528,55 @@ def run_backend(
 ) -> int:
     """前台运行独立后端，直到收到停止请求或 SIGINT/SIGTERM。
 
-    端口文件与控制文件在启动时写入、退出时按所有权清理；lifespan 抛错时
-    uvicorn 会结束 `server.run()`，此处的 finally 仍负责收尾，不会留下死端口文件。
+    先按规范化 data_dir 抢 OS 独占写者锁并持有到进程停止；端口/PID/healthz 只作
+    探测。抢不到锁说明已有活跃写者：能复用健康实例就复用，否则明确拒绝，绝不覆盖
+    控制文件。异常退出由 OS 释放锁，恢复无需人工删锁文件。
     """
+    # 规范化 data_dir：锁、端口文件、控制文件、probe 必须用同一个键，否则符号链接
+    # 或相对路径会绕开单写者判定。用 settings 的浅拷贝，避免改动调用方的实例。
+    data_dir = normalize_data_dir(settings.data_dir)
+    settings = settings.model_copy(update={"data_dir": data_dir})
+
+    try:
+        with exclusive_writer(data_dir):
+            return _run_backend_locked(
+                settings, host=host, port=port, log_level=log_level, force_new=force_new
+            )
+    except WriterBusyError:
+        # 锁被别人持有：探测一下是健康实例（可复用）还是正在启动/状态不明（拒绝）。
+        # 关键：抢不到锁时绝不写端口/控制文件，避免污染现有写者的所有权记录。
+        probe = probe_backend(data_dir, host)
+        if probe.state == "running" and probe.url is not None:
+            if force_new:
+                msg = (
+                    f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
+                    "--force-new 不允许在共享数据目录再启动第二个写入后端。"
+                    "排障请在隔离的数据目录进行（设置 UA_DATA_DIR 或使用不同 --home）。"
+                )
+                _log.error(msg)
+                print(msg, file=sys.stderr, flush=True)
+                return 1
+            print(f"后端已在运行：{probe.url}", flush=True)
+            return 0
+        msg = (
+            f"拒绝启动：同一数据目录已有活跃写者持有独占锁（{data_dir}），"
+            f"probe={probe.state}。第二个后端不会抢目录或覆盖控制文件；"
+            "请复用现有实例、停止它，或改用隔离数据目录（UA_DATA_DIR / --home）。"
+        )
+        _log.error(msg)
+        print(msg, file=sys.stderr, flush=True)
+        return 1
+
+
+def _run_backend_locked(
+    settings: Settings,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    log_level: str = "warning",
+    force_new: bool = False,
+) -> int:
+    """已在独占写者锁保护下的启动逻辑；端口/控制文件按所有权写入与清理。"""
     import uvicorn
 
     data_dir = settings.data_dir
