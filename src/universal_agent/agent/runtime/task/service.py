@@ -34,17 +34,23 @@ from universal_agent.agent.kernel.types.task import (
     PlanMode,
     PlanStep,
     PlanStepStatus,
+    RequirementsChangeEntry,
     TaskActor,
     TaskBrief,
     TaskCategory,
     TaskHistoryEntry,
     TaskLinks,
+    TaskNotifyState,
+    TaskRunState,
     TaskSource,
     TaskVerification,
     UnifiedTask,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
+from universal_agent.agent.runtime.task.acceptance import (
+    FRESHNESS_UNKNOWN,
+    evaluate_acceptance,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +70,26 @@ class TaskManagementError(ValueError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def _normalize_requirements(
+    brief: TaskBrief, *, version: int, source_seq: int | None
+) -> str:
+    """把用户口径压成可审计的规范化摘要；排序稳定，便于比较版本差异。"""
+    payload = {
+        "version": version,
+        "source_seq": source_seq,
+        "objective": brief.objective,
+        "requirements": list(brief.requirements),
+        "constraints": list(brief.constraints),
+        "deliverables": list(brief.deliverables),
+        "acceptance": [
+            {"kind": condition.kind.value, "path": condition.path, "value": condition.value}
+            for condition in brief.acceptance
+        ],
+    }
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return text[:2_000]
 
 
 def _validate_plan_steps(steps: Sequence[PlanStep], mode: PlanMode) -> tuple[PlanStep, ...]:
@@ -275,6 +301,7 @@ class UnifiedTaskService:
         self.bind_session(task_id, session_id)
         if task.status is UnifiedTaskStatus.PENDING:
             task.status = UnifiedTaskStatus.ACTIVE
+            task.run_state = TaskRunState.IDLE.value
             self._touch(task, "activate", TaskActor.SYSTEM, detail=session_id)
             self._save()
         return task
@@ -377,6 +404,7 @@ class UnifiedTaskService:
         authorization_ref: str | None = None,
         trigger_key: str | None = None,
         session_id: str | None = None,
+        requirements_source_seq: int | None = None,
     ) -> UnifiedTask:
         """创建任务；非用户来源没有授权引用时停在 PENDING，不进入执行。"""
         if task_id in self._tasks:
@@ -404,6 +432,18 @@ class UnifiedTaskService:
             else UnifiedTaskStatus.PENDING
         )
         now = self._now()
+        brief = TaskBrief(
+            objective=objective,
+            requirements=list(requirements),
+            constraints=list(constraints),
+            deliverables=list(deliverables),
+            acceptance=list(acceptance),
+            source=source,
+            updated_at=now,
+        )
+        normalized = _normalize_requirements(
+            brief, version=1, source_seq=requirements_source_seq
+        )
         task = UnifiedTask(
             id=task_id,
             name=name,
@@ -412,14 +452,19 @@ class UnifiedTaskService:
             source=source,
             status=status,
             priority=priority,
-            brief=TaskBrief(
-                objective=objective,
-                requirements=list(requirements),
-                constraints=list(constraints),
-                deliverables=list(deliverables),
-                acceptance=list(acceptance),
-                source=source,
-                updated_at=now,
+            brief=brief,
+            requirements_version=1,
+            requirements_source_seq=requirements_source_seq,
+            requirements_normalized=normalized,
+            requirements_change_history=(
+                RequirementsChangeEntry(
+                    version=1,
+                    source_seq=requirements_source_seq,
+                    actor=actor,
+                    normalized=normalized,
+                    at=now,
+                    reason="create",
+                ),
             ),
             links=TaskLinks(
                 workspace=workspace,
@@ -474,8 +519,13 @@ class UnifiedTaskService:
         actor: TaskActor = TaskActor.USER,
         expected_revision: int | None = None,
         reason: str = "",
+        source_seq: int | None = None,
     ) -> UnifiedTask:
-        """用户修改任务书：验收条件版本提升、旧计划失效、旧核验结论作废。"""
+        """用户修改任务书：验收条件版本提升、旧计划失效、旧核验结论作废。
+
+        只有 USER 能进入本方法；要求版本、来源 seq 与规范化摘要也只在这里写入，
+        模型工具没有任何入口改写它们。
+        """
         task = self._get(task_id)
         self._check_revision(task, expected_revision)
         self._mutable(task)
@@ -499,8 +549,29 @@ class UnifiedTaskService:
             for value in (objective, requirements, constraints, deliverables, acceptance)
         )
         if brief_changed:
+            now = self._now()
             brief.revision += 1
-            brief.updated_at = self._now()
+            brief.updated_at = now
+            version = (task.requirements_version or 1) + 1
+            task.requirements_version = version
+            if source_seq is not None:
+                task.requirements_source_seq = source_seq
+            normalized = _normalize_requirements(
+                brief, version=version, source_seq=task.requirements_source_seq
+            )
+            task.requirements_normalized = normalized
+            task.requirements_change_history = (
+                *task.requirements_change_history,
+                RequirementsChangeEntry(
+                    version=version,
+                    source_seq=task.requirements_source_seq,
+                    actor=actor,
+                    normalized=normalized,
+                    at=now,
+                    reason=reason,
+                ),
+            )[-200:]
+            task.run_state = TaskRunState.IDLE.value
             task.plan = ExecutionPlan(
                 mode=task.plan.mode,
                 steps=tuple(
@@ -718,6 +789,7 @@ class UnifiedTaskService:
                 }
             )
             task.plan = task.plan.model_copy(update={"steps": tuple(steps)})
+            task.run_state = TaskRunState.IDLE.value
             self._touch(
                 task,
                 "release_approval",
@@ -743,6 +815,7 @@ class UnifiedTaskService:
         validated = _validate_plan_steps(combined, chosen)
         task.plan = ExecutionPlan(mode=chosen, steps=validated, revision=task.plan.revision + 1)
         task.status = UnifiedTaskStatus.ACTIVE
+        task.run_state = TaskRunState.IDLE.value
         task.progress = self._progress(task)
         self._touch(task, "replan", TaskActor.MODEL, "local recovery")
         self._save()
@@ -787,6 +860,8 @@ class UnifiedTaskService:
         if not ok and task.status in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
             task.status = UnifiedTaskStatus.BLOCKED
             task.failures = (*task.failures, f"child {child_id} failed: {result}")[-200:]
+        # 子任务有新结果：清掉等待态，让驱动重新分类（WAIT_CHILD 不再空转）。
+        task.run_state = TaskRunState.IDLE.value
         self._touch(task, "child_result", TaskActor.SYSTEM, detail=child_id)
         self._save()
         return task
@@ -827,6 +902,7 @@ class UnifiedTaskService:
                 "TASK_FORBIDDEN", "unauthorized proactive/model task cannot resume"
             )
         task.status = UnifiedTaskStatus.ACTIVE
+        task.run_state = TaskRunState.IDLE.value
         self._touch(task, "resume", actor)
         # 只恢复"因父暂停而连带暂停"的子任务；用户单独暂停的子任务保持原状。
         for child_id in task.links.child_ids:
@@ -908,10 +984,11 @@ class UnifiedTaskService:
         """模型只能声明完成；VERIFIED 必须由系统核验器或用户给出。"""
         task = self._get(task_id)
         self._mutable(task)
-        if actor is TaskActor.MODEL:
+        if actor is TaskActor.MODEL or verification.source is TaskActor.MODEL:
             verification = verification.model_copy(update={"verified": False})
         if verification.verified:
             task.status = UnifiedTaskStatus.COMPLETED
+            task.run_state = TaskRunState.DONE.value
             self._notify_terminal(task)
         task.verification = verification
         self._touch(
@@ -922,6 +999,60 @@ class UnifiedTaskService:
             f"verified={verification.verified}",
         )
         self._save()
+        return task
+
+    def evaluate_task_verification(
+        self,
+        task_id: str,
+        *,
+        workspace: Path | None,
+        evidence: Sequence[str] = (),
+        freshness: str | None = None,
+        baseline_snapshot: Mapping[str, str | None] | None = None,
+        actor: TaskActor = TaskActor.SYSTEM,
+    ) -> TaskVerification:
+        """用统一任务任务书的权威验收条件裁决完成，与 Goal 走同一个 evaluator。
+
+        不写任务状态、不持久化；调用方拿返回值决定是否 `complete`。模型 actor
+        只能得到 `verified=False`。`baseline_snapshot` 只影响证据新旧程度。
+        """
+        task = self._get(task_id)
+        outcome = evaluate_acceptance(
+            GoalAcceptance(
+                conditions=list(task.brief.acceptance),
+                version=task.requirements_version or 1,
+            ),
+            workspace=workspace,
+            baseline_snapshot=baseline_snapshot,
+        )
+        declared_by_model = actor is TaskActor.MODEL
+        reason = outcome.reason
+        if declared_by_model:
+            reason = f"{reason}；模型声明不作为核验结论"
+        return TaskVerification(
+            verified=outcome.passed and not declared_by_model,
+            reason=reason,
+            source=TaskActor.SYSTEM if declared_by_model else actor,
+            evidence=(*outcome.evidence, *tuple(evidence)),
+            freshness=freshness if freshness is not None else (outcome.freshness or FRESHNESS_UNKNOWN),
+        )
+
+    def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
+        """只更新运行态，不改变业务 status / 核验 verification。"""
+        task = self._get(task_id)
+        if task.run_state != state:
+            task.run_state = state
+            self._touch(task, "run_state", TaskActor.SYSTEM, reason, state)
+            self._save()
+        return task
+
+    def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
+        """只更新通知态；通知失败绝不改变业务状态。"""
+        task = self._get(task_id)
+        if task.notify_state != state:
+            task.notify_state = state
+            self._touch(task, "notify_state", TaskActor.SYSTEM, reason, state)
+            self._save()
         return task
 
     # —— 主动任务 ——

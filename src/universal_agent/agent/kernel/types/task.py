@@ -14,8 +14,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
@@ -87,6 +88,38 @@ class PlanStepStatus(StrEnum):
     DONE = "done"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class TaskRunState(StrEnum):
+    """运行态：与业务 status、核验 verification 分开，通知失败不得改写它。"""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    WAIT_CHILD = "wait_child"
+    WAIT_APPROVAL = "wait_approval"
+    WAIT_VERIFY = "wait_verify"
+    BLOCKED = "blocked"
+    DONE = "done"
+
+
+class TaskNotifyState(StrEnum):
+    """通知态：只记录通知投递结果，绝不参与业务状态裁决。"""
+
+    NONE = "none"
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class RequirementsChangeEntry(BaseModel):
+    """一次用户要求变更的规范化摘要；只有 USER 入口可以追加。"""
+
+    version: int = Field(ge=1)
+    source_seq: int | None = None
+    actor: TaskActor = TaskActor.USER
+    normalized: str = Field(default="", max_length=_TEXT_MAX)
+    at: str = ""
+    reason: str = Field(default="", max_length=_SHORT_MAX)
 
 
 class TaskBrief(BaseModel):
@@ -170,12 +203,17 @@ class AutonomyConfig(BaseModel):
 
 
 class TaskVerification(BaseModel):
-    """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。"""
+    """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。
+
+    `freshness` 描述证据相对本轮的新旧程度，默认 `unknown`；不由模型声明填充，
+    只能由核验器按调用方提供的基线推导或由调用方显式传入。
+    """
 
     verified: bool = False
     reason: str = Field(default="", max_length=_TEXT_MAX)
     source: TaskActor = TaskActor.SYSTEM
     evidence: tuple[str, ...] = ()
+    freshness: str = "unknown"
 
 
 class TaskHistoryEntry(BaseModel):
@@ -204,6 +242,14 @@ class UnifiedTask(BaseModel):
     stage_results: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
     verification: TaskVerification | None = None
+    # 要求版本权威：旧 JSON 缺这些键时取默认值，不影响原有 status/verification 语义。
+    requirements_version: int | None = None
+    requirements_source_seq: int | None = None
+    requirements_normalized: str | None = Field(default=None, max_length=_TEXT_MAX)
+    requirements_change_history: tuple[RequirementsChangeEntry, ...] = Field(default_factory=tuple)
+    # 四态分离：status=业务、verification=核验、run_state=运行、notify_state=通知。
+    run_state: str | None = None
+    notify_state: str | None = None
     # 子任务因父任务暂停而被连带暂停（resume 时只恢复这些，不误恢复用户单独暂停的）。
     pause_from_parent: bool = False
     created_at: str = ""
@@ -269,6 +315,21 @@ class UnifiedTaskService(Protocol):
     def complete(
         self, task_id: str, verification: TaskVerification, **kwargs: Any
     ) -> UnifiedTask: ...
+
+    def evaluate_task_verification(
+        self,
+        task_id: str,
+        *,
+        workspace: Path | None,
+        evidence: Sequence[str] = (),
+        freshness: str | None = None,
+        baseline_snapshot: Mapping[str, str | None] | None = None,
+        actor: TaskActor = TaskActor.SYSTEM,
+    ) -> TaskVerification: ...
+
+    def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
+
+    def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
 
     def propose_autonomy(self, task_id: str, direction: str, **kwargs: Any) -> UnifiedTask: ...
 

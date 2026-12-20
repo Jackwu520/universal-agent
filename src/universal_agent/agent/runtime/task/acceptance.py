@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import assert_never
@@ -27,6 +28,11 @@ _REASON_MAX = 480
 _EVIDENCE_LIMIT = 20
 _EVIDENCE_ITEM_MAX = 200
 
+# 证据新旧程度：默认 unknown，只有调用方给出可核对的基线时才推导，不伪造。
+FRESHNESS_CREATED_THIS_ROUND = "created_this_round"
+FRESHNESS_PREEXISTING = "preexisting"
+FRESHNESS_UNKNOWN = "unknown"
+
 
 @dataclass(frozen=True, slots=True)
 class AcceptanceOutcome:
@@ -35,6 +41,7 @@ class AcceptanceOutcome:
     passed: bool
     reason: str
     evidence: tuple[str, ...] = ()
+    freshness: str = FRESHNESS_UNKNOWN
 
 
 def _label(condition: AcceptanceCondition) -> str:
@@ -79,16 +86,60 @@ def _check_one(root: Path, condition: AcceptanceCondition) -> tuple[str | None, 
     assert_never(condition.kind)
 
 
+def _baseline_key(raw_path: str) -> str:
+    """把条件里的相对路径规范成基线键（Windows 分隔符与 ./ 前缀）。"""
+    key = raw_path.replace("\\", "/")
+    while key.startswith("./"):
+        key = key[2:]
+    return key
+
+
+def _freshness_one(
+    root: Path,
+    condition: AcceptanceCondition,
+    baseline: Mapping[str, str | None] | None,
+) -> str:
+    """按基线判断单个条件指向的文件是不是本轮首次出现。
+
+    基线映射的值只作审计备注：`None` 表示基线时该路径不存在，非 `None` 表示
+    基线时已存在。没有基线 / 基线没有该路径 / 路径越界 → 一律 unknown。
+    """
+    if baseline is None:
+        return FRESHNESS_UNKNOWN
+    key = _baseline_key(condition.path)
+    if key not in baseline:
+        return FRESHNESS_UNKNOWN
+    target = _resolve_within(root, condition.path)
+    if target is None or not target.is_file():
+        return FRESHNESS_UNKNOWN
+    if baseline[key] is not None:
+        return FRESHNESS_PREEXISTING
+    return FRESHNESS_CREATED_THIS_ROUND
+
+
+def _aggregate_freshness(values: Sequence[str]) -> str:
+    """保守聚合：只要有一条指向旧文件，就不能声称"本轮生成"。"""
+    if not values:
+        return FRESHNESS_UNKNOWN
+    if any(value == FRESHNESS_PREEXISTING for value in values):
+        return FRESHNESS_PREEXISTING
+    if all(value == FRESHNESS_CREATED_THIS_ROUND for value in values):
+        return FRESHNESS_CREATED_THIS_ROUND
+    return FRESHNESS_UNKNOWN
+
+
 def evaluate_acceptance(
     acceptance: GoalAcceptance | None,
     *,
     workspace: Path | None,
+    baseline_snapshot: Mapping[str, str | None] | None = None,
 ) -> AcceptanceOutcome:
     """逐条核验权威验收条件。
 
     - 没有权威条件 / 条件为空 → 不能自动判断，明确返回"等待人工确认"；
     - 缺少工作区路径 → 无法读取实际环境，按未通过处理（不能伪造 verified）；
-    - 全部条件满足 → passed；任一不满足 → 汇总问题并返回未通过原因。
+    - 全部条件满足 → passed；任一不满足 → 汇总问题并返回未通过原因；
+    - `baseline_snapshot` 可选，只影响 `freshness`，不改变条件是否满足的判定。
     """
     if acceptance is None or not acceptance.conditions:
         return AcceptanceOutcome(False, "目标没有可信、可自动判断的验收条件，等待人工确认")
@@ -102,21 +153,31 @@ def evaluate_acceptance(
 
     problems: list[str] = []
     labels: list[str] = []
+    freshness: list[str] = []
     for condition in acceptance.conditions[:_EVIDENCE_LIMIT]:
         problem, label = _check_one(root, condition)
         labels.append(label)
+        freshness.append(_freshness_one(root, condition, baseline_snapshot))
         if problem is not None:
             problems.append(problem)
 
     evidence = tuple(labels)
+    outcome_freshness = _aggregate_freshness(freshness)
     if problems:
         reason = "验收条件未满足：" + "；".join(problems)
-        return AcceptanceOutcome(False, reason[:_REASON_MAX], evidence)
+        return AcceptanceOutcome(False, reason[:_REASON_MAX], evidence, outcome_freshness)
     return AcceptanceOutcome(
         True,
         f"通过 {len(labels)} 项权威验收条件核验",
         evidence,
+        outcome_freshness,
     )
 
 
-__all__ = ["AcceptanceOutcome", "evaluate_acceptance"]
+__all__ = [
+    "AcceptanceOutcome",
+    "FRESHNESS_CREATED_THIS_ROUND",
+    "FRESHNESS_PREEXISTING",
+    "FRESHNESS_UNKNOWN",
+    "evaluate_acceptance",
+]

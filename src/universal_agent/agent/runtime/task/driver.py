@@ -51,10 +51,17 @@ from universal_agent.agent.context.session.repair import (
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
 from universal_agent.agent.kernel.exceptions.errors import ErrorCode
 from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
     Goal,
+    GoalAcceptance,
     GoalError,
     GoalPhase,
     VerificationState,
+)
+from universal_agent.agent.kernel.types.task import (
+    PlanStepStatus,
+    UnifiedTask,
+    UnifiedTaskStatus,
 )
 from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
 
@@ -77,6 +84,18 @@ class TaskStatus(StrEnum):
     UNVERIFIED = "unverified"
     EXHAUSTED = "exhausted"
     NEEDS_REPAIR = "needs_repair"
+
+
+class NoReadyReason(StrEnum):
+    """统一任务没有可执行步骤时的明确原因（装配层据此停止空转）。"""
+
+    WAIT_CHILD = "wait_child"
+    WAIT_APPROVAL = "wait_approval"
+    DEP_FAILED = "dep_failed"
+    PLAN_INVALID = "plan_invalid"
+    MISSING_INPUT = "missing_input"
+    ALL_DONE_PENDING_VERIFY = "all_done_pending_verify"
+    BLOCKED = "blocked"
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +175,7 @@ def verify_completion(
     goal: Goal,
     *,
     workspace: Path | None = None,
+    acceptance: Sequence[AcceptanceCondition] | None = None,
 ) -> CompletionCheck:
     """核验 `complete` 声明：结构 + 权威验收条件对实际环境的比对。
 
@@ -173,6 +193,9 @@ def verify_completion(
          不执行 Shell 命令）；
        - 全部条件满足 → 通过；任一不满足 → 未通过并保留原因；
        - 没有权威条件 → 无法自动判断，判为未验证并等待人工确认（不得伪造 verified）。
+
+    `acceptance` 可选：统一任务传入 `task.brief.acceptance` 时，与 Goal.acceptance
+    走同一个 evaluator；不传时保持原有 Goal 语义。
     """
     completion: SessionEvent | None = None
     for event in events:
@@ -235,6 +258,7 @@ def verify_completion(
         end_index=_index_of(events, end_event, fallback=len(events) - 1),
         turn=turn,
         workspace=workspace,
+        acceptance=acceptance,
     )
 
 
@@ -266,6 +290,7 @@ def _evidence_check(
     end_index: int,
     turn: int,
     workspace: Path | None,
+    acceptance: Sequence[AcceptanceCondition] | None = None,
 ) -> CompletionCheck:
     turn_events = events[start_index : end_index + 1]
 
@@ -299,7 +324,8 @@ def _evidence_check(
 
     # 2) 权威验收条件核验：直接读取实际环境与用户/可信入口提供的条件比对。
     #    没有权威条件时不能自动判完成；模型自己的写入参数/声明不能作为期望结果。
-    outcome = evaluate_acceptance(goal.acceptance, workspace=workspace)
+    conditions = list(acceptance) if acceptance is not None else list(goal.acceptance)
+    outcome = evaluate_acceptance(GoalAcceptance(conditions=conditions), workspace=workspace)
     if not outcome.passed:
         return CompletionCheck(False, outcome.reason, outcome.evidence)
 
@@ -310,7 +336,32 @@ def _evidence_check(
     )
 
 
-def assess_task(events: Sequence[SessionEvent], *, workspace: Path | None = None) -> TaskAssessment:
+def classify_no_ready(task: UnifiedTask) -> NoReadyReason:
+    """统一任务无 ready 步骤时的确定性分类；不读进度、不信模型声明。"""
+    steps = task.plan.steps
+    if task.plan.invalidated:
+        return NoReadyReason.PLAN_INVALID
+    if not steps:
+        return NoReadyReason.MISSING_INPUT
+    if all(step.status in (PlanStepStatus.DONE, PlanStepStatus.SKIPPED) for step in steps):
+        return NoReadyReason.ALL_DONE_PENDING_VERIFY
+    if any(step.status is PlanStepStatus.AWAITING_APPROVAL for step in steps):
+        return NoReadyReason.WAIT_APPROVAL
+    if any(step.status is PlanStepStatus.RUNNING for step in steps):
+        return NoReadyReason.WAIT_CHILD
+    if any(step.status is PlanStepStatus.FAILED for step in steps):
+        return NoReadyReason.DEP_FAILED
+    if task.status is UnifiedTaskStatus.BLOCKED:
+        return NoReadyReason.BLOCKED
+    return NoReadyReason.DEP_FAILED
+
+
+def assess_task(
+    events: Sequence[SessionEvent],
+    *,
+    workspace: Path | None = None,
+    acceptance: Sequence[AcceptanceCondition] | None = None,
+) -> TaskAssessment:
     """判定一个会话当前的目标相位。
 
     `workspace` 用于在尚未持久化核验结论时读取实际环境核验权威验收条件；不传时
@@ -330,7 +381,7 @@ def assess_task(events: Sequence[SessionEvent], *, workspace: Path | None = None
         )
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal, workspace=workspace)
+        check = verify_completion(events, goal, workspace=workspace, acceptance=acceptance)
         status = TaskStatus.COMPLETE if check.verified else TaskStatus.UNVERIFIED
         return TaskAssessment(
             status=status,
@@ -525,6 +576,7 @@ def decide_after_round(
     round_start_seq: int,
     goal_id: str,
     workspace: Path | None = None,
+    acceptance: Sequence[AcceptanceCondition] | None = None,
 ) -> RoundFollowUp:
     """一轮跑完后：目标该继续、暂停、阻塞，还是算完成？"""
     start_index: int | None = None
@@ -559,7 +611,7 @@ def decide_after_round(
         return RoundFollowUp(RoundDisposition.CLEARED, reason="目标已被清除或替换")
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal, workspace=workspace)
+        check = verify_completion(events, goal, workspace=workspace, acceptance=acceptance)
         if check.verified:
             return RoundFollowUp(
                 RoundDisposition.COMPLETE,
@@ -687,6 +739,7 @@ def decide_after_round(
 __all__ = [
     "DRIVER_INBOX_SOURCE",
     "CompletionCheck",
+    "NoReadyReason",
     "RecoveryNote",
     "RoundDisposition",
     "RoundFollowUp",
@@ -694,6 +747,7 @@ __all__ = [
     "TaskStatus",
     "assess_task",
     "begin_round",
+    "classify_no_ready",
     "build_round_instruction",
     "decide_after_round",
     "recovery_notes",
