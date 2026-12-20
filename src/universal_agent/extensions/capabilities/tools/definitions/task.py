@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
@@ -70,6 +72,26 @@ class SubagentResult:
 SubagentSpawner = Callable[[SubagentRequest, CancelToken | None], Awaitable[SubagentResult]]
 
 
+@runtime_checkable
+class SubagentRunRegistryLike(Protocol):
+    """后台子代理登记处的最小接口（结构类型，避免 tools 层反向依赖 runtime 层）。"""
+
+    def submit(
+        self,
+        *,
+        parent_session: str,
+        title: str,
+        body: Callable[[CancelToken], Awaitable[tuple[str, str, str, int]]],
+        parent_cancel: CancelToken | None = None,
+    ) -> Any: ...
+
+    def get(self, run_id: str) -> Any: ...
+
+    def list_runs(self, *, parent_session: str | None = None) -> list[Any]: ...
+
+    async def wait(self, run_ids: list[str], *, timeout_s: float | None = None) -> list[Any]: ...
+
+
 class TaskArgs(BaseModel):
     description: str = Field(
         min_length=2,
@@ -105,6 +127,15 @@ class TaskArgs(BaseModel):
             "完成后结论会写回该节点；不传则只作为独立子会话/子任务。"
         ),
     )
+    mode: str = Field(
+        default="blocking",
+        description=(
+            "执行模式：blocking（默认，等待子代理完成并拿回结论）或 "
+            "background（提交后立即返回 run_id，主代理继续做别的事；"
+            "之后用 task_status 查询、task_wait 等待）。"
+            "写入型子代理（readonly=false）一律阻塞，避免写入并发竞争。"
+        ),
+    )
 
 
 def _clip(text: str, limit: int = _REPLY_CLIP) -> str:
@@ -120,6 +151,11 @@ def _render(result: SubagentResult) -> str:
         head += f"\n失败原因：{result.error}"
     body = _clip(result.text) if result.text.strip() else "（子代理没有输出文本结论）"
     return f"{head}\n\n{body}"
+
+
+def _background_mode(args: TaskArgs) -> bool:
+    """写入型子代理强制阻塞：并发写入会数据竞争，边界不随 mode 放开。"""
+    return args.mode == "background" and args.readonly
 
 
 def build_task_tool() -> ToolDefinition:
@@ -143,6 +179,47 @@ def build_task_tool() -> ToolDefinition:
             readonly=args.readonly,
             step_id=args.step_id,
         )
+
+        # 后台模式：提交后立即返回 run_id，主代理继续。复用 SubagentRunRegistry
+        # （与 exec_jobs 同样的 asyncio.Task 登记模式），不新增调度器。
+        if _background_mode(args):
+            raw_registry = ctx.services.get("subagent_runs")
+            if not isinstance(raw_registry, SubagentRunRegistryLike):
+                return ToolOutcome(
+                    content="后台子代理在当前运行中不可用（未装配运行登记处）。",
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_BLOCKED),
+                )
+
+            async def run_body(token: CancelToken) -> tuple[str, str, str, int]:
+                result = await spawner(request, token)
+                return (
+                    result.session_id,
+                    result.text,
+                    result.reason,
+                    result.steps,
+                )
+
+            record = raw_registry.submit(
+                parent_session=ctx.session_id,
+                title=args.description,
+                body=run_body,
+                parent_cancel=ctx.cancel,
+            )
+            return ToolOutcome(
+                content=(
+                    f"后台子代理已提交（run_id={record.run_id}），主任务可继续执行。"
+                    f"之后用 task_status 查询、task_wait 等待结果。完整结论在子会话里。"
+                ),
+                is_error=False,
+                value={
+                    "run_id": record.run_id,
+                    "mode": "background",
+                    "readonly": args.readonly,
+                    "state": record.state.value,
+                },
+            )
+
         result = await spawner(request, ctx.cancel)
         return ToolOutcome(
             content=_render(result),
@@ -153,6 +230,7 @@ def build_task_tool() -> ToolDefinition:
                 "reason": result.reason,
                 "steps": result.steps,
                 "readonly": args.readonly,
+                "mode": "blocking",
             },
         )
 
@@ -173,6 +251,8 @@ def build_task_tool() -> ToolDefinition:
             "判定要委派后，第一条动作就发 task，不要先自己列目录/搜索；探索交给子代理。"
             "DAG 节点委派时传 step_id，完成后结论写回该节点（仍不等于核验通过）。"
             "子代理继承当前权限档位，它内部的写操作仍会按档位审批。"
+            "【后台模式】多个独立只读调查可传 mode=background 立即拿到 run_id 继续做别的，"
+            "再用 task_status/task_wait 取结果；写入型（readonly=false）强制阻塞。"
         ),
         args_model=TaskArgs,
         handler=task,
@@ -190,10 +270,75 @@ def build_task_tool() -> ToolDefinition:
     )
 
 
+class TaskStatusArgs(BaseModel):
+    run_id: str = Field(default="", description="后台子代理 run_id；留空列出本会话全部后台子代理。")
+    wait: bool = Field(
+        default=False,
+        description="为真时等待运行结束（有上限，不轮询），否则只查当前状态。",
+    )
+    timeout_s: float = Field(default=60.0, ge=1, le=600, description="wait 的最长等待秒数。")
+
+
+def build_task_status_tool() -> ToolDefinition:
+    """查询/等待后台子代理状态（TASK-02 结果回传）。无高频轮询：完成即由 Event 唤醒。"""
+
+    async def task_status(ctx: ToolContext, args: TaskStatusArgs) -> ToolOutcome:
+        raw_registry = ctx.services.get("subagent_runs")
+        if not isinstance(raw_registry, SubagentRunRegistryLike):
+            return ToolOutcome(
+                content="后台子代理状态查询在当前运行中不可用。",
+                is_error=True,
+                code=str(ErrorCode.TOOL_BLOCKED),
+            )
+        if args.run_id:
+            record = raw_registry.get(args.run_id)
+            if record is None:
+                return ToolOutcome(
+                    content=f"未知 run_id={args.run_id}。",
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_NOT_FOUND),
+                )
+            if args.wait and not record.state.terminal:
+                records = await raw_registry.wait([args.run_id], timeout_s=args.timeout_s)
+                record = records[0] if records else record
+            view = record.public_view()
+            return ToolOutcome(
+                content=json.dumps(view, ensure_ascii=False),
+                is_error=record.state.value in ("failed", "cancelled"),
+                value=view,
+            )
+        # 列出本会话全部后台子代理
+        records = raw_registry.list_runs(parent_session=ctx.session_id)
+        views = [record.public_view() for record in records]
+        return ToolOutcome(
+            content=(json.dumps(views, ensure_ascii=False) if views else "本会话没有后台子代理。"),
+            is_error=False,
+            value={"runs": views},
+        )
+
+    return ToolDefinition(
+        name="task_status",
+        priority=6,
+        category="delegation",
+        always_visible=False,
+        description=(
+            "查询后台子代理状态：传 run_id 查单个（wait=true 可等待完成并取回结果），"
+            "不传则列出本会话全部后台子代理。结果回传后完整结论在子会话里。"
+        ),
+        args_model=TaskStatusArgs,
+        handler=task_status,
+        danger=DangerLevel.READ,
+        concurrency_safe=True,
+        timeout_s=610.0,
+    )
+
+
 __all__ = [
     "SubagentRequest",
     "SubagentResult",
     "SubagentSpawner",
     "TaskArgs",
+    "TaskStatusArgs",
+    "build_task_status_tool",
     "build_task_tool",
 ]

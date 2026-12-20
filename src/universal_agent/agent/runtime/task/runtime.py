@@ -41,8 +41,25 @@ class UnifiedTaskSource(ContextSource):
         if ready:
             steps = "、".join(f"{step.id}: {step.title}" for step in ready)
             lines.append(f"可执行步骤：{steps}")
+            # TASK-03/06：程序负责依赖与资源冲突检查，把"可并行批次"作为事实补给模型，
+            # 由模型决定执行方式（不擅自把节点转成子代理、不替模型规划）。
+            # resource 相同的节点被分到不同批次，同批可安全并行推进。
+            if len(ready) > 1:
+                batches = self._service.parallel_ready_steps(task.id)
+                if len(batches) > 1:
+                    batch_text = "；".join(
+                        "、".join(step.id for step in batch) for batch in batches
+                    )
+                    lines.append(f"可并行批次（resource 冲突已分开）：{batch_text}")
         elif task.failures:
             lines.append(f"阻塞原因：{task.failures[-1]}")
+        # TASK-06：已获得的关键结果与依赖阻塞原因，避免主/子代理重复调查。
+        running = [
+            step for step in task.plan.steps if step.status.value == "running" and step.session_id
+        ]
+        if running:
+            detail = "、".join(f"{step.id}(子会话 {step.session_id})" for step in running[:5])
+            lines.append(f"正在执行：{detail}")
         if task.stage_results:
             # 下游节点需要拿到前置节点/子代理的结论，不能要求模型为每个依赖反复 list/get。
             recent = "；".join(task.stage_results[-3:])

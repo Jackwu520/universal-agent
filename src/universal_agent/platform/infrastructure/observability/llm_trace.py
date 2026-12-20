@@ -461,6 +461,8 @@ class LlmTraceStore:
                 "model": str(payload.get("model") or request.model),
                 "attempt": ctx.attempt if ctx is not None else 1,
                 "retry_group": ctx.retry_group if ctx is not None else None,
+                # TASK-06：工具发现额外请求次数（累计），供面板区分发现开销。
+                "discovery_queries": ctx.discovery_queries if ctx is not None else 0,
                 "status": "running",
                 "started_at": _utc_now(),
                 "started_ts": time.time(),
@@ -570,6 +572,7 @@ class LlmTraceStore:
                 "status",
                 "attempt",
                 "retry_group",
+                "discovery_queries",
                 "duration_ms",
                 "first_token_ms",
                 "error",

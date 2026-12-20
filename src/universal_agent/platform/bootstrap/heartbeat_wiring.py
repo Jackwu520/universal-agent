@@ -197,7 +197,9 @@ def build_heartbeat_service(
         config=config,
         clock=runtime.clock,
         notice_bus=runtime.notice_bus,
-        runner=runner or RuntimeHeartbeatRunner(runtime),
+        # TASK-04：心跳与 API turn、后台驱动共用同一份会话锁字典，避免同一会话
+        # 被两个入口并发写入（见 Runtime.session_locks）。runner 未注入时默认走这里。
+        runner=runner or RuntimeHeartbeatRunner(runtime, locks=runtime.session_locks),
         scope="local",
         authorizer=authorizer,
         interaction_probe=interaction_probe,

@@ -798,6 +798,11 @@ class AppState:
         self.admin_token: str = ""
 
     def lock(self, session_id: str) -> asyncio.Lock:
+        # TASK-04：Runtime 在线时统一用它的会话锁字典——API turn、后台驱动、
+        # 心跳三者共用同一把 per-session Lock，防止同会话并发写入/状态覆盖。
+        # 无 Runtime（纯单元测试）时退回本地字典，行为与旧实现一致。
+        if self.runtime is not None:
+            return self.runtime.session_locks.setdefault(session_id, asyncio.Lock())
         return self.locks.setdefault(session_id, asyncio.Lock())
 
     def create_lock(self, session_id: str) -> asyncio.Lock:

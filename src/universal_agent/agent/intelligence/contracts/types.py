@@ -303,6 +303,9 @@ class LlmTraceContext(StrictModel):
     provider: str = ""
     attempt: int = 1
     retry_group: str | None = None
+    # TASK-06：观测辅助（纯事实，不进模型上下文）。本轮之前累计的工具发现请求数，
+    # 用于衡量"工具发现额外请求次数"；区分并发重叠由 started_ts/duration_ms 计算。
+    discovery_queries: int = 0
     sections: tuple[LlmTraceSection, ...] = ()
     # 运行内回调，不落盘、不进消息：由 Agent Loop 注入，用来把请求摘要推给现有 SSE 总线。
     notify: Any = Field(default=None, exclude=True)

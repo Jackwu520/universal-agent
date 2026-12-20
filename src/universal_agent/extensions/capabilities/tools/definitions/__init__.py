@@ -7,7 +7,10 @@ from universal_agent.extensions.capabilities.contracts.types import ToolDefiniti
 from universal_agent.extensions.capabilities.tools.definitions.files import build_file_tools
 from universal_agent.extensions.capabilities.tools.definitions.goal import build_goal_tools
 from universal_agent.extensions.capabilities.tools.definitions.shell import build_shell_tools
-from universal_agent.extensions.capabilities.tools.definitions.task import build_task_tool
+from universal_agent.extensions.capabilities.tools.definitions.task import (
+    build_task_status_tool,
+    build_task_tool,
+)
 from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution
@@ -38,6 +41,7 @@ def build_default_tools(
         *build_goal_tools(),
         build_todo_tool(),
         build_task_tool(),
+        build_task_status_tool(),
     ]
 
 
@@ -46,6 +50,7 @@ __all__ = [
     "build_file_tools",
     "build_goal_tools",
     "build_shell_tools",
+    "build_task_status_tool",
     "build_task_tool",
     "build_todo_tool",
 ]
