@@ -940,11 +940,16 @@ class ToolExecutor:
                     continue
                 # 精确键落在真实路径上：别名相同则键相同 → 必串行。
                 keys.add(f"write:path={real}")
-                # 父子冲突：真实路径的每个祖先目录都作为键。
-                prefix = ""
-                for part in (seg for seg in real.split("/") if seg):
-                    prefix = f"{prefix}/{part}" if prefix else part
-                    keys.add(f"path:{prefix}")
+                # 父子冲突：真实路径的每个祖先目录都作为键。只对未承诺
+                # concurrency_safe 的工具保留——承诺工具（如 write_file）声明
+                # "只写自己声明的路径"，它的干扰面就是精确目标本身；祖先键会把
+                # 同目录两个不同文件的写误判为冲突，使并发分支对文件写失效
+                # （所有相对路径调用共享 cwd 祖先链）。
+                if not definition.concurrency_safe:
+                    prefix = ""
+                    for part in (seg for seg in real.split("/") if seg):
+                        prefix = f"{prefix}/{part}" if prefix else part
+                        keys.add(f"path:{prefix}")
             else:
                 # URL / 命令 / 收件人等非路径资源：保持原值精确指纹。
                 keys.add(f"write:{key}={value}")

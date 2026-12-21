@@ -1159,9 +1159,13 @@ class AuthorizationService:
             return "approval expiry binding missing"
         if intent.approval_expires_at != record.expires_at:
             return "approval expiry mismatch"
-        if intent.rule_version is None or record.rule_version is None:
+        # 规则版本按"形状一致"判定：两侧同为 None（旧式无绑定，默认路径）是合法
+        # 一致，不是绑定缺失；只有一侧 None 才算绑定缺失。否则默认路径（无规则
+        # 版本）批准后创建的恢复意图会在 pending_resumes 的非 legacy 过滤里被
+        # resume_binding_error 永久拒绝，意图不可见。
+        if (intent.rule_version is None) != (record.rule_version is None):
             return "rule version binding missing"
-        if intent.rule_version != record.rule_version:
+        if intent.rule_version is not None and intent.rule_version != record.rule_version:
             return "rule version mismatch"
         return None
 

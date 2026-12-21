@@ -396,10 +396,17 @@ async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str
     definitions: dict[str, Any] = {}
     for definition in rt.tools.catalog():
         definitions.setdefault(sanitize_tool_name(definition.name), definition)
+    # worlds/MCP 的 definitions 是"留一份引用"供运行时开关用的快照：禁用只改
+    # registered 集合（unregister），快照仍在。投影必须跳过已禁用的来源，否则
+    # /tools 会把用户已关掉的工具重新报成"已声明"。
     for group in rt.worlds.values():
+        if not getattr(group, "enabled", True):
+            continue
         for definition in getattr(group, "definitions", ()) or ():
             definitions.setdefault(sanitize_tool_name(definition.name), definition)
     for record in getattr(rt, "_mcp_records", {}).values():
+        if not getattr(record, "enabled", True):
+            continue
         for definition in getattr(record, "definitions", ()) or ():
             definitions.setdefault(sanitize_tool_name(definition.name), definition)
 
