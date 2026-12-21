@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.session.store import TRASH_DIR
+from universal_agent.session.store import TRASH_DIR
 from universal_agent.model.types import Usage
 from universal_agent.model.registry import (
     LlmRegistry,

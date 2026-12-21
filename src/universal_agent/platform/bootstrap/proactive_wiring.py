@@ -27,13 +27,17 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
     MemoryKind,
     MemoryRecord,
     MemoryStore,
 )
-from universal_agent.agent.context.session.store import LOG_FILE, META_FILE, SessionMeta
+from universal_agent.session.store import (
+    LOG_FILE,
+    META_FILE,
+    SessionMeta,
+)
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.kernel.clock import (

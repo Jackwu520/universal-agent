@@ -19,8 +19,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.agent.context.experience.origin import build_origin_verifier
-from universal_agent.agent.context.session.events import SessionEventType
+from universal_agent.experience.origin import build_origin_verifier
+from universal_agent.session.events import SessionEventType
 from universal_agent.model.types import (
     LlmRequest,
     StreamChunk,

@@ -17,8 +17,11 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
+)
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

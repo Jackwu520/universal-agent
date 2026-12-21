@@ -10,8 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.context.memory.providers.store import MemoryRecord
-from universal_agent.agent.context.session.events import SessionEventType
+from universal_agent.memory.store import MemoryRecord
+from universal_agent.session.events import SessionEventType
 from universal_agent.kernel.goal import GoalPhase
 from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
 from universal_agent.agent.runtime.task.driver import (

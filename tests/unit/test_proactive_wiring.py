@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemoryStore
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import MemoryStore
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.builder.agents_md import AgentsMdSource
+from universal_agent.context.agents_md import AgentsMdSource
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

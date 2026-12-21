@@ -113,7 +113,7 @@ PARTITION_EXCEPTIONS: dict[tuple[str, str], dict[str, str]] = {
 
 
 def coord_of_module(module: str) -> str | None:
-    """`universal_agent.agent.context.session.log` -> `agent/context`。未知返回 None。"""
+    """`universal_agent.session.log` -> `agent/context`。未知返回 None。"""
     parts = module.split(".")
     if len(parts) < 3 or parts[0] != ROOT:
         return None

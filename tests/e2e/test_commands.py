@@ -13,7 +13,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.session import commands
+from universal_agent.session import commands
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

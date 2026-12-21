@@ -23,7 +23,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.store import (
     AppliesTo,
     ExperienceMeta,
     MemoryStore,

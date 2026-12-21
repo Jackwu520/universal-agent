@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from universal_agent.agent.context.experience.evidence import (
+from universal_agent.experience.evidence import (
     QUOTE_MAX_CHARS,
     QUOTE_MIN_CHARS,
     EvidenceDenial,
@@ -35,13 +35,13 @@ from universal_agent.agent.context.experience.evidence import (
     verify_quote,
     verify_quote_in,
 )
-from universal_agent.agent.context.experience.origin import OriginScope
-from universal_agent.agent.context.session.events import (
+from universal_agent.experience.origin import OriginScope
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     message_payload,
 )
-from universal_agent.agent.context.session.store import SessionMeta
+from universal_agent.session.store import SessionMeta
 from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,

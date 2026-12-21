@@ -38,39 +38,45 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
-from universal_agent.agent.context.builder.builder import (
+from universal_agent.context.builder import (
     BuiltContext,
     ContextBuilder,
     estimate_chars,
 )
-from universal_agent.agent.context.builder.compact import (
+from universal_agent.context.compact import (
     Compactor,
     carry_protected,
     carry_unfinished,
     compress_summary,
     summary_body,
 )
-from universal_agent.agent.context.builder.task_state import (
+from universal_agent.context.task_state import (
     RenderedTaskState,
     TaskStateBudgetError,
     build_strategy_hint,
     render_task_state,
 )
-from universal_agent.agent.context.experience.watch import ExperienceWatcher, ExtractHook
-from universal_agent.agent.context.retrieval.hybrid import render_recall_page, search_records
-from universal_agent.agent.context.session.events import (
+from universal_agent.experience.watch import (
+    ExperienceWatcher,
+    ExtractHook,
+)
+from universal_agent.memory.retrieval import (
+    render_recall_page,
+    search_records,
+)
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     SurfaceReplace,
     TurnEndReason,
     is_message_event,
 )
-from universal_agent.agent.context.session.goal import SessionGoalService
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.projection import latest_todos
-from universal_agent.agent.context.session.repair import TOOL_OUTCOME_UNKNOWN
-from universal_agent.agent.context.session.surface import fold_surface_nodes
-from universal_agent.agent.context.session.task_memory import (
+from universal_agent.session.goal import SessionGoalService
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import latest_todos
+from universal_agent.session.repair import TOOL_OUTCOME_UNKNOWN
+from universal_agent.session.surface import fold_surface_nodes
+from universal_agent.task.memory.render import (
     TaskMemoryService,
     TaskRecord,
     TaskSnapshot,
@@ -1346,10 +1352,10 @@ class Agent:
         if not self._config.context_2_0 or self._watcher is None:
             return False
         try:
-            from universal_agent.agent.context.experience.origin import (
-                ORIGIN_EVENT_TYPES,
-                seq_turns,
-            )
+            from universal_agent.experience.origin import (
+    ORIGIN_EVENT_TYPES,
+    seq_turns,
+)
 
             records = [
                 record

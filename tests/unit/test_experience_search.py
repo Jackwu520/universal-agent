@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
     AppliesTo,
     ExperienceMeta,
     ExperienceStatus,

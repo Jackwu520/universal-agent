@@ -28,7 +28,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     int_field,

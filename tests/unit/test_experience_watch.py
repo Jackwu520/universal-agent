@@ -24,13 +24,16 @@ from datetime import UTC, datetime
 
 import pytest
 
-from universal_agent.agent.context.experience.signals import SignalKind, detect_signals
-from universal_agent.agent.context.experience.watch import (
+from universal_agent.experience.signals import (
+    SignalKind,
+    detect_signals,
+)
+from universal_agent.experience.watch import (
     ExperienceWatcher,
     ExtractHook,
     ExtractTask,
 )
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     message_payload,
@@ -475,8 +478,8 @@ async def test_the_task_carries_the_digest_anchor_turn() -> None:
 def test_the_watcher_reuses_the_lookback_of_the_detector() -> None:
     """回看宽度不许在这里另立一个数：检测口径与校验口径一分家，就会出现
     "信号检出来了，来源却验不过"。"""
-    from universal_agent.agent.context.experience import origin as origin_module
-    from universal_agent.agent.context.experience.signals import LOOKBACK_TURNS
+    from universal_agent.experience import origin as origin_module
+    from universal_agent.experience.signals import LOOKBACK_TURNS
 
     assert origin_module.ORIGIN_TURN_SPAN[SignalKind.FAILURE_THEN_SUCCESS] == LOOKBACK_TURNS
     # 其余三种按实现本来就把证据限制在当轮，给它们开窗口纯属白送。

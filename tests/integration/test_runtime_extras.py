@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.agent.context.builder.builder import (
+from universal_agent.context.builder import (
     IMAGE_CHARS,
     KEEP_IMAGES,
     ContextBuilder,
@@ -14,7 +14,10 @@ from universal_agent.agent.context.builder.builder import (
     estimate_chars,
     group_units,
 )
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
 from universal_agent.model.types import (
     AssistantMessage,
     FinishReason,
@@ -370,7 +373,7 @@ def test_metrics_from_events() -> None:
 
 async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness  # 复用 loop 测试的装配
-    from universal_agent.agent.context.session.events import TurnEndReason
+    from universal_agent.session.events import TurnEndReason
     from universal_agent.security.permission import PermissionMode
 
     harness = Harness(

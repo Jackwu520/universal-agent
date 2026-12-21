@@ -19,13 +19,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.agent.context.experience.hint import (
+from universal_agent.experience.hint import (
     HINT_MAX_CHARS,
     TOOL_LIMIT,
     ExperienceHintSource,
 )
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
     AppliesTo,
     ExperienceMeta,
     ExperienceStatus,

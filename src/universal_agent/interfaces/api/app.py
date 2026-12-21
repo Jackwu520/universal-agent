@@ -42,11 +42,17 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from universal_agent.agent.context.session import commands
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.projection import goal_of, latest_todos
+from universal_agent.session import commands
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import (
+    goal_of,
+    latest_todos,
+)
 from universal_agent.model.types import ImageBlock
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.bus import TypedEventBus

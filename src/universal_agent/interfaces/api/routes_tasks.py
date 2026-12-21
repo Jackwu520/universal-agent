@@ -21,8 +21,11 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.goal import (
     Goal,

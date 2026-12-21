@@ -21,8 +21,11 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.experience.evidence import QUOTE_MIN_CHARS
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
+from universal_agent.experience.evidence import QUOTE_MIN_CHARS
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
 from universal_agent.model.types import (
     LlmRequest,
     StreamChunk,

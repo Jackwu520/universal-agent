@@ -157,8 +157,8 @@ def test_estimate_parts_counts_images_separately() -> None:
 
 def test_shared_constants_stay_aligned_across_layers() -> None:
     """跨层常量靠测试钉住：meter 不能反向 import context 层（分层规则）。"""
-    from universal_agent.agent.context.builder.builder import IMAGE_CHARS as BUILDER_IMAGE_CHARS
-    from universal_agent.agent.context.builder.compact import SUMMARY_MARK
+    from universal_agent.context.builder import IMAGE_CHARS as BUILDER_IMAGE_CHARS
+    from universal_agent.context.compact import SUMMARY_MARK
     from universal_agent.model.meter import _SUMMARY_MARK
 
     assert IMAGE_CHARS == BUILDER_IMAGE_CHARS

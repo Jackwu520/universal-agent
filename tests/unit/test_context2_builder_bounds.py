@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.context.builder.builder import (
+from universal_agent.context.builder import (
     ContextBuilder,
     estimate_chars,
 )

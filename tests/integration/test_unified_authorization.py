@@ -669,7 +669,7 @@ def test_resume_execution_evidence_requires_real_successful_tool_result() -> Non
     """审批恢复：凭据消费不能单独作为 EXECUTED 依据（必须有本轮成功 tool/result）。"""
     from types import SimpleNamespace
 
-    from universal_agent.agent.context.session.events import SessionEventType
+    from universal_agent.session.events import SessionEventType
     from universal_agent.kernel.execution import ToolExecution
     from universal_agent.interfaces.api.app import resume_execution_evidence
 

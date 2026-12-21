@@ -14,13 +14,13 @@ from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness, types_of
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     TodoUpdateData,
     TurnEndReason,
 )
-from universal_agent.agent.context.session.projection import latest_todos
+from universal_agent.session.projection import latest_todos
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.ids import new_session_id

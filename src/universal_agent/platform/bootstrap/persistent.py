@@ -40,12 +40,15 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
 )
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.session.log import SessionLog
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.goal import (

@@ -18,9 +18,12 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.goal import fold_goal
-from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.goal import fold_goal
+from universal_agent.session.log import SessionLog
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

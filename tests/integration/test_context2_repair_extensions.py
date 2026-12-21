@@ -17,10 +17,13 @@ import pytest
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.memory.providers.store import MemorySource
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.memory.store import MemorySource
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,

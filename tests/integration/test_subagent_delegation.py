@@ -16,7 +16,10 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import SELECTION, settings_for
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.subagent.tools import build_task_tool

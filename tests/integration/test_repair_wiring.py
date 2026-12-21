@@ -19,13 +19,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
 )
-from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.session.store import JsonlStore
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
@@ -158,8 +161,8 @@ CHILD = textwrap.dedent(
     """
     import asyncio, os, sys
     from pathlib import Path
-    from universal_agent.agent.context.session.log import SessionLog
-    from universal_agent.agent.context.session.store import JsonlStore
+    from universal_agent.session.log import SessionLog
+    from universal_agent.session.store import JsonlStore
     from universal_agent.kernel.clock import SystemClock
     from universal_agent.kernel.ids import SessionId
 
@@ -211,7 +214,7 @@ async def test_real_subprocess_crash_is_recoverable(tmp_path: Path) -> None:
     assert raw.events[-1].type is SessionEventType.TOOL_START, "现场应当是半开的"
     assert not any(e.type is SessionEventType.TURN_END for e in raw.events)
 
-    from universal_agent.agent.context.session.repair import repair
+    from universal_agent.session.repair import repair
 
     repaired = await repair(raw)
     assert [e.type for e in repaired] == [

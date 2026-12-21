@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.session.log import SessionLog
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -487,7 +487,7 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
 
 
 async def _task_session_log(tmp_path: Path) -> SessionLog:
-    from universal_agent.agent.context.session.store import JsonlStore
+    from universal_agent.session.store import JsonlStore
     from universal_agent.kernel.ids import new_session_id
 
     return await SessionLog.create(
@@ -510,7 +510,7 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
 
     注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
     """
-    from universal_agent.agent.context.session.events import TurnEndReason
+    from universal_agent.session.events import TurnEndReason
     from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,

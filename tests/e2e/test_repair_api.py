@@ -14,13 +14,13 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
 )
-from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.session.store import JsonlStore
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from universal_agent.agent.context.experience.signals import (
+from universal_agent.experience.signals import (
     ExperienceSignal,
     ForeignFailure,
     SignalKind,
@@ -28,7 +28,7 @@ from universal_agent.agent.context.experience.signals import (
     extract_attempts,
     plan_snapshots,
 )
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     message_payload,

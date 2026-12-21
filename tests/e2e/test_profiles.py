@@ -21,8 +21,15 @@ from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import SELECTION, runtime_for, settings_for
-from universal_agent.agent.context.builder.profiles import PROFILES, Profile, select
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
+from universal_agent.context.profiles import (
+    PROFILES,
+    Profile,
+    select,
+)
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.tool.types import (
@@ -100,7 +107,7 @@ async def test_shell_family_cannot_be_split(tmp_path: Path) -> None:
         broken = Profile(name="broken", tools=("shell", "read_file"))
         patched = {**PROFILES, "broken": broken}
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("universal_agent.agent.context.builder.profiles.PROFILES", patched)
+            mp.setattr("universal_agent.context.profiles.PROFILES", patched)
             with pytest.raises(ValueError, match="shell_output"):
                 runtime.build_agent(await runtime.new_session(title="p"), profile="broken")
     finally:

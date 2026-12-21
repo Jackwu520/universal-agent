@@ -5,13 +5,13 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from universal_agent.agent.context.builder.task_state import (
+from universal_agent.context.task_state import (
     build_strategy_hint,
     render_task_state,
 )
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.context.session.task_memory import TaskMemoryService
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.task.memory.render import TaskMemoryService
 from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,

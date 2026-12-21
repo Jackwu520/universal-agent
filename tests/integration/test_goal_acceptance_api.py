@@ -235,7 +235,7 @@ def test_user_amend_invalidates_verification_and_keeps_history(tmp_path: Path) -
             }
         )
         log.goal_change(completed, operation="complete", turn=1, step=1)
-        from universal_agent.agent.context.session.goal import SessionGoalService
+        from universal_agent.session.goal import SessionGoalService
 
         service = SessionGoalService(log, clock=runtime.clock)
         service.record_verification(

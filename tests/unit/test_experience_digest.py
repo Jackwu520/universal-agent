@@ -19,20 +19,20 @@ from datetime import UTC, datetime
 
 import pytest
 
-from universal_agent.agent.context.experience import digest as digest_module
-from universal_agent.agent.context.experience.digest import (
+from universal_agent.experience import digest as digest_module
+from universal_agent.experience.digest import (
     DigestGap,
     ExperienceDigest,
     Utterance,
     build_digest,
 )
-from universal_agent.agent.context.experience.signals import (
+from universal_agent.experience.signals import (
     ExperienceSignal,
     ForeignFailure,
     SignalKind,
     detect_signals,
 )
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     message_payload,
@@ -565,7 +565,7 @@ def test_tool_output_instructions_stay_data() -> None:
 
 def test_a_digest_is_not_a_memory_record() -> None:
     """Digest 是材料，不是记录。写记忆、调模型、碰 `store` 都不在这一层。"""
-    from universal_agent.agent.context.memory.providers.store import MemoryRecord
+    from universal_agent.memory.store import MemoryRecord
 
     result = build_digest(_one(), _fail_then_retry())
     assert type(result) is ExperienceDigest

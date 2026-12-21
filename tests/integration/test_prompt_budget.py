@@ -21,18 +21,21 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.builder.agents_md import AgentsMdSource
-from universal_agent.agent.context.builder.builder import ContextBuilder
-from universal_agent.agent.context.builder.compact import (
+from universal_agent.context.agents_md import AgentsMdSource
+from universal_agent.context.builder import ContextBuilder
+from universal_agent.context.compact import (
     SECTION_DECISIONS,
     SECTION_UNFINISHED,
     SUMMARY_MARK,
     compress_summary,
 )
-from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
+)
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 from universal_agent.model.types import (
     Message,
     SystemMessage,

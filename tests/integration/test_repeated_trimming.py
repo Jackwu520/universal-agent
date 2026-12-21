@@ -16,8 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.goal import fold_goal
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.goal import fold_goal
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
@@ -142,7 +145,7 @@ async def test_repeated_trimming_writes_only_valid_ranges(tmp_path: Path) -> Non
             assert not missing, f"区间引用不存在的 seq：{missing[:3]} at seq {event.seq}"
 
         # 重放同一份日志仍然能折出消息序列（旧实现会在这里抛 SESSION_CORRUPT）。
-        from universal_agent.agent.context.session.surface import fold_surface_nodes
+        from universal_agent.session.surface import fold_surface_nodes
 
         nodes = fold_surface_nodes(events)
         assert nodes, "折叠结果不能为空"

@@ -16,8 +16,8 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.context.memory.providers.scope import normalize_scope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import normalize_scope
+from universal_agent.memory.store import (
     AppliesTo,
     Evidence,
     ExperienceMeta,

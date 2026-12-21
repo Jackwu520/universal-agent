@@ -16,7 +16,7 @@ from enum import StrEnum
 
 from pydantic import Field
 
-from universal_agent.agent.context.session.events import TurnEndReason
+from universal_agent.session.events import TurnEndReason
 from universal_agent.model.types import (
     AssistantMessage,
     JsonValue,

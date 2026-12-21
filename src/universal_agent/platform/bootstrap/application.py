@@ -30,33 +30,40 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import SecretStr
 
-from universal_agent.agent.context.builder.agents_md import AgentsMdSource
-from universal_agent.agent.context.builder.profiles import StaticSource, resolve, select
-from universal_agent.agent.context.experience.evidence import build_evidence_verifier
-from universal_agent.agent.context.experience.hint import ExperienceHintSource
-from universal_agent.agent.context.experience.origin import (
+from universal_agent.context.agents_md import AgentsMdSource
+from universal_agent.context.profiles import (
+    StaticSource,
+    resolve,
+    select,
+)
+from universal_agent.experience.evidence import build_evidence_verifier
+from universal_agent.experience.hint import ExperienceHintSource
+from universal_agent.experience.origin import (
     build_origin_verifier,
     origin_turn_span,
 )
-from universal_agent.agent.context.experience.watch import (
+from universal_agent.experience.watch import (
     MODES,
     ExtractHook,
     ExtractSpawn,
     ExtractTask,
 )
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
     MemorySource,
     MemoryStore,
     build_memory_tools,
 )
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
     UncertainCallTracker,
     call_signature,
     repair,
 )
-from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
+from universal_agent.session.store import (
+    JsonlStore,
+    SessionMeta,
+)
 from universal_agent.model.meter import effective_input_budget
 from universal_agent.model.types import (
     JsonValue,

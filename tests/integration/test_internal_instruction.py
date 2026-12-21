@@ -18,8 +18,8 @@ import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,

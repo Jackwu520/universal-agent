@@ -37,14 +37,14 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.context.session.events import (
+from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     TurnEndReason,
     int_field,
 )
-from universal_agent.agent.context.session.goal import fold_goal
-from universal_agent.agent.context.session.repair import (
+from universal_agent.session.goal import fold_goal
+from universal_agent.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
 )

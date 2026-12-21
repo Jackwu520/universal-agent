@@ -17,8 +17,8 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.repair import (
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.repair import (
     TOOL_OUTCOME_UNKNOWN,
     call_signature,
     uncertain_tool_calls,

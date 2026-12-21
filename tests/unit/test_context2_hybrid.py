@@ -7,7 +7,7 @@ Embedding/辅助重排默认关闭时的回退语义（超时/失败/维度不�
 
 from __future__ import annotations
 
-from universal_agent.agent.context.retrieval.hybrid import (
+from universal_agent.memory.retrieval import (
     DEFAULT_PAGE_MAX_CHARS,
     RecallHit,
     RecallPage,
@@ -16,7 +16,10 @@ from universal_agent.agent.context.retrieval.hybrid import (
     search_records_async,
     tokenize,
 )
-from universal_agent.agent.context.session.task_memory import SourceRef, TaskRecord
+from universal_agent.task.memory.render import (
+    SourceRef,
+    TaskRecord,
+)
 
 
 def _rec(

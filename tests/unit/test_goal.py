@@ -16,10 +16,13 @@ import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness, types_of
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.projection import goal_of
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import goal_of
 from universal_agent.kernel.goal import (
     Goal,
     GoalAction,
@@ -121,7 +124,7 @@ def test_clear_returns_none() -> None:
 
 
 async def _log(tmp_path: Path) -> SessionLog:
-    from universal_agent.agent.context.session.store import JsonlStore
+    from universal_agent.session.store import JsonlStore
     from universal_agent.kernel.clock import FrozenClock
     from universal_agent.kernel.ids import new_session_id
 
