@@ -66,7 +66,7 @@ from universal_agent.kernel.task import (
     UnifiedTask,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
+from universal_agent.task.verification import evaluate_acceptance
 
 DRIVER_INBOX_SOURCE = "driver"
 

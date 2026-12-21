@@ -31,7 +31,7 @@ from universal_agent.agent.runtime.heartbeat.contracts import (
 )
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
-from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE
+from universal_agent.task.driver import DRIVER_INBOX_SOURCE
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import (
     Approver,

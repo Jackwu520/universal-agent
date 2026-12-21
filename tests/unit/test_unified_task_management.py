@@ -26,8 +26,8 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.task.runtime import UnifiedTaskSource
-from universal_agent.agent.runtime.task.service import (
+from universal_agent.task.runtime import UnifiedTaskSource
+from universal_agent.task.service import (
     TaskManagementError,
     UnifiedTaskService,
 )

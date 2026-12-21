@@ -331,7 +331,7 @@ async def test_parent_pause_propagates_to_children(tmp_path: Path) -> None:
     TaskActor,
     UnifiedTaskStatus,
 )
-    from universal_agent.agent.runtime.task.service import UnifiedTaskService
+    from universal_agent.task.service import UnifiedTaskService
 
     svc = UnifiedTaskService(tmp_path / "tasks.json")
     svc.create("parent", "父", "目标", actor=TaskActor.USER)

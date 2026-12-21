@@ -110,12 +110,12 @@ from universal_agent.agent.runtime.proactive.contracts import (
     DecisionClaimStatus,
 )
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.task.runtime import (
+from universal_agent.task.runtime import (
     UnifiedTaskProgressHook,
     UnifiedTaskSource,
 )
-from universal_agent.agent.runtime.task.service import UnifiedTaskService
-from universal_agent.agent.runtime.task.subagent_runs import SubagentRunRegistry
+from universal_agent.task.service import UnifiedTaskService
+from universal_agent.subagent.runs import SubagentRunRegistry
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

@@ -61,7 +61,7 @@ from universal_agent.kernel.task import (
     UnifiedTask,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.task.acceptance import (
+from universal_agent.task.verification import (
     FRESHNESS_UNKNOWN,
     evaluate_acceptance,
 )

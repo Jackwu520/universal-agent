@@ -72,7 +72,7 @@ from universal_agent.agent.runtime.state.events import (
     TurnStopDecision,
     TurnStopGate,
 )
-from universal_agent.agent.runtime.task.driver import (
+from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
     CompletionCheck,
     NoReadyReason,
@@ -88,7 +88,7 @@ from universal_agent.agent.runtime.task.driver import (
     decide_after_round,
     recovery_notes,
 )
-from universal_agent.agent.runtime.task.service import TaskNotifyPhase
+from universal_agent.task.service import TaskNotifyPhase
 from universal_agent.security.permission import (
     Approver,
     PermissionMode,

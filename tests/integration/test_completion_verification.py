@@ -33,8 +33,8 @@ from universal_agent.kernel.goal import (
     VerificationState,
 )
 from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
-from universal_agent.agent.runtime.task import driver as task_driver
-from universal_agent.agent.runtime.task.driver import TaskStatus
+from universal_agent.task import driver as task_driver
+from universal_agent.task.driver import TaskStatus
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import (

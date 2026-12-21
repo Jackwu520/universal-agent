@@ -36,7 +36,11 @@ from universal_agent.kernel.cancel import (
     CancelCause,
     CancelToken,
 )
-from universal_agent.agent.runtime.task.jobs import EVENT_JOB_FINISHED, JobManager, JobState
+from universal_agent.task.jobs import (
+    EVENT_JOB_FINISHED,
+    JobManager,
+    JobState,
+)
 from universal_agent.observability.metrics import SessionMetrics
 
 

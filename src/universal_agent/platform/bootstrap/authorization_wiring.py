@@ -12,7 +12,7 @@ import logging
 from datetime import timedelta
 from typing import Any
 
-from universal_agent.agent.runtime.task.service import UnifiedTaskService
+from universal_agent.task.service import UnifiedTaskService
 from universal_agent.security.contracts import (
     ApprovalDecisionScope,
     ApprovalRecord,

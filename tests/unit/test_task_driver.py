@@ -42,7 +42,7 @@ from universal_agent.kernel.goal import (
     VerificationState,
 )
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.task import driver
+from universal_agent.task import driver
 
 NOW = "2026-12-03T12:00:00+00:00"
 

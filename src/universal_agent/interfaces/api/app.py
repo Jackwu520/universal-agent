@@ -108,8 +108,11 @@ from universal_agent.agent.runtime.state.events import (
     EVENT_TURN_START,
     NoticeRaised,
 )
-from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
-from universal_agent.agent.runtime.task.service import TaskManagementError
+from universal_agent.task.driver import (
+    DRIVER_INBOX_SOURCE,
+    assess_task,
+)
+from universal_agent.task.service import TaskManagementError
 from universal_agent.tool.types import ActionStatus
 from universal_agent.tool.registry import sanitize_tool_name
 from universal_agent.world.home.model import (

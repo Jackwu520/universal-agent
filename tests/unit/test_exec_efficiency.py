@@ -15,7 +15,7 @@ from universal_agent.kernel.cancel import (
     CancelCause,
     CancelToken,
 )
-from universal_agent.agent.runtime.task.subagent_runs import (
+from universal_agent.subagent.runs import (
     SubagentRunRegistry,
     SubagentRunState,
 )

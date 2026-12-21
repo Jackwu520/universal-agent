@@ -17,7 +17,7 @@ from universal_agent.model.prompt import (
     SourceBlock,
 )
 from universal_agent.agent.runtime.state.events import ToolFinished
-from universal_agent.agent.runtime.task.service import UnifiedTaskService
+from universal_agent.task.service import UnifiedTaskService
 
 _MAX_TASK_BLOCK = 900
 

@@ -38,7 +38,10 @@ from universal_agent.kernel.goal import (
     VerificationState,
 )
 from universal_agent.kernel.task import UnifiedTaskStatus
-from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
+from universal_agent.task.driver import (
+    TaskStatus,
+    assess_task,
+)
 from universal_agent.attachment.store import (
     ChatAttachmentStore,
     StoredAttachment,
