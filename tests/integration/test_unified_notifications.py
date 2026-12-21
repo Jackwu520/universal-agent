@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from universal_agent.platform.infrastructure.notifications.contracts import (
+from universal_agent.notification.contracts import (
     DeliveryState,
     NoticeAction,
     NoticePriority,
@@ -22,12 +22,12 @@ from universal_agent.platform.infrastructure.notifications.contracts import (
     Sensitivity,
     build_dedupe_key,
 )
-from universal_agent.platform.infrastructure.notifications.service import (
+from universal_agent.notification.service import (
     DeliveryOutcome,
     NoticeRequest,
     NotificationService,
 )
-from universal_agent.platform.infrastructure.notifications.store import (
+from universal_agent.notification.store import (
     ChannelConfig,
     NotificationStore,
 )
@@ -176,7 +176,7 @@ async def test_pending_notice_recovered_and_redelivered(tmp_path: Path) -> None:
     svc, store = _svc(tmp_path)
     svc.register_channel(channel)
     # 模拟进程中断：直接落一条 PENDING 通知（未投递）
-    from universal_agent.platform.infrastructure.notifications.contracts import Notification
+    from universal_agent.notification.contracts import Notification
 
     note = Notification(
         id="n_pending",
@@ -207,7 +207,7 @@ async def test_expired_notice_not_redelivered(tmp_path: Path) -> None:
     channel = FakeChannel("inapp")
     svc, store = _svc(tmp_path)
     svc.register_channel(channel)
-    from universal_agent.platform.infrastructure.notifications.contracts import Notification
+    from universal_agent.notification.contracts import Notification
 
     note = Notification(
         id="n_expired",
@@ -356,7 +356,7 @@ async def test_digest_default_off_and_deterministic(tmp_path: Path) -> None:
 
 def test_prune_bounded_history(tmp_path: Path) -> None:
     _unused_svc, store = _svc(tmp_path)
-    from universal_agent.platform.infrastructure.notifications.contracts import Notification
+    from universal_agent.notification.contracts import Notification
 
     old = Notification(
         id="n_old",
@@ -414,8 +414,8 @@ def test_bridge_does_not_loop_on_unified_relay(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_approval_notice_emitted_on_request(tmp_path: Path) -> None:
     """后台审批请求必须产生持久化通知（P1，带可信入口动作）。"""
+    from universal_agent.notification.contracts import NoticeType
     from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
-    from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
 
     svc, _ = _svc(tmp_path)
     await emit_approval_notice(
@@ -438,8 +438,8 @@ async def test_approval_notice_emitted_on_request(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_task_blocked_and_failed_notice(tmp_path: Path) -> None:
     """任务完成/失败/阻塞三类状态都能产出对应类型通知。"""
+    from universal_agent.notification.contracts import NoticeType
     from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
-    from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
 
     svc, _ = _svc(tmp_path)
     for i, type_ in enumerate(

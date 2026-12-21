@@ -16,9 +16,9 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
-from universal_agent.platform.infrastructure.notifications.channels import CallbackChannel
-from universal_agent.platform.infrastructure.notifications.contracts import Notification
-from universal_agent.platform.infrastructure.notifications.service import (
+from universal_agent.notification.channels.callback import CallbackChannel
+from universal_agent.notification.contracts import Notification
+from universal_agent.notification.service import (
     DeliveryOutcome,
     NotificationChannel,
 )
