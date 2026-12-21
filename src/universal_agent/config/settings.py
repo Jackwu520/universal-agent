@@ -1381,8 +1381,8 @@ def _default_ui_dir() -> Path | None:
     前端未构建时 API 必须照常可用——否则"我只想跑个 CLI"会被一个缺目录卡住。
     """
     # 本文件在 <repo>/src/universal_agent/config/ 下：
-    # parents[3] 只是 <repo>/src，parents[4] 才是仓库根。
-    candidate = Path(__file__).resolve().parents[4] / "frontend" / "dist"
+    # parents[2] 是 <repo>/src，parents[3] 才是仓库根。
+    candidate = Path(__file__).resolve().parents[3] / "frontend" / "dist"
     return candidate if candidate.is_dir() else None
 
 

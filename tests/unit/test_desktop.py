@@ -143,13 +143,118 @@ def test_run_edge_app_reports_handoff_when_browser_exits_at_once(
 def test_default_ui_dir_points_to_repo_frontend_dist(monkeypatch) -> None:
     """源码态默认 UI 目录必须是仓库根下的 frontend/dist。
 
-    这里从 config 模块自身位置推期望值，避免把仓库路径写死；之前多退了一层，
-    指到 <repo>/src/frontend/dist，导致根路径 404 且没有任何启动报错。
-    `dist` 不进版本库、CI 也不构建，所以把 is_dir 钉成真，让断言只测路径层级。
+    期望值从测试文件自身位置独立推导（<repo>/tests/unit/test_desktop.py 上两层即仓库根），
+    不复用生产代码里的路径层级算法，避免测试与实现共享同一错误假设。
+    `dist` 不进版本库、CI 也不构建，所以只把期望路径钉成存在，不无条件放行所有目录。
     """
-    from universal_agent.config import config as config_module
     from universal_agent.config.settings import _default_ui_dir
 
-    expected = Path(config_module.__file__).resolve().parents[4] / "frontend" / "dist"
-    monkeypatch.setattr(Path, "is_dir", lambda self: True)
+    repo_root = Path(__file__).resolve().parents[2]
+    expected = (repo_root / "frontend" / "dist").resolve()
+    original_is_dir = Path.is_dir
+
+    def _exists_on_expected(self: Path) -> bool:
+        return self == expected or original_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _exists_on_expected)
     assert _default_ui_dir() == expected
+
+
+def _fake_repo(root: Path, *, with_dist: bool) -> Path:
+    """在临时目录造一份源码布局，返回其中的 settings.py 路径。"""
+    settings_file = root / "src" / "universal_agent" / "config" / "settings.py"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text("", encoding="utf-8")
+    if with_dist:
+        (root / "frontend" / "dist").mkdir(parents=True, exist_ok=True)
+    return settings_file
+
+
+def test_default_ui_dir_source_layout_returns_own_built_dist(tmp_path: Path, monkeypatch) -> None:
+    """T01：源码态且前端已构建时，返回当前源码仓库自己的 frontend/dist。"""
+    from universal_agent.config import settings as settings_module
+    from universal_agent.config.settings import _default_ui_dir
+
+    repo = tmp_path / "repo"
+    settings_file = _fake_repo(repo, with_dist=True)
+    monkeypatch.setattr(settings_module, "__file__", str(settings_file))
+
+    assert _default_ui_dir() == (repo / "frontend" / "dist").resolve()
+
+
+def test_default_ui_dir_returns_none_without_build_and_does_not_create(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T02：前端未构建时返回 None，不抛异常、不自动创建目录。"""
+    from universal_agent.config import settings as settings_module
+    from universal_agent.config.settings import _default_ui_dir
+
+    repo = tmp_path / "repo"
+    settings_file = _fake_repo(repo, with_dist=False)
+    monkeypatch.setattr(settings_module, "__file__", str(settings_file))
+
+    assert _default_ui_dir() is None
+    assert not (repo / "frontend").exists()
+
+
+def test_default_ui_dir_ignores_parent_repo_dist(tmp_path: Path, monkeypatch) -> None:
+    """T03：只有仓库父目录存在 frontend/dist 时，不得误判为当前项目的前端。"""
+    from universal_agent.config import settings as settings_module
+    from universal_agent.config.settings import _default_ui_dir
+
+    parent = tmp_path / "parent"
+    (parent / "frontend" / "dist").mkdir(parents=True)
+    repo = parent / "repo"
+    settings_file = _fake_repo(repo, with_dist=False)
+    monkeypatch.setattr(settings_module, "__file__", str(settings_file))
+
+    assert _default_ui_dir() is None
+
+
+def test_default_ui_dir_is_isolated_per_worktree(tmp_path: Path, monkeypatch) -> None:
+    """T04：多个工作目录时，定位到当前配置模块所在工作目录自己的 dist。"""
+    from universal_agent.config import settings as settings_module
+    from universal_agent.config.settings import _default_ui_dir
+
+    worktree_a = tmp_path / "worktree-a"
+    worktree_b = tmp_path / "worktree-b"
+    file_a = _fake_repo(worktree_a, with_dist=True)
+    file_b = _fake_repo(worktree_b, with_dist=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_module, "__file__", str(file_a))
+        assert _default_ui_dir() == (worktree_a / "frontend" / "dist").resolve()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings_module, "__file__", str(file_b))
+        assert _default_ui_dir() == (worktree_b / "frontend" / "dist").resolve()
+
+
+def test_default_ui_dir_ignores_process_cwd(tmp_path: Path, monkeypatch) -> None:
+    """T05：定位只相对源码文件，不随进程当前工作目录漂移。"""
+    from universal_agent.config import settings as settings_module
+    from universal_agent.config.settings import _default_ui_dir
+
+    repo = tmp_path / "repo"
+    settings_file = _fake_repo(repo, with_dist=True)
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "frontend" / "dist").mkdir(parents=True)
+    monkeypatch.setattr(settings_module, "__file__", str(settings_file))
+    monkeypatch.chdir(elsewhere)
+
+    assert _default_ui_dir() == (repo / "frontend" / "dist").resolve()
+
+
+def test_explicit_ui_dir_setting_wins_over_default(tmp_path: Path) -> None:
+    """T06：用户显式配置的 UI 目录优先于源码态默认定位。"""
+    from universal_agent.config.settings import Settings
+
+    explicit = tmp_path / "custom-ui"
+    explicit.mkdir()
+    settings = Settings.load(
+        workspace=tmp_path,
+        env={"UA_UI_DIR": str(explicit)},
+        dotenv=False,
+    )
+
+    assert settings.ui_dir == explicit.resolve()
