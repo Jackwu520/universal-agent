@@ -30,7 +30,11 @@ from typing import Any
 
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, GoalAcceptance
+from universal_agent.agent.kernel.types.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+    GoalAcceptance,
+)
 from universal_agent.agent.kernel.types.task import (
     AutonomyConfig,
     ExecutionEvidence,
@@ -121,6 +125,78 @@ def _normalize_requirements(
     }
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return text[:2_000]
+
+
+# —— R08：任务书变更提案（候选）——
+# 提案只由模型工具写入，永远不直接提升 requirements_version；hash 把提案内容与
+# 目标版本/用户事件钉死，确认时任何篡改都会被拒绝。
+_PROPOSAL_KEYS = ("objective", "requirements", "constraints", "deliverables", "acceptance")
+_CONFIRM_TAG = "CONFIRM:"
+
+
+def _proposal_canonical(
+    task_id: str,
+    base_version: int,
+    source_event_seq: int,
+    patch: Mapping[str, Any],
+    reason: str,
+    needs_confirm: bool,
+) -> dict[str, Any]:
+    return {
+        "task_id": task_id,
+        "base_version": base_version,
+        "source_event_seq": source_event_seq,
+        "patch": {key: patch.get(key) for key in _PROPOSAL_KEYS if key in patch},
+        "reason": reason[:200],
+        # 必须有 needs_confirm：否则篡改者可把它改成 False 绕过显式确认。
+        "needs_confirm": bool(needs_confirm),
+    }
+
+
+def _proposal_digest(canonical: Mapping[str, Any]) -> str:
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _confirm_token_in(reason: str) -> str | None:
+    """从 reason 读取显式确认令牌（既有 PATCH 载荷没有独立字段时的载体）。"""
+    text = str(reason or "")
+    marker = text.rfind(_CONFIRM_TAG)
+    if marker < 0:
+        return None
+    tail = text[marker + len(_CONFIRM_TAG) :].strip()
+    return tail.split()[0] if tail else None
+
+
+def _brief_change_needs_confirm(
+    brief: TaskBrief, patch: Mapping[str, Any], reason: str
+) -> bool:
+    """歧义、削弱验收、删减安全/授权边界的修改必须显式确认。"""
+    hedge = ("可能", "也许", "或许", "大概", "maybe", "might", "不确定")
+    risk_words = ("授权", "权限", "安全", "审批", "authorization", "permission", "security", "approval")
+    if any(word in str(reason).lower() for word in hedge):
+        return True
+    if isinstance(patch.get("objective"), str) and not patch["objective"].strip():
+        return True
+    for key in ("requirements", "constraints"):
+        value = patch.get(key)
+        if not isinstance(value, (list, tuple)):
+            continue
+        old = [str(item) for item in getattr(brief, key)]
+        new = [str(item) for item in value]
+        if len(new) < len(old):
+            return True
+        if any(any(w in item.lower() for w in risk_words) for item in old) and any(
+            item not in old for item in new
+        ):
+            return True
+    # 验收条件权威：任何验收改动都按"需确认"处理，杜绝模型悄悄放宽。
+    if patch.get("acceptance") is not None:
+        return True
+    deliverables = patch.get("deliverables")
+    if isinstance(deliverables, (list, tuple)) and len(deliverables) < len(brief.deliverables):
+        return True
+    return False
 
 
 def _validate_plan_steps(steps: Sequence[PlanStep], mode: PlanMode) -> tuple[PlanStep, ...]:
@@ -278,6 +354,25 @@ class UnifiedTaskService:
     def record_session_events(self, task_id: str, events: Sequence[SessionEvent]) -> None:
         """装配层把该任务会话的事件投影进来；只留内存引用，不落盘。"""
         self._task_events[task_id] = tuple(events)
+
+    def _has_real_user_event(
+        self, task_id: str, seq: object, *, proposal: Mapping[str, Any] | None = None
+    ) -> bool:
+        """确认链校验：seq 必须指向一条真实 USER_MESSAGE 事件，不是模型编的号。"""
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return False
+        events = self._task_events.get(task_id, ())
+        for event in events:
+            if event.seq == seq and event.type is SessionEventType.USER_MESSAGE:
+                return True
+        if events:
+            return False
+        # 重启后事件尚未装配：提案写入时已按真实事件核验并 hash 绑定，凭绑定继续。
+        return (
+            proposal is not None
+            and bool(proposal.get("source_event_verified"))
+            and seq == proposal.get("source_event_seq")
+        )
 
     @staticmethod
     def _args_reference_path(args: Mapping[str, Any], key: str) -> bool:
@@ -694,6 +789,89 @@ class UnifiedTaskService:
         )
         return created, True
 
+    def propose_brief_change(
+        self,
+        task_id: str,
+        patch: Mapping[str, Any],
+        *,
+        reason: str = "",
+        source_event_seq: int,
+        actor: TaskActor = TaskActor.MODEL,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """把自然语言变更请求登记为候选提案；只写提案，不改任务书、不提升版本。
+
+        只能以 MODEL 身份调用，且 source_event_seq 必须指向真实用户消息；任何
+        `amend_brief`（USER 路径）都不由本方法触发。
+        """
+        task = self._get(task_id)
+        self._check_revision(task, expected_revision)
+        self._mutable(task)
+        if actor is not TaskActor.MODEL:
+            raise TaskManagementError(
+                "TASK_FORBIDDEN", "brief change proposals can only be filed as MODEL"
+            )
+        if not self._has_real_user_event(task_id, source_event_seq):
+            raise TaskManagementError(
+                "TASK_SOURCE_EVENT_INVALID", "source_event_seq is not a real user message"
+            )
+        clean: dict[str, Any] = {}
+        for key in _PROPOSAL_KEYS:
+            if key not in patch or patch[key] is None:
+                continue
+            value = patch[key]
+            if key == "acceptance":
+                if not isinstance(value, (list, tuple)):
+                    raise TaskManagementError("TASK_INVALID_PATCH", "acceptance must be a list")
+                items: list[dict[str, Any]] = []
+                for item in value:
+                    if not isinstance(item, dict):
+                        raise TaskManagementError(
+                            "TASK_INVALID_PATCH", "acceptance items must be objects"
+                        )
+                    item_value = item.get("value")
+                    items.append(
+                        {
+                            "kind": str(item.get("kind") or AcceptanceKind.FILE_EXISTS.value),
+                            "path": str(item.get("path") or ""),
+                            "value": None if item_value is None else str(item_value),
+                        }
+                    )
+                clean[key] = items
+            elif key in ("requirements", "constraints", "deliverables"):
+                if not isinstance(value, (list, tuple)):
+                    raise TaskManagementError("TASK_INVALID_PATCH", f"{key} must be a list")
+                clean[key] = [str(item) for item in value][:50]
+            else:
+                clean[key] = str(value)[:2_000]
+        if not clean:
+            raise TaskManagementError("TASK_INVALID_PATCH", "empty brief change proposal")
+        base_version = task.requirements_version or 1
+        needs_confirm = _brief_change_needs_confirm(task.brief, clean, reason)
+        canonical = _proposal_canonical(
+            task_id, base_version, source_event_seq, clean, reason, needs_confirm
+        )
+        digest = _proposal_digest(canonical)
+        proposal: dict[str, Any] = {
+            "task_id": task_id,
+            "base_version": base_version,
+            "patch": clean,
+            "reason": reason[:200],
+            "source_event_seq": source_event_seq,
+            "source_event_verified": True,
+            "actor": TaskActor.MODEL.value,
+            "needs_confirm": needs_confirm,
+            "confirm_token": digest[:16],
+            "proposal_hash": digest,
+            "at": self._now(),
+        }
+        task.brief_change_proposal = proposal
+        self._touch(
+            task, "propose_brief_change", TaskActor.MODEL, reason, detail=f"seq={source_event_seq}"
+        )
+        self._save()
+        return dict(proposal)
+
     def amend_brief(
         self,
         task_id: str,
@@ -707,11 +885,13 @@ class UnifiedTaskService:
         expected_revision: int | None = None,
         reason: str = "",
         source_seq: int | None = None,
+        confirm_token: str | None = None,
     ) -> UnifiedTask:
         """用户修改任务书：验收条件版本提升、旧计划失效、旧核验结论作废。
 
-        只有 USER 能进入本方法；要求版本、来源 seq 与规范化摘要也只在这里写入，
-        模型工具没有任何入口改写它们。
+        只有 USER 能进入本方法（含既有 PATCH API）；要求版本、来源 seq 与规范化摘要
+        也只在这里写入，模型工具没有任何入口改写它们。若任务上挂着 MODEL 提案，
+        本方法先做 hash/来源事件/显式确认校验，再只应用被确认的候选内容。
         """
         task = self._get(task_id)
         self._check_revision(task, expected_revision)
@@ -720,6 +900,82 @@ class UnifiedTaskService:
             raise TaskManagementError(
                 "TASK_FORBIDDEN", "only the user can amend the task brief/acceptance"
             )
+        # R08 确认链：有待确认提案时，先核验 hash 未被篡改、seq 指向真实用户事件、
+        # 敏感修改带显式确认令牌；随后只应用提案里被用户确认过的候选内容。
+        proposal = task.brief_change_proposal
+        clear_proposal = False
+        if proposal is not None:
+            try:
+                pseq = int(proposal.get("source_event_seq"))
+                pbase = int(proposal.get("base_version", 0))
+            except (TypeError, ValueError) as exc:
+                raise TaskManagementError(
+                    "TASK_PROPOSAL_TAMPERED", "brief change proposal metadata is invalid"
+                ) from exc
+            canonical = _proposal_canonical(
+                task_id,
+                pbase,
+                pseq,
+                dict(proposal.get("patch") or {}),
+                str(proposal.get("reason", "")),
+                bool(proposal.get("needs_confirm")),
+            )
+            if str(proposal.get("proposal_hash", "")) != _proposal_digest(canonical):
+                raise TaskManagementError(
+                    "TASK_PROPOSAL_TAMPERED", "brief change proposal hash mismatch"
+                )
+            if not self._has_real_user_event(task_id, pseq, proposal=proposal):
+                raise TaskManagementError(
+                    "TASK_SOURCE_EVENT_INVALID",
+                    "proposal source_event_seq is not a real user message",
+                )
+            token = confirm_token or _confirm_token_in(reason)
+            if bool(proposal.get("needs_confirm")) and token != proposal.get("confirm_token"):
+                raise TaskManagementError(
+                    "TASK_CONFIRM_REQUIRED",
+                    "ambiguous or weakening brief change needs an explicit confirm_token",
+                )
+            patch = dict(proposal.get("patch") or {})
+            incoming = {
+                "objective": objective,
+                "requirements": None if requirements is None else [str(x) for x in requirements],
+                "constraints": None if constraints is None else [str(x) for x in constraints],
+                "deliverables": None if deliverables is None else [str(x) for x in deliverables],
+                "acceptance": (
+                    None
+                    if acceptance is None
+                    else [
+                        {
+                            "kind": c.kind.value,
+                            "path": c.path,
+                            "value": c.value,
+                        }
+                        for c in acceptance
+                    ]
+                ),
+            }
+            for key, offered in incoming.items():
+                if offered is None or key not in patch:
+                    continue
+                if offered != patch[key]:
+                    raise TaskManagementError(
+                        "TASK_PROPOSAL_MISMATCH",
+                        f"PATCH field {key!r} differs from the confirmed proposal",
+                    )
+            if "objective" in patch:
+                objective = str(patch["objective"])
+            if "requirements" in patch:
+                requirements = [str(x) for x in patch["requirements"]]
+            if "constraints" in patch:
+                constraints = [str(x) for x in patch["constraints"]]
+            if "deliverables" in patch:
+                deliverables = [str(x) for x in patch["deliverables"]]
+            if "acceptance" in patch:
+                acceptance = tuple(
+                    AcceptanceCondition.model_validate(item) for item in patch["acceptance"]
+                )
+            source_seq = pseq
+            clear_proposal = True
         brief = task.brief
         # 变更前快照：交付产物或验收条件变化时才重采基线、作废旧核验。
         old_deliverables = tuple(brief.deliverables)
@@ -786,6 +1042,9 @@ class UnifiedTaskService:
             )
             task.verification = None
             task.progress = self._progress(task)
+        if clear_proposal:
+            # 提案已由可信用户确认并生效：清空候选，避免重复确认/二次应用。
+            task.brief_change_proposal = None
         self._touch(task, "amend_brief", actor, reason)
         self._save()
         return task

@@ -3,6 +3,8 @@
 工具层只通过 `ToolContext.services["unified_task"]` 拿到服务，不 import runtime 实现。
 所有写操作默认以 MODEL 身份执行：可以创建轻量任务、写/改执行计划、推进自己的步骤、
 提议自主方向；不能改用户任务书、验收条件、启用自主执行或声明核验通过。
+R08 起 `task_propose_brief_change` 只能把自然语言变更登记为 MODEL 候选提案，
+正式生效只走可信用户的 PATCH /tasks/{id}/brief，模型工具没有该入口。
 """
 
 from __future__ import annotations
@@ -61,6 +63,21 @@ class TaskPlanArgs(BaseModel):
     steps: list[dict[str, Any]] = Field(default_factory=list)
     result: str = ""
     reason: str = ""
+
+
+class TaskProposeBriefChangeArgs(BaseModel):
+    """把明确的用户变更诉求登记为候选提案；字段为补丁，None 表示不改该项。"""
+
+    task_id: str = ""
+    objective: str | None = None
+    requirements: list[str] | None = None
+    constraints: list[str] | None = None
+    deliverables: list[str] | None = None
+    acceptance: list[dict[str, Any]] | None = None
+    reason: str = ""
+    # 触发该诉求的真实用户消息序号；模型不得编造，服务层会核验。
+    source_event_seq: int = Field(ge=0)
+    expected_revision: int | None = None
 
 
 def _service(ctx: ToolContext) -> UnifiedTaskService | None:
@@ -268,7 +285,66 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             return _fail(f"{exc}；{_state_hint(service, ctx.session_id)}")
         return _fail(f"unsupported action {action!r}")
 
+    async def task_propose_brief_change(
+        ctx: ToolContext, args: TaskProposeBriefChangeArgs
+    ) -> ToolOutcome:
+        """候选提案入口：只写 MODEL 提案，绝不调用 amend_brief 的 USER 路径。"""
+        service = _service(ctx)
+        if service is None:
+            return _fail("unified task service is not available in this context")
+        current = service.current_for_session(ctx.session_id)
+        task_id = args.task_id or (current.id if current is not None else "")
+        patch: dict[str, Any] = {}
+        for key in ("objective", "requirements", "constraints", "deliverables", "acceptance"):
+            value = getattr(args, key)
+            if value is not None:
+                patch[key] = [dict(item) for item in value] if key == "acceptance" else value
+        try:
+            proposal = service.propose_brief_change(
+                task_id,
+                patch,
+                reason=args.reason,
+                source_event_seq=args.source_event_seq,
+                expected_revision=args.expected_revision,
+            )
+        except ValueError as exc:
+            forbidden = getattr(exc, "code", "") in {
+                "TASK_FORBIDDEN",
+                "TASK_SOURCE_EVENT_INVALID",
+                "TASK_PROPOSAL_TAMPERED",
+            }
+            return _fail(f"{exc}；{_state_hint(service, ctx.session_id)}", forbidden=forbidden)
+        needs_confirm = bool(proposal.get("needs_confirm"))
+        if needs_confirm:
+            suffix = (
+                f"；需用户确认：请用 PATCH /tasks/{task_id}/brief，reason 填 "
+                f'"CONFIRM:{proposal["confirm_token"]}"'
+            )
+        else:
+            suffix = "；待用户通过 PATCH 确认后方可生效"
+        return ToolOutcome(
+            content=f"变更提案已登记于 {task_id}（未生效，版本不变）{suffix}",
+            value=cast(JsonValue, {"proposal": proposal, "needs_confirm": needs_confirm}),
+        )
+
     return [
+        ToolDefinition(
+            name="task_propose_brief_change",
+            description=(
+                "把用户明确要求的正式变更（'正式改成/输出改为/旧方案作废'）登记为候选提案："
+                "objective/requirements/constraints/deliverables/acceptance 为补丁，source_event_seq 为"
+                "触发该诉求的真实用户消息 seq。纯查询/继续/讨论/假设不要调用。只写提案，"
+                "MODEL 身份不改任务书、不提升版本；须可信用户经 PATCH /tasks/{id}/brief 确认才生效，"
+                "歧义/削弱验收/安全授权修改会返回 confirm_token 并要求显式确认。"
+            ),
+            args_model=TaskProposeBriefChangeArgs,
+            handler=task_propose_brief_change,
+            danger=DangerLevel.WRITE,
+            priority=18,
+            category="planning",
+            # 有关联正式任务时提示里会点名本工具；常驻以保证提示与工具同时可用。
+            always_visible=True,
+        ),
         ToolDefinition(
             name="task_manage",
             description=(

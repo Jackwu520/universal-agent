@@ -1604,6 +1604,51 @@ class TaskMemoryService:
         )
         return record
 
+    def register_requirements_change(
+        self,
+        *,
+        task_id: str,
+        version: int,
+        source_seq: int | None,
+        normalized: str,
+        reason: str = "",
+        turn: int | None = None,
+    ) -> TaskRecord | None:
+        """正式任务书版本提升的程序投影：旧要求标作废、新版本可回查。
+
+        由 loop 在观测到 requirements_version 上升时调用；author=program，
+        不冒充用户原文，也不触碰长期记忆。旧约束保留为 superseded 记录。
+        """
+        snap = self.snapshot
+        supersedes = [
+            record.id
+            for record in snap.records.values()
+            if record.task_id == task_id
+            and record.current
+            and record.kind == "constraint"
+            and record.author == "user"
+        ]
+        text = f"要求版本 v{version}（正式任务书变更）：{normalized[:240]}"
+        try:
+            return self._write_record(
+                task_id=task_id,
+                kind="constraint",
+                text=text,
+                author="program",
+                source={
+                    "type": "unified_task_amend",
+                    "seq": source_seq,
+                    "turn": turn,
+                    "revision": version,
+                    "quote": (reason or "brief amended")[:200],
+                },
+                supersedes=supersedes,
+                verified=True,
+                turn=turn,
+            )
+        except TaskMemoryError:
+            return None
+
     # —— 生命周期 ——
 
     def bind_goal(self, goal: Any, *, turn: int | None = None) -> bool:

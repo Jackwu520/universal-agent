@@ -468,6 +468,9 @@ class Agent:
         self._task_state_cache: tuple[tuple[object, ...], RenderedTaskState] | None = None
         self._task_state_note: str | None = None
         self._task_dynamic_note: str | None = None
+        # R08：本轮"可提出正式任务书变更"的提示（仅当有关联正式任务且有用户原话）。
+        self._brief_change_hint: str | None = None
+        self._seen_requirements_versions: dict[str, int] = {}
         # 本轮用户原话（动态块的相关性焦点）；只在 `_run_turn` 开头重置。
         self._turn_user_text = ""
         # 诊断事件指纹：状态没变时不每步重复写同一条。
@@ -803,6 +806,9 @@ class Agent:
         # Context 2.0：任务归属、用户约束抽取、Goal 同步与跨任务归档。开关关闭时
         # 整个函数是空操作——事件流与引入前逐字一致。
         self._prepare_task_turn(admitted, turn=turn)
+        # R08：用户消息落盘后，若本轮关联了正式统一任务，登记真实用户事件供确认链
+        # 校验，并在上下文里给出"可提出变更"的规则提示；不发额外模型请求。
+        self._sync_brief_change_context(admitted, turn=turn)
         await self._log.flush(durable=True)
         await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
@@ -979,6 +985,80 @@ class Agent:
                 exc_info=True,
             )
 
+    def _sync_brief_change_context(
+        self, admitted: Sequence[tuple[SessionEvent, InboxItem]], *, turn: int
+    ) -> None:
+        """用户消息落盘后：关联正式任务时登记真实用户事件、投影要求版本、给出变更提示。
+
+        只写程序提示，不额外发模型请求、不强制首动作；是否提案由本轮模型按规则自行判断。
+        """
+        self._brief_change_hint = None
+        if not self._config.context_2_0:
+            return
+        user_pairs = [
+            (event.seq, item.text)
+            for event, item in admitted
+            if event.type is SessionEventType.USER_MESSAGE
+        ]
+        if not user_pairs:
+            return
+        service = self._services.get("unified_task")
+        if service is None:
+            return
+        try:
+            task = service.current_for_session(self.session_id)  # type: ignore[attr-defined]
+            if task is None:
+                # 显式给出 task_id：消息里出现已存在任务 ID 时同样视为关联。
+                text = "\n".join(body for _, body in user_pairs)
+                for candidate in service.list_tasks():  # type: ignore[attr-defined]
+                    if candidate.id and candidate.id in text:
+                        task = candidate
+                        break
+            if task is None:
+                return
+            # 让服务能核验提案的 source_event_seq 指向真实用户消息（重启后补偿同样有效）。
+            service.record_session_events(task.id, self._log.events)  # type: ignore[attr-defined]
+            self._project_requirements_change(task, turn=turn)
+            version = getattr(task, "requirements_version", None)
+            vtext = f"v{version}" if version is not None else "未标版本"
+            self._brief_change_hint = (
+                f"[{task.id} 为已关联正式任务，要求版本 {vtext}] 规则：纯查询/继续/讨论/假设不改版本；"
+                "只有用户明确要求'正式改成/输出改为/旧方案作废'等正式变更时，才可调用 "
+                "task_propose_brief_change 提交候选提案（MODEL 身份、不直接生效，须用户 PATCH 确认）。"
+                "是否提案由你判断，本提示不规定首动作。"
+            )
+        except Exception:
+            _LOGGER.warning(
+                "brief change context sync failed (session=%s turn=%s)",
+                self.session_id,
+                turn,
+                exc_info=True,
+            )
+
+    def _project_requirements_change(self, task: Any, *, turn: int) -> None:
+        """要求版本较上次观测提升时，把旧要求标作废并留一条可回查的工作记忆记录。"""
+        task_id = str(getattr(task, "id", "") or "")
+        version = getattr(task, "requirements_version", None)
+        if not task_id or not isinstance(version, int) or isinstance(version, bool):
+            return
+        seen = self._seen_requirements_versions.get(task_id)
+        self._seen_requirements_versions[task_id] = version
+        if seen is None or version <= seen:
+            return
+        try:
+            self._task_memory.register_requirements_change(
+                task_id=task_id,
+                version=version,
+                source_seq=getattr(task, "requirements_source_seq", None),
+                normalized=str(getattr(task, "requirements_normalized", "") or ""),
+                reason="user amended formal brief",
+                turn=turn,
+            )
+        except Exception:
+            _LOGGER.warning(
+                "requirements change projection failed (task=%s)", task_id, exc_info=True
+            )
+
     def _finish_task_turn(self, *, turn: int) -> bool:
         """轮末：正式 Goal 经程序核验通过后把任务收敛为 complete。返回是否写了事件。"""
         if not self._config.context_2_0:
@@ -1026,6 +1106,7 @@ class Agent:
         self._task_state_cache = None
         self._task_state_note = None
         self._task_dynamic_note = None
+        self._brief_change_hint = None
 
     def _record_turn_outcome(self, result: TurnResult) -> bool:
         """把非正常结束（步数耗尽/预算/异常/取消）写进任务记忆，供下次合法续跑看见。
@@ -1365,6 +1446,16 @@ class Agent:
             todo_sig = tuple(
                 (str(item.get("content", "")), str(item.get("status", ""))) for item in raw_todos
             )
+            # 统一任务的要求版本进投影与缓存键：用户 PATCH 变更后下一请求立即看到新版本，
+            # 旧摘要/缓存不会把已作废的旧要求继续当成现行指令。
+            utask: Any | None = None
+            unified = self._services.get("unified_task")
+            if unified is not None:
+                try:
+                    utask = unified.current_for_session(self.session_id)  # type: ignore[attr-defined]
+                except Exception:
+                    utask = None
+            req_version = getattr(utask, "requirements_version", None) if utask is not None else None
             key: tuple[object, ...] = (
                 task_id,
                 snap.last_seq,
@@ -1379,6 +1470,7 @@ class Agent:
                 self._config.task_state_core_chars,
                 self._config.task_state_dynamic_chars,
                 self._config.context_dynamic,
+                req_version,
             )
             cached = self._task_state_cache
             if cached is not None and cached[0] == key:
@@ -1396,6 +1488,7 @@ class Agent:
                     strategy_hint=strategy_hint,
                     max_core_chars=self._config.task_state_core_chars,
                     max_dynamic_chars=self._config.task_state_dynamic_chars,
+                    unified_task=utask,
                 )
                 self._task_state_cache = (key, rendered)
             core = rendered.core
@@ -3965,6 +4058,13 @@ class Agent:
         # 任务状态块按需渲染（信息不变时复用缓存）。开关关闭时返回 (None, None)，
         # prompt 的形状与引入前逐字一致。
         task_state_note, task_dynamic_note = self._render_task_state_notes()
+        # R08：把"可提出变更"的规则提示并入已有任务状态块，不新增请求、不替模型决策。
+        if self._brief_change_hint:
+            task_state_note = (
+                task_state_note + "\n" + self._brief_change_hint
+                if task_state_note
+                else self._brief_change_hint
+            )
         prompt = self._prompt.build(
             PromptContext(
                 cwd=str(self._log.meta.cwd or ""),

@@ -259,6 +259,9 @@ class UnifiedTask(BaseModel):
     requirements_source_seq: int | None = None
     requirements_normalized: str | None = Field(default=None, max_length=_TEXT_MAX)
     requirements_change_history: tuple[RequirementsChangeEntry, ...] = Field(default_factory=tuple)
+    # R08：模型提出的任务书变更候选提案（未生效）。actor 恒为 MODEL，确认只能通过 USER
+    # 入口 amend_brief；旧 JSON 缺此键时取 None，不影响原有版本/基线语义。
+    brief_change_proposal: dict[str, Any] | None = None
     # 交付产物基线：只覆盖 brief.deliverables 明确声明的路径（不是全工作区扫描）。
     # 值为创建/激活（或 amend 重采）时该路径的 sha256；None 表示当时不存在/不可读。
     # baseline_requirements_version 把基线与要求版本绑定，防止跨版本/跨任务复用；
@@ -303,6 +306,10 @@ class UnifiedTaskService(Protocol):
     def create(self, task_id: str, name: str, objective: str, **kwargs: Any) -> UnifiedTask: ...
 
     def amend_brief(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def propose_brief_change(
+        self, task_id: str, patch: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, Any]: ...
 
     def set_plan(
         self,
