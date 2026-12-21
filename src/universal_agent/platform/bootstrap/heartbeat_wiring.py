@@ -33,8 +33,11 @@ from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
 from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
 from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import Approver, PermissionMode
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.security.permission import (
+    Approver,
+    PermissionMode,
+)
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 if TYPE_CHECKING:
     from universal_agent.platform.bootstrap.application import Runtime

@@ -27,7 +27,7 @@ from universal_agent.kernel.ids import SessionId
 from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 SESSION = "s_cap_new_01"
 BUSY = "s_cap_busy_01"

@@ -13,14 +13,14 @@ from datetime import timedelta
 from typing import Any
 
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
-from universal_agent.security.authorization.contracts import (
+from universal_agent.security.contracts import (
     ApprovalDecisionScope,
     ApprovalRecord,
     ApprovalStatus,
     RiskLevel,
 )
-from universal_agent.security.authorization.service import AuthorizationService
-from universal_agent.security.policy.permission import (
+from universal_agent.security.service import AuthorizationService
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
 )

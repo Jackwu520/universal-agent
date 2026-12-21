@@ -28,7 +28,7 @@ from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import ToolDefinition, ToolOutcome
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = harness_path("scripts", "virtual_home.py")
@@ -288,7 +288,7 @@ async def test_subagent_inherits_parent_restriction(tmp_path: Path) -> None:
 
 def test_registry_subset_does_not_mutate_source() -> None:
     """裁剪必须产生新注册表：共享一份再删工具会污染别的 Agent。"""
-    from universal_agent.security.policy.permission import DangerLevel
+    from universal_agent.security.permission import DangerLevel
 
     async def noop(ctx: object, args: object) -> ToolOutcome:
         return ToolOutcome(content="ok")

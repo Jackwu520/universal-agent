@@ -25,7 +25,7 @@ from universal_agent.model.types import (
     Usage,
 )
 from universal_agent.extensions.capabilities.contracts.types import ToolOutcome
-from universal_agent.security.policy.permission import Decision
+from universal_agent.security.permission import Decision
 
 
 class TurnStarted(StrictModel):

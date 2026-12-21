@@ -23,7 +23,7 @@ from universal_agent.extensions.capabilities.tools.definitions.task import build
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,
@@ -256,7 +256,10 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
     导致 context_2_0/窗口/超时/compact/retry 静默退回默认值。
     """
     from universal_agent.kernel.bus import TypedEventBus
-    from universal_agent.security.policy.permission import ApprovalOutcome, ApprovalRequest
+    from universal_agent.security.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+)
 
     settings = settings_for(tmp_path, permission=PermissionMode.ALLOW)
     settings.context_2_0 = True

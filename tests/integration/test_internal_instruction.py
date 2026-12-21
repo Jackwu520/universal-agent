@@ -30,7 +30,7 @@ from universal_agent.agent.runtime.agent.inbox import (
     InboxKind,
     is_internal_instruction,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 
 def _messages_of(log: SessionLog, event_type: SessionEventType) -> list[Any]:

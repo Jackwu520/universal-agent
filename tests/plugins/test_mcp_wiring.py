@@ -33,7 +33,11 @@ from universal_agent.extensions.capabilities.tools.executor.executor import Tool
 from universal_agent.extensions.integrations.mcp.client import DEFAULT_NOTE, McpError
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
 
 SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"
 _SELECTION = ModelSelection(provider="fake", model="m")

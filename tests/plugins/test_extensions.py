@@ -31,7 +31,11 @@ from universal_agent.extensions.integrations.mcp.client import (
     python_server,
 )
 from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
 
 SKILL = """---
 name: coding

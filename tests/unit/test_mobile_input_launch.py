@@ -42,7 +42,7 @@ from universal_agent.extensions.worlds.mobile.services.verify import (
     verify_launch,
     verify_text,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     DangerLevel,
     DecisionKind,
     PermissionMode,

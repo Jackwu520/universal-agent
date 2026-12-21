@@ -28,7 +28,7 @@ from universal_agent.extensions.capabilities.tools.definitions.visual.contract i
     WidgetError,
     svg_doc,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 
 def _esc(value: object) -> str:

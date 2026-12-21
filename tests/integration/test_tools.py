@@ -35,7 +35,7 @@ from universal_agent.extensions.capabilities.tools.registry.registry import (
 )
 from universal_agent.platform.infrastructure.execution.base import ExecResult
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,

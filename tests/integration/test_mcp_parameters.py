@@ -47,7 +47,7 @@ from universal_agent.extensions.integrations.mcp.client import (
     load_mcp_server,
     python_server,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,

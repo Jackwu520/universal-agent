@@ -26,15 +26,15 @@ from universal_agent.kernel.task import (
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.authorization.contracts import (
+from universal_agent.security.contracts import (
     ApprovalStatus,
     GrantScope,
     GrantStatus,
     ResumeStatus,
     RiskLevel,
 )
-from universal_agent.security.authorization.service import AuthorizationService
-from universal_agent.security.policy.permission import (
+from universal_agent.security.service import AuthorizationService
+from universal_agent.security.permission import (
     ApprovalRequest,
     DangerLevel,
     DecisionKind,

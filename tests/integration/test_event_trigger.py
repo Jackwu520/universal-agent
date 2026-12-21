@@ -64,7 +64,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
 )
 from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")

@@ -27,7 +27,7 @@ from universal_agent.model.meter import (
 from universal_agent.model.types import StrictModel
 from universal_agent.model.registry import ModelCapability
 from universal_agent.kernel.errors import ConfigError
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 DEFAULT_DATA_DIR = ".ua"
 _LOGGER = logging.getLogger(__name__)

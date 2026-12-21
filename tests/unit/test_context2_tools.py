@@ -21,7 +21,7 @@ from universal_agent.extensions.capabilities.tools.definitions.task_memory impor
     build_task_recall_tool,
 )
 from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 
 def _ctx(**services: object) -> ToolContext:

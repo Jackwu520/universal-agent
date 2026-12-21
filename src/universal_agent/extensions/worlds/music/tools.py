@@ -29,7 +29,7 @@ from universal_agent.extensions.worlds.music.seam import (
     MusicError,
     MusicSeam,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 
 class _NoArgs(BaseModel):

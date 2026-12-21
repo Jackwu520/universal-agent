@@ -11,7 +11,7 @@ from pathlib import Path
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness
 from universal_agent.model.types import LlmTraceContext
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 
 def _ctx(request: object) -> LlmTraceContext:

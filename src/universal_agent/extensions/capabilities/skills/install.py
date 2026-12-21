@@ -38,7 +38,7 @@ from universal_agent.extensions.capabilities.skills.skill import (
     SkillRegistry,
     parse_skill_markdown,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 MAX_BYTES = 256 * 1024
 TIMEOUT_S = 20.0

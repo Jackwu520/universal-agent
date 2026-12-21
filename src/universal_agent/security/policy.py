@@ -9,9 +9,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from universal_agent.security.authorization.contracts import AuthorizationDecision
-from universal_agent.security.authorization.service import AuthorizationService
-from universal_agent.security.policy.permission import (
+from universal_agent.security.contracts import AuthorizationDecision
+from universal_agent.security.service import AuthorizationService
+from universal_agent.security.permission import (
     DangerLevel,
     Decision,
     PermissionMode,

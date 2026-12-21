@@ -34,7 +34,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 # 回给父代理的文本上限。子代理的完整结论在它的会话里，主对话只需要结论，
 # 不需要它走过的每一步——留太长会把父代理的上下文又撑起来，白做了隔离。

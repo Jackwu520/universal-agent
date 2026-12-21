@@ -36,7 +36,7 @@ from universal_agent.extensions.worlds.home.model import (
     HomeError,
     HomeSnapshot,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _MOCK_NOTE = "（当前连接的是模拟设备，状态在内存里，重启即复位）"
 

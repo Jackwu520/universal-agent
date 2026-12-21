@@ -86,7 +86,10 @@ from universal_agent.agent.runtime.task.driver import (
     recovery_notes,
 )
 from universal_agent.agent.runtime.task.service import TaskNotifyPhase
-from universal_agent.security.policy.permission import Approver, PermissionMode
+from universal_agent.security.permission import (
+    Approver,
+    PermissionMode,
+)
 
 if TYPE_CHECKING:
     from universal_agent.platform.bootstrap.application import Runtime

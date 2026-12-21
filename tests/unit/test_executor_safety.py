@@ -36,7 +36,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.executor.stages import EVENT_TOOL_PRE_EXECUTE
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,

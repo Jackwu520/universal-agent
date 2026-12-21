@@ -24,7 +24,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.security.authorization.contracts import (
+from universal_agent.security.contracts import (
     RISK_RANK,
     TASK_TERMINAL_STATUSES,
     ApprovalDecisionScope,
@@ -41,7 +41,7 @@ from universal_agent.security.authorization.contracts import (
     ResumeStatus,
     RiskLevel,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalRequest,
     DangerLevel,
     DecisionKind,

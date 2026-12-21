@@ -68,7 +68,7 @@ from universal_agent.extensions.capabilities.tools.executor.stages import (
     ToolResultStage,
 )
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     Approver,

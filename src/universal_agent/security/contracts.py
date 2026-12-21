@@ -14,7 +14,10 @@ from enum import StrEnum
 from pydantic import Field
 
 from universal_agent.model.types import StrictModel
-from universal_agent.security.policy.permission import DecisionKind, PermissionMode
+from universal_agent.security.permission import (
+    DecisionKind,
+    PermissionMode,
+)
 
 
 class RiskLevel(StrEnum):

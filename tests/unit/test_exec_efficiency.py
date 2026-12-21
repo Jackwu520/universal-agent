@@ -30,7 +30,7 @@ from universal_agent.extensions.capabilities.tools.definitions.task import (
 )
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,

@@ -59,7 +59,7 @@ from universal_agent.extensions.worlds.mobile.services.caps import (
     WaitArgs,
     build_mobile_tools,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 
 def _tools(

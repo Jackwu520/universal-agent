@@ -37,7 +37,11 @@ from universal_agent.extensions.capabilities.tools.registry.registry import Tool
 from universal_agent.extensions.worlds.home.caps import build_home_tools
 from universal_agent.extensions.worlds.home.mock import MockHomeStore
 from universal_agent.extensions.worlds.home.model import EntityType, HomeSnapshot
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
 
 SELECTION = ModelSelection(provider="fake", model="m")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)

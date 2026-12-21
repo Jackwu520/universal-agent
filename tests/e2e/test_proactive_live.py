@@ -49,7 +49,7 @@ from universal_agent.platform.events.contracts import (
 )
 from universal_agent.platform.infrastructure.scheduler.contracts import TriggerStatus
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 pytestmark = pytest.mark.live
 

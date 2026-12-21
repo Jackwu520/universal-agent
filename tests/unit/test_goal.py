@@ -29,7 +29,7 @@ from universal_agent.kernel.goal import (
     VerificationState,
     transition,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 NOW = "2026-12-07T12:00:00+00:00"
 OBJECTIVE = "把登录页的样式改成和设计稿一致"

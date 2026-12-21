@@ -22,7 +22,10 @@ from universal_agent.extensions.capabilities.tools.registry.registry import Tool
 from universal_agent.extensions.worlds.home.caps import build_home_tools
 from universal_agent.extensions.worlds.home.ha import HaHomeStore, HaRejected, HaUnavailable
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
 
 LIGHT = "light.living_room"
 LOCK = "lock.front_door"

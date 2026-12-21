@@ -38,7 +38,7 @@ from universal_agent.platform.infrastructure.execution.shells import (
     ShellKind,
     detect_shell_environment,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DecisionKind,

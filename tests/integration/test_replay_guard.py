@@ -42,7 +42,7 @@ from universal_agent.platform.bootstrap.persistent import (
     RuntimeTaskHost,
 )
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")
 OUT_ARGS = {"path": "out.txt", "content": "x"}

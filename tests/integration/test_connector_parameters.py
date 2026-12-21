@@ -52,7 +52,7 @@ from universal_agent.extensions.integrations.external_apis.parameter_schema impo
     ParameterSchemaError,
     compile_parameters_schema,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,

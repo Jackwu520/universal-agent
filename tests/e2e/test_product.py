@@ -18,7 +18,7 @@ from universal_agent.extensions.integrations.external_apis.connector import (
     HttpToolSpec,
 )
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 
 async def test_end_to_end_turn_with_approval(tmp_path: Path) -> None:

@@ -65,7 +65,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
 )
 from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 

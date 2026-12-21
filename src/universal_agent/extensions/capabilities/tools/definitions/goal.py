@@ -30,7 +30,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _ACTION_LABEL: dict[str, str] = {
     "create": "已创建",

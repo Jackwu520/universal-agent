@@ -27,7 +27,7 @@ from universal_agent.model.types import (
 )
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 T = TypeVar("T")
 

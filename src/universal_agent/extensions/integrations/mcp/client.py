@@ -77,7 +77,7 @@ from universal_agent.extensions.integrations.external_apis.parameter_schema impo
     ParameterSchemaError,
     checked_args_model,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _LOGGER = logging.getLogger(__name__)
 

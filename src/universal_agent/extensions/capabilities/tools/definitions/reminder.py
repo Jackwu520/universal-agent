@@ -30,7 +30,7 @@ from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderKind,
     ReminderScheduler,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _ISO_HINT = "ISO 8601，如 2026-12-13T09:00:00（不带时区按本机时区）或 2026-12-13T09:00:00+08:00"
 

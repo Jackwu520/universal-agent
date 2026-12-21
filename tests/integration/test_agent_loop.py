@@ -33,7 +33,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 
 async def test_plain_text_turn_event_sequence(tmp_path: Path) -> None:

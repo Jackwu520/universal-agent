@@ -36,7 +36,10 @@ from universal_agent.extensions.capabilities.tools.registry.registry import Tool
 from universal_agent.extensions.worlds.home import build_home_tools
 from universal_agent.extensions.worlds.home.model import EntityType, HomeSnapshot
 from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = harness_path("scripts", "virtual_home.py")

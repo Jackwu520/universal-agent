@@ -41,7 +41,10 @@ from universal_agent.extensions.capabilities.tools.definitions import build_defa
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
 from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 

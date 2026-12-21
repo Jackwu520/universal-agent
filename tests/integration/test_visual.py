@@ -33,7 +33,7 @@ from universal_agent.extensions.capabilities.tools.definitions.visual.charts imp
 )
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 _CTX = ToolContext(session_id="visual-test", turn=1, step=1)
 _SELECTION = ModelSelection(provider="fake", model="m")

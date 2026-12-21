@@ -22,7 +22,7 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore, new_meta
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 
 def _turn_start_data(log: SessionLog, turn: int = 1) -> dict[str, object]:

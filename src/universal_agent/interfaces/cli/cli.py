@@ -51,7 +51,7 @@ from universal_agent.platform.infrastructure.observability.summary import (
     failure_reason,
     tool_summary,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,

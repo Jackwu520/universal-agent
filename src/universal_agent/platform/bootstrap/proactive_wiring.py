@@ -55,7 +55,7 @@ from universal_agent.platform.configuration.config import Settings
 from universal_agent.platform.events.contracts import TriggerRule
 from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -20,7 +20,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolOutcome,
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, LocalExecution
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 MAX_READ_LINES = 2000
 # `.ua` 是运行数据（会话、记忆、落盘的大输出）。它不是项目内容，被 grep 扫到只会

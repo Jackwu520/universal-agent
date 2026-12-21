@@ -57,7 +57,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerReason,
     build_trigger_record,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src"

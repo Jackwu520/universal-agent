@@ -57,7 +57,7 @@ from universal_agent.extensions.worlds.mobile.resources.vision import (
 )
 from universal_agent.extensions.worlds.mobile.services.attribution import FailureKind, classify
 from universal_agent.extensions.worlds.mobile.services.caps import LocateArgs, build_mobile_tools
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 # —————————————————————————— 输出解析 ——————————————————————————
 

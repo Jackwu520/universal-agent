@@ -33,7 +33,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerStatus,
 )
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
 

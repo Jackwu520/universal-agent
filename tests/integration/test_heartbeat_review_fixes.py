@@ -56,7 +56,7 @@ from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.platform.infrastructure.scheduler.contracts import EVENT_NOTICE
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,

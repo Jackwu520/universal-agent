@@ -12,7 +12,7 @@ from universal_agent.platform.infrastructure.execution.local import (
     Workspace,
     truncate_middle,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     DangerLevel,
     DecisionKind,
     PermissionGrant,

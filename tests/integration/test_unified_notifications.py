@@ -661,14 +661,17 @@ async def test_notice_feedback_never_grants_approval(tmp_path: Path) -> None:
     """普通通知反馈只表达意图；真正的权限变化仍由 TASK-08 可信入口执行。"""
     from universal_agent.kernel.clock import FrozenClock
     from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
-    from universal_agent.security.authorization.contracts import ApprovalStatus, RiskLevel
-    from universal_agent.security.authorization.service import AuthorizationService
-    from universal_agent.security.policy.permission import (
-        ApprovalRequest,
-        DangerLevel,
-        PermissionMode,
-        Policy,
-    )
+    from universal_agent.security.contracts import (
+    ApprovalStatus,
+    RiskLevel,
+)
+    from universal_agent.security.service import AuthorizationService
+    from universal_agent.security.permission import (
+    ApprovalRequest,
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
 
     clock = FrozenClock(datetime.now(UTC))
     auth = AuthorizationService(

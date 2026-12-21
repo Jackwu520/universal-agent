@@ -20,7 +20,7 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,

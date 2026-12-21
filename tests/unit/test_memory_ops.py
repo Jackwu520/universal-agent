@@ -35,7 +35,7 @@ from universal_agent.agent.context.memory.providers.store import (
     preference_line,
 )
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _LEGACY_LINE = (
     '{"id": "m_legacy", "text": "部署用 uvicorn", "tags": ["deploy"], '

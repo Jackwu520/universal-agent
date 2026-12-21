@@ -143,14 +143,14 @@ from universal_agent.platform.configuration.config import (
 )
 from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
-from universal_agent.security.authorization.contracts import (
+from universal_agent.security.contracts import (
     ApprovalDecisionScope,
     GrantScope,
     GrantStatus,
     ResumeStatus,
     RiskLevel,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,

@@ -48,7 +48,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 _ASCII_TOKEN = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")

@@ -24,7 +24,10 @@ from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

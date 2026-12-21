@@ -39,7 +39,7 @@ from universal_agent.extensions.worlds.news.seam import (
     NewsError,
     NewsSeam,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 UNTRUSTED = "untrusted_observation"
 

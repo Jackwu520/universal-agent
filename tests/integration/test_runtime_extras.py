@@ -371,7 +371,7 @@ def test_metrics_from_events() -> None:
 async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness  # 复用 loop 测试的装配
     from universal_agent.agent.context.session.events import TurnEndReason
-    from universal_agent.security.policy.permission import PermissionMode
+    from universal_agent.security.permission import PermissionMode
 
     harness = Harness(
         tmp_path,
@@ -389,7 +389,7 @@ async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
 
 async def test_tool_stream_then_text_is_two_steps(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness
-    from universal_agent.security.policy.permission import PermissionMode
+    from universal_agent.security.permission import PermissionMode
 
     harness = Harness(
         tmp_path,

@@ -23,7 +23,7 @@ from universal_agent.extensions.capabilities.contracts.types import (
 )
 from universal_agent.extensions.worlds.web.model import WebPage
 from universal_agent.extensions.worlds.web.seam import FETCH, SEARCH, WebError, WebSeam
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 UNTRUSTED = "untrusted_observation"
 

@@ -185,7 +185,10 @@ from universal_agent.extensions.capabilities.tools.definitions.tool_discovery im
 )
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
 from universal_agent.platform.infrastructure.execution.shells import detect_shell_environment
-from universal_agent.security.policy.permission import Decision, DecisionKind
+from universal_agent.security.permission import (
+    Decision,
+    DecisionKind,
+)
 
 _LOGGER = logging.getLogger(__name__)
 

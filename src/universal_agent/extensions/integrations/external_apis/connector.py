@@ -40,7 +40,7 @@ from universal_agent.extensions.integrations.external_apis.parameter_schema impo
     checked_args_model,
     compile_parameters_schema,
 )
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
 
 Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 
