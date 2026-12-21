@@ -556,7 +556,24 @@ class Runtime:
                 session = await self.new_session(title=name, cwd=workspace)
                 session_id = str(session.session_id)
                 self.unified_tasks.activate_for_session(task_id, session_id)
-                self.commit_decision_claim_binding(trigger.id, session_id)
+                committed = self.commit_decision_claim_binding(trigger.id, session_id)
+                if not committed:
+                    # FIX-01：认领提交失败（决策撤销/失效/凭据变化）时，已激活的任务
+                    # 不得保持可执行状态——暂停并留痕；启动对账按 BLOCKED 认领不再恢复。
+                    # 不删除任务（保留审计），也不重复建主会话。
+                    try:
+                        self.unified_tasks.pause(
+                            task_id,
+                            actor=TaskActor.SYSTEM,
+                            reason="proactive decision claim binding failed; task suspended",
+                        )
+                    except Exception:
+                        _LOGGER.warning(
+                            "claim binding failed and pause failed for task %s (trigger %s)",
+                            task_id,
+                            trigger.id,
+                            exc_info=True,
+                        )
 
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。

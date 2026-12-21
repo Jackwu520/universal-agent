@@ -40,7 +40,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from universal_agent.agent.context.session.events import SessionEvent
+from universal_agent.agent.context.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.kernel.events.bus import TypedEventBus
@@ -75,6 +78,8 @@ from universal_agent.agent.runtime.task.driver import (
     TaskStatus,
     assess_task,
     begin_round,
+    build_first_execution_instruction,
+    build_replan_instruction,
     build_round_instruction,
     classify_no_ready,
     decide_after_round,
@@ -90,11 +95,13 @@ _LOGGER = logging.getLogger(__name__)
 
 _DRIVER_STOP_WAIT_S = 10.0
 # 这些运行态已经由结构化原因分类：没有新事件（子任务回传/审批释放）就不再空转。
+# WAIT_INPUT（FIX-01）例外：有新用户输入时由 _unified_run_state_ready 恢复驱动。
 _WAIT_RUN_STATES = frozenset(
     {
         TaskRunState.WAIT_CHILD.value,
         TaskRunState.WAIT_APPROVAL.value,
         TaskRunState.WAIT_VERIFY.value,
+        TaskRunState.WAIT_INPUT.value,
     }
 )
 
@@ -308,15 +315,29 @@ async def _finalize_unified_verification(
     event_seq: int | None = None,
     events: Sequence[SessionEvent] | None = None,
 ) -> RoundReport | None:
-    """所有步骤结束后进入最终核验；不凭 progress=1 或模型声明判 verified。"""
+    """所有步骤结束后进入最终核验；不凭 progress=1 或模型声明判 verified。
+
+    FIX-01：没有正式步骤的 DIRECT 任务也走同一条核验链——只要它带着
+    "已声明完成"（模型声明 verified=False）且业务仍活动，就用权威条件重新裁决；
+    没有声明就返回 None，交给首次执行/常规驱动分支。
+    """
     task = service.get(task_id)
-    if task is None or not task.plan.steps:
+    if task is None:
         return None
-    if any(
-        step.status not in (PlanStepStatus.DONE, PlanStepStatus.SKIPPED)
-        for step in task.plan.steps
-    ):
-        return None
+    if task.plan.steps:
+        if any(
+            step.status not in (PlanStepStatus.DONE, PlanStepStatus.SKIPPED)
+            for step in task.plan.steps
+        ):
+            return None
+    else:
+        declared = task.verification
+        if (
+            declared is None
+            or declared.verified
+            or str(getattr(task.status, "value", task.status)) not in ("active", "blocked")
+        ):
+            return None
     # 本轮执行证据来自会话工具事件，不是模型自报；基线从任务对象读回（不重新采集）。
     if events is not None:
         try:
@@ -360,6 +381,80 @@ async def _finalize_unified_verification(
     )
 
 
+def _has_user_input_since(log: SessionLog, watermark: int) -> bool:
+    """水位之后是否出现过真实用户消息（USER_MESSAGE）。
+
+    驱动指令是 developer 消息（source=driver），不算用户输入；模型子代理回传、
+    工具事件也不算。只有用户新发言才能再次唤醒无计划任务的派发。
+    """
+    return any(
+        event.type is SessionEventType.USER_MESSAGE and event.seq > watermark
+        for event in log.events
+    )
+
+
+def _planless_dispatch(
+    service: Any,
+    task_id: str,
+    task: Any,
+    log: SessionLog,
+    reason: NoReadyReason,
+) -> str | None:
+    """FIX-01：无 ready 步骤时，判定是否把任务交给既有 Agent Loop。
+
+    - 新任务有明确目标、授权有效、尚未执行过 → 首次执行（模型自主选路径）；
+    - 计划失效但目标仍清晰 → 按要求版本受控重规划（每版本一次）；
+    - 已派发过且没有新用户输入 → None（进入结构化等待，不空转）；
+    - 门禁不过（未激活/无目标/撤权）→ None（绝不绕过权限）。
+    """
+    if reason is NoReadyReason.MISSING_INPUT:
+        prefix = "dispatch_first_execution"
+        build = build_first_execution_instruction
+    elif reason is NoReadyReason.PLAN_INVALID:
+        version = task.requirements_version or 1
+        prefix = f"dispatch_replan_v{int(version)}"
+        build = build_replan_instruction
+    else:
+        return None
+    block = None
+    try:
+        block = service.first_execution_block_reason(task_id)
+    except (AttributeError, TypeError):  # 兼容旧 service 桩
+        block = None if task.brief.objective.strip() else "task has no objective"
+    if block is not None:
+        return None
+    watermark = None
+    try:
+        watermark = service.dispatch_watermark(task_id, prefix)
+    except (AttributeError, TypeError):
+        watermark = None
+    if watermark is not None and not _has_user_input_since(log, watermark):
+        return None
+    seq = log.events[-1].seq if log.events else 0
+    try:
+        service.record_dispatch(task_id, prefix, event_seq=seq)
+    except (AttributeError, TypeError):
+        pass
+    return build(task)
+
+
+def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> bool:
+    """sweep 门：WAIT_INPUT 的任务在有新用户输入后恢复驱动，其余等待态不空转。"""
+    state = str(getattr(unified, "run_state", "") or "")
+    if not state or state not in _WAIT_RUN_STATES:
+        return True
+    if state != TaskRunState.WAIT_INPUT.value:
+        return False
+    watermark = None
+    try:
+        watermark = service.dispatch_watermark(unified.id, "dispatch_")
+    except (AttributeError, TypeError):
+        watermark = None
+    if watermark is None:
+        return True
+    return _has_user_input_since(log, watermark)
+
+
 async def execute_unified_task_round(
     *,
     runtime: Runtime,
@@ -397,21 +492,40 @@ async def execute_unified_task_round(
     if agent.status is not AgentStatus.IDLE or agent.inbox.pending() > 0:
         return RoundReport(False, detail="agent busy")
     ready = service.ready_steps(task_id)
+    dispatch: str | None = None
     if not ready:
         reason = classify_no_ready(current)
-        detail = f"no ready step ({reason.value}; advanced={','.join(advanced)})"
-        service.set_run_state(task_id, reason.value, reason=detail)
-        return RoundReport(False, detail=detail, no_ready_reason=reason)
-
-    service.set_run_state(task_id, TaskRunState.RUNNING.value, reason=f"ready={len(ready)}")
-    lines = [f"统一任务 {task_id}：{current.brief.objective}"]
-    if ready:
+        dispatched_before = True
+        try:
+            dispatched_before = service.has_any_dispatch(task_id)
+        except (AttributeError, TypeError):
+            dispatched_before = False
+        dispatch = _planless_dispatch(service, task_id, current, log, reason)
+        if dispatch is None:
+            detail = f"no ready step ({reason.value}; advanced={','.join(advanced)})"
+            # FIX-01：无计划且已派发过（或门禁不放行）时进入结构化等待，
+            # 不再每秒重复唤醒空转；新用户输入会让 sweep 恢复驱动。
+            state = (
+                TaskRunState.WAIT_INPUT.value
+                if reason in (NoReadyReason.MISSING_INPUT, NoReadyReason.PLAN_INVALID)
+                and dispatched_before
+                else reason.value
+            )
+            service.set_run_state(task_id, state, reason=detail)
+            return RoundReport(False, detail=detail, no_ready_reason=reason)
+        service.set_run_state(
+            task_id, TaskRunState.RUNNING.value, reason="planless dispatch to agent loop"
+        )
+        agent.send(dispatch, source=DRIVER_INBOX_SOURCE, task_id=task_id)
+    else:
+        service.set_run_state(task_id, TaskRunState.RUNNING.value, reason=f"ready={len(ready)}")
+        lines = [f"统一任务 {task_id}：{current.brief.objective}"]
         lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
-    if current.failures:
-        lines.append(f"上一轮阻塞：{current.failures[-1]}")
-    if current.stage_results:
-        lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
-    agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+        if current.failures:
+            lines.append(f"上一轮阻塞：{current.failures[-1]}")
+        if current.stage_results:
+            lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
+        agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
     try:
         await agent.run_turn()
     except asyncio.CancelledError:
@@ -929,7 +1043,7 @@ class PersistentTaskDriver:
                 unified_ready = (
                     unified is not None
                     and unified.status.value in ("active", "blocked")
-                    and (not unified.run_state or str(unified.run_state) not in _WAIT_RUN_STATES)
+                    and _unified_run_state_ready(self._runtime.unified_tasks, unified, log)
                 )
                 if not assessment.drivable and not unified_ready:
                     continue

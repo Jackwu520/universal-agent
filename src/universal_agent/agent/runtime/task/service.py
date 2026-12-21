@@ -1549,6 +1549,9 @@ class UnifiedTaskService:
         self._mutable(task)
         if actor is TaskActor.MODEL or verification.source is TaskActor.MODEL:
             verification = verification.model_copy(update={"verified": False})
+            # FIX-01：模型（重新）声明完成 → 清掉等待态，让驱动能再次进入核验，
+            # 否则 WAIT_INPUT/WAIT_VERIFY 会把后续声明卡死在轮询门外。
+            task.run_state = TaskRunState.IDLE.value
         if verification.verified:
             task.status = UnifiedTaskStatus.COMPLETED
             task.run_state = TaskRunState.DONE.value
@@ -1624,6 +1627,47 @@ class UnifiedTaskService:
             self._touch(task, "run_state", TaskActor.SYSTEM, reason, state)
             self._save()
         return task
+
+    # —— FIX-01：无计划任务的首次执行 / 受控重规划派发 ——
+
+    def record_dispatch(self, task_id: str, action: str, *, event_seq: int | None = None) -> None:
+        """记录装配层把任务交给 Agent Loop 的派发标记与事件水位（随任务持久化）。
+
+        重启后据此区分"尚未首次执行 / 已执行过 / 执行结果未知"，并作为
+        "新用户输入才允许再次派发"的防空转水位。
+        """
+        task = self._get(task_id)
+        self._touch(task, action[:60], TaskActor.SYSTEM, detail=str(event_seq or ""))
+        self._save()
+
+    def dispatch_watermark(self, task_id: str, action_prefix: str) -> int | None:
+        """最近一次（按 action 前缀）派发时的事件水位；从未派发返回 None。"""
+        task = self._get(task_id)
+        marks = [
+            int(entry.detail)
+            for entry in task.history
+            if entry.action.startswith(action_prefix) and entry.detail.isdigit()
+        ]
+        return max(marks) if marks else None
+
+    def has_any_dispatch(self, task_id: str) -> bool:
+        task = self._get(task_id)
+        return any(entry.action.startswith("dispatch_") for entry in task.history)
+
+    def first_execution_block_reason(self, task_id: str) -> str | None:
+        """无计划新任务首次执行的前置门：返回拒绝原因，None 表示放行。
+
+        只有"目标明确、授权有效、任务处于 ACTIVE"的未执行任务才能进入 Agent Loop；
+        PENDING（未激活）、无目标、授权被撤销的任务一律不放行，不绕过权限。
+        """
+        task = self._get(task_id)
+        if task.status is not UnifiedTaskStatus.ACTIVE:
+            return f"task status is {task.status.value}"
+        if not task.brief.objective.strip():
+            return "task has no objective"
+        if task.links.authorization_ref in self._revoked_refs:
+            return "authorization was revoked"
+        return None
 
     def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
         """只更新通知态；通知失败绝不改变业务状态。"""

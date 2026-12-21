@@ -98,6 +98,9 @@ class TaskRunState(StrEnum):
     WAIT_CHILD = "wait_child"
     WAIT_APPROVAL = "wait_approval"
     WAIT_VERIFY = "wait_verify"
+    # FIX-01：无计划任务已派发过首次执行（或重规划），模型既未产出计划也未声明完成，
+    # 且没有新的用户输入。驱动停止轮询防空转；用户回复（新 USER_MESSAGE）后恢复驱动。
+    WAIT_INPUT = "wait_input"
     BLOCKED = "blocked"
     DONE = "done"
 
