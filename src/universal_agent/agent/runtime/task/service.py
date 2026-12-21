@@ -403,7 +403,7 @@ class UnifiedTaskService:
         工作区内——其他工作区/任务里同名文件的操作不能充当本任务的证据；无法
         解析的字符串（提示词正文等）不因偶然包含路径片段而命中。"""
         if root is None:
-            return TaskService._args_reference_path(args, key)
+            return UnifiedTaskService._args_reference_path(args, key)
         for value in args.values():
             candidates = value if isinstance(value, (list, tuple)) else (value,)
             for item in candidates:
@@ -501,6 +501,11 @@ class UnifiedTaskService:
             if event.type is not SessionEventType.TOOL_RESULT:
                 continue
             cid = event.data.get("tool_call_id")
+            if cid is None:
+                # ToolResultData 顶层没有 tool_call_id 字段，它嵌在 message 里。
+                message_data = event.data.get("message")
+                if isinstance(message_data, Mapping):
+                    cid = message_data.get("tool_call_id")
             if not isinstance(cid, str) or cid not in calls:
                 continue
             code = event.data.get("code")
@@ -1660,7 +1665,8 @@ class UnifiedTaskService:
         "新用户输入才允许再次派发"的防空转水位。
         """
         task = self._get(task_id)
-        self._touch(task, action[:60], TaskActor.SYSTEM, detail=str(event_seq or ""))
+        # 0 是合法水位（刚建的会话日志 seq 从 0 起），不能用 `or ""` 折叠掉。
+        self._touch(task, action[:60], TaskActor.SYSTEM, detail=str(event_seq if event_seq is not None else ""))
         self._save()
 
     def dispatch_watermark(self, task_id: str, action_prefix: str) -> int | None:
