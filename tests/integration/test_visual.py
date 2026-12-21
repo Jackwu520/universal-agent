@@ -9,28 +9,31 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.model.openai_compat import to_openai_messages
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
     WidgetBlock,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.visual import (
-    WidgetError,
-    build_visual_tools,
-    svg_doc,
-    validate,
-)
-from universal_agent.extensions.capabilities.tools.definitions.visual.charts import (
+from universal_agent.security.permission import PermissionMode
+from universal_agent.tool.charts import (
     BarArgs,
     FlowArgs,
     LineArgs,
+    build_visual_tools,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.tool.contract import (
+    WidgetError,
+    svg_doc,
+    validate,
+)
+from universal_agent.tool.types import ToolContext
 
 _CTX = ToolContext(session_id="visual-test", turn=1, step=1)
 _SELECTION = ModelSelection(provider="fake", model="m")

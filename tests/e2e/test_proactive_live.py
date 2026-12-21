@@ -22,34 +22,32 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemoryStore
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.agent.runtime.proactive.contracts import (
-    DecisionKind,
-    DecisionSource,
-    ProactiveConfig,
-)
-from universal_agent.agent.runtime.proactive.model import (
-    ProactiveModelClient,
-    infer_local_provider,
-)
-from universal_agent.agent.runtime.proactive.queries import ReadOnlyQueryExecutor
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
-from universal_agent.platform.bootstrap.proactive_wiring import (
-    build_proactive_query_providers,
-)
-from universal_agent.platform.events.contracts import (
+from universal_agent.bootstrap.proactive_wiring import build_proactive_query_providers
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
     build_event_trigger_record,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import TriggerStatus
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import MemoryStore
+from universal_agent.model.registry import LlmRegistry
+from universal_agent.proactive.contracts import (
+    DecisionKind,
+    DecisionSource,
+    ProactiveConfig,
+)
+from universal_agent.proactive.model import (
+    ProactiveModelClient,
+    infer_local_provider,
+)
+from universal_agent.proactive.queries import ReadOnlyQueryExecutor
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
+from universal_agent.scheduler.contracts import TriggerStatus
+from universal_agent.scheduler.store import SchedulerStore
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 pytestmark = pytest.mark.live
 

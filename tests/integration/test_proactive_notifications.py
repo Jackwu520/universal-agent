@@ -8,20 +8,20 @@ from typing import Any
 
 import pytest
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.runtime.proactive.contracts import ProactiveConfig
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.bootstrap.notification_wiring import (
+    build_notification_service,
+    emit_proactive_notice,
+)
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
 from universal_agent.notification.contracts import (
     NoticePriority,
     NoticeType,
 )
-from universal_agent.platform.bootstrap.notification_wiring import (
-    build_notification_service,
-    emit_proactive_notice,
-)
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.proactive.contracts import ProactiveConfig
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -32,8 +32,8 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.scheduler.store import SchedulerStore
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)
 

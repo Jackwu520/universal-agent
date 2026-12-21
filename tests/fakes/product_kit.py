@@ -10,10 +10,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,

@@ -16,18 +16,21 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import SELECTION, settings_for
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
-from universal_agent.extensions.capabilities.tools.definitions.task import build_task_tool
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.model.registry import LlmRegistry
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,
 )
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.subagent.tools import build_task_tool
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 
 def _call(args: dict[str, object]) -> ToolCallBlock:
@@ -63,9 +66,12 @@ def test_executor_parallelizable_only_for_readonly_in_ask_mode() -> None:
 
 def test_readonly_mode_executor_blocks_write_tools(tmp_path: Path) -> None:
     """执行层强制：READONLY 档位下写工具被拒、读工具放行——与 prompt 无关。"""
-    from universal_agent.extensions.capabilities.contracts.types import ToolContext
-    from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-    from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+    from universal_agent.bootstrap.application import build_default_tools
+    from universal_agent.tool.execution.local import (
+        LocalExecution,
+        Workspace,
+    )
+    from universal_agent.tool.types import ToolContext
 
     registry = ToolRegistry()
     registry.extend(build_default_tools(LocalExecution(Workspace(tmp_path))))
@@ -255,8 +261,11 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
     旧实现传部分 AgentConfig(max_chars=...) 会屏蔽 Settings 派生，
     导致 context_2_0/窗口/超时/compact/retry 静默退回默认值。
     """
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
-    from universal_agent.security.policy.permission import ApprovalOutcome, ApprovalRequest
+    from universal_agent.kernel.bus import TypedEventBus
+    from universal_agent.security.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+)
 
     settings = settings_for(tmp_path, permission=PermissionMode.ALLOW)
     settings.context_2_0 = True
@@ -318,8 +327,11 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
 
 async def test_parent_pause_propagates_to_children(tmp_path: Path) -> None:
     """T-02：暂停父任务后子任务不再被驱动；恢复时只恢复被连带暂停的子任务。"""
-    from universal_agent.agent.kernel.types.task import TaskActor, UnifiedTaskStatus
-    from universal_agent.agent.runtime.task.service import UnifiedTaskService
+    from universal_agent.kernel.task import (
+    TaskActor,
+    UnifiedTaskStatus,
+)
+    from universal_agent.task.service import UnifiedTaskService
 
     svc = UnifiedTaskService(tmp_path / "tasks.json")
     svc.create("parent", "父", "目标", actor=TaskActor.USER)

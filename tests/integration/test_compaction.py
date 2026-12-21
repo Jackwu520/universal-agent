@@ -17,24 +17,39 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.builder.builder import group_units
-from universal_agent.agent.context.builder.compact import (
+from universal_agent.agent.loop import (
+    PLAN_NOTE_MAX_CHARS,
+    PLAN_NOTE_MAX_ITEMS,
+    Agent,
+    AgentConfig,
+)
+from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.context.builder import group_units
+from universal_agent.context.compact import (
     _TOOL_CLIP,
     _TOOL_ERR_NOTE,
     Compactor,
     _line,
     carry_unfinished,
 )
-from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
-from universal_agent.agent.context.session.events import (
-    SessionEventType,
-    SurfaceReplace,
-    TurnEndReason,
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import LlmError
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
 )
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.context.session.surface import fold_surface, fold_surface_nodes
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolCallBlock,
@@ -42,24 +57,27 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.exceptions.errors import LlmError
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
-from universal_agent.agent.runtime.agent_loop.loop import (
-    PLAN_NOTE_MAX_CHARS,
-    PLAN_NOTE_MAX_ITEMS,
-    Agent,
-    AgentConfig,
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
 )
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.session.events import (
+    SessionEventType,
+    SurfaceReplace,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.session.surface import (
+    fold_surface,
+    fold_surface_nodes,
+)
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
@@ -366,7 +384,10 @@ def test_summarize_degrades_empty_summary() -> None:
 
 def test_tool_stream_history_is_not_compacted_into_orphans() -> None:
     """直接校验 plan 的边界落点：切点之前最后一组不能是 assistant(tool_calls)。"""
-    from universal_agent.agent.intelligence.contracts.types import ToolCallBlock, ToolResultMessage
+    from universal_agent.model.types import (
+    ToolCallBlock,
+    ToolResultMessage,
+)
 
     compactor = Compactor(threshold_chars=50, keep_chars=10)
     nodes = [
@@ -685,7 +706,7 @@ async def test_system_over_budget_only_warns(
     超过 `max_chars`，循环会压到 `min_units` 就停，此后每一步重复同一个超大请求。
     自动砍掉 AGENTS.md / 技能说明比超预算更糟——模型会开始编造路径和流程，而那不报错。
     """
-    logger = "universal_agent.agent.runtime.agent_loop.loop"
+    logger = "universal_agent.agent.loop"
 
     # 默认 system（IDENTITY + RULES）约 900 字，max_chars=800 时必然超过 50%。
     tight = Harness(tmp_path, [text_stream("好的")], history=0, compaction=False, max_chars=800)
@@ -915,11 +936,11 @@ def test_summary_request_is_clamped_to_input_budget() -> None:
     """
     import asyncio
 
-    from universal_agent.agent.intelligence.contracts.meter import (
-        CHARS_PER_TOKEN,
-        effective_input_budget,
-    )
-    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+    from universal_agent.model.meter import (
+    CHARS_PER_TOKEN,
+    effective_input_budget,
+)
+    from universal_agent.model.registry import ModelCapability
 
     decision = effective_input_budget(
         ModelCapability(context_window=4_000, source="explicit"), requested_output=3_072
@@ -973,8 +994,8 @@ def test_summary_max_tokens_never_exceeds_input_budget_or_model_cap() -> None:
     """
     import asyncio
 
-    from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
-    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+    from universal_agent.model.meter import effective_input_budget
+    from universal_agent.model.registry import ModelCapability
 
     nodes: list[tuple[int, UserMessage]] = [
         (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)

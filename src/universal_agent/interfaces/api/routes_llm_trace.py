@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from universal_agent.interfaces.api.product_support import ApiDeps
-from universal_agent.platform.infrastructure.observability.llm_trace import LlmTraceStore
+from universal_agent.observability.llm_trace import LlmTraceStore
 
 
 def register_llm_trace_routes(

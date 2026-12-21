@@ -5,19 +5,19 @@
 
 设计约束（见 DEC-007）：
 - 通知只保存摘要 + 来源引用；完整任务成果仍由原任务系统管理。
-- 本模块只依赖 `agent/kernel` 与 `agent/intelligence` 的 StrictModel，不碰上层服务。
+- 本模块只依赖 `kernel` 与 `model` 的 StrictModel，不碰上层服务。
 - 状态机字段显式区分"渠道接受 / 送达 / 已读 / 批准"——四者互不推导。
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Any
 
 from pydantic import Field, field_validator
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 
 
 class NoticePriority(IntEnum):
@@ -211,7 +211,3 @@ def build_dedupe_key(
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def default_expiry(created_at: datetime, *, ttl: timedelta | None = None) -> datetime | None:
-    return created_at + ttl if ttl is not None else None

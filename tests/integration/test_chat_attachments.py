@@ -10,13 +10,16 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import ImageBlock
-from universal_agent.agent.runtime.agent.inbox import InboxItem, SteeringInbox
-from universal_agent.extensions.capabilities.attachments import (
+from universal_agent.agent.inbox import (
+    InboxItem,
+    SteeringInbox,
+)
+from universal_agent.attachment.store import (
     AttachmentError,
     ChatAttachmentStore,
     classify,
 )
+from universal_agent.model.types import ImageBlock
 
 
 @pytest.fixture
@@ -101,7 +104,7 @@ def test_inbox_item_carries_images() -> None:
     claimed = box.claim_turn()
     assert claimed[0].images == (img,)
     # 纯文本输入默认空元组，行为不变
-    from universal_agent.agent.runtime.agent.inbox import InboxKind
+    from universal_agent.agent.inbox import InboxKind
 
     plain = InboxItem(id="x", text="hi", kind=InboxKind.NEXT_TURN)
     assert plain.images == ()

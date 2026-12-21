@@ -378,11 +378,12 @@ def test_prune_bounded_history(tmp_path: Path) -> None:
 
 def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
     """既有 notice_bus 产出点（提醒/心跳/任务/命令）必须真实转成统一通知。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
-    from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
-    from universal_agent.platform.bootstrap.notification_wiring import (
-        build_notification_service,
+    from universal_agent.agent.runtime_events import (
+        EVENT_NOTICE,
+        NoticeRaised,
     )
+    from universal_agent.bootstrap.notification_wiring import build_notification_service
+    from universal_agent.kernel.bus import TypedEventBus
 
     bus = TypedEventBus()
     svc = build_notification_service(tmp_path, bus)
@@ -394,11 +395,12 @@ def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
 
 def test_bridge_does_not_loop_on_unified_relay(tmp_path: Path) -> None:
     """统一通知桥接回 notice_bus 后不能被再次转回统一通知（防循环）。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
-    from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
-    from universal_agent.platform.bootstrap.notification_wiring import (
-        build_notification_service,
+    from universal_agent.agent.runtime_events import (
+        EVENT_NOTICE,
+        NoticeRaised,
     )
+    from universal_agent.bootstrap.notification_wiring import build_notification_service
+    from universal_agent.kernel.bus import TypedEventBus
 
     bus = TypedEventBus()
     svc = build_notification_service(tmp_path, bus)
@@ -414,8 +416,8 @@ def test_bridge_does_not_loop_on_unified_relay(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_approval_notice_emitted_on_request(tmp_path: Path) -> None:
     """后台审批请求必须产生持久化通知（P1，带可信入口动作）。"""
+    from universal_agent.bootstrap.notification_wiring import emit_approval_notice
     from universal_agent.notification.contracts import NoticeType
-    from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
 
     svc, _ = _svc(tmp_path)
     await emit_approval_notice(
@@ -438,8 +440,8 @@ async def test_approval_notice_emitted_on_request(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_task_blocked_and_failed_notice(tmp_path: Path) -> None:
     """任务完成/失败/阻塞三类状态都能产出对应类型通知。"""
+    from universal_agent.bootstrap.notification_wiring import emit_task_notice
     from universal_agent.notification.contracts import NoticeType
-    from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
 
     svc, _ = _svc(tmp_path)
     for i, type_ in enumerate(
@@ -633,9 +635,9 @@ async def test_plugin_channel_can_be_toggled_independently(tmp_path: Path) -> No
 
 def test_reminder_notice_bridge_dedupes_by_fire_key(tmp_path: Path) -> None:
     """到点提醒走 ReminderNotice；重复投递同一 fire_key 不得创建两条通知。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
-    from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
-    from universal_agent.platform.infrastructure.scheduler.contracts import ReminderNotice
+    from universal_agent.bootstrap.notification_wiring import build_notification_service
+    from universal_agent.kernel.bus import TypedEventBus
+    from universal_agent.scheduler.contracts import ReminderNotice
 
     bus = TypedEventBus()
     svc = build_notification_service(tmp_path, bus)
@@ -659,16 +661,19 @@ def test_reminder_notice_bridge_dedupes_by_fire_key(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_notice_feedback_never_grants_approval(tmp_path: Path) -> None:
     """普通通知反馈只表达意图；真正的权限变化仍由 TASK-08 可信入口执行。"""
-    from universal_agent.agent.kernel.types.clock import FrozenClock
-    from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
-    from universal_agent.security.authorization.contracts import ApprovalStatus, RiskLevel
-    from universal_agent.security.authorization.service import AuthorizationService
-    from universal_agent.security.policy.permission import (
+    from universal_agent.bootstrap.notification_wiring import emit_approval_notice
+    from universal_agent.kernel.clock import FrozenClock
+    from universal_agent.security.contracts import (
+        ApprovalStatus,
+        RiskLevel,
+    )
+    from universal_agent.security.permission import (
         ApprovalRequest,
         DangerLevel,
         PermissionMode,
         Policy,
     )
+    from universal_agent.security.service import AuthorizationService
 
     clock = FrozenClock(datetime.now(UTC))
     auth = AuthorizationService(

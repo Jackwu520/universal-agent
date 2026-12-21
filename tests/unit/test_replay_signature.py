@@ -16,9 +16,17 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
     UncertainCallTracker,
@@ -27,12 +35,7 @@ from universal_agent.agent.context.session.repair import (
     repair,
     uncertain_tool_calls,
 )
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.session.store import JsonlStore
 
 
 async def _new_log(tmp_path: Path) -> SessionLog:
@@ -210,7 +213,7 @@ async def test_corrupt_tool_call_is_uncertain_but_not_fatal(
         SessionEventType.TOOL_CALL,
         {"tool_call_id": "bad1", "name": "write_file", "arguments": args},
     )
-    with caplog.at_level(logging.WARNING, logger="universal_agent.agent.context.session.repair"):
+    with caplog.at_level(logging.WARNING, logger="universal_agent.session.repair"):
         uncertain = uncertain_tool_calls(log.events)
     assert uncertain == {call_signature("write_file", args): "write_file"}
     assert any("corrupt TOOL_CALL" in record.message for record in caplog.records)
@@ -230,7 +233,7 @@ async def test_corrupt_tool_result_is_conservatively_unknown(
         {"message": {"tool_call_id": "c1", "role": "tool", "content": "broken"}},
     )
     sig = call_signature("write_file", args)
-    with caplog.at_level(logging.WARNING, logger="universal_agent.agent.context.session.repair"):
+    with caplog.at_level(logging.WARNING, logger="universal_agent.session.repair"):
         uncertain = uncertain_tool_calls(log.events)
     assert uncertain == {sig: "write_file"}
     assert any("corrupt TOOL_RESULT" in record.message for record in caplog.records)

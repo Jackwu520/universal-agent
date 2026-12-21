@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from universal_agent.agent.context.experience.digest import (
+from universal_agent.experience.digest import (
     CITABLE_EVENT_TYPES,
     DigestGap,
     ExperienceDigest,
@@ -33,7 +33,7 @@ from universal_agent.agent.context.experience.digest import (
     Utterance,
     build_digest,
 )
-from universal_agent.agent.context.experience.origin import (
+from universal_agent.experience.origin import (
     ORIGIN_EVENT_TYPES,
     ORIGIN_EXCLUDED_TYPES,
     OriginDenial,
@@ -45,25 +45,25 @@ from universal_agent.agent.context.experience.origin import (
     verify_digest_origin,
     verify_origin,
 )
-from universal_agent.agent.context.experience.signals import (
+from universal_agent.experience.signals import (
     LOOKBACK_TURNS,
     ForeignFailure,
     SignalKind,
     detect_signals,
 )
-from universal_agent.agent.context.memory.providers.store import Origin
-from universal_agent.agent.context.session.events import (
-    SessionEvent,
-    SessionEventType,
-    message_payload,
-)
-from universal_agent.agent.context.session.store import SessionMeta
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.memory.store import Origin
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,
     UserMessage,
 )
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    message_payload,
+)
+from universal_agent.session.store import SessionMeta
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 
@@ -475,7 +475,7 @@ def test_the_memory_store_does_not_know_the_session_layer() -> None:
     """
     import inspect
 
-    from universal_agent.agent.context.memory.providers import store as store_module
+    from universal_agent.memory import store as store_module
 
     source = inspect.getsource(store_module)
     assert "agent.context.session" not in source

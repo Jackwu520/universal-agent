@@ -15,31 +15,34 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.clock import FrozenClock, SystemClock
-from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.extensions.capabilities.contracts.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolError,
-    ToolOutcome,
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    FrozenClock,
+    SystemClock,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.stages import EVENT_TOOL_PRE_EXECUTE
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
     DecisionKind,
     PermissionMode,
     Policy,
+)
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.stages import EVENT_TOOL_PRE_EXECUTE
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolError,
+    ToolOutcome,
 )
 
 

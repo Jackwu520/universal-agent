@@ -11,19 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.events import TurnEndReason
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
-    TOOL_NOT_STARTED,
-    TOOL_OUTCOME_UNKNOWN,
-    repair,
-)
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,
@@ -35,8 +25,24 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.task import driver
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
+from universal_agent.session.events import TurnEndReason
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
+    TOOL_NOT_STARTED,
+    TOOL_OUTCOME_UNKNOWN,
+    repair,
+)
+from universal_agent.session.store import JsonlStore
+from universal_agent.task import driver
 
 NOW = "2026-12-03T12:00:00+00:00"
 

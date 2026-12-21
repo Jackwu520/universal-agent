@@ -7,24 +7,33 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.events import (
-    SessionEventType,
-    SurfaceReplace,
-    TurnEndReason,
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
 )
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.projection import default_registry
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.context.session.surface import fold_surface, fold_surface_detailed
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.ids import (
+    SessionId,
+    new_session_id,
+)
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,
     Usage,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
+from universal_agent.session.events import (
+    SessionEventType,
+    SurfaceReplace,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import default_registry
+from universal_agent.session.store import JsonlStore
+from universal_agent.session.surface import (
+    fold_surface,
+    fold_surface_detailed,
+)
 
 
 @pytest.fixture

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from universal_agent.agent.context.experience.signals import (
+from universal_agent.experience.signals import (
     ExperienceSignal,
     ForeignFailure,
     SignalKind,
@@ -28,21 +28,21 @@ from universal_agent.agent.context.experience.signals import (
     extract_attempts,
     plan_snapshots,
 )
-from universal_agent.agent.context.session.events import (
-    SessionEvent,
-    SessionEventType,
-    message_payload,
-)
-from universal_agent.agent.intelligence.contracts.types import (
-    TextBlock,
-    ToolResultMessage,
-    UserMessage,
-)
-from universal_agent.agent.kernel.types.fingerprint import (
+from universal_agent.kernel.fingerprint import (
     call_identity,
     canonical_json,
     error_head,
     failure_key,
+)
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+    UserMessage,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    message_payload,
 )
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
@@ -193,7 +193,7 @@ def test_drift_signature_uses_the_shared_normalizer() -> None:
     这里断言的是**行为**而不是"调用了某个函数"：键序被归一、数字被抹平、
     截断到 160。哪天有人把 `_signature` 改回自己那套，这条会红。
     """
-    from universal_agent.agent.runtime.agent_loop.drift import _signature
+    from universal_agent.agent.drift import _signature
 
     signature = _signature("shell", {"b": 2, "a": 1}, code="E", content="error at line 42")
     assert signature == (

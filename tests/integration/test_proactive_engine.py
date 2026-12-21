@@ -17,13 +17,23 @@ from typing import Any
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemoryStore
-from universal_agent.agent.intelligence.contracts.types import Usage
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.bootstrap.proactive_wiring import build_proactive_query_providers
+from universal_agent.event.contracts import (
+    ExternalEvent,
+    RuleStatus,
+    TriggerRule,
+    build_event_trigger_record,
+)
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import MemoryStore
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.types import Usage
+from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionRecord,
     DecisionSource,
@@ -32,24 +42,17 @@ from universal_agent.agent.runtime.proactive.contracts import (
     Priority,
     ProactiveConfig,
 )
-from universal_agent.agent.runtime.proactive.model import (
+from universal_agent.proactive.model import (
     ModelCallResult,
     ProactiveModelClient,
 )
-from universal_agent.agent.runtime.proactive.queries import (
+from universal_agent.proactive.queries import (
     ProactiveQueryProviders,
     ReadOnlyQueryExecutor,
 )
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
-from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_query_providers
-from universal_agent.platform.events import (
-    ExternalEvent,
-    RuleStatus,
-    TriggerRule,
-)
-from universal_agent.platform.events.contracts import build_event_trigger_record
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -60,9 +63,9 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.proactive import ProactiveAuthorizer
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.store import SchedulerStore
+from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 
@@ -1193,7 +1196,7 @@ async def test_t05_11_scope_and_workspace_device_isolation(tmp_path: Path) -> No
 
 
 def _validated_memory_query(query: str):
-    from universal_agent.agent.runtime.proactive.queries import validate_query
+    from universal_agent.proactive.queries import validate_query
 
     return validate_query({"kind": "memory", "params": {"query": query, "limit": 5}})
 

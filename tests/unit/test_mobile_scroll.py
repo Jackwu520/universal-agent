@@ -14,14 +14,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.model import UiNode
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.model import UiNode
+from universal_agent.world.mobile.services.device_caps import (
     ScrollToArgs,
     SwipePageArgs,
     build_mobile_tools,

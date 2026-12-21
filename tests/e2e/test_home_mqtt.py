@@ -24,19 +24,25 @@ import pytest
 from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.worlds.home import build_home_tools
-from universal_agent.extensions.worlds.home.model import EntityType, HomeSnapshot
-from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeSnapshot,
+)
+from universal_agent.world.home.mqtt import MqttHomeStore
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = harness_path("scripts", "virtual_home.py")

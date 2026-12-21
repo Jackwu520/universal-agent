@@ -21,27 +21,27 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.context.builder.agents_md import AgentsMdSource
-from universal_agent.agent.context.builder.builder import ContextBuilder
-from universal_agent.agent.context.builder.compact import (
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+    _annotate_tool_result_seq,
+)
+from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.context.agents_md import AgentsMdSource
+from universal_agent.context.builder import ContextBuilder
+from universal_agent.context.compact import (
     SECTION_DECISIONS,
     SECTION_UNFINISHED,
     SUMMARY_MARK,
     compress_summary,
 )
-from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
-    Message,
-    SystemMessage,
-    TextBlock,
-    ToolResultMessage,
-    UserMessage,
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
 )
-from universal_agent.agent.intelligence.prompting import prompt as prompt_module
-from universal_agent.agent.intelligence.prompting.prompt import (
+from universal_agent.model.prompt import (
     IDENTITY,
     MEMORY_FACT_HEAD,
     PREFERENCE_HEAD,
@@ -59,24 +59,36 @@ from universal_agent.agent.intelligence.prompting.prompt import (
     summary_inject_limit,
     system_budget_for,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import (
-    Agent,
-    AgentConfig,
-    _annotate_tool_result_seq,
+from universal_agent.model.prompt import prompt as prompt_module
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import (
+    Message,
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+    UserMessage,
+)
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
-_LOGGER = "universal_agent.agent.runtime.agent_loop.loop"
+_LOGGER = "universal_agent.agent.loop"
 
 
 def _ctx(**kwargs: object) -> PromptContext:
@@ -565,7 +577,7 @@ async def test_summary_over_limit_is_compressed_at_injection(tmp_path: Path) -> 
     log.user_message("旧问题")
     log.assistant_message(
         __import__(
-            "universal_agent.agent.intelligence.contracts.types", fromlist=["AssistantMessage"]
+            "universal_agent.model.types", fromlist=["AssistantMessage"]
         ).AssistantMessage(content=[TextBlock(text="旧回答")])
     )
     await log.flush(durable=True)

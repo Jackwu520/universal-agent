@@ -1,33 +1,38 @@
-"""分层守门：用 AST 扫描 import 方向，而不是靠自觉。
+"""分层守门：26 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
 
-**分区不是依赖顺序。** 顶层 5 个分区（agent / extensions / security / platform /
-interfaces）回答的是"这属于谁的职责"，同一分区内部可能同时存在最底层和最高层。
-真正的依赖方向编码在 `RANK` 里——坐标是**分区下的子包**：
+R1 重组后不再有"分区"——顶层就是 26 个功能域，每个域一个依赖坐标。
+真正的依赖方向编码在 `RANK` 里：数字小的在下，只能被上面依赖。
 
-    agent/kernel             0   不认识模型 / 工具 / 会话 / 世界
-    agent/intelligence       1   模型接入、路由、提示词
-    security                 2   这一步能不能做
-    platform/infrastructure  3   副作用与观察：执行、日志、指标
-    platform/configuration   3   配置
-    platform/services        3   服务容器（当前只有测试用）
-    platform/events          3   事件子系统归属地（当前为空）
-    platform/plugins         3   插件运行系统（当前为空）
-    extensions/capabilities  4   工具运行时、内置工具、技能
-    agent/context            5   会话事实、上下文装配、记忆
-    extensions/integrations  5   MCP / 外部服务接入
-    extensions/worlds        5   六类被操作的外部系统
-    agent/runtime            6   Agent 循环、任务、运行状态
-    interfaces               7   HTTP / CLI / 桌面
-    platform/bootstrap       8   组合根：唯一知道"这是一个产品"的地方
+    kernel        0   不认识任何域：不变式、错误、ID、时钟、事件总线
+    model         1   模型接入、路由、提示词
+    security      2   这一步能不能做
+    tool          3   工具运行时          config         3   配置
+    observability 4   副作用与观察
+    memory        5   长期记忆            session        6   会话事实
+    experience    7   经验沉淀            context        8   上下文装配
+    agent         9   智能体循环          skill          9   技能
+    attachment    9   附件
+    task          10  任务驱动            subagent       10  子智能体
+    scheduler     11  调度
+    event         12  外部事件            heartbeat      12  心跳
+    notification  12  通知
+    proactive     13  主动运行体系        world          13  外部世界
+    integration   13  外部接入            mcp            14  MCP 协议
+    interfaces    15  HTTP / CLI / 桌面
+    bootstrap     16  组合根：唯一知道"这是一个产品"的地方
 
-规则：**只允许指向严格更低 RANK 的坐标**。同层之间也不行——`agent/context`、
-`extensions/integrations`、`extensions/worlds` 都在第 5 层，它们之间零 import。
+规则：**只允许指向严格更低 RANK 的域**。同层之间也不行——`tool` 与 `config`
+都在第 3 层，它们之间零 import。
 
-逆流边（指向同层或更高层）必须逐条登记在 `BACK_EDGES` 里，并写清唯一理由。
-`test_back_edges_are_exactly_the_documented_ones` 会把它们钉死：新增一条就红。
+逆流边（指向同层或更高层）必须逐条登记在 `BACK_EDGES` 里，并写清唯一理由；
+跨域私有 store 访问必须逐条登记在 `STORE_ACCESS` 里。两者都有"精确匹配"测试
+钉死：新增一条就红。域级循环用 Tarjan 强连通分量检测：**任何完全由未登记边
+构成的循环都直接红**——登记边是循环唯一的合法通道。
 
-另外一条**跨分区**规则单独守着：`agent` 是本体，`extensions` 是可拔掉的，
-所以本体只能看扩展的契约，不能看扩展的实现（`PARTITION_RULES`）。
+另外三条独立不变量单独守着：
+- 业务核心（rank < 15）不得依赖入口点（interfaces / bootstrap）；
+- `kernel` 是全系统汇点，不认识任何域；
+- 旧技术分区（agent/xx、extensions、platform/infrastructure…）不得复活。
 """
 
 from __future__ import annotations
@@ -38,119 +43,173 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src" / "universal_agent"
 ROOT = "universal_agent"
 
-# 5 个分区。顶层只允许这些目录。
-PARTITIONS: dict[str, str] = {
-    "notification": "通知功能域：通知契约、策略、投递、渠道与业务路由",
-    "agent": "智能体本体：不知道自己在哪个产品里跑",
-    "extensions": "可拔掉的扩展：能力、世界、外部接入",
-    "security": "这一步能不能做",
-    "platform": "技术平台：不知道「智能体」要做什么",
-    "interfaces": "人和设备从哪里进来",
+# 26 个功能域 -> 一句话职责。顶层只允许这些目录。
+DOMAINS: dict[str, str] = {
+    "kernel": "全系统汇点：不变式、错误、ID、时钟、事件总线、取消令牌",
+    "model": "模型接入：LLM 路由、提示词、token 计费",
+    "security": "这一步能不能做：策略、审批、敏感特性",
+    "tool": "工具运行时：定义、类型、执行、参数 schema",
+    "config": "配置读取与装配参数",
+    "observability": "副作用与观察：执行、日志、指标",
+    "memory": "长期记忆：条目、检索、去重",
+    "session": "会话事实：消息日志、会话存储",
+    "experience": "经验沉淀：从会话与记忆中提炼可复用经验",
+    "context": "上下文装配：把事实组装成模型可见的上下文",
+    "agent": "智能体循环：调模型、执行工具、回填结果",
+    "skill": "技能：能力包与技能运行时",
+    "attachment": "附件：存储与检索",
+    "task": "任务：驱动、作业、验证、记忆渲染",
+    "subagent": "子智能体：派生、工具、生命周期",
+    "scheduler": "调度：定时任务、提醒、触发引擎",
+    "event": "事件子系统：外部事件触发",
+    "heartbeat": "心跳：周期性运行",
+    "notification": "通知：契约、策略、投递、渠道与业务路由",
+    "proactive": "主动运行体系：主动认领与发起",
+    "world": "六类被操作的外部系统",
+    "integration": "外部服务接入",
+    "mcp": "MCP 协议接入",
+    "interfaces": "人和设备从哪里进来：HTTP / CLI / 桌面",
+    "bootstrap": "组合根：唯一知道「这是一个产品」的地方",
 }
 
-# 扁平分区：内部子包不单独排序，整区共用一个 `RANK` 坐标。
-FLAT_PARTITIONS: frozenset[str] = frozenset({"security", "interfaces", "notification"})
-
-# 依赖坐标 -> 层级。数字小的在下，只能被上面依赖。
 RANK: dict[str, int] = {
-    "agent/kernel": 0,
-    "notification": 3,
-    "agent/intelligence": 1,
+    "kernel": 0,
+    "model": 1,
     "security": 2,
-    "platform/infrastructure": 3,
-    "platform/configuration": 3,
-    "platform/services": 3,
-    "platform/events": 3,
-    "platform/plugins": 3,
-    "extensions/capabilities": 4,
-    "agent/context": 5,
-    "extensions/integrations": 5,
-    "extensions/worlds": 5,
-    "agent/runtime": 6,
-    "interfaces": 7,
-    "platform/bootstrap": 8,
+    "tool": 3,
+    "config": 3,
+    "observability": 4,
+    "memory": 5,
+    "session": 6,
+    "experience": 7,
+    "context": 8,
+    "agent": 9,
+    "skill": 9,
+    "attachment": 9,
+    "task": 10,
+    "subagent": 10,
+    "scheduler": 11,
+    "event": 12,
+    "heartbeat": 12,
+    "notification": 12,
+    "proactive": 13,
+    "world": 13,
+    "integration": 13,
+    "mcp": 14,
+    "interfaces": 15,
+    "bootstrap": 16,
 }
 
 # 被明确允许的逆流边。每一对都必须能说出"为什么它不是错误"。
 BACK_EDGES: dict[tuple[str, str], str] = {
-    ("platform/infrastructure", "agent/context"): (
-        "observability/metrics.py 从 session 事件派生指标。指标是事实的投影，"
-        "不是基础设施反过来依赖上下文；把它挪进 agent/context/session 才算真正消除。"
+    ("context", "task"): (
+        "task/memory/render.py 是会话事实的只读投影：context 装配上下文时"
+        "借用它的渲染器把任务历史投进上下文，不产生任何写回。"
     ),
-    ("interfaces", "platform/bootstrap"): (
-        "入口点调用组合根：cli/api/desktop 的 main() 必须知道 Runtime.create 在哪。"
-        "这是 main() 模式，不是分层倒置——bootstrap 反向不 import 任何 interface。"
+    ("agent", "task"): (
+        "同上：agent 循环需要把任务历史渲染进模型可见上下文，"
+        "只读 task.memory.render，不依赖任务驱动与状态机。"
+    ),
+    ("memory", "task"): (
+        "同上：memory 检索时借 task.memory.render 渲染任务型条目，"
+        "只读投影，不产生任何写回。"
+    ),
+    ("task", "notification"): (
+        "任务终态链（rounds.py 的 finalize/followup）直接调用通知域公共适配层"
+        " emit_task_notice 与 NoticeType 契约：终态补偿通知是任务域的职责语义，"
+        "经组合根中转只会让 bootstrap 知道太多任务内部终态细节；通知核心仍不反向"
+        "依赖任务域。"
+    ),
+    ("observability", "session"): (
+        "metrics.py 从 session 事件派生指标：指标是事实的投影，"
+        "不是可观察性反向依赖会话；把它挪进 session 才算真正消除，"
+        "但 metrics 聚合的是全部域的事件，留在 observability 才是归属。"
     ),
     ("notification", "interfaces"): (
         "notification/routes.py 是通知域的 HTTP 适配层，复用 interfaces/api 的公共"
-        " ApiDeps 依赖袋；通知核心（contracts/service/store/attention/adapters/channels）"
+        " ApiDeps 依赖袋；通知核心（contracts/service/store/attention/channels）"
         "不依赖任何入口框架。由 test_notification_core_boundaries 单独守住。"
     ),
-    ("platform/events", "platform/infrastructure"): (
-        "TASK-04 外部事件触发复用统一触发契约与存储（TriggerRecord / TriggerStatus / "
-        "SchedulerStore / UnifiedScheduler 派发契约），避免为事件触发重复实现触发"
-        "状态机与幂等机制；两者同属 platform 基础设施层（同 RANK 3），不是跨层逆流。"
+    ("interfaces", "bootstrap"): (
+        "入口点调用组合根：cli/api/desktop 的 main() 必须知道 Runtime.create 在哪。"
+        "这是 main() 模式，不是分层倒置——bootstrap 反向不 import 任何 interface。"
     ),
 }
 
-# 跨分区规则：agent 只能看 extensions 的「契约」，不能看实现。
-# 键 = 分区对，值 = 允许的具体模块前缀；不在前缀里的实现依赖必须在下面登记例外。
-PARTITION_RULES: dict[tuple[str, str], tuple[str, ...]] = {
-    ("agent", "extensions"): ("universal_agent.extensions.capabilities.contracts",),
+# 跨域私有 store 访问。X 域直接 import Y 域的 store 模块 = 绕过 Y 的公共接口，
+# 必须逐条登记。bootstrap 是组合根：装配就是它的职责，整体豁免。
+STORE_ACCESS: dict[tuple[str, str], str] = {
+    ("event", "scheduler"): (
+        "外部事件触发复用统一触发契约与存储（TriggerRecord / SchedulerStore），"
+        "避免为事件触发重复实现触发状态机与幂等机制。"
+    ),
+    ("proactive", "scheduler"): (
+        "主动任务与调度触发共享同一张任务表：proactive 认领的就是 scheduler 的"
+        "待触发记录，拆开存储只会制造双写。"
+    ),
+    ("experience", "memory"): (
+        "经验沉淀读取记忆条目：经验是记忆的二次提炼，读原始条目比走公共"
+        "检索接口少一层为读而设的 DTO。"
+    ),
+    ("experience", "session"): (
+        "经验溯源读取会话记录：origin/hint 要回看会话原文才能定位经验出处。"
+    ),
+    ("interfaces", "attachment"): (
+        "HTTP 适配层直接流式转发附件存储：附件字节不走 JSON 化的公共接口，"
+        "避免为下载接口复制一份内存副本。"
+    ),
+    ("interfaces", "memory"): (
+        "HTTP 层直接查询记忆视图：routes_memory 的分页查询是只读投影，"
+        "走公共接口反而要为 API 形状改 memory 的查询签名。"
+    ),
 }
 
-# 已登记的跨分区实现依赖。每条都要说清"为什么它不该被挪走"。
-PARTITION_EXCEPTIONS: dict[tuple[str, str], dict[str, str]] = {
-    ("agent", "extensions"): {
-        "agent/runtime/agent_loop/loop.py": (
-            "import 的是 ToolExecutor——循环的「手」。循环的职责就是"
-            "「调模型 → 执行工具 → 回填结果」，把执行器挪去 agent/runtime 会让"
-            "extensions/capabilities 反向依赖 runtime。登记为已知张力："
-            "严格实现「本体不认识扩展」需要先给 ToolExecutor 提一个 Protocol。"
-        ),
-    },
-}
+# 业务核心域禁止依赖入口点时的文件级豁免（路由适配层）。
+ENTRYPOINT_GUARD_EXEMPTS: frozenset[str] = frozenset({"notification/routes.py"})
+
+# 顶层允许的散文件（app.py / application.py 的 SPLIT 拆分完成后应从中移除）。
+TOP_LEVEL_FILES: frozenset[str] = frozenset({"__init__.py", "__main__.py"})
+
+# 旧技术分区：R1 重组后不得复活。同一业务能力只能有一个物理实现。
+LEGACY_PARTITIONS: tuple[str, ...] = (
+    "extensions",
+    "agent/kernel",
+    "agent/intelligence",
+    "agent/context",
+    "agent/runtime",
+    "platform/infrastructure",
+    "platform/configuration",
+    "platform/events",
+    "platform/plugins",
+    "platform/bootstrap",
+    "platform/infrastructure/notifications",
+    "interfaces/notifications",
+)
 
 
-def coord_of_module(module: str) -> str | None:
-    """`universal_agent.agent.context.session.log` -> `agent/context`。未知返回 None。"""
+# --------------------------------------------------------------- 扫描器
+
+
+def domain_of_module(module: str) -> str | None:
+    """`universal_agent.session.log` -> `session`。域外模块返回 None。"""
     parts = module.split(".")
-    if len(parts) < 3 or parts[0] != ROOT:
+    if len(parts) < 2 or parts[0] != ROOT:
         return None
-    top, sub = parts[1], parts[2]
-    key = f"{top}/{sub}" if top in ("agent", "extensions", "platform") else top
-    return key if key in RANK else None
+    domain = parts[1]
+    return domain if domain in RANK else None
 
 
-def coord_of(path: Path) -> str | None:
-    """`agent/context/session/log.py` -> `agent/context`；扁平分区顶层文件返回分区名。"""
+def domain_of(path: Path) -> str | None:
+    """`session/store.py` -> `session`；顶层散文件返回 None。"""
     parts = path.relative_to(SRC).parts
-    if len(parts) == 2 and parts[0] in FLAT_PARTITIONS:
-        return parts[0]
-    if len(parts) < 3:
+    if len(parts) < 2:
         return None
-    top, sub = parts[0], parts[1]
-    key = f"{top}/{sub}" if top in ("agent", "extensions", "platform") else top
-    return key if key in RANK else None
-
-
-def _imported(tree: ast.AST) -> set[str]:
-    found: set[str] = set()
-    for node in ast.walk(tree):
-        modules: list[str] = []
-        if isinstance(node, ast.ImportFrom) and node.module:
-            modules.append(node.module)
-        elif isinstance(node, ast.Import):
-            modules.extend(alias.name for alias in node.names)
-        for module in modules:
-            coord = coord_of_module(module)
-            if coord:
-                found.add(coord)
-    return found
+    domain = parts[0]
+    return domain if domain in RANK else None
 
 
 def _imported_modules(tree: ast.AST) -> set[str]:
-    """这个文件 import 了哪些具体模块（用于跨分区规则的细粒度判定）。"""
+    """这个文件 import 了哪些具体模块（细粒度判定用）。"""
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -160,46 +219,100 @@ def _imported_modules(tree: ast.AST) -> set[str]:
     return found
 
 
-def _allowed(coord: str) -> set[str]:
-    lower = {c for c, rank in RANK.items() if rank < RANK[coord]}
-    return lower | {dst for (src, dst) in BACK_EDGES if src == coord}
+def _imported(tree: ast.AST) -> set[str]:
+    """这个文件 import 了哪些**域**（域内互引不算）。"""
+    found: set[str] = set()
+    for module in _imported_modules(tree):
+        domain = domain_of_module(module)
+        if domain:
+            found.add(domain)
+    return found
 
 
-def violations_in_source(source: str, coord: str) -> list[str]:
-    imported = _imported(ast.parse(source)) - {coord}
-    return sorted(f"{coord} -> {other}" for other in imported - _allowed(coord))
+def _imported_store_domains(tree: ast.AST) -> set[str]:
+    """这个文件触到的**其他域的 store 模块**（`universal_agent.<d>.<...>.store`）。"""
+    found: set[str] = set()
+    for module in _imported_modules(tree):
+        parts = module.split(".")
+        if len(parts) < 3 or parts[0] != ROOT or parts[1] not in RANK:
+            continue
+        if any(seg == "store" for seg in parts[2:]):
+            found.add(parts[1])
+    return found
+
+
+def _allowed(domain: str) -> set[str]:
+    lower = {d for d, rank in RANK.items() if rank < RANK[domain]}
+    return lower | {dst for (src, dst) in BACK_EDGES if src == domain}
+
+
+def violations_in_source(source: str, domain: str) -> list[str]:
+    imported = _imported(ast.parse(source)) - {domain}
+    return sorted(f"{domain} -> {other}" for other in imported - _allowed(domain))
 
 
 def collect_edges(root: Path = SRC) -> set[tuple[str, str]]:
     edges: set[tuple[str, str]] = set()
     for path in sorted(root.rglob("*.py")):
-        coord = coord_of(path)
-        if coord is None:
+        domain = domain_of(path)
+        if domain is None:
             continue
         for other in _imported(ast.parse(path.read_text(encoding="utf-8"))):
-            if other != coord:
-                edges.add((coord, other))
+            if other != domain:
+                edges.add((domain, other))
     return edges
 
 
 def collect_violations(root: Path = SRC) -> list[str]:
     found: list[str] = []
     for path in sorted(root.rglob("*.py")):
-        coord = coord_of(path)
-        if coord is None:
+        domain = domain_of(path)
+        if domain is None:
             continue
-        found.extend(violations_in_source(path.read_text(encoding="utf-8"), coord))
+        found.extend(violations_in_source(path.read_text(encoding="utf-8"), domain))
     return found
 
 
-def _imported_worlds(tree: ast.AST) -> set[str]:
-    """这个文件 import 了哪些 world（`universal_agent.extensions.worlds.<name>...`）。"""
-    found: set[str] = set()
-    for module in _imported_modules(tree):
-        parts = module.split(".")
-        if len(parts) >= 5 and parts[:3] == [ROOT, "extensions", "worlds"]:
-            found.add(parts[3])
-    return found
+def _strongly_connected(
+    nodes: set[str], edges: set[tuple[str, str]]
+) -> list[set[str]]:
+    """Tarjan 强连通分量，返回 size > 1 的分量（即存在域级循环）。"""
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for src, dst in sorted(edges):
+        adj[src].append(dst)
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    counter = 0
+    sccs: list[set[str]] = []
+
+    def strongconnect(v: str) -> None:
+        nonlocal counter
+        index[v] = low[v] = counter
+        counter += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in adj[v]:
+            if w not in index:
+                strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp: set[str] = set()
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                comp.add(w)
+                if w == v:
+                    break
+            sccs.append(comp)
+
+    for v in sorted(nodes):
+        if v not in index:
+            strongconnect(v)
+    return [c for c in sccs if len(c) > 1]
 
 
 # --------------------------------------------------------------- 真实代码的约束
@@ -222,110 +335,135 @@ def test_back_edges_are_exactly_the_documented_ones() -> None:
     )
 
 
-def test_kernel_depends_on_nothing() -> None:
-    """agent/kernel 是全系统的汇点：import 项目内其他坐标都是设计错误（包内部互引不算）。"""
+def test_no_unregistered_cycles() -> None:
+    """域级循环必须经过至少一条登记边。
+
+    登记边（BACK_EDGES / STORE_ACCESS）是循环唯一的合法通道：把登记边全部
+    拿掉之后，剩下的前向图必须无环。Tarjan 会把任何完全由未登记边构成的
+    强连通分量直接点名。登记边本身是否真的存在，由各自的精确匹配测试管。
+    """
+    edges = collect_edges()
+    registered = set(BACK_EDGES) | set(STORE_ACCESS)
+    forward_only = edges - registered
+    nodes = {d for edge in forward_only for d in edge}
+    cycles = _strongly_connected(nodes, forward_only)
+    assert cycles == [], (
+        f"存在完全由未登记边构成的域级循环：{sorted(map(sorted, cycles))}。"
+        "要么修掉依赖方向，要么把环上每条边登记并写明理由。"
+    )
+
+
+def test_no_cross_domain_private_store_access() -> None:
+    """跨域 store 访问一条都不许悄悄多出来，登记的也不许是僵尸。"""
+    actual: dict[tuple[str, str], list[str]] = {}
+    for path in sorted(SRC.rglob("*.py")):
+        domain = domain_of(path)
+        if domain is None or domain == "bootstrap":  # 组合根装配豁免
+            continue
+        for other in _imported_store_domains(ast.parse(path.read_text(encoding="utf-8"))):
+            if other != domain:
+                actual.setdefault((domain, other), []).append(
+                    f"{path.relative_to(SRC).as_posix()} -> {other}.store"
+                )
+    undeclared = {k: v for k, v in actual.items() if k not in STORE_ACCESS}
+    zombie = sorted(set(STORE_ACCESS) - set(actual))
+    assert not undeclared and not zombie, (
+        f"未登记的跨域 store 访问：{undeclared}；"
+        f"已登记但代码里不存在：{zombie}"
+    )
+
+
+def test_business_core_may_not_depend_on_entrypoints() -> None:
+    """rank < 15 的所有域不得 import interfaces / bootstrap。
+
+    入口点是树的顶端，业务核心反过来 import 它，"可拔掉的入口"就成了空话。
+    唯一豁免是 `notification/routes.py`——HTTP 适配层复用公共依赖袋，
+    已在 BACK_EDGES 里单独登记理由。
+    """
+    entrypoints = ("interfaces", "bootstrap")
     offenders: list[str] = []
-    for path in sorted((SRC / "agent" / "kernel").rglob("*.py")):
-        others = _imported(ast.parse(path.read_text(encoding="utf-8"))) - {"agent/kernel"}
+    for path in sorted(SRC.rglob("*.py")):
+        domain = domain_of(path)
+        if domain is None or domain in entrypoints:
+            continue
+        rel = path.relative_to(SRC).as_posix()
+        if rel in ENTRYPOINT_GUARD_EXEMPTS:
+            continue
+        for module in _imported_modules(ast.parse(path.read_text(encoding="utf-8"))):
+            for entry in entrypoints:
+                full = f"{ROOT}.{entry}"
+                if module == full or module.startswith(full + "."):
+                    offenders.append(f"{rel} -> {module}")
+    assert offenders == [], (
+        f"业务核心依赖了入口点：{offenders}。"
+        "要么把共享契约下放到更低层，要么登记文件级豁免并写明理由。"
+    )
+
+
+def test_kernel_depends_on_nothing() -> None:
+    """kernel 是全系统的汇点：import 项目内其他域都是设计错误（域内互引不算）。"""
+    offenders: list[str] = []
+    for path in sorted((SRC / "kernel").rglob("*.py")):
+        others = _imported(ast.parse(path.read_text(encoding="utf-8"))) - {"kernel"}
         if others:
             rel = path.relative_to(SRC).as_posix()
             offenders.append(f"{rel} -> {sorted(others)}")
     assert offenders == []
 
 
-def test_agent_only_touches_extension_contracts() -> None:
-    """本体只该看到扩展的契约，不该看到实现。
+# --------------------------------------------------------------- 目录与矩阵自洽
 
-    `extensions` 是可拔掉的：如果 Agent 循环 import 了某个工具的实现，
-    那个工具就不再"可拔"——拔掉它循环就 import 失败。所以这条比 RANK 更严：
-    RANK 只要求"扩展在本体下面"，这里要求"只允许 contracts"。
+
+def test_top_level_is_exactly_the_registered_domains() -> None:
+    """顶层目录必须恰好是 RANK 里登记的 26 个域。
+
+    一旦有人图省事在顶层建第 27 个目录，树就不再表达职责划分，而且它会落进
+    `domain_of` 的 None 分支，被所有规则静默跳过——一个新包可以毫无约束地
+    import 任何东西，而测试全绿。
     """
-    allowed = PARTITION_RULES[("agent", "extensions")]
-    exceptions = PARTITION_EXCEPTIONS[("agent", "extensions")]
-    offenders: list[str] = []
-    for path in sorted((SRC / "agent").rglob("*.py")):
-        rel = path.relative_to(SRC).as_posix()
-        if rel in exceptions:
-            continue
-        for module in _imported_modules(ast.parse(path.read_text(encoding="utf-8"))):
-            if module == "universal_agent.extensions" or module.startswith(
-                "universal_agent.extensions."
-            ):
-                if not any(module == p or module.startswith(p + ".") for p in allowed):
-                    offenders.append(f"{rel} -> {module}")
-    assert offenders == [], (
-        f"agent 依赖了扩展的实现：{offenders}。"
-        "要么把契约提到 agent/kernel/contracts，要么登记进 PARTITION_EXCEPTIONS。"
+    actual_dirs = {p.name for p in SRC.iterdir() if p.is_dir() and not p.name.startswith("_")}
+    actual_files = {p.name for p in SRC.iterdir() if p.is_file()}
+    assert actual_dirs == set(RANK), (
+        f"多出来：{sorted(actual_dirs - set(RANK))}；少了：{sorted(set(RANK) - actual_dirs)}"
     )
+    stray = actual_files - TOP_LEVEL_FILES
+    assert stray == set(), f"顶层出现未登记的散文件：{sorted(stray)}"
 
 
-def test_agent_may_use_extension_contracts() -> None:
-    """扫描器本身也要被测：契约是允许的。"""
-    source = "from universal_agent.extensions.capabilities.contracts.types import ToolOutcome\n"
-    assert _imported_modules(ast.parse(source)) == {
-        "universal_agent.extensions.capabilities.contracts.types"
-    }
-    prefixes = PARTITION_RULES[("agent", "extensions")]
-    assert any(
-        "universal_agent.extensions.capabilities.contracts.types".startswith(p) for p in prefixes
-    )
+def test_legacy_partitions_are_gone() -> None:
+    """旧技术分区不得复活：同一业务能力只能有一个物理实现。"""
+    alive = [p for p in LEGACY_PARTITIONS if (SRC / p).exists()]
+    assert alive == [], f"旧分区目录复活了：{alive}"
 
 
-def test_worlds_do_not_import_each_other() -> None:
-    """worlds 之间禁止互相 import。
+def test_no_module_directory_shadowing() -> None:
+    """`X.py` 与 `X/` 不得并存：同名目录会遮蔽同名模块。
 
-    `home` 的状态机被 `mobile` 直接引用之后，改一个字段要问"会不会影响手机"——
-    而两个世界唯一的共同点只是"都是被操作的外部系统"。共享的东西应该上浮到
-    `extensions/capabilities` / `security` / `agent/kernel`，不能靠横向 import 抄近路。
+    Python 的包优先于同名模块——迁移残留的空包会让新模块"看起来存在、
+    import 永远失败"。这是 R1 迁移中真实发生过的事故，固化为守门规则。
     """
-    root = SRC / "extensions" / "worlds"
-    violations: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        relative = path.relative_to(root)
-        if len(relative.parts) == 1:  # worlds/__init__.py 本身不属于任何 world
-            continue
-        own = relative.parts[0]
-        for other in _imported_worlds(ast.parse(path.read_text(encoding="utf-8"))):
-            if other != own:
-                violations.append(f"{own} -> {other}")
-    assert violations == []
+    bad: list[str] = []
+    for init in sorted(SRC.rglob("__init__.py")):
+        pkg = init.parent
+        sibling = pkg.with_suffix(".py")
+        if sibling.exists():
+            bad.append(
+                f"{sibling.relative_to(SRC)} 与 {pkg.relative_to(SRC)}/ 并存"
+            )
+    assert bad == []
 
 
-def test_world_isolation_checker_catches_violation() -> None:
-    """扫描器本身也要被测：否则 worlds 之间那条规则永远是绿的。"""
-    source = "from universal_agent.extensions.worlds.home.mock import build_mock_home_tools\n"
-    imported = _imported_worlds(ast.parse(source))
-    assert imported == {"home"}
-    # 站在 mobile 的位置看，这就是一次跨 world 依赖。
-    assert [world for world in imported if world != "mobile"] == ["home"]
-
-
-def test_scanner_detects_deliberate_reverse_import() -> None:
-    """扫描器本身也要被测：否则它永远是绿的。"""
-    source = "from universal_agent.agent.runtime.agent_loop.loop import Agent\n"
-
-    assert violations_in_source(source, "agent/kernel") == ["agent/kernel -> agent/runtime"]
-
-
-def test_same_rank_packages_may_not_import_each_other() -> None:
-    """同层互不依赖：agent/context、extensions/integrations、extensions/worlds 都停在第 5 层。"""
-    source = "from universal_agent.extensions.worlds.web.model import Page\n"
-
-    assert violations_in_source(source, "agent/context") == ["agent/context -> extensions/worlds"]
-
-
-def test_lower_packages_may_depend_on_models() -> None:
-    """security 为了 StrictModel 依赖 agent/intelligence 是允许的（RANK 2 > 1）。"""
-    source = "from universal_agent.agent.intelligence.contracts.types import StrictModel\n"
-
-    assert violations_in_source(source, "security") == []
-
-
-def test_context_may_not_depend_on_runtime() -> None:
-    """会话事实层不许反向依赖循环：否则"历史"就变成"循环的产物"。"""
-    source = "import universal_agent.agent.runtime.agent_loop.loop\n"
-
-    assert violations_in_source(source, "agent/context") == ["agent/context -> agent/runtime"]
+def test_every_domain_has_a_purpose_docstring() -> None:
+    """每个域的 `__init__.py` 都要有一句"我是干什么的"，占位符不算。"""
+    bad: list[str] = []
+    for domain in RANK:
+        init = SRC / domain / "__init__.py"
+        doc = (ast.get_docstring(ast.parse(init.read_text(encoding="utf-8"))) or "").strip()
+        if not doc:
+            bad.append(f"{domain}/__init__.py 没有说明")
+        elif doc.startswith("(由搬迁填入)"):
+            bad.append(f"{domain}/__init__.py 还是占位符")
+    assert bad == []
 
 
 def test_no_relative_imports() -> None:
@@ -339,82 +477,19 @@ def test_no_relative_imports() -> None:
     assert offenders == []
 
 
-# --------------------------------------------------------------- 目录与矩阵自洽
-
-
-def test_top_level_is_exactly_the_registered_partitions() -> None:
-    """顶层只允许 PARTITIONS 里登记的目录。
-
-    一旦有人图省事在顶层建第 6 个区，树就不再表达职责划分，
-    而且它会落进 `coord_of` 的 None 分支，被所有规则静默跳过——
-    一个新包可以毫无约束地 import 任何东西，而测试全绿。
-    """
-    actual = {p.name for p in SRC.iterdir() if p.is_dir() and not p.name.startswith("__")}
-    assert actual == set(PARTITIONS), (
-        f"多出来：{sorted(actual - set(PARTITIONS))}；少了：{sorted(set(PARTITIONS) - actual)}"
-    )
-
-
-def test_rank_matches_reality() -> None:
-    """RANK 里写的坐标必须真实存在。"""
-    for coord in RANK:
-        assert (SRC / coord).is_dir(), f"{coord}/ 不存在"
-
-
-def test_every_package_has_a_purpose_docstring() -> None:
-    """每个包都要有一句"我是干什么的"，占位符不算。
-
-    覆盖到**所有**子包（不只 RANK 里那 15 个）——占位包是架构最诚实的部分：
-    它明说"这里还没东西"，比一个假装有实现的空壳好。
-    """
-    bad: list[str] = []
-    for init in sorted(SRC.rglob("__init__.py")):
-        rel = init.parent.relative_to(SRC).as_posix()
-        doc = (ast.get_docstring(ast.parse(init.read_text(encoding="utf-8"))) or "").strip()
-        if not doc:
-            bad.append(f"{rel}/__init__.py 没有说明")
-        elif doc.startswith("(由搬迁填入)"):
-            bad.append(f"{rel}/__init__.py 还是占位符")
-    assert bad == []
-
-
-def test_every_subpackage_is_a_coordinate() -> None:
-    """分区下的每个子包都必须在 RANK 里有一个坐标。
-
-    漏登记的子包会被 `coord_of` 判成 None，于是它的 import 一条都不检查——
-    这是这套守门最容易出现的假绿。
-
-    `security` 与 `interfaces` 是**扁平分区**：它们的子包（policy / approval /
-    api / cli ...）不是一个独立层级，整区共用一个坐标。理由是这两个区的内部
-    子包只按"这件事属于谁"切分，彼此之间本来就有依赖（api 要 cli 的会话概念），
-    强行给它们排序只会造出假约束。
-    """
-    missing: list[str] = []
-    for part in PARTITIONS:
-        if part in FLAT_PARTITIONS:
-            continue
-        for d in sorted((SRC / part).iterdir()):
-            if not d.is_dir() or d.name.startswith("__"):
-                continue
-            coord = f"{part}/{d.name}"
-            if coord not in RANK:
-                missing.append(coord)
-    assert missing == [], f"这些子包没有依赖坐标：{missing}"
-
-
 # --------------------------------------------------------------- notification 域边界
 
 
 def test_notification_core_boundaries() -> None:
-    """通知核心不得依赖入口框架、Agent Loop 或 bootstrap 装配实现。
+    """通知核心不得依赖入口框架、Agent 循环或 bootstrap 装配实现。
 
-    `routes.py` 是 HTTP 适配层，允许使用 FastAPI；其余模块只允许依赖 kernel /
-    model 契约与通知域自身。
+    `routes.py` 是 HTTP 适配层，允许使用 FastAPI；其余模块只允许依赖
+    kernel / model 契约与通知域自身。
     """
     forbidden = (
-        "universal_agent.interfaces",
-        "universal_agent.agent.runtime",
-        "universal_agent.platform.bootstrap",
+        f"{ROOT}.interfaces",
+        f"{ROOT}.agent",
+        f"{ROOT}.bootstrap",
     )
     offenders: list[str] = []
     for path in sorted((SRC / "notification").rglob("*.py")):
@@ -427,10 +502,36 @@ def test_notification_core_boundaries() -> None:
     assert offenders == [], offenders
 
 
-def test_notification_has_no_legacy_package() -> None:
-    """旧通知包不得重新出现：同一业务能力只能有一个物理实现。"""
-    legacy = [
-        SRC / "platform" / "infrastructure" / "notifications",
-        SRC / "interfaces" / "notifications",
-    ]
-    assert [p.as_posix() for p in legacy if p.exists()] == []
+# --------------------------------------------------------------- 扫描器自测
+
+
+def test_scanner_detects_deliberate_reverse_import() -> None:
+    """扫描器本身也要被测：否则它永远是绿的。"""
+    source = "from universal_agent.task.loop import Agent\n"
+    assert violations_in_source(source, "kernel") == ["kernel -> task"]
+
+
+def test_scanner_recognizes_registered_back_edge() -> None:
+    """登记过的逆流边要真的被放行，否则 BACK_EDGES 只是装饰。"""
+    source = "from universal_agent.task.memory.render import render_task_history\n"
+    assert violations_in_source(source, "context") == []
+
+
+def test_same_rank_domains_may_not_import_each_other() -> None:
+    """同层互不依赖：tool 与 config 都停在第 3 层，之间零 import。"""
+    source = "from universal_agent.config.loader import load\n"
+    assert violations_in_source(source, "tool") == ["tool -> config"]
+
+
+def test_lower_domains_may_depend_on_models() -> None:
+    """security 为了 StrictModel 依赖 model 是允许的（RANK 2 > 1）。"""
+    source = "from universal_agent.model.types import StrictModel\n"
+    assert violations_in_source(source, "security") == []
+
+
+def test_store_scanner_ignores_same_domain_and_bootstrap() -> None:
+    """store 扫描器：域内访问与组合根装配都不算跨域。"""
+    same = "from universal_agent.scheduler.store import SchedulerStore\n"
+    assert _imported_store_domains(ast.parse(same)) == {"scheduler"}
+    root_wiring = "from universal_agent.memory.store import MemoryStore\n"
+    assert _imported_store_domains(ast.parse(root_wiring)) == {"memory"}

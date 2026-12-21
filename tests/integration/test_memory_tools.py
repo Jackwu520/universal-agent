@@ -10,8 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
     AppliesTo,
     ExperienceMeta,
     MemorySource,
@@ -20,12 +20,12 @@ from universal_agent.agent.context.memory.providers.store import (
     build_memory_tools,
     memory_line,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.policy.permission import DangerLevel
 
 _CTX = ToolContext(session_id="s_test", turn=0, step=0)
 
@@ -769,7 +769,7 @@ async def test_experience_write_is_always_a_candidate_with_the_current_session(
 
 def _store_of(tools: dict[str, ToolDefinition]) -> MemoryStore:
     """从工具闭包里取回 store：插件的公开接口只有工具列表，测试需要看落盘结果。"""
-    from universal_agent.agent.context.memory.providers import store as store_module
+    from universal_agent.memory import store as store_module
 
     holders = [
         cell.cell_contents

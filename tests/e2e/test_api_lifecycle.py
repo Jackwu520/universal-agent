@@ -14,12 +14,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import LifecycleState
+from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import LifecycleState
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")
 
@@ -83,7 +86,7 @@ def test_lifespan_without_task_driver_only_registers_reminders(tmp_path: Path) -
 def test_partial_startup_failure_cleans_up_started_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from universal_agent.platform.bootstrap.persistent import PersistentTaskDriver
+    from universal_agent.bootstrap.persistent import PersistentTaskDriver
 
     settings = _settings(tmp_path, task_driver=True)
     runtime = _run(_runtime(settings))
@@ -194,8 +197,8 @@ async def test_cli_single_turn_does_not_start_background_lifecycle(
     """`ua run` 保持单次执行语义：不启动绝对路径的常驻组件/提醒调度。"""
     from types import SimpleNamespace
 
+    from universal_agent.bootstrap.lifecycle import RuntimeLifecycle
     from universal_agent.interfaces.cli import cli
-    from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle
 
     settings = _settings(tmp_path, task_driver=False)
     runtime = await _runtime(settings)

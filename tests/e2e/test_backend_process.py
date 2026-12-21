@@ -29,23 +29,26 @@ from typing import Any
 
 import httpx
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
-from universal_agent.agent.kernel.types.ids import SessionId
-from universal_agent.interfaces.api import server
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.events import (
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
+    build_event_trigger_record,
     event_content_hash,
 )
-from universal_agent.platform.events.contracts import build_event_trigger_record
-from universal_agent.platform.events.store import EventLifecycleStatus, StoredEvent
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.event.store import (
+    EventLifecycleStatus,
+    StoredEvent,
+)
+from universal_agent.interfaces.api import server
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalPhase,
+)
+from universal_agent.kernel.ids import SessionId
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -54,7 +57,10 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerReason,
     build_trigger_record,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src"

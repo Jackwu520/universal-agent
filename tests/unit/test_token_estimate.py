@@ -12,12 +12,12 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.intelligence.contracts.meter import (
+from universal_agent.model.meter import (
     CHARS_PER_TOKEN,
     IMAGE_CHARS,
     TokenMeter,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     ImageBlock,
     SystemMessage,
@@ -157,9 +157,9 @@ def test_estimate_parts_counts_images_separately() -> None:
 
 def test_shared_constants_stay_aligned_across_layers() -> None:
     """跨层常量靠测试钉住：meter 不能反向 import context 层（分层规则）。"""
-    from universal_agent.agent.context.builder.builder import IMAGE_CHARS as BUILDER_IMAGE_CHARS
-    from universal_agent.agent.context.builder.compact import SUMMARY_MARK
-    from universal_agent.agent.intelligence.contracts.meter import _SUMMARY_MARK
+    from universal_agent.context.builder import IMAGE_CHARS as BUILDER_IMAGE_CHARS
+    from universal_agent.context.compact import SUMMARY_MARK
+    from universal_agent.model.meter import _SUMMARY_MARK
 
     assert IMAGE_CHARS == BUILDER_IMAGE_CHARS
     assert _SUMMARY_MARK == SUMMARY_MARK
@@ -175,10 +175,10 @@ def test_cjk_aware_conversion_is_shared_and_bounded() -> None:
     - 任意全中文/中英混合文本，只要长度不超过 `tokens_to_chars(budget)`，实际
       估算就不会超出该 token 预算（偏差只有每条消息 4 token 的固定开销）。
     """
-    from universal_agent.agent.intelligence.contracts.meter import (
-        chars_to_tokens,
-        tokens_to_chars,
-    )
+    from universal_agent.model.meter import (
+    chars_to_tokens,
+    tokens_to_chars,
+)
 
     chinese = "上下文预算" * 1_000  # 5000 个汉字
     ascii_text = "abcde" * 1_000  # 5000 个 ASCII 字符

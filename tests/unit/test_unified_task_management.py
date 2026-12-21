@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+)
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     PlanStepStatus,
@@ -23,15 +25,14 @@ from universal_agent.agent.kernel.types.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.task.runtime import UnifiedTaskSource
-from universal_agent.agent.runtime.task.service import (
+from universal_agent.session.log import SessionLog
+from universal_agent.task.runtime import UnifiedTaskSource
+from universal_agent.task.service import (
     TaskManagementError,
     UnifiedTaskService,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
-    build_unified_task_tools,
-)
+from universal_agent.task.tools.management import build_unified_task_tools
+from universal_agent.tool.types import ToolContext
 
 START = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 
@@ -486,8 +487,8 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
 
 
 async def _task_session_log(tmp_path: Path) -> SessionLog:
-    from universal_agent.agent.context.session.store import JsonlStore
-    from universal_agent.agent.kernel.types.ids import new_session_id
+    from universal_agent.kernel.ids import new_session_id
+    from universal_agent.session.store import JsonlStore
 
     return await SessionLog.create(
         JsonlStore(tmp_path / "sessions"),
@@ -509,12 +510,12 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
 
     注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
     """
-    from universal_agent.agent.context.session.events import TurnEndReason
-    from universal_agent.agent.intelligence.contracts.types import (
+    from universal_agent.kernel.task import ExecutionEvidence
+    from universal_agent.model.types import (
         TextBlock,
         ToolResultMessage,
     )
-    from universal_agent.agent.kernel.types.task import ExecutionEvidence
+    from universal_agent.session.events import TurnEndReason
 
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -651,7 +652,7 @@ class _StubAgent:
     """只实现 execute_unified_task_round 用到的 Agent 表面。"""
 
     def __init__(self, service: object, task_id: str, *, plan_on_turn: bool) -> None:
-        from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
+        from universal_agent.agent.loop import AgentStatus
 
         self.status = AgentStatus.IDLE
         self.inbox = _StubInbox()
@@ -673,7 +674,7 @@ async def _run_unified_round(
 ) -> object:
     from types import SimpleNamespace
 
-    from universal_agent.platform.bootstrap.persistent import execute_unified_task_round
+    from universal_agent.bootstrap.persistent import execute_unified_task_round
 
     runtime = SimpleNamespace(unified_tasks=svc, settings=SimpleNamespace(workspace=str(tmp_path)))
     return await execute_unified_task_round(
@@ -688,7 +689,7 @@ async def _run_unified_round(
 async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path) -> None:
     """FIX-01 合并节点：无预建计划的合法新任务第一次驱动即进入 Agent Loop，无需新用户消息；
     模型不作为时不无限重复派发（结构化等待），新 USER_MESSAGE 出现后 sweep 恢复驱动。"""
-    from universal_agent.platform.bootstrap.persistent import (
+    from universal_agent.task.rounds import (
         _has_user_input_since,
         _unified_run_state_ready,
     )

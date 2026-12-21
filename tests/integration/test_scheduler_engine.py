@@ -15,17 +15,20 @@ import pytest
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import (
     LifecycleState,
     RuntimeLifecycle,
     ServicePhase,
 )
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
     ReminderNotice,
@@ -41,16 +44,16 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     dedupe_key_for,
     trigger_id_for,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.platform.infrastructure.scheduler.store import (
+from universal_agent.scheduler.store import (
     SchedulerStateError,
     SchedulerStore,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

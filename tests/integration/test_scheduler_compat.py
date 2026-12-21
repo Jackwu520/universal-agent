@@ -16,11 +16,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.reminder import build_reminder_tools
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
     ScheduleKind,
@@ -33,17 +31,19 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     build_trigger_record,
     dedupe_key_for,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.reminders import (
     Reminder,
     ReminderKind,
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.platform.infrastructure.scheduler.store import (
+from universal_agent.scheduler.store import (
     SchedulerStateError,
     SchedulerStore,
 )
+from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.tool.types import ToolContext
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

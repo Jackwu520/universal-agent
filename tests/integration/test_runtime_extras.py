@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.agent.context.builder.builder import (
+from universal_agent.context.builder import (
     IMAGE_CHARS,
     KEEP_IMAGES,
     ContextBuilder,
@@ -14,8 +14,13 @@ from universal_agent.agent.context.builder.builder import (
     estimate_chars,
     group_units,
 )
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    CancelToken,
+)
+from universal_agent.kernel.errors import LlmError
+from universal_agent.model.types import (
     AssistantMessage,
     FinishReason,
     ImageBlock,
@@ -27,11 +32,16 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import LlmError
-from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
-from universal_agent.agent.runtime.task.jobs import EVENT_JOB_FINISHED, JobManager, JobState
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
+from universal_agent.task.jobs import (
+    EVENT_JOB_FINISHED,
+    JobManager,
+    JobState,
+)
 
 
 def _user(text: str) -> UserMessage:
@@ -367,8 +377,8 @@ def test_metrics_from_events() -> None:
 
 async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness  # 复用 loop 测试的装配
-    from universal_agent.agent.context.session.events import TurnEndReason
-    from universal_agent.security.policy.permission import PermissionMode
+    from universal_agent.security.permission import PermissionMode
+    from universal_agent.session.events import TurnEndReason
 
     harness = Harness(
         tmp_path,
@@ -386,7 +396,7 @@ async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
 
 async def test_tool_stream_then_text_is_two_steps(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness
-    from universal_agent.security.policy.permission import PermissionMode
+    from universal_agent.security.permission import PermissionMode
 
     harness = Harness(
         tmp_path,

@@ -12,28 +12,35 @@ from pathlib import Path
 from typing import Any
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.task import PlanMode, PlanStep, TaskActor
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.authorization.contracts import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.task import (
+    PlanMode,
+    PlanStep,
+    TaskActor,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.security.contracts import (
     ApprovalStatus,
     GrantScope,
     GrantStatus,
     ResumeStatus,
     RiskLevel,
 )
-from universal_agent.security.authorization.service import AuthorizationService
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalRequest,
     DangerLevel,
     DecisionKind,
     PermissionMode,
     Policy,
 )
+from universal_agent.security.service import AuthorizationService
 
 START = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")
@@ -662,9 +669,9 @@ def test_resume_execution_evidence_requires_real_successful_tool_result() -> Non
     """审批恢复：凭据消费不能单独作为 EXECUTED 依据（必须有本轮成功 tool/result）。"""
     from types import SimpleNamespace
 
-    from universal_agent.agent.context.session.events import SessionEventType
-    from universal_agent.agent.kernel.types.execution import ToolExecution
     from universal_agent.interfaces.api.app import resume_execution_evidence
+    from universal_agent.kernel.execution import ToolExecution
+    from universal_agent.session.events import SessionEventType
 
     def event(
         seq: int, *, call_id: str, error: bool, execution: str | None, code: str | None = None

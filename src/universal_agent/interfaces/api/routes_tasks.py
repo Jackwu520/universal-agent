@@ -21,22 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import (
-    Goal,
-    GoalAction,
-    GoalError,
-    GoalOrigin,
-    GoalPhase,
-    GoalStaleError,
-    VerificationSource,
-    VerificationState,
-)
-from universal_agent.agent.kernel.types.task import UnifiedTaskStatus
-from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
-from universal_agent.extensions.capabilities.attachments import (
+from universal_agent.attachment.store import (
     ChatAttachmentStore,
     StoredAttachment,
 )
@@ -60,6 +45,27 @@ from universal_agent.interfaces.api.product_views import (
     serialize_unified_task_view,
     session_workspace,
     task_projection,
+)
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalAction,
+    GoalError,
+    GoalOrigin,
+    GoalPhase,
+    GoalStaleError,
+    VerificationSource,
+    VerificationState,
+)
+from universal_agent.kernel.task import UnifiedTaskStatus
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.task.driver import (
+    TaskStatus,
+    assess_task,
 )
 
 # 不允许无界扫描：单次聚合最多打开这么多会话（按创建时间倒序取最新的）。
@@ -744,7 +750,7 @@ def register_task_routes(
         target = matches[0].resolve()
         if target.parent != store.root:
             raise HTTPException(status_code=404, detail="attachment not found")
-        from universal_agent.extensions.capabilities.attachments.store import classify
+        from universal_agent.attachment.store import classify
 
         kind = classify(target.name, None)
         media_type = kind.mime if kind else "application/octet-stream"

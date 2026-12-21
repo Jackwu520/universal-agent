@@ -11,7 +11,16 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.errors import LlmError
+from universal_agent.model.openai_compat import (
+    OpenAiCompatAdapter,
+    OpenAiCompatConfig,
+)
+from universal_agent.model.retry import (
+    RetryPolicy,
+    stream_with_retry,
+)
+from universal_agent.model.types import (
     BlockStart,
     FinishChunk,
     FinishReason,
@@ -21,13 +30,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolCallDelta,
     user_text,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import (
-    OpenAiCompatAdapter,
-    OpenAiCompatConfig,
-)
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
-from universal_agent.agent.kernel.exceptions.errors import LlmError
-from universal_agent.platform.infrastructure.observability.llm_trace import (
+from universal_agent.observability.llm_trace import (
     CATEGORIES,
     LlmTraceConfig,
     LlmTraceStore,
@@ -513,7 +516,7 @@ async def test_retry_chain_records_distinct_request_ids(tmp_path: Path) -> None:
     复现 Agent Loop 的真实链路：on_attempt 回调在每次 HTTP 请求前更新 ctx，
     重试时换发新 id（与 loop.py 的 _trace_attempt 一致），同一 retry_group 归因。
     """
-    from universal_agent.agent.intelligence.contracts.types import new_llm_request_id
+    from universal_agent.model.types import new_llm_request_id
 
     store = LlmTraceStore(make_config(tmp_path))
     config = OpenAiCompatConfig(

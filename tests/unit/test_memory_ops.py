@@ -13,9 +13,12 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.memory.providers import store as store_module
-from universal_agent.agent.context.memory.providers.scope import MemoryScope, normalize_scope
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.memory import store as store_module
+from universal_agent.memory.scope import (
+    MemoryScope,
+    normalize_scope,
+)
+from universal_agent.memory.store import (
     MEMORY_KINDS,
     PREFERENCE_BUDGET_CHARS,
     PREFERENCE_LIMIT,
@@ -34,8 +37,8 @@ from universal_agent.agent.context.memory.providers.store import (
     norm_list,
     preference_line,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import ToolContext
 
 _LEGACY_LINE = (
     '{"id": "m_legacy", "text": "部署用 uvicorn", "tags": ["deploy"], '

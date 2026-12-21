@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.extensions.worlds.home.ha import HaHomeStore
-from universal_agent.extensions.worlds.home.model import EntityType
+from universal_agent.world.home.ha import HaHomeStore
+from universal_agent.world.home.model import EntityType
 
 pytestmark = pytest.mark.live
 

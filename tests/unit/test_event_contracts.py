@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.platform.events.contracts import (
+from universal_agent.event.contracts import (
     MAX_CONDITION_DEPTH,
     MAX_EVENT_PAYLOAD_BYTES,
     MAX_EVENT_PAYLOAD_DEPTH,
@@ -29,7 +29,7 @@ from universal_agent.platform.events.contracts import (
     new_event_id,
     rule_matches_event,
 )
-from universal_agent.platform.events.store import (
+from universal_agent.event.store import (
     EventConflictError,
     EventLifecycleStatus,
     EventQueueFullError,
@@ -38,7 +38,7 @@ from universal_agent.platform.events.store import (
     StoredEvent,
     rule_state_key,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     TriggerOrigin,
     TriggerReason,
     TriggerRecord,

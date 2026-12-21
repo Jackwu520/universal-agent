@@ -12,27 +12,33 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import universal_agent.platform.bootstrap.application as application
+import universal_agent.bootstrap.application as application
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+)
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     PlanStepStatus,
     TaskActor,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.scheduler.contracts import (
     ScheduleKind,
     ScheduleTiming,
     ScheduleType,
     TriggerStatus,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.security.permission import PermissionMode
 
 START = datetime(2026, 12, 18, 16, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")

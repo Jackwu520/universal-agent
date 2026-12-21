@@ -16,22 +16,26 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.result_digest import (
+    build_digest,
+    render_header,
+)
+from universal_agent.tool.spill import SpillStore
+from universal_agent.tool.types import (
     ResultPolicy,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.result_digest import (
-    build_digest,
-    render_header,
-)
-from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
 
 
 class DumpArgs(BaseModel):

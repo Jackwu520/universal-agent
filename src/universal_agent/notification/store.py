@@ -33,7 +33,8 @@ from typing import Any
 
 from pydantic import Field, TypeAdapter, ValidationError, field_validator
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
+from universal_agent.model.types import StrictModel
 from universal_agent.notification.contracts import (
     DeliveryState,
     NoticePriority,
@@ -52,19 +53,6 @@ class NotificationStateError(ValueError):
 
 def _path(data_dir: Path, name: str) -> Path:
     return data_dir / "notifications" / name
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    for attempt in range(10):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
 
 
 class ChannelConfig(StrictModel):

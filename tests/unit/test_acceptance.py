@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     GoalAcceptance,
 )
-from universal_agent.agent.runtime.task.acceptance import evaluate_acceptance
+from universal_agent.task.verification import evaluate_acceptance
 
 
 def _acc(*conditions: AcceptanceCondition) -> GoalAcceptance:

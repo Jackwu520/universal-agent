@@ -17,16 +17,22 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.context.memory.providers.scope import MemoryScope
-from universal_agent.agent.context.memory.providers.store import MemorySource, MemoryStore
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
 )
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

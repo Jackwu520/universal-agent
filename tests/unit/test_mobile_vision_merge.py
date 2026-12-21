@@ -13,13 +13,17 @@
 
 from __future__ import annotations
 
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus, ToolContext
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.model import MobileError, UiNode
-from universal_agent.extensions.worlds.mobile.resources.vision import (
-    parse_enumeration,
+from universal_agent.tool.types import (
+    ActionStatus,
+    ToolContext,
 )
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.model import (
+    MobileError,
+    UiNode,
+)
+from universal_agent.world.mobile.resources.vision import parse_enumeration
+from universal_agent.world.mobile.services.device_caps import (
     ObserveArgs,
     TapArgs,
     build_mobile_tools,

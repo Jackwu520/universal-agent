@@ -29,17 +29,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolDefinition
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.stages import (
-    EVENT_TOOL_PRE_EXECUTE,
-    ToolCallStage,
-)
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.integrations.mcp.client import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.mcp.client import (
     McpCallResult,
     McpServerSpec,
     McpToolInfo,
@@ -47,16 +39,27 @@ from universal_agent.extensions.integrations.mcp.client import (
     load_mcp_server,
     python_server,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
     PermissionMode,
     Policy,
 )
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.stages import (
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+)
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+)
 
 SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"
-CLIENT_LOGGER = "universal_agent.extensions.integrations.mcp.client"
+CLIENT_LOGGER = "universal_agent.mcp.client"
 
 REFLECT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -808,7 +811,7 @@ async def test_real_include_exclude_still_work_with_validation(tmp_path: Path) -
 
 def test_public_mcp_tool_args_alias_keeps_loose_compat_contract() -> None:
     """P3-07：公开兼容类名 `McpToolArgs` 保留且仍是 extra=\"allow\" 透传语义。"""
-    from universal_agent.extensions.integrations.mcp.client import McpToolArgs
+    from universal_agent.mcp.client import McpToolArgs
 
     args = McpToolArgs.model_validate({"anything": 1, "nested": {"x": True}})
     assert args.model_dump() == {"anything": 1, "nested": {"x": True}}

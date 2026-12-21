@@ -12,7 +12,8 @@ import json
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,
@@ -24,7 +25,6 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UsageChunk,
 )
-from universal_agent.agent.kernel.types.cancel import CancelToken
 
 
 def text_stream(

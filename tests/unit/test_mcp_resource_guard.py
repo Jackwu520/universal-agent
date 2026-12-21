@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.extensions.integrations.mcp.client import (
+from universal_agent.mcp.client import (
     _file_uri_path,
     _guard_mcp_payload,
 )

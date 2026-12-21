@@ -11,18 +11,28 @@ from typing import Any
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.worlds.home.caps import build_home_tools
-from universal_agent.extensions.worlds.home.ha import HaHomeStore, HaRejected, HaUnavailable
-from universal_agent.extensions.worlds.home.model import EntityType, HomeError
-from universal_agent.security.policy.permission import PermissionMode, Policy
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.ha import (
+    HaHomeStore,
+    HaRejected,
+    HaUnavailable,
+)
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeError,
+)
 
 LIGHT = "light.living_room"
 LOCK = "lock.front_door"

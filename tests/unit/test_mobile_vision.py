@@ -17,7 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
+from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,
@@ -27,20 +31,20 @@ from universal_agent.agent.intelligence.contracts.types import (
     ReasoningDelta,
     TextDelta,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
-from universal_agent.extensions.worlds.mobile.resources.model import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.resources.model import (
     LocateResult,
     MobileError,
     UiNode,
 )
-from universal_agent.extensions.worlds.mobile.resources.vision import (
+from universal_agent.world.mobile.resources.vision import (
     OpenAiVisionLocator,
     find_in_tree,
     is_abstention,
@@ -52,9 +56,14 @@ from universal_agent.extensions.worlds.mobile.resources.vision import (
     visible_label,
     weak_label_match,
 )
-from universal_agent.extensions.worlds.mobile.services.attribution import FailureKind, classify
-from universal_agent.extensions.worlds.mobile.services.caps import LocateArgs, build_mobile_tools
-from universal_agent.security.policy.permission import DangerLevel
+from universal_agent.world.mobile.services.attribution import (
+    FailureKind,
+    classify,
+)
+from universal_agent.world.mobile.services.device_caps import (
+    LocateArgs,
+    build_mobile_tools,
+)
 
 # —————————————————————————— 输出解析 ——————————————————————————
 

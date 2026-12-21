@@ -17,12 +17,7 @@ from typing import Annotated, Any
 
 import typer
 
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.export import render_json, render_markdown
-from universal_agent.agent.intelligence.contracts.types import ReasoningDelta, TextDelta
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.runtime.state.events import (
+from universal_agent.agent.runtime_events import (
     EVENT_CHUNK,
     EVENT_NOTICE,
     EVENT_TOOL_FINISH,
@@ -31,7 +26,8 @@ from universal_agent.agent.runtime.state.events import (
     ToolFinished,
     ToolStarted,
 )
-from universal_agent.extensions.capabilities.skills.skill import SkillRegistry
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.server import (
     WriterBusyError,
     acquire_writer_lock,
@@ -40,19 +36,29 @@ from universal_agent.interfaces.api.server import (
     status_backend,
     stop_backend,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.logging.logging import setup_logging
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
-from universal_agent.platform.infrastructure.observability.summary import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.model.types import (
+    ReasoningDelta,
+    TextDelta,
+)
+from universal_agent.observability.logging import setup_logging
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.observability.summary import (
     failure_reason,
     tool_summary,
 )
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,
 )
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.export import (
+    render_json,
+    render_markdown,
+)
+from universal_agent.skill.skill import SkillRegistry
 
 app = typer.Typer(add_completion=False, help="Universal Agent 命令行")
 

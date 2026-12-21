@@ -16,24 +16,22 @@ from typing import Any
 
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.subagent.tools import (
+    build_task_status_tool,
+    build_task_tool,
+)
+from universal_agent.task.tools.goal import build_goal_tools
+from universal_agent.task.tools.todo import build_todo_tool
+from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.files import build_file_tools
+from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.execution.handles import ExecRegistry
+from universal_agent.tool.execution.local import LocalExecution
+from universal_agent.tool.types import (
     ToolDefinition,
     _compact_tool_parameters,
     _drop_root_docstring,
 )
-from universal_agent.extensions.capabilities.tools.definitions.files import build_file_tools
-from universal_agent.extensions.capabilities.tools.definitions.goal import build_goal_tools
-from universal_agent.extensions.capabilities.tools.definitions.shell import build_shell_tools
-from universal_agent.extensions.capabilities.tools.definitions.task import (
-    build_task_status_tool,
-    build_task_tool,
-)
-from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
-from universal_agent.extensions.capabilities.tools.definitions.visual.charts import (
-    build_visual_tools,
-)
-from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution
 
 
 def _all_tool_defs() -> list[ToolDefinition]:

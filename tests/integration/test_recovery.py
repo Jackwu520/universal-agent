@@ -10,23 +10,29 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.repair import (
-    TOOL_NOT_STARTED,
-    TOOL_OUTCOME_UNKNOWN,
-    plan_repair,
-    repair,
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import (
+    SessionId,
+    new_session_id,
 )
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
+    TOOL_NOT_STARTED,
+    TOOL_OUTCOME_UNKNOWN,
+    plan_repair,
+    repair,
+)
+from universal_agent.session.store import JsonlStore
 
 
 @pytest.fixture

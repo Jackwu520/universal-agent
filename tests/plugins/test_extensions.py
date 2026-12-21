@@ -9,18 +9,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolImage
-from universal_agent.extensions.capabilities.skills.skill import (
-    SkillError,
-    SkillRegistry,
-    SkillSource,
-    parse_skill_markdown,
-)
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.integrations.mcp.client import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.mcp.client import (
     DEFAULT_NOTE,
     McpError,
     McpServerSpec,
@@ -30,8 +20,25 @@ from universal_agent.extensions.integrations.mcp.client import (
     load_mcp_server,
     python_server,
 )
-from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
+from universal_agent.skill.skill import (
+    SkillError,
+    SkillRegistry,
+    SkillSource,
+    parse_skill_markdown,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolImage,
+)
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
 
 SKILL = """---
 name: coding

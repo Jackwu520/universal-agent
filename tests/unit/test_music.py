@@ -14,22 +14,29 @@ from urllib.parse import quote
 import httpx
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus, ToolContext
-from universal_agent.extensions.worlds.music.model import Track
-from universal_agent.extensions.worlds.music.providers.fake import FakeMusicProvider
-from universal_agent.extensions.worlds.music.providers.kugou import (
+from universal_agent.tool.types import (
+    ActionStatus,
+    ToolContext,
+)
+from universal_agent.world.music.model import Track
+from universal_agent.world.music.providers.fake import FakeMusicProvider
+from universal_agent.world.music.providers.kugou import (
     KuGouProvider,
     parse_track,
     unmarquee,
 )
-from universal_agent.extensions.worlds.music.seam import (
+from universal_agent.world.music.seam import (
     NOW_PLAYING,
     PLAY,
     SEARCH,
     MusicError,
     MusicSeam,
 )
-from universal_agent.extensions.worlds.music.tools import PlayArgs, SearchArgs, build_music_tools
+from universal_agent.world.music.tools import (
+    PlayArgs,
+    SearchArgs,
+    build_music_tools,
+)
 
 # 实测样本 A：同一首歌（郑浩、冰洁《琵琶曲》）在 6 秒内的连续相位。
 # 标题是**逐字旋转**的环，[2][3][4] 里 ` - 酷狗音乐` 被切在边界上——

@@ -27,37 +27,37 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import (
-    ToolContext,
-    ToolDefinition,
-)
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.stages import (
-    EVENT_TOOL_PRE_EXECUTE,
-    ToolCallStage,
-)
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.integrations.external_apis.connector import (
+from universal_agent.integration.connector import (
     ConnectorSpec,
     HttpConnector,
     HttpToolSpec,
     Method,
     load_connector,
 )
-from universal_agent.extensions.integrations.external_apis.parameter_schema import (
-    DEFAULT_DIALECT,
-    ParameterSchemaError,
-    compile_parameters_schema,
-)
-from universal_agent.security.policy.permission import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
     PermissionMode,
     Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.parameter_schema import (
+    DEFAULT_DIALECT,
+    ParameterSchemaError,
+    compile_parameters_schema,
+)
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.stages import (
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+)
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
 )
 
 BASE_URL = "https://api.example.test"

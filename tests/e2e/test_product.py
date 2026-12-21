@@ -9,16 +9,19 @@ import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover, runtime_for, settings_for
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.integrations.external_apis.connector import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.integration.connector import (
     ConnectorSpec,
     HttpConnector,
     HttpToolSpec,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.tool.types import ToolContext
 
 
 async def test_end_to_end_turn_with_approval(tmp_path: Path) -> None:

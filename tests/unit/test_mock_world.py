@@ -15,26 +15,42 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
+)
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.worlds.home.caps import build_home_tools
-from universal_agent.extensions.worlds.home.mock import MockHomeStore
-from universal_agent.extensions.worlds.home.model import EntityType, HomeSnapshot
-from universal_agent.security.policy.permission import DangerLevel, PermissionMode, Policy
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.mock import MockHomeStore
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeSnapshot,
+)
 
 SELECTION = ModelSelection(provider="fake", model="m")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)

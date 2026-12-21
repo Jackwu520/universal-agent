@@ -18,16 +18,19 @@ import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness
-from universal_agent.agent.context.session.events import SessionEventType
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
-from universal_agent.agent.runtime.agent.inbox import (
+from universal_agent.agent.inbox import (
     INTERNAL_INSTRUCTION_SOURCES,
     InboxItem,
     InboxKind,
     is_internal_instruction,
 )
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
+from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.log import SessionLog
 
 
 def _messages_of(log: SessionLog, event_type: SessionEventType) -> list[Any]:

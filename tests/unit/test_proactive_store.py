@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionRecord,
     DecisionSource,
     DecisionStatus,
 )
-from universal_agent.agent.runtime.proactive.store import (
+from universal_agent.proactive.store import (
     ProactiveAttentionState,
     ProactiveStateError,
     ProactiveStore,

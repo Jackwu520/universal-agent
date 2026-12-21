@@ -16,39 +16,39 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-import universal_agent.platform.events.service as service_module
+import universal_agent.event.service as service_module
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.extensions.worlds.home import HomeEventBridge, MockHomeStore
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import LifecycleState
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.events import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import LifecycleState
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import (
+    EVENT_EXTERNAL,
     Condition,
-    EventConflictError,
-    EventQueueFullError,
-    EventStateError,
-    EventStore,
-    EventTriggerService,
     ExternalEvent,
     PublishStatus,
     RateLimit,
     RuleStatus,
     TriggerRule,
+    build_event_trigger_record,
     event_content_hash,
 )
-from universal_agent.platform.events.contracts import (
-    EVENT_EXTERNAL,
-    build_event_trigger_record,
-)
-from universal_agent.platform.events.store import (
+from universal_agent.event.service import EventTriggerService
+from universal_agent.event.store import (
+    EventConflictError,
     EventLifecycleStatus,
+    EventQueueFullError,
+    EventStateError,
+    EventStore,
     StoredEvent,
     rule_state_key,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     ScheduleKind,
     ScheduleTiming,
@@ -59,9 +59,11 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     event_dedupe_key_for,
     event_trigger_id_for,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.store import SchedulerStore
+from universal_agent.security.permission import PermissionMode
+from universal_agent.world.home.events import HomeEventBridge
+from universal_agent.world.home.mock import MockHomeStore
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")

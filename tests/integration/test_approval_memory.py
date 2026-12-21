@@ -17,18 +17,10 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.extensions.capabilities.contracts.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
-from universal_agent.security.policy.permission import (
+from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
@@ -36,6 +28,17 @@ from universal_agent.security.policy.permission import (
     PermissionMode,
     Policy,
     Rule,
+)
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 

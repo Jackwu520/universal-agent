@@ -7,9 +7,12 @@ import asyncio
 import httpx
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.worlds.web.providers.http import HttpFetchProvider, is_private_url
-from universal_agent.extensions.worlds.web.seam import WebError
+from universal_agent.tool.types import ActionStatus
+from universal_agent.world.web.providers.http import (
+    HttpFetchProvider,
+    is_private_url,
+)
+from universal_agent.world.web.seam import WebError
 
 
 def _provider(handler, *, allow_private: bool = False) -> HttpFetchProvider:

@@ -5,8 +5,12 @@ from __future__ import annotations
 import pytest
 
 from fakes.fake_llm import text_stream, tool_stream
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,
@@ -21,7 +25,6 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UsageChunk,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
 
 FR = FinishReason
 

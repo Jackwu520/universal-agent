@@ -10,8 +10,10 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,
@@ -20,11 +22,12 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.extensions.capabilities.tools.definitions.goal import UpdateGoalArgs
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import PermissionMode
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.security.permission import PermissionMode
+from universal_agent.task.tools.goal import UpdateGoalArgs
 
 SELECTION = ModelSelection(provider="fake", model="m")
 
@@ -232,7 +235,7 @@ def test_user_amend_invalidates_verification_and_keeps_history(tmp_path: Path) -
             }
         )
         log.goal_change(completed, operation="complete", turn=1, step=1)
-        from universal_agent.agent.context.session.goal import SessionGoalService
+        from universal_agent.session.goal import SessionGoalService
 
         service = SessionGoalService(log, clock=runtime.clock)
         service.record_verification(

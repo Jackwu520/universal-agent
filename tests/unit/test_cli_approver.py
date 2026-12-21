@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from universal_agent.interfaces.cli.cli import ConsoleApprover
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalRequest,
     DangerLevel,
 )

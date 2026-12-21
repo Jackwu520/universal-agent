@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.context.builder.builder import (
+from universal_agent.context.builder import (
     ContextBuilder,
     estimate_chars,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     Message,
     SystemMessage,

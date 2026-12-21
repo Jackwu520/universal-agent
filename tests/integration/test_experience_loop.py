@@ -21,24 +21,30 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.experience.evidence import QUOTE_MIN_CHARS
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.experience.evidence import QUOTE_MIN_CHARS
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.types import (
     LlmRequest,
     StreamChunk,
     ToolResultMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.security.policy.permission import (
+from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     PermissionMode,
 )
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
+from universal_agent.tool.types import ToolContext
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

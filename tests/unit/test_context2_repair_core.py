@@ -13,20 +13,20 @@ from datetime import UTC, datetime
 
 import pytest
 
-from universal_agent.agent.context.builder.compact import (
+from universal_agent.context.compact import (
     CompactionPlan,
     carry_protected,
     deterministic_summary,
 )
-from universal_agent.agent.context.builder.task_state import render_task_state
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.context.session.task_memory import (
+from universal_agent.context.task_state import render_task_state
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.task.memory.render import (
     TaskMemoryError,
     TaskMemoryService,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
 
 START = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
 

@@ -22,34 +22,40 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.context.experience.digest import (
+from universal_agent.experience.digest import (
     ExperienceDigest,
     ToolEvidence,
     build_digest,
 )
-from universal_agent.agent.context.experience.evidence import build_evidence_verifier
-from universal_agent.agent.context.experience.origin import (
+from universal_agent.experience.evidence import build_evidence_verifier
+from universal_agent.experience.origin import (
     OriginDenial,
     OriginRejected,
     build_origin_verifier,
     verify_digest_origin,
     verify_origin_in,
 )
-from universal_agent.agent.context.experience.signals import SignalKind, detect_signals
-from universal_agent.agent.context.memory.providers.store import (
+from universal_agent.experience.signals import (
+    SignalKind,
+    detect_signals,
+)
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import SessionId
+from universal_agent.memory.store import (
     MemoryStore,
     build_memory_tools,
 )
-from universal_agent.agent.context.session.events import SessionEventType, message_payload
-from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.session.events import (
+    SessionEventType,
+    message_payload,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,

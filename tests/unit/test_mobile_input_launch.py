@@ -16,37 +16,37 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.security.permission import (
+    DangerLevel,
+    DecisionKind,
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources import apps as mobile_apps
-from universal_agent.extensions.worlds.mobile.resources.model import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.apps import apps as mobile_apps
+from universal_agent.world.mobile.resources.model import (
     DeviceInfo,
     ForegroundApp,
     MobileSnapshot,
     UiNode,
 )
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.services.device_caps import (
     LaunchArgs,
     ListAppsArgs,
     NoArgs,
     TextArgs,
     build_mobile_tools,
 )
-from universal_agent.extensions.worlds.mobile.services.verify import (
+from universal_agent.world.mobile.services.verify import (
     text_occurrences,
     verify_launch,
     verify_text,
-)
-from universal_agent.security.policy.permission import (
-    DangerLevel,
-    DecisionKind,
-    PermissionMode,
-    Policy,
 )
 
 DEVICE = DeviceInfo(serial="TEST", model="Fake", width=1080, height=2400)

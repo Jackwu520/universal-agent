@@ -10,27 +10,30 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
-from universal_agent.agent.runtime.task.subagent_runs import (
-    SubagentRunRegistry,
-    SubagentRunState,
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    CancelToken,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
-from universal_agent.extensions.capabilities.tools.definitions.task import (
-    TaskArgs,
-    _background_mode,
-)
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.security.policy.permission import (
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,
+)
+from universal_agent.subagent.runs import (
+    SubagentRunRegistry,
+    SubagentRunState,
+)
+from universal_agent.subagent.tools import (
+    TaskArgs,
+    _background_mode,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 
@@ -297,9 +300,7 @@ async def test_restart_recovery_marks_unknown(tmp_path: Path) -> None:
 
 
 def test_concurrency_summary_distinguishes_overlap_from_sum() -> None:
-    from universal_agent.platform.infrastructure.observability.llm_trace import (
-        _concurrency_summary,
-    )
+    from universal_agent.observability.llm_trace import _concurrency_summary
 
     # 两个请求完全重叠 1s：耗时之和 2000ms，墙钟跨度 1000ms，重叠 1000ms，峰值 2。
     rows = [
@@ -326,10 +327,10 @@ def test_list_requests_exposes_real_concurrency(tmp_path: Path) -> None:
     """端到端：list_requests 的 concurrency 字段必须由原始时间戳真实派生，不能恒为 0。"""
     import json
 
-    from universal_agent.platform.infrastructure.observability.llm_trace import (
-        LlmTraceConfig,
-        LlmTraceStore,
-    )
+    from universal_agent.observability.llm_trace import (
+    LlmTraceConfig,
+    LlmTraceStore,
+)
 
     root = tmp_path / "trace"
     root.mkdir()

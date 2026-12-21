@@ -8,17 +8,17 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from universal_agent.agent.intelligence.contracts.types import user_text
-from universal_agent.agent.intelligence.providers.openai_compat import (
+from universal_agent.kernel.errors import ConfigError
+from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
     ModelSelection,
 )
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.model.types import user_text
 
 ENV = {
     "UA_LLM_BASE_URL": "https://gateway.test/v1",
