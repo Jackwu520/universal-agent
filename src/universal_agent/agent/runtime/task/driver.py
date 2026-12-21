@@ -324,7 +324,13 @@ def _evidence_check(
 
     # 2) 权威验收条件核验：直接读取实际环境与用户/可信入口提供的条件比对。
     #    没有权威条件时不能自动判完成；模型自己的写入参数/声明不能作为期望结果。
-    conditions = list(acceptance) if acceptance is not None else list(goal.acceptance)
+    # `acceptance` 是条件序列；`goal.acceptance` 是 GoalAcceptance 模型本体。
+    # 不能直接对模型做 list()——那会得到 (字段名, 值) 元组而不是条件对象。
+    conditions = (
+        list(acceptance)
+        if acceptance is not None
+        else list(goal.acceptance.conditions)
+    )
     outcome = evaluate_acceptance(GoalAcceptance(conditions=conditions), workspace=workspace)
     if not outcome.passed:
         return CompletionCheck(False, outcome.reason, outcome.evidence)
