@@ -27,14 +27,24 @@ def _status_value(task: Any) -> str:
 
 
 def _dedupe_version(key: str) -> int | None:
-    """从 dedupe_key 的 discriminator 后缀解析要求版本（`|v{N}|seq...|ch...`）。
+    """从 dedupe_key 解析要求版本（FIX-06：与生成端 `d=` 前缀语义对齐）。
 
-    旧产出方的 dedupe_key 没有 `v` 段 → 返回 None，与 requirements_version=None
-    的任务对应（emit 时两者都不追加版本段）。
+    生成端（NotificationService.emit）把版本/事件序号/渠道以 `|` 拼进
+    discriminator，再由 build_dedupe_key 冠以 `d=` 前缀，因此实际键形是
+    `...|d=v{N}|seq{M}|ch{...}`；带自定义 discriminator 的版本键形是
+    `...|d={custom}|v{N}|seq{M}|ch{...}`。这里只认 writer 的结构化指纹
+    （`v{N}` 段后紧跟 `seq{数字}` 段），不做自由文本版本嗅探——业务字符串里
+    偶然出现的 `v1` 不会被当成版本。旧产出方的键没有版本段 → 返回 None，
+    与 requirements_version=None 的任务对应（emit 时两者都不追加版本段）。
     """
-    for part in key.split("|"):
-        if part.startswith("v") and part[1:].isdigit():
-            return int(part[1:])
+    parts = key.split("|")
+    for i, part in enumerate(parts):
+        payload = part[2:] if part.startswith("d=") else part
+        if not payload.startswith("v") or not payload[1:].isdigit():
+            continue
+        nxt = parts[i + 1] if i + 1 < len(parts) else ""
+        if nxt.startswith("seq") and nxt[3:].isdigit():
+            return int(payload[1:])
     return None
 
 
@@ -97,11 +107,18 @@ async def recover_task_notifications(
         target_type = NoticeType.TASK_COMPLETED if completed else NoticeType.TASK_FAILED
         current_version = getattr(task, "requirements_version", None)
         current_version = current_version if isinstance(current_version, int) else None
+        # FIX-06：生成端把缺失的要求版本规范化为 `v0` 段（v{version or 0}），
+        # 所以「任务无版本 ↔ 通知 v0 段」是同一种业务身份，必须互相认可以避免
+        # 同一终态重复补偿；旧产出方完全无版本段的键仍然按 None==None 认可。
+        # 旧版本通知（v{N}，N≠当前版本）不豁免当前版本的补偿。
         existing = [
             notice
             for notice in service.list_for_task(task.id)
             if notice.type is target_type
-            and _dedupe_version(notice.dedupe_key) == current_version
+            and (
+                _dedupe_version(notice.dedupe_key) == current_version
+                or (current_version is None and _dedupe_version(notice.dedupe_key) == 0)
+            )
         ]
         if existing:
             latest = existing[-1]
