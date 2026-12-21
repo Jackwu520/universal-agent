@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from universal_agent.interfaces.api.product_support import ApiDeps
@@ -21,7 +21,8 @@ def register_llm_trace_routes(
     deps: ApiDeps,
     require_admin: Callable[[Request], None],
 ) -> None:
-    router = APIRouter()
+    # R07：统一走 app.py 传入的 `_require_admin` 依赖，不再在各处理函数里手写守卫。
+    router = APIRouter(dependencies=[Depends(require_admin)])
 
     def store() -> LlmTraceStore:
         runtime = deps.get_runtime()
@@ -32,7 +33,6 @@ def register_llm_trace_routes(
 
     @router.get("/llm-trace/status")
     def status(request: Request) -> dict[str, Any]:
-        require_admin(request)
         return store().status()
 
     @router.get("/llm-trace/requests")
@@ -47,7 +47,6 @@ def register_llm_trace_routes(
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        require_admin(request)
         return store().list_requests(
             session_id=session_id,
             role=role,
@@ -61,7 +60,6 @@ def register_llm_trace_routes(
 
     @router.get("/llm-trace/requests/{request_id}")
     def detail(request: Request, request_id: str) -> dict[str, Any]:
-        require_admin(request)
         row = store().get(request_id)
         if row is None:
             raise HTTPException(status_code=404, detail="unknown request_id")
@@ -69,7 +67,6 @@ def register_llm_trace_routes(
 
     @router.get("/llm-trace/requests/{request_id}/raw")
     def raw(request: Request, request_id: str) -> Response:
-        require_admin(request)
         body = store().raw_json(request_id)
         if body is None:
             raise HTTPException(status_code=404, detail="unknown request_id")
@@ -81,7 +78,6 @@ def register_llm_trace_routes(
         before: str = Query(min_length=1),
         after: str = Query(min_length=1),
     ) -> dict[str, Any]:
-        require_admin(request)
         result = store().diff(before, after)
         if result is None:
             raise HTTPException(status_code=404, detail="unknown request_id in comparison")
@@ -89,7 +85,6 @@ def register_llm_trace_routes(
 
     @router.get("/llm-trace/export")
     def export(request: Request, session_id: str | None = None) -> Response:
-        require_admin(request)
         body = store().export(session_id=session_id)
         return Response(
             content=body,

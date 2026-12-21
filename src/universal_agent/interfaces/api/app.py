@@ -23,6 +23,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
@@ -31,7 +32,13 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
@@ -840,6 +847,28 @@ class AppState:
         self.driver: PersistentTaskDriver | None = None
         # FIX-02：管理面凭据（create_app 注入）。不写日志、不进模型上下文/工具返回。
         self.admin_token: str = ""
+        # R07：一次性管理配对码 code -> 过期时刻（monotonic）。只用于桌面启动器把
+        # 管理会话交给浏览器；短期、单次使用，码本身不是长期凭据，不写日志/配置响应。
+        self.admin_pair_codes: dict[str, float] = {}
+
+    def issue_admin_pair_code(self, ttl_s: float = 60.0) -> str:
+        """换发一次性配对码：只有持管理凭据的本机调用方能拿到。"""
+        self._prune_admin_pair_codes()
+        code = secrets.token_urlsafe(24)
+        self.admin_pair_codes[code] = time.monotonic() + ttl_s
+        return code
+
+    def consume_admin_pair_code(self, code: str) -> bool:
+        """配对码一次性核销；不存在或已过期返回 False。"""
+        self._prune_admin_pair_codes()
+        expiry = self.admin_pair_codes.pop(code, None)
+        return expiry is not None
+
+    def _prune_admin_pair_codes(self) -> None:
+        now = time.monotonic()
+        for code, expiry in list(self.admin_pair_codes.items()):
+            if expiry <= now:
+                self.admin_pair_codes.pop(code, None)
 
     def lock(self, session_id: str) -> asyncio.Lock:
         # TASK-04：Runtime 在线时统一用它的会话锁字典——API turn、后台驱动、
@@ -871,8 +900,9 @@ def create_app(
     # FIX-02：管理面凭据。独立后端形态复用 control_token（与 /control/stop 同源，
     # 已写入数据目录 backend.json，该文件在工作区之外，普通工作区读文件工具拿不到）；
     # 嵌入式/测试形态不传 control_token，这里生成一次性随机值，不写盘、不打日志。
-    # 两条传递通道：header `x-ua-control-token`（脚本/测试）与 HttpOnly cookie
-    # `ua_admin`（同源前端）。cookie 由 SPA 响应设置，前端无需持有明文凭据。
+    # 两条传递通道：header `x-ua-control-token`（脚本/桌面）与 HttpOnly cookie
+    # `ua_admin`（浏览器）。cookie 只由 `/api/admin/session` 显式换票写入，
+    # 前端不持有明文凭据（R07）。
     admin_token = control_token or secrets.token_urlsafe(32)
     state.admin_token = admin_token
 
@@ -880,7 +910,8 @@ def create_app(
         """管理面守卫：本机回环 + 管理凭据（header 或 HttpOnly cookie 二选一）。
 
         认证失败一律 403，不静默降级到"无凭据放行"。凭据本身不出现在响应体、
-        日志与模型上下文；前端由 SPA 响应写入的 cookie 自动携带，无需显示明文。
+        日志与模型上下文；cookie 只由 `/api/admin/session` 显式换票或桌面配对写入，
+        静态导航与普通资源读取一律不再自动授予管理权（R07）。
         """
         _require_loopback_client(request)
         presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
@@ -894,6 +925,41 @@ def create_app(
             )
 
     _ADMIN = [Depends(_require_admin)]
+
+    def _require_admin_session(request: Request) -> None:
+        """高权限会话守卫：可信管理凭据优先，兼容既有本机来源会话。
+
+        独立后端注入了 `control_token`（真实桌面/服务形态），这里与 `_require_admin`
+        完全等价，浏览器必须持有 `/api/admin/session` 换发的 cookie；嵌入式/测试形态
+        没有对外控制凭据，退回原有的回环 + Origin/Referer 校验，避免打断既有调用方
+        （R07 的"保留来源校验但要求可信会话"）。错误凭据一律 403，不静默放行。
+        """
+        _require_loopback_client(request)
+        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+        if presented:
+            if not hmac.compare_digest(presented, admin_token):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "ADMIN_TOKEN_INVALID",
+                        "message": "管理操作需要本机回环请求与有效管理凭据",
+                    },
+                )
+            return
+        if control_token is None:
+            _require_trusted_origin(request)
+            return
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "ADMIN_TOKEN_INVALID",
+                "message": "管理操作需要本机回环请求与有效管理凭据",
+            },
+        )
+
+    # 状态修改类高权限端点：在 admin 会话之外再叠一层 Origin/Referer CSRF 防护。
+    _ADMIN_SESSION = [Depends(_require_admin_session)]
+    _ADMIN_WITH_ORIGIN = [Depends(_require_trusted_origin), *_ADMIN_SESSION]
 
     async def _resume_approval_execution(record: Any) -> None:
         """FIX-03 + B5：批准原审批后的受控续跑。
@@ -1218,14 +1284,31 @@ def create_app(
             return {"status": "stopping"}
 
     @api.get("/api/admin/session")
-    async def admin_session(request: Request) -> Response:
-        """可信管理初始化入口：回环 + 服务端生成的控制凭据，才下发 HttpOnly cookie。
+    async def admin_session(
+        request: Request,
+        pair: int = Query(0, ge=0, le=1),
+        code: str | None = Query(None),
+    ) -> Response:
+        """唯一可信管理初始化入口：回环 + 控制凭据，或一次性配对码。
 
-        静态资源读取不再自动获得管理权（见 `_mount_ui`）。桌面端/脚本持有 backend.json
-        里的控制令牌，用 `x-ua-control-token` 显式换发 cookie；浏览器前端在首页文档
-        导航时由 `_mount_ui` 走同一 cookie 下发逻辑，两者都不需要账户系统。
+        - 默认（脚本/直连客户端）：`x-ua-control-token` 显式换发 HttpOnly cookie。
+        - `?pair=1`（桌面启动器）：同上鉴权后只发一次性配对码，长期 token 不进 URL。
+        - `?code=<一次性码>`（浏览器导航）：核销配对码、下发 cookie 并 302 回首页。
+          静态导航与普通资源读取都不再自动授予管理权（R07）。
         """
         _require_loopback_client(request)
+        if code is not None:
+            if not state.consume_admin_pair_code(code):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "ADMIN_PAIR_INVALID",
+                        "message": "配对码无效或已过期，请从桌面入口重新配对",
+                    },
+                )
+            response: Response = RedirectResponse("/", status_code=302)
+            _set_admin_cookie(response, admin_token, request)
+            return response
         presented = request.headers.get("x-ua-control-token", "")
         if not presented or not hmac.compare_digest(presented, admin_token):
             raise HTTPException(
@@ -1234,6 +1317,10 @@ def create_app(
                     "code": "ADMIN_TOKEN_INVALID",
                     "message": "管理会话初始化需要本机回环请求与有效控制凭据",
                 },
+            )
+        if pair:
+            return JSONResponse(
+                {"status": "ok", "code": state.issue_admin_pair_code(), "expires_in": 60}
             )
         response = JSONResponse({"status": "ok"})
         _set_admin_cookie(response, admin_token, request)
@@ -1321,7 +1408,7 @@ def create_app(
         """
         return settings_diagnostic_view(get_runtime())
 
-    @api.patch("/settings", dependencies=[Depends(_require_trusted_origin)])
+    @api.patch("/settings", dependencies=_ADMIN_WITH_ORIGIN)
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
         """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
         rt = get_runtime()
@@ -1372,7 +1459,7 @@ def create_app(
         """可开关的能力组。前端用它画开关，不自己拼工具清单。"""
         return get_runtime().world_status()
 
-    @api.post("/worlds/{name}", dependencies=[Depends(_require_trusted_origin)])
+    @api.post("/worlds/{name}", dependencies=_ADMIN_WITH_ORIGIN)
     async def set_world(name: str, payload: WorldToggle) -> dict[str, Any]:
         """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。
 
@@ -2776,7 +2863,7 @@ def create_app(
         options = rt.workspace_options()
         return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
 
-    @api.post("/workspace/switch", dependencies=[Depends(_require_trusted_origin)])
+    @api.post("/workspace/switch", dependencies=_ADMIN_WITH_ORIGIN)
     async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
         """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。
 
@@ -3082,7 +3169,7 @@ def create_app(
             get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
         return {"task": task.model_dump(mode="json")}
 
-    @api.patch("/tasks/{task_id}/brief")
+    @api.patch("/tasks/{task_id}/brief", dependencies=_ADMIN_SESSION)
     async def amend_unified_task(
         task_id: str, payload: AmendUnifiedTaskRequest, request: Request
     ) -> dict[str, Any]:
@@ -3174,7 +3261,7 @@ def create_app(
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
 
-    @api.post("/tasks/{task_id}/verify")
+    @api.post("/tasks/{task_id}/verify", dependencies=_ADMIN_SESSION)
     async def verify_unified_task(
         task_id: str, payload: UnifiedTaskVerifyRequest, request: Request
     ) -> dict[str, Any]:
@@ -3217,9 +3304,9 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
     catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
-    D9：管理 cookie 只在"可信初始化入口"下发——(1) 首页文档导航（见
-    `_is_app_document_request`）；(2) 显式 `/api/admin/session`（回环 + 控制凭据）。
-    **静态资源/任意 dist 文件读取一律不再 set_cookie**，杜绝"看个 js 就拿到管理权"。
+    R07：管理 cookie **只由** `/api/admin/session` 显式换票（回环 + 控制凭据，
+    或一次性配对码）下发。首页文档导航、静态资源、任意 dist 文件读取一律不再
+    set_cookie，普通浏览器打开页面不再自动获得管理权。
     """
     if ui_dir is None:
         return
@@ -3242,12 +3329,9 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
         ):
             # 静态资源：不携带任何管理 cookie（D9）。
             return FileResponse(candidate)
-        response = FileResponse(index)
-        # 首页文档导航是可信初始化入口：浏览器前端靠它自动拿到 HttpOnly cookie，
-        # 无需持有明文凭据，也不需要账户系统。
-        if admin_token and _is_app_document_request(request):
-            _set_admin_cookie(response, admin_token, request)
-        return response
+        # 首页文档导航不再下发管理 cookie：管理会话必须显式换票
+        # （桌面启动器走 `/api/admin/session?pair=1` + `?code=...`）。
+        return FileResponse(index)
 
 
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
