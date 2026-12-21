@@ -1264,8 +1264,9 @@ class ToolExecutor:
 
         async def invoke() -> ToolOutcome:
             # 原子执行准入：本协程由 `_guard` 调度的 task 首次步进时执行。
-            # 校验与 handler 调用之间没有任何 await 点，因此关闭了"第二次前置校验
-            # 通过 → 任务首次调度"之间状态被取消/暂停/撤权的窗口。
+            # 前置校验（validity/terminal/irreversible）是同步判定；唯一的 await 点是
+            # R06 准入 finalizer，其返回后会再跑一次同步守卫（FIX-07），保证
+            # 「校验 → await 准入 → handler」整段不留下可调度失效窗口。
             blocked = self._validity_block(definition.name, ctx)
             if blocked is not None:
                 raise _ValidityBlocked(blocked)
@@ -1289,6 +1290,17 @@ class ToolExecutor:
                 )
                 if admission is not None:
                     raise _AdmissionBlocked(admission)
+                # FIX-07：finalizer 内部有 await（授权锁/持久化），等待期间任务可能被
+                # 取消/暂停/撤权/降级。准入通过后、handler 调用前用同步守卫再校验一次，
+                # 关闭「校验 → await 准入 → handler」之间重新出现的可调度窗口。
+                # 若此时已失效：不进入 handler；额度按既有语义不退还（防止同 grant
+                # 反复重试绕过限次），结果按未执行拒绝留痕。
+                blocked = self._validity_block(definition.name, ctx)
+                if blocked is not None:
+                    raise _ValidityBlocked(blocked)
+                terminal = self._task_terminal_block(ctx, task_id)
+                if terminal is not None:
+                    raise _ValidityBlocked(terminal)
             return await definition.handler(ctx, args)
 
         try:
