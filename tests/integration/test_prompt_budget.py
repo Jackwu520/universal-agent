@@ -41,6 +41,7 @@ from universal_agent.memory.store import (
     MemorySource,
     MemoryStore,
 )
+from universal_agent.model import prompt as prompt_module
 from universal_agent.model.prompt import (
     IDENTITY,
     MEMORY_FACT_HEAD,
@@ -59,7 +60,6 @@ from universal_agent.model.prompt import (
     summary_inject_limit,
     system_budget_for,
 )
-from universal_agent.model.prompt import prompt as prompt_module
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
@@ -88,7 +88,7 @@ from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
-_LOGGER = "universal_agent.agent.loop"
+_LOGGER = "universal_agent.agent.loop_support"
 
 
 def _ctx(**kwargs: object) -> PromptContext:

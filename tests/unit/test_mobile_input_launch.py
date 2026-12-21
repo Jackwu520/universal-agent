@@ -29,7 +29,7 @@ from universal_agent.tool.types import (
     ToolOutcome,
 )
 from universal_agent.world.mobile.providers.fake import FakeMobileStore
-from universal_agent.world.mobile.resources.apps import apps as mobile_apps
+from universal_agent.world.mobile.resources import apps as mobile_apps
 from universal_agent.world.mobile.resources.model import (
     DeviceInfo,
     ForegroundApp,

@@ -20,7 +20,6 @@ from fakes.product_kit import ScriptedApprover
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
-    RoundDisposition,
     RuntimeTaskHost,
 )
 from universal_agent.config.settings import Settings
@@ -43,6 +42,7 @@ from universal_agent.session.repair import (
     call_signature,
     uncertain_tool_calls,
 )
+from universal_agent.task.driver import RoundDisposition
 
 SELECTION = ModelSelection(provider="fake", model="m")
 OUT_ARGS = {"path": "out.txt", "content": "x"}

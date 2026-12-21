@@ -18,10 +18,12 @@ import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.loop import (
-    PLAN_NOTE_MAX_CHARS,
-    PLAN_NOTE_MAX_ITEMS,
     Agent,
     AgentConfig,
+)
+from universal_agent.agent.loop_support import (
+    PLAN_NOTE_MAX_CHARS,
+    PLAN_NOTE_MAX_ITEMS,
 )
 from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.context.builder import group_units

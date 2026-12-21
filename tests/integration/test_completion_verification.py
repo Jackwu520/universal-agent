@@ -24,7 +24,6 @@ from universal_agent.agent.runtime_events import (
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
-    RoundDisposition,
     RuntimeTaskHost,
 )
 from universal_agent.config.settings import Settings
@@ -46,7 +45,7 @@ from universal_agent.security.permission import PermissionMode
 from universal_agent.session.events import SessionEventType
 from universal_agent.session.goal import fold_goal
 from universal_agent.task import driver as task_driver
-from universal_agent.task.driver import TaskStatus
+from universal_agent.task.driver import RoundDisposition, TaskStatus
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

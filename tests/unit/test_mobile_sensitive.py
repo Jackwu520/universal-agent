@@ -28,6 +28,7 @@ from universal_agent.world.mobile.resources.model import (
     ForegroundApp,
     UiNode,
 )
+from universal_agent.world.mobile.services import sensitive
 from universal_agent.world.mobile.services.attribution import (
     FailureKind,
     classify,
@@ -41,7 +42,6 @@ from universal_agent.world.mobile.services.device_caps import (
     TextArgs,
     build_mobile_tools,
 )
-from universal_agent.world.mobile.services.sensitive import sensitive
 
 _PAY_FG = ForegroundApp(package="com.example.shop", activity=".Checkout")
 _SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")
