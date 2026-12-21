@@ -119,7 +119,7 @@ from universal_agent.skill.skill import (
     SkillRegistry,
     SkillSource,
 )
-from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.tool.definitions import build_default_tools
 from universal_agent.heartbeat.tools import build_heartbeat_tools
 from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.subagent.tools import (
@@ -151,12 +151,10 @@ from universal_agent.world.home.mock import MockHomeStore
 from universal_agent.world.home.caps import build_home_tools
 from universal_agent.world.home.ha import HaHomeStore
 from universal_agent.world.home.mqtt import MqttHomeStore
-from universal_agent.extensions.worlds.mobile import (
-    AdbMobileStore,
-    AttachmentStore,
-    build_fake_mobile_tools,
-    build_mobile_tools,
-)
+from universal_agent.world.mobile.providers.adb import AdbMobileStore
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.providers.fake import build_fake_mobile_tools
+from universal_agent.world.mobile.services.device_caps import build_mobile_tools
 from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
 from universal_agent.world.music.seam import MusicSeam
 from universal_agent.world.music.tools import build_music_tools

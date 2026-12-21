@@ -38,7 +38,7 @@ from universal_agent.tool.types import (
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.world.mobile.resources.apps import apps as mobile_apps
+from universal_agent.world.mobile.resources import apps as mobile_apps
 from universal_agent.world.mobile.resources.attachments import (
     MODEL_IMAGE_MAX_SIDE,
     AttachmentStore,
