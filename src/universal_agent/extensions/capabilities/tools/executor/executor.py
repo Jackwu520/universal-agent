@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -88,6 +88,17 @@ ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
 # 用于心跳检查回合：任务被暂停/取消/配置或授权变更后，尚未执行的工具调用必须被阻止
 # （包括等待审批期间发生的撤权——审批返回通过后、真正执行前会再次校验）。
 ValidityGuard = Callable[[ToolContext, str], str | None]
+
+# R05：不可逆动作执行前守卫。收到 (工具名, 最终参数, 有效危险等级) 返回
+# (是否允许, 拒绝原因)；READ 永不调用。守卫自身异常按 fail-closed 处理。
+IrreversibleGuard = Callable[[str, Mapping[str, Any], DangerLevel], tuple[bool, str]]
+
+# R06：最终执行准入回调。由装配层绑定授权服务，在 handler 真正调入前调用；
+# 返回 Decision 表示拒绝执行（额度消费失败/授权已失效），返回 None 表示放行。
+# 异步是因为消费要在服务实例锁内落盘，但调用点没有 await 间隙暴露给 handler。
+AdmissionFinalizer = Callable[
+    [Decision, str, Mapping[str, Any], DangerLevel], Awaitable[Decision | None]
+]
 
 
 class ToolRun(StrictModel):
@@ -190,6 +201,22 @@ class _ValidityBlocked(Exception):
         self.reason = reason
 
 
+class _IrreversibleBlocked(Exception):
+    """不可逆守卫在 handler 前拒绝（如子代理持久化降级）。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _AdmissionBlocked(Exception):
+    """最终准入未通过（额度消费失败/授权失效）；携带要写进 ToolRun 的决策。"""
+
+    def __init__(self, decision: Decision) -> None:
+        super().__init__(decision.reason)
+        self.decision = decision
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -207,6 +234,8 @@ class ToolExecutor:
         replay_guard: ReplayGuard | None = None,
         unattended_exec_guard: bool = False,
         validity_guard: ValidityGuard | None = None,
+        irreversible_guard: IrreversibleGuard | None = None,
+        admission_finalizer: AdmissionFinalizer | None = None,
         audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
         result_budget_chars: int = 0,
         result_batch_budget_chars: int = 0,
@@ -252,6 +281,8 @@ class ToolExecutor:
         # 真实权限边界不在 UA 内，不能靠全自动档位推定用户已授权。
         self._allow_external_tools = allow_external_tools
         self._validity_guard = validity_guard
+        self._irreversible_guard = irreversible_guard
+        self._admission_finalizer = admission_finalizer
         self._audit = audit
         # 第一层结果治理预算：0 = 关闭（旧行为）。单条预算管"一个结果别太长"，
         # 批次预算管"一次并行调用的合计别太长"；两者都不替代第二层历史压缩。
@@ -295,6 +326,23 @@ class ToolExecutor:
             _LOGGER.exception("validity guard failed for %s: %s", tool_name, exc)
             return f"execution validity check failed: {type(exc).__name__}"
         return reason or None
+
+    def _irreversible_block(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+    ) -> str | None:
+        """R05：最终 handler 前的不可逆动作门禁；READ 永远放行，守卫异常 fail-closed。"""
+        guard = self._irreversible_guard
+        if guard is None or danger is DangerLevel.READ:
+            return None
+        try:
+            allowed, reason = guard(tool_name, arguments, danger)
+        except Exception as exc:
+            _LOGGER.exception("irreversible guard failed for %s: %s", tool_name, exc)
+            return f"irreversible action check failed: {type(exc).__name__}"
+        return None if allowed else (reason or "irreversible action blocked by guard")
 
     def _full_auto_can_bypass(
         self,
@@ -561,9 +609,31 @@ class ToolExecutor:
                 started,
             )
 
+        # R05 第一道：审批等待已结束、马上要进执行协程时先看一次不可逆门禁。
+        # 排队中的工具在真正拿到执行权时还会在 `_execute.invoke()` 内再查一次。
+        irreversible = self._irreversible_block(definition.name, arguments, danger)
+        if irreversible is not None:
+            _LOGGER.warning("irreversible guard blocked %s: %s", definition.name, irreversible)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, irreversible),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=irreversible,
+                    rule="irreversible-guard",
+                ),
+                started,
+            )
+
         try:
             outcome, execution = await self._execute(
-                definition, args, ctx, task_id=decision.task_id
+                definition,
+                args,
+                ctx,
+                task_id=decision.task_id,
+                danger=danger,
+                arguments=arguments,
+                decision=decision,
             )
         except _ValidityBlocked as exc:
             return self._finish(
@@ -574,6 +644,26 @@ class ToolExecutor:
                     reason=exc.reason,
                     rule="execution-validity-guard",
                 ),
+                started,
+            )
+        except _IrreversibleBlocked as exc:
+            _LOGGER.warning("irreversible guard blocked %s: %s", definition.name, exc.reason)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.reason),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=exc.reason,
+                    rule="irreversible-guard",
+                ),
+                started,
+            )
+        except _AdmissionBlocked as exc:
+            _LOGGER.warning("final admission blocked %s: %s", definition.name, exc.decision.reason)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.decision.reason),
+                exc.decision,
                 started,
             )
         outcome = self._validate_output(definition, outcome)
@@ -1160,6 +1250,9 @@ class ToolExecutor:
         ctx: ToolContext,
         *,
         task_id: str | None = None,
+        danger: DangerLevel | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        decision: Decision | None = None,
     ) -> tuple[ToolOutcome, ToolExecution]:
         """真正 dispatch 给工具实现，并标注执行状态。
 
@@ -1179,6 +1272,23 @@ class ToolExecutor:
             terminal = self._task_terminal_block(ctx, task_id)
             if terminal is not None:
                 raise _ValidityBlocked(terminal)
+            # R05 第二道：排队工具真正获得执行权时再查一次。只读工具永远放行。
+            effective_danger = danger or definition.danger
+            effective_arguments: Mapping[str, Any] = arguments or {}
+            irreversible = self._irreversible_block(
+                definition.name, effective_arguments, effective_danger
+            )
+            if irreversible is not None:
+                raise _IrreversibleBlocked(irreversible)
+            # R06：额度只在这里（handler 前一步）消费。预检查/审批/取消路径都
+            # 走不到这里；消费写盘失败由 finalizer 返回 DENY，绝不静默放行。
+            finalizer = self._admission_finalizer
+            if finalizer is not None and decision is not None:
+                admission = await finalizer(
+                    decision, definition.name, effective_arguments, effective_danger
+                )
+                if admission is not None:
+                    raise _AdmissionBlocked(admission)
             return await definition.handler(ctx, args)
 
         try:
@@ -1186,6 +1296,10 @@ class ToolExecutor:
         except Cancelled:
             raise
         except _ValidityBlocked:
+            raise
+        except _IrreversibleBlocked:
+            raise
+        except _AdmissionBlocked:
             raise
         except ToolError as exc:
             return _failed(exc.code, exc.message), ToolExecution.PARTIAL

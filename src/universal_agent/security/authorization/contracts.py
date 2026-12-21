@@ -94,6 +94,8 @@ class AuditKind(StrEnum):
     RESUME_BLOCKED = "resume_blocked"
     # F05：任务进入终态（CANCELLED/ARCHIVED），执行前守卫据此拒绝旧调用
     TASK_TERMINAL = "task_terminal"
+    # R06：最终准入消费额度时写盘失败，fail-closed 留审计
+    GRANT_CONSUME_FAILED = "grant_consume_failed"
 
 
 class AuthorizationGrant(StrictModel):

@@ -186,6 +186,7 @@ from universal_agent.platform.infrastructure.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
+from universal_agent.security.authorization.contracts import AuthorizationDecision
 from universal_agent.security.authorization.policy import UnifiedAuthorizationPolicy
 from universal_agent.security.authorization.service import AuthorizationService
 from universal_agent.security.policy.permission import (
@@ -193,6 +194,7 @@ from universal_agent.security.policy.permission import (
     ApprovalRequest,
     Approver,
     DangerLevel,
+    Decision,
     PermissionGrant,
     PermissionMode,
     Policy,
@@ -200,6 +202,47 @@ from universal_agent.security.policy.permission import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _authz_decision(result: AuthorizationDecision, task_id: str | None) -> Decision:
+    """把服务判定转成执行器认识的 Decision（与 policy._to_decision 同口径）。"""
+    return Decision(
+        kind=result.kind,
+        reason=result.reason,
+        rule=result.rule,
+        remember=result.remember,
+        risk=result.risk.value,
+        grant_id=result.grant_id,
+        approval_id=result.approval_id,
+        task_id=task_id,
+        must_confirm=result.must_confirm,
+    )
+
+
+class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
+    """R06：check_async 只做只读预判，额度留到 handler 前的 finalize_admission。
+
+    `UnifiedAuthorizationPolicy.check_async` 调用 `service.decide()`（默认消费），
+    而 `Policy` 不允许改文件；这里在装配层覆盖一个方法即可，不改任何公开签名，
+    也不影响直接调用 `service.decide()` 的既有调用方。
+    """
+
+    async def check_async(
+        self, tool: str, arguments: dict[str, Any], danger: DangerLevel
+    ) -> Decision:
+        return _authz_decision(
+            self._service.peek_decide(
+                tool,
+                arguments,
+                danger,
+                session_id=self._session_id,
+                task_id=self._task_id,
+                subject=self._subject,
+                mode=self._base_mode,
+            ),
+            self._task_id,
+        )
+
 
 # 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
 # 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
@@ -2231,13 +2274,64 @@ class Runtime:
             if background
             else "user"
         )
-        auth_policy: Policy = UnifiedAuthorizationPolicy(
+        # R05：不可逆动作门禁接到子代理登记处。持久化降级时，除 READ 外的所有
+        # 写/执行/破坏性工具在 handler 前被拒绝；恢复后同一次调用会重新读取状态。
+        subagent_runs = self.subagent_runs
+
+        def _irreversible_guard(
+            tool_name: str, arguments: Mapping[str, Any], danger: DangerLevel
+        ) -> tuple[bool, str]:
+            if danger is DangerLevel.READ:
+                return True, ""
+            can_start = getattr(subagent_runs, "can_start_new_irreversible", None)
+            if not callable(can_start):
+                return True, ""
+            if can_start():
+                return True, ""
+            return (
+                False,
+                "subagent persistence degraded: new irreversible actions are blocked "
+                f"(tool={tool_name})",
+            )
+
+        auth_policy: Policy = _PrecheckAuthorizationPolicy(
             self.authorization,
             session_id=str(log.session_id),
             base=base_policy,
             task_id=current_task.id if current_task is not None else None,
             subject=subject or default_subject,
         )
+
+        # R06：额度消费绑定当前会话/任务/主体，只在执行器 handler 前调用。
+        async def _finalize_admission(
+            decision: Decision,
+            tool: str,
+            arguments: Mapping[str, Any],
+            danger: DangerLevel,
+        ) -> Decision | None:
+            result = await self.authorization.finalize_admission(
+                decision.grant_id,
+                tool,
+                arguments,
+                danger,
+                session_id=str(log.session_id),
+                task_id=decision.task_id or (current_task.id if current_task is not None else None),
+                subject=subject or default_subject,
+                mode=mode,
+                risk=decision.risk,  # type: ignore[arg-type]
+                rule=decision.rule,
+            )
+            if result is None:
+                return None
+            final = _authz_decision(result, decision.task_id)
+            # 保留执行器在预判之后附加的审批/任务绑定，避免拒绝结果丢失上下文。
+            return final.model_copy(
+                update={
+                    "approval_id": decision.approval_id,
+                    "task_id": decision.task_id,
+                }
+            )
+
         executor = ToolExecutor(
             registry,
             auth_policy,
@@ -2264,6 +2358,8 @@ class Runtime:
             unattended_exec_guard=background
             and not self.settings.task_driver_allow_unattended_exec,
             validity_guard=_validity_guard,
+            irreversible_guard=_irreversible_guard,
+            admission_finalizer=_finalize_admission,
             audit=lambda _event, tool, arguments, decision: self.authorization.audit_tool_execution(
                 tool,
                 arguments,

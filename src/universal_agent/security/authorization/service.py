@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -511,6 +512,7 @@ class AuthorizationService:
         subject: str | None,
         consume: bool,
         mode: PermissionMode | None = None,
+        capture: list[list[AuthorizationGrant]] | None = None,
     ) -> AuthorizationDecision:
         risk = self.classify(tool, danger, arguments)
         self._expire()
@@ -562,6 +564,8 @@ class AuthorizationService:
         # F04：granted 是「全部 applicable 均满足约束」时那批真正放行的授权。
         # 不只消费第一条——applicable 的限次约束按其定义一并记账。
         granted = matching if applicable and len(matching) == len(applicable) else []
+        if capture is not None:
+            capture.append(granted)
         grant = granted[0] if granted else None
         has_boundary = bool(applicable)
         if subject == "proactive" and grant is None and RISK_RANK[risk] >= RISK_RANK[RiskLevel.R2]:
@@ -705,6 +709,132 @@ class AuthorizationService:
             consume=False,
             mode=mode,
         )
+
+    async def finalize_admission(
+        self,
+        grant_id: str | None,
+        tool: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+        *,
+        session_id: str,
+        task_id: str | None = None,
+        subject: str | None = None,
+        mode: PermissionMode | None = None,
+        risk: RiskLevel | None = None,
+        rule: str | None = None,
+    ) -> AuthorizationDecision | None:
+        """R06：最终执行准入——handler 前一步才消费额度。
+
+        `decide()` 保留原有 consume 语义供既有调用方使用；装配层把执行器的
+        `check_async` 换成只读预判（见 application._PrecheckAuthorizationPolicy），
+        因此预检查/拒绝/审批超时/取消都不会走到这里，也就不会扣额度。
+
+        返回 None 表示准入通过（无 grant 绑定时无需消费）；返回 DENY 决策表示
+        执行器必须拒绝执行。额度与审批凭据完全分离：这里只改 grant.used，
+        不碰 ApprovalToken.consumed / ApprovalRecord.status。
+        """
+        async with self._lock:
+            captured: list[list[AuthorizationGrant]] = []
+            fresh = self._evaluate(
+                tool,
+                arguments,
+                danger,
+                session_id=session_id,
+                task_id=task_id,
+                subject=subject,
+                consume=False,
+                mode=mode,
+                capture=captured,
+            )
+            if fresh.kind is DecisionKind.DENY:
+                return fresh
+            if risk is not None and fresh.risk != risk:
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="risk changed before final execution admission",
+                    rule="admission-risk-changed",
+                    risk=fresh.risk,
+                )
+            if grant_id is None:
+                # 基础 ALLOW / 无绑定的 ASK 没有可消费额度，保持旧行为。
+                return None
+            grants = captured[0] if captured else []
+            if fresh.grant_id != grant_id:
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="authorization grant changed before final execution admission",
+                    rule="admission-grant-changed",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            if not grants:
+                # 交集为空：任一条 grant 耗尽/过期/撤销/资源不符都会走到这里。
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="authorization grant no longer available before execution",
+                    rule="admission-grant-unavailable",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            now = self._clock.now()
+            originals = {item.id: item for item in grants}
+            previous_session = self._session_grants.get(session_id)
+            audit_index = len(self._audit)
+            try:
+                for item in grants:
+                    used = item.used + 1
+                    status = (
+                        GrantStatus.EXHAUSTED
+                        if item.max_uses is not None and used >= item.max_uses
+                        else GrantStatus.ACTIVE
+                    )
+                    self._grants[item.id] = item.model_copy(
+                        update={"used": used, "status": status, "updated_at": now}
+                    )
+                self._session_grants[session_id] = grant_id
+                self._record_audit(
+                    AuditKind.TOOL_DECIDED,
+                    tool=tool,
+                    session_id=session_id,
+                    task_id=task_id,
+                    grant_id=grant_id,
+                    risk=fresh.risk,
+                    decision="allow",
+                    reason=f"final admission consumed {len(grants)} authorization grant(s)",
+                    detail={"rule": rule, "grant_ids": [item.id for item in grants]},
+                )
+                self._save()
+            except Exception as exc:
+                # 写盘失败：内存态回滚并 fail-closed，绝不静默放行。
+                del self._audit[audit_index:]
+                for item_id, item in originals.items():
+                    self._grants[item_id] = item
+                if previous_session is None:
+                    self._session_grants.pop(session_id, None)
+                else:
+                    self._session_grants[session_id] = previous_session
+                self._record_audit(
+                    AuditKind.GRANT_CONSUME_FAILED,
+                    tool=tool,
+                    session_id=session_id,
+                    task_id=task_id,
+                    grant_id=grant_id,
+                    risk=fresh.risk,
+                    decision="deny",
+                    reason=f"quota consume persistence failed: {type(exc).__name__}: {exc}",
+                    detail={"grant_ids": [item.id for item in grants]},
+                )
+                with suppress(Exception):
+                    self._save()
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="quota consume persistence failed; execution blocked",
+                    rule="grant-consume-failed",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            return None
 
     # —— 审批 ——
 
