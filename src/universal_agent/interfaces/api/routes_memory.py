@@ -224,10 +224,6 @@ def _store_or_503(rt: Any) -> MemoryStore:
     return store  # type: ignore[no-any-return]
 
 
-def _listing(store: MemoryStore, rt: Any) -> tuple[frozenset[str], set[str]]:
-    return _visible_scopes(rt), set(store.retired())
-
-
 def _matches_scope(record: MemoryRecord, scope: str | None, visible: frozenset[str]) -> bool:
     if record.scope not in visible:
         return False

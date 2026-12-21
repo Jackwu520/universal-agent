@@ -290,24 +290,6 @@ def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
     )
 
 
-def _is_app_document_request(request: Request) -> bool:
-    """是否浏览器对应用首页的顶层文档导航（可信初始化），而非静态资源读取。
-
-    静态资源请求（js/css/img/favicon/任意 dist 文件）的 `Accept` 不含 text/html，
-    `Sec-Fetch-Dest` 也不是 document——它们不再自动获得管理 cookie，堵住 D9。
-    """
-    if "text/html" not in request.headers.get("accept", ""):
-        return False
-    dest = request.headers.get("sec-fetch-dest")
-    if dest is not None and dest != "document":
-        return False
-    mode = request.headers.get("sec-fetch-mode")
-    if mode is not None and mode != "navigate":
-        return False
-    client = request.client
-    return client is not None and _is_loopback_host(client.host)
-
-
 def _require_trusted_origin(request: Request) -> None:
     """状态修改端点的 CSRF 守卫：带浏览器来源头时必须是回环来源；无来源头放行。
 

@@ -108,10 +108,6 @@ def _check_json_bounds(
     return value
 
 
-def _to_utc(value: datetime | None) -> datetime | None:
-    return None if value is None else to_utc(value)
-
-
 class ExternalEvent(StrictModel):
     """统一外部事件契约。
 

@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
@@ -55,11 +55,6 @@ class Skill:
     def matches(self, text: str) -> bool:
         lowered = text.lower()
         return any(keyword.lower() in lowered for keyword in self.when)
-
-
-@dataclass(slots=True)
-class _Frontmatter:
-    values: dict[str, str] = field(default_factory=dict)
 
 
 def parse_skill_markdown(source: str, *, origin: Path | None = None) -> Skill:
