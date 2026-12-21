@@ -251,6 +251,25 @@ def test_leaked_call_markup_mixed_with_prose_only_strips_markup() -> None:
     assert "网关没有把它转译成可执行调用" not in text
 
 
+def test_leaked_call_markup_fullwidth_pipes_are_intercepted() -> None:
+    """真实故障形态之二（2026-12-21 23:01）：竖线漂移成全角 ｜。
+    那次守卫把 68 个工具 schema 全裁掉（tools_sent=0），模型没拿到任何工具定义，
+    靠记忆模仿调用输出全角漂移的 DSML 模板——半角正则拦不住它。"""
+    leaked = (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="glob">\n'
+        '<｜DSML｜ parameter name="pattern" string="true">*</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    )
+
+    folded = fold_chunks(text_stream(leaked))
+
+    text = folded.message.text
+    assert "DSML" not in text
+    assert "｜" not in text
+    assert "glob" not in text
+    assert "网关没有把它转译成可执行调用" in text
+
+
 def test_plain_text_with_word_dsml_is_not_touched() -> None:
     """正文只是提到这个词（无标记形态）不许误伤。"""
     folded = fold_chunks(text_stream("DSML 是一种描述语言，本段没有调用标记。"))

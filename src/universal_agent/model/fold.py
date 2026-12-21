@@ -48,12 +48,13 @@ BlockKind = Literal["text", "reasoning", "tool_call"]
 _log = logging.getLogger(__name__)
 
 # 网关偶发不把模型的工具调用转译成 tool_calls 通道，而是把内部调用模板原文漏进
-# content（格式还可能漂移：`<|DSML|` 写成 `< | DSML |`，参数值掉在标记外）。这种
-# 文本对用户是乱码、对下一轮上下文是会被模仿的坏样本，必须在折叠层拦下：整条都是
-# 泄漏时替换为一句说明，正文混少量标记时只剥标记。
-_LEAKED_CALL_MARK = re.compile(r"</?\s*\|\s*DSML\s*\|[^>]*>", re.IGNORECASE)
+# content。格式还会漂移：`<|DSML|` 写成 `< | DSML |`（空格漂移）或 `<｜DSML｜`
+# （半角竖线漂移成全角 ｜，中文上下文里 token 化的常见形态）。这种文本对用户是
+# 乱码、对下一轮上下文是会被模仿的坏样本，必须在折叠层拦下：整条都是泄漏时替换
+# 为一句说明，正文混少量标记时只剥标记。
+_LEAKED_CALL_MARK = re.compile(r"</?\s*[|｜]\s*DSML\s*[|｜][^>]*>", re.IGNORECASE)
 # 完整调用序列的包裹标记（<|DSML|calls> ... </|DSML|calls>）。
-_LEAKED_CALLS_WRAPPER = re.compile(r"<\s*\|\s*DSML\s*\|\s*calls\b", re.IGNORECASE)
+_LEAKED_CALLS_WRAPPER = re.compile(r"<\s*[|｜]\s*DSML\s*[|｜]\s*calls\b", re.IGNORECASE)
 # 剥掉标记后剩这个长度以下 → 判定"剥完几乎不剩东西"。
 _LEAKED_RESIDUE_FLOOR = 10
 # 有 calls 包裹时，剥完正文低于这个长度也判整条泄漏（参数残渣不算正文）。
