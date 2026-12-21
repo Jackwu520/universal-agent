@@ -10,9 +10,9 @@ import pytest
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.agent.runtime.proactive.contracts import ProactiveConfig
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.proactive.contracts import ProactiveConfig
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.notification.contracts import (
     NoticePriority,
     NoticeType,

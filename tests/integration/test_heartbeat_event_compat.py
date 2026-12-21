@@ -30,8 +30,11 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.agent.runtime.heartbeat.contracts import CheckRecord, CheckStatus
-from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
+from universal_agent.heartbeat.contracts import (
+    CheckRecord,
+    CheckStatus,
+)
+from universal_agent.heartbeat.store import HeartbeatStore
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.event.contracts import (

@@ -494,7 +494,7 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
         return hb
 
     def _hb_contracts() -> Any:
-        module = _lazy_module("universal_agent.agent.runtime.heartbeat.contracts")
+        module = _lazy_module("universal_agent.heartbeat.contracts")
         if module is None:
             raise feature_unavailable("heartbeat", "Heartbeat 契约模块不可用")
         return module
@@ -1085,7 +1085,7 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
         return proactive
 
     def _proactive_enums() -> Any:
-        module = _lazy_module("universal_agent.agent.runtime.proactive.contracts")
+        module = _lazy_module("universal_agent.proactive.contracts")
         if module is None:
             raise feature_unavailable("proactive", "主动服务契约模块不可用")
         return module

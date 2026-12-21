@@ -34,7 +34,7 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.agent.runtime.heartbeat.contracts import (
+from universal_agent.heartbeat.contracts import (
     HeartbeatBudget,
     HeartbeatCheckRequest,
     HeartbeatRunResult,
@@ -42,7 +42,7 @@ from universal_agent.agent.runtime.heartbeat.contracts import (
     ResourcePolicy,
     ScheduleOwner,
 )
-from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
+from universal_agent.heartbeat.service import HeartbeatError
 from universal_agent.heartbeat.tools import (
     HeartbeatReportArgs,
     HeartbeatScheduleArgs,

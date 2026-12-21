@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     BudgetUsage,
     DecisionKind,
     DecisionRecord,
@@ -21,8 +21,8 @@ from universal_agent.agent.runtime.proactive.contracts import (
     ProactiveConfig,
     parse_priority,
 )
-from universal_agent.agent.runtime.proactive.model import parse_model_output
-from universal_agent.agent.runtime.proactive.queries import (
+from universal_agent.proactive.model import parse_model_output
+from universal_agent.proactive.queries import (
     ProactiveQueryProviders,
     QueryRejectionError,
     ReadOnlyQueryExecutor,

@@ -24,7 +24,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.agent.runtime.heartbeat.contracts import (
+from universal_agent.heartbeat.contracts import (
     CheckRecord,
     CheckStatus,
     HeartbeatChange,

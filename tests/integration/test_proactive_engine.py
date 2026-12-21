@@ -26,7 +26,7 @@ from universal_agent.model.registry import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionRecord,
     DecisionSource,
@@ -35,16 +35,16 @@ from universal_agent.agent.runtime.proactive.contracts import (
     Priority,
     ProactiveConfig,
 )
-from universal_agent.agent.runtime.proactive.model import (
+from universal_agent.proactive.model import (
     ModelCallResult,
     ProactiveModelClient,
 )
-from universal_agent.agent.runtime.proactive.queries import (
+from universal_agent.proactive.queries import (
     ProactiveQueryProviders,
     ReadOnlyQueryExecutor,
 )
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_query_providers
 from universal_agent.event.contracts import (
     ExternalEvent,
@@ -1196,7 +1196,7 @@ async def test_t05_11_scope_and_workspace_device_isolation(tmp_path: Path) -> No
 
 
 def _validated_memory_query(query: str):
-    from universal_agent.agent.runtime.proactive.queries import validate_query
+    from universal_agent.proactive.queries import validate_query
 
     return validate_query({"kind": "memory", "params": {"query": query, "limit": 5}})
 

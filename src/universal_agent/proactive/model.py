@@ -37,7 +37,7 @@ from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     MODEL_DECISION_KEYS,
     ModelDecisionDraft,
 )

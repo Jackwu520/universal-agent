@@ -43,8 +43,11 @@ from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.execution import ToolExecution
-from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus, HeartbeatBudget
-from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
+from universal_agent.heartbeat.contracts import (
+    CheckStatus,
+    HeartbeatBudget,
+)
+from universal_agent.heartbeat.service import HeartbeatError
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

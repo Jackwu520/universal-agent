@@ -24,7 +24,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from universal_agent.model.types import JsonValue
-from universal_agent.agent.runtime.proactive.contracts import QueryKind, QueryOutcome
+from universal_agent.proactive.contracts import (
+    QueryKind,
+    QueryOutcome,
+)
 
 MAX_QUERY_TEXT_CHARS = 256
 MAX_QUERY_LIMIT = 5

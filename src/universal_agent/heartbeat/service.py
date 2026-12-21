@@ -36,7 +36,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.agent.runtime.heartbeat.contracts import (
+from universal_agent.heartbeat.contracts import (
     CheckOutcome,
     CheckRecord,
     CheckStatus,
@@ -56,7 +56,7 @@ from universal_agent.agent.runtime.heartbeat.contracts import (
     new_change_id,
     new_check_id,
 )
-from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
+from universal_agent.heartbeat.store import HeartbeatStore
 from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
 from universal_agent.scheduler.contracts import (
     MissedPolicy,
@@ -827,7 +827,7 @@ class HeartbeatService:
         return task
 
     def _new_unique_task_id(self) -> str:
-        from universal_agent.agent.runtime.heartbeat.contracts import new_task_id
+        from universal_agent.heartbeat.contracts import new_task_id
 
         for _ in range(16):
             candidate = new_task_id()

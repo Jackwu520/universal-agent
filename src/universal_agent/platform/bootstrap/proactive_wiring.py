@@ -44,17 +44,17 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     DecisionRecord,
     ProactiveConfig,
 )
-from universal_agent.agent.runtime.proactive.model import ProactiveModelClient
-from universal_agent.agent.runtime.proactive.queries import (
+from universal_agent.proactive.model import ProactiveModelClient
+from universal_agent.proactive.queries import (
     ProactiveQueryProviders,
     ReadOnlyQueryExecutor,
 )
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.config.settings import Settings
 from universal_agent.event.contracts import TriggerRule
 from universal_agent.tool.execution.handles import ExecRegistry

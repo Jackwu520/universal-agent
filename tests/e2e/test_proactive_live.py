@@ -26,18 +26,18 @@ from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import MemoryStore
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.clock import SystemClock
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionSource,
     ProactiveConfig,
 )
-from universal_agent.agent.runtime.proactive.model import (
+from universal_agent.proactive.model import (
     ProactiveModelClient,
     infer_local_provider,
 )
-from universal_agent.agent.runtime.proactive.queries import ReadOnlyQueryExecutor
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.proactive.queries import ReadOnlyQueryExecutor
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.platform.bootstrap.proactive_wiring import (
     build_proactive_query_providers,
 )

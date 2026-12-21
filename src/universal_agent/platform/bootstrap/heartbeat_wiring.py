@@ -23,14 +23,14 @@ from typing import TYPE_CHECKING, Any
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.kernel.cancel import CancelCause
-from universal_agent.agent.runtime.heartbeat.contracts import (
+from universal_agent.heartbeat.contracts import (
     HeartbeatCheckRequest,
     HeartbeatConfig,
     HeartbeatRunResult,
     ResourcePolicy,
 )
-from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
-from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
+from universal_agent.heartbeat.service import HeartbeatService
+from universal_agent.heartbeat.store import HeartbeatStore
 from universal_agent.task.driver import DRIVER_INBOX_SOURCE
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import (

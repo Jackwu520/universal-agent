@@ -104,12 +104,12 @@ from universal_agent.kernel.task import (
     UnifiedTaskStatus,
 )
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
-from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.heartbeat.service import HeartbeatService
+from universal_agent.proactive.contracts import (
     DecisionClaim,
     DecisionClaimStatus,
 )
-from universal_agent.agent.runtime.proactive.service import ProactiveEngine
+from universal_agent.proactive.service import ProactiveEngine
 from universal_agent.task.runtime import (
     UnifiedTaskProgressHook,
     UnifiedTaskSource,

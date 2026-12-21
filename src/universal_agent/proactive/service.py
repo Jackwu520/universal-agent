@@ -38,7 +38,7 @@ from universal_agent.model.types import (
     user_text,
 )
 from universal_agent.kernel.clock import Clock
-from universal_agent.agent.runtime.proactive.contracts import (
+from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionRecord,
     DecisionSource,
@@ -51,19 +51,19 @@ from universal_agent.agent.runtime.proactive.contracts import (
     new_decision_id,
     parse_priority,
 )
-from universal_agent.agent.runtime.proactive.model import (
+from universal_agent.proactive.model import (
     ProactiveModelClient,
     estimate_messages_tokens,
     parse_model_output,
 )
-from universal_agent.agent.runtime.proactive.queries import (
+from universal_agent.proactive.queries import (
     ALLOWED_QUERY_HELP,
     ProactiveQueryProviders,
     QueryRejectionError,
     ReadOnlyQueryExecutor,
     validate_query,
 )
-from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.event.contracts import (
     RuleStatus,
     TriggerRule,
