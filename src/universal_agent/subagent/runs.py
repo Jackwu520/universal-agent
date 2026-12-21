@@ -27,11 +27,11 @@ from typing import Any
 
 from pydantic import Field
 
-from universal_agent.model.types import StrictModel
 from universal_agent.kernel.cancel import (
     CancelCause,
     CancelToken,
 )
+from universal_agent.model.types import StrictModel
 
 EVENT_SUBAGENT_SUBMITTED = "subagent/submitted"
 EVENT_SUBAGENT_FINISHED = "subagent/finished"

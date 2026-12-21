@@ -31,10 +31,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
+from universal_agent.agent.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
 )
 from universal_agent.heartbeat.contracts import (
     CheckOutcome,
@@ -57,9 +56,10 @@ from universal_agent.heartbeat.contracts import (
     new_check_id,
 )
 from universal_agent.heartbeat.store import HeartbeatStore
-from universal_agent.agent.runtime_events import (
-    EVENT_NOTICE,
-    NoticeRaised,
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
 )
 from universal_agent.scheduler.contracts import (
     MissedPolicy,

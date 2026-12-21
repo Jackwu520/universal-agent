@@ -11,15 +11,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    TurnEndReason,
-)
 from universal_agent.model.types import (
     AssistantMessage,
     StrictModel,
     Usage,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    TurnEndReason,
 )
 
 

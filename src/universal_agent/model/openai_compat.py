@@ -28,6 +28,14 @@ from urllib.request import url2pathname
 import httpx
 from pydantic import Field, SecretStr
 
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
 from universal_agent.model.adapter import LlmAdapter
 from universal_agent.model.types import (
     AssistantMessage,
@@ -51,14 +59,6 @@ from universal_agent.model.types import (
     Usage,
     UsageChunk,
     UserMessage,
-)
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    LlmError,
-)
-from universal_agent.kernel.cancel import (
-    Cancelled,
-    CancelToken,
 )
 
 # 我们自己分配块下标：推理 0、正文 1、工具 n+2。provider 不提供稳定下标，

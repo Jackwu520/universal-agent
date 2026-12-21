@@ -20,15 +20,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.model.types import Message
 from universal_agent.session.events import (
     SessionEvent,
     SurfaceReplace,
     is_message_event,
-)
-from universal_agent.model.types import Message
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    SessionError,
 )
 
 

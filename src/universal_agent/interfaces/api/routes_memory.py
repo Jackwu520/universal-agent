@@ -16,6 +16,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from universal_agent.interfaces.api.product_support import (
+    ApiDeps,
+    error_bad_request,
+    feature_unavailable,
+    require_loopback,
+)
+from universal_agent.interfaces.api.product_views import serialize_experience, serialize_memory
 from universal_agent.memory.scope import normalize_scope
 from universal_agent.memory.store import (
     AppliesTo,
@@ -29,13 +36,6 @@ from universal_agent.memory.store import (
     MemoryStore,
     norm_list,
 )
-from universal_agent.interfaces.api.product_support import (
-    ApiDeps,
-    error_bad_request,
-    feature_unavailable,
-    require_loopback,
-)
-from universal_agent.interfaces.api.product_views import serialize_experience, serialize_memory
 
 _MEMORY_KINDS = ("fact", "rule", "preference")
 _EXPERIENCE_TYPES = ("solution", "procedure", "pitfall")

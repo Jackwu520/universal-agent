@@ -30,6 +30,11 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
+from universal_agent.event.contracts import (
+    RuleStatus,
+    TriggerRule,
+)
+from universal_agent.kernel.clock import Clock
 from universal_agent.model.types import (
     JsonValue,
     Message,
@@ -37,7 +42,6 @@ from universal_agent.model.types import (
     text_message,
     user_text,
 )
-from universal_agent.kernel.clock import Clock
 from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionRecord,
@@ -64,10 +68,6 @@ from universal_agent.proactive.queries import (
     validate_query,
 )
 from universal_agent.proactive.store import ProactiveStore
-from universal_agent.event.contracts import (
-    RuleStatus,
-    TriggerRule,
-)
 from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,

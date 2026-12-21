@@ -27,13 +27,13 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from universal_agent.model.prompt import (
-    ContextSource,
-    SourceBlock,
-)
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
+)
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
 )
 
 _NAME = re.compile(r"^[a-z][a-z0-9-]{1,63}$")

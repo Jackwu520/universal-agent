@@ -30,16 +30,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from universal_agent.model.types import (
-    JsonValue,
-    StrictModel,
-    ToolCallBlock,
-)
 from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import (
-    AgentError,
-    ErrorCode,
-)
 from universal_agent.kernel.cancel import (
     Cancelled,
     CancelToken,
@@ -48,13 +39,27 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.kernel.execution import ToolExecution
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolError,
-    ToolOutcome,
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
 )
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.model.types import (
+    JsonValue,
+    StrictModel,
+    ToolCallBlock,
+)
+from universal_agent.security.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    Approver,
+    DangerLevel,
+    Decision,
+    DecisionKind,
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.result_digest import (
     build_digest,
     render_header,
@@ -67,16 +72,11 @@ from universal_agent.tool.stages import (
     ToolCallStage,
     ToolResultStage,
 )
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.security.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
-    Approver,
-    DangerLevel,
-    Decision,
-    DecisionKind,
-    PermissionMode,
-    Policy,
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolError,
+    ToolOutcome,
 )
 
 _LOGGER = logging.getLogger(__name__)

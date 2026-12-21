@@ -3,18 +3,18 @@
 `build_default_tools` 是唯一装配点：新增内置工具只改这里，Agent 与 CLI 都不需要知道。
 """
 
-from universal_agent.tool.types import ToolDefinition
-from universal_agent.tool.definitions.files import build_file_tools
-from universal_agent.task.tools.goal import build_goal_tools
-from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.subagent.tools import (
     build_task_status_tool,
     build_task_tool,
 )
+from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
+from universal_agent.tool.definitions.files import build_file_tools
+from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
 from universal_agent.tool.execution.shells import ShellEnvironment
+from universal_agent.tool.types import ToolDefinition
 
 
 def build_default_tools(

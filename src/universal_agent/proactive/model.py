@@ -24,6 +24,11 @@ from pydantic import ValidationError
 
 from universal_agent.model.fold import fold_chunks
 from universal_agent.model.meter import chars_to_tokens
+from universal_agent.model.registry import (
+    CallSpec,
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.model.types import (
     FinishReason,
     LlmRequest,
@@ -31,11 +36,6 @@ from universal_agent.model.types import (
     TextBlock,
     Usage,
     message_text,
-)
-from universal_agent.model.registry import (
-    CallSpec,
-    LlmRegistry,
-    ModelSelection,
 )
 from universal_agent.proactive.contracts import (
     MODEL_DECISION_KEYS,

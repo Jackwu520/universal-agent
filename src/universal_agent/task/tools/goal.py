@@ -25,12 +25,12 @@ from universal_agent.kernel.goal import (
     GoalOrigin,
     GoalService,
 )
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 _ACTION_LABEL: dict[str, str] = {
     "create": "已创建",

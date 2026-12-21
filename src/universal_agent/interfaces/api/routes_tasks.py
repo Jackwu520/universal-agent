@@ -21,27 +21,6 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from universal_agent.session.events import SessionEventType
-from universal_agent.session.goal import (
-    SessionGoalService,
-    fold_goal,
-)
-from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.goal import (
-    Goal,
-    GoalAction,
-    GoalError,
-    GoalOrigin,
-    GoalPhase,
-    GoalStaleError,
-    VerificationSource,
-    VerificationState,
-)
-from universal_agent.kernel.task import UnifiedTaskStatus
-from universal_agent.task.driver import (
-    TaskStatus,
-    assess_task,
-)
 from universal_agent.attachment.store import (
     ChatAttachmentStore,
     StoredAttachment,
@@ -66,6 +45,27 @@ from universal_agent.interfaces.api.product_views import (
     serialize_unified_task_view,
     session_workspace,
     task_projection,
+)
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalAction,
+    GoalError,
+    GoalOrigin,
+    GoalPhase,
+    GoalStaleError,
+    VerificationSource,
+    VerificationState,
+)
+from universal_agent.kernel.task import UnifiedTaskStatus
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.task.driver import (
+    TaskStatus,
+    assess_task,
 )
 
 # 不允许无界扫描：单次聚合最多打开这么多会话（按创建时间倒序取最新的）。

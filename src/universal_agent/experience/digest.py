@@ -42,13 +42,13 @@ from universal_agent.experience.signals import (
     ToolAttempt,
     extract_attempts,
 )
+from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.fingerprint import canonical_json
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     int_field,
 )
-from universal_agent.kernel.errors import SessionError
-from universal_agent.kernel.fingerprint import canonical_json
 
 # 单条工具输出的上限。工具结果本身已被 spill 机制压成"预览 + 去哪儿拿"，
 # 这里再兜一道：spill 的预览是 40 行，而 40 行代码可以很长。

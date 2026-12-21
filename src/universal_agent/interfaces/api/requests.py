@@ -1,8 +1,6 @@
 """API 请求模型（R1-09 内部拆分）：create_app 路由体的 Pydantic 请求/载荷模型集中于此，模型与路由注册解耦；字段与校验逐字搬移。"""
 from __future__ import annotations
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any, Literal
 

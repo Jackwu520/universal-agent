@@ -38,24 +38,123 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel
 
-from universal_agent.session import commands
-from universal_agent.session.goal import (
-    SessionGoalService,
-    fold_goal,
+from universal_agent.agent.inbox import InboxKind
+from universal_agent.agent.loop import (
+    Agent,
+    AgentStatus,
 )
-from universal_agent.session.log import SessionLog
-from universal_agent.session.projection import (
-    goal_of,
-    latest_todos,
+from universal_agent.agent.runtime_events import (
+    EVENT_ASSISTANT,
+    EVENT_CHUNK,
+    EVENT_COMPACTED,
+    EVENT_DRIFT,
+    EVENT_LLM_TRACE,
+    EVENT_NOTICE,
+    EVENT_STEP_START,
+    EVENT_TOOL_FINISH,
+    EVENT_TOOL_START,
+    EVENT_TURN_END,
+    EVENT_TURN_START,
 )
-from universal_agent.model.types import ImageBlock
-from universal_agent.model.registry import LlmRegistry
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import (
+    LifecycleState,
+    ServicePhase,
+)
+from universal_agent.bootstrap.persistent import (
+    PersistentTaskDriver,
+    RoundBody,
+)
+from universal_agent.config.settings import (
+    Settings,
+    refresh_model_budget,
+    update_env_file,
+)
+from universal_agent.heartbeat.contracts import (
+    HeartbeatCheckRequest,
+    HeartbeatRunResult,
+    HeartbeatScheduleMode,
+    ResourcePolicy,
+    ScheduleOwner,
+)
+from universal_agent.heartbeat.service import HeartbeatError
+
+# FE 产品接口层（补齐新后端尚未覆盖的产品 API）
+from universal_agent.interfaces.api.product_support import (
+    EVENT_APPROVAL_DECIDED,
+    EVENT_APPROVAL_REQUESTED,
+    NOTICE_STREAM_EVENTS,
+    ApiDeps,
+    NoticeHistory,
+)
+from universal_agent.interfaces.api.product_views import (
+    approval_payload,
+    recovery_view,
+    sanitize_event_data,
+    settings_diagnostic_view,
+    settings_with_budget,
+    task_projection,
+)
+from universal_agent.interfaces.api.requests import (
+    AmendGoalRequest,
+    AmendUnifiedTaskRequest,
+    ApprovalDecision,
+    AttachmentRef,
+    BriefChangeDecisionRequest,
+    ConfirmCompletion,
+    CreateGoalRequest,
+    CreateUnifiedTaskRequest,
+    DenyRuleRequest,
+    ExternalToolsToggle,
+    GrantCreate,
+    GrantUpdate,
+    HeartbeatAction,
+    HeartbeatAutonomy,
+    HeartbeatTaskCreate,
+    HeartbeatTaskPatch,
+    HomeAction,
+    InboxText,
+    NewSession,
+    PluginClaimRequest,
+    RenameSession,
+    SendMessage,
+    SettingsPatch,
+    UnifiedTaskAutonomyRequest,
+    UnifiedTaskControlRequest,
+    UnifiedTaskPlanRequest,
+    UnifiedTaskVerifyRequest,
+    WorkspaceSwitchRequest,
+    WorldToggle,
+)
+from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
+from universal_agent.interfaces.api.routes_memory import register_memory_routes
+from universal_agent.interfaces.api.routes_ops import register_ops_routes
+from universal_agent.interfaces.api.routes_tasks import register_task_routes
+from universal_agent.interfaces.api.support import (
+    _heartbeat_enum,
+    _heartbeat_http_error,
+    _mount_ui,
+    _open,
+    _parse_api_time,
+    _parse_heartbeat_budget,
+    _parse_heartbeat_notification,
+    _require_loopback_client,
+    _require_trusted_origin,
+    _resolve_in_workspace,
+    _run_command,
+    _session_workspace,
+    _set_admin_cookie,
+    _tool_state_view,
+    _workspace_occupants,
+    resume_dispatch_state,
+    resume_execution_evidence,
+)
 from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.errors import (
     ConfigError,
     SessionError,
 )
-from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     GoalAction,
@@ -74,79 +173,10 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.inbox import InboxKind
-from universal_agent.agent.loop import (
-    Agent,
-    AgentStatus,
-)
-from universal_agent.heartbeat.contracts import (
-    HeartbeatCheckRequest,
-    HeartbeatRunResult,
-    HeartbeatScheduleMode,
-    ResourcePolicy,
-    ScheduleOwner,
-)
-from universal_agent.heartbeat.service import HeartbeatError
-from universal_agent.agent.runtime_events import (
-    EVENT_ASSISTANT,
-    EVENT_CHUNK,
-    EVENT_COMPACTED,
-    EVENT_DRIFT,
-    EVENT_LLM_TRACE,
-    EVENT_NOTICE,
-    EVENT_STEP_START,
-    EVENT_TOOL_FINISH,
-    EVENT_TOOL_START,
-    EVENT_TURN_END,
-    EVENT_TURN_START,
-)
-from universal_agent.task.driver import (
-    DRIVER_INBOX_SOURCE,
-    assess_task,
-)
-from universal_agent.task.service import TaskManagementError
-from universal_agent.tool.types import ActionStatus
-from universal_agent.world.home.model import (
-    EntityType,
-    HomeError,
-)
-
-# FE 产品接口层（补齐新后端尚未覆盖的产品 API）
-from universal_agent.interfaces.api.product_support import (
-    EVENT_APPROVAL_DECIDED,
-    EVENT_APPROVAL_REQUESTED,
-    NOTICE_STREAM_EVENTS,
-    ApiDeps,
-    NoticeHistory,
-)
-from universal_agent.interfaces.api.product_views import (
-    approval_payload,
-    recovery_view,
-    sanitize_event_data,
-    settings_diagnostic_view,
-    settings_with_budget,
-    task_projection,
-)
-from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
-from universal_agent.interfaces.api.routes_memory import register_memory_routes
-from universal_agent.interfaces.api.routes_ops import register_ops_routes
-from universal_agent.interfaces.api.routes_tasks import register_task_routes
+from universal_agent.model.registry import LlmRegistry
+from universal_agent.model.types import ImageBlock
 from universal_agent.notification.adapters import emit_security_notice
 from universal_agent.notification.routes import register_notification_routes
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.bootstrap.lifecycle import (
-    LifecycleState,
-    ServicePhase,
-)
-from universal_agent.bootstrap.persistent import (
-    PersistentTaskDriver,
-    RoundBody,
-)
-from universal_agent.config.settings import (
-    Settings,
-    refresh_model_budget,
-    update_env_file,
-)
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.security.contracts import (
     GrantStatus,
@@ -157,55 +187,25 @@ from universal_agent.security.permission import (
     ApprovalRequest,
     PermissionMode,
 )
-from universal_agent.interfaces.api.requests import (
-    CreateUnifiedTaskRequest,
-    AmendUnifiedTaskRequest,
-    BriefChangeDecisionRequest,
-    UnifiedTaskControlRequest,
-    UnifiedTaskAutonomyRequest,
-    UnifiedTaskVerifyRequest,
-    UnifiedTaskPlanRequest,
-    NewSession,
-    ExternalToolsToggle,
-    RenameSession,
-    AttachmentRef,
-    SendMessage,
-    ConfirmCompletion,
-    CreateGoalRequest,
-    AmendGoalRequest,
-    InboxText,
-    HomeAction,
-    ApprovalDecision,
-    GrantCreate,
-    GrantUpdate,
-    DenyRuleRequest,
-    PluginClaimRequest,
-    WorldToggle,
-    WorkspaceSwitchRequest,
-    SettingsPatch,
-    HeartbeatTaskCreate,
-    HeartbeatTaskPatch,
-    HeartbeatAction,
-    HeartbeatAutonomy,
+from universal_agent.session import commands
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
 )
-from universal_agent.interfaces.api.support import (
-    resume_execution_evidence,
-    resume_dispatch_state,
-    _heartbeat_http_error,
-    _parse_api_time,
-    _parse_heartbeat_budget,
-    _parse_heartbeat_notification,
-    _heartbeat_enum,
-    _mount_ui,
-    _resolve_in_workspace,
-    _require_loopback_client,
-    _set_admin_cookie,
-    _require_trusted_origin,
-    _workspace_occupants,
-    _session_workspace,
-    _tool_state_view,
-    _open,
-    _run_command,
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import (
+    goal_of,
+    latest_todos,
+)
+from universal_agent.task.driver import (
+    DRIVER_INBOX_SOURCE,
+    assess_task,
+)
+from universal_agent.task.service import TaskManagementError
+from universal_agent.tool.types import ActionStatus
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeError,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -294,96 +294,9 @@ _HIDDEN_DIRS = {
 }
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # 实体 id 必须形如 `light.living_room_main`：与 MqttHomeStore.topic_for 的要求一致，
 # 校验挡在路由层，坏输入到不了世界层。
 _ENTITY_ID_RE = re.compile(r"^[a-z]+\.[a-z0-9_]+$")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-_HEARTBEAT_NOT_FOUND_CODES = frozenset({"task_not_found"})
-_HEARTBEAT_CONFLICT_CODES = frozenset(
-    {
-        "task_not_active",
-        "task_cancelled",
-        "task_paused",
-        "user_schedule_priority",
-        "config_version_mismatch",
-        "agent_cannot_resume_user_paused_task",
-    }
-)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 class ApprovalBroker:
@@ -3071,33 +2984,6 @@ def create_app(
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api
-
-
-
-
-
-
-_LOOPBACK_HOSTS = frozenset({"localhost"})
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 __all__ = ["ApprovalBroker", "create_app"]

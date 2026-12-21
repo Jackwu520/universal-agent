@@ -35,102 +35,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar
 
-
-from universal_agent.context.builder import (
-    BuiltContext,
-    ContextBuilder,
-    estimate_chars,
-)
-from universal_agent.context.compact import (
-    Compactor,
-    compress_summary,
-    summary_body,
-)
-from universal_agent.context.task_state import (
-    RenderedTaskState,
-)
-from universal_agent.experience.watch import (
-    ExperienceWatcher,
-    ExtractHook,
-)
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    SurfaceReplace,
-    TurnEndReason,
-    is_message_event,
-)
-from universal_agent.session.goal import SessionGoalService
-from universal_agent.session.log import SessionLog
-from universal_agent.session.projection import latest_todos
-from universal_agent.session.surface import fold_surface_nodes
-from universal_agent.task.memory.render import (
-    TaskMemoryService,
-    TaskSnapshot,
-    _goal_is_active,
-)
-from universal_agent.model.fold import fold_chunks
-from universal_agent.model.meter import (
-    TokenMeter,
-    effective_input_budget,
-)
-from universal_agent.model.types import (
-    FinishChunk,
-    FinishReason,
-    ImageBlock,
-    JsonValue,
-    LlmTraceContext,
-    LlmTraceSection,
-    Message,
-    StreamChunk,
-    TextBlock,
-    ToolCallBlock,
-    ToolResultMessage,
-    ToolSchema,
-    Usage,
-    UserMessage,
-    new_llm_request_id,
-)
-from universal_agent.model.prompt import (
-    BuiltPrompt,
-    ContextSource,
-    PromptBuilder,
-    PromptContext,
-    SourceBlock,
-    summary_inject_limit,
-    system_budget_for,
-)
-from universal_agent.model.registry import (
-    BudgetDecision,
-    CallSpec,
-    LlmRegistry,
-    ModelCapability,
-    ModelSelection,
-)
-from universal_agent.model.retry import (
-    RetryPolicy,
-    RetryRecord,
-    stream_with_retry,
-)
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import (
-    AgentError,
-    ErrorCode,
-    as_agent_error,
-)
-from universal_agent.kernel.cancel import (
-    CancelCause,
-    Cancelled,
-    CancelToken,
-)
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
-)
-from universal_agent.kernel.execution import ToolExecution
-from universal_agent.kernel.todo import (
-    TodoItem,
-)
+from universal_agent.agent.drift import DriftDetector
 from universal_agent.agent.inbox import (
     InboxItem,
     InboxKind,
@@ -139,7 +44,15 @@ from universal_agent.agent.inbox import (
     turn_task_id,
     turn_trigger,
 )
-from universal_agent.agent.drift import DriftDetector
+from universal_agent.agent.loop_support import (
+    _LOGGER,
+    _SUMMARY_OUTPUT_TOKENS,
+    AgentSupport,
+    TurnResult,
+    _annotate_tool_result_seq,
+    _compactor_for,
+    _safety_ratio,
+)
 from universal_agent.agent.runtime_events import (
     EVENT_AGENT_PRE_STEP,
     EVENT_AGENT_TURN_STOPPING,
@@ -164,45 +77,124 @@ from universal_agent.agent.runtime_events import (
     TurnStopDecision,
     TurnStopGate,
 )
+from universal_agent.context.builder import (
+    BuiltContext,
+    ContextBuilder,
+    estimate_chars,
+)
+from universal_agent.context.compact import (
+    Compactor,
+    compress_summary,
+    summary_body,
+)
+from universal_agent.context.task_state import (
+    RenderedTaskState,
+)
+from universal_agent.experience.watch import (
+    ExperienceWatcher,
+    ExtractHook,
+)
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+    as_agent_error,
+)
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.todo import (
+    TodoItem,
+)
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.meter import (
+    TokenMeter,
+    effective_input_budget,
+)
+from universal_agent.model.prompt import (
+    BuiltPrompt,
+    ContextSource,
+    PromptBuilder,
+    PromptContext,
+    SourceBlock,
+    summary_inject_limit,
+    system_budget_for,
+)
+from universal_agent.model.registry import (
+    BudgetDecision,
+    CallSpec,
+    LlmRegistry,
+    ModelCapability,
+    ModelSelection,
+)
+from universal_agent.model.retry import (
+    RetryPolicy,
+    RetryRecord,
+    stream_with_retry,
+)
+from universal_agent.model.types import (
+    FinishChunk,
+    FinishReason,
+    ImageBlock,
+    JsonValue,
+    LlmTraceContext,
+    LlmTraceSection,
+    Message,
+    StreamChunk,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultMessage,
+    ToolSchema,
+    Usage,
+    UserMessage,
+    new_llm_request_id,
+)
+from universal_agent.security.permission import (
+    Decision,
+    DecisionKind,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    SurfaceReplace,
+    TurnEndReason,
+    is_message_event,
+)
+from universal_agent.session.goal import SessionGoalService
+from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import latest_todos
+from universal_agent.session.surface import fold_surface_nodes
+from universal_agent.task.memory.render import (
+    TaskMemoryService,
+    TaskSnapshot,
+    _goal_is_active,
+)
+from universal_agent.tool.definitions.discovery import ensure_tool_discovery_tools
+from universal_agent.tool.execution.shells import detect_shell_environment
+from universal_agent.tool.executor import (
+    ToolExecutor,
+    ToolRun,
+)
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.tool.definitions.discovery import ensure_tool_discovery_tools
-from universal_agent.tool.executor import (
-    ToolExecutor,
-    ToolRun,
-)
-from universal_agent.tool.execution.shells import detect_shell_environment
-from universal_agent.security.permission import (
-    Decision,
-    DecisionKind,
-)
-from universal_agent.agent.loop_support import (
-    AgentSupport,
-    TurnResult,
-    _LOGGER,
-    _annotate_tool_result_seq,
-    _compactor_for,
-)
-
-
-
-
 
 # 发前预算的统一口径（C1-B）：窗口 − 输出预留 − 安全余量，由 `effective_input_budget`
 # 纯函数算。没有声明窗口时沿用旧行为；`max_output_tokens=0` 沿用现有 `max_tokens`
 # （`UA_LLM_MAX_TOKENS` 未配时按接口口径 2048），`safety_margin_tokens=0` 用 5% 自动值。
 _DEFAULT_OUTPUT_TOKENS = 2_048
-# 摘要请求的默认输出上限，与 `Compactor.summary_tokens` 的默认值保持一致。
-_SUMMARY_OUTPUT_TOKENS = 3_072
-_DEFAULT_SAFETY_RATIO = 0.05
 # system 占 `max_chars` 超过这个比例就告警。只报不做：AGENTS.md 与技能说明是
 # 用户/项目给的，自动砍掉它们比超预算更糟。先让它可观测，再谈降级顺序。
 SYSTEM_WARN_RATIO = 0.5
-
-
 
 
 class _StepBlocked(Exception):
@@ -298,15 +290,6 @@ class AgentStatus(StrEnum):
 
     IDLE = "idle"
     RUNNING = "running"
-
-
-def _safety_ratio(config: AgentConfig, window: int | None) -> float:
-    """显式 `safety_margin_tokens` 折算成比例；0 或窗口未知时用 5% 自动值。"""
-    if window is not None and window > 0 and config.safety_margin_tokens > 0:
-        return config.safety_margin_tokens / window
-    return _DEFAULT_SAFETY_RATIO
-
-
 
 
 class _PresendStatus(StrEnum):
@@ -1040,7 +1023,6 @@ class Agent(AgentSupport):
         self._task_state_note = None
         self._task_dynamic_note = None
         self._brief_change_hint = None
-
 
 
     def _pending_side_effects(self, *, turn: int) -> list[str]:
@@ -2925,7 +2907,6 @@ class Agent(AgentSupport):
         ]
 
 
-
     def _warn_if_system_too_large(self, built: BuiltContext) -> None:
         """降级之后仍然过大时告警。**只报不做**。
 
@@ -3174,8 +3155,6 @@ def _is_user_end_signal(text: str) -> bool:
     if not stripped or len(stripped) > 80:
         return False
     return bool(_END_TASK_RE.search(stripped))
-
-
 
 
 __all__ = ["Agent", "AgentConfig", "TurnResult", "new_call_id"]

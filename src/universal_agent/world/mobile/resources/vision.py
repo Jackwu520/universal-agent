@@ -52,6 +52,7 @@ import json
 import re
 from typing import Literal, Protocol
 
+from universal_agent.kernel.errors import LlmError
 from universal_agent.model.adapter import LlmAdapter
 from universal_agent.model.fold import fold_chunks
 from universal_agent.model.types import (
@@ -63,7 +64,6 @@ from universal_agent.model.types import (
     TextBlock,
     UserMessage,
 )
-from universal_agent.kernel.errors import LlmError
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import (
     MobileError,

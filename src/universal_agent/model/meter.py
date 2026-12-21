@@ -16,6 +16,10 @@ import math
 from collections.abc import Sequence
 from typing import Literal, overload
 
+from universal_agent.model.registry import (
+    BudgetDecision,
+    ModelCapability,
+)
 from universal_agent.model.types import (
     AssistantMessage,
     ImageBlock,
@@ -24,10 +28,6 @@ from universal_agent.model.types import (
     ToolSchema,
     Usage,
     UserMessage,
-)
-from universal_agent.model.registry import (
-    BudgetDecision,
-    ModelCapability,
 )
 
 # 1 个 token 平均能装多少**非汉字**字符（英文/代码）。**故意取小**（宁可多压不可溢出）：

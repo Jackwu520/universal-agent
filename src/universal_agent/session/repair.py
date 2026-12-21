@@ -21,6 +21,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.model.types import (
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
@@ -34,13 +41,6 @@ from universal_agent.session.events import (
     message_payload,
 )
 from universal_agent.session.log import SessionLog
-from universal_agent.model.types import (
-    SystemMessage,
-    TextBlock,
-    ToolResultMessage,
-)
-from universal_agent.kernel.errors import SessionError
-from universal_agent.kernel.execution import ToolExecution
 
 TOOL_NOT_STARTED = "TOOL_NOT_STARTED"
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"

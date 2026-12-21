@@ -27,23 +27,20 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import TriggerRule
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import (
     MemoryKind,
     MemoryRecord,
     MemoryStore,
 )
-from universal_agent.session.store import (
-    LOG_FILE,
-    META_FILE,
-    SessionMeta,
-)
 from universal_agent.model.registry import LlmRegistry
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
-)
 from universal_agent.proactive.contracts import (
     DecisionRecord,
     ProactiveConfig,
@@ -55,11 +52,14 @@ from universal_agent.proactive.queries import (
 )
 from universal_agent.proactive.service import ProactiveEngine
 from universal_agent.proactive.store import ProactiveStore
-from universal_agent.config.settings import Settings
-from universal_agent.event.contracts import TriggerRule
-from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
+from universal_agent.session.store import (
+    LOG_FILE,
+    META_FILE,
+    SessionMeta,
+)
+from universal_agent.tool.execution.handles import ExecRegistry
 
 _LOGGER = logging.getLogger(__name__)
 

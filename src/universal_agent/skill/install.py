@@ -27,18 +27,18 @@ import httpx
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
+from universal_agent.security.permission import DangerLevel
 from universal_agent.skill.skill import (
     Skill,
     SkillError,
     SkillRegistry,
     parse_skill_markdown,
 )
-from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
+)
 
 MAX_BYTES = 256 * 1024
 TIMEOUT_S = 20.0

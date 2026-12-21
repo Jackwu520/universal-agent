@@ -10,13 +10,13 @@ from collections.abc import Mapping
 from typing import Any
 
 from universal_agent.security.contracts import AuthorizationDecision
-from universal_agent.security.service import AuthorizationService
 from universal_agent.security.permission import (
     DangerLevel,
     Decision,
     PermissionMode,
     Policy,
 )
+from universal_agent.security.service import AuthorizationService
 
 
 def _to_decision(result: AuthorizationDecision, *, task_id: str | None = None) -> Decision:

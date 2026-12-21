@@ -13,10 +13,14 @@ import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
+from universal_agent.agent.runtime_events import (
+    EVENT_COMPACTED,
+    Compacted,
+)
 from universal_agent.context.builder import (
     BuiltContext,
 )
@@ -30,9 +34,38 @@ from universal_agent.context.task_state import (
     build_strategy_hint,
     render_task_state,
 )
+from universal_agent.kernel.cancel import (
+    Cancelled,
+)
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
+)
 from universal_agent.memory.retrieval import (
     render_recall_page,
     search_records,
+)
+from universal_agent.model.meter import (
+    effective_input_budget,
+)
+from universal_agent.model.prompt import (
+    BuiltPrompt,
+)
+from universal_agent.model.registry import (
+    CallSpec,
+    ModelCapability,
+)
+from universal_agent.model.types import (
+    JsonValue,
+    Message,
+    StrictModel,
+    TextBlock,
+    ToolResultMessage,
+    Usage,
 )
 from universal_agent.session.events import (
     SessionEventType,
@@ -45,40 +78,6 @@ from universal_agent.task.memory.render import (
     TaskRecord,
     TaskSnapshot,
 )
-from universal_agent.model.meter import (
-    effective_input_budget,
-)
-from universal_agent.model.types import (
-    JsonValue,
-    Message,
-    StrictModel,
-    TextBlock,
-    ToolResultMessage,
-    Usage,
-)
-from universal_agent.model.prompt import (
-    BuiltPrompt,
-)
-from universal_agent.model.registry import (
-    CallSpec,
-    ModelCapability,
-)
-from universal_agent.kernel.errors import (
-    AgentError,
-    ErrorCode,
-)
-from universal_agent.kernel.cancel import (
-    Cancelled,
-)
-from universal_agent.kernel.todo import (
-    TodoItem,
-    TodoStatus,
-)
-from universal_agent.agent.runtime_events import (
-    EVENT_COMPACTED,
-    Compacted,
-)
-
 
 _LOGGER = logging.getLogger(__name__)
 def _annotate_tool_result_seq(node: tuple[int, Message]) -> tuple[int, Message]:
@@ -123,6 +122,28 @@ class TurnResult(StrictModel):
     # 非 COMPLETED 结束时 text 可能是"写到一半"的产物。消费者应据此渲染未完成提示，
     # 而不是把 text 当成品答案。（由 _run_turn 统一按 reason 计算。）
     partial: bool = False
+
+
+if TYPE_CHECKING:
+    from universal_agent.agent.loop import AgentConfig
+
+
+
+
+# 摘要请求的默认输出上限，与 `Compactor.summary_tokens` 的默认值保持一致。
+_SUMMARY_OUTPUT_TOKENS = 3_072
+
+
+_DEFAULT_SAFETY_RATIO = 0.05
+
+
+def _safety_ratio(config: AgentConfig, window: int | None) -> float:
+    """显式 `safety_margin_tokens` 折算成比例；0 或窗口未知时用 5% 自动值。"""
+    if window is not None and window > 0 and config.safety_margin_tokens > 0:
+        return config.safety_margin_tokens / window
+    return _DEFAULT_SAFETY_RATIO
+
+
 def _compactor_for(
     config: AgentConfig,
     *,

@@ -9,11 +9,6 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-)
-from universal_agent.session.log import SessionLog
 from universal_agent.model.types import (
     JsonValue,
     ToolResultMessage,
@@ -23,6 +18,11 @@ from universal_agent.observability.summary import (
     failure_reason,
     tool_summary,
 )
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
+from universal_agent.session.log import SessionLog
 
 
 def render_markdown(log: SessionLog) -> str:

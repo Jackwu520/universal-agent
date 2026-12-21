@@ -28,17 +28,17 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter, field_validator
 
-from universal_agent.model.types import (
-    JsonValue,
-    Message,
-    StrictModel,
-)
 from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,
 )
 from universal_agent.kernel.execution import ToolExecution
 from universal_agent.kernel.todo import TodoItem
+from universal_agent.model.types import (
+    JsonValue,
+    Message,
+    StrictModel,
+)
 
 # —— 事件类型（闭集） ——
 # 只登记**已经有写入方**的类型。approval / compaction / job / hook 等在自己的 Phase 落地时再加，

@@ -27,14 +27,14 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
-from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 # 回给父代理的文本上限。子代理的完整结论在它的会话里，主对话只需要结论，
 # 不需要它走过的每一步——留太长会把父代理的上下文又撑起来，白做了隔离。

@@ -12,11 +12,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from universal_agent.agent.runtime_events import ToolFinished
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
 )
-from universal_agent.agent.runtime_events import ToolFinished
 from universal_agent.task.service import UnifiedTaskService
 
 _MAX_TASK_BLOCK = 900

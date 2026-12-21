@@ -16,7 +16,6 @@ from enum import StrEnum
 
 from pydantic import Field
 
-from universal_agent.session.events import TurnEndReason
 from universal_agent.model.types import (
     AssistantMessage,
     JsonValue,
@@ -24,8 +23,9 @@ from universal_agent.model.types import (
     StrictModel,
     Usage,
 )
-from universal_agent.tool.types import ToolOutcome
 from universal_agent.security.permission import Decision
+from universal_agent.session.events import TurnEndReason
+from universal_agent.tool.types import ToolOutcome
 
 
 class TurnStarted(StrictModel):

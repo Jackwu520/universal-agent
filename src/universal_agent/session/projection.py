@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from universal_agent.model.types import Usage
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
@@ -19,7 +20,6 @@ from universal_agent.session.events import (
     int_field,
 )
 from universal_agent.session.surface import fold_surface
-from universal_agent.model.types import Usage
 
 ProjectionFn = Callable[[Sequence[SessionEvent]], Any]
 

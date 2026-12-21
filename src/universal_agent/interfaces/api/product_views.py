@@ -10,10 +10,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from universal_agent.agent.loop import AgentStatus
+from universal_agent.interfaces.api.product_support import iso_ts, redact_value
+from universal_agent.kernel.goal import GoalPhase
 from universal_agent.memory.store import MemoryRecord
 from universal_agent.session.events import SessionEventType
-from universal_agent.kernel.goal import GoalPhase
-from universal_agent.agent.loop import AgentStatus
 from universal_agent.task.driver import (
     TaskAssessment,
     TaskStatus,
@@ -21,7 +22,6 @@ from universal_agent.task.driver import (
     recovery_notes,
     verify_completion,
 )
-from universal_agent.interfaces.api.product_support import iso_ts, redact_value
 
 _CLIP = 400
 

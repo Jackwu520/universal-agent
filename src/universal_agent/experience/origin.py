@@ -66,6 +66,11 @@ from universal_agent.experience.signals import (
     LOOKBACK_TURNS,
     SignalKind,
 )
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.ids import SessionId
 from universal_agent.memory.store import (
     Origin,
     OriginVerifier,
@@ -76,11 +81,6 @@ from universal_agent.session.events import (
     int_field,
 )
 from universal_agent.session.store import SessionMeta
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    SessionError,
-)
-from universal_agent.kernel.ids import SessionId
 
 # 去哪一份日志里找 seqs。它不是调用参数，而是**装配参数**：
 # `experience_write` 拿到的是 `"self"`；后台提炼子会话的工具集拿到的是 `"parent"`。

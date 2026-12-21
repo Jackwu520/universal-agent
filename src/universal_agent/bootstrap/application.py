@@ -29,11 +29,41 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
+from universal_agent.bootstrap.default_tools import build_default_tools
+from universal_agent.bootstrap.heartbeat_wiring import build_heartbeat_service
+from universal_agent.bootstrap.lifecycle import (
+    RuntimeLifecycle,
+    ServicePhase,
+)
+from universal_agent.bootstrap.notification_wiring import build_notification_service
+from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
+from universal_agent.bootstrap.runtime_support import (
+    RuntimeSupport,
+    WorldGroup,
+    _build_vision_locator,
+    _load_connectors,
+    _load_mcp_servers,
+    _load_world_state,
+    _mcp_image_sink,
+    _mcp_startup_gate_reason,
+)
+from universal_agent.config.settings import (
+    Settings,
+    load_dotenv,
+    refresh_model_budget,
+)
 from universal_agent.context.agents_md import AgentsMdSource
 from universal_agent.context.profiles import (
     StaticSource,
     resolve,
 )
+from universal_agent.event.service import EventTriggerService
+from universal_agent.event.store import EventStore
 from universal_agent.experience.evidence import build_evidence_verifier
 from universal_agent.experience.hint import ExperienceHintSource
 from universal_agent.experience.origin import (
@@ -43,37 +73,13 @@ from universal_agent.experience.origin import (
 from universal_agent.experience.watch import (
     MODES,
 )
-from universal_agent.memory.scope import MemoryScope
-from universal_agent.memory.store import (
-    MemorySource,
-    MemoryStore,
-    build_memory_tools,
-)
-from universal_agent.session.log import SessionLog
-from universal_agent.session.repair import (
-    UncertainCallTracker,
-    call_signature,
-    repair,
-)
-from universal_agent.session.store import (
-    JsonlStore,
-    SessionMeta,
-)
-from universal_agent.model.meter import effective_input_budget
-from universal_agent.model.types import (
-    JsonValue,
-    Usage,
-)
-from universal_agent.model.prompt import ContextSource
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelCapability,
+from universal_agent.heartbeat.service import HeartbeatService
+from universal_agent.heartbeat.tools import build_heartbeat_tools
+from universal_agent.integration.connector import (
+    HttpConnector,
+    load_connector,
 )
 from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import (
-    AgentError,
-    ConfigError,
-)
 from universal_agent.kernel.cancel import (
     CancelCause,
     CancelToken,
@@ -81,6 +87,10 @@ from universal_agent.kernel.cancel import (
 from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
+)
+from universal_agent.kernel.errors import (
+    AgentError,
+    ConfigError,
 )
 from universal_agent.kernel.ids import (
     SessionId,
@@ -90,104 +100,38 @@ from universal_agent.kernel.task import (
     TaskActor,
     TaskSource,
 )
-from universal_agent.agent.loop import (
-    Agent,
-    AgentConfig,
-)
-from universal_agent.heartbeat.service import HeartbeatService
-from universal_agent.proactive.contracts import (
-    DecisionClaim,
-    DecisionClaimStatus,
-)
-from universal_agent.proactive.service import ProactiveEngine
-from universal_agent.task.runtime import (
-    UnifiedTaskProgressHook,
-    UnifiedTaskSource,
-)
-from universal_agent.task.service import UnifiedTaskService
-from universal_agent.subagent.runs import SubagentRunRegistry
-from universal_agent.tool.types import (
-    ToolDefinition,
-)
-from universal_agent.skill.install import build_skill_tools
-from universal_agent.skill.skill import (
-    SkillRegistry,
-    SkillSource,
-)
-from universal_agent.bootstrap.default_tools import build_default_tools
-from universal_agent.heartbeat.tools import build_heartbeat_tools
-from universal_agent.scheduler.tools import build_reminder_tools
-from universal_agent.task.tools.memory import build_task_memory_tools
-from universal_agent.task.tools.management import build_unified_task_tools
-from universal_agent.tool.charts import build_visual_tools
-from universal_agent.tool.spill import SpillStore
-from universal_agent.tool.registry import (
-    ToolRegistry,
-    sanitize_tool_name,
-)
-from universal_agent.integration.connector import (
-    HttpConnector,
-    load_connector,
-)
 from universal_agent.mcp.client import (
     ImageSink,
     McpServerSpec,
     McpStdioClient,
     load_mcp_server,
 )
-from universal_agent.world.home.events import HomeEventBridge
-from universal_agent.world.home.mock import MockHomeStore
-from universal_agent.world.home.caps import build_home_tools
-from universal_agent.world.home.ha import HaHomeStore
-from universal_agent.world.home.mqtt import MqttHomeStore
-from universal_agent.world.mobile.providers.adb import AdbMobileStore
-from universal_agent.world.mobile.resources.attachments import AttachmentStore
-from universal_agent.world.mobile.providers.fake import build_fake_mobile_tools
-from universal_agent.world.mobile.services.device_caps import build_mobile_tools
-from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
-from universal_agent.world.music.seam import MusicSeam
-from universal_agent.world.music.tools import build_music_tools
-from universal_agent.world.music.providers.fake import FakeMusicProvider
-from universal_agent.world.music.providers.kugou import KuGouProvider
-from universal_agent.world.news.seam import NewsSeam
-from universal_agent.world.news.tools import build_news_tools
-from universal_agent.world.news.providers.rss import (
-    DEFAULT_FEEDS,
-    FEEDS,
-    RssNewsProvider,
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import (
+    MemorySource,
+    MemoryStore,
+    build_memory_tools,
 )
-from universal_agent.world.news.providers.fake import FakeNewsProvider
-from universal_agent.world.web.seam import WebSeam
-from universal_agent.world.web.tools import build_web_tools
-from universal_agent.world.web.providers.http import HttpFetchProvider
-from universal_agent.world.web.providers.search import WebSearchProvider
-from universal_agent.world.web.providers.http import is_private_url
+from universal_agent.model.meter import effective_input_budget
+from universal_agent.model.prompt import ContextSource
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelCapability,
+)
+from universal_agent.model.types import (
+    Usage,
+)
 from universal_agent.notification.adapters import (
     build_approval_event_handler,
     build_proactive_decision_handler,
 )
-from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
-from universal_agent.bootstrap.heartbeat_wiring import build_heartbeat_service
-from universal_agent.bootstrap.lifecycle import (
-    RuntimeLifecycle,
-    ServicePhase,
-)
-from universal_agent.bootstrap.notification_wiring import build_notification_service
-from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
-from universal_agent.config.settings import (
-    Settings,
-    load_dotenv,
-    refresh_model_budget,
-)
-from universal_agent.event.store import EventStore
-from universal_agent.event.service import EventTriggerService
-from universal_agent.tool.execution.handles import ExecRegistry
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.proactive.contracts import (
+    DecisionClaim,
+    DecisionClaimStatus,
+)
+from universal_agent.proactive.service import ProactiveEngine
 from universal_agent.scheduler.contracts import (
     ScheduleKind,
     TriggerRecord,
@@ -198,138 +142,86 @@ from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.security.contracts import AuthorizationDecision
-from universal_agent.security.policy import UnifiedAuthorizationPolicy
-from universal_agent.security.service import AuthorizationService
+from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.security.permission import (
     Approver,
-    DangerLevel,
-    Decision,
     PermissionGrant,
     PermissionMode,
 )
-from universal_agent.bootstrap.runtime_support import (
-    RuntimeSupport,
-    _build_vision_locator,
-    _load_world_state,
-    _mcp_startup_gate_reason,
-    _load_connectors,
-    _load_mcp_servers,
-    _mcp_image_sink,
+from universal_agent.security.service import AuthorizationService
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
+    repair,
 )
+from universal_agent.session.store import (
+    JsonlStore,
+    SessionMeta,
+)
+from universal_agent.skill.install import build_skill_tools
+from universal_agent.skill.skill import (
+    SkillRegistry,
+    SkillSource,
+)
+from universal_agent.subagent.runs import SubagentRunRegistry
+from universal_agent.task.runtime import (
+    UnifiedTaskProgressHook,
+    UnifiedTaskSource,
+)
+from universal_agent.task.service import UnifiedTaskService
+from universal_agent.task.tools.management import build_unified_task_tools
+from universal_agent.task.tools.memory import build_task_memory_tools
+from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.execution.handles import ExecRegistry
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.registry import (
+    ToolRegistry,
+    sanitize_tool_name,
+)
+from universal_agent.tool.spill import SpillStore
+from universal_agent.tool.types import (
+    ToolDefinition,
+)
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.events import HomeEventBridge
+from universal_agent.world.home.ha import HaHomeStore
+from universal_agent.world.home.mock import MockHomeStore
+from universal_agent.world.home.mqtt import MqttHomeStore
+from universal_agent.world.mobile.providers.adb import AdbMobileStore
+from universal_agent.world.mobile.providers.fake import build_fake_mobile_tools
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
+from universal_agent.world.mobile.services.device_caps import build_mobile_tools
+from universal_agent.world.music.providers.fake import FakeMusicProvider
+from universal_agent.world.music.providers.kugou import KuGouProvider
+from universal_agent.world.music.seam import MusicSeam
+from universal_agent.world.music.tools import build_music_tools
+from universal_agent.world.news.providers.fake import FakeNewsProvider
+from universal_agent.world.news.providers.rss import (
+    DEFAULT_FEEDS,
+    FEEDS,
+    RssNewsProvider,
+)
+from universal_agent.world.news.seam import NewsSeam
+from universal_agent.world.news.tools import build_news_tools
+from universal_agent.world.web.providers.http import HttpFetchProvider, is_private_url
+from universal_agent.world.web.providers.search import WebSearchProvider
+from universal_agent.world.web.seam import WebSeam
+from universal_agent.world.web.tools import build_web_tools
 
 _LOGGER = logging.getLogger(__name__)
 
-
-def _authz_decision(result: AuthorizationDecision, task_id: str | None) -> Decision:
-    """把服务判定转成执行器认识的 Decision（与 policy._to_decision 同口径）。"""
-    return Decision(
-        kind=result.kind,
-        reason=result.reason,
-        rule=result.rule,
-        remember=result.remember,
-        risk=result.risk.value,
-        grant_id=result.grant_id,
-        approval_id=result.approval_id,
-        task_id=task_id,
-        must_confirm=result.must_confirm,
-    )
-
-
-class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
-    """R06：check_async 只做只读预判，额度留到 handler 前的 finalize_admission。
-
-    `UnifiedAuthorizationPolicy.check_async` 调用 `service.decide()`（默认消费），
-    而 `Policy` 不允许改文件；这里在装配层覆盖一个方法即可，不改任何公开签名，
-    也不影响直接调用 `service.decide()` 的既有调用方。
-    """
-
-    async def check_async(
-        self, tool: str, arguments: dict[str, Any], danger: DangerLevel
-    ) -> Decision:
-        return _authz_decision(
-            self._service.peek_decide(
-                tool,
-                arguments,
-                danger,
-                session_id=self._session_id,
-                task_id=self._task_id,
-                subject=self._subject,
-                mode=self._base_mode,
-            ),
-            self._task_id,
-        )
-
-
-# 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
-# 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
-_HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
 
-# MCP 热禁用时给在途 tools/call 的有界收敛窗口。超时后仍会 close()，由 client
-# 取消未完成请求并终止子进程——不让一个不听话的 server 把管理操作永久挂住。
-MCP_DRAIN_TIMEOUT_S = 5.0
 
 # P1-1：主会话"把上一轮学到的记下来"是自然表达，旧的 span=0 会 100% 拒绝。
 # 只放宽一轮，且 verify_origin 仍要求至少一条证据落在当前轮；子会话不共用这个值。
 MAIN_SESSION_ORIGIN_SPAN = 1
-
-
-def _replay_guard_for(
-    log: SessionLog,
-) -> Callable[[str, dict[str, JsonValue]], str | None]:
-    """结果未知（TOOL_OUTCOME_UNKNOWN）的旧调用：同签名重试必须经用户明确批准。
-
-    只读当前 `log.events` 推导（不另存账本），因此进程被杀重启后结论不变；
-    同一签名之后拿到明确结果（已执行的成功/业务失败）即自动解除。
-
-    增量消费新增事件（`UncertainCallTracker`）：旧实现每次非只读工具调用都全量
-    扫描整份日志（O(N) × 调用次数），长会话会明显拖慢每步工具调用（P3-01）。
-    """
-    tracker = UncertainCallTracker()
-
-    def check(name: str, arguments: dict[str, JsonValue]) -> str | None:
-        uncertain = tracker.update(log.events)
-        if not uncertain:
-            return None
-        if call_signature(name, arguments) not in uncertain:
-            return None
-        return (
-            f"该调用与之前一次结果未知（TOOL_OUTCOME_UNKNOWN）的 {name} 调用完全相同："
-            "必须先核实外部实际状态，并由用户明确批准后才能重试"
-        )
-
-    return check
-
-
-@dataclass(slots=True)
-class WorldGroup:
-    """一组可以整体开关的工具（手机 / 家居 / 以后的世界）。
-
-    为什么需要它：`build_*_tools()` 装完就把 definitions 丢掉了，想再收起来就没有
-    依据。留一份引用是"运行时开关"唯一的成本。
-
-    开关只影响**模型看不看得到**（注册表内容），不碰后台连接：adb 是每条命令现连，
-    MQTT 的客户端线程与 HA 的 HTTP 会话都不该因为一次点击就断掉——断了重连失败的
-    处理，比重连本身复杂得多。所以 `detail` 必须把"接的是什么"说清楚，别让用户
-    以为关掉就等于断电。
-    """
-
-    name: str
-    label: str
-    detail: str
-    definitions: tuple[ToolDefinition, ...]
-    enabled: bool = True
-    # 这组能不能装起来。False = 缺少必要配置（例如手机没配 `UA_MOBILE_SERIAL`），
-    # 此时 `definitions` 为空，前端把开关置灰并显示 `detail` 里的原因。
-    # 有它才不会出现"按钮能点、点了没反应"——那是比报错更糟的一种失败。
-    available: bool = True
-
-    def tool_names(self) -> tuple[str, ...]:
-        return tuple(sanitize_tool_name(d.name) for d in self.definitions)
 
 
 @dataclass(slots=True)
@@ -2145,26 +2037,5 @@ class Runtime(RuntimeSupport):
             await self.subagent_runs.shutdown()
         await self.llm.aclose()
         await self.store.close()
-
-
-_SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 

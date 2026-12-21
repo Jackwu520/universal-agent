@@ -21,12 +21,12 @@ from universal_agent.kernel.todo import (
     TodoStatus,
     summarize,
 )
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 _MAX_ITEMS = 20
 

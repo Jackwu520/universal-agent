@@ -3,18 +3,25 @@
 bootstrap 按任务书只保留 Runtime 创建、对象构造注入、功能域装配与生命周期组织（application.py 的 create/__init__/agent）；本模块承接与装配正交的运行期支撑实现，方法体逐字搬移，Runtime(RuntimeSupport) 组合后公开接口不变。"""
 from __future__ import annotations
 
-from __future__ import annotations
-
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from pydantic import SecretStr
 
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+    TurnResult,
+)
+from universal_agent.config.settings import (
+    Settings,
+)
 from universal_agent.context.profiles import (
     resolve,
     select,
@@ -24,18 +31,12 @@ from universal_agent.experience.watch import (
     ExtractSpawn,
     ExtractTask,
 )
-from universal_agent.session.log import SessionLog
-from universal_agent.model.openai_compat import (
-    OpenAiCompatAdapter,
-    OpenAiCompatConfig,
-)
-from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import (
-    AgentError,
-)
 from universal_agent.kernel.cancel import (
     CancelToken,
+)
+from universal_agent.kernel.errors import (
+    AgentError,
 )
 from universal_agent.kernel.task import (
     PlanStepStatus,
@@ -44,39 +45,22 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.loop import (
-    Agent,
-    AgentConfig,
-    TurnResult,
-)
-from universal_agent.proactive.contracts import (
-    DecisionClaim,
-    DecisionClaimStatus,
-)
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolImage,
-)
-from universal_agent.subagent.tools import (
-    SubagentRequest,
-    SubagentResult,
-    SubagentSpawner,
-)
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import (
-    ToolRegistry,
-    sanitize_tool_name,
-)
 from universal_agent.mcp.client import (
     ImageSink,
     McpServerSpec,
     load_mcp_server,
 )
-from universal_agent.world.mobile.resources.attachments import AttachmentStore
-from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
-from universal_agent.config.settings import (
-    Settings,
+from universal_agent.model.openai_compat import (
+    OpenAiCompatAdapter,
+    OpenAiCompatConfig,
 )
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import JsonValue
+from universal_agent.proactive.contracts import (
+    DecisionClaim,
+    DecisionClaimStatus,
+)
+from universal_agent.security.contracts import AuthorizationDecision
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -88,6 +72,138 @@ from universal_agent.security.permission import (
     Policy,
     narrow_permission,
 )
+from universal_agent.security.policy import UnifiedAuthorizationPolicy
+from universal_agent.session.log import SessionLog
+from universal_agent.session.repair import (
+    UncertainCallTracker,
+    call_signature,
+)
+from universal_agent.subagent.tools import (
+    SubagentRequest,
+    SubagentResult,
+    SubagentSpawner,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import (
+    ToolRegistry,
+    sanitize_tool_name,
+)
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolImage,
+)
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
+
+_LOGGER = logging.getLogger(__name__)
+
+
+_SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
+
+
+# 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
+# 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
+_HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
+
+
+# MCP 热禁用时给在途 tools/call 的有界收敛窗口。超时后仍会 close()，由 client
+# 取消未完成请求并终止子进程——不让一个不听话的 server 把管理操作永久挂住。
+MCP_DRAIN_TIMEOUT_S = 5.0
+
+
+def _authz_decision(result: AuthorizationDecision, task_id: str | None) -> Decision:
+    """把服务判定转成执行器认识的 Decision（与 policy._to_decision 同口径）。"""
+    return Decision(
+        kind=result.kind,
+        reason=result.reason,
+        rule=result.rule,
+        remember=result.remember,
+        risk=result.risk.value,
+        grant_id=result.grant_id,
+        approval_id=result.approval_id,
+        task_id=task_id,
+        must_confirm=result.must_confirm,
+    )
+
+
+class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
+    """R06：check_async 只做只读预判，额度留到 handler 前的 finalize_admission。
+
+    `UnifiedAuthorizationPolicy.check_async` 调用 `service.decide()`（默认消费），
+    而 `Policy` 不允许改文件；这里在装配层覆盖一个方法即可，不改任何公开签名，
+    也不影响直接调用 `service.decide()` 的既有调用方。
+    """
+
+    async def check_async(
+        self, tool: str, arguments: dict[str, Any], danger: DangerLevel
+    ) -> Decision:
+        return _authz_decision(
+            self._service.peek_decide(
+                tool,
+                arguments,
+                danger,
+                session_id=self._session_id,
+                task_id=self._task_id,
+                subject=self._subject,
+                mode=self._base_mode,
+            ),
+            self._task_id,
+        )
+
+
+def _replay_guard_for(
+    log: SessionLog,
+) -> Callable[[str, dict[str, JsonValue]], str | None]:
+    """结果未知（TOOL_OUTCOME_UNKNOWN）的旧调用：同签名重试必须经用户明确批准。
+
+    只读当前 `log.events` 推导（不另存账本），因此进程被杀重启后结论不变；
+    同一签名之后拿到明确结果（已执行的成功/业务失败）即自动解除。
+
+    增量消费新增事件（`UncertainCallTracker`）：旧实现每次非只读工具调用都全量
+    扫描整份日志（O(N) × 调用次数），长会话会明显拖慢每步工具调用（P3-01）。
+    """
+    tracker = UncertainCallTracker()
+
+    def check(name: str, arguments: dict[str, JsonValue]) -> str | None:
+        uncertain = tracker.update(log.events)
+        if not uncertain:
+            return None
+        if call_signature(name, arguments) not in uncertain:
+            return None
+        return (
+            f"该调用与之前一次结果未知（TOOL_OUTCOME_UNKNOWN）的 {name} 调用完全相同："
+            "必须先核实外部实际状态，并由用户明确批准后才能重试"
+        )
+
+    return check
+
+
+@dataclass(slots=True)
+class WorldGroup:
+    """一组可以整体开关的工具（手机 / 家居 / 以后的世界）。
+
+    为什么需要它：`build_*_tools()` 装完就把 definitions 丢掉了，想再收起来就没有
+    依据。留一份引用是"运行时开关"唯一的成本。
+
+    开关只影响**模型看不看得到**（注册表内容），不碰后台连接：adb 是每条命令现连，
+    MQTT 的客户端线程与 HA 的 HTTP 会话都不该因为一次点击就断掉——断了重连失败的
+    处理，比重连本身复杂得多。所以 `detail` 必须把"接的是什么"说清楚，别让用户
+    以为关掉就等于断电。
+    """
+
+    name: str
+    label: str
+    detail: str
+    definitions: tuple[ToolDefinition, ...]
+    enabled: bool = True
+    # 这组能不能装起来。False = 缺少必要配置（例如手机没配 `UA_MOBILE_SERIAL`），
+    # 此时 `definitions` 为空，前端把开关置灰并显示 `detail` 里的原因。
+    # 有它才不会出现"按钮能点、点了没反应"——那是比报错更糟的一种失败。
+    available: bool = True
+
+    def tool_names(self) -> tuple[str, ...]:
+        return tuple(sanitize_tool_name(d.name) for d in self.definitions)
 
 
 def _require_shell_family(profile: str, selected: Sequence[str]) -> None:

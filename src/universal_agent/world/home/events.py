@@ -16,17 +16,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
-)
-from universal_agent.world.home.caps import HomeStore
 from universal_agent.event.contracts import (
     EventPublisher,
     ExternalEvent,
     PublishResult,
     new_event_id,
 )
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.world.home.caps import HomeStore
 
 
 class HomeEventBridge:

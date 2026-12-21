@@ -29,16 +29,16 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
-from universal_agent.session.events import (
-    SessionEvent,
-    event_to_json,
-)
-from universal_agent.model.types import StrictModel
 from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,
 )
 from universal_agent.kernel.ids import SessionId
+from universal_agent.model.types import StrictModel
+from universal_agent.session.events import (
+    SessionEvent,
+    event_to_json,
+)
 
 FORMAT_VERSION = 1
 META_FILE = "meta.json"

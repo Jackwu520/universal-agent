@@ -30,14 +30,9 @@ from collections.abc import Callable
 
 from pydantic import BaseModel, Field
 
-from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
-from universal_agent.tool.types import (
-    ResultPolicy,
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.base import ExecResult
 from universal_agent.tool.execution.handles import (
     ExecHandle,
@@ -54,7 +49,12 @@ from universal_agent.tool.execution.shells import (
     detect_shell_environment,
     shell_argv,
 )
-from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import (
+    ResultPolicy,
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
+)
 
 # 一次读取的展示上限下限：太小的分页会让模型为了看清一条报错而翻十次。
 _MIN_READ = 512

@@ -19,14 +19,14 @@ from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.model.types import (
     JsonValue,
     StrictModel,
     ToolSchema,
     WidgetBlock,
 )
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.cancel import CancelToken
 from universal_agent.security.permission import DangerLevel
 
 T = TypeVar("T")

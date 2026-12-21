@@ -18,8 +18,9 @@ from typing import cast
 
 from pydantic import BaseModel, Field
 
-from universal_agent.model.types import JsonValue
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import JsonValue
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
@@ -39,7 +40,6 @@ from universal_agent.world.news.seam import (
     NewsError,
     NewsSeam,
 )
-from universal_agent.security.permission import DangerLevel
 
 UNTRUSTED = "untrusted_observation"
 

@@ -38,17 +38,17 @@ from universal_agent.memory.scope import (
     MemoryScope,
     normalize_scope,
 )
-from universal_agent.model.types import StrictModel
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
 )
+from universal_agent.model.types import StrictModel
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 _ASCII_TOKEN = re.compile(r"[a-z0-9_]+")
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")

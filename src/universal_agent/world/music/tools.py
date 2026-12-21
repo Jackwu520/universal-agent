@@ -14,6 +14,7 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
@@ -33,7 +34,6 @@ from universal_agent.world.music.seam import (
     MusicError,
     MusicSeam,
 )
-from universal_agent.security.permission import DangerLevel
 
 
 class _NoArgs(BaseModel):

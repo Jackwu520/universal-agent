@@ -16,6 +16,23 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.goal import Goal
+from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.todo import TodoItem
+from universal_agent.model.types import (
+    AssistantMessage,
+    DeveloperMessage,
+    ImageBlock,
+    JsonValue,
+    Message,
+    SystemMessage,
+    TextBlock,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 from universal_agent.session.events import (
     ApprovalAskedData,
     ApprovalDecidedData,
@@ -49,23 +66,6 @@ from universal_agent.session.store import (
     new_meta,
 )
 from universal_agent.session.surface import fold_surface
-from universal_agent.model.types import (
-    AssistantMessage,
-    DeveloperMessage,
-    ImageBlock,
-    JsonValue,
-    Message,
-    SystemMessage,
-    TextBlock,
-    ToolResultMessage,
-    Usage,
-    UserMessage,
-)
-from universal_agent.kernel.clock import Clock
-from universal_agent.kernel.execution import ToolExecution
-from universal_agent.kernel.goal import Goal
-from universal_agent.kernel.ids import SessionId
-from universal_agent.kernel.todo import TodoItem
 
 
 class SessionLog:

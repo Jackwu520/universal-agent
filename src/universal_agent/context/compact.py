@@ -30,8 +30,24 @@ from universal_agent.context.builder import (
     estimate_chars,
     is_tool_call_message,
 )
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
 from universal_agent.model.fold import fold_chunks
 from universal_agent.model.meter import tokens_to_chars
+from universal_agent.model.registry import (
+    CallSpec,
+    LlmRegistry,
+)
+from universal_agent.model.retry import (
+    RetryPolicy,
+    stream_with_retry,
+)
 from universal_agent.model.types import (
     FinishReason,
     Message,
@@ -41,22 +57,6 @@ from universal_agent.model.types import (
     ToolResultMessage,
     Usage,
     UserMessage,
-)
-from universal_agent.model.registry import (
-    CallSpec,
-    LlmRegistry,
-)
-from universal_agent.model.retry import (
-    RetryPolicy,
-    stream_with_retry,
-)
-from universal_agent.kernel.errors import (
-    AgentError,
-    ErrorCode,
-)
-from universal_agent.kernel.cancel import (
-    Cancelled,
-    CancelToken,
 )
 
 # 摘要输入里每条消息的截断长度。工具结果常把结论放在尾部（测试的 "37 passed"、

@@ -58,13 +58,13 @@ from universal_agent.experience.signals import (
     LOOKBACK_TURNS,
     detect_signals,
 )
-from universal_agent.session.events import SessionEvent
 from universal_agent.kernel.cancel import (
     CancelCause,
     Cancelled,
     CancelToken,
 )
 from universal_agent.kernel.clock import Clock
+from universal_agent.session.events import SessionEvent
 
 _LOGGER = logging.getLogger(__name__)
 

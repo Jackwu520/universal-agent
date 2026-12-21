@@ -30,6 +30,7 @@ from typing import Annotated, Any, Literal, Protocol, cast
 from pydantic import BaseModel, Field, model_validator
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
@@ -111,7 +112,6 @@ from universal_agent.world.mobile.services.verify import (
     wheel_value,
     wheel_value_number,
 )
-from universal_agent.security.permission import DangerLevel
 
 # 一次观察喂给模型的字符上限。节点数上限在适配器里（默认 60），
 # 但"60 个节点每个 120 字"仍可能上万字，所以这里再加一道按字符的闸。

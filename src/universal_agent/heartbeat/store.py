@@ -20,10 +20,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
-)
 from universal_agent.heartbeat.contracts import (
     CheckRecord,
     CheckStatus,
@@ -31,6 +27,10 @@ from universal_agent.heartbeat.contracts import (
     HeartbeatTask,
     NotificationGateState,
     TaskUsageState,
+)
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
 )
 
 

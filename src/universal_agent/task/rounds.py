@@ -8,27 +8,28 @@
 函数体逐字搬移。"""
 from __future__ import annotations
 
-from __future__ import annotations
-
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
 import logging
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-
 from pathlib import Path
 from typing import Any, Protocol
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
+from universal_agent.agent.loop import (
+    Agent,
+    AgentStatus,
 )
-from universal_agent.session.goal import (
-    SessionGoalService,
-    fold_goal,
+from universal_agent.agent.runtime_events import (
+    EVENT_AGENT_TURN_STOPPING,
+    EVENT_NOTICE,
+    NoticeRaised,
+    TurnStopDecision,
+    TurnStopGate,
 )
-from universal_agent.session.log import SessionLog
+from universal_agent.config.settings import Settings
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.clock import Clock
 from universal_agent.kernel.goal import (
     GoalAction,
     GoalError,
@@ -42,17 +43,15 @@ from universal_agent.kernel.task import (
     TaskRunState,
     TaskVerification,
 )
-from universal_agent.agent.loop import (
-    Agent,
-    AgentStatus,
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
 )
-from universal_agent.agent.runtime_events import (
-    EVENT_AGENT_TURN_STOPPING,
-    EVENT_NOTICE,
-    NoticeRaised,
-    TurnStopDecision,
-    TurnStopGate,
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
 )
+from universal_agent.session.log import SessionLog
 from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
     CompletionCheck,
@@ -69,7 +68,21 @@ from universal_agent.task.driver import (
     decide_after_round,
     recovery_notes,
 )
-from universal_agent.task.service import TaskNotifyPhase
+from universal_agent.task.service import TaskNotifyPhase, UnifiedTaskService
+
+
+class RoundRuntime(Protocol):
+    """执行轮对 runtime 的 duck-typing 契约（组合根结构性满足）。
+
+    只声明执行轮真实消费的面；task 域不反向 import bootstrap，
+    Runtime 结构性满足本协议即可接入（FIX-04：统一契约由组合根注入）。
+    """
+
+    unified_tasks: UnifiedTaskService
+    clock: Clock
+    notice_bus: TypedEventBus
+    settings: Settings
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,7 +160,7 @@ def _bind_goal_stop_gate(
         )
 
     bus.on(EVENT_AGENT_TURN_STOPPING, handler)
-def _workspace_for(log: SessionLog, runtime: Runtime) -> Path | None:
+def _workspace_for(log: SessionLog, runtime: RoundRuntime) -> Path | None:
     """核验权威验收条件时读取实际环境的工作区根目录（会话 cwd 优先）。"""
     cwd = log.meta.cwd
     if cwd:
@@ -166,7 +179,7 @@ def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
     if disposition is RoundDisposition.COMPLETE:
         return NoticeType.TASK_COMPLETED
     return None
-async def _settle_terminal_permissions(runtime: Runtime, task_id: str, task: Any) -> None:
+async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task: Any) -> None:
     """结算剩余执行权限/审批/子任务；任何失败都只记日志，不回滚业务终态。
 
     调用方限制：`runtime.approvals.cancel_for_task_settlement` 是 B5 统一结算入口
@@ -192,7 +205,7 @@ async def _settle_terminal_permissions(runtime: Runtime, task_id: str, task: Any
         except Exception:
             _LOGGER.warning("terminal child settlement failed for %s", child_id, exc_info=True)
 async def finalize_task_terminal(
-    runtime: Runtime,
+    runtime: RoundRuntime,
     task_id: str,
     verification: TaskVerification,
     followup: RoundFollowUp | None = None,
@@ -270,7 +283,7 @@ async def _finalize_unified_verification(
     task_id: str,
     workspace: Path | None,
     *,
-    runtime: Runtime | None = None,
+    runtime: RoundRuntime | None = None,
     session_id: str | None = None,
     followup: RoundFollowUp | None = None,
     event_seq: int | None = None,
@@ -415,7 +428,7 @@ def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> boo
     return _has_user_input_since(log, watermark)
 async def execute_unified_task_round(
     *,
-    runtime: Runtime,
+    runtime: RoundRuntime,
     log: SessionLog,
     agent: Agent,
     task: object,
@@ -507,7 +520,7 @@ async def execute_unified_task_round(
     )
 async def execute_driven_round(
     *,
-    runtime: Runtime,
+    runtime: RoundRuntime,
     log: SessionLog,
     agent: Agent,
     bus: TypedEventBus,
@@ -603,7 +616,7 @@ async def execute_driven_round(
     )
     return RoundReport(True, followup.disposition, followup.reason)
 def _record_notify_state(
-    runtime: Runtime, task_id: str, state: str, *, reason: str = ""
+    runtime: RoundRuntime, task_id: str, state: str, *, reason: str = ""
 ) -> None:
     """通知投递结果只写通知态；按显式 task_id（含已完成/终态任务）回写。
 
@@ -632,7 +645,7 @@ def _record_notify_state(
 # 只走通知（TASK_FAILED），不进入最终结算；真正的终态只有 COMPLETE。
 _TERMINAL_FOLLOWUPS = frozenset({RoundDisposition.COMPLETE})
 async def _apply_followup(
-    runtime: Runtime,
+    runtime: RoundRuntime,
     log: SessionLog,
     followup: RoundFollowUp,
     *,
@@ -740,7 +753,7 @@ async def _apply_followup(
         notify_state = notify_phase_from_notification(note)
     _record_notify_state(runtime, canonical_id, notify_state, reason=followup.reason or "")
 async def _record_verification(
-    runtime: Runtime,
+    runtime: RoundRuntime,
     log: SessionLog,
     *,
     goal_id: str,
@@ -774,7 +787,7 @@ async def _record_verification(
         return
     await log.flush(durable=True)
 async def _transition_goal(
-    runtime: Runtime,
+    runtime: RoundRuntime,
     log: SessionLog,
     action: GoalAction,
     *,

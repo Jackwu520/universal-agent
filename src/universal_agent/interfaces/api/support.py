@@ -1,8 +1,6 @@
 """API 模块辅助（R1-09 内部拆分）：恢复执行证据/派发状态投影、心跳请求解析、loopback/origin 安全守卫、工作区定位、UI 挂载与工具状态视图。函数体逐字搬移，create_app 反向 import。"""
 from __future__ import annotations
 
-from __future__ import annotations
-
 import ipaddress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,38 +15,55 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
-from universal_agent.session import commands
-from universal_agent.session.events import SessionEventType
-from universal_agent.session.goal import (
-    fold_goal,
-)
-from universal_agent.kernel.errors import (
-    SessionError,
-)
-from universal_agent.kernel.execution import ToolExecution
 from universal_agent.agent.loop import (
     AgentStatus,
 )
+from universal_agent.agent.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
+)
+
+# FE 产品接口层（补齐新后端尚未覆盖的产品 API）
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.heartbeat.contracts import (
     HeartbeatBudget,
     HeartbeatNotificationPref,
 )
 from universal_agent.heartbeat.service import HeartbeatError
-from universal_agent.agent.runtime_events import (
-    EVENT_NOTICE,
-    NoticeRaised,
+from universal_agent.interfaces.api.requests import (
+    HeartbeatModeParseError,
 )
-from universal_agent.tool.registry import sanitize_tool_name
-
-# FE 产品接口层（补齐新后端尚未覆盖的产品 API）
-from universal_agent.bootstrap.application import Runtime
+from universal_agent.kernel.errors import (
+    SessionError,
+)
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.session import commands
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import (
+    fold_goal,
+)
 from universal_agent.tool.execution.local import (
     ExecError,
     Workspace,
 )
-from universal_agent.interfaces.api.requests import (
-    HeartbeatModeParseError,
+from universal_agent.tool.registry import sanitize_tool_name
+
+_HEARTBEAT_NOT_FOUND_CODES = frozenset({"task_not_found"})
+
+
+_HEARTBEAT_CONFLICT_CODES = frozenset(
+    {
+        "task_not_active",
+        "task_cancelled",
+        "task_paused",
+        "user_schedule_priority",
+        "config_version_mismatch",
+        "agent_cannot_resume_user_paused_task",
+    }
 )
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost"})
 
 
 def resume_execution_evidence(

@@ -15,10 +15,15 @@ from typing import Any, Literal
 import httpx
 from pydantic import Field, SecretStr
 
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.model.adapter import (
     ConcurrencyLimitedAdapter,
     LlmAdapter,
     LlmConcurrency,
+)
+from universal_agent.model.openai_compat import (
+    OpenAiCompatAdapter,
+    OpenAiCompatConfig,
 )
 from universal_agent.model.types import (
     LlmRequest,
@@ -26,11 +31,6 @@ from universal_agent.model.types import (
     StrictModel,
     ToolSchema,
 )
-from universal_agent.model.openai_compat import (
-    OpenAiCompatAdapter,
-    OpenAiCompatConfig,
-)
-from universal_agent.kernel.errors import ConfigError
 
 # 能力来源的优先级：explicit（用户显式配置）> declared（provider 声明，本轮不实现，
 # 只留位次）> unknown（未知，必须显式降级，不许静默当"有保护"）。

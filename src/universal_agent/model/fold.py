@@ -18,6 +18,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
 from universal_agent.model.types import (
     AssistantMessage,
     BlockEnd,
@@ -35,10 +39,6 @@ from universal_agent.model.types import (
     ToolCallDelta,
     Usage,
     UsageChunk,
-)
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    LlmError,
 )
 
 BlockKind = Literal["text", "reasoning", "tool_call"]

@@ -15,17 +15,17 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
-from universal_agent.model.types import (
-    StreamChunk,
-    StrictModel,
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
 )
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
-from universal_agent.kernel.cancel import (
-    Cancelled,
-    CancelToken,
+from universal_agent.model.types import (
+    StreamChunk,
+    StrictModel,
 )
 
 

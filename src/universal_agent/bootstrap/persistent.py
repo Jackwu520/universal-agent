@@ -38,30 +38,30 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from universal_agent.session.log import SessionLog
+from universal_agent.agent.loop import (
+    Agent,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.task import (
     TaskRunState,
 )
-from universal_agent.agent.loop import (
-    Agent,
-)
-from universal_agent.task.driver import (
-    assess_task,
-)
 from universal_agent.security.permission import (
     Approver,
     PermissionMode,
 )
+from universal_agent.session.log import SessionLog
+from universal_agent.task.driver import (
+    assess_task,
+)
 from universal_agent.task.rounds import (
-    RoundReport,
     RoundBody,
+    RoundReport,
     TaskHost,
-    _workspace_for,
     _unified_run_state_ready,
-    execute_unified_task_round,
+    _workspace_for,
     execute_driven_round,
+    execute_unified_task_round,
     finalize_task_terminal,
 )
 

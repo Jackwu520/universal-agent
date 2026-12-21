@@ -16,11 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-)
-from universal_agent.session.log import SessionLog
 from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
@@ -38,6 +33,11 @@ from universal_agent.kernel.goal import (
     amend_goal,
     transition,
 )
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
+from universal_agent.session.log import SessionLog
 
 
 def fold_goal(events: Sequence[SessionEvent]) -> Goal | None:

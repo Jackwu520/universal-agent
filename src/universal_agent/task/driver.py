@@ -37,21 +37,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    TurnEndReason,
-    int_field,
-)
-from universal_agent.session.goal import fold_goal
-from universal_agent.session.repair import (
-    TOOL_NOT_STARTED,
-    TOOL_OUTCOME_UNKNOWN,
-)
-from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-)
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -65,6 +50,21 @@ from universal_agent.kernel.task import (
     PlanStepStatus,
     UnifiedTask,
     UnifiedTaskStatus,
+)
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    TurnEndReason,
+    int_field,
+)
+from universal_agent.session.goal import fold_goal
+from universal_agent.session.repair import (
+    TOOL_NOT_STARTED,
+    TOOL_OUTCOME_UNKNOWN,
 )
 from universal_agent.task.verification import evaluate_acceptance
 

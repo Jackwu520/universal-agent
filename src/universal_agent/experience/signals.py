@@ -41,12 +41,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    int_field,
-)
-from universal_agent.model.types import ToolResultMessage
 from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.fingerprint import (
     call_identity,
@@ -54,6 +48,12 @@ from universal_agent.kernel.fingerprint import (
     error_head,
     failure_key,
     short_id,
+)
+from universal_agent.model.types import ToolResultMessage
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    int_field,
 )
 
 # 往回看几轮。失败与成功的配对允许跨轮（第 3 轮踩坑、第 4 轮改好），但太远的

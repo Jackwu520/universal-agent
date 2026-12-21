@@ -11,19 +11,19 @@ import re
 
 from pydantic import BaseModel, Field
 
-from universal_agent.model.types import JsonValue
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import JsonValue
+from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.execution.local import (
+    ExecError,
+    LocalExecution,
+)
 from universal_agent.tool.types import (
     ResultPolicy,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.tool.execution.local import (
-    ExecError,
-    LocalExecution,
-)
-from universal_agent.security.permission import DangerLevel
 
 MAX_READ_LINES = 2000
 # `.ua` 是运行数据（会话、记忆、落盘的大输出）。它不是项目内容，被 grep 扫到只会

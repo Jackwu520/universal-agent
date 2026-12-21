@@ -28,11 +28,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    int_field,
-)
 from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
@@ -60,6 +55,11 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTask,
     UnifiedTaskStatus,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    int_field,
 )
 from universal_agent.task.verification import (
     FRESHNESS_UNKNOWN,

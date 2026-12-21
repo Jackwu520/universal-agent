@@ -16,8 +16,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.tool.types import (
     ActionStatus,
     ToolError,

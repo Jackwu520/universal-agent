@@ -53,13 +53,13 @@ from universal_agent.experience.origin import (
     OriginScope,
     SessionReader,
 )
+from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.fingerprint import canonical_json
+from universal_agent.kernel.ids import SessionId
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
 )
-from universal_agent.kernel.errors import SessionError
-from universal_agent.kernel.fingerprint import canonical_json
-from universal_agent.kernel.ids import SessionId
 
 # 摘录的最短长度。太短的片段（"ok"、"2"、"Error"）在任何事件里都能命中，
 # 于是这道校验退化成"总能通过"——那比没有更糟，因为它看起来像检查过了。

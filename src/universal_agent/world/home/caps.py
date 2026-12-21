@@ -22,6 +22,7 @@ from typing import Literal, Protocol
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
@@ -36,7 +37,6 @@ from universal_agent.world.home.model import (
     HomeError,
     HomeSnapshot,
 )
-from universal_agent.security.permission import DangerLevel
 
 _MOCK_NOTE = "（当前连接的是模拟设备，状态在内存里，重启即复位）"
 

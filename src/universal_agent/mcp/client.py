@@ -62,10 +62,15 @@ from urllib.parse import unquote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from universal_agent.model.types import StrictModel
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
+)
+from universal_agent.model.types import StrictModel
+from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.parameter_schema import (
+    ParameterSchemaError,
+    checked_args_model,
 )
 from universal_agent.tool.types import (
     ToolContext,
@@ -73,11 +78,6 @@ from universal_agent.tool.types import (
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.tool.parameter_schema import (
-    ParameterSchemaError,
-    checked_args_model,
-)
-from universal_agent.security.permission import DangerLevel
 
 _LOGGER = logging.getLogger(__name__)
 

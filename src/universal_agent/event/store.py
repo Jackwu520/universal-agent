@@ -36,17 +36,17 @@ from typing import Any
 
 from pydantic import Field, ValidationError, field_validator
 
-from universal_agent.model.types import StrictModel
-from universal_agent.kernel.clock import (
-    Clock,
-    SystemClock,
-)
 from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
     event_content_hash,
 )
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.contracts import to_utc
 
 _LOGGER = logging.getLogger(__name__)

@@ -28,6 +28,11 @@ from typing import Any
 
 from pydantic import Field
 
+from universal_agent.kernel.clock import Clock
+from universal_agent.model.types import (
+    JsonValue,
+    StrictModel,
+)
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
@@ -35,11 +40,6 @@ from universal_agent.session.events import (
     TaskMemoryData,
 )
 from universal_agent.session.log import SessionLog
-from universal_agent.model.types import (
-    JsonValue,
-    StrictModel,
-)
-from universal_agent.kernel.clock import Clock
 
 # 记录类别的闭集。`plan` 一般由 Todo 投影承担，这里保留给需要引用的计划事实。
 KINDS: frozenset[str] = frozenset(

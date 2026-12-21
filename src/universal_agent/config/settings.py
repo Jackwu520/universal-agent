@@ -20,13 +20,13 @@ from pathlib import Path
 
 from pydantic import Field
 
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.model.meter import (
     effective_input_budget,
     tokens_to_chars,
 )
-from universal_agent.model.types import StrictModel
 from universal_agent.model.registry import ModelCapability
-from universal_agent.kernel.errors import ConfigError
+from universal_agent.model.types import StrictModel
 from universal_agent.security.permission import PermissionMode
 
 DEFAULT_DATA_DIR = ".ua"

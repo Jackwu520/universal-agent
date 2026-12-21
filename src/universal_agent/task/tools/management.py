@@ -13,7 +13,6 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
-from universal_agent.model.types import JsonValue
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -27,12 +26,13 @@ from universal_agent.kernel.task import (
     UnifiedTask,
     UnifiedTaskService,
 )
+from universal_agent.model.types import JsonValue
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 
 class TaskManageArgs(BaseModel):
