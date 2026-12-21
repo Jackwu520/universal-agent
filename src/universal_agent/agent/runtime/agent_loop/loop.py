@@ -3438,6 +3438,17 @@ class Agent:
         danger = getattr(definition, "danger", None)
         return str(getattr(danger, "value", danger)) if danger is not None else None
 
+    def _declared_target_args(self, name: str) -> tuple[str, ...]:
+        """工具定义声明为资源目标的参数键；未知定义/测试桩返回空（保守无写证据）。"""
+        try:
+            definition = self._executor.registry.get(name)
+        except AttributeError:  # 测试桩可能没有完整执行器
+            return ()
+        if definition is None:
+            return ()
+        target_args = getattr(definition, "target_args", ())
+        return tuple(target_args) if target_args else ()
+
     async def _run_tools(self, calls: Sequence[ToolCallBlock], turn: int, step: int) -> None:
         for call in calls:
             self._log.tool_call(
@@ -3449,6 +3460,8 @@ class Agent:
                 # FIX-02：把工具定义声明的档位一并落盘，证据投影据此区分读写，
                 # 不再靠工具名字符串猜测副作用（未知定义 → None → 保守处理）。
                 danger=self._declared_danger(call.name),
+                # CLOSE-01：同时落盘声明的资源目标参数键，写证据据此严格绑定目标。
+                target_args=self._declared_target_args(call.name),
             )
             self._log.tool_start(call.id, turn=turn, step=step)
             await self._bus.emit(

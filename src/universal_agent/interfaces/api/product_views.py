@@ -362,12 +362,15 @@ def serialize_unified_task_view(
     }
     for key, value in defaults.items():
         record.setdefault(key, value)
-    # FIX-05：把待确认的任务要求变更提案带给前端（脱敏：不含 confirm_token / hash），
+    # FIX-05：把待确认的任务要求变更提案带给前端（脱敏：不含 confirm_token），
     # 用户在任务中心直接确认/拒绝，不再要求手工构造 PATCH 或复制 CONFIRM:<token>。
+    # CLOSE-03：同时带出 proposal_hash（校验指纹，非机密）——前端确认/拒绝时回传，
+    # 后端比对不一致即 409，保证"看到 A → 确认/拒绝 A"。
     proposal = getattr(task, "brief_change_proposal", None)
     if isinstance(proposal, dict) and proposal:
         patch = proposal.get("patch")
         record["brief_change_proposal"] = {
+            "proposal_hash": proposal.get("proposal_hash", ""),
             "base_version": proposal.get("base_version"),
             "patch": patch if isinstance(patch, dict) else {},
             "reason": proposal.get("reason", ""),

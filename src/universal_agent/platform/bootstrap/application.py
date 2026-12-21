@@ -76,6 +76,7 @@ from universal_agent.agent.kernel.types.task import (
     TaskActor,
     TaskSource,
     TaskVerification,
+    UnifiedTaskStatus,
 )
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatService
@@ -558,22 +559,10 @@ class Runtime:
                 self.unified_tasks.activate_for_session(task_id, session_id)
                 committed = self.commit_decision_claim_binding(trigger.id, session_id)
                 if not committed:
-                    # FIX-01：认领提交失败（决策撤销/失效/凭据变化）时，已激活的任务
-                    # 不得保持可执行状态——暂停并留痕；启动对账按 BLOCKED 认领不再恢复。
-                    # 不删除任务（保留审计），也不重复建主会话。
-                    try:
-                        self.unified_tasks.pause(
-                            task_id,
-                            actor=TaskActor.SYSTEM,
-                            reason="proactive decision claim binding failed; task suspended",
-                        )
-                    except Exception:
-                        _LOGGER.warning(
-                            "claim binding failed and pause failed for task %s (trigger %s)",
-                            task_id,
-                            trigger.id,
-                            exc_info=True,
-                        )
+                    # FIX-01/CLOSE-02：认领提交失败（决策撤销/失效/凭据变化）时，已激活
+                    # 的任务不得保持可执行状态——统一裁决：暂停并留痕；不删除任务
+                    # （保留审计），也不重复建主会话。
+                    self._suspend_uncommitted_claim_task(task_id, trigger.id)
 
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
@@ -767,7 +756,18 @@ class Runtime:
             row["task_status"] = task.status.value
             session_id = task.links.primary_session_id
             if claim.status is DecisionClaimStatus.BLOCKED or not allowed:
-                # BLOCKED / 决策失效：保持不动，不建可执行任务。
+                # BLOCKED / 决策失效：保持认领不动，不建可执行任务。
+                # CLOSE-02：决策被撤销/失效后，尚未派发执行过的任务不得保持 ACTIVE
+                # 被后台驱动接管——统一裁决暂停；已派发执行过的不打断（入口门禁守）。
+                if task.status is UnifiedTaskStatus.ACTIVE and not (
+                    self.unified_tasks.has_any_dispatch(claim.task_id)
+                ):
+                    self._suspend_uncommitted_claim_task(
+                        claim.task_id,
+                        claim.trigger_id,
+                        reason="proactive decision claim blocked; task suspended",
+                    )
+                    row["task_status"] = UnifiedTaskStatus.PAUSED.value
                 row["checkpoint"] = "blocked_no_execution"
                 rows.append(row)
                 continue
@@ -788,6 +788,9 @@ class Runtime:
                         row["claim_status"] = DecisionClaimStatus.BOUND.value
                         row["checkpoint"] = "recovered_bound"
                     else:
+                        # CLOSE-02：与正常启动路径同规则——提交失败（含 trigger 缺失、
+                        # 决策失效）时已激活的任务必须暂停，不留可执行 ACTIVE。
+                        self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
                         row["checkpoint"] = "recovery_blocked"
                 except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
                     _LOGGER.warning(
@@ -803,6 +806,8 @@ class Runtime:
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
                     row["checkpoint"] = "recovered_bound"
                 else:
+                    # CLOSE-02：同上——提交失败不得留下可执行 ACTIVE 任务。
+                    self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
                     row["checkpoint"] = "recovery_blocked"
                 rows.append(row)
                 continue
@@ -837,6 +842,34 @@ class Runtime:
             at=self.clock.now(),
         )
         return updated is not None
+
+    def _suspend_uncommitted_claim_task(
+        self, task_id: str, trigger_id: str, *, reason: str | None = None
+    ) -> None:
+        """CLOSE-02：认领提交失败/失效后的统一裁决——与正常启动路径同规则。
+
+        已激活（activate_for_session）但最终认领未提交（决策撤销/失效、授权不再
+        放行、trigger 缺失）的任务**不得保持可执行状态**：暂停并留痕，不删除任务。
+        正常启动与 reconcile 两个恢复路径都走这里，不在调用点各自复制判断。
+
+        对"认领被拒但任务已派发执行过"的情形不打断（用户可见的进行中任务，
+        避免反复暂停/恢复拉锯）：其后续执行由入口门禁（first_execution_block_reason
+        的授权校验、驱动门）保持安全拒绝。暂停本身失败时无法就地补救（持久化
+        不可用），同样依赖最终执行入口拒绝。
+        """
+        try:
+            self.unified_tasks.pause(
+                task_id,
+                actor=TaskActor.SYSTEM,
+                reason=reason or "proactive decision claim binding failed; task suspended",
+            )
+        except Exception:
+            _LOGGER.warning(
+                "claim binding failed and pause failed for task %s (trigger %s)",
+                task_id,
+                trigger_id,
+                exc_info=True,
+            )
 
     @classmethod
     async def create(
@@ -2513,6 +2546,7 @@ class Runtime:
             tool: str,
             arguments: Mapping[str, Any],
             danger: DangerLevel,
+            pre_check: Callable[[], str | None] | None = None,
         ) -> Decision | None:
             result = await self.authorization.finalize_admission(
                 decision.grant_id,
@@ -2525,6 +2559,10 @@ class Runtime:
                 mode=mode,
                 risk=decision.risk,  # type: ignore[arg-type]
                 rule=decision.rule,
+                # CLOSE-04：执行器注入的最终有效性复检在授权锁内、消费额度之前
+                # 执行——复检未通过则额度分文不扣，任务书"确定未执行的操作不得
+                # 错误消耗授权额度"在最终准入点落实。
+                pre_check=pre_check,
             )
             if result is None:
                 return None

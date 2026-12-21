@@ -754,6 +754,8 @@ export interface TaskViewRecord extends TaskAggregateItem {
   }
   /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
   brief_change_proposal?: {
+    /** CLOSE-03：提案校验指纹——确认/拒绝时回传，后端不一致即 409。 */
+    proposal_hash: string
     base_version: number | null
     patch: Record<string, unknown>
     reason: string

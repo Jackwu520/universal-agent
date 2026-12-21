@@ -206,6 +206,8 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             args_model=WriteFileArgs,
             handler=write_file,
             danger=DangerLevel.WRITE,
+            # CLOSE-01：声明资源目标参数键，执行证据据此严格绑定写入目标。
+            target_args=("path",),
             # 只写自己声明的路径；同一批并发写由上层计划的 resource 冲突键保守串行。
             concurrency_safe=True,
         ),
@@ -218,6 +220,7 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
             args_model=EditFileArgs,
             handler=edit_file,
             danger=DangerLevel.WRITE,
+            target_args=("path",),
         ),
         ToolDefinition(
             name="list_dir",

@@ -359,14 +359,21 @@ export function TaskCenter({
   const briefChange = useCallback(
     async (task: TaskView, action: 'confirm' | 'reject') => {
       // FIX-05：任务要求变更提案的用户确认入口——不需要手工构造 PATCH 或复制令牌。
+      // CLOSE-03：必须携带页面当前展示的 proposal_hash；后台已换成新提案时后端
+      // 返回 409，提示用户刷新后基于最新提案重新决定。
+      const proposalHash = task.briefChangeProposal?.proposal_hash
+      if (!proposalHash) {
+        setError('提案身份缺失，请刷新任务列表后重试')
+        return
+      }
       setBusy(true)
       setNotice(null)
       try {
         if (action === 'confirm') {
-          await api.taskBriefChangeConfirm(task.taskId)
+          await api.taskBriefChangeConfirm(task.taskId, proposalHash)
           setNotice('已确认任务要求变更，新要求已生效')
         } else {
-          await api.taskBriefChangeReject(task.taskId, note.trim() || undefined)
+          await api.taskBriefChangeReject(task.taskId, proposalHash, note.trim() || undefined)
           setNotice('已拒绝变更提案，保留原任务要求')
         }
         setNote('')

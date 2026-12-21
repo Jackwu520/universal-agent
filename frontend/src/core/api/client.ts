@@ -404,17 +404,19 @@ export const api = {
     }),
 
   /** FIX-05：确认模型提出的要求变更提案（管理会话身份，服务端校验 hash/令牌/版本）。 */
-  taskBriefChangeConfirm: (taskId: string) =>
+  /** FIX-05/CLOSE-03：确认变更提案——必须携带页面展示的 proposal_hash，
+   * 后端不一致返回 409（提案已被替换或已处理）。 */
+  taskBriefChangeConfirm: (taskId: string, proposalHash: string, reason?: string) =>
     request<{ task: unknown }>(
       `/tasks/${encodeURIComponent(taskId)}/brief-change/confirm`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify({ proposal_hash: proposalHash, reason: reason ?? '' }) },
     ),
 
-  /** FIX-05：拒绝变更提案——保留原任务要求并结束提案状态。 */
-  taskBriefChangeReject: (taskId: string, reason?: string) =>
+  /** FIX-05/CLOSE-03：拒绝变更提案——与确认遵循同一版本一致性规则。 */
+  taskBriefChangeReject: (taskId: string, proposalHash: string, reason?: string) =>
     request<{ task: unknown }>(
       `/tasks/${encodeURIComponent(taskId)}/brief-change/reject`,
-      { method: 'POST', body: JSON.stringify({ reason: reason ?? '' }) },
+      { method: 'POST', body: JSON.stringify({ proposal_hash: proposalHash, reason: reason ?? '' }) },
     ),
 
   subagents: (sessionId: string, signal?: AbortSignal) =>

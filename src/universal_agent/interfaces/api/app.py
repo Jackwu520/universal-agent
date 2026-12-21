@@ -272,6 +272,17 @@ class AmendUnifiedTaskRequest(BaseModel):
     confirm_token: str | None = Field(default=None, max_length=64)
 
 
+class BriefChangeDecisionRequest(BaseModel):
+    """CLOSE-03：用户确认/拒绝提案时携带**页面实际展示**的提案指纹。
+
+    后端与当前存储的提案比对，不一致返回 409（提案已被替换或已处理），
+    保证"用户看到 A → 确认/拒绝 A"，无论后台是否已更新为提案 B。
+    """
+
+    proposal_hash: str = Field(min_length=8, max_length=128)
+    reason: str = Field(default="", max_length=500)
+
+
 class UnifiedTaskControlRequest(BaseModel):
     reason: str = ""
 
@@ -3207,6 +3218,9 @@ def create_app(
             "TASK_FORBIDDEN",
             "TASK_ARCHIVED",
             "TASK_CANCELLED",
+            # CLOSE-03：提案已被替换/处理/过期——需要用户重新查看最新提案。
+            "TASK_PROPOSAL_SUPERSEDED",
+            "TASK_NO_PROPOSAL",
         }
         return HTTPException(
             status_code=409 if exc.code in conflict else 400,
@@ -3300,11 +3314,16 @@ def create_app(
         return {"task": task.model_dump(mode="json")}
 
     @api.post("/tasks/{task_id}/brief-change/confirm", dependencies=_ADMIN_SESSION)
-    async def confirm_unified_task_brief_change(task_id: str, request: Request) -> dict[str, Any]:
+    async def confirm_unified_task_brief_change(
+        task_id: str, payload: BriefChangeDecisionRequest, request: Request
+    ) -> dict[str, Any]:
         """FIX-05：用户在界面上确认模型的任务要求变更提案。
 
-        管理会话（USER 身份）凭已存提案应用变更；提案 hash、来源事件、确认令牌、
-        版本一致性由 service.amend_brief 统一校验。确认后提案清空，重复确认 409。
+        CLOSE-03：请求必须携带**页面展示时**的提案指纹（proposal_hash）；与当前
+        存储提案不一致（后台已生成新提案/提案已被处理/基于过期版本）→ 409
+        TASK_PROPOSAL_SUPERSEDED / TASK_NO_PROPOSAL，不修改任务要求，前端提示
+        刷新。服务层在 amend_brief 内再次绑定校验（并发确认也只会生效一次，
+        不会重复提升版本）。确认令牌不出现在请求里，仍由服务层从已存提案取用。
         """
         _require_loopback_client(request)
         service = get_runtime().unified_tasks
@@ -3314,7 +3333,16 @@ def create_app(
         proposal = task.brief_change_proposal
         if not isinstance(proposal, dict) or not proposal:
             raise HTTPException(
-                status_code=409, detail={"code": "TASK_NO_PROPOSAL", "message": "no pending brief change proposal"}
+                status_code=409,
+                detail={"code": "TASK_NO_PROPOSAL", "message": "no pending brief change proposal"},
+            )
+        if str(proposal.get("proposal_hash") or "") != payload.proposal_hash:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "TASK_PROPOSAL_SUPERSEDED",
+                    "message": "proposal changed; refresh and review the latest one",
+                },
             )
         patch = proposal.get("patch")
         if not isinstance(patch, dict) or not patch:
@@ -3337,7 +3365,11 @@ def create_app(
                 acceptance=conditions,
                 confirm_token=str(proposal.get("confirm_token") or ""),
                 source_seq=proposal.get("source_event_seq"),
-                reason=f"confirmed via task center: {proposal.get('reason', '')}"[:200],
+                expected_proposal_hash=payload.proposal_hash,
+                reason=(
+                    payload.reason
+                    or f"confirmed via task center: {proposal.get('reason', '')}"
+                )[:200],
                 actor=TaskActor.USER,
             )
         except TaskManagementError as exc:
@@ -3346,13 +3378,20 @@ def create_app(
 
     @api.post("/tasks/{task_id}/brief-change/reject", dependencies=_ADMIN_SESSION)
     async def reject_unified_task_brief_change(
-        task_id: str, payload: UnifiedTaskControlRequest, request: Request
+        task_id: str, payload: BriefChangeDecisionRequest, request: Request
     ) -> dict[str, Any]:
-        """FIX-05：用户拒绝提案——保留原任务要求，正确结束提案状态。"""
+        """FIX-05：用户拒绝提案——保留原任务要求，正确结束提案状态。
+
+        CLOSE-03：与确认遵循同一版本一致性规则——携带页面展示的提案指纹，
+        与当前存储不一致时 409，不误拒新提案。
+        """
         _require_loopback_client(request)
         try:
             task = get_runtime().unified_tasks.reject_brief_change(
-                task_id, actor=TaskActor.USER, reason=payload.reason
+                task_id,
+                actor=TaskActor.USER,
+                reason=payload.reason,
+                expected_proposal_hash=payload.proposal_hash,
             )
         except TaskManagementError as exc:
             raise _task_error(exc) from exc

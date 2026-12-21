@@ -12,7 +12,7 @@ import hashlib
 import inspect
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
@@ -723,6 +723,7 @@ class AuthorizationService:
         mode: PermissionMode | None = None,
         risk: RiskLevel | None = None,
         rule: str | None = None,
+        pre_check: Callable[[], str | None] | None = None,
     ) -> AuthorizationDecision | None:
         """R06：最终执行准入——handler 前一步才消费额度。
 
@@ -733,8 +734,28 @@ class AuthorizationService:
         返回 None 表示准入通过（无 grant 绑定时无需消费）；返回 DENY 决策表示
         执行器必须拒绝执行。额度与审批凭据完全分离：这里只改 grant.used，
         不碰 ApprovalToken.consumed / ApprovalRecord.status。
+
+        CLOSE-04：`pre_check` 是执行器注入的**同步**最终有效性复检（任务终态、
+        撤权、不可逆降级等），在本服务实例锁内、**消费额度之前**执行——返回
+        阻塞原因则直接 DENY，额度分文不扣（"确定未执行的操作不得消耗授权额度"）。
+        复检通过并消费后，调用方与 handler 之间不再有 await 窗口，准入即执行。
         """
         async with self._lock:
+            if pre_check is not None:
+                try:
+                    blocked = pre_check()
+                except Exception as exc:  # 复检异常 fail-closed，且不消费额度
+                    return AuthorizationDecision(
+                        kind=DecisionKind.DENY,
+                        reason=f"final admission recheck failed: {type(exc).__name__}: {exc}",
+                        rule="admission-recheck-failed",
+                    )
+                if blocked is not None:
+                    return AuthorizationDecision(
+                        kind=DecisionKind.DENY,
+                        reason=blocked,
+                        rule="admission-recheck-blocked",
+                    )
             captured: list[list[AuthorizationGrant]] = []
             fresh = self._evaluate(
                 tool,

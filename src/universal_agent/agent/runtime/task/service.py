@@ -382,41 +382,48 @@ class UnifiedTaskService:
         )
 
     @staticmethod
-    def _args_reference_path(args: Mapping[str, Any], key: str) -> bool:
-        for value in args.values():
-            candidates = value if isinstance(value, (list, tuple)) else (value,)
-            for item in candidates:
-                if not isinstance(item, str):
-                    continue
-                candidate = item.replace("\\", "/")
-                while candidate.startswith("./"):
-                    candidate = candidate[2:]
-                if candidate == key or candidate.endswith("/" + key):
-                    return True
-        return False
-
-    @staticmethod
-    def _args_in_workspace(
-        args: Mapping[str, Any], key: str, root: Path | None
+    def _declared_target_in_workspace(
+        args: Mapping[str, Any],
+        declared: Sequence[str],
+        key: str,
+        root: Path | None,
     ) -> bool:
-        """参数是否引用了目标路径。FIX-04：任务有工作区时，要求解析后确实落在该
-        工作区内——其他工作区/任务里同名文件的操作不能充当本任务的证据；无法
-        解析的字符串（提示词正文等）不因偶然包含路径片段而命中。"""
-        if root is None:
-            return UnifiedTaskService._args_reference_path(args, key)
-        for value in args.values():
+        """CLOSE-01：只解析工具**明确声明**为资源目标的参数键，经统一工作区解析
+        与规范化后与目标键**严格全路径相等**才算命中。
+
+        修复的两个误匹配：
+        - 反例一（后缀误匹配）：写 `backup/reports/net.md` 不再命中 `reports/net.md`
+          ——移除 endswith，规范化后的完整相对路径必须严格相等；
+        - 反例二（正文误命中）：`content` 等非声明键里的路径字符串不再被解析
+          ——只查声明键，不遍历全部参数值。
+
+        相对/绝对路径、`..` 与 `./` 别名、符号链接统一走 `resolve()`；
+        工作区边界由 `relative_to(root)` 保证；Windows 大小写用 `normcase` 归一。
+        """
+        if not declared:
+            return False
+        for name in declared:
+            value = args.get(name)
             candidates = value if isinstance(value, (list, tuple)) else (value,)
             for item in candidates:
                 if not isinstance(item, str) or not item:
+                    continue
+                if root is None:
+                    # 无工作区链接（不可能采集基线的任务）：退化为规范化字符串
+                    # 严格相等，不做任何子串/后缀匹配。
+                    candidate = item.replace("\\", "/")
+                    while candidate.startswith("./"):
+                        candidate = candidate[2:]
+                    if os.path.normcase(candidate) == os.path.normcase(key):
+                        return True
                     continue
                 try:
                     raw = Path(item)
                     resolved = (raw if raw.is_absolute() else root / item).resolve()
                     rel = resolved.relative_to(root)
                 except (OSError, ValueError):
-                    continue
-                rel_posix = rel.as_posix()
-                if rel_posix == key or rel_posix.endswith("/" + key):
+                    continue  # 越界/不可解析：不命中（工作区边界）
+                if os.path.normcase(rel.as_posix()) == os.path.normcase(key):
                     return True
         return False
 
@@ -452,6 +459,14 @@ class UnifiedTaskService:
         - `read`（或未知档位）的成功调用**永远不证明**文件被重新生成/更新；
         - `exec`/`destructive` 成功只证明命令执行过（EXECUTED），不证明交付产物已生成；
         - 只有 `write` 档位的成功调用才构成 CREATED/UPDATED；
+        - **写入目标只按工具声明**（tool/call 事件里的 `target_args`，如 write_file 的
+          `["path"]`）解析并经工作区规范化后与目标**严格全路径相等**；声明缺失、
+          目标不符（如写到 backup/ 下同名文件）、或路径只出现在正文参数里 → 不算；
+        - **必须确认实际执行**：tool/result 事件的 `execution` 状态（pre-execute 改写、
+          拒绝、取消等在装配层落盘）必须是 `executed` 且无错误码；旧日志/未知状态
+          → 保守不作为写证据，不静默判定成功；
+        - **实际执行参数优先**：tool/result 事件里的 `arguments` 是 pre-execute 钩子
+          改写后的真实参数，存在时优先于模型原始参数判定写入目标；
         - 证据只认**绑定到本任务**的 turn（`turn_start.task_id == task_id`），
           不复用旧任务/其他任务在同一会话里的工具结果；
         - 用户改要求（requirements_source_seq）之前的工具结果不作为新要求的证据。
@@ -481,7 +496,7 @@ class UnifiedTaskService:
             )
             else -1
         )
-        calls: dict[str, tuple[str, Mapping[str, Any], str | None]] = {}
+        calls: dict[str, tuple[Mapping[str, Any], str | None, Sequence[str]]] = {}
         for event in events:
             if event.type is not SessionEventType.TOOL_CALL:
                 continue
@@ -496,7 +511,12 @@ class UnifiedTaskService:
             args = event.data.get("arguments")
             if isinstance(cid, str) and isinstance(name, str) and isinstance(args, dict):
                 danger = event.data.get("danger")
-                calls[cid] = (name, args, danger if isinstance(danger, str) else None)
+                declared = event.data.get("target_args")
+                calls[cid] = (
+                    args,
+                    danger if isinstance(danger, str) else None,
+                    [d for d in declared if isinstance(d, str)] if isinstance(declared, list) else [],
+                )
         for event in events:
             if event.type is not SessionEventType.TOOL_RESULT:
                 continue
@@ -517,13 +537,24 @@ class UnifiedTaskService:
                 continue
             if bool(getattr(message, "is_error", False)):
                 continue
-            _, args, danger = calls[cid]
-            if not self._args_in_workspace(args, key, root):
+            # CLOSE-01：必须确认实际进入执行。not_executed/unknown/partial 或旧日志
+            # 缺状态 → 不作为本轮生成/更新证据（partial 未成功、unknown 结果未知）。
+            execution = event.data.get("execution")
+            if execution != "executed":
+                continue
+            args, danger, declared = calls[cid]
+            # CLOSE-01：pre-execute 改写后的真实参数（落盘于 tool/result）优先。
+            effective = event.data.get("arguments")
+            if isinstance(effective, dict):
+                args = effective
+            if not self._declared_target_in_workspace(args, declared, key, root):
                 continue
             if danger == "write":
                 return ExecutionEvidence.CREATED if baseline is None else ExecutionEvidence.UPDATED
+            # read/未知档位：不能证明本轮生成（保守未知）。exec/destructive 即便执行
+            # 成功也只证明命令跑过，不证明交付产物已生成——acceptance 的新鲜度门
+            # 只认 created/updated，这里保持信息性 EXECUTED 供展示。
             if danger is None or danger == "read":
-                # 只读工具或历史事件无可信元数据：不能证明本轮生成（保守未知）。
                 continue
             return ExecutionEvidence.EXECUTED
         return ExecutionEvidence.UNKNOWN
@@ -984,12 +1015,19 @@ class UnifiedTaskService:
         reason: str = "",
         source_seq: int | None = None,
         confirm_token: str | None = None,
+        expected_proposal_hash: str | None = None,
     ) -> UnifiedTask:
         """用户修改任务书：验收条件版本提升、旧计划失效、旧核验结论作废。
 
         只有 USER 能进入本方法（含既有 PATCH API）；要求版本、来源 seq 与规范化摘要
         也只在这里写入，模型工具没有任何入口改写它们。若任务上挂着 MODEL 提案，
         本方法先做 hash/来源事件/显式确认校验，再只应用被确认的候选内容。
+
+        CLOSE-03：`expected_proposal_hash` 是调用方（界面确认/拒绝）**看到提案时**
+        记下的指纹——给出时要求当前提案仍在场且 hash 完全一致，否则拒绝（提案已被
+        新提案替换或已被处理）。这封死两个时序漏洞：确认 A 实际生效 B；并发重复
+        确认把同一提案应用两次、重复提升版本。直接 PATCH 入口不传该参数时仍受
+        下面的 base_version 过期校验保护，不会误处理过期提案。
         """
         task = self._get(task_id)
         self._check_revision(task, expected_revision)
@@ -1002,6 +1040,18 @@ class UnifiedTaskService:
         # 敏感修改带显式确认令牌；随后只应用提案里被用户确认过的候选内容。
         proposal = task.brief_change_proposal
         clear_proposal = False
+        if expected_proposal_hash is not None:
+            # CLOSE-03：绑定调用方看到的提案。提案已不在场（被处理/清空）或已被
+            # 新提案替换 → 拒绝，让前端提示"提案已更新"并重新拉取最新内容。
+            if not isinstance(proposal, dict) or not proposal:
+                raise TaskManagementError(
+                    "TASK_NO_PROPOSAL", "no pending brief change proposal for this task"
+                )
+            if str(proposal.get("proposal_hash") or "") != expected_proposal_hash:
+                raise TaskManagementError(
+                    "TASK_PROPOSAL_SUPERSEDED",
+                    "brief change proposal changed; refresh and review the latest one",
+                )
         if proposal is not None:
             try:
                 pseq = int(proposal.get("source_event_seq"))
@@ -1026,6 +1076,13 @@ class UnifiedTaskService:
                 raise TaskManagementError(
                     "TASK_SOURCE_EVENT_INVALID",
                     "proposal source_event_seq is not a real user message",
+                )
+            # CLOSE-03：提案必须基于当前要求版本。base_version 落后说明提案被后续
+            # 直接修改（版本已提升）超越——过期提案不得再被确认生效。
+            if pbase != (task.requirements_version or 1):
+                raise TaskManagementError(
+                    "TASK_PROPOSAL_SUPERSEDED",
+                    "brief change proposal is based on an outdated requirements version",
                 )
             token = confirm_token or _confirm_token_in(reason)
             if bool(proposal.get("needs_confirm")) and token != proposal.get("confirm_token"):
@@ -1148,12 +1205,19 @@ class UnifiedTaskService:
         return task
 
     def reject_brief_change(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        expected_proposal_hash: str | None = None,
     ) -> UnifiedTask:
         """FIX-05：用户拒绝变更提案——保留原任务要求，清空候选并留痕。
 
         只有 USER 能拒绝；没有待确认提案时报 TASK_NO_PROPOSAL。拒绝不影响
         requirements_version、基线与核验结论（原要求继续有效）。
+        CLOSE-03：`expected_proposal_hash` 与确认遵循同一版本一致性规则——
+        用户看到的提案与当前存储的不一致时拒绝，不误拒新提案。
         """
         task = self._get(task_id)
         self._mutable(task)
@@ -1161,9 +1225,17 @@ class UnifiedTaskService:
             raise TaskManagementError(
                 "TASK_FORBIDDEN", "only the user can reject a brief change proposal"
             )
-        if not task.brief_change_proposal:
+        proposal = task.brief_change_proposal
+        if not isinstance(proposal, dict) or not proposal:
             raise TaskManagementError(
                 "TASK_NO_PROPOSAL", f"task {task_id!r} has no pending brief change proposal"
+            )
+        if expected_proposal_hash is not None and str(
+            proposal.get("proposal_hash") or ""
+        ) != expected_proposal_hash:
+            raise TaskManagementError(
+                "TASK_PROPOSAL_SUPERSEDED",
+                "brief change proposal changed; refresh and review the latest one",
             )
         task.brief_change_proposal = None
         self._touch(task, "reject_brief_change", actor, reason)

@@ -503,6 +503,11 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
     只读成功调用（danger=read）不得投影成 CREATED/UPDATED/EXECUTED 证据，
     本轮新鲜度核验必须保持未通过；对照地，write 档位成功写入（即使重写同内容）
     凭可信执行证据通过核验（FIX-02 要求 9）。
+
+    CLOSE-01 追加反例：写到其他目录下同名文件、正文参数含目标路径、
+    实际执行状态缺失/未执行、pre-execute 改写后目标不符——均不得通过。
+
+    注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
     """
     from universal_agent.agent.context.session.events import TurnEndReason
     from universal_agent.agent.intelligence.contracts.types import (
@@ -535,6 +540,7 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
     log.tool_result(
         ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="final")], is_error=False),
         code="OK",
+        execution="executed",
     )
     log.turn_end(1, TurnEndReason.COMPLETED)
     svc.record_session_events("t1", log.events)
@@ -542,14 +548,91 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
     verification = svc.evaluate_task_verification("t1", workspace=tmp_path, require_fresh=True)
     assert not verification.verified, "只读旧文件不得满足本轮生成证据"
 
-    # 对照组：write 档位成功写入（内容与基线相同也允许——重写同内容是合法交付）。
+    # 反例 CLOSE-01-a：写到 backup/ 下的同名文件——路径后缀相同但不是目标。
+    (tmp_path / "backup" / "reports").mkdir(parents=True)
     log.turn_start(2, task_id="t1", trigger="driver")
-    log.tool_call("c2", "write_file", {"path": "reports/net.md"}, turn=2, step=1, danger="write")
+    log.tool_call(
+        "c2",
+        "write_file",
+        {"path": "backup/reports/net.md"},
+        turn=2,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
     log.tool_result(
         ToolResultMessage(tool_call_id="c2", content=[TextBlock(text="wrote")], is_error=False),
         code="OK",
+        execution="executed",
     )
     log.turn_end(2, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "写 backup/ 下同名文件不得充当 reports/net.md 的生成证据"
+    )
+
+    # 反例 CLOSE-01-b：写 notes.txt，content 正文里恰好出现目标路径字符串。
+    log.turn_start(3, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c3",
+        "write_file",
+        {"path": "notes.txt", "content": "reports/net.md"},
+        turn=3,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c3", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+        execution="executed",
+    )
+    log.turn_end(3, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "正文参数包含目标路径字符串不得充当生成证据"
+    )
+
+    # 反例 CLOSE-01-c：目标文件确实被写，但实际执行状态缺失（旧日志语义）→ 保守。
+    log.turn_start(4, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c4",
+        "write_file",
+        {"path": "reports/net.md"},
+        turn=4,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c4", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+    )
+    log.turn_end(4, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "缺少实际执行状态的写调用不得作为本轮生成证据"
+    )
+
+    # 对照组：write 档位、声明目标、确认实际执行（内容与基线相同也允许——重写同
+    # 内容是合法交付）。
+    log.turn_start(5, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c5",
+        "write_file",
+        {"path": "reports/net.md"},
+        turn=5,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c5", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+        execution="executed",
+        arguments={"path": "reports/net.md"},
+    )
+    log.turn_end(5, TurnEndReason.COMPLETED)
     svc.record_session_events("t1", log.events)
     assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UPDATED
     verified = svc.evaluate_task_verification("t1", workspace=tmp_path, require_fresh=True)

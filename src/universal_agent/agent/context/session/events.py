@@ -225,6 +225,10 @@ class ToolCallData(StrictModel):
     # 由装配层在落盘时从工具定义注入；旧日志没有该字段 → None，消费方按
     # "无可信元数据 → 保守不作为副作用证据"处理。只读判断不再靠工具名猜。
     danger: str | None = None
+    # CLOSE-01：工具定义声明为资源目标的参数键（如 write_file 的 ["path"]）。
+    # 执行证据只解析这些键来定位写入目标——正文参数里偶然出现的路径字符串
+    # 不再被误当目标。旧日志没有该字段 → None → 保守不作为写证据。
+    target_args: list[str] | None = None
 
 
 class ToolStartData(StrictModel):

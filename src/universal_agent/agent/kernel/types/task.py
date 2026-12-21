@@ -377,7 +377,12 @@ class UnifiedTaskService(Protocol):
     def first_execution_block_reason(self, task_id: str) -> str | None: ...
 
     def reject_brief_change(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        expected_proposal_hash: str | None = None,
     ) -> UnifiedTask: ...
 
     def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...

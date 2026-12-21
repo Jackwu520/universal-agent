@@ -366,6 +366,9 @@ export function confirmConflictMessage(code: string | null): string {
     case 'SCHEDULE_STATE_CONFLICT':
     case 'RULE_STATE_CONFLICT':
       return '当前状态不支持这个操作（可能已取消或已变更），状态未修改。'
+    case 'TASK_PROPOSAL_SUPERSEDED':
+    case 'TASK_NO_PROPOSAL':
+      return '变更提案已更新或已被处理（你看到的可能不是最新版）。已刷新，请基于最新提案重新确认或拒绝。'
     default:
       return '操作未通过后端校验，状态未修改，请刷新后重试。'
   }

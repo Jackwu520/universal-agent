@@ -94,10 +94,16 @@ ValidityGuard = Callable[[ToolContext, str], str | None]
 IrreversibleGuard = Callable[[str, Mapping[str, Any], DangerLevel], tuple[bool, str]]
 
 # R06：最终执行准入回调。由装配层绑定授权服务，在 handler 真正调入前调用；
-# 返回 Decision 表示拒绝执行（额度消费失败/授权已失效），返回 None 表示放行。
-# 异步是因为消费要在服务实例锁内落盘，但调用点没有 await 间隙暴露给 handler。
+# 返回 Decision 表示拒绝执行（额度消费失败/授权已失效/最终复检未通过），返回
+# None 表示放行。异步是因为消费要在服务实例锁内落盘，但调用点没有 await 间隙
+# 暴露给 handler。
+# CLOSE-04：第 5 个参数 `pre_check` 是执行器注入的同步复检闭包（任务终态、撤权、
+# 不可逆降级），授权服务在**锁内、消费额度之前**执行——复检未通过则额度分文不扣
+# （"确定未执行的操作不得消耗授权额度"），复检通过后准入与 handler 之间无 await 窗口。
+PreAdmissionCheck = Callable[[], str | None]
 AdmissionFinalizer = Callable[
-    [Decision, str, Mapping[str, Any], DangerLevel], Awaitable[Decision | None]
+    [Decision, str, Mapping[str, Any], DangerLevel, PreAdmissionCheck],
+    Awaitable[Decision | None],
 ]
 
 
@@ -1285,16 +1291,32 @@ class ToolExecutor:
             # 走不到这里；消费写盘失败由 finalizer 返回 DENY，绝不静默放行。
             finalizer = self._admission_finalizer
             if finalizer is not None and decision is not None:
+                # CLOSE-04：最终复检作为闭包交给授权服务，在其锁内、消费额度之前
+                # 执行——等待额度期间发生取消/暂停/撤权/不可逆降级 → DENY 且
+                # **不扣额度**（确定未执行的操作不得错误消耗授权额度）。复检通过
+                # 并消费后，本协程到 handler 之间没有 await，准入即执行。
+                def _final_recheck() -> str | None:
+                    return (
+                        self._validity_block(definition.name, ctx)
+                        or self._task_terminal_block(ctx, task_id)
+                        or self._irreversible_block(
+                            definition.name, effective_arguments, effective_danger
+                        )
+                    )
+
                 admission = await finalizer(
-                    decision, definition.name, effective_arguments, effective_danger
+                    decision,
+                    definition.name,
+                    effective_arguments,
+                    effective_danger,
+                    _final_recheck,
                 )
                 if admission is not None:
                     raise _AdmissionBlocked(admission)
-                # FIX-07：finalizer 内部有 await（授权锁/持久化），等待期间任务可能被
-                # 取消/暂停/撤权/降级。准入通过后、handler 调用前用同步守卫再校验一次，
-                # 关闭「校验 → await 准入 → handler」之间重新出现的可调度窗口。
-                # 若此时已失效：不进入 handler；额度按既有语义不退还（防止同 grant
-                # 反复重试绕过限次），结果按未执行拒绝留痕。
+                # FIX-07/CLOSE-04 纵深防御：finalizer 返回到 handler 调用之间当前
+                # 没有可调度的 await 点（锁内复检已覆盖同一组条件），此复检用于
+                # 防御未来有人在中间插入 await。若在此失效：handler 确定未进入，
+                # 按未执行拒绝留痕（复检闭包已保证此窗口不扣额度，见上）。
                 blocked = self._validity_block(definition.name, ctx)
                 if blocked is not None:
                     raise _ValidityBlocked(blocked)
