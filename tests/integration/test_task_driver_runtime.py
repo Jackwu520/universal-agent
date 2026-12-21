@@ -37,7 +37,7 @@ from universal_agent.kernel.goal import (
     GoalPhase,
     VerificationState,
 )
-from universal_agent.kernel.runtime_events import (
+from universal_agent.agent.runtime_events import (
     EVENT_NOTICE,
     NoticeRaised,
 )

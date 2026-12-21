@@ -37,7 +37,7 @@ from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
 )
-from universal_agent.kernel.runtime_events import (
+from universal_agent.agent.runtime_events import (
     EVENT_AGENT_PRE_STEP,
     StepGate,
 )
