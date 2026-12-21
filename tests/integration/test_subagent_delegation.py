@@ -263,9 +263,9 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
     """
     from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.security.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
-)
+        ApprovalOutcome,
+        ApprovalRequest,
+    )
 
     settings = settings_for(tmp_path, permission=PermissionMode.ALLOW)
     settings.context_2_0 = True
@@ -328,9 +328,9 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
 async def test_parent_pause_propagates_to_children(tmp_path: Path) -> None:
     """T-02：暂停父任务后子任务不再被驱动；恢复时只恢复被连带暂停的子任务。"""
     from universal_agent.kernel.task import (
-    TaskActor,
-    UnifiedTaskStatus,
-)
+        TaskActor,
+        UnifiedTaskStatus,
+    )
     from universal_agent.task.service import UnifiedTaskService
 
     svc = UnifiedTaskService(tmp_path / "tasks.json")

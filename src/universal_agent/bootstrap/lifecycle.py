@@ -82,9 +82,7 @@ class RuntimeLifecycle:
     def set_startup_recovery(self, fn: Callable[[], Awaitable[Any]] | None) -> None:
         """登记一次性启动恢复动作；必须在 start() 之前调用。"""
         if self._state is not LifecycleState.IDLE:
-            raise LifecycleError(
-                f"lifecycle is {self._state.value}; cannot set startup recovery"
-            )
+            raise LifecycleError(f"lifecycle is {self._state.value}; cannot set startup recovery")
         self._startup_recovery = fn
 
     @property

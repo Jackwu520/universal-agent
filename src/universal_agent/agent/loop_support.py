@@ -81,6 +81,8 @@ from universal_agent.task.memory.render import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
 def _annotate_tool_result_seq(node: tuple[int, Message]) -> tuple[int, Message]:
     """把日志 seq 标到模型可见的工具结果上，供经验/证据引用定位。
 
@@ -99,6 +101,8 @@ def _annotate_tool_result_seq(node: tuple[int, Message]) -> tuple[int, Message]:
         return node
     content[0] = first.model_copy(update={"text": prefix + first.text})
     return seq, message.model_copy(update={"content": content})
+
+
 # 压不动之后停几轮再试。3 轮足够让新消息把收益重新变得可观，又不至于让上下文失控。
 _COMPACT_COOLDOWN_TURNS = 3
 # 摘要必须比原文小到这个比例以下才算"压动了"。0.6 是经验值：
@@ -109,6 +113,8 @@ _COMPACT_MIN_GAIN = 0.6
 # 200 行税，而没有任何机制能把它收回来。
 PLAN_NOTE_MAX_ITEMS = 30
 PLAN_NOTE_MAX_CHARS = 2_000
+
+
 class TurnResult(StrictModel):
     """一个 turn 的结果快照。可序列化，直接给 API / CLI 用。"""
 
@@ -180,6 +186,8 @@ def _compactor_for(
         input_token_budget=input_budget,
         retry=config.retry,
     )
+
+
 def _failure_detail(exc: BaseException | None) -> str:
     """把 AgentError 的错误码与详情压成一行，供日志归因。
 
@@ -193,7 +201,6 @@ def _failure_detail(exc: BaseException | None) -> str:
             return f"{detail} | {body[:300]}"
         return detail
     return f"{type(exc).__name__}: {exc}" if exc is not None else "unknown"
-
 
 
 class AgentSupport:
@@ -365,6 +372,7 @@ class AgentSupport:
                 exc_info=True,
             )
             return False
+
     def _backfill_interrupted_outcome(self) -> int:
         """崩溃/强杀恢复：把修复补出的非正常 turn/end 幂等补登为任务记忆。
 
@@ -470,6 +478,7 @@ class AgentSupport:
                 exc_info=True,
             )
             return 0
+
     def _deliver_task_experience(
         self,
         *,
@@ -489,9 +498,9 @@ class AgentSupport:
             return False
         try:
             from universal_agent.experience.origin import (
-    ORIGIN_EVENT_TYPES,
-    seq_turns,
-)
+                ORIGIN_EVENT_TYPES,
+                seq_turns,
+            )
 
             records = [
                 record
@@ -552,6 +561,7 @@ class AgentSupport:
                 exc_info=True,
             )
             return False
+
     def _render_task_state_notes(self) -> tuple[str | None, str | None]:
         """渲染核心任务状态块与动态信息块；信息不变时复用缓存。
 
@@ -590,7 +600,9 @@ class AgentSupport:
                     utask = unified.current_for_session(self.session_id)  # type: ignore[attr-defined]
                 except Exception:
                     utask = None
-            req_version = getattr(utask, "requirements_version", None) if utask is not None else None
+            req_version = (
+                getattr(utask, "requirements_version", None) if utask is not None else None
+            )
             key: tuple[object, ...] = (
                 task_id,
                 snap.last_seq,
@@ -652,6 +664,7 @@ class AgentSupport:
                 "task state rendering failed (session=%s)", self.session_id, exc_info=True
             )
             return None, None
+
     def _recall_task_memory(
         self,
         *,
@@ -734,6 +747,7 @@ class AgentSupport:
             "is_error": False,
             "value": value,
         }
+
     def _recall_raw_event(
         self,
         *,
@@ -764,7 +778,12 @@ class AgentSupport:
             return {
                 "content": f"没有找到 seq:{seq} 对应的事件。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "total_chars": 0,
+                    "source_type": "event_raw",
+                },
             }
         if event.type not in self._RAW_EVENT_TYPES:
             return {
@@ -786,7 +805,12 @@ class AgentSupport:
                     "不会跨任务取回旧任务原文。可回头查看用户明确共享的事实或询问用户。"
                 ),
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "archived": True, "source_type": "event_raw"},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "archived": True,
+                    "source_type": "event_raw",
+                },
             }
         try:
             message = event.message()
@@ -794,7 +818,12 @@ class AgentSupport:
             return {
                 "content": f"seq:{seq} 的事件内容无法读取（记录已损坏或格式不兼容）。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "corrupt": True, "source_type": "event_raw"},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "corrupt": True,
+                    "source_type": "event_raw",
+                },
             }
         text = getattr(message, "text", "") or ""
         text = self._RAW_SECRET_RE.sub(r"\1\2\3***", text)
@@ -802,7 +831,12 @@ class AgentSupport:
             return {
                 "content": f"seq:{seq} 没有可回查的文本内容。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "total_chars": 0,
+                    "source_type": "event_raw",
+                },
             }
         total = len(text)
         pages = max(1, (total + self._RAW_PAGE_CHARS - 1) // self._RAW_PAGE_CHARS)
@@ -831,6 +865,7 @@ class AgentSupport:
                 "source_caveat": self._recall_source_caveat("event_raw"),
             },
         }
+
     def _log_context_diagnostic(
         self,
         *,
@@ -881,6 +916,7 @@ class AgentSupport:
             budget=budget_payload,
             notes=list(notes),
         )
+
     async def _maybe_compact(
         self,
         spec: CallSpec,
@@ -996,9 +1032,7 @@ class AgentSupport:
                 task_state=task_state_text,
                 # warm prefix：用上一轮真实入院的 system 文本作前缀，让摘要调用命中
                 # 主对话的 KV 缓存。默认关闭，None 时 summarize 保持旧形状逐字不变。
-                system_prefix=(
-                    self._admitted_system if self._config.summary_warm_prefix else None
-                ),
+                system_prefix=(self._admitted_system if self._config.summary_warm_prefix else None),
             )
         except Cancelled:
             raise
@@ -1118,6 +1152,7 @@ class AgentSupport:
             ),
         )
         return True
+
     def _plan_note(self) -> str | None:
         """当前计划的渲染，进 system。
 
@@ -1183,6 +1218,7 @@ class AgentSupport:
             footer.append(f"（另有 {done - shown_done} 项已完成未展开）")
         header = f"（{done}/{len(rows)} 已完成；[>] 是当前正在做的那一项）"
         return "\n".join([header, *lines, *footer])
+
     def _report_context_usage(self, built: BuiltContext) -> None:
         """把五部分的实际占用记一笔。数字来自装配结果，不是配置里的上限。
 
@@ -1258,6 +1294,7 @@ class AgentSupport:
             bool(decision is not None and decision.enabled),
             detail,
         )
+
     def _report_budget_state(self, prompt: BuiltPrompt | None) -> None:
         """降级之后到底有没有把 system 放进额度里——四种状态，只有变化时才记一条。
 
@@ -1319,4 +1356,3 @@ class AgentSupport:
                 budget,
                 self.session_id,
             )
-

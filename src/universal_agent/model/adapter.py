@@ -122,6 +122,11 @@ class ConcurrencyLimitedAdapter(LlmAdapter):
     def name(self) -> str:
         return self._inner.name
 
+    @name.setter
+    def name(self, value: str) -> None:
+        # 基类 Protocol 把 name 声明为可写属性；透传写入保持包装等价。
+        self._inner.name = value
+
     def __getattr__(self, item: str) -> Any:
         return getattr(self._inner, item)
 
@@ -141,7 +146,9 @@ class ConcurrencyLimitedAdapter(LlmAdapter):
                 yield chunk
         finally:
             # 正常结束 / 提前关闭 / 取消 / 超时 / 异常都在这里立即放槽；
-            # 同时收掉底层 HTTP 流，避免连接悬空。
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await inner.aclose()
+            # 同时收掉底层 HTTP 流，避免连接悬空（非生成器迭代器没有 aclose，跳过）。
+            aclose = getattr(inner, "aclose", None)
+            if aclose is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await aclose()
             limiter.release(granted)

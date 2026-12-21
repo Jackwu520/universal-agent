@@ -578,7 +578,7 @@ def build_first_execution_instruction(task: UnifiedTask) -> str:
         "3. 适合委派时可用 task(readonly=true/false) 委派子代理；不要重复调用 "
         "task_manage(bind_session/resume)——绑定与激活已由程序完成。",
         "4. 信息确实不足时，直接向用户说明需要补充什么；不要凭空编造关键信息。",
-        "5. 只有确认目标真正达成后才调用 task_manage(action=\"declare_complete\")；"
+        '5. 只有确认目标真正达成后才调用 task_manage(action="declare_complete")；'
         "声明不等于完成，系统会按权威验收条件独立核验实际环境。",
     ]
     if task.brief.requirements:

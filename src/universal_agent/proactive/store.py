@@ -366,9 +366,7 @@ class ProactiveStore:
             for index, claim in enumerate(self._claims):
                 if claim.trigger_id != trigger_id:
                     continue
-                patch: dict[str, Any] = {
-                    "updated_at": to_utc(at) if at is not None else utc_now()
-                }
+                patch: dict[str, Any] = {"updated_at": to_utc(at) if at is not None else utc_now()}
                 if status is not None:
                     patch["status"] = status
                 if session_id is not None:

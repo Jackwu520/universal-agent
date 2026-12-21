@@ -609,11 +609,7 @@ class LlmTraceStore:
         calls = (record.get("response") or {}).get("tool_calls") or []
         # 列表直接展示本轮实际调用的工具名，省得逐条点开详情看。
         # 名字可能因流式丢失去空，过滤掉空串，只留真实名字。
-        tool_names = [
-            str(c.get("name"))
-            for c in calls
-            if isinstance(c, Mapping) and c.get("name")
-        ]
+        tool_names = [str(c.get("name")) for c in calls if isinstance(c, Mapping) and c.get("name")]
         return {
             key: record.get(key)
             for key in (

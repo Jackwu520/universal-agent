@@ -585,9 +585,9 @@ async def test_summary_over_limit_is_compressed_at_injection(tmp_path: Path) -> 
     log = await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
     log.user_message("旧问题")
     log.assistant_message(
-        __import__(
-            "universal_agent.model.types", fromlist=["AssistantMessage"]
-        ).AssistantMessage(content=[TextBlock(text="旧回答")])
+        __import__("universal_agent.model.types", fromlist=["AssistantMessage"]).AssistantMessage(
+            content=[TextBlock(text="旧回答")]
+        )
     )
     await log.flush(durable=True)
     # 摘要按最大生成长度造：`summary_chars=1_800` 的产物在 `max_chars=2_000` 下就超了注入上限。

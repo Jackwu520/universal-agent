@@ -588,9 +588,9 @@ def test_unreadable_picture_in_a_user_message_is_announced(tmp_path) -> None:
 def test_history_keeps_the_path_not_the_bytes(tmp_path) -> None:
     """会话里存的是路径：base64 进历史会让每条日志变成几 MB。"""
     from universal_agent.model.types import (
-    ImageBlock,
-    ToolResultMessage,
-)
+        ImageBlock,
+        ToolResultMessage,
+    )
 
     picture = tmp_path / "view.jpg"
     picture.write_bytes(b"\xff\xd8\xff\xd9")

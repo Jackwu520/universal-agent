@@ -258,7 +258,9 @@ class UnifiedApprovalBroker:
             future = self._waiting.get(approval_id)
             if future is not None and not future.done():
                 future.set_result(
-                    ApprovalOutcome(approved=False, note=result.get("reason") or "approval cancelled")
+                    ApprovalOutcome(
+                        approved=False, note=result.get("reason") or "approval cancelled"
+                    )
                 )
         return result
 

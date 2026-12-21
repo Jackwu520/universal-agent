@@ -757,7 +757,9 @@ def _tool_for(
     args_model = _checked_model_for(info, client_name=client.name, model_name=f"{base}Args")
     suffix = "" if note == "" else (note or DEFAULT_NOTE)
     # override 只替换上游描述正文；安全边界 suffix 始终照常追加，不受影响。
-    description = description_override or info.description or f"MCP tool {original} from {client.name}"
+    description = (
+        description_override or info.description or f"MCP tool {original} from {client.name}"
+    )
     if suffix:
         description = f"{description}\n\n{suffix}"
 

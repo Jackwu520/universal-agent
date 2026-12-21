@@ -332,9 +332,9 @@ def selftest() -> int:
 
     from universal_agent.config.settings import Settings
     from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
+        LocalExecution,
+        Workspace,
+    )
 
     home = app_home()
     settings = Settings.load(workspace=home / "workspace")

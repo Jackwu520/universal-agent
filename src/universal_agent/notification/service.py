@@ -156,9 +156,7 @@ class NotificationService:
         if self._notify_state_sink is None or not note.task_id:
             return
         try:
-            self._notify_state_sink(
-                note.task_id, notify_phase_from_notification(note), reason
-            )
+            self._notify_state_sink(note.task_id, notify_phase_from_notification(note), reason)
         except Exception:  # pragma: no cover - 通知审计旁路
             _LOGGER.warning("notify state sink failed for %s", note.id, exc_info=True)
 

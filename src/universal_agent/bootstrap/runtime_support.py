@@ -1,6 +1,7 @@
 """Runtime 的支撑职责（R1-09 内部拆分）：启动对账、外部能力开关、turn 依赖装配、spawner 工厂与 shell/vision/MCP 装载辅助。
 
 bootstrap 按任务书只保留 Runtime 创建、对象构造注入、功能域装配与生命周期组织（application.py 的 create/__init__/agent）；本模块承接与装配正交的运行期支撑实现，方法体逐字搬移，Runtime(RuntimeSupport) 组合后公开接口不变。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -245,6 +246,8 @@ def _require_shell_family(profile: str, selected: Sequence[str]) -> None:
         raise ValueError(
             f"profile {profile!r} 选了 shell 却漏掉 {missing}：转入后台的命令将无法读取输出或终止。"
         )
+
+
 class _RelayApprover:
     """把子代理的审批请求转发到父会话。
 
@@ -262,6 +265,8 @@ class _RelayApprover:
 
     async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
         return await self._inner.approve(request.model_copy(update={"session_id": self._parent}))
+
+
 async def _run_child(agent: Agent) -> TurnResult | None:
     """跑完子代理的一个 turn，并保证它在父被硬取消时仍有收尾的机会。
 
@@ -284,6 +289,8 @@ async def _run_child(agent: Agent) -> TurnResult | None:
         with contextlib.suppress(BaseException):
             await asyncio.wait_for(asyncio.shield(inner), timeout=10)
         raise
+
+
 def _error_message(error: dict[str, Any] | None) -> str | None:
     if not error:
         return None
@@ -292,6 +299,8 @@ def _error_message(error: dict[str, Any] | None) -> str | None:
     if isinstance(message, str) and message:
         return f"{code}: {message}" if code else message
     return str(code) if code else None
+
+
 def _build_vision_locator(settings: Settings) -> OpenAiVisionLocator | None:
     """三项配置齐备才造视觉定位器，缺任何一项就返回 None（`mobile_locate` 随之不注册）。
 
@@ -328,6 +337,8 @@ def _build_vision_locator(settings: Settings) -> OpenAiVisionLocator | None:
         max_tokens=settings.mobile_vision_max_tokens,
         enumerate_max_tokens=settings.mobile_vision_enumerate_max_tokens,
     )
+
+
 def _load_world_state(data_dir: Path) -> dict[str, bool]:
     """读用户点过的开关（`<data_dir>/worlds.json`）。
 
@@ -343,6 +354,8 @@ def _load_world_state(data_dir: Path) -> dict[str, bool]:
     if not isinstance(raw, dict):
         return {}
     return {str(k): bool(v) for k, v in raw.items()}
+
+
 def _mcp_startup_gate_reason(
     settings: Settings, spec: McpServerSpec, preference: bool
 ) -> str | None:
@@ -358,6 +371,8 @@ def _mcp_startup_gate_reason(
     if not preference:
         return "用户偏好关闭（worlds.json）"
     return None
+
+
 def _load_connectors(path: Path | None) -> list[dict[str, Any]]:
     if path is None or not path.exists():
         return []
@@ -367,6 +382,8 @@ def _load_connectors(path: Path | None) -> list[dict[str, Any]]:
     if not isinstance(data, list):
         raise ValueError(f"connectors file must contain a list: {path}")
     return [item for item in data if isinstance(item, dict)]
+
+
 def _load_mcp_servers(path: Path | None) -> list[dict[str, Any]]:
     """读 `UA_MCP_SERVERS_FILE`（默认 `.ua/mcp.json`）。文件不存在 = 没有 server。
 
@@ -401,6 +418,8 @@ def _load_mcp_servers(path: Path | None) -> list[dict[str, Any]]:
     if not isinstance(data, list):
         raise ValueError(f"mcp servers file must contain a list under 'servers': {path}")
     return [item for item in data if isinstance(item, dict)]
+
+
 def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
     """MCP 的图片块 → 落盘的 `ToolImage`。
 
@@ -418,7 +437,6 @@ def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
         )
 
     return sink
-
 
 
 class RuntimeSupport:
@@ -689,6 +707,7 @@ class RuntimeSupport:
             row["checkpoint"] = "bound"
             rows.append(row)
         return rows
+
     async def set_external_tools_enabled(self, enabled: bool) -> dict[str, Any]:
         """运行期总开关。关：先断准入 → 撤工具 → 排空并关闭 MCP 进程；开：按配置恢复。
 
@@ -798,6 +817,7 @@ class RuntimeSupport:
             "restored_tools": sorted(set(restored)),
             "mcp_failures": mcp_failures,
         }
+
     async def set_mcp_server_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
         """有界热切换一台 MCP server；同一台串行，失败返回带 reason 的状态。
 
@@ -878,13 +898,16 @@ class RuntimeSupport:
                     await stale.close()
                 record.client = None
             record.enabled = False
+
+            def _admission_enabled() -> bool:
+                # admission_check 契约是零参调用；闭包在本次 load_mcp_server 内同步消费。
+                return bool(record.enabled and self.external_tools_enabled)
+
             try:
                 client, definitions = await load_mcp_server(
                     record.spec,
                     image_sink=self._mcp_image_sink,
-                    admission_check=lambda rec=record: bool(
-                        rec.enabled and self.external_tools_enabled
-                    ),
+                    admission_check=_admission_enabled,
                 )
             except (AgentError, OSError, ValueError) as exc:
                 detail = f"启动失败：{exc}"
@@ -930,6 +953,7 @@ class RuntimeSupport:
                 "changed": True,
                 "drained": True,
             }
+
     def _turn_deps(
         self,
         log: SessionLog,
@@ -1258,6 +1282,7 @@ class RuntimeSupport:
         if max_chars_override is not None:
             cfg = replace(cfg, max_chars=max_chars_override)
         return executor, services, cfg
+
     def _make_spawner(
         self,
         parent_log: SessionLog,
@@ -1492,6 +1517,7 @@ class RuntimeSupport:
                 raise
 
         return spawn
+
     def _make_extract_spawner(self, parent_log: SessionLog, *, profile: str) -> ExtractSpawn:
         """造"把一个 Digest 变成一个提炼子会话"的闭包。
 
@@ -1554,4 +1580,3 @@ class RuntimeSupport:
                     self._extract_tasks.discard(running)
 
         return spawn
-

@@ -176,9 +176,9 @@ def test_cjk_aware_conversion_is_shared_and_bounded() -> None:
       估算就不会超出该 token 预算（偏差只有每条消息 4 token 的固定开销）。
     """
     from universal_agent.model.meter import (
-    chars_to_tokens,
-    tokens_to_chars,
-)
+        chars_to_tokens,
+        tokens_to_chars,
+    )
 
     chinese = "上下文预算" * 1_000  # 5000 个汉字
     ascii_text = "abcde" * 1_000  # 5000 个 ASCII 字符

@@ -256,6 +256,7 @@ def _compact_tool_parameters(schema: dict[str, Any]) -> dict[str, Any]:
     inlined = _inline_defs(cleaned)
     if inlined is None:
         return cleaned
+
     def size(value: dict[str, Any]) -> int:
         return len(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
 

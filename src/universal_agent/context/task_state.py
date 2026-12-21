@@ -410,7 +410,7 @@ def render_task_state(
             dyn_lines.append(
                 (0, f"- 执行策略提示（程序生成）：{_clip(strategy_hint, _STRATEGY_HINT_MAX)}")
             )
-        label = {
+        kind_labels: dict[str, str] = {
             "decision": "有效决策",
             "fact": "技术事实",
             "failure": "失败记录",
@@ -423,7 +423,7 @@ def render_task_state(
             dyn_lines.append(
                 (
                     len(dyn_lines),
-                    f"- [{record.id}] {label.get(record.kind, record.kind)}：{_clip(record.text)}"
+                    f"- [{record.id}] {kind_labels.get(record.kind, record.kind)}：{_clip(record.text)}"
                     f"（{record.author}，{_origin_label(record)}{suffix}）",
                 )
             )

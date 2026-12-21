@@ -148,9 +148,9 @@ def test_read_file_is_not_spillable(tmp_path: Path) -> None:
     模型永远拿不到它要的那一段。"""
     from universal_agent.bootstrap.application import build_default_tools
     from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
+        LocalExecution,
+        Workspace,
+    )
 
     tools = {tool.name: tool for tool in build_default_tools(LocalExecution(Workspace(tmp_path)))}
     assert tools["read_file"].spillable is False

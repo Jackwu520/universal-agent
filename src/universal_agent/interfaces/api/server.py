@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-if os.name == "nt":  # pragma: no cover - 平台分支
+if sys.platform == "win32":  # pragma: no cover - 平台分支
     import msvcrt
 else:  # pragma: no cover - 平台分支
     import fcntl
@@ -94,7 +94,7 @@ def _acquire_fd(fd: int) -> None:
         os.write(fd, b"\0")
         os.lseek(fd, 0, os.SEEK_SET)
     try:
-        if os.name == "nt":  # pragma: no cover - 平台分支
+        if sys.platform == "win32":  # pragma: no cover - 平台分支
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:  # pragma: no cover - 平台分支
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -104,7 +104,7 @@ def _acquire_fd(fd: int) -> None:
 
 def _release_fd(fd: int) -> None:
     with contextlib.suppress(OSError):
-        if os.name == "nt":  # pragma: no cover - 平台分支
+        if sys.platform == "win32":  # pragma: no cover - 平台分支
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:  # pragma: no cover - 平台分支
             fcntl.flock(fd, fcntl.LOCK_UN)

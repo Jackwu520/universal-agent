@@ -1,4 +1,5 @@
 """API 请求模型（R1-09 内部拆分）：create_app 路由体的 Pydantic 请求/载荷模型集中于此，模型与路由注册解耦；字段与校验逐字搬移。"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -41,6 +42,8 @@ class CreateUnifiedTaskRequest(BaseModel):
     conditions: list[AcceptanceCondition] = Field(default_factory=list)
     authorization_ref: str | None = None
     session_id: str | None = None
+
+
 class AmendUnifiedTaskRequest(BaseModel):
     objective: str | None = Field(default=None, max_length=2_000)
     requirements: list[str] | None = None
@@ -52,6 +55,8 @@ class AmendUnifiedTaskRequest(BaseModel):
     # FIX-05：MODEL 提案的显式确认令牌；界面确认走 /brief-change/confirm，
     # 这里保留直连 PATCH 的等价通道（替代手工在 reason 里拼 CONFIRM:<token>）。
     confirm_token: str | None = Field(default=None, max_length=64)
+
+
 class BriefChangeDecisionRequest(BaseModel):
     """CLOSE-03：用户确认/拒绝提案时携带**页面实际展示**的提案指纹。
 
@@ -61,19 +66,29 @@ class BriefChangeDecisionRequest(BaseModel):
 
     proposal_hash: str = Field(min_length=8, max_length=128)
     reason: str = Field(default="", max_length=500)
+
+
 class UnifiedTaskControlRequest(BaseModel):
     reason: str = ""
+
+
 class UnifiedTaskAutonomyRequest(BaseModel):
     enabled: bool
     direction: str | None = None
     max_rounds: int | None = Field(default=None, ge=0)
+
+
 class UnifiedTaskVerifyRequest(BaseModel):
     verified: bool
     reason: str = ""
     evidence: list[str] = Field(default_factory=list)
+
+
 class UnifiedTaskPlanRequest(BaseModel):
     steps: list[PlanStep]
     mode: PlanMode | None = None
+
+
 class NewSession(BaseModel):
     title: str | None = None
     # 个人会话：不加载项目 AGENTS.md。聊天 UI 新建的会话默认置 True，
@@ -83,10 +98,16 @@ class NewSession(BaseModel):
     # R09：项目会话必须绑定工作区。缺省保持向后兼容（沿用当前工作区）；
     # 前端创建项目会话时必传，后端按 UA_WORKSPACES 允许列表规范化校验。
     workspace_root: str | None = Field(default=None, max_length=1_000)
+
+
 class ExternalToolsToggle(BaseModel):
     enabled: bool
+
+
 class RenameSession(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+
 class AttachmentRef(BaseModel):
     """一条已上传附件的引用（前端从 `/attachments` 的响应原样带回）。
 
@@ -100,6 +121,8 @@ class AttachmentRef(BaseModel):
     mime: str | None = Field(default=None, max_length=100)
     text_path: str | None = Field(default=None, max_length=500)
     workspace_path: str | None = Field(default=None, max_length=500)
+
+
 class SendMessage(BaseModel):
     text: str = Field(min_length=1)
     # 随消息一起发送的附件引用（聊天窗口粘贴/上传）。默认空，纯文本输入不变。
@@ -112,6 +135,8 @@ class SendMessage(BaseModel):
     # 语音实测一个"去翻源码找答案"的 turn 走了 15 步、花了 150 秒。而步数是
     # 每个 turn 的属性，不是进程的属性，所以它跟着请求走，不跟着配置走。
     max_steps: int | None = Field(default=None, ge=1, le=100)
+
+
 class ConfirmCompletion(BaseModel):
     """人工确认完成请求体。
 
@@ -122,6 +147,8 @@ class ConfirmCompletion(BaseModel):
     goal_id: str = Field(min_length=1, max_length=64)
     revision: int = Field(ge=1)
     note: str | None = Field(default=None, max_length=500)
+
+
 class CreateGoalRequest(BaseModel):
     """用户/可信入口创建目标并（可选）设定权威验收条件。"""
 
@@ -130,6 +157,8 @@ class CreateGoalRequest(BaseModel):
     conditions: list[AcceptanceCondition] = Field(default_factory=list, max_length=20)
     source: str = Field(default="user:api", max_length=120)
     note: str | None = Field(default=None, max_length=500)
+
+
 class AmendGoalRequest(BaseModel):
     """用户/可信入口修改目标定义或权威验收条件（版本更新 + 作废旧核验结论）。"""
 
@@ -140,6 +169,8 @@ class AmendGoalRequest(BaseModel):
     conditions: list[AcceptanceCondition] | None = Field(default=None, max_length=20)
     source: str = Field(default="user:api", max_length=120)
     note: str | None = Field(default=None, max_length=500)
+
+
 class InboxText(BaseModel):
     """`/steer` 与 `/inject` 的请求体。
 
@@ -148,16 +179,22 @@ class InboxText(BaseModel):
     """
 
     text: str = Field(min_length=1)
+
+
 class HomeAction(BaseModel):
     """页面控制请求。动作名与世界层方法一一对应，不在 HTTP 层发明新动作。"""
 
     action: Literal["turn_on", "turn_off", "set_brightness"]
     parameters: dict[str, Any] = Field(default_factory=dict)
+
+
 class ApprovalDecision(BaseModel):
     approved: bool
     note: str | None = None
     scope: ApprovalDecisionScope = ApprovalDecisionScope.ONCE
     version: int | None = None
+
+
 class GrantCreate(BaseModel):
     id: str = Field(min_length=1, max_length=120)
     name: str = ""
@@ -172,6 +209,8 @@ class GrantCreate(BaseModel):
     expires_at: datetime | None = None
     max_uses: int | None = None
     reason: str = ""
+
+
 class GrantUpdate(BaseModel):
     name: str | None = None
     tools: tuple[str, ...] | None = None
@@ -183,17 +222,27 @@ class GrantUpdate(BaseModel):
     subject: str | None = None
     task_id: str | None = None
     session_id: str | None = None
+
+
 class DenyRuleRequest(BaseModel):
     pattern: str = Field(min_length=1, max_length=200)
+
+
 class PluginClaimRequest(BaseModel):
     plugin_id: str = Field(min_length=1, max_length=120)
     claims: dict[str, Any] = Field(default_factory=dict)
+
+
 class WorldToggle(BaseModel):
     """切换一组能力的开关（手机 / 家居 / 某个 MCP server）。"""
 
     enabled: bool
+
+
 class WorkspaceSwitchRequest(BaseModel):
     path: str = Field(min_length=1)
+
+
 class SettingsPatch(BaseModel):
     """前端设置页可改的字段。`api_key` 留空表示不改——掩码回显不能当新值写回去。"""
 
@@ -210,6 +259,8 @@ class SettingsPatch(BaseModel):
     context_window: int | None = None
     max_output_tokens: int | None = None
     safety_margin_tokens: int | None = None
+
+
 class HeartbeatTaskCreate(BaseModel):
     """创建长期关注任务（用户控制面）。"""
 
@@ -225,6 +276,8 @@ class HeartbeatTaskCreate(BaseModel):
     priority: str = "normal"
     budget: dict[str, Any] | None = None
     notification: dict[str, Any] | None = None
+
+
 class HeartbeatTaskPatch(BaseModel):
     """修改任务配置/调度时间：仅显式出现的字段生效（`model_fields_set`）。"""
 
@@ -242,12 +295,16 @@ class HeartbeatTaskPatch(BaseModel):
     agent_schedule_allowed: bool | None = None
     schedule_owner: str | None = None
     reason: str | None = None
+
+
 class HeartbeatAction(BaseModel):
     reason: str | None = None
+
+
 class HeartbeatAutonomy(BaseModel):
     enabled: bool
     reason: str | None = None
+
+
 class HeartbeatModeParseError(ValueError):
     """调度模式/策略/归属字面量非法。"""
-
-

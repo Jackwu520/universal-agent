@@ -1109,7 +1109,9 @@ def create_app(
                 server = name.split(":", 1)[1]
                 result = await runtime.set_mcp_server_enabled(server, payload.enabled)
                 if not result.get("ok", True):
-                    raise HTTPException(status_code=409, detail=result.get("reason", "mcp toggle failed"))
+                    raise HTTPException(
+                        status_code=409, detail=result.get("reason", "mcp toggle failed")
+                    )
                 return result
             return runtime.set_world_enabled(name, payload.enabled)
         except KeyError as exc:
@@ -1409,6 +1411,7 @@ def create_app(
         写入者，也只有这时才能安全地追加修复事件。缓存命中（含正在跑的那一轮）
         一律不碰日志——修复正在执行的 Turn，等于替它还活着的写入者编一个结局。
         """
+
         def _assert_workspace(log: Any) -> None:
             """项目会话的工作区必须等于当前执行根，避免静默串写另一个项目。"""
             meta = getattr(log, "meta", None)
@@ -2845,8 +2848,7 @@ def create_app(
                 source_seq=proposal.get("source_event_seq"),
                 expected_proposal_hash=payload.proposal_hash,
                 reason=(
-                    payload.reason
-                    or f"confirmed via task center: {proposal.get('reason', '')}"
+                    payload.reason or f"confirmed via task center: {proposal.get('reason', '')}"
                 )[:200],
                 actor=TaskActor.USER,
             )

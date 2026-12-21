@@ -6,6 +6,7 @@
 搬入 task 域：runtime 以 duck-typing 注入，claim 门由组合根以 claim_block
 参数注入（task 域不 import bootstrap/proactive，bootstrap -> task 单向前向）。
 函数体逐字搬移。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -108,7 +109,11 @@ class RoundReport:
     # 无 ready 步骤时的结构化原因；不是通过 progress 猜出来的完成结论。
     no_ready_reason: NoReadyReason | None = None
     verification: TaskVerification | None = None
+
+
 RoundBody = Callable[[SessionLog, Agent, TypedEventBus], Awaitable[None]]
+
+
 class TaskHost(Protocol):
     """驱动与"会话写入权"之间的契约。"""
 
@@ -122,6 +127,8 @@ class TaskHost(Protocol):
     def cancel_active(self, session_id: str, *, cause: CancelCause, reason: str | None) -> bool:
         """取消该会话当前正在进行的驱动轮次（停机/清理用）。"""
         ...
+
+
 def _bind_goal_stop_gate(
     bus: TypedEventBus, log: SessionLog, goal_id: str, *, max_nudges: int = 1
 ) -> None:
@@ -160,6 +167,8 @@ def _bind_goal_stop_gate(
         )
 
     bus.on(EVENT_AGENT_TURN_STOPPING, handler)
+
+
 def _workspace_for(log: SessionLog, runtime: RoundRuntime) -> Path | None:
     """核验权威验收条件时读取实际环境的工作区根目录（会话 cwd 优先）。"""
     cwd = log.meta.cwd
@@ -167,7 +176,11 @@ def _workspace_for(log: SessionLog, runtime: RoundRuntime) -> Path | None:
         return Path(cwd)
     workspace = getattr(runtime.settings, "workspace", None)
     return Path(workspace) if workspace else None
+
+
 _TERMINAL_STATUSES = frozenset({"completed", "cancelled", "archived"})
+
+
 def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
     """把终态判定映射成既有通知类型；非终态判定不发完成通知。"""
     from universal_agent.notification.contracts import NoticeType
@@ -179,6 +192,8 @@ def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
     if disposition is RoundDisposition.COMPLETE:
         return NoticeType.TASK_COMPLETED
     return None
+
+
 async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task: Any) -> None:
     """结算剩余执行权限/审批/子任务；任何失败都只记日志，不回滚业务终态。
 
@@ -204,6 +219,8 @@ async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task
             service.cancel(child_id, actor=TaskActor.SYSTEM, reason="parent reached terminal")
         except Exception:
             _LOGGER.warning("terminal child settlement failed for %s", child_id, exc_info=True)
+
+
 async def finalize_task_terminal(
     runtime: RoundRuntime,
     task_id: str,
@@ -227,9 +244,7 @@ async def finalize_task_terminal(
     sid = session_id or task.links.primary_session_id
     disposition = followup.disposition if followup is not None else None
     reason = (
-        (followup.reason if followup is not None else None)
-        or verification.reason
-        or "任务状态更新"
+        (followup.reason if followup is not None else None) or verification.reason or "任务状态更新"
     )
 
     service.complete(task_id, verification)  # ①② 业务状态 + 核验结果
@@ -278,6 +293,8 @@ async def finalize_task_terminal(
         detail=reason,
         verification=verification,
     )
+
+
 async def _finalize_unified_verification(
     service: Any,
     task_id: str,
@@ -353,6 +370,8 @@ async def _finalize_unified_verification(
         no_ready_reason=reason,
         verification=verification,
     )
+
+
 def _has_user_input_since(log: SessionLog, watermark: int) -> bool:
     """水位之后是否出现过真实用户消息（USER_MESSAGE）。
 
@@ -363,6 +382,8 @@ def _has_user_input_since(log: SessionLog, watermark: int) -> bool:
         event.type is SessionEventType.USER_MESSAGE and event.seq > watermark
         for event in log.events
     )
+
+
 def _planless_dispatch(
     service: Any,
     task_id: str,
@@ -411,6 +432,8 @@ def _planless_dispatch(
     except (AttributeError, TypeError):
         pass
     return build(task)
+
+
 def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> bool:
     """sweep 门：WAIT_INPUT 的任务在有新用户输入后恢复驱动，其余等待态不空转。"""
     state = str(getattr(unified, "run_state", "") or "")
@@ -426,6 +449,8 @@ def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> boo
     if watermark is None:
         return True
     return _has_user_input_since(log, watermark)
+
+
 async def execute_unified_task_round(
     *,
     runtime: RoundRuntime,
@@ -464,9 +489,7 @@ async def execute_unified_task_round(
                         reason=f"proactive claim gate: {block}",
                     )
                 except Exception:
-                    _LOGGER.warning(
-                        "claim gate: pause failed for %s (block=%s)", task_id, block
-                    )
+                    _LOGGER.warning("claim gate: pause failed for %s (block=%s)", task_id, block)
             service.set_run_state(
                 task_id, TaskRunState.BLOCKED.value, reason=f"proactive claim gate: {block}"
             )
@@ -485,8 +508,12 @@ async def execute_unified_task_round(
     # 全部步骤已结束：先走最终核验，不再直接 return，也不凭 progress 判完成。
     # R04：该提前返回路径必须走完整终态链路（含用户通知），不能跳过。
     final_report = await _finalize_unified_verification(
-        service, task_id, workspace,
-        runtime=runtime, session_id=session_id, events=log.events,
+        service,
+        task_id,
+        workspace,
+        runtime=runtime,
+        session_id=session_id,
+        events=log.events,
     )
     if final_report is not None:
         return final_report
@@ -537,8 +564,12 @@ async def execute_unified_task_round(
         return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
     finished, advanced = service.advance_from_evidence(task_id, workspace=workspace)
     final_report = await _finalize_unified_verification(
-        service, task_id, workspace,
-        runtime=runtime, session_id=session_id, events=log.events,
+        service,
+        task_id,
+        workspace,
+        runtime=runtime,
+        session_id=session_id,
+        events=log.events,
     )
     if final_report is not None:
         return final_report
@@ -547,6 +578,8 @@ async def execute_unified_task_round(
         True,
         detail=f"unified task {task_id}; advanced={','.join(advanced)}; progress={finished.progress}",
     )
+
+
 async def execute_driven_round(
     *,
     runtime: RoundRuntime,
@@ -572,7 +605,11 @@ async def execute_driven_round(
     if assessment.status is not TaskStatus.ACTIVE:
         assert unified is not None
         return await execute_unified_task_round(
-            runtime=runtime, log=log, agent=agent, task=unified, session_id=session_id,
+            runtime=runtime,
+            log=log,
+            agent=agent,
+            task=unified,
+            session_id=session_id,
             claim_block=claim_block,
         )
     goal = assessment.goal
@@ -644,6 +681,8 @@ async def execute_driven_round(
         event_seq=round_start_seq,
     )
     return RoundReport(True, followup.disposition, followup.reason)
+
+
 def _record_notify_state(
     runtime: RoundRuntime, task_id: str, state: str, *, reason: str = ""
 ) -> None:
@@ -670,9 +709,13 @@ def _record_notify_state(
             service.set_notify_state(task.id, state, reason=reason)
     except Exception:  # pragma: no cover - 通知审计旁路
         _LOGGER.warning("could not record notify state for %s", task_id, exc_info=True)
+
+
 # COMPLETE_UNVERIFIED 是"模型声明完成但核验失败"，业务并未终态，
 # 只走通知（TASK_FAILED），不进入最终结算；真正的终态只有 COMPLETE。
 _TERMINAL_FOLLOWUPS = frozenset({RoundDisposition.COMPLETE})
+
+
 async def _apply_followup(
     runtime: RoundRuntime,
     log: SessionLog,
@@ -781,6 +824,8 @@ async def _apply_followup(
 
         notify_state = notify_phase_from_notification(note)
     _record_notify_state(runtime, canonical_id, notify_state, reason=followup.reason or "")
+
+
 async def _record_verification(
     runtime: RoundRuntime,
     log: SessionLog,
@@ -815,6 +860,8 @@ async def _record_verification(
         )
         return
     await log.flush(durable=True)
+
+
 async def _transition_goal(
     runtime: RoundRuntime,
     log: SessionLog,
@@ -837,5 +884,3 @@ async def _transition_goal(
         _LOGGER.warning("driver could not apply %s to goal %s: %s", action, goal_id, exc.message)
         return
     await log.flush(durable=True)
-
-

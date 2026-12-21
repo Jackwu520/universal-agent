@@ -209,9 +209,6 @@ class _StepBlocked(Exception):
         self.error = error
 
 
-
-
-
 class AgentStatus(StrEnum):
     """Agent 现在在忙吗。
 
@@ -955,7 +952,6 @@ class Agent(AgentSupport):
         self._task_dynamic_note = None
         self._brief_change_hint = None
 
-
     def _pending_side_effects(self, *, turn: int) -> list[str]:
         """本 turn 内已发起但没有对应结果的工具调用（只列可能改变外部状态的工具）。
 
@@ -991,7 +987,6 @@ class Agent(AgentSupport):
             pending.append(f"{name}[{call_id}]")
         return pending
 
-
     @staticmethod
     def _goal_verified(goal: object | None) -> bool:
         if goal is None:
@@ -1018,7 +1013,6 @@ class Agent(AgentSupport):
         if self._turn_user_text:
             return self._turn_user_text, seq
         return None, seq
-
 
     # task_recall 来源类型：区分"事件原文/外置快照/预览/当前文件"，让模型不把
     # 当前文件内容误读成历史观察、也不把历史观察当成当前文件真相。只新增字段，
@@ -1066,7 +1060,6 @@ class Agent(AgentSupport):
             return "来源=预览：仅为片段，非完整原文。"
         return "来源=任务记录：程序登记的事实条目。"
 
-
     _RAW_EVENT_TYPES = frozenset(
         {
             SessionEventType.TOOL_RESULT,
@@ -1080,7 +1073,6 @@ class Agent(AgentSupport):
         r"(['\"]?)[A-Za-z0-9._\-/+]{12,}"
     )
 
-
     def _task_archive_boundary(self) -> int:
         """最近一次任务边界归档遮蔽的末端 seq（没有则 -1）。"""
         boundary = -1
@@ -1093,7 +1085,6 @@ class Agent(AgentSupport):
             if isinstance(raw, int):
                 boundary = max(boundary, raw)
         return boundary
-
 
     # —— 单个 turn 的驱动 ——
 
@@ -1510,7 +1501,6 @@ class Agent(AgentSupport):
         if normalized:
             bits.append(f"规范化要求（权威摘要）：{normalized}")
         return "\n".join(bits)
-
 
     async def _enter_step(self, turn: int, step: int, texts: Sequence[str]) -> StepGate:
         """问一次 `agent/pre-step`：这一步能不能进。
@@ -2648,7 +2638,6 @@ class Agent(AgentSupport):
                 DriftNoticed(turn=turn, step=step, code=item.code, text=item.text),
             )
 
-
     def _todos_snapshot(self) -> list[tuple[str, str]]:
         """当前计划的 (内容, 状态) 快照，喂给漂移检测。
 
@@ -2836,7 +2825,6 @@ class Agent(AgentSupport):
             if (summary_seq is None or node[0] != summary_seq)
             and node[0] not in hidden_summary_seqs
         ]
-
 
     def _warn_if_system_too_large(self, built: BuiltContext) -> None:
         """降级之后仍然过大时告警。**只报不做**。

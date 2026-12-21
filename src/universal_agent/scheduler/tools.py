@@ -105,7 +105,7 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
             due = _parse_time(args.due_at)
         except ValueError as exc:
             return ToolOutcome(content=str(exc), is_error=True)
-        kind_raw = (args.kind or "once").strip().lower()
+        kind_raw = args.kind.strip().lower()
         if kind_raw not in ("once", "recurring"):
             return ToolOutcome(content="kind 只能是 once 或 recurring", is_error=True)
         kind = ReminderKind.ONCE if kind_raw == "once" else ReminderKind.RECURRING

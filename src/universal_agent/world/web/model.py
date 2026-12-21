@@ -53,11 +53,17 @@ def normalize_hit_url(url: str) -> str:
     except ValueError:  # 非法端口：原样保留 netloc，不在这里替服务方"修" URL
         port = None
         host = ""
-    default = 443 if parts.scheme.lower() == "https" else 80 if parts.scheme.lower() == "http" else None
+    default = (
+        443 if parts.scheme.lower() == "https" else 80 if parts.scheme.lower() == "http" else None
+    )
     netloc = host if (port is None or port == default) else f"{host}:{port}"
     if parts.username or parts.password:
         netloc = f"{parts.netloc}"  # 带凭据的链接原样保留，不美化
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if not k.lower().startswith(_TRACKING_PREFIXES)]
+    query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith(_TRACKING_PREFIXES)
+    ]
     return urlunsplit((parts.scheme.lower(), netloc, parts.path or "/", urlencode(query), ""))
 
 

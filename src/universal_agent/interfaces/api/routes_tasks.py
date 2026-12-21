@@ -420,9 +420,7 @@ def register_task_routes(
 
     # —— 任务聚合查询（以 UnifiedTask / task_id 为唯一事实来源）——
 
-    def _index_task_sessions(
-        logs: dict[str, Any], tasks: list[Any]
-    ) -> dict[str, list[str]]:
+    def _index_task_sessions(logs: dict[str, Any], tasks: list[Any]) -> dict[str, list[str]]:
         """task_id → 关联会话：主会话 + `turn/start` 明确记了该 task_id 的会话。"""
         index: dict[str, list[str]] = {}
         for task in tasks:
@@ -482,9 +480,7 @@ def register_task_routes(
         driver_values = {str(item) for item in TaskStatus}
         if status is not None and status not in unified_values | driver_values:
             valid = ", ".join(sorted(unified_values | driver_values))
-            raise error_bad_request(
-                "INVALID_STATUS", f"未知任务状态 {status!r}；可选：{valid}"
-            )
+            raise error_bad_request("INVALID_STATUS", f"未知任务状态 {status!r}；可选：{valid}")
         tasks = rt.unified_tasks.list_tasks()
         logs, truncated = await _open_recent_logs(rt)
         task_sessions = _index_task_sessions(logs, tasks)

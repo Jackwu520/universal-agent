@@ -1,4 +1,5 @@
 """API 模块辅助（R1-09 内部拆分）：恢复执行证据/派发状态投影、心跳请求解析、loopback/origin 安全守卫、工作区定位、UI 挂载与工具状态视图。函数体逐字搬移，create_app 反向 import。"""
+
 from __future__ import annotations
 
 import ipaddress
@@ -111,6 +112,8 @@ def resume_execution_evidence(
             continue
         return f"tool/result seq={event.seq} execution=executed"
     return None
+
+
 def resume_dispatch_state(
     events: Any,
     *,
@@ -147,6 +150,8 @@ def resume_dispatch_state(
     if has_result or started:
         return "UNKNOWN"
     return "NOT_STARTED" if seen_call else "NO_CALL"
+
+
 def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
     """把服务层稳定错误码映射为 HTTP 状态（404 不存在 / 409 状态冲突 / 400 校验）。"""
     if exc.code in _HEARTBEAT_NOT_FOUND_CODES:
@@ -156,6 +161,8 @@ def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
     else:
         status = 400
     return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+
 def _parse_api_time(value: str) -> datetime:
     """解析 ISO 8601 预约时间；无时区按 UTC 处理，非法格式抛 HeartbeatError。"""
     raw = (value or "").strip()
@@ -171,16 +178,22 @@ def _parse_api_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
 def _parse_heartbeat_budget(raw: dict[str, Any] | None) -> HeartbeatBudget:
     try:
         return HeartbeatBudget(**(raw or {}))
     except ValidationError as exc:
         raise HeartbeatError("invalid_budget", str(exc)) from exc
+
+
 def _parse_heartbeat_notification(raw: dict[str, Any] | None) -> HeartbeatNotificationPref:
     try:
         return HeartbeatNotificationPref(**(raw or {}))
     except ValidationError as exc:
         raise HeartbeatError("invalid_notification", str(exc)) from exc
+
+
 def _heartbeat_enum(enum_type: Any, value: Any, *, field: str) -> Any:
     if isinstance(value, enum_type):
         return value
@@ -189,6 +202,8 @@ def _heartbeat_enum(enum_type: Any, value: Any, *, field: str) -> Any:
     except ValueError as exc:
         allowed = ", ".join(item.value for item in enum_type)
         raise HeartbeatModeParseError(f"{field} must be one of: {allowed}") from exc
+
+
 def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
@@ -221,11 +236,15 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
         # 首页文档导航不再下发管理 cookie：管理会话必须显式换票
         # （桌面启动器走 `/api/admin/session?pair=1` + `?code=...`）。
         return FileResponse(index)
+
+
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
     try:
         return workspace.resolve(path)
     except (ExecError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _is_loopback_host(host: str) -> bool:
     if host in _LOOPBACK_HOSTS:
         return True
@@ -233,6 +252,8 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
 def _require_loopback_client(request: Request) -> None:
     """可信目标/确认接口只接受本机回环请求。
 
@@ -251,6 +272,8 @@ def _require_loopback_client(request: Request) -> None:
                 ),
             },
         )
+
+
 def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
     """只在可信初始化入口下发管理 cookie。
 
@@ -265,6 +288,8 @@ def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
         path="/",
         secure=(request.url.scheme == "https"),
     )
+
+
 def _is_app_document_request(request: Request) -> bool:
     """是否浏览器对应用首页的顶层文档导航（可信初始化），而非静态资源读取。
 
@@ -281,6 +306,8 @@ def _is_app_document_request(request: Request) -> bool:
         return False
     client = request.client
     return client is not None and _is_loopback_host(client.host)
+
+
 def _require_trusted_origin(request: Request) -> None:
     """状态修改端点的 CSRF 守卫：带浏览器来源头时必须是回环来源；无来源头放行。
 
@@ -304,6 +331,8 @@ def _require_trusted_origin(request: Request) -> None:
                 "message": "状态修改请求必须来自本机回环来源（Origin/Referer）",
             },
         )
+
+
 def _workspace_occupants(state: Any) -> list[dict[str, str]]:
     """返回阻止工作区切换的在途占用者（会话/任务）；空列表表示空闲。
 
@@ -347,6 +376,8 @@ def _workspace_occupants(state: Any) -> list[dict[str, str]]:
         for sid in getattr(driver, "inflight", ()) or ():
             add(str(sid), "background-task")
     return occupants
+
+
 def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
     meta = getattr(log, "meta", None)
     cwd = getattr(meta, "cwd", None)
@@ -354,6 +385,8 @@ def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
         return Path(cwd)
     workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
     return Path(workspace) if workspace else None
+
+
 async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str, Any]]:
     """`/tools` 的六态投影：全部来自注册表 / MCP server / llm_trace / 会话事件。
 
@@ -393,12 +426,12 @@ async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str
         for row in records_fn()[-200:]:
             if session_id and row.get("session_id") != session_id:
                 continue
-            for tool in ((row.get("request") or {}).get("tools") or ()):
+            for tool in (row.get("request") or {}).get("tools") or ():
                 if not isinstance(tool, dict):
                     continue
-                name = (tool.get("function") or {}).get("name") or tool.get("name")
-                if name:
-                    key = sanitize_tool_name(str(name))
+                raw_name = (tool.get("function") or {}).get("name") or tool.get("name")
+                if raw_name:
+                    key = sanitize_tool_name(str(raw_name))
                     declared[key] = declared.get(key, 0) + 1
 
     calls: dict[str, int] = {}
@@ -412,12 +445,13 @@ async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str
             if event.type not in (SessionEventType.TOOL_CALL, SessionEventType.TOOL_RESULT):
                 continue
             data = event.data or {}
-            name = data.get("name")
-            if not name and isinstance(data.get("message"), dict):
-                name = data["message"].get("name")
-            if not name:
+            raw_name = data.get("name")
+            message_data = data.get("message")
+            if not raw_name and isinstance(message_data, dict):
+                raw_name = message_data.get("name")
+            if not raw_name:
                 continue
-            key = sanitize_tool_name(str(name))
+            key = sanitize_tool_name(str(raw_name))
             if event.type == SessionEventType.TOOL_CALL:
                 calls[key] = calls.get(key, 0) + 1
             else:
@@ -433,9 +467,12 @@ async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str
         allowed = in_registry and (not is_external or rt.external_tools_enabled)
         if name in mcp_names:
             record = next(
-                (r for r in getattr(rt, "_mcp_records", {}).values() if name in {
-                    sanitize_tool_name(d.name) for d in getattr(r, "definitions", ()) or ()
-                }),
+                (
+                    r
+                    for r in getattr(rt, "_mcp_records", {}).values()
+                    if name
+                    in {sanitize_tool_name(d.name) for d in getattr(r, "definitions", ()) or ()}
+                ),
                 None,
             )
             allowed = in_registry and bool(record is not None and getattr(record, "enabled", False))
@@ -451,13 +488,13 @@ async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str
                 "discoverable": in_registry,
                 "declared": declared.get(name, 0) if declared else in_registry,
                 "invoked": (
-                    f"{calls.get(name, 0)}/{results.get(name, 0)}"
-                    if session_id
-                    else "unknown"
+                    f"{calls.get(name, 0)}/{results.get(name, 0)}" if session_id else "unknown"
                 ),
             }
         )
     return rows
+
+
 async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> Any:
     """打开会话。`recover=True` 表示调用方**即将独占写入**，允许顺手修半开现场。
 
@@ -470,6 +507,8 @@ async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> 
         return await runtime.open_session(session_id)
     except (FileNotFoundError, SessionError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 async def _run_command(log: Any, command: commands.Command, *, bus: Any = None) -> dict[str, Any]:
     """执行一条斜杠命令：落盘 → （可选）广播 → 返回给调用方的结果。
 
@@ -494,5 +533,3 @@ async def _run_command(log: Any, command: commands.Command, *, bus: Any = None) 
         "operation": result.operation,
         "goal": result.goal.model_dump(mode="json") if result.goal is not None else None,
     }
-
-

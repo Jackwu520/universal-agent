@@ -256,7 +256,9 @@ def test_t05_claim_gate_blocks_ready_step_dispatch(tmp_path: Path) -> None:
 
     svc = _svc(tmp_path)
     svc.create(
-        "p1", "p1", "主动目标",
+        "p1",
+        "p1",
+        "主动目标",
         source=TaskSource.PROACTIVE,
         authorization_ref="auth-1",
     )
@@ -320,7 +322,9 @@ def test_t06_recovery_commit_exception_leaves_no_executable_task(tmp_path: Path)
         # 任务必须建在同一个服务实例里，否则 reconcile 如实报 task_missing。
         svc = rt.unified_tasks
         svc.create(
-            "p9", "p9", "恢复目标",
+            "p9",
+            "p9",
+            "恢复目标",
             source=TaskSource.PROACTIVE,
             authorization_ref="auth-9",
             workspace=str(tmp_path),
@@ -393,11 +397,18 @@ def test_t07_cross_turn_cid_reuse_is_not_evidence(tmp_path: Path) -> None:
         # 旧轮（未绑定任务的 turn 0）：调用 cid=C，成功写结果（延迟到达）。
         log.turn_start(0)
         log.tool_call(
-            "C", "write_file", {"path": "artifact.txt", "content": "old"},
-            turn=0, step=0, danger="write", target_args=["path"],
+            "C",
+            "write_file",
+            {"path": "artifact.txt", "content": "old"},
+            turn=0,
+            step=0,
+            danger="write",
+            target_args=["path"],
         )
         message = ToolResultMessage(
-            tool_call_id="C", content=[], is_error=False,
+            tool_call_id="C",
+            content=[],
+            is_error=False,
         )
         # 旧式生产端：TOOL_RESULT 不带 turn/call_seq（历史日志形态）。
         log.append(
@@ -407,8 +418,13 @@ def test_t07_cross_turn_cid_reuse_is_not_evidence(tmp_path: Path) -> None:
         # 新轮（绑定本任务的 turn 1）：provider 复用同一 cid，尚无结果。
         log.turn_start(1, task_id="t7")
         log.tool_call(
-            "C", "write_file", {"path": "artifact.txt", "content": "new"},
-            turn=1, step=0, danger="write", target_args=["path"],
+            "C",
+            "write_file",
+            {"path": "artifact.txt", "content": "new"},
+            turn=1,
+            step=0,
+            danger="write",
+            target_args=["path"],
         )
         # 装配层把会话事件投影进任务服务（生产链由 driver 完成，测试显式投影）。
         svc.record_session_events("t7", log.events)
@@ -435,7 +451,9 @@ def test_t08_real_production_log_forms_trusted_evidence(tmp_path: Path) -> None:
         )
         svc = _svc(tmp_path)
         svc.create(
-            "w1", "w1", "写产物",
+            "w1",
+            "w1",
+            "写产物",
             workspace=str(tmp_path),
             acceptance=[AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path="artifact.txt")],
         )

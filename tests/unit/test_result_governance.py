@@ -95,7 +95,9 @@ def _build(
 async def test_budget_off_keeps_old_behaviour(tmp_path: Path) -> None:
     """预算关闭时逐字走旧路径：超长成功结果落盘 + 预览，小结果不变。"""
     executor, _ = _build(tmp_path, single=0)
-    run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    run = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
     assert "全文已落盘" in run.outcome.content
     assert "$result_governance" not in (run.outcome.value or {})
 
@@ -121,7 +123,9 @@ def test_policy_metadata_not_in_model_schema(tmp_path: Path) -> None:
 async def test_oversized_result_bounded_and_full_text_spilled(tmp_path: Path) -> None:
     """超长结果：返回有界，完整原文落盘，治理头带前后大小与回查路径。"""
     executor, _store = _build(tmp_path, single=800)
-    run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    run = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
 
     assert len(run.outcome.content) <= 800
     assert "结果治理" in run.outcome.content
@@ -145,7 +149,9 @@ async def test_oversized_result_bounded_and_full_text_spilled(tmp_path: Path) ->
 async def test_non_spillable_tool_still_bounded(tmp_path: Path) -> None:
     """spillable=False 的分页工具（read_file/shell_output 同类）也受单条预算约束。"""
     executor, _ = _build(tmp_path, single=500, spillable=False, policy=ResultPolicy.FILE)
-    run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    run = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
 
     assert len(run.outcome.content) <= 500
     value = run.outcome.value
@@ -159,7 +165,9 @@ async def test_non_spillable_tool_still_bounded(tmp_path: Path) -> None:
 async def test_error_log_bounded_and_spilled(tmp_path: Path) -> None:
     """超长失败日志也治理，且明确标识错误状态；不是"跳过错误结果"。"""
     executor, _ = _build(tmp_path, single=600, policy=ResultPolicy.LOG, is_error=True)
-    run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    run = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
 
     assert run.outcome.is_error is True
     assert len(run.outcome.content) <= 600
@@ -174,9 +182,7 @@ async def test_error_log_bounded_and_spilled(tmp_path: Path) -> None:
 async def test_batch_budget_per_call(tmp_path: Path) -> None:
     """批次预算按调用数摊到每次调用：一批结果的合计有硬上限。"""
     executor, _ = _build(tmp_path, single=0, batch=1200)
-    calls = [
-        ToolCallBlock(id=f"c{i}", name="dump", arguments={"size": 20_000}) for i in range(4)
-    ]
+    calls = [ToolCallBlock(id=f"c{i}", name="dump", arguments={"size": 20_000}) for i in range(4)]
     runs = await executor.run_batch(calls, _ctx())
 
     assert len(runs) == 4
@@ -190,7 +196,9 @@ async def test_spill_failure_is_honest(tmp_path: Path) -> None:
     blocked = tmp_path / "blocked"
     blocked.write_text("not a directory", encoding="utf-8")
     executor, _ = _build(tmp_path, single=800, spill_root=blocked / "spill")
-    run = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    run = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
 
     assert len(run.outcome.content) <= 800
     assert "未保存完整原文" in run.outcome.content
@@ -223,7 +231,9 @@ async def test_repeat_read_is_counted_not_deduplicated(tmp_path: Path) -> None:
 async def test_spill_path_not_respilled(tmp_path: Path) -> None:
     """读 spill 文件的结果不再二次落盘：避免"读文件→落盘→再读"嵌套链。"""
     executor, store = _build(tmp_path, single=300)
-    first = await executor.run(ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx())
+    first = await executor.run(
+        ToolCallBlock(id="c1", name="dump", arguments={"size": 20_000}), _ctx()
+    )
     value = first.outcome.value
     assert isinstance(value, dict)
     spill_path = str(value["$spill"]["path"])  # type: ignore[index]

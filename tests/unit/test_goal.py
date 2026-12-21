@@ -238,9 +238,9 @@ def test_goal_render_scopes_background_driver_and_shows_verification() -> None:
     """P3-07：续跑文案限定“服务运行时”；核验状态如实展示，declared 不是 verified。"""
     from universal_agent.kernel.goal import GoalVerification
     from universal_agent.task.tools.goal import (
-    UpdateGoalArgs,
-    _render,
-)
+        UpdateGoalArgs,
+        _render,
+    )
 
     description = UpdateGoalArgs.model_fields["max_rounds"].description or ""
     assert "仅当本服务运行时" in description

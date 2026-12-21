@@ -11,9 +11,12 @@ WorkBuddy 的取舍写进工具描述本身（"抓网页优先用它，不要用
 
 from __future__ import annotations
 
+from typing import cast
+
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
@@ -168,8 +171,8 @@ def build_web_tools(seam: WebSeam) -> list[ToolDefinition]:
                     "count": len(hits),
                     "reason": "zero_results" if not hits else "ok",
                     "untrusted": True,
-                    "providers": sorted({hit.provider for hit in hits}),
-                    "sources": sources,
+                    "providers": cast(list[JsonValue], sorted({hit.provider for hit in hits})),
+                    "sources": cast(list[JsonValue], sources),
                     "live_status": live_status,
                 },
                 action=ActionResult(

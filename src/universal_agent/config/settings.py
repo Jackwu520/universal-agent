@@ -102,8 +102,7 @@ def _bool_env(raw: str | None, *, default: bool, name: str) -> bool:
     if text in _FALSE_VALUES:
         return False
     raise ConfigError(
-        f"invalid {name}={raw!r}; expected one of "
-        f"{sorted(_TRUE_VALUES | _FALSE_VALUES)}"
+        f"invalid {name}={raw!r}; expected one of {sorted(_TRUE_VALUES | _FALSE_VALUES)}"
     )
 
 
@@ -934,9 +933,7 @@ class Settings(StrictModel):
                 default=False,
                 name="UA_MOBILE_VISION_AUTO",
             ),
-            llm_images=_bool_env(
-                merged.get("UA_LLM_IMAGES"), default=False, name="UA_LLM_IMAGES"
-            ),
+            llm_images=_bool_env(merged.get("UA_LLM_IMAGES"), default=False, name="UA_LLM_IMAGES"),
             remember_approvals=_bool_env(
                 merged.get("UA_REMEMBER_APPROVALS"), default=True, name="UA_REMEMBER_APPROVALS"
             ),
@@ -990,14 +987,10 @@ class Settings(StrictModel):
             news_limit=int(merged.get("UA_NEWS_LIMIT") or 10),
             news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
-            json_logs=_bool_env(
-                merged.get("UA_JSON_LOGS"), default=False, name="UA_JSON_LOGS"
-            ),
+            json_logs=_bool_env(merged.get("UA_JSON_LOGS"), default=False, name="UA_JSON_LOGS"),
             llm_trace_enabled=_bool_env(
                 merged.get("UA_LLM_TRACE"),
-                default=_bool_env(
-                    merged.get("UA_DEBUG"), default=False, name="UA_DEBUG"
-                ),
+                default=_bool_env(merged.get("UA_DEBUG"), default=False, name="UA_DEBUG"),
                 name="UA_LLM_TRACE",
             ),
             llm_trace_dir=(

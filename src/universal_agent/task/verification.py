@@ -39,9 +39,7 @@ FRESHNESS_UNKNOWN = "unknown"
 # 只有 write 档位成功写入产生的 created/updated 能支撑"本轮生成"的交付语义；
 # `executed` 只证明命令执行过（shell 成功退出不证明交付产物已生成），
 # unknown/空一律不足以解除基线相同的怀疑。
-_FRESH_EXECUTION_STATES = frozenset(
-    {"created", "updated"}
-)
+_FRESH_EXECUTION_STATES = frozenset({"created", "updated"})
 
 
 @dataclass(frozen=True, slots=True)

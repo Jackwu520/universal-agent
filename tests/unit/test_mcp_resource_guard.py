@@ -40,11 +40,14 @@ def test_remote_uri_denied_until_explicitly_allowed() -> None:
         allow_remote_uris=False,
     )
     assert denied is not None
-    assert _guard_mcp_payload(
-        payload,
-        allowed_uri_roots=[],
-        allow_remote_uris=True,
-    ) is None
+    assert (
+        _guard_mcp_payload(
+            payload,
+            allowed_uri_roots=[],
+            allow_remote_uris=True,
+        )
+        is None
+    )
 
 
 def test_file_uri_path_handles_windows_drive_letter() -> None:

@@ -210,10 +210,10 @@ def test_limit_caps_the_result(tmp_path: Path) -> None:
 
 def test_searchable_text_includes_tags_and_conditions(tmp_path: Path) -> None:
     from universal_agent.memory.store import (
-    AppliesTo,
-    ExperienceMeta,
-    Origin,
-)
+        AppliesTo,
+        ExperienceMeta,
+        Origin,
+    )
 
     store = MemoryStore(tmp_path / "memory.jsonl")
     record = store.remember(

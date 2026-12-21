@@ -387,9 +387,9 @@ def test_summarize_degrades_empty_summary() -> None:
 def test_tool_stream_history_is_not_compacted_into_orphans() -> None:
     """直接校验 plan 的边界落点：切点之前最后一组不能是 assistant(tool_calls)。"""
     from universal_agent.model.types import (
-    ToolCallBlock,
-    ToolResultMessage,
-)
+        ToolCallBlock,
+        ToolResultMessage,
+    )
 
     compactor = Compactor(threshold_chars=50, keep_chars=10)
     nodes = [
@@ -939,9 +939,9 @@ def test_summary_request_is_clamped_to_input_budget() -> None:
     import asyncio
 
     from universal_agent.model.meter import (
-    CHARS_PER_TOKEN,
-    effective_input_budget,
-)
+        CHARS_PER_TOKEN,
+        effective_input_budget,
+    )
     from universal_agent.model.registry import ModelCapability
 
     decision = effective_input_budget(

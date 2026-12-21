@@ -337,9 +337,7 @@ class WebSearchProvider:
         if cancel is not None:
             cancel.raise_if_cancelled()
 
-    def _parse(
-        self, raw: object, *, source: str, final_url: str, count: int
-    ) -> list[WebHit]:
+    def _parse(self, raw: object, *, source: str, final_url: str, count: int) -> list[WebHit]:
         """把多种常见响应形状收敛成 `WebHit`；解析不成就明确归因，不静默空。"""
         items: object = raw
         if isinstance(raw, dict):

@@ -111,8 +111,7 @@ BACK_EDGES: dict[tuple[str, str], str] = {
         "只读 task.memory.render，不依赖任务驱动与状态机。"
     ),
     ("memory", "task"): (
-        "同上：memory 检索时借 task.memory.render 渲染任务型条目，"
-        "只读投影，不产生任何写回。"
+        "同上：memory 检索时借 task.memory.render 渲染任务型条目，只读投影，不产生任何写回。"
     ),
     ("task", "notification"): (
         "任务终态链（rounds.py 的 finalize/followup）直接调用通知域公共适配层"
@@ -273,9 +272,7 @@ def collect_violations(root: Path = SRC) -> list[str]:
     return found
 
 
-def _strongly_connected(
-    nodes: set[str], edges: set[tuple[str, str]]
-) -> list[set[str]]:
+def _strongly_connected(nodes: set[str], edges: set[tuple[str, str]]) -> list[set[str]]:
     """Tarjan 强连通分量，返回 size > 1 的分量（即存在域级循环）。"""
     adj: dict[str, list[str]] = {n: [] for n in nodes}
     for src, dst in sorted(edges):
@@ -368,8 +365,7 @@ def test_no_cross_domain_private_store_access() -> None:
     undeclared = {k: v for k, v in actual.items() if k not in STORE_ACCESS}
     zombie = sorted(set(STORE_ACCESS) - set(actual))
     assert not undeclared and not zombie, (
-        f"未登记的跨域 store 访问：{undeclared}；"
-        f"已登记但代码里不存在：{zombie}"
+        f"未登记的跨域 store 访问：{undeclared}；已登记但代码里不存在：{zombie}"
     )
 
 
@@ -447,9 +443,7 @@ def test_no_module_directory_shadowing() -> None:
         pkg = init.parent
         sibling = pkg.with_suffix(".py")
         if sibling.exists():
-            bad.append(
-                f"{sibling.relative_to(SRC)} 与 {pkg.relative_to(SRC)}/ 并存"
-            )
+            bad.append(f"{sibling.relative_to(SRC)} 与 {pkg.relative_to(SRC)}/ 并存")
     assert bad == []
 
 

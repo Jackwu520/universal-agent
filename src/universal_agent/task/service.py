@@ -114,9 +114,7 @@ class TaskManagementError(ValueError):
         self.message = message
 
 
-def _normalize_requirements(
-    brief: TaskBrief, *, version: int, source_seq: int | None
-) -> str:
+def _normalize_requirements(brief: TaskBrief, *, version: int, source_seq: int | None) -> str:
     """把用户口径压成可审计的规范化摘要；排序稳定，便于比较版本差异。"""
     payload = {
         "version": version,
@@ -175,12 +173,19 @@ def _confirm_token_in(reason: str) -> str | None:
     return tail.split()[0] if tail else None
 
 
-def _brief_change_needs_confirm(
-    brief: TaskBrief, patch: Mapping[str, Any], reason: str
-) -> bool:
+def _brief_change_needs_confirm(brief: TaskBrief, patch: Mapping[str, Any], reason: str) -> bool:
     """歧义、削弱验收、删减安全/授权边界的修改必须显式确认。"""
     hedge = ("可能", "也许", "或许", "大概", "maybe", "might", "不确定")
-    risk_words = ("授权", "权限", "安全", "审批", "authorization", "permission", "security", "approval")
+    risk_words = (
+        "授权",
+        "权限",
+        "安全",
+        "审批",
+        "authorization",
+        "permission",
+        "security",
+        "approval",
+    )
     if any(word in str(reason).lower() for word in hedge):
         return True
     if isinstance(patch.get("objective"), str) and not patch["objective"].strip():
@@ -502,9 +507,8 @@ class UnifiedTaskService:
         # 要求版本边界：最近一次"用户改要求"的消息 seq 之前的工具结果不算数。
         source_seq = (
             task.requirements_source_seq
-            if isinstance(task.requirements_source_seq, int) and not isinstance(
-                task.requirements_source_seq, bool
-            )
+            if isinstance(task.requirements_source_seq, int)
+            and not isinstance(task.requirements_source_seq, bool)
             else -1
         )
         calls: dict[tuple[int, str], tuple[Mapping[str, Any], str | None, Sequence[str], int]] = {}
@@ -538,7 +542,9 @@ class UnifiedTaskService:
                 calls[pair] = (
                     args,
                     danger if isinstance(danger, str) else None,
-                    [d for d in declared if isinstance(d, str)] if isinstance(declared, list) else [],
+                    [d for d in declared if isinstance(d, str)]
+                    if isinstance(declared, list)
+                    else [],
                     event.seq,
                 )
                 cid_turns.setdefault(cid, set()).add(turn)
@@ -566,7 +572,7 @@ class UnifiedTaskService:
                 pair = (only_turn, cid)
             if pair not in calls:
                 continue
-            args, danger, declared, call_seq = calls[pair]
+            call_args, danger, declared_targets, call_seq = calls[pair]
             if event.seq <= call_seq:
                 # FIX-05：结果序号必须严格晚于其调用序号——乱序/重放/伪造的结果
                 # 不作为本轮证据（新日志由生产端直接写 call_seq，旧日志沿用
@@ -589,8 +595,8 @@ class UnifiedTaskService:
             # CLOSE-01：pre-execute 改写后的真实参数（落盘于 tool/result）优先。
             effective = event.data.get("arguments")
             if isinstance(effective, dict):
-                args = effective
-            if not self._declared_target_in_workspace(args, declared, key, root):
+                call_args = effective
+            if not self._declared_target_in_workspace(call_args, declared_targets, key, root):
                 continue
             if danger == "write":
                 return ExecutionEvidence.CREATED if baseline is None else ExecutionEvidence.UPDATED
@@ -677,9 +683,7 @@ class UnifiedTaskService:
     def unregister_control(self, session_id: str) -> None:
         self._cancel_callbacks.pop(session_id, None)
 
-    def register_terminal_callback(
-        self, callback: Callable[[str, str, str | None], None]
-    ) -> None:
+    def register_terminal_callback(self, callback: Callable[[str, str, str | None], None]) -> None:
         """登记任务终态回调（授权服务据此拒绝排队中的旧调用）。"""
         if callback not in self._terminal_callbacks:
             self._terminal_callbacks.append(callback)
@@ -722,9 +726,7 @@ class UnifiedTaskService:
         （R04 根因）。本方法不做状态过滤，专供通知回写/重启补偿按稳定 task_id 定位。
         """
         candidates = [
-            task
-            for task in self._tasks.values()
-            if task.links.primary_session_id == session_id
+            task for task in self._tasks.values() if task.links.primary_session_id == session_id
         ]
         if not candidates:
             return None
@@ -895,9 +897,7 @@ class UnifiedTaskService:
             source=source,
             updated_at=now,
         )
-        normalized = _normalize_requirements(
-            brief, version=1, source_seq=requirements_source_seq
-        )
+        normalized = _normalize_requirements(brief, version=1, source_seq=requirements_source_seq)
         task = UnifiedTask(
             id=task_id,
             name=name,
@@ -1103,8 +1103,15 @@ class UnifiedTaskService:
                 )
         if proposal is not None:
             try:
-                pseq = int(proposal.get("source_event_seq"))
-                pbase = int(proposal.get("base_version", 0))
+                pseq_raw = proposal.get("source_event_seq")
+                pbase_raw = proposal.get("base_version", 0)
+                if not isinstance(pseq_raw, (str, int, float)) or not isinstance(
+                    pbase_raw, (str, int, float)
+                ):
+                    # int() 对非标量抛 TypeError → 与既有 TAMPERED 路径一致。
+                    raise TypeError("proposal metadata must be scalar")
+                pseq = int(pseq_raw)
+                pbase = int(pbase_raw)
             except (TypeError, ValueError) as exc:
                 raise TaskManagementError(
                     "TASK_PROPOSAL_TAMPERED", "brief change proposal metadata is invalid"
@@ -1200,8 +1207,7 @@ class UnifiedTaskService:
         )
         baseline_reneeded = (
             tuple(brief.deliverables) != old_deliverables
-            or tuple((c.kind.value, c.path, c.value) for c in brief.acceptance)
-            != old_acceptance
+            or tuple((c.kind.value, c.path, c.value) for c in brief.acceptance) != old_acceptance
         )
         if brief_changed:
             now = self._now()
@@ -1279,9 +1285,10 @@ class UnifiedTaskService:
             raise TaskManagementError(
                 "TASK_NO_PROPOSAL", f"task {task_id!r} has no pending brief change proposal"
             )
-        if expected_proposal_hash is not None and str(
-            proposal.get("proposal_hash") or ""
-        ) != expected_proposal_hash:
+        if (
+            expected_proposal_hash is not None
+            and str(proposal.get("proposal_hash") or "") != expected_proposal_hash
+        ):
             raise TaskManagementError(
                 "TASK_PROPOSAL_SUPERSEDED",
                 "brief change proposal changed; refresh and review the latest one",
@@ -1564,8 +1571,7 @@ class UnifiedTaskService:
         if task.links.proactive_claim_id is not None:
             raise TaskManagementError(
                 "TASK_CONFLICT",
-                f"task {task_id!r} already holds proactive claim "
-                f"{task.links.proactive_claim_id!r}",
+                f"task {task_id!r} already holds proactive claim {task.links.proactive_claim_id!r}",
             )
         task.links.proactive_claim_id = claim_id
         self._touch(task, "attach_proactive_claim", TaskActor.SYSTEM, detail=claim_id)
@@ -1787,7 +1793,9 @@ class UnifiedTaskService:
             reason=reason,
             source=TaskActor.SYSTEM if declared_by_model else actor,
             evidence=(*outcome.evidence, *tuple(evidence)),
-            freshness=freshness if freshness is not None else (outcome.freshness or FRESHNESS_UNKNOWN),
+            freshness=freshness
+            if freshness is not None
+            else (outcome.freshness or FRESHNESS_UNKNOWN),
             require_fresh=need_fresh,
         )
 
@@ -1810,7 +1818,12 @@ class UnifiedTaskService:
         """
         task = self._get(task_id)
         # 0 是合法水位（刚建的会话日志 seq 从 0 起），不能用 `or ""` 折叠掉。
-        self._touch(task, action[:60], TaskActor.SYSTEM, detail=str(event_seq if event_seq is not None else ""))
+        self._touch(
+            task,
+            action[:60],
+            TaskActor.SYSTEM,
+            detail=str(event_seq if event_seq is not None else ""),
+        )
         self._save()
 
     def dispatch_watermark(self, task_id: str, action_prefix: str) -> int | None:

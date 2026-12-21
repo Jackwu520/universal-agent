@@ -406,7 +406,8 @@ def test_mcp_description_override_replaces_body_keeps_note() -> None:
     client = McpStdioClient([sys.executable, "-c", "pass"], name="serena")
     info = McpToolInfo(
         name="find_symbol",
-        description="A very long upstream description with examples and repeated return-value prose. " * 10,
+        description="A very long upstream description with examples and repeated return-value prose. "
+        * 10,
         input_schema={"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
     )
     short = "按名称路径模式查找代码符号，返回符号及位置。"

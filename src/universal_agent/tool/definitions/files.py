@@ -42,9 +42,7 @@ _SKIP_DIRS = {
 
 class ReadFileArgs(BaseModel):
     path: str = Field(description="相对工作区根目录的文件路径")
-    offset: int = Field(
-        default=1, ge=1, description="起始行号（1 基）；续读时设为上次读到的下一行"
-    )
+    offset: int = Field(default=1, ge=1, description="起始行号（1 基）；续读时设为上次读到的下一行")
     limit: int = Field(
         default=600,
         ge=1,

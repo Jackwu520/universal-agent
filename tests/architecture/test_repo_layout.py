@@ -29,11 +29,31 @@ CONFIG = SRC / "config" / "settings.py"
 # R1 重组 + 收口清理后的 25 个功能域（ServiceContainer 裁决删除后 platform/ 移除；
 # 见 AGENTS.md code map / MAP_INDEX）。
 PARTITIONS = {
-    "agent", "attachment", "bootstrap", "config", "context", "event",
-    "experience", "heartbeat", "integration", "interfaces", "kernel",
-    "mcp", "memory", "model", "notification", "observability",
-    "proactive", "scheduler", "security", "session", "skill", "subagent",
-    "task", "tool", "world",
+    "agent",
+    "attachment",
+    "bootstrap",
+    "config",
+    "context",
+    "event",
+    "experience",
+    "heartbeat",
+    "integration",
+    "interfaces",
+    "kernel",
+    "mcp",
+    "memory",
+    "model",
+    "notification",
+    "observability",
+    "proactive",
+    "scheduler",
+    "security",
+    "session",
+    "skill",
+    "subagent",
+    "task",
+    "tool",
+    "world",
 }
 RUN_AREAS = {"applications", "bundles", "profiles", "config", "data"}
 

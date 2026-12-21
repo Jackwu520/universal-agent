@@ -37,8 +37,9 @@ def main() -> int:
     os.environ["UA_UI_DIR"] = str(Path(args.ui_dir).resolve())
     os.environ["UA_WORKSPACES"] = str(ws)
 
-    from universal_agent.interfaces.api.app import create_app
     from universal_agent.platform.configuration.config import Settings
+
+    from universal_agent.interfaces.api.app import create_app
 
     settings = Settings.load(workspace=ws)
     print(

@@ -9,6 +9,7 @@
 - `title` 注解的值是字符串 → 可删（展示噪音）；
 - `properties` 里叫 `title` 的参数、或 `$defs` 里叫 `title` 的定义，值是 schema 对象 → 必须保留。
 """
+
 from __future__ import annotations
 
 import json
@@ -107,6 +108,7 @@ def test_schema_matches_validation_model(definition: ToolDefinition) -> None:
 
 def test_required_subset_of_properties_all_tools() -> None:
     """所有内置工具的 required 必须是 properties 的子集（递归）。"""
+
     def walk(node: Any, path: str) -> None:
         if not isinstance(node, dict):
             return

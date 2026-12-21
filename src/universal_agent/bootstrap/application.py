@@ -401,7 +401,9 @@ class Runtime(RuntimeSupport):
                 now = self.clock.now()
                 claim = DecisionClaim(
                     claim_id=f"claim:{trigger.id}",
-                    decision_id=decision.decision_id if decision is not None else "decision_missing",
+                    decision_id=decision.decision_id
+                    if decision is not None
+                    else "decision_missing",
                     trigger_id=trigger.id,
                     task_id=task_id,
                     task_key=f"{source.value}:{external_ref}",
@@ -600,7 +602,6 @@ class Runtime(RuntimeSupport):
         不会因此自动创建 Goal 或执行外部操作。
         """
         return self.reminders.scheduler if self.reminders is not None else None
-
 
     def commit_decision_claim_binding(self, trigger_id: str, session_id: str) -> bool:
         """会话创建后提交绑定；决策失效则拒绝并标记原因，不删除已建任务。"""
@@ -893,14 +894,16 @@ class Runtime(RuntimeSupport):
                     )
                 )
                 continue
+
+            # 热禁用后连上一轮已带到提示词里的工具也立刻拒绝调用。
+            def _admission_enabled(rec: _McpServerRecord = record) -> bool:
+                return bool(rec.enabled and settings.allow_external_tools)
+
             try:
                 client, mcp_definitions = await load_mcp_server(
                     spec,
                     image_sink=image_sink,
-                    # 热禁用后连上一轮已带到提示词里的工具也立刻拒绝调用。
-                    admission_check=lambda rec=record: bool(
-                        rec.enabled and settings.allow_external_tools
-                    ),
+                    admission_check=_admission_enabled,
                 )
             except (AgentError, OSError, ValueError) as exc:
                 # 默认**不**让 Agent 起不来：MCP 是可选配件。但日志必须是 ERROR 级，
@@ -1588,7 +1591,6 @@ class Runtime(RuntimeSupport):
             return None
         return "外部工具总开关已关闭（运行期），调用被拒绝"
 
-
     def world_status(self) -> list[dict[str, Any]]:
         """给前端的投影：开关状态 + 每组占多少工具。
 
@@ -1629,8 +1631,10 @@ class Runtime(RuntimeSupport):
         if enabled and not group.available:
             # 装不起来的组不该被"开启"：那只会让模型看到 0 个工具，然后说它不会做。
             raise ValueError(f"{name} 不可用：{group.detail}")
-        if enabled and not self.external_tools_enabled and any(
-            self._is_external_definition(d) for d in group.definitions
+        if (
+            enabled
+            and not self.external_tools_enabled
+            and any(self._is_external_definition(d) for d in group.definitions)
         ):
             # R11：普通 world 开关不能绕过运行期总开关重新放行外部工具。
             raise ValueError("外部工具总开关已关闭，不能启用该能力组")
@@ -1698,7 +1702,6 @@ class Runtime(RuntimeSupport):
         names.update(sanitize_tool_name(definition.name) for definition in record.definitions)
         for tool_name in names:
             self.tools.unregister(tool_name)
-
 
     def _save_world_state(self) -> None:
         """把开关状态写盘。失败只记日志：写不进去不该让一次点击变成 500。"""
@@ -1894,7 +1897,6 @@ class Runtime(RuntimeSupport):
             self._last_agent_ref = weakref.ref(created)
         return created
 
-
     def rebind_agent(
         self,
         agent: Agent,
@@ -1941,9 +1943,7 @@ class Runtime(RuntimeSupport):
 
     # —— 子代理 ——
 
-
     # —— 后台经验提炼 ——
-
 
     def _experience_write_registry(
         self, *, turn: int, kind: str, span: int | None = None
@@ -2043,5 +2043,3 @@ class Runtime(RuntimeSupport):
             await self.subagent_runs.shutdown()
         await self.llm.aclose()
         await self.store.close()
-
-

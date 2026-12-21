@@ -381,9 +381,7 @@ def serialize_unified_task_view(
     return record
 
 
-def serialize_legacy_goal_view(
-    runtime: Any, state: Any, log: Any
-) -> dict[str, Any]:
+def serialize_legacy_goal_view(runtime: Any, state: Any, log: Any) -> dict[str, Any]:
     """旧 Goal-only 会话的只读兼容投影：合成稳定 task_id，不建正式任务。"""
     record = serialize_task(runtime, state, log)
     sid = str(record["session_id"])
@@ -523,10 +521,14 @@ def settings_diagnostic_view(runtime: Any) -> dict[str, Any]:
     if not callable(provider):
         return {"available": False, "reason": "diagnostic_view unavailable"}
     view = provider()
-    return {**view, "available": True} if isinstance(view, dict) else {
-        "available": False,
-        "reason": "diagnostic_view returned non-dict",
-    }
+    return (
+        {**view, "available": True}
+        if isinstance(view, dict)
+        else {
+            "available": False,
+            "reason": "diagnostic_view returned non-dict",
+        }
+    )
 
 
 def serialize_memory(record: MemoryRecord, *, retired: set[str]) -> dict[str, Any]:

@@ -75,9 +75,7 @@ async def _build(
 ) -> tuple[Agent, FakeLlm, SessionLog]:
     clock = FrozenClock(start=START)
     store = JsonlStore(tmp_path / "sessions")
-    log = await SessionLog.create(
-        store, clock, session_id=new_session_id(), cwd=str(tmp_path)
-    )
+    log = await SessionLog.create(store, clock, session_id=new_session_id(), cwd=str(tmp_path))
     fake = FakeLlm(script)
     llm = LlmRegistry()
     llm.register(fake, name="fake", make_default=SELECTION)
@@ -156,9 +154,7 @@ async def test_pressure_triggers_then_resets_baseline(tmp_path: Path) -> None:
 
 async def test_below_pressure_does_nothing(tmp_path: Path) -> None:
     """压力未到阈值 → 不触发，且付零次 LLM 调用。"""
-    agent, fake, log = await _build(
-        tmp_path, [], _config(tool_result_compact_chars=200_000)
-    )
+    agent, fake, log = await _build(tmp_path, [], _config(tool_result_compact_chars=200_000))
     _seed_tool_results(log)  # ~100k < 200k
     await log.flush(durable=True)
 

@@ -593,6 +593,8 @@ class AuthorizationService:
                 must_confirm=risk is RiskLevel.R4 or not base.remember,
             )
         if granted:
+            # granted 非空时 grant 恒为首条放行授权；这里显式收窄类型供下方引用。
+            grant = granted[0]
             if consume:
                 # 全部 applicable 限次授权在同一把实例锁内一次性计算并写入，
                 # 最后一次 _save 落盘：杜绝「只扣第一条」与并发下的超额放行。
@@ -1180,9 +1182,7 @@ class AuthorizationService:
             if record.expires_at is not None and record.expires_at <= now:
                 continue
             if not any(
-                not token.consumed
-                and not token.revoked
-                and token.fingerprint == item.fingerprint
+                not token.consumed and not token.revoked and token.fingerprint == item.fingerprint
                 for token in self._tokens.values()
                 if token.approval_id == item.approval_id
             ):

@@ -972,9 +972,7 @@ class ProactiveEngine:
 
     # ------------------------------------------------------------ 应用层执行门禁（独立于 PROCESSED）
 
-    def should_execute(
-        self, trigger: TriggerRecord
-    ) -> tuple[bool, str, DecisionRecord | None]:
+    def should_execute(self, trigger: TriggerRecord) -> tuple[bool, str, DecisionRecord | None]:
         """是否允许把这次触发映射为可执行统一任务。
 
         `PROCESSED` 只表示"决策已落盘"，不是执行许可。本方法按 `trigger_id`
@@ -1009,9 +1007,7 @@ class ProactiveEngine:
         if trigger.origin is TriggerOrigin.EVENT:
             return f"rule:{trigger.rule_version}" if trigger.rule_version is not None else None
         return (
-            f"schedule:{trigger.schedule_version}"
-            if trigger.schedule_version is not None
-            else None
+            f"schedule:{trigger.schedule_version}" if trigger.schedule_version is not None else None
         )
 
     @staticmethod

@@ -122,7 +122,9 @@ async def recover_task_notifications(
         ]
         if existing:
             latest = existing[-1]
-            _set_notify_state(tasks, task, notify_phase_from_notification(latest), "notify recovery reconcile")
+            _set_notify_state(
+                tasks, task, notify_phase_from_notification(latest), "notify recovery reconcile"
+            )
             stats["skipped"] += 1
             continue
         note = await emit_task_notice(
@@ -149,7 +151,10 @@ def _set_notify_state(tasks: Any, task: Any, state: str, reason: str) -> None:
     恢复路径此前直接调用 `tasks.set_notify_state`，绕过了 sink 的已读
     保护，会用过期通知的相位把"用户已读"覆盖回去——独立修复点。
     """
-    if str(getattr(task, "notify_state", "") or "").lower() == "read" and state in _READ_PROTECTED_PHASES:
+    if (
+        str(getattr(task, "notify_state", "") or "").lower() == "read"
+        and state in _READ_PROTECTED_PHASES
+    ):
         return
     tasks.set_notify_state(task.id, state, reason=reason)
 

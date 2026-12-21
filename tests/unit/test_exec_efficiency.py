@@ -328,9 +328,9 @@ def test_list_requests_exposes_real_concurrency(tmp_path: Path) -> None:
     import json
 
     from universal_agent.observability.llm_trace import (
-    LlmTraceConfig,
-    LlmTraceStore,
-)
+        LlmTraceConfig,
+        LlmTraceStore,
+    )
 
     root = tmp_path / "trace"
     root.mkdir()
