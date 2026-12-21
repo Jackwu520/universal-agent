@@ -19,19 +19,20 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.config.settings import Settings
 from universal_agent.context.compact import Compactor
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import (
+    ConfigError,
+    ErrorCode,
+    LlmError,
 )
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.session.surface import fold_surface
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    UserMessage,
-)
+from universal_agent.kernel.ids import new_session_id
 from universal_agent.model.openai_compat import (
     http_error,
     is_overflow,
@@ -41,29 +42,28 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.errors import (
-    ConfigError,
-    ErrorCode,
-    LlmError,
-)
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.loop import (
-    Agent,
-    AgentConfig,
-)
-from universal_agent.bootstrap.application import build_default_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.config.settings import Settings
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    UserMessage,
 )
 from universal_agent.security.permission import (
     PermissionMode,
     Policy,
 )
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.session.surface import fold_surface
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 

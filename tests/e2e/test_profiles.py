@@ -21,24 +21,24 @@ from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import SELECTION, runtime_for, settings_for
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.context.profiles import (
     PROFILES,
     Profile,
     select,
 )
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.registry import LlmRegistry
+from universal_agent.security.permission import PermissionMode
 from universal_agent.session.events import (
     SessionEventType,
     TurnEndReason,
 )
-from universal_agent.model.registry import LlmRegistry
-from universal_agent.kernel.errors import ErrorCode
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.security.permission import PermissionMode
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = harness_path("scripts", "virtual_home.py")

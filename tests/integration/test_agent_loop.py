@@ -12,31 +12,31 @@ from typing import Any
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import START, EchoArgs, Harness, types_of
+from universal_agent.agent.runtime_events import EVENT_TOOL_FINISH
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
+from universal_agent.model.types import (
+    FinishReason,
+    ToolResultMessage,
+    Usage,
+)
+from universal_agent.security.permission import PermissionMode
 from universal_agent.session.events import (
     SessionEventType,
     TurnEndReason,
 )
 from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore
-from universal_agent.model.types import (
-    FinishReason,
-    ToolResultMessage,
-    Usage,
-)
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    LlmError,
-)
-from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.agent.runtime_events import EVENT_TOOL_FINISH
 from universal_agent.tool.types import (
     ToolContext,
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.security.permission import PermissionMode
 
 
 async def test_plain_text_turn_event_sequence(tmp_path: Path) -> None:

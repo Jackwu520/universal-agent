@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.session.log import SessionLog
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -26,13 +25,14 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
+from universal_agent.session.log import SessionLog
 from universal_agent.task.runtime import UnifiedTaskSource
 from universal_agent.task.service import (
     TaskManagementError,
     UnifiedTaskService,
 )
-from universal_agent.tool.types import ToolContext
 from universal_agent.task.tools.management import build_unified_task_tools
+from universal_agent.tool.types import ToolContext
 
 START = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 
@@ -487,8 +487,8 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
 
 
 async def _task_session_log(tmp_path: Path) -> SessionLog:
-    from universal_agent.session.store import JsonlStore
     from universal_agent.kernel.ids import new_session_id
+    from universal_agent.session.store import JsonlStore
 
     return await SessionLog.create(
         JsonlStore(tmp_path / "sessions"),
@@ -510,12 +510,12 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
 
     注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
     """
-    from universal_agent.session.events import TurnEndReason
-    from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-)
     from universal_agent.kernel.task import ExecutionEvidence
+    from universal_agent.model.types import (
+        TextBlock,
+        ToolResultMessage,
+    )
+    from universal_agent.session.events import TurnEndReason
 
     reports = tmp_path / "reports"
     reports.mkdir()

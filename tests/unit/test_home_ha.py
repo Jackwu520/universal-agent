@@ -12,13 +12,17 @@ from typing import Any
 import pytest
 
 from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolOutcome,
 )
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.world.home.caps import build_home_tools
 from universal_agent.world.home.ha import (
     HaHomeStore,
@@ -28,10 +32,6 @@ from universal_agent.world.home.ha import (
 from universal_agent.world.home.model import (
     EntityType,
     HomeError,
-)
-from universal_agent.security.permission import (
-    PermissionMode,
-    Policy,
 )
 
 LIGHT = "light.living_room"

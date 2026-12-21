@@ -16,6 +16,12 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from universal_agent.security.permission import (
+    DangerLevel,
+    DecisionKind,
+    PermissionMode,
+    Policy,
+)
 from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
@@ -41,12 +47,6 @@ from universal_agent.world.mobile.services.verify import (
     text_occurrences,
     verify_launch,
     verify_text,
-)
-from universal_agent.security.permission import (
-    DangerLevel,
-    DecisionKind,
-    PermissionMode,
-    Policy,
 )
 
 DEVICE = DeviceInfo(serial="TEST", model="Fake", width=1080, height=2400)

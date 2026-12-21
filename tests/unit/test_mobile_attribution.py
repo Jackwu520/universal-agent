@@ -17,6 +17,7 @@ import logging
 
 import pytest
 
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
@@ -38,7 +39,6 @@ from universal_agent.world.mobile.services.device_caps import (
     TapArgs,
     build_mobile_tools,
 )
-from universal_agent.security.permission import DangerLevel
 
 LOGGER = "universal_agent.world.mobile.services.attribution"
 

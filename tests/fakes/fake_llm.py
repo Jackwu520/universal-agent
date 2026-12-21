@@ -12,6 +12,7 @@ import json
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
@@ -24,7 +25,6 @@ from universal_agent.model.types import (
     Usage,
     UsageChunk,
 )
-from universal_agent.kernel.cancel import CancelToken
 
 
 def text_stream(

@@ -25,29 +25,29 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
-)
-from universal_agent.session.log import SessionLog
+from universal_agent.agent.loop import AgentConfig
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.model.meter import TokenMeter
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    Usage,
-    user_text,
-)
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
     ModelSelection,
 )
 from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.agent.loop import AgentConfig
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    Usage,
+    user_text,
+)
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

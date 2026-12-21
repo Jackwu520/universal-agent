@@ -17,20 +17,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.model.types import ToolCallBlock
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
 from universal_agent.bootstrap.application import build_default_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -39,6 +28,17 @@ from universal_agent.security.permission import (
     PermissionMode,
     Policy,
     Rule,
+)
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 

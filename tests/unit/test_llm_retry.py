@@ -7,24 +7,24 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.model.types import (
-    LlmRequest,
-    StreamChunk,
-    user_text,
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
 )
 from universal_agent.model.retry import (
     RetryPolicy,
     RetryRecord,
     stream_with_retry,
 )
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    LlmError,
-)
-from universal_agent.kernel.cancel import (
-    CancelCause,
-    Cancelled,
-    CancelToken,
+from universal_agent.model.types import (
+    LlmRequest,
+    StreamChunk,
+    user_text,
 )
 
 REQUEST = LlmRequest(model="test", messages=[user_text("hi")])

@@ -8,6 +8,7 @@ from universal_agent.model.meter import (
     TokenMeter,
     effective_input_budget,
 )
+from universal_agent.model.registry import ModelCapability
 from universal_agent.model.types import (
     ImageBlock,
     TextBlock,
@@ -16,7 +17,6 @@ from universal_agent.model.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.model.registry import ModelCapability
 
 
 def _tool(name: str, description: str) -> ToolSchema:

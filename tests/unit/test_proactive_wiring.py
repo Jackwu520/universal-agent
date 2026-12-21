@@ -13,16 +13,6 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.memory.scope import MemoryScope
-from universal_agent.memory.store import MemoryStore
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.errors import ConfigError
-from universal_agent.proactive.model import ProactiveModelClient
-from universal_agent.proactive.queries import ProactiveQueryProviders
-from universal_agent.world.home.mock import MockHomeStore
 from universal_agent.bootstrap.proactive_wiring import (
     build_proactive_model_client,
     build_proactive_query_providers,
@@ -30,6 +20,16 @@ from universal_agent.bootstrap.proactive_wiring import (
     proactive_llm_env,
 )
 from universal_agent.config.settings import Settings
+from universal_agent.kernel.errors import ConfigError
+from universal_agent.memory.scope import MemoryScope
+from universal_agent.memory.store import MemoryStore
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.proactive.model import ProactiveModelClient
+from universal_agent.proactive.queries import ProactiveQueryProviders
+from universal_agent.world.home.mock import MockHomeStore
 
 T0 = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 

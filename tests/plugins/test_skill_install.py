@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.tool.types import ToolContext
 from universal_agent.skill.install import (
     InstallSkillArgs,
     build_skill_tools,
@@ -22,6 +21,7 @@ from universal_agent.skill.skill import (
     SkillSource,
     parse_skill_markdown,
 )
+from universal_agent.tool.types import ToolContext
 
 GOOD = """---
 name: demo-skill

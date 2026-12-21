@@ -7,12 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.session.goal import (
-    SessionGoalService,
-    fold_goal,
-)
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -30,6 +24,12 @@ from universal_agent.kernel.goal import (
     transition,
 )
 from universal_agent.kernel.ids import new_session_id
+from universal_agent.session.goal import (
+    SessionGoalService,
+    fold_goal,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 
 NOW = "2026-12-07T12:00:00+00:00"
 OBJECTIVE = "把结果写入 result.txt，内容为 OK"

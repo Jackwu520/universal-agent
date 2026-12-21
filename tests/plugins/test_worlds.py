@@ -12,12 +12,12 @@ import json
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 _SELECTION = ModelSelection(provider="fake", model="m")

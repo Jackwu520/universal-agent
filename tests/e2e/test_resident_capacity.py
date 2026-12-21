@@ -16,18 +16,18 @@ from fastapi.testclient import TestClient
 
 import universal_agent.interfaces.api.app as api_app
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
+from universal_agent.agent.loop import AgentStatus
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.kernel.ids import SessionId
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.kernel.ids import SessionId
-from universal_agent.agent.loop import AgentStatus
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 
 SESSION = "s_cap_new_01"
 BUSY = "s_cap_busy_01"

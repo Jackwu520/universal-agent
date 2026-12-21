@@ -9,23 +9,23 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.tool.types import ToolContext
-from universal_agent.scheduler.tools import build_reminder_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.scheduler.reminders import (
     EVENT_NOTICE,
     ReminderKind,
     ReminderScheduler,
     ReminderStore,
 )
+from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.security.permission import (
     PermissionMode,
     Policy,
 )
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import ToolContext
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

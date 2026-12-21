@@ -18,13 +18,13 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")

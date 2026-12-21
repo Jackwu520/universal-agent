@@ -15,12 +15,6 @@ import pytest
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.clock import FrozenClock
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.bootstrap.lifecycle import (
     LifecycleState,
@@ -28,6 +22,12 @@ from universal_agent.bootstrap.lifecycle import (
     ServicePhase,
 )
 from universal_agent.config.settings import Settings
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,

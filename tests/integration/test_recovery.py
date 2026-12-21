@@ -10,6 +10,17 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import (
+    SessionId,
+    new_session_id,
+)
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultMessage,
+)
 from universal_agent.session.events import (
     SessionEventType,
     TurnEndReason,
@@ -22,17 +33,6 @@ from universal_agent.session.repair import (
     repair,
 )
 from universal_agent.session.store import JsonlStore
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    ToolCallBlock,
-    ToolResultMessage,
-)
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import (
-    SessionId,
-    new_session_id,
-)
 
 
 @pytest.fixture

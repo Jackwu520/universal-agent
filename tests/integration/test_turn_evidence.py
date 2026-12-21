@@ -12,6 +12,9 @@ from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.security.permission import PermissionMode
 from universal_agent.session.events import (
     SessionEventType,
     TurnEndReason,
@@ -26,9 +29,6 @@ from universal_agent.session.store import (
     JsonlStore,
     new_meta,
 )
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.security.permission import PermissionMode
 
 
 def _turn_start_data(log: SessionLog, turn: int = 1) -> dict[str, object]:

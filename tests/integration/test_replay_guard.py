@@ -17,16 +17,13 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover
-from universal_agent.session.events import SessionEventType
-from universal_agent.session.repair import (
-    TOOL_OUTCOME_UNKNOWN,
-    call_signature,
-    uncertain_tool_calls,
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
+    PersistentTaskDriver,
+    RoundDisposition,
+    RuntimeTaskHost,
 )
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
+from universal_agent.config.settings import Settings
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -35,14 +32,17 @@ from universal_agent.kernel.goal import (
     GoalAcceptance,
     GoalPhase,
 )
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.bootstrap.persistent import (
-    PersistentTaskDriver,
-    RoundDisposition,
-    RuntimeTaskHost,
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
-from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.repair import (
+    TOOL_OUTCOME_UNKNOWN,
+    call_signature,
+    uncertain_tool_calls,
+)
 
 SELECTION = ModelSelection(provider="fake", model="m")
 OUT_ARGS = {"path": "out.txt", "content": "x"}

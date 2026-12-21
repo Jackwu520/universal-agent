@@ -6,12 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.tool.execution.local import (
-    ExecError,
-    LocalExecution,
-    Workspace,
-    truncate_middle,
-)
 from universal_agent.security.permission import (
     DangerLevel,
     DecisionKind,
@@ -20,6 +14,12 @@ from universal_agent.security.permission import (
     Policy,
     Rule,
     narrow_permission,
+)
+from universal_agent.tool.execution.local import (
+    ExecError,
+    LocalExecution,
+    Workspace,
+    truncate_middle,
 )
 
 

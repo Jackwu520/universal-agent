@@ -14,9 +14,33 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.context.compact import (
     CompactionPlan,
     Compactor,
+)
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.registry import (
+    CallSpec,
+    LlmRegistry,
+    ModelCapability,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import (
+    SystemMessage,
+    TextBlock,
+    UserMessage,
+)
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
 )
 from universal_agent.session.events import (
     SessionEventType,
@@ -25,41 +49,17 @@ from universal_agent.session.events import (
 from universal_agent.session.log import SessionLog
 from universal_agent.session.repair import repair
 from universal_agent.session.store import JsonlStore
-from universal_agent.model.types import (
-    SystemMessage,
-    TextBlock,
-    UserMessage,
-)
-from universal_agent.model.registry import (
-    CallSpec,
-    LlmRegistry,
-    ModelCapability,
-    ModelSelection,
-)
-from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.loop import (
-    Agent,
-    AgentConfig,
-)
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
-)
-from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,
 )
-from universal_agent.security.permission import (
-    DangerLevel,
-    PermissionMode,
-    Policy,
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 SELECTION = ModelSelection(provider="fake", model="test-model")

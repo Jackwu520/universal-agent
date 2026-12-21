@@ -18,41 +18,35 @@ from pydantic import ValidationError
 
 import universal_agent.event.service as service_module
 from fakes.fake_llm import FakeLlm
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.world.home.events import HomeEventBridge
-from universal_agent.world.home.mock import MockHomeStore
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.bootstrap.lifecycle import LifecycleState
 from universal_agent.config.settings import Settings
 from universal_agent.event.contracts import (
+    EVENT_EXTERNAL,
     Condition,
     ExternalEvent,
     PublishStatus,
     RateLimit,
     RuleStatus,
     TriggerRule,
+    build_event_trigger_record,
     event_content_hash,
 )
+from universal_agent.event.service import EventTriggerService
 from universal_agent.event.store import (
     EventConflictError,
+    EventLifecycleStatus,
     EventQueueFullError,
     EventStateError,
     EventStore,
-)
-from universal_agent.event.service import EventTriggerService
-from universal_agent.event.contracts import (
-    EVENT_EXTERNAL,
-    build_event_trigger_record,
-)
-from universal_agent.event.store import (
-    EventLifecycleStatus,
     StoredEvent,
     rule_state_key,
+)
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
 from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
@@ -68,6 +62,8 @@ from universal_agent.scheduler.contracts import (
 from universal_agent.scheduler.engine import UnifiedScheduler
 from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.permission import PermissionMode
+from universal_agent.world.home.events import HomeEventBridge
+from universal_agent.world.home.mock import MockHomeStore
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")

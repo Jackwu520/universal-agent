@@ -23,24 +23,24 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.memory.store import (
     AppliesTo,
     ExperienceMeta,
     MemoryStore,
     Origin,
 )
-from universal_agent.model.types import (
-    LlmRequest,
-    ToolResultMessage,
-)
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.tool.types import ToolContext
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.types import (
+    LlmRequest,
+    ToolResultMessage,
+)
 from universal_agent.security.permission import PermissionMode
+from universal_agent.tool.types import ToolContext
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

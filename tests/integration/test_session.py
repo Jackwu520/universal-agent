@@ -7,6 +7,21 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.ids import (
+    SessionId,
+    new_session_id,
+)
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    ToolResultMessage,
+    Usage,
+)
 from universal_agent.session.events import (
     SessionEventType,
     SurfaceReplace,
@@ -18,21 +33,6 @@ from universal_agent.session.store import JsonlStore
 from universal_agent.session.surface import (
     fold_surface,
     fold_surface_detailed,
-)
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    ToolResultMessage,
-    Usage,
-)
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    SessionError,
-)
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import (
-    SessionId,
-    new_session_id,
 )
 
 

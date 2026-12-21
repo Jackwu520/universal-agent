@@ -11,6 +11,15 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from universal_agent.kernel.errors import LlmError
+from universal_agent.model.openai_compat import (
+    OpenAiCompatAdapter,
+    OpenAiCompatConfig,
+)
+from universal_agent.model.retry import (
+    RetryPolicy,
+    stream_with_retry,
+)
 from universal_agent.model.types import (
     BlockStart,
     FinishChunk,
@@ -21,15 +30,6 @@ from universal_agent.model.types import (
     ToolCallDelta,
     user_text,
 )
-from universal_agent.model.openai_compat import (
-    OpenAiCompatAdapter,
-    OpenAiCompatConfig,
-)
-from universal_agent.model.retry import (
-    RetryPolicy,
-    stream_with_retry,
-)
-from universal_agent.kernel.errors import LlmError
 from universal_agent.observability.llm_trace import (
     CATEGORIES,
     LlmTraceConfig,

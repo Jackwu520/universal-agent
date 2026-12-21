@@ -20,12 +20,12 @@ from universal_agent.memory.store import (
     build_memory_tools,
     memory_line,
 )
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.security.permission import DangerLevel
 
 _CTX = ToolContext(session_id="s_test", turn=0, step=0)
 

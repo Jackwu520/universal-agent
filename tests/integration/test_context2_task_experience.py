@@ -13,35 +13,35 @@ from __future__ import annotations
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.experience.watch import (
-    ExtractHook,
-    ExtractTask,
-)
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.cancel import CancelToken
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
 )
 from universal_agent.bootstrap.application import build_default_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
+from universal_agent.experience.watch import (
+    ExtractHook,
+    ExtractTask,
 )
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.security.permission import (
     PermissionMode,
     Policy,
 )
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 

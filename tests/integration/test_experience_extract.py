@@ -19,20 +19,20 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 from fakes.fake_llm import text_stream, tool_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.experience.origin import build_origin_verifier
-from universal_agent.session.events import SessionEventType
-from universal_agent.model.types import (
-    LlmRequest,
-    StreamChunk,
-)
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.kernel.cancel import CancelToken
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.types import (
+    LlmRequest,
+    StreamChunk,
+)
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import SessionEventType
 
 CITABLE = re.compile(r"可引用的 seq（只能填这些，逗号分隔）：([0-9, ]+)")
 SELECTION = ModelSelection(provider="fake", model="m")

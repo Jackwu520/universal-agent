@@ -18,27 +18,27 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
-)
-from universal_agent.model.types import (
-    ToolCallBlock,
-    ToolResultMessage,
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.kernel.errors import (
+    ConfigError,
+    ErrorCode,
 )
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.kernel.errors import (
-    ConfigError,
-    ErrorCode,
+from universal_agent.model.types import (
+    ToolCallBlock,
+    ToolResultMessage,
+)
+from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
 )
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import MobileSnapshot
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
-from universal_agent.security.permission import PermissionMode
 
 
 def _settings(tmp_path: Path, **overrides: object) -> Settings:

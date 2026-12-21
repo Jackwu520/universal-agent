@@ -37,8 +37,8 @@ from universal_agent.memory.store import (
     norm_list,
     preference_line,
 )
-from universal_agent.tool.types import ToolContext
 from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.types import ToolContext
 
 _LEGACY_LINE = (
     '{"id": "m_legacy", "text": "部署用 uvicorn", "tags": ["deploy"], '

@@ -36,22 +36,22 @@ from universal_agent.experience.evidence import (
     verify_quote_in,
 )
 from universal_agent.experience.origin import OriginScope
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.ids import SessionId
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+    UserMessage,
+)
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     message_payload,
 )
 from universal_agent.session.store import SessionMeta
-from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-    UserMessage,
-)
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    SessionError,
-)
-from universal_agent.kernel.ids import SessionId
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 

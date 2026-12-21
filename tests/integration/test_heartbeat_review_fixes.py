@@ -30,34 +30,27 @@ import pytest
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.model.types import (
-    LlmRequest,
-    StreamChunk,
-    ToolCallBlock,
-)
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.cancel import CancelToken
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.execution import ToolExecution
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
+from universal_agent.config.settings import Settings
 from universal_agent.heartbeat.contracts import (
     CheckStatus,
     HeartbeatBudget,
 )
 from universal_agent.heartbeat.service import HeartbeatError
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
-from universal_agent.config.settings import Settings
+from universal_agent.model.types import (
+    LlmRequest,
+    StreamChunk,
+    ToolCallBlock,
+)
 from universal_agent.scheduler.contracts import EVENT_NOTICE
 from universal_agent.security.permission import (
     ApprovalOutcome,
@@ -66,6 +59,13 @@ from universal_agent.security.permission import (
     DecisionKind,
     PermissionMode,
     Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 START = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)

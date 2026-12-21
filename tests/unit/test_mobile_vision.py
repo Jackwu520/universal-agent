@@ -17,6 +17,10 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
 from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
@@ -27,10 +31,7 @@ from universal_agent.model.types import (
     ReasoningDelta,
     TextDelta,
 )
-from universal_agent.kernel.errors import (
-    ErrorCode,
-    LlmError,
-)
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
@@ -63,7 +64,6 @@ from universal_agent.world.mobile.services.device_caps import (
     LocateArgs,
     build_mobile_tools,
 )
-from universal_agent.security.permission import DangerLevel
 
 # —————————————————————————— 输出解析 ——————————————————————————
 

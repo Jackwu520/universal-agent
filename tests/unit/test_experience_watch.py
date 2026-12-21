@@ -33,20 +33,20 @@ from universal_agent.experience.watch import (
     ExtractHook,
     ExtractTask,
 )
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    message_payload,
-)
-from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-)
 from universal_agent.kernel.cancel import (
     CancelCause,
     CancelToken,
 )
 from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    message_payload,
+)
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 

@@ -52,18 +52,18 @@ from universal_agent.experience.signals import (
     detect_signals,
 )
 from universal_agent.memory.store import Origin
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    message_payload,
-)
-from universal_agent.session.store import SessionMeta
 from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,
     UserMessage,
 )
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    message_payload,
+)
+from universal_agent.session.store import SessionMeta
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 

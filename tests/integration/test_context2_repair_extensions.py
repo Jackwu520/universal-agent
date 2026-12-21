@@ -17,13 +17,14 @@ import pytest
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.memory.store import MemorySource
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
 )
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
+from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.memory.store import MemorySource
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
@@ -33,32 +34,31 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.loop import (
-    Agent,
-    AgentConfig,
+from universal_agent.security.permission import (
+    DangerLevel,
+    PermissionMode,
+    Policy,
 )
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-    ToolOutcome,
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
 )
-from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
 from universal_agent.task.tools.memory import build_task_memory_tools
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import (
     ToolNameError,
     ToolRegistry,
 )
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
-from universal_agent.security.permission import (
-    DangerLevel,
-    PermissionMode,
-    Policy,
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
+    ToolOutcome,
 )
 
 SELECTION = ModelSelection(provider="fake", model="test-model")

@@ -15,22 +15,27 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.model.types import ToolCallBlock
-from universal_agent.kernel.errors import ErrorCode
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.kernel.cancel import (
     CancelCause,
     Cancelled,
     CancelToken,
 )
 from universal_agent.kernel.clock import SystemClock
-from universal_agent.tool.types import ToolContext
-from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.security.permission import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    DecisionKind,
+    PermissionMode,
+    Policy,
+    Rule,
+)
 from universal_agent.tool.definitions.shell import (
     _blocked_hint,
     _shell_syntax_note,
 )
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.execution.base import ExecResult
 from universal_agent.tool.execution.local import (
     LocalExecution,
@@ -41,14 +46,9 @@ from universal_agent.tool.execution.shells import (
     ShellKind,
     detect_shell_environment,
 )
-from universal_agent.security.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
-    DecisionKind,
-    PermissionMode,
-    Policy,
-    Rule,
-)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.types import ToolContext
 
 
 class ScriptedApprover:

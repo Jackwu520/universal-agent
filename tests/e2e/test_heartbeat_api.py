@@ -21,13 +21,13 @@ from typing import Any
 import httpx
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 START = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)

@@ -19,12 +19,9 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.session.events import TurnEndReason
-from universal_agent.session.goal import SessionGoalService
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
@@ -34,10 +31,13 @@ from universal_agent.kernel.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import TurnEndReason
+from universal_agent.session.goal import SessionGoalService
 
 SELECTION = ModelSelection(provider="fake", model="m")
 LOOPBACK = ("127.0.0.1", 51234)
@@ -588,10 +588,10 @@ def test_approval_metadata_fields_and_cross_session_isolation(tmp_path: Path) ->
 
 
 def _seed_goal_for_driver(settings: Settings, sid: str) -> None:
-    from universal_agent.session.log import SessionLog
-    from universal_agent.session.store import JsonlStore
     from universal_agent.kernel.clock import SystemClock
     from universal_agent.kernel.ids import SessionId
+    from universal_agent.session.log import SessionLog
+    from universal_agent.session.store import JsonlStore
 
     async def go() -> None:
         store = JsonlStore(settings.session_dir)

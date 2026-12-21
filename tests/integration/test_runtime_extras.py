@@ -14,10 +14,12 @@ from universal_agent.context.builder import (
     estimate_chars,
     group_units,
 )
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    CancelToken,
 )
+from universal_agent.kernel.errors import LlmError
 from universal_agent.model.types import (
     AssistantMessage,
     FinishReason,
@@ -30,18 +32,16 @@ from universal_agent.model.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import LlmError
-from universal_agent.kernel.cancel import (
-    CancelCause,
-    CancelToken,
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
 )
 from universal_agent.task.jobs import (
     EVENT_JOB_FINISHED,
     JobManager,
     JobState,
 )
-from universal_agent.observability.metrics import SessionMetrics
 
 
 def _user(text: str) -> UserMessage:
@@ -377,8 +377,8 @@ def test_metrics_from_events() -> None:
 
 async def test_turn_result_reports_max_tokens(tmp_path: Path) -> None:
     from fakes.loop_harness import Harness  # 复用 loop 测试的装配
-    from universal_agent.session.events import TurnEndReason
     from universal_agent.security.permission import PermissionMode
+    from universal_agent.session.events import TurnEndReason
 
     harness = Harness(
         tmp_path,

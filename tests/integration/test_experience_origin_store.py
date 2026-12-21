@@ -39,9 +39,15 @@ from universal_agent.experience.signals import (
     SignalKind,
     detect_signals,
 )
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import SessionId
 from universal_agent.memory.store import (
     MemoryStore,
     build_memory_tools,
+)
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
 )
 from universal_agent.session.events import (
     SessionEventType,
@@ -49,12 +55,6 @@ from universal_agent.session.events import (
 )
 from universal_agent.session.log import SessionLog
 from universal_agent.session.store import JsonlStore
-from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-)
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import SessionId
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

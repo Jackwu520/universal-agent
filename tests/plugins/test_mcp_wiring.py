@@ -23,24 +23,24 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.model.types import ToolCallBlock
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.tool.types import ToolContext
-from universal_agent.tool.executor import ToolExecutor
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.mcp.client import (
     DEFAULT_NOTE,
     McpError,
 )
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,
 )
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.types import ToolContext
 
 SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"
 _SELECTION = ModelSelection(provider="fake", model="m")

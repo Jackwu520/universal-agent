@@ -16,21 +16,21 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import SELECTION, settings_for
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
-)
-from universal_agent.model.types import ToolCallBlock
-from universal_agent.model.registry import LlmRegistry
-from universal_agent.subagent.tools import build_task_tool
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.bootstrap.application import Runtime
+from universal_agent.model.registry import LlmRegistry
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
     Policy,
 )
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.subagent.tools import build_task_tool
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 
 def _call(args: dict[str, object]) -> ToolCallBlock:
@@ -66,12 +66,12 @@ def test_executor_parallelizable_only_for_readonly_in_ask_mode() -> None:
 
 def test_readonly_mode_executor_blocks_write_tools(tmp_path: Path) -> None:
     """执行层强制：READONLY 档位下写工具被拒、读工具放行——与 prompt 无关。"""
-    from universal_agent.tool.types import ToolContext
     from universal_agent.bootstrap.application import build_default_tools
     from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
+        LocalExecution,
+        Workspace,
+    )
+    from universal_agent.tool.types import ToolContext
 
     registry = ToolRegistry()
     registry.extend(build_default_tools(LocalExecution(Workspace(tmp_path))))

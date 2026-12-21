@@ -28,21 +28,21 @@ from universal_agent.experience.signals import (
     extract_attempts,
     plan_snapshots,
 )
-from universal_agent.session.events import (
-    SessionEvent,
-    SessionEventType,
-    message_payload,
+from universal_agent.kernel.fingerprint import (
+    call_identity,
+    canonical_json,
+    error_head,
+    failure_key,
 )
 from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
     UserMessage,
 )
-from universal_agent.kernel.fingerprint import (
-    call_identity,
-    canonical_json,
-    error_head,
-    failure_key,
+from universal_agent.session.events import (
+    SessionEvent,
+    SessionEventType,
+    message_payload,
 )
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)

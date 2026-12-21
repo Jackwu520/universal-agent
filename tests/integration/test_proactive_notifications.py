@@ -8,19 +8,19 @@ from typing import Any
 
 import pytest
 
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.proactive.contracts import ProactiveConfig
-from universal_agent.proactive.service import ProactiveEngine
-from universal_agent.proactive.store import ProactiveStore
-from universal_agent.notification.contracts import (
-    NoticePriority,
-    NoticeType,
-)
 from universal_agent.bootstrap.notification_wiring import (
     build_notification_service,
     emit_proactive_notice,
 )
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.notification.contracts import (
+    NoticePriority,
+    NoticeType,
+)
+from universal_agent.proactive.contracts import ProactiveConfig
+from universal_agent.proactive.service import ProactiveEngine
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,

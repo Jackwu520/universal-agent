@@ -22,10 +22,17 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.bootstrap.proactive_wiring import build_proactive_query_providers
+from universal_agent.event.contracts import (
+    ExternalEvent,
+    RuleStatus,
+    TriggerRule,
+    build_event_trigger_record,
+)
+from universal_agent.kernel.clock import SystemClock
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import MemoryStore
 from universal_agent.model.registry import LlmRegistry
-from universal_agent.kernel.clock import SystemClock
 from universal_agent.proactive.contracts import (
     DecisionKind,
     DecisionSource,
@@ -38,13 +45,6 @@ from universal_agent.proactive.model import (
 from universal_agent.proactive.queries import ReadOnlyQueryExecutor
 from universal_agent.proactive.service import ProactiveEngine
 from universal_agent.proactive.store import ProactiveStore
-from universal_agent.bootstrap.proactive_wiring import build_proactive_query_providers
-from universal_agent.event.contracts import (
-    ExternalEvent,
-    RuleStatus,
-    TriggerRule,
-    build_event_trigger_record,
-)
 from universal_agent.scheduler.contracts import TriggerStatus
 from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer

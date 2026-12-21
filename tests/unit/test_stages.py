@@ -18,21 +18,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
-)
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
@@ -41,24 +26,39 @@ from universal_agent.agent.runtime_events import (
     EVENT_AGENT_PRE_STEP,
     StepGate,
 )
-from universal_agent.tool.types import ToolError
 from universal_agent.bootstrap.application import build_default_tools
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
+)
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.stages import (
     EVENT_TOOL_POST_EXECUTE,
     EVENT_TOOL_PRE_EXECUTE,
     ToolCallStage,
     ToolResultStage,
 )
-from universal_agent.tool.registry import ToolRegistry
-from universal_agent.tool.execution.local import (
-    LocalExecution,
-    Workspace,
-)
-from universal_agent.security.permission import (
-    PermissionMode,
-    Policy,
-)
+from universal_agent.tool.types import ToolError
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 

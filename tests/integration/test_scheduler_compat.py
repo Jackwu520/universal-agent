@@ -18,8 +18,6 @@ from pydantic import ValidationError
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.tool.types import ToolContext
-from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
@@ -44,6 +42,8 @@ from universal_agent.scheduler.store import (
     SchedulerStateError,
     SchedulerStore,
 )
+from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.tool.types import ToolContext
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

@@ -14,6 +14,16 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.kernel.ids import SessionId
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.security.permission import PermissionMode
 from universal_agent.session.events import SessionEventType
 from universal_agent.session.log import SessionLog
 from universal_agent.session.repair import (
@@ -21,16 +31,6 @@ from universal_agent.session.repair import (
     TOOL_OUTCOME_UNKNOWN,
 )
 from universal_agent.session.store import JsonlStore
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.clock import SystemClock
-from universal_agent.kernel.ids import SessionId
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
-from universal_agent.security.permission import PermissionMode
 
 SESSION = "s_api_crash_01"
 SELECTION = ModelSelection(provider="fake", model="m")

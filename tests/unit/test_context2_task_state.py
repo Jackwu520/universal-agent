@@ -9,19 +9,19 @@ from universal_agent.context.task_state import (
     build_strategy_hint,
     render_task_state,
 )
-from universal_agent.session.log import SessionLog
-from universal_agent.session.store import JsonlStore
-from universal_agent.task.memory.render import TaskMemoryService
-from universal_agent.model.types import (
-    TextBlock,
-    ToolResultMessage,
-)
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.kernel.todo import (
     TodoItem,
     TodoStatus,
 )
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
+from universal_agent.session.log import SessionLog
+from universal_agent.session.store import JsonlStore
+from universal_agent.task.memory.render import TaskMemoryService
 
 START = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 

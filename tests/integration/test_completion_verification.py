@@ -17,12 +17,18 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.session.events import SessionEventType
-from universal_agent.session.goal import fold_goal
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
+from universal_agent.agent.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
 )
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
+    PersistentTaskDriver,
+    RoundDisposition,
+    RuntimeTaskHost,
+)
+from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
@@ -32,21 +38,15 @@ from universal_agent.kernel.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.runtime_events import (
-    EVENT_NOTICE,
-    NoticeRaised,
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
+from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import SessionEventType
+from universal_agent.session.goal import fold_goal
 from universal_agent.task import driver as task_driver
 from universal_agent.task.driver import TaskStatus
-from universal_agent.interfaces.api.app import create_app
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.bootstrap.persistent import (
-    PersistentTaskDriver,
-    RoundDisposition,
-    RuntimeTaskHost,
-)
-from universal_agent.config.settings import Settings
-from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")
 

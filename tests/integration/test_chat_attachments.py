@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.model.types import ImageBlock
 from universal_agent.agent.inbox import (
     InboxItem,
     SteeringInbox,
@@ -20,6 +19,7 @@ from universal_agent.attachment.store import (
     ChatAttachmentStore,
     classify,
 )
+from universal_agent.model.types import ImageBlock
 
 
 @pytest.fixture

@@ -28,12 +28,12 @@ import pytest
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.model.types import Usage
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import (
+    ExternalEvent,
+    TriggerRule,
 )
-from universal_agent.kernel.clock import FrozenClock
 from universal_agent.heartbeat.contracts import (
     HeartbeatBudget,
     HeartbeatCheckRequest,
@@ -48,12 +48,12 @@ from universal_agent.heartbeat.tools import (
     HeartbeatScheduleArgs,
     build_heartbeat_tools,
 )
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
-from universal_agent.event.contracts import (
-    ExternalEvent,
-    TriggerRule,
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
 )
+from universal_agent.model.types import Usage
 from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     ScheduleKind,

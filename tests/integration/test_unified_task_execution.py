@@ -14,10 +14,8 @@ from typing import Any
 
 import universal_agent.bootstrap.application as application
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.config.settings import Settings
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.goal import (
@@ -30,8 +28,10 @@ from universal_agent.kernel.task import (
     PlanStepStatus,
     TaskActor,
 )
-from universal_agent.bootstrap.application import Runtime
-from universal_agent.config.settings import Settings
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.scheduler.contracts import (
     ScheduleKind,
     ScheduleTiming,

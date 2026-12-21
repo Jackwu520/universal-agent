@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
@@ -59,7 +60,6 @@ from universal_agent.world.mobile.services.device_caps import (
     WaitArgs,
     build_mobile_tools,
 )
-from universal_agent.security.permission import DangerLevel
 
 
 def _tools(

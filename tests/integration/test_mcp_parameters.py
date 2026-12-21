@@ -29,19 +29,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-)
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.stages import (
-    EVENT_TOOL_PRE_EXECUTE,
-    ToolCallStage,
-)
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.mcp.client import (
     McpCallResult,
     McpServerSpec,
@@ -50,12 +39,23 @@ from universal_agent.mcp.client import (
     load_mcp_server,
     python_server,
 )
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
     PermissionMode,
     Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.stages import (
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+)
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
 )
 
 SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"

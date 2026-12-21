@@ -17,6 +17,13 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.agent.loop import (
+    PLAN_NOTE_MAX_CHARS,
+    PLAN_NOTE_MAX_ITEMS,
+    Agent,
+    AgentConfig,
+)
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.context.builder import group_units
 from universal_agent.context.compact import (
     _TOOL_CLIP,
@@ -25,9 +32,34 @@ from universal_agent.context.compact import (
     _line,
     carry_unfinished,
 )
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import LlmError
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
+)
 from universal_agent.memory.store import (
     MemorySource,
     MemoryStore,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+from universal_agent.security.permission import (
+    PermissionMode,
+    Policy,
 )
 from universal_agent.session.events import (
     SessionEventType,
@@ -40,44 +72,12 @@ from universal_agent.session.surface import (
     fold_surface,
     fold_surface_nodes,
 )
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    ToolCallBlock,
-    ToolResultMessage,
-    Usage,
-    UserMessage,
-)
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.model.retry import RetryPolicy
-from universal_agent.kernel.errors import LlmError
-from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
-from universal_agent.kernel.todo import (
-    TodoItem,
-    TodoStatus,
-)
-from universal_agent.agent.loop import (
-    PLAN_NOTE_MAX_CHARS,
-    PLAN_NOTE_MAX_ITEMS,
-    Agent,
-    AgentConfig,
-)
-from universal_agent.bootstrap.application import build_default_tools
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,
 )
-from universal_agent.security.permission import (
-    PermissionMode,
-    Policy,
-)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)

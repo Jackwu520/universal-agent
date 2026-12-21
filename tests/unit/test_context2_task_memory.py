@@ -15,6 +15,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.model.types import (
+    AssistantMessage,
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.session.events import (
     SessionEventType,
     TaskLifecycleData,
@@ -28,13 +35,6 @@ from universal_agent.task.memory.render import (
     TaskRecord,
     fold_task_state,
 )
-from universal_agent.model.types import (
-    AssistantMessage,
-    TextBlock,
-    ToolResultMessage,
-)
-from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.ids import new_session_id
 
 START = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 

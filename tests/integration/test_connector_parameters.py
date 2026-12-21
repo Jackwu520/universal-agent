@@ -27,19 +27,6 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.model.types import ToolCallBlock
-from universal_agent.kernel.bus import TypedEventBus
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import (
-    ToolContext,
-    ToolDefinition,
-)
-from universal_agent.tool.executor import ToolExecutor
-from universal_agent.tool.stages import (
-    EVENT_TOOL_PRE_EXECUTE,
-    ToolCallStage,
-)
-from universal_agent.tool.registry import ToolRegistry
 from universal_agent.integration.connector import (
     ConnectorSpec,
     HttpConnector,
@@ -47,17 +34,30 @@ from universal_agent.integration.connector import (
     Method,
     load_connector,
 )
-from universal_agent.tool.parameter_schema import (
-    DEFAULT_DIALECT,
-    ParameterSchemaError,
-    compile_parameters_schema,
-)
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
     DangerLevel,
     PermissionMode,
     Policy,
+)
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.parameter_schema import (
+    DEFAULT_DIALECT,
+    ParameterSchemaError,
+    compile_parameters_schema,
+)
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.stages import (
+    EVENT_TOOL_PRE_EXECUTE,
+    ToolCallStage,
+)
+from universal_agent.tool.types import (
+    ToolContext,
+    ToolDefinition,
 )
 
 BASE_URL = "https://api.example.test"

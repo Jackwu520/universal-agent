@@ -18,25 +18,6 @@ from pathlib import Path
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover
-from universal_agent.session.events import (
-    SessionEventType,
-    TurnEndReason,
-)
-from universal_agent.session.goal import fold_goal
-from universal_agent.session.log import SessionLog
-from universal_agent.model.registry import (
-    LlmRegistry,
-    ModelSelection,
-)
-from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.goal import (
-    AcceptanceCondition,
-    AcceptanceKind,
-    Goal,
-    GoalAcceptance,
-    GoalPhase,
-    VerificationState,
-)
 from universal_agent.agent.runtime_events import (
     EVENT_NOTICE,
     NoticeRaised,
@@ -48,7 +29,26 @@ from universal_agent.bootstrap.persistent import (
     RuntimeTaskHost,
 )
 from universal_agent.config.settings import Settings
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+    Goal,
+    GoalAcceptance,
+    GoalPhase,
+    VerificationState,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
+from universal_agent.session.goal import fold_goal
+from universal_agent.session.log import SessionLog
 
 SELECTION = ModelSelection(provider="fake", model="m")
 
