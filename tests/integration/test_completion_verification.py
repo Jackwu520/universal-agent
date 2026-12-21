@@ -39,8 +39,8 @@ from universal_agent.interfaces.api.runtime_events import (
 from universal_agent.task import driver as task_driver
 from universal_agent.task.driver import TaskStatus
 from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.persistent import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundDisposition,
     RuntimeTaskHost,

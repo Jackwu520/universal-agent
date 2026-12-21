@@ -31,7 +31,7 @@ from universal_agent.tool.types import (
     ToolDefinition,
 )
 from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 
 SELECTION = ModelSelection(provider="fake", model="m")

@@ -21,8 +21,8 @@ from universal_agent.model.registry import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import (
     LifecycleState,
     RuntimeLifecycle,
     ServicePhase,

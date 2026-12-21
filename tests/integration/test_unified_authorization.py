@@ -23,8 +23,8 @@ from universal_agent.kernel.task import (
     PlanStep,
     TaskActor,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.config.settings import Settings
 from universal_agent.security.contracts import (
     ApprovalStatus,

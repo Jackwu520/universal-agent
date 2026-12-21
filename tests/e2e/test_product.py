@@ -20,7 +20,7 @@ from universal_agent.integration.connector import (
     HttpConnector,
     HttpToolSpec,
 )
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.security.permission import PermissionMode
 
 

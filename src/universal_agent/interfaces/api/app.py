@@ -145,9 +145,12 @@ from universal_agent.interfaces.api.routes_ops import register_ops_routes
 from universal_agent.interfaces.api.routes_tasks import register_task_routes
 from universal_agent.notification.adapters import emit_security_notice
 from universal_agent.notification.routes import register_notification_routes
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import LifecycleState, ServicePhase
-from universal_agent.platform.bootstrap.persistent import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import (
+    LifecycleState,
+    ServicePhase,
+)
+from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundBody,
 )

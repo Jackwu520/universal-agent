@@ -32,8 +32,11 @@ from universal_agent.kernel.goal import (
     GoalAcceptance,
     GoalPhase,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.persistent import PersistentTaskDriver, RuntimeTaskHost
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
+    PersistentTaskDriver,
+    RuntimeTaskHost,
+)
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 

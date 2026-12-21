@@ -18,7 +18,7 @@ from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 
 SELECTION = ModelSelection(provider="fake", model="m")

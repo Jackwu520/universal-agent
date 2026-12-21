@@ -42,7 +42,7 @@ from universal_agent.interfaces.api.runtime_events import (
     StepGate,
 )
 from universal_agent.tool.types import ToolError
-from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.stages import (
     EVENT_TOOL_POST_EXECUTE,

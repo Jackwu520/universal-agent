@@ -188,11 +188,14 @@ from universal_agent.notification.adapters import (
     build_approval_event_handler,
     build_proactive_decision_handler,
 )
-from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
-from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
-from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
-from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
-from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
+from universal_agent.bootstrap.authorization_wiring import UnifiedApprovalBroker
+from universal_agent.bootstrap.heartbeat_wiring import build_heartbeat_service
+from universal_agent.bootstrap.lifecycle import (
+    RuntimeLifecycle,
+    ServicePhase,
+)
+from universal_agent.bootstrap.notification_wiring import build_notification_service
+from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.config.settings import (
     Settings,
     load_dotenv,

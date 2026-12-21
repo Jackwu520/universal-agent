@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import universal_agent.platform.bootstrap.application as application
+import universal_agent.bootstrap.application as application
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.model.registry import (
     LlmRegistry,
@@ -30,7 +30,7 @@ from universal_agent.kernel.task import (
     PlanStepStatus,
     TaskActor,
 )
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.scheduler.contracts import (
     ScheduleKind,

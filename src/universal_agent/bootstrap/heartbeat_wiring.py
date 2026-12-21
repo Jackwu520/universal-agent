@@ -40,7 +40,7 @@ from universal_agent.security.permission import (
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 if TYPE_CHECKING:
-    from universal_agent.platform.bootstrap.application import Runtime
+    from universal_agent.bootstrap.application import Runtime
 
 _LOGGER = logging.getLogger(__name__)
 

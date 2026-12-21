@@ -74,7 +74,7 @@ from universal_agent.agent.loop import (
     AgentConfig,
     _annotate_tool_result_seq,
 )
-from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.execution.local import (

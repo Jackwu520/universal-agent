@@ -674,7 +674,7 @@ async def _run_unified_round(
 ) -> object:
     from types import SimpleNamespace
 
-    from universal_agent.platform.bootstrap.persistent import execute_unified_task_round
+    from universal_agent.bootstrap.persistent import execute_unified_task_round
 
     runtime = SimpleNamespace(unified_tasks=svc, settings=SimpleNamespace(workspace=str(tmp_path)))
     return await execute_unified_task_round(
@@ -689,10 +689,10 @@ async def _run_unified_round(
 async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path) -> None:
     """FIX-01 合并节点：无预建计划的合法新任务第一次驱动即进入 Agent Loop，无需新用户消息；
     模型不作为时不无限重复派发（结构化等待），新 USER_MESSAGE 出现后 sweep 恢复驱动。"""
-    from universal_agent.platform.bootstrap.persistent import (
-        _has_user_input_since,
-        _unified_run_state_ready,
-    )
+    from universal_agent.bootstrap.persistent import (
+    _has_user_input_since,
+    _unified_run_state_ready,
+)
 
     # 第一段：首次驱动派发进 Loop，模型在 Loop 内提交的计划被保存。
     svc = _svc(tmp_path)

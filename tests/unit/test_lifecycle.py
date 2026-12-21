@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from universal_agent.platform.bootstrap.lifecycle import (
+from universal_agent.bootstrap.lifecycle import (
     LifecycleError,
     LifecycleState,
     RuntimeLifecycle,

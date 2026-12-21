@@ -41,8 +41,8 @@ from universal_agent.interfaces.api.runtime_events import (
     EVENT_NOTICE,
     NoticeRaised,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.persistent import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundDisposition,
     RuntimeTaskHost,

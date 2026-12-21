@@ -19,8 +19,8 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.interfaces.api.app import create_app
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.lifecycle import LifecycleState
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.lifecycle import LifecycleState
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
@@ -86,7 +86,7 @@ def test_lifespan_without_task_driver_only_registers_reminders(tmp_path: Path) -
 def test_partial_startup_failure_cleans_up_started_services(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from universal_agent.platform.bootstrap.persistent import PersistentTaskDriver
+    from universal_agent.bootstrap.persistent import PersistentTaskDriver
 
     settings = _settings(tmp_path, task_driver=True)
     runtime = _run(_runtime(settings))
@@ -198,7 +198,7 @@ async def test_cli_single_turn_does_not_start_background_lifecycle(
     from types import SimpleNamespace
 
     from universal_agent.interfaces.cli import cli
-    from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle
+    from universal_agent.bootstrap.lifecycle import RuntimeLifecycle
 
     settings = _settings(tmp_path, task_driver=False)
     runtime = await _runtime(settings)

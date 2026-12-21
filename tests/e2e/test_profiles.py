@@ -37,7 +37,7 @@ from universal_agent.tool.types import (
     ToolOutcome,
 )
 from universal_agent.tool.registry import ToolRegistry
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.security.permission import PermissionMode
 
 ROOT = Path(__file__).resolve().parents[2]

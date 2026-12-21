@@ -24,7 +24,7 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.tool.types import ToolContext
-from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.bootstrap.application import build_default_tools
 from universal_agent.tool.definitions.shell import (
     _blocked_hint,
     _shell_syntax_note,

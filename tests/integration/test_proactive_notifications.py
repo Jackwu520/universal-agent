@@ -17,7 +17,7 @@ from universal_agent.notification.contracts import (
     NoticePriority,
     NoticeType,
 )
-from universal_agent.platform.bootstrap.notification_wiring import (
+from universal_agent.bootstrap.notification_wiring import (
     build_notification_service,
     emit_proactive_notice,
 )

@@ -22,7 +22,7 @@ from universal_agent.session.events import (
 )
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,

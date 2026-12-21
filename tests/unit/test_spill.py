@@ -146,7 +146,7 @@ async def test_executor_without_spill_keeps_behaviour(tmp_path: Path) -> None:
 def test_read_file_is_not_spillable(tmp_path: Path) -> None:
     """可分页的工具不该落盘：否则"读全文 → 又被落盘"会死循环，
     模型永远拿不到它要的那一段。"""
-    from universal_agent.platform.bootstrap.application import build_default_tools
+    from universal_agent.bootstrap.application import build_default_tools
     from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,

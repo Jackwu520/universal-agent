@@ -34,7 +34,7 @@ from universal_agent.mcp.client import (
     DEFAULT_NOTE,
     McpError,
 )
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import (
     DangerLevel,
@@ -167,14 +167,14 @@ def test_missing_config_file_means_no_servers(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     assert not settings.mcp_servers_file.exists()  # type: ignore[union-attr]
     # 不抛异常：MCP 是可选配件，没配就一个进程都不起。
-    from universal_agent.platform.bootstrap.application import _load_mcp_servers
+    from universal_agent.bootstrap.application import _load_mcp_servers
 
     assert _load_mcp_servers(settings.mcp_servers_file) == []
 
 
 def test_malformed_config_file_is_loud(tmp_path: Path) -> None:
     """形状写错了要报错，不能当空列表——"配置错了"会表现成"模型没有这个能力"。"""
-    from universal_agent.platform.bootstrap.application import _load_mcp_servers
+    from universal_agent.bootstrap.application import _load_mcp_servers
 
     (tmp_path / "mcp.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):

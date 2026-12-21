@@ -38,9 +38,7 @@ from universal_agent.proactive.model import (
 from universal_agent.proactive.queries import ReadOnlyQueryExecutor
 from universal_agent.proactive.service import ProactiveEngine
 from universal_agent.proactive.store import ProactiveStore
-from universal_agent.platform.bootstrap.proactive_wiring import (
-    build_proactive_query_providers,
-)
+from universal_agent.bootstrap.proactive_wiring import build_proactive_query_providers
 from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,

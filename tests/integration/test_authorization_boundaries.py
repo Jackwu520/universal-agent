@@ -31,8 +31,8 @@ from universal_agent.kernel.goal import (
     Goal,
     GoalPhase,
 )
-from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.bootstrap.persistent import (
+from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundDisposition,
     RuntimeTaskHost,

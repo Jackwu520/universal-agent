@@ -46,7 +46,7 @@ from universal_agent.interfaces.api.server import (
     status_backend,
     stop_backend,
 )
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.observability.logging import setup_logging
 from universal_agent.observability.metrics import SessionMetrics

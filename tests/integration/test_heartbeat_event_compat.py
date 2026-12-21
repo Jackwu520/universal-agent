@@ -35,7 +35,7 @@ from universal_agent.heartbeat.contracts import (
     CheckStatus,
 )
 from universal_agent.heartbeat.store import HeartbeatStore
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.event.contracts import (
     ExternalEvent,

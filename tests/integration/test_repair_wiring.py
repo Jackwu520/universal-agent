@@ -35,7 +35,7 @@ from universal_agent.model.registry import (
 )
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import SessionId
-from universal_agent.platform.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
