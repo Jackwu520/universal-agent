@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
@@ -33,6 +34,7 @@ from universal_agent.platform.infrastructure.notifications.service import (
     DeliveryOutcome,
     NoticeRequest,
     NotificationService,
+    notify_phase_from_notification,
 )
 from universal_agent.platform.infrastructure.notifications.store import NotificationStore
 from universal_agent.platform.infrastructure.scheduler.contracts import ReminderNotice
@@ -88,6 +90,11 @@ def build_notification_service(
     async def bridge(payload: Any) -> None:
         if isinstance(payload, NoticeRaised):
             if payload.source.startswith(_UNIFIED_MARK):
+                return
+            # R04：任务终态通知统一由 emit_task_notice 以稳定 task_id 产出；
+            # legacy `source="task"` 只继续喂 /notices SSE，不再二次建统一通知，
+            # 否则 Goal 与 UnifiedTask 会在同一会话各发一条完成通知。
+            if payload.source == "task":
                 return
             source = _source_from_legacy(payload.source)
             title = payload.source
@@ -204,9 +211,15 @@ async def emit_task_notice(
     title: str,
     body: str,
     priority: NoticePriority = NoticePriority.P2,
-) -> None:
-    """统一任务完成/失败/阻塞 → 持久化通知。"""
-    await service.raise_notice(
+    requirements_version: int | None = None,
+    event_seq: int | None = None,
+) -> Any | None:
+    """统一任务完成/失败/阻塞 → 先持久化再投递；返回通知记录（去重命中返回 None）。
+
+    `requirements_version`/`event_seq` 参与稳定去重：同一 task_id 的旧版本或重复
+    终态事件不会重复通知；不同版本/事件的完成通知互不淹没。
+    """
+    return await service.raise_notice(
         NoticeRequest(
             source=NoticeSource.TASK,
             type=type_,
@@ -218,6 +231,8 @@ async def emit_task_notice(
             channels=["inapp"],
             actions=[NoticeAction.VIEW_TASK, NoticeAction.CONTINUE_TASK],
             attention={"status": "emitted", "source": "unified_task"},
+            requirements_version=requirements_version,
+            event_seq=event_seq,
         )
     )
 
@@ -280,3 +295,83 @@ async def emit_security_notice(
             attention={"status": "emitted", "source": "security", "urgent": True},
         )
     )
+
+
+# —— R04：通知态回写与重启补偿（复用既有 recovery，不新建通知系统） ——
+
+
+def mirror_task_notify_state(tasks: Any) -> Callable[[str, str, str], None]:
+    """生成通知态回写槽，注册到 NotificationService.register_notify_state_sink。
+
+    只写 notify_state，绝不触碰任务业务状态；终态任务仍需按显式 task_id 可见，
+    因此这里用 `get(task_id)` 而不是 `current_for_session()`。
+    """
+
+    def sink(task_id: str, state: str, reason: str = "") -> None:
+        task = tasks.get(task_id)
+        if task is None:
+            return
+        # 用户已读是独立事实：后续送达确认/重复事件不得把它降级回 submitted/delivered。
+        if str(task.notify_state or "").lower() == "read" and state in (
+            "submitted",
+            "delivered",
+            "none",
+        ):
+            return
+        tasks.set_notify_state(task_id, state, reason=reason)
+
+    return sink
+
+
+async def recover_task_notifications(
+    service: NotificationService,
+    tasks: Any,
+    *,
+    session_id: str | None = None,
+) -> dict[str, int]:
+    """启动补偿：notify_state=SUBMITTED/FAILED 的任务只补通知，不重跑业务。
+
+    已有通知记录由 `NotificationService.recover()` / `process_retries()` 重投
+    （application.py 启动时已调用，本函数不重复投递）；这里只覆盖"任务已终态、
+    notify_state 停在 SUBMITTED/FAILED，但通知记录缺失"的窄窗口。重复触发按
+    稳定 task_id + 版本 + seq + 渠道去重，不会发第二条。
+    """
+    pending = frozenset({"submitted", "sent", "pending", "failed", "delivery_unknown"})
+    stats = {"reconciled": 0, "skipped": 0}
+    for task in tasks.list_tasks():
+        phase = str(getattr(task, "notify_state", "") or "").strip().lower()
+        if phase not in pending:
+            continue
+        bound = task.links.primary_session_id
+        if session_id is not None and bound != session_id:
+            continue
+        completed = str(getattr(task.status, "value", task.status)) == "completed"
+        # 已有通知记录（含旧版 dedupe 键）不再新建，只按当前投递/反馈状态回写四态；
+        # 重投交给 service.recover()/process_retries()，业务一律不重跑。
+        existing = service.list_for_task(task.id)
+        if existing:
+            latest = existing[-1]
+            tasks.set_notify_state(
+                task.id, notify_phase_from_notification(latest), reason="notify recovery reconcile"
+            )
+            stats["skipped"] += 1
+            continue
+        note = await emit_task_notice(
+            service,
+            task_id=task.id,
+            session_id=bound,
+            type_=NoticeType.TASK_COMPLETED if completed else NoticeType.TASK_FAILED,
+            title="任务完成" if completed else "任务状态更新",
+            body=(task.verification.reason if task.verification else "任务通知恢复"),
+            requirements_version=task.requirements_version,
+            event_seq=task.revision,
+        )
+        if note is None:
+            # 已有同键通知：交给 service.recover()/process_retries() 处理投递。
+            stats["skipped"] += 1
+            continue
+        tasks.set_notify_state(
+            task.id, notify_phase_from_notification(note), reason="notify recovery"
+        )
+        stats["reconciled"] += 1
+    return stats
