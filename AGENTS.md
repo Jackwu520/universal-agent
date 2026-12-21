@@ -13,22 +13,29 @@ UniversalAgent：统一个人智能体。电脑 / 手机 / 平板 / ESP32-S3 / �
 
 ## 2. 代码地图（改动落点，别放错）
 
+R1 重组后**顶层就是 26 个扁平功能域**（agent/extensions/platform 三分区制已废除）：
+
 ```
 src/universal_agent/
-├── agent/          kernel / intelligence / context / runtime
-├── extensions/     capabilities / worlds / integrations
-├── security/       policy（审批入口）
-├── platform/       configuration / infrastructure / services / events / plugins / bootstrap
-└── interfaces/     cli / api / desktop / voice / device_gateway / notifications
+├── kernel/        0  全系统汇点：不变式、错误、ID、时钟、事件总线、Goal/Todo 契约
+├── model/         1  模型接入：LLM 路由、Provider、提示词、token 计量
+├── security/      2  这一步能不能做：权限档位、审批、敏感特性
+├── tool/  config/  3  工具运行时 / 配置（同层禁互依）
+├── observability/ 4  副作用与观察：执行、日志、指标
+├── memory/  session/  experience/  context/  5-8  记忆 / 会话事实 / 经验 / 上下文装配
+├── agent/  skill/  attachment/  platform/  9  循环（loop + loop_support）/ 技能 / 附件 / 容器
+├── task/  subagent/  10  任务（执行轮 task/rounds.py）/ 子智能体
+├── scheduler/ 11   event/  heartbeat/  notification/  12   调度 / 事件 / 心跳 / 通知
+├── proactive/  world/  integration/  13   主动体系 / 外部世界 / 外部接入
+├── mcp/           14  MCP 协议接入
+├── interfaces/    15  HTTP / CLI / 桌面入口（api 内含 app + requests + support）
+└── bootstrap/     16  组合根：Runtime 装配（application + runtime_support + default_tools）
 ```
 
-- Model Provider → `agent/intelligence/providers`
-- World → `extensions/worlds`（World 之间不得互相 import）
-- Tool → `extensions/capabilities/tools`
-- 依赖方向由 `tests/architecture/test_layering.py` 的 `RANK` / `PARTITION_RULES` / `BACK_EDGES` 机器强制
+- 依赖方向由 `tests/architecture/test_layering.py` 的 `RANK` / `BACK_EDGES` / `STORE_ACCESS` 机器强制（26 域坐标 + Tarjan 循环检测 + 入口点守卫 + kernel 汇点 + 包遮蔽禁令）
 - 导航索引：`E:/ua-extras/docs/architecture/MAP.md`（是什么、在哪）与 `MAP_INDEX.md`（文件→符号行号，脚本生成，见 §8）
 
-**架构红线**：不得新增 `ALLOWED` 白名单条目、不得新增 `BACK_EDGES` 逆流边、不得让 `agent/runtime` 依赖具体设备实现、不得让普通插件绕过 Security 审批入口。Package ≠ Plugin，不要每个类都包成 Plugin。
+**架构红线**：不得新增 `BACK_EDGES` / `STORE_ACCESS` 登记条目（每条必须写明唯一理由且精确匹配）、不得让 kernel 依赖任何域、不得让业务核心依赖 interfaces/bootstrap、不得让 world 子域横向 import、不得让旧分区（agent/*/extensions/platform 子结构）复活、不得留下 `X.py` 与 `X/` 并存的遮蔽。Package ≠ Plugin，不要每个类都包成 Plugin。
 
 ## 3. 任务与阶段状态
 
