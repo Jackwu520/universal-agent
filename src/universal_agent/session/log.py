@@ -260,6 +260,11 @@ class SessionLog:
         arguments: dict[str, JsonValue] | None = None,
         execution: ToolExecution | None = None,
     ) -> SessionEvent:
+        # FIX-05：生产端统一补执行关联。全部工具结果（串行、run_batch 并行、
+        # 拒绝/恢复回填）都经过这一个生产点，在这里从最近的同名 tool/call 事件
+        # 取轮次、步骤与调用事件序号，消费端即可严格配对（同轮同 ID、
+        # result.seq > call.seq）。旧日志/找不到调用事件时字段缺省，消费方保守回退。
+        call = self._latest_tool_call(message.tool_call_id)
         payload = ToolResultData(
             message=message,
             code=code,
@@ -268,8 +273,21 @@ class SessionLog:
             action=action,
             arguments=arguments,
             execution=execution,
+            turn=int_field(call.data, "turn") if call is not None else None,
+            step=int_field(call.data, "step") if call is not None else None,
+            call_seq=call.seq if call is not None else None,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TOOL_RESULT, payload)
+
+    def _latest_tool_call(self, tool_call_id: str) -> SessionEvent | None:
+        """最近的同名 tool/call 事件（工具结果天然紧跟其调用，倒序扫描即命中）。"""
+        for event in reversed(self._events):
+            if (
+                event.type is SessionEventType.TOOL_CALL
+                and event.data.get("tool_call_id") == tool_call_id
+            ):
+                return event
+        return None
 
     # —— 控制面事件 ——
 

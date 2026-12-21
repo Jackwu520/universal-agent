@@ -476,6 +476,10 @@ class UnifiedTaskService:
           `tool_call_id`。cid 在轮次间被 provider 复用/伪造时，旧轮次的成功
           结果不再被错配成新调用的证据（跨轮次匹配修复）；同一轮内 cid 重复
           同样保守排除，空/缺失 id 一律不作为配对键；
+        - **结果必须晚于调用**：result.seq > call.seq 严格成立才配对（FIX-05）。
+          新日志由 `SessionLog.tool_result` 生产端直接写 turn/step/call_seq 执行
+          关联；旧日志沿用配对调用事件的 seq，口径一致。乱序/重放/伪造的结果
+          不作为证据；
         - 用户改要求（requirements_source_seq）之前的工具结果不作为新要求的证据。
         """
         key = self._baseline_key(deliverable_path)
@@ -503,7 +507,7 @@ class UnifiedTaskService:
             )
             else -1
         )
-        calls: dict[tuple[int, str], tuple[Mapping[str, Any], str | None, Sequence[str]]] = {}
+        calls: dict[tuple[int, str], tuple[Mapping[str, Any], str | None, Sequence[str], int]] = {}
         cid_turns: dict[str, set[int]] = {}
         conflicted: set[tuple[int, str]] = set()
         for event in events:
@@ -535,6 +539,7 @@ class UnifiedTaskService:
                     args,
                     danger if isinstance(danger, str) else None,
                     [d for d in declared if isinstance(d, str)] if isinstance(declared, list) else [],
+                    event.seq,
                 )
                 cid_turns.setdefault(cid, set()).add(turn)
         for event in events:
@@ -561,6 +566,12 @@ class UnifiedTaskService:
                 pair = (only_turn, cid)
             if pair not in calls:
                 continue
+            args, danger, declared, call_seq = calls[pair]
+            if event.seq <= call_seq:
+                # FIX-05：结果序号必须严格晚于其调用序号——乱序/重放/伪造的结果
+                # 不作为本轮证据（新日志由生产端直接写 call_seq，旧日志沿用
+                # 配对调用事件的 seq，口径一致）。
+                continue
             code = event.data.get("code")
             if code is not None and code != "OK":
                 continue
@@ -575,7 +586,6 @@ class UnifiedTaskService:
             execution = event.data.get("execution")
             if execution != "executed":
                 continue
-            args, danger, declared = calls[pair]
             # CLOSE-01：pre-execute 改写后的真实参数（落盘于 tool/result）优先。
             effective = event.data.get("arguments")
             if isinstance(effective, dict):

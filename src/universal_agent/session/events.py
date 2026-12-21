@@ -266,6 +266,13 @@ class ToolResultData(StrictModel):
     # 保守回退。用来区分"被挡下没执行"与"执行后失败/可能部分执行"——只看错误码
     # 分不出来（如同一段前置钩子抛 TOOL_FAILED 与工具内部抛 TOOL_FAILED 含义完全不同）。
     execution: ToolExecution | None = None
+    # FIX-05：执行关联——本结果对应的轮次/步骤与 tool/call 事件的序号。由
+    # `SessionLog.tool_result` 在生产端统一回填（串行/并行/恢复回填都经过那
+    # 一个生产点）；旧日志没有这些字段 → None，消费端按既有顺序/上下文保守
+    # 配对，无法确定时不得虚构执行成功。
+    turn: int | None = None
+    step: int | None = None
+    call_seq: int | None = None
 
 
 class ApprovalAskedData(StrictModel):
