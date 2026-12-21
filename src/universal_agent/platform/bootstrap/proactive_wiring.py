@@ -107,11 +107,20 @@ def build_proactive_model_client(
     settings: Settings,
     main_registry: LlmRegistry,
 ) -> ProactiveModelClient:
-    """共享主模型（默认）或按 `UA_PROACTIVE_LLM_*` 建独立客户端（不自动回退主模型）。"""
+    """共享主模型（默认）或按 `UA_PROACTIVE_LLM_*` 建独立客户端（不自动回退主模型）。
+
+    FIX-06：独立配置的 Proactive Registry 也必须挂到主 Runtime 的共享并发额度
+    （`UA_LLM_MAX_PARALLEL`）上——`LlmRegistry.from_env` 默认自建一个独立
+    `LlmConcurrency`，不接管的话主动认知会在 Runtime 总额度之外另开一路模型请求。
+    attach 的是同一个额度对象：模型热更新（reload_llm 转交额度）后主链与主动链
+    仍然共用一把闸门；关闭独立 Registry 只关闭它自己的适配器，不影响共享额度。
+    vision 等本就独立的外部模型能力不在本轮改造范围。
+    """
     independent = proactive_llm_env(settings)
     if independent is None:
         return ProactiveModelClient.for_main_registry(main_registry)
     registry = LlmRegistry.from_env(independent)
+    registry.attach_concurrency(main_registry.concurrency)
     return ProactiveModelClient(registry, owns_registry=True)
 
 

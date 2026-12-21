@@ -305,11 +305,26 @@ class SessionLog:
         return self.append(SessionEventType.STEP_END, payload)
 
     def tool_call(
-        self, tool_call_id: str, name: str, arguments: dict[str, JsonValue], *, turn: int, step: int
+        self,
+        tool_call_id: str,
+        name: str,
+        arguments: dict[str, JsonValue],
+        *,
+        turn: int,
+        step: int,
+        danger: str | None = None,
+        target_args: Sequence[str] | None = None,
     ) -> SessionEvent:
         payload = ToolCallData(
-            tool_call_id=tool_call_id, name=name, arguments=arguments, turn=turn, step=step
-        ).model_dump(mode="json")
+            tool_call_id=tool_call_id,
+            name=name,
+            arguments=arguments,
+            turn=turn,
+            step=step,
+            # exclude_none：没拿到定义时不落 danger/target_args 键，消费方按旧日志语义回退。
+            danger=danger,
+            target_args=list(target_args) if target_args else None,
+        ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TOOL_CALL, payload)
 
     def tool_start(self, tool_call_id: str, *, turn: int, step: int) -> SessionEvent:

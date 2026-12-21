@@ -206,56 +206,102 @@ class McpStdioClient:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next_id = 0
         self._write_lock = asyncio.Lock()
+        self._lifecycle_lock = asyncio.Lock()
         self._closed = False
+        # 供管理面诊断的生命周期状态；只由 start()/close() 迁移，不调用模型。
+        self._state = "stopped"  # stopped|starting|ready|failed|stopping
+        # 在途 tools/call 计数：热禁用时先停止准入、有界等待，再关子进程。
+        self._active_requests = 0
+        self._idle = asyncio.Condition()
         self.stderr_tail: list[str] = []
 
     # —— 生命周期 ——
 
-    async def start(self) -> None:
-        if self._proc is not None:
-            return
-        # `start()` 必须能撤销 `close()`：允许"关掉再开"是连接类对象的常识，
-        # 而 `_closed` 一旦置真就再没人清，会让重启后的第一次调用报"is not running"。
-        self._closed = False
-        try:
-            self._proc = await asyncio.create_subprocess_exec(
-                *self._command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._env,
-                cwd=self._cwd,
-            )
-        except OSError as exc:
-            raise McpError(
-                f"failed to start MCP server {self.name}: {exc}",
-                details={"command": self._command},
-                cause=exc,
-            ) from exc
-        self._reader = asyncio.create_task(self._read_loop())
-        self._stderr_drain = asyncio.create_task(self._drain_stderr())
+    def state(self) -> str:
+        """供管理面诊断：`stopped`/`starting`/`ready`/`failed`/`stopping` 之一。"""
+        return self._state
 
-        await self._request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "universal-agent", "version": "0.1"},
-            },
-        )
-        await self._notify("notifications/initialized", {})
+    async def wait_idle(self, timeout_s: float) -> bool:
+        """有界等待在途 `tools/call` 收敛；超时返回 False，不替调用方取消请求。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout_s)
+        async with self._idle:
+            while self._active_requests:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                try:
+                    await asyncio.wait_for(self._idle.wait(), remaining)
+                except TimeoutError:
+                    return False
+        return True
+
+    async def start(self) -> None:
+        async with self._lifecycle_lock:
+            if self._state == "ready":
+                return
+            if self._state in {"starting", "stopping"}:
+                raise McpError(f"MCP server {self.name} is {self._state}, cannot start")
+            # `start()` 必须能撤销 `close()`：允许"关掉再开"是连接类对象的常识，
+            # 而 `_closed` 一旦置真就再没人清，会让重启后的第一次调用报"is not running"。
+            self._closed = False
+            self._state = "starting"
+            try:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *self._command,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._env,
+                    cwd=self._cwd,
+                )
+            except OSError as exc:
+                self._state = "failed"
+                raise McpError(
+                    f"failed to start MCP server {self.name}: {exc}",
+                    details={"command": self._command},
+                    cause=exc,
+                ) from exc
+            self._reader = asyncio.create_task(self._read_loop())
+            self._stderr_drain = asyncio.create_task(self._drain_stderr())
+
+            try:
+                await self._request(
+                    "initialize",
+                    {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "capabilities": {},
+                        "clientInfo": {"name": "universal-agent", "version": "0.1"},
+                    },
+                )
+                await self._notify("notifications/initialized", {})
+            except BaseException:
+                # 初始化失败不能留下子进程；状态单独标 failed，供管理面诊断。
+                await self._close_unlocked()
+                self._state = "failed"
+                raise
+            self._state = "ready"
 
     async def close(self) -> None:
+        async with self._lifecycle_lock:
+            if self._state not in {"stopped", "failed"}:
+                self._state = "stopping"
+            await self._close_unlocked()
+            self._state = "stopped"
+
+    async def _close_unlocked(self) -> None:
         self._closed = True
         for future in self._pending.values():
             if not future.done():
                 future.cancel()
         self._pending.clear()
-        for task in (self._reader, self._stderr_drain):
+        for attr in ("_reader", "_stderr_drain"):
+            task = getattr(self, attr)
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
+            setattr(self, attr, None)
         proc = self._proc
         self._proc = None
         if proc is None:
@@ -266,6 +312,7 @@ class McpStdioClient:
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except TimeoutError:  # pragma: no cover - 不听话的 server
                 proc.kill()
+                await proc.wait()
         if proc.stdin is not None:
             with contextlib.suppress(Exception):
                 proc.stdin.close()
@@ -393,43 +440,49 @@ class McpStdioClient:
         self, method: str, params: dict[str, Any], *, timeout_s: float | None = None
     ) -> dict[str, Any]:
         self._require_proc()
-        self._next_id += 1
-        request_id = self._next_id
-        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-        await self._write(payload)
-        # 每个请求的等待窗口可以单独给：`initialize` 要求秒回，而 `screencap + 上传`
-        # 这类调用本来就要几秒。共用一个值只有两种结局——要么正常调用被误判超时，
-        # 要么把控制面命令的失败拖到几十秒才暴露。
-        window = self._timeout if timeout_s is None else timeout_s
+        self._active_requests += 1
         try:
-            response = await asyncio.wait_for(future, timeout=window)
-        except TimeoutError as exc:
-            self._pending.pop(request_id, None)
-            # 告诉 server 别再做了。MCP 允许客户端取消，不发的话服务端那个
-            # `tap_element` 会在我们超时重试**之后**才真正执行——同一次点击发生两次，
-            # 而且第二次没人看得到。这条通知是"不要重复副作用"的唯一手段。
-            with contextlib.suppress(Exception):
-                await self._notify(
-                    "notifications/cancelled",
-                    {"requestId": request_id, "reason": f"timeout after {window}s"},
+            self._next_id += 1
+            request_id = self._next_id
+            future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+            self._pending[request_id] = future
+            payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            await self._write(payload)
+            # 每个请求的等待窗口可以单独给：`initialize` 要求秒回，而 `screencap + 上传`
+            # 这类调用本来就要几秒。共用一个值只有两种结局——要么正常调用被误判超时，
+            # 要么把控制面命令的失败拖到几十秒才暴露。
+            window = self._timeout if timeout_s is None else timeout_s
+            try:
+                response = await asyncio.wait_for(future, timeout=window)
+            except TimeoutError as exc:
+                self._pending.pop(request_id, None)
+                # 告诉 server 别再做了。MCP 允许客户端取消，不发的话服务端那个
+                # `tap_element` 会在我们超时重试**之后**才真正执行——同一次点击发生两次，
+                # 而且第二次没人看得到。这条通知是"不要重复副作用"的唯一手段。
+                with contextlib.suppress(Exception):
+                    await self._notify(
+                        "notifications/cancelled",
+                        {"requestId": request_id, "reason": f"timeout after {window}s"},
+                    )
+                raise McpTimeout(
+                    f"MCP {self.name}: {method} timed out after {window}s",
+                    details={"method": method, "timeout_s": window},
+                ) from exc
+            finally:
+                self._pending.pop(request_id, None)
+            if "error" in response and response["error"] is not None:
+                error = response["error"]
+                message = error.get("message") if isinstance(error, dict) else str(error)
+                raise McpError(
+                    f"MCP {self.name}: {method} failed: {message}",
+                    details={"method": method, "server_error": error},
                 )
-            raise McpTimeout(
-                f"MCP {self.name}: {method} timed out after {window}s",
-                details={"method": method, "timeout_s": window},
-            ) from exc
+            result = response.get("result")
+            return result if isinstance(result, dict) else {}
         finally:
-            self._pending.pop(request_id, None)
-        if "error" in response and response["error"] is not None:
-            error = response["error"]
-            message = error.get("message") if isinstance(error, dict) else str(error)
-            raise McpError(
-                f"MCP {self.name}: {method} failed: {message}",
-                details={"method": method, "server_error": error},
-            )
-        result = response.get("result")
-        return result if isinstance(result, dict) else {}
+            self._active_requests -= 1
+            async with self._idle:
+                self._idle.notify_all()
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
         await self._write({"jsonrpc": "2.0", "method": method, "params": params})
@@ -641,6 +694,7 @@ def build_tool_definitions(
     timeout_s: float | None = None,
     allowed_uri_roots: Sequence[str] | None = None,
     allow_remote_uris: bool = False,
+    admission_check: Callable[[], bool] | None = None,
 ) -> list[ToolDefinition]:
     namespace = prefix or client.name
     roots = tuple(allowed_uri_roots or ())
@@ -659,6 +713,7 @@ def build_tool_definitions(
                 timeout_s=timeout_s,
                 allowed_uri_roots=roots,
                 allow_remote_uris=allow_remote_uris,
+                admission_check=admission_check,
             )
         except ParameterSchemaError as exc:
             # 工具级故障隔离：坏 Schema 只淘汰它自己，其他合法工具照常可用。
@@ -690,6 +745,7 @@ def _tool_for(
     timeout_s: float | None = None,
     allowed_uri_roots: Sequence[str] = (),
     allow_remote_uris: bool = False,
+    admission_check: Callable[[], bool] | None = None,
 ) -> ToolDefinition:
     original = info.name
     # 工具已经叫 `phone_tap` 又配了 prefix=phone 时不要再叠一层：`phone_phone_tap`
@@ -703,6 +759,14 @@ def _tool_for(
         description = f"{description}\n\n{suffix}"
 
     async def handler(ctx: ToolContext, args: Any) -> ToolOutcome:
+        # 热禁用时先撤准入：即使上一轮已经把工具快照带进提示词，真正调用也会被拒绝。
+        # 这是比"从注册表摘掉"更靠内的一层门，不给在途 turn 留后门。
+        if admission_check is not None and not admission_check():
+            return ToolOutcome(
+                content=f"MCP server {client.name} 已禁用，工具调用被拒绝",
+                is_error=True,
+                code=str(ErrorCode.TOOL_DENIED),
+            )
         payload = args.model_dump()
         denied = _guard_mcp_payload(
             payload,
@@ -829,7 +893,10 @@ class McpServerSpec(StrictModel):
 
 
 async def load_mcp_server(
-    spec: McpServerSpec, *, image_sink: ImageSink | None = None
+    spec: McpServerSpec,
+    *,
+    image_sink: ImageSink | None = None,
+    admission_check: Callable[[], bool] | None = None,
 ) -> tuple[McpStdioClient, list[ToolDefinition]]:
     """启动一个 server 并把它暴露的工具变成 `ToolDefinition`。
 
@@ -861,6 +928,7 @@ async def load_mcp_server(
             timeout_s=spec.timeout_s,
             allowed_uri_roots=spec.allowed_uri_roots,
             allow_remote_uris=spec.allow_remote_uris,
+            admission_check=admission_check,
         )
     except BaseException:
         # 列不出工具或构建阶段意外失败就没人会用到这个进程，留着它只是泄漏。

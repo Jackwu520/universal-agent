@@ -276,6 +276,30 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
         unread = sum(1 for item in history.items(limit=_MAX_PAGE) if int(item["id"]) > current)
         return {"acked": current, "last_id": last_id, "unread": unread}
 
+    # ——— R04：通知态四态诊断（只补通知，不重跑业务） ———
+
+    @router.get("/notify-state/recovery-candidates")
+    async def notify_state_recovery_candidates() -> dict[str, Any]:
+        """列出 notify_state=SUBMITTED/FAILED 的任务，供重启补偿与人工核对。
+
+        只读端点；补发由通知服务既有 recover()/process_retries() 与驱动启动补偿完成。
+        """
+        rt = deps.get_runtime()
+        tasks = getattr(rt, "unified_tasks", None)
+        if tasks is None:
+            return {"items": [], "count": 0}
+        pending = {"submitted", "sent", "pending", "failed", "delivery_unknown"}
+        items = [
+            {
+                "task_id": task.id,
+                "notify_state": str(task.notify_state or "none"),
+                "session_id": task.links.primary_session_id,
+            }
+            for task in tasks.list_tasks()
+            if str(task.notify_state or "").strip().lower() in pending
+        ]
+        return {"items": items, "count": len(items)}
+
     # ——— 后台作业（本进程 shell 句柄；非持久化） ———
 
     def _job_payload(handle: Any) -> dict[str, Any]:

@@ -198,6 +198,14 @@ class Policy:
         """只读预判：用于同批次并行可行性判断，不得消耗次数或写审计。"""
         return self.check(tool, arguments, danger)
 
+    def task_execution_block_reason(self, task_id: str | None, session_id: str) -> str | None:
+        """执行前按显式 task_id 查终态（CANCELLED/ARCHIVED）。
+
+        基类 Policy 没有任务事实源，默认放行以保持既有行为；统一授权 Policy
+        覆盖本方法，返回终态任务的明确拒绝原因。签名新增，不改既有调用。
+        """
+        return None
+
     def check(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
         for rule in reversed(self._rules):
             if rule.matches(tool, arguments):

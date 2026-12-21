@@ -14,8 +14,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
@@ -87,6 +88,41 @@ class PlanStepStatus(StrEnum):
     DONE = "done"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class TaskRunState(StrEnum):
+    """运行态：与业务 status、核验 verification 分开，通知失败不得改写它。"""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    WAIT_CHILD = "wait_child"
+    WAIT_APPROVAL = "wait_approval"
+    WAIT_VERIFY = "wait_verify"
+    # FIX-01：无计划任务已派发过首次执行（或重规划），模型既未产出计划也未声明完成，
+    # 且没有新的用户输入。驱动停止轮询防空转；用户回复（新 USER_MESSAGE）后恢复驱动。
+    WAIT_INPUT = "wait_input"
+    BLOCKED = "blocked"
+    DONE = "done"
+
+
+class TaskNotifyState(StrEnum):
+    """通知态：只记录通知投递结果，绝不参与业务状态裁决。"""
+
+    NONE = "none"
+    PENDING = "pending"
+    SENT = "sent"
+    FAILED = "failed"
+
+
+class RequirementsChangeEntry(BaseModel):
+    """一次用户要求变更的规范化摘要；只有 USER 入口可以追加。"""
+
+    version: int = Field(ge=1)
+    source_seq: int | None = None
+    actor: TaskActor = TaskActor.USER
+    normalized: str = Field(default="", max_length=_TEXT_MAX)
+    at: str = ""
+    reason: str = Field(default="", max_length=_SHORT_MAX)
 
 
 class TaskBrief(BaseModel):
@@ -169,13 +205,30 @@ class AutonomyConfig(BaseModel):
     updated_at: str = ""
 
 
+class ExecutionEvidence(StrEnum):
+    """交付产物的本轮执行证据（由会话工具事件投影，不由模型自报）。"""
+
+    CREATED = "created"  # 基线不存在 + 本轮成功写入
+    UPDATED = "updated"  # 基线已存在 + 本轮成功写入
+    EXECUTED = "executed"  # 本轮成功执行过引用该路径的 exec/destructive 工具；FIX-02 起不再证明文件生成/更新
+    UNKNOWN = "unknown"  # 没有可核对的本轮执行证据
+
+
 class TaskVerification(BaseModel):
-    """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。"""
+    """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。
+
+    `freshness` 描述证据相对本轮的新旧程度，默认 `unknown`；不由模型声明填充，
+    只能由核验器按调用方提供的基线推导或由调用方显式传入。
+    `require_fresh` 是本轮交付语义的明确标记：为 True 时，内容未变化且无本轮
+    执行证据的交付产物不得判为通过（见 acceptance.evaluate_acceptance）。
+    """
 
     verified: bool = False
     reason: str = Field(default="", max_length=_TEXT_MAX)
     source: TaskActor = TaskActor.SYSTEM
     evidence: tuple[str, ...] = ()
+    freshness: str = "unknown"
+    require_fresh: bool = False
 
 
 class TaskHistoryEntry(BaseModel):
@@ -204,6 +257,25 @@ class UnifiedTask(BaseModel):
     stage_results: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
     verification: TaskVerification | None = None
+    # 要求版本权威：旧 JSON 缺这些键时取默认值，不影响原有 status/verification 语义。
+    requirements_version: int | None = None
+    requirements_source_seq: int | None = None
+    requirements_normalized: str | None = Field(default=None, max_length=_TEXT_MAX)
+    requirements_change_history: tuple[RequirementsChangeEntry, ...] = Field(default_factory=tuple)
+    # R08：模型提出的任务书变更候选提案（未生效）。actor 恒为 MODEL，确认只能通过 USER
+    # 入口 amend_brief；旧 JSON 缺此键时取 None，不影响原有版本/基线语义。
+    brief_change_proposal: dict[str, Any] | None = None
+    # 交付产物基线：只覆盖 brief.deliverables 明确声明的路径（不是全工作区扫描）。
+    # 值为创建/激活（或 amend 重采）时该路径的 sha256；None 表示当时不存在/不可读。
+    # baseline_requirements_version 把基线与要求版本绑定，防止跨版本/跨任务复用；
+    # 三者均为 None 时是旧 JSON，行为与引入基线之前完全一致。
+    task_baseline: dict[str, str | None] | None = None
+    baseline_version: int | None = None
+    baseline_requirements_version: int | None = None
+    baseline_captured_at: str | None = None
+    # 四态分离：status=业务、verification=核验、run_state=运行、notify_state=通知。
+    run_state: str | None = None
+    notify_state: str | None = None
     # 子任务因父任务暂停而被连带暂停（resume 时只恢复这些，不误恢复用户单独暂停的）。
     pause_from_parent: bool = False
     created_at: str = ""
@@ -232,9 +304,15 @@ class UnifiedTaskService(Protocol):
 
     def bind_session(self, task_id: str, session_id: str) -> UnifiedTask: ...
 
+    def bind_task_workspace(self, task_id: str, workspace: Path | str | None) -> UnifiedTask: ...
+
     def create(self, task_id: str, name: str, objective: str, **kwargs: Any) -> UnifiedTask: ...
 
     def amend_brief(self, task_id: str, **kwargs: Any) -> UnifiedTask: ...
+
+    def propose_brief_change(
+        self, task_id: str, patch: Mapping[str, Any], **kwargs: Any
+    ) -> dict[str, Any]: ...
 
     def set_plan(
         self,
@@ -269,6 +347,45 @@ class UnifiedTaskService(Protocol):
     def complete(
         self, task_id: str, verification: TaskVerification, **kwargs: Any
     ) -> UnifiedTask: ...
+
+    def baseline_snapshot_for(self, task_id: str) -> Mapping[str, str | None] | None: ...
+
+    def record_session_events(self, task_id: str, events: Sequence[Any]) -> None: ...
+
+    def execution_evidence_for(self, task_id: str, deliverable_path: str) -> ExecutionEvidence: ...
+
+    def evaluate_task_verification(
+        self,
+        task_id: str,
+        *,
+        workspace: Path | None,
+        evidence: Sequence[str] = (),
+        freshness: str | None = None,
+        baseline_snapshot: Mapping[str, str | None] | None = None,
+        require_fresh: bool | None = None,
+        actor: TaskActor = TaskActor.SYSTEM,
+    ) -> TaskVerification: ...
+
+    def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
+
+    def record_dispatch(self, task_id: str, action: str, *, event_seq: int | None = None) -> None: ...
+
+    def dispatch_watermark(self, task_id: str, action_prefix: str) -> int | None: ...
+
+    def has_any_dispatch(self, task_id: str) -> bool: ...
+
+    def first_execution_block_reason(self, task_id: str) -> str | None: ...
+
+    def reject_brief_change(
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        expected_proposal_hash: str | None = None,
+    ) -> UnifiedTask: ...
+
+    def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
 
     def propose_autonomy(self, task_id: str, direction: str, **kwargs: Any) -> UnifiedTask: ...
 

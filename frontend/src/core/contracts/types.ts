@@ -122,6 +122,11 @@ export interface TaskActions {
   cancel_driver: boolean
   confirm: boolean
   reverify: boolean
+  /** 按 task_id 操作的统一任务动作（旧后端/legacy 投影可能缺字段）。 */
+  cancel?: boolean
+  archive?: boolean
+  amend?: boolean
+  verify?: boolean
 }
 
 export interface TaskProjection {
@@ -719,8 +724,49 @@ export interface TaskAggregateItem {
   readonly?: boolean
 }
 
+/**
+ * `/task-views` 的任务中心记录：task_id 是唯一业务身份，四态来自 UnifiedTask。
+ * `session_id` 等旧字段保留作兼容投影，不参与任务裁决。
+ */
+export interface TaskViewRecord extends TaskAggregateItem {
+  task_id: string
+  source: 'unified' | 'legacy_goal'
+  primary_session_id: string | null
+  session_ids: string[]
+  /** 业务态（UnifiedTaskStatus）；缺字段为 unknown。 */
+  status: string
+  /** 核验态（verified / unverified / unknown）。 */
+  verification: string
+  /** 运行态（TaskRunState）；缺字段为 unknown。 */
+  run_state: string
+  /** 通知态（TaskNotifyState）；缺字段为 unknown。 */
+  notify_state: string
+  requirements_version: number | null
+  name?: string
+  description?: string
+  /** FIX-05：原任务书摘要（原要求/约束/交付物/验收条件），供变更确认卡片对照。 */
+  brief?: {
+    objective: string
+    requirements: string[]
+    constraints: string[]
+    deliverables: string[]
+    acceptance: Array<{ kind: string; path: string; value: string | null }>
+  }
+  /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
+  brief_change_proposal?: {
+    /** CLOSE-03：提案校验指纹——确认/拒绝时回传，后端不一致即 409。 */
+    proposal_hash: string
+    base_version: number | null
+    patch: Record<string, unknown>
+    reason: string
+    source_event_seq: number | null
+    needs_confirm: boolean
+    at: string
+  } | null
+}
+
 export interface TasksPage {
-  items: TaskAggregateItem[]
+  items: TaskViewRecord[]
   total: number
   scanned: number
   truncated: boolean

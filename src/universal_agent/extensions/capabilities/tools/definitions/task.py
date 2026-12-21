@@ -217,6 +217,9 @@ def build_task_tool() -> ToolDefinition:
                     "mode": "background",
                     "readonly": args.readonly,
                     "state": record.state.value,
+                    # 父子状态接续：提交回执只是"已在跑"，不是结论、更不是父级验收。
+                    "verified": False,
+                    "acceptance": "pending",
                 },
             )
 
@@ -231,6 +234,11 @@ def build_task_tool() -> ToolDefinition:
                 "steps": result.steps,
                 "readonly": args.readonly,
                 "mode": "blocking",
+                # 父子状态接续：子代理结论只是"声明完成"（B-1 统一裁决 verified=False），
+                # 与父级验收是两件事。显式回传这两个字段，避免上层把子任务成功
+                # 误读成父级已核验通过；reason 保留子任务自身的执行状态。
+                "verified": False,
+                "acceptance": "declared",
             },
         )
 

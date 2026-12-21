@@ -95,6 +95,24 @@ class NoticeRequest:
     actions: list[NoticeAction] | None = None
     ttl: timedelta | None = None
     attention: dict[str, Any] | None = None
+    # R04：稳定通知去重维度。仅在显式给出时参与 dedupe_key，旧调用方不受影响。
+    requirements_version: int | None = None
+    event_seq: int | None = None
+
+
+def notify_phase_from_notification(note: Notification) -> str:
+    """把一条通知的投递/反馈状态映射成任务通知四态字符串。
+
+    已读优先（用户反馈是独立事实）；其次可靠送达/失败；其余（含 DELIVERY_UNKNOWN、
+    SUBMITTED）统一记为 SUBMITTED——渠道未给出确认时不谎称送达。
+    """
+    if note.feedback.read:
+        return "read"
+    if note.delivery is DeliveryState.DELIVERED:
+        return "delivered"
+    if note.delivery is DeliveryState.FAILED:
+        return "failed"
+    return "submitted"
 
 
 class NotificationService:
@@ -125,6 +143,24 @@ class NotificationService:
         self._retry_backoff_s = retry_backoff_s
         self._attention = AttentionPolicy(store, aggregate_window_s=aggregate_window_s)
         self._clock = clock or utcnow
+        # 可选回写槽：(task_id, notify_state, reason) -> None，由 bootstrap/driver 注册。
+        # 平台层不 import runtime：回写目标由调用方注入，异常隔离。
+        self._notify_state_sink: Callable[[str, str, str], None] | None = None
+
+    def register_notify_state_sink(self, sink: Callable[[str, str, str], None] | None) -> None:
+        """注册/注销通知态回写（签名 (task_id, state, reason) -> None）。"""
+        self._notify_state_sink = sink
+
+    def _emit_notify_state(self, note: Notification, reason: str = "") -> None:
+        """把通知四态回写到所属任务；没有关联 task_id 或未注册槽时为空操作。"""
+        if self._notify_state_sink is None or not note.task_id:
+            return
+        try:
+            self._notify_state_sink(
+                note.task_id, notify_phase_from_notification(note), reason
+            )
+        except Exception:  # pragma: no cover - 通知审计旁路
+            _LOGGER.warning("notify state sink failed for %s", note.id, exc_info=True)
 
     # —— 渠道注册 ——
 
@@ -163,6 +199,21 @@ class NotificationService:
     async def raise_notice(self, request: NoticeRequest) -> Notification | None:
         """生成一条通知。返回 None 表示去重/策略抑制，不产生重复通知。"""
         now = self._clock()
+        channels = request.channels or self._default_channels()
+        discriminator = request.discriminator
+        # R04：稳定 task_id + requirements_version + 事件 seq + 渠道 共同去重。
+        # 仅当产出方显式给出版本/seq 时追加，旧产出方的 dedupe_key 完全不变。
+        if request.requirements_version is not None or request.event_seq is not None:
+            discriminator = "|".join(
+                part
+                for part in (
+                    discriminator,
+                    f"v{request.requirements_version or 0}",
+                    f"seq{request.event_seq or 0}",
+                    f"ch{','.join(sorted(channels))}",
+                )
+                if part
+            )
         dedupe_key = build_dedupe_key(
             request.source,
             request.type,
@@ -170,13 +221,14 @@ class NotificationService:
             session_id=request.session_id,
             approval_id=request.approval_id,
             event_id=request.event_id,
-            discriminator=request.discriminator,
+            discriminator=discriminator,
         )
         # 去重：相同 dedupe_key 已存在 → 不重复创建（任务书 §7.2）。
         existing = self._store.get_by_dedupe(dedupe_key)
         if existing is not None:
+            # 同一终态事件重复到达时，按已有通知的当前四态回写一次（读状态不重复投递）。
+            self._emit_notify_state(existing, "duplicate terminal event")
             return None
-        channels = request.channels or self._default_channels()
         decision = self._attention.decide(
             source=request.source,
             type_=request.type,
@@ -215,7 +267,9 @@ class NotificationService:
         if created is None:  # 并发下另一个协程刚创建同 dedupe_key
             return None
         await self._deliver(created)
-        return self._store.get(created.id) or created
+        result = self._store.get(created.id) or created
+        self._emit_notify_state(result, "notice raised")
+        return result
 
     def _default_channels(self) -> list[str]:
         return [c.name for c in self._store.list_channels() if c.enabled]
@@ -351,22 +405,22 @@ class NotificationService:
         ):
             return False
         state = DeliveryState.DELIVERED if confirmed else DeliveryState.DELIVERY_UNKNOWN
-        self._store.update(
-            note.model_copy(
-                update={
-                    "delivery": state,
-                    "attempts": [
-                        *note.attempts,
-                        DeliveryAttempt(
-                            channel=channel,
-                            at=self._clock(),
-                            state=state,
-                            detail="channel callback",
-                        ),
-                    ],
-                }
-            )
+        updated = note.model_copy(
+            update={
+                "delivery": state,
+                "attempts": [
+                    *note.attempts,
+                    DeliveryAttempt(
+                        channel=channel,
+                        at=self._clock(),
+                        state=state,
+                        detail="channel callback",
+                    ),
+                ],
+            }
         )
+        self._store.update(updated)
+        self._emit_notify_state(updated, "delivery confirmed")
         return True
 
     async def retry_failed(self, note_id: str) -> bool:
@@ -376,6 +430,8 @@ class NotificationService:
             return False
         self._store.update(note.model_copy(update={"delivery": DeliveryState.PENDING}))
         await self._deliver(self._store.get(note_id) or note)
+        result = self._store.get(note_id) or note
+        self._emit_notify_state(result, "manual retry")
         return True
 
     # —— 恢复 ——
@@ -386,6 +442,7 @@ class NotificationService:
         requeued = 0
         for note in self._store.pending():
             await self._deliver(note)
+            self._emit_notify_state(self._store.get(note.id) or note, "recover redelivery")
             requeued += 1
         stats["redelivered"] = requeued
         for key, value in (await self.process_retries()).items():
@@ -406,6 +463,7 @@ class NotificationService:
                 note.model_copy(update={"delivery": DeliveryState.PENDING, "next_retry_at": None})
             )
             await self._deliver(self._store.get(note.id) or note)
+            self._emit_notify_state(self._store.get(note.id) or note, "retry")
             processed += 1
         return {"processed": processed}
 
@@ -473,7 +531,10 @@ class NotificationService:
             NoticeAction.OPEN_APPROVAL,
         ):
             fb.responded_at = now
-        self._store.update(note.model_copy(update={"feedback": fb}))
+        updated = note.model_copy(update={"feedback": fb})
+        self._store.update(updated)
+        # 用户已读是独立事实：回写任务 notify_state=read，但不改变投递状态。
+        self._emit_notify_state(updated, f"feedback:{action.value}")
         if self._action_handler is not None:
             # 回调失败不影响反馈记录（feedback 已落盘）；由调用方决定是否补偿。
             try:
@@ -484,6 +545,10 @@ class NotificationService:
 
     def list_notifications(self, **filters: Any) -> list[Notification]:
         return self._store.list_all(**filters)
+
+    def list_for_task(self, task_id: str) -> list[Notification]:
+        """按稳定 task_id 列出通知；重启补偿据此避免重复建记录。"""
+        return [note for note in self._store.list_all() if note.task_id == task_id]
 
     def get_notification(self, note_id: str) -> Notification | None:
         return self._store.get(note_id)

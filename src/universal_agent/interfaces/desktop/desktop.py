@@ -31,10 +31,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import logging
 import os
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from universal_agent.interfaces.api.server import (
@@ -92,6 +95,7 @@ __all__ = [
     "find_browser",
     "forget_port",
     "main",
+    "pair_admin_url",
     "port_file",
     "preferred_port",
     "probe_backend",
@@ -136,6 +140,43 @@ def find_browser() -> Path | None:
         Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
     ]
     return next((path for path in candidates if path.is_file()), None)
+
+
+def pair_admin_url(url: str, data_dir: Path, host: str = "127.0.0.1") -> str:
+    """桌面可信初始化：把管理会话交给即将打开的浏览器。
+
+    读 `backend.json` 里的控制凭据，用 header 调 `/api/admin/session?pair=1` 换
+    **一次性配对码**，再让浏览器访问 `/api/admin/session?code=...` 领取 HttpOnly
+    cookie 并 302 回首页。长期 token 只出现在请求 header，不进 URL、日志、前端
+    源码或可读配置响应；配对码短时单次，泄露也无法复用。
+
+    读不到凭据或换票失败时返回原 URL 并给出明确提示，不打印 token/配对码。
+    """
+    info = read_control(data_dir)
+    base = url.rstrip("/")
+    if info is None:
+        _log.warning(
+            "读不到 backend.json 控制凭据：浏览器将没有管理会话。"
+            "本机配对路径：确认后端数据目录里的 backend.json 含 token，"
+            "再用 header X-UA-Control-Token 调 %s/api/admin/session?pair=1 获取一次性配对码。",
+            base,
+        )
+        return base
+    request = urllib.request.Request(
+        f"{base}/api/admin/session?pair=1",
+        method="GET",
+        headers={"X-UA-Control-Token": info["token"]},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        code = payload.get("code")
+        if not isinstance(code, str) or not code:
+            raise ValueError("empty pair code")
+    except Exception as exc:  # 网络/HTTP/JSON 任一失败都退回非管理会话
+        _log.warning("管理会话换票失败（%s），浏览器将以普通会话启动", type(exc).__name__)
+        return base
+    return f"{base}/api/admin/session?code={urllib.parse.quote(code)}"
 
 
 def run_edge_app(url: str, *, home: Path) -> bool:
@@ -479,10 +520,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         _log.info("后端就绪 %s", url)
 
+    # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
+    # 日志只记不含配对码的原始 URL，避免任何凭据进入日志文件。
+    browser_url = pair_admin_url(url, data_dir, args.host)
     # 窗口只是后端的一个客户端：关窗只退出本进程，后端与常驻组件继续运行。
     if args.shell == "webview":
-        run_window(url, debug=args.debug)
-    elif run_edge_app(url, home=home):
+        run_window(browser_url, debug=args.debug)
+    elif run_edge_app(browser_url, home=home):
         _log.info("窗口由已有实例承接，后端继续在 %s 服务", url)
     _log.info("窗口客户端退出，后端保持运行 %s", url)
     return 0

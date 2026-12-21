@@ -269,6 +269,11 @@ class ToolDefinition:
     args_model: type[BaseModel]
     handler: ToolHandler
     danger: DangerLevel = DangerLevel.READ
+    # CLOSE-01：工具**明确声明**哪些参数键指向被操作的资源目标（如 write_file 的
+    # `path`）。执行证据投影只解析这些键、按工作区规范化后与交付目标严格相等才
+    # 算命中——不再遍历全部参数值猜路径（正文里偶然出现的路径字符串不再误导）。
+    # 不声明 = 不产生工作区写证据（reminder/heartbeat 等非交付类写工具的默认）。
+    target_args: tuple[str, ...] = ()
     # 并行执行的唯一依据：这个工具不会与同批次的其它工具互相干扰。
     # 默认 False 是刻意的（P-005 fail-closed）——猜错的代价是数据竞争，而不是慢一点。
     concurrency_safe: bool = False

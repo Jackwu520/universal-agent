@@ -35,11 +35,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from universal_agent.agent.context.session.events import (
+    SessionEvent,
+    SessionEventType,
+)
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.kernel.events.bus import TypedEventBus
@@ -50,6 +54,12 @@ from universal_agent.agent.kernel.types.goal import (
     GoalPhase,
     VerificationSource,
     VerificationState,
+)
+from universal_agent.agent.kernel.types.task import (
+    PlanStepStatus,
+    TaskActor,
+    TaskRunState,
+    TaskVerification,
 )
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
 from universal_agent.agent.runtime.state.events import (
@@ -62,15 +72,20 @@ from universal_agent.agent.runtime.state.events import (
 from universal_agent.agent.runtime.task.driver import (
     DRIVER_INBOX_SOURCE,
     CompletionCheck,
+    NoReadyReason,
     RoundDisposition,
     RoundFollowUp,
     TaskStatus,
     assess_task,
     begin_round,
+    build_first_execution_instruction,
+    build_replan_instruction,
     build_round_instruction,
+    classify_no_ready,
     decide_after_round,
     recovery_notes,
 )
+from universal_agent.agent.runtime.task.service import TaskNotifyPhase
 from universal_agent.security.policy.permission import Approver, PermissionMode
 
 if TYPE_CHECKING:
@@ -79,6 +94,16 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 _DRIVER_STOP_WAIT_S = 10.0
+# 这些运行态已经由结构化原因分类：没有新事件（子任务回传/审批释放）就不再空转。
+# WAIT_INPUT（FIX-01）例外：有新用户输入时由 _unified_run_state_ready 恢复驱动。
+_WAIT_RUN_STATES = frozenset(
+    {
+        TaskRunState.WAIT_CHILD.value,
+        TaskRunState.WAIT_APPROVAL.value,
+        TaskRunState.WAIT_VERIFY.value,
+        TaskRunState.WAIT_INPUT.value,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +113,9 @@ class RoundReport:
     ran: bool
     disposition: RoundDisposition | None = None
     detail: str | None = None
+    # 无 ready 步骤时的结构化原因；不是通过 progress 猜出来的完成结论。
+    no_ready_reason: NoReadyReason | None = None
+    verification: TaskVerification | None = None
 
 
 RoundBody = Callable[[SessionLog, Agent, TypedEventBus], Awaitable[None]]
@@ -157,6 +185,276 @@ def _workspace_for(log: SessionLog, runtime: Runtime) -> Path | None:
     return Path(workspace) if workspace else None
 
 
+_TERMINAL_STATUSES = frozenset({"completed", "cancelled", "archived"})
+
+
+def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
+    """把终态判定映射成既有通知类型；非终态判定不发完成通知。"""
+    from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+
+    if disposition in (RoundDisposition.BLOCK, RoundDisposition.WAIT_BLOCKED):
+        return NoticeType.TASK_BLOCKED
+    if disposition is RoundDisposition.COMPLETE_UNVERIFIED:
+        return NoticeType.TASK_FAILED
+    if disposition is RoundDisposition.COMPLETE:
+        return NoticeType.TASK_COMPLETED
+    return None
+
+
+async def _settle_terminal_permissions(runtime: Runtime, task_id: str, task: Any) -> None:
+    """结算剩余执行权限/审批/子任务；任何失败都只记日志，不回滚业务终态。
+
+    调用方限制：`runtime.approvals.cancel_for_task_settlement` 是 B5 统一结算入口
+    （内部复用 authorization.cancel_for_task）；`mark_task_terminal` 只接受
+    cancelled/archived，completed 由 complete() 内的 A-2 terminal callback（同步版）
+    登记，这里不重复调用，避免越界改授权服务。
+    """
+    approvals = getattr(runtime, "approvals", None)
+    if approvals is not None:
+        try:
+            await approvals.cancel_for_task_settlement(
+                task_id, reason="unified task terminal settlement", actor="system"
+            )
+        except Exception:
+            _LOGGER.warning("terminal permission settlement failed for %s", task_id, exc_info=True)
+    service = runtime.unified_tasks
+    for child_id in task.links.child_ids:
+        child = service.get(child_id)
+        if child is None or str(child.status.value) in _TERMINAL_STATUSES:
+            continue
+        try:
+            service.cancel(child_id, actor=TaskActor.SYSTEM, reason="parent reached terminal")
+        except Exception:
+            _LOGGER.warning("terminal child settlement failed for %s", child_id, exc_info=True)
+
+
+async def finalize_task_terminal(
+    runtime: Runtime,
+    task_id: str,
+    verification: TaskVerification,
+    followup: RoundFollowUp | None = None,
+    *,
+    session_id: str | None = None,
+    event_seq: int | None = None,
+) -> RoundReport:
+    """统一终态链路（唯一入口）：业务→核验→run_state→权限结算→通知→回写→独立恢复。
+
+    ①complete() 持久化业务状态并同时持久化核验结果（②）；③set_run_state(DONE)；
+    ④结算剩余权限/审批/子任务；⑤⑥emit_task_notice 先持久化通知再投递；
+    ⑦按稳定 task_id 回写 notify_state 四态；⑧投递失败只登记 FAILED，由既有
+    NotificationService.recover()/process_retries() 独立重试，绝不重跑业务。
+    """
+    service = runtime.unified_tasks
+    task = service.get(task_id)
+    if task is None:
+        return RoundReport(False, detail=f"unified task {task_id} not found")
+    sid = session_id or task.links.primary_session_id
+    disposition = followup.disposition if followup is not None else None
+    reason = (
+        (followup.reason if followup is not None else None)
+        or verification.reason
+        or "任务状态更新"
+    )
+
+    service.complete(task_id, verification)  # ①② 业务状态 + 核验结果
+    service.set_run_state(task_id, TaskRunState.DONE.value, reason="terminal")  # ③
+    await _settle_terminal_permissions(runtime, task_id, task)  # ④
+
+    state = TaskNotifyPhase.NONE.value
+    note: Any | None = None
+    notice_type = _terminal_notice_type(disposition)
+    notifications = getattr(runtime, "notifications", None)
+    if notifications is not None and notice_type is not None:
+        from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
+        from universal_agent.platform.infrastructure.notifications.service import (
+            notify_phase_from_notification,
+        )
+
+        try:
+            note = await emit_task_notice(
+                notifications,
+                task_id=task_id,  # 稳定 task_id：Goal 与 UnifiedTask 共用同一去重身份
+                session_id=sid,
+                type_=notice_type,
+                title=f"任务{notice_type.value}",
+                body=(followup.notice if followup is not None else None) or reason,
+                requirements_version=task.requirements_version,
+                event_seq=event_seq or task.revision,
+            )
+            if note is not None:
+                state = notify_phase_from_notification(note)
+            else:
+                # 去重命中：按已有通知回写当前四态，不能写 NONE 抹掉已投递事实。
+                existing = notifications.list_for_task(task_id)
+                state = (
+                    notify_phase_from_notification(existing[-1])
+                    if existing
+                    else TaskNotifyPhase.NONE.value
+                )
+        except Exception:
+            state = TaskNotifyPhase.FAILED.value
+            _LOGGER.warning("terminal notice failed for task %s", task_id, exc_info=True)
+    _record_notify_state(runtime, task_id, state, reason=reason)  # ⑦
+    # ⑧ 失败恢复由通知服务既有 recover()/process_retries() 承担；业务不重跑。
+    return RoundReport(
+        True,
+        disposition,
+        detail=reason,
+        verification=verification,
+    )
+
+
+async def _finalize_unified_verification(
+    service: Any,
+    task_id: str,
+    workspace: Path | None,
+    *,
+    runtime: Runtime | None = None,
+    session_id: str | None = None,
+    followup: RoundFollowUp | None = None,
+    event_seq: int | None = None,
+    events: Sequence[SessionEvent] | None = None,
+) -> RoundReport | None:
+    """所有步骤结束后进入最终核验；不凭 progress=1 或模型声明判 verified。
+
+    FIX-01：没有正式步骤的 DIRECT 任务也走同一条核验链——只要它带着
+    "已声明完成"（模型声明 verified=False）且业务仍活动，就用权威条件重新裁决；
+    没有声明就返回 None，交给首次执行/常规驱动分支。
+    """
+    task = service.get(task_id)
+    if task is None:
+        return None
+    if task.plan.steps:
+        if any(
+            step.status not in (PlanStepStatus.DONE, PlanStepStatus.SKIPPED)
+            for step in task.plan.steps
+        ):
+            return None
+    else:
+        declared = task.verification
+        if (
+            declared is None
+            or declared.verified
+            or str(getattr(task.status, "value", task.status)) not in ("active", "blocked")
+        ):
+            return None
+    # 本轮执行证据来自会话工具事件，不是模型自报；基线从任务对象读回（不重新采集）。
+    if events is not None:
+        try:
+            service.record_session_events(task_id, events)
+        except (AttributeError, TypeError):  # 兼容旧 service 桩
+            pass
+    baseline_snapshot = None
+    try:
+        baseline_snapshot = service.baseline_snapshot_for(task_id)
+    except (AttributeError, TypeError):  # 兼容旧 service 桩
+        pass
+    verification = service.evaluate_task_verification(
+        task_id, workspace=workspace, baseline_snapshot=baseline_snapshot
+    )
+    reason = NoReadyReason.ALL_DONE_PENDING_VERIFY
+    if verification.verified:
+        if runtime is None:
+            # 兼容旧调用：没有 runtime 时只落业务状态，不走通知链。
+            service.complete(task_id, verification)
+        else:
+            await finalize_task_terminal(
+                runtime,
+                task_id,
+                verification,
+                followup,
+                session_id=session_id,
+                event_seq=event_seq,
+            )
+        return RoundReport(
+            True,
+            detail=verification.reason,
+            no_ready_reason=reason,
+            verification=verification,
+        )
+    service.set_run_state(task_id, TaskRunState.WAIT_VERIFY.value, reason=verification.reason)
+    return RoundReport(
+        True,
+        detail=verification.reason,
+        no_ready_reason=reason,
+        verification=verification,
+    )
+
+
+def _has_user_input_since(log: SessionLog, watermark: int) -> bool:
+    """水位之后是否出现过真实用户消息（USER_MESSAGE）。
+
+    驱动指令是 developer 消息（source=driver），不算用户输入；模型子代理回传、
+    工具事件也不算。只有用户新发言才能再次唤醒无计划任务的派发。
+    """
+    return any(
+        event.type is SessionEventType.USER_MESSAGE and event.seq > watermark
+        for event in log.events
+    )
+
+
+def _planless_dispatch(
+    service: Any,
+    task_id: str,
+    task: Any,
+    log: SessionLog,
+    reason: NoReadyReason,
+) -> str | None:
+    """FIX-01：无 ready 步骤时，判定是否把任务交给既有 Agent Loop。
+
+    - 新任务有明确目标、授权有效、尚未执行过 → 首次执行（模型自主选路径）；
+    - 计划失效但目标仍清晰 → 按要求版本受控重规划（每版本一次）；
+    - 已派发过且没有新用户输入 → None（进入结构化等待，不空转）；
+    - 门禁不过（未激活/无目标/撤权）→ None（绝不绕过权限）。
+    """
+    if reason is NoReadyReason.MISSING_INPUT:
+        prefix = "dispatch_first_execution"
+        build = build_first_execution_instruction
+    elif reason is NoReadyReason.PLAN_INVALID:
+        version = task.requirements_version or 1
+        prefix = f"dispatch_replan_v{int(version)}"
+        build = build_replan_instruction
+    else:
+        return None
+    block = None
+    try:
+        block = service.first_execution_block_reason(task_id)
+    except (AttributeError, TypeError):  # 兼容旧 service 桩
+        block = None if task.brief.objective.strip() else "task has no objective"
+    if block is not None:
+        return None
+    watermark = None
+    try:
+        watermark = service.dispatch_watermark(task_id, prefix)
+    except (AttributeError, TypeError):
+        watermark = None
+    if watermark is not None and not _has_user_input_since(log, watermark):
+        return None
+    seq = log.events[-1].seq if log.events else 0
+    try:
+        service.record_dispatch(task_id, prefix, event_seq=seq)
+    except (AttributeError, TypeError):
+        pass
+    return build(task)
+
+
+def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> bool:
+    """sweep 门：WAIT_INPUT 的任务在有新用户输入后恢复驱动，其余等待态不空转。"""
+    state = str(getattr(unified, "run_state", "") or "")
+    if not state or state not in _WAIT_RUN_STATES:
+        return True
+    if state != TaskRunState.WAIT_INPUT.value:
+        return False
+    watermark = None
+    try:
+        watermark = service.dispatch_watermark(unified.id, "dispatch_")
+    except (AttributeError, TypeError):
+        watermark = None
+    if watermark is None:
+        return True
+    return _has_user_input_since(log, watermark)
+
+
 async def execute_unified_task_round(
     *,
     runtime: Runtime,
@@ -172,26 +470,62 @@ async def execute_unified_task_round(
     """
     service = runtime.unified_tasks
     task_id = str(getattr(task, "id", ""))
+    workspace = _workspace_for(log, runtime)
+    # 创建入口未带 workspace 时，用会话实际工作区补齐绑定并在执行前采基线（幂等）。
+    try:
+        service.bind_task_workspace(task_id, workspace)
+    except (AttributeError, TypeError):  # 兼容旧 service 桩
+        pass
     # 程序完成绑定，不让模型为了"能开始干活"先调 bind_session/resume。
     service.activate_for_session(task_id, session_id)
-    workspace = _workspace_for(log, runtime)
     current, advanced = service.advance_from_evidence(task_id, workspace=workspace)
     if current.status.value in ("completed", "cancelled", "archived"):
         return RoundReport(False, detail=f"unified task is {current.status.value}")
+    # 全部步骤已结束：先走最终核验，不再直接 return，也不凭 progress 判完成。
+    # R04：该提前返回路径必须走完整终态链路（含用户通知），不能跳过。
+    final_report = await _finalize_unified_verification(
+        service, task_id, workspace,
+        runtime=runtime, session_id=session_id, events=log.events,
+    )
+    if final_report is not None:
+        return final_report
     if agent.status is not AgentStatus.IDLE or agent.inbox.pending() > 0:
         return RoundReport(False, detail="agent busy")
     ready = service.ready_steps(task_id)
-    if current.plan.steps and not ready:
-        return RoundReport(False, detail=f"no ready step (advanced={','.join(advanced)})")
-
-    lines = [f"统一任务 {task_id}：{current.brief.objective}"]
-    if ready:
+    dispatch: str | None = None
+    if not ready:
+        reason = classify_no_ready(current)
+        dispatched_before = True
+        try:
+            dispatched_before = service.has_any_dispatch(task_id)
+        except (AttributeError, TypeError):
+            dispatched_before = False
+        dispatch = _planless_dispatch(service, task_id, current, log, reason)
+        if dispatch is None:
+            detail = f"no ready step ({reason.value}; advanced={','.join(advanced)})"
+            # FIX-01：无计划且已派发过（或门禁不放行）时进入结构化等待，
+            # 不再每秒重复唤醒空转；新用户输入会让 sweep 恢复驱动。
+            state = (
+                TaskRunState.WAIT_INPUT.value
+                if reason in (NoReadyReason.MISSING_INPUT, NoReadyReason.PLAN_INVALID)
+                and dispatched_before
+                else reason.value
+            )
+            service.set_run_state(task_id, state, reason=detail)
+            return RoundReport(False, detail=detail, no_ready_reason=reason)
+        service.set_run_state(
+            task_id, TaskRunState.RUNNING.value, reason="planless dispatch to agent loop"
+        )
+        agent.send(dispatch, source=DRIVER_INBOX_SOURCE, task_id=task_id)
+    else:
+        service.set_run_state(task_id, TaskRunState.RUNNING.value, reason=f"ready={len(ready)}")
+        lines = [f"统一任务 {task_id}：{current.brief.objective}"]
         lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
-    if current.failures:
-        lines.append(f"上一轮阻塞：{current.failures[-1]}")
-    if current.stage_results:
-        lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
-    agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+        if current.failures:
+            lines.append(f"上一轮阻塞：{current.failures[-1]}")
+        if current.stage_results:
+            lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
+        agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
     try:
         await agent.run_turn()
     except asyncio.CancelledError:
@@ -199,6 +533,13 @@ async def execute_unified_task_round(
     except Exception as exc:  # 与 Goal 路径一致：异常不空转
         return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
     finished, advanced = service.advance_from_evidence(task_id, workspace=workspace)
+    final_report = await _finalize_unified_verification(
+        service, task_id, workspace,
+        runtime=runtime, session_id=session_id, events=log.events,
+    )
+    if final_report is not None:
+        return final_report
+    service.set_run_state(task_id, TaskRunState.IDLE.value, reason="round finished")
     return RoundReport(
         True,
         detail=f"unified task {task_id}; advanced={','.join(advanced)}; progress={finished.progress}",
@@ -272,7 +613,15 @@ async def execute_driven_round(
             reason=f"驱动执行异常：{type(exc).__name__}: {exc}"[:400],
             notice=f"后台任务已阻塞：驱动执行异常（{type(exc).__name__}）",
         )
-        await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
+        await _apply_followup(
+            runtime,
+            log,
+            followup,
+            goal_id=next_goal.id,
+            session_id=session_id,
+            task_id=unified.id if unified is not None else None,
+            event_seq=round_start_seq,
+        )
         return RoundReport(True, followup.disposition, followup.reason)
 
     # 3. 收尾判定并落状态（按权威验收条件核验实际环境）。
@@ -282,8 +631,49 @@ async def execute_driven_round(
         goal_id=next_goal.id,
         workspace=workspace,
     )
-    await _apply_followup(runtime, log, followup, goal_id=next_goal.id, session_id=session_id)
+    await _apply_followup(
+        runtime,
+        log,
+        followup,
+        goal_id=next_goal.id,
+        session_id=session_id,
+        task_id=unified.id if unified is not None else None,
+        event_seq=round_start_seq,
+    )
     return RoundReport(True, followup.disposition, followup.reason)
+
+
+def _record_notify_state(
+    runtime: Runtime, task_id: str, state: str, *, reason: str = ""
+) -> None:
+    """通知投递结果只写通知态；按显式 task_id（含已完成/终态任务）回写。
+
+    旧调用把 session_id 放在第二位：task_id 查不到时回退到会话解析，保持兼容；
+    但不再依赖 current_for_session 的活动任务过滤——那正是完成后写不进的根因。
+    """
+    try:
+        service = runtime.unified_tasks
+        task = service.get(task_id)
+        if task is None:
+            find = getattr(service, "find_for_session", None)
+            if find is not None:
+                task = find(task_id)
+        if task is not None:
+            # 用户已读优先：后续投递确认/重复终态事件不得把 read 降级。
+            if str(task.notify_state or "").lower() == "read" and state in (
+                "submitted",
+                "delivered",
+                "none",
+            ):
+                return
+            service.set_notify_state(task.id, state, reason=reason)
+    except Exception:  # pragma: no cover - 通知审计旁路
+        _LOGGER.warning("could not record notify state for %s", task_id, exc_info=True)
+
+
+# COMPLETE_UNVERIFIED 是"模型声明完成但核验失败"，业务并未终态，
+# 只走通知（TASK_FAILED），不进入最终结算；真正的终态只有 COMPLETE。
+_TERMINAL_FOLLOWUPS = frozenset({RoundDisposition.COMPLETE})
 
 
 async def _apply_followup(
@@ -293,7 +683,10 @@ async def _apply_followup(
     *,
     goal_id: str,
     session_id: str,
+    task_id: str | None = None,
+    event_seq: int | None = None,
 ) -> None:
+    """目标轮次收尾：Goal 状态迁移照旧；统一任务终态走完整终态链路。"""
     if followup.disposition is RoundDisposition.BLOCK:
         await _transition_goal(
             runtime,
@@ -317,41 +710,80 @@ async def _apply_followup(
             await _record_verification(
                 runtime, log, goal_id=goal_id, check=check, session_id=session_id
             )
+    service = runtime.unified_tasks
+    unified = service.get(task_id) if task_id else None
+    if (
+        unified is not None
+        and followup.disposition in _TERMINAL_FOLLOWUPS
+        and followup.verification is not None
+        and followup.verification.verified
+    ):
+        # 同一会话 Goal 与 UnifiedTask 并存时，统一任务终态只走这一条链路：
+        # 以稳定 task_id 发一次通知，避免 Goal 路径再发一条重复完成通知。
+        # 无核验结论/核验失败时不结算，防止"模型声明完成"被当成终态。
+        check = followup.verification
+        verification = TaskVerification(
+            verified=bool(check and check.verified),
+            reason=(check.reason if check else None) or followup.reason or "",
+            evidence=check.evidence if check else (),
+            source=TaskActor.SYSTEM,
+        )
+        await finalize_task_terminal(
+            runtime,
+            unified.id,
+            verification,
+            followup,
+            session_id=session_id,
+            event_seq=event_seq,
+        )
+        return
+
+    notify_state = TaskNotifyPhase.NONE.value
     if followup.notice:
         bus = runtime.notice_bus
         if bus is not None:
-            await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
-    # TASK-09：任务完成/失败/阻塞显式产出统一通知（先持久化）。
-    # 已有 followup.notice 经 notice_bus 桥接也会生成通知；这里按状态类型补充精确分类，
-    # 去重键按 (task, type, session) 稳定，重复事件不会重复创建。
+            try:
+                # 只喂既有 /notices SSE；bridge 已跳过 source="task"，不会再建统一通知。
+                await bus.emit(EVENT_NOTICE, NoticeRaised(text=followup.notice, source="task"))
+                notify_state = TaskNotifyPhase.SUBMITTED.value
+            except Exception:
+                notify_state = TaskNotifyPhase.FAILED.value
+                _LOGGER.warning("notice bus emit failed for session %s", session_id, exc_info=True)
+
+    find = getattr(service, "find_for_session", None)
+    found = find(session_id) if find is not None else None
+    canonical_id = task_id or (found.id if found is not None else goal_id)
+    req_version = found.requirements_version if found is not None else None
     notifications = getattr(runtime, "notifications", None)
+    note: Any | None = None
     if notifications is not None:
         from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
-        from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
 
-        task_notice_type: NoticeType | None = None
-        if (
-            followup.disposition is RoundDisposition.BLOCK
-            or followup.disposition is RoundDisposition.WAIT_BLOCKED
-        ):
-            task_notice_type = NoticeType.TASK_BLOCKED
-        elif followup.disposition is RoundDisposition.COMPLETE_UNVERIFIED:
-            task_notice_type = NoticeType.TASK_FAILED
-        elif followup.disposition is RoundDisposition.COMPLETE:
-            task_notice_type = NoticeType.TASK_COMPLETED
+        task_notice_type = _terminal_notice_type(followup.disposition)
         if task_notice_type is not None:
-            task_id = getattr(runtime.unified_tasks, "current_for_session", lambda _s: None)(
-                session_id
-            )
-            task_ref = getattr(task_id, "task_id", None) if task_id is not None else None
-            await emit_task_notice(
-                notifications,
-                task_id=task_ref or goal_id,
-                session_id=session_id,
-                type_=task_notice_type,
-                title=f"任务{task_notice_type.value}",
-                body=followup.notice or followup.reason or "任务状态更新",
-            )
+            try:
+                note = await emit_task_notice(
+                    notifications,
+                    task_id=canonical_id,
+                    session_id=session_id,
+                    type_=task_notice_type,
+                    title=f"任务{task_notice_type.value}",
+                    body=followup.notice or followup.reason or "任务状态更新",
+                    requirements_version=req_version,
+                    event_seq=event_seq,
+                )
+                if note is not None:
+                    notify_state = TaskNotifyPhase.SUBMITTED.value
+            except Exception:
+                notify_state = TaskNotifyPhase.FAILED.value
+                _LOGGER.warning("task notice failed for session %s", session_id, exc_info=True)
+    if note is not None:
+        from universal_agent.platform.infrastructure.notifications.service import (
+            notify_phase_from_notification,
+        )
+
+        notify_state = notify_phase_from_notification(note)
+    _record_notify_state(runtime, canonical_id, notify_state, reason=followup.reason or "")
 
 
 async def _record_verification(
@@ -504,6 +936,17 @@ class PersistentTaskDriver:
         self._inflight: dict[str, asyncio.Task[RoundReport]] = {}
         self._reports: dict[str, RoundReport] = {}
         self._completed_rounds = 0
+        # R04：启动补偿只做一次；通知态回写槽在此注册（终态任务也能按 id 写回）。
+        self._notify_recovered = False
+        notifications = getattr(runtime, "notifications", None)
+        if notifications is not None:
+            from universal_agent.platform.bootstrap.notification_wiring import (
+                mirror_task_notify_state,
+            )
+
+            register = getattr(notifications, "register_notify_state_sink", None)
+            if register is not None:
+                register(mirror_task_notify_state(runtime.unified_tasks))
         # 扫描串行化：即使有人并发调用 `sweep_once()`，同一会话也只会被启动一次。
         self._scan_lock = asyncio.Lock()
 
@@ -597,9 +1040,10 @@ class PersistentTaskDriver:
                     continue
                 assessment = assess_task(log.events, workspace=_workspace_for(log, self._runtime))
                 unified = self._runtime.unified_tasks.current_for_session(session_id)
-                unified_ready = unified is not None and unified.status.value in (
-                    "active",
-                    "blocked",
+                unified_ready = (
+                    unified is not None
+                    and unified.status.value in ("active", "blocked")
+                    and _unified_run_state_ready(self._runtime.unified_tasks, unified, log)
                 )
                 if not assessment.drivable and not unified_ready:
                     continue
@@ -658,9 +1102,27 @@ class PersistentTaskDriver:
         self._reports[session_id] = report
         return report
 
+    async def _recover_task_notifications(self) -> dict[str, int]:
+        """R04 启动补偿：notify_state=SUBMITTED/FAILED 只补通知，不重跑业务。
+
+        接在既有 `NotificationService.recover()/process_retries()` 之上：后者已由
+        application 启动装配调用，负责重投已有通知记录；这里只补缺记录并回写四态。
+        """
+        notifications = getattr(self._runtime, "notifications", None)
+        if notifications is None:
+            return {}
+        from universal_agent.platform.bootstrap.notification_wiring import (
+            recover_task_notifications,
+        )
+
+        return await recover_task_notifications(notifications, self._runtime.unified_tasks)
+
     async def _loop(self) -> None:
         while not self._stopping:
             try:
+                if not self._notify_recovered:
+                    self._notify_recovered = True
+                    await self._recover_task_notifications()
                 self._reap()
                 await self.sweep_once()
             except asyncio.CancelledError:
@@ -679,4 +1141,6 @@ __all__ = [
     "RuntimeTaskHost",
     "TaskHost",
     "execute_driven_round",
+    "execute_unified_task_round",
+    "finalize_task_terminal",
 ]

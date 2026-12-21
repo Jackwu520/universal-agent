@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import { ApiError, api } from '../../core/api/client'
+import {
+  ApiError,
+  api,
+  readToolState,
+  TOOL_STATE_KEYS,
+  TOOL_STATE_LABELS,
+} from '../../core/api/client'
 import type {
   Metrics,
   SettingsPatch,
@@ -49,6 +55,8 @@ interface SettingsDialogProps {
   appearance: AppearanceConfig
   onAppearance: (next: AppearanceConfig) => void
   metrics: Metrics | null
+  /** 当前会话；传给 /tools 才能让 declared/invoked 取真实证据，缺失仍显示 unknown。 */
+  sessionId?: string | null
   onWorkspaceSwitched: () => void
   onClose: () => void
 }
@@ -79,6 +87,7 @@ export function SettingsDialog({
   appearance,
   onAppearance,
   metrics,
+  sessionId,
   onWorkspaceSwitched,
   onClose,
 }: SettingsDialogProps) {
@@ -789,7 +798,7 @@ function AdvancedPane({
       )}
 
       <h3 className="pane__title pane__title--spaced">工具与技能清单</h3>
-      <ToolSection />
+      <ToolSection key={sessionId ?? 'none'} sessionId={sessionId} />
       <SkillSection />
     </div>
   )
@@ -866,7 +875,7 @@ function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
   )
 }
 
-function ToolSection() {
+function ToolSection({ sessionId }: { sessionId?: string | null }) {
   const [open, setOpen] = useState(false)
   const [tools, setTools] = useState<ToolInfo[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -875,7 +884,7 @@ function ToolSection() {
     if (!open || tools !== null) return
     let alive = true
     api
-      .tools()
+      .tools(sessionId ?? undefined)
       .then((list) => {
         if (alive) setTools(list)
       })
@@ -885,7 +894,7 @@ function ToolSection() {
     return () => {
       alive = false
     }
-  }, [open, tools])
+  }, [open, tools, sessionId])
 
   return (
     <details className="adv__fold" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -896,6 +905,11 @@ function ToolSection() {
       <div className="adv__cards">
         {error ? <div className="small cap__error">{error}</div> : null}
         {!tools && !error ? <div className="small faint">展开后读取…</div> : null}
+        {tools && (
+          <p className="small faint">
+            工具态六栏只读后端字段，缺字段显示 unknown（不按来源/风险推断）；未打开会话时 invoked=unknown。
+          </p>
+        )}
         {tools?.map((tool) => (
           <div className="card" key={tool.name}>
             <div className="card__title">
@@ -908,6 +922,17 @@ function ToolSection() {
                 <span className="tag">{tool.source}</span>
               </div>
             )}
+            <div className="card__tags tool-state">
+              {TOOL_STATE_KEYS.map((key) => (
+                <span
+                  className="tag"
+                  key={key}
+                  title={`${TOOL_STATE_LABELS[key]}：后端字段，缺失显示 unknown`}
+                >
+                  {TOOL_STATE_LABELS[key]}：{readToolState(tool, key)}
+                </span>
+              ))}
+            </div>
           </div>
         ))}
       </div>

@@ -763,3 +763,33 @@ def test_instruction_marks_goal_objective_as_data_not_instructions() -> None:
     start = text.index("<goal_objective>")
     end = text.index("</goal_objective>")
     assert "整理三份材料" in text[start:end]
+
+
+async def test_completion_without_acceptance_conditions_is_unverified(tmp_path: Path) -> None:
+    """FIX-03：goal.acceptance 为 None 时核验不得抛 AttributeError，也不得自动判成功。
+
+    完成声明结构合法（completed turn、无失败工具），但目标没有权威验收条件：
+    结论必须是「等待人工确认」的未验证，而不是异常或 verified。
+    """
+    log = await _new_log(tmp_path)
+    goal = _goal()  # acceptance=None（Goal 默认）
+    log.goal_change(goal, operation="create", turn=0, step=0)
+    _seed_round(log, goal)
+    log.turn_start(1, task_id="g1", trigger="driver")
+    log.step_start(1, 1)
+    log.step_end(1, 1, finish="stop")
+    log.goal_change(
+        _goal(phase=GoalPhase.COMPLETE, revision=2, rounds_started=1),
+        operation="complete",
+        turn=1,
+        step=1,
+    )
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    current = fold_goal(log.events)
+    assert current is not None and current.acceptance is None
+    # 旧实现在这里访问 None.conditions 抛 AttributeError。
+    check = driver.verify_completion(log.events, current, workspace=tmp_path)
+    assert not check.verified
+    assert "等待人工确认" in check.reason
+    assessment = driver.assess_task(log.events, workspace=tmp_path)
+    assert assessment.status is driver.TaskStatus.UNVERIFIED

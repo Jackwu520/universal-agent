@@ -77,13 +77,33 @@ class UnifiedApprovalBroker:
             task = self._tasks.get(task_id)
             if task is not None:
                 version = task.revision
-        # FIX-03：重放同一操作时，若先前批准仍有效且未消费，直接复用，不重复审批。
-        # fingerprint 覆盖参数/任务/调用/risk，任何变化都会失配并新建审批。
-        digest = self._service.fingerprint(request, task_id=task_id, risk=risk)
-        if await self._service.consume_approval_by_fingerprint(digest):
+        # B5：授权判定指纹绑定 version/过期时间/规则版本；稳定查找键不含过期时间，
+        # 仅用于在重放时定位原审批，随后逐项核验绑定，绝不因时间漂移默许放行。
+        expires_at = self._service.approval_expiry()
+        rule_version = self._service.rule_version
+        lookup = self._service.fingerprint(request, task_id=task_id, risk=risk)
+        digest = self._service.fingerprint(
+            request,
+            task_id=task_id,
+            risk=risk,
+            version=version,
+            expires_at=expires_at,
+            rule_version=rule_version,
+        )
+        if await self._service.consume_approval_by_fingerprint(
+            digest,
+            version=version,
+            rule_version=rule_version,
+            lookup_fingerprint=lookup,
+        ):
             return ApprovalOutcome(approved=True, note="resume reused prior approval")
         record = await self._service.request_approval(
-            request, task_id=task_id, risk=risk, version=version
+            request,
+            task_id=task_id,
+            risk=risk,
+            version=version,
+            expires_at=expires_at,
+            rule_version=rule_version,
         )
         # TASK-09：审批请求 → 持久化通知（P1，待审批走可信入口）。
         await self._notify(record, "requested")
@@ -222,13 +242,30 @@ class UnifiedApprovalBroker:
     def get(self, approval_id: str) -> ApprovalRecord | None:
         return self._service.get_approval(approval_id)
 
-    async def cancel_for_task(self, task_id: str, *, actor: str) -> int:
-        count = await self._service.cancel_approvals_for_task(task_id, actor=actor)
-        for approval in self._service.cancelled_approvals_for_task(task_id):
-            future = self._waiting.get(approval.id)
+    async def cancel_for_task_settlement(
+        self,
+        task_id: str,
+        reason: str = "task cancelled",
+        *,
+        actor: str = "user",
+        subagent_runs: Any | None = None,
+    ) -> dict[str, Any]:
+        """B5：完整取消结算（审批/grant/token/resume/子代理），不改旧方法签名。"""
+        result = await self._service.cancel_for_task(
+            task_id, reason, actor=actor, subagent_runs=subagent_runs
+        )
+        for approval_id in result.get("approvals_cancelled", []):
+            future = self._waiting.get(approval_id)
             if future is not None and not future.done():
-                future.set_result(ApprovalOutcome(approved=False, note="approval cancelled"))
-        return count
+                future.set_result(
+                    ApprovalOutcome(approved=False, note=result.get("reason") or "approval cancelled")
+                )
+        return result
+
+    async def cancel_for_task(self, task_id: str, *, actor: str) -> int:
+        """兼容旧调用：仍返回取消的审批数量；新调用方请用 cancel_for_task_settlement。"""
+        result = await self.cancel_for_task_settlement(task_id, actor=actor)
+        return len(result.get("approvals_cancelled", []))
 
     def snapshot(self) -> dict[str, Any]:
         return self._service.snapshot()

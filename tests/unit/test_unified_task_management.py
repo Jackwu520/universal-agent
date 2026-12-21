@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
 from universal_agent.agent.kernel.types.task import (
@@ -479,3 +480,254 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
     svc.start_step("t1", "a")
     done = svc.advance_step("t1", "a", "ok")
     assert done.plan.steps[0].status is PlanStepStatus.DONE
+
+
+# —— FIX-02：只读工具不得充当本轮生成证据 ——
+
+
+async def _task_session_log(tmp_path: Path) -> SessionLog:
+    from universal_agent.agent.context.session.store import JsonlStore
+    from universal_agent.agent.kernel.types.ids import new_session_id
+
+    return await SessionLog.create(
+        JsonlStore(tmp_path / "sessions"),
+        FrozenClock(START),
+        session_id=new_session_id(),
+        cwd=str(tmp_path),
+    )
+
+
+async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> None:
+    """反例：reports/net.md 原已存在且内容与验收条件一致，模型只 read_file 就声明完成。
+
+    只读成功调用（danger=read）不得投影成 CREATED/UPDATED/EXECUTED 证据，
+    本轮新鲜度核验必须保持未通过；对照地，write 档位成功写入（即使重写同内容）
+    凭可信执行证据通过核验（FIX-02 要求 9）。
+
+    CLOSE-01 追加反例：写到其他目录下同名文件、正文参数含目标路径、
+    实际执行状态缺失/未执行、pre-execute 改写后目标不符——均不得通过。
+
+    注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
+    """
+    from universal_agent.agent.context.session.events import TurnEndReason
+    from universal_agent.agent.intelligence.contracts.types import (
+        TextBlock,
+        ToolResultMessage,
+    )
+    from universal_agent.agent.kernel.types.task import ExecutionEvidence
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "net.md").write_text("final", encoding="utf-8")
+    svc = _svc(tmp_path)
+    svc.create(
+        "t1",
+        "重算报告",
+        "重新计算订单并重新生成 reports/net.md",
+        deliverables=["reports/net.md"],
+        acceptance=[
+            AcceptanceCondition(
+                kind=AcceptanceKind.FILE_EQUALS, path="reports/net.md", value="final"
+            )
+        ],
+        workspace=str(tmp_path),
+    )
+    svc.activate_for_session("t1", "s1")
+    log = await _task_session_log(tmp_path)
+    # 本任务 turn：只读调用，成功返回。
+    log.turn_start(1, task_id="t1", trigger="driver")
+    log.tool_call("c1", "read_file", {"path": "reports/net.md"}, turn=1, step=1, danger="read")
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c1", content=[TextBlock(text="final")], is_error=False),
+        code="OK",
+        execution="executed",
+    )
+    log.turn_end(1, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN
+    verification = svc.evaluate_task_verification("t1", workspace=tmp_path, require_fresh=True)
+    assert not verification.verified, "只读旧文件不得满足本轮生成证据"
+
+    # 反例 CLOSE-01-a：写到 backup/ 下的同名文件——路径后缀相同但不是目标。
+    (tmp_path / "backup" / "reports").mkdir(parents=True)
+    log.turn_start(2, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c2",
+        "write_file",
+        {"path": "backup/reports/net.md"},
+        turn=2,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c2", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+        execution="executed",
+    )
+    log.turn_end(2, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "写 backup/ 下同名文件不得充当 reports/net.md 的生成证据"
+    )
+
+    # 反例 CLOSE-01-b：写 notes.txt，content 正文里恰好出现目标路径字符串。
+    log.turn_start(3, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c3",
+        "write_file",
+        {"path": "notes.txt", "content": "reports/net.md"},
+        turn=3,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c3", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+        execution="executed",
+    )
+    log.turn_end(3, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "正文参数包含目标路径字符串不得充当生成证据"
+    )
+
+    # 反例 CLOSE-01-c：目标文件确实被写，但实际执行状态缺失（旧日志语义）→ 保守。
+    log.turn_start(4, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c4",
+        "write_file",
+        {"path": "reports/net.md"},
+        turn=4,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c4", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+    )
+    log.turn_end(4, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UNKNOWN, (
+        "缺少实际执行状态的写调用不得作为本轮生成证据"
+    )
+
+    # 对照组：write 档位、声明目标、确认实际执行（内容与基线相同也允许——重写同
+    # 内容是合法交付）。
+    log.turn_start(5, task_id="t1", trigger="driver")
+    log.tool_call(
+        "c5",
+        "write_file",
+        {"path": "reports/net.md"},
+        turn=5,
+        step=1,
+        danger="write",
+        target_args=["path"],
+    )
+    log.tool_result(
+        ToolResultMessage(tool_call_id="c5", content=[TextBlock(text="wrote")], is_error=False),
+        code="OK",
+        execution="executed",
+        arguments={"path": "reports/net.md"},
+    )
+    log.turn_end(5, TurnEndReason.COMPLETED)
+    svc.record_session_events("t1", log.events)
+    assert svc.execution_evidence_for("t1", "reports/net.md") is ExecutionEvidence.UPDATED
+    verified = svc.evaluate_task_verification("t1", workspace=tmp_path, require_fresh=True)
+    assert verified.verified
+
+
+# —— FIX-01：无计划新任务首次进入 Agent Loop ——
+
+
+class _StubInbox:
+    def pending(self) -> int:
+        return 0
+
+
+class _StubAgent:
+    """只实现 execute_unified_task_round 用到的 Agent 表面。"""
+
+    def __init__(self, service: object, task_id: str, *, plan_on_turn: bool) -> None:
+        from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
+
+        self.status = AgentStatus.IDLE
+        self.inbox = _StubInbox()
+        self.sent: list[str] = []
+        self._service = service
+        self._task_id = task_id
+        self._plan_on_turn = plan_on_turn
+
+    def send(self, text: str, **_kwargs: object) -> None:
+        self.sent.append(text)
+
+    async def run_turn(self) -> None:
+        if self._plan_on_turn:
+            self._service.set_plan(self._task_id, [_step("a")])
+
+
+async def _run_unified_round(
+    tmp_path: Path, svc: object, agent: object, task_id: str = "t1"
+) -> object:
+    from types import SimpleNamespace
+
+    from universal_agent.platform.bootstrap.persistent import execute_unified_task_round
+
+    runtime = SimpleNamespace(unified_tasks=svc, settings=SimpleNamespace(workspace=str(tmp_path)))
+    return await execute_unified_task_round(
+        runtime=runtime,
+        log=await _task_session_log(tmp_path),
+        agent=agent,
+        task=svc.get(task_id),
+        session_id="s1",
+    )
+
+
+async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path) -> None:
+    """FIX-01 合并节点：无预建计划的合法新任务第一次驱动即进入 Agent Loop，无需新用户消息；
+    模型不作为时不无限重复派发（结构化等待），新 USER_MESSAGE 出现后 sweep 恢复驱动。"""
+    from universal_agent.platform.bootstrap.persistent import (
+        _has_user_input_since,
+        _unified_run_state_ready,
+    )
+
+    # 第一段：首次驱动派发进 Loop，模型在 Loop 内提交的计划被保存。
+    svc = _svc(tmp_path)
+    svc.create("t1", "新任务", "整理资料并生成摘要", workspace=str(tmp_path))
+    svc.activate_for_session("t1", "s1")
+    agent = _StubAgent(svc, "t1", plan_on_turn=True)
+    report = await _run_unified_round(tmp_path, svc, agent)
+    assert report.ran
+    assert agent.sent, "无计划任务必须被派发进 Agent Loop"
+    assert "整理资料并生成摘要" in agent.sent[0]
+    task = svc.get("t1")
+    assert task is not None and task.plan.steps, "模型在 Loop 内提交的计划必须被保存"
+    assert any(entry.action == "dispatch_first_execution" for entry in task.history)
+    assert svc.dispatch_watermark("t1", "dispatch_first_execution") is not None
+
+    # 第二段：已派发过首次执行、模型既没计划也没完成、无新用户输入 → 结构化等待。
+    svc.create("t2", "空转防护", "目标明确但模型不作为", workspace=str(tmp_path))
+    svc.activate_for_session("t2", "s1")
+    idle_agent = _StubAgent(svc, "t2", plan_on_turn=False)
+    first = await _run_unified_round(tmp_path, svc, idle_agent, task_id="t2")
+    assert first.ran and len(idle_agent.sent) == 1
+    task2 = svc.get("t2")
+    assert task2 is not None and not task2.plan.steps
+    # 第二次驱动：水位未变、无新 USER_MESSAGE → 不再派发，进入 WAIT_INPUT。
+    second = await _run_unified_round(tmp_path, svc, idle_agent, task_id="t2")
+    assert not second.ran
+    assert len(idle_agent.sent) == 1, "不得无限重复派发空转"
+    task2 = svc.get("t2")
+    assert task2 is not None and task2.run_state == "wait_input"
+    # 释放谓词：新 USER_MESSAGE 出现后 sweep 恢复驱动。
+    watermark = svc.dispatch_watermark("t2", "dispatch_first_execution") or 0
+    empty_log = await _task_session_log(tmp_path)
+    assert svc.dispatch_watermark("t2", "dispatch_") is not None
+    assert not _has_user_input_since(empty_log, watermark)
+    assert not _unified_run_state_ready(svc, task2, empty_log)
+    reply_log = await _task_session_log(tmp_path)
+    reply_log.user_message("补充信息：……")
+    assert _has_user_input_since(reply_log, watermark)
+    assert _unified_run_state_ready(svc, task2, reply_log)

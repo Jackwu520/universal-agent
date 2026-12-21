@@ -9,12 +9,15 @@
 #
 # 它会漂移吗？守着：`tests/architecture/test_repo_layout.py` 要求这里出现的
 # 每个键都在 `config.py` 里真的被读到。加一个假键，测试就红。
+#
+# 布尔旋钮统一口径：1/true/yes/on 为真，0/false/no/off 为假；忽略大小写与首尾空格，
+# 空串回落代码默认值，未知串启动即报配置错误（不会被解释成更高权限）。
 
 # —— 权限与步数 ——
 UA_PERMISSION: allow          # ask | allow | readonly | deny（默认全自动）
 UA_MAX_STEPS: 24              # 一个 turn 内最多几步；耗尽返回 BLOCKED
 UA_APPROVAL_TIMEOUT: 300      # 等人类点"允许"的秒数
-UA_REMEMBER_APPROVALS: true   # 同一 turn 内同名工具批过一次就不再问
+UA_REMEMBER_APPROVALS: true   # 布尔开关；off/false/no/0 关闭，未知串报错
 UA_EXPERIENCE_EXTRACT: off    # off | allow | ask（ask = 只报告不自动提炼，需人工决定）
 
 # —— 上下文预算 ——
@@ -48,7 +51,7 @@ UA_SPILL_MAX_INLINE_CHARS: 6000
 
 # —— 日志 ——
 UA_LOG_LEVEL: INFO
-UA_JSON_LOGS: false
+UA_JSON_LOGS: false           # 布尔开关：1/true/yes/on 开，0/false/no/off 关；非法值报错
 
 # —— 世界（每个都能单独关掉）——
 UA_HOME_WORLD: mock           # mock | mqtt | ha | off
@@ -73,8 +76,8 @@ UA_MOBILE_TIMEOUT: 10
 UA_MOBILE_VISION_BASE_URL:
 UA_MOBILE_VISION_API_KEY:
 UA_MOBILE_VISION_MODEL:
-UA_MOBILE_VISION_AUTO: false  # 控件树不可用时自动看图；默认关
-UA_LLM_IMAGES: false          # 主模型直接看截图；默认关
+UA_MOBILE_VISION_AUTO: false  # 控件树不可用时自动看图；布尔开关（on/off 均可），默认关
+UA_LLM_IMAGES: false          # 主模型直接看截图；布尔开关（on/off 均可），默认关
 
 # —— 新闻 ——
 UA_NEWS_DAYS: 7
@@ -85,5 +88,16 @@ UA_NEWS_TIMEOUT: 12
 # —— Web ——
 UA_WEB_TIMEOUT: 8
 UA_WEB_MAX_CHARS: 8000
-UA_WEB_ALLOW_PRIVATE: false   # 默认拒绝私网，模型不该能抓 127.0.0.1
+UA_WEB_ALLOW_PRIVATE: false   # 默认拒绝私网；布尔开关（on/off 均可），模型不该能抓 127.0.0.1
 UA_WEB_USER_AGENT: "Mozilla/5.0 (compatible; UniversalAgent/0.1)"
+
+# —— Web 搜索适配（D6）——
+UA_WEB_SEARCH_PROVIDER: local  # local（本地固定响应/零外发） | http（外部端点） | none（不注册）
+UA_WEB_SEARCH_ENDPOINT:        # http 模式的端点；空 = 不完整配置，装配层降级为本地固定响应
+UA_WEB_SEARCH_KEY_ENV:         # 只写环境变量名（如 UA_SEARCH_API_KEY），绝不写密钥本身
+UA_WEB_SEARCH_TIMEOUT: 8
+UA_WEB_SEARCH_MAX_RESULTS: 5   # 默认 5，上限 10
+UA_WEB_SEARCH_ALLOW_OUTBOUND: false  # 零外发授权时只走本地固定响应，不发起网络请求
+
+# 本地固定响应仅在明确开发测试模式启用；生产默认 false
+UA_DEV_TEST_MODE: false

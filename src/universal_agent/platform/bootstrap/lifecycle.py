@@ -29,6 +29,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,6 +75,17 @@ class RuntimeLifecycle:
     def __init__(self) -> None:
         self._services: list[ManagedService] = []
         self._state = LifecycleState.IDLE
+        # 启动恢复钩子：在常驻循环启动前只 await 一次，做幂等的中断接续。
+        # 不登记为 ManagedService（它没有 stop 语义），失败也不阻断启动。
+        self._startup_recovery: Callable[[], Awaitable[Any]] | None = None
+
+    def set_startup_recovery(self, fn: Callable[[], Awaitable[Any]] | None) -> None:
+        """登记一次性启动恢复动作；必须在 start() 之前调用。"""
+        if self._state is not LifecycleState.IDLE:
+            raise LifecycleError(
+                f"lifecycle is {self._state.value}; cannot set startup recovery"
+            )
+        self._startup_recovery = fn
 
     @property
     def state(self) -> LifecycleState:
@@ -121,6 +133,13 @@ class RuntimeLifecycle:
             raise LifecycleError(
                 f"cannot start lifecycle in state {self._state.value}; create a new Runtime"
             )
+        # 先做幂等启动恢复（接续中断的会话/绑定/认领），让驱动一启动就能扫到
+        # 已恢复绑定的任务；恢复失败只记日志，不阻断常驻组件启动，下次启动重试。
+        if self._startup_recovery is not None:
+            try:
+                await self._startup_recovery()
+            except Exception:
+                _LOGGER.exception("startup recovery failed; continuing startup")
         started: list[ManagedService] = []
         try:
             for service in self._services:

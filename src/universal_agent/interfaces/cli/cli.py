@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
+from collections.abc import Iterator
 from typing import Annotated, Any
 
 import typer
@@ -31,7 +33,10 @@ from universal_agent.agent.runtime.state.events import (
 )
 from universal_agent.extensions.capabilities.skills.skill import SkillRegistry
 from universal_agent.interfaces.api.server import (
+    WriterBusyError,
+    acquire_writer_lock,
     probe_backend,
+    release_writer_lock,
     status_backend,
     stop_backend,
 )
@@ -164,8 +169,8 @@ def _guard_direct_write(settings: Settings, command: str) -> None:
     这里只允许在后端明确不存在（`stopped`）时继续；残留文件/不可达按"不确定"
     拒绝，避免静默绕过。只读命令、status、stop 不走这里。
 
-    注意：这是启动前的尽力检查，不是跨进程锁（GATE-5 未批）；检查与真正写入之间
-    仍存在并发启动竞态。
+    这是 probe 契约（端口/控制/healthz），只负责识别"已有后端/残留态"并保留原有
+    拒绝文案；跨进程的所有权由 `_writer_lock_guard` 的 OS 独占锁保证。
     """
     probe = probe_backend(settings.data_dir)
     if probe.state == "running" and probe.url is not None:
@@ -188,6 +193,30 @@ def _guard_direct_write(settings: Settings, command: str) -> None:
             flush=True,
         )
         raise typer.Exit(1)
+
+
+@contextlib.contextmanager
+def _writer_lock_guard(settings: Settings, command: str) -> Iterator[None]:
+    """CLI 写入口与独立后端共享同一所有权契约：先按 probe 契约拒绝已有后端/残留态，
+    再非阻塞抢同一把按 data_dir 的 OS 独占锁；抢不到就拒绝写入而不是抢目录。锁持有
+    到命令结束，避免与并发 CLI/后端形成第二个写者。异常退出时 OS 自动释放锁。
+    """
+    _guard_direct_write(settings, command)
+    try:
+        lock = acquire_writer_lock(settings.data_dir)
+    except WriterBusyError:
+        print(
+            f"拒绝执行 {command}：同一数据目录已有活跃写者持有独占锁"
+            f"（{settings.data_dir}）。另一个 CLI 或后端正在写入；"
+            "请等它结束、改用其界面/HTTP 接口，或用隔离数据目录（UA_DATA_DIR）。",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise typer.Exit(1) from None
+    try:
+        yield
+    finally:
+        release_writer_lock(lock)
 
 
 async def _single_turn(
@@ -303,8 +332,8 @@ def chat(
 ) -> None:
     """进入交互式对话。"""
     settings = _settings(permission)
-    _guard_direct_write(settings, "chat")
-    asyncio.run(_chat(settings, session_id=session))
+    with _writer_lock_guard(settings, "chat"):
+        asyncio.run(_chat(settings, session_id=session))
 
 
 @app.command()
@@ -316,8 +345,8 @@ def run(
 ) -> None:
     """执行一次性任务（默认拒绝所有需要确认的工具）。"""
     settings = _settings(permission or ("allow" if yes else None))
-    _guard_direct_write(settings, "run")
-    code = asyncio.run(_single_turn(settings, prompt, session_id=session, approver=None))
+    with _writer_lock_guard(settings, "run"):
+        code = asyncio.run(_single_turn(settings, prompt, session_id=session, approver=None))
     raise typer.Exit(code)
 
 

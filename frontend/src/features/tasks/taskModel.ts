@@ -16,6 +16,7 @@ import type {
   SessionStatus,
   TaskActions,
   TaskProjection,
+  TaskViewRecord,
   Todo,
 } from '../../core/contracts/types'
 import { verificationSummary, type VerificationSummary } from '../../core/state/goal'
@@ -31,8 +32,25 @@ export type TaskUiStatus =
   | 'exhausted'
   | 'interrupted'
   | 'no_goal'
+  | 'cancelled'
+  | 'archived'
 
 export interface TaskView {
+  /** 唯一业务任务身份（裁决字段）；旧 Goal-only 会话为 `goal:<session_id>`。 */
+  taskId: string
+  /** unified = 正式 UnifiedTask；legacy_goal = 旧 Goal-only 只读兼容投影。 */
+  source: 'unified' | 'legacy_goal'
+  /** 业务态四要素（缺字段显示 unknown）。 */
+  taskStatus: string
+  verificationState: string
+  runState: string
+  notifyState: string
+  requirementsVersion: number | null
+  /** 任务修订号（改要求 CAS 用）。 */
+  revision: number | null
+  primarySessionId: string | null
+  sessionIds: string[]
+  /** 兼容字段：主会话，仅用于展示与打开会话，不参与任务裁决。 */
   sessionId: string
   meta: SessionMeta
   goal: Goal | null
@@ -56,12 +74,21 @@ export interface TaskView {
   recovery: RecoveryView | null
   /** 后端报告的在途待审批数量（聚合接口只给计数）。 */
   pendingApprovals: number
+  /** FIX-05：原任务书摘要（unified 任务），变更确认卡片对照用。 */
+  brief: TaskViewRecord['brief']
+  /** FIX-05：待确认的要求变更提案（unified 任务，后端已脱敏）。 */
+  briefChangeProposal: TaskViewRecord['brief_change_proposal']
   canPause: boolean
   canResume: boolean
   canClear: boolean
   canReverify: boolean
   canCancelDriver: boolean
   canCancelTurn: boolean
+  /** 以下仅 unified 任务可操作（按 task_id 调 /tasks/{id}/...）。 */
+  canCancel: boolean
+  canArchive: boolean
+  canAmend: boolean
+  canVerify: boolean
 }
 
 export interface TaskSignals {
@@ -73,6 +100,11 @@ export interface TaskSignals {
   pendingApprovals?: number
   /** 聚合接口返回的进程内运行标记（会话未驻留内存时 status 查询拿不到它）。 */
   running?: boolean
+  /** 权威四态：来自 UnifiedTask，优先于会话 Goal 相位。 */
+  taskStatus?: string
+  verificationState?: string
+  runState?: string
+  notifyState?: string
 }
 
 export interface TaskExtra {
@@ -81,6 +113,19 @@ export interface TaskExtra {
   pendingApprovals?: number
   running?: boolean
   driverInflight?: boolean
+  taskId?: string
+  source?: 'unified' | 'legacy_goal'
+  taskStatus?: string
+  verificationState?: string
+  runState?: string
+  notifyState?: string
+  requirementsVersion?: number | null
+  primarySessionId?: string | null
+  sessionIds?: string[]
+  revision?: number | null
+  /** FIX-05：原任务书摘要与待确认变更提案（unified 任务才有）。 */
+  brief?: TaskViewRecord['brief']
+  briefChangeProposal?: TaskViewRecord['brief_change_proposal']
 }
 
 export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
@@ -94,6 +139,8 @@ export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
   exhausted: '已达轮次上限',
   interrupted: '中断待恢复',
   no_goal: '普通会话',
+  cancelled: '已取消',
+  archived: '已归档',
 }
 
 export const TASK_STATUS_TONE: Record<TaskUiStatus, string> = {
@@ -107,13 +154,32 @@ export const TASK_STATUS_TONE: Record<TaskUiStatus, string> = {
   exhausted: 'danger',
   interrupted: 'danger',
   no_goal: 'mute',
+  cancelled: 'mute',
+  archived: 'mute',
 }
 
-/** 把后端信号映射成界面状态。顺序即优先级，避免「正在跑却显示已完成」。 */
+/** 把后端信号映射成界面状态。正式任务先按 UnifiedTask 四态裁决，旧投影再回落会话相位。 */
 export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   const { goal, projection, status, approvals } = signals
   const running = status?.status === 'running' || signals.running === true
   const pending = approvals.length > 0 || (signals.pendingApprovals ?? 0) > 0
+  const biz = signals.taskStatus && signals.taskStatus !== 'unknown' ? signals.taskStatus : null
+  const vstate = signals.verificationState ?? 'unknown'
+  const run = signals.runState ?? 'unknown'
+  if (biz) {
+    if (biz === 'cancelled') return 'cancelled'
+    if (biz === 'archived') return 'archived'
+    if (biz === 'completed') return vstate === 'verified' ? 'verified' : 'unverified'
+    if (biz === 'paused') return 'paused'
+    if (biz === 'blocked') return 'blocked'
+    if (biz === 'pending' || biz === 'active') {
+      if (running) return pending ? 'waiting_approval' : 'running'
+      if (run === 'wait_approval' || pending) return 'waiting_approval'
+      if (run === 'wait_verify') return 'unverified'
+      return 'background'
+    }
+  }
+  // legacy_goal：没有正式任务四态，保留按会话 Goal 相位的只读推导。
   if (!goal && (!projection || projection.status === 'no_goal')) {
     return running ? 'running' : 'no_goal'
   }
@@ -181,6 +247,10 @@ export function buildTaskView(
     approvals,
     pendingApprovals,
     running,
+    taskStatus: extra.taskStatus,
+    verificationState: extra.verificationState,
+    runState: extra.runState,
+    notifyState: extra.notifyState,
   })
   const verification = verificationSummary(goal, projection)
   const verifiable =
@@ -203,7 +273,18 @@ export function buildTaskView(
             ? extra.recovery?.message || '上一轮被中断，等待恢复或继续'
             : null
   const actions = extra.actions ?? fallbackActions(goal, projection, running, extra.driverInflight)
+  const source = extra.source ?? 'legacy_goal'
   return {
+    taskId: extra.taskId ?? meta.session_id,
+    source,
+    taskStatus: extra.taskStatus ?? 'unknown',
+    verificationState: extra.verificationState ?? 'unknown',
+    runState: extra.runState ?? 'unknown',
+    notifyState: extra.notifyState ?? 'unknown',
+    requirementsVersion: extra.requirementsVersion ?? null,
+    revision: extra.revision ?? null,
+    primarySessionId: extra.primarySessionId ?? meta.session_id,
+    sessionIds: extra.sessionIds ?? [meta.session_id],
     sessionId: meta.session_id,
     meta,
     goal,
@@ -221,12 +302,18 @@ export function buildTaskView(
     actions,
     recovery: extra.recovery ?? null,
     pendingApprovals,
+    brief: extra.brief ?? null,
+    briefChangeProposal: extra.briefChangeProposal ?? null,
     canPause: actions.pause,
     canResume: actions.resume,
     canClear: actions.clear,
     canReverify: actions.reverify,
     canCancelDriver: actions.cancel_driver,
     canCancelTurn: running || actions.cancel_turn,
+    canCancel: source === 'unified' && actions.cancel === true,
+    canArchive: source === 'unified' && actions.archive === true,
+    canAmend: source === 'unified' && actions.amend === true,
+    canVerify: source === 'unified' && actions.verify === true,
   }
 }
 
@@ -252,6 +339,8 @@ export function sortTasks(views: TaskView[]): TaskView[] {
     exhausted: 7,
     verified: 8,
     no_goal: 9,
+    cancelled: 10,
+    archived: 11,
   }
   return [...views].sort((a, b) => {
     const diff = weight[a.status] - weight[b.status]
@@ -277,6 +366,9 @@ export function confirmConflictMessage(code: string | null): string {
     case 'SCHEDULE_STATE_CONFLICT':
     case 'RULE_STATE_CONFLICT':
       return '当前状态不支持这个操作（可能已取消或已变更），状态未修改。'
+    case 'TASK_PROPOSAL_SUPERSEDED':
+    case 'TASK_NO_PROPOSAL':
+      return '变更提案已更新或已被处理（你看到的可能不是最新版）。已刷新，请基于最新提案重新确认或拒绝。'
     default:
       return '操作未通过后端校验，状态未修改，请刷新后重试。'
   }

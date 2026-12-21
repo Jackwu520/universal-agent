@@ -468,6 +468,9 @@ class Agent:
         self._task_state_cache: tuple[tuple[object, ...], RenderedTaskState] | None = None
         self._task_state_note: str | None = None
         self._task_dynamic_note: str | None = None
+        # R08：本轮"可提出正式任务书变更"的提示（仅当有关联正式任务且有用户原话）。
+        self._brief_change_hint: str | None = None
+        self._seen_requirements_versions: dict[str, int] = {}
         # 本轮用户原话（动态块的相关性焦点）；只在 `_run_turn` 开头重置。
         self._turn_user_text = ""
         # 诊断事件指纹：状态没变时不每步重复写同一条。
@@ -803,6 +806,9 @@ class Agent:
         # Context 2.0：任务归属、用户约束抽取、Goal 同步与跨任务归档。开关关闭时
         # 整个函数是空操作——事件流与引入前逐字一致。
         self._prepare_task_turn(admitted, turn=turn)
+        # R08：用户消息落盘后，若本轮关联了正式统一任务，登记真实用户事件供确认链
+        # 校验，并在上下文里给出"可提出变更"的规则提示；不发额外模型请求。
+        self._sync_brief_change_context(admitted, turn=turn)
         await self._log.flush(durable=True)
         await self._bus.emit(EVENT_TURN_START, TurnStarted(turn=turn, permission=permission))
 
@@ -979,6 +985,80 @@ class Agent:
                 exc_info=True,
             )
 
+    def _sync_brief_change_context(
+        self, admitted: Sequence[tuple[SessionEvent, InboxItem]], *, turn: int
+    ) -> None:
+        """用户消息落盘后：关联正式任务时登记真实用户事件、投影要求版本、给出变更提示。
+
+        只写程序提示，不额外发模型请求、不强制首动作；是否提案由本轮模型按规则自行判断。
+        """
+        self._brief_change_hint = None
+        if not self._config.context_2_0:
+            return
+        user_pairs = [
+            (event.seq, item.text)
+            for event, item in admitted
+            if event.type is SessionEventType.USER_MESSAGE
+        ]
+        if not user_pairs:
+            return
+        service = self._services.get("unified_task")
+        if service is None:
+            return
+        try:
+            task = service.current_for_session(self.session_id)  # type: ignore[attr-defined]
+            if task is None:
+                # 显式给出 task_id：消息里出现已存在任务 ID 时同样视为关联。
+                text = "\n".join(body for _, body in user_pairs)
+                for candidate in service.list_tasks():  # type: ignore[attr-defined]
+                    if candidate.id and candidate.id in text:
+                        task = candidate
+                        break
+            if task is None:
+                return
+            # 让服务能核验提案的 source_event_seq 指向真实用户消息（重启后补偿同样有效）。
+            service.record_session_events(task.id, self._log.events)  # type: ignore[attr-defined]
+            self._project_requirements_change(task, turn=turn)
+            version = getattr(task, "requirements_version", None)
+            vtext = f"v{version}" if version is not None else "未标版本"
+            self._brief_change_hint = (
+                f"[{task.id} 为已关联正式任务，要求版本 {vtext}] 规则：纯查询/继续/讨论/假设不改版本；"
+                "只有用户明确要求'正式改成/输出改为/旧方案作废'等正式变更时，才可调用 "
+                "task_propose_brief_change 提交候选提案（MODEL 身份、不直接生效，须用户 PATCH 确认）。"
+                "是否提案由你判断，本提示不规定首动作。"
+            )
+        except Exception:
+            _LOGGER.warning(
+                "brief change context sync failed (session=%s turn=%s)",
+                self.session_id,
+                turn,
+                exc_info=True,
+            )
+
+    def _project_requirements_change(self, task: Any, *, turn: int) -> None:
+        """要求版本较上次观测提升时，把旧要求标作废并留一条可回查的工作记忆记录。"""
+        task_id = str(getattr(task, "id", "") or "")
+        version = getattr(task, "requirements_version", None)
+        if not task_id or not isinstance(version, int) or isinstance(version, bool):
+            return
+        seen = self._seen_requirements_versions.get(task_id)
+        self._seen_requirements_versions[task_id] = version
+        if seen is None or version <= seen:
+            return
+        try:
+            self._task_memory.register_requirements_change(
+                task_id=task_id,
+                version=version,
+                source_seq=getattr(task, "requirements_source_seq", None),
+                normalized=str(getattr(task, "requirements_normalized", "") or ""),
+                reason="user amended formal brief",
+                turn=turn,
+            )
+        except Exception:
+            _LOGGER.warning(
+                "requirements change projection failed (task=%s)", task_id, exc_info=True
+            )
+
     def _finish_task_turn(self, *, turn: int) -> bool:
         """轮末：正式 Goal 经程序核验通过后把任务收敛为 complete。返回是否写了事件。"""
         if not self._config.context_2_0:
@@ -1026,6 +1106,7 @@ class Agent:
         self._task_state_cache = None
         self._task_state_note = None
         self._task_dynamic_note = None
+        self._brief_change_hint = None
 
     def _record_turn_outcome(self, result: TurnResult) -> bool:
         """把非正常结束（步数耗尽/预算/异常/取消）写进任务记忆，供下次合法续跑看见。
@@ -1365,6 +1446,16 @@ class Agent:
             todo_sig = tuple(
                 (str(item.get("content", "")), str(item.get("status", ""))) for item in raw_todos
             )
+            # 统一任务的要求版本进投影与缓存键：用户 PATCH 变更后下一请求立即看到新版本，
+            # 旧摘要/缓存不会把已作废的旧要求继续当成现行指令。
+            utask: Any | None = None
+            unified = self._services.get("unified_task")
+            if unified is not None:
+                try:
+                    utask = unified.current_for_session(self.session_id)  # type: ignore[attr-defined]
+                except Exception:
+                    utask = None
+            req_version = getattr(utask, "requirements_version", None) if utask is not None else None
             key: tuple[object, ...] = (
                 task_id,
                 snap.last_seq,
@@ -1379,6 +1470,7 @@ class Agent:
                 self._config.task_state_core_chars,
                 self._config.task_state_dynamic_chars,
                 self._config.context_dynamic,
+                req_version,
             )
             cached = self._task_state_cache
             if cached is not None and cached[0] == key:
@@ -1396,6 +1488,7 @@ class Agent:
                     strategy_hint=strategy_hint,
                     max_core_chars=self._config.task_state_core_chars,
                     max_dynamic_chars=self._config.task_state_dynamic_chars,
+                    unified_task=utask,
                 )
                 self._task_state_cache = (key, rendered)
             core = rendered.core
@@ -1424,6 +1517,52 @@ class Agent:
                 "task state rendering failed (session=%s)", self.session_id, exc_info=True
             )
             return None, None
+
+    # task_recall 来源类型：区分"事件原文/外置快照/预览/当前文件"，让模型不把
+    # 当前文件内容误读成历史观察、也不把历史观察当成当前文件真相。只新增字段，
+    # 现有 seq/path/tool/version/status 一律不动。
+    _RECALL_SOURCE_KINDS = ("event_raw", "spill_snapshot", "preview", "current_file", "record")
+
+    @classmethod
+    def _recall_source_kind(
+        cls,
+        source: Mapping[str, object],
+        *,
+        status: str = "active",
+        event_raw: bool = False,
+    ) -> str:
+        """按已有出处字段推断来源类型；判不出来落 `record`（任务记录，非文件真相）。"""
+        if event_raw:
+            return "event_raw"
+        source_type = str(source.get("type") or "")
+        if source_type in ("preview", "snapshot", "spill_snapshot"):
+            return "preview" if source_type == "preview" else "spill_snapshot"
+        if source.get("path") and source.get("tool"):
+            # 有 path + tool：当时那次工具观察留下的快照（外置或已登记），不是当前文件。
+            return "spill_snapshot"
+        if source.get("path"):
+            return "current_file"
+        if source.get("seq") and source_type == "tool_result":
+            return "event_raw"
+        if source.get("quote"):
+            return "preview"
+        return "record"
+
+    @staticmethod
+    def _recall_source_caveat(kind: str) -> str:
+        """给模型的一句来源说明：当前文件不得冒充历史观察，源文件已变要明说。"""
+        if kind == "current_file":
+            return (
+                "来源=当前文件：此处只反映该文件当前内容，不是历史观察；"
+                "若源文件已改且无快照，无法还原当时内容，请以现读为准。"
+            )
+        if kind == "event_raw":
+            return "来源=事件原文：当时那次事件的逐字文本，可能已被后续修订。"
+        if kind == "spill_snapshot":
+            return "来源=外置快照：当时那次工具观察的落盘快照，不等于当前文件。"
+        if kind == "preview":
+            return "来源=预览：仅为片段，非完整原文。"
+        return "来源=任务记录：程序登记的事实条目。"
 
     def _recall_task_memory(
         self,
@@ -1487,11 +1626,20 @@ class Agent:
             allowed=allowed,
         )
         content = render_recall_page(page)
+        # 来源类型与 record_ids 一一对齐；只新增字段，旧字段保持不变。
+        source_types = [
+            self._recall_source_kind(hit.source or {}, status=hit.status) for hit in page.hits
+        ]
+        caveats = list(dict.fromkeys(self._recall_source_caveat(kind) for kind in source_types))
+        if page.hits and caveats:
+            content = "\n".join([content, "", "【来源说明】", *(f"- {note}" for note in caveats)])
         value = {
             "task_id": page.task_id,
             "total": page.total,
             "next_offset": page.next_offset,
             "record_ids": [hit.id for hit in page.hits],
+            "source_types": source_types,
+            "source_caveats": caveats,
         }
         return {
             "content": content,
@@ -1535,20 +1683,25 @@ class Agent:
             return {
                 "content": "当前没有活动任务，不能按事件编号回查原文（不会跨任务取数）。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": None},
+                "value": {"seq": seq, "task_id": None, "source_type": "event_raw"},
             }
         event = next((item for item in self._log.events if item.seq == seq), None)
         if event is None:
             return {
                 "content": f"没有找到 seq:{seq} 对应的事件。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
             }
         if event.type not in self._RAW_EVENT_TYPES:
             return {
                 "content": f"seq:{seq} 是控制面事件（{event.type}），不提供原文回查。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "event_type": str(event.type)},
+                "value": {
+                    "seq": seq,
+                    "task_id": task_id,
+                    "event_type": str(event.type),
+                    "source_type": "event_raw",
+                },
             }
         boundary = self._task_archive_boundary()
         snap = self._task_memory.snapshot
@@ -1559,7 +1712,7 @@ class Agent:
                     "不会跨任务取回旧任务原文。可回头查看用户明确共享的事实或询问用户。"
                 ),
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "archived": True},
+                "value": {"seq": seq, "task_id": task_id, "archived": True, "source_type": "event_raw"},
             }
         try:
             message = event.message()
@@ -1567,7 +1720,7 @@ class Agent:
             return {
                 "content": f"seq:{seq} 的事件内容无法读取（记录已损坏或格式不兼容）。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "corrupt": True},
+                "value": {"seq": seq, "task_id": task_id, "corrupt": True, "source_type": "event_raw"},
             }
         text = getattr(message, "text", "") or ""
         text = self._RAW_SECRET_RE.sub(r"\1\2\3***", text)
@@ -1575,7 +1728,7 @@ class Agent:
             return {
                 "content": f"seq:{seq} 没有可回查的文本内容。",
                 "is_error": False,
-                "value": {"seq": seq, "task_id": task_id, "total_chars": 0},
+                "value": {"seq": seq, "task_id": task_id, "total_chars": 0, "source_type": "event_raw"},
             }
         total = len(text)
         pages = max(1, (total + self._RAW_PAGE_CHARS - 1) // self._RAW_PAGE_CHARS)
@@ -1590,6 +1743,7 @@ class Agent:
         parts = [header, "", text[start:end]]
         if next_offset is not None:
             parts.append(f"\n（还有后续内容；继续查看请用 offset={next_offset}）")
+        parts.append(f"\n【来源说明】\n- {self._recall_source_caveat('event_raw')}")
         return {
             "content": "\n".join(parts),
             "is_error": False,
@@ -1599,6 +1753,8 @@ class Agent:
                 "event_type": str(event.type),
                 "total_chars": total,
                 "next_offset": next_offset,
+                "source_type": "event_raw",
+                "source_caveat": self._recall_source_caveat("event_raw"),
             },
         }
 
@@ -2050,6 +2206,38 @@ class Agent:
             self._tr_pressure_baseline = self._tool_result_chars()
         return compacted
 
+    def _requirements_projection(self) -> str:
+        """从统一任务读 B-1 的 requirements_version/normalized，投影成两行供压缩用。
+
+        只用于**压缩摘要与 carry_protected 的判定上下文**，不进 system prompt，
+        因此不改变默认 prompt 行为；没有统一任务/没有要求版本时返回空串，下游
+        `current_requirements` 读到 (None, "") 后逐字退回旧行为。格式与
+        `task_state.render_task_state` 的 B-1 投影逐字对齐，靠常量对齐、不反向 import。
+        """
+        if not self._config.context_2_0:
+            return ""
+        service = self._services.get("unified_task")
+        if service is None:
+            return ""
+        try:
+            task = service.current_for_session(self.session_id)  # type: ignore[attr-defined]
+        except Exception:
+            return ""
+        if task is None:
+            return ""
+        version = getattr(task, "requirements_version", None)
+        normalized = getattr(task, "requirements_normalized", None)
+        source_seq = getattr(task, "requirements_source_seq", None)
+        bits: list[str] = []
+        if version is not None:
+            head = f"要求版本 v{version}"
+            if source_seq is not None:
+                head += f"（来源 seq={source_seq}）"
+            bits.append(head)
+        if normalized:
+            bits.append(f"规范化要求（权威摘要）：{normalized}")
+        return "\n".join(bits)
+
     async def _maybe_compact(
         self,
         spec: CallSpec,
@@ -2149,6 +2337,11 @@ class Agent:
             parts_state = [
                 part for part in (self._task_state_note, self._task_dynamic_note) if part
             ]
+            # C3：把当前有效要求投影并进"压缩专用"上下文（不进 system prompt）。摘要
+            # 生成器与 carry_protected/降级摘要据此抑制已作废版本的旧方案复活。
+            requirements = self._requirements_projection()
+            if requirements:
+                parts_state.append(requirements)
             task_state_text = "\n\n".join(parts_state) if parts_state else None
         try:
             result = await compactor.summarize(
@@ -2949,6 +3142,7 @@ class Agent:
                         cap = self._effective_capability(spec)
                         estimated = int(outcome.estimated or 0)
                         decision = outcome.decision
+                        over_by = max(0, estimated - int(decision.input_budget))
                         self._log.step_end(turn, step, finish="error")
                         self._log_context_diagnostic(
                             reason="budget_exceeded_before_send",
@@ -2979,7 +3173,9 @@ class Agent:
                                     f"{decision.input_budget}（窗口 "
                                     f"{cap.context_window}，输出预留 "
                                     f"{decision.output_reserve}，安全余量 "
-                                    f"{decision.safety_margin}；{outcome.reason}）"
+                                    f"{decision.safety_margin}；{outcome.reason}）。"
+                                    f"缺口约 {over_by} tokens；缩小方向：减少本轮工具声明、"
+                                    f"压缩更早历史、或缩短本轮输入后重试"
                                 ),
                             },
                         )
@@ -3231,9 +3427,42 @@ class Agent:
 
     # —— 工具 ——
 
+    def _declared_danger(self, name: str) -> str | None:
+        """工具定义声明的档位（read/write/exec/destructive）；未知定义返回 None。"""
+        try:
+            definition = self._executor.registry.get(name)
+        except AttributeError:  # 测试桩可能没有完整执行器
+            return None
+        if definition is None:
+            return None
+        danger = getattr(definition, "danger", None)
+        return str(getattr(danger, "value", danger)) if danger is not None else None
+
+    def _declared_target_args(self, name: str) -> tuple[str, ...]:
+        """工具定义声明为资源目标的参数键；未知定义/测试桩返回空（保守无写证据）。"""
+        try:
+            definition = self._executor.registry.get(name)
+        except AttributeError:  # 测试桩可能没有完整执行器
+            return ()
+        if definition is None:
+            return ()
+        target_args = getattr(definition, "target_args", ())
+        return tuple(target_args) if target_args else ()
+
     async def _run_tools(self, calls: Sequence[ToolCallBlock], turn: int, step: int) -> None:
         for call in calls:
-            self._log.tool_call(call.id, call.name, call.arguments, turn=turn, step=step)
+            self._log.tool_call(
+                call.id,
+                call.name,
+                call.arguments,
+                turn=turn,
+                step=step,
+                # FIX-02：把工具定义声明的档位一并落盘，证据投影据此区分读写，
+                # 不再靠工具名字符串猜测副作用（未知定义 → None → 保守处理）。
+                danger=self._declared_danger(call.name),
+                # CLOSE-01：同时落盘声明的资源目标参数键，写证据据此严格绑定目标。
+                target_args=self._declared_target_args(call.name),
+            )
             self._log.tool_start(call.id, turn=turn, step=step)
             await self._bus.emit(
                 EVENT_TOOL_START,
@@ -3862,6 +4091,13 @@ class Agent:
         # 任务状态块按需渲染（信息不变时复用缓存）。开关关闭时返回 (None, None)，
         # prompt 的形状与引入前逐字一致。
         task_state_note, task_dynamic_note = self._render_task_state_notes()
+        # R08：把"可提出变更"的规则提示并入已有任务状态块，不新增请求、不替模型决策。
+        if self._brief_change_hint:
+            task_state_note = (
+                task_state_note + "\n" + self._brief_change_hint
+                if task_state_note
+                else self._brief_change_hint
+            )
         prompt = self._prompt.build(
             PromptContext(
                 cwd=str(self._log.meta.cwd or ""),

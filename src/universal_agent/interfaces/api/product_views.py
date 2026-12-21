@@ -245,6 +245,180 @@ def serialize_task(
     }
 
 
+def _state_text(value: Any) -> str:
+    """四态字段缺省时统一显示 unknown（前后端契约一致）。"""
+    if value is None:
+        return "unknown"
+    text = str(value)
+    return text or "unknown"
+
+
+def unified_task_actions(task: Any) -> dict[str, bool]:
+    """从 UnifiedTask 的四态派生动作：终态冻结，其余按业务相位给出。
+
+    正式任务的裁决只看 task_id 对应的 UnifiedTask，不再看会话 Goal 相位。
+    """
+    status = _state_text(getattr(task, "status", None))
+    verification = getattr(task, "verification", None)
+    verified = bool(getattr(verification, "verified", False))
+    terminal = status in ("completed", "cancelled", "archived")
+    return {
+        "pause": status in ("pending", "active"),
+        "resume": status in ("paused", "blocked"),
+        "cancel": not terminal,
+        "archive": status in ("completed", "cancelled"),
+        "amend": status not in ("cancelled", "archived"),
+        "verify": status in ("active", "paused", "blocked") and not verified,
+        "confirm": status in ("active", "paused", "blocked") and not verified,
+        "reverify": status == "completed" and not verified,
+        # 兼容字段：统一任务不按会话轮次/驱动裁决。
+        "clear": False,
+        "cancel_turn": False,
+        "cancel_driver": False,
+    }
+
+
+def serialize_unified_task_view(
+    task: Any,
+    runtime: Any,
+    state: Any,
+    *,
+    session_ids: list[str] | None = None,
+    log: Any | None = None,
+    assessment: TaskAssessment | None = None,
+) -> dict[str, Any]:
+    """正式任务的一条任务中心记录：身份与四态来自 UnifiedTask，会话字段只作兼容投影。
+
+    一个 UnifiedTask 恒定输出一条；`primary_session_id` 为空的合法任务照样展示。
+    """
+    base = serialize_task(runtime, state, log, assessment=assessment) if log is not None else {}
+    primary = getattr(getattr(task, "links", None), "primary_session_id", None)
+    linked = list(dict.fromkeys(([primary] if primary else []) + list(session_ids or [])))
+    sid = primary or (linked[0] if linked else "")
+    verification = getattr(task, "verification", None)
+    verified = bool(getattr(verification, "verified", False))
+    if verification is None:
+        vstate = "unknown"
+    else:
+        vstate = "verified" if verified else "unverified"
+    record: dict[str, Any] = dict(base)
+    record.update(
+        {
+            # 裁决字段：以 task_id 为唯一身份。
+            "task_id": task.id,
+            "source": "unified",
+            "primary_session_id": primary,
+            "session_ids": linked,
+            "status": _state_text(getattr(task, "status", None)),
+            "verification": vstate,
+            "run_state": _state_text(getattr(task, "run_state", None)),
+            "notify_state": _state_text(getattr(task, "notify_state", None)),
+            "requirements_version": getattr(task, "requirements_version", None),
+            "name": getattr(task, "name", "") or sid,
+            "description": getattr(task, "description", "") or "",
+            "objective": getattr(getattr(task, "brief", None), "objective", None),
+            "revision": getattr(task, "revision", None),
+            "actions": unified_task_actions(task),
+            # 兼容字段：保留旧会话视角的 session_id 等，但不再参与裁决。
+            "session_id": sid,
+        }
+    )
+    if getattr(task, "updated_at", None):
+        record["updated_at"] = task.updated_at
+    # FIX-05：原任务书摘要，前端变更确认卡片用它与提案 patch 对照（原要求 → 新要求）。
+    brief = getattr(task, "brief", None)
+    if brief is not None:
+        record["brief"] = {
+            "objective": getattr(brief, "objective", ""),
+            "requirements": list(getattr(brief, "requirements", []) or []),
+            "constraints": list(getattr(brief, "constraints", []) or []),
+            "deliverables": list(getattr(brief, "deliverables", []) or []),
+            "acceptance": [
+                {"kind": c.kind.value, "path": c.path, "value": c.value}
+                for c in getattr(brief, "acceptance", []) or []
+            ],
+        }
+    defaults: dict[str, Any] = {
+        "title": record["name"],
+        "cwd": None,
+        "parent_session": None,
+        "created_at": getattr(task, "created_at", "") or "",
+        "updated_at": getattr(task, "updated_at", "") or "",
+        "task_status": "unknown",
+        "phase": None,
+        "drivable": False,
+        "reason": None,
+        "round_no": None,
+        "max_rounds": None,
+        "rounds_started": 0,
+        "blocker": None,
+        "completion_verified": None if verification is None else verified,
+        "verification_source": None,
+        "verification_reason": getattr(verification, "reason", None),
+        "pending_approvals": 0,
+        "running": False,
+        "driver_inflight": False,
+        "open_turn": None,
+    }
+    for key, value in defaults.items():
+        record.setdefault(key, value)
+    # FIX-05：把待确认的任务要求变更提案带给前端（脱敏：不含 confirm_token），
+    # 用户在任务中心直接确认/拒绝，不再要求手工构造 PATCH 或复制 CONFIRM:<token>。
+    # CLOSE-03：同时带出 proposal_hash（校验指纹，非机密）——前端确认/拒绝时回传，
+    # 后端比对不一致即 409，保证"看到 A → 确认/拒绝 A"。
+    proposal = getattr(task, "brief_change_proposal", None)
+    if isinstance(proposal, dict) and proposal:
+        patch = proposal.get("patch")
+        record["brief_change_proposal"] = {
+            "proposal_hash": proposal.get("proposal_hash", ""),
+            "base_version": proposal.get("base_version"),
+            "patch": patch if isinstance(patch, dict) else {},
+            "reason": proposal.get("reason", ""),
+            "source_event_seq": proposal.get("source_event_seq"),
+            "needs_confirm": bool(proposal.get("needs_confirm")),
+            "at": proposal.get("at", ""),
+        }
+    return record
+
+
+def serialize_legacy_goal_view(
+    runtime: Any, state: Any, log: Any
+) -> dict[str, Any]:
+    """旧 Goal-only 会话的只读兼容投影：合成稳定 task_id，不建正式任务。"""
+    record = serialize_task(runtime, state, log)
+    sid = str(record["session_id"])
+    record.update(
+        {
+            "task_id": f"goal:{sid}",
+            "source": "legacy_goal",
+            "primary_session_id": sid,
+            "session_ids": [sid],
+            "status": "unknown",
+            "verification": _state_text(record.get("verification_state")),
+            "run_state": "unknown",
+            "notify_state": "unknown",
+            "requirements_version": None,
+            "name": record.get("title") or sid,
+            "description": "",
+            "revision": record.get("revision"),
+            "actions": {
+                "pause": record["actions"]["pause"],
+                "resume": record["actions"]["resume"],
+                "clear": record["actions"]["clear"],
+                "confirm": record["actions"]["confirm"],
+                "reverify": record["actions"]["reverify"],
+                "cancel": False,
+                "archive": False,
+                "amend": False,
+                "verify": False,
+                "cancel_turn": False,
+                "cancel_driver": False,
+            },
+        }
+    )
+    return record
+
+
 def last_assistant_summary(events: Any, limit: int = _CLIP) -> str:
     for event in reversed(events):
         if event.type is not SessionEventType.ASSISTANT_MESSAGE:
@@ -336,6 +510,23 @@ def settings_with_budget(runtime: Any) -> dict[str, Any]:
         "output_reserve": token_guard.get("output_reserve"),
     }
     return view
+
+
+def settings_diagnostic_view(runtime: Any) -> dict[str, Any]:
+    """`GET /settings/effective`：脱敏有效配置，由 `Settings.diagnostic_view()` 提供。
+
+    函数本身由 config.py 提供；这里只做接线与兜底——即使旧版本 Settings 没有该方法，
+    也只回一个"不可用"标记，绝不回显完整路径/密钥/Cookie/原始环境变量。
+    """
+    settings = getattr(runtime, "settings", None)
+    provider = getattr(settings, "diagnostic_view", None)
+    if not callable(provider):
+        return {"available": False, "reason": "diagnostic_view unavailable"}
+    view = provider()
+    return {**view, "available": True} if isinstance(view, dict) else {
+        "available": False,
+        "reason": "diagnostic_view returned non-dict",
+    }
 
 
 def serialize_memory(record: MemoryRecord, *, retired: set[str]) -> dict[str, Any]:
@@ -470,8 +661,10 @@ __all__ = [
     "reverify_goal",
     "sanitize_event_data",
     "serialize_experience",
+    "serialize_legacy_goal_view",
     "serialize_memory",
     "serialize_task",
+    "serialize_unified_task_view",
     "session_workspace",
     "settings_with_budget",
     "task_projection",

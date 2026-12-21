@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
-from collections.abc import Mapping
-from datetime import timedelta
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from uuid import uuid4
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.security.authorization.contracts import (
     RISK_RANK,
+    TASK_TERMINAL_STATUSES,
     ApprovalDecisionScope,
     ApprovalRecord,
     ApprovalStatus,
@@ -60,6 +63,10 @@ _SENSITIVE = (
 _PAYMENT_HINTS = ("pay", "payment", "transfer", "checkout", "refund", "purchase")
 _EXTERNAL_HINTS = ("message", "send", "email", "sms", "webhook", "upload", "publish")
 _DESTRUCTIVE_HINTS = ("delete", "remove", "rm", "install", "uninstall", "format", "reset")
+# B5：审批恢复绑定的默认规则版本。策略模型本身没有 version 字段，故由服务层显式持有；
+# 升级规则时由装配层传入新值，旧审批/恢复意图因绑定失配自动失效（fail-closed）。
+DEFAULT_RULE_VERSION = "authz-rules-v1"
+
 _READ_TOOLS = frozenset(
     {
         "read_file",
@@ -109,6 +116,15 @@ class AuthorizationService:
         redacted = _redact(arguments)
         return dict(redacted) if isinstance(redacted, Mapping) else {}
 
+    @property
+    def rule_version(self) -> str:
+        """当前授权规则版本；用于审批指纹与恢复意图的显式绑定。"""
+        return self._rule_version
+
+    def approval_expiry(self, now: datetime | None = None) -> datetime:
+        """按服务 TTL 计算审批过期时间；调用方把它同时传给指纹与审批创建，避免漂移。"""
+        return (now or self._clock.now()) + timedelta(seconds=self._approval_ttl_s)
+
     def __init__(
         self,
         path: Path,
@@ -116,11 +132,13 @@ class AuthorizationService:
         policy: Policy | None = None,
         *,
         approval_ttl_s: float = 3600.0,
+        rule_version: str = DEFAULT_RULE_VERSION,
     ) -> None:
         self._path = path
         self._clock = clock or SystemClock()
         self._policy = policy or Policy(mode=PermissionMode.ASK)
         self._approval_ttl_s = approval_ttl_s
+        self._rule_version = str(rule_version or DEFAULT_RULE_VERSION)
         self._lock = asyncio.Lock()
         self._grants: dict[str, AuthorizationGrant] = {}
         self._approvals: dict[str, ApprovalRecord] = {}
@@ -131,6 +149,9 @@ class AuthorizationService:
         self._session_grants: dict[str, str] = {}
         self._cancelled_approvals: set[str] = set()
         self._resume_intents: dict[str, ResumeIntent] = {}
+        # F05：终态任务按显式 task_id 可见。current_for_session 只返回活动任务，
+        # 这里补一张终态表，执行前守卫据此识别 CANCELLED/ARCHIVED。
+        self._terminal_tasks: dict[str, str] = {}
         self._load()
 
     # —— 持久化 ——
@@ -173,6 +194,10 @@ class AuthorizationService:
                 self._audit.append(AuditEvent.model_validate(item))
             except Exception:
                 continue
+        for task_id, status in raw.get("terminal_tasks", {}).items():
+            normalized = str(status).lower()
+            if normalized in TASK_TERMINAL_STATUSES:
+                self._terminal_tasks[str(task_id)] = normalized
         self._emergency = bool(raw.get("emergency", False))
         self._deny_rules = tuple(str(item) for item in raw.get("deny_rules", []))
         self._audit.append(
@@ -201,6 +226,7 @@ class AuthorizationService:
             "emergency": self._emergency,
             "deny_rules": list(self._deny_rules),
             "resume_intents": [r.model_dump(mode="json") for r in self._resume_intents.values()],
+            "terminal_tasks": dict(self._terminal_tasks),
         }
         temp = self._path.with_suffix(self._path.suffix + ".tmp")
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -486,6 +512,7 @@ class AuthorizationService:
         subject: str | None,
         consume: bool,
         mode: PermissionMode | None = None,
+        capture: list[list[AuthorizationGrant]] | None = None,
     ) -> AuthorizationDecision:
         risk = self.classify(tool, danger, arguments)
         self._expire()
@@ -534,7 +561,12 @@ class AuthorizationService:
                 subject=subject,
             )
         ]
-        grant = matching[0] if applicable and len(matching) == len(applicable) else None
+        # F04：granted 是「全部 applicable 均满足约束」时那批真正放行的授权。
+        # 不只消费第一条——applicable 的限次约束按其定义一并记账。
+        granted = matching if applicable and len(matching) == len(applicable) else []
+        if capture is not None:
+            capture.append(granted)
+        grant = granted[0] if granted else None
         has_boundary = bool(applicable)
         if subject == "proactive" and grant is None and RISK_RANK[risk] >= RISK_RANK[RiskLevel.R2]:
             # 主动意图不能靠全局 ALLOW 自动获得写权限；必须绑定用户授权。
@@ -557,17 +589,23 @@ class AuthorizationService:
                 grant_id=grant.id if grant is not None else None,
                 must_confirm=risk is RiskLevel.R4 or not base.remember,
             )
-        if grant is not None:
+        if granted:
             if consume:
-                used = grant.used + 1
-                status = (
-                    GrantStatus.EXHAUSTED
-                    if grant.max_uses is not None and used >= grant.max_uses
-                    else GrantStatus.ACTIVE
-                )
-                self._grants[grant.id] = grant.model_copy(
-                    update={"used": used, "status": status, "updated_at": self._clock.now()}
-                )
+                # 全部 applicable 限次授权在同一把实例锁内一次性计算并写入，
+                # 最后一次 _save 落盘：杜绝「只扣第一条」与并发下的超额放行。
+                # 拒绝/超时/取消根本走不到本分支 → 自然不消费额度；结果未知
+                # 也不在这里退还，避免不限次重试绕过限次（见 decide 文档）。
+                now = self._clock.now()
+                for item in granted:
+                    used = item.used + 1
+                    status = (
+                        GrantStatus.EXHAUSTED
+                        if item.max_uses is not None and used >= item.max_uses
+                        else GrantStatus.ACTIVE
+                    )
+                    self._grants[item.id] = item.model_copy(
+                        update={"used": used, "status": status, "updated_at": now}
+                    )
                 self._session_grants[session_id] = grant.id
                 self._record_audit(
                     AuditKind.TOOL_DECIDED,
@@ -577,7 +615,7 @@ class AuthorizationService:
                     grant_id=grant.id,
                     risk=risk,
                     decision="allow",
-                    reason="matched authorization grant",
+                    reason=f"matched {len(granted)} authorization grant(s)",
                 )
                 self._save()
             return AuthorizationDecision(
@@ -626,7 +664,14 @@ class AuthorizationService:
         consume: bool = True,
         mode: PermissionMode | None = None,
     ) -> AuthorizationDecision:
-        """决定 ALLOW / ASK / DENY；原子消费限次授权在实例锁内完成。"""
+        """最终准入：决定 ALLOW / ASK / DENY，并在实例锁内原子消费全部适用限次授权。
+
+        与 `peek_decide`（授权预判）的边界：预判同步只读、不扣额度、不写审计；
+        本方法一旦返回 ALLOW 即视为已准入，额度在此刻扣减。因此调用方必须把
+        执行前有效性校验放在判定之前（ToolExecutor 已在 check_async 前守卫）；
+        准入之后的拒绝 / 审批超时 / 执行前取消不由本服务退还额度，结果未知也
+        不自动退还重试——否则同一 grant 可被无限次重试绕过限次。
+        """
         async with self._lock:
             return self._evaluate(
                 tool,
@@ -650,7 +695,10 @@ class AuthorizationService:
         subject: str | None = None,
         mode: PermissionMode | None = None,
     ) -> AuthorizationDecision:
-        """同步只读预判：同批并行判断用，不消耗次数、不写审计。"""
+        """授权预判（非最终准入）：同步只读，同批并行判断用，不扣额度、不写审计。
+
+        预判返回 ALLOW 不代表已获得额度；真正准入必须再走 `decide`。
+        """
         return self._evaluate(
             tool,
             arguments,
@@ -662,21 +710,186 @@ class AuthorizationService:
             mode=mode,
         )
 
+    async def finalize_admission(
+        self,
+        grant_id: str | None,
+        tool: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+        *,
+        session_id: str,
+        task_id: str | None = None,
+        subject: str | None = None,
+        mode: PermissionMode | None = None,
+        risk: RiskLevel | None = None,
+        rule: str | None = None,
+        pre_check: Callable[[], str | None] | None = None,
+    ) -> AuthorizationDecision | None:
+        """R06：最终执行准入——handler 前一步才消费额度。
+
+        `decide()` 保留原有 consume 语义供既有调用方使用；装配层把执行器的
+        `check_async` 换成只读预判（见 application._PrecheckAuthorizationPolicy），
+        因此预检查/拒绝/审批超时/取消都不会走到这里，也就不会扣额度。
+
+        返回 None 表示准入通过（无 grant 绑定时无需消费）；返回 DENY 决策表示
+        执行器必须拒绝执行。额度与审批凭据完全分离：这里只改 grant.used，
+        不碰 ApprovalToken.consumed / ApprovalRecord.status。
+
+        CLOSE-04：`pre_check` 是执行器注入的**同步**最终有效性复检（任务终态、
+        撤权、不可逆降级等），在本服务实例锁内、**消费额度之前**执行——返回
+        阻塞原因则直接 DENY，额度分文不扣（"确定未执行的操作不得消耗授权额度"）。
+        复检通过并消费后，调用方与 handler 之间不再有 await 窗口，准入即执行。
+        """
+        async with self._lock:
+            if pre_check is not None:
+                try:
+                    blocked = pre_check()
+                except Exception as exc:  # 复检异常 fail-closed，且不消费额度
+                    return AuthorizationDecision(
+                        kind=DecisionKind.DENY,
+                        reason=f"final admission recheck failed: {type(exc).__name__}: {exc}",
+                        rule="admission-recheck-failed",
+                    )
+                if blocked is not None:
+                    return AuthorizationDecision(
+                        kind=DecisionKind.DENY,
+                        reason=blocked,
+                        rule="admission-recheck-blocked",
+                    )
+            captured: list[list[AuthorizationGrant]] = []
+            fresh = self._evaluate(
+                tool,
+                arguments,
+                danger,
+                session_id=session_id,
+                task_id=task_id,
+                subject=subject,
+                consume=False,
+                mode=mode,
+                capture=captured,
+            )
+            if fresh.kind is DecisionKind.DENY:
+                return fresh
+            if risk is not None and fresh.risk != risk:
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="risk changed before final execution admission",
+                    rule="admission-risk-changed",
+                    risk=fresh.risk,
+                )
+            if grant_id is None:
+                # 基础 ALLOW / 无绑定的 ASK 没有可消费额度，保持旧行为。
+                return None
+            grants = captured[0] if captured else []
+            if fresh.grant_id != grant_id:
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="authorization grant changed before final execution admission",
+                    rule="admission-grant-changed",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            if not grants:
+                # 交集为空：任一条 grant 耗尽/过期/撤销/资源不符都会走到这里。
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="authorization grant no longer available before execution",
+                    rule="admission-grant-unavailable",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            now = self._clock.now()
+            originals = {item.id: item for item in grants}
+            previous_session = self._session_grants.get(session_id)
+            audit_index = len(self._audit)
+            try:
+                for item in grants:
+                    used = item.used + 1
+                    status = (
+                        GrantStatus.EXHAUSTED
+                        if item.max_uses is not None and used >= item.max_uses
+                        else GrantStatus.ACTIVE
+                    )
+                    self._grants[item.id] = item.model_copy(
+                        update={"used": used, "status": status, "updated_at": now}
+                    )
+                self._session_grants[session_id] = grant_id
+                self._record_audit(
+                    AuditKind.TOOL_DECIDED,
+                    tool=tool,
+                    session_id=session_id,
+                    task_id=task_id,
+                    grant_id=grant_id,
+                    risk=fresh.risk,
+                    decision="allow",
+                    reason=f"final admission consumed {len(grants)} authorization grant(s)",
+                    detail={"rule": rule, "grant_ids": [item.id for item in grants]},
+                )
+                self._save()
+            except Exception as exc:
+                # 写盘失败：内存态回滚并 fail-closed，绝不静默放行。
+                del self._audit[audit_index:]
+                for item_id, item in originals.items():
+                    self._grants[item_id] = item
+                if previous_session is None:
+                    self._session_grants.pop(session_id, None)
+                else:
+                    self._session_grants[session_id] = previous_session
+                self._record_audit(
+                    AuditKind.GRANT_CONSUME_FAILED,
+                    tool=tool,
+                    session_id=session_id,
+                    task_id=task_id,
+                    grant_id=grant_id,
+                    risk=fresh.risk,
+                    decision="deny",
+                    reason=f"quota consume persistence failed: {type(exc).__name__}: {exc}",
+                    detail={"grant_ids": [item.id for item in grants]},
+                )
+                with suppress(Exception):
+                    self._save()
+                return AuthorizationDecision(
+                    kind=DecisionKind.DENY,
+                    reason="quota consume persistence failed; execution blocked",
+                    rule="grant-consume-failed",
+                    risk=fresh.risk,
+                    grant_id=grant_id,
+                )
+            return None
+
     # —— 审批 ——
 
     @staticmethod
-    def fingerprint(request: ApprovalRequest, *, task_id: str | None, risk: RiskLevel) -> str:
-        raw = "|".join(
-            (
-                request.session_id,
-                task_id or "",
-                request.tool,
-                request.tool_call_id,
-                str(risk.value),
-                _canonical_text(request.arguments),
-            )
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    def fingerprint(
+        request: ApprovalRequest,
+        *,
+        task_id: str | None,
+        risk: RiskLevel,
+        version: int | None = None,
+        expires_at: datetime | None = None,
+        rule_version: str | None = None,
+    ) -> str:
+        """审批/恢复指纹。
+
+        原有六维保持不变；B5 新增的可选三维（version / expires_at / rule_version）
+        由调用方显式传入时才进入摘要——旧调用方仍得到旧摘要，历史记录可读。
+        恢复路径要求新三维齐全且逐项匹配，缺失或失配一律 BLOCKED，绝不默许。
+        """
+        parts: list[str] = [
+            request.session_id,
+            task_id or "",
+            request.tool,
+            request.tool_call_id,
+            str(risk.value),
+            _canonical_text(request.arguments),
+        ]
+        if version is not None:
+            parts.append(f"ver={int(version)}")
+        if expires_at is not None:
+            parts.append(f"exp={expires_at.isoformat()}")
+        if rule_version is not None:
+            parts.append(f"rule={rule_version}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
     async def request_approval(
         self,
@@ -685,25 +898,54 @@ class AuthorizationService:
         task_id: str | None = None,
         risk: RiskLevel | None = None,
         version: int = 1,
+        expires_at: datetime | None = None,
+        rule_version: str | None = None,
     ) -> ApprovalRecord:
+        """创建审批。新增 `expires_at` / `rule_version` 为可选绑定参数：
+
+        两者都不传时保持旧摘要算法，历史/测试调用方零改动；任一传入即启用 B5 绑定，
+        同时把 version/expires/rule 写入摘要与审批记录，恢复时逐项校验。
+        """
         level = risk or self.classify(request.tool, request.danger, request.arguments)
-        digest = self.fingerprint(request, task_id=task_id, risk=level)
+        bound = expires_at is not None or rule_version is not None
+        # 稳定查找键不含过期时间；授权判定指纹含过期时间。重放先用稳定键定位，
+        # 再逐项核验 version/rule_version/未过期，避免每次请求的新时间戳造成误拒绝。
+        lookup = self.fingerprint(request, task_id=task_id, risk=level)
+        digest = self.fingerprint(
+            request,
+            task_id=task_id,
+            risk=level,
+            version=version if bound else None,
+            expires_at=expires_at,
+            rule_version=rule_version,
+        )
         async with self._lock:
             self._expire()
             existing = next(
                 (
                     item
                     for item in self._approvals.values()
-                    if item.fingerprint == digest and item.status is ApprovalStatus.PENDING
+                    if item.status is ApprovalStatus.PENDING
+                    and (
+                        item.fingerprint == digest
+                        or (
+                            bound
+                            and item.lookup_fingerprint == lookup
+                            and item.version == version
+                            and item.rule_version == rule_version
+                        )
+                    )
                 ),
                 None,
             )
             if existing is not None:
                 return existing
             now = self._clock.now()
+            expiry = expires_at or self.approval_expiry(now)
             record = ApprovalRecord(
                 id=self._new_id("apr"),
                 fingerprint=digest,
+                lookup_fingerprint=lookup if bound else None,
                 session_id=request.session_id,
                 tool_call_id=request.tool_call_id,
                 task_id=task_id,
@@ -714,8 +956,9 @@ class AuthorizationService:
                 reason=request.reason,
                 must_confirm=request.must_confirm,
                 created_at=now,
-                expires_at=now + timedelta(seconds=self._approval_ttl_s),
+                expires_at=expiry,
                 version=version,
+                rule_version=rule_version if bound else None,
             )
             self._approvals[record.id] = record
             self._record_audit(
@@ -768,6 +1011,7 @@ class AuthorizationService:
                     id=self._new_id("atok"),
                     approval_id=approval_id,
                     fingerprint=record.fingerprint,
+                    lookup_fingerprint=record.lookup_fingerprint,
                     created_at=now,
                 )
                 self._tokens[token.id] = token
@@ -787,6 +1031,8 @@ class AuthorizationService:
                     danger=record.danger,
                     risk=record.risk,
                     version=record.version,
+                    approval_expires_at=record.expires_at,
+                    rule_version=record.rule_version,
                     created_at=now,
                 )
                 self._resume_intents[intent.id] = intent
@@ -814,21 +1060,44 @@ class AuthorizationService:
             self._save()
             return token
 
-    async def consume_approval_by_fingerprint(self, fingerprint: str) -> bool:
+    async def consume_approval_by_fingerprint(
+        self,
+        fingerprint: str,
+        *,
+        version: int | None = None,
+        expires_at: datetime | None = None,
+        rule_version: str | None = None,
+        lookup_fingerprint: str | None = None,
+    ) -> bool:
         """FIX-03：重放同一操作时复用已批准且未消费的凭据，避免重复审批。
 
         只在参数/任务/风险指纹完全一致、审批仍为 APPROVED、未过期时消费一次；
-        任何变化都会让 fingerprint 不同，从而走新的审批。
+        B5 起显式传入的 version/expires_at/rule_version 也必须逐项匹配，缺失绑定的
+        旧记录不会被新绑定调用消费（fail-closed）。
         """
         async with self._lock:
             now = self._clock.now()
             for token in list(self._tokens.values()):
-                if token.consumed or token.fingerprint != fingerprint:
+                matched = token.fingerprint == fingerprint or (
+                    lookup_fingerprint is not None
+                    and token.lookup_fingerprint == lookup_fingerprint
+                )
+                if token.consumed or token.revoked or not matched:
                     continue
                 record = self._approvals.get(token.approval_id)
                 if record is None or record.status is not ApprovalStatus.APPROVED:
                     continue
                 if record.expires_at is not None and record.expires_at <= now:
+                    continue
+                if version is not None and record.version != version:
+                    continue
+                if expires_at is not None and record.expires_at != expires_at:
+                    continue
+                if rule_version is not None and record.rule_version != rule_version:
+                    continue
+                if (expires_at is not None or rule_version is not None) and (
+                    record.expires_at is None or record.rule_version is None
+                ):
                     continue
                 self._tokens[token.id] = token.model_copy(update={"consumed": True})
                 self._approvals[record.id] = record.model_copy(
@@ -851,7 +1120,7 @@ class AuthorizationService:
     async def consume_token(self, token_id: str, fingerprint: str) -> bool:
         async with self._lock:
             token = self._tokens.get(token_id)
-            if token is None or token.consumed or token.fingerprint != fingerprint:
+            if token is None or token.consumed or token.revoked or token.fingerprint != fingerprint:
                 return False
             record = self._approvals.get(token.approval_id)
             if record is None or record.status is not ApprovalStatus.APPROVED:
@@ -864,6 +1133,32 @@ class AuthorizationService:
             return True
 
     # —— FIX-03：审批恢复意图 ——
+
+    def resume_binding_error(
+        self, intent: ResumeIntent, record: ApprovalRecord | None = None
+    ) -> str | None:
+        """B5：恢复前逐项核对 version / 过期时间 / 规则版本。
+
+        返回 None 表示绑定一致；旧记录（无新绑定字段）返回明确原因，由调用方
+        标记 BLOCKED 并要求人工核验，绝不因为"重启了"而默许恢复。
+        """
+        if record is None:
+            record = self._approvals.get(intent.approval_id)
+        if record is None:
+            return "approval record missing"
+        if intent.fingerprint != record.fingerprint:
+            return "fingerprint mismatch"
+        if intent.version != record.version:
+            return "approval version mismatch"
+        if intent.approval_expires_at is None or record.expires_at is None:
+            return "approval expiry binding missing"
+        if intent.approval_expires_at != record.expires_at:
+            return "approval expiry mismatch"
+        if intent.rule_version is None or record.rule_version is None:
+            return "rule version binding missing"
+        if intent.rule_version != record.rule_version:
+            return "rule version mismatch"
+        return None
 
     def pending_resumes(self, session_id: str | None = None) -> list[ResumeIntent]:
         """返回待重新驱动执行的恢复意图（未消费、未过期、状态 PENDING）。"""
@@ -882,10 +1177,17 @@ class AuthorizationService:
             if record.expires_at is not None and record.expires_at <= now:
                 continue
             if not any(
-                not token.consumed and token.fingerprint == item.fingerprint
+                not token.consumed
+                and not token.revoked
+                and token.fingerprint == item.fingerprint
                 for token in self._tokens.values()
                 if token.approval_id == item.approval_id
             ):
+                continue
+            # 新绑定意图必须逐项匹配；旧意图（无新字段）仍返回以便上层显式 BLOCKED，
+            # 不让"历史可读"变成"历史可自动复活"。
+            legacy = item.approval_expires_at is None and item.rule_version is None
+            if not legacy and self.resume_binding_error(item, record) is not None:
                 continue
             out.append(item)
         return out
@@ -1003,6 +1305,129 @@ class AuthorizationService:
                 self._save()
         return count
 
+    async def cancel_for_task(
+        self,
+        task_id: str,
+        reason: str = "task cancelled",
+        *,
+        actor: str = "user",
+        subagent_runs: Any | None = None,
+    ) -> dict[str, Any]:
+        """B5：任务取消/撤权的统一结算入口。
+
+        保留审计：已执行（CONSUMED）的审批与产物一律不动；只取消 PENDING/APPROVED、
+        撤回未消费 grant/token、作废旧 resume intent、登记终态，并可把取消传播到
+        子代理登记处。返回结算清单（全程 fail-closed，不启动任何新动作）。
+        """
+        approvals_cancelled: list[str] = []
+        grants_revoked: list[str] = []
+        tokens_revoked: list[str] = []
+        resumes_invalidated: list[str] = []
+        subagent_settlement: Any = None
+        async with self._lock:
+            now = self._clock.now()
+            affected_approvals = [
+                item
+                for item in list(self._approvals.values())
+                if item.task_id == task_id
+                and item.status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED)
+            ]
+            approval_ids = {item.id for item in affected_approvals}
+            linked_grants = {item.grant_id for item in affected_approvals if item.grant_id}
+            for item in affected_approvals:
+                self._approvals[item.id] = item.model_copy(
+                    update={"status": ApprovalStatus.CANCELLED, "resolved_at": now}
+                )
+                self._cancelled_approvals.add(item.id)
+                self._record_audit(
+                    AuditKind.APPROVAL_CANCELLED,
+                    actor=actor,
+                    session_id=item.session_id,
+                    task_id=task_id,
+                    tool=item.tool,
+                    approval_id=item.id,
+                    reason=reason,
+                )
+                approvals_cancelled.append(item.id)
+            for token in list(self._tokens.values()):
+                if token.approval_id not in approval_ids or token.consumed or token.revoked:
+                    continue
+                self._tokens[token.id] = token.model_copy(update={"revoked": True})
+                tokens_revoked.append(token.id)
+            for grant in list(self._grants.values()):
+                if grant.id not in linked_grants and grant.task_id != task_id:
+                    continue
+                if grant.status is not GrantStatus.ACTIVE:
+                    continue
+                self._grants[grant.id] = grant.model_copy(
+                    update={"status": GrantStatus.REVOKED, "updated_at": now}
+                )
+                self._record_audit(
+                    AuditKind.GRANT_REVOKED,
+                    actor=actor,
+                    task_id=task_id,
+                    grant_id=grant.id,
+                    reason=reason,
+                )
+                grants_revoked.append(grant.id)
+            for intent in list(self._resume_intents.values()):
+                if intent.task_id != task_id or intent.status is not ResumeStatus.PENDING:
+                    continue
+                self._resume_intents[intent.id] = intent.model_copy(
+                    update={
+                        "status": ResumeStatus.INVALIDATED,
+                        "reason": reason,
+                        "resolved_at": now,
+                    }
+                )
+                self._record_audit(
+                    AuditKind.RESUME_BLOCKED,
+                    actor=actor,
+                    task_id=task_id,
+                    approval_id=intent.approval_id,
+                    reason=f"{reason}; no replay after cancellation",
+                )
+                resumes_invalidated.append(intent.id)
+            if self._terminal_tasks.get(task_id) != "cancelled":
+                self._terminal_tasks[task_id] = "cancelled"
+                self._record_audit(
+                    AuditKind.TASK_TERMINAL,
+                    actor=actor,
+                    task_id=task_id,
+                    reason=reason,
+                )
+            self._save()
+        if subagent_runs is not None:
+            hook = getattr(subagent_runs, "cancel_for_task", None)
+            if callable(hook):
+                try:
+                    result = hook(task_id, reason)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    subagent_settlement = result
+                except Exception as exc:  # 子代理传播失败不影响授权结算，但必须留痕
+                    subagent_settlement = {"error": f"{type(exc).__name__}: {exc}"}
+                    async with self._lock:
+                        self._record_audit(
+                            AuditKind.RESUME_BLOCKED,
+                            actor=actor,
+                            task_id=task_id,
+                            reason=f"subagent cancellation failed: {exc}",
+                        )
+                        self._save()
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "reason": reason,
+            "actor": actor,
+            "approvals_cancelled": approvals_cancelled,
+            "grants_revoked": grants_revoked,
+            "tokens_revoked": tokens_revoked,
+            "resumes_invalidated": resumes_invalidated,
+            "subagents": subagent_settlement,
+            "terminal": "cancelled",
+        }
+
     # —— 撤权 / 紧急停止 ——
 
     async def emergency_stop(self, *, actor: str) -> None:
@@ -1023,11 +1448,96 @@ class AuthorizationService:
     def emergency(self) -> bool:
         return self._emergency
 
+    async def mark_task_terminal(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        session_id: str | None = None,
+        actor: str = "system",
+    ) -> None:
+        """登记终态任务（CANCELLED / ARCHIVED），供执行前守卫按 ID 拦截。
+
+        幂等；不改授权额度、不消费审批。终态任务仍可按显式 task_id 命中——
+        这正是 `current_for_session` 只返回活动任务时缺失的可见性（F05）。
+        由宿主在任务转终态时调用；本服务不 import runtime 层。
+        """
+        normalized = str(status).lower()
+        if normalized not in TASK_TERMINAL_STATUSES:
+            raise ValueError(f"not a terminal task status: {status}")
+        async with self._lock:
+            if self._terminal_tasks.get(task_id) == normalized:
+                return
+            self._terminal_tasks[task_id] = normalized
+            self._record_audit(
+                AuditKind.TASK_TERMINAL,
+                actor=actor,
+                session_id=session_id,
+                task_id=task_id,
+                reason=f"task entered terminal state {normalized}",
+            )
+            self._save()
+
+    def mark_task_terminal_sync(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        session_id: str | None = None,
+        actor: str = "system",
+    ) -> None:
+        """同步版终态登记，供任务服务在同步状态迁移中调用。
+
+        与 `mark_task_terminal` 写入同一份 `_terminal_tasks`；不在事件循环内
+        抢占 `_lock`（字典赋值在 CPython 下是原子的，审计与落盘沿用同一实例）。
+        """
+        normalized = str(status).lower()
+        if normalized not in TASK_TERMINAL_STATUSES:
+            return
+        if self._terminal_tasks.get(task_id) == normalized:
+            return
+        self._terminal_tasks[task_id] = normalized
+        self._record_audit(
+            AuditKind.TASK_TERMINAL,
+            actor=actor,
+            session_id=session_id,
+            task_id=task_id,
+            reason=f"task entered terminal state {normalized}",
+        )
+        self._save()
+
+    async def clear_task_terminal(self, task_id: str, *, actor: str = "system") -> None:
+        """任务被显式重建/恢复时清除终态标记；不改额度。"""
+        async with self._lock:
+            if self._terminal_tasks.pop(task_id, None) is not None:
+                self._record_audit(
+                    AuditKind.TASK_TERMINAL,
+                    actor=actor,
+                    task_id=task_id,
+                    reason="terminal marker cleared",
+                )
+                self._save()
+
+    def task_terminal_reason(
+        self, task_id: str | None, *, session_id: str | None = None
+    ) -> str | None:
+        """按显式 task_id 查终态；命中返回明确拒绝原因，未命中返回 None。
+
+        `session_id` 仅作预留过滤位，当前按 task_id 全局唯一命中。
+        """
+        if task_id is None:
+            return None
+        status = self._terminal_tasks.get(task_id)
+        return f"unified task is {status}" if status is not None else None
+
     def tool_execution_block_reason(
         self, session_id: str, *, task_id: str | None = None
     ) -> str | None:
         if self._emergency:
             return "global emergency stop is active"
+        terminal = self.task_terminal_reason(task_id, session_id=session_id)
+        if terminal is not None:
+            return terminal
         grant_id = self._session_grants.get(session_id)
         if grant_id is not None:
             grant = self._grants.get(grant_id)

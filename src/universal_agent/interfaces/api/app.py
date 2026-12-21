@@ -23,14 +23,22 @@ import logging
 import mimetypes
 import re
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
@@ -94,6 +102,7 @@ from universal_agent.agent.runtime.state.events import (
 from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
 from universal_agent.agent.runtime.task.service import TaskManagementError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
+from universal_agent.extensions.capabilities.tools.registry.registry import sanitize_tool_name
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 
 # FE 产品接口层（补齐新后端尚未覆盖的产品 API）
@@ -108,6 +117,7 @@ from universal_agent.interfaces.api.product_views import (
     approval_payload,
     recovery_view,
     sanitize_event_data,
+    settings_diagnostic_view,
     settings_with_budget,
     task_projection,
 )
@@ -120,7 +130,6 @@ from universal_agent.platform.bootstrap.lifecycle import LifecycleState, Service
 from universal_agent.platform.bootstrap.notification_wiring import (
     EVENT_NOTIFICATION,
     emit_security_notice,
-    emit_task_notice,
 )
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
@@ -258,6 +267,20 @@ class AmendUnifiedTaskRequest(BaseModel):
     conditions: list[AcceptanceCondition] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
     reason: str = ""
+    # FIX-05：MODEL 提案的显式确认令牌；界面确认走 /brief-change/confirm，
+    # 这里保留直连 PATCH 的等价通道（替代手工在 reason 里拼 CONFIRM:<token>）。
+    confirm_token: str | None = Field(default=None, max_length=64)
+
+
+class BriefChangeDecisionRequest(BaseModel):
+    """CLOSE-03：用户确认/拒绝提案时携带**页面实际展示**的提案指纹。
+
+    后端与当前存储的提案比对，不一致返回 409（提案已被替换或已处理），
+    保证"用户看到 A → 确认/拒绝 A"，无论后台是否已更新为提案 B。
+    """
+
+    proposal_hash: str = Field(min_length=8, max_length=128)
+    reason: str = Field(default="", max_length=500)
 
 
 class UnifiedTaskControlRequest(BaseModel):
@@ -285,8 +308,15 @@ class NewSession(BaseModel):
     title: str | None = None
     # 个人会话：不加载项目 AGENTS.md。聊天 UI 新建的会话默认置 True，
     # 避免默认 cwd 恰好是服务安装仓库时无端继承其项目规范；真正进入项目工作
-    # （切换工作区后再建会话）不传或传 False，规则完整加载。
+    # （从 /workspaces 候选里明确选一个）传 personal=false + workspace_root，规则完整加载。
     personal: bool = False
+    # R09：项目会话必须绑定工作区。缺省保持向后兼容（沿用当前工作区）；
+    # 前端创建项目会话时必传，后端按 UA_WORKSPACES 允许列表规范化校验。
+    workspace_root: str | None = Field(default=None, max_length=1_000)
+
+
+class ExternalToolsToggle(BaseModel):
+    enabled: bool
 
 
 class RenameSession(BaseModel):
@@ -536,6 +566,7 @@ def resume_execution_evidence(
     *,
     since_seq: int,
     tool_call_id: str | None,
+    since_ts: datetime | None = None,
 ) -> str | None:
     """从续跑轮次的新增事件里找真实执行证据；找不到就返回 None（不得标 EXECUTED）。
 
@@ -557,6 +588,10 @@ def resume_execution_evidence(
     for event in events:
         if event.type is not SessionEventType.TOOL_RESULT or event.seq <= since_seq:
             continue
+        if since_ts is not None:
+            ts = getattr(event, "ts", None)
+            if ts is not None and ts < since_ts:
+                continue
         raw = event.data.get("message")
         if not isinstance(raw, dict) or raw.get("tool_call_id") != tool_call_id:
             continue
@@ -571,6 +606,44 @@ def resume_execution_evidence(
             continue
         return f"tool/result seq={event.seq} execution=executed"
     return None
+
+
+def resume_dispatch_state(
+    events: Any,
+    *,
+    tool_call_id: str | None,
+    since_ts: datetime | None = None,
+    since_seq: int = 0,
+) -> str:
+    """B5：判断获批调用在日志中处于哪个阶段（fail-closed）。
+
+    返回 ``NO_CALL``/``NOT_STARTED`` 表示有明确"未执行"证据，可安全接续；
+    ``UNKNOWN``/``ATTEMPTED`` 表示可能已有副作用，禁止自动重放。
+    """
+    if not tool_call_id:
+        return "UNKNOWN"
+    seen_call = False
+    started = False
+    has_result = False
+    for event in events:
+        if event.seq <= since_seq:
+            continue
+        if since_ts is not None:
+            ts = getattr(event, "ts", None)
+            if ts is not None and ts < since_ts:
+                continue
+        data = event.data if isinstance(event.data, dict) else {}
+        if data.get("tool_call_id") != tool_call_id:
+            continue
+        if event.type is SessionEventType.TOOL_CALL:
+            seen_call = True
+        elif event.type is SessionEventType.TOOL_START:
+            started = True
+        elif event.type is SessionEventType.TOOL_RESULT:
+            has_result = True
+    if has_result or started:
+        return "UNKNOWN"
+    return "NOT_STARTED" if seen_call else "NO_CALL"
 
 
 def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
@@ -796,6 +869,28 @@ class AppState:
         self.driver: PersistentTaskDriver | None = None
         # FIX-02：管理面凭据（create_app 注入）。不写日志、不进模型上下文/工具返回。
         self.admin_token: str = ""
+        # R07：一次性管理配对码 code -> 过期时刻（monotonic）。只用于桌面启动器把
+        # 管理会话交给浏览器；短期、单次使用，码本身不是长期凭据，不写日志/配置响应。
+        self.admin_pair_codes: dict[str, float] = {}
+
+    def issue_admin_pair_code(self, ttl_s: float = 60.0) -> str:
+        """换发一次性配对码：只有持管理凭据的本机调用方能拿到。"""
+        self._prune_admin_pair_codes()
+        code = secrets.token_urlsafe(24)
+        self.admin_pair_codes[code] = time.monotonic() + ttl_s
+        return code
+
+    def consume_admin_pair_code(self, code: str) -> bool:
+        """配对码一次性核销；不存在或已过期返回 False。"""
+        self._prune_admin_pair_codes()
+        expiry = self.admin_pair_codes.pop(code, None)
+        return expiry is not None
+
+    def _prune_admin_pair_codes(self) -> None:
+        now = time.monotonic()
+        for code, expiry in list(self.admin_pair_codes.items()):
+            if expiry <= now:
+                self.admin_pair_codes.pop(code, None)
 
     def lock(self, session_id: str) -> asyncio.Lock:
         # TASK-04：Runtime 在线时统一用它的会话锁字典——API turn、后台驱动、
@@ -827,8 +922,9 @@ def create_app(
     # FIX-02：管理面凭据。独立后端形态复用 control_token（与 /control/stop 同源，
     # 已写入数据目录 backend.json，该文件在工作区之外，普通工作区读文件工具拿不到）；
     # 嵌入式/测试形态不传 control_token，这里生成一次性随机值，不写盘、不打日志。
-    # 两条传递通道：header `x-ua-control-token`（脚本/测试）与 HttpOnly cookie
-    # `ua_admin`（同源前端）。cookie 由 SPA 响应设置，前端无需持有明文凭据。
+    # 两条传递通道：header `x-ua-control-token`（脚本/桌面）与 HttpOnly cookie
+    # `ua_admin`（浏览器）。cookie 只由 `/api/admin/session` 显式换票写入，
+    # 前端不持有明文凭据（R07）。
     admin_token = control_token or secrets.token_urlsafe(32)
     state.admin_token = admin_token
 
@@ -836,7 +932,8 @@ def create_app(
         """管理面守卫：本机回环 + 管理凭据（header 或 HttpOnly cookie 二选一）。
 
         认证失败一律 403，不静默降级到"无凭据放行"。凭据本身不出现在响应体、
-        日志与模型上下文；前端由 SPA 响应写入的 cookie 自动携带，无需显示明文。
+        日志与模型上下文；cookie 只由 `/api/admin/session` 显式换票或桌面配对写入，
+        静态导航与普通资源读取一律不再自动授予管理权（R07）。
         """
         _require_loopback_client(request)
         presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
@@ -851,39 +948,104 @@ def create_app(
 
     _ADMIN = [Depends(_require_admin)]
 
-    async def _resume_approval_execution(record: Any) -> None:
-        """FIX-03：批准原审批后自动续跑原操作（重启恢复的核心）。
+    def _require_admin_session(request: Request) -> None:
+        """高权限会话守卫：可信管理凭据优先，兼容既有本机来源会话。
 
-        重新校验顺序体现任务书的边界：任务状态、紧急停止、参数指纹、授权有效性。
-        任一项不满足就把恢复意图标记 BLOCKED 并留审计，绝不执行。校验通过后注入
-        一条 developer 续跑指令并跑一轮；模型重新发出同一工具调用时，broker 用
-        fingerprint 复用已批准凭据，不重复审批。
+        独立后端注入了 `control_token`（真实桌面/服务形态），这里与 `_require_admin`
+        完全等价，浏览器必须持有 `/api/admin/session` 换发的 cookie；嵌入式/测试形态
+        没有对外控制凭据，退回原有的回环 + Origin/Referer 校验，避免打断既有调用方
+        （R07 的"保留来源校验但要求可信会话"）。错误凭据一律 403，不静默放行。
+        """
+        _require_loopback_client(request)
+        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+        if presented:
+            if not hmac.compare_digest(presented, admin_token):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "ADMIN_TOKEN_INVALID",
+                        "message": "管理操作需要本机回环请求与有效管理凭据",
+                    },
+                )
+            return
+        if control_token is None:
+            _require_trusted_origin(request)
+            return
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "ADMIN_TOKEN_INVALID",
+                "message": "管理操作需要本机回环请求与有效管理凭据",
+            },
+        )
+
+    # 状态修改类高权限端点：在 admin 会话之外再叠一层 Origin/Referer CSRF 防护。
+    _ADMIN_SESSION = [Depends(_require_admin_session)]
+    _ADMIN_WITH_ORIGIN = [Depends(_require_trusted_origin), *_ADMIN_SESSION]
+
+    async def _resume_approval_execution(record: Any) -> None:
+        """FIX-03 + B5：批准原审批后的受控续跑。
+
+        顺序：绑定校验 → 既有证据核验 → 副作用阶段判定 → 才决定是否驱动新轮次。
+        结果未知、失败通知、已成功未落盘都不重放工具，只补状态或只重试通知。
         """
         rt = state.runtime
         if rt is None:
             return
         session_id = record.session_id
         task_id = record.task_id
-        # 1) 紧急停止：任何恢复都不得越过全局停止。
-        if rt.authorization.emergency:
-            for intent in rt.authorization.pending_resumes_for_approval(record.id):
-                await rt.authorization.mark_resume(
-                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
-                )
-            return
-        # 2) 任务状态：被取消/归档的任务不得续跑。
-        if task_id is not None:
-            task = rt.unified_tasks.get(task_id)
-            if task is not None and task.status.value in ("cancelled", "archived"):
-                for intent in rt.authorization.pending_resumes_for_approval(record.id):
-                    await rt.authorization.mark_resume(
-                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
-                    )
+        notifier = getattr(rt, "notifications", None)
+
+        async def _notify_executed(intent: Any, evidence: str) -> None:
+            """通知失败只重试通知；dedupe 键含任务/审批版本/事件/渠道。"""
+            if notifier is None:
                 return
-        # 3) 参数/授权变化：用 pending_resumes 做执行前最终校验——它会过滤
-        #    "approval 仍 APPROVED、凭据未消费、未过期、fingerprint 匹配"。
-        #    注意不能用 pending_resumes_for_approval：那个方法只筛 status+approval_id，
-        #    不做授权/过期/凭据校验（撤权或过期后的旧意图会漏进来）。
+            from universal_agent.platform.infrastructure.notifications.contracts import (
+                DeliveryState,
+                NoticeAction,
+                NoticePriority,
+                NoticeRequest,
+                NoticeSource,
+                NoticeType,
+                build_dedupe_key,
+            )
+
+            dedupe_key = build_dedupe_key(
+                NoticeSource.TASK,
+                NoticeType.TASK_COMPLETED,
+                task_id=task_id or record.id,
+                session_id=session_id,
+                approval_id=record.id,
+                event_id=intent.id,
+                discriminator=(
+                    f"resume:{getattr(record, 'version', 1)}:"
+                    f"{getattr(intent, 'version', 1)}:"
+                    f"{getattr(intent, 'rule_version', '')}:inapp"
+                ),
+            )
+            created = await notifier.raise_notice(
+                NoticeRequest(
+                    source=NoticeSource.TASK,
+                    type=NoticeType.TASK_COMPLETED,
+                    title="恢复任务已完成",
+                    body=f"审批后操作 {record.tool} 已有成功执行证据（{evidence}）",
+                    priority=NoticePriority.P2,
+                    task_id=task_id or record.id,
+                    session_id=session_id,
+                    approval_id=record.id,
+                    event_id=intent.id,
+                    channels=["inapp"],
+                    actions=[NoticeAction.VIEW_TASK, NoticeAction.CONTINUE_TASK],
+                    attention={"status": "emitted", "source": "resume_approval"},
+                )
+            )
+            if created is not None:
+                return
+            store = getattr(notifier, "_store", None)
+            existing = store.get_by_dedupe(dedupe_key) if store is not None else None
+            if existing is not None and existing.delivery is DeliveryState.FAILED:
+                await notifier.retry_failed(existing.id)
+
         intents = [
             item
             for item in rt.authorization.pending_resumes(session_id=session_id)
@@ -891,39 +1053,90 @@ def create_app(
         ]
         if not intents:
             return
-        # 4) 会话独占 + 续跑（复用统一任务体系的每会话锁与常驻 Agent）。
+        # 1) 绑定校验：version/过期时间/规则版本缺一不可，失配即拒绝（不默许）。
+        bound: list[Any] = []
+        for intent in intents:
+            error = rt.authorization.resume_binding_error(intent)
+            if error is not None:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason=f"resume binding rejected: {error}"
+                )
+                continue
+            bound.append(intent)
+        if not bound:
+            return
+        # 2) 紧急停止 / 任务状态：被取消、归档的任务不得续跑。
+        if rt.authorization.emergency:
+            for intent in bound:
+                await rt.authorization.mark_resume(
+                    intent.id, ResumeStatus.BLOCKED, reason="emergency stop"
+                )
+            return
+        if task_id is not None:
+            task = rt.unified_tasks.get(task_id)
+            if task is not None and task.status.value in ("cancelled", "archived"):
+                for intent in bound:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.BLOCKED, reason="task not active"
+                    )
+                return
         async with state.lock(session_id):
             try:
                 _log, agent = await _resident(rt, session_id, rebind=True)
             except Exception:
-                for intent in intents:
+                for intent in bound:
                     await rt.authorization.mark_resume(
                         intent.id, ResumeStatus.BLOCKED, reason="session unavailable"
                     )
                 return
+            # 3) 既有成功证据：已执行但未落盘时只补状态 + 通知，禁止再次执行。
+            remaining: list[Any] = []
+            for intent in bound:
+                current = rt.authorization.get_resume(intent.id)
+                if current is None or current.status is not ResumeStatus.PENDING:
+                    continue
+                evidence = resume_execution_evidence(
+                    _log.events,
+                    since_seq=0,
+                    tool_call_id=intent.tool_call_id,
+                    since_ts=intent.created_at,
+                )
+                if evidence is not None:
+                    await rt.authorization.mark_resume(
+                        intent.id, ResumeStatus.EXECUTED, reason=evidence
+                    )
+                    await _notify_executed(intent, evidence)
+                    continue
+                # 4) 副作用阶段：有 start 或任何结果都视为未知/已尝试，禁止自动重放。
+                dispatch = resume_dispatch_state(
+                    _log.events,
+                    tool_call_id=intent.tool_call_id,
+                    since_ts=intent.created_at,
+                )
+                if dispatch in ("UNKNOWN", "ATTEMPTED"):
+                    await rt.authorization.mark_resume(
+                        intent.id,
+                        ResumeStatus.BLOCKED,
+                        reason=f"outcome unknown ({dispatch}); verify idempotency before retry",
+                    )
+                    continue
+                remaining.append(intent)
+            if not remaining:
+                return
             if agent.status is not AgentStatus.IDLE:
                 # 会话正忙：不抢写，留待下次 driver 扫描或用户交互再推进。
                 return
-            # 证据水位：只认这次续跑轮次新增的 tool/result，排除"等待审批"那次旧调用。
+            # 5) 仅对明确未执行的调用注入续跑指令；证据水位排除等待审批那次旧调用。
             baseline_seq = _log.next_seq
-            lines = [
-                "上一步操作已获用户批准，请继续执行原任务。",
-                f"操作：{record.tool}",
-            ]
+            lines = ["上一步操作已获用户批准，请继续执行原任务。", f"操作：{record.tool}"]
             if task_id is not None:
                 lines[0] = f"统一任务 {task_id}：上一步操作已获批准，请继续完成原任务。"
             if record.tool_call_id:
                 lines.append(f"原工具调用标识：{record.tool_call_id}")
             agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
             await agent.run_turn()
-        # 5) 结果核验：凭据消费只证明"批准被复用"（发生在工具执行前的 approve 阶段），
-        #    **不能单独作为成功依据**。工具没调用、失败、超时、只执行了一部分时，
-        #    都不标 EXECUTED、不发完成通知、也不在这里盲目重发副作用（保持 PENDING；
-        #    恢复意图只在用户再次批准时由回调触发，没有后台自动重试循环）。
-        #    唯一可信证据是本次续跑轮次新增的 tool/result：tool_call_id 匹配、非错误、
-        #    且执行阶段为 EXECUTED（见 resume_execution_evidence）。
-        executed: list[str] = []
-        for intent in intents:
+        # 6) 续跑后核验：凭据消费不等于执行成功；没有真实 tool/result 就不标 EXECUTED。
+        for intent in remaining:
             current = rt.authorization.get_resume(intent.id)
             if current is None or current.status is not ResumeStatus.PENDING:
                 continue
@@ -931,24 +1144,9 @@ def create_app(
                 _log.events, since_seq=baseline_seq, tool_call_id=intent.tool_call_id
             )
             if evidence is None:
-                # 没有真实执行证据：不标 EXECUTED、不发通知、不重复副作用。
                 continue
             await rt.authorization.mark_resume(intent.id, ResumeStatus.EXECUTED, reason=evidence)
-            executed.append(intent.id)
-        # TASK-09：只对确有执行证据的意图发"恢复任务已完成"通知；一个都没执行时不发，
-        #    避免"操作没做却收到已完成"的假完成。文案也弱化为"续跑轮次已结束"。
-        notifier = getattr(rt, "notifications", None)
-        if notifier is not None and executed:
-            from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
-
-            await emit_task_notice(
-                notifier,
-                task_id=task_id or record.id,
-                session_id=session_id,
-                type_=NoticeType.TASK_COMPLETED,
-                title="恢复任务已完成",
-                body=f"审批后自动续跑的操作 {record.tool} 已有成功执行证据",
-            )
+            await _notify_executed(intent, evidence)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -1107,6 +1305,49 @@ def create_app(
             request_stop()
             return {"status": "stopping"}
 
+    @api.get("/api/admin/session")
+    async def admin_session(
+        request: Request,
+        pair: int = Query(0, ge=0, le=1),
+        code: str | None = Query(None),
+    ) -> Response:
+        """唯一可信管理初始化入口：回环 + 控制凭据，或一次性配对码。
+
+        - 默认（脚本/直连客户端）：`x-ua-control-token` 显式换发 HttpOnly cookie。
+        - `?pair=1`（桌面启动器）：同上鉴权后只发一次性配对码，长期 token 不进 URL。
+        - `?code=<一次性码>`（浏览器导航）：核销配对码、下发 cookie 并 302 回首页。
+          静态导航与普通资源读取都不再自动授予管理权（R07）。
+        """
+        _require_loopback_client(request)
+        if code is not None:
+            if not state.consume_admin_pair_code(code):
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "ADMIN_PAIR_INVALID",
+                        "message": "配对码无效或已过期，请从桌面入口重新配对",
+                    },
+                )
+            response: Response = RedirectResponse("/", status_code=302)
+            _set_admin_cookie(response, admin_token, request)
+            return response
+        presented = request.headers.get("x-ua-control-token", "")
+        if not presented or not hmac.compare_digest(presented, admin_token):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "ADMIN_TOKEN_INVALID",
+                    "message": "管理会话初始化需要本机回环请求与有效控制凭据",
+                },
+            )
+        if pair:
+            return JSONResponse(
+                {"status": "ok", "code": state.issue_admin_pair_code(), "expires_in": 60}
+            )
+        response = JSONResponse({"status": "ok"})
+        _set_admin_cookie(response, admin_token, request)
+        return response
+
     @api.get("/notices")
     async def notices(request: Request) -> StreamingResponse:
         """会话外的通知长连接（主动提醒 / 命令结果 / 错误）。
@@ -1154,17 +1395,35 @@ def create_app(
         return StreamingResponse(generator(), media_type="text/event-stream")
 
     @api.get("/tools")
-    async def tools() -> list[dict[str, Any]]:
+    async def tools(session_id: str | None = None) -> list[dict[str, Any]]:
+        """工具六态。传 session_id 时 declared/invoked 来自该会话的 trace/事件；
+        不传时 declared 退化为注册表投影、invoked=unknown，不编造调用记录。
+        """
+        return await _tool_state_view(get_runtime(), session_id)
+
+    @api.get("/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    async def external_tools_status() -> dict[str, Any]:
         rt = get_runtime()
-        return [
-            {
-                "name": name,
-                "danger": str(rt.tools.require(name).danger),
-                "description": rt.tools.require(name).description,
-                "source": rt.tools.require(name).source,
-            }
-            for name in rt.tools.names
-        ]
+        return {
+            "enabled": rt.external_tools_enabled,
+            "admin_gate": bool(getattr(rt.settings, "allow_external_tools", False)),
+            "servers": rt.mcp_server_statuses(),
+        }
+
+    @api.post("/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    @api.post("/settings/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    async def set_external_tools(payload: ExternalToolsToggle) -> dict[str, Any]:
+        """运行期外部工具总开关（管理端点）。关闭立即拒新调用并收 MCP 子进程。"""
+        rt = get_runtime()
+        result = await rt.set_external_tools_enabled(payload.enabled)
+        if not result.get("ok", True):
+            raise HTTPException(status_code=409, detail=result.get("reason", "toggle failed"))
+        return {
+            **result,
+            "enabled": rt.external_tools_enabled,
+            "admin_gate": bool(getattr(rt.settings, "allow_external_tools", False)),
+            "servers": rt.mcp_server_statuses(),
+        }
 
     @api.get("/usage")
     async def usage() -> dict[str, Any]:
@@ -1180,7 +1439,16 @@ def create_app(
         """
         return settings_with_budget(get_runtime())
 
-    @api.patch("/settings")
+    @api.get("/settings/effective")
+    async def get_settings_effective() -> dict[str, Any]:
+        """脱敏有效配置诊断（策略/档位，无完整路径/密钥/Cookie/原始环境）。
+
+        接线点：具体字段由 config.py 的 `Settings.diagnostic_view()` 提供；该函数
+        缺席时只回 `available=false`，不回退到会泄露信息的 `settings_with_budget`。
+        """
+        return settings_diagnostic_view(get_runtime())
+
+    @api.patch("/settings", dependencies=_ADMIN_WITH_ORIGIN)
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
         """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
         rt = get_runtime()
@@ -1231,11 +1499,22 @@ def create_app(
         """可开关的能力组。前端用它画开关，不自己拼工具清单。"""
         return get_runtime().world_status()
 
-    @api.post("/worlds/{name}")
+    @api.post("/worlds/{name}", dependencies=_ADMIN_WITH_ORIGIN)
     async def set_world(name: str, payload: WorldToggle) -> dict[str, Any]:
-        """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。"""
+        """整体开关一组工具。对**下一轮**生效，不打断正在跑的这一轮。
+
+        MCP 组需要停止/启动子进程，走 Runtime 的异步实现，并串行化在同一
+        Server 上；其他世界沿用原有同步开关。
+        """
+        runtime = get_runtime()
         try:
-            return get_runtime().set_world_enabled(name, payload.enabled)
+            if name.startswith("mcp:"):
+                server = name.split(":", 1)[1]
+                result = await runtime.set_mcp_server_enabled(server, payload.enabled)
+                if not result.get("ok", True):
+                    raise HTTPException(status_code=409, detail=result.get("reason", "mcp toggle failed"))
+                return result
+            return runtime.set_world_enabled(name, payload.enabled)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -1247,9 +1526,54 @@ def create_app(
         metas = await get_runtime().list_sessions()
         return [meta.model_dump(mode="json") for meta in metas]
 
-    @api.post("/sessions")
+    @api.post("/sessions", dependencies=[Depends(_require_trusted_origin)])
     async def create_session(payload: NewSession) -> dict[str, Any]:
-        log = await get_runtime().new_session(title=payload.title, personal=payload.personal)
+        rt = get_runtime()
+        if payload.personal and payload.workspace_root:
+            raise HTTPException(
+                status_code=400,
+                detail="个人会话不能绑定项目工作区；请创建项目会话并显式选择工作区",
+            )
+        candidate: Path | None = None
+        if payload.workspace_root:
+            allowed = {
+                Path(option["path"]).resolve(): option  # noqa: ASYNC240
+                for option in rt.workspace_options()
+            }
+            candidate = Path(payload.workspace_root).expanduser().resolve()  # noqa: ASYNC240
+            option = allowed.get(candidate)
+            if option is None or not option.get("exists"):
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "WORKSPACE_NOT_ALLOWED",
+                        "message": "工作区不在 UA_WORKSPACES 允许列表中或目录不存在",
+                        "allowed": [str(path) for path in sorted(allowed)],
+                    },
+                )
+        elif not payload.personal:
+            # 向后兼容：旧调用方 personal=false 时不传 workspace_root，沿用当前工作区。
+            candidate = rt.execution.workspace.root
+        if candidate is not None and candidate != rt.execution.workspace.root:
+            # 不同工作区不能安全并行：忙时明确拒绝，空闲才执行与 /workspace/switch
+            # 同一条白名单切换链路，不让新会话的文件/Shell 指向旧根目录。
+            occupants = _workspace_occupants(state)
+            if occupants:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKSPACE_BUSY",
+                        "message": "工作区忙：无法为项目会话切换工作区",
+                        "occupants": occupants,
+                    },
+                )
+            rt.switch_workspace(candidate)
+            _drop_idle_residents()
+        log = await rt.new_session(
+            title=payload.title,
+            personal=payload.personal,
+            cwd=candidate or rt.execution.workspace.root,
+        )
         return log.meta.model_dump(mode="json")
 
     @api.get("/sessions/{session_id}")
@@ -1488,7 +1812,30 @@ def create_app(
         写入者，也只有这时才能安全地追加修复事件。缓存命中（含正在跑的那一轮）
         一律不碰日志——修复正在执行的 Turn，等于替它还活着的写入者编一个结局。
         """
+        def _assert_workspace(log: Any) -> None:
+            """项目会话的工作区必须等于当前执行根，避免静默串写另一个项目。"""
+            meta = getattr(log, "meta", None)
+            if getattr(meta, "personal", False):
+                return
+            raw = getattr(meta, "cwd", None)
+            if not raw:
+                return
+            expected = Path(raw).expanduser().resolve()
+            current = rt.execution.workspace.root
+            if expected != current:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKSPACE_MISMATCH",
+                        "message": "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
+                        "session_workspace": str(expected),
+                        "current_workspace": str(current),
+                    },
+                )
+
         cached = state.residents.get(session_id)
+        if cached is not None:
+            _assert_workspace(cached[0])
         if (
             cached is not None
             and session_id in state.stale
@@ -1521,6 +1868,7 @@ def create_app(
             again = state.residents.get(session_id)
             if again is not None:
                 log, agent = again
+                _assert_workspace(log)
                 state.residents.move_to_end(session_id)
                 if rebind:
                     rt.rebind_agent(
@@ -1537,6 +1885,7 @@ def create_app(
             # 也没有正在建的（创建被 create-lock 串起来）。只有此刻才允许修日志——
             # 修复是**追加事件**，在有活动写入者时做，等于给事件流塞重复 seq。
             log = await _open(rt, session_id, recover=True)
+            _assert_workspace(log)
             agent = rt.agent(
                 log,
                 approver=state.broker,
@@ -2552,6 +2901,12 @@ def create_app(
         unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
         if unified is not None:
             get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
+        await get_runtime().approvals.cancel_for_task_settlement(
+            unified.id if unified is not None else task_id,
+            reason,
+            actor="user",
+            subagent_runs=getattr(get_runtime(), "subagent_runs", None),
+        )
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
@@ -2618,10 +2973,26 @@ def create_app(
         options = rt.workspace_options()
         return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
 
-    @api.post("/workspace/switch")
+    @api.post("/workspace/switch", dependencies=_ADMIN_WITH_ORIGIN)
     async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
-        """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。"""
+        """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。
+
+        忙时明确拒绝（409）并列出占用者，而不是静默切换——运行中换工作区会让在途
+        任务/记忆/文件工具/附件/spill/子代理指向新旧两个根目录。真正的切换动作在
+        application.py（`Runtime.switch_workspace`，另一 Agent 负责），这里只做 API
+        层在途占用守卫。
+        """
         rt = get_runtime()
+        occupants = _workspace_occupants(state)
+        if occupants:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WORKSPACE_BUSY",
+                    "message": "工作区忙：仍有在途任务/会话占用当前工作区，拒绝切换",
+                    "occupants": occupants,
+                },
+            )
         try:
             result = rt.switch_workspace(payload.path)
         except ConfigError as exc:
@@ -2847,6 +3218,9 @@ def create_app(
             "TASK_FORBIDDEN",
             "TASK_ARCHIVED",
             "TASK_CANCELLED",
+            # CLOSE-03：提案已被替换/处理/过期——需要用户重新查看最新提案。
+            "TASK_PROPOSAL_SUPERSEDED",
+            "TASK_NO_PROPOSAL",
         }
         return HTTPException(
             status_code=409 if exc.code in conflict else 400,
@@ -2904,11 +3278,20 @@ def create_app(
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         if payload.session_id:
+            # R09：正式任务从主会话继承工作区归属（复用 R03 的幂等绑定），再激活。
+            rt = get_runtime()
+            log = await _open(rt, payload.session_id)
+            workspace = _session_workspace(log, rt)
+            if workspace is not None:
+                try:
+                    rt.unified_tasks.bind_task_workspace(task.id, workspace)
+                except (AttributeError, TypeError):  # 兼容旧 service 桩
+                    pass
             # 用户明确启动：程序完成激活与主会话绑定，模型不必再调管理接口。
-            get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
+            rt.unified_tasks.activate_for_session(task.id, payload.session_id)
         return {"task": task.model_dump(mode="json")}
 
-    @api.patch("/tasks/{task_id}/brief")
+    @api.patch("/tasks/{task_id}/brief", dependencies=_ADMIN_SESSION)
     async def amend_unified_task(
         task_id: str, payload: AmendUnifiedTaskRequest, request: Request
     ) -> dict[str, Any]:
@@ -2923,7 +3306,92 @@ def create_app(
                 acceptance=payload.conditions,
                 expected_revision=payload.expected_revision,
                 reason=payload.reason,
+                confirm_token=payload.confirm_token,
                 actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/brief-change/confirm", dependencies=_ADMIN_SESSION)
+    async def confirm_unified_task_brief_change(
+        task_id: str, payload: BriefChangeDecisionRequest, request: Request
+    ) -> dict[str, Any]:
+        """FIX-05：用户在界面上确认模型的任务要求变更提案。
+
+        CLOSE-03：请求必须携带**页面展示时**的提案指纹（proposal_hash）；与当前
+        存储提案不一致（后台已生成新提案/提案已被处理/基于过期版本）→ 409
+        TASK_PROPOSAL_SUPERSEDED / TASK_NO_PROPOSAL，不修改任务要求，前端提示
+        刷新。服务层在 amend_brief 内再次绑定校验（并发确认也只会生效一次，
+        不会重复提升版本）。确认令牌不出现在请求里，仍由服务层从已存提案取用。
+        """
+        _require_loopback_client(request)
+        service = get_runtime().unified_tasks
+        task = service.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        proposal = task.brief_change_proposal
+        if not isinstance(proposal, dict) or not proposal:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TASK_NO_PROPOSAL", "message": "no pending brief change proposal"},
+            )
+        if str(proposal.get("proposal_hash") or "") != payload.proposal_hash:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "TASK_PROPOSAL_SUPERSEDED",
+                    "message": "proposal changed; refresh and review the latest one",
+                },
+            )
+        patch = proposal.get("patch")
+        if not isinstance(patch, dict) or not patch:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TASK_PROPOSAL_TAMPERED", "message": "proposal has no patch"},
+            )
+        conditions = (
+            [AcceptanceCondition.model_validate(item) for item in patch["acceptance"]]
+            if isinstance(patch.get("acceptance"), list)
+            else None
+        )
+        try:
+            updated = service.amend_brief(
+                task_id,
+                objective=patch.get("objective"),
+                requirements=patch.get("requirements"),
+                constraints=patch.get("constraints"),
+                deliverables=patch.get("deliverables"),
+                acceptance=conditions,
+                confirm_token=str(proposal.get("confirm_token") or ""),
+                source_seq=proposal.get("source_event_seq"),
+                expected_proposal_hash=payload.proposal_hash,
+                reason=(
+                    payload.reason
+                    or f"confirmed via task center: {proposal.get('reason', '')}"
+                )[:200],
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": updated.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/brief-change/reject", dependencies=_ADMIN_SESSION)
+    async def reject_unified_task_brief_change(
+        task_id: str, payload: BriefChangeDecisionRequest, request: Request
+    ) -> dict[str, Any]:
+        """FIX-05：用户拒绝提案——保留原任务要求，正确结束提案状态。
+
+        CLOSE-03：与确认遵循同一版本一致性规则——携带页面展示的提案指纹，
+        与当前存储不一致时 409，不误拒新提案。
+        """
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.reject_brief_change(
+                task_id,
+                actor=TaskActor.USER,
+                reason=payload.reason,
+                expected_proposal_hash=payload.proposal_hash,
             )
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
@@ -2963,16 +3431,25 @@ def create_app(
             elif action == "resume":
                 task = service.resume(task_id, actor=TaskActor.USER)
             elif action == "cancel":
-                task = service.cancel(task_id, actor=TaskActor.USER, reason=payload.reason)
-                # 任务取消必须同时撤回等待中的审批与排队中的执行。
-                await get_runtime().approvals.cancel_for_task(task_id, actor="user")
+                cancel_reason = (payload.reason or "user cancelled")[:200]
+                task = service.cancel(task_id, actor=TaskActor.USER, reason=cancel_reason)
+                # B5：任务取消同时撤回审批/grant/token/resume，并级联子代理登记处。
+                settlement = await get_runtime().approvals.cancel_for_task_settlement(
+                    task_id,
+                    cancel_reason,
+                    actor="user",
+                    subagent_runs=getattr(get_runtime(), "subagent_runs", None),
+                )
             elif action == "archive":
                 task = service.archive(task_id, actor=TaskActor.USER)
             else:
                 raise HTTPException(status_code=404, detail="unknown task control action")
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
-        return {"task": task.model_dump(mode="json")}
+        response = {"task": task.model_dump(mode="json")}
+        if action == "cancel":
+            response["cancellation"] = settlement
+        return response
 
     @api.post("/tasks/{task_id}/autonomy")
     async def set_unified_task_autonomy(
@@ -2991,7 +3468,7 @@ def create_app(
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
 
-    @api.post("/tasks/{task_id}/verify")
+    @api.post("/tasks/{task_id}/verify", dependencies=_ADMIN_SESSION)
     async def verify_unified_task(
         task_id: str, payload: UnifiedTaskVerifyRequest, request: Request
     ) -> dict[str, Any]:
@@ -3034,8 +3511,9 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     """把前端构建产物挂进来。未构建时静默跳过——API 不该因为缺页面而不可用。
 
     catch-all 必须在所有 API 路由注册之后添加，否则它会把 `/sessions` 也吃掉。
-    FIX-02：首次加载页面时把管理凭据写入 HttpOnly cookie，同源前端的审批/管理
-    fetch 自动携带，前端源码无需持有明文凭据。
+    R07：管理 cookie **只由** `/api/admin/session` 显式换票（回环 + 控制凭据，
+    或一次性配对码）下发。首页文档导航、静态资源、任意 dist 文件读取一律不再
+    set_cookie，普通浏览器打开页面不再自动获得管理权。
     """
     if ui_dir is None:
         return
@@ -3048,7 +3526,7 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
         api.mount("/assets", StaticFiles(directory=assets), name="assets")
 
     @api.get("/{full_path:path}", include_in_schema=False)
-    def spa(full_path: str) -> FileResponse:
+    def spa(full_path: str, request: Request) -> FileResponse:
         candidate = ui_dir / full_path
         # 只允许命中 dist 内的真实文件，避免用 `../` 读出构建目录之外的东西。
         if (
@@ -3056,14 +3534,11 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
             and candidate.is_file()
             and candidate.resolve().is_relative_to(ui_dir.resolve())
         ):
-            response = FileResponse(candidate)
-        else:
-            response = FileResponse(index)
-        if admin_token:
-            # HttpOnly：前端 JS 读不到凭据，同源 fetch 会自动带上；Secure 只在 https
-            # 下设置（本机 http 部署不加，否则浏览器不会存）。
-            response.set_cookie("ua_admin", admin_token, httponly=True, samesite="strict", path="/")
-        return response
+            # 静态资源：不携带任何管理 cookie（D9）。
+            return FileResponse(candidate)
+        # 首页文档导航不再下发管理 cookie：管理会话必须显式换票
+        # （桌面启动器走 `/api/admin/session?pair=1` + `?code=...`）。
+        return FileResponse(index)
 
 
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
@@ -3105,6 +3580,110 @@ def _require_loopback_client(request: Request) -> None:
         )
 
 
+def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
+    """只在可信初始化入口下发管理 cookie。
+
+    HttpOnly + SameSite=strict 保持不变；Secure 只在 https 请求下设置——本机 http
+    部署若加 Secure，浏览器不会存，前端管理请求会全部 403。
+    """
+    response.set_cookie(
+        "ua_admin",
+        token,
+        httponly=True,
+        samesite="strict",
+        path="/",
+        secure=(request.url.scheme == "https"),
+    )
+
+
+def _is_app_document_request(request: Request) -> bool:
+    """是否浏览器对应用首页的顶层文档导航（可信初始化），而非静态资源读取。
+
+    静态资源请求（js/css/img/favicon/任意 dist 文件）的 `Accept` 不含 text/html，
+    `Sec-Fetch-Dest` 也不是 document——它们不再自动获得管理 cookie，堵住 D9。
+    """
+    if "text/html" not in request.headers.get("accept", ""):
+        return False
+    dest = request.headers.get("sec-fetch-dest")
+    if dest is not None and dest != "document":
+        return False
+    mode = request.headers.get("sec-fetch-mode")
+    if mode is not None and mode != "navigate":
+        return False
+    client = request.client
+    return client is not None and _is_loopback_host(client.host)
+
+
+def _require_trusted_origin(request: Request) -> None:
+    """状态修改端点的 CSRF 守卫：带浏览器来源头时必须是回环来源；无来源头放行。
+
+    服务只绑定回环地址，CLI/脚本/TestClient 不发送 Origin/Referer，因此"无头放行"
+    不会打断既有合法路径；跨站表单/fetch 带来的 `Origin: https://evil` 会被挡住。
+    这是 D3/D9 的取舍端点：直接要求 admin 会让现有浏览器前端与回环脚本拿到 403，
+    故这里用来源头校验替代；审批 / llm-trace 等真正敏感面仍走 `_require_admin`。
+    """
+    raw = request.headers.get("origin") or request.headers.get("referer")
+    if not raw:
+        return
+    try:
+        host = urlparse(raw).hostname or ""
+    except ValueError:
+        host = ""
+    if not _is_loopback_host(host):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "UNTRUSTED_ORIGIN",
+                "message": "状态修改请求必须来自本机回环来源（Origin/Referer）",
+            },
+        )
+
+
+def _workspace_occupants(state: Any) -> list[dict[str, str]]:
+    """返回阻止工作区切换的在途占用者（会话/任务）；空列表表示空闲。
+
+    只认"正在跑"的信号：交互 turn、锁持有、运行中的常驻 Agent、后台驱动在途项。
+    空闲常驻 Agent 不算占用——它们会在 `switch_workspace` 后的 `_drop_idle_residents`
+    里被丢弃并按新装配重建。
+    """
+    occupants: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add(sid: str, reason: str) -> None:
+        if sid not in seen:
+            seen.add(sid)
+            occupants.append({"session_id": sid, "reason": reason})
+
+    for sid in sorted(getattr(state, "interactive_sessions", ()) or ()):
+        add(sid, "interactive-turn")
+    for sid in sorted(getattr(state, "stale", ()) or ()):
+        add(sid, "pending-turn")
+    for sid in sorted(getattr(state, "runners", {}) or {}):
+        add(sid, "active-agent")
+    for sid, cached in (getattr(state, "residents", {}) or {}).items():
+        try:
+            if cached[1].status is AgentStatus.RUNNING:
+                add(sid, "running-resident")
+        except Exception:  # pragma: no cover - 缓存结构异常按占用处理，保守拒绝
+            add(sid, "resident-unknown")
+    runtime = getattr(state, "runtime", None)
+    lock_maps = [getattr(state, "locks", {}) or {}]
+    if runtime is not None:
+        lock_maps.append(getattr(runtime, "session_locks", {}) or {})
+    for lock_map in lock_maps:
+        for sid, lock in lock_map.items():
+            try:
+                if lock.locked():
+                    add(sid, "session-lock")
+            except Exception:  # pragma: no cover
+                pass
+    driver = getattr(state, "driver", None)
+    if driver is not None:
+        for sid in getattr(driver, "inflight", ()) or ():
+            add(str(sid), "background-task")
+    return occupants
+
+
 def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
     meta = getattr(log, "meta", None)
     cwd = getattr(meta, "cwd", None)
@@ -3112,6 +3691,112 @@ def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
         return Path(cwd)
     workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
     return Path(workspace) if workspace else None
+
+
+async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str, Any]]:
+    """`/tools` 的六态投影：全部来自注册表 / MCP server / llm_trace / 会话事件。
+
+    不新增模型请求；trace 未开启或没有会话范围时，declared/invoked 如实给
+    registry 投影或 unknown，不按 danger/source 猜。
+    """
+    definitions: dict[str, Any] = {}
+    for definition in rt.tools.catalog():
+        definitions.setdefault(sanitize_tool_name(definition.name), definition)
+    for group in rt.worlds.values():
+        for definition in getattr(group, "definitions", ()) or ():
+            definitions.setdefault(sanitize_tool_name(definition.name), definition)
+    for record in getattr(rt, "_mcp_records", {}).values():
+        for definition in getattr(record, "definitions", ()) or ():
+            definitions.setdefault(sanitize_tool_name(definition.name), definition)
+
+    registered = set(rt.tools.names)
+    mcp_names: set[str] = set()
+    mcp_states: dict[str, str] = {}
+    for record in getattr(rt, "_mcp_records", {}).values():
+        client = getattr(record, "client", None)
+        state = str(client.state()) if client is not None else "stopped"
+        for group_name, group in rt.worlds.items():
+            if group_name == getattr(record, "world_name", None):
+                for name in group.tool_names():
+                    mcp_names.add(name)
+                    mcp_states[name] = state
+        for definition in getattr(record, "definitions", ()) or ():
+            name = sanitize_tool_name(definition.name)
+            mcp_names.add(name)
+            mcp_states[name] = state
+
+    declared: dict[str, int] = {}
+    trace = getattr(rt, "llm_trace_store", None)
+    records_fn = getattr(trace, "_records", None)
+    if callable(records_fn):
+        for row in records_fn()[-200:]:
+            if session_id and row.get("session_id") != session_id:
+                continue
+            for tool in ((row.get("request") or {}).get("tools") or ()):
+                if not isinstance(tool, dict):
+                    continue
+                name = (tool.get("function") or {}).get("name") or tool.get("name")
+                if name:
+                    key = sanitize_tool_name(str(name))
+                    declared[key] = declared.get(key, 0) + 1
+
+    calls: dict[str, int] = {}
+    results: dict[str, int] = {}
+    if session_id:
+        try:
+            log = await rt.open_session(session_id)
+        except (FileNotFoundError, SessionError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        for event in log.events:
+            if event.type not in (SessionEventType.TOOL_CALL, SessionEventType.TOOL_RESULT):
+                continue
+            data = event.data or {}
+            name = data.get("name")
+            if not name and isinstance(data.get("message"), dict):
+                name = data["message"].get("name")
+            if not name:
+                continue
+            key = sanitize_tool_name(str(name))
+            if event.type == SessionEventType.TOOL_CALL:
+                calls[key] = calls.get(key, 0) + 1
+            else:
+                results[key] = results.get(key, 0) + 1
+
+    rows: list[dict[str, Any]] = []
+    for name in sorted(definitions):
+        definition = definitions[name]
+        is_external = bool(getattr(definition, "requires_external_authorization", False)) or str(
+            getattr(definition, "source", "") or ""
+        ).lower().startswith(("mcp", "connector"))
+        in_registry = name in registered
+        allowed = in_registry and (not is_external or rt.external_tools_enabled)
+        if name in mcp_names:
+            record = next(
+                (r for r in getattr(rt, "_mcp_records", {}).values() if name in {
+                    sanitize_tool_name(d.name) for d in getattr(r, "definitions", ()) or ()
+                }),
+                None,
+            )
+            allowed = in_registry and bool(record is not None and getattr(record, "enabled", False))
+        rows.append(
+            {
+                "name": name,
+                "danger": str(getattr(definition, "danger", "read")),
+                "description": str(getattr(definition, "description", "") or ""),
+                "source": str(getattr(definition, "source", "unknown") or "unknown"),
+                "installed": True,
+                "allowed": bool(allowed),
+                "started": mcp_states.get(name, "n/a") if name in mcp_names else "n/a",
+                "discoverable": in_registry,
+                "declared": declared.get(name, 0) if declared else in_registry,
+                "invoked": (
+                    f"{calls.get(name, 0)}/{results.get(name, 0)}"
+                    if session_id
+                    else "unknown"
+                ),
+            }
+        )
+    return rows
 
 
 async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> Any:

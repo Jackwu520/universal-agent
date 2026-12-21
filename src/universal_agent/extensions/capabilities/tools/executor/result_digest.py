@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Mapping
@@ -44,6 +45,11 @@ class ResultDigest:
     errors: tuple[str, ...]
     recall: str
     note: str = ""
+    # 重复读提示：已读结果的区间/版本快照，供模型判断是否真需要再读；只用于提示，
+    # 绝不替代真实读取请求。三者都可选，缺省时治理头与旧版逐字一致。
+    read_range: str = ""
+    line_count: int | None = None
+    content_version: str = ""
 
 
 def detect_policy(
@@ -82,6 +88,40 @@ def repeat_read_fingerprint(tool: str, arguments: Mapping[str, JsonValue]) -> st
     return f"{tool}|{encoded}"
 
 
+_NUMBERED_LINE_RE = re.compile(r"(?m)^\s*(\d+)\|")
+
+
+def _read_window_hint(
+    content: str,
+    *,
+    arguments: Mapping[str, JsonValue],
+    value: JsonValue,
+) -> tuple[str, int | None, str]:
+    """从 read_file 的参数/结果推导区间与内容指纹；信息不足时返回全空串。
+
+    区间取正文里实际带出的行号（`N|` 前缀），比参数里的 offset/limit 更诚实——
+    文件可能比 limit 短。``content_version`` 是这次返回内容的前 8 位 sha256，
+    让模型比较两次读取是否真的不同；它不是文件版本、不承诺单调，仅作快照指纹。
+    """
+    path = arguments.get("path")
+    if not isinstance(path, str) or not path:
+        return "", None, ""
+    offset = _as_positive_int(arguments.get("offset"), default=1)
+    limit = _as_positive_int(arguments.get("limit"), default=600)
+    total = value.get("lines") if isinstance(value, dict) else None
+    total = total if isinstance(total, int) and total > 0 else None
+    numbers = [int(match.group(1)) for match in _NUMBERED_LINE_RE.finditer(content)]
+    if numbers:
+        start, end = min(numbers), max(numbers)
+    else:
+        start, end = offset, offset + limit - 1
+        if total is not None:
+            end = min(end, total)
+    read_range = f"lines {start}-{end}" + (f"/{total}" if total else "")
+    content_version = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:8]
+    return read_range, total, content_version
+
+
 def build_digest(
     content: str,
     *,
@@ -112,6 +152,12 @@ def build_digest(
 
     body = _clip(body, budget)
     returned = len(body)
+    if policy is ResultPolicy.FILE:
+        read_range, line_count, content_version = _read_window_hint(
+            content, arguments=arguments, value=value
+        )
+    else:
+        read_range, line_count, content_version = "", None, ""
     return ResultDigest(
         body=body,
         original_chars=len(content),
@@ -121,6 +167,9 @@ def build_digest(
         status=status,
         errors=tuple(errors[:5]),
         recall=recall,
+        read_range=read_range,
+        line_count=line_count,
+        content_version=content_version,
     )
 
 
@@ -158,6 +207,12 @@ def render_header(
         parts.append(f"回查={digest.recall}")
     if repeat_count > 1:
         parts.append(f"重复读取={repeat_count}次")
+        # 只提示当次快照的区间/版本，从不写"已读过、无需再读"——是否真读由模型按
+        # 当前需要决定；区间/版本帮它判断"这次和上次是不是同一份内容"。
+        if digest.read_range:
+            parts.append(f"区间={digest.read_range}")
+        if digest.content_version:
+            parts.append(f"内容版本={digest.content_version}")
     if digest.note:
         parts.append(f"说明={digest.note}")
     header = " ".join(parts) + "\n"

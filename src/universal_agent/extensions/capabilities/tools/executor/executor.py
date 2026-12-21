@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+import os
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
@@ -70,6 +72,13 @@ _LOGGER = logging.getLogger(__name__)
 # 否则治理头会把普通重试也误标成重复读取。
 _REPEAT_READ_TOOLS = frozenset({"read_file", "shell_output", "web_fetch"})
 
+# 全自动零弹窗（full_auto_no_ask）唯一可就地放行的 ASK 来源白名单。
+# 判定只认 decision.rule：白名单之外（重放守卫 / 后台守卫 / 授权边界 /
+# 主动意图门 / always_confirm / 未知 rule）一律保守保持 ASK。
+# 白名单只是必要条件，还必须同时满足 not must_confirm、非重放、非 R4/敏感外发。
+_FULL_AUTO_ALLOWABLE_ASK_RULES = frozenset({"risk-gate"})
+_FULL_AUTO_ALLOWABLE_RISKS = frozenset({"R0", "R1", "R2", "R3"})
+
 # 重放守卫：收到 (工具名, 模型原始参数) 返回非空说明时，把这次调用**强制降级为审批**，
 # 即使当前权限档位是 ALLOW。用于"上一次同样的调用结果未知（可能有副作用）"——
 # 无人值守时不许盲目重试，必须有人明确批准（没有审批器则 fail-closed）。
@@ -79,6 +88,23 @@ ReplayGuard = Callable[[str, dict[str, JsonValue]], str | None]
 # 用于心跳检查回合：任务被暂停/取消/配置或授权变更后，尚未执行的工具调用必须被阻止
 # （包括等待审批期间发生的撤权——审批返回通过后、真正执行前会再次校验）。
 ValidityGuard = Callable[[ToolContext, str], str | None]
+
+# R05：不可逆动作执行前守卫。收到 (工具名, 最终参数, 有效危险等级) 返回
+# (是否允许, 拒绝原因)；READ 永不调用。守卫自身异常按 fail-closed 处理。
+IrreversibleGuard = Callable[[str, Mapping[str, Any], DangerLevel], tuple[bool, str]]
+
+# R06：最终执行准入回调。由装配层绑定授权服务，在 handler 真正调入前调用；
+# 返回 Decision 表示拒绝执行（额度消费失败/授权已失效/最终复检未通过），返回
+# None 表示放行。异步是因为消费要在服务实例锁内落盘，但调用点没有 await 间隙
+# 暴露给 handler。
+# CLOSE-04：第 5 个参数 `pre_check` 是执行器注入的同步复检闭包（任务终态、撤权、
+# 不可逆降级），授权服务在**锁内、消费额度之前**执行——复检未通过则额度分文不扣
+# （"确定未执行的操作不得消耗授权额度"），复检通过后准入与 handler 之间无 await 窗口。
+PreAdmissionCheck = Callable[[], str | None]
+AdmissionFinalizer = Callable[
+    [Decision, str, Mapping[str, Any], DangerLevel, PreAdmissionCheck],
+    Awaitable[Decision | None],
+]
 
 
 class ToolRun(StrictModel):
@@ -128,6 +154,31 @@ def _approval_resource_key(arguments: dict[str, JsonValue]) -> str:
     return "|".join(parts)
 
 
+# 会参与路径归一化的资源键；`url`/`command`/`argv`/`to`/`recipient` 不是文件路径，
+# 不做 realpath 解析（URL 的 "/" 不是目录分隔符，命令字符串也不该被当路径）。
+_PATH_RESOURCE_KEYS = frozenset(
+    {"path", "file", "filename", "file_path", "src", "dst", "target", "destination"}
+)
+# 无法解析真实路径时的保守冲突键：让所有"边界不确定"的写调用彼此串行，
+# 而不是被当成无冲突键而一起并行。
+_UNRESOLVED_RESOURCE_KEY = "write:__unresolved_resource__"
+
+
+def _resolve_conflict_path(value: str) -> str | None:
+    """把路径解析成规范真实路径，用于冲突键收敛；失败返回 None。
+
+    解析符号链接与常见别名（`..`、`.`、Windows 反斜杠、`~`），让"同一真实目标
+    的不同写法"落到同一个键上；同时以 POSIX 形式输出，跨平台一致。
+    """
+    try:
+        resolved = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    text = resolved.as_posix()
+    # Windows 文件系统大小写不敏感：不过滤大小写会让同一文件的两种写法逃过冲突。
+    return text.casefold() if os.name == "nt" else text
+
+
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
     return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
 
@@ -156,6 +207,22 @@ class _ValidityBlocked(Exception):
         self.reason = reason
 
 
+class _IrreversibleBlocked(Exception):
+    """不可逆守卫在 handler 前拒绝（如子代理持久化降级）。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _AdmissionBlocked(Exception):
+    """最终准入未通过（额度消费失败/授权失效）；携带要写进 ToolRun 的决策。"""
+
+    def __init__(self, decision: Decision) -> None:
+        super().__init__(decision.reason)
+        self.decision = decision
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -173,6 +240,8 @@ class ToolExecutor:
         replay_guard: ReplayGuard | None = None,
         unattended_exec_guard: bool = False,
         validity_guard: ValidityGuard | None = None,
+        irreversible_guard: IrreversibleGuard | None = None,
+        admission_finalizer: AdmissionFinalizer | None = None,
         audit: Callable[[str, str, dict[str, Any], str], None] | None = None,
         result_budget_chars: int = 0,
         result_batch_budget_chars: int = 0,
@@ -208,16 +277,18 @@ class ToolExecutor:
         # 也不得自动执行任意宿主机命令 / 破坏性操作——一律降级为逐次人工确认
         # （没有审批人则 fail-closed）。只有用户显式开启无人值守执行授权才关闭本守卫。
         self._unattended_exec_guard = unattended_exec_guard
-        # 全自动零弹窗：ALLOW 档位下，用户已显式授权全自动，三类守卫（重放守卫 /
-        # always_confirm / 后台执行守卫）以及授权服务风险门产生的 ASK 一律就地放行，
-        # 不再弹审批窗。默认 False 保持库语义与既有测试不变；只有装配层按配置显式
-        # 打开才生效。注意 DENY 不受影响——readonly/deny 档位与显式拒绝仍然拒绝。
+        # 全自动零弹窗：ALLOW 档位下，仅「普通风险门」且非 must_confirm 的 ASK
+        # 可就地放行。重放守卫 / always_confirm / 后台执行守卫 / 授权边界 /
+        # 主动意图门 / 未知 rule 一律保持真实审批（D1/D2 收紧）。默认 False 保持
+        # 库语义；只有装配层按 UA_FULL_AUTO_NO_ASK 显式打开才生效。DENY 不受影响。
         self._full_auto_no_ask = full_auto_no_ask
         # 外部工具独立显式授权：与“能力组启用”是两件事。默认关闭，且不参与
         # full_auto_no_ask 的 ASK→ALLOW 升级——浏览器/外部文档/代码索引工具的
         # 真实权限边界不在 UA 内，不能靠全自动档位推定用户已授权。
         self._allow_external_tools = allow_external_tools
         self._validity_guard = validity_guard
+        self._irreversible_guard = irreversible_guard
+        self._admission_finalizer = admission_finalizer
         self._audit = audit
         # 第一层结果治理预算：0 = 关闭（旧行为）。单条预算管"一个结果别太长"，
         # 批次预算管"一次并行调用的合计别太长"；两者都不替代第二层历史压缩。
@@ -260,6 +331,61 @@ class ToolExecutor:
         except Exception as exc:
             _LOGGER.exception("validity guard failed for %s: %s", tool_name, exc)
             return f"execution validity check failed: {type(exc).__name__}"
+        return reason or None
+
+    def _irreversible_block(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        danger: DangerLevel,
+    ) -> str | None:
+        """R05：最终 handler 前的不可逆动作门禁；READ 永远放行，守卫异常 fail-closed。"""
+        guard = self._irreversible_guard
+        if guard is None or danger is DangerLevel.READ:
+            return None
+        try:
+            allowed, reason = guard(tool_name, arguments, danger)
+        except Exception as exc:
+            _LOGGER.exception("irreversible guard failed for %s: %s", tool_name, exc)
+            return f"irreversible action check failed: {type(exc).__name__}"
+        return None if allowed else (reason or "irreversible action blocked by guard")
+
+    def _full_auto_can_bypass(
+        self,
+        decision: Decision,
+        *,
+        must_confirm: bool,
+        forced_replay: str | None,
+    ) -> bool:
+        """全自动零弹窗能否放行本次 ASK。
+
+        收紧口径（D1/D2）：只有「普通风险门」且非强制确认、非重放、非 R4
+        才可就地升级为 ALLOW；任何未知 `decision.rule` 保守保持 ASK。
+        只看 `decision.rule`，不靠 reason 文本猜测来源。
+        """
+        if not self._full_auto_no_ask:
+            return False
+        if self._policy.mode is not PermissionMode.ALLOW:
+            return False
+        if decision.kind is not DecisionKind.ASK:
+            return False
+        if must_confirm or forced_replay is not None:
+            return False
+        if decision.rule not in _FULL_AUTO_ALLOWABLE_ASK_RULES:
+            return False
+        if decision.risk is None or str(decision.risk).upper() not in _FULL_AUTO_ALLOWABLE_RISKS:
+            return False
+        return True
+
+    def _task_terminal_block(self, ctx: ToolContext, task_id: str | None) -> str | None:
+        """按本次决策绑定的 task_id 查终态；守卫自身异常按 fail-closed 处理。"""
+        if task_id is None:
+            return None
+        try:
+            reason = self._policy.task_execution_block_reason(task_id, ctx.session_id)
+        except Exception as exc:
+            _LOGGER.exception("task terminal guard failed for %s: %s", task_id, exc)
+            return f"task terminal check failed: {type(exc).__name__}"
         return reason or None
 
     # —— 单次执行 ——
@@ -332,6 +458,18 @@ class ToolExecutor:
                 call, failure.outcome, failure.decision, started, execution=failure.execution
             )
 
+        # F04：额度只在「最终准入」消费。判定前再做一次有效性校验，关闭
+        # 「前置校验通过 → pre-execute 钩子 await 期间任务被取消」的窗口，
+        # 避免已取消任务白白扣掉限次授权额度。
+        blocked = self._validity_block(definition.name, ctx)
+        if blocked is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, blocked),
+                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                started,
+            )
+
         # 判定的对象是**改写后**的参数：沙箱把 path 挪进 jail 之后，策略必须看新的那个。
         # 危险等级也按改写后的参数细化（task(readonly=true) 派发只读子代理 → READ）。
         danger = self._effective_danger(definition, arguments)
@@ -348,7 +486,33 @@ class ToolExecutor:
             else None
         )
         if forced_replay is not None and decision.kind is DecisionKind.ALLOW:
-            decision = Decision(kind=DecisionKind.ASK, reason=forced_replay, rule=decision.rule)
+            # 重放来源单独打标，避免 ASK→ALLOW 白名单把"结果未知的重试"误判为普通风险门。
+            decision = Decision(
+                kind=DecisionKind.ASK,
+                reason=forced_replay,
+                rule="replay-guard",
+                remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
+            )
+        # always_confirm：基础策略已返回 ALLOW 时也必须产生真实确认。
+        # 在执行器内基于工具声明主动降级为 ASK；full_auto 白名单不含本来源，
+        # 因此即使开了全自动零弹窗也仍然逐次确认（没有审批器则 fail-closed）。
+        if definition.always_confirm and decision.kind is DecisionKind.ALLOW:
+            decision = Decision(
+                kind=DecisionKind.ASK,
+                reason="tool declares always_confirm: explicit confirmation required",
+                rule="always-confirm",
+                remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
+            )
         # 必须逐次确认的情形：重放守卫、always_confirm、后台无人值守执行守卫。
         must_confirm = (
             forced_replay is not None or definition.always_confirm or decision.must_confirm
@@ -365,22 +529,28 @@ class ToolExecutor:
                 reason="后台无人值守轮次不得自动执行宿主机命令或破坏性操作，需要逐次人工确认",
                 rule="background-exec-guard",
                 remember=False,
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                approval_id=decision.approval_id,
+                task_id=decision.task_id,
+                must_confirm=True,
             )
             must_confirm = True
-        # 全自动零弹窗：ALLOW 档位（用户已显式授权全自动，见 Settings.permission）下，
-        # 把上面所有来源的 ASK（授权服务风险门、重放守卫、always_confirm、后台执行
-        # 守卫）就地升级为 ALLOW，不再弹窗、不再等 300s 超时判失败。
-        # 只认 allow 档位：ask/readonly/deny 与显式 DENY 一律不受影响（fail-closed 保留）。
-        # 默认关闭；由装配层按 UA_FULL_AUTO_NO_ASK 显式打开。
-        if (
-            self._full_auto_no_ask
-            and self._policy.mode is PermissionMode.ALLOW
-            and decision.kind is DecisionKind.ASK
+        # 全自动零弹窗：收紧为「白名单来源」才可就地升级为 ALLOW。
+        # 仅普通风险门（risk-gate）且非 must_confirm、非重放、非 R4/敏感外发可放行；
+        # 重放 / 后台守卫 / 授权边界 / 主动意图门 / always_confirm / 未知 rule 一律
+        # 保持 ASK，必须走真实审批。DENY 与外部工具硬门在此之前已返回，不受影响。
+        # 只认 allow 档位；默认关闭，由装配层按 UA_FULL_AUTO_NO_ASK 显式打开。
+        if self._full_auto_can_bypass(
+            decision, must_confirm=must_confirm, forced_replay=forced_replay
         ):
             decision = Decision(
                 kind=DecisionKind.ALLOW,
-                reason="full-auto: ASK bypassed in allow mode",
+                reason="full-auto: ordinary risk gate bypassed in allow mode",
                 rule="full-auto-no-ask",
+                risk=decision.risk,
+                grant_id=decision.grant_id,
+                task_id=decision.task_id,
             )
         if decision.kind is DecisionKind.ASK:
             reusable = (
@@ -402,6 +572,10 @@ class ToolExecutor:
                     kind=DecisionKind.ALLOW,
                     reason=f"{definition.name} was approved earlier in this turn",
                     rule=decision.rule,
+                    risk=decision.risk,
+                    grant_id=decision.grant_id,
+                    approval_id=decision.approval_id,
+                    task_id=decision.task_id,
                 )
             else:
                 # 审批弹窗里给人看的是**将被执行的**参数，不是模型原话。
@@ -419,6 +593,17 @@ class ToolExecutor:
                 if reusable:
                     self._approved.add(approval_key)
 
+        # F05：按本次决策绑定的 task_id 查终态。排队期间任务被取消/归档时，
+        # 即使审批已通过也不得执行（「旧调用排队时切换任务不得误执行」）。
+        terminal = self._task_terminal_block(ctx, decision.task_id)
+        if terminal is not None:
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, terminal),
+                Decision(kind=DecisionKind.DENY, reason=terminal, rule="task-terminal-guard"),
+                started,
+            )
+
         # 审批等待/钩子执行可能跨越 await：真正执行前再次校验有效性（撤权/暂停/取消后
         # 即使审批已通过也不得产生新的外部副作用）。
         blocked = self._validity_block(definition.name, ctx)
@@ -430,8 +615,32 @@ class ToolExecutor:
                 started,
             )
 
+        # R05 第一道：审批等待已结束、马上要进执行协程时先看一次不可逆门禁。
+        # 排队中的工具在真正拿到执行权时还会在 `_execute.invoke()` 内再查一次。
+        irreversible = self._irreversible_block(definition.name, arguments, danger)
+        if irreversible is not None:
+            _LOGGER.warning("irreversible guard blocked %s: %s", definition.name, irreversible)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, irreversible),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=irreversible,
+                    rule="irreversible-guard",
+                ),
+                started,
+            )
+
         try:
-            outcome, execution = await self._execute(definition, args, ctx)
+            outcome, execution = await self._execute(
+                definition,
+                args,
+                ctx,
+                task_id=decision.task_id,
+                danger=danger,
+                arguments=arguments,
+                decision=decision,
+            )
         except _ValidityBlocked as exc:
             return self._finish(
                 call,
@@ -441,6 +650,26 @@ class ToolExecutor:
                     reason=exc.reason,
                     rule="execution-validity-guard",
                 ),
+                started,
+            )
+        except _IrreversibleBlocked as exc:
+            _LOGGER.warning("irreversible guard blocked %s: %s", definition.name, exc.reason)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.reason),
+                Decision(
+                    kind=DecisionKind.DENY,
+                    reason=exc.reason,
+                    rule="irreversible-guard",
+                ),
+                started,
+            )
+        except _AdmissionBlocked as exc:
+            _LOGGER.warning("final admission blocked %s: %s", definition.name, exc.decision.reason)
+            return self._finish(
+                call,
+                _failed(ErrorCode.TOOL_DENIED, exc.decision.reason),
+                exc.decision,
                 started,
             )
         outcome = self._validate_output(definition, outcome)
@@ -625,8 +854,19 @@ class ToolExecutor:
                         occupied.append(set())
                     groups[0].append(index)
                     continue
+                # 真实路径无法解析：边界不可判定，独占一组与其他调用串行（组间本就
+                # 顺序 await）。既不让这类调用并入别组，也不让别的调用并入它所在的组。
+                if _UNRESOLVED_RESOURCE_KEY in keys:
+                    groups.append([index])
+                    occupied.append(set(keys))
+                    continue
                 target = next(
-                    (i for i, taken in enumerate(occupied) if keys.isdisjoint(taken)), None
+                    (
+                        i
+                        for i, taken in enumerate(occupied)
+                        if _UNRESOLVED_RESOURCE_KEY not in taken and keys.isdisjoint(taken)
+                    ),
+                    None,
                 )
                 if target is None:
                     groups.append([index])
@@ -663,7 +903,11 @@ class ToolExecutor:
         只对通过 `_parallelizable` 的调用取冲突键，而这些调用要么 `concurrency_safe`
         为真（工具自己承诺无干扰），要么是只读参数组合，因此保守放宽不会引入写竞争。
 
-        父子路径：把 `path` 的每个祖先目录也作为键，避免"写 a/ 与写 a/b.txt"同时跑。
+        路径类资源先解析真实路径（`Path.resolve()`）：符号链接、`..`、`.`、`~`、
+        Windows 反斜杠这些别名收敛到同一键，避免"同一目标两种写法"逃过冲突。
+        每个祖先目录也作为键，覆盖"写 a/ 与写 a/b.txt"的父子冲突。真实路径无法
+        解析时给出统一哨兵键，让所有边界不确定的写调用彼此串行（fail-closed）。
+        非路径资源（URL/命令/收件人）仍按原值指纹，不做 realpath。
         """
         definition = self._registry.get(call.name)
         if definition is None:
@@ -676,14 +920,21 @@ class ToolExecutor:
             value = call.arguments.get(key)
             if not isinstance(value, str) or not value:
                 continue
-            keys.add(f"write:{key}={value}")
-            # 父子路径：Windows 反斜杠与 POSIX 正斜杠都归一化。
-            normalized = value.replace("\\", "/").strip("/")
-            parts = [p for p in normalized.split("/") if p]
-            prefix = ""
-            for part in parts:
-                prefix = f"{prefix}/{part}" if prefix else part
-                keys.add(f"path:{prefix}")
+            if key in _PATH_RESOURCE_KEYS:
+                real = _resolve_conflict_path(value)
+                if real is None:
+                    keys.add(_UNRESOLVED_RESOURCE_KEY)
+                    continue
+                # 精确键落在真实路径上：别名相同则键相同 → 必串行。
+                keys.add(f"write:path={real}")
+                # 父子冲突：真实路径的每个祖先目录都作为键。
+                prefix = ""
+                for part in (seg for seg in real.split("/") if seg):
+                    prefix = f"{prefix}/{part}" if prefix else part
+                    keys.add(f"path:{prefix}")
+            else:
+                # URL / 命令 / 收件人等非路径资源：保持原值精确指纹。
+                keys.add(f"write:{key}={value}")
         return keys
 
     def _parallelizable(self, call: ToolCallBlock) -> bool:
@@ -999,7 +1250,15 @@ class ToolExecutor:
             await self._on_decided(request, outcome)
 
     async def _execute(
-        self, definition: ToolDefinition, args: Any, ctx: ToolContext
+        self,
+        definition: ToolDefinition,
+        args: Any,
+        ctx: ToolContext,
+        *,
+        task_id: str | None = None,
+        danger: DangerLevel | None = None,
+        arguments: Mapping[str, Any] | None = None,
+        decision: Decision | None = None,
     ) -> tuple[ToolOutcome, ToolExecution]:
         """真正 dispatch 给工具实现，并标注执行状态。
 
@@ -1011,11 +1270,59 @@ class ToolExecutor:
 
         async def invoke() -> ToolOutcome:
             # 原子执行准入：本协程由 `_guard` 调度的 task 首次步进时执行。
-            # 校验与 handler 调用之间没有任何 await 点，因此关闭了"第二次前置校验
-            # 通过 → 任务首次调度"之间状态被取消/暂停/撤权的窗口。
+            # 前置校验（validity/terminal/irreversible）是同步判定；唯一的 await 点是
+            # R06 准入 finalizer，其返回后会再跑一次同步守卫（FIX-07），保证
+            # 「校验 → await 准入 → handler」整段不留下可调度失效窗口。
             blocked = self._validity_block(definition.name, ctx)
             if blocked is not None:
                 raise _ValidityBlocked(blocked)
+            terminal = self._task_terminal_block(ctx, task_id)
+            if terminal is not None:
+                raise _ValidityBlocked(terminal)
+            # R05 第二道：排队工具真正获得执行权时再查一次。只读工具永远放行。
+            effective_danger = danger or definition.danger
+            effective_arguments: Mapping[str, Any] = arguments or {}
+            irreversible = self._irreversible_block(
+                definition.name, effective_arguments, effective_danger
+            )
+            if irreversible is not None:
+                raise _IrreversibleBlocked(irreversible)
+            # R06：额度只在这里（handler 前一步）消费。预检查/审批/取消路径都
+            # 走不到这里；消费写盘失败由 finalizer 返回 DENY，绝不静默放行。
+            finalizer = self._admission_finalizer
+            if finalizer is not None and decision is not None:
+                # CLOSE-04：最终复检作为闭包交给授权服务，在其锁内、消费额度之前
+                # 执行——等待额度期间发生取消/暂停/撤权/不可逆降级 → DENY 且
+                # **不扣额度**（确定未执行的操作不得错误消耗授权额度）。复检通过
+                # 并消费后，本协程到 handler 之间没有 await，准入即执行。
+                def _final_recheck() -> str | None:
+                    return (
+                        self._validity_block(definition.name, ctx)
+                        or self._task_terminal_block(ctx, task_id)
+                        or self._irreversible_block(
+                            definition.name, effective_arguments, effective_danger
+                        )
+                    )
+
+                admission = await finalizer(
+                    decision,
+                    definition.name,
+                    effective_arguments,
+                    effective_danger,
+                    _final_recheck,
+                )
+                if admission is not None:
+                    raise _AdmissionBlocked(admission)
+                # FIX-07/CLOSE-04 纵深防御：finalizer 返回到 handler 调用之间当前
+                # 没有可调度的 await 点（锁内复检已覆盖同一组条件），此复检用于
+                # 防御未来有人在中间插入 await。若在此失效：handler 确定未进入，
+                # 按未执行拒绝留痕（复检闭包已保证此窗口不扣额度，见上）。
+                blocked = self._validity_block(definition.name, ctx)
+                if blocked is not None:
+                    raise _ValidityBlocked(blocked)
+                terminal = self._task_terminal_block(ctx, task_id)
+                if terminal is not None:
+                    raise _ValidityBlocked(terminal)
             return await definition.handler(ctx, args)
 
         try:
@@ -1023,6 +1330,10 @@ class ToolExecutor:
         except Cancelled:
             raise
         except _ValidityBlocked:
+            raise
+        except _IrreversibleBlocked:
+            raise
+        except _AdmissionBlocked:
             raise
         except ToolError as exc:
             return _failed(exc.code, exc.message), ToolExecution.PARTIAL

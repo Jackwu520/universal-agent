@@ -520,6 +520,8 @@ class OpenAiVisionLocator:
         last: LlmError | None = None
         for attempt in range(self._attempts):
             try:
+                # R13：这里的 `_adapter` 由 `_build_vision_locator` 用 UA_MOBILE_VISION_*
+                # 单独构造，不来自主 LlmRegistry；它是只读定位器，按设计不占主模型额度。
                 folded = fold_chunks([chunk async for chunk in self._adapter.stream(request)])
             except LlmError as exc:
                 # 429 与 5xx 已经被标成 retryable；别的错误重试只是白等。

@@ -199,6 +199,7 @@ def render_task_state(
     strategy_hint: str | None = None,
     max_core_chars: int = 800,
     max_dynamic_chars: int = 1_200,
+    unified_task: Any | None = None,
 ) -> RenderedTaskState:
     """从任务记忆投影渲染核心/动态两块文本。没有任务或没有任何记录时返回空。"""
     result = RenderedTaskState()
@@ -232,6 +233,36 @@ def render_task_state(
             f"任务状态核心块预算 {max_core_chars} 字装不下最低必要内容（任务头 {len(header)} 字）"
         )
     core_lines.append((0, header))
+
+    # 统一任务投影：要求版本/来源与四态分开呈现，避免把运行、通知误读成业务完成。
+    if unified_task is not None:
+        req_version = getattr(unified_task, "requirements_version", None)
+        source_seq = getattr(unified_task, "requirements_source_seq", None)
+        if req_version is not None:
+            bits = [f"要求版本 v{req_version}"]
+            if source_seq is not None:
+                bits.append(f"来源 seq={source_seq}")
+            core_lines.append((2, " · ".join(bits)))
+        normalized = getattr(unified_task, "requirements_normalized", None)
+        if normalized:
+            core_lines.append((2, f"规范化要求（权威摘要）：{_clip(normalized, 160)}"))
+        state_bits: list[str] = []
+        for label, attr in (
+            ("业务", "status"),
+            ("运行", "run_state"),
+            ("通知", "notify_state"),
+        ):
+            value = getattr(unified_task, attr, None)
+            if value is not None:
+                value = getattr(value, "value", value)
+                state_bits.append(f"{label}={value}")
+        verification = getattr(unified_task, "verification", None)
+        if verification is not None:
+            state_bits.append(
+                "核验=" + ("verified" if getattr(verification, "verified", False) else "unverified")
+            )
+        if state_bits:
+            core_lines.append((2, "四态：" + " · ".join(state_bits)))
 
     # 目标原文：优先 Goal.objective，其次程序登记的 goal 记录，再退回原始任务消息。
     # 原文过长时缩略并保留出处/回查入口（seq / R 记录号），避免目标原文占满整个核心块。

@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import { api, errorText } from '../../core/api/client'
+import {
+  api,
+  errorText,
+  readToolState,
+  TOOL_STATE_KEYS,
+  TOOL_STATE_LABELS,
+} from '../../core/api/client'
 import type {
   RuntimeInfo,
   SessionContextView,
   SessionMeta,
   TaskMemoryView,
+  ToolInfo,
 } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
@@ -51,6 +58,8 @@ export function RuntimePanel({
   currentId: string | null
 }) {
   const [info, setInfo] = useState<RuntimeInfo | null>(null)
+  const [tools, setTools] = useState<ToolInfo[]>([])
+  const [toolsUnavailable, setToolsUnavailable] = useState(false)
   const [context, setContext] = useState<SessionContextView | null>(null)
   const [taskMemory, setTaskMemory] = useState<TaskMemoryView | null>(null)
   const [sessionId, setSessionId] = useState(currentId ?? sessions[0]?.session_id ?? '')
@@ -60,7 +69,13 @@ export function RuntimePanel({
 
   const loadInfo = useCallback(async () => {
     try {
-      setInfo(await api.runtimeInfo())
+      const [nextInfo, toolList] = await Promise.all([
+        api.runtimeInfo(),
+        api.tools().catch(() => null),
+      ])
+      setInfo(nextInfo)
+      setTools(toolList ?? [])
+      setToolsUnavailable(toolList === null)
       setError(null)
     } catch (err) {
       setError(errorText(err))
@@ -172,6 +187,33 @@ export function RuntimePanel({
             </dd>
           </div>
         </dl>
+      </section>
+
+      <section className="ops__section">
+        <h3 className="ops__h3">
+          <Icon name="panel" size={14} /> 工具态（已安装 / 已允许 / 已启动 / 可发现 / 本请求已声明 / 实际调用）
+        </h3>
+        <p className="ops__hint">
+          六栏只读后端 /tools 字段，缺字段显示 unknown（不按来源/风险推断）；线上搜索未验证（NOT_RUN）。
+        </p>
+        {toolsUnavailable ? (
+          <p className="ops__empty">工具清单接口不可用，状态未读取。</p>
+        ) : tools.length === 0 ? (
+          <p className="ops__empty">没有已注册工具。</p>
+        ) : (
+          <ul className="ops__list">
+            {tools.map((tool) => (
+              <li key={tool.name} className="ops__card ops__card--row">
+                <span className="tag">{tool.name}</span>
+                {TOOL_STATE_KEYS.map((key) => (
+                  <span className="ops__meta" key={key} title={TOOL_STATE_LABELS[key]}>
+                    {TOOL_STATE_LABELS[key]}：{readToolState(tool, key)}
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <section className="ops__section">

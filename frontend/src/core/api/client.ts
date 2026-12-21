@@ -47,9 +47,9 @@ import type {
   SkillError,
   SkillInfo,
   SubagentsView,
-  TaskAggregateItem,
   TaskMemoryView,
   TasksPage,
+  TaskViewRecord,
   ToolInfo,
   TreeResponse,
   TriggerView,
@@ -171,16 +171,81 @@ export function isEndpointUnavailable(err: unknown): boolean {
   )
 }
 
+/**
+ * 工具态六栏：只读后端 `/tools` 返回的字段（以及未来后端可能补充的同名字段）
+ * 并展示；缺字段一律 `unknown`，不按 world/source/danger 推断任何状态。
+ */
+export type ToolStateKey =
+  | 'installed'
+  | 'allowed'
+  | 'started'
+  | 'discoverable'
+  | 'declared'
+  | 'invoked'
+
+export const TOOL_STATE_LABELS: Record<ToolStateKey, string> = {
+  installed: '已安装',
+  allowed: '已允许',
+  started: '已启动',
+  discoverable: '可发现',
+  declared: '本请求已声明',
+  invoked: '实际调用',
+}
+
+export const TOOL_STATE_KEYS: readonly ToolStateKey[] = [
+  'installed',
+  'allowed',
+  'started',
+  'discoverable',
+  'declared',
+  'invoked',
+]
+
+const TOOL_STATE_FIELDS: Record<ToolStateKey, readonly string[]> = {
+  installed: ['installed'],
+  allowed: ['allowed'],
+  started: ['started'],
+  discoverable: ['discoverable'],
+  declared: ['declared_in_request', 'declared'],
+  invoked: ['invoked', 'called'],
+}
+
+function formatState(value: unknown): string {
+  if (typeof value === 'boolean') return value ? 'yes' : 'no'
+  if (typeof value === 'number' || typeof value === 'string') return String(value)
+  return 'unknown'
+}
+
+/** 读后端字段；字段不存在时返回 `unknown`，绝不编造。 */
+export function readToolState(tool: ToolInfo, key: ToolStateKey): string {
+  const record = tool as unknown as Record<string, unknown>
+  for (const field of TOOL_STATE_FIELDS[key]) {
+    const value = record[field]
+    if (value !== undefined && value !== null) return formatState(value)
+  }
+  return 'unknown'
+}
+
 export const api = {
   health: () => request<{ status: string }>('/healthz'),
 
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
-  createSession: (title?: string) =>
-    request<SessionMeta>('/sessions', {
+  /** 旧调用传字符串仍建个人会话；项目会话显式传 personal:false + workspaceRoot。 */
+  createSession: (
+    input?: string | { title?: string; personal?: boolean; workspaceRoot?: string },
+  ) => {
+    const options: { title?: string; personal?: boolean; workspaceRoot?: string } =
+      typeof input === 'string' || input === undefined ? { title: input, personal: true } : input
+    return request<SessionMeta>('/sessions', {
       method: 'POST',
-      body: JSON.stringify({ title: title ?? null, personal: true }),
-    }),
+      body: JSON.stringify({
+        title: options.title ?? null,
+        personal: options.personal ?? true,
+        ...(options.workspaceRoot ? { workspace_root: options.workspaceRoot } : {}),
+      }),
+    })
+  },
 
   getSession: (id: string, signal?: AbortSignal) =>
     request<SessionDetail>(`/sessions/${encodeURIComponent(id)}`, { signal }),
@@ -296,9 +361,62 @@ export const api = {
       })}`,
     ),
 
-  task: (sessionId: string) =>
-    request<TaskAggregateItem & { recovery?: RecoveryView }>(
-      `/task-views/${encodeURIComponent(sessionId)}`,
+  /** 单条任务视图：`taskId` 为正式任务 ID；兼容 `goal:<session_id>` 只读投影。 */
+  task: (taskId: string) =>
+    request<TaskViewRecord & { recovery?: RecoveryView }>(
+      `/task-views/${encodeURIComponent(taskId)}`,
+    ),
+
+  /** 按 task_id 控制统一任务（暂停/恢复/取消/归档）。 */
+  taskControl: (
+    taskId: string,
+    action: 'pause' | 'resume' | 'cancel' | 'archive',
+    reason?: string,
+  ) =>
+    request<{ task: unknown; cancellation?: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/control/${action}`,
+      { method: 'POST', body: JSON.stringify({ reason: reason ?? '' }) },
+    ),
+
+  /** 按 task_id 修改任务书（改要求，expected_revision 做 CAS）。 */
+  taskAmend: (
+    taskId: string,
+    patch: {
+      objective?: string
+      requirements?: string[]
+      expected_revision?: number
+      reason?: string
+    },
+  ) =>
+    request<{ task: unknown }>(`/tasks/${encodeURIComponent(taskId)}/brief`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  /** 按 task_id 写入人工核验结论。 */
+  taskVerify: (
+    taskId: string,
+    input: { verified: boolean; reason?: string; evidence?: string[] },
+  ) =>
+    request<{ task: unknown }>(`/tasks/${encodeURIComponent(taskId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  /** FIX-05：确认模型提出的要求变更提案（管理会话身份，服务端校验 hash/令牌/版本）。 */
+  /** FIX-05/CLOSE-03：确认变更提案——必须携带页面展示的 proposal_hash，
+   * 后端不一致返回 409（提案已被替换或已处理）。 */
+  taskBriefChangeConfirm: (taskId: string, proposalHash: string, reason?: string) =>
+    request<{ task: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/brief-change/confirm`,
+      { method: 'POST', body: JSON.stringify({ proposal_hash: proposalHash, reason: reason ?? '' }) },
+    ),
+
+  /** FIX-05/CLOSE-03：拒绝变更提案——与确认遵循同一版本一致性规则。 */
+  taskBriefChangeReject: (taskId: string, proposalHash: string, reason?: string) =>
+    request<{ task: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/brief-change/reject`,
+      { method: 'POST', body: JSON.stringify({ proposal_hash: proposalHash, reason: reason ?? '' }) },
     ),
 
   subagents: (sessionId: string, signal?: AbortSignal) =>
@@ -719,7 +837,9 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ approved, note: note ?? null }) },
     ),
 
-  tools: () => request<ToolInfo[]>('/tools'),
+  /** sessionId 可选：传了才返回该会话真实的 declared/invoked 证据。 */
+  tools: (sessionId?: string) =>
+    request<ToolInfo[]>(sessionId ? `/tools?session_id=${encodeURIComponent(sessionId)}` : '/tools'),
 
   worlds: () => request<WorldInfo[]>('/worlds'),
 

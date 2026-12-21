@@ -78,6 +78,8 @@ SUMMARY_PROMPT = """下面是一个编程智能体与用户的对话记录，即
 - 被替代/作废的旧决定只作为历史注明"已替代：X → Y"，不得再写成现行要求。
 
 修订与证据规则（必须遵守）：
+- 【当前有效要求】是**权威口径**：现行要求以它的版本与规范化摘要为准。与其中版本或
+  规范化摘要不一致的历史方案，只能作为历史注明"已替代：X → Y"，不得再写成现行要求。
 - 【既有摘要】是**可更新概述**，不是不可改写的原文：新对话里用户的最新明确修订
   可以否定其中过期的进展或旧要求；被新事实/新决定否定的条目不要继续当作现行事实，
   但不要无故丢失仍有效的未完成事项、约束与来源（seq/记录号/文件路径）。
@@ -91,6 +93,9 @@ SUMMARY_PROMPT = """下面是一个编程智能体与用户的对话记录，即
 不要重述当前任务的原文和执行计划清单：前者就在本轮对话里，后者在系统提示里；
 只写"压缩之后从别处读不到"的部分（当时的判断依据、被否决的方案、踩过的坑）。
 用中文陈述句，不要"以下是摘要"这类前言。
+
+【当前有效要求（权威口径；生成摘要时不得与之冲突）】
+{requirements}
 
 【既有摘要（可更新：保留仍有效项，修正被否定项，注明替代关系）】
 {carried}
@@ -218,6 +223,60 @@ _STALE_LINE_RE = re.compile(
 )
 _ITEM_KEY_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{1,}|[\u4e00-\u9fff]{2,4}")
 
+# 当前有效要求的投影标记，与 task_state.py 的 B-1 投影逐字对齐（要求版本 vN /
+# 规范化要求（权威摘要）：…）。compact 不 import task_state（同层），靠常量对齐，
+# 与 SUMMARY_MARK 同一套做法。loop 在压缩前把这两行注入 context_text/task_state，
+# 这里读它们做"旧方案不得复活成当前要求"的判定。
+_REQ_VERSION_RE = re.compile(r"要求版本\s*v(\d+)")
+_REQ_NORMALIZED_RE = re.compile(r"规范化要求（权威摘要）：\s*(.+)")
+_REQ_VERSION_TOKEN_RE = re.compile(r"(?:版本\s*v?|v)(\d+)")
+_SCHEME_ASSERT_RE = re.compile(r"当前|现行|要求|采用|使用|方案|口径|决定|改为|改成|改用")
+_IDENTIFIER_RE = re.compile(r"[A-Za-z][A-Za-z0-9_./-]{2,}")
+
+
+def current_requirements(context_text: str) -> tuple[int | None, str]:
+    """从任务状态投影文本里读出当前有效要求（版本、规范化摘要）。
+
+    没有投影（旧版本、Context 2.0 关闭、外部手写摘要）时返回 ``(None, "")``，
+    所有消费方必须在这个"无要求事实"的取值下逐字退回旧行为。
+    """
+    version: int | None = None
+    normalized = ""
+    for line in (context_text or "").splitlines():
+        if version is None:
+            match = _REQ_VERSION_RE.search(line)
+            if match:
+                version = int(match.group(1))
+        if not normalized:
+            match = _REQ_NORMALIZED_RE.search(line)
+            if match:
+                normalized = match.group(1).strip()
+    return version, normalized
+
+
+def _item_conflicts_requirements(item: str, version: int | None, normalized: str) -> bool:
+    """条目以"当前要求"身份复活了已作废版本/与规范化摘要冲突的历史方案时返回 True。
+
+    两条互补、都刻意保守的判据：
+    - 版本：条目自带 ``vN`` / ``版本N`` 标记且 N < 当前要求版本 → 旧方案，stale；
+    - 规范化摘要：条目在声明"当前/采用/使用/方案…"，却带着一组与规范化摘要**不相交**
+      的专有标识（如 JSON Lines vs SQLite），说明它在复活一个已被现行口径替代的方案。
+      只在双方都有专有标识时才判，避免中文描述或缩略把无标识条目误杀。
+
+    ``_item_is_stale`` 已覆盖"条目自带已作废标记"与"上下文有同对象否定线索"；本函数是
+    在 B-1 权威要求投影可用时补上的第三道闸，缺投影时永远返回 False（向后兼容）。
+    """
+    if version is not None:
+        for raw in _REQ_VERSION_TOKEN_RE.findall(item):
+            if raw.isdigit() and int(raw) < version:
+                return True
+    if normalized and _SCHEME_ASSERT_RE.search(item):
+        item_ids = set(_IDENTIFIER_RE.findall(item.lower()))
+        norm_ids = set(_IDENTIFIER_RE.findall(normalized.lower()))
+        if norm_ids and item_ids and not (item_ids & norm_ids):
+            return True
+    return False
+
 
 def _item_tokens(text: str) -> set[str]:
     joined = " ".join((text or "").lower().split())
@@ -262,6 +321,9 @@ def carry_protected(
     lines = summary.splitlines()
     missing_by_header: dict[str, list[str]] = {}
     context = summary + "\n" + context_text
+    # C3：读当前有效要求（B-1 投影）。已作废版本/规范化摘要冲突的历史方案不得
+    # 以"当前要求"身份补回 payload；没有投影时 (None, "") 使新判据完全失效。
+    req_version, req_normalized = current_requirements(context_text)
     for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
         wanted = section_items(previous, header)
         missing: list[str] = []
@@ -269,6 +331,8 @@ def carry_protected(
             if item in summary:
                 continue
             if _item_is_stale(item, context):
+                continue
+            if _item_conflicts_requirements(item, req_version, req_normalized):
                 continue
             missing.append(item)
         existing_count = len(section_items(summary, header))
@@ -316,6 +380,7 @@ def deterministic_summary(
         "error": "摘要调用失败",
     }.get(reason, reason)
     context_text = (task_state or "") + "\n" + plan.transcript
+    req_version, req_normalized = current_requirements(task_state or "")
     protected_items: dict[str, list[str]] = {
         SECTION_UNFINISHED: [],
         SECTION_DECISIONS: [],
@@ -324,6 +389,8 @@ def deterministic_summary(
         for header in (SECTION_UNFINISHED, SECTION_DECISIONS):
             for item in section_items(plan.carried, header):
                 if _item_is_stale(item, context_text):
+                    continue
+                if _item_conflicts_requirements(item, req_version, req_normalized):
                     continue
                 protected_items[header].append(_clip(item, 200))
     markers = (
@@ -765,7 +832,25 @@ class Compactor:
         # 与本次输出 token 折算的字符上限约束；超限部分交给摘要器/保护块取舍。
         limit = min(max(base_limit, min(carried_len, self._summary_chars)), max(240, char_cap))
         carried = plan.carried or "（无，这是本会话的第一次压缩）"
-        prompt = SUMMARY_PROMPT.format(limit=limit, carried=carried, transcript=plan.transcript)
+        # C3：把当前有效要求作为权威口径交给摘要生成器，避免它把已作废版本/冲突方案
+        # 写成现行要求。没有投影时给一句中性说明，不改变旧摘要的形状与降级逻辑。
+        req_version, req_normalized = current_requirements(task_state or "")
+        req_bits: list[str] = []
+        if req_version is not None:
+            req_bits.append(f"要求版本 v{req_version}")
+        if req_normalized:
+            req_bits.append(f"规范化要求（权威摘要）：{req_normalized}")
+        requirements_block = (
+            "\n".join(f"- {bit}" for bit in req_bits)
+            if req_bits
+            else "- （本会话暂无明确要求版本投影；被替代项只作历史注明）"
+        )
+        prompt = SUMMARY_PROMPT.format(
+            limit=limit,
+            carried=carried,
+            transcript=plan.transcript,
+            requirements=requirements_block,
+        )
 
         # warm prefix：system 逐字重放上一轮入院文本，使摘要请求命中主对话的 KV 缓存。
         # 只在有真实前缀时加这条 system；没有就保持旧形状（单条 UserMessage）。
@@ -852,5 +937,6 @@ __all__ = [
     "carry_protected",
     "carry_unfinished",
     "compress_summary",
+    "current_requirements",
     "deterministic_summary",
 ]
