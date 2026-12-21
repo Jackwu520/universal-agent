@@ -2976,9 +2976,8 @@ def create_app(
         open_session=_open,
     )
     register_memory_routes(api, deps)
-    # 后端已实现 /tasks 与 /heartbeat/*（统一任务/生命周期管理），前端镜像版本仅保留其余能力。
     register_task_routes(api, deps)
-    register_ops_routes(api, deps, exclude_prefixes=("/heartbeat",))
+    register_ops_routes(api, deps)
     register_llm_trace_routes(api, deps, _require_admin)
     register_notification_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
