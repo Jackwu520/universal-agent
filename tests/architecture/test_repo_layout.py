@@ -7,10 +7,10 @@
 config 是配置项的参考模板。声明最容易出的问题是漂移——写的时候是真的，
 半年后代码改了而 YAML 没人动，于是它变成一份好看的谎。所以这里逐项钉住：
 
-1. 顶层必须正好是 5 个代码分区 + 5 个运行区；
-2. profile / config 里出现的每个 `UA_*` 键，必须在 `platform/configuration/config.py`
+1. 顶层必须正好是 26 个功能域 + 5 个运行区（R1 重组后的 26 域结构）；
+2. profile / config 里出现的每个 `UA_*` 键，必须在 `config/settings.py`
    里真的被读到（不是靠记忆写的键名）；
-3. bundle 里写的世界名必须真的存在于 `extensions/worlds/`；
+3. bundle 里写的世界名必须真的存在于 `world/`；
 4. 每个 profile 都有对应的 `applications/<name>/main.py` 在用；
 5. 测试文件必须都在 5 个桶里，`tests/` 根下不许再躺 `test_*.py`；
 6. `docs/` 只能是六个桶，文档不许躺回根下——平铺的 docs 等于没有分类。
@@ -24,9 +24,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src" / "universal_agent"
-CONFIG = SRC / "platform" / "configuration" / "config.py"
+CONFIG = SRC / "config" / "settings.py"
 
-PARTITIONS = {"agent", "extensions", "security", "platform", "interfaces"}
+# R1 重组后的 26 个功能域（见 AGENTS.md code map / MAP_INDEX）。
+PARTITIONS = {
+    "agent", "attachment", "bootstrap", "config", "context", "event",
+    "experience", "heartbeat", "integration", "interfaces", "kernel", "mcp",
+    "memory", "model", "notification", "observability", "platform",
+    "proactive", "scheduler", "security", "session", "skill", "subagent",
+    "task", "tool", "world",
+}
 RUN_AREAS = {"applications", "bundles", "profiles", "config", "data"}
 
 BUCKETS = {"unit", "integration", "plugins", "e2e", "architecture"}
@@ -43,9 +50,9 @@ def known_env_keys() -> set[str]:
 
 
 def test_top_level_areas_are_exactly_as_documented() -> None:
-    """5 个代码分区在 `src/` 下，5 个运行区在仓库根。
+    """26 个功能域在 `src/` 下，5 个运行区在仓库根。
 
-    两组不要混：`agent/` 在 `src/universal_agent/` 里，不在仓库根——
+    两组不要混：功能域在 `src/universal_agent/` 里，不在仓库根——
     仓库根是"怎么跑"，`src/` 下才是"是什么"。
     """
     actual = {p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))}
@@ -85,7 +92,7 @@ def test_config_template_keys_are_actually_read() -> None:
 
 
 def test_bundle_worlds_exist() -> None:
-    worlds = {p.name for p in (SRC / "extensions" / "worlds").iterdir() if p.is_dir()}
+    worlds = {p.name for p in (SRC / "world").iterdir() if p.is_dir()}
     bad: list[str] = []
     for path in sorted((ROOT / "bundles").rglob("bundle.yaml")):
         text = path.read_text(encoding="utf-8")
