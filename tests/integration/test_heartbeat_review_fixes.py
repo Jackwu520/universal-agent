@@ -1211,7 +1211,10 @@ async def test_fix04_queue_window_blocks_handler(tmp_path: Path, action: str, re
         ToolContext(session_id="s_queue", turn=1, step=1),
     )
 
-    assert state["checks"] == 3, "handler 首次步进必须再做一次原子准入校验"
+    # 校验点演进：run() 前置（1）+ pre-execute 后 F04（2）+ 审批/钩子 await 后
+    # 再校验（3）+ handler 首次步进前 invoke 内原子复检（4）。拦截发生在第 4 次
+    # ——changed 标志在执行 task 首次步进前才生效，前三次都还看不到。
+    assert state["checks"] == 4, "handler 首次步进必须再做一次原子准入校验"
     assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
     assert run.execution is ToolExecution.NOT_EXECUTED
     assert run.decision.kind is DecisionKind.DENY

@@ -424,6 +424,10 @@ async def test_scheduler_task_trigger_creates_one_unified_task(tmp_path: Path) -
     try:
         scheduler = rt.scheduler
         assert scheduler is not None
+        # 触发建任务走 Proactive 决策门：EXECUTE 决策需要显式登记的授权引用，
+        # payload 缺 intent/authorization_ref 时只会留下 BLOCKED 认领，不建任务。
+        assert rt.proactive is not None
+        rt.proactive.authorizer.grant("auth:scheduler-unified-task")
         first = START + timedelta(seconds=60)
         scheduler.create_schedule(
             kind=ScheduleKind.TASK,
@@ -432,7 +436,12 @@ async def test_scheduler_task_trigger_creates_one_unified_task(tmp_path: Path) -
                 first_fire_at=first,
                 interval_seconds=600.0,
             ),
-            payload={"unified_task": True, "objective": "定时执行统一任务"},
+            payload={
+                "unified_task": True,
+                "objective": "定时执行统一任务",
+                "intent": "execute",
+                "authorization_ref": "auth:scheduler-unified-task",
+            },
         )
         if isinstance(rt.clock, FrozenClock):
             rt.clock.advance(60)

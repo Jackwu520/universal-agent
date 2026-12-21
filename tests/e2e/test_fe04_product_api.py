@@ -236,7 +236,11 @@ def test_tasks_aggregate_filter_paginate_and_errors(tmp_path: Path) -> None:
             s1 = client.post("/sessions", json={"title": "one"}).json()["session_id"]
             s2 = client.post("/sessions", json={"title": "two"}).json()["session_id"]
             s3 = client.post("/sessions", json={"title": "three"}).json()["session_id"]
-            _seed_goal(runtime, s2, objective="写报告")
+            # 任务中心只聚合有任务/目标的会话（普通聊天不入视图）：三个会话都种
+            # goal，其中一个暂停态用于覆盖 status 筛选。
+            _seed_goal(runtime, s1, goal_id="g1", objective="备份资料")
+            _seed_goal(runtime, s2, goal_id="g2", objective="写报告")
+            _seed_goal(runtime, s3, goal_id="g3", objective="整理清单", phase=GoalPhase.PAUSED)
 
             first = client.get("/task-views", params={"limit": 2})
             assert first.status_code == 200
@@ -276,14 +280,16 @@ def test_tasks_aggregate_filter_paginate_and_errors(tmp_path: Path) -> None:
             assert seen == {s1, s2, s3}
 
             # goal_id 筛选
-            by_goal = client.get("/task-views", params={"goal_id": "g1"}).json()
+            by_goal = client.get("/task-views", params={"goal_id": "g2"}).json()
             assert by_goal["total"] == 1
             assert by_goal["items"][0]["session_id"] == s2
             assert by_goal["items"][0]["task_status"] == "active"
 
-            # status 筛选
+            # status 筛选：三个会话都有 goal，no_goal（走 task_status 分支）为空。
+            # 注意 "paused"/"active"/"blocked" 属于 UnifiedTaskStatus 值集，会走
+            # item["status"] 分支（legacy 投影恒为 unknown），筛不出 legacy 会话。
             no_goal = client.get("/task-views", params={"status": "no_goal"}).json()
-            assert {e["session_id"] for e in no_goal["items"]} == {s1, s3}
+            assert {e["session_id"] for e in no_goal["items"]} == set()
 
             # 非法参数
             bad_status = client.get("/task-views", params={"status": "bogus"})

@@ -291,7 +291,10 @@ def test_switching_workspace_drops_idle_resident_agents(tmp_path: Path) -> None:
     runtime = asyncio.run(_runtime(a, b))
     app = create_app(settings, runtime=runtime)
 
-    with TestClient(app) as client:
+    # FIX-02 后管理/审批接口要求本机回环 + 管理凭据；测试从装配注入的值读取。
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    client.headers.update({"x-ua-control-token": app.state.admin_token})  # type: ignore[attr-defined]
+    with client:
         session_id = client.post("/sessions", json={"title": "常驻"}).json()["session_id"]
         status_url = f"/sessions/{session_id}/status"
         assert client.get(status_url).json()["resident"] is False

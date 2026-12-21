@@ -363,11 +363,12 @@ async def test_t03_12_reminder_tools_work_on_unified_store(tmp_path: Path) -> No
     after_update = store.scheduler_store.get_schedule(reminder_id)
     assert after_update is not None and after_update.version == 2  # type: ignore[union-attr]
 
-    bad_kind = await tools["reminder_create"].handler(
-        ctx,
-        tools["reminder_create"].args_model(text="x", due_at="2026-12-12T09:00:00Z", kind="yearly"),
-    )
-    assert bad_kind.is_error is True
+    # 非法 kind 现在在 schema 层（Literal）就被拒绝，构造即 ValidationError，
+    # 不再走 handler 的 is_error 路径。
+    with pytest.raises(ValidationError):
+        tools["reminder_create"].args_model(
+            text="x", due_at="2026-12-12T09:00:00Z", kind="yearly"
+        )
     bad_recurring = await tools["reminder_create"].handler(
         ctx,
         tools["reminder_create"].args_model(

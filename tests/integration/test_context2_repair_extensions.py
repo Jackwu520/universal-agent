@@ -223,7 +223,11 @@ async def test_tool_discovery_cross_category_empty_and_permission_revocation(
     assert result is not None and result.reason is TurnEndReason.COMPLETED
     first_names = _tool_names(fake.requests[0])
     assert "db_query" not in first_names and "tool_search" in first_names
-    assert "db_query" in fake.requests[0].messages[0].text  # 目录含简短描述
+    # L0 目录只列语义能力域 + 兜底聚合提示，不枚举长尾工具名（database/media/
+    # finance/synthetic 都不在 7 域内，33 项进"其他能力"桶，一律走 tool_search）。
+    catalog_text = fake.requests[0].messages[0].text
+    assert "其他能力（33 项）：用 tool_search 检索" in catalog_text
+    assert "db_query" not in catalog_text
 
     hit = _results(log, "c1")
     assert hit and "db_query" in hit[0].message().text and "database" in hit[0].message().text
