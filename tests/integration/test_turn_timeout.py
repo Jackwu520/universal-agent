@@ -49,8 +49,12 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, AgentStatus
-from universal_agent.agent.runtime.state.events import (
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+    AgentStatus,
+)
+from universal_agent.interfaces.api.runtime_events import (
     EVENT_AGENT_TURN_STOPPING,
     TurnStopDecision,
     TurnStopGate,

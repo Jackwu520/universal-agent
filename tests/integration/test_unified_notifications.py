@@ -379,7 +379,10 @@ def test_prune_bounded_history(tmp_path: Path) -> None:
 def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
     """既有 notice_bus 产出点（提醒/心跳/任务/命令）必须真实转成统一通知。"""
     from universal_agent.kernel.bus import TypedEventBus
-    from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
+    from universal_agent.interfaces.api.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
+)
     from universal_agent.platform.bootstrap.notification_wiring import (
         build_notification_service,
     )
@@ -395,7 +398,10 @@ def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
 def test_bridge_does_not_loop_on_unified_relay(tmp_path: Path) -> None:
     """统一通知桥接回 notice_bus 后不能被再次转回统一通知（防循环）。"""
     from universal_agent.kernel.bus import TypedEventBus
-    from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
+    from universal_agent.interfaces.api.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
+)
     from universal_agent.platform.bootstrap.notification_wiring import (
         build_notification_service,
     )

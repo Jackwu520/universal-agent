@@ -33,8 +33,14 @@ from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
-from universal_agent.agent.runtime.state.events import EVENT_AGENT_PRE_STEP, StepGate
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.interfaces.api.runtime_events import (
+    EVENT_AGENT_PRE_STEP,
+    StepGate,
+)
 from universal_agent.tool.types import ToolError
 from universal_agent.platform.bootstrap.application import build_default_tools
 from universal_agent.tool.executor import ToolExecutor

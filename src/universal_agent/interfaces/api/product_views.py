@@ -13,7 +13,7 @@ from typing import Any
 from universal_agent.memory.store import MemoryRecord
 from universal_agent.session.events import SessionEventType
 from universal_agent.kernel.goal import GoalPhase
-from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
+from universal_agent.agent.loop import AgentStatus
 from universal_agent.task.driver import (
     TaskAssessment,
     TaskStatus,

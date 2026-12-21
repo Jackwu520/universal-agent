@@ -35,7 +35,10 @@ from universal_agent.model.registry import (
 from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

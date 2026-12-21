@@ -24,9 +24,12 @@ from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.drift import DriftDetector
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
-from universal_agent.agent.runtime.state.events import EVENT_DRIFT
+from universal_agent.agent.drift import DriftDetector
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
+from universal_agent.interfaces.api.runtime_events import EVENT_DRIFT
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

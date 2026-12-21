@@ -24,7 +24,7 @@ from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
 )
-from universal_agent.agent.runtime.agent.inbox import (
+from universal_agent.agent.inbox import (
     INTERNAL_INSTRUCTION_SOURCES,
     InboxItem,
     InboxKind,

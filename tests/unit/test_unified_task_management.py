@@ -652,7 +652,7 @@ class _StubAgent:
     """只实现 execute_unified_task_round 用到的 Agent 表面。"""
 
     def __init__(self, service: object, task_id: str, *, plan_on_turn: bool) -> None:
-        from universal_agent.agent.runtime.agent_loop.loop import AgentStatus
+        from universal_agent.agent.loop import AgentStatus
 
         self.status = AgentStatus.IDLE
         self.inbox = _StubInbox()

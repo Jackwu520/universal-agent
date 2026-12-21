@@ -302,7 +302,7 @@ def test_world_isolation_checker_catches_violation() -> None:
 
 def test_scanner_detects_deliberate_reverse_import() -> None:
     """扫描器本身也要被测：否则它永远是绿的。"""
-    source = "from universal_agent.agent.runtime.agent_loop.loop import Agent\n"
+    source = "from universal_agent.agent.loop import Agent\n"
 
     assert violations_in_source(source, "agent/kernel") == ["agent/kernel -> agent/runtime"]
 
@@ -323,7 +323,7 @@ def test_lower_packages_may_depend_on_models() -> None:
 
 def test_context_may_not_depend_on_runtime() -> None:
     """会话事实层不许反向依赖循环：否则"历史"就变成"循环的产物"。"""
-    source = "import universal_agent.agent.runtime.agent_loop.loop\n"
+    source = "import universal_agent.agent.loop\n"
 
     assert violations_in_source(source, "agent/context") == ["agent/context -> agent/runtime"]
 

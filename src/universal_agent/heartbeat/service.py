@@ -57,7 +57,10 @@ from universal_agent.heartbeat.contracts import (
     new_check_id,
 )
 from universal_agent.heartbeat.store import HeartbeatStore
-from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
+from universal_agent.interfaces.api.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
+)
 from universal_agent.scheduler.contracts import (
     MissedPolicy,
     ScheduleKind,

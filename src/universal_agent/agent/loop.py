@@ -146,7 +146,7 @@ from universal_agent.kernel.todo import (
     TodoItem,
     TodoStatus,
 )
-from universal_agent.agent.runtime.agent.inbox import (
+from universal_agent.agent.inbox import (
     InboxItem,
     InboxKind,
     SteeringInbox,
@@ -154,8 +154,8 @@ from universal_agent.agent.runtime.agent.inbox import (
     turn_task_id,
     turn_trigger,
 )
-from universal_agent.agent.runtime.agent_loop.drift import DriftDetector
-from universal_agent.agent.runtime.state.events import (
+from universal_agent.agent.drift import DriftDetector
+from universal_agent.interfaces.api.runtime_events import (
     EVENT_AGENT_PRE_STEP,
     EVENT_AGENT_TURN_STOPPING,
     EVENT_ASSISTANT,

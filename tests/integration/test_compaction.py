@@ -61,7 +61,7 @@ from universal_agent.kernel.todo import (
     TodoItem,
     TodoStatus,
 )
-from universal_agent.agent.runtime.agent_loop.loop import (
+from universal_agent.agent.loop import (
     PLAN_NOTE_MAX_CHARS,
     PLAN_NOTE_MAX_ITEMS,
     Agent,
@@ -706,7 +706,7 @@ async def test_system_over_budget_only_warns(
     超过 `max_chars`，循环会压到 `min_units` 就停，此后每一步重复同一个超大请求。
     自动砍掉 AGENTS.md / 技能说明比超预算更糟——模型会开始编造路径和流程，而那不报错。
     """
-    logger = "universal_agent.agent.runtime.agent_loop.loop"
+    logger = "universal_agent.agent.loop"
 
     # 默认 system（IDENTITY + RULES）约 900 字，max_chars=800 时必然超过 50%。
     tight = Harness(tmp_path, [text_stream("好的")], history=0, compaction=False, max_chars=800)

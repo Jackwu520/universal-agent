@@ -64,8 +64,11 @@ from universal_agent.kernel.task import (
     TaskRunState,
     TaskVerification,
 )
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
-from universal_agent.agent.runtime.state.events import (
+from universal_agent.agent.loop import (
+    Agent,
+    AgentStatus,
+)
+from universal_agent.interfaces.api.runtime_events import (
     EVENT_AGENT_TURN_STOPPING,
     EVENT_NOTICE,
     NoticeRaised,

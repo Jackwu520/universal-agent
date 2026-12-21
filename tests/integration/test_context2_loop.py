@@ -43,7 +43,10 @@ from universal_agent.kernel.goal import (
     GoalPhase,
 )
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
 from universal_agent.platform.bootstrap.application import build_default_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.executor import ToolExecutor

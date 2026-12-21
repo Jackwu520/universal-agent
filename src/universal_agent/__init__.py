@@ -17,7 +17,7 @@
 本文件只暴露版本号。真正的入口是：
 - 命令行：`python -m universal_agent`
 - 装配：`universal_agent.platform.bootstrap.application.Runtime`
-- 运行时：`universal_agent.agent.runtime.agent_loop.loop.Agent`
+- 运行时：`universal_agent.agent.loop.Agent`
 """
 
 from __future__ import annotations

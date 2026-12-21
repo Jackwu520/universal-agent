@@ -103,7 +103,11 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig, TurnResult
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+    TurnResult,
+)
 from universal_agent.heartbeat.service import HeartbeatService
 from universal_agent.proactive.contracts import (
     DecisionClaim,

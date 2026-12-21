@@ -37,7 +37,10 @@ from universal_agent.kernel.goal import (
     GoalPhase,
     VerificationState,
 )
-from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
+from universal_agent.interfaces.api.runtime_events import (
+    EVENT_NOTICE,
+    NoticeRaised,
+)
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,

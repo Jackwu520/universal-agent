@@ -193,7 +193,7 @@ def test_drift_signature_uses_the_shared_normalizer() -> None:
     这里断言的是**行为**而不是"调用了某个函数"：键序被归一、数字被抹平、
     截断到 160。哪天有人把 `_signature` 改回自己那套，这条会红。
     """
-    from universal_agent.agent.runtime.agent_loop.drift import _signature
+    from universal_agent.agent.drift import _signature
 
     signature = _signature("shell", {"b": 2, "a": 1}, code="E", content="error at line 42")
     assert signature == (

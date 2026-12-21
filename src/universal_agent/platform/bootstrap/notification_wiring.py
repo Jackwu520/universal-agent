@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from universal_agent.agent.runtime.state.events import NoticeRaised
+from universal_agent.interfaces.api.runtime_events import NoticeRaised
 from universal_agent.notification.adapters import (
     EVENT_NOTIFICATION,
     build_approval_event_handler,

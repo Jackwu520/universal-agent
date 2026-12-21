@@ -25,7 +25,7 @@ from universal_agent.model.registry import (
     ModelSelection,
 )
 from universal_agent.kernel.cancel import CancelCause
-from universal_agent.agent.runtime.agent.inbox import InboxKind
+from universal_agent.agent.inbox import InboxKind
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings

@@ -40,7 +40,10 @@ from universal_agent.kernel.errors import (
 )
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
+from universal_agent.agent.loop import (
+    Agent,
+    AgentConfig,
+)
 from universal_agent.platform.bootstrap.application import build_default_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry

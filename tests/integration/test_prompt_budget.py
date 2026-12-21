@@ -69,7 +69,7 @@ from universal_agent.model.registry import (
 from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.agent.runtime.agent_loop.loop import (
+from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
     _annotate_tool_result_seq,
@@ -88,7 +88,7 @@ from universal_agent.security.permission import (
 
 SELECTION = ModelSelection(provider="fake", model="test-model")
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
-_LOGGER = "universal_agent.agent.runtime.agent_loop.loop"
+_LOGGER = "universal_agent.agent.loop"
 
 
 def _ctx(**kwargs: object) -> PromptContext:

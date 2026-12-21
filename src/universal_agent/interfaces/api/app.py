@@ -82,8 +82,11 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
-from universal_agent.agent.runtime.agent.inbox import InboxKind
-from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentStatus
+from universal_agent.agent.inbox import InboxKind
+from universal_agent.agent.loop import (
+    Agent,
+    AgentStatus,
+)
 from universal_agent.heartbeat.contracts import (
     HeartbeatBudget,
     HeartbeatCheckRequest,
@@ -94,7 +97,7 @@ from universal_agent.heartbeat.contracts import (
     ScheduleOwner,
 )
 from universal_agent.heartbeat.service import HeartbeatError
-from universal_agent.agent.runtime.state.events import (
+from universal_agent.interfaces.api.runtime_events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,
