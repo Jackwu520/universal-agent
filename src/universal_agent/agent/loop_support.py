@@ -13,10 +13,11 @@ import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import Field
 
+from universal_agent.agent.runtime_config import AgentConfig
 from universal_agent.agent.runtime_events import (
     EVENT_COMPACTED,
     Compacted,
@@ -124,12 +125,6 @@ class TurnResult(StrictModel):
     partial: bool = False
 
 
-if TYPE_CHECKING:
-    from universal_agent.agent.loop import AgentConfig
-
-
-
-
 # 摘要请求的默认输出上限，与 `Compactor.summary_tokens` 的默认值保持一致。
 _SUMMARY_OUTPUT_TOKENS = 3_072
 
@@ -202,7 +197,116 @@ def _failure_detail(exc: BaseException | None) -> str:
 
 
 class AgentSupport:
-    """Agent 的支撑职责Mixin；与 loop.Agent 一一对应，不单独实例化。"""
+    """Agent 的支撑职责 Mixin；由 `agent.loop.Agent` 继承（不单独实例化）。
+
+    CLEAN-04：本 Mixin 方法体引用的装配属性与 Agent 方法在 `Agent.__init__` /
+    `Agent` 上定义（`Agent(AgentSupport)`）。这里集中声明**类型契约**——属性为
+    纯注解、方法为签名声明（运行时全部被子类实现覆盖；`_RAW_*` 为 Agent 类
+    常量）。签名必须与 `agent/loop.py` 中的实现保持一致。
+    """
+
+    if TYPE_CHECKING:
+        from universal_agent.context.task_state import RenderedTaskState
+        from universal_agent.experience.watch import ExperienceWatcher
+        from universal_agent.kernel.bus import TypedEventBus
+        from universal_agent.kernel.cancel import CancelToken
+        from universal_agent.kernel.clock import Clock
+        from universal_agent.model.meter import TokenMeter
+        from universal_agent.model.prompt import BuiltPrompt
+        from universal_agent.model.registry import BudgetDecision, CallSpec, LlmRegistry
+        from universal_agent.session.goal import SessionGoalService
+        from universal_agent.session.log import SessionLog
+        from universal_agent.task.memory.render import (
+            TaskMemoryService,
+            TaskSnapshot,
+        )
+        from universal_agent.tool.executor import ToolExecutor
+
+    # —— Agent 类常量 ——
+
+    _RAW_EVENT_TYPES: ClassVar[frozenset[SessionEventType]]
+    _RAW_PAGE_CHARS: ClassVar[int]
+    _RAW_SECRET_RE: ClassVar[re.Pattern[str]]
+
+    # —— 装配属性（Agent.__init__ 挂载） ——
+
+    _log: SessionLog
+    _llm: LlmRegistry
+    _executor: ToolExecutor
+    _config: AgentConfig
+    _bus: TypedEventBus
+    _cancel: CancelToken
+    _clock: Clock
+    _goal: SessionGoalService
+    _task_memory: TaskMemoryService
+    _meter: TokenMeter
+    _watcher: ExperienceWatcher | None
+    _compactor: Compactor | None
+    _task_state_cache: tuple[tuple[object, ...], RenderedTaskState] | None
+    _services: dict[str, object]
+    _steps: int
+    _turn_user_text: str
+    _admitted_system: str | None
+    _compaction_stats: dict[str, int]
+    _last_estimated_input: int | None
+    _last_guard_decision: BudgetDecision | None
+    _last_guard_window: int | None
+    _last_prompt: BuiltPrompt | None
+    _last_compaction_end_seq: int | None
+    _compact_resume_turn: int
+    _diag_sig: tuple[object, ...] | None
+    _usage_key: tuple[object, ...] | None
+    _budget_state: tuple[bool, tuple[str, ...]] | None
+
+    # —— Agent 方法/property 契约（实现在 agent.loop.Agent） ——
+
+    @property
+    def session_id(self) -> str:
+        raise NotImplementedError
+
+    def _task_archive_boundary(self) -> int:
+        raise NotImplementedError
+
+    def _visible_summary_seq(self) -> int | None:
+        raise NotImplementedError
+
+    def _visible_summary_start_seq(self) -> int | None:
+        raise NotImplementedError
+
+    def _visible_summary_body(self) -> str | None:
+        raise NotImplementedError
+
+    def _requirements_projection(self) -> str:
+        raise NotImplementedError
+
+    def _pending_side_effects(self, *, turn: int) -> list[str]:
+        raise NotImplementedError
+
+    def _original_task_request(self, snap: TaskSnapshot) -> tuple[str | None, int | None]:
+        raise NotImplementedError
+
+    @classmethod
+    def _recall_source_kind(
+        cls,
+        source: Mapping[str, object],
+        *,
+        status: str = "active",
+        event_raw: bool = False,
+    ) -> str:
+        raise NotImplementedError
+
+    @staticmethod
+    def _recall_source_caveat(kind: str) -> str:
+        raise NotImplementedError
+
+    def _effective_capability(self, spec: CallSpec) -> ModelCapability:
+        raise NotImplementedError
+
+    def _summary_budget_decision(self, spec: CallSpec) -> BudgetDecision:
+        raise NotImplementedError
+
+    def _system_prompt(self, spec: CallSpec) -> BuiltPrompt:
+        raise NotImplementedError
 
     def _record_turn_outcome(self, result: TurnResult) -> bool:
         """把非正常结束（步数耗尽/预算/异常/取消）写进任务记忆，供下次合法续跑看见。

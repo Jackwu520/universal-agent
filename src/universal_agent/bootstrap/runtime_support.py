@@ -10,7 +10,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
@@ -95,6 +95,31 @@ from universal_agent.tool.types import (
 )
 from universal_agent.world.mobile.resources.attachments import AttachmentStore
 from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
+
+if TYPE_CHECKING:
+    from universal_agent.agent.runtime_config import AgentConfig
+    from universal_agent.bootstrap.application import _McpServerRecord
+    from universal_agent.heartbeat.service import HeartbeatService
+    from universal_agent.kernel.clock import Clock
+    from universal_agent.mcp.client import ImageSink, McpStdioClient
+    from universal_agent.memory.scope import MemoryScope
+    from universal_agent.memory.store import MemoryStore
+    from universal_agent.model.prompt import ContextSource
+    from universal_agent.proactive.service import ProactiveEngine
+    from universal_agent.scheduler.reminders import ReminderScheduler
+    from universal_agent.security.permission import (
+        Approver,
+        PermissionGrant,
+        PermissionMode,
+    )
+    from universal_agent.security.service import AuthorizationService
+    from universal_agent.session.store import JsonlStore
+    from universal_agent.skill.skill import SkillRegistry
+    from universal_agent.subagent.runs import SubagentRunRegistry
+    from universal_agent.task.service import UnifiedTaskService
+    from universal_agent.tool.execution.local import LocalExecution
+    from universal_agent.tool.registry import ToolRegistry
+    from universal_agent.tool.spill import SpillStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -397,7 +422,118 @@ def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
 
 
 class RuntimeSupport:
-    """支撑职责 Mixin；与主类组合使用，不单独实例化。"""
+    """支撑职责基类：恢复对账、开关与 turn 依赖装配（由 `Runtime` 继承）。
+
+    CLEAN-04：本基类方法体引用的装配属性与组合根方法在 `Runtime.__init__` /
+    `Runtime` 上定义（单继承 `Runtime(RuntimeSupport)`）。这里集中声明**类型
+    契约**——属性为纯注解、方法为签名声明（运行时全部被子类实现覆盖，MRO
+    先命中子类；基类体不会被执行）。签名必须与 `bootstrap/application.py`
+    中的实现保持一致。
+    """
+
+    # —— 装配属性（Runtime.__init__ 挂载） ——
+
+    settings: Settings
+    clock: Clock
+    store: JsonlStore
+    tools: ToolRegistry
+    skills: SkillRegistry
+    memory: MemoryStore
+    execution: LocalExecution
+    spill: SpillStore
+    unified_tasks: UnifiedTaskService
+    subagent_runs: SubagentRunRegistry
+    authorization: AuthorizationService
+    reminders: ReminderScheduler | None
+    proactive: ProactiveEngine | None
+    heartbeat: HeartbeatService | None
+    worlds: dict[str, WorldGroup]
+    session_locks: dict[str, asyncio.Lock]
+    _subagent_write_lock: asyncio.Lock
+    _extract_cancel: CancelToken
+    _extract_tasks: set[asyncio.Task[object]]
+    _mcp_clients: list[McpStdioClient]
+    _mcp_records: dict[str, _McpServerRecord]
+    _mcp_image_sink: ImageSink | None
+    _memory_scope: MemoryScope
+    _runtime_closed: bool
+
+    # —— 组合根方法契约（实现在 application.Runtime） ——
+
+    @property
+    def external_tools_enabled(self) -> bool:
+        """外部工具当前是否准入；管理员配置关闭时恒为 False（Runtime @property）。"""
+        raise NotImplementedError
+
+    def mcp_server_status(self, name: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def new_session(
+        self,
+        *,
+        title: str | None = None,
+        cwd: str | Path | None = None,
+        parent_session: str | None = None,
+        readonly: bool = False,
+        personal: bool = False,
+    ) -> SessionLog:
+        raise NotImplementedError
+
+    def agent(
+        self,
+        log: SessionLog,
+        *,
+        approver: Approver | None = None,
+        permission: PermissionMode | None = None,
+        bus: TypedEventBus | None = None,
+        sources: Sequence[ContextSource] = (),
+        config: AgentConfig | None = None,
+        cancel: CancelToken | None = None,
+        allow_subagents: bool = True,
+        profile: str = "default",
+        tools: ToolRegistry | None = None,
+        max_steps: int | None = None,
+        background: bool = False,
+        permission_grant: PermissionGrant | None = None,
+        subject: str | None = None,
+        max_chars_override: int | None = None,
+    ) -> Agent:
+        raise NotImplementedError
+
+    def commit_decision_claim_binding(self, trigger_id: str, session_id: str) -> bool:
+        raise NotImplementedError
+
+    def _suspend_uncommitted_claim_task(
+        self, task_id: str, trigger_id: str, *, reason: str | None = None
+    ) -> None:
+        raise NotImplementedError
+
+    def _resolve_mcp_record(self, name: str) -> _McpServerRecord:
+        raise NotImplementedError
+
+    def _mcp_status_unlocked(self, record: _McpServerRecord) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def _detach_mcp_client(self, client: McpStdioClient) -> None:
+        raise NotImplementedError
+
+    def _unregister_mcp_tools(self, record: _McpServerRecord) -> None:
+        raise NotImplementedError
+
+    def _save_world_state(self) -> None:
+        raise NotImplementedError
+
+    @staticmethod
+    def _is_external_definition(definition: ToolDefinition) -> bool:
+        raise NotImplementedError
+
+    def _external_block_reason(self, definition: ToolDefinition) -> str | None:
+        raise NotImplementedError
+
+    def _experience_write_registry(
+        self, *, turn: int, kind: str, span: int | None = None
+    ) -> ToolRegistry:
+        raise NotImplementedError
 
     async def reconcile_triggered_tasks(self) -> list[dict[str, Any]]:
         """启动时一次性恢复：把中断在"建会话/绑定/提交"之间的认领接续到 BOUND。
@@ -599,8 +735,8 @@ class RuntimeSupport:
                 if group is not None:
                     group.enabled = False
             mcp_failures: list[str] = []
-            for name, record in list(self._mcp_records.items()):
-                if not (record.client is not None or record.enabled):
+            for name, rec in list(self._mcp_records.items()):
+                if not (rec.client is not None or rec.enabled):
                     continue
                 result = await self.set_mcp_server_enabled(name, False)
                 if not result.get("ok", True):
@@ -624,7 +760,7 @@ class RuntimeSupport:
             group = self.worlds.get(world_name)
             if group is not None and was_enabled:
                 group.enabled = True
-        mcp_failures: list[str] = []
+        mcp_failures = []
         failed_mcp: set[str] = set()
         for name, was_enabled in self._external_mcp_suspended.items():
             record = self._mcp_records.get(name)
@@ -642,12 +778,12 @@ class RuntimeSupport:
                 mcp_failures.append(f"{name}: {exc}")
         # 恢复失败的 MCP 不能留下一个"模型看得见但后端没连"的注册表空壳。
         for name in failed_mcp:
-            record = self._mcp_records.get(name)
-            if record is None:
+            stale = self._mcp_records.get(name)
+            if stale is None:
                 continue
-            for definition in getattr(record, "definitions", ()) or ():
+            for definition in getattr(stale, "definitions", ()) or ():
                 self.tools.unregister(sanitize_tool_name(definition.name))
-            group = self.worlds.get(record.world_name)
+            group = self.worlds.get(stale.world_name)
             if group is not None:
                 for tool_name in group.tool_names():
                     self.tools.unregister(tool_name)

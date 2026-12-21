@@ -63,7 +63,6 @@ from universal_agent.bootstrap.lifecycle import (
 )
 from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
-    RoundBody,
 )
 from universal_agent.config.settings import (
     Settings,
@@ -201,6 +200,7 @@ from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
     assess_task,
 )
+from universal_agent.task.rounds import RoundBody
 from universal_agent.task.service import TaskManagementError
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.home.model import (
