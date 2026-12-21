@@ -28,6 +28,7 @@ from universal_agent.kernel.clock import SystemClock
 from universal_agent.kernel.task import (
     ExecutionEvidence,
     PlanStep,
+    TaskActor,
     TaskSource,
     UnifiedTaskStatus,
 )
@@ -39,6 +40,7 @@ from universal_agent.proactive.contracts import (
     DecisionRecord,
     DecisionSource,
 )
+from universal_agent.proactive.store import ProactiveStore
 from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
@@ -234,6 +236,8 @@ def test_t01_real_scheduler_chain_claim_gate_blocks_invalidated_claim(
             session_id=session_id,
             claim_block=gate,
         )
+        # 重复检查仍拒绝：决策已被首查标 STALE，后续一律 decision_inactive:stale。
+        block_repeat = gate(task, session_id)
         return (
             outcome,
             produced_source,
@@ -241,6 +245,7 @@ def test_t01_real_scheduler_chain_claim_gate_blocks_invalidated_claim(
             produced_claim_status,
             revoked,
             block,
+            block_repeat,
             report,
             agent,
             rt.unified_tasks.get(task_id),
@@ -253,23 +258,29 @@ def test_t01_real_scheduler_chain_claim_gate_blocks_invalidated_claim(
         produced_claim_status,
         revoked,
         block,
+        block_repeat,
         report,
         agent,
         final_task,
     ) = asyncio.run(scenario())
     # 生产链真实证据：入口创建的任务是 SCHEDULE 来源（不是手工 PROACTIVE），
-    # 持久化认领 BOUND、任务已激活——撤销授权前的生产终态。
+    # 持久化认领 BOUND、任务已激活、归属字段已由程序写入——撤销授权前的生产终态。
     assert produced_source is TaskSource.SCHEDULE
     assert produced_claim_status is DecisionClaimStatus.BOUND
     assert produced_task_status is UnifiedTaskStatus.ACTIVE
     assert "PROCESSED" in str(outcome) or outcome[0].value == "processed"
     # 授权撤销后真实门拒绝；ready DAG 步骤也不得派发。
     assert revoked is True
+    # 首次失效原因：verify_decision 首查发现授权撤销，把决策标 STALE（原因串带
+    # authorization_revoked）；此后每次检查直接命中 decision_inactive:stale。
     assert block is not None and "authorization_revoked" in block
+    assert block_repeat is not None and "decision_inactive:stale" in block_repeat
     assert report.ran is False
-    assert "authorization_revoked" in report.detail
+    assert "decision_inactive:stale" in report.detail
     assert agent.sent == []  # ready 步骤路径也未派发
     assert final_task.run_state == "blocked"  # 统一裁决暂停可执行态
+    assert final_task.status is UnifiedTaskStatus.PAUSED
+    assert final_task.links.proactive_claim_id is not None  # 归属随任务持久化
 
 
 # —— T02：认领提交异常与重启恢复（真实 Runtime 内的 unified_tasks 实例） ——
@@ -523,3 +534,172 @@ def test_t07_full_smoke_after_cleanup(tmp_path: Path) -> None:
     assert results[0].data.get("call_seq") == calls[0].seq
     assert results[0].seq > calls[0].seq
     assert any("冒烟完成" in text for text in _assistant_texts(log))
+
+
+# —— FINAL-01：主动任务认领归属持久化（合并前修复轮） ——
+
+
+async def _produce_proactive_task(tmp_path: Path, tag: str):
+    """T01 前半段的生产链复用：真实 schedule+trigger+decision+consumer 链
+    创建决策任务（SCHEDULE 来源 + 程序写入归属 + BOUND 认领），零模型。"""
+    rt = await _runtime(tmp_path, [])
+    scheduler = rt.scheduler
+    assert scheduler is not None and rt.proactive is not None
+    store = scheduler.scheduler_store
+    now = rt.clock.now()
+    store.add_schedule(
+        ScheduleDefinition(
+            id=f"sch-{tag}",
+            kind=ScheduleKind.TASK,
+            timing=ScheduleTiming(
+                type=ScheduleType.FIXED_INTERVAL,
+                first_fire_at=now - timedelta(seconds=5),
+                interval_seconds=3600.0,
+            ),
+            created_at=NOW,
+            updated_at=NOW,
+            payload={"authorization_ref": "auth-t01", "unified_task": True},
+        )
+    )
+    trigger, _created = store.record_trigger(
+        TriggerRecord(
+            id=f"trg-{tag}",
+            dedupe_key=f"{tag}-dedupe",
+            origin=TriggerOrigin.SCHEDULE,
+            schedule_id=f"sch-{tag}",
+            schedule_version=1,
+            schedule_kind=ScheduleKind.TASK,
+            trigger_reason=TriggerReason.SCHEDULED,
+            scheduled_for=now - timedelta(seconds=5),
+            fired_at=now - timedelta(seconds=5),
+            fire_count=1,
+            scope="local",
+            payload={"unified_task": True, "objective": f"{tag} 生产链任务"},
+        )
+    )
+    rt.proactive.store.commit_decision(
+        DecisionRecord(
+            decision_id=f"dec-{tag}",
+            trigger_id=trigger.id,
+            decision=DecisionKind.EXECUTE,
+            decision_source=DecisionSource.RULE,
+            reason=f"{tag} 验收",
+            scope="local",
+            authorization_ref="auth-t01",
+            created_at=NOW,
+        )
+    )
+    consumer = scheduler.get_consumer(ScheduleKind.TASK)
+    assert consumer is not None
+    await consumer(trigger)
+    # 与 T01 一致：用 record_trigger 返回的 dedupe_key 推导任务 id（store 可能
+    # 规范化 dedupe_key，硬拼字符串会与生产 task_id 不一致）。
+    task_id = _trigger_task_id("sch", trigger.dedupe_key)
+    return rt, task_id, rt.unified_tasks.get(task_id)
+
+
+def test_final01_claim_record_lost_safe_block(tmp_path: Path) -> None:
+    """FINAL-01：认领记录丢失（有界清理淘汰/文件缺失）后，任务自身仍持有
+    持久化归属——门禁不得放行、不降级为普通任务，统一裁决保守暂停。"""
+
+    async def scenario():
+        rt, task_id, task = await _produce_proactive_task(tmp_path, "t08")
+        assert task is not None
+        assert task.links.proactive_claim_id is not None  # 决策创建时程序写入
+        # 模拟 ProactiveStore 记录丢失（等价于淘汰/存储文件缺失后的空记录视图）。
+        rt.proactive.store = ProactiveStore(tmp_path / "lost-claims")
+        rt.unified_tasks.set_plan(task_id, [PlanStep(id="a", title="step a")])
+        gate = _proactive_claim_gate(rt)
+        session_id = str(task.links.primary_session_id or "")
+        block = gate(task, session_id)
+        round_log = await rt.new_session(title="t08-gate")
+        agent = _StubAgent()
+        report = await execute_unified_task_round(
+            runtime=rt,
+            log=round_log,
+            agent=agent,
+            task=rt.unified_tasks.get(task_id),
+            session_id=session_id,
+            claim_block=gate,
+        )
+        return block, report, agent, rt.unified_tasks.get(task_id)
+
+    block, report, agent, final_task = asyncio.run(scenario())
+    assert block is not None and "no matching claim record" in block
+    assert report.ran is False
+    assert agent.sent == []  # 无任何工具派发与外部副作用
+    assert final_task.status is UnifiedTaskStatus.PAUSED
+    assert final_task.run_state == "blocked"
+    assert final_task.links.proactive_claim_id is not None  # 归属不随记录丢失
+
+
+def test_final01_engine_disabled_no_bypass(tmp_path: Path) -> None:
+    """FINAL-01：主动引擎关闭（未装配/停用）后，持有归属的主动任务
+    不得绕过门禁——保守拒绝并暂停，不降级为普通任务。"""
+
+    async def scenario():
+        rt, task_id, task = await _produce_proactive_task(tmp_path, "t09")
+        assert task is not None and task.links.proactive_claim_id is not None
+        rt.proactive = None  # 引擎关闭：装配缺失后的 runtime 形态
+        rt.unified_tasks.set_plan(task_id, [PlanStep(id="a", title="step a")])
+        gate = _proactive_claim_gate(rt)
+        session_id = str(task.links.primary_session_id or "")
+        block = gate(task, session_id)
+        round_log = await rt.new_session(title="t09-gate")
+        agent = _StubAgent()
+        report = await execute_unified_task_round(
+            runtime=rt,
+            log=round_log,
+            agent=agent,
+            task=rt.unified_tasks.get(task_id),
+            session_id=session_id,
+            claim_block=gate,
+        )
+        return block, report, agent, rt.unified_tasks.get(task_id)
+
+    block, report, agent, final_task = asyncio.run(scenario())
+    assert block is not None and "engine is unavailable" in block
+    assert report.ran is False
+    assert agent.sent == []
+    assert final_task.status is UnifiedTaskStatus.PAUSED
+    assert final_task.run_state == "blocked"
+
+
+def test_final01_normal_tasks_not_blocked(tmp_path: Path) -> None:
+    """FINAL-01：普通用户任务与心跳型 SCHEDULE 任务（带授权引用但无认领
+    归属——与生产 app.py 心跳创建同参）不被归属门误伤，维持既有放行行为。"""
+
+    async def scenario():
+        rt = await _runtime(tmp_path, [])
+        svc = rt.unified_tasks
+        svc.create("u-final01", "u-final01", "用户目标", workspace=str(tmp_path))
+        unified, _created = svc.ensure_triggered(
+            "u-hb-t10",
+            TaskSource.SCHEDULE,
+            "heartbeat:hb-t10",
+            name="hb-t10",
+            objective="长期关注",
+            authorization_ref="auth-hb-t10",
+            actor=TaskActor.SYSTEM,
+        )
+        assert unified.links.proactive_claim_id is None  # 心跳入口不写归属
+        gate = _proactive_claim_gate(rt)
+        block_user = gate(svc.get("u-final01"), "s-user")
+        block_hb = gate(svc.get("u-hb-t10"), "s-hb")
+        round_log = await rt.new_session(title="t10")
+        agent = _StubAgent()
+        report = await execute_unified_task_round(
+            runtime=rt,
+            log=round_log,
+            agent=agent,
+            task=svc.get("u-final01"),
+            session_id=str(round_log.session_id),
+            claim_block=gate,
+        )
+        return block_user, block_hb, report, agent
+
+    block_user, block_hb, report, agent = asyncio.run(scenario())
+    assert block_user is None  # 普通用户任务：无归属、无认领 → 放行
+    assert block_hb is None  # 心跳型 SCHEDULE 任务：带授权引用但无归属 → 放行
+    assert report.ran is True
+    assert agent.sent  # 正常派发发生
