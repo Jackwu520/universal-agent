@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.kernel.types.cancel import CancelCause
 from universal_agent.agent.kernel.types.goal import (
@@ -33,6 +34,7 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
+from universal_agent.agent.kernel.types.task import UnifiedTaskStatus
 from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
 from universal_agent.extensions.capabilities.attachments import (
     ChatAttachmentStore,
@@ -53,7 +55,9 @@ from universal_agent.interfaces.api.product_views import (
     product_event_view,
     recovery_view,
     reverify_goal,
+    serialize_legacy_goal_view,
     serialize_task,
+    serialize_unified_task_view,
     session_workspace,
     task_projection,
 )
@@ -408,7 +412,44 @@ def register_task_routes(
             "approvals_rejected": approvals_rejected,
         }
 
-    # —— 任务聚合查询 ——
+    # —— 任务聚合查询（以 UnifiedTask / task_id 为唯一事实来源）——
+
+    def _index_task_sessions(
+        logs: dict[str, Any], tasks: list[Any]
+    ) -> dict[str, list[str]]:
+        """task_id → 关联会话：主会话 + `turn/start` 明确记了该 task_id 的会话。"""
+        index: dict[str, list[str]] = {}
+        for task in tasks:
+            primary = getattr(getattr(task, "links", None), "primary_session_id", None)
+            if primary:
+                bucket = index.setdefault(task.id, [])
+                if primary not in bucket:
+                    bucket.append(primary)
+        for sid, log in logs.items():
+            seen: set[str] = set()
+            for event in log.events:
+                if event.type is not SessionEventType.TURN_START:
+                    continue
+                tid = event.data.get("task_id")
+                if isinstance(tid, str) and tid not in seen:
+                    seen.add(tid)
+                    bucket = index.setdefault(tid, [])
+                    if sid not in bucket:
+                        bucket.append(sid)
+        return index
+
+    async def _open_recent_logs(rt: Any) -> tuple[dict[str, Any], bool]:
+        metas = await rt.list_sessions()
+        truncated = len(metas) > _MAX_TASK_SCAN
+        if truncated:
+            metas = metas[:_MAX_TASK_SCAN]
+        logs: dict[str, Any] = {}
+        for meta in metas:
+            try:
+                logs[meta.session_id] = await rt.open_session(meta.session_id)
+            except Exception:
+                continue
+        return logs, truncated
 
     @router.get("/task-views")
     async def list_tasks(
@@ -417,10 +458,10 @@ def register_task_routes(
         limit: int = Query(default=50, ge=1, le=200),
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        """跨会话任务聚合列表：一次请求解决"只扫最近 24 个会话"的问题。
+        """跨会话任务聚合列表：每个 UnifiedTask 一条，旧 Goal-only 会话只读兼容投影。
 
-        有界扫描：最多打开最新 `_MAX_TASK_SCAN` 个会话，超出时 `truncated=true` 如实标注；
-        结果按 `updated_at` 倒序；`cursor` 是上一页返回的偏移量。
+        事实来源是 `UnifiedTask` list；会话只用于补齐兼容字段与关联子会话。有界扫描最多
+        打开 `_MAX_TASK_SCAN` 个会话，超出时 `truncated=true`。结果按 `updated_at` 倒序。
         """
         rt = deps.get_runtime()
         offset = 0
@@ -431,32 +472,60 @@ def register_task_routes(
                 raise error_bad_request("INVALID_CURSOR", "cursor 必须是整数偏移量") from exc
             if offset < 0:
                 raise error_bad_request("INVALID_CURSOR", "cursor 不能为负")
-        if status is not None:
-            valid = {str(item) for item in TaskStatus}
-            if status not in valid:
-                raise error_bad_request(
-                    "INVALID_STATUS", f"未知任务状态 {status!r}；可选：{', '.join(sorted(valid))}"
-                )
-        metas = await rt.list_sessions()
-        truncated = len(metas) > _MAX_TASK_SCAN
-        if truncated:
-            metas = metas[:_MAX_TASK_SCAN]
+        unified_values = {str(item) for item in UnifiedTaskStatus}
+        driver_values = {str(item) for item in TaskStatus}
+        if status is not None and status not in unified_values | driver_values:
+            valid = ", ".join(sorted(unified_values | driver_values))
+            raise error_bad_request(
+                "INVALID_STATUS", f"未知任务状态 {status!r}；可选：{valid}"
+            )
+        tasks = rt.unified_tasks.list_tasks()
+        logs, truncated = await _open_recent_logs(rt)
+        task_sessions = _index_task_sessions(logs, tasks)
+
         items: list[dict[str, Any]] = []
         errors = 0
-        for meta in metas:
+        bound_sessions: set[str] = set()
+        # 正式任务：一任务一条；无主会话的合法任务也照常展示。
+        for task in tasks:
+            linked = [
+                sid
+                for sid in task_sessions.get(task.id, [])
+                if sid in logs or sid == task.links.primary_session_id
+            ]
+            bound_sessions.update(linked)
+            primary = task.links.primary_session_id
             try:
-                log = await rt.open_session(meta.session_id)
-                item = serialize_task(rt, state, log)
+                items.append(
+                    serialize_unified_task_view(
+                        task,
+                        rt,
+                        state,
+                        session_ids=linked,
+                        log=logs.get(primary) if primary else None,
+                    )
+                )
             except Exception:
                 errors += 1
+        # 旧 Goal-only 会话：合成稳定 task_id，不建正式任务；普通聊天不入任务中心。
+        for sid, log in logs.items():
+            if sid in bound_sessions:
                 continue
-            if status is not None and item["task_status"] != status:
-                continue
-            if goal_id is not None and item["goal_id"] != goal_id:
-                continue
-            items.append(item)
+            try:
+                if assess_task(log.events, workspace=session_workspace(log, rt)).goal is None:
+                    continue
+                items.append(serialize_legacy_goal_view(rt, state, log))
+            except Exception:
+                errors += 1
+        if status is not None:
+            if status in unified_values:
+                items = [item for item in items if item["status"] == status]
+            else:
+                items = [item for item in items if item.get("task_status") == status]
+        if goal_id is not None:
+            items = [item for item in items if item.get("goal_id") == goal_id]
         items.sort(
-            key=lambda item: (str(item.get("updated_at") or ""), item["session_id"]), reverse=True
+            key=lambda item: (str(item.get("updated_at") or ""), item["task_id"]), reverse=True
         )
         total = len(items)
         page = items[offset : offset + limit]
@@ -464,18 +533,39 @@ def register_task_routes(
         return {
             "items": page,
             "total": total,
-            "scanned": len(metas),
+            "scanned": len(logs),
             "truncated": truncated,
             "errors": errors,
             "next_cursor": next_cursor,
         }
 
-    @router.get("/task-views/{session_id}")
-    async def get_task(session_id: str) -> dict[str, Any]:
+    @router.get("/task-views/{identifier}")
+    async def get_task(identifier: str) -> dict[str, Any]:
+        """按 task_id 读取单条任务视图；兼容旧调用方传 session_id 或 `goal:<session_id>`。"""
         rt = deps.get_runtime()
-        log = await deps.open_session(rt, session_id)
-        item = serialize_task(rt, state, log)
-        item["recovery"] = recovery_view(log, rt)
+        service = rt.unified_tasks
+        task = service.get(identifier)
+        log: Any | None = None
+        if task is None and identifier.startswith("goal:"):
+            log = await deps.open_session(rt, identifier[5:])
+            item = serialize_legacy_goal_view(rt, state, log)
+        else:
+            if task is None:
+                task = service.find_for_session(identifier)
+            if task is not None:
+                logs, _ = await _open_recent_logs(rt)
+                linked = [
+                    sid
+                    for sid in _index_task_sessions(logs, [task]).get(task.id, [])
+                    if sid in logs or sid == task.links.primary_session_id
+                ]
+                primary = task.links.primary_session_id
+                log = logs.get(primary) if primary else None
+                item = serialize_unified_task_view(task, rt, state, session_ids=linked, log=log)
+            else:
+                log = await deps.open_session(rt, identifier)
+                item = serialize_legacy_goal_view(rt, state, log)
+        item["recovery"] = recovery_view(log, rt) if log is not None else None
         return item
 
     @router.get("/sessions/{session_id}/subagents")

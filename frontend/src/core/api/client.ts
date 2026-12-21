@@ -47,9 +47,9 @@ import type {
   SkillError,
   SkillInfo,
   SubagentsView,
-  TaskAggregateItem,
   TaskMemoryView,
   TasksPage,
+  TaskViewRecord,
   ToolInfo,
   TreeResponse,
   TriggerView,
@@ -181,7 +181,7 @@ export type ToolStateKey =
   | 'started'
   | 'discoverable'
   | 'declared'
-  | 'called'
+  | 'invoked'
 
 export const TOOL_STATE_LABELS: Record<ToolStateKey, string> = {
   installed: '已安装',
@@ -189,7 +189,7 @@ export const TOOL_STATE_LABELS: Record<ToolStateKey, string> = {
   started: '已启动',
   discoverable: '可发现',
   declared: '本请求已声明',
-  called: '实际调用',
+  invoked: '实际调用',
 }
 
 export const TOOL_STATE_KEYS: readonly ToolStateKey[] = [
@@ -198,7 +198,7 @@ export const TOOL_STATE_KEYS: readonly ToolStateKey[] = [
   'started',
   'discoverable',
   'declared',
-  'called',
+  'invoked',
 ]
 
 const TOOL_STATE_FIELDS: Record<ToolStateKey, readonly string[]> = {
@@ -207,7 +207,7 @@ const TOOL_STATE_FIELDS: Record<ToolStateKey, readonly string[]> = {
   started: ['started'],
   discoverable: ['discoverable'],
   declared: ['declared_in_request', 'declared'],
-  called: ['called', 'invoked'],
+  invoked: ['invoked', 'called'],
 }
 
 function formatState(value: unknown): string {
@@ -231,11 +231,21 @@ export const api = {
 
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
-  createSession: (title?: string) =>
-    request<SessionMeta>('/sessions', {
+  /** 旧调用传字符串仍建个人会话；项目会话显式传 personal:false + workspaceRoot。 */
+  createSession: (
+    input?: string | { title?: string; personal?: boolean; workspaceRoot?: string },
+  ) => {
+    const options: { title?: string; personal?: boolean; workspaceRoot?: string } =
+      typeof input === 'string' || input === undefined ? { title: input, personal: true } : input
+    return request<SessionMeta>('/sessions', {
       method: 'POST',
-      body: JSON.stringify({ title: title ?? null, personal: true }),
-    }),
+      body: JSON.stringify({
+        title: options.title ?? null,
+        personal: options.personal ?? true,
+        ...(options.workspaceRoot ? { workspace_root: options.workspaceRoot } : {}),
+      }),
+    })
+  },
 
   getSession: (id: string, signal?: AbortSignal) =>
     request<SessionDetail>(`/sessions/${encodeURIComponent(id)}`, { signal }),
@@ -351,10 +361,47 @@ export const api = {
       })}`,
     ),
 
-  task: (sessionId: string) =>
-    request<TaskAggregateItem & { recovery?: RecoveryView }>(
-      `/task-views/${encodeURIComponent(sessionId)}`,
+  /** 单条任务视图：`taskId` 为正式任务 ID；兼容 `goal:<session_id>` 只读投影。 */
+  task: (taskId: string) =>
+    request<TaskViewRecord & { recovery?: RecoveryView }>(
+      `/task-views/${encodeURIComponent(taskId)}`,
     ),
+
+  /** 按 task_id 控制统一任务（暂停/恢复/取消/归档）。 */
+  taskControl: (
+    taskId: string,
+    action: 'pause' | 'resume' | 'cancel' | 'archive',
+    reason?: string,
+  ) =>
+    request<{ task: unknown; cancellation?: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/control/${action}`,
+      { method: 'POST', body: JSON.stringify({ reason: reason ?? '' }) },
+    ),
+
+  /** 按 task_id 修改任务书（改要求，expected_revision 做 CAS）。 */
+  taskAmend: (
+    taskId: string,
+    patch: {
+      objective?: string
+      requirements?: string[]
+      expected_revision?: number
+      reason?: string
+    },
+  ) =>
+    request<{ task: unknown }>(`/tasks/${encodeURIComponent(taskId)}/brief`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  /** 按 task_id 写入人工核验结论。 */
+  taskVerify: (
+    taskId: string,
+    input: { verified: boolean; reason?: string; evidence?: string[] },
+  ) =>
+    request<{ task: unknown }>(`/tasks/${encodeURIComponent(taskId)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 
   subagents: (sessionId: string, signal?: AbortSignal) =>
     request<SubagentsView>(`/sessions/${encodeURIComponent(sessionId)}/subagents`, { signal }),
@@ -774,7 +821,9 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ approved, note: note ?? null }) },
     ),
 
-  tools: () => request<ToolInfo[]>('/tools'),
+  /** sessionId 可选：传了才返回该会话真实的 declared/invoked 证据。 */
+  tools: (sessionId?: string) =>
+    request<ToolInfo[]>(sessionId ? `/tools?session_id=${encodeURIComponent(sessionId)}` : '/tools'),
 
   worlds: () => request<WorldInfo[]>('/worlds'),
 

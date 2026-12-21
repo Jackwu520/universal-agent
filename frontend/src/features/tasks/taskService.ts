@@ -1,68 +1,39 @@
 /**
- * 任务中心数据加载器（FE-04）。
+ * 任务中心数据加载器（FE-04 / R02）。
  *
- * 优先走产品接口层的聚合查询 `GET /tasks`（后端有界扫描 + 状态/目标过滤 + 偏移分页，
- * 解决 TASK-LIST-01「只扫最近 24 个会话」的问题）；旧后端没有该端点（404）或请求失败时
- * 自动回退到 FE-03 的按会话组合方式（读 `GET /sessions/{id}` + `/status` + `/approvals`），
- * 并在 `TaskOverview.source` 如实标明来源，界面提示降级，绝不把降级结果当成聚合接口的结果。
+ * 唯一事实来源是后端 `GET /task-views`：它以 UnifiedTask list 为主，每个正式任务一条
+ * 记录（task_id 为唯一身份），旧 Goal-only 会话以 `source="legacy_goal"` 只读投影。
+ * 前端只做字段映射：不再按会话扫描自行裁决任务身份，也不把普通聊天塞进任务中心。
  */
 
 import { api } from '../../core/api/client'
 import type {
   ApprovalRequest,
   Goal,
-  RecoveryView,
   SessionDetail,
   SessionMeta,
   SessionStatus,
-  TaskActions,
-  TaskAggregateItem,
   TaskProjection,
+  TaskViewRecord,
 } from '../../core/contracts/types'
-import { buildTaskView, isTaskCandidate, sortTasks, type TaskView } from './taskModel'
+import { buildTaskView, sortTasks, type TaskView } from './taskModel'
 
 export interface TaskOverview {
   tasks: TaskView[]
-  /** 扫描了多少个会话（后端有界扫描上限内）。 */
+  /** 后端扫描了多少个会话（有界扫描上限内）。 */
   scanned: number
-  /** 单个会话读取失败的数量：部分失败仍展示其余任务。 */
   errors: number
   partial: boolean
-  /** 数据来源：api = `GET /tasks` 聚合接口；legacy = 旧后端的按会话组合。 */
+  /** 数据来源：api = 聚合接口；legacy 仅旧后端兼容字段，正常路径恒为 api。 */
   source: 'api' | 'legacy'
-  /** 后端有界扫描被截断（会话数超过上限）。 */
   truncated: boolean
-  /** 下一页偏移游标（没有更多时为 null）。 */
   nextCursor: string | null
 }
 
-async function pool<T, R>(
-  items: T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<Array<R | null>> {
-  const results: Array<R | null> = new Array(items.length).fill(null)
-  let cursor = 0
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (;;) {
-      const index = cursor
-      cursor += 1
-      if (index >= items.length) return
-      try {
-        results[index] = await worker(items[index], index)
-      } catch {
-        results[index] = null
-      }
-    }
-  })
-  await Promise.all(runners)
-  return results
-}
-
-function metaFromAggregate(item: TaskAggregateItem): SessionMeta {
+function metaFromAggregate(item: TaskViewRecord): SessionMeta {
   return {
-    session_id: item.session_id,
-    title: item.title,
+    session_id: item.primary_session_id ?? item.session_id ?? item.task_id,
+    title: item.title ?? item.name ?? null,
     created: item.created_at,
     cwd: item.cwd,
     parent_session: item.parent_session,
@@ -70,11 +41,12 @@ function metaFromAggregate(item: TaskAggregateItem): SessionMeta {
   }
 }
 
-/** 聚合项 → 界面任务视图（只做字段映射；不构造假的审批项）。 */
+/** 聚合项 → 界面任务视图（只做字段映射；task_id 与四态由后端裁决）。 */
 export function aggregateToView(
-  item: TaskAggregateItem,
+  item: TaskViewRecord,
   meta?: SessionMeta,
-  recovery?: RecoveryView | null,
+  status?: SessionStatus | null,
+  approvals: ApprovalRequest[] = [],
 ): TaskView {
   const goal: Goal | null =
     item.goal_id !== null
@@ -117,151 +89,63 @@ export function aggregateToView(
     blocker: item.blocker,
     actions: item.actions,
   }
-  return buildTaskView(
-    meta ?? metaFromAggregate(item),
-    goal,
-    projection,
-    [],
-    null,
-    [],
-    {
-      actions: item.actions,
-      recovery: item.recovery ?? recovery ?? null,
-      pendingApprovals: item.pending_approvals,
-      running: item.running,
-      driverInflight: item.driver_inflight,
-    },
-  )
-}
-
-/** 聚合列表里只保留「有目标或正在运行/后台驱动」的候选任务（与旧路径的 isTaskCandidate 一致）。 */
-function isAggregateCandidate(item: TaskAggregateItem): boolean {
-  return (
-    item.goal_id !== null ||
-    item.task_status !== 'no_goal' ||
-    item.running ||
-    item.driver_inflight
-  )
-}
-
-async function loadLegacyOverview(
-  sessions: SessionMeta[],
-  { signal, limit = 24 }: { signal?: AbortSignal; limit?: number },
-): Promise<TaskOverview> {
-  const recent = [...sessions]
-    .sort((a, b) => b.created.localeCompare(a.created))
-    .slice(0, limit)
-
-  let errors = 0
-  const details = await pool(recent, 4, async (meta) => {
-    const detail = await api.getSession(meta.session_id, signal)
-    return { meta, detail }
+  return buildTaskView(meta ?? metaFromAggregate(item), goal, projection, [], status ?? null, approvals, {
+    actions: item.actions,
+    recovery: item.recovery ?? null,
+    pendingApprovals: item.pending_approvals,
+    running: item.running,
+    driverInflight: item.driver_inflight,
+    taskId: item.task_id,
+    source: item.source,
+    taskStatus: item.status,
+    verificationState: item.verification,
+    runState: item.run_state,
+    notifyState: item.notify_state,
+    requirementsVersion: item.requirements_version,
+    primarySessionId: item.primary_session_id,
+    sessionIds: item.session_ids,
+    revision: item.revision,
   })
-  for (const item of details) {
-    if (item === null) errors += 1
-  }
-
-  const seeds = details.filter((item): item is NonNullable<typeof item> => item !== null)
-  const views = await pool(seeds, 4, async ({ meta, detail }, _index) => {
-    let status: SessionStatus | null = null
-    let approvals: ApprovalRequest[] = []
-    const goal = detail.goal ?? null
-    const projection = detail.task ?? null
-    const candidate = goal !== null || (projection !== null && projection.status !== 'no_goal')
-    if (candidate) {
-      // status 是内存查询，很便宜；先拿它确认是否真的在跑。
-      status = await api.sessionStatus(meta.session_id, signal).catch(() => null)
-      if (status?.status === 'running') {
-        approvals = await api.approvals(meta.session_id).catch(() => [])
-      }
-    }
-    const view = buildTaskView(meta, goal, projection, detail.todos ?? [], status, approvals, {
-      actions: detail.task?.actions,
-      recovery: detail.recovery ?? null,
-      pendingApprovals: detail.pending_approvals,
-    })
-    return { view, candidate }
-  })
-
-  const tasks = sortTasks(
-    views
-      .filter((item): item is NonNullable<typeof item> => item !== null)
-      .map((item) => item.view)
-      .filter(isTaskCandidate),
-  )
-  return {
-    tasks,
-    scanned: recent.length,
-    errors,
-    partial: errors > 0,
-    source: 'legacy',
-    truncated: false,
-    nextCursor: null,
-  }
 }
 
+/** 任务列表：后端已按 task_id 去重并排除普通聊天，前端不再按会话裁决。 */
 export async function loadTaskOverview(
-  sessions: SessionMeta[],
+  _sessions: SessionMeta[],
   { signal, limit = 24 }: { signal?: AbortSignal; limit?: number } = {},
 ): Promise<TaskOverview> {
-  try {
-    const page = await api.tasks({ limit: Math.max(limit, 50), cursor: undefined })
-    if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
-    const byId = new Map(sessions.map((item) => [item.session_id, item]))
-    const tasks = sortTasks(
-      page.items
-        .filter(isAggregateCandidate)
-        .map((item) => aggregateToView(item, byId.get(item.session_id))),
-    )
-    return {
-      tasks,
-      scanned: page.scanned,
-      errors: page.errors,
-      partial: page.errors > 0,
-      source: 'api',
-      truncated: page.truncated,
-      nextCursor: page.next_cursor,
-    }
-  } catch (err) {
-    if ((err as { name?: string } | null)?.name === 'AbortError') throw err
-    // 旧后端没有 `/tasks`（404）或接口不可用：回退到 FE-03 的按会话组合，并如实标注来源。
-    return loadLegacyOverview(sessions, { signal, limit })
+  const page = await api.tasks({ limit: Math.max(limit, 50) })
+  if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
+  return {
+    tasks: sortTasks(page.items.map((item) => aggregateToView(item))),
+    scanned: page.scanned,
+    errors: page.errors,
+    partial: page.errors > 0,
+    source: 'api',
+    truncated: page.truncated,
+    nextCursor: page.next_cursor,
   }
 }
 
-/** 读取单个会话的完整任务视图（任务详情页与右侧面板共用）。 */
+/** 按 task_id 读取单条任务完整视图（兼容 `goal:<session_id>` 只读投影）。 */
 export async function loadTaskView(
-  sessionId: string,
+  taskId: string,
   signal?: AbortSignal,
 ): Promise<TaskView> {
+  const aggregate = await api.task(taskId)
+  const sid = aggregate.primary_session_id ?? aggregate.session_id
   let detail: SessionDetail | null = null
-  let detailError: unknown = null
-  try {
-    detail = await api.getSession(sessionId, signal)
-  } catch (err) {
-    detailError = err
+  if (sid) {
+    try {
+      detail = await api.getSession(sid, signal)
+    } catch {
+      detail = null
+    }
   }
-  let aggregate: (TaskAggregateItem & { recovery?: RecoveryView }) | null = null
-  try {
-    aggregate = await api.task(sessionId)
-  } catch {
-    aggregate = null
-  }
-  if (!detail) {
-    if (aggregate) return aggregateToView(aggregate, undefined, aggregate.recovery)
-    throw detailError ?? new Error('读取任务失败')
-  }
-  const projection = detail.task ?? null
-  const goal = detail.goal ?? null
-  const status = await api.sessionStatus(sessionId, signal).catch(() => null)
+  const status = sid ? await api.sessionStatus(sid, signal).catch(() => null) : null
   const approvals =
-    status?.status === 'running' ? await api.approvals(sessionId).catch(() => []) : []
-  const actions: TaskActions | undefined = aggregate?.actions ?? projection?.actions
-  return buildTaskView(detail.meta, goal, projection, detail.todos ?? [], status, approvals, {
-    actions,
-    recovery: aggregate?.recovery ?? detail.recovery ?? null,
-    running: aggregate?.running,
-    driverInflight: aggregate?.driver_inflight,
-    pendingApprovals: aggregate?.pending_approvals ?? detail.pending_approvals,
-  })
+    status?.status === 'running' ? await api.approvals(sid as string).catch(() => []) : []
+  const view = aggregateToView(aggregate, detail?.meta, status, approvals)
+  view.todos = detail?.todos ?? []
+  view.recovery = aggregate.recovery ?? detail?.recovery ?? null
+  return view
 }

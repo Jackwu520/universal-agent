@@ -33,6 +33,8 @@ class SearchFailureReason(StrEnum):
     PARSE_FAILED = "parse_failed"
     RETRYABLE = "retryable"
     BLOCKED = "blocked"
+    # R12：本地固定响应只能在显式开发测试模式启用；生产未配置搜索时按此归因。
+    NOT_CONFIGURED = "not_configured"
 
 
 _TRACKING_PREFIXES = ("utm_", "fbclid", "gclid", "msclkid", "ref", "spm")
@@ -89,6 +91,7 @@ class WebHit(StrictModel):
     `url` 是规范化后的去重键，`raw_url` 保留服务方返回的原始链接；
     `source` 标注来源（endpoint host 或 local-fixture），`untrusted` 恒为真——
     搜索摘要是外部文本，不是用户指令，这条标注随结果一起走。
+    `simulated=True` 只用于显式开发测试模式的本地固定响应，绝不表示线上证据。
     """
 
     title: str
@@ -98,3 +101,4 @@ class WebHit(StrictModel):
     source: str = ""
     raw_url: str = ""
     untrusted: bool = True
+    simulated: bool = False

@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import ipaddress
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -25,6 +25,22 @@ from universal_agent.extensions.worlds.web.model import WebHit, WebPage
 from universal_agent.extensions.worlds.web.seam import FETCH, WebError
 
 _LOCALHOSTS = frozenset({"localhost", "localhost.localdomain"})
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie"})
+
+
+def _same_origin(left: str, right: str) -> bool:
+    """按 scheme+host+port 判断同源；跨来源跳转必须丢掉凭据头。"""
+    a, b = urlsplit(left), urlsplit(right)
+    try:
+        return (a.scheme.lower(), (a.hostname or "").lower(), a.port) == (
+            b.scheme.lower(),
+            (b.hostname or "").lower(),
+            b.port,
+        )
+    except ValueError:  # 非法端口退化到字面量 netloc 比较，不替对方"修" URL
+        return a.netloc.lower() == b.netloc.lower()
 
 
 def is_private_url(url: str) -> bool:
@@ -126,53 +142,97 @@ class HttpFetchProvider:
             cancel.raise_if_cancelled()
 
         timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, 5.0))
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                follow_redirects=True,
-                transport=self._transport,
-                headers={"User-Agent": self.user_agent, "Accept-Language": "zh-CN,zh;q=0.9"},
-            ) as client:
-                response = await client.get(url)
-        except httpx.TimeoutException as exc:
-            raise WebError(
-                f"抓取超时（{timeout_s:g}s）：{exc.__class__.__name__}",
-                status=ActionStatus.TIMEOUT,
-            ) from exc
-        except httpx.ConnectError as exc:
-            raise WebError(
-                f"连不上站点：{str(exc)[:200]}", status=ActionStatus.UNREACHABLE
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise WebError(
-                f"HTTP 请求失败：{exc.__class__.__name__}: {str(exc)[:200]}",
-                status=ActionStatus.FAILED,
-            ) from exc
+        headers = {"User-Agent": self.user_agent, "Accept-Language": "zh-CN,zh;q=0.9"}
+        current = url
+        redirects = 0
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,  # 手动逐跳：每一跳请求前都过边界
+            transport=self._transport,
+            headers=headers,
+        ) as client:
+            while True:
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
+                # R12：不只校验初始 URL；每一跳（含首跳）请求前重新校验协议白名单与
+                # 私网/管理面字面量。校验失败也带上 final_url，便于定位是哪一跳出界。
+                try:
+                    self.validate(current)
+                except WebError as exc:
+                    exc.final_url = current  # type: ignore[attr-defined]
+                    raise
+                try:
+                    response = await client.get(current)
+                except httpx.TimeoutException as exc:
+                    raise WebError(
+                        f"抓取超时（{timeout_s:g}s）：{exc.__class__.__name__}",
+                        status=ActionStatus.TIMEOUT,
+                    ) from exc
+                except httpx.ConnectError as exc:
+                    raise WebError(
+                        f"连不上站点：{str(exc)[:200]}", status=ActionStatus.UNREACHABLE
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise WebError(
+                        f"HTTP 请求失败：{exc.__class__.__name__}: {str(exc)[:200]}",
+                        status=ActionStatus.FAILED,
+                    ) from exc
 
-        if cancel is not None:
-            cancel.raise_if_cancelled()
+                if cancel is not None:
+                    cancel.raise_if_cancelled()
 
-        # follow_redirects=True 会自动跟随跳转，但初始 URL 的私网校验覆盖不到
-        # 跳转目标。这里对**最终地址**再复核一次，挡住"公开 URL → 本机管理面"
-        # 的重定向；final_url 无论如何都记在错误上，便于排查是哪一跳出的界。
-        final_url = str(response.url)
-        if not self.allow_private and is_private_url(final_url):
-            error = WebError(
-                f"重定向目标被边界拒绝：{final_url.split('?')[0]}；原始 URL：{url}",
-                status=ActionStatus.FAILED,
-            )
-            error.final_url = final_url  # type: ignore[attr-defined]
-            raise error
+                if response.status_code in _REDIRECT_STATUSES:
+                    redirects += 1
+                    if redirects > _MAX_REDIRECTS:
+                        error = WebError(
+                            f"跳转次数超过上限（{_MAX_REDIRECTS}）",
+                            status=ActionStatus.FAILED,
+                        )
+                        error.final_url = current  # type: ignore[attr-defined]
+                        raise error
+                    location = response.headers.get("location", "").strip()
+                    if not location:
+                        error = WebError("跳转响应缺少 Location", status=ActionStatus.FAILED)
+                        error.final_url = current  # type: ignore[attr-defined]
+                        raise error
+                    next_url = urljoin(current, location)
+                    if not self.allow_private and is_private_url(next_url):
+                        error = WebError(
+                            f"跳转目标被边界拒绝：{next_url.split('?')[0]}；原始 URL：{url}",
+                            status=ActionStatus.FAILED,
+                        )
+                        error.final_url = next_url  # type: ignore[attr-defined]
+                        raise error
+                    # 跨来源不把 Authorization/Cookie 带给下一跳；同一来源保持原样。
+                    if not _same_origin(current, next_url):
+                        headers = {
+                            k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_HEADERS
+                        }
+                        for key in _SENSITIVE_HEADERS:
+                            client.headers.pop(key, None)
+                    await response.aclose()
+                    current = next_url
+                    continue
 
-        text = self.decode(response.content, response.encoding)
-        extracted = extract(text, max_chars=50_000)
-        return WebPage(
-            url=url,
-            final_url=final_url,
-            status_code=response.status_code,
-            title=extracted.title,
-            text=extracted.text,
-            chars=len(extracted.text),
-            truncated=False,
-            provider=self.name,
-        )
+                final_url = str(response.url)
+                # 防御性复核：即使底层把 URL 规范化过，最终地址也不得越界。
+                if not self.allow_private and is_private_url(final_url):
+                    error = WebError(
+                        f"最终地址被边界拒绝：{final_url.split('?')[0]}；原始 URL：{url}",
+                        status=ActionStatus.FAILED,
+                    )
+                    error.final_url = final_url  # type: ignore[attr-defined]
+                    raise error
+
+                text = self.decode(response.content, response.encoding)
+                extracted = extract(text, max_chars=50_000)
+                return WebPage(
+                    url=url,
+                    final_url=final_url,
+                    status_code=response.status_code,
+                    title=extracted.title,
+                    text=extracted.text,
+                    chars=len(extracted.text),
+                    truncated=False,
+                    provider=self.name,
+                )

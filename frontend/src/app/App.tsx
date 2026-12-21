@@ -498,7 +498,39 @@ export default function App() {
 
   const createSession = useCallback(async () => {
     try {
-      const meta = await api.createSession('新会话')
+      // R09：显式选择会话类型。个人会话不绑定项目；项目会话必须从后端返回的
+      // UA_WORKSPACES 候选里选一个，避免把新会话写到默认/错误的工作区。
+      const workspaces = await api.workspaces()
+      const options = workspaces.options.filter((item) => item.exists)
+      const listing = options
+        .map(
+          (item, index) =>
+            `${index + 1}. ${item.name} — ${item.path}${item.current ? '（当前）' : ''}`,
+        )
+        .join('\n')
+      const answer = window.prompt(
+        `新建会话：0 = 个人会话；1..${options.length} = 项目会话（选工作区）\n${listing || '（无可用工作区）'}`,
+        '0',
+      )
+      if (answer === null) return
+      const choice = answer.trim()
+      let input: string | { title: string; personal: boolean; workspaceRoot?: string }
+      if (choice === '0') {
+        input = { title: '个人会话', personal: true }
+      } else {
+        const index = Number(choice)
+        const selected = options[index - 1]
+        if (!Number.isInteger(index) || !selected) {
+          setError('请选择有效的工作区序号，或输入 0 创建个人会话')
+          return
+        }
+        input = {
+          title: `项目会话 · ${selected.name}`,
+          personal: false,
+          workspaceRoot: selected.path,
+        }
+      }
+      const meta = await api.createSession(input)
       await refreshSessions()
       setView('chat')
       setUrlParams({ view: null })
@@ -1214,6 +1246,7 @@ export default function App() {
           appearance={appearance}
           onAppearance={updateAppearance}
           metrics={metrics}
+          sessionId={currentId}
           onWorkspaceSwitched={onWorkspaceSwitched}
           onClose={closeSettings}
         />

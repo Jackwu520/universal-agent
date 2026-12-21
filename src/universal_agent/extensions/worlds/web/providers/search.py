@@ -2,8 +2,10 @@
 
 两种模式，同一个 `WebSearchProvider` 形状：
 
-- `local`（默认 / 无配置）：返回**本地固定响应**，零网络外发。它只验证
+- `local`：仅在显式开发测试模式（`UA_WEB_SEARCH_PROVIDER=local` 且
+  `UA_DEV_TEST_MODE=1`）才返回**本地固定响应**，零网络外发。它只验证
   "配置 → 接缝 → 工具 → 结果规范"这条链路，绝不代表线上搜索可用；
+  结果标 `simulated=true`，生产未配置搜索时按 `NOT_CONFIGURED` 失败关闭；
 - `http`：按配置把查询 POST 到外部端点，key 只从环境变量名读取，
   不写死凭据、不回显到日志。线上服务未指定时**不得**走这个模式。
 
@@ -42,40 +44,45 @@ _LOCAL_FIXTURE: tuple[WebHit, ...] = (
         title="[本地固定响应] 搜索适配层示例 1",
         url="https://example.org/docs/search-adapter/overview",
         snippet="[本地固定响应，非真实搜索结果] 用于验证接口、去重与摘要规范。",
-        provider="web-search-local",
+        provider="web-search-local-simulated",
         source="local-fixture",
+        simulated=True,
         raw_url="https://example.org/docs/search-adapter/overview",
     ),
     WebHit(
         title="[本地固定响应] 搜索适配层示例 2",
         url="https://example.org/docs/search-adapter/results",
         snippet="[本地固定响应，非真实搜索结果] 结果条数默认 5，最多 10。",
-        provider="web-search-local",
+        provider="web-search-local-simulated",
         source="local-fixture",
+        simulated=True,
         raw_url="https://example.org/docs/search-adapter/results",
     ),
     WebHit(
         title="[本地固定响应] 搜索适配层示例 3",
         url="https://example.org/docs/search-adapter/errors",
         snippet="[本地固定响应，非真实搜索结果] 认证失败、限流、超时、解析失败分别归因。",
-        provider="web-search-local",
+        provider="web-search-local-simulated",
         source="local-fixture",
+        simulated=True,
         raw_url="https://example.org/docs/search-adapter/errors",
     ),
     WebHit(
         title="[本地固定响应] 搜索适配层示例 4",
         url="https://example.org/docs/search-adapter/network",
         snippet="[本地固定响应，非真实搜索结果] 目标与重定向都经过私网/管理面边界复核。",
-        provider="web-search-local",
+        provider="web-search-local-simulated",
         source="local-fixture",
+        simulated=True,
         raw_url="https://example.org/docs/search-adapter/network",
     ),
     WebHit(
         title="[本地固定响应] 搜索适配层示例 5",
         url="https://example.org/docs/search-adapter/status",
         snippet="[本地固定响应，非真实搜索结果] 线上搜索状态：NOT_RUN / 未验证。",
-        provider="web-search-local",
+        provider="web-search-local-simulated",
         source="local-fixture",
+        simulated=True,
         raw_url="https://example.org/docs/search-adapter/status",
     ),
 )
@@ -85,6 +92,12 @@ _MAX_ATTEMPTS = 3
 _BASE_BACKOFF_S = 0.04
 _MAX_BACKOFF_S = 1.0
 _MAX_REDIRECTS = 3
+_DEV_TEST_FLAG = "UA_DEV_TEST_MODE"
+
+
+def _dev_test_enabled(env: Mapping[str, str]) -> bool:
+    """本地固定响应必须显式开：`UA_DEV_TEST_MODE=1/true/yes/on` 之一。"""
+    return (env.get(_DEV_TEST_FLAG) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _fail(
@@ -136,6 +149,8 @@ class WebSearchProvider:
         self.user_agent = user_agent
         self._env = env if env is not None else os.environ
         self._transport = transport
+        # R12：local 模式不是"默认可用"，而是必须显式打开开发测试开关。
+        self._local_enabled = self.mode == "local" and _dev_test_enabled(self._env)
         if self.mode == "http":
             self._validate_endpoint(self.endpoint)
 
@@ -167,6 +182,14 @@ class WebSearchProvider:
         if cancel is not None:
             cancel.raise_if_cancelled()
         if self.mode == "local":
+            if not self._local_enabled:
+                raise _fail(
+                    "web_search 未配置：本地固定响应仅在显式开发测试模式启用"
+                    f"（{_DEV_TEST_FLAG}=1）",
+                    status=ActionStatus.FAILED,
+                    reason=SearchFailureReason.NOT_CONFIGURED,
+                    final_url="",
+                )
             return [hit.model_copy() for hit in _LOCAL_FIXTURE[:count]]
         return await self._search_http(query, count=count, cancel=cancel)
 
@@ -363,6 +386,7 @@ class WebSearchProvider:
                     source=source,
                     raw_url=raw_url,
                     untrusted=True,
+                    simulated=False,
                 )
             )
             if len(hits) >= count:

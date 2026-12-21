@@ -391,6 +391,9 @@ class Settings(StrictModel):
     web_search_max_results: int = 5
     # 零外发授权时不发起任何网络请求；只有显式开启且 provider=http 才允许。
     web_search_allow_outbound: bool = False
+    # 本地固定响应（local fixture）只能在明确开发测试模式下启用；生产默认关闭。
+    # provider 与装配层直接读 UA_DEV_TEST_MODE，这里登记同一个键用于统一解析与诊断。
+    dev_test_mode: bool = False
     # —— 音乐世界（M0：读当前曲目 / 搜歌 / 送到能播的页面）——
     # `kugou` 走真客户端（读窗口标题 + 搜歌接口）；`fake` 是离线样本，用来验证
     # "配置 → 工具 → 请求"这条链路而不碰任何真实播放器；`off` 则整组不注册。
@@ -970,6 +973,11 @@ class Settings(StrictModel):
                 merged.get("UA_WEB_SEARCH_ALLOW_OUTBOUND"),
                 default=False,
                 name="UA_WEB_SEARCH_ALLOW_OUTBOUND",
+            ),
+            dev_test_mode=_bool_env(
+                merged.get("UA_DEV_TEST_MODE"),
+                default=False,
+                name="UA_DEV_TEST_MODE",
             ),
             music_provider=(merged.get("UA_MUSIC_PROVIDER") or "off").strip().lower(),
             news_provider=(merged.get("UA_NEWS_PROVIDER") or "rss").strip().lower(),

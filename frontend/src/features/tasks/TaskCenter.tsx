@@ -32,7 +32,7 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 
 const PAGE_SIZE = 50
 
-type GoalAction = 'pause' | 'resume' | 'clear' | 'reverify'
+type GoalAction = 'pause' | 'resume' | 'clear' | 'reverify' | 'archive' | 'amend' | 'verify'
 type CancelScope = 'turn' | 'driver'
 
 function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']): boolean {
@@ -49,14 +49,22 @@ function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']):
   if (filter === 'active') {
     return task.status === 'running' || task.status === 'background' || task.status === 'paused'
   }
-  return task.status === 'verified' || task.status === 'no_goal'
+  return (
+    task.status === 'verified' ||
+    task.status === 'no_goal' ||
+    task.status === 'cancelled' ||
+    task.status === 'archived'
+  )
 }
 
 const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
-  pause: '已暂停目标（后端相位已更新）',
-  resume: '已恢复目标（后端会继续驱动）',
-  clear: '已清除目标',
+  pause: '已暂停任务（后端相位已更新）',
+  resume: '已恢复任务（后端会继续驱动）',
+  clear: '已清除目标（旧会话）',
   reverify: '已重新核验（结论来自后端权威核验器）',
+  archive: '已归档任务',
+  amend: '已提交要求变更（按 task_id 写入任务书）',
+  verify: '已写入人工核验结论',
 }
 
 export function TaskCenter({
@@ -122,13 +130,10 @@ export function TaskCenter({
     setLoadingMore(true)
     try {
       const page = await api.tasks({ limit: PAGE_SIZE, cursor: nextCursor })
-      const byId = new Map(sessions.map((item) => [item.session_id, item]))
-      const extra = page.items
-        .filter((item) => item.goal_id !== null || item.task_status !== 'no_goal' || item.running || item.driver_inflight)
-        .map((item) => aggregateToView(item, byId.get(item.session_id)))
+      const extra = page.items.map((item) => aggregateToView(item))
       setTasks((prev) => {
-        const seen = new Set(prev.map((item) => item.sessionId))
-        return [...prev, ...extra.filter((item) => !seen.has(item.sessionId))]
+        const seen = new Set(prev.map((item) => item.taskId))
+        return [...prev, ...extra.filter((item) => !seen.has(item.taskId))]
       })
       setNextCursor(page.next_cursor)
       setTruncated(page.truncated)
@@ -137,26 +142,31 @@ export function TaskCenter({
     } finally {
       setLoadingMore(false)
     }
-  }, [loadingMore, nextCursor, sessions])
+  }, [loadingMore, nextCursor])
 
-  // 选中的任务跟随最新列表刷新；选中 id 失效时回落到第一个。
+  // 选中的任务跟随最新列表刷新；选中 task_id 失效时回落到第一个。
   useEffect(() => {
     const target =
-      tasks.find((item) => item.sessionId === (selectedId ?? currentId)) ?? tasks[0] ?? null
+      tasks.find((item) => item.taskId === selectedId) ??
+      tasks.find((item) => item.sessionId === currentId) ??
+      tasks[0] ??
+      null
     if (!target) {
       setDetail(null)
       return
     }
-    if (target.sessionId !== selectedId) setSelectedId(target.sessionId)
+    if (target.taskId !== selectedId) setSelectedId(target.taskId)
     // 列表轮询刷新时不要用聚合项覆盖完整详情（会丢失 acceptance / todo / 恢复诊断）。
-    setDetail((prev) => (prev && prev.sessionId === target.sessionId ? prev : target))
+    setDetail((prev) => (prev && prev.taskId === target.taskId ? prev : target))
   }, [tasks, selectedId, currentId])
 
-  const refreshDetail = useCallback(async (id: string) => {
+  const refreshDetail = useCallback(async (taskId: string) => {
     try {
+      const aggregate = await api.task(taskId).catch(() => null)
+      const sid = aggregate?.primary_session_id ?? aggregate?.session_id ?? null
       const [view, subs] = await Promise.all([
-        loadTaskView(id),
-        api.subagents(id).catch(() => null as SubagentsView | null),
+        loadTaskView(taskId),
+        sid ? api.subagents(sid).catch(() => null as SubagentsView | null) : Promise.resolve(null),
       ])
       setDetail(view)
       setSubagents(subs?.items ?? [])
@@ -194,13 +204,18 @@ export function TaskCenter({
   }, [tasks])
 
   const stop = useCallback(
-    async (id: string) => {
+    async (task: TaskView) => {
       setBusy(true)
       try {
-        const result = await api.cancel(id)
-        setNotice(result.cancelled ? '已向后端发出停止请求' : '该会话当前没有在运行，未发送停止')
+        if (task.source === 'unified') {
+          await api.taskControl(task.taskId, 'cancel', note.trim() || undefined)
+          setNotice('已按 task_id 向后端发出取消请求')
+        } else {
+          const result = await api.cancel(task.sessionId)
+          setNotice(result.cancelled ? '已向后端发出停止请求' : '该会话当前没有在运行，未发送停止')
+        }
         await reload()
-        await refreshDetail(id)
+        await refreshDetail(task.taskId)
         onChanged()
       } catch (err) {
         setError(errorText(err))
@@ -208,7 +223,7 @@ export function TaskCenter({
         setBusy(false)
       }
     },
-    [onChanged, refreshDetail, reload],
+    [note, onChanged, refreshDetail, reload],
   )
 
   const cancelScope = useCallback(
@@ -229,7 +244,7 @@ export function TaskCenter({
           )
         }
         await reload()
-        await refreshDetail(task.sessionId)
+        await refreshDetail(task.taskId)
         onChanged()
       } catch (err) {
         setError(errorText(err))
@@ -243,36 +258,59 @@ export function TaskCenter({
   const control = useCallback(
     async (task: TaskView, action: GoalAction) => {
       const goal = task.goal
-      if (!goal) return
+      const reason = note.trim() || undefined
       setBusy(true)
       setNotice(null)
       try {
-        if (action === 'reverify') {
-          const result = await api.reverifyGoal(task.sessionId, goal.id, goal.revision)
-          setNotice(
-            result.verified
-              ? `重新核验通过：${result.reason || '验收条件满足'}`
-              : `重新核验未通过：${result.reason || '验收条件不满足'}`,
-          )
-        } else {
-          const fn =
-            action === 'pause'
-              ? api.pauseGoal
-              : action === 'resume'
-                ? api.resumeGoal
-                : api.clearGoal
-          await fn(task.sessionId, goal.id, goal.revision, note.trim() || undefined)
+        if (task.source === 'unified') {
+          // 正式任务：全部按 task_id 调统一任务 API，不再借会话 Goal 裁决。
+          if (action === 'pause' || action === 'resume' || action === 'cancel' || action === 'archive') {
+            await api.taskControl(task.taskId, action, reason)
+          } else if (action === 'amend') {
+            await api.taskAmend(task.taskId, {
+              ...(reason ? { requirements: [reason] } : {}),
+              ...(task.revision ? { expected_revision: task.revision } : {}),
+              reason: reason ?? '',
+            })
+          } else if (action === 'verify') {
+            await api.taskVerify(task.taskId, { verified: true, reason: reason ?? '' })
+          } else if (action === 'reverify') {
+            await api.taskVerify(task.taskId, { verified: true, reason: reason ?? '重新核验' })
+          } else {
+            await api.taskControl(task.taskId, 'cancel', reason)
+          }
           setNotice(GOAL_ACTION_TEXT[action])
+        } else {
+          // 旧 Goal-only 会话：只读兼容投影，控制走原有会话 Goal 接口。
+          if (!goal) return
+          if (action === 'reverify') {
+            const result = await api.reverifyGoal(task.sessionId, goal.id, goal.revision)
+            setNotice(
+              result.verified
+                ? `重新核验通过：${result.reason || '验收条件满足'}`
+                : `重新核验未通过：${result.reason || '验收条件不满足'}`,
+            )
+          } else {
+            if (action === 'archive' || action === 'amend' || action === 'verify') return
+            const fn =
+              action === 'pause'
+                ? api.pauseGoal
+                : action === 'resume'
+                  ? api.resumeGoal
+                  : api.clearGoal
+            await fn(task.sessionId, goal.id, goal.revision, reason)
+            setNotice(GOAL_ACTION_TEXT[action])
+          }
         }
         setNote('')
         await reload()
-        await refreshDetail(task.sessionId)
+        await refreshDetail(task.taskId)
         onChanged()
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           setNotice(confirmConflictMessage(err.code))
           await reload()
-          await refreshDetail(task.sessionId)
+          await refreshDetail(task.taskId)
           onChanged()
         } else {
           setError(errorText(err))
@@ -287,21 +325,26 @@ export function TaskCenter({
   const confirm = useCallback(
     async (task: TaskView) => {
       const goal = task.goal
-      if (!goal) return
       setBusy(true)
       setNotice(null)
       try {
-        await api.confirmCompletion(task.sessionId, goal.id, goal.revision, note.trim() || undefined)
-        setNotice('已写入人工确认（可审计的 manual 核验结论）')
+        if (task.source === 'unified') {
+          await api.taskVerify(task.taskId, { verified: true, reason: note.trim() || '人工核验通过' })
+          setNotice('已按 task_id 写入人工核验结论')
+        } else {
+          if (!goal) return
+          await api.confirmCompletion(task.sessionId, goal.id, goal.revision, note.trim() || undefined)
+          setNotice('已写入人工确认（可审计的 manual 核验结论）')
+        }
         setNote('')
         await reload()
-        await refreshDetail(task.sessionId)
+        await refreshDetail(task.taskId)
         onChanged()
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
           setNotice(confirmConflictMessage(err.code))
           await reload()
-          await refreshDetail(task.sessionId)
+          await refreshDetail(task.taskId)
           onChanged()
         } else {
           setError(errorText(err))
@@ -361,11 +404,6 @@ export function TaskCenter({
           {error}
         </div>
       )}
-      {source === 'legacy' && (
-        <div className="tasks__banner">
-          当前后端未提供任务聚合接口（/tasks），已回退为按最近会话组合查询，任务列表可能不完整。
-        </div>
-      )}
       {truncated && (
         <div className="tasks__banner">
           会话数量超过后端有界扫描上限，更早的会话未纳入本次聚合；可打开具体会话查看任务。
@@ -392,12 +430,12 @@ export function TaskCenter({
           )}
           {visible.map((task) => (
             <button
-              key={task.sessionId}
+              key={task.taskId}
               type="button"
-              className={`taskcard${selectedId === task.sessionId ? ' is-on' : ''}`}
+              className={`taskcard${selectedId === task.taskId ? ' is-on' : ''}`}
               onClick={() => {
-                setSelectedId(task.sessionId)
-                setDetail((prev) => (prev && prev.sessionId === task.sessionId ? prev : task))
+                setSelectedId(task.taskId)
+                setDetail((prev) => (prev && prev.taskId === task.taskId ? prev : task))
                 setNotice(null)
                 setDetailError(null)
               }}
@@ -409,7 +447,7 @@ export function TaskCenter({
                 </span>
               </span>
               <span className="taskcard__meta">
-                <span>{task.meta.session_id}</span>
+                <span>{task.taskId}</span>
                 {task.goal && (
                   <span>
                     第 {task.goal.rounds_started}/{task.goal.max_rounds} 轮
@@ -445,11 +483,13 @@ export function TaskCenter({
               note={note}
               subagents={subagents}
               onNote={setNote}
-              onStop={() => void stop(detail.sessionId)}
+              onStop={() => void stop(detail)}
               onCancelScope={(scope) => void cancelScope(detail, scope)}
               onControl={(action) => void control(detail, action)}
               onConfirm={() => void confirm(detail)}
-              onOpen={() => onOpenSession(detail.sessionId)}
+              onOpen={() => {
+                if (detail.sessionId) onOpenSession(detail.sessionId)
+              }}
             />
           )}
         </section>
@@ -501,7 +541,8 @@ function TaskDetail({
         <div>
           <h3 className="taskdetail__title">{taskTitle(task)}</h3>
           <div className="taskdetail__sub">
-            所属会话：{task.meta.title || '未命名会话'} · <code>{task.sessionId}</code>
+            任务 ID：<code>{task.taskId}</code> · {task.source === 'unified' ? '统一任务' : '旧会话兼容投影'}
+            {task.sessionId && <> · 主会话：<code>{task.sessionId}</code></>}
           </div>
         </div>
         <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>{task.label}</span>
@@ -515,6 +556,14 @@ function TaskDetail({
       )}
 
       <dl className="taskfact">
+        <div>
+          <dt>四态（权威）</dt>
+          <dd>
+            status=<b>{task.taskStatus}</b> · verification=<b>{task.verificationState}</b> · run_state=
+            <b>{task.runState}</b> · notify_state=<b>{task.notifyState}</b>
+            {task.requirementsVersion !== null && <> · 要求版本 r{task.requirementsVersion}</>}
+          </dd>
+        </div>
         <div>
           <dt>任务目标</dt>
           <dd>{goal ? goal.objective : '这个会话没有登记目标（只有对话轮次）。'}</dd>
@@ -684,12 +733,13 @@ function TaskDetail({
         </div>
       )}
 
-      {(task.canConfirm || task.canPause || task.canResume || task.canClear || task.canReverify || task.canCancelTurn || task.canCancelDriver) && (
+      {(task.canConfirm || task.canPause || task.canResume || task.canClear || task.canReverify || task.canCancelTurn || task.canCancelDriver || task.canCancel || task.canArchive || task.canAmend || task.canVerify) && (
         <div className="taskdetail__section taskdetail__confirm">
           <h4 className="taskdetail__h4">任务控制</h4>
           <p className="taskdetail__faint">
-            控制操作带后端真实目标 ID 与修订版本
-            {goal ? `（${goal.id} @ r${goal.revision}）` : ''}；若期间被修改会返回 409 且不修改状态。
+            {task.source === 'unified'
+              ? `正式任务按 task_id（${task.taskId}）调用统一任务接口${task.revision ? `，要求版本 r${task.revision} 做 CAS` : ''}。`
+              : `旧 Goal-only 会话按目标 ID 与修订版本${goal ? `（${goal.id} @ r${goal.revision}）` : ''}操作。`}
           </p>
           <div className="taskdetail__confirmrow">
             <input
@@ -749,6 +799,47 @@ function TaskDetail({
                   disabled={busy}
                 >
                   清除目标
+                </button>
+              )}
+              {task.canVerify && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onControl('verify')}
+                  disabled={busy}
+                >
+                  人工核验
+                </button>
+              )}
+              {task.canAmend && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onControl('amend')}
+                  disabled={busy}
+                  title="用上方备注作为新要求写入任务书"
+                >
+                  改要求
+                </button>
+              )}
+              {task.canArchive && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onControl('archive')}
+                  disabled={busy}
+                >
+                  归档
+                </button>
+              )}
+              {task.canCancel && (
+                <button
+                  type="button"
+                  className="btn btn--danger"
+                  onClick={() => onControl('cancel')}
+                  disabled={busy}
+                >
+                  取消任务
                 </button>
               )}
             </div>

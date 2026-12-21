@@ -102,6 +102,7 @@ from universal_agent.agent.runtime.state.events import (
 from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
 from universal_agent.agent.runtime.task.service import TaskManagementError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
+from universal_agent.extensions.capabilities.tools.registry.registry import sanitize_tool_name
 from universal_agent.extensions.worlds.home.model import EntityType, HomeError
 
 # FE 产品接口层（补齐新后端尚未覆盖的产品 API）
@@ -293,8 +294,15 @@ class NewSession(BaseModel):
     title: str | None = None
     # 个人会话：不加载项目 AGENTS.md。聊天 UI 新建的会话默认置 True，
     # 避免默认 cwd 恰好是服务安装仓库时无端继承其项目规范；真正进入项目工作
-    # （切换工作区后再建会话）不传或传 False，规则完整加载。
+    # （从 /workspaces 候选里明确选一个）传 personal=false + workspace_root，规则完整加载。
     personal: bool = False
+    # R09：项目会话必须绑定工作区。缺省保持向后兼容（沿用当前工作区）；
+    # 前端创建项目会话时必传，后端按 UA_WORKSPACES 允许列表规范化校验。
+    workspace_root: str | None = Field(default=None, max_length=1_000)
+
+
+class ExternalToolsToggle(BaseModel):
+    enabled: bool
 
 
 class RenameSession(BaseModel):
@@ -1373,17 +1381,35 @@ def create_app(
         return StreamingResponse(generator(), media_type="text/event-stream")
 
     @api.get("/tools")
-    async def tools() -> list[dict[str, Any]]:
+    async def tools(session_id: str | None = None) -> list[dict[str, Any]]:
+        """工具六态。传 session_id 时 declared/invoked 来自该会话的 trace/事件；
+        不传时 declared 退化为注册表投影、invoked=unknown，不编造调用记录。
+        """
+        return await _tool_state_view(get_runtime(), session_id)
+
+    @api.get("/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    async def external_tools_status() -> dict[str, Any]:
         rt = get_runtime()
-        return [
-            {
-                "name": name,
-                "danger": str(rt.tools.require(name).danger),
-                "description": rt.tools.require(name).description,
-                "source": rt.tools.require(name).source,
-            }
-            for name in rt.tools.names
-        ]
+        return {
+            "enabled": rt.external_tools_enabled,
+            "admin_gate": bool(getattr(rt.settings, "allow_external_tools", False)),
+            "servers": rt.mcp_server_statuses(),
+        }
+
+    @api.post("/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    @api.post("/settings/external-tools", dependencies=_ADMIN_WITH_ORIGIN)
+    async def set_external_tools(payload: ExternalToolsToggle) -> dict[str, Any]:
+        """运行期外部工具总开关（管理端点）。关闭立即拒新调用并收 MCP 子进程。"""
+        rt = get_runtime()
+        result = await rt.set_external_tools_enabled(payload.enabled)
+        if not result.get("ok", True):
+            raise HTTPException(status_code=409, detail=result.get("reason", "toggle failed"))
+        return {
+            **result,
+            "enabled": rt.external_tools_enabled,
+            "admin_gate": bool(getattr(rt.settings, "allow_external_tools", False)),
+            "servers": rt.mcp_server_statuses(),
+        }
 
     @api.get("/usage")
     async def usage() -> dict[str, Any]:
@@ -1488,7 +1514,52 @@ def create_app(
 
     @api.post("/sessions", dependencies=[Depends(_require_trusted_origin)])
     async def create_session(payload: NewSession) -> dict[str, Any]:
-        log = await get_runtime().new_session(title=payload.title, personal=payload.personal)
+        rt = get_runtime()
+        if payload.personal and payload.workspace_root:
+            raise HTTPException(
+                status_code=400,
+                detail="个人会话不能绑定项目工作区；请创建项目会话并显式选择工作区",
+            )
+        candidate: Path | None = None
+        if payload.workspace_root:
+            allowed = {
+                Path(option["path"]).resolve(): option  # noqa: ASYNC240
+                for option in rt.workspace_options()
+            }
+            candidate = Path(payload.workspace_root).expanduser().resolve()  # noqa: ASYNC240
+            option = allowed.get(candidate)
+            if option is None or not option.get("exists"):
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "WORKSPACE_NOT_ALLOWED",
+                        "message": "工作区不在 UA_WORKSPACES 允许列表中或目录不存在",
+                        "allowed": [str(path) for path in sorted(allowed)],
+                    },
+                )
+        elif not payload.personal:
+            # 向后兼容：旧调用方 personal=false 时不传 workspace_root，沿用当前工作区。
+            candidate = rt.execution.workspace.root
+        if candidate is not None and candidate != rt.execution.workspace.root:
+            # 不同工作区不能安全并行：忙时明确拒绝，空闲才执行与 /workspace/switch
+            # 同一条白名单切换链路，不让新会话的文件/Shell 指向旧根目录。
+            occupants = _workspace_occupants(state)
+            if occupants:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKSPACE_BUSY",
+                        "message": "工作区忙：无法为项目会话切换工作区",
+                        "occupants": occupants,
+                    },
+                )
+            rt.switch_workspace(candidate)
+            _drop_idle_residents()
+        log = await rt.new_session(
+            title=payload.title,
+            personal=payload.personal,
+            cwd=candidate or rt.execution.workspace.root,
+        )
         return log.meta.model_dump(mode="json")
 
     @api.get("/sessions/{session_id}")
@@ -1727,7 +1798,30 @@ def create_app(
         写入者，也只有这时才能安全地追加修复事件。缓存命中（含正在跑的那一轮）
         一律不碰日志——修复正在执行的 Turn，等于替它还活着的写入者编一个结局。
         """
+        def _assert_workspace(log: Any) -> None:
+            """项目会话的工作区必须等于当前执行根，避免静默串写另一个项目。"""
+            meta = getattr(log, "meta", None)
+            if getattr(meta, "personal", False):
+                return
+            raw = getattr(meta, "cwd", None)
+            if not raw:
+                return
+            expected = Path(raw).expanduser().resolve()
+            current = rt.execution.workspace.root
+            if expected != current:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKSPACE_MISMATCH",
+                        "message": "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
+                        "session_workspace": str(expected),
+                        "current_workspace": str(current),
+                    },
+                )
+
         cached = state.residents.get(session_id)
+        if cached is not None:
+            _assert_workspace(cached[0])
         if (
             cached is not None
             and session_id in state.stale
@@ -1760,6 +1854,7 @@ def create_app(
             again = state.residents.get(session_id)
             if again is not None:
                 log, agent = again
+                _assert_workspace(log)
                 state.residents.move_to_end(session_id)
                 if rebind:
                     rt.rebind_agent(
@@ -1776,6 +1871,7 @@ def create_app(
             # 也没有正在建的（创建被 create-lock 串起来）。只有此刻才允许修日志——
             # 修复是**追加事件**，在有活动写入者时做，等于给事件流塞重复 seq。
             log = await _open(rt, session_id, recover=True)
+            _assert_workspace(log)
             agent = rt.agent(
                 log,
                 approver=state.broker,
@@ -3165,8 +3261,17 @@ def create_app(
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         if payload.session_id:
+            # R09：正式任务从主会话继承工作区归属（复用 R03 的幂等绑定），再激活。
+            rt = get_runtime()
+            log = await _open(rt, payload.session_id)
+            workspace = _session_workspace(log, rt)
+            if workspace is not None:
+                try:
+                    rt.unified_tasks.bind_task_workspace(task.id, workspace)
+                except (AttributeError, TypeError):  # 兼容旧 service 桩
+                    pass
             # 用户明确启动：程序完成激活与主会话绑定，模型不必再调管理接口。
-            get_runtime().unified_tasks.activate_for_session(task.id, payload.session_id)
+            rt.unified_tasks.activate_for_session(task.id, payload.session_id)
         return {"task": task.model_dump(mode="json")}
 
     @api.patch("/tasks/{task_id}/brief", dependencies=_ADMIN_SESSION)
@@ -3484,6 +3589,112 @@ def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
         return Path(cwd)
     workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
     return Path(workspace) if workspace else None
+
+
+async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str, Any]]:
+    """`/tools` 的六态投影：全部来自注册表 / MCP server / llm_trace / 会话事件。
+
+    不新增模型请求；trace 未开启或没有会话范围时，declared/invoked 如实给
+    registry 投影或 unknown，不按 danger/source 猜。
+    """
+    definitions: dict[str, Any] = {}
+    for definition in rt.tools.catalog():
+        definitions.setdefault(sanitize_tool_name(definition.name), definition)
+    for group in rt.worlds.values():
+        for definition in getattr(group, "definitions", ()) or ():
+            definitions.setdefault(sanitize_tool_name(definition.name), definition)
+    for record in getattr(rt, "_mcp_records", {}).values():
+        for definition in getattr(record, "definitions", ()) or ():
+            definitions.setdefault(sanitize_tool_name(definition.name), definition)
+
+    registered = set(rt.tools.names)
+    mcp_names: set[str] = set()
+    mcp_states: dict[str, str] = {}
+    for record in getattr(rt, "_mcp_records", {}).values():
+        client = getattr(record, "client", None)
+        state = str(client.state()) if client is not None else "stopped"
+        for group_name, group in rt.worlds.items():
+            if group_name == getattr(record, "world_name", None):
+                for name in group.tool_names():
+                    mcp_names.add(name)
+                    mcp_states[name] = state
+        for definition in getattr(record, "definitions", ()) or ():
+            name = sanitize_tool_name(definition.name)
+            mcp_names.add(name)
+            mcp_states[name] = state
+
+    declared: dict[str, int] = {}
+    trace = getattr(rt, "llm_trace_store", None)
+    records_fn = getattr(trace, "_records", None)
+    if callable(records_fn):
+        for row in records_fn()[-200:]:
+            if session_id and row.get("session_id") != session_id:
+                continue
+            for tool in ((row.get("request") or {}).get("tools") or ()):
+                if not isinstance(tool, dict):
+                    continue
+                name = (tool.get("function") or {}).get("name") or tool.get("name")
+                if name:
+                    key = sanitize_tool_name(str(name))
+                    declared[key] = declared.get(key, 0) + 1
+
+    calls: dict[str, int] = {}
+    results: dict[str, int] = {}
+    if session_id:
+        try:
+            log = await rt.open_session(session_id)
+        except (FileNotFoundError, SessionError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        for event in log.events:
+            if event.type not in (SessionEventType.TOOL_CALL, SessionEventType.TOOL_RESULT):
+                continue
+            data = event.data or {}
+            name = data.get("name")
+            if not name and isinstance(data.get("message"), dict):
+                name = data["message"].get("name")
+            if not name:
+                continue
+            key = sanitize_tool_name(str(name))
+            if event.type == SessionEventType.TOOL_CALL:
+                calls[key] = calls.get(key, 0) + 1
+            else:
+                results[key] = results.get(key, 0) + 1
+
+    rows: list[dict[str, Any]] = []
+    for name in sorted(definitions):
+        definition = definitions[name]
+        is_external = bool(getattr(definition, "requires_external_authorization", False)) or str(
+            getattr(definition, "source", "") or ""
+        ).lower().startswith(("mcp", "connector"))
+        in_registry = name in registered
+        allowed = in_registry and (not is_external or rt.external_tools_enabled)
+        if name in mcp_names:
+            record = next(
+                (r for r in getattr(rt, "_mcp_records", {}).values() if name in {
+                    sanitize_tool_name(d.name) for d in getattr(r, "definitions", ()) or ()
+                }),
+                None,
+            )
+            allowed = in_registry and bool(record is not None and getattr(record, "enabled", False))
+        rows.append(
+            {
+                "name": name,
+                "danger": str(getattr(definition, "danger", "read")),
+                "description": str(getattr(definition, "description", "") or ""),
+                "source": str(getattr(definition, "source", "unknown") or "unknown"),
+                "installed": True,
+                "allowed": bool(allowed),
+                "started": mcp_states.get(name, "n/a") if name in mcp_names else "n/a",
+                "discoverable": in_registry,
+                "declared": declared.get(name, 0) if declared else in_registry,
+                "invoked": (
+                    f"{calls.get(name, 0)}/{results.get(name, 0)}"
+                    if session_id
+                    else "unknown"
+                ),
+            }
+        )
+    return rows
 
 
 async def _open(runtime: Runtime, session_id: str, *, recover: bool = False) -> Any:

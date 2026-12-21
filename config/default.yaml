@@ -98,3 +98,6 @@ UA_WEB_SEARCH_KEY_ENV:         # 只写环境变量名（如 UA_SEARCH_API_KEY�
 UA_WEB_SEARCH_TIMEOUT: 8
 UA_WEB_SEARCH_MAX_RESULTS: 5   # 默认 5，上限 10
 UA_WEB_SEARCH_ALLOW_OUTBOUND: false  # 零外发授权时只走本地固定响应，不发起网络请求
+
+# 本地固定响应仅在明确开发测试模式启用；生产默认 false
+UA_DEV_TEST_MODE: false
