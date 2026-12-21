@@ -29,7 +29,7 @@ from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
 )
-from universal_agent.interfaces.api.runtime_events import EVENT_DRIFT
+from universal_agent.kernel.runtime_events import EVENT_DRIFT
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,

@@ -36,7 +36,7 @@ from universal_agent.tool.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.integration.parameter_schema import (
+from universal_agent.tool.parameter_schema import (
     checked_args_model,
     compile_parameters_schema,
 )

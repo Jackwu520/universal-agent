@@ -47,7 +47,7 @@ from universal_agent.integration.connector import (
     Method,
     load_connector,
 )
-from universal_agent.integration.parameter_schema import (
+from universal_agent.tool.parameter_schema import (
     DEFAULT_DIALECT,
     ParameterSchemaError,
     compile_parameters_schema,

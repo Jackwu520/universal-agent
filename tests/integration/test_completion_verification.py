@@ -32,7 +32,7 @@ from universal_agent.kernel.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.interfaces.api.runtime_events import (
+from universal_agent.kernel.runtime_events import (
     EVENT_NOTICE,
     NoticeRaised,
 )

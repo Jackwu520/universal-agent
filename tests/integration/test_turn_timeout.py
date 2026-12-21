@@ -54,7 +54,7 @@ from universal_agent.agent.loop import (
     AgentConfig,
     AgentStatus,
 )
-from universal_agent.interfaces.api.runtime_events import (
+from universal_agent.kernel.runtime_events import (
     EVENT_AGENT_TURN_STOPPING,
     TurnStopDecision,
     TurnStopGate,

@@ -155,7 +155,7 @@ from universal_agent.agent.inbox import (
     turn_trigger,
 )
 from universal_agent.agent.drift import DriftDetector
-from universal_agent.interfaces.api.runtime_events import (
+from universal_agent.kernel.runtime_events import (
     EVENT_AGENT_PRE_STEP,
     EVENT_AGENT_TURN_STOPPING,
     EVENT_ASSISTANT,

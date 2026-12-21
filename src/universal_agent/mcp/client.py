@@ -73,7 +73,7 @@ from universal_agent.tool.types import (
     ToolImage,
     ToolOutcome,
 )
-from universal_agent.integration.parameter_schema import (
+from universal_agent.tool.parameter_schema import (
     ParameterSchemaError,
     checked_args_model,
 )
