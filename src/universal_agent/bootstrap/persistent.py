@@ -84,16 +84,23 @@ _WAIT_RUN_STATES = frozenset(
 
 
 def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
-    """统一执行入口的认领证明门（FIX-04）：主动任务必须证明认领有效才可派发。
+    """统一执行入口的认领证明门（FIX-04，收口轮修正判定依据）。
 
-    判定依据**可信持久化来源**（`task.source`），不再凭"查不到 claim"推断
-    普通任务（旧逻辑的放行漏洞）：
+    判定依据 = **可信持久化来源**（`task.source`）**或** **持久化认领关联**
+    （`engine.store.get_claim_by_task`）：
 
-    - `source != PROACTIVE`（用户/MODEL/SCHEDULE/SUBAGENT）：无认领要求，
-      直接放行，不受误伤；
-    - `source == PROACTIVE`：引擎缺失（主动服务关闭）、认领记录丢失、认领
-      未 BOUND、绑定到别的会话、或决策当前不可执行（撤销/失效/版本不一致，
-      由 `engine.should_execute` 复核）——一律保守阻断。
+    - 收口轮发现：生产链路上经主动认知决策创建的任务 source 是
+      `SCHEDULE`（bootstrap/application `_claim_and_ensure`，定时/事件触发
+      统一走该入口），旧逻辑只按 `source == PROACTIVE` 判定会让这些任务
+      绕过认领门——手工构造 PROACTIVE 任务的测试掩盖了这一断链；
+    - 因此凡 `source == PROACTIVE` **或** 持有认领记录的任务都必须证明
+      认领有效：引擎缺失（主动服务关闭）、认领记录丢失、认领未 BOUND、
+      绑定到别的会话、或决策当前不可执行（撤销/失效/版本不一致，由
+      `engine.should_execute` 复核）——一律保守阻断；
+    - 心跳长期关注任务（用户经 API 创建，source=SCHEDULE、无认领记录）与
+      普通 USER/MODEL/SUBAGENT 任务不持有认领记录，直接放行，不受误伤；
+      主动服务关闭（engine 为 None）后遗留的 SCHEDULE 任务维持既有放行
+      行为（创建侧此时本就不会再建决策任务）。
 
     校验位于 activate / agent.send / 派发水位更新之前；阻断后的统一裁决
     （暂停可执行态任务、落 BLOCKED 运行态）在 task/rounds 的入口处执行。
@@ -102,13 +109,14 @@ def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
     from universal_agent.proactive.contracts import DecisionClaimStatus
 
     def gate(task: Any, session_id: str) -> str | None:
-        if getattr(task, "source", None) is not TaskSource.PROACTIVE:
-            return None
         engine = getattr(runtime, "proactive", None)
+        task_id = str(getattr(task, "id", ""))
+        claim = engine.store.get_claim_by_task(task_id) if engine is not None else None
+        is_proactive = getattr(task, "source", None) is TaskSource.PROACTIVE
+        if not is_proactive and claim is None:
+            return None
         if engine is None:
             return "proactive task cannot prove its claim: proactive engine unavailable"
-        task_id = str(getattr(task, "id", ""))
-        claim = engine.store.get_claim_by_task(task_id)
         if claim is None:
             return "proactive task has no claim record; dispatch denied"
         if claim.status is not DecisionClaimStatus.BOUND:
