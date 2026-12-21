@@ -472,6 +472,10 @@ class UnifiedTaskService:
           改写后的真实参数，存在时优先于模型原始参数判定写入目标；
         - 证据只认**绑定到本任务**的 turn（`turn_start.task_id == task_id`），
           不复用旧任务/其他任务在同一会话里的工具结果；
+        - **调用与结果必须同一轮**：配对键是 `(turn, tool_call_id)` 而不是裸
+          `tool_call_id`。cid 在轮次间被 provider 复用/伪造时，旧轮次的成功
+          结果不再被错配成新调用的证据（跨轮次匹配修复）；同一轮内 cid 重复
+          同样保守排除，空/缺失 id 一律不作为配对键；
         - 用户改要求（requirements_source_seq）之前的工具结果不作为新要求的证据。
         """
         key = self._baseline_key(deliverable_path)
@@ -499,29 +503,47 @@ class UnifiedTaskService:
             )
             else -1
         )
-        calls: dict[str, tuple[Mapping[str, Any], str | None, Sequence[str]]] = {}
+        calls: dict[tuple[int, str], tuple[Mapping[str, Any], str | None, Sequence[str]]] = {}
+        cid_turns: dict[str, set[int]] = {}
+        conflicted: set[tuple[int, str]] = set()
         for event in events:
             if event.type is not SessionEventType.TOOL_CALL:
                 continue
             if event.seq <= source_seq:
                 continue
-            if bound_turns:
-                turn = int_field(event.data, "turn", -1)
-                if turn not in task_turns:
-                    continue
+            turn = int_field(event.data, "turn", -1)
+            if bound_turns and turn not in task_turns:
+                continue
             cid = event.data.get("tool_call_id")
             name = event.data.get("name")
             args = event.data.get("arguments")
-            if isinstance(cid, str) and isinstance(name, str) and isinstance(args, dict):
+            if not isinstance(cid, str) or not cid:
+                continue  # 空/缺失 id 不作为配对键：空 id 会把任意轮次的调用串在一起
+            if isinstance(name, str) and isinstance(args, dict):
                 danger = event.data.get("danger")
                 declared = event.data.get("target_args")
-                calls[cid] = (
+                pair = (turn, cid)
+                if pair in conflicted:
+                    continue
+                if pair in calls:
+                    # 同轮同 cid 出现两次（provider 复用/伪造 id）：配对链不可信，
+                    # 保守排除该键，宁可漏证据也不错配证据。
+                    del calls[pair]
+                    conflicted.add(pair)
+                    continue
+                calls[pair] = (
                     args,
                     danger if isinstance(danger, str) else None,
                     [d for d in declared if isinstance(d, str)] if isinstance(declared, list) else [],
                 )
+                cid_turns.setdefault(cid, set()).add(turn)
         for event in events:
             if event.type is not SessionEventType.TOOL_RESULT:
+                continue
+            turn = int_field(event.data, "turn", -1)
+            if bound_turns and turn != -1 and turn not in task_turns:
+                # 跨轮次匹配修复：带轮次的结果必须落在本任务的轮次内；
+                # 缺轮次（-1）的不在这里踢掉，交给下面的唯一性回退保守配对。
                 continue
             cid = event.data.get("tool_call_id")
             if cid is None:
@@ -529,7 +551,15 @@ class UnifiedTaskService:
                 message_data = event.data.get("message")
                 if isinstance(message_data, Mapping):
                     cid = message_data.get("tool_call_id")
-            if not isinstance(cid, str) or cid not in calls:
+            if not isinstance(cid, str) or not cid:
+                continue
+            pair = (turn, cid)
+            if pair not in calls and turn == -1 and len(cid_turns.get(cid, ())) == 1:
+                # 结果事件缺 turn 字段（旧日志/部分装配路径）：仅当该 cid 恰好只
+                # 对应一个调用时才回退配对——cid 跨轮复用时唯一性不成立，保守不配。
+                (only_turn,) = tuple(cid_turns[cid])
+                pair = (only_turn, cid)
+            if pair not in calls:
                 continue
             code = event.data.get("code")
             if code is not None and code != "OK":
@@ -545,7 +575,7 @@ class UnifiedTaskService:
             execution = event.data.get("execution")
             if execution != "executed":
                 continue
-            args, danger, declared = calls[cid]
+            args, danger, declared = calls[pair]
             # CLOSE-01：pre-execute 改写后的真实参数（落盘于 tool/result）优先。
             effective = event.data.get("arguments")
             if isinstance(effective, dict):

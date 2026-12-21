@@ -130,7 +130,7 @@ from universal_agent.skill.skill import (
     SkillRegistry,
     SkillSource,
 )
-from universal_agent.tool.definitions import build_default_tools
+from universal_agent.bootstrap.default_tools import build_default_tools
 from universal_agent.heartbeat.tools import build_heartbeat_tools
 from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.subagent.tools import (
@@ -589,13 +589,21 @@ class Runtime:
                 workspace = task.links.workspace or str(self.settings.workspace)
                 session = await self.new_session(title=name, cwd=workspace)
                 session_id = str(session.session_id)
-                self.unified_tasks.activate_for_session(task_id, session_id)
+                # CLOSE-02 强化：先提交认领绑定（证明认领有效），成功后才激活任务。
+                # 旧顺序是先 activate_for_session 再 commit——commit 抛出异常时留下
+                # 「已 ACTIVE 且已绑定主会话、但认领未提交」的任务，可被后台驱动接管，
+                # 且事后 suspend 只挂在 committed == False 分支上，异常路径完全绕过
+                # 兜底。反转后：commit 返回失败 → 任务从未激活（suspend 幂等兜底历史
+                # 残留）；commit 抛异常 → 异常向上传播，任务仍停留在未激活态，同样
+                # 不可被接管。最终执行入口另有 _proactive_claim_gate 同规则拒绝派发。
                 committed = self.commit_decision_claim_binding(trigger.id, session_id)
                 if not committed:
-                    # FIX-01/CLOSE-02：认领提交失败（决策撤销/失效/凭据变化）时，已激活
-                    # 的任务不得保持可执行状态——统一裁决：暂停并留痕；不删除任务
-                    # （保留审计），也不重复建主会话。
+                    # FIX-01/CLOSE-02：认领提交失败（决策撤销/失效/凭据变化）时，
+                    # 本轮任务未激活；对旧版本遗留的已激活任务幂等暂停并留痕；
+                    # 不删除任务（保留审计），也不重复建主会话。
                     self._suspend_uncommitted_claim_task(task_id, trigger.id)
+                    return
+                self.unified_tasks.activate_for_session(task_id, session_id)
 
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。

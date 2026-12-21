@@ -402,19 +402,45 @@ def _has_user_input_since(log: SessionLog, watermark: int) -> bool:
     )
 
 
+def _proactive_claim_gate(runtime: Any) -> Callable[[Any], str | None]:
+    """最终执行入口的认领证明门：主动认领未 BOUND 的任务不得派发。
+
+    任务书（主动认领异常修复）要求「主动任务必须能够证明认领有效后才允许
+    派发，不得仅依赖事后 pause() 成功」。task 域不能反向校验 proactive 域
+    （那是逆流），所以这道门在组合根补齐——组合根看得见两边。判定只按
+    `get_claim_by_task(task_id)` 是否存在认领记录：普通用户任务与合法
+    Heartbeat 任务没有认领记录，直接放行，不受误伤。
+    """
+    from universal_agent.proactive.contracts import DecisionClaimStatus
+
+    def gate(task: Any) -> str | None:
+        engine = getattr(runtime, "proactive", None)
+        if engine is None:
+            return None
+        claim = engine.store.get_claim_by_task(str(getattr(task, "id", "")))
+        if claim is None:
+            return None  # 无认领记录（普通用户任务 / Heartbeat / 历史任务）：不误伤
+        if claim.status is not DecisionClaimStatus.BOUND:
+            return f"proactive claim is {claim.status.value}; dispatch denied"
+        return None
+
+    return gate
+
+
 def _planless_dispatch(
     service: Any,
     task_id: str,
     task: Any,
     log: SessionLog,
     reason: NoReadyReason,
+    claim_block: Callable[[Any], str | None] | None = None,
 ) -> str | None:
     """FIX-01：无 ready 步骤时，判定是否把任务交给既有 Agent Loop。
 
     - 新任务有明确目标、授权有效、尚未执行过 → 首次执行（模型自主选路径）；
     - 计划失效但目标仍清晰 → 按要求版本受控重规划（每版本一次）；
     - 已派发过且没有新用户输入 → None（进入结构化等待，不空转）；
-    - 门禁不过（未激活/无目标/撤权）→ None（绝不绕过权限）。
+    - 门禁不过（未激活/无目标/撤权/认领未绑定）→ None（绝不绕过权限）。
     """
     if reason is NoReadyReason.MISSING_INPUT:
         prefix = "dispatch_first_execution"
@@ -430,6 +456,10 @@ def _planless_dispatch(
         block = service.first_execution_block_reason(task_id)
     except (AttributeError, TypeError):  # 兼容旧 service 桩
         block = None if task.brief.objective.strip() else "task has no objective"
+    if block is None and claim_block is not None:
+        # CLOSE-02 强化：最终执行入口与认领路径同规则——认领未证明有效
+        # （未 BOUND）的主动任务在这里被拒绝派发，不依赖事后 pause()。
+        block = claim_block(task)
     if block is not None:
         return None
     watermark = None
@@ -509,7 +539,9 @@ async def execute_unified_task_round(
             dispatched_before = service.has_any_dispatch(task_id)
         except (AttributeError, TypeError):
             dispatched_before = False
-        dispatch = _planless_dispatch(service, task_id, current, log, reason)
+        dispatch = _planless_dispatch(
+            service, task_id, current, log, reason, claim_block=_proactive_claim_gate(runtime)
+        )
         if dispatch is None:
             detail = f"no ready step ({reason.value}; advanced={','.join(advanced)})"
             # FIX-01：无计划且已派发过（或门禁不放行）时进入结构化等待，
