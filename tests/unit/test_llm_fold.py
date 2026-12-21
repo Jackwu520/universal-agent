@@ -203,3 +203,56 @@ def test_tool_call_without_name_is_dropped() -> None:
 def test_tool_call_block_type() -> None:
     folded = fold_chunks(tool_stream([("c1", "noop", {})]))
     assert isinstance(folded.message.tool_calls[0], ToolCallBlock)
+
+
+# —— 网关泄漏的调用模板必须被拦下，不得当正文渲染 ——
+
+
+def test_leaked_call_markup_whole_text_is_replaced_with_notice() -> None:
+    """真实故障形态（2026-12-21 截图）：网关没转译工具调用，模板原文漏进 content，
+    且格式漂移（`<|DSML|` 变 `< | DSML |`、参数值掉在标记外）。整条替换为说明。"""
+    leaked = (
+        '< | DSML | calls>< | DSML | invoke name="glob">'
+        '< | DSML | parameter name="pattern" string="true">*/'
+        "</ | DSML | parameter></ | DSML | invoke>"
+        '< | DSML | invoke name="task_status"></ | DSML | invoke>'
+        "</ | DSML | calls>"
+    )
+
+    folded = fold_chunks(text_stream(leaked))
+
+    text = folded.message.text
+    assert "DSML" not in text
+    assert "glob" not in text
+    assert "网关没有把它转译成可执行调用" in text
+
+
+def test_leaked_call_markup_strict_format_is_also_intercepted() -> None:
+    """无漂移的严格格式同样要拦，不能只认漂移形态。"""
+    folded = fold_chunks(text_stream('<|DSML|invoke name="glob"><|DSML|invoke>'))
+
+    assert folded.message.text != '<|DSML|invoke name="glob"><|DSML|invoke>'
+    assert "DSML" not in folded.message.text
+
+
+def test_leaked_call_markup_mixed_with_prose_only_strips_markup() -> None:
+    """正文为主、混少量标记：剥标记保留正文，不整条替换。"""
+    prose = (
+        "报告已经写好放在 workspace 下，随后我核对了一次任务状态："
+        '<|DSML|invoke name="task_status"></|DSML|invoke> 以上。'
+    )
+
+    folded = fold_chunks(text_stream(prose))
+
+    text = folded.message.text
+    assert "DSML" not in text
+    assert "报告已经写好放在 workspace 下" in text
+    assert "以上。" in text
+    assert "网关没有把它转译成可执行调用" not in text
+
+
+def test_plain_text_with_word_dsml_is_not_touched() -> None:
+    """正文只是提到这个词（无标记形态）不许误伤。"""
+    folded = fold_chunks(text_stream("DSML 是一种描述语言，本段没有调用标记。"))
+
+    assert folded.message.text == "DSML 是一种描述语言，本段没有调用标记。"

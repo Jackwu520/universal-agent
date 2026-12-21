@@ -258,3 +258,70 @@ def test_explicit_ui_dir_setting_wins_over_default(tmp_path: Path) -> None:
     )
 
     assert settings.ui_dir == explicit.resolve()
+
+
+# —— 残留自愈：普通双击不再被 stale/unreachable 卡死（2026-12-21 真实故障）——
+
+
+class _FakeTime:
+    """替换 desktop 命名空间里的 time：让短等循环瞬时走完。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _Probe:
+    def __init__(self, state: str, url: str | None = None) -> None:
+        self.state = state
+        self.url = url
+        self.detail = "端口/控制文件指向 http://127.0.0.1:57702，但后端不可达"
+
+
+def test_main_auto_heals_stale_backend_without_force_new(tmp_path: Path, monkeypatch) -> None:
+    """后端异常退出留下残留文件时，普通双击要能自愈：短等后判定残留，自动带
+    --force-new 清理拉起，而不是一闪而退把 fail-closed 的选择抛给终端用户。"""
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(desktop, "time", _FakeTime())
+    monkeypatch.setattr(desktop, "probe_backend", lambda *a, **k: _Probe("unreachable"))
+
+    def fake_spawn(**kwargs: object) -> object:
+        seen["force_new"] = kwargs.get("force_new")
+        return object()
+
+    monkeypatch.setattr(desktop, "spawn_backend", fake_spawn)
+    monkeypatch.setattr(desktop, "wait_for_backend", lambda *a, **k: "http://127.0.0.1:57702")
+    monkeypatch.setattr(desktop, "pair_admin_url", lambda url, *a, **k: url)
+    monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
+
+    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert seen["force_new"] is True
+
+
+def test_main_reuses_backend_once_it_becomes_ready(tmp_path: Path, monkeypatch) -> None:
+    """unreachable 可能是"正在启动"：短等期间变 running 就直接复用，绝不 spawn
+    第二个写入后端（双开窗口场景）。"""
+    sequence = [_Probe("unreachable"), _Probe("running", url="http://127.0.0.1:57702")]
+    monkeypatch.setattr(desktop, "time", _FakeTime())
+    monkeypatch.setattr(desktop, "probe_backend", lambda *a, **k: sequence.pop(0))
+
+    def refuse_spawn(**kwargs: object) -> object:
+        raise AssertionError("等待期间后端已就绪，不应再拉起第二个后端")
+
+    monkeypatch.setattr(desktop, "spawn_backend", refuse_spawn)
+    monkeypatch.setattr(desktop, "pair_admin_url", lambda url, *a, **k: url)
+    monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
+
+    assert desktop.main(["--home", str(tmp_path)]) == 0
+
+
+def test_main_force_new_still_refuses_healthy_backend(tmp_path: Path, monkeypatch) -> None:
+    """单写者底线不变：健康后端在跑时 --force-new 仍然拒绝。"""
+    monkeypatch.setattr(desktop, "probe_backend", lambda *a, **k: _Probe("running", url="http://x"))
+
+    assert desktop.main(["--home", str(tmp_path), "--force-new"]) == 1

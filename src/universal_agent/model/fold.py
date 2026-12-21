@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal
@@ -42,6 +44,46 @@ from universal_agent.model.types import (
 )
 
 BlockKind = Literal["text", "reasoning", "tool_call"]
+
+_log = logging.getLogger(__name__)
+
+# 网关偶发不把模型的工具调用转译成 tool_calls 通道，而是把内部调用模板原文漏进
+# content（格式还可能漂移：`<|DSML|` 写成 `< | DSML |`，参数值掉在标记外）。这种
+# 文本对用户是乱码、对下一轮上下文是会被模仿的坏样本，必须在折叠层拦下：整条都是
+# 泄漏时替换为一句说明，正文混少量标记时只剥标记。
+_LEAKED_CALL_MARK = re.compile(r"</?\s*\|\s*DSML\s*\|[^>]*>", re.IGNORECASE)
+# 完整调用序列的包裹标记（<|DSML|calls> ... </|DSML|calls>）。
+_LEAKED_CALLS_WRAPPER = re.compile(r"<\s*\|\s*DSML\s*\|\s*calls\b", re.IGNORECASE)
+# 剥掉标记后剩这个长度以下 → 判定"剥完几乎不剩东西"。
+_LEAKED_RESIDUE_FLOOR = 10
+# 有 calls 包裹时，剥完正文低于这个长度也判整条泄漏（参数残渣不算正文）。
+_LEAKED_RESIDUE_LIMIT = 60
+_LEAKED_NOTICE = (
+    "⚠ 模型这一步想发起工具调用，但网关没有把它转译成可执行调用（原始输出已拦截）。"
+    "请重试或换个说法。"
+)
+
+
+def sanitize_leaked_call_markup(text: str) -> str:
+    """净化泄漏进正文的网关工具调用模板；没有标记形态时原样返回。"""
+    if not _LEAKED_CALL_MARK.search(text):
+        return text
+    cleaned = _LEAKED_CALL_MARK.sub("", text)
+    residue = cleaned.strip()
+    # 整条替换的判定：剥完几乎不剩东西，或这是一次完整的调用序列（有 calls 包裹）
+    # 且剥完没有像样的正文——参数残渣（如 glob 的 `*/`）不算正文。
+    whole = len(residue) <= _LEAKED_RESIDUE_FLOOR or (
+        _LEAKED_CALLS_WRAPPER.search(text) is not None and len(residue) <= _LEAKED_RESIDUE_LIMIT
+    )
+    if whole:
+        _log.warning(
+            "拦截未转译的工具调用输出：原文 %d 字符，剥除标记后仅剩 %d 字符，整条替换为说明",
+            len(text),
+            len(residue),
+        )
+        return _LEAKED_NOTICE
+    _log.warning("正文中剥离了 %d 处未转译的工具调用标记", len(_LEAKED_CALL_MARK.findall(text)))
+    return cleaned
 
 
 class FoldedStream(StrictModel):
@@ -123,7 +165,7 @@ def fold_chunks(chunks: Iterable[StreamChunk]) -> FoldedStream:
     for index in sorted(builders):
         builder = builders[index]
         if builder.kind == "text":
-            content.append(TextBlock(text="".join(builder.text)))
+            content.append(TextBlock(text=sanitize_leaked_call_markup("".join(builder.text))))
         elif builder.kind == "reasoning":
             content.append(ReasoningBlock(text="".join(builder.text)))
         else:

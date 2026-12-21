@@ -36,6 +36,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -498,30 +499,49 @@ def main(argv: list[str] | None = None) -> int:
         _log.info("已有后端在运行 %s，直接连接（不重复启动）", probe.url)
         url = probe.url
     else:
-        _log.info("拉起独立后端进程（home=%s）", home)
-        try:
-            proc = spawn_backend(
-                home=home,
-                host=args.host,
-                port=args.port,
-                log_level=args.log_level.upper(),
-                debug=args.debug,
-                force_new=args.force_new,
-            )
-            url = wait_for_backend(data_dir, args.host, proc=proc)
-        except Exception as exc:
-            _log.error("后端启动失败：%s", exc)
-            # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
-            # 进程静默退出的表现就是"双击图标，什么也没发生"。
-            page = render_error_page(home, log_file, _log_tail(log_file))
-            if args.shell == "webview":
-                run_window(html=page, debug=args.debug)
-            else:
-                page_file = paths["logs"] / "startup-error.html"
-                page_file.write_text(page, encoding="utf-8")
-                run_edge_app(page_file.as_uri(), home=home)
-            return 1
-        _log.info("后端就绪 %s", url)
+        # stale/unreachable 区分不了"后端正在启动"与"崩溃/被杀留下的残留文件"。
+        # 桌面双击不能把 fail-closed 的选择抛给终端用户（表现为一闪而退，无从自救）：
+        # 先短等 3s 让路——双开窗口时第二个实例会在这里等到第一个后端就绪并直接复用；
+        # 仍不通才判定为死残留，自动带 --force-new 清理拉起。server 侧独立启动
+        # （api/脚本场景）的 fail-closed 守卫保持不变，避免脚本误覆盖所有权记录。
+        force_new = args.force_new
+        if probe.state in ("stale", "unreachable") and not force_new:
+            _log.info("%s；短等 3s 排除仍在启动，仍不通则按残留自动清理", probe.detail)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and probe.state != "running":
+                time.sleep(0.3)
+                probe = probe_backend(data_dir, args.host)
+        if probe.state == "running" and probe.url is not None:
+            _log.info("已有后端在运行 %s，直接连接（不重复启动）", probe.url)
+            url = probe.url
+        else:
+            if probe.state in ("stale", "unreachable"):
+                _log.info("短等后仍不可达，判定为残留文件，自动清理后重启后端")
+                force_new = True
+            _log.info("拉起独立后端进程（home=%s，force_new=%s）", home, force_new)
+            try:
+                proc = spawn_backend(
+                    home=home,
+                    host=args.host,
+                    port=args.port,
+                    log_level=args.log_level.upper(),
+                    debug=args.debug,
+                    force_new=force_new,
+                )
+                url = wait_for_backend(data_dir, args.host, proc=proc)
+            except Exception as exc:
+                _log.error("后端启动失败：%s", exc)
+                # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
+                # 进程静默退出的表现就是"双击图标，什么也没发生"。
+                page = render_error_page(home, log_file, _log_tail(log_file))
+                if args.shell == "webview":
+                    run_window(html=page, debug=args.debug)
+                else:
+                    page_file = paths["logs"] / "startup-error.html"
+                    page_file.write_text(page, encoding="utf-8")
+                    run_edge_app(page_file.as_uri(), home=home)
+                return 1
+            _log.info("后端就绪 %s", url)
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
     # 日志只记不含配对码的原始 URL，避免任何凭据进入日志文件。
