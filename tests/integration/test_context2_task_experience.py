@@ -18,9 +18,9 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.types.cancel import CancelToken
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor

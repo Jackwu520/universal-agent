@@ -26,7 +26,7 @@ from universal_agent.agent.intelligence.contracts.meter import (
 )
 from universal_agent.agent.intelligence.contracts.types import StrictModel
 from universal_agent.agent.intelligence.routing.registry import ModelCapability
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.security.policy.permission import PermissionMode
 
 DEFAULT_DATA_DIR = ".ua"

@@ -20,8 +20,8 @@ from universal_agent.agent.context.session.evidence import (
 )
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore, new_meta
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
 from universal_agent.security.policy.permission import PermissionMode
 
 

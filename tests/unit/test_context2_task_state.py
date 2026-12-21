@@ -13,9 +13,12 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.context.session.task_memory import TaskMemoryService
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
+)
 
 START = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 

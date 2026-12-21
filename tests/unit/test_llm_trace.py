@@ -26,7 +26,7 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatConfig,
 )
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
-from universal_agent.agent.kernel.exceptions.errors import LlmError
+from universal_agent.kernel.errors import LlmError
 from universal_agent.platform.infrastructure.observability.llm_trace import (
     CATEGORIES,
     LlmTraceConfig,

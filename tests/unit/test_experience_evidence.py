@@ -47,8 +47,11 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     UserMessage,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
-from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.ids import SessionId
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 

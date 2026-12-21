@@ -10,8 +10,8 @@ import pytest
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,
@@ -26,7 +26,7 @@ from universal_agent.agent.kernel.types.goal import (
     amend_goal,
     transition,
 )
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.ids import new_session_id
 
 NOW = "2026-12-07T12:00:00+00:00"
 OBJECTIVE = "把结果写入 result.txt，内容为 OK"

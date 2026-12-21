@@ -37,7 +37,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     text_message,
     user_text,
 )
-from universal_agent.agent.kernel.types.clock import Clock
+from universal_agent.kernel.clock import Clock
 from universal_agent.agent.runtime.proactive.contracts import (
     DecisionKind,
     DecisionRecord,

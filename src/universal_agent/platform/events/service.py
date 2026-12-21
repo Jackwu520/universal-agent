@@ -34,9 +34,12 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.clock import sleep as clock_sleep
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.clock import sleep as clock_sleep
 from universal_agent.platform.events.contracts import (
     EVENT_EXTERNAL,
     ExternalEvent,

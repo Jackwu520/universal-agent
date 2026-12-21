@@ -18,7 +18,7 @@ from universal_agent.agent.intelligence.routing.registry import (
     ModelCapability,
     ModelSelection,
 )
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 
 ENV = {
     "UA_LLM_BASE_URL": "https://gateway.test/v1",

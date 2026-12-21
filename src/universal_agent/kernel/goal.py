@@ -36,7 +36,10 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
 
-from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
 
 # 自动续跑的轮数上限。老日志里没有这个键，读出来就是默认值；
 # 后台驱动按 `rounds_started / max_rounds` 做轮次预算。

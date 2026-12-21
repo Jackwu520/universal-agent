@@ -74,7 +74,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.news.model import (
     MIN_SUMMARY_CHARS,

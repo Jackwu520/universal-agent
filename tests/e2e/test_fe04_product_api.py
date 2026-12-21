@@ -22,7 +22,7 @@ from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import TurnEndReason
 from universal_agent.agent.context.session.goal import SessionGoalService
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,
@@ -587,8 +587,8 @@ def test_approval_metadata_fields_and_cross_session_isolation(tmp_path: Path) ->
 def _seed_goal_for_driver(settings: Settings, sid: str) -> None:
     from universal_agent.agent.context.session.log import SessionLog
     from universal_agent.agent.context.session.store import JsonlStore
-    from universal_agent.agent.kernel.types.clock import SystemClock
-    from universal_agent.agent.kernel.types.ids import SessionId
+    from universal_agent.kernel.clock import SystemClock
+    from universal_agent.kernel.ids import SessionId
 
     async def go() -> None:
         store = JsonlStore(settings.session_dir)

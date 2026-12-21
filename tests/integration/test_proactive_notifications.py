@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.proactive.contracts import ProactiveConfig
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.proactive.store import ProactiveStore

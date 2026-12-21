@@ -59,8 +59,12 @@ from universal_agent.agent.context.experience.signals import (
     detect_signals,
 )
 from universal_agent.agent.context.session.events import SessionEvent
-from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
-from universal_agent.agent.kernel.types.clock import Clock
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.clock import Clock
 
 _LOGGER = logging.getLogger(__name__)
 

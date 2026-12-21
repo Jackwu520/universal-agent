@@ -29,8 +29,8 @@ import pytest
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.intelligence.contracts.types import LlmRequest, StreamChunk
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.cancel import CancelToken
-from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

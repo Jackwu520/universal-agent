@@ -20,7 +20,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
 from universal_agent.agent.runtime.heartbeat.contracts import (
     CheckRecord,
     CheckStatus,

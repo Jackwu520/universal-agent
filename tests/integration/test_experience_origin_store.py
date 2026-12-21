@@ -47,8 +47,8 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     ToolResultMessage,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import SessionId
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

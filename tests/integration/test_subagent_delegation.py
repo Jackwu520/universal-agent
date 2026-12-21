@@ -255,7 +255,7 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
     旧实现传部分 AgentConfig(max_chars=...) 会屏蔽 Settings 派生，
     导致 context_2_0/窗口/超时/compact/retry 静默退回默认值。
     """
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
+    from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.security.policy.permission import ApprovalOutcome, ApprovalRequest
 
     settings = settings_for(tmp_path, permission=PermissionMode.ALLOW)
@@ -318,7 +318,10 @@ async def test_readonly_subagent_inherits_full_parent_config(tmp_path: Path) -> 
 
 async def test_parent_pause_propagates_to_children(tmp_path: Path) -> None:
     """T-02：暂停父任务后子任务不再被驱动；恢复时只恢复被连带暂停的子任务。"""
-    from universal_agent.agent.kernel.types.task import TaskActor, UnifiedTaskStatus
+    from universal_agent.kernel.task import (
+    TaskActor,
+    UnifiedTaskStatus,
+)
     from universal_agent.agent.runtime.task.service import UnifiedTaskService
 
     svc = UnifiedTaskService(tmp_path / "tasks.json")

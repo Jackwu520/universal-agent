@@ -22,9 +22,12 @@ from universal_agent.agent.context.session.events import (
 )
 from universal_agent.agent.context.session.projection import latest_todos
 from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.ids import new_session_id
-from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.ids import new_session_id
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
+)
 from universal_agent.platform.infrastructure.observability.summary import tool_summary
 from universal_agent.security.policy.permission import PermissionMode
 

@@ -9,9 +9,13 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
-from universal_agent.agent.kernel.types.clock import SystemClock
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
+from universal_agent.kernel.clock import SystemClock
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

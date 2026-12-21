@@ -32,7 +32,10 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatConfig,
     to_usage,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
 
 
 def sse_body(chunks: list[dict[str, Any]], *, done: bool = True) -> bytes:

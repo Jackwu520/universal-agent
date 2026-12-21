@@ -23,7 +23,7 @@ from universal_agent.agent.context.experience.origin import build_origin_verifie
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.intelligence.contracts.types import LlmRequest, StreamChunk
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.security.policy.permission import PermissionMode

@@ -16,7 +16,11 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.kernel.types.todo import TodoItem, TodoStatus, summarize
+from universal_agent.kernel.todo import (
+    TodoItem,
+    TodoStatus,
+    summarize,
+)
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

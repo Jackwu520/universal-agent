@@ -36,9 +36,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.clock import sleep as clock_sleep
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.clock import sleep as clock_sleep
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,

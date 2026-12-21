@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.cancel import CancelCause
+from universal_agent.kernel.cancel import CancelCause
 from universal_agent.agent.runtime.agent.inbox import InboxKind
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime

@@ -16,8 +16,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
 from universal_agent.agent.intelligence.contracts.types import StreamChunk, StrictModel
-from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
-from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
+)
 
 
 class RetryPolicy(StrictModel):

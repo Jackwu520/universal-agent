@@ -18,8 +18,11 @@ from collections.abc import Sequence
 
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     Goal,
     GoalAction,

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.extensions.worlds.news.model import NewsDigest, NewsItem
 from universal_agent.extensions.worlds.news.providers.rss import cluster_items, rank_items
 from universal_agent.extensions.worlds.news.seam import WEEKLY

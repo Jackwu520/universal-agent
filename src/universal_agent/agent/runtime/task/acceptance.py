@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import assert_never
 
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     GoalAcceptance,

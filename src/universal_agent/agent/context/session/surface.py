@@ -26,7 +26,10 @@ from universal_agent.agent.context.session.events import (
     is_message_event,
 )
 from universal_agent.agent.intelligence.contracts.types import Message
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
 
 
 @dataclass(frozen=True, slots=True)

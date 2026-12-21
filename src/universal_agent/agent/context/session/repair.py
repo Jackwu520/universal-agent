@@ -39,8 +39,8 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     ToolResultMessage,
 )
-from universal_agent.agent.kernel.exceptions.errors import SessionError
-from universal_agent.agent.kernel.types.execution import ToolExecution
+from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.execution import ToolExecution
 
 TOOL_NOT_STARTED = "TOOL_NOT_STARTED"
 TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"

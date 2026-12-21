@@ -20,8 +20,11 @@ import asyncio
 import shlex
 from pathlib import Path
 
-from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.platform.infrastructure.execution.base import ExecResult
 from universal_agent.platform.infrastructure.execution.handles import ExecHandle
 from universal_agent.platform.infrastructure.execution.output import truncate_middle

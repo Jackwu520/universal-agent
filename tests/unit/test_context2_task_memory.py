@@ -33,8 +33,8 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     ToolResultMessage,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
 
 START = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
 

@@ -57,11 +57,11 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.kernel.types.clock import Clock
-from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.kernel.types.goal import Goal
-from universal_agent.agent.kernel.types.ids import SessionId
-from universal_agent.agent.kernel.types.todo import TodoItem
+from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.goal import Goal
+from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.todo import TodoItem
 
 
 class SessionLog:

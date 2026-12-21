@@ -12,9 +12,12 @@ from pathlib import Path
 import pytest
 
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+)
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     PlanStepStatus,
@@ -487,7 +490,7 @@ def test_default_advance_step_is_system_authority(tmp_path: Path) -> None:
 
 async def _task_session_log(tmp_path: Path) -> SessionLog:
     from universal_agent.agent.context.session.store import JsonlStore
-    from universal_agent.agent.kernel.types.ids import new_session_id
+    from universal_agent.kernel.ids import new_session_id
 
     return await SessionLog.create(
         JsonlStore(tmp_path / "sessions"),
@@ -514,7 +517,7 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
         TextBlock,
         ToolResultMessage,
     )
-    from universal_agent.agent.kernel.types.task import ExecutionEvidence
+    from universal_agent.kernel.task import ExecutionEvidence
 
     reports = tmp_path / "reports"
     reports.mkdir()

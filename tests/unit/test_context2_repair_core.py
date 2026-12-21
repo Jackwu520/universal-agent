@@ -25,8 +25,8 @@ from universal_agent.agent.context.session.task_memory import (
     TaskMemoryError,
     TaskMemoryService,
 )
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import new_session_id
 
 START = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
 

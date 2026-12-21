@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 
 
 class ExecResult(StrictModel):

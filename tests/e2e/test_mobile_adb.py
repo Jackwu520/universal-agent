@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.mobile.providers.adb import AdbMobileStore
 from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore

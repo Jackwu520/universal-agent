@@ -24,7 +24,7 @@ import shutil
 from dataclasses import dataclass
 from enum import StrEnum
 
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.platform.infrastructure.execution.local import ExecError
 
 

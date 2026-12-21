@@ -31,8 +31,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
 from universal_agent.agent.runtime.heartbeat.contracts import (
     CheckOutcome,
     CheckRecord,

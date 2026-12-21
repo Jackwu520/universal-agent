@@ -34,8 +34,11 @@ from typing import Any
 from pydantic import Field
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,

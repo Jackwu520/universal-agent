@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
 
 
 async def test_cancel_is_idempotent_and_keeps_first_cause() -> None:

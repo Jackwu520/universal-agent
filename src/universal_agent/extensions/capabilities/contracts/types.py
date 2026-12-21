@@ -25,8 +25,8 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolSchema,
     WidgetBlock,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.security.policy.permission import DangerLevel
 
 T = TypeVar("T")

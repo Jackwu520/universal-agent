@@ -15,10 +15,13 @@ from typing import Any
 import universal_agent.platform.bootstrap.application as application
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+)
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     PlanStepStatus,

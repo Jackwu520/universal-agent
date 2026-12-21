@@ -29,10 +29,10 @@ from universal_agent.agent.context.session.repair import (
 )
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.ids import new_session_id
 
 
 async def _new_log(tmp_path: Path) -> SessionLog:

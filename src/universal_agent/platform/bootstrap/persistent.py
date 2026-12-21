@@ -46,16 +46,16 @@ from universal_agent.agent.context.session.events import (
 )
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
     GoalAction,
     GoalError,
     GoalPhase,
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.task import (
     PlanStepStatus,
     TaskActor,
     TaskRunState,

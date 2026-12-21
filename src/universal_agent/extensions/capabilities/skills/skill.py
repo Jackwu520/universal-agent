@@ -28,7 +28,10 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 
 from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
-from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
 
 _NAME = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 

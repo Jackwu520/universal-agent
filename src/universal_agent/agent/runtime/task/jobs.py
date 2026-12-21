@@ -19,9 +19,13 @@ from enum import StrEnum
 from pydantic import Field
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import as_agent_error
-from universal_agent.agent.kernel.types.cancel import CancelCause, Cancelled, CancelToken
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import as_agent_error
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    Cancelled,
+    CancelToken,
+)
 
 EVENT_JOB_STARTED = "job/started"
 EVENT_JOB_FINISHED = "job/finished"

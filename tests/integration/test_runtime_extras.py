@@ -27,9 +27,12 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import LlmError
-from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import LlmError
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    CancelToken,
+)
 from universal_agent.agent.runtime.task.jobs import EVENT_JOB_FINISHED, JobManager, JobState
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 

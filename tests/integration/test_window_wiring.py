@@ -40,7 +40,7 @@ from universal_agent.agent.intelligence.routing.registry import (
     ModelSelection,
 )
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.agent.runtime.agent_loop.loop import AgentConfig
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

@@ -10,7 +10,7 @@ import pytest
 from fakes.fake_llm import text_stream, tool_stream
 from fakes.product_kit import ScriptedApprover, runtime_for, settings_for
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.extensions.integrations.external_apis.connector import (
     ConnectorSpec,

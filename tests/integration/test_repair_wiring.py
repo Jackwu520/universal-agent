@@ -27,8 +27,8 @@ from universal_agent.agent.context.session.repair import (
 )
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import SessionId
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.security.policy.permission import PermissionMode

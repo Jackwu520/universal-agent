@@ -22,8 +22,8 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.agent.context.session.goal import fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,

@@ -24,8 +24,8 @@ from universal_agent.agent.context.session.repair import (
     uncertain_tool_calls,
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,

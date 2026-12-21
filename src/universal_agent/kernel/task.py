@@ -21,7 +21,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, model_validator
 
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition
+from universal_agent.kernel.goal import AcceptanceCondition
 
 _TASK_ID_MAX = 64
 _TEXT_MAX = 2_000

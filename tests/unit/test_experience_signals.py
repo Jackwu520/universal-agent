@@ -38,7 +38,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     UserMessage,
 )
-from universal_agent.agent.kernel.types.fingerprint import (
+from universal_agent.kernel.fingerprint import (
     call_identity,
     canonical_json,
     error_head,

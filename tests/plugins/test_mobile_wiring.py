@@ -21,7 +21,10 @@ from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.intelligence.contracts.types import ToolCallBlock, ToolResultMessage
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.exceptions.errors import ConfigError, ErrorCode
+from universal_agent.kernel.errors import (
+    ConfigError,
+    ErrorCode,
+)
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.mobile.resources.model import MobileSnapshot
 from universal_agent.platform.bootstrap.application import Runtime

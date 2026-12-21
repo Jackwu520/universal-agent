@@ -25,9 +25,12 @@ from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.clock import SystemClock
-from universal_agent.agent.kernel.types.goal import Goal, GoalPhase
-from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.kernel.clock import SystemClock
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalPhase,
+)
+from universal_agent.kernel.ids import SessionId
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

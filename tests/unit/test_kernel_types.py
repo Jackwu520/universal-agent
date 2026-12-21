@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from universal_agent.agent.kernel.types.clock import FrozenClock, SystemClock
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.clock import (
+    FrozenClock,
+    SystemClock,
+)
+from universal_agent.kernel.ids import new_session_id
 
 
 def test_session_id_is_sortable_and_unique() -> None:

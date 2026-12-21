@@ -24,7 +24,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UsageChunk,
 )
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 
 
 def text_stream(

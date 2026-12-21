@@ -20,7 +20,7 @@ from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.goal import (
     Goal,
     GoalAction,
     GoalError,
@@ -122,8 +122,8 @@ def test_clear_returns_none() -> None:
 
 async def _log(tmp_path: Path) -> SessionLog:
     from universal_agent.agent.context.session.store import JsonlStore
-    from universal_agent.agent.kernel.types.clock import FrozenClock
-    from universal_agent.agent.kernel.types.ids import new_session_id
+    from universal_agent.kernel.clock import FrozenClock
+    from universal_agent.kernel.ids import new_session_id
 
     clock = FrozenClock(start=datetime(2026, 12, 7, 12, 0, tzinfo=UTC))
     return await SessionLog.create(
@@ -233,7 +233,7 @@ async def test_second_goal_is_refused_then_clear_removes_the_note(tmp_path: Path
 
 def test_goal_render_scopes_background_driver_and_shows_verification() -> None:
     """P3-07：续跑文案限定“服务运行时”；核验状态如实展示，declared 不是 verified。"""
-    from universal_agent.agent.kernel.types.goal import GoalVerification
+    from universal_agent.kernel.goal import GoalVerification
     from universal_agent.extensions.capabilities.tools.definitions.goal import (
         UpdateGoalArgs,
         _render,

@@ -22,9 +22,15 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     Usage,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.ids import SessionId, new_session_id
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.ids import (
+    SessionId,
+    new_session_id,
+)
 
 
 @pytest.fixture

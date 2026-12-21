@@ -49,11 +49,14 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of, latest_todos
 from universal_agent.agent.intelligence.contracts.types import ImageBlock
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ConfigError, SessionError
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.execution import ToolExecution
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import (
+    ConfigError,
+    SessionError,
+)
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     GoalAction,
     GoalError,
@@ -63,8 +66,8 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.ids import SessionId
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     TaskActor,

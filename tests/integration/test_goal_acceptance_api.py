@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,

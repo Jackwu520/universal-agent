@@ -38,7 +38,10 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
+)
 from universal_agent.platform.infrastructure.execution.base import ExecResult
 from universal_agent.platform.infrastructure.execution.output import StreamDecoder, truncate_middle
 from universal_agent.platform.infrastructure.execution.process import terminate

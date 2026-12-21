@@ -36,8 +36,11 @@ from universal_agent.agent.context.session.events import (
     message_payload,
 )
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.types.cancel import CancelCause, CancelToken
-from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.kernel.cancel import (
+    CancelCause,
+    CancelToken,
+)
+from universal_agent.kernel.clock import FrozenClock
 
 TS = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 

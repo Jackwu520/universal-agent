@@ -21,9 +21,9 @@ from universal_agent.agent.context.session.repair import (
 )
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     Goal,
@@ -35,7 +35,7 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.task import driver
 
 NOW = "2026-12-03T12:00:00+00:00"

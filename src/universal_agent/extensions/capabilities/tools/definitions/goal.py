@@ -18,8 +18,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from universal_agent.agent.kernel.exceptions.errors import AgentError
-from universal_agent.agent.kernel.types.goal import Goal, GoalAction, GoalOrigin, GoalService
+from universal_agent.kernel.errors import AgentError
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalAction,
+    GoalOrigin,
+    GoalService,
+)
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

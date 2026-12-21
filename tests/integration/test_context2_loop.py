@@ -33,9 +33,13 @@ from universal_agent.agent.intelligence.routing.registry import (
     ModelSelection,
 )
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.goal import Goal, GoalOrigin, GoalPhase
-from universal_agent.agent.kernel.types.ids import new_session_id
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.goal import (
+    Goal,
+    GoalOrigin,
+    GoalPhase,
+)
+from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
 from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
 from universal_agent.extensions.capabilities.tools.definitions.task_memory import (

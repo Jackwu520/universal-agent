@@ -16,7 +16,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
 from universal_agent.extensions.worlds.home.caps import HomeStore
 from universal_agent.platform.events.contracts import (
     EventPublisher,

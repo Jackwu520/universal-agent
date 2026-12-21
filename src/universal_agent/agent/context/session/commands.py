@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from universal_agent.agent.kernel.types.goal import Goal
+from universal_agent.kernel.goal import Goal
 
 # 已知命令。加新命令只改 `_KNOWN` 与 `run`，`parse` 不用动。
 GOAL = "goal"

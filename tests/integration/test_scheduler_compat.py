@@ -16,8 +16,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.clock import FrozenClock
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.extensions.capabilities.tools.definitions.reminder import build_reminder_tools
 from universal_agent.platform.infrastructure.scheduler.contracts import (

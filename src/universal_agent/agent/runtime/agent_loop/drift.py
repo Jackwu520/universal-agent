@@ -20,7 +20,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from universal_agent.agent.kernel.types.fingerprint import canonical_json, error_head
+from universal_agent.kernel.fingerprint import (
+    canonical_json,
+    error_head,
+)
 
 # 同一调用同一报错，第 3 次就该说了。第 2 次还可以解释为"换了个写法"，
 # 第 3 次已经完全一样。

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import (
     ActionResult,
     ActionStatus,

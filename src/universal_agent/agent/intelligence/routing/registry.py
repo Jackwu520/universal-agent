@@ -30,7 +30,7 @@ from universal_agent.agent.intelligence.providers.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 
 # 能力来源的优先级：explicit（用户显式配置）> declared（provider 声明，本轮不实现，
 # 只留位次）> unknown（未知，必须显式降级，不许静默当"有保护"）。

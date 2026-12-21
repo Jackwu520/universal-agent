@@ -39,7 +39,10 @@ from typing import Any, Literal
 from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     TERMINAL_TRIGGER_STATUSES,
     MissedPolicy,

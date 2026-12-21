@@ -49,8 +49,8 @@ from universal_agent.agent.context.session.repair import (
     TOOL_OUTCOME_UNKNOWN,
 )
 from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     Goal,
     GoalAcceptance,
@@ -58,7 +58,7 @@ from universal_agent.agent.kernel.types.goal import (
     GoalPhase,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.task import (
     PlanStepStatus,
     UnifiedTask,
     UnifiedTaskStatus,

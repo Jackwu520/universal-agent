@@ -378,7 +378,7 @@ def test_prune_bounded_history(tmp_path: Path) -> None:
 
 def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
     """既有 notice_bus 产出点（提醒/心跳/任务/命令）必须真实转成统一通知。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
+    from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
     from universal_agent.platform.bootstrap.notification_wiring import (
         build_notification_service,
@@ -394,7 +394,7 @@ def test_build_notification_service_bridges_notice_bus(tmp_path: Path) -> None:
 
 def test_bridge_does_not_loop_on_unified_relay(tmp_path: Path) -> None:
     """统一通知桥接回 notice_bus 后不能被再次转回统一通知（防循环）。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
+    from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
     from universal_agent.platform.bootstrap.notification_wiring import (
         build_notification_service,
@@ -633,7 +633,7 @@ async def test_plugin_channel_can_be_toggled_independently(tmp_path: Path) -> No
 
 def test_reminder_notice_bridge_dedupes_by_fire_key(tmp_path: Path) -> None:
     """到点提醒走 ReminderNotice；重复投递同一 fire_key 不得创建两条通知。"""
-    from universal_agent.agent.kernel.events.bus import TypedEventBus
+    from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
     from universal_agent.platform.infrastructure.scheduler.contracts import ReminderNotice
 
@@ -659,7 +659,7 @@ def test_reminder_notice_bridge_dedupes_by_fire_key(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_notice_feedback_never_grants_approval(tmp_path: Path) -> None:
     """普通通知反馈只表达意图；真正的权限变化仍由 TASK-08 可信入口执行。"""
-    from universal_agent.agent.kernel.types.clock import FrozenClock
+    from universal_agent.kernel.clock import FrozenClock
     from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
     from universal_agent.security.authorization.contracts import ApprovalStatus, RiskLevel
     from universal_agent.security.authorization.service import AuthorizationService

@@ -23,8 +23,8 @@ from pydantic import BaseModel, Field
 
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.goal import (
     Goal,
     GoalAction,
     GoalError,
@@ -34,7 +34,7 @@ from universal_agent.agent.kernel.types.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.agent.kernel.types.task import UnifiedTaskStatus
+from universal_agent.kernel.task import UnifiedTaskStatus
 from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
 from universal_agent.extensions.capabilities.attachments import (
     ChatAttachmentStore,

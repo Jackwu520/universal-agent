@@ -14,9 +14,12 @@ from typing import Any, Literal, cast
 from pydantic import BaseModel, Field
 
 from universal_agent.agent.intelligence.contracts.types import JsonValue
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.goal import AcceptanceCondition, AcceptanceKind
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.goal import (
+    AcceptanceCondition,
+    AcceptanceKind,
+)
+from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
     TaskActor,

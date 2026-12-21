@@ -52,8 +52,14 @@ from universal_agent.agent.intelligence.contracts.types import (
     UsageChunk,
     UserMessage,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
-from universal_agent.agent.kernel.types.cancel import Cancelled, CancelToken
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
+from universal_agent.kernel.cancel import (
+    Cancelled,
+    CancelToken,
+)
 
 # 我们自己分配块下标：推理 0、正文 1、工具 n+2。provider 不提供稳定下标，
 # 固定槽位让折叠器不必猜顺序，也让 UI 能稳定地区分"思考"与"回答"。

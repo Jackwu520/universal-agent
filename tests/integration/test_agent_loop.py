@@ -20,10 +20,13 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolResultMessage,
     Usage,
 )
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
-from universal_agent.agent.kernel.types.cancel import CancelCause
-from universal_agent.agent.kernel.types.clock import FrozenClock
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
+from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.state.events import EVENT_TOOL_FINISH
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,

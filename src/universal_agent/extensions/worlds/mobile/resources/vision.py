@@ -63,7 +63,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     TextBlock,
     UserMessage,
 )
-from universal_agent.agent.kernel.exceptions.errors import LlmError
+from universal_agent.kernel.errors import LlmError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.mobile.resources.model import MobileError, UiNode
 

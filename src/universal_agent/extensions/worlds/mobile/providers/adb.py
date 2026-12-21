@@ -32,7 +32,7 @@ import re
 import time
 from collections.abc import Sequence
 
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
+from universal_agent.kernel.errors import ConfigError
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus
 from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
 from universal_agent.extensions.worlds.mobile.resources.dump import parse_ui_dump

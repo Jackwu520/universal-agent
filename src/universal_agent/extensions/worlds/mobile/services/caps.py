@@ -29,7 +29,7 @@ from typing import Annotated, Any, Literal, Protocol, cast
 
 from pydantic import BaseModel, Field, model_validator
 
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import (
     ActionResult,
     ActionStatus,

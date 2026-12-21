@@ -36,7 +36,10 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UsageChunk,
 )
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, LlmError
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    LlmError,
+)
 
 BlockKind = Literal["text", "reasoning", "tool_call"]
 

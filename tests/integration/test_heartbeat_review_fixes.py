@@ -36,10 +36,10 @@ from universal_agent.agent.intelligence.contracts.types import (
     ToolCallBlock,
 )
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
-from universal_agent.agent.kernel.types.clock import FrozenClock
-from universal_agent.agent.kernel.types.execution import ToolExecution
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.execution import ToolExecution
 from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus, HeartbeatBudget
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.extensions.capabilities.contracts.types import (

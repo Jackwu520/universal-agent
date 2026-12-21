@@ -27,7 +27,10 @@ from pydantic import (
 )
 
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.exceptions.errors import AgentError, ErrorCode
+from universal_agent.kernel.errors import (
+    AgentError,
+    ErrorCode,
+)
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

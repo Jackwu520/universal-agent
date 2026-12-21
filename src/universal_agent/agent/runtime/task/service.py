@@ -33,13 +33,16 @@ from universal_agent.agent.context.session.events import (
     SessionEventType,
     int_field,
 )
-from universal_agent.agent.kernel.types.clock import Clock, SystemClock
-from universal_agent.agent.kernel.types.goal import (
+from universal_agent.kernel.clock import (
+    Clock,
+    SystemClock,
+)
+from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     GoalAcceptance,
 )
-from universal_agent.agent.kernel.types.task import (
+from universal_agent.kernel.task import (
     AutonomyConfig,
     ExecutionEvidence,
     ExecutionPlan,

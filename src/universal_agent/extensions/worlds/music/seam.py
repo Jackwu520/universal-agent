@@ -21,8 +21,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.extensions.capabilities.contracts.types import ActionStatus, ToolError
 from universal_agent.extensions.worlds.music.model import NowPlaying, PlayTarget, Track
 

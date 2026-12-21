@@ -20,9 +20,9 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from universal_agent.agent.kernel.events.bus import TypedEventBus
-from universal_agent.agent.kernel.exceptions.errors import ConfigError
-from universal_agent.agent.kernel.types.cancel import CancelCause
+from universal_agent.kernel.bus import TypedEventBus
+from universal_agent.kernel.errors import ConfigError
+from universal_agent.kernel.cancel import CancelCause
 from universal_agent.agent.runtime.heartbeat.contracts import (
     HeartbeatCheckRequest,
     HeartbeatConfig,

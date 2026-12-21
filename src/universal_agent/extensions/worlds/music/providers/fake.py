@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.kernel.types.cancel import CancelToken
+from universal_agent.kernel.cancel import CancelToken
 from universal_agent.extensions.worlds.music.model import NowPlaying, PlayTarget, Track
 from universal_agent.extensions.worlds.music.seam import NOW_PLAYING, PLAY, SEARCH
 

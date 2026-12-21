@@ -31,8 +31,11 @@ from pydantic import ValidationError
 
 from universal_agent.agent.context.session.events import SessionEvent, event_to_json
 from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.kernel.exceptions.errors import ErrorCode, SessionError
-from universal_agent.agent.kernel.types.ids import SessionId
+from universal_agent.kernel.errors import (
+    ErrorCode,
+    SessionError,
+)
+from universal_agent.kernel.ids import SessionId
 
 FORMAT_VERSION = 1
 META_FILE = "meta.json"

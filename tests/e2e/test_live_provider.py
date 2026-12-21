@@ -15,7 +15,7 @@ from universal_agent.agent.intelligence.contracts.fold import fold_chunks
 from universal_agent.agent.intelligence.contracts.types import user_text
 from universal_agent.agent.intelligence.routing.registry import LlmRegistry
 from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
-from universal_agent.agent.kernel.types.clock import SystemClock
+from universal_agent.kernel.clock import SystemClock
 
 pytestmark = pytest.mark.live
 
