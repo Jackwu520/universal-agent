@@ -14,9 +14,7 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -32,23 +30,11 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
+from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
 
 
 class HeartbeatStateError(RuntimeError):
     """Heartbeat 持久化状态损坏（fail-closed）。"""
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(text, encoding="utf-8")
-    for attempt in range(10):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.01 * (attempt + 1))
 
 
 class HeartbeatStore:

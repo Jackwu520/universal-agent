@@ -16,9 +16,7 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
-import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +24,7 @@ from typing import Any, TypeVar
 
 from pydantic import Field, field_validator
 
+from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
 from universal_agent.model.types import StrictModel
 from universal_agent.proactive.contracts import (
     BudgetUsage,
@@ -63,21 +62,6 @@ class ProactiveAttentionState(StrictModel):
     @classmethod
     def _aware_maps(cls, value: dict[str, datetime]) -> dict[str, datetime]:
         return {key: to_utc(moment) for key, moment in value.items()}
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """临时文件 + `os.replace`；Windows 上目标被杀毒/索引短暂占用时有界重试。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    for attempt in range(10):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.01 * (attempt + 1))
 
 
 class ProactiveStore:

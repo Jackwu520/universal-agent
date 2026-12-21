@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -46,6 +45,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
+from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
 from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.contracts import to_utc
 
@@ -135,22 +135,6 @@ class RuleRuntimeState(StrictModel):
 def rule_state_key(rule_id: str, version: int) -> str:
     """运行状态按 rule_id + 版本隔离：规则语义修改（版本+1）后冷却/频率重新计算。"""
     return f"{rule_id}|v{version}"
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    # Windows 上目标文件被外部读取方短暂打开时 os.replace 会抛 PermissionError；
-    # 有界重试避免瞬时读写竞争被误判为持久化失败（写失败仍会向外抛出）。
-    for attempt in range(10):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.02 * (attempt + 1))
 
 
 class EventStore:
