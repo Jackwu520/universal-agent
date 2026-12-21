@@ -97,7 +97,7 @@ from universal_agent.heartbeat.contracts import (
     ScheduleOwner,
 )
 from universal_agent.heartbeat.service import HeartbeatError
-from universal_agent.kernel.runtime_events import (
+from universal_agent.agent.runtime_events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
     EVENT_COMPACTED,

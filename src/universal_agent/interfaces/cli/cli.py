@@ -28,7 +28,7 @@ from universal_agent.model.types import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
-from universal_agent.kernel.runtime_events import (
+from universal_agent.agent.runtime_events import (
     EVENT_CHUNK,
     EVENT_NOTICE,
     EVENT_TOOL_FINISH,

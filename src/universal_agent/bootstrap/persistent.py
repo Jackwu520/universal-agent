@@ -68,7 +68,7 @@ from universal_agent.agent.loop import (
     Agent,
     AgentStatus,
 )
-from universal_agent.kernel.runtime_events import (
+from universal_agent.agent.runtime_events import (
     EVENT_AGENT_TURN_STOPPING,
     EVENT_NOTICE,
     NoticeRaised,
