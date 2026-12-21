@@ -369,7 +369,7 @@ def _planless_dispatch(
     task: Any,
     log: SessionLog,
     reason: NoReadyReason,
-    claim_block: Callable[[Any], str | None] | None = None,
+    claim_block: Callable[[Any, str], str | None] | None = None,
 ) -> str | None:
     """FIX-01：无 ready 步骤时，判定是否把任务交给既有 Agent Loop。
 
@@ -395,7 +395,7 @@ def _planless_dispatch(
     if block is None and claim_block is not None:
         # CLOSE-02 强化：最终执行入口与认领路径同规则——认领未证明有效
         # （未 BOUND）的主动任务在这里被拒绝派发，不依赖事后 pause()。
-        block = claim_block(task)
+        block = claim_block(task, str(log.session_id))
     if block is not None:
         return None
     watermark = None
@@ -433,7 +433,7 @@ async def execute_unified_task_round(
     agent: Agent,
     task: object,
     session_id: str,
-    claim_block: Callable[[Any], str | None] | None = None,
+    claim_block: Callable[[Any, str], str | None] | None = None,
 ) -> RoundReport:
     """统一任务的一轮续跑：沿用同一个 Agent Loop，不新建规划器或执行器。
 
@@ -442,6 +442,35 @@ async def execute_unified_task_round(
     """
     service = runtime.unified_tasks
     task_id = str(getattr(task, "id", ""))
+    # FIX-04：统一派发入口的认领证明门——先于 activate / agent.send / 派发水位
+    # 更新。首次无计划派发、DAG ready 步骤派发、重规划派发与后台恢复续跑全部
+    # 经过本入口，一处校验覆盖全部派发路径；组合根以 claim_block 注入判定。
+    if claim_block is not None:
+        try:
+            subject = service.get(task_id) or task
+        except (AttributeError, TypeError):  # 兼容旧 service 桩
+            subject = task
+        block = claim_block(subject, session_id)
+        if block is not None:
+            # 保守阻断：不激活、不派发、不写派发水位。已处于可执行态的任务
+            # 统一裁决为暂停（与组合根 _suspend_uncommitted_claim_task 同规则，
+            # 防扫描循环空转）；pause 失败不影响本轮拒绝，下一轮再次拦截。
+            status_value = getattr(getattr(subject, "status", None), "value", "")
+            if status_value in ("active", "blocked"):
+                try:
+                    service.pause(
+                        task_id,
+                        actor=TaskActor.SYSTEM,
+                        reason=f"proactive claim gate: {block}",
+                    )
+                except Exception:
+                    _LOGGER.warning(
+                        "claim gate: pause failed for %s (block=%s)", task_id, block
+                    )
+            service.set_run_state(
+                task_id, TaskRunState.BLOCKED.value, reason=f"proactive claim gate: {block}"
+            )
+            return RoundReport(False, detail=block)
     workspace = _workspace_for(log, runtime)
     # 创建入口未带 workspace 时，用会话实际工作区补齐绑定并在执行前采基线（幂等）。
     try:
@@ -525,7 +554,7 @@ async def execute_driven_round(
     agent: Agent,
     bus: TypedEventBus,
     session_id: str,
-    claim_block: Callable[[Any], str | None] | None = None,
+    claim_block: Callable[[Any, str], str | None] | None = None,
 ) -> RoundReport:
     """在**已持有的会话独占权**内执行一轮后台续跑。
 

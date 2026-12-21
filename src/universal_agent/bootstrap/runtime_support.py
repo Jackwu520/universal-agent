@@ -503,30 +503,49 @@ class RuntimeSupport:
                     workspace = task.links.workspace or str(self.settings.workspace)
                     session = await self.new_session(title=task.name, cwd=workspace)
                     session_id = str(session.session_id)
-                    self.unified_tasks.activate_for_session(claim.task_id, session_id)
-                    if self.commit_decision_claim_binding(claim.trigger_id, session_id):
-                        row["claim_status"] = DecisionClaimStatus.BOUND.value
-                        row["checkpoint"] = "recovered_bound"
-                    else:
-                        # CLOSE-02：与正常启动路径同规则——提交失败（含 trigger 缺失、
-                        # 决策失效）时已激活的任务必须暂停，不留可执行 ACTIVE。
-                        self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
-                        row["checkpoint"] = "recovery_blocked"
                 except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
                     _LOGGER.warning(
                         "reconcile: recover session for %s failed: %s", claim.trigger_id, exc
                     )
                     row["checkpoint"] = "recovery_failed"
+                    rows.append(row)
+                    continue
+                # FIX-04：与正常创建路径同序——先提交认领绑定（证明认领有效），
+                # 成功后才激活任务；提交抛出异常视同提交失败（统一裁决暂停），
+                # 绝不留下「已 ACTIVE 且绑定会话、但认领未证明」的可接管任务。
+                try:
+                    committed = self.commit_decision_claim_binding(claim.trigger_id, session_id)
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "reconcile: commit claim for %s failed: %s", claim.trigger_id, exc
+                    )
+                    committed = False
+                if committed:
+                    self.unified_tasks.activate_for_session(claim.task_id, session_id)
+                    row["claim_status"] = DecisionClaimStatus.BOUND.value
+                    row["checkpoint"] = "recovered_bound"
+                else:
+                    # CLOSE-02：与正常启动路径同规则——提交失败（含 trigger 缺失、
+                    # 决策失效）时任务必须暂停，不留可执行 ACTIVE。
+                    self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
+                    row["checkpoint"] = "recovery_blocked"
                 rows.append(row)
                 continue
             if claim.status is not DecisionClaimStatus.BOUND:
                 # session_created_binding_uncommitted：会话已在任务上，只提交绑定。
                 row["checkpoint"] = "session_created_binding_uncommitted"
-                if self.commit_decision_claim_binding(claim.trigger_id, session_id):
+                try:
+                    committed = self.commit_decision_claim_binding(claim.trigger_id, session_id)
+                except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
+                    _LOGGER.warning(
+                        "reconcile: commit claim for %s failed: %s", claim.trigger_id, exc
+                    )
+                    committed = False
+                if committed:
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
                     row["checkpoint"] = "recovered_bound"
                 else:
-                    # CLOSE-02：同上——提交失败不得留下可执行 ACTIVE 任务。
+                    # CLOSE-02：同上——提交失败（含抛出异常）不得留下可执行 ACTIVE 任务。
                     self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
                     row["checkpoint"] = "recovery_blocked"
                 rows.append(row)

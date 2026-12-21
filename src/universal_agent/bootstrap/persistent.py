@@ -83,26 +83,44 @@ _WAIT_RUN_STATES = frozenset(
 )
 
 
-def _proactive_claim_gate(runtime: Any) -> Callable[[Any], str | None]:
-    """最终执行入口的认领证明门：主动认领未 BOUND 的任务不得派发。
+def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
+    """统一执行入口的认领证明门（FIX-04）：主动任务必须证明认领有效才可派发。
 
-    任务书（主动认领异常修复）要求「主动任务必须能够证明认领有效后才允许
-    派发，不得仅依赖事后 pause() 成功」。task 域不能反向校验 proactive 域
-    （那是逆流），所以这道门在组合根补齐——组合根看得见两边。判定只按
-    `get_claim_by_task(task_id)` 是否存在认领记录：普通用户任务与合法
-    Heartbeat 任务没有认领记录，直接放行，不受误伤。
+    判定依据**可信持久化来源**（`task.source`），不再凭"查不到 claim"推断
+    普通任务（旧逻辑的放行漏洞）：
+
+    - `source != PROACTIVE`（用户/MODEL/SCHEDULE/SUBAGENT）：无认领要求，
+      直接放行，不受误伤；
+    - `source == PROACTIVE`：引擎缺失（主动服务关闭）、认领记录丢失、认领
+      未 BOUND、绑定到别的会话、或决策当前不可执行（撤销/失效/版本不一致，
+      由 `engine.should_execute` 复核）——一律保守阻断。
+
+    校验位于 activate / agent.send / 派发水位更新之前；阻断后的统一裁决
+    （暂停可执行态任务、落 BLOCKED 运行态）在 task/rounds 的入口处执行。
     """
+    from universal_agent.kernel.task import TaskSource
     from universal_agent.proactive.contracts import DecisionClaimStatus
 
-    def gate(task: Any) -> str | None:
+    def gate(task: Any, session_id: str) -> str | None:
+        if getattr(task, "source", None) is not TaskSource.PROACTIVE:
+            return None
         engine = getattr(runtime, "proactive", None)
         if engine is None:
-            return None
-        claim = engine.store.get_claim_by_task(str(getattr(task, "id", "")))
+            return "proactive task cannot prove its claim: proactive engine unavailable"
+        task_id = str(getattr(task, "id", ""))
+        claim = engine.store.get_claim_by_task(task_id)
         if claim is None:
-            return None  # 无认领记录（普通用户任务 / Heartbeat / 历史任务）：不误伤
+            return "proactive task has no claim record; dispatch denied"
         if claim.status is not DecisionClaimStatus.BOUND:
             return f"proactive claim is {claim.status.value}; dispatch denied"
+        if claim.session_id and session_id and claim.session_id != session_id:
+            return "proactive claim is bound to another session; dispatch denied"
+        trigger = engine.trigger_store.get_trigger(claim.trigger_id)
+        if trigger is None:
+            return "proactive claim trigger is missing; dispatch denied"
+        allowed, reason, _ = engine.should_execute(trigger)
+        if not allowed:
+            return f"proactive decision no longer executable: {reason}"
         return None
 
     return gate
