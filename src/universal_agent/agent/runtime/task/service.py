@@ -19,17 +19,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.goal import AcceptanceCondition, GoalAcceptance
 from universal_agent.agent.kernel.types.task import (
     AutonomyConfig,
+    ExecutionEvidence,
     ExecutionPlan,
     PlanMode,
     PlanStep,
@@ -60,6 +64,34 @@ TERMINAL = frozenset(
         UnifiedTaskStatus.ARCHIVED,
     }
 )
+
+
+class TaskNotifyPhase(StrEnum):
+    """任务通知四态，写入 `UnifiedTask.notify_state`（该字段是 str，兼容旧数据）。
+
+    SUBMITTED=渠道已接受；DELIVERED=可靠送达；READ=用户已读；FAILED=投递失败。
+    NONE/PENDING/SENT 是旧枚举值：读侧一律把 SENT/PENDING 视作 SUBMITTED，旧 JSON
+    无需迁移即可继续工作（向后兼容）。
+    """
+
+    NONE = "none"
+    PENDING = "pending"
+    SENT = "sent"
+    SUBMITTED = "submitted"
+    DELIVERED = "delivered"
+    READ = "read"
+    FAILED = "failed"
+
+    @classmethod
+    def normalize(cls, raw: str | None) -> TaskNotifyPhase:
+        """把历史/外部值归一到四态；未知值按 NONE 处理，不抛错。"""
+        value = (raw or "").strip().lower()
+        if value in (cls.SENT.value, cls.PENDING.value):
+            return cls.SUBMITTED
+        try:
+            return cls(value)
+        except ValueError:
+            return cls.NONE
 
 
 class TaskManagementError(ValueError):
@@ -142,6 +174,8 @@ class UnifiedTaskService:
         # 回调签名 (task_id, status, session_id) -> None；异常不得影响任务状态落盘。
         self._terminal_callbacks: list[Callable[[str, str, str | None], None]] = []
         self._revoked_refs: set[str] = set()
+        # 本轮执行证据的输入：由装配层从会话日志投影进来（重启后可重新喂入），不落盘。
+        self._task_events: dict[str, tuple[SessionEvent, ...]] = {}
         self._load()
         self.recover_interrupted()
 
@@ -170,6 +204,136 @@ class UnifiedTaskService:
 
     def _now(self) -> str:
         return self._clock.now().isoformat()
+
+    # —— 交付产物基线与本轮执行证据 ——
+
+    @staticmethod
+    def _baseline_key(raw_path: str) -> str:
+        """把任务书里的相对路径规范成基线键（与 acceptance._baseline_key 一致）。"""
+        key = raw_path.replace("\\", "/")
+        while key.startswith("./"):
+            key = key[2:]
+        return key
+
+    @staticmethod
+    def _sha256_of(target: Path) -> str | None:
+        try:
+            return hashlib.sha256(target.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            return None
+
+    def _capture_baseline(self, task: UnifiedTask, *, force: bool = False) -> bool:
+        """只对 brief.deliverables 明确声明的路径采集指纹，绝不扫描工作区。
+
+        已采集过则不覆盖（重启后从任务对象读回，不把"当前存在"误当基线）；
+        仅 force（用户 amend 改了交付物/验收条件）时重采并提升 baseline_version。
+        """
+        if force and not task.brief.deliverables:
+            # 用户清空了交付产物：旧基线必须作废，不能继续挂在改过的任务上。
+            task.task_baseline = None
+            task.baseline_version = (task.baseline_version or 0) + 1
+            task.baseline_requirements_version = None
+            task.baseline_captured_at = self._now()
+            return True
+        if not task.brief.deliverables or (task.task_baseline is not None and not force):
+            return False
+        workspace = task.links.workspace
+        if not workspace:
+            return False
+        try:
+            root = Path(workspace).resolve()
+        except OSError:
+            return False
+        baseline: dict[str, str | None] = {}
+        for raw in task.brief.deliverables:
+            key = self._baseline_key(raw)
+            if not key:
+                continue
+            try:
+                target = (root / key).resolve()
+                target.relative_to(root)  # 越界路径不采集，防跨任务/目录复用
+            except (OSError, ValueError):
+                baseline[key] = None
+                continue
+            baseline[key] = self._sha256_of(target) if target.is_file() else None
+        task.task_baseline = baseline
+        task.baseline_version = (task.baseline_version or 0) + 1
+        task.baseline_requirements_version = task.requirements_version
+        task.baseline_captured_at = self._now()
+        return True
+
+    def baseline_snapshot_for(self, task_id: str) -> Mapping[str, str | None] | None:
+        """从任务对象读回基线；要求版本与基线绑定版本不符时视为作废。"""
+        task = self._get(task_id)
+        baseline = task.task_baseline
+        if baseline is None:
+            return None
+        if (
+            task.baseline_requirements_version is not None
+            and task.baseline_requirements_version != task.requirements_version
+        ):
+            return None
+        return dict(baseline)
+
+    def record_session_events(self, task_id: str, events: Sequence[SessionEvent]) -> None:
+        """装配层把该任务会话的事件投影进来；只留内存引用，不落盘。"""
+        self._task_events[task_id] = tuple(events)
+
+    @staticmethod
+    def _args_reference_path(args: Mapping[str, Any], key: str) -> bool:
+        for value in args.values():
+            candidates = value if isinstance(value, (list, tuple)) else (value,)
+            for item in candidates:
+                if not isinstance(item, str):
+                    continue
+                candidate = item.replace("\\", "/")
+                while candidate.startswith("./"):
+                    candidate = candidate[2:]
+                if candidate == key or candidate.endswith("/" + key):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_write_tool(name: str) -> bool:
+        lowered = name.lower()
+        return any(token in lowered for token in ("write", "edit", "create", "patch", "save"))
+
+    def execution_evidence_for(self, task_id: str, deliverable_path: str) -> ExecutionEvidence:
+        """从工具调用/结果事件投影本轮证据；只有成功结果算数，模型自报不算。"""
+        key = self._baseline_key(deliverable_path)
+        events = self._task_events.get(task_id, ())
+        baseline = (self._get(task_id).task_baseline or {}).get(key)
+        calls: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        for event in events:
+            if event.type is not SessionEventType.TOOL_CALL:
+                continue
+            cid = event.data.get("tool_call_id")
+            name = event.data.get("name")
+            args = event.data.get("arguments")
+            if isinstance(cid, str) and isinstance(name, str) and isinstance(args, dict):
+                calls[cid] = (name, args)
+        for event in events:
+            if event.type is not SessionEventType.TOOL_RESULT:
+                continue
+            cid = event.data.get("tool_call_id")
+            if not isinstance(cid, str) or cid not in calls:
+                continue
+            code = event.data.get("code")
+            if code is not None and code != "OK":
+                continue
+            try:
+                message = event.message()
+            except Exception:
+                continue
+            if bool(getattr(message, "is_error", False)):
+                continue
+            name, args = calls[cid]
+            if not self._args_reference_path(args, key):
+                continue
+            if self._is_write_tool(name):
+                return ExecutionEvidence.CREATED if baseline is None else ExecutionEvidence.UPDATED
+            return ExecutionEvidence.EXECUTED
+        return ExecutionEvidence.UNKNOWN
 
     def _touch(
         self, task: UnifiedTask, action: str, actor: TaskActor, reason: str = "", detail: str = ""
@@ -284,6 +448,21 @@ class UnifiedTaskService:
             return None
         return max(candidates, key=lambda task: (task.updated_at, task.revision))
 
+    def find_for_session(self, session_id: str) -> UnifiedTask | None:
+        """会话绑定的任意任务（含已完成/终态），按更新时间裁决。
+
+        `current_for_session` 只返回活动任务，任务转终态后通知状态就再也查不回来
+        （R04 根因）。本方法不做状态过滤，专供通知回写/重启补偿按稳定 task_id 定位。
+        """
+        candidates = [
+            task
+            for task in self._tasks.values()
+            if task.links.primary_session_id == session_id
+        ]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda task: (task.updated_at, task.revision))
+
     def activate_for_session(self, task_id: str, session_id: str) -> UnifiedTask:
         """用户已启动的任务由程序激活并绑定主会话，模型无需重复管理调用。"""
         task = self._get(task_id)
@@ -298,10 +477,14 @@ class UnifiedTaskService:
                 "TASK_FORBIDDEN", "unauthorized proactive/model task cannot be activated"
             )
         self.bind_session(task_id, session_id)
+        # 激活时补采（覆盖创建时尚未绑定工作区/旧 JSON 无基线的任务）；已有基线不重采。
+        captured = self._capture_baseline(task)
         if task.status is UnifiedTaskStatus.PENDING:
             task.status = UnifiedTaskStatus.ACTIVE
             task.run_state = TaskRunState.IDLE.value
             self._touch(task, "activate", TaskActor.SYSTEM, detail=session_id)
+            self._save()
+        elif captured:
             self._save()
         return task
 
@@ -478,6 +661,8 @@ class UnifiedTaskService:
                 TaskHistoryEntry(action="create", actor=actor, reason="", at=now, detail=name),
             ),
         )
+        # 创建即对声明的交付产物采基线（文件尚不存在记 None），后续不重复采集。
+        self._capture_baseline(task)
         self._tasks[task_id] = task
         if parent_id is not None:
             parent = self._get(parent_id)
@@ -495,6 +680,9 @@ class UnifiedTaskService:
             (t for t in self._tasks.values() if t.links.trigger_key == trigger_key), None
         )
         if existing is not None:
+            # 复用既有触发任务时补采一次基线（已有基线则不动）。
+            if self._capture_baseline(existing):
+                self._save()
             return existing, False
         created = self.create(
             task_id,
@@ -533,6 +721,9 @@ class UnifiedTaskService:
                 "TASK_FORBIDDEN", "only the user can amend the task brief/acceptance"
             )
         brief = task.brief
+        # 变更前快照：交付产物或验收条件变化时才重采基线、作废旧核验。
+        old_deliverables = tuple(brief.deliverables)
+        old_acceptance = tuple((c.kind.value, c.path, c.value) for c in brief.acceptance)
         if objective is not None:
             brief.objective = objective
         if requirements is not None:
@@ -547,12 +738,20 @@ class UnifiedTaskService:
             value is not None
             for value in (objective, requirements, constraints, deliverables, acceptance)
         )
+        baseline_reneeded = (
+            tuple(brief.deliverables) != old_deliverables
+            or tuple((c.kind.value, c.path, c.value) for c in brief.acceptance)
+            != old_acceptance
+        )
         if brief_changed:
             now = self._now()
             brief.revision += 1
             brief.updated_at = now
             version = (task.requirements_version or 1) + 1
             task.requirements_version = version
+            if baseline_reneeded:
+                # 交付产物/验收条件变了：重采基线并提升 baseline_version；旧核验作废。
+                self._capture_baseline(task, force=True)
             if source_seq is not None:
                 task.requirements_source_seq = source_seq
             normalized = _normalize_requirements(
@@ -836,6 +1035,19 @@ class UnifiedTaskService:
         self._save()
         return task
 
+    def bind_task_workspace(self, task_id: str, workspace: Path | str | None) -> UnifiedTask:
+        """把会话实际工作区绑定回任务（创建入口未带 workspace 时），并补采基线。
+
+        只在任务尚无工作区时写入，幂等；不 touch revision，避免打断调用方 CAS。
+        """
+        task = self._get(task_id)
+        raw = str(workspace) if workspace else ""
+        if raw and not task.links.workspace:
+            task.links.workspace = raw
+            self._capture_baseline(task)
+            self._save()
+        return task
+
     def ensure_heartbeat_link(self, task_id: str, heartbeat_task_id: str) -> UnifiedTask:
         task = self._get(task_id)
         current = task.links.heartbeat_task_id
@@ -1008,21 +1220,36 @@ class UnifiedTaskService:
         evidence: Sequence[str] = (),
         freshness: str | None = None,
         baseline_snapshot: Mapping[str, str | None] | None = None,
+        require_fresh: bool | None = None,
         actor: TaskActor = TaskActor.SYSTEM,
     ) -> TaskVerification:
         """用统一任务任务书的权威验收条件裁决完成，与 Goal 走同一个 evaluator。
 
         不写任务状态、不持久化；调用方拿返回值决定是否 `complete`。模型 actor
-        只能得到 `verified=False`。`baseline_snapshot` 只影响证据新旧程度。
+        只能得到 `verified=False`。基线从任务对象读回（版本不符视为作废）；有有效
+        基线（=明确声明了交付产物）时 freshness 才参与判定，证据来自会话工具事件，
+        不由模型自报。无基线/旧任务保持历史行为：freshness 仍只是信息字段。
         """
         task = self._get(task_id)
+        snapshot = (
+            baseline_snapshot
+            if baseline_snapshot is not None
+            else self.baseline_snapshot_for(task_id)
+        )
+        need_fresh = snapshot is not None if require_fresh is None else require_fresh
+        execution: dict[str, str] = {
+            self._baseline_key(path): self.execution_evidence_for(task_id, path).value
+            for path in (snapshot or {})
+        }
         outcome = evaluate_acceptance(
             GoalAcceptance(
                 conditions=list(task.brief.acceptance),
                 version=task.requirements_version or 1,
             ),
             workspace=workspace,
-            baseline_snapshot=baseline_snapshot,
+            baseline_snapshot=snapshot,
+            require_fresh=need_fresh,
+            execution_evidence=execution,
         )
         declared_by_model = actor is TaskActor.MODEL
         reason = outcome.reason
@@ -1034,6 +1261,7 @@ class UnifiedTaskService:
             source=TaskActor.SYSTEM if declared_by_model else actor,
             evidence=(*outcome.evidence, *tuple(evidence)),
             freshness=freshness if freshness is not None else (outcome.freshness or FRESHNESS_UNKNOWN),
+            require_fresh=need_fresh,
         )
 
     def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
@@ -1053,6 +1281,11 @@ class UnifiedTaskService:
             self._touch(task, "notify_state", TaskActor.SYSTEM, reason, state)
             self._save()
         return task
+
+    def notify_phase(self, task_id: str) -> TaskNotifyPhase:
+        """归一后的通知四态；旧值 sent/pending 按 submitted 处理，不抛错。"""
+        task = self.get(task_id)
+        return TaskNotifyPhase.normalize(task.notify_state if task is not None else None)
 
     # —— 主动任务 ——
 

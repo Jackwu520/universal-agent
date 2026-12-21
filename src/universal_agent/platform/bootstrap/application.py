@@ -419,7 +419,7 @@ class Runtime:
                     TriggerStatus.FAILED,
                 )
 
-            def _claim_and_ensure(
+            async def _claim_and_ensure(
                 trigger: TriggerRecord,
                 *,
                 task_id: str,
@@ -431,8 +431,9 @@ class Runtime:
                 """决策分流门禁：PROCESSED 只是决策已落盘，不是执行许可。
 
                 按 trigger_id 读权威决策（不解析面向人的 detail），只有 EXECUTE
-                且 `verify_decision` 通过才建任务；先持久化认领关系，再建任务
-                （会话尚未创建），两个中断点都可对账。
+                且 `verify_decision` 通过才建任务；按 trigger_id 幂等地补齐
+                主会话→绑定→认领提交。任一步中断都由启动对账接续，绝不在每轮
+                turn 里重复建会话。
                 """
                 engine = self.proactive
                 if engine is None:
@@ -469,8 +470,9 @@ class Runtime:
                         block_reason="",
                         at=now,
                     )
+                    stored = engine.store.get_claim(trigger.id) or stored
                 if not allowed or decision is None:
-                    # IGNORE / NOTIFY / ASK / 已失效：只留审计认领，不建可执行任务。
+                    # 缺授权/无明确目标/非 EXECUTE：只留 BLOCKED 审计认领，不建可执行任务。
                     if not created and stored.status is not DecisionClaimStatus.BLOCKED:
                         engine.store.update_claim(
                             trigger.id,
@@ -479,7 +481,7 @@ class Runtime:
                             at=now,
                         )
                     return
-                self.unified_tasks.ensure_triggered(
+                task, _ = self.unified_tasks.ensure_triggered(
                     task_id,
                     source,
                     external_ref,
@@ -488,6 +490,24 @@ class Runtime:
                     authorization_ref=decision.authorization_ref,
                     actor=TaskActor.SYSTEM,
                 )
+                # 幂等：认领已 BOUND 或任务已有主会话时，绝不重复建会话（重启/重放安全）。
+                if stored.status is DecisionClaimStatus.BOUND or task.links.primary_session_id:
+                    return
+                # 副作用前重新核实授权：两次检查之间被撤销则停在 BLOCKED，不建会话。
+                still_allowed, still_reason, _ = engine.should_execute(trigger)
+                if not still_allowed:
+                    engine.store.update_claim(
+                        trigger.id,
+                        status=DecisionClaimStatus.BLOCKED,
+                        block_reason=still_reason,
+                        at=self.clock.now(),
+                    )
+                    return
+                workspace = task.links.workspace or str(self.settings.workspace)
+                session = await self.new_session(title=name, cwd=workspace)
+                session_id = str(session.session_id)
+                self.unified_tasks.activate_for_session(task_id, session_id)
+                self.commit_decision_claim_binding(trigger.id, session_id)
 
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
@@ -498,7 +518,7 @@ class Runtime:
                     if _blocks(outcome):
                         return outcome
                     if trigger.payload.get("unified_task"):
-                        _claim_and_ensure(
+                        await _claim_and_ensure(
                             trigger,
                             task_id=_trigger_task_id("sch", trigger),
                             source=TaskSource.SCHEDULE,
@@ -519,7 +539,7 @@ class Runtime:
                     if _blocks(outcome):
                         return outcome
                     if trigger.payload.get("unified_task"):
-                        _claim_and_ensure(
+                        await _claim_and_ensure(
                             trigger,
                             task_id=_trigger_task_id("evt", trigger),
                             source=TaskSource.SCHEDULE,
@@ -589,6 +609,10 @@ class Runtime:
                 start=self.events.start,
                 stop=self.events.stop,
             )
+        # R01：启动时一次性接续中断在"建会话/绑定/提交"之间的主动触发认领。
+        # 由 lifecycle.start() 在任何常驻循环启动前 await 一次；不进每轮 turn。
+        # 接线放在这里（而非 CLI/API 入口），两条宿主共用同一处，避免第二套启动顺序。
+        self.lifecycle.set_startup_recovery(self.reconcile_triggered_tasks)
 
     @property
     def scheduler(self) -> UnifiedScheduler | None:
@@ -600,12 +624,13 @@ class Runtime:
         """
         return self.reminders.scheduler if self.reminders is not None else None
 
-    def reconcile_triggered_tasks(self) -> list[dict[str, Any]]:
-        """有界对账历史 PROCESSED 记录：只标记原因，不删除任务或用户数据。
+    async def reconcile_triggered_tasks(self) -> list[dict[str, Any]]:
+        """启动时一次性恢复：把中断在"建会话/绑定/提交"之间的认领接续到 BOUND。
 
-        覆盖两个中断点：`task_created_session_unbound`（任务已建、会话未绑定）与
-        `session_created_binding_uncommitted`（会话已建、绑定未提交）。决策非
-        EXECUTE 或已失效的认领标为 `blocked_no_execution`，没有会话的草稿不执行。
+        覆盖两个中断点：`task_created_session_unbound` 补建主会话→绑定→提交；
+        `session_created_binding_uncommitted` 提交既有绑定。BLOCKED 或决策失效
+        的认领保持不动。按 trigger_id 去重、全程幂等；不删任务/用户数据，不新建
+        执行循环。只在启动调用一次，不进每轮 turn。
         """
         engine = self.proactive
         if engine is None:
@@ -654,6 +679,8 @@ class Runtime:
                 "required_version": claim.required_version,
             }
             trigger = engine.trigger_store.get_trigger(claim.trigger_id)
+            allowed = True
+            reason = ""
             if trigger is not None:
                 allowed, reason, _ = engine.should_execute(trigger)
                 if not allowed and claim.status is not DecisionClaimStatus.BLOCKED:
@@ -673,26 +700,47 @@ class Runtime:
                 continue
             row["task_status"] = task.status.value
             session_id = task.links.primary_session_id
-            if claim.status is DecisionClaimStatus.BLOCKED:
+            if claim.status is DecisionClaimStatus.BLOCKED or not allowed:
+                # BLOCKED / 决策失效：保持不动，不建可执行任务。
                 row["checkpoint"] = "blocked_no_execution"
-            elif session_id is None:
+                rows.append(row)
+                continue
+            if session_id is None:
+                # task_created_session_unbound：补建会话→绑定→提交，幂等。
                 if claim.status is not DecisionClaimStatus.TASK_CREATED:
                     engine.store.update_claim(
                         claim.trigger_id, status=DecisionClaimStatus.TASK_CREATED, at=now
                     )
                     row["claim_status"] = DecisionClaimStatus.TASK_CREATED.value
                 row["checkpoint"] = "task_created_session_unbound"
-            elif claim.status is not DecisionClaimStatus.BOUND:
-                engine.store.update_claim(
-                    claim.trigger_id,
-                    status=DecisionClaimStatus.SESSION_CREATED,
-                    session_id=session_id,
-                    at=now,
-                )
-                row["claim_status"] = DecisionClaimStatus.SESSION_CREATED.value
+                try:
+                    workspace = task.links.workspace or str(self.settings.workspace)
+                    session = await self.new_session(title=task.name, cwd=workspace)
+                    session_id = str(session.session_id)
+                    self.unified_tasks.activate_for_session(claim.task_id, session_id)
+                    if self.commit_decision_claim_binding(claim.trigger_id, session_id):
+                        row["claim_status"] = DecisionClaimStatus.BOUND.value
+                        row["checkpoint"] = "recovered_bound"
+                    else:
+                        row["checkpoint"] = "recovery_blocked"
+                except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
+                    _LOGGER.warning(
+                        "reconcile: recover session for %s failed: %s", claim.trigger_id, exc
+                    )
+                    row["checkpoint"] = "recovery_failed"
+                rows.append(row)
+                continue
+            if claim.status is not DecisionClaimStatus.BOUND:
+                # session_created_binding_uncommitted：会话已在任务上，只提交绑定。
                 row["checkpoint"] = "session_created_binding_uncommitted"
-            else:
-                row["checkpoint"] = "bound"
+                if self.commit_decision_claim_binding(claim.trigger_id, session_id):
+                    row["claim_status"] = DecisionClaimStatus.BOUND.value
+                    row["checkpoint"] = "recovered_bound"
+                else:
+                    row["checkpoint"] = "recovery_blocked"
+                rows.append(row)
+                continue
+            row["checkpoint"] = "bound"
             rows.append(row)
         return rows
 

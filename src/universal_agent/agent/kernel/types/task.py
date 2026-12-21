@@ -202,11 +202,22 @@ class AutonomyConfig(BaseModel):
     updated_at: str = ""
 
 
+class ExecutionEvidence(StrEnum):
+    """交付产物的本轮执行证据（由会话工具事件投影，不由模型自报）。"""
+
+    CREATED = "created"  # 基线不存在 + 本轮成功写入
+    UPDATED = "updated"  # 基线已存在 + 本轮成功写入
+    EXECUTED = "executed"  # 本轮成功执行过引用该路径的工具（未能区分新建/更新）
+    UNKNOWN = "unknown"  # 没有可核对的本轮执行证据
+
+
 class TaskVerification(BaseModel):
     """完成核验结论。只有可信核验器/用户可以给出 `verified=True`。
 
     `freshness` 描述证据相对本轮的新旧程度，默认 `unknown`；不由模型声明填充，
     只能由核验器按调用方提供的基线推导或由调用方显式传入。
+    `require_fresh` 是本轮交付语义的明确标记：为 True 时，内容未变化且无本轮
+    执行证据的交付产物不得判为通过（见 acceptance.evaluate_acceptance）。
     """
 
     verified: bool = False
@@ -214,6 +225,7 @@ class TaskVerification(BaseModel):
     source: TaskActor = TaskActor.SYSTEM
     evidence: tuple[str, ...] = ()
     freshness: str = "unknown"
+    require_fresh: bool = False
 
 
 class TaskHistoryEntry(BaseModel):
@@ -247,6 +259,14 @@ class UnifiedTask(BaseModel):
     requirements_source_seq: int | None = None
     requirements_normalized: str | None = Field(default=None, max_length=_TEXT_MAX)
     requirements_change_history: tuple[RequirementsChangeEntry, ...] = Field(default_factory=tuple)
+    # 交付产物基线：只覆盖 brief.deliverables 明确声明的路径（不是全工作区扫描）。
+    # 值为创建/激活（或 amend 重采）时该路径的 sha256；None 表示当时不存在/不可读。
+    # baseline_requirements_version 把基线与要求版本绑定，防止跨版本/跨任务复用；
+    # 三者均为 None 时是旧 JSON，行为与引入基线之前完全一致。
+    task_baseline: dict[str, str | None] | None = None
+    baseline_version: int | None = None
+    baseline_requirements_version: int | None = None
+    baseline_captured_at: str | None = None
     # 四态分离：status=业务、verification=核验、run_state=运行、notify_state=通知。
     run_state: str | None = None
     notify_state: str | None = None
@@ -277,6 +297,8 @@ class UnifiedTaskService(Protocol):
     def list_tasks(self, **filters: Any) -> list[UnifiedTask]: ...
 
     def bind_session(self, task_id: str, session_id: str) -> UnifiedTask: ...
+
+    def bind_task_workspace(self, task_id: str, workspace: Path | str | None) -> UnifiedTask: ...
 
     def create(self, task_id: str, name: str, objective: str, **kwargs: Any) -> UnifiedTask: ...
 
@@ -316,6 +338,12 @@ class UnifiedTaskService(Protocol):
         self, task_id: str, verification: TaskVerification, **kwargs: Any
     ) -> UnifiedTask: ...
 
+    def baseline_snapshot_for(self, task_id: str) -> Mapping[str, str | None] | None: ...
+
+    def record_session_events(self, task_id: str, events: Sequence[Any]) -> None: ...
+
+    def execution_evidence_for(self, task_id: str, deliverable_path: str) -> ExecutionEvidence: ...
+
     def evaluate_task_verification(
         self,
         task_id: str,
@@ -324,6 +352,7 @@ class UnifiedTaskService(Protocol):
         evidence: Sequence[str] = (),
         freshness: str | None = None,
         baseline_snapshot: Mapping[str, str | None] | None = None,
+        require_fresh: bool | None = None,
         actor: TaskActor = TaskActor.SYSTEM,
     ) -> TaskVerification: ...
 
