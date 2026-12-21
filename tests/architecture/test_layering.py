@@ -11,7 +11,7 @@ R1 重组后不再有"分区"——顶层就是 26 个功能域，每个域一�
     memory        5   长期记忆            session        6   会话事实
     experience    7   经验沉淀            context        8   上下文装配
     agent         9   智能体循环          skill          9   技能
-    attachment    9   附件                platform       9   公共基础设施
+    attachment    9   附件
     task          10  任务驱动            subagent       10  子智能体
     scheduler     11  调度
     event         12  外部事件            heartbeat      12  心跳
@@ -58,7 +58,6 @@ DOMAINS: dict[str, str] = {
     "agent": "智能体循环：调模型、执行工具、回填结果",
     "skill": "技能：能力包与技能运行时",
     "attachment": "附件：存储与检索",
-    "platform": "公共基础设施：服务容器（DEFER 保留）",
     "task": "任务：驱动、作业、验证、记忆渲染",
     "subagent": "子智能体：派生、工具、生命周期",
     "scheduler": "调度：定时任务、提醒、触发引擎",
@@ -87,7 +86,6 @@ RANK: dict[str, int] = {
     "agent": 9,
     "skill": 9,
     "attachment": 9,
-    "platform": 9,
     "task": 10,
     "subagent": 10,
     "scheduler": 11,
