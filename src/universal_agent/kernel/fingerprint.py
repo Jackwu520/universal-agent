@@ -4,8 +4,8 @@
 
 两个互不相识的模块要回答同一个问题——"这是不是同一个调用/同一个坑"：
 
-- `agent/runtime/agent_loop/drift.py`：这一步是不是在原地打转；
-- `agent/context/experience/signals.py`：这个坑是不是踩过。
+- `agent/drift.py`：这一步是不是在原地打转；
+- `experience/signals.py`：这个坑是不是踩过。
 
 一个在第 6 层、一个在第 5 层，谁也不能 import 谁；把规则放在 kernel 是唯一既能让
 两边共用一份实现、又不制造依赖的位置。**两套口径是这里最贵的一种错**：同一次失败

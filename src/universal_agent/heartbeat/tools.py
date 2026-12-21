@@ -1,6 +1,6 @@
 """Heartbeat 模型工具：检查中提交结论、自主预约下一次检查时间。
 
-分层说明：工具层（RANK 4）不能 import `agent/runtime`（RANK 6），所以这里只通过
+分层说明：工具层不能直接 import 服务实体的具体类（分层测试会红），所以这里只通过
 `ToolContext.services["heartbeat"]` 与运行时服务交互，接口用结构化 Protocol 描述。
 服务层会做权威校验：工具在非心跳检查回合调用会被拒绝（`not_in_heartbeat_check`）；
 `heartbeat_schedule` 只能提交「下一次时间 + 原因」，不能改预算/权限/授权引用，
@@ -88,7 +88,7 @@ def _parse_time(value: str) -> datetime:
 
 
 def _surface(ctx: ToolContext) -> HeartbeatToolSurface:
-    # 服务层实体位于更高分层（agent/runtime），工具层不能 import 其具体类；
+    # 服务层实体位于更高分层，工具层不能 import 其具体类；
     # 用小写协议做结构化校验，缺失时明确拒绝而不是抛 AttributeError。
     value = ctx.services.get("heartbeat")
     if not isinstance(value, HeartbeatToolSurface):

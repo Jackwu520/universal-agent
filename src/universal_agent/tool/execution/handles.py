@@ -298,7 +298,7 @@ class ExecRegistry:
     """本进程里所有"还在跑"的命令。给模型一个可以回头读的把手。
 
     刻意**不是**持久化的：进程退出就全丢。跨重启续跑需要的是任务快照，不是一张字典
-    （同 `agent/runtime/task/jobs.py` 的边界说明）。
+    （同 `task/jobs.py` 的边界说明）。
     """
 
     def __init__(self, *, max_jobs: int = 8) -> None:

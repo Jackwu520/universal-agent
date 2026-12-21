@@ -2,7 +2,7 @@
 
 设计边界（与任务书 §架构约束一致）：
 
-- **只描述数据与纯校验**：不碰磁盘、不 import `platform/bootstrap` 或 `interfaces`；
+- **只描述数据与纯校验**：不碰磁盘、不 import `bootstrap` 或 `interfaces`；
   调度仍由 `UnifiedScheduler`（`ScheduleKind.HEARTBEAT`）回答"何时触发"，会话/目标/
   记忆仍由既有 `SessionLog` / `Goal` / `MemoryStore` 承载，不另建第二套任务或记忆系统。
 - **用户授权是边界**：任务的 `objective` / `exploration_directions` 是用户给定的目标与

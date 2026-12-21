@@ -10,9 +10,11 @@
 **没有索引、没有缓存**：全部从事件流线性重算。事件流是事实，索引是派生物；
 在还没有人真的需要毫秒级查询之前，先保证"算得对"比"算得快"重要。
 
-**`tool/result` 为什么不能按 turn 过滤**：它的载荷里没有 `turn`/`step`
-（`ToolResultData` 只有 message 与若干结论字段）。所以它按 `tool_call_id`
-回连到 `tool/call`——这也正是唯一不会在并发工具之间张冠李戴的键。
+**`tool/result` 为什么按 tool_call_id 回连而不是按 turn**：FIX-05 之后
+`ToolResultData` 已带 `turn`/`step`/`call_seq`（由 `SessionLog.tool_result`
+在生产端回填），但旧日志没有这些字段（读取时为 None），且并发工具之间
+`turn`/`step` 并不唯一——`tool_call_id` 对 `message.tool_call_id` 仍是唯一
+不会在并发工具之间张冠李戴的键。所以配对键维持不变，新字段只用于校验。
 """
 
 from __future__ import annotations

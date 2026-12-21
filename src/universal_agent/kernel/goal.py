@@ -6,7 +6,7 @@
 "用户当初到底要什么"就没了。
 
 设计取自 DSH `packages/goal` 的三条硬约束（自动续跑轮由
-`agent/runtime/task/driver.py` + `platform/bootstrap/persistent.py` 承载，本文件只管状态机）：
+`task/driver.py` + `bootstrap/persistent.py` 承载，本文件只管状态机）：
 
 1. **一个会话最多一个当前目标。** 未完成的（active / paused / blocked）必须先
    edit / pause / complete / block / clear，才能建新的。允许多个目标并存的结果是

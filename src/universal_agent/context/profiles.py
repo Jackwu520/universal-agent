@@ -84,8 +84,8 @@ def select(names: Sequence[str], patterns: Sequence[str] | None) -> tuple[str, .
 class StaticSource(ContextSource):
     """一段固定文本的 prompt 片段。
 
-    它放在 product/ 而不是 worlds/home/：`ContextSource` 定义在 `agent/intelligence/prompting/prompt.py`，
-    而 `worlds` 层被禁止 import `runtime`（分层测试会红）。这暴露了一个真实的结构问题——
+    它放在 context/ 而不是 world/：`ContextSource` 定义在 `model/prompt.py`，
+    而 `world` 层被禁止 import `runtime`（分层测试会红）。这暴露了一个真实的结构问题——
     **World 想提供自己的 prompt 片段，却没有合法的层可以放**。本实验先用装配层兜住，
     等第二个 world 真的需要自己的 prompt 时再决定是下沉 `ContextSource` 还是放开依赖。
     """

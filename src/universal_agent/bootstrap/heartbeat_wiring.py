@@ -1,6 +1,6 @@
 """Heartbeat 装配辅助：Settings → `HeartbeatConfig`、默认会话执行宿主与运行时接线。
 
-分层位置：`platform/bootstrap`（最高坐标）同时看见配置、调度、会话与运行时服务。
+分层位置：`bootstrap`（最高坐标）同时看见配置、调度、会话与运行时服务。
 `HeartbeatService` 本体不 import 装配层；本模块补齐「模型执行宿主」——复用既有
 `Runtime.resume_session/new_session` 与 `Runtime.agent`（Agent 循环 + 工具执行器 +
 Security 审批），不新开执行通道。

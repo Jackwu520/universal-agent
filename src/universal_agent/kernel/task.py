@@ -283,7 +283,7 @@ class UnifiedTask(BaseModel):
 class UnifiedTaskService(Protocol):
     """工具看到的统一任务服务形状。
 
-    实现放在 `agent/runtime/task/service.py`，由装配处塞进 `ToolContext.services`。
+    实现放在 `task/service.py`，由装配处塞进 `ToolContext.services`。
     工具层不能 import runtime，因此这里只声明签名；默认身份一律是最小权限的 MODEL。
     """
 

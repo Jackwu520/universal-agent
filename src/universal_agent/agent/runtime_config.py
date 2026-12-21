@@ -34,7 +34,7 @@ class AgentConfig:
     # 只有 > 0（或 `CallSpec.capability` 显式声明了窗口）时才在发请求前按 token
     # 估算提前压一次；它**不替代** `max_chars` 的字符裁剪，两套度量职责不重叠：
     # 字符预算决定"平时留多少历史"，token 窗口只决定"这一次会不会装不下"。
-    # 生产装配见 `platform/bootstrap` 的 `_turn_deps`。
+    # 生产装配见 `bootstrap` 的 `_turn_deps`。
     context_window_tokens: int = 0
     # 输出预留（token）。`0` = 沿用现有 `max_tokens`（`CallSpec.params`，缺省 2048）。
     # 有效输入预算 = 窗口 − 输出预留 − 安全余量（见 `effective_input_budget`）。
@@ -45,7 +45,7 @@ class AgentConfig:
     # 整轮总时长上限（秒）。**默认 None = 关闭**：不记 deadline、循环顶不检查，
     # 与引入本字段之前逐字一致（DEC-003 §6.3）。它与 `max_steps` 是**两个独立闸门**，
     # 谁先到谁结束——步数上限回答"还能试几次"，时间上限回答"这一轮已经花了多久"。
-    # 生产装配见 `platform/bootstrap` 的 `_turn_deps`（唯一接线方向 Settings → AgentConfig）。
+    # 生产装配见 `bootstrap` 的 `_turn_deps`（唯一接线方向 Settings → AgentConfig）。
     turn_timeout_s: float | None = None
     # —— Context 2.0（任务工作记忆 / 任务状态 / 混合回查 / 压缩保护）——
     # **默认 False**：关闭时事件流、system 文本与压缩/裁剪行为与引入前逐字一致，

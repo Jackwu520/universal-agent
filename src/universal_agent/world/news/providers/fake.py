@@ -1,6 +1,6 @@
 """假新闻源：离线验证与演示用。
 
-规则与 `extensions/worlds/music/providers/fake.py` 一致：数据是样本、`provider` 明确写 `fake`、
+规则与 `world/music/providers/fake.py` 一致：数据是样本、`provider` 明确写 `fake`、
 不假装抓到真东西。这里额外保证两件事，因为测试要靠它锁行为：
 
 1. **样本里有一组同题三条**（不同源、不同措辞）——用来验证聚类真的会合并；

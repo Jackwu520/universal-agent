@@ -1,6 +1,6 @@
 """音乐能力接缝：定义与实现分开。
 
-与 web 世界（`extensions/worlds/web/seam.py`）同一个形状，理由也一样：定义包不发请求，
+与 web 世界（`world/web/seam.py`）同一个形状，理由也一样：定义包不发请求，
 provider 按**能力**选而不是按注册顺序选，没有 provider 就明确报错而不是返回空。
 
 和 web 的区别在动作数量与语义：
@@ -13,7 +13,7 @@ provider 按**能力**选而不是按注册顺序选，没有 provider 就明确
   拆成三个 provider 的话，`search` 拿到的 `hash` 可能来自另一个服务，
   拼出来的播放地址是错的。
 
-provider 具体怎么做是 `extensions/worlds/music/providers/` 的事，本文件不 import 它们。
+provider 具体怎么做是 `world/music/providers/` 的事，本文件不 import 它们。
 """
 
 from __future__ import annotations

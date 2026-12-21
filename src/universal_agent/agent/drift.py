@@ -152,7 +152,7 @@ def _signature(
     """把一次失败压成可比较的指纹。
 
     归一化规则（canonical JSON / 抹数字 / 折叠空白 / 截断 160）在
-    `agent/kernel/types/fingerprint.py`：经验信号检测用的是同一份实现。
+    `kernel/fingerprint.py`：经验信号检测用的是同一份实现。
     这里只负责拼成元组——drift 要按分量比较，经验侧要的是整串，形状不同但口径相同。
     """
     return (name, canonical_json(arguments), code or "", error_head(content))

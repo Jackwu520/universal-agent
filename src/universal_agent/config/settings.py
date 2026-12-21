@@ -1380,7 +1380,7 @@ def _default_ui_dir() -> Path | None:
 
     前端未构建时 API 必须照常可用——否则"我只想跑个 CLI"会被一个缺目录卡住。
     """
-    # 本文件在 <repo>/src/universal_agent/platform/configuration/ 下：
+    # 本文件在 <repo>/src/universal_agent/config/ 下：
     # parents[3] 只是 <repo>/src，parents[4] 才是仓库根。
     candidate = Path(__file__).resolve().parents[4] / "frontend" / "dist"
     return candidate if candidate.is_dir() else None
@@ -1406,7 +1406,7 @@ def _experience_extract(raw: str | None) -> str:
     """`UA_EXPERIENCE_EXTRACT=off|allow|ask`，只做归一化，**不校验成员资格**。
 
     认识的三个值定义在 `agent.context.experience.watch.MODES`（那里是唯一真相），
-    而这里够不到它：`platform/configuration` 的分层坐标在 `agent/context` 之下，
+    而这里够不到它：`config` 的分层坐标在 `context` 之下，
     import 过来就是一条逆流边。校验放在装配层（`Runtime.create`）——那里本来就在
     最高坐标上，看得见两边，而且**启动时**就炸，比等到第一次请求才炸好得多。
 

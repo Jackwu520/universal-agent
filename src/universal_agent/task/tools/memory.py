@@ -1,7 +1,7 @@
 """任务工作记忆工具：`task_recall`（只读回查）与 `task_note`（模型笔记）。
 
 两者都通过 `ToolContext.services` 调用会话层能力，工具模块本身不 import
-`agent/context`（分层约束：capabilities rank 4 不能依赖 context rank 5）。
+`context`（分层约束：低 rank 域不能依赖更高 rank 的 context）。
 服务未装配（关闭开关、直接调用工具上下文）时返回明确的 TOOL_BLOCKED 说明，
 而不是装作成功或静默空结果。
 

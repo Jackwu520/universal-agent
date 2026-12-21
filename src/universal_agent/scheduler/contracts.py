@@ -33,8 +33,8 @@ from pydantic import Field, field_validator, model_validator
 
 from universal_agent.model.types import StrictModel
 
-# 事件名与 notice 载荷刻意**不 import agent/runtime**：那条依赖是逆流边（RANK 6），
-# 分层守门会红。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；
+# 事件名与 notice 载荷刻意**不 import `agent`**：事件名是跨域字符串契约，
+# 不让调度契约绑定运行时的事件常量。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；
 # 事件名与前端约定一致，SSE 转发 model_dump 后与 runtime 的 NoticeRaised 完全同形。
 EVENT_NOTICE = "agent/notice"
 

@@ -1,6 +1,6 @@
 """用户与设备入口。
 
-依赖方向：可以向下依赖任何分区，并调用 `platform/bootstrap` 的 `Runtime.create()`
+依赖方向：可以向下依赖任何分区，并调用 `bootstrap` 的 `Runtime.create()`
 （这条逆流边登记在 `tests/test_layering.py` 的 `BACK_EDGES` 里）。
 它只做翻译与转发，不放业务逻辑。
 

@@ -42,13 +42,13 @@ CHARS_PER_TOKEN: float = 2.5
 # 取 1.0 字/token 是偏保守的一端，与"只允许高估"的原则一致。
 _CJK_CHARS_PER_TOKEN: float = 1.0
 
-# 一张图在请求里折算成多少字符。**必须与 `agent/context/builder/builder.py` 的
+# 一张图在请求里折算成多少字符。**必须与 `context/builder.py` 的
 # `IMAGE_CHARS` 同源**：Cognition（RANK 1）不能反向 import context（RANK 5），
 # 所以两处各留一份常量，并由 `tests/unit/test_token_estimate.py` 断言相等钉住。
 # 不在这里另立"每张图多少 token"——换算仍走 `CHARS_PER_TOKEN`。
 IMAGE_CHARS = 8_000
 
-# 压缩摘要消息的固定前缀。与 `agent/context/builder/compact.py` 的 `SUMMARY_MARK` 对齐；
+# 压缩摘要消息的固定前缀。与 `context/compact.py` 的 `SUMMARY_MARK` 对齐；
 # 同样因分层不能 import context 层，靠测试钉住两边一致。
 _SUMMARY_MARK = "【上下文已压缩】"
 
@@ -280,7 +280,7 @@ def chars_to_tokens(text: str) -> int:
 
     口径与 `TokenMeter._heuristic` 完全一致：汉字（CJK 1 字/token）与其余字符
     （`CHARS_PER_TOKEN` 字符/token）分桶后向上取整。`TokenMeter`、配置预算换算
-    （`platform/configuration/config.py`）与摘要输入夹取（`compact.py`）共用这一
+    （`config/settings.py`）与摘要输入夹取（`compact.py`）共用这一
     个口径，避免"字符预算按 2.5 折、token 估算按 1.0 折"的双账（P2-05）。
     """
     if not text:

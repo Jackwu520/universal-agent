@@ -10,7 +10,7 @@
 - 恢复：重启后 PENDING 重投、SUBMITTED 按渠道确认能力对账、过期不补发。
 - 每日汇总：确定性模板为主，复用既有调度器（由外部 tick 触发），默认关闭。
 
-本模块零模型调用；不 import agent/runtime、interfaces、security、bootstrap。
+本模块零模型调用；不 import agent、interfaces、security、bootstrap。
 """
 
 from __future__ import annotations

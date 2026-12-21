@@ -17,7 +17,7 @@
   不由调用方传，所以"子会话自己指定一个更权威的父会话"这条路径在代码里不存在。
 
 分层上这里比 `memory` 高半格：`Origin` 这个模型定义在
-`agent/context/memory/providers/store.py`，这里 import 它（同一坐标，方向合法）。
+`memory/store.py`，这里 import 它（同一坐标，方向合法）。
 反过来的那条边**不允许**存在——`store.py` 只看到一个 `OriginVerifier` Protocol，
 它不知道 session 层长什么样，否则记忆的存储就会开始依赖会话事实。
 

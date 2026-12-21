@@ -6,9 +6,9 @@
 turn 收尾时被叫一次（`after_turn`），做一次纯计算（检测信号 → 整理材料 → 拼提示词），
 然后把"开子会话"这件事丢给一个装配层给的闭包，**不 await**。
 
-分层上它在 `agent/context`（rank 5）：`agent/runtime` 向下用它，它不知道 `Agent`、
+分层上它在 `experience`：`agent` 向下用它，它不知道 `Agent`、
 `SessionLog`、`ToolExecutor` 长什么样。子会话怎么造（用哪个模型、哪些工具、什么权限）
-全是注入进来的一个回调——所以这里没有一行代码需要认识 `platform`。
+全是注入进来的一个回调——所以这里没有一行代码需要认识装配层。
 
 ## 四条不变量
 

@@ -1,7 +1,7 @@
 """提醒工具：创建 / 列出 / 取消 / 修改主动提醒。
 
 这是 Agent 与 ReminderScheduler 之间的**唯一接口**。工具本身只操作持久化数据，
-真正的到点触发在 platform/infrastructure/scheduler 的后台任务里——Agent Core 与循环
+真正的到点触发在 scheduler 分区的后台任务里——Agent Core 与循环
 都不知道提醒调度器的存在。
 
 时间格式：接受 ISO 8601（如 `2026-12-13T09:00:00` 或带时区 `+08:00`）。

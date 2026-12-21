@@ -324,7 +324,7 @@ class Agent(AgentSupport):
         self._diag_sig: tuple[object, ...] | None = None
         # 后台经验提炼。装配层给的是"模式 + 怎么开子会话 + 共同的取消令牌"，去重、
         # 单飞、冷却都由 Watcher 自己管。没给就一个都不建——`off` 在装配层就已经被
-        # 过滤掉了，这里只是兜底，保证 `agent/runtime` 不因为一个可选能力而要求它存在。
+        # 过滤掉了，这里只是兜底，保证运行时不因为一个可选能力而要求它存在。
         self._watcher: ExperienceWatcher | None = None
         self._bind_watcher()
         self._inbox = SteeringInbox()

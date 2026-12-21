@@ -25,7 +25,7 @@ MemoryStore、不生成一句自然语言结论**。真正的措辞交给提炼�
 - `repeat_failure` 用**失败指纹**：同名工具参数不同是常态，只有"同一动作 + 同一
   错误"才配叫同一个坑。
 
-两个键都来自 `agent/kernel/types/fingerprint.py`，与漂移检测共用同一份归一化规则。
+两个键都来自 `kernel/fingerprint.py`，与漂移检测共用同一份归一化规则。
 
 ## 只做确定能做的事
 

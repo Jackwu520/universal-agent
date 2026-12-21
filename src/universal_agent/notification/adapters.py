@@ -27,7 +27,7 @@ from universal_agent.notification.service import NoticeRequest, NotificationServ
 
 _LOGGER = logging.getLogger(__name__)
 
-# 与 agent/runtime/state/events.EVENT_NOTICE 保持一致的历史事件名（字符串契约）。
+# 与 agent/runtime_events.py 的 EVENT_NOTICE 保持一致的历史事件名（字符串契约）。
 _NOTICE_EVENT = "agent/notice"
 # 统一通知专用实时事件：复用 TypedEventBus + SSE，不污染既有 agent/notice 流。
 EVENT_NOTIFICATION = "agent/notification"

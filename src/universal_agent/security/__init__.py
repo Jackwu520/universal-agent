@@ -1,6 +1,6 @@
 """安全与权限：这一步能不能做。
 
-依赖方向：`kernel` + `agent/intelligence/contracts/types.py`（只为 `StrictModel`）。
+依赖方向：`kernel` + `model/types.py`（只为 `StrictModel`）。
 
     policy/        4 档权限（read / write / exec / destructive）· glob 规则 · 审批协议
     authentication/ 身份认证                                  —— 预留，当前无实现

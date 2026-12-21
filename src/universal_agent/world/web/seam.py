@@ -9,7 +9,7 @@
 - **没有 provider 就直接报错**，不静默返回空。模型看到空结果会以为"这个网站
   没有内容"，比明确说"没有这个能力"难查得多。
 
-provider 具体怎么抓是 `extensions/worlds/web/providers/` 的事，本文件不 import 它们。
+provider 具体怎么抓是 `world/web/providers/` 的事，本文件不 import 它们。
 """
 
 from __future__ import annotations

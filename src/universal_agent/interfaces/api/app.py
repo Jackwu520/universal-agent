@@ -2436,7 +2436,7 @@ def create_app(
     async def skill_errors() -> list[dict[str, str]]:
         """没能加载的 SKILL.md。
 
-        坏技能不再让启动失败（见 `extensions/skill.py`），但必须让它**看得见**：
+        坏技能不再让启动失败（见 `skill/skill.py`），但必须让它**看得见**：
         否则用户看到的现象是"技能放进去了却没生效"，而原因既不在日志也不在界面。
         """
         return [

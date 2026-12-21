@@ -1240,13 +1240,13 @@ class RuntimeSupport:
             # 模型窗口 token 数。`0`（默认）= **未声明**，此时发前估算整段跳过，
             # 压缩仍只由 `compact_at × max_chars` 的字符口径触发——行为与引入该字段前一致。
             # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
-            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
+            # 让 `Agent` 自己去读 `Settings` 就会让 `agent` 分区反向依赖 `config`。
             context_window_tokens=self.settings.context_window,
             # C1-B（M21）：输出预留与安全余量。0 = 沿用 `max_tokens` / 自动 5%。
             max_output_tokens=self.settings.max_output_tokens,
             safety_margin_tokens=self.settings.safety_margin_tokens,
             # 整轮总时限。同样是单向接线：`Settings` → `AgentConfig`，
-            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
+            # 让 `Agent` 自己去读 `Settings` 就会让 `agent` 分区反向依赖 `config`。
             turn_timeout_s=self.settings.turn_timeout_s,
             # 请求级总时限塞进 `RetryPolicy`（它本来就是"这一次请求怎么打"的策略），
             # 其余字段保留默认值——只改时间口径，不动重试次数与退避。

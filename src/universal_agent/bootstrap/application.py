@@ -662,7 +662,7 @@ class Runtime(RuntimeSupport):
         clock: Clock | None = None,
     ) -> Runtime:
         # 提炼模式在这里校验，不在 `Settings.load()` 里：认识的三个值只有一份定义
-        # （`experience.watch.MODES`），而配置层的分层坐标在 `agent/context` 之下，
+        # （`experience.watch.MODES`），而配置层的分层坐标在 `config` 之下，
         # import 过来就是逆流边。装配层看得见两边，而且这是**启动时**，比等到第一次
         # 请求才炸好得多——拼错的模式名不该表现为"有时候提炼、有时候不提炼"。
         if settings.experience_extract not in MODES:

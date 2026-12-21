@@ -1,8 +1,8 @@
 """Proactive Engine 的装配辅助：把 Settings 与运行时依赖转成引擎构造参数。
 
-分层理由：`platform/bootstrap` 位于最高坐标，能同时看见配置（`platform/configuration`）、
-调度/事件存储（`platform/infrastructure` / `platform/events`）、上下文存储
-（`agent/context`）与运行时决策引擎（`agent/runtime/proactive`）。把装配代码放进
+分层理由：`bootstrap` 位于最高坐标，能同时看见配置（`config`）、
+调度/事件存储（`scheduler` / `event`）、上下文存储
+（`context`）与运行时决策引擎（`proactive`）。把装配代码放进
 独立小模块而不是继续堆进 `application.py`，既避免组合根无边界膨胀，也让每个只读
 provider 的边界（能看到哪些数据、是否绑定工作区/设备）集中可审。
 

@@ -1,7 +1,7 @@
 """统一授权的数据契约：风险等级、授权、审批与审计事件。
 
 这里只定义"是什么"，不定义"谁来决定"。判定与持久化在 `service.py`，
-执行接入在 `platform/bootstrap`。契约放在 security 分区内，避免 runtime
+执行接入在 `bootstrap`。契约放在 security 分区内，避免 runtime
 或 interfaces 反向定义安全语义。
 """
 
