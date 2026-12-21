@@ -744,6 +744,23 @@ export interface TaskViewRecord extends TaskAggregateItem {
   requirements_version: number | null
   name?: string
   description?: string
+  /** FIX-05：原任务书摘要（原要求/约束/交付物/验收条件），供变更确认卡片对照。 */
+  brief?: {
+    objective: string
+    requirements: string[]
+    constraints: string[]
+    deliverables: string[]
+    acceptance: Array<{ kind: string; path: string; value: string | null }>
+  }
+  /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
+  brief_change_proposal?: {
+    base_version: number | null
+    patch: Record<string, unknown>
+    reason: string
+    source_event_seq: number | null
+    needs_confirm: boolean
+    at: string
+  } | null
 }
 
 export interface TasksPage {

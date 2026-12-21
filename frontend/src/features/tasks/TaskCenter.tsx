@@ -356,6 +356,39 @@ export function TaskCenter({
     [note, onChanged, refreshDetail, reload],
   )
 
+  const briefChange = useCallback(
+    async (task: TaskView, action: 'confirm' | 'reject') => {
+      // FIX-05：任务要求变更提案的用户确认入口——不需要手工构造 PATCH 或复制令牌。
+      setBusy(true)
+      setNotice(null)
+      try {
+        if (action === 'confirm') {
+          await api.taskBriefChangeConfirm(task.taskId)
+          setNotice('已确认任务要求变更，新要求已生效')
+        } else {
+          await api.taskBriefChangeReject(task.taskId, note.trim() || undefined)
+          setNotice('已拒绝变更提案，保留原任务要求')
+        }
+        setNote('')
+        await reload()
+        await refreshDetail(task.taskId)
+        onChanged()
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          setNotice(confirmConflictMessage(err.code))
+          await reload()
+          await refreshDetail(task.taskId)
+          onChanged()
+        } else {
+          setError(errorText(err))
+        }
+      } finally {
+        setBusy(false)
+      }
+    },
+    [note, onChanged, refreshDetail, reload],
+  )
+
   return (
     <div className="tasks">
       <header className="tasks__head">
@@ -487,6 +520,7 @@ export function TaskCenter({
               onCancelScope={(scope) => void cancelScope(detail, scope)}
               onControl={(action) => void control(detail, action)}
               onConfirm={() => void confirm(detail)}
+              onBriefChange={(action) => void briefChange(detail, action)}
               onOpen={() => {
                 if (detail.sessionId) onOpenSession(detail.sessionId)
               }}
@@ -508,6 +542,7 @@ function TaskDetail({
   onCancelScope,
   onControl,
   onConfirm,
+  onBriefChange,
   onOpen,
 }: {
   task: TaskView
@@ -519,6 +554,7 @@ function TaskDetail({
   onCancelScope: (scope: CancelScope) => void
   onControl: (action: GoalAction) => void
   onConfirm: () => void
+  onBriefChange: (action: 'confirm' | 'reject') => void
   onOpen: () => void
 }) {
   const goal = task.goal
@@ -552,6 +588,87 @@ function TaskDetail({
         <div className={`taskdetail__reason taskdetail__reason--${TASK_STATUS_TONE[task.status]}`}>
           <Icon name="alert" size={14} />
           <span>{task.reason}</span>
+        </div>
+      )}
+
+      {task.source === 'unified' && task.briefChangeProposal && (
+        <div className="taskdetail__section taskdetail__recovery" role="region" aria-label="任务要求变更确认">
+          <h4 className="taskdetail__h4">
+            任务要求变更确认
+            <span className="taskpill taskpill--warn">待确认</span>
+          </h4>
+          <p className="taskdetail__faint">
+            当前任务：<b>{taskTitle(task)}</b>（<code>{task.taskId}</code>）· 原要求版本 r
+            {task.briefChangeProposal.base_version ?? task.requirementsVersion ?? '?'} → 提案基于该版本
+          </p>
+          <p className="taskdetail__faint">
+            变更来源：模型提案（绑定真实用户消息 seq={task.briefChangeProposal.source_event_seq ?? '?'}）
+            {task.briefChangeProposal.reason ? ` · 理由：${task.briefChangeProposal.reason}` : ''}
+          </p>
+          <dl className="taskfact">
+            <div>
+              <dt>原要求</dt>
+              <dd>
+                {task.brief?.requirements?.length
+                  ? task.brief.requirements.map((item, index) => <div key={index}>- {item}</div>)
+                  : '（原任务书没有登记具体要求条目）'}
+              </dd>
+            </div>
+            <div>
+              <dt>新要求（提案）</dt>
+              <dd>
+                {Array.isArray(task.briefChangeProposal.patch.requirements) &&
+                task.briefChangeProposal.patch.requirements.length ? (
+                  (task.briefChangeProposal.patch.requirements as string[]).map((item, index) => (
+                    <div key={index}>- {item}</div>
+                  ))
+                ) : (
+                  <span className="taskdetail__faint">提案不修改要求条目</span>
+                )}
+                {typeof task.briefChangeProposal.patch.objective === 'string' &&
+                  task.briefChangeProposal.patch.objective && (
+                    <div className="taskdetail__faint">新目标：{task.briefChangeProposal.patch.objective}</div>
+                  )}
+                {Array.isArray(task.briefChangeProposal.patch.deliverables) &&
+                  task.briefChangeProposal.patch.deliverables.length > 0 && (
+                    <div>
+                      受影响交付物：
+                      {(task.briefChangeProposal.patch.deliverables as string[]).join('、')}
+                    </div>
+                  )}
+                {Array.isArray(task.briefChangeProposal.patch.acceptance) &&
+                  task.briefChangeProposal.patch.acceptance.length > 0 && (
+                    <div>
+                      受影响验收条件：
+                      {(task.briefChangeProposal.patch.acceptance as Array<{ kind: string; path: string }>)
+                        .map((cond) => `${cond.kind} ${cond.path}`)
+                        .join('；')}
+                    </div>
+                  )}
+              </dd>
+            </div>
+          </dl>
+          <p className="taskdetail__faint">
+            确认后新要求立即生效并提升要求版本；拒绝则保留原任务要求并结束提案。变更不会绕过验收核验。
+          </p>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => onBriefChange('confirm')}
+            >
+              确认修改
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={busy}
+              onClick={() => onBriefChange('reject')}
+            >
+              拒绝修改
+            </button>
+          </div>
         </div>
       )}
 

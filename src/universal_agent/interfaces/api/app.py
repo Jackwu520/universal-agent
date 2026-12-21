@@ -267,6 +267,9 @@ class AmendUnifiedTaskRequest(BaseModel):
     conditions: list[AcceptanceCondition] | None = None
     expected_revision: int | None = Field(default=None, ge=1)
     reason: str = ""
+    # FIX-05：MODEL 提案的显式确认令牌；界面确认走 /brief-change/confirm，
+    # 这里保留直连 PATCH 的等价通道（替代手工在 reason 里拼 CONFIRM:<token>）。
+    confirm_token: str | None = Field(default=None, max_length=64)
 
 
 class UnifiedTaskControlRequest(BaseModel):
@@ -3289,7 +3292,67 @@ def create_app(
                 acceptance=payload.conditions,
                 expected_revision=payload.expected_revision,
                 reason=payload.reason,
+                confirm_token=payload.confirm_token,
                 actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/brief-change/confirm", dependencies=_ADMIN_SESSION)
+    async def confirm_unified_task_brief_change(task_id: str, request: Request) -> dict[str, Any]:
+        """FIX-05：用户在界面上确认模型的任务要求变更提案。
+
+        管理会话（USER 身份）凭已存提案应用变更；提案 hash、来源事件、确认令牌、
+        版本一致性由 service.amend_brief 统一校验。确认后提案清空，重复确认 409。
+        """
+        _require_loopback_client(request)
+        service = get_runtime().unified_tasks
+        task = service.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+        proposal = task.brief_change_proposal
+        if not isinstance(proposal, dict) or not proposal:
+            raise HTTPException(
+                status_code=409, detail={"code": "TASK_NO_PROPOSAL", "message": "no pending brief change proposal"}
+            )
+        patch = proposal.get("patch")
+        if not isinstance(patch, dict) or not patch:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "TASK_PROPOSAL_TAMPERED", "message": "proposal has no patch"},
+            )
+        conditions = (
+            [AcceptanceCondition.model_validate(item) for item in patch["acceptance"]]
+            if isinstance(patch.get("acceptance"), list)
+            else None
+        )
+        try:
+            updated = service.amend_brief(
+                task_id,
+                objective=patch.get("objective"),
+                requirements=patch.get("requirements"),
+                constraints=patch.get("constraints"),
+                deliverables=patch.get("deliverables"),
+                acceptance=conditions,
+                confirm_token=str(proposal.get("confirm_token") or ""),
+                source_seq=proposal.get("source_event_seq"),
+                reason=f"confirmed via task center: {proposal.get('reason', '')}"[:200],
+                actor=TaskActor.USER,
+            )
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": updated.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/brief-change/reject", dependencies=_ADMIN_SESSION)
+    async def reject_unified_task_brief_change(
+        task_id: str, payload: UnifiedTaskControlRequest, request: Request
+    ) -> dict[str, Any]:
+        """FIX-05：用户拒绝提案——保留原任务要求，正确结束提案状态。"""
+        _require_loopback_client(request)
+        try:
+            task = get_runtime().unified_tasks.reject_brief_change(
+                task_id, actor=TaskActor.USER, reason=payload.reason
             )
         except TaskManagementError as exc:
             raise _task_error(exc) from exc

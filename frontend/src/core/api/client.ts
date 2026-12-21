@@ -403,6 +403,20 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  /** FIX-05：确认模型提出的要求变更提案（管理会话身份，服务端校验 hash/令牌/版本）。 */
+  taskBriefChangeConfirm: (taskId: string) =>
+    request<{ task: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/brief-change/confirm`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
+  /** FIX-05：拒绝变更提案——保留原任务要求并结束提案状态。 */
+  taskBriefChangeReject: (taskId: string, reason?: string) =>
+    request<{ task: unknown }>(
+      `/tasks/${encodeURIComponent(taskId)}/brief-change/reject`,
+      { method: 'POST', body: JSON.stringify({ reason: reason ?? '' }) },
+    ),
+
   subagents: (sessionId: string, signal?: AbortSignal) =>
     request<SubagentsView>(`/sessions/${encodeURIComponent(sessionId)}/subagents`, { signal }),
 

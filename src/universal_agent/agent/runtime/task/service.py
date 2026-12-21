@@ -1142,6 +1142,29 @@ class UnifiedTaskService:
         self._save()
         return task
 
+    def reject_brief_change(
+        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+    ) -> UnifiedTask:
+        """FIX-05：用户拒绝变更提案——保留原任务要求，清空候选并留痕。
+
+        只有 USER 能拒绝；没有待确认提案时报 TASK_NO_PROPOSAL。拒绝不影响
+        requirements_version、基线与核验结论（原要求继续有效）。
+        """
+        task = self._get(task_id)
+        self._mutable(task)
+        if actor is not TaskActor.USER:
+            raise TaskManagementError(
+                "TASK_FORBIDDEN", "only the user can reject a brief change proposal"
+            )
+        if not task.brief_change_proposal:
+            raise TaskManagementError(
+                "TASK_NO_PROPOSAL", f"task {task_id!r} has no pending brief change proposal"
+            )
+        task.brief_change_proposal = None
+        self._touch(task, "reject_brief_change", actor, reason)
+        self._save()
+        return task
+
     # —— 执行计划 ——
 
     def set_plan(

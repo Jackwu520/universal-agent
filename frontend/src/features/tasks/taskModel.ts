@@ -16,6 +16,7 @@ import type {
   SessionStatus,
   TaskActions,
   TaskProjection,
+  TaskViewRecord,
   Todo,
 } from '../../core/contracts/types'
 import { verificationSummary, type VerificationSummary } from '../../core/state/goal'
@@ -73,6 +74,10 @@ export interface TaskView {
   recovery: RecoveryView | null
   /** 后端报告的在途待审批数量（聚合接口只给计数）。 */
   pendingApprovals: number
+  /** FIX-05：原任务书摘要（unified 任务），变更确认卡片对照用。 */
+  brief: TaskViewRecord['brief']
+  /** FIX-05：待确认的要求变更提案（unified 任务，后端已脱敏）。 */
+  briefChangeProposal: TaskViewRecord['brief_change_proposal']
   canPause: boolean
   canResume: boolean
   canClear: boolean
@@ -118,6 +123,9 @@ export interface TaskExtra {
   primarySessionId?: string | null
   sessionIds?: string[]
   revision?: number | null
+  /** FIX-05：原任务书摘要与待确认变更提案（unified 任务才有）。 */
+  brief?: TaskViewRecord['brief']
+  briefChangeProposal?: TaskViewRecord['brief_change_proposal']
 }
 
 export const TASK_STATUS_LABEL: Record<TaskUiStatus, string> = {
@@ -294,6 +302,8 @@ export function buildTaskView(
     actions,
     recovery: extra.recovery ?? null,
     pendingApprovals,
+    brief: extra.brief ?? null,
+    briefChangeProposal: extra.briefChangeProposal ?? null,
     canPause: actions.pause,
     canResume: actions.resume,
     canClear: actions.clear,

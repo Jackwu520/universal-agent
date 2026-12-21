@@ -105,6 +105,8 @@ export function aggregateToView(
     primarySessionId: item.primary_session_id,
     sessionIds: item.session_ids,
     revision: item.revision,
+    brief: item.brief,
+    briefChangeProposal: item.brief_change_proposal,
   })
 }
 

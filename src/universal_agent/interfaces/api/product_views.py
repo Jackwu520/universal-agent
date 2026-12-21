@@ -325,6 +325,19 @@ def serialize_unified_task_view(
     )
     if getattr(task, "updated_at", None):
         record["updated_at"] = task.updated_at
+    # FIX-05：原任务书摘要，前端变更确认卡片用它与提案 patch 对照（原要求 → 新要求）。
+    brief = getattr(task, "brief", None)
+    if brief is not None:
+        record["brief"] = {
+            "objective": getattr(brief, "objective", ""),
+            "requirements": list(getattr(brief, "requirements", []) or []),
+            "constraints": list(getattr(brief, "constraints", []) or []),
+            "deliverables": list(getattr(brief, "deliverables", []) or []),
+            "acceptance": [
+                {"kind": c.kind.value, "path": c.path, "value": c.value}
+                for c in getattr(brief, "acceptance", []) or []
+            ],
+        }
     defaults: dict[str, Any] = {
         "title": record["name"],
         "cwd": None,
@@ -349,6 +362,19 @@ def serialize_unified_task_view(
     }
     for key, value in defaults.items():
         record.setdefault(key, value)
+    # FIX-05：把待确认的任务要求变更提案带给前端（脱敏：不含 confirm_token / hash），
+    # 用户在任务中心直接确认/拒绝，不再要求手工构造 PATCH 或复制 CONFIRM:<token>。
+    proposal = getattr(task, "brief_change_proposal", None)
+    if isinstance(proposal, dict) and proposal:
+        patch = proposal.get("patch")
+        record["brief_change_proposal"] = {
+            "base_version": proposal.get("base_version"),
+            "patch": patch if isinstance(patch, dict) else {},
+            "reason": proposal.get("reason", ""),
+            "source_event_seq": proposal.get("source_event_seq"),
+            "needs_confirm": bool(proposal.get("needs_confirm")),
+            "at": proposal.get("at", ""),
+        }
     return record
 
 
