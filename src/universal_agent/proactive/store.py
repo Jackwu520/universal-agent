@@ -174,7 +174,34 @@ class ProactiveStore:
         )
 
     def _prune_claims_unlocked(self) -> None:
+        """有界清理认领记录（FINAL-01：两级淘汰，不丢未完成任务的授权约束）。
+
+        旧实现直接 `del self._claims[:overflow]` 盲删最旧记录，会让仍在运行的
+        主动任务失去认领证明。改为两级：
+
+        1. 优先淘汰**非 BOUND** 记录（BLOCKED 审计、已让渡/未提交的认领）——
+           它们不对应可派发的活动授权；
+        2. 仍超限才按最旧淘汰（可能含活跃 BOUND）。
+
+        淘汰本身是安全的：任务自身持有归属标记（`UnifiedTask.links.
+        proactive_claim_id`，随任务持久化、重启保持），记录只承载"当前证明"——
+        证明被淘汰的任务再触发时，认领门会以明确原因保守拒绝（并按 task_id
+        命中历史记录时自愈恢复归属），绝不会降级为无约束普通任务。存储仍
+        有界（max_claims），不引入无限增长的历史。
+        """
         overflow = len(self._claims) - self._max_claims
+        if overflow <= 0:
+            return
+        passive_ids = {
+            claim.claim_id
+            for claim in self._claims
+            if claim.status is not DecisionClaimStatus.BOUND
+        }
+        if passive_ids:
+            drop = [c for c in self._claims if c.claim_id in passive_ids][:overflow]
+            dropped = {c.claim_id for c in drop}
+            self._claims = [c for c in self._claims if c.claim_id not in dropped]
+            overflow -= len(drop)
         if overflow > 0:
             del self._claims[:overflow]
 

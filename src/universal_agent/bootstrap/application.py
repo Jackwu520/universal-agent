@@ -439,7 +439,7 @@ class Runtime(RuntimeSupport):
                             at=now,
                         )
                     return
-                task, _ = self.unified_tasks.ensure_triggered(
+                task, _created = self.unified_tasks.ensure_triggered(
                     task_id,
                     source,
                     external_ref,
@@ -447,7 +447,13 @@ class Runtime(RuntimeSupport):
                     objective=objective,
                     authorization_ref=decision.authorization_ref,
                     actor=TaskActor.SYSTEM,
+                    proactive_claim_id=stored.claim_id,
                 )
+                if task.links.proactive_claim_id is None:
+                    # FINAL-01：幂等重放命中既有任务（created=False）或历史任务缺
+                    # 归属字段时，把认领归属写回任务（程序写入、持久化、幂等）。
+                    # 此后任务性质由自身归属决定，不再依赖认领记录的存在性。
+                    self.unified_tasks.attach_proactive_claim(task_id, stored.claim_id)
                 # 幂等：认领已 BOUND 或任务已有主会话时，绝不重复建会话（重启/重放安全）。
                 if stored.status is DecisionClaimStatus.BOUND or task.links.primary_session_id:
                     return

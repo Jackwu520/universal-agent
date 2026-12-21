@@ -852,10 +852,15 @@ class UnifiedTaskService:
         parent_id: str | None = None,
         authorization_ref: str | None = None,
         trigger_key: str | None = None,
+        proactive_claim_id: str | None = None,
         session_id: str | None = None,
         requirements_source_seq: int | None = None,
     ) -> UnifiedTask:
-        """创建任务；非用户来源没有授权引用时停在 PENDING，不进入执行。"""
+        """创建任务；非用户来源没有授权引用时停在 PENDING，不进入执行。
+
+        `proactive_claim_id` 是主动认领归属（FINAL-01）：只由组合根的决策
+        创建链（可信 SYSTEM 入口）传入并随任务持久化；心跳/用户入口不传。
+        """
         if task_id in self._tasks:
             existing = self._tasks[task_id]
             if trigger_key is not None and existing.links.trigger_key == trigger_key:
@@ -921,6 +926,7 @@ class UnifiedTaskService:
                 parent_id=parent_id,
                 authorization_ref=inherited_ref,
                 trigger_key=trigger_key,
+                proactive_claim_id=proactive_claim_id,
             ),
             created_at=now,
             updated_at=now,
@@ -1541,6 +1547,29 @@ class UnifiedTaskService:
             task.links.workspace = raw
             self._capture_baseline(task)
             self._save()
+        return task
+
+    def attach_proactive_claim(self, task_id: str, claim_id: str) -> UnifiedTask:
+        """把主动认领归属写回任务（FINAL-01，仅组合根可信入口；幂等）。
+
+        两个用途：决策创建链的主写入路径（`create` 参数）之外，为历史任务
+        自愈——旧决策任务缺归属字段但认领记录按 task_id 仍命中时，恢复其
+        归属；以及认领重建后的归属对齐。写通后随任务持久化，重启保持。
+        本方法**不在** `UnifiedTaskService` Protocol 上：模型与普通工具不可达，
+        外部事件 payload 无法经任何公开接口改写归属。
+        """
+        task = self._get(task_id)
+        if task.links.proactive_claim_id == claim_id:
+            return task
+        if task.links.proactive_claim_id is not None:
+            raise TaskManagementError(
+                "TASK_CONFLICT",
+                f"task {task_id!r} already holds proactive claim "
+                f"{task.links.proactive_claim_id!r}",
+            )
+        task.links.proactive_claim_id = claim_id
+        self._touch(task, "attach_proactive_claim", TaskActor.SYSTEM, detail=claim_id)
+        self._save()
         return task
 
     def ensure_heartbeat_link(self, task_id: str, heartbeat_task_id: str) -> UnifiedTask:

@@ -184,6 +184,16 @@ class TaskLinks(BaseModel):
     authorization_ref: str | None = None
     trigger_key: str | None = None
     event_refs: tuple[str, ...] = ()
+    # FINAL-01：主动认领归属。由组合根在主动决策创建任务时**程序写入**
+    # （bootstrap/application `_claim_and_ensure` → UnifiedTaskService.create /
+    # attach_proactive_claim），随任务持久化、重启后保持；模型、普通工具与
+    # 外部事件 payload 没有写入口（`ensure_triggered` 的调用点只有组合根决策
+    # 链与心跳 API，心跳 API 不传该字段；本字段也不在工具可见的 Protocol 上）。
+    # None = 非主动决策任务（旧 JSON 缺键取默认值，行为与引入前一致）。
+    # 认领门（bootstrap/persistent `_proactive_claim_gate`）以本字段为主判定
+    # 依据，不再依赖 ProactiveStore 记录的存在性——记录被淘汰/丢失只影响
+    # "当前证明"（缺证明 → 以明确原因保守拒绝），不改变任务性质。
+    proactive_claim_id: str | None = None
 
 
 class AutonomyConfig(BaseModel):

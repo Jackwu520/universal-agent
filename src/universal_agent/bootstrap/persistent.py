@@ -84,41 +84,69 @@ _WAIT_RUN_STATES = frozenset(
 
 
 def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
-    """统一执行入口的认领证明门（FIX-04，收口轮修正判定依据）。
+    """统一执行入口的认领证明门（FIX-04；FINAL-01 改为任务自身归属判定）。
 
-    判定依据 = **可信持久化来源**（`task.source`）**或** **持久化认领关联**
-    （`engine.store.get_claim_by_task`）：
+    判定依据 = **任务自身持久化的主动认领归属**（`task.links.proactive_claim_id`，
+    由组合根在决策创建任务时程序写入并随任务持久化）**或** 可信来源
+    （`task.source == PROACTIVE`，兼容更早的历史任务）：
 
-    - 收口轮发现：生产链路上经主动认知决策创建的任务 source 是
-      `SCHEDULE`（bootstrap/application `_claim_and_ensure`，定时/事件触发
-      统一走该入口），旧逻辑只按 `source == PROACTIVE` 判定会让这些任务
-      绕过认领门——手工构造 PROACTIVE 任务的测试掩盖了这一断链；
-    - 因此凡 `source == PROACTIVE` **或** 持有认领记录的任务都必须证明
-      认领有效：引擎缺失（主动服务关闭）、认领记录丢失、认领未 BOUND、
-      绑定到别的会话、或决策当前不可执行（撤销/失效/版本不一致，由
-      `engine.should_execute` 复核）——一律保守阻断；
-    - 心跳长期关注任务（用户经 API 创建，source=SCHEDULE、无认领记录）与
-      普通 USER/MODEL/SUBAGENT 任务不持有认领记录，直接放行，不受误伤；
-      主动服务关闭（engine 为 None）后遗留的 SCHEDULE 任务维持既有放行
-      行为（创建侧此时本就不会再建决策任务）。
+    - 收口轮发现：生产链路上经主动认知决策创建的任务 source 是 `SCHEDULE`
+      （bootstrap/application `_claim_and_ensure`），旧逻辑只按 source 判定
+      会让这些任务绕过认领门；FINAL-01 进一步指出：仅靠「认领记录是否存在」
+      反推任务性质也不可靠——ProactiveStore 有界清理（max_claims 淘汰最早
+      记录）、记录丢失或引擎关闭都会让需要认领的任务失去约束。因此归属
+      **钉在任务上**：字段非空的任务无论记录是否还在，都必须证明认领有效；
+    - 记录按 task_id 命中而任务缺归属字段（历史任务/幂等重放）时，门内
+      自愈恢复归属（`unified_tasks.attach_proactive_claim`，程序写入、幂等
+      持久化）；自愈失败则保守拒绝；
+    - 归属字段非空的任务：引擎缺失（主动服务关闭）、记录缺失/淘汰、记录
+      与归属不一致、认领未 BOUND、绑定到别的会话、或决策当前不可执行
+      （撤销/失效/版本不一致，由 `engine.should_execute` 复核）——一律以
+      明确原因保守阻断，绝不降级为普通任务；
+    - 心跳长期关注任务（用户经 API 创建，source=SCHEDULE、不持有归属）与
+      普通 USER/MODEL/SUBAGENT 任务直接放行，不受误伤。
 
     校验位于 activate / agent.send / 派发水位更新之前；阻断后的统一裁决
     （暂停可执行态任务、落 BLOCKED 运行态）在 task/rounds 的入口处执行。
     """
     from universal_agent.kernel.task import TaskSource
     from universal_agent.proactive.contracts import DecisionClaimStatus
+    from universal_agent.task.service import TaskManagementError
 
     def gate(task: Any, session_id: str) -> str | None:
         engine = getattr(runtime, "proactive", None)
         task_id = str(getattr(task, "id", ""))
+        links = getattr(task, "links", None)
+        claim_ref = getattr(links, "proactive_claim_id", None) if links is not None else None
         claim = engine.store.get_claim_by_task(task_id) if engine is not None else None
+        if claim_ref is None and claim is not None:
+            # 历史自愈：记录命中但任务缺归属字段 → 恢复归属（幂等持久化）。
+            # 引擎在场时记录通常仍在（有界清理只压最旧），这是旧任务收编的主路径。
+            attach = getattr(
+                getattr(runtime, "unified_tasks", None), "attach_proactive_claim", None
+            )
+            if attach is None:
+                return "proactive claim ownership cannot be restored; dispatch denied"
+            try:
+                attach(task_id, claim.claim_id)
+            except (OSError, ValueError, TypeError, TaskManagementError):
+                return "proactive claim ownership could not be restored; dispatch denied"
+            claim_ref = claim.claim_id
         is_proactive = getattr(task, "source", None) is TaskSource.PROACTIVE
-        if not is_proactive and claim is None:
+        if not is_proactive and claim_ref is None:
             return None
         if engine is None:
-            return "proactive task cannot prove its claim: proactive engine unavailable"
+            return (
+                f"proactive task holds claim {claim_ref!r} but the proactive "
+                "engine is unavailable; dispatch denied"
+            )
         if claim is None:
-            return "proactive task has no claim record; dispatch denied"
+            return (
+                f"proactive task holds claim {claim_ref!r} but no matching claim "
+                "record exists; dispatch denied"
+            )
+        if claim_ref is not None and claim.claim_id != claim_ref:
+            return "proactive claim record does not match the task ownership; dispatch denied"
         if claim.status is not DecisionClaimStatus.BOUND:
             return f"proactive claim is {claim.status.value}; dispatch denied"
         if claim.session_id and session_id and claim.session_id != session_id:
