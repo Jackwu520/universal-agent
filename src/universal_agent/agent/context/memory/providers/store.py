@@ -43,7 +43,7 @@ from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,

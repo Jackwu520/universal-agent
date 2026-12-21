@@ -8,19 +8,19 @@ import pytest
 from pydantic import ValidationError
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
+from universal_agent.task.tools.memory import (
     TaskNoteArgs,
     TaskRecallArgs,
     build_task_memory_tools,
     build_task_note_tool,
     build_task_recall_tool,
 )
-from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
+from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.security.permission import DangerLevel
 
 

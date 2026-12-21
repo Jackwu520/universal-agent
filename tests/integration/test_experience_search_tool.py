@@ -21,7 +21,7 @@ from universal_agent.agent.context.memory.providers.store import (
     build_memory_tools,
     current_os,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,

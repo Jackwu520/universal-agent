@@ -24,7 +24,8 @@ from universal_agent.model.registry import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.extensions.worlds.home import HomeEventBridge, MockHomeStore
+from universal_agent.world.home.events import HomeEventBridge
+from universal_agent.world.home.mock import MockHomeStore
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.lifecycle import LifecycleState
 from universal_agent.platform.configuration.config import Settings

@@ -27,16 +27,19 @@ from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.extensions.worlds.home.caps import build_home_tools
-from universal_agent.extensions.worlds.home.mock import MockHomeStore
-from universal_agent.extensions.worlds.home.model import EntityType, HomeSnapshot
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.mock import MockHomeStore
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeSnapshot,
+)
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,

@@ -23,7 +23,7 @@ from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
 )

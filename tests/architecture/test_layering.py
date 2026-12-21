@@ -261,13 +261,13 @@ def test_agent_only_touches_extension_contracts() -> None:
 
 def test_agent_may_use_extension_contracts() -> None:
     """扫描器本身也要被测：契约是允许的。"""
-    source = "from universal_agent.extensions.capabilities.contracts.types import ToolOutcome\n"
+    source = "from universal_agent.tool.types import ToolOutcome\n"
     assert _imported_modules(ast.parse(source)) == {
-        "universal_agent.extensions.capabilities.contracts.types"
+        "universal_agent.tool.types"
     }
     prefixes = PARTITION_RULES[("agent", "extensions")]
     assert any(
-        "universal_agent.extensions.capabilities.contracts.types".startswith(p) for p in prefixes
+        "universal_agent.tool.types".startswith(p) for p in prefixes
     )
 
 
@@ -293,7 +293,7 @@ def test_worlds_do_not_import_each_other() -> None:
 
 def test_world_isolation_checker_catches_violation() -> None:
     """扫描器本身也要被测：否则 worlds 之间那条规则永远是绿的。"""
-    source = "from universal_agent.extensions.worlds.home.mock import build_mock_home_tools\n"
+    source = "from universal_agent.world.home.mock import build_mock_home_tools\n"
     imported = _imported_worlds(ast.parse(source))
     assert imported == {"home"}
     # 站在 mobile 的位置看，这就是一次跨 world 依赖。
@@ -309,14 +309,14 @@ def test_scanner_detects_deliberate_reverse_import() -> None:
 
 def test_same_rank_packages_may_not_import_each_other() -> None:
     """同层互不依赖：agent/context、extensions/integrations、extensions/worlds 都停在第 5 层。"""
-    source = "from universal_agent.extensions.worlds.web.model import Page\n"
+    source = "from universal_agent.world.web.model import Page\n"
 
     assert violations_in_source(source, "agent/context") == ["agent/context -> extensions/worlds"]
 
 
 def test_lower_packages_may_depend_on_models() -> None:
     """security 为了 StrictModel 依赖 agent/intelligence 是允许的（RANK 2 > 1）。"""
-    source = "from universal_agent.agent.intelligence.contracts.types import StrictModel\n"
+    source = "from universal_agent.model.types import StrictModel\n"
 
     assert violations_in_source(source, "security") == []
 

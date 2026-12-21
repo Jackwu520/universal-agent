@@ -18,8 +18,8 @@ from pydantic import ValidationError
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.reminder import build_reminder_tools
+from universal_agent.tool.types import ToolContext
+from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,

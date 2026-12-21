@@ -25,8 +25,11 @@ from universal_agent.agent.context.builder.profiles import PROFILES, Profile, se
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.extensions.capabilities.contracts.types import ToolDefinition, ToolOutcome
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.tool.types import (
+    ToolDefinition,
+    ToolOutcome,
+)
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.security.permission import PermissionMode
 

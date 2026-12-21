@@ -30,8 +30,8 @@ import pytest
 from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
-from universal_agent.extensions.worlds.home.model import EntityType
-from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
+from universal_agent.world.home.model import EntityType
+from universal_agent.world.home.mqtt import MqttHomeStore
 
 ROOT = Path(__file__).resolve().parents[2]
 DEVICE = harness_path("iot", "python", "esp32_light.py")

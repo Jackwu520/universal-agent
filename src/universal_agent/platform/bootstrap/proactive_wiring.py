@@ -53,7 +53,7 @@ from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.proactive.store import ProactiveStore
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.platform.events.contracts import TriggerRule
-from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
+from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 

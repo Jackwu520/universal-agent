@@ -31,8 +31,8 @@ from universal_agent.kernel.errors import (
     ConfigError,
     ErrorCode,
 )
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.worlds.mobile.resources.model import MobileSnapshot
+from universal_agent.tool.types import ActionStatus
+from universal_agent.world.mobile.resources.model import MobileSnapshot
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings
 from universal_agent.security.permission import PermissionMode
@@ -284,7 +284,7 @@ async def test_agent_answers_what_is_on_screen(tmp_path: Path) -> None:
 
 
 def _ctx():
-    from universal_agent.extensions.capabilities.contracts.types import ToolContext
+    from universal_agent.tool.types import ToolContext
 
     return ToolContext(session_id="s", turn=1, step=1)
 

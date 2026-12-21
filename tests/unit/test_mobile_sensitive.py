@@ -17,17 +17,23 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.model import ForegroundApp, UiNode
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.model import (
+    ForegroundApp,
+    UiNode,
+)
 from universal_agent.extensions.worlds.mobile.services import sensitive
-from universal_agent.extensions.worlds.mobile.services.attribution import FailureKind, classify
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.services.attribution import (
+    FailureKind,
+    classify,
+)
+from universal_agent.world.mobile.services.device_caps import (
     KeyArgs,
     LaunchArgs,
     ObserveArgs,

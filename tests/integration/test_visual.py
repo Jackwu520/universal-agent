@@ -19,14 +19,14 @@ from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.visual import (
+from universal_agent.tool.types import ToolContext
+from universal_agent.tool.contract import (
     WidgetError,
-    build_visual_tools,
     svg_doc,
     validate,
 )
-from universal_agent.extensions.capabilities.tools.definitions.visual.charts import (
+from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.charts import (
     BarArgs,
     FlowArgs,
     LineArgs,

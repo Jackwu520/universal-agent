@@ -15,15 +15,18 @@ from pydantic import BaseModel
 
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.clock import SystemClock
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.spill import SpillStore
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,
@@ -143,8 +146,11 @@ async def test_executor_without_spill_keeps_behaviour(tmp_path: Path) -> None:
 def test_read_file_is_not_spillable(tmp_path: Path) -> None:
     """可分页的工具不该落盘：否则"读全文 → 又被落盘"会死循环，
     模型永远拿不到它要的那一段。"""
-    from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-    from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+    from universal_agent.platform.bootstrap.application import build_default_tools
+    from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 
     tools = {tool.name: tool for tool in build_default_tools(LocalExecution(Workspace(tmp_path)))}
     assert tools["read_file"].spillable is False

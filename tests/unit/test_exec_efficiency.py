@@ -19,17 +19,17 @@ from universal_agent.agent.runtime.task.subagent_runs import (
     SubagentRunRegistry,
     SubagentRunState,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.definitions.task import (
+from universal_agent.subagent.tools import (
     TaskArgs,
     _background_mode,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,

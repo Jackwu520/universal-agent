@@ -34,7 +34,7 @@ from universal_agent.agent.context.memory.providers.store import (
     norm_list,
     preference_line,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
+from universal_agent.tool.types import ToolContext
 from universal_agent.security.permission import DangerLevel
 
 _LEGACY_LINE = (

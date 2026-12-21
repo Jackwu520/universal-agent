@@ -12,7 +12,7 @@ import pytest
 
 from universal_agent.model.types import ImageBlock
 from universal_agent.agent.runtime.agent.inbox import InboxItem, SteeringInbox
-from universal_agent.extensions.capabilities.attachments import (
+from universal_agent.attachment.store import (
     AttachmentError,
     ChatAttachmentStore,
     classify,

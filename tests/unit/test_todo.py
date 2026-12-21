@@ -150,8 +150,8 @@ def test_todo_write_tool_alone_returns_value() -> None:
     """不跑 loop 也能单独用：value 是 UI 与事件的唯一数据来源。"""
     import asyncio
 
-    from universal_agent.extensions.capabilities.contracts.types import ToolContext
-    from universal_agent.extensions.capabilities.tools.definitions.todo import build_todo_tool
+    from universal_agent.tool.types import ToolContext
+    from universal_agent.task.tools.todo import build_todo_tool
 
     tool = build_todo_tool()
     call = ToolCallBlock(id="c1", name="todo_write", arguments={"todos": PLAN})

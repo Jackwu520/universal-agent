@@ -37,10 +37,13 @@ from universal_agent.agent.runtime.state.events import (
     TurnStopDecision,
     TurnStopGate,
 )
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 from universal_agent.security.permission import (
     PermissionMode,
     Policy,

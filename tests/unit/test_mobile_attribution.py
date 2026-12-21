@@ -17,22 +17,22 @@ import logging
 
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ActionResult,
     ActionStatus,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.services.attribution import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.services.attribution import (
     FailureKind,
     classify,
     instrument,
     record,
     summarize_args,
 )
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.services.device_caps import (
     NoArgs,
     ObserveArgs,
     TapArgs,
@@ -40,7 +40,7 @@ from universal_agent.extensions.worlds.mobile.services.caps import (
 )
 from universal_agent.security.permission import DangerLevel
 
-LOGGER = "universal_agent.extensions.worlds.mobile.services.attribution"
+LOGGER = "universal_agent.world.mobile.services.attribution"
 
 
 def _outcome(

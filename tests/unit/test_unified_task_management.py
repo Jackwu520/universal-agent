@@ -31,10 +31,8 @@ from universal_agent.agent.runtime.task.service import (
     TaskManagementError,
     UnifiedTaskService,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
-    build_unified_task_tools,
-)
+from universal_agent.tool.types import ToolContext
+from universal_agent.task.tools.management import build_unified_task_tools
 
 START = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 

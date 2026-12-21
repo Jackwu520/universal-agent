@@ -331,7 +331,10 @@ def selftest() -> int:
     import asyncio
 
     from universal_agent.platform.configuration.config import Settings
-    from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+    from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 
     home = app_home()
     settings = Settings.load(workspace=home / "workspace")
@@ -358,7 +361,7 @@ def _probe_through_server(workspace: object) -> None:
     import httpx
     from fastapi import FastAPI
 
-    from universal_agent.platform.infrastructure.execution.local import LocalExecution
+    from universal_agent.tool.execution.local import LocalExecution
 
     status: dict[str, object] = {}
 

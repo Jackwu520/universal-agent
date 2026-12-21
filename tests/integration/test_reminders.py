@@ -12,12 +12,10 @@ from pathlib import Path
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.extensions.capabilities.contracts.types import ToolContext
-from universal_agent.extensions.capabilities.tools.definitions.reminder import (
-    build_reminder_tools,
-)
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.tool.types import ToolContext
+from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.platform.infrastructure.scheduler.reminders import (
     EVENT_NOTICE,
     ReminderKind,

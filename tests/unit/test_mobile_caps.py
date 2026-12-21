@@ -19,18 +19,18 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.attachments import (
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.attachments import (
     MODEL_IMAGE_MAX_SIDE,
     AttachmentStore,
 )
-from universal_agent.extensions.worlds.mobile.resources.model import (
+from universal_agent.world.mobile.resources.model import (
     ActionSnapshot,
     DeviceInfo,
     ForegroundApp,
@@ -39,7 +39,7 @@ from universal_agent.extensions.worlds.mobile.resources.model import (
     SwipeSnapshot,
     UiNode,
 )
-from universal_agent.extensions.worlds.mobile.services.caps import (
+from universal_agent.world.mobile.services.device_caps import (
     BatchArgs,
     BatchKeyStep,
     BatchTapStep,

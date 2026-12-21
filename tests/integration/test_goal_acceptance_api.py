@@ -23,7 +23,7 @@ from universal_agent.kernel.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.extensions.capabilities.tools.definitions.goal import UpdateGoalArgs
+from universal_agent.task.tools.goal import UpdateGoalArgs
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

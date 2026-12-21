@@ -109,74 +109,72 @@ from universal_agent.agent.runtime.task.runtime import (
 )
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
 from universal_agent.agent.runtime.task.subagent_runs import SubagentRunRegistry
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolImage,
 )
-from universal_agent.extensions.capabilities.skills.install import build_skill_tools
-from universal_agent.extensions.capabilities.skills.skill import SkillRegistry, SkillSource
-from universal_agent.extensions.capabilities.tools.definitions import build_default_tools
-from universal_agent.extensions.capabilities.tools.definitions.heartbeat import (
-    build_heartbeat_tools,
+from universal_agent.skill.install import build_skill_tools
+from universal_agent.skill.skill import (
+    SkillRegistry,
+    SkillSource,
 )
-from universal_agent.extensions.capabilities.tools.definitions.reminder import (
-    build_reminder_tools,
-)
-from universal_agent.extensions.capabilities.tools.definitions.task import (
+from universal_agent.platform.bootstrap.application import build_default_tools
+from universal_agent.heartbeat.tools import build_heartbeat_tools
+from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.subagent.tools import (
     SubagentRequest,
     SubagentResult,
     SubagentSpawner,
 )
-from universal_agent.extensions.capabilities.tools.definitions.task_memory import (
-    build_task_memory_tools,
-)
-from universal_agent.extensions.capabilities.tools.definitions.unified_task import (
-    build_unified_task_tools,
-)
-from universal_agent.extensions.capabilities.tools.definitions.visual import build_visual_tools
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.spill import SpillStore
-from universal_agent.extensions.capabilities.tools.registry.registry import (
+from universal_agent.task.tools.memory import build_task_memory_tools
+from universal_agent.task.tools.management import build_unified_task_tools
+from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.spill import SpillStore
+from universal_agent.tool.registry import (
     ToolRegistry,
     sanitize_tool_name,
 )
-from universal_agent.extensions.integrations.external_apis.connector import (
+from universal_agent.integration.connector import (
     HttpConnector,
     load_connector,
 )
-from universal_agent.extensions.integrations.mcp.client import (
+from universal_agent.mcp.client import (
     ImageSink,
     McpServerSpec,
     McpStdioClient,
     load_mcp_server,
 )
-from universal_agent.extensions.worlds.home import (
-    HomeEventBridge,
-    MockHomeStore,
-    build_home_tools,
-)
-from universal_agent.extensions.worlds.home.ha import HaHomeStore
-from universal_agent.extensions.worlds.home.mqtt import MqttHomeStore
+from universal_agent.world.home.events import HomeEventBridge
+from universal_agent.world.home.mock import MockHomeStore
+from universal_agent.world.home.caps import build_home_tools
+from universal_agent.world.home.ha import HaHomeStore
+from universal_agent.world.home.mqtt import MqttHomeStore
 from universal_agent.extensions.worlds.mobile import (
     AdbMobileStore,
     AttachmentStore,
     build_fake_mobile_tools,
     build_mobile_tools,
 )
-from universal_agent.extensions.worlds.mobile.resources.vision import OpenAiVisionLocator
-from universal_agent.extensions.worlds.music import MusicSeam, build_music_tools
-from universal_agent.extensions.worlds.music.providers import FakeMusicProvider, KuGouProvider
-from universal_agent.extensions.worlds.news import NewsSeam, build_news_tools
-from universal_agent.extensions.worlds.news.providers import (
+from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
+from universal_agent.world.music.seam import MusicSeam
+from universal_agent.world.music.tools import build_music_tools
+from universal_agent.world.music.providers.fake import FakeMusicProvider
+from universal_agent.world.music.providers.kugou import KuGouProvider
+from universal_agent.world.news.seam import NewsSeam
+from universal_agent.world.news.tools import build_news_tools
+from universal_agent.world.news.providers.rss import (
     DEFAULT_FEEDS,
     FEEDS,
-    FakeNewsProvider,
     RssNewsProvider,
 )
-from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
-from universal_agent.extensions.worlds.web.providers import HttpFetchProvider, WebSearchProvider
-from universal_agent.extensions.worlds.web.providers.http import is_private_url
+from universal_agent.world.news.providers.fake import FakeNewsProvider
+from universal_agent.world.web.seam import WebSeam
+from universal_agent.world.web.tools import build_web_tools
+from universal_agent.world.web.providers.http import HttpFetchProvider
+from universal_agent.world.web.providers.search import WebSearchProvider
+from universal_agent.world.web.providers.http import is_private_url
 from universal_agent.notification.adapters import (
     build_approval_event_handler,
     build_proactive_decision_handler,
@@ -192,8 +190,11 @@ from universal_agent.platform.configuration.config import (
     refresh_model_budget,
 )
 from universal_agent.platform.events import EventStore, EventTriggerService
-from universal_agent.platform.infrastructure.execution.handles import ExecRegistry
-from universal_agent.platform.infrastructure.execution.local import LocalExecution, Workspace
+from universal_agent.tool.execution.handles import ExecRegistry
+from universal_agent.tool.execution.local import (
+    LocalExecution,
+    Workspace,
+)
 from universal_agent.platform.infrastructure.observability.llm_trace import LlmTraceStore
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.platform.infrastructure.scheduler.contracts import (
@@ -1735,9 +1736,7 @@ class Runtime:
         它们的 `workspace_root` 只用于显示相对路径，不更新会导致路径显示错乱，
         所以这里同步刷新显示基准。
         """
-        from universal_agent.platform.infrastructure.execution.local import (
-            ExecError,  # 局部导入：避免模块层循环
-        )
+        from universal_agent.tool.execution.local import ExecError
 
         candidate = Path(raw).expanduser().resolve()
         if candidate not in self._workspace_allowlist:

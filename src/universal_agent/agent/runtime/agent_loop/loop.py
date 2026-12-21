@@ -175,16 +175,17 @@ from universal_agent.agent.runtime.state.events import (
     TurnStopDecision,
     TurnStopGate,
 )
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.definitions.tool_discovery import (
-    ensure_tool_discovery_tools,
+from universal_agent.tool.definitions.discovery import ensure_tool_discovery_tools
+from universal_agent.tool.executor import (
+    ToolExecutor,
+    ToolRun,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor, ToolRun
-from universal_agent.platform.infrastructure.execution.shells import detect_shell_environment
+from universal_agent.tool.execution.shells import detect_shell_environment
 from universal_agent.security.permission import (
     Decision,
     DecisionKind,

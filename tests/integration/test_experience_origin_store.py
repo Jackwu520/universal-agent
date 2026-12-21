@@ -49,7 +49,7 @@ from universal_agent.model.types import (
 )
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import SessionId
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,

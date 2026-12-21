@@ -22,7 +22,7 @@ from universal_agent.model.registry import (
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.agent.runtime.proactive.model import ProactiveModelClient
 from universal_agent.agent.runtime.proactive.queries import ProactiveQueryProviders
-from universal_agent.extensions.worlds.home import MockHomeStore
+from universal_agent.world.home.mock import MockHomeStore
 from universal_agent.platform.bootstrap.proactive_wiring import (
     build_proactive_model_client,
     build_proactive_query_providers,

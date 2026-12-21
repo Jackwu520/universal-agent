@@ -34,7 +34,7 @@ from universal_agent.agent.runtime.state.events import (
     ToolFinished,
     ToolStarted,
 )
-from universal_agent.extensions.capabilities.skills.skill import SkillRegistry
+from universal_agent.skill.skill import SkillRegistry
 from universal_agent.interfaces.api.server import (
     WriterBusyError,
     acquire_writer_lock,

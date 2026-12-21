@@ -24,7 +24,7 @@ from universal_agent.model.types import (
     StrictModel,
     Usage,
 )
-from universal_agent.extensions.capabilities.contracts.types import ToolOutcome
+from universal_agent.tool.types import ToolOutcome
 from universal_agent.security.permission import Decision
 
 

@@ -13,14 +13,14 @@
 
 from __future__ import annotations
 
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.worlds.mobile.resources.model import (
+from universal_agent.tool.types import ActionStatus
+from universal_agent.world.mobile.resources.model import (
     DeviceInfo,
     ForegroundApp,
     MobileSnapshot,
     UiNode,
 )
-from universal_agent.extensions.worlds.mobile.services.verify import (
+from universal_agent.world.mobile.services.verify import (
     ValueChange,
     content_shift,
     field_text,

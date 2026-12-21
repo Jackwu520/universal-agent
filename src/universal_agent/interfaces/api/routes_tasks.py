@@ -36,7 +36,7 @@ from universal_agent.kernel.goal import (
 )
 from universal_agent.kernel.task import UnifiedTaskStatus
 from universal_agent.agent.runtime.task.driver import TaskStatus, assess_task
-from universal_agent.extensions.capabilities.attachments import (
+from universal_agent.attachment.store import (
     ChatAttachmentStore,
     StoredAttachment,
 )
@@ -744,7 +744,7 @@ def register_task_routes(
         target = matches[0].resolve()
         if target.parent != store.root:
             raise HTTPException(status_code=404, detail="attachment not found")
-        from universal_agent.extensions.capabilities.attachments.store import classify
+        from universal_agent.attachment.store import classify
 
         kind = classify(target.name, None)
         media_type = kind.mime if kind else "application/octet-stream"

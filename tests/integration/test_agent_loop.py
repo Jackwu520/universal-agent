@@ -28,7 +28,7 @@ from universal_agent.kernel.errors import (
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.state.events import EVENT_TOOL_FINISH
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolImage,
     ToolOutcome,

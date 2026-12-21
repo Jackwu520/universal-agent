@@ -43,7 +43,7 @@ from universal_agent.agent.runtime.heartbeat.contracts import (
     ScheduleOwner,
 )
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
-from universal_agent.extensions.capabilities.tools.definitions.heartbeat import (
+from universal_agent.heartbeat.tools import (
     HeartbeatReportArgs,
     HeartbeatScheduleArgs,
     build_heartbeat_tools,

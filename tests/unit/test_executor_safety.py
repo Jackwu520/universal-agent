@@ -27,15 +27,15 @@ from universal_agent.kernel.clock import (
 )
 from universal_agent.kernel.execution import ToolExecution
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolError,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.executor.stages import EVENT_TOOL_PRE_EXECUTE
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.stages import EVENT_TOOL_PRE_EXECUTE
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,

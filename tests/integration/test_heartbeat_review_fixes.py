@@ -45,13 +45,13 @@ from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.execution import ToolExecution
 from universal_agent.agent.runtime.heartbeat.contracts import CheckStatus, HeartbeatBudget
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
-from universal_agent.extensions.capabilities.tools.registry.registry import ToolRegistry
+from universal_agent.tool.executor import ToolExecutor
+from universal_agent.tool.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
 from universal_agent.platform.configuration.config import Settings

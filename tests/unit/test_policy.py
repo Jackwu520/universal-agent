@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.platform.infrastructure.execution.local import (
+from universal_agent.tool.execution.local import (
     ExecError,
     LocalExecution,
     Workspace,

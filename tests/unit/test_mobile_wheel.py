@@ -15,15 +15,18 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.extensions.capabilities.contracts.types import (
+from universal_agent.tool.types import (
     ActionStatus,
     ToolContext,
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.extensions.worlds.mobile.providers.fake import FakeMobileStore
-from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
-from universal_agent.extensions.worlds.mobile.services.caps import WheelArgs, build_mobile_tools
+from universal_agent.world.mobile.providers.fake import FakeMobileStore
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.services.device_caps import (
+    WheelArgs,
+    build_mobile_tools,
+)
 
 WHEEL_ID = "com.fake.wheel:id/picker"
 HOURS = [f"{value:02d}时" for value in range(1, 13)]  # 12 小时制："01时"…"12时"

@@ -160,8 +160,8 @@ CHILD = textwrap.dedent(
     from pathlib import Path
     from universal_agent.agent.context.session.log import SessionLog
     from universal_agent.agent.context.session.store import JsonlStore
-    from universal_agent.agent.kernel.types.clock import SystemClock
-    from universal_agent.agent.kernel.types.ids import SessionId
+    from universal_agent.kernel.clock import SystemClock
+    from universal_agent.kernel.ids import SessionId
 
     async def main() -> None:
         store = JsonlStore(Path(sys.argv[1]))

@@ -19,10 +19,10 @@ from pathlib import Path
 import pytest
 
 from universal_agent.kernel.errors import ConfigError
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.worlds.mobile.providers.adb import AdbMobileStore
-from universal_agent.extensions.worlds.mobile.resources.attachments import AttachmentStore
-from universal_agent.extensions.worlds.mobile.resources.model import (
+from universal_agent.tool.types import ActionStatus
+from universal_agent.world.mobile.providers.adb import AdbMobileStore
+from universal_agent.world.mobile.resources.attachments import AttachmentStore
+from universal_agent.world.mobile.resources.model import (
     ConnectionKind,
     DeviceState,
     MobileError,

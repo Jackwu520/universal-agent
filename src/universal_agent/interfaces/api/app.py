@@ -104,9 +104,12 @@ from universal_agent.agent.runtime.state.events import (
 )
 from universal_agent.agent.runtime.task.driver import DRIVER_INBOX_SOURCE, assess_task
 from universal_agent.agent.runtime.task.service import TaskManagementError
-from universal_agent.extensions.capabilities.contracts.types import ActionStatus
-from universal_agent.extensions.capabilities.tools.registry.registry import sanitize_tool_name
-from universal_agent.extensions.worlds.home.model import EntityType, HomeError
+from universal_agent.tool.types import ActionStatus
+from universal_agent.tool.registry import sanitize_tool_name
+from universal_agent.world.home.model import (
+    EntityType,
+    HomeError,
+)
 
 # FE 产品接口层（补齐新后端尚未覆盖的产品 API）
 from universal_agent.interfaces.api.product_support import (
@@ -141,7 +144,10 @@ from universal_agent.platform.configuration.config import (
     refresh_model_budget,
     update_env_file,
 )
-from universal_agent.platform.infrastructure.execution.local import ExecError, Workspace
+from universal_agent.tool.execution.local import (
+    ExecError,
+    Workspace,
+)
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.security.contracts import (
     ApprovalDecisionScope,
@@ -2089,7 +2095,7 @@ def create_app(
         """
         if not refs:
             return "", ()
-        from universal_agent.extensions.capabilities.attachments import ChatAttachmentStore
+        from universal_agent.attachment.store import ChatAttachmentStore
 
         settings = getattr(rt, "settings", None)
         workspace = getattr(settings, "workspace", None)
