@@ -598,7 +598,7 @@ async def _produce_proactive_task(tmp_path: Path, tag: str):
     return rt, task_id, rt.unified_tasks.get(task_id)
 
 
-def test_final01_claim_record_lost_safe_block(tmp_path: Path) -> None:
+def test_final01_claim_record_lost_safe_block(tmp_path: Path, monkeypatch) -> None:
     """FINAL-01：认领记录丢失（有界清理淘汰/文件缺失）后，任务自身仍持有
     持久化归属——门禁不得放行、不降级为普通任务，统一裁决保守暂停。"""
 
@@ -606,8 +606,17 @@ def test_final01_claim_record_lost_safe_block(tmp_path: Path) -> None:
         rt, task_id, task = await _produce_proactive_task(tmp_path, "t08")
         assert task is not None
         assert task.links.proactive_claim_id is not None  # 决策创建时程序写入
-        # 模拟 ProactiveStore 记录丢失（等价于淘汰/存储文件缺失后的空记录视图）。
-        rt.proactive.store = ProactiveStore(tmp_path / "lost-claims")
+        engine = rt.proactive
+        assert engine is not None
+        # 前置：丢失前认领记录真实存在，且就是当前任务的有效认领归属。
+        claim_before = engine.store.get_claim_by_task(task_id)
+        assert claim_before is not None
+        assert claim_before.claim_id == task.links.proactive_claim_id
+        # 模拟 ProactiveStore 记录丢失（等价于淘汰/存储文件缺失后的空记录视图）：
+        # 仅把本测试实例引擎持有的存储引用换成交互隔离的空库；安全门自身判决逻辑
+        # 不替换、任务状态不伪造，门禁仍走真实的 engine.store.get_claim_by_task。
+        monkeypatch.setattr(engine, "_store", ProactiveStore(tmp_path / "lost-claims"))
+        assert engine.store.get_claim_by_task(task_id) is None
         rt.unified_tasks.set_plan(task_id, [PlanStep(id="a", title="step a")])
         gate = _proactive_claim_gate(rt)
         session_id = str(task.links.primary_session_id or "")

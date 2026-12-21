@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import universal_agent.bootstrap.application as application
+import universal_agent.bootstrap.runtime_support as runtime_support
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
@@ -376,10 +376,16 @@ async def test_subagent_cancel_cleans_bound_dag_step(tmp_path: Path, monkeypatch
         )
     ]
 
+    cancelled_calls = 0
+
     async def _cancelled(_agent: object) -> None:
+        nonlocal cancelled_calls
+        cancelled_calls += 1
         raise asyncio.CancelledError("forced cancel")
 
-    monkeypatch.setattr(application, "_run_child", _cancelled)
+    # _run_child 的真实消费位置在 bootstrap.runtime_support（子代理 spawn 分支），
+    # 必须替换该模块的全局函数，取消才会真正进入子 Agent 执行 → 取消 → 节点结算链路。
+    monkeypatch.setattr(runtime_support, "_run_child", _cancelled)
     rt, _llm = await _runtime(tmp_path, script)
     try:
         svc = rt.unified_tasks
@@ -406,6 +412,8 @@ async def test_subagent_cancel_cleans_bound_dag_step(tmp_path: Path, monkeypatch
         assert child is not None
         assert child.verification is not None and child.verification.verified is False
         assert "aborted" in child.verification.reason
+        # 探针：模拟取消必须真实进入生产子 Agent 执行分支（而不是只改对 monkeypatch 路径）。
+        assert cancelled_calls >= 1
     finally:
         await rt.close()
 
