@@ -162,24 +162,6 @@ def _proactive_claim_gate(runtime: Any) -> Callable[[Any, str], str | None]:
     return gate
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 class RuntimeTaskHost:
     """不走 HTTP 服务的宿主：每个会话一把 asyncio 锁 + 一次性 Agent。
 
@@ -274,7 +256,7 @@ class PersistentTaskDriver:
         self._notify_recovered = False
         notifications = getattr(runtime, "notifications", None)
         if notifications is not None:
-            from universal_agent.notification.adapters import (
+            from universal_agent.notification.recovery import (
                 mirror_task_notify_state,
             )
 
@@ -446,7 +428,7 @@ class PersistentTaskDriver:
         notifications = getattr(self._runtime, "notifications", None)
         if notifications is None:
             return {}
-        from universal_agent.notification.adapters import (
+        from universal_agent.notification.recovery import (
             recover_task_notifications,
         )
 
