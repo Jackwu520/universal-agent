@@ -16,7 +16,7 @@ import math
 from collections.abc import Sequence
 from typing import Literal, overload
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     ImageBlock,
     Message,
@@ -25,7 +25,10 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import BudgetDecision, ModelCapability
+from universal_agent.model.registry import (
+    BudgetDecision,
+    ModelCapability,
+)
 
 # 1 个 token 平均能装多少**非汉字**字符（英文/代码）。**故意取小**（宁可多压不可溢出）：
 # 中文与代码类内容实测 1 token 约 1~3 字符，取 2.5 会让估算偏大，代价只是早压一次，

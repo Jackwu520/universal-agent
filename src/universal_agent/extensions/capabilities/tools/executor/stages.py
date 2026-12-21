@@ -22,7 +22,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue, ToolCallBlock
+from universal_agent.model.types import (
+    JsonValue,
+    ToolCallBlock,
+)
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

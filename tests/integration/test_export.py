@@ -15,7 +15,7 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.agent.context.session.export import render_json, render_markdown
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,

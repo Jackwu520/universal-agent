@@ -45,7 +45,7 @@ from universal_agent.agent.context.session.events import (
 )
 from universal_agent.agent.context.session.store import SessionMeta, SessionStore, new_meta
 from universal_agent.agent.context.session.surface import fold_surface
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     DeveloperMessage,
     ImageBlock,

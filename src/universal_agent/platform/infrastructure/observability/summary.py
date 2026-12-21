@@ -13,7 +13,7 @@ content 的措辞是写给模型看的，会随实现改动；value 是契约。
 
 from __future__ import annotations
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue
+from universal_agent.model.types import JsonValue
 
 _ROOT_LABEL = "工作区根目录"
 _CLIP = 80

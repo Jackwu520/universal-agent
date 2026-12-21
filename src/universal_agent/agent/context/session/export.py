@@ -11,7 +11,10 @@ from collections.abc import Sequence
 
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.contracts.types import JsonValue, ToolResultMessage
+from universal_agent.model.types import (
+    JsonValue,
+    ToolResultMessage,
+)
 from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
 from universal_agent.platform.infrastructure.observability.summary import (
     failure_reason,

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import (
     CancelCause,

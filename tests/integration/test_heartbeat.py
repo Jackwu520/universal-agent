@@ -28,8 +28,11 @@ import pytest
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.intelligence.contracts.types import Usage
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.types import Usage
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.heartbeat.contracts import (
     HeartbeatBudget,

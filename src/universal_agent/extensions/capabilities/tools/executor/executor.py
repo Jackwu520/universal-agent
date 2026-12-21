@@ -30,7 +30,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue, StrictModel, ToolCallBlock
+from universal_agent.model.types import (
+    JsonValue,
+    StrictModel,
+    ToolCallBlock,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import (
     AgentError,

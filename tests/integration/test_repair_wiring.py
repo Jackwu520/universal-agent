@@ -26,7 +26,10 @@ from universal_agent.agent.context.session.repair import (
     TOOL_OUTCOME_UNKNOWN,
 )
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import SessionId
 from universal_agent.platform.bootstrap.application import Runtime

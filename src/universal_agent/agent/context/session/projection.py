@@ -19,7 +19,7 @@ from universal_agent.agent.context.session.events import (
     int_field,
 )
 from universal_agent.agent.context.session.surface import fold_surface
-from universal_agent.agent.intelligence.contracts.types import Usage
+from universal_agent.model.types import Usage
 
 ProjectionFn = Callable[[Sequence[SessionEvent]], Any]
 

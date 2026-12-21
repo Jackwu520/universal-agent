@@ -41,7 +41,10 @@ from universal_agent.agent.context.memory.providers.store import (
     MemoryRecord,
     MemoryStore,
 )
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 
 # 提示的整体上限。它每轮都进 system，所以按"一句话"来设计：60~120 字是常态，
 # 200 是硬顶（再多就该怀疑经验数量算错了）。

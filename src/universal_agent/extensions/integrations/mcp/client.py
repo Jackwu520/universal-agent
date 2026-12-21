@@ -62,7 +62,7 @@ from urllib.parse import unquote, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,

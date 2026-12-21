@@ -16,7 +16,10 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any, Protocol, runtime_checkable
 
-from universal_agent.agent.intelligence.contracts.types import LlmRequest, StreamChunk
+from universal_agent.model.types import (
+    LlmRequest,
+    StreamChunk,
+)
 from universal_agent.kernel.cancel import CancelToken
 
 

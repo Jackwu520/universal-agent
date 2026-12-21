@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,

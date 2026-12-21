@@ -52,9 +52,9 @@ import json
 import re
 from typing import Literal, Protocol
 
-from universal_agent.agent.intelligence.contracts.adapter import LlmAdapter
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.adapter import LlmAdapter
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.types import (
     FinishReason,
     ImageBlock,
     LlmRequest,

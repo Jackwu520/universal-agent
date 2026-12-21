@@ -21,7 +21,7 @@ from universal_agent.agent.context.session.events import (
     TurnEndReason,
 )
 from universal_agent.agent.context.session.projection import latest_todos
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.kernel.todo import (

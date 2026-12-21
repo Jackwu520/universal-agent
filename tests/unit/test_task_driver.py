@@ -20,7 +20,10 @@ from universal_agent.agent.context.session.repair import (
     repair,
 )
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.goal import (

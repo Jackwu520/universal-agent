@@ -27,19 +27,19 @@ import pytest
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.contracts.meter import TokenMeter
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.meter import TokenMeter
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     Usage,
     user_text,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
     ModelSelection,
 )
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.agent.runtime.agent_loop.loop import AgentConfig
 from universal_agent.platform.bootstrap.application import Runtime

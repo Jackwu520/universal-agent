@@ -19,7 +19,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 
 
 @dataclass(frozen=True, slots=True)

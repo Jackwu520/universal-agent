@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 
 # 事件名与 notice 载荷刻意**不 import agent/runtime**：那条依赖是逆流边（RANK 6），
 # 分层守门会红。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；

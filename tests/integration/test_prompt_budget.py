@@ -33,15 +33,15 @@ from universal_agent.agent.context.memory.providers.store import MemorySource, M
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     Message,
     SystemMessage,
     TextBlock,
     ToolResultMessage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.prompting import prompt as prompt_module
-from universal_agent.agent.intelligence.prompting.prompt import (
+from universal_agent.model.prompt import prompt as prompt_module
+from universal_agent.model.prompt import (
     IDENTITY,
     MEMORY_FACT_HEAD,
     PREFERENCE_HEAD,
@@ -59,8 +59,11 @@ from universal_agent.agent.intelligence.prompting.prompt import (
     summary_inject_limit,
     system_budget_for,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import (
@@ -565,7 +568,7 @@ async def test_summary_over_limit_is_compressed_at_injection(tmp_path: Path) -> 
     log.user_message("旧问题")
     log.assistant_message(
         __import__(
-            "universal_agent.agent.intelligence.contracts.types", fromlist=["AssistantMessage"]
+            "universal_agent.model.types", fromlist=["AssistantMessage"]
         ).AssistantMessage(content=[TextBlock(text="旧回答")])
     )
     await log.flush(durable=True)

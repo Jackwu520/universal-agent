@@ -23,13 +23,13 @@ from collections.abc import AsyncIterator
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     FinishChunk,
     FinishReason,
     StreamChunk,
     TextDelta,
 )
-from universal_agent.agent.intelligence.routing.retry import (
+from universal_agent.model.retry import (
     RetryPolicy,
     stream_with_retry,
 )

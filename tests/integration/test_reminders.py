@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.extensions.capabilities.contracts.types import ToolContext

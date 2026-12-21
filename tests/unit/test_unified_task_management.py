@@ -513,10 +513,10 @@ async def test_read_only_tool_cannot_prove_fresh_generation(tmp_path: Path) -> N
     注：CLOSE-01 轮按任务书未运行（不新增测试预算），待负责人统一安排执行。
     """
     from universal_agent.agent.context.session.events import TurnEndReason
-    from universal_agent.agent.intelligence.contracts.types import (
-        TextBlock,
-        ToolResultMessage,
-    )
+    from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
     from universal_agent.kernel.task import ExecutionEvidence
 
     reports = tmp_path / "reports"

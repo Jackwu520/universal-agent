@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import (
     CancelCause,

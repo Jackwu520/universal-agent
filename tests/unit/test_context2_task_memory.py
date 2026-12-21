@@ -28,7 +28,7 @@ from universal_agent.agent.context.session.task_memory import (
     TaskRecord,
     fold_task_state,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,

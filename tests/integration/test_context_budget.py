@@ -24,14 +24,20 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.context.session.surface import fold_surface
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     UserMessage,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import http_error, is_overflow
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.openai_compat import (
+    http_error,
+    is_overflow,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.errors import (
     ConfigError,
     ErrorCode,

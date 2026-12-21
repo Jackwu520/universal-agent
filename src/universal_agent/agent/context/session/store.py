@@ -30,7 +30,7 @@ from typing import Protocol
 from pydantic import ValidationError
 
 from universal_agent.agent.context.session.events import SessionEvent, event_to_json
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,

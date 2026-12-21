@@ -48,7 +48,10 @@ from universal_agent.agent.context.session.repair import (
     TOOL_NOT_STARTED,
     TOOL_OUTCOME_UNKNOWN,
 )
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.goal import (
     AcceptanceCondition,

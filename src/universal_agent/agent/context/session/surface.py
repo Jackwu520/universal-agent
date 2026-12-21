@@ -25,7 +25,7 @@ from universal_agent.agent.context.session.events import (
     SurfaceReplace,
     is_message_event,
 )
-from universal_agent.agent.intelligence.contracts.types import Message
+from universal_agent.model.types import Message
 from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,

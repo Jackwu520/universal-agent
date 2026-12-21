@@ -19,7 +19,7 @@ from universal_agent.agent.context.session.repair import (
     repair,
 )
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolCallBlock,

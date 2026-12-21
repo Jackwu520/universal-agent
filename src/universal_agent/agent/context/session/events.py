@@ -28,7 +28,11 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, TypeAdapter, field_validator
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue, Message, StrictModel
+from universal_agent.model.types import (
+    JsonValue,
+    Message,
+    StrictModel,
+)
 from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,

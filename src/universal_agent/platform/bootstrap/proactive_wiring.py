@@ -34,7 +34,7 @@ from universal_agent.agent.context.memory.providers.store import (
     MemoryStore,
 )
 from universal_agent.agent.context.session.store import LOG_FILE, META_FILE, SessionMeta
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.kernel.clock import (
     Clock,

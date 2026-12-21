@@ -11,7 +11,7 @@ from __future__ import annotations
 from enum import StrEnum
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 
 # 搜索结果条数：工具默认 5，硬上限 10（与 seam 的 20 取小）。
 DEFAULT_SEARCH_LIMIT = 5

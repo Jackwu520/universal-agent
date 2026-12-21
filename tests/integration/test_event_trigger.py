@@ -18,7 +18,10 @@ from pydantic import ValidationError
 
 import universal_agent.platform.events.service as service_module
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.extensions.worlds.home import HomeEventBridge, MockHomeStore

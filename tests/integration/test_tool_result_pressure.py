@@ -20,15 +20,18 @@ from universal_agent.agent.context.builder.compact import Compactor
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig

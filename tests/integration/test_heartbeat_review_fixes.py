@@ -30,12 +30,15 @@ import pytest
 from pydantic import BaseModel
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     LlmRequest,
     StreamChunk,
     ToolCallBlock,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import FrozenClock

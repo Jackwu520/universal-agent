@@ -16,7 +16,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.extensions.capabilities.contracts.types import (
     ResultPolicy,

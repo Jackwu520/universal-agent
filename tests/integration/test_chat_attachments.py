@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import ImageBlock
+from universal_agent.model.types import ImageBlock
 from universal_agent.agent.runtime.agent.inbox import InboxItem, SteeringInbox
 from universal_agent.extensions.capabilities.attachments import (
     AttachmentError,

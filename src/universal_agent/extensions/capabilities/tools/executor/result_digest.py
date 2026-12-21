@@ -22,7 +22,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue
+from universal_agent.model.types import JsonValue
 from universal_agent.extensions.capabilities.contracts.types import ResultPolicy
 
 _ERROR_RE = re.compile(

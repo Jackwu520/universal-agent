@@ -10,7 +10,7 @@ M0 要回答的只有两件事——现在这首是谁的歌、我要找的那�
 
 from __future__ import annotations
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 
 
 class Track(StrictModel):

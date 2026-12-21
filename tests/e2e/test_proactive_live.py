@@ -24,7 +24,7 @@ import pytest
 
 from universal_agent.agent.context.memory.providers.scope import MemoryScope
 from universal_agent.agent.context.memory.providers.store import MemoryStore
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.agent.runtime.proactive.contracts import (
     DecisionKind,

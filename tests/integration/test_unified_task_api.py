@@ -13,7 +13,10 @@ from pathlib import Path
 import httpx
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

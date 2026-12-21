@@ -38,8 +38,11 @@ from universal_agent.agent.context.memory.providers.scope import (
     MemoryScope,
     normalize_scope,
 )
-from universal_agent.agent.intelligence.contracts.types import StrictModel
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.types import StrictModel
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,
     ToolDefinition,

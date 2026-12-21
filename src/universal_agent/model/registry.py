@@ -15,18 +15,18 @@ from typing import Any, Literal
 import httpx
 from pydantic import Field, SecretStr
 
-from universal_agent.agent.intelligence.contracts.adapter import (
+from universal_agent.model.adapter import (
     ConcurrencyLimitedAdapter,
     LlmAdapter,
     LlmConcurrency,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     LlmRequest,
     Message,
     StrictModel,
     ToolSchema,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import (
+from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )

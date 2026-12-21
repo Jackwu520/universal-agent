@@ -12,7 +12,10 @@ from universal_agent.agent.context.builder.task_state import (
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.context.session.task_memory import TaskMemoryService
-from universal_agent.agent.intelligence.contracts.types import TextBlock, ToolResultMessage
+from universal_agent.model.types import (
+    TextBlock,
+    ToolResultMessage,
+)
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.kernel.todo import (

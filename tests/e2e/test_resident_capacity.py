@@ -18,7 +18,10 @@ import universal_agent.interfaces.api.app as api_app
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.kernel.ids import SessionId
 from universal_agent.agent.runtime.agent_loop.loop import AgentStatus

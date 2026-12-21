@@ -18,9 +18,12 @@ from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig

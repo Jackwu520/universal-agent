@@ -12,7 +12,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 from universal_agent.agent.runtime.state.events import ToolFinished
 from universal_agent.agent.runtime.task.service import UnifiedTaskService
 

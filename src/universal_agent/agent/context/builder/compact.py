@@ -27,9 +27,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from universal_agent.agent.context.builder.builder import estimate_chars, is_tool_call_message
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.meter import tokens_to_chars
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.meter import tokens_to_chars
+from universal_agent.model.types import (
     FinishReason,
     Message,
     StreamChunk,
@@ -39,8 +39,14 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import CallSpec, LlmRegistry
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy, stream_with_retry
+from universal_agent.model.registry import (
+    CallSpec,
+    LlmRegistry,
+)
+from universal_agent.model.retry import (
+    RetryPolicy,
+    stream_with_retry,
+)
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,

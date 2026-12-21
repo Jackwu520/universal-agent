@@ -13,7 +13,7 @@ from enum import StrEnum
 
 from pydantic import Field
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.security.policy.permission import DecisionKind, PermissionMode
 
 

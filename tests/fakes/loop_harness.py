@@ -19,8 +19,11 @@ from fakes.fake_llm import FakeLlm
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.prompt import ContextSource
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
@@ -102,7 +105,7 @@ class Harness:
 
 
 def _no_retry() -> Any:
-    from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+    from universal_agent.model.retry import RetryPolicy
 
     return RetryPolicy(max_attempts=1, base_delay=0.0, max_delay=0.0)
 

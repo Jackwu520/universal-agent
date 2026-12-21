@@ -34,7 +34,7 @@ from universal_agent.agent.context.session.events import (
     message_payload,
 )
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     SystemMessage,
     TextBlock,
     ToolResultMessage,

@@ -19,8 +19,11 @@ import pytest
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.agent.context.memory.providers.scope import MemoryScope
 from universal_agent.agent.context.memory.providers.store import MemoryStore
-from universal_agent.agent.intelligence.contracts.types import Usage
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.types import Usage
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.proactive.contracts import (

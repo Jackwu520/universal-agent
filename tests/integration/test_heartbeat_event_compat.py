@@ -25,7 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.heartbeat.contracts import CheckRecord, CheckStatus
 from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore

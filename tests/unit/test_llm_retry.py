@@ -7,8 +7,12 @@ from collections.abc import Awaitable, Callable
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.contracts.types import LlmRequest, StreamChunk, user_text
-from universal_agent.agent.intelligence.routing.retry import (
+from universal_agent.model.types import (
+    LlmRequest,
+    StreamChunk,
+    user_text,
+)
+from universal_agent.model.retry import (
     RetryPolicy,
     RetryRecord,
     stream_with_retry,

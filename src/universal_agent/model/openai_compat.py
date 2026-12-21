@@ -28,8 +28,8 @@ from urllib.request import url2pathname
 import httpx
 from pydantic import Field, SecretStr
 
-from universal_agent.agent.intelligence.contracts.adapter import LlmAdapter
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.adapter import LlmAdapter
+from universal_agent.model.types import (
     AssistantMessage,
     BlockEnd,
     BlockStart,

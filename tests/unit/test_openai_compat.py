@@ -15,8 +15,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.types import (
     AssistantMessage,
     FinishReason,
     LlmRequest,
@@ -27,7 +27,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     tool_result,
     user_text,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import (
+from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
     to_usage,
@@ -261,7 +261,7 @@ async def test_provider_error_payload_is_raised() -> None:
 
 async def test_tool_result_and_assistant_conversion() -> None:
     """回传历史时必须能还原 tool_calls 与 tool 消息，否则第二轮请求会被 provider 拒。"""
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.openai_compat import to_openai_messages
 
     messages = [
         user_text("read it"),
@@ -310,7 +310,7 @@ def test_loopback_endpoints_are_recognised(base_url: str, expected: bool) -> Non
 
     这条是实测出来的：同一请求 `trust_env=False` 200（0.7s），`trust_env=True` 502（0.1s）。
     """
-    from universal_agent.agent.intelligence.providers.openai_compat import _is_loopback
+    from universal_agent.model.openai_compat import _is_loopback
 
     assert _is_loopback(base_url) is expected
 
@@ -326,8 +326,11 @@ def test_loopback_endpoints_are_recognised(base_url: str, expected: bool) -> Non
 
 
 def test_tool_result_with_an_image_becomes_two_messages(tmp_path) -> None:
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     picture = tmp_path / "view.jpg"
     picture.write_bytes(b"\xff\xd8\xff\xd9")
@@ -363,8 +366,11 @@ def test_tool_result_with_an_image_becomes_two_messages(tmp_path) -> None:
 
 def test_missing_image_file_does_not_break_the_request(tmp_path) -> None:
     """图丢了只是少一份证据，不该让整次请求失败。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     gone = tmp_path / "nope.jpg"
     messages = [
@@ -407,8 +413,11 @@ def test_consecutive_tool_results_put_all_pictures_in_one_user_message(tmp_path)
     """两条结果都带图时不能"tool、图、tool、图"地插：严格的网关要求同一次
     assistant(tool_calls) 的 tool 结果连在一起，中间插一条 user 会被拒。
     正确的形状是全部 tool 在前，图合成一条 user 在后，并说明每张图属于哪次调用。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     messages = [
         user_text("看一眼"),
@@ -457,8 +466,11 @@ def test_consecutive_tool_results_put_all_pictures_in_one_user_message(tmp_path)
 
 def test_two_pictures_from_one_result_say_they_come_from_one_result(tmp_path) -> None:
     """说明要讲清是"一条结果的两张"，不是"两条结果各一张"。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     messages = [
         AssistantMessage(content=[ToolCallBlock(id="c1", name="mobile_screenshot", arguments={})]),
@@ -485,8 +497,11 @@ def test_two_pictures_from_one_result_say_they_come_from_one_result(tmp_path) ->
 
 def test_one_missing_picture_keeps_the_other_and_says_which_one_is_gone(tmp_path) -> None:
     """一张读不到只影响它自己那条结果：另一张照发，说明里的序号按实际发出的算。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     messages = [
         _two_calls(),
@@ -522,8 +537,11 @@ def test_one_missing_picture_keeps_the_other_and_says_which_one_is_gone(tmp_path
 
 def test_pictures_are_sent_before_the_next_user_message(tmp_path) -> None:
     """一串工具结果后面还有 user 消息：图的 user 消息必须紧跟 tool 结果，不能越过它。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     messages = [
         AssistantMessage(content=[ToolCallBlock(id="c1", name="mobile_observe", arguments={})]),
@@ -546,8 +564,11 @@ def test_pictures_are_sent_before_the_next_user_message(tmp_path) -> None:
 
 def test_unreadable_picture_in_a_user_message_is_announced(tmp_path) -> None:
     """用户自己附的图读不到，同样要说出来。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, UserMessage
-    from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
+    from universal_agent.model.types import (
+    ImageBlock,
+    UserMessage,
+)
+    from universal_agent.model.openai_compat import to_openai_messages
 
     message = UserMessage(
         content=[
@@ -566,7 +587,10 @@ def test_unreadable_picture_in_a_user_message_is_announced(tmp_path) -> None:
 
 def test_history_keeps_the_path_not_the_bytes(tmp_path) -> None:
     """会话里存的是路径：base64 进历史会让每条日志变成几 MB。"""
-    from universal_agent.agent.intelligence.contracts.types import ImageBlock, ToolResultMessage
+    from universal_agent.model.types import (
+    ImageBlock,
+    ToolResultMessage,
+)
 
     picture = tmp_path / "view.jpg"
     picture.write_bytes(b"\xff\xd8\xff\xd9")

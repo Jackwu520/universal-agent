@@ -26,7 +26,7 @@ from typing import Any, TypeVar
 
 from pydantic import Field, field_validator
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.agent.runtime.proactive.contracts import (
     BudgetUsage,
     DecisionClaim,

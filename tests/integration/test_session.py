@@ -16,7 +16,7 @@ from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import default_registry
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.context.session.surface import fold_surface, fold_surface_detailed
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,

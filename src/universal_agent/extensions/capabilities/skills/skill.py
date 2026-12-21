@@ -27,7 +27,10 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,

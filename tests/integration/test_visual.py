@@ -9,13 +9,16 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
     WidgetBlock,
 )
-from universal_agent.agent.intelligence.providers.openai_compat import to_openai_messages
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.openai_compat import to_openai_messages
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.extensions.capabilities.tools.definitions.visual import (
     WidgetError,

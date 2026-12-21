@@ -19,7 +19,10 @@ from fastapi.testclient import TestClient
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import fold_goal
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,

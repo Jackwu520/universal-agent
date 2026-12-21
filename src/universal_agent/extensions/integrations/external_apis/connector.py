@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,

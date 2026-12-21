@@ -19,7 +19,10 @@ import typer
 
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.export import render_json, render_markdown
-from universal_agent.agent.intelligence.contracts.types import ReasoningDelta, TextDelta
+from universal_agent.model.types import (
+    ReasoningDelta,
+    TextDelta,
+)
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.agent.runtime.state.events import (

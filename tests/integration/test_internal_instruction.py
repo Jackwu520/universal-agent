@@ -20,7 +20,10 @@ from fakes.fake_llm import text_stream, tool_stream
 from fakes.loop_harness import Harness
 from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.log import SessionLog
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource, SourceBlock
+from universal_agent.model.prompt import (
+    ContextSource,
+    SourceBlock,
+)
 from universal_agent.agent.runtime.agent.inbox import (
     INTERNAL_INSTRUCTION_SOURCES,
     InboxItem,

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from universal_agent.agent.intelligence.contracts.meter import (
+from universal_agent.model.meter import (
     CHARS_PER_TOKEN,
     IMAGE_CHARS,
     TokenMeter,
     effective_input_budget,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     ImageBlock,
     TextBlock,
     ToolResultMessage,
@@ -16,7 +16,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import ModelCapability
+from universal_agent.model.registry import ModelCapability
 
 
 def _tool(name: str, description: str) -> ToolSchema:

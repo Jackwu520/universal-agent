@@ -15,7 +15,7 @@ from universal_agent.agent.context.builder.builder import (
     group_units,
 )
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     FinishReason,
     ImageBlock,

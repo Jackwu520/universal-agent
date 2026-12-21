@@ -29,11 +29,14 @@ from universal_agent.agent.context.memory.providers.store import (
     MemoryStore,
     Origin,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     LlmRequest,
     ToolResultMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.configuration.config import Settings

@@ -25,7 +25,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-from universal_agent.agent.intelligence.contracts.types import SystemMessage, TextBlock
+from universal_agent.model.types import (
+    SystemMessage,
+    TextBlock,
+)
 
 IDENTITY = """你是 Universal Agent，一个可以长期运行、可扩展的通用智能体。
 

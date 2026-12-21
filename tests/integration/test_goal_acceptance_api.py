@@ -10,7 +10,10 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from fakes.fake_llm import FakeLlm
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,

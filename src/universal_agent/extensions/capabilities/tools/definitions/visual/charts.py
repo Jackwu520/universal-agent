@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.intelligence.contracts.types import WidgetBlock
+from universal_agent.model.types import WidgetBlock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import (
     ToolContext,

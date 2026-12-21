@@ -30,7 +30,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     JsonValue,
     Message,
     SystemMessage,
@@ -563,7 +563,7 @@ class ProactiveEngine:
             if result.usage is not None and result.usage.output_tokens > 0:
                 delta_out = result.usage.output_tokens
             elif result.ok:
-                from universal_agent.agent.intelligence.contracts.meter import chars_to_tokens
+                from universal_agent.model.meter import chars_to_tokens
 
                 delta_out = chars_to_tokens(result.text)
             else:

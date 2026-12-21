@@ -19,8 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.intelligence.contracts.meter import chars_to_tokens
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.meter import chars_to_tokens
+from universal_agent.model.types import (
     FinishChunk,
     LlmRequest,
     LlmTraceContext,

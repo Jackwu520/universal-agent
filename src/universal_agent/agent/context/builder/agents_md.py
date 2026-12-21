@@ -24,7 +24,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from universal_agent.agent.intelligence.prompting.prompt import (
+from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
     has_critical_rule,

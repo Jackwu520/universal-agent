@@ -19,18 +19,18 @@ from universal_agent.agent.context.session.events import SessionEventType, TurnE
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.repair import repair
 from universal_agent.agent.context.session.store import JsonlStore
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     SystemMessage,
     TextBlock,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     CallSpec,
     LlmRegistry,
     ModelCapability,
     ModelSelection,
 )
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
 from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig

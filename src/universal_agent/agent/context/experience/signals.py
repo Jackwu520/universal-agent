@@ -46,7 +46,7 @@ from universal_agent.agent.context.session.events import (
     SessionEventType,
     int_field,
 )
-from universal_agent.agent.intelligence.contracts.types import ToolResultMessage
+from universal_agent.model.types import ToolResultMessage
 from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.fingerprint import (
     call_identity,

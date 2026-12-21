@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from universal_agent.agent.intelligence.contracts.types import ImageBlock
+from universal_agent.model.types import ImageBlock
 
 
 class InboxKind(StrEnum):

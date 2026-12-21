@@ -19,7 +19,7 @@ from typing import Any, TypeVar, cast
 
 from pydantic import BaseModel, Field
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     JsonValue,
     StrictModel,
     ToolSchema,

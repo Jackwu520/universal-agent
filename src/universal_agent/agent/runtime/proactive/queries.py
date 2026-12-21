@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue
+from universal_agent.model.types import JsonValue
 from universal_agent.agent.runtime.proactive.contracts import QueryKind, QueryOutcome
 
 MAX_QUERY_TEXT_CHARS = 256

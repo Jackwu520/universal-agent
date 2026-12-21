@@ -12,7 +12,7 @@ import json
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     BlockEnd,
     BlockStart,
     FinishChunk,

@@ -58,7 +58,7 @@ from universal_agent.agent.context.session.events import (
     message_payload,
 )
 from universal_agent.agent.context.session.store import SessionMeta
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolResultMessage,

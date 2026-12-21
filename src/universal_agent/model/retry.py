@@ -15,7 +15,10 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 
-from universal_agent.agent.intelligence.contracts.types import StreamChunk, StrictModel
+from universal_agent.model.types import (
+    StreamChunk,
+    StrictModel,
+)
 from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,

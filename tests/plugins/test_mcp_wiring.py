@@ -23,8 +23,11 @@ from pathlib import Path
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.types import ToolCallBlock
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.extensions.capabilities.contracts.types import ToolContext
 from universal_agent.extensions.capabilities.tools.executor.executor import ToolExecutor
 from universal_agent.extensions.integrations.mcp.client import DEFAULT_NOTE, McpError

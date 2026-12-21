@@ -18,7 +18,7 @@ from enum import StrEnum
 
 from pydantic import Field
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import as_agent_error
 from universal_agent.kernel.cancel import (

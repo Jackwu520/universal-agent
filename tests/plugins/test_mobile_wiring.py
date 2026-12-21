@@ -19,8 +19,14 @@ import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.context.session.events import SessionEventType, TurnEndReason
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock, ToolResultMessage
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.types import (
+    ToolCallBlock,
+    ToolResultMessage,
+)
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.errors import (
     ConfigError,
     ErrorCode,

@@ -47,8 +47,8 @@ from universal_agent.agent.context.session.events import SessionEventType
 from universal_agent.agent.context.session.goal import SessionGoalService, fold_goal
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.projection import goal_of, latest_todos
-from universal_agent.agent.intelligence.contracts.types import ImageBlock
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry
+from universal_agent.model.types import ImageBlock
+from universal_agent.model.registry import LlmRegistry
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import (
     ConfigError,

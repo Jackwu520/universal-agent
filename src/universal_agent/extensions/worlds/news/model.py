@@ -14,7 +14,7 @@ from datetime import datetime
 
 from pydantic import Field, model_validator
 
-from universal_agent.agent.intelligence.contracts.types import StrictModel
+from universal_agent.model.types import StrictModel
 
 # 摘要短于这个长度就不叫"内容详情"。40 是实测档：`jiemian` 的导语 p50=16、
 # `tmtpost` 22、`infoq` 的占位符 7 全在下面；`ifanr` 67、`sspai` 109 在上面。

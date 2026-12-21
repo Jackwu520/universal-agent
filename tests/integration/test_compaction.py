@@ -34,7 +34,7 @@ from universal_agent.agent.context.session.events import (
 from universal_agent.agent.context.session.log import SessionLog
 from universal_agent.agent.context.session.store import JsonlStore
 from universal_agent.agent.context.session.surface import fold_surface, fold_surface_nodes
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     AssistantMessage,
     TextBlock,
     ToolCallBlock,
@@ -42,8 +42,11 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     UserMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.errors import LlmError
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.clock import FrozenClock
@@ -369,7 +372,10 @@ def test_summarize_degrades_empty_summary() -> None:
 
 def test_tool_stream_history_is_not_compacted_into_orphans() -> None:
     """直接校验 plan 的边界落点：切点之前最后一组不能是 assistant(tool_calls)。"""
-    from universal_agent.agent.intelligence.contracts.types import ToolCallBlock, ToolResultMessage
+    from universal_agent.model.types import (
+    ToolCallBlock,
+    ToolResultMessage,
+)
 
     compactor = Compactor(threshold_chars=50, keep_chars=10)
     nodes = [
@@ -918,11 +924,11 @@ def test_summary_request_is_clamped_to_input_budget() -> None:
     """
     import asyncio
 
-    from universal_agent.agent.intelligence.contracts.meter import (
-        CHARS_PER_TOKEN,
-        effective_input_budget,
-    )
-    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+    from universal_agent.model.meter import (
+    CHARS_PER_TOKEN,
+    effective_input_budget,
+)
+    from universal_agent.model.registry import ModelCapability
 
     decision = effective_input_budget(
         ModelCapability(context_window=4_000, source="explicit"), requested_output=3_072
@@ -976,8 +982,8 @@ def test_summary_max_tokens_never_exceeds_input_budget_or_model_cap() -> None:
     """
     import asyncio
 
-    from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
-    from universal_agent.agent.intelligence.routing.registry import ModelCapability
+    from universal_agent.model.meter import effective_input_budget
+    from universal_agent.model.registry import ModelCapability
 
     nodes: list[tuple[int, UserMessage]] = [
         (index * 2, _user(f"第 {index} 个问题：" + "背景" * 700)) for index in range(30)

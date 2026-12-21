@@ -8,12 +8,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from universal_agent.agent.intelligence.contracts.types import user_text
-from universal_agent.agent.intelligence.providers.openai_compat import (
+from universal_agent.model.types import user_text
+from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
     ModelSelection,

@@ -22,9 +22,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.meter import chars_to_tokens
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.meter import chars_to_tokens
+from universal_agent.model.types import (
     FinishReason,
     LlmRequest,
     Message,
@@ -32,7 +32,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     Usage,
     message_text,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     CallSpec,
     LlmRegistry,
     ModelSelection,

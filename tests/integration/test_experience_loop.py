@@ -23,12 +23,15 @@ import pytest
 
 from universal_agent.agent.context.experience.evidence import QUOTE_MIN_CHARS
 from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     LlmRequest,
     StreamChunk,
     ToolResultMessage,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelSelection
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelSelection,
+)
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.extensions.capabilities.contracts.types import ToolContext

@@ -33,7 +33,7 @@ from universal_agent.agent.context.session.events import (
     SessionEventType,
     message_payload,
 )
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
     UserMessage,

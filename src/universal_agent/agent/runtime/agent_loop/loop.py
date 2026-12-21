@@ -76,9 +76,12 @@ from universal_agent.agent.context.session.task_memory import (
     TaskSnapshot,
     _goal_is_active,
 )
-from universal_agent.agent.intelligence.contracts.fold import fold_chunks
-from universal_agent.agent.intelligence.contracts.meter import TokenMeter, effective_input_budget
-from universal_agent.agent.intelligence.contracts.types import (
+from universal_agent.model.fold import fold_chunks
+from universal_agent.model.meter import (
+    TokenMeter,
+    effective_input_budget,
+)
+from universal_agent.model.types import (
     FinishChunk,
     FinishReason,
     ImageBlock,
@@ -96,7 +99,7 @@ from universal_agent.agent.intelligence.contracts.types import (
     UserMessage,
     new_llm_request_id,
 )
-from universal_agent.agent.intelligence.prompting.prompt import (
+from universal_agent.model.prompt import (
     BuiltPrompt,
     ContextSource,
     PromptBuilder,
@@ -105,14 +108,14 @@ from universal_agent.agent.intelligence.prompting.prompt import (
     summary_inject_limit,
     system_budget_for,
 )
-from universal_agent.agent.intelligence.routing.registry import (
+from universal_agent.model.registry import (
     BudgetDecision,
     CallSpec,
     LlmRegistry,
     ModelCapability,
     ModelSelection,
 )
-from universal_agent.agent.intelligence.routing.retry import (
+from universal_agent.model.retry import (
     RetryPolicy,
     RetryRecord,
     stream_with_retry,

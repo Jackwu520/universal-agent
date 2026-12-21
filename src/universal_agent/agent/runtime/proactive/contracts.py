@@ -25,7 +25,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
-from universal_agent.agent.intelligence.contracts.types import JsonValue, StrictModel
+from universal_agent.model.types import (
+    JsonValue,
+    StrictModel,
+)
 from universal_agent.platform.infrastructure.scheduler.contracts import to_utc
 
 

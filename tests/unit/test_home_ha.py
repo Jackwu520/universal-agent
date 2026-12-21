@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.extensions.capabilities.contracts.types import (
     ActionStatus,
     ToolContext,

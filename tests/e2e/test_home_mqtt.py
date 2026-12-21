@@ -24,7 +24,7 @@ import pytest
 from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.extensions.capabilities.contracts.types import (
     ActionStatus,

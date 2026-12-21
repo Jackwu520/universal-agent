@@ -57,15 +57,21 @@ from universal_agent.agent.context.session.repair import (
     repair,
 )
 from universal_agent.agent.context.session.store import JsonlStore, SessionMeta
-from universal_agent.agent.intelligence.contracts.meter import effective_input_budget
-from universal_agent.agent.intelligence.contracts.types import JsonValue, Usage
-from universal_agent.agent.intelligence.prompting.prompt import ContextSource
-from universal_agent.agent.intelligence.providers.openai_compat import (
+from universal_agent.model.meter import effective_input_budget
+from universal_agent.model.types import (
+    JsonValue,
+    Usage,
+)
+from universal_agent.model.prompt import ContextSource
+from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
 )
-from universal_agent.agent.intelligence.routing.registry import LlmRegistry, ModelCapability
-from universal_agent.agent.intelligence.routing.retry import RetryPolicy
+from universal_agent.model.registry import (
+    LlmRegistry,
+    ModelCapability,
+)
+from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import (
     AgentError,

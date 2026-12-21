@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from universal_agent.agent.intelligence.contracts.types import ToolCallBlock
+from universal_agent.model.types import ToolCallBlock
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.extensions.capabilities.contracts.types import ToolContext, ToolDefinition

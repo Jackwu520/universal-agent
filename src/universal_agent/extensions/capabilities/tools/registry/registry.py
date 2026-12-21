@@ -13,7 +13,7 @@ import dataclasses
 import re
 from collections.abc import Iterable, Sequence
 
-from universal_agent.agent.intelligence.contracts.types import ToolSchema
+from universal_agent.model.types import ToolSchema
 from universal_agent.extensions.capabilities.contracts.types import ToolDefinition
 
 _NAME_OK = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
