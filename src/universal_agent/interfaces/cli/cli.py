@@ -44,10 +44,10 @@ from universal_agent.interfaces.api.server import (
     stop_backend,
 )
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.logging.logging import setup_logging
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
-from universal_agent.platform.infrastructure.observability.summary import (
+from universal_agent.config.settings import Settings
+from universal_agent.observability.logging import setup_logging
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.observability.summary import (
     failure_reason,
     tool_summary,
 )

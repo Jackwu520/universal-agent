@@ -28,7 +28,7 @@ from universal_agent.kernel.todo import (
     TodoItem,
     TodoStatus,
 )
-from universal_agent.platform.infrastructure.observability.summary import tool_summary
+from universal_agent.observability.summary import tool_summary
 from universal_agent.security.permission import PermissionMode
 
 START = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)

@@ -43,7 +43,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     TERMINAL_TRIGGER_STATUSES,
     MissedPolicy,
     ScheduleDefinition,

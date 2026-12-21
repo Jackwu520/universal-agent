@@ -36,7 +36,7 @@ from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.tool.types import ToolContext
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,

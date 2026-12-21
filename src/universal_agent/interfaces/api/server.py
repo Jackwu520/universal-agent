@@ -50,7 +50,10 @@ else:  # pragma: no cover - 平台分支
 if TYPE_CHECKING:  # pragma: no cover - 只为类型检查，运行时不导入
     import uvicorn
 
-from universal_agent.platform.configuration.config import Settings, load_dotenv
+from universal_agent.config.settings import (
+    Settings,
+    load_dotenv,
+)
 
 APP_NAME = "UniversalAgent"
 PORT_FILE = "ui-port"
@@ -782,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = desktop_settings(paths)
         uvicorn_level = "info" if args.debug else "warning"
     else:
-        from universal_agent.platform.infrastructure.logging.logging import setup_logging
+        from universal_agent.observability.logging import setup_logging
 
         settings = Settings.load()
         setup_logging(args.log_level.upper(), json_output=settings.json_logs)

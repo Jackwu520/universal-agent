@@ -39,16 +39,19 @@ from universal_agent.kernel.goal import (
 )
 from universal_agent.kernel.ids import SessionId
 from universal_agent.interfaces.api import server
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.events import (
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
     event_content_hash,
 )
-from universal_agent.platform.events.contracts import build_event_trigger_record
-from universal_agent.platform.events.store import EventLifecycleStatus, StoredEvent
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.event.contracts import build_event_trigger_record
+from universal_agent.event.store import (
+    EventLifecycleStatus,
+    StoredEvent,
+)
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,

@@ -21,7 +21,7 @@ from universal_agent.kernel.clock import (
     SystemClock,
 )
 from universal_agent.world.home.caps import HomeStore
-from universal_agent.platform.events.contracts import (
+from universal_agent.event.contracts import (
     EventPublisher,
     ExternalEvent,
     PublishResult,

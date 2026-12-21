@@ -39,9 +39,12 @@ from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.agent.runtime.heartbeat.service import HeartbeatError
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.events import ExternalEvent, TriggerRule
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import (
+    ExternalEvent,
+    TriggerRule,
+)
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     ScheduleKind,
     TriggerOrigin,

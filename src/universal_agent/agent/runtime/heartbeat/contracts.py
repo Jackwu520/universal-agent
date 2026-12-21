@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, field_validator, model_validator
 
 from universal_agent.model.types import StrictModel
-from universal_agent.platform.infrastructure.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import to_utc
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _TASK_ID_RE = re.compile(r"^hb_[0-9a-f]{8,16}$")

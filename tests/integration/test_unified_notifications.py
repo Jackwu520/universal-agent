@@ -635,7 +635,7 @@ def test_reminder_notice_bridge_dedupes_by_fire_key(tmp_path: Path) -> None:
     """到点提醒走 ReminderNotice；重复投递同一 fire_key 不得创建两条通知。"""
     from universal_agent.kernel.bus import TypedEventBus
     from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
-    from universal_agent.platform.infrastructure.scheduler.contracts import ReminderNotice
+    from universal_agent.scheduler.contracts import ReminderNotice
 
     bus = TypedEventBus()
     svc = build_notification_service(tmp_path, bus)

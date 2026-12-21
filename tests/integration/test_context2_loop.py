@@ -46,7 +46,7 @@ from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,

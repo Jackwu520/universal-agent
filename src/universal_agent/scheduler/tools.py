@@ -25,7 +25,7 @@ from universal_agent.tool.types import (
     ToolDefinition,
     ToolOutcome,
 )
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.reminders import (
     Reminder,
     ReminderKind,
     ReminderScheduler,

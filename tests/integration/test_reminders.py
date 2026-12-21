@@ -16,7 +16,7 @@ from universal_agent.tool.types import ToolContext
 from universal_agent.scheduler.tools import build_reminder_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.reminders import (
     EVENT_NOTICE,
     ReminderKind,
     ReminderScheduler,

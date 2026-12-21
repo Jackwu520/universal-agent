@@ -139,7 +139,7 @@ from universal_agent.platform.bootstrap.persistent import (
     PersistentTaskDriver,
     RoundBody,
 )
-from universal_agent.platform.configuration.config import (
+from universal_agent.config.settings import (
     Settings,
     refresh_model_budget,
     update_env_file,
@@ -148,7 +148,7 @@ from universal_agent.tool.execution.local import (
     ExecError,
     Workspace,
 )
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.security.contracts import (
     ApprovalDecisionScope,
     GrantScope,

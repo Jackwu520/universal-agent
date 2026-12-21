@@ -182,26 +182,27 @@ from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
 from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
-from universal_agent.platform.configuration.config import (
+from universal_agent.config.settings import (
     Settings,
     load_dotenv,
     refresh_model_budget,
 )
-from universal_agent.platform.events import EventStore, EventTriggerService
+from universal_agent.event.store import EventStore
+from universal_agent.event.service import EventTriggerService
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,
 )
-from universal_agent.platform.infrastructure.observability.llm_trace import LlmTraceStore
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.observability.llm_trace import LlmTraceStore
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.scheduler.contracts import (
     ScheduleKind,
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )

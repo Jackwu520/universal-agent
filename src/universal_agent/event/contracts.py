@@ -35,7 +35,7 @@ from universal_agent.model.types import (
     JsonValue,
     StrictModel,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     TriggerOrigin,
     TriggerReason,
     TriggerRecord,

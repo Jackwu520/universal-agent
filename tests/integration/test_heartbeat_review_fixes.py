@@ -54,8 +54,8 @@ from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.heartbeat_wiring import RuntimeHeartbeatRunner
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.scheduler.contracts import EVENT_NOTICE
+from universal_agent.config.settings import Settings
+from universal_agent.scheduler.contracts import EVENT_NOTICE
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,

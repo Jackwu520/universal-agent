@@ -27,8 +27,8 @@ from universal_agent.platform.bootstrap.lifecycle import (
     RuntimeLifecycle,
     ServicePhase,
 )
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.config.settings import Settings
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
     ReminderNotice,
@@ -44,12 +44,12 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     dedupe_key_for,
     trigger_id_for,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.platform.infrastructure.scheduler.store import (
+from universal_agent.scheduler.store import (
     SchedulerStateError,
     SchedulerStore,
 )

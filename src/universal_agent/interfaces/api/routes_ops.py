@@ -33,7 +33,7 @@ from universal_agent.interfaces.api.product_support import (
     require_loopback,
 )
 from universal_agent.interfaces.api.product_views import settings_with_budget
-from universal_agent.platform.infrastructure.scheduler.reminders import ReminderKind
+from universal_agent.scheduler.reminders import ReminderKind
 
 # 通知历史 / ack 的进程内上限已在 NoticeHistory 里约束（200 条）。
 _MAX_PAGE = 200
@@ -757,7 +757,7 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
         return sched
 
     def _sched_enums(names: tuple[str, ...]) -> tuple[Any, ...]:
-        module = _lazy_module("universal_agent.platform.infrastructure.scheduler.contracts")
+        module = _lazy_module("universal_agent.scheduler.contracts")
         if module is None:
             raise feature_unavailable("scheduler", "调度契约模块不可用")
         return tuple(getattr(module, name) for name in names)
@@ -958,7 +958,7 @@ def register_ops_routes(api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str,
         return events
 
     def _event_enums() -> Any:
-        module = _lazy_module("universal_agent.platform.events.contracts")
+        module = _lazy_module("universal_agent.event.contracts")
         if module is None:
             raise feature_unavailable("events", "事件触发契约模块不可用")
         return module

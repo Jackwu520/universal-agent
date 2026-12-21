@@ -51,10 +51,10 @@ from universal_agent.agent.runtime.proactive.queries import (
 )
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.proactive.store import ProactiveStore
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.events.contracts import TriggerRule
+from universal_agent.config.settings import Settings
+from universal_agent.event.contracts import TriggerRule
 from universal_agent.tool.execution.handles import ExecRegistry
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 _LOGGER = logging.getLogger(__name__)

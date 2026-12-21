@@ -15,15 +15,15 @@ import pytest
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     MissedPolicy,
     ScheduleKind,
     ScheduleTiming,
     ScheduleType,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.store import SchedulerStore
 
 START = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 

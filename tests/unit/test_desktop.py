@@ -147,8 +147,8 @@ def test_default_ui_dir_points_to_repo_frontend_dist(monkeypatch) -> None:
     指到 <repo>/src/frontend/dist，导致根路径 404 且没有任何启动报错。
     `dist` 不进版本库、CI 也不构建，所以把 is_dir 钉成真，让断言只测路径层级。
     """
-    from universal_agent.platform.configuration import config as config_module
-    from universal_agent.platform.configuration.config import _default_ui_dir
+    from universal_agent.config import config as config_module
+    from universal_agent.config.settings import _default_ui_dir
 
     expected = Path(config_module.__file__).resolve().parents[4] / "frontend" / "dist"
     monkeypatch.setattr(Path, "is_dir", lambda self: True)

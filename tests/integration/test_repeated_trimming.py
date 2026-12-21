@@ -31,7 +31,7 @@ from universal_agent.kernel.goal import (
 )
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.persistent import PersistentTaskDriver, RuntimeTaskHost
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")

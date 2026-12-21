@@ -13,7 +13,7 @@ from pathlib import Path
 
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.platform.infrastructure.scheduler.reminders import (
+from universal_agent.scheduler.reminders import (
     EVENT_NOTICE,
     ReminderKind,
     ReminderNotice,

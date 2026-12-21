@@ -21,7 +21,7 @@ from universal_agent.platform.bootstrap.notification_wiring import (
     build_notification_service,
     emit_proactive_notice,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -32,7 +32,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 18, 8, 0, tzinfo=UTC)

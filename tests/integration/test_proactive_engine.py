@@ -46,13 +46,13 @@ from universal_agent.agent.runtime.proactive.queries import (
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.proactive.store import ProactiveStore
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_query_providers
-from universal_agent.platform.events import (
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
 )
-from universal_agent.platform.events.contracts import build_event_trigger_record
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.event.contracts import build_event_trigger_record
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -63,8 +63,8 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import UnifiedScheduler
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.engine import UnifiedScheduler
+from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 START = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)

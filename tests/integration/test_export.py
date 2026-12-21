@@ -23,7 +23,7 @@ from universal_agent.model.types import (
 )
 from universal_agent.kernel.clock import FrozenClock
 from universal_agent.kernel.ids import new_session_id
-from universal_agent.platform.infrastructure.observability.summary import (
+from universal_agent.observability.summary import (
     failure_reason,
     tool_summary,
 )

@@ -34,7 +34,7 @@ from universal_agent.kernel.cancel import (
     CancelToken,
 )
 from universal_agent.agent.runtime.task.jobs import EVENT_JOB_FINISHED, JobManager, JobState
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
+from universal_agent.observability.metrics import SessionMetrics
 
 
 def _user(text: str) -> UserMessage:

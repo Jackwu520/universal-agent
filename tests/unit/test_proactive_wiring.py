@@ -29,7 +29,7 @@ from universal_agent.platform.bootstrap.proactive_wiring import (
     proactive_config_from_settings,
     proactive_llm_env,
 )
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 
 T0 = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
 

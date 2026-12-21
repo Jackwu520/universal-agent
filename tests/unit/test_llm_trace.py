@@ -30,7 +30,7 @@ from universal_agent.model.retry import (
     stream_with_retry,
 )
 from universal_agent.kernel.errors import LlmError
-from universal_agent.platform.infrastructure.observability.llm_trace import (
+from universal_agent.observability.llm_trace import (
     CATEGORIES,
     LlmTraceConfig,
     LlmTraceStore,

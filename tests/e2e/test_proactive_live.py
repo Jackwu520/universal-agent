@@ -41,14 +41,14 @@ from universal_agent.agent.runtime.proactive.store import ProactiveStore
 from universal_agent.platform.bootstrap.proactive_wiring import (
     build_proactive_query_providers,
 )
-from universal_agent.platform.events.contracts import (
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
     build_event_trigger_record,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import TriggerStatus
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.contracts import TriggerStatus
+from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 pytestmark = pytest.mark.live

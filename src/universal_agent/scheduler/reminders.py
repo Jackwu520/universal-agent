@@ -39,7 +39,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
     ReminderNotice,
@@ -51,12 +51,12 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     to_utc,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import (
+from universal_agent.scheduler.engine import (
     POLL_INTERVAL_S,
     TriggerConsumer,
     UnifiedScheduler,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 
 # 轮询间隔。取 1s 是"够快且开销可忽略"的折中：提醒的粒度是分钟，没人要求毫秒级。
 # 注：常量定义在 engine.py，这里重导出保持旧导入路径可用。

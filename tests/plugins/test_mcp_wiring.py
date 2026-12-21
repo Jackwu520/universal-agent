@@ -35,7 +35,7 @@ from universal_agent.mcp.client import (
     McpError,
 )
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import (
     DangerLevel,
     PermissionMode,

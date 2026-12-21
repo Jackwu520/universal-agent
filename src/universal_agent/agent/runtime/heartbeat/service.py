@@ -58,7 +58,7 @@ from universal_agent.agent.runtime.heartbeat.contracts import (
 )
 from universal_agent.agent.runtime.heartbeat.store import HeartbeatStore
 from universal_agent.agent.runtime.state.events import EVENT_NOTICE, NoticeRaised
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     MissedPolicy,
     ScheduleKind,
     ScheduleStatus,
@@ -68,7 +68,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import TriggerOutcome
+from universal_agent.scheduler.engine import TriggerOutcome
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -34,7 +34,7 @@ from universal_agent.agent.runtime.proactive.contracts import (
     DecisionRecord,
     DecisionStatus,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import to_utc
 
 T = TypeVar("T")
 

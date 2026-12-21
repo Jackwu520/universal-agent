@@ -330,7 +330,7 @@ def selftest() -> int:
     """
     import asyncio
 
-    from universal_agent.platform.configuration.config import Settings
+    from universal_agent.config.settings import Settings
     from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,

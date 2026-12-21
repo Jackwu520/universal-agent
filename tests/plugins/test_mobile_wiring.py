@@ -34,7 +34,7 @@ from universal_agent.kernel.errors import (
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import MobileSnapshot
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 

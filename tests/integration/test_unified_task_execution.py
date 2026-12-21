@@ -31,8 +31,8 @@ from universal_agent.kernel.task import (
     TaskActor,
 )
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.config.settings import Settings
+from universal_agent.scheduler.contracts import (
     ScheduleKind,
     ScheduleTiming,
     ScheduleType,

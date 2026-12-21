@@ -49,7 +49,7 @@ from universal_agent.agent.runtime.agent_loop.loop import Agent, AgentConfig
 from universal_agent.platform.bootstrap.application import build_default_tools
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.tool.execution.local import (
     LocalExecution,
     Workspace,
@@ -192,7 +192,7 @@ def test_clamp_raises_when_reserve_consumes_window(tmp_path: Path) -> None:
         )
 
     # 热更新路径同一口径：refresh_model_budget 也不能把窗口夹成不可用的 0。
-    from universal_agent.platform.configuration.config import refresh_model_budget
+    from universal_agent.config.settings import refresh_model_budget
 
     base = _settings(tmp_path)
     with pytest.raises(ConfigError, match="UA_LLM_CONTEXT_WINDOW"):
@@ -201,7 +201,7 @@ def test_clamp_raises_when_reserve_consumes_window(tmp_path: Path) -> None:
 
 def test_refresh_budget_keeps_existing_budget_when_env_omits_it(tmp_path: Path) -> None:
     """P3-03：只改模型/窗口的局部更新缺少 UA_MAX_PROMPT_CHARS 时不得重置预算为默认值。"""
-    from universal_agent.platform.configuration.config import refresh_model_budget
+    from universal_agent.config.settings import refresh_model_budget
 
     base = _settings(tmp_path, UA_MAX_PROMPT_CHARS="40k")
     assert base.max_prompt_chars == 40_000
@@ -412,7 +412,7 @@ async def test_presend_plus_overflow_compaction_is_bounded(tmp_path: Path) -> No
 
 def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) -> None:
     """UA_WORKSPACES 用 os.pathsep 分隔：Windows 路径含冒号，不能用冒号切。"""
-    from universal_agent.platform.configuration.config import Settings
+    from universal_agent.config.settings import Settings
 
     first = tmp_path / "one"
     second = tmp_path / "two"
@@ -428,7 +428,7 @@ def test_workspace_allowlist_parses_semicolon_separated_paths(tmp_path: Path) ->
 
 def test_imbalanced_output_reserve_warns_before_requests_fail(tmp_path: Path, caplog) -> None:
     """P1-3：还没吃满窗口但比例失衡时提前告警，字段指向明确。"""
-    with caplog.at_level(logging.WARNING, logger="universal_agent.platform.configuration.config"):
+    with caplog.at_level(logging.WARNING, logger="universal_agent.config.settings"):
         settings = _settings(
             tmp_path,
             UA_LLM_CONTEXT_WINDOW="8k",

@@ -21,7 +21,7 @@ from universal_agent.model.registry import (
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.platform.bootstrap.application import Runtime
 from universal_agent.platform.bootstrap.lifecycle import LifecycleState
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")

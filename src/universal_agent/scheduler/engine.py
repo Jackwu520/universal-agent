@@ -42,7 +42,7 @@ from universal_agent.kernel.clock import (
     SystemClock,
 )
 from universal_agent.kernel.clock import sleep as clock_sleep
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
     ReminderNotice,
@@ -60,7 +60,7 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     plan_due,
     to_utc,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 
 _LOGGER = logging.getLogger(__name__)
 

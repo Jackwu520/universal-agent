@@ -29,7 +29,7 @@ from universal_agent.model.types import (
     JsonValue,
     StrictModel,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import to_utc
 
 
 class DecisionKind(StrEnum):

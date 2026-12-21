@@ -43,7 +43,7 @@ from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.agent.runtime.agent_loop.loop import AgentConfig
 from universal_agent.platform.bootstrap.application import Runtime
-from universal_agent.platform.configuration.config import Settings
+from universal_agent.config.settings import Settings
 from universal_agent.security.permission import PermissionMode
 
 SELECTION = ModelSelection(provider="fake", model="m")

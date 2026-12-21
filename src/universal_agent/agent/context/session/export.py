@@ -15,8 +15,8 @@ from universal_agent.model.types import (
     JsonValue,
     ToolResultMessage,
 )
-from universal_agent.platform.infrastructure.observability.metrics import SessionMetrics
-from universal_agent.platform.infrastructure.observability.summary import (
+from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.observability.summary import (
     failure_reason,
     tool_summary,
 )

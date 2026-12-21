@@ -64,8 +64,11 @@ from universal_agent.agent.runtime.proactive.queries import (
     validate_query,
 )
 from universal_agent.agent.runtime.proactive.store import ProactiveStore
-from universal_agent.platform.events.contracts import RuleStatus, TriggerRule
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.event.contracts import (
+    RuleStatus,
+    TriggerRule,
+)
+from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
@@ -74,11 +77,11 @@ from universal_agent.platform.infrastructure.scheduler.contracts import (
     TriggerStatus,
     to_utc,
 )
-from universal_agent.platform.infrastructure.scheduler.engine import (
+from universal_agent.scheduler.engine import (
     TriggerOutcome,
     UnifiedScheduler,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 from universal_agent.security.proactive import ProactiveAuthorizer
 
 _LOGGER = logging.getLogger(__name__)

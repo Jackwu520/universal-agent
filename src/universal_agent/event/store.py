@@ -41,13 +41,13 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.platform.events.contracts import (
+from universal_agent.event.contracts import (
     ExternalEvent,
     RuleStatus,
     TriggerRule,
     event_content_hash,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import to_utc
 
 _LOGGER = logging.getLogger(__name__)
 

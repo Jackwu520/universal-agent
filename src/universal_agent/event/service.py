@@ -40,7 +40,7 @@ from universal_agent.kernel.clock import (
     SystemClock,
 )
 from universal_agent.kernel.clock import sleep as clock_sleep
-from universal_agent.platform.events.contracts import (
+from universal_agent.event.contracts import (
     EVENT_EXTERNAL,
     ExternalEvent,
     PublishResult,
@@ -50,20 +50,20 @@ from universal_agent.platform.events.contracts import (
     build_event_trigger_record,
     rule_matches_event,
 )
-from universal_agent.platform.events.store import (
+from universal_agent.event.store import (
     EventLifecycleStatus,
     EventStore,
     StoredEvent,
     rule_state_key,
 )
-from universal_agent.platform.infrastructure.scheduler.contracts import (
+from universal_agent.scheduler.contracts import (
     TriggerOrigin,
     TriggerRecord,
     TriggerStatus,
     event_dedupe_key_for,
     to_utc,
 )
-from universal_agent.platform.infrastructure.scheduler.store import SchedulerStore
+from universal_agent.scheduler.store import SchedulerStore
 
 _LOGGER = logging.getLogger(__name__)
 
