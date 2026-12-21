@@ -116,6 +116,12 @@ BACK_EDGES: dict[tuple[str, str], str] = {
         "同上：memory 检索时借 task.memory.render 渲染任务型条目，"
         "只读投影，不产生任何写回。"
     ),
+    ("task", "notification"): (
+        "任务终态链（rounds.py 的 finalize/followup）直接调用通知域公共适配层"
+        " emit_task_notice 与 NoticeType 契约：终态补偿通知是任务域的职责语义，"
+        "经组合根中转只会让 bootstrap 知道太多任务内部终态细节；通知核心仍不反向"
+        "依赖任务域。"
+    ),
     ("observability", "session"): (
         "metrics.py 从 session 事件派生指标：指标是事实的投影，"
         "不是可观察性反向依赖会话；把它挪进 session 才算真正消除，"
