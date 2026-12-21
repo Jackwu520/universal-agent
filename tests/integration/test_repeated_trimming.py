@@ -58,6 +58,11 @@ def _settings(tmp_path: Path) -> Settings:
         max_steps=20,
         # 工具结果必须内联，否则落盘之后上下文根本不长，裁剪不会被触发。
         spill_max_inline_chars=200_000,
+        # 第一层结果治理会按 max_prompt_chars//50（此处 180 字）压短单条结果，
+        # 5 次 read_file 的长结果就进不了上下文；显式关闭，保留"预算小、工具结果长"
+        # 的原始场景，让重复裁剪真实发生。
+        tool_result_single_chars=0,
+        tool_result_batch_chars=0,
     )
 
 
@@ -152,6 +157,8 @@ async def test_repeated_trimming_writes_only_valid_ranges(tmp_path: Path) -> Non
 
         nodes = fold_surface_nodes(events)
         assert nodes, "折叠结果不能为空"
+        # 重放一致性：同一份日志再折一次，节点序列必须逐项一致。
+        assert fold_surface_nodes(events) == nodes
         assert report.disposition.value == "complete" or report.detail is None, report.detail
     finally:
         await runtime.close()

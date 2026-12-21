@@ -17,10 +17,12 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.agent import loop as loop_module
 from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
@@ -462,17 +464,24 @@ class _Harness:
         max_chars: int = 160_000,
         sources: tuple[object, ...] = (),
         task: str = "你好",
+        prompt_cwd: str | None = None,
     ) -> None:
         self.tmp_path = tmp_path
         self.max_chars = max_chars
         self.sources = sources
         self.task = task
+        # 工作区仍是真实 tmp_path；只把写进 system 的"工作目录"描述固定成确定值，
+        # 避免临时目录/用户名/盘符长度影响预算边界。
+        self.prompt_cwd = prompt_cwd
 
     async def build(self) -> tuple[Agent, FakeLlm, SessionLog]:
         clock = FrozenClock(start=START)
         store = JsonlStore(self.tmp_path / "sessions")
         log = await SessionLog.create(
-            store, clock, session_id=new_session_id(), cwd=str(self.tmp_path)
+            store,
+            clock,
+            session_id=new_session_id(),
+            cwd=self.prompt_cwd if self.prompt_cwd is not None else str(self.tmp_path),
         )
         log.user_message(self.task)
         await log.flush(durable=True)
@@ -918,13 +927,32 @@ class _Toggle(ContextSource):
 
 
 async def test_conflict_is_logged_once_and_again_after_it_comes_back(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """同一状态不许每步刷屏；但它恢复之后再次冲突，必须能重新记一条。"""
+    """同一状态不许每步刷屏；但它恢复之后再次冲突，必须能重新记一条。
+
+    固定与预算语义无关的运行时元数据（工作目录、平台、shell 描述）：env 节本就计入
+    1200 字额度，它们随用户名/盘符/临时目录编号/平台文字长度变化，会让 `lines=4`
+    这档"明显未超限"在不同机器上漂移。文件工作区仍是真实 tmp_path。
+    """
     caplog.clear()
+    monkeypatch.setattr(
+        loop_module,
+        "platform_module",
+        SimpleNamespace(system=lambda: "TestOS", release=lambda: "1.0"),
+    )
+    monkeypatch.setattr(
+        loop_module,
+        "detect_shell_environment",
+        lambda: SimpleNamespace(describe=lambda: "Shell：test"),
+    )
     source = _Toggle()
     source.lines = 30
-    agent, _fake, _log = await _Harness(tmp_path, max_chars=2_000, sources=(source,)).build()
+    agent, _fake, _log = await _Harness(
+        tmp_path, max_chars=2_000, sources=(source,), prompt_cwd="/workspace/demo"
+    ).build()
     spec = agent._llm.prepare(SELECTION)
 
     def conflicts() -> int:
@@ -936,7 +964,7 @@ async def test_conflict_is_logged_once_and_again_after_it_comes_back(
         agent._messages(spec)
         assert conflicts() == 1, "内容没变却又记了一条"
 
-        source.lines = 4  # 冲突消失（留出门禁临时目录长度差异的余量）
+        source.lines = 4  # 冲突消失（4 条约束远低于预算；环境元数据已固定）
         agent._messages(spec)
         assert agent._last_prompt.over_budget is False
         assert conflicts() == 1
