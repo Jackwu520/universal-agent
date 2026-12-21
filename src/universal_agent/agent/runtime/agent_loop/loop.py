@@ -3427,9 +3427,29 @@ class Agent:
 
     # —— 工具 ——
 
+    def _declared_danger(self, name: str) -> str | None:
+        """工具定义声明的档位（read/write/exec/destructive）；未知定义返回 None。"""
+        try:
+            definition = self._executor.registry.get(name)
+        except AttributeError:  # 测试桩可能没有完整执行器
+            return None
+        if definition is None:
+            return None
+        danger = getattr(definition, "danger", None)
+        return str(getattr(danger, "value", danger)) if danger is not None else None
+
     async def _run_tools(self, calls: Sequence[ToolCallBlock], turn: int, step: int) -> None:
         for call in calls:
-            self._log.tool_call(call.id, call.name, call.arguments, turn=turn, step=step)
+            self._log.tool_call(
+                call.id,
+                call.name,
+                call.arguments,
+                turn=turn,
+                step=step,
+                # FIX-02：把工具定义声明的档位一并落盘，证据投影据此区分读写，
+                # 不再靠工具名字符串猜测副作用（未知定义 → None → 保守处理）。
+                danger=self._declared_danger(call.name),
+            )
             self._log.tool_start(call.id, turn=turn, step=step)
             await self._bus.emit(
                 EVENT_TOOL_START,

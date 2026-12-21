@@ -28,7 +28,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agent.context.session.events import SessionEvent, SessionEventType
+from universal_agent.agent.context.session.events import (
+    SessionEvent,
+    SessionEventType,
+    int_field,
+)
 from universal_agent.agent.kernel.types.clock import Clock, SystemClock
 from universal_agent.agent.kernel.types.goal import (
     AcceptanceCondition,
@@ -299,19 +303,22 @@ class UnifiedTaskService:
             return None
 
     def _capture_baseline(self, task: UnifiedTask, *, force: bool = False) -> bool:
-        """只对 brief.deliverables 明确声明的路径采集指纹，绝不扫描工作区。
+        """只对 brief.deliverables 与验收条件明确声明的路径采集指纹，绝不扫描工作区。
 
         已采集过则不覆盖（重启后从任务对象读回，不把"当前存在"误当基线）；
         仅 force（用户 amend 改了交付物/验收条件）时重采并提升 baseline_version。
+        FIX-04：基线覆盖 deliverables ∪ acceptance 路径——只覆盖交付物会让
+        "验收条件要求本次生成、路径只在 acceptance 里"的场景静默绕过新鲜度核验。
         """
-        if force and not task.brief.deliverables:
+        paths = self._baseline_paths(task)
+        if force and not paths:
             # 用户清空了交付产物：旧基线必须作废，不能继续挂在改过的任务上。
             task.task_baseline = None
             task.baseline_version = (task.baseline_version or 0) + 1
             task.baseline_requirements_version = None
             task.baseline_captured_at = self._now()
             return True
-        if not task.brief.deliverables or (task.task_baseline is not None and not force):
+        if not paths or (task.task_baseline is not None and not force):
             return False
         workspace = task.links.workspace
         if not workspace:
@@ -321,7 +328,7 @@ class UnifiedTaskService:
         except OSError:
             return False
         baseline: dict[str, str | None] = {}
-        for raw in task.brief.deliverables:
+        for raw in paths:
             key = self._baseline_key(raw)
             if not key:
                 continue
@@ -389,24 +396,107 @@ class UnifiedTaskService:
         return False
 
     @staticmethod
-    def _is_write_tool(name: str) -> bool:
-        lowered = name.lower()
-        return any(token in lowered for token in ("write", "edit", "create", "patch", "save"))
+    def _args_in_workspace(
+        args: Mapping[str, Any], key: str, root: Path | None
+    ) -> bool:
+        """参数是否引用了目标路径。FIX-04：任务有工作区时，要求解析后确实落在该
+        工作区内——其他工作区/任务里同名文件的操作不能充当本任务的证据；无法
+        解析的字符串（提示词正文等）不因偶然包含路径片段而命中。"""
+        if root is None:
+            return TaskService._args_reference_path(args, key)
+        for value in args.values():
+            candidates = value if isinstance(value, (list, tuple)) else (value,)
+            for item in candidates:
+                if not isinstance(item, str) or not item:
+                    continue
+                try:
+                    raw = Path(item)
+                    resolved = (raw if raw.is_absolute() else root / item).resolve()
+                    rel = resolved.relative_to(root)
+                except (OSError, ValueError):
+                    continue
+                rel_posix = rel.as_posix()
+                if rel_posix == key or rel_posix.endswith("/" + key):
+                    return True
+        return False
+
+    def _workspace_root(self, task: UnifiedTask) -> Path | None:
+        raw = task.links.workspace
+        if not raw:
+            return None
+        try:
+            return Path(raw).resolve()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _baseline_paths(task: UnifiedTask) -> list[str]:
+        """基线覆盖范围：brief.deliverables ∪ 验收条件里的路径（FIX-04）。
+
+        只对 deliverables 采基线时，"验收条件要求本次生成、但路径只出现在
+        acceptance 里"的场景会因基线缺键而静默绕过新鲜度核验。
+        """
+        paths = [p for p in task.brief.deliverables if p]
+        for condition in task.brief.acceptance:
+            if condition.path and condition.path not in paths:
+                paths.append(condition.path)
+        return paths
 
     def execution_evidence_for(self, task_id: str, deliverable_path: str) -> ExecutionEvidence:
-        """从工具调用/结果事件投影本轮证据；只有成功结果算数，模型自报不算。"""
+        """从工具调用/结果事件投影本轮证据；只有成功结果算数，模型自报不算。
+
+        FIX-02/FIX-04 的证据规则（写在这里防止以后被"顺手"简化掉）：
+
+        - **档位以工具定义声明为准**（tool/call 事件里的 `danger`，装配层落盘时注入），
+          不再用工具名字符串猜副作用；旧日志没有 `danger` → 保守返回 UNKNOWN；
+        - `read`（或未知档位）的成功调用**永远不证明**文件被重新生成/更新；
+        - `exec`/`destructive` 成功只证明命令执行过（EXECUTED），不证明交付产物已生成；
+        - 只有 `write` 档位的成功调用才构成 CREATED/UPDATED；
+        - 证据只认**绑定到本任务**的 turn（`turn_start.task_id == task_id`），
+          不复用旧任务/其他任务在同一会话里的工具结果；
+        - 用户改要求（requirements_source_seq）之前的工具结果不作为新要求的证据。
+        """
         key = self._baseline_key(deliverable_path)
         events = self._task_events.get(task_id, ())
-        baseline = (self._get(task_id).task_baseline or {}).get(key)
-        calls: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        task = self._get(task_id)
+        baseline = (task.task_baseline or {}).get(key)
+        root = self._workspace_root(task)
+        # 事件范围：会话里只要出现过带 task_id 的 turn，就只认本任务的 turn；
+        # 全是历史无绑定 turn 的旧日志按旧口径兜底（保守方向不变：档位缺失仍不作为写证据）。
+        bound_turns = {
+            int_field(event.data, "turn", -1)
+            for event in events
+            if event.type is SessionEventType.TURN_START and event.data.get("task_id") is not None
+        }
+        task_turns = {
+            int_field(event.data, "turn", -1)
+            for event in events
+            if event.type is SessionEventType.TURN_START and event.data.get("task_id") == task_id
+        }
+        # 要求版本边界：最近一次"用户改要求"的消息 seq 之前的工具结果不算数。
+        source_seq = (
+            task.requirements_source_seq
+            if isinstance(task.requirements_source_seq, int) and not isinstance(
+                task.requirements_source_seq, bool
+            )
+            else -1
+        )
+        calls: dict[str, tuple[str, Mapping[str, Any], str | None]] = {}
         for event in events:
             if event.type is not SessionEventType.TOOL_CALL:
                 continue
+            if event.seq <= source_seq:
+                continue
+            if bound_turns:
+                turn = int_field(event.data, "turn", -1)
+                if turn not in task_turns:
+                    continue
             cid = event.data.get("tool_call_id")
             name = event.data.get("name")
             args = event.data.get("arguments")
             if isinstance(cid, str) and isinstance(name, str) and isinstance(args, dict):
-                calls[cid] = (name, args)
+                danger = event.data.get("danger")
+                calls[cid] = (name, args, danger if isinstance(danger, str) else None)
         for event in events:
             if event.type is not SessionEventType.TOOL_RESULT:
                 continue
@@ -422,11 +512,14 @@ class UnifiedTaskService:
                 continue
             if bool(getattr(message, "is_error", False)):
                 continue
-            name, args = calls[cid]
-            if not self._args_reference_path(args, key):
+            _, args, danger = calls[cid]
+            if not self._args_in_workspace(args, key, root):
                 continue
-            if self._is_write_tool(name):
+            if danger == "write":
                 return ExecutionEvidence.CREATED if baseline is None else ExecutionEvidence.UPDATED
+            if danger is None or danger == "read":
+                # 只读工具或历史事件无可信元数据：不能证明本轮生成（保守未知）。
+                continue
             return ExecutionEvidence.EXECUTED
         return ExecutionEvidence.UNKNOWN
 

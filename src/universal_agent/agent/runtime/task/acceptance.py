@@ -35,10 +35,12 @@ FRESHNESS_UPDATED_THIS_ROUND = "updated_this_round"
 FRESHNESS_PREEXISTING = "preexisting"
 FRESHNESS_UNKNOWN = "unknown"
 
-# 本轮执行证据（来自 service.execution_evidence_for 的投影值）；只有这几类能
-# 支撑"本轮生成"的交付语义，unknown/空一律不足以解除基线相同的怀疑。
+# 本轮执行证据（来自 service.execution_evidence_for 的投影值）。FIX-02：
+# 只有 write 档位成功写入产生的 created/updated 能支撑"本轮生成"的交付语义；
+# `executed` 只证明命令执行过（shell 成功退出不证明交付产物已生成），
+# unknown/空一律不足以解除基线相同的怀疑。
 _FRESH_EXECUTION_STATES = frozenset(
-    {"created", "updated", "executed"}
+    {"created", "updated"}
 )
 
 

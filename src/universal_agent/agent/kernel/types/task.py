@@ -207,7 +207,7 @@ class ExecutionEvidence(StrEnum):
 
     CREATED = "created"  # 基线不存在 + 本轮成功写入
     UPDATED = "updated"  # 基线已存在 + 本轮成功写入
-    EXECUTED = "executed"  # 本轮成功执行过引用该路径的工具（未能区分新建/更新）
+    EXECUTED = "executed"  # 本轮成功执行过引用该路径的 exec/destructive 工具；FIX-02 起不再证明文件生成/更新
     UNKNOWN = "unknown"  # 没有可核对的本轮执行证据
 
 

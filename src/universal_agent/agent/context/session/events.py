@@ -221,6 +221,10 @@ class ToolCallData(StrictModel):
     arguments: dict[str, JsonValue] = Field(default_factory=dict)
     turn: int
     step: int
+    # FIX-02：工具声明档位（security.DangerLevel 的 value：read/write/exec/destructive）。
+    # 由装配层在落盘时从工具定义注入；旧日志没有该字段 → None，消费方按
+    # "无可信元数据 → 保守不作为副作用证据"处理。只读判断不再靠工具名猜。
+    danger: str | None = None
 
 
 class ToolStartData(StrictModel):
