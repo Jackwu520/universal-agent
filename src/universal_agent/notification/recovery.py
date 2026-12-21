@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 from universal_agent.notification.adapters import emit_task_notice
-from universal_agent.notification.contracts import Notification, NoticeType
+from universal_agent.notification.contracts import NoticeType
 from universal_agent.notification.service import NotificationService, notify_phase_from_notification
 
 # 终态集合：只有终态任务才允许补偿通知。非终态任务（pending/active/paused/blocked）
