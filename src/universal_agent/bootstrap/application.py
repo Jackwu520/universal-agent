@@ -28,13 +28,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import SecretStr
 
 from universal_agent.context.agents_md import AgentsMdSource
 from universal_agent.context.profiles import (
     StaticSource,
     resolve,
-    select,
 )
 from universal_agent.experience.evidence import build_evidence_verifier
 from universal_agent.experience.hint import ExperienceHintSource
@@ -44,9 +42,6 @@ from universal_agent.experience.origin import (
 )
 from universal_agent.experience.watch import (
     MODES,
-    ExtractHook,
-    ExtractSpawn,
-    ExtractTask,
 )
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import (
@@ -70,15 +65,10 @@ from universal_agent.model.types import (
     Usage,
 )
 from universal_agent.model.prompt import ContextSource
-from universal_agent.model.openai_compat import (
-    OpenAiCompatAdapter,
-    OpenAiCompatConfig,
-)
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
 )
-from universal_agent.model.retry import RetryPolicy
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.errors import (
     AgentError,
@@ -97,16 +87,12 @@ from universal_agent.kernel.ids import (
     new_session_id,
 )
 from universal_agent.kernel.task import (
-    PlanStepStatus,
     TaskActor,
     TaskSource,
-    TaskVerification,
-    UnifiedTaskStatus,
 )
 from universal_agent.agent.loop import (
     Agent,
     AgentConfig,
-    TurnResult,
 )
 from universal_agent.heartbeat.service import HeartbeatService
 from universal_agent.proactive.contracts import (
@@ -121,9 +107,7 @@ from universal_agent.task.runtime import (
 from universal_agent.task.service import UnifiedTaskService
 from universal_agent.subagent.runs import SubagentRunRegistry
 from universal_agent.tool.types import (
-    ToolContext,
     ToolDefinition,
-    ToolImage,
 )
 from universal_agent.skill.install import build_skill_tools
 from universal_agent.skill.skill import (
@@ -133,15 +117,9 @@ from universal_agent.skill.skill import (
 from universal_agent.bootstrap.default_tools import build_default_tools
 from universal_agent.heartbeat.tools import build_heartbeat_tools
 from universal_agent.scheduler.tools import build_reminder_tools
-from universal_agent.subagent.tools import (
-    SubagentRequest,
-    SubagentResult,
-    SubagentSpawner,
-)
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.tool.charts import build_visual_tools
-from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.spill import SpillStore
 from universal_agent.tool.registry import (
     ToolRegistry,
@@ -224,15 +202,20 @@ from universal_agent.security.contracts import AuthorizationDecision
 from universal_agent.security.policy import UnifiedAuthorizationPolicy
 from universal_agent.security.service import AuthorizationService
 from universal_agent.security.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
     Approver,
     DangerLevel,
     Decision,
     PermissionGrant,
     PermissionMode,
-    Policy,
-    narrow_permission,
+)
+from universal_agent.bootstrap.runtime_support import (
+    RuntimeSupport,
+    _build_vision_locator,
+    _load_world_state,
+    _mcp_startup_gate_reason,
+    _load_connectors,
+    _load_mcp_servers,
+    _mcp_image_sink,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -367,7 +350,7 @@ class _McpServerRecord:
     last_error: str | None = None
 
 
-class Runtime:
+class Runtime(RuntimeSupport):
     def __init__(
         self,
         settings: Settings,
@@ -720,141 +703,6 @@ class Runtime:
         """
         return self.reminders.scheduler if self.reminders is not None else None
 
-    async def reconcile_triggered_tasks(self) -> list[dict[str, Any]]:
-        """启动时一次性恢复：把中断在"建会话/绑定/提交"之间的认领接续到 BOUND。
-
-        覆盖两个中断点：`task_created_session_unbound` 补建主会话→绑定→提交；
-        `session_created_binding_uncommitted` 提交既有绑定。BLOCKED 或决策失效
-        的认领保持不动。按 trigger_id 去重、全程幂等；不删任务/用户数据，不新建
-        执行循环。只在启动调用一次，不进每轮 turn。
-        """
-        engine = self.proactive
-        if engine is None:
-            return []
-        now = self.clock.now()
-        # 历史 PROCESSED 记录（分流门禁上线前建的任务）没有认领关系：按 trigger
-        # 的去重键找回至多一个任务，补一条只读认领用于标记/对账，不删除任何数据。
-        known = {claim.trigger_id for claim in engine.store.list_claims()}
-        tasks = self.unified_tasks.list_tasks()
-        for decision in engine.store.list_decisions():
-            if decision.trigger_id in known:
-                continue
-            trigger = engine.trigger_store.get_trigger(decision.trigger_id)
-            if trigger is None:
-                continue
-            keys = {
-                f"{TaskSource.SCHEDULE.value}:{trigger.dedupe_key}",
-                f"{TaskSource.SCHEDULE.value}:event:{trigger.dedupe_key}",
-            }
-            task = next((t for t in tasks if t.links.trigger_key in keys), None)
-            if task is None:
-                continue
-            version = engine.required_version(trigger)
-            engine.store.commit_claim(
-                DecisionClaim(
-                    claim_id=f"claim:{trigger.id}",
-                    decision_id=decision.decision_id,
-                    trigger_id=trigger.id,
-                    task_id=task.id,
-                    task_key=str(task.links.trigger_key),
-                    required_version=version,
-                    status=DecisionClaimStatus.TASK_CREATED,
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-            known.add(decision.trigger_id)
-        rows: list[dict[str, Any]] = []
-        for claim in engine.store.list_claims():
-            row: dict[str, Any] = {
-                "trigger_id": claim.trigger_id,
-                "decision_id": claim.decision_id,
-                "task_id": claim.task_id,
-                "claim_status": claim.status.value,
-                "block_reason": claim.block_reason,
-                "required_version": claim.required_version,
-            }
-            trigger = engine.trigger_store.get_trigger(claim.trigger_id)
-            allowed = True
-            reason = ""
-            if trigger is not None:
-                allowed, reason, _ = engine.should_execute(trigger)
-                if not allowed and claim.status is not DecisionClaimStatus.BLOCKED:
-                    engine.store.update_claim(
-                        claim.trigger_id,
-                        status=DecisionClaimStatus.BLOCKED,
-                        block_reason=reason,
-                        at=now,
-                    )
-                    row["claim_status"] = DecisionClaimStatus.BLOCKED.value
-                    row["block_reason"] = reason
-            task = self.unified_tasks.get(claim.task_id)
-            if task is None:
-                row["task_status"] = "missing"
-                row["checkpoint"] = "task_missing"
-                rows.append(row)
-                continue
-            row["task_status"] = task.status.value
-            session_id = task.links.primary_session_id
-            if claim.status is DecisionClaimStatus.BLOCKED or not allowed:
-                # BLOCKED / 决策失效：保持认领不动，不建可执行任务。
-                # CLOSE-02：决策被撤销/失效后，尚未派发执行过的任务不得保持 ACTIVE
-                # 被后台驱动接管——统一裁决暂停；已派发执行过的不打断（入口门禁守）。
-                if task.status is UnifiedTaskStatus.ACTIVE and not (
-                    self.unified_tasks.has_any_dispatch(claim.task_id)
-                ):
-                    self._suspend_uncommitted_claim_task(
-                        claim.task_id,
-                        claim.trigger_id,
-                        reason="proactive decision claim blocked; task suspended",
-                    )
-                    row["task_status"] = UnifiedTaskStatus.PAUSED.value
-                row["checkpoint"] = "blocked_no_execution"
-                rows.append(row)
-                continue
-            if session_id is None:
-                # task_created_session_unbound：补建会话→绑定→提交，幂等。
-                if claim.status is not DecisionClaimStatus.TASK_CREATED:
-                    engine.store.update_claim(
-                        claim.trigger_id, status=DecisionClaimStatus.TASK_CREATED, at=now
-                    )
-                    row["claim_status"] = DecisionClaimStatus.TASK_CREATED.value
-                row["checkpoint"] = "task_created_session_unbound"
-                try:
-                    workspace = task.links.workspace or str(self.settings.workspace)
-                    session = await self.new_session(title=task.name, cwd=workspace)
-                    session_id = str(session.session_id)
-                    self.unified_tasks.activate_for_session(claim.task_id, session_id)
-                    if self.commit_decision_claim_binding(claim.trigger_id, session_id):
-                        row["claim_status"] = DecisionClaimStatus.BOUND.value
-                        row["checkpoint"] = "recovered_bound"
-                    else:
-                        # CLOSE-02：与正常启动路径同规则——提交失败（含 trigger 缺失、
-                        # 决策失效）时已激活的任务必须暂停，不留可执行 ACTIVE。
-                        self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
-                        row["checkpoint"] = "recovery_blocked"
-                except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
-                    _LOGGER.warning(
-                        "reconcile: recover session for %s failed: %s", claim.trigger_id, exc
-                    )
-                    row["checkpoint"] = "recovery_failed"
-                rows.append(row)
-                continue
-            if claim.status is not DecisionClaimStatus.BOUND:
-                # session_created_binding_uncommitted：会话已在任务上，只提交绑定。
-                row["checkpoint"] = "session_created_binding_uncommitted"
-                if self.commit_decision_claim_binding(claim.trigger_id, session_id):
-                    row["claim_status"] = DecisionClaimStatus.BOUND.value
-                    row["checkpoint"] = "recovered_bound"
-                else:
-                    # CLOSE-02：同上——提交失败不得留下可执行 ACTIVE 任务。
-                    self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
-                    row["checkpoint"] = "recovery_blocked"
-                rows.append(row)
-                continue
-            row["checkpoint"] = "bound"
-            rows.append(row)
-        return rows
 
     def commit_decision_claim_binding(self, trigger_id: str, session_id: str) -> bool:
         """会话创建后提交绑定；决策失效则拒绝并标记原因，不删除已建任务。"""
@@ -1842,115 +1690,6 @@ class Runtime:
             return None
         return "外部工具总开关已关闭（运行期），调用被拒绝"
 
-    async def set_external_tools_enabled(self, enabled: bool) -> dict[str, Any]:
-        """运行期总开关。关：先断准入 → 撤工具 → 排空并关闭 MCP 进程；开：按配置恢复。
-
-        与 `settings.allow_external_tools` 是两个门：管理员配置是上限，本方法不能翻案；
-        普通 world 开关也不能绕过本方法重新放行外部工具。单台 MCP 启停失败沿用
-        `set_mcp_server_enabled` 的非 required 语义，不让主 Agent 启动失败。
-        """
-        before = self.external_tools_enabled
-        if enabled and not self.settings.allow_external_tools:
-            return {
-                "ok": False,
-                "changed": False,
-                "enabled": False,
-                "reason": "管理员总开关 UA_ALLOW_EXTERNAL_TOOLS 关闭，不能启用",
-            }
-        if before == bool(enabled):
-            return {"ok": True, "changed": False, "enabled": before}
-
-        if not enabled:
-            # 1) 先置门：所有新建执行器的 validity_guard 与 MCP admission_check 立即拒绝。
-            self._external_tools_enabled = False
-            # 2) 快照外部工具与非 MCP 能力组，供重新打开时按有效配置恢复。
-            self._external_tools_suspended = {
-                sanitize_tool_name(d.name): d
-                for d in self.tools.catalog()
-                if self._is_external_definition(d)
-            }
-            self._external_worlds_suspended = {
-                name: group.enabled
-                for name, group in self.worlds.items()
-                if not name.startswith("mcp:")
-                and any(self._is_external_definition(d) for d in group.definitions)
-            }
-            self._external_mcp_suspended = {
-                name: bool(record.enabled)
-                for name, record in self._mcp_records.items()
-                if record.client is not None or record.enabled
-            }
-            # 3) 撤销注册表/能力组里的外部工具；MCP 走既有有界热禁用（排空+close）。
-            for name in self._external_tools_suspended:
-                self.tools.unregister(name)
-            for name in self._external_worlds_suspended:
-                group = self.worlds.get(name)
-                if group is not None:
-                    group.enabled = False
-            mcp_failures: list[str] = []
-            for name, record in list(self._mcp_records.items()):
-                if not (record.client is not None or record.enabled):
-                    continue
-                result = await self.set_mcp_server_enabled(name, False)
-                if not result.get("ok", True):
-                    mcp_failures.append(f"{name}: {result.get('reason', 'unknown')}")
-            self._save_world_state()
-            return {
-                "ok": True,
-                "changed": True,
-                "enabled": False,
-                "mcp_failures": mcp_failures,
-                "suspended_tools": sorted(self._external_tools_suspended),
-            }
-
-        # 恢复：先开门，再恢复非 MCP 工具；MCP 逐台按 spec/worlds.json 有效配置重启。
-        self._external_tools_enabled = True
-        restored: list[str] = []
-        for name, definition in self._external_tools_suspended.items():
-            self.tools.register(definition, replace=True)
-            restored.append(name)
-        for world_name, was_enabled in self._external_worlds_suspended.items():
-            group = self.worlds.get(world_name)
-            if group is not None and was_enabled:
-                group.enabled = True
-        mcp_failures: list[str] = []
-        failed_mcp: set[str] = set()
-        for name, was_enabled in self._external_mcp_suspended.items():
-            record = self._mcp_records.get(name)
-            if record is None or not was_enabled:
-                continue
-            if not self.settings.allow_external_tools or not record.spec.enabled:
-                continue
-            try:
-                result = await self.set_mcp_server_enabled(name, True)
-                if not result.get("ok", True):
-                    failed_mcp.add(name)
-                    mcp_failures.append(f"{name}: {result.get('reason', 'unknown')}")
-            except Exception as exc:  # 单台故障不打断总开关恢复与主 Agent
-                failed_mcp.add(name)
-                mcp_failures.append(f"{name}: {exc}")
-        # 恢复失败的 MCP 不能留下一个"模型看得见但后端没连"的注册表空壳。
-        for name in failed_mcp:
-            record = self._mcp_records.get(name)
-            if record is None:
-                continue
-            for definition in getattr(record, "definitions", ()) or ():
-                self.tools.unregister(sanitize_tool_name(definition.name))
-            group = self.worlds.get(record.world_name)
-            if group is not None:
-                for tool_name in group.tool_names():
-                    self.tools.unregister(tool_name)
-        self._external_tools_suspended = {}
-        self._external_worlds_suspended = {}
-        self._external_mcp_suspended = {}
-        self._save_world_state()
-        return {
-            "ok": True,
-            "changed": True,
-            "enabled": self.external_tools_enabled,
-            "restored_tools": sorted(set(restored)),
-            "mcp_failures": mcp_failures,
-        }
 
     def world_status(self) -> list[dict[str, Any]]:
         """给前端的投影：开关状态 + 每组占多少工具。
@@ -2062,138 +1801,6 @@ class Runtime:
         for tool_name in names:
             self.tools.unregister(tool_name)
 
-    async def set_mcp_server_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
-        """有界热切换一台 MCP server；同一台串行，失败返回带 reason 的状态。
-
-        禁用顺序：撤准入/撤工具 → 有界等在途请求 → close 子进程。启用只创建一份
-        client 并登记工具。管理员总开关与 `server.enabled` 不能被本方法翻案。
-        """
-        record = self._resolve_mcp_record(name)
-        before = self.mcp_server_status(record.name)
-        if enabled and self._runtime_closed:
-            return {**before, "ok": False, "changed": False, "reason": "Runtime 已关闭"}
-        if enabled and not self.settings.allow_external_tools:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "管理员总开关 UA_ALLOW_EXTERNAL_TOOLS 关闭，不能启用",
-            }
-        if enabled and not self._external_tools_enabled:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "运行期外部工具总开关关闭，不能启用",
-            }
-        if enabled and not record.spec.enabled:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "server.enabled=false，不能启用",
-            }
-
-        async with record.lock:
-            group = self.worlds.get(record.world_name)
-            if not enabled:
-                # 1) 先停止准入（handler 里的门 + 注册表）；2) 有界排空；3) 最后收进程。
-                record.enabled = False
-                self._unregister_mcp_tools(record)
-                if group is not None:
-                    group.definitions = ()
-                    group.enabled = False
-                    group.available = self._mcp_status_unlocked(record)["startup_allowed"]
-                    group.detail = "已禁用（工具与会话可见性已撤销，子进程已停止）"
-                client = record.client
-                record.client = None
-                record.definitions = ()
-                drained = True
-                if client is not None:
-                    self._detach_mcp_client(client)
-                    drained = await client.wait_idle(MCP_DRAIN_TIMEOUT_S)
-                    if not drained:
-                        _LOGGER.warning(
-                            "mcp server %r 禁用时仍有在途请求超过 %.1fs，强制关闭子进程",
-                            record.name,
-                            MCP_DRAIN_TIMEOUT_S,
-                        )
-                    try:
-                        await client.close()
-                    except Exception as exc:  # 收尾不能把管理调用变成 500
-                        record.last_error = f"关闭失败：{exc}"
-                        _LOGGER.warning("mcp server %r 关闭失败：%s", record.name, exc)
-                self._save_world_state()
-                status = self.mcp_server_status(record.name)
-                return {
-                    **status,
-                    "ok": True,
-                    "changed": before["admitted"] or before["registered"],
-                    "drained": drained,
-                }
-
-            if before["admitted"] and before["client_state"] == "ready":
-                return {**before, "ok": True, "changed": False, "drained": True}
-            # 残留的失败/半开 client 必须先收掉，保证同一时刻只有一份子进程。
-            stale = record.client
-            if stale is not None:
-                self._detach_mcp_client(stale)
-                with contextlib.suppress(Exception):
-                    await stale.close()
-                record.client = None
-            record.enabled = False
-            try:
-                client, definitions = await load_mcp_server(
-                    record.spec,
-                    image_sink=self._mcp_image_sink,
-                    admission_check=lambda rec=record: bool(
-                        rec.enabled and self.external_tools_enabled
-                    ),
-                )
-            except (AgentError, OSError, ValueError) as exc:
-                detail = f"启动失败：{exc}"
-                record.last_error = detail
-                if group is not None:
-                    group.detail = detail
-                    group.definitions = ()
-                    group.enabled = False
-                    group.available = True  # 允许重试，不把一次失败写成永久不可用
-                self._save_world_state()
-                if record.spec.required:
-                    # 与启动语义一致：required server 起不来是配置错误，不能静默降级。
-                    raise
-                return {
-                    **self.mcp_server_status(record.name),
-                    "ok": False,
-                    "changed": False,
-                    "reason": detail,
-                }
-            record.client = client
-            record.definitions = tuple(definitions)
-            record.enabled = True
-            record.last_error = None
-            self._mcp_clients.append(client)
-            if group is None:
-                group = WorldGroup(
-                    name=record.world_name,
-                    label=f"MCP · {record.name}",
-                    detail="",
-                    definitions=tuple(definitions),
-                )
-                self.worlds[record.world_name] = group
-            group.definitions = tuple(definitions)
-            group.enabled = True
-            group.available = True
-            group.detail = f"{len(definitions)} 个外部工具（进程 + JSON-RPC，已启动）"
-            for definition in definitions:
-                self.tools.register(definition, replace=True)
-            self._save_world_state()
-            return {
-                **self.mcp_server_status(record.name),
-                "ok": True,
-                "changed": True,
-                "drained": True,
-            }
 
     def _save_world_state(self) -> None:
         """把开关状态写盘。失败只记日志：写不进去不该让一次点击变成 500。"""
@@ -2389,334 +1996,6 @@ class Runtime:
             self._last_agent_ref = weakref.ref(created)
         return created
 
-    def _turn_deps(
-        self,
-        log: SessionLog,
-        *,
-        approver: Approver | None,
-        permission: PermissionMode | None,
-        bus: TypedEventBus | None,
-        profile: str,
-        tools: ToolRegistry | None,
-        allow_subagents: bool,
-        max_steps: int | None,
-        config: AgentConfig | None,
-        background: bool = False,
-        permission_grant: PermissionGrant | None = None,
-        subject: str | None = None,
-        max_chars_override: int | None = None,
-    ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
-        """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
-
-        抽出来是因为常驻 Agent 需要在两个 turn 之间换掉它们（见 `rebind_agent`），
-        而"怎么造"必须是同一处代码——两份实现迟早会在权限档位上分叉，
-        分叉的表现是"日志里写着只读，工具却真的写了文件"。
-        """
-
-        async def on_ask(request: ApprovalRequest) -> None:
-            log.approval_asked(
-                request.tool_call_id,
-                request.tool,
-                str(request.danger),
-                request.reason,
-                request.arguments,
-                must_confirm=request.must_confirm,
-            )
-
-        async def on_decided(request: ApprovalRequest, outcome: ApprovalOutcome) -> None:
-            log.approval_decided(request.tool_call_id, approved=outcome.approved, note=outcome.note)
-
-        spec = resolve(profile)
-        # 「这一轮我是谁」在这里就位：`_turn_deps` 是 `agent()` 与 `rebind_agent()`
-        # 的**共同**上游，写一处就同时覆盖"新建 Agent"和"两轮之间换绑"。写的是内容
-        # 不是引用——`MemorySource` 与工具闭包持有的都是这个对象本身。
-        self._memory_scope.profile = profile
-        # 显式传入的 `tools` 优先：子代理会用父代理裁剪过的注册表调回来，
-        # 那时不该再按 profile 裁一次（会把 task 自己裁掉）。
-        if tools is not None:
-            registry = tools
-        else:
-            selected = select(self.tools.names, spec.tools)
-            if spec.tools is not None and not selected:
-                # 拼错一个字符（`hom_*`）会让 profile 静默地变成一个什么都不能做的 Agent，
-                # 而现象是"模型说它没有工具"——不报错、极难查。宁可启动就失败。
-                raise ValueError(f"profile {profile!r} 没选中任何工具，检查 patterns={spec.tools}")
-            _require_shell_family(profile, selected)
-            registry = (
-                self.tools if len(selected) == len(self.tools) else self.tools.subset(selected)
-            )
-
-        # 统一权限收窄：`Settings.permission` 是系统授权上限，请求/宿主/子代理/
-        # 恢复换绑传进来的档位只能更严或相同，不能反向覆盖系统设置。
-        mode = narrow_permission(self.settings.permission, permission)
-        # 显式窄范围授权（`PermissionGrant`）是唯一可以比 Settings 更宽的路径，
-        # 且必须作用在收窄后的档位之上、只对白名单内的全部工具生效（READONLY/DENY
-        # 仍是不可突破的上限）。
-        if permission_grant is not None:
-            mode = permission_grant.resolve(mode, available_tools=tuple(registry.names))
-
-        # 心跳检查回合的工具执行前有效性守卫：任务在检查期间被用户暂停/取消/改配置/
-        # 撤权后，尚未执行的工具调用（含审批等待后与子代理委派）一律拒绝，防止旧检查
-        # 继续产生新副作用。非心跳回合 active_check() 为 None，守卫直接放行；两个心跳
-        # 控制工具由服务层自身按最新任务状态校验并返回结构化错误码。
-        heartbeat = self.heartbeat
-
-        def _validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
-            # R11：总开关在运行中关闭后，所有执行器（含已建好的常驻/子代理）都在
-            # handler 前这道同步门被拒；不依赖"重新取 schemas()"这种下一轮才生效的路径。
-            definition = registry.get(tool_name) or self.tools.get(tool_name)
-            if definition is not None:
-                external_reason = self._external_block_reason(definition)
-                if external_reason is not None:
-                    return external_reason
-            if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
-                return None
-            active = heartbeat.active_check()
-            if active is not None:
-                reason = heartbeat.tool_execution_block_reason(active)
-                if reason is not None:
-                    return f"heartbeat check is no longer valid ({reason}); tool execution blocked"
-            # 统一任务的暂停/取消/撤权复用同一道执行前最终校验：
-            # 排队中的 handler 首次步进时才读，和 TASK-06 FIX-04 的窗口关闭方式一致。
-            unified_reason = self.unified_tasks.tool_execution_block_reason(ctx.session_id)
-            if unified_reason is not None:
-                return f"{unified_reason}; tool execution blocked"
-            active_task = self.unified_tasks.current_for_session(ctx.session_id)
-            auth_reason = self.authorization.tool_execution_block_reason(
-                ctx.session_id,
-                task_id=active_task.id if active_task is not None else None,
-            )
-            if auth_reason is not None:
-                return f"{auth_reason}; tool execution blocked"
-            return None
-
-        base_policy = Policy(mode=mode)
-        current_task = self.unified_tasks.current_for_session(str(log.session_id))
-        default_subject = (
-            current_task.source.value
-            if current_task is not None and current_task.source is TaskSource.PROACTIVE
-            else "background"
-            if background
-            else "user"
-        )
-        # R05：不可逆动作门禁接到子代理登记处。持久化降级时，除 READ 外的所有
-        # 写/执行/破坏性工具在 handler 前被拒绝；恢复后同一次调用会重新读取状态。
-        subagent_runs = self.subagent_runs
-
-        def _irreversible_guard(
-            tool_name: str, arguments: Mapping[str, Any], danger: DangerLevel
-        ) -> tuple[bool, str]:
-            if danger is DangerLevel.READ:
-                return True, ""
-            can_start = getattr(subagent_runs, "can_start_new_irreversible", None)
-            if not callable(can_start):
-                return True, ""
-            if can_start():
-                return True, ""
-            return (
-                False,
-                "subagent persistence degraded: new irreversible actions are blocked "
-                f"(tool={tool_name})",
-            )
-
-        auth_policy: Policy = _PrecheckAuthorizationPolicy(
-            self.authorization,
-            session_id=str(log.session_id),
-            base=base_policy,
-            task_id=current_task.id if current_task is not None else None,
-            subject=subject or default_subject,
-        )
-
-        # R06：额度消费绑定当前会话/任务/主体，只在执行器 handler 前调用。
-        async def _finalize_admission(
-            decision: Decision,
-            tool: str,
-            arguments: Mapping[str, Any],
-            danger: DangerLevel,
-            pre_check: Callable[[], str | None] | None = None,
-        ) -> Decision | None:
-            result = await self.authorization.finalize_admission(
-                decision.grant_id,
-                tool,
-                arguments,
-                danger,
-                session_id=str(log.session_id),
-                task_id=decision.task_id or (current_task.id if current_task is not None else None),
-                subject=subject or default_subject,
-                mode=mode,
-                risk=decision.risk,  # type: ignore[arg-type]
-                rule=decision.rule,
-                # CLOSE-04：执行器注入的最终有效性复检在授权锁内、消费额度之前
-                # 执行——复检未通过则额度分文不扣，任务书"确定未执行的操作不得
-                # 错误消耗授权额度"在最终准入点落实。
-                pre_check=pre_check,
-            )
-            if result is None:
-                return None
-            final = _authz_decision(result, decision.task_id)
-            # 保留执行器在预判之后附加的审批/任务绑定，避免拒绝结果丢失上下文。
-            return final.model_copy(
-                update={
-                    "approval_id": decision.approval_id,
-                    "task_id": decision.task_id,
-                }
-            )
-
-        executor = ToolExecutor(
-            registry,
-            auth_policy,
-            approver=approver,
-            approval_timeout_s=self.settings.approval_timeout_s,
-            clock=self.clock,
-            on_ask=on_ask,
-            on_decided=on_decided,
-            spill=self.spill,
-            remember_approvals=self.settings.remember_approvals,
-            # 全自动零弹窗：ALLOW 档位下三类守卫/风险门产生的 ASK 就地放行。
-            # 默认开启（见 Settings.full_auto_no_ask），个别场景可配 UA_FULL_AUTO_NO_ASK=0 关闭。
-            full_auto_no_ask=self.settings.full_auto_no_ask,
-            # 外部工具独立授权：不随 full_auto_no_ask 自动放行，必须由配置显式打开。
-            allow_external_tools=self.settings.allow_external_tools,
-            # 与 Agent 共用一条总线：`tools/pre-execute` 的钩子是按会话/按 App 注册的，
-            # 执行器自己新建一条的话，扩展挂上去永远收不到调用——那正是"有件没接线"。
-            bus=bus,
-            # 重放守卫：同一会话里"结果未知的旧调用"不能被盲目重试（见 repair.uncertain_tool_calls）。
-            replay_guard=_replay_guard_for(log),
-            # 后台无人值守执行守卫：OS 级沙盒接入前，后台轮次即使 ALLOW 也不自动执行
-            # 宿主机命令/破坏性操作（降级为逐次审批，无审批人则拒绝）。只有显式开启
-            # `task_driver_allow_unattended_exec` 才放开，且只对后台轮次生效。
-            unattended_exec_guard=background
-            and not self.settings.task_driver_allow_unattended_exec,
-            validity_guard=_validity_guard,
-            irreversible_guard=_irreversible_guard,
-            admission_finalizer=_finalize_admission,
-            audit=lambda _event, tool, arguments, decision: self.authorization.audit_tool_execution(
-                tool,
-                arguments,
-                decision,
-                session_id=str(log.session_id),
-                task_id=current_task.id if current_task is not None else None,
-            ),
-            # 第一层结果治理按实际上下文预算裁剪：单条不超过预算的 2%，
-            # 一批不超过预算的 8%；0 表示配置显式关闭。
-            result_budget_chars=(
-                min(
-                    self.settings.tool_result_single_chars,
-                    max(1, self.settings.max_prompt_chars // 50),
-                )
-                if self.settings.tool_result_single_chars > 0
-                else 0
-            ),
-            result_batch_budget_chars=(
-                min(
-                    self.settings.tool_result_batch_chars,
-                    max(1, self.settings.max_prompt_chars // 12),
-                )
-                if self.settings.tool_result_batch_chars > 0
-                else 0
-            ),
-            # TASK-04：工具并发上限（0 = 不额外限制）。
-            max_parallel=self.settings.tool_max_parallel,
-        )
-        services: dict[str, object] = {
-            "execution": self.execution,
-            "memory": self.memory,
-            "skills": self.skills,
-            "unified_task": self.unified_tasks,
-            # 后台子代理登记处；`task` 工具的 background 模式与状态/等待工具共用它。
-            # 子代理自身 services 里同样有它——但子代理默认 allow_subagents=False，
-            # 拿不到 spawner，因此无法再派后台子代理（递归边界不变）。
-            "subagent_runs": self.subagent_runs,
-        }
-        # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
-        if self.reminders is not None:
-            services["reminders"] = self.reminders
-        # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
-        # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
-        if self.heartbeat is not None:
-            services["heartbeat"] = self.heartbeat
-        # 刻意**不**把 `exec_jobs` 放进服务袋：三件 shell 工具在 `build_default_tools` 里
-        # 已经共享同一个注册表，再开一条 services 通路就有两个真相，而分歧的表现是
-        # "模型拿到的 job_id 读不到输出"——离装配点很远。将来浏览器/桌面通道需要它时，
-        # 同样在装配处传进去。
-        # 子代理能力是**按需注入**的：子代理自己的 services 里没有它，于是 `task` 工具
-        # 在子代理里会明确返回"不可用"。这比一个 max_depth 计数器可靠——计数器漏减一次
-        # 就是无限递归，而"服务不存在"没有状态可以搞错。
-        # 预算口径：子代理共享父任务的 max_chars（上下文仍各自独立）。
-        max_chars_for_children = (
-            config.max_chars if config is not None else self.settings.max_prompt_chars
-        )
-        if allow_subagents:
-            # 把**当前这个 Agent 的**注册表往下传，而不是 self.tools（全量）。
-            # 否则 home_only 的 Agent 派出的子代理会拿到完整工具集，限制变成摆设。
-            # 子代理必须完整继承父代理的安全约束：有效权限上限（已在 mode 中收窄）、
-            # 后台执行属性（background → unattended_exec_guard）、显式工具授权范围
-            # （permission_grant）与审批中继（_RelayApprover 保留 must_confirm）。
-            services["subagent"] = self._make_spawner(
-                log,
-                approver,
-                mode,
-                registry=registry,
-                profile=profile,
-                permission_grant=permission_grant,
-                background=background,
-                max_parallel=self.settings.subagent_max_parallel,
-                max_chars=max_chars_for_children,
-            )
-        # 后台提炼只装配给**顶层** Agent。判据是 `tools is None`：`_make_spawner`
-        # 给子会话传的是它自己的注册表，于是子代理这里一定是 not None。
-        # 少了这一条，提炼子会话也会去提炼——一条自己喂自己的链路，几轮之后
-        # 每个会话都在生会话。
-        if tools is None and self.settings.experience_extract != "off":
-            services["experience_extract"] = ExtractHook(
-                mode=self.settings.experience_extract,
-                spawn=self._make_extract_spawner(log, profile=profile),
-                cancel=self._extract_cancel,
-            )
-
-        cfg = config or AgentConfig(
-            # 请求带了步数就按请求走。这是"通道耐心"而不是"机器能力"，
-            # 所以只能由调用方定：同一个进程同时在服务终端和电话时，
-            # 用一个全局值必然要委屈其中一头。
-            max_steps=self.settings.max_steps if max_steps is None else max_steps,
-            max_chars=self.settings.max_prompt_chars,
-            compact_at=self.settings.compact_at,
-            compact_keep=self.settings.compact_keep,
-            # 工具结果压力阈值：单 turn 内工具结果累积超过它就在 step 边界集中压一次。
-            tool_result_compact_chars=self.settings.tool_result_compact_chars,
-            # Context 2.0：全部单向接线（Settings → AgentConfig），Agent 不读 Settings。
-            context_2_0=self.settings.context_2_0,
-            context_dynamic=self.settings.context_dynamic,
-            context_recall=self.settings.context_recall,
-            task_state_core_chars=self.settings.task_state_core_chars,
-            task_state_dynamic_chars=self.settings.task_state_dynamic_chars,
-            conservative_window_tokens=self.settings.conservative_window_tokens,
-            lightweight_task_ttl_turns=self.settings.lightweight_task_ttl_turns,
-            # 上下文成本优化开关：Settings → AgentConfig 单向接线，默认值均保持旧行为。
-            tool_discovery_threshold=self.settings.tool_discovery_threshold,
-            split_dynamic_sections=self.settings.split_dynamic_sections,
-            summary_warm_prefix=self.settings.summary_warm_prefix,
-            # 模型窗口 token 数。`0`（默认）= **未声明**，此时发前估算整段跳过，
-            # 压缩仍只由 `compact_at × max_chars` 的字符口径触发——行为与引入该字段前一致。
-            # 接线方向只有这一条：`Settings.context_window` → `AgentConfig` → `TokenMeter`，
-            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
-            context_window_tokens=self.settings.context_window,
-            # C1-B（M21）：输出预留与安全余量。0 = 沿用 `max_tokens` / 自动 5%。
-            max_output_tokens=self.settings.max_output_tokens,
-            safety_margin_tokens=self.settings.safety_margin_tokens,
-            # 整轮总时限。同样是单向接线：`Settings` → `AgentConfig`，
-            # 让 `Agent` 自己去读 `Settings` 就会让 `agent/runtime` 反向依赖 `platform`。
-            turn_timeout_s=self.settings.turn_timeout_s,
-            # 请求级总时限塞进 `RetryPolicy`（它本来就是"这一次请求怎么打"的策略），
-            # 其余字段保留默认值——只改时间口径，不动重试次数与退避。
-            retry=RetryPolicy(request_timeout_s=self.settings.llm_request_timeout_s),
-        )
-        # 子代理共享父任务的 max_chars 口径，但**其余配置仍完整来自 Settings**。
-        # 不要传部分 AgentConfig 进来——`config or AgentConfig(...)` 会让整份配置
-        # 退回默认值（丢掉 context_2_0/窗口/超时/compact/retry），且难归因。
-        if max_chars_override is not None:
-            cfg = replace(cfg, max_chars=max_chars_override)
-        return executor, services, cfg
 
     def rebind_agent(
         self,
@@ -2764,305 +2043,9 @@ class Runtime:
 
     # —— 子代理 ——
 
-    def _make_spawner(
-        self,
-        parent_log: SessionLog,
-        approver: Approver | None,
-        permission: PermissionMode | None,
-        *,
-        registry: ToolRegistry,
-        profile: str,
-        permission_grant: PermissionGrant | None = None,
-        background: bool = False,
-        max_parallel: int = 1,
-        max_chars: int | None = None,
-    ) -> SubagentSpawner:
-        """造一个"开子会话并跑完一个 turn"的闭包，交给 `task` 工具。
-
-        闭包而不是类：它捕获的三样东西（父日志、审批通道、档位）都是这次装配的局部状态，
-        单独建一个类只会多一层无实质内容的样板。
-
-        `max_parallel` 是**只读子代理**的并发上限（写任务永远串行），用闭包内的 Semaphore
-        在装配层强制；`max_chars` 让子代理共享父任务的输出预算口径（上下文仍各自独立）。
-        """
-
-        # 只读子代理的并发闸门：只包住 readonly 子代理；写任务不取这个信号量。
-        parallel_gate = asyncio.Semaphore(max(1, max_parallel))
-
-        async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
-            # 不可逆门禁：写型子代理会改工作区，属于不可逆动作。一旦登记处持久化
-            # 降级（JSONL 追加失败），重启后无法判定其结果，故拒绝启动新写子代理。
-            # 只读子代理无副作用，不受约束，继续并行。getattr 兼容外部注入的旧 registry。
-            if not request.readonly:
-                can_start = getattr(self.subagent_runs, "can_start_new_irreversible", None)
-                if can_start is not None and not can_start():
-                    return SubagentResult(
-                        session_id="",
-                        text="",
-                        reason="blocked",
-                        steps=0,
-                        error="subagent persistence degraded: new irreversible actions paused",
-                    )
-            child_log = await self.new_session(
-                # 前缀让侧栏一眼看出这是子会话；[只读] 让前端与用户直接看到并发/只读属性，
-                # 无需新增事件或前端字段（复用既有 title 展示位）。
-                title=f"↳ [只读] {request.title}" if request.readonly else f"↳ {request.title}",
-                cwd=parent_log.meta.cwd,
-                parent_session=str(parent_log.session_id),
-                readonly=request.readonly,
-                # 个人会话的子代理同样不加载项目约定（作用域随父会话继承）。
-                personal=getattr(parent_log.meta, "personal", False),
-            )
-            # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
-            parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
-            step_id = request.step_id
-            child_task_id: str | None = None
-
-            def _abort_bound(reason: str) -> None:
-                """异常/取消/超时后释放已占用的 DAG 节点，并如实回传子任务失败。"""
-                if step_id is not None and parent_task is not None:
-                    current = self.unified_tasks.get(parent_task.id)
-                    step = (
-                        next((s for s in current.plan.steps if s.id == step_id), None)
-                        if current is not None
-                        else None
-                    )
-                    if (
-                        step is not None
-                        and step.status is PlanStepStatus.RUNNING
-                        and step.session_id == str(child_log.session_id)
-                    ):
-                        with contextlib.suppress(BaseException):
-                            self.unified_tasks.fail_step(parent_task.id, step_id, reason)
-                if child_task_id is not None and parent_task is not None:
-                    child = self.unified_tasks.get(child_task_id)
-                    if child is not None and child.status.value not in (
-                        "completed",
-                        "cancelled",
-                        "archived",
-                    ):
-                        with contextlib.suppress(BaseException):
-                            self.unified_tasks.complete(
-                                child_task_id,
-                                TaskVerification(
-                                    verified=False,
-                                    reason=f"aborted: {reason}",
-                                    evidence=(str(child_log.session_id),),
-                                ),
-                                actor=TaskActor.SYSTEM,
-                            )
-                    with contextlib.suppress(BaseException):
-                        self.unified_tasks.report_child(
-                            parent_task.id, child_task_id, reason, ok=False
-                        )
-
-            try:
-                if step_id:
-                    # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
-                    # 防止子代理结论误写别人的 DAG 或写入已完成/失败节点。
-                    if parent_task is None or parent_task.status.value not in ("active", "blocked"):
-                        raise ValueError("step_id requires an active or blocked unified task")
-                    if step_id not in {
-                        s.id for s in self.unified_tasks.ready_steps(parent_task.id)
-                    }:
-                        raise ValueError(f"plan step {step_id!r} is not ready")
-                    self.unified_tasks.start_step(
-                        parent_task.id, step_id, session_id=str(child_log.session_id)
-                    )
-                if parent_task is not None and parent_task.status.value in ("active", "blocked"):
-                    child_task_id = f"{parent_task.id}-sub-{len(parent_task.links.child_ids) + 1}"
-                    self.unified_tasks.create(
-                        child_task_id,
-                        request.title,
-                        request.prompt,
-                        source=TaskSource.SUBAGENT,
-                        parent_id=parent_task.id,
-                        session_id=str(child_log.session_id),
-                        authorization_ref=parent_task.links.authorization_ref,
-                        actor=TaskActor.SYSTEM,
-                    )
-                # 父给了 capabilities 就按它裁，没给就继承父的注册表（不是全量）。
-                # 两种路径都从 `registry` 出发，所以子代理**永远不会比父更大**。
-                if request.capabilities:
-                    names = select(registry.names, request.capabilities)
-                    child_registry = registry.subset(names)
-                else:
-                    child_registry = registry
-
-                # 只读强制（执行层，不依赖 prompt，也不依赖模型自觉）：
-                # 1) 权限档位收窄到 READONLY —— ToolExecutor 的 Policy 会拒绝一切非 READ 工具，
-                #    即使子代理在 prompt 里被诱导去写文件/执行命令，也会 fail-closed；
-                # 2) 注册表裁到只读子集 —— 让模型一开始就看不到写工具，少一轮无效尝试。
-                # 二者叠加才算"执行层强制"：只做 2 模型仍能通过别的工具写，只做 1 模型会反复撞墙。
-                child_permission = permission
-                if request.readonly:
-                    child_permission = narrow_permission(
-                        narrow_permission(self.settings.permission, permission),
-                        PermissionMode.READONLY,
-                    )
-                    read_names = tuple(
-                        d.name for d in child_registry.catalog() if d.danger is DangerLevel.READ
-                    )
-                    child_registry = child_registry.subset(read_names)
-
-                child_cancel = cancel.child() if cancel is not None else None
-                relay = (
-                    _RelayApprover(approver, str(parent_log.session_id))
-                    if approver is not None
-                    else None
-                )
-                # 子代理权限不得高于父代理：继承父的有效权限上限（permission 已由
-                # narrow_permission 收窄）、后台执行属性（background 决定无人值守守卫）、
-                # 工具授权范围（child_registry ⊆ 父 registry；permission_grant 仍受白名单约束）。
-                # 预算：子代理共享父任务的 max_chars 口径（上下文各自独立，预算上限同源）。
-                agent = self.agent(
-                    child_log,
-                    approver=relay,
-                    permission=child_permission,
-                    cancel=child_cancel,
-                    allow_subagents=False,  # 默认禁止递归创建子代理
-                    profile=profile,
-                    tools=child_registry,
-                    permission_grant=permission_grant,
-                    background=background,
-                    # P1-9：不再传部分 AgentConfig（那会让整份配置退回默认值）。
-                    # 只覆盖 max_chars，其余预算/上下文/超时/compact/retry 完整继承父配置。
-                    config=None,
-                    max_chars_override=max_chars if request.readonly else None,
-                    subject=f"subagent:{child_task_id or child_log.session_id}",
-                )
-                agent.send(request.prompt)
-                # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
-                # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。
-                # 写型子代理走进程级写锁：与 executor 的 parallel_when 是同一目标的
-                # 两道闸（task 派发在批次层已串行，extract spawner 直调靠这里兜底），
-                # 不引入第二套调度器；子代理 allow_subagents=False，不会重入此锁。
-                if request.readonly:
-                    async with parallel_gate:
-                        result = await _run_child(agent)
-                else:
-                    async with self._subagent_write_lock:
-                        result = await _run_child(agent)
-                if result is None:  # pragma: no cover - 输入非空必然有 turn
-                    reason = "turn did not run"
-                    _abort_bound(reason)
-                    return SubagentResult(
-                        session_id=str(child_log.session_id),
-                        text="",
-                        reason="error",
-                        steps=0,
-                        error=reason,
-                    )
-                if child_task_id is not None and parent_task is not None:
-                    ok = str(result.reason) == "completed"
-                    if step_id:
-                        # 写回触发它的 DAG 节点：成功只记声明态，失败只失败该节点；
-                        # 两者都不冒充程序核验通过，也不放大父任务权限。
-                        if ok:
-                            self.unified_tasks.advance_step(
-                                parent_task.id,
-                                step_id,
-                                result.text or str(result.reason),
-                                actor=TaskActor.MODEL,
-                            )
-                        else:
-                            self.unified_tasks.fail_step(
-                                parent_task.id,
-                                step_id,
-                                _error_message(result.error) or str(result.reason),
-                            )
-                    # 子代理 turn 正常结束只是"自报完成"，不能直接成为系统已验证事实。
-                    # verified=False 记为声明态；真正的核验由父任务核验器/用户给出。
-                    # evidence 只指向会话 id（执行痕迹），不构成对结论正确性的证明。
-                    verification = TaskVerification(
-                        verified=False,
-                        reason=f"declared by subagent (turn {result.reason}); awaiting parent verification",
-                        evidence=(str(child_log.session_id),),
-                    )
-                    self.unified_tasks.complete(child_task_id, verification, actor=TaskActor.SYSTEM)
-                    # report_child 的 ok 表达"子代理执行是否顺利"，不是"结论已核验"。
-                    self.unified_tasks.report_child(
-                        parent_task.id, child_task_id, result.text or str(result.reason), ok=ok
-                    )
-                return SubagentResult(
-                    session_id=str(child_log.session_id),
-                    text=result.text,
-                    reason=str(result.reason),
-                    steps=result.steps,
-                    error=_error_message(result.error),
-                )
-            except BaseException as exc:
-                # CancelledError / TimeoutError / 子会话装配异常都必须释放已占用节点。
-                reason = f"subagent aborted: {type(exc).__name__}: {exc}"
-                _abort_bound(reason)
-                raise
-
-        return spawn
 
     # —— 后台经验提炼 ——
 
-    def _make_extract_spawner(self, parent_log: SessionLog, *, profile: str) -> ExtractSpawn:
-        """造"把一个 Digest 变成一个提炼子会话"的闭包。
-
-        **复用 `_make_spawner`**，不另写一套子会话装配：标题前缀、取消级联、
-        `_run_child` 的收尾保护、工具裁剪都在那一处，抄一遍必然有一半会跟着主干漂走。
-
-        与 `task` 工具派出的子代理只有三处不同，每处都要能说出理由：
-
-        1. **approver 是 None；权限走显式 `PermissionGrant`。** 它唯一的工具是
-           `experience_write`，写的是 `candidate`（用户确认前不生效）。后台发生在
-           turn 结束之后，那时挂在这一次请求上的审批通道已经收尾——真去问就是挂到
-           超时，等于没问。因此这里不再硬编码 ALLOW，而是按系统设置上限
-           （`Settings.permission`）经 `PermissionGrant` 解析：只有在配置明确允许
-           （ALLOW/ASK 档位）且注册表**全部工具**都落在 `experience_write` 白名单内
-           时，才授予这一次窄范围写入；READONLY/DENY 仍是不可突破的上限。
-        2. **注册表按任务现造**（`_experience_write_registry`）：出处校验的轮次来自
-           Digest，而 Digest 只有到这一刻才知道。
-        3. **capabilities 只留 `experience_write`**。这一条是安全边界：子会话没有
-           `experience_confirm` / `experience_reject` / `experience_update` /
-           `experience_forget`，于是"自己写一条、自己批一条"在工具集上就表达不出来。
-        """
-
-        async def spawn(task: ExtractTask, cancel: CancelToken) -> object:
-            registry = self._experience_write_registry(
-                turn=task.turn, kind=task.kind, span=task.span
-            )
-            grant = PermissionGrant(
-                mode=PermissionMode.ALLOW,
-                tools=frozenset({"experience_write"}),
-                reason="experience_extract 候选项写入（仅 experience_write 工具）",
-            )
-            spawner = self._make_spawner(
-                parent_log,
-                None,
-                None,
-                registry=registry,
-                profile=profile,
-                permission_grant=grant,
-                background=True,
-            )
-            # 记一份引用，`close()` 才等得到它。`current_task()` 就是 Watcher 起的
-            # 那个任务——它 await 到这里，取消它等于取消整次提炼。
-            running = asyncio.current_task()
-            if running is not None:
-                self._extract_tasks.add(running)
-            try:
-                return await spawner(
-                    SubagentRequest(
-                        prompt=task.prompt,
-                        # 侧栏里要一眼看出这是后台产物，而不是自己发起的一段对话。
-                        title=f"提炼经验 {task.kind}",
-                        parent_session=str(parent_log.session_id),
-                        turn=task.turn,
-                        capabilities=("experience_write",),
-                    ),
-                    cancel,
-                )
-            finally:
-                if running is not None:
-                    self._extract_tasks.discard(running)
-
-        return spawn
 
     def _experience_write_registry(
         self, *, turn: int, kind: str, span: int | None = None
@@ -3167,208 +2150,21 @@ class Runtime:
 _SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
 
 
-def _require_shell_family(profile: str, selected: Sequence[str]) -> None:
-    """`shell` 进了裁剪结果，就必须带上 `shell_output` / `shell_kill`。
-
-    漏掉的后果不是"少一个工具"，而是：模型超时被转后台，却既读不到输出也杀不掉进程，
-    于是它**退回重跑**——正是 C0 要消灭的那个行为。而现象是"模型一直在重跑同一条命令"，
-    离 profile 的 glob 写错很远。宁可启动就失败（与上面"没选中任何工具"同一条理由）。
-    """
-    if "shell" not in selected:
-        return
-    missing = [name for name in _SHELL_FAMILY if name not in selected]
-    if missing:
-        raise ValueError(
-            f"profile {profile!r} 选了 shell 却漏掉 {missing}：转入后台的命令将无法读取输出或终止。"
-        )
 
 
-class _RelayApprover:
-    """把子代理的审批请求转发到父会话。
-
-    审批 UI 是按会话轮询的（`GET /sessions/{id}/approvals`）。子代理有自己的 session_id，
-    原样交给 broker 的话，前端在父会话看不到任何弹窗——子代理会一直等到 300s 超时被拒，
-    而用户只看到"任务卡住了"。
-
-    改写 session_id 之后，用户看到的是"父对话要求批准一个写操作"，这正是他需要的上下文。
-    `tool_call_id` 不改：它是全局唯一的随机串，broker 靠它定位等待中的 future。
-    """
-
-    def __init__(self, inner: Approver, parent_session: str) -> None:
-        self._inner = inner
-        self._parent = parent_session
-
-    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        return await self._inner.approve(request.model_copy(update={"session_id": self._parent}))
 
 
-async def _run_child(agent: Agent) -> TurnResult | None:
-    """跑完子代理的一个 turn，并保证它在父被硬取消时仍有收尾的机会。
-
-    父取消时，工具执行器的看门狗会直接 `task.cancel()` 打断这个协程。子代理自己
-    已经通过 `CancelToken` 的父子级联收到通知，只要让它跑完最后几步，就会正常写下
-    `turn/end{aborted}`；被硬切断则会留下一条半开的 turn——而恢复逻辑要靠 turn/end
-    判断那一轮到底结束没有。
-
-    所以这里 shield + uncancel：先吸收这次取消，再等子协程自己收敛，最后把取消继续往上抛。
-    等待设上限，避免子代理卡在一个不检查取消的调用上（比如网关不响应）时永远等下去。
-    """
-    inner = asyncio.ensure_future(agent.run_turn())
-    try:
-        return await asyncio.shield(inner)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None:
-            # 3.11+：撤销一次取消计数，否则下面任何 await 都会立刻再抛。
-            current.uncancel()
-        with contextlib.suppress(BaseException):
-            await asyncio.wait_for(asyncio.shield(inner), timeout=10)
-        raise
 
 
-def _error_message(error: dict[str, Any] | None) -> str | None:
-    if not error:
-        return None
-    message = error.get("message")
-    code = error.get("code")
-    if isinstance(message, str) and message:
-        return f"{code}: {message}" if code else message
-    return str(code) if code else None
 
 
-def _build_vision_locator(settings: Settings) -> OpenAiVisionLocator | None:
-    """三项配置齐备才造视觉定位器，缺任何一项就返回 None（`mobile_locate` 随之不注册）。
-
-    不在这里探活：视觉端点不可达不该让 Agent 起不来——它是可选兜底，不是主链路。
-    真调不通时 `mobile_locate` 会如实报错，比启动时"悄悄不装"更容易查。
-    """
-    if not (
-        settings.mobile_vision_base_url
-        and settings.mobile_vision_api_key
-        and settings.mobile_vision_model
-    ):
-        _LOGGER.info("mobile vision: 未配齐 UA_MOBILE_VISION_*，不注册 mobile_locate")
-        return None
-    extra_body = (
-        {"reasoning_effort": settings.mobile_vision_reasoning_effort}
-        if settings.mobile_vision_reasoning_effort
-        else {}
-    )
-    adapter = OpenAiCompatAdapter(
-        OpenAiCompatConfig(
-            base_url=settings.mobile_vision_base_url,
-            api_key=SecretStr(settings.mobile_vision_api_key),
-            include_usage=False,
-            timeout=120.0,
-            # 会话黏性头：opencode 网关缺了直接 400 MissingSessionID。定位器的 `LlmRequest`
-            # 自带一个固定 session_id，所以这里配了头名就一定会被带上。
-            session_header=settings.mobile_vision_session_header or None,
-            extra_body=extra_body,
-        )
-    )
-    return OpenAiVisionLocator(
-        adapter,
-        settings.mobile_vision_model,
-        max_tokens=settings.mobile_vision_max_tokens,
-        enumerate_max_tokens=settings.mobile_vision_enumerate_max_tokens,
-    )
 
 
-def _load_world_state(data_dir: Path) -> dict[str, bool]:
-    """读用户点过的开关（`<data_dir>/worlds.json`）。
-
-    文件不存在、读不动、内容不是 `{str: bool}`——一律当作"没点过"。这不是宽容，
-    而是这份文件的定位：它是**偏好**，不是配置。坏掉的偏好应该退回默认值，
-    不该让整个程序起不来（`.env` 才是有权让启动失败的那一份）。
-    """
-    path = data_dir / "worlds.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(raw, dict):
-        return {}
-    return {str(k): bool(v) for k, v in raw.items()}
 
 
-def _mcp_startup_gate_reason(
-    settings: Settings, spec: McpServerSpec, preference: bool
-) -> str | None:
-    """两阶段许可的失败原因；None = 允许启动。
-
-    优先级写死在这里：管理员总开关 > server.enabled > worlds.json。后两者都只能
-    否决，不能把前一层禁用的 server 重新打开。
-    """
-    if not settings.allow_external_tools:
-        return "管理员总开关关闭（UA_ALLOW_EXTERNAL_TOOLS=false）"
-    if not spec.enabled:
-        return "server.enabled=false"
-    if not preference:
-        return "用户偏好关闭（worlds.json）"
-    return None
 
 
-def _load_connectors(path: Path | None) -> list[dict[str, Any]]:
-    if path is None or not path.exists():
-        return []
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
-        data = data.get("connectors", [])
-    if not isinstance(data, list):
-        raise ValueError(f"connectors file must contain a list: {path}")
-    return [item for item in data if isinstance(item, dict)]
 
 
-def _load_mcp_servers(path: Path | None) -> list[dict[str, Any]]:
-    """读 `UA_MCP_SERVERS_FILE`（默认 `.ua/mcp.json`）。文件不存在 = 没有 server。
-
-    两种顶层形状都接受（裸数组 / `{"servers": [...]}`）：前者便于手写，
-    后者便于与 connectors 文件保持一致的风格。**形状错了要报错**，不能当空列表——
-    "配置写错了"表现为"模型没有那个能力"，是这个仓库反复踩过的坑。
-
-    两种输入是**宽容**的，因为它们不等于"配错了"：
-
-    - 空文件（含只有空白/换行）：视为没配。删内容比删文件更容易发生。
-    - UTF-8 BOM：Windows 记事本存盘默认带 BOM，`json.loads` 会直接
-      `Unexpected UTF-8 BOM` —— 让整个 Agent 起不来。用 `utf-8-sig` 读掉它。
-
-    注意这里的宽容只针对"没内容"，语法错误照样抛：那才是真配错了。
-    """
-    if path is None or not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8-sig").strip()
-    if not text:
-        return []
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        # 报错要能直接指出怎么办。`//` 注释是最常见的一种手滑，而 pydantic/
-        # json 的原始信息只会说 "Expecting value"，看不出问题出在注释上。
-        raise ValueError(
-            f"mcp servers file 不是合法 JSON（{path}:{exc.lineno}:{exc.colno}）：{exc.msg}。"
-            'JSON 不支持注释——要写说明请用 "_comment" 字段，不要用 // 或 /* */'
-        ) from exc
-    if isinstance(data, dict):
-        data = data.get("servers", data.get("mcp_servers"))
-    if not isinstance(data, list):
-        raise ValueError(f"mcp servers file must contain a list under 'servers': {path}")
-    return [item for item in data if isinstance(item, dict)]
 
 
-def _mcp_image_sink(attachments: AttachmentStore) -> ImageSink:
-    """MCP 的图片块 → 落盘的 `ToolImage`。
-
-    做两件 `extensions` 做不了的事：知道附件目录在哪，以及知道"给模型看的图要压过"。
-    压缩不能省：PhoneMCP 的截图是长边 2560 的 JPEG，一次调用就吃 1.5~2k token，
-    而它在上下文里是**每轮重发**的。
-    """
-
-    def sink(data: bytes, media_type: str) -> ToolImage:
-        ref = attachments.save_image(data, media_type)
-        return ToolImage(
-            path=str(attachments.absolute(ref)),
-            media_type="image/jpeg",
-            caption=f"服务端返回的附图（{ref.width}x{ref.height}）",
-        )
-
-    return sink
