@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
-from universal_agent.platform.infrastructure.notifications.contracts import Notification
-from universal_agent.platform.infrastructure.notifications.service import (
+from universal_agent.notification.contracts import Notification
+from universal_agent.notification.service import (
     DeliveryOutcome,
     NotificationChannel,
 )

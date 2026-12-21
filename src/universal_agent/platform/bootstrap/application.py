@@ -159,13 +159,14 @@ from universal_agent.extensions.worlds.news.providers import (
 from universal_agent.extensions.worlds.web import WebSeam, build_web_tools
 from universal_agent.extensions.worlds.web.providers import HttpFetchProvider, WebSearchProvider
 from universal_agent.extensions.worlds.web.providers.http import is_private_url
+from universal_agent.notification.adapters import (
+    build_approval_event_handler,
+    build_proactive_decision_handler,
+)
 from universal_agent.platform.bootstrap.authorization_wiring import UnifiedApprovalBroker
 from universal_agent.platform.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.platform.bootstrap.lifecycle import RuntimeLifecycle, ServicePhase
-from universal_agent.platform.bootstrap.notification_wiring import (
-    build_notification_service,
-    emit_proactive_notice,
-)
+from universal_agent.platform.bootstrap.notification_wiring import build_notification_service
 from universal_agent.platform.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.platform.configuration.config import (
     Settings,
@@ -1454,64 +1455,12 @@ class Runtime:
             settings.data_dir, notice_bus, clock=clock
         )
         await runtime.notifications.recover()
-        # 审批请求/状态变化 → 统一通知（旁路，不影响审批主流程）。
-        from universal_agent.platform.bootstrap.notification_wiring import emit_approval_notice
-        from universal_agent.platform.infrastructure.notifications.contracts import (
-            NoticePriority,
-            NoticeType,
-        )
-
         notifier = runtime.notifications
-
-        async def _approval_event(record: Any, kind: str) -> None:
-            if notifier is None:
-                return
-            type_map = {
-                "requested": NoticeType.APPROVAL_REQUESTED,
-                "approved": NoticeType.APPROVAL_APPROVED,
-                "rejected": NoticeType.APPROVAL_REJECTED,
-            }
-            await emit_approval_notice(
-                notifier,
-                approval_id=record.id,
-                session_id=record.session_id,
-                task_id=record.task_id,
-                title=f"审批{kind}",
-                body=f"工具 {record.tool} 的审批{('请求' if kind == 'requested' else '已' + ('批准' if kind == 'approved' else '拒绝'))}",
-                type_=type_map.get(kind, NoticeType.APPROVAL_REQUESTED),
-            )
-
-        runtime.approvals._on_approval_event = _approval_event
-
-        # TASK-09：主动认知决策 → 统一通知。产出侧已完成 DND/冷却/每日上限并计数，
-        # 这里只消费判定结果，不重复建调度器、不重复限流。
-        async def _proactive_decision(record: Any) -> None:
-            if notifier is None or getattr(record.decision, "value", "") == "IGNORE":
-                return
-            decision_value = getattr(record.decision, "value", "")
-            if decision_value == "ASK":
-                notice_type = NoticeType.PROACTIVE_QUESTION
-                priority = NoticePriority.P1
-            else:
-                notice_type = NoticeType.PROACTIVE_SUGGESTION
-                priority_name = getattr(record.priority, "name", "P3")
-                priority = NoticePriority[
-                    priority_name if priority_name in NoticePriority.__members__ else "P3"
-                ]
-            body = (record.suggestion or record.reason or "主动认知有一条新结果")[:2_000]
-            await emit_proactive_notice(
-                notifier,
-                decision_id=record.decision_id,
-                decision=decision_value,
-                priority=priority,
-                type_=notice_type,
-                title=f"主动认知：{decision_value}",
-                body=body,
-                cooldown_key=getattr(record, "cooldown_key", None),
-            )
-
+        # 审批请求/状态变化 → 统一通知（旁路，不影响审批主流程）。
+        # 事件到通知请求的映射归 notification.adapters，bootstrap 只接线。
+        runtime.approvals._on_approval_event = build_approval_event_handler(notifier)
         if runtime.proactive is not None:
-            runtime.proactive._on_decision = _proactive_decision
+            runtime.proactive._on_decision = build_proactive_decision_handler(notifier)
 
         # TASK-09：通知维护复用既有 UnifiedScheduler 的 tick；不新建后台循环，
         # 也不往 schedules.json 塞维护用假任务（避免污染既有调度状态与断言）。

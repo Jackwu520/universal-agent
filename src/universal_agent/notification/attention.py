@@ -18,7 +18,7 @@ from datetime import datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from universal_agent.platform.infrastructure.notifications.contracts import (
+from universal_agent.notification.contracts import (
     DeliveryState,
     NoticePriority,
     NoticeSource,
@@ -26,7 +26,7 @@ from universal_agent.platform.infrastructure.notifications.contracts import (
     Notification,
     utcnow,
 )
-from universal_agent.platform.infrastructure.notifications.store import (
+from universal_agent.notification.store import (
     NotificationStore,
 )
 

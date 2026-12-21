@@ -23,10 +23,10 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from universal_agent.platform.infrastructure.notifications.attention import (
+from universal_agent.notification.attention import (
     AttentionPolicy,
 )
-from universal_agent.platform.infrastructure.notifications.contracts import (
+from universal_agent.notification.contracts import (
     DeliveryAttempt,
     DeliveryState,
     NoticeAction,
@@ -38,7 +38,7 @@ from universal_agent.platform.infrastructure.notifications.contracts import (
     build_dedupe_key,
     utcnow,
 )
-from universal_agent.platform.infrastructure.notifications.store import (
+from universal_agent.notification.store import (
     ChannelConfig,
     NotificationPreferences,
     NotificationStore,

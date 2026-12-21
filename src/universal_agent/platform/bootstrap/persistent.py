@@ -190,7 +190,7 @@ _TERMINAL_STATUSES = frozenset({"completed", "cancelled", "archived"})
 
 def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
     """把终态判定映射成既有通知类型；非终态判定不发完成通知。"""
-    from universal_agent.platform.infrastructure.notifications.contracts import NoticeType
+    from universal_agent.notification.contracts import NoticeType
 
     if disposition in (RoundDisposition.BLOCK, RoundDisposition.WAIT_BLOCKED):
         return NoticeType.TASK_BLOCKED
@@ -265,8 +265,8 @@ async def finalize_task_terminal(
     notice_type = _terminal_notice_type(disposition)
     notifications = getattr(runtime, "notifications", None)
     if notifications is not None and notice_type is not None:
-        from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
-        from universal_agent.platform.infrastructure.notifications.service import (
+        from universal_agent.notification.adapters import emit_task_notice
+        from universal_agent.notification.service import (
             notify_phase_from_notification,
         )
 
@@ -757,7 +757,7 @@ async def _apply_followup(
     notifications = getattr(runtime, "notifications", None)
     note: Any | None = None
     if notifications is not None:
-        from universal_agent.platform.bootstrap.notification_wiring import emit_task_notice
+        from universal_agent.notification.adapters import emit_task_notice
 
         task_notice_type = _terminal_notice_type(followup.disposition)
         if task_notice_type is not None:
@@ -778,7 +778,7 @@ async def _apply_followup(
                 notify_state = TaskNotifyPhase.FAILED.value
                 _LOGGER.warning("task notice failed for session %s", session_id, exc_info=True)
     if note is not None:
-        from universal_agent.platform.infrastructure.notifications.service import (
+        from universal_agent.notification.service import (
             notify_phase_from_notification,
         )
 
@@ -940,7 +940,7 @@ class PersistentTaskDriver:
         self._notify_recovered = False
         notifications = getattr(runtime, "notifications", None)
         if notifications is not None:
-            from universal_agent.platform.bootstrap.notification_wiring import (
+            from universal_agent.notification.adapters import (
                 mirror_task_notify_state,
             )
 
@@ -1111,7 +1111,7 @@ class PersistentTaskDriver:
         notifications = getattr(self._runtime, "notifications", None)
         if notifications is None:
             return {}
-        from universal_agent.platform.bootstrap.notification_wiring import (
+        from universal_agent.notification.adapters import (
             recover_task_notifications,
         )
 

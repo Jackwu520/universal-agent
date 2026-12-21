@@ -13,13 +13,13 @@ from universal_agent.agent.kernel.types.clock import FrozenClock
 from universal_agent.agent.runtime.proactive.contracts import ProactiveConfig
 from universal_agent.agent.runtime.proactive.service import ProactiveEngine
 from universal_agent.agent.runtime.proactive.store import ProactiveStore
+from universal_agent.notification.contracts import (
+    NoticePriority,
+    NoticeType,
+)
 from universal_agent.platform.bootstrap.notification_wiring import (
     build_notification_service,
     emit_proactive_notice,
-)
-from universal_agent.platform.infrastructure.notifications.contracts import (
-    NoticePriority,
-    NoticeType,
 )
 from universal_agent.platform.infrastructure.scheduler.contracts import (
     ScheduleDefinition,

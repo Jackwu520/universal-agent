@@ -40,6 +40,7 @@ ROOT = "universal_agent"
 
 # 5 个分区。顶层只允许这些目录。
 PARTITIONS: dict[str, str] = {
+    "notification": "通知功能域：通知契约、策略、投递、渠道与业务路由",
     "agent": "智能体本体：不知道自己在哪个产品里跑",
     "extensions": "可拔掉的扩展：能力、世界、外部接入",
     "security": "这一步能不能做",
@@ -48,11 +49,12 @@ PARTITIONS: dict[str, str] = {
 }
 
 # 扁平分区：内部子包不单独排序，整区共用一个 `RANK` 坐标。
-FLAT_PARTITIONS: frozenset[str] = frozenset({"security", "interfaces"})
+FLAT_PARTITIONS: frozenset[str] = frozenset({"security", "interfaces", "notification"})
 
 # 依赖坐标 -> 层级。数字小的在下，只能被上面依赖。
 RANK: dict[str, int] = {
     "agent/kernel": 0,
+    "notification": 3,
     "agent/intelligence": 1,
     "security": 2,
     "platform/infrastructure": 3,
@@ -78,6 +80,11 @@ BACK_EDGES: dict[tuple[str, str], str] = {
     ("interfaces", "platform/bootstrap"): (
         "入口点调用组合根：cli/api/desktop 的 main() 必须知道 Runtime.create 在哪。"
         "这是 main() 模式，不是分层倒置——bootstrap 反向不 import 任何 interface。"
+    ),
+    ("notification", "interfaces"): (
+        "notification/routes.py 是通知域的 HTTP 适配层，复用 interfaces/api 的公共"
+        " ApiDeps 依赖袋；通知核心（contracts/service/store/attention/adapters/channels）"
+        "不依赖任何入口框架。由 test_notification_core_boundaries 单独守住。"
     ),
     ("platform/events", "platform/infrastructure"): (
         "TASK-04 外部事件触发复用统一触发契约与存储（TriggerRecord / TriggerStatus / "
@@ -116,8 +123,10 @@ def coord_of_module(module: str) -> str | None:
 
 
 def coord_of(path: Path) -> str | None:
-    """`agent/context/session/log.py` -> `agent/context`；分区根的 __init__ 返回 None。"""
+    """`agent/context/session/log.py` -> `agent/context`；扁平分区顶层文件返回分区名。"""
     parts = path.relative_to(SRC).parts
+    if len(parts) == 2 and parts[0] in FLAT_PARTITIONS:
+        return parts[0]
     if len(parts) < 3:
         return None
     top, sub = parts[0], parts[1]
@@ -333,8 +342,8 @@ def test_no_relative_imports() -> None:
 # --------------------------------------------------------------- 目录与矩阵自洽
 
 
-def test_top_level_is_exactly_the_five_partitions() -> None:
-    """顶层只允许 PARTITIONS 里登记的 5 个目录。
+def test_top_level_is_exactly_the_registered_partitions() -> None:
+    """顶层只允许 PARTITIONS 里登记的目录。
 
     一旦有人图省事在顶层建第 6 个区，树就不再表达职责划分，
     而且它会落进 `coord_of` 的 None 分支，被所有规则静默跳过——
@@ -391,3 +400,37 @@ def test_every_subpackage_is_a_coordinate() -> None:
             if coord not in RANK:
                 missing.append(coord)
     assert missing == [], f"这些子包没有依赖坐标：{missing}"
+
+
+# --------------------------------------------------------------- notification 域边界
+
+
+def test_notification_core_boundaries() -> None:
+    """通知核心不得依赖入口框架、Agent Loop 或 bootstrap 装配实现。
+
+    `routes.py` 是 HTTP 适配层，允许使用 FastAPI；其余模块只允许依赖 kernel /
+    model 契约与通知域自身。
+    """
+    forbidden = (
+        "universal_agent.interfaces",
+        "universal_agent.agent.runtime",
+        "universal_agent.platform.bootstrap",
+    )
+    offenders: list[str] = []
+    for path in sorted((SRC / "notification").rglob("*.py")):
+        rel = path.relative_to(SRC).as_posix()
+        if rel == "notification/routes.py":
+            continue
+        for module in _imported_modules(ast.parse(path.read_text(encoding="utf-8"))):
+            if any(module == p or module.startswith(p + ".") for p in forbidden):
+                offenders.append(f"{rel} -> {module}")
+    assert offenders == [], offenders
+
+
+def test_notification_has_no_legacy_package() -> None:
+    """旧通知包不得重新出现：同一业务能力只能有一个物理实现。"""
+    legacy = [
+        SRC / "platform" / "infrastructure" / "notifications",
+        SRC / "interfaces" / "notifications",
+    ]
+    assert [p.as_posix() for p in legacy if p.exists()] == []
