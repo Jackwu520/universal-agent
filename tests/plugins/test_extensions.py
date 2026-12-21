@@ -125,7 +125,11 @@ async def test_mcp_stdio_roundtrip() -> None:
         definitions = build_tool_definitions(client, tools, prefix="mcp")
         registry = ToolRegistry()
         registry.extend(definitions)
-        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            registry,
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
+        )
 
         ctx = ToolContext(session_id="s", turn=1, step=1)
         ok = await executor.run(
@@ -191,7 +195,11 @@ async def test_mcp_image_block_becomes_a_real_attachment(tmp_path: Path) -> None
         )
         registry = ToolRegistry()
         registry.extend(definitions)
-        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            registry,
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
+        )
         ctx = ToolContext(session_id="s", turn=1, step=1)
 
         result = await executor.run(ToolCallBlock(id="c1", name="mcp_picture", arguments={}), ctx)
@@ -217,7 +225,11 @@ async def test_mcp_mixed_content_keeps_every_block(tmp_path: Path) -> None:
         )
         registry = ToolRegistry()
         registry.extend(definitions)
-        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            registry,
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
+        )
         ctx = ToolContext(session_id="s", turn=1, step=1)
 
         result = await executor.run(ToolCallBlock(id="c1", name="mcp_mixed", arguments={}), ctx)
@@ -240,7 +252,11 @@ async def test_mcp_image_without_sink_is_loud_not_silent() -> None:
         definitions = build_tool_definitions(client, tools, prefix="mcp")
         registry = ToolRegistry()
         registry.extend(definitions)
-        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            registry,
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
+        )
         ctx = ToolContext(session_id="s", turn=1, step=1)
 
         result = await executor.run(ToolCallBlock(id="c1", name="mcp_picture", arguments={}), ctx)
@@ -274,7 +290,11 @@ async def test_mcp_call_timeout_is_attributable() -> None:
         definitions = build_tool_definitions(client, tools, prefix="mcp", timeout_s=0.2)
         registry = ToolRegistry()
         registry.extend(definitions)
-        executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW))
+        executor = ToolExecutor(
+            registry,
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
+        )
         ctx = ToolContext(session_id="s", turn=1, step=1)
 
         result = await executor.run(ToolCallBlock(id="c1", name="mcp_slow", arguments={}), ctx)

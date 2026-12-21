@@ -222,7 +222,7 @@ def test_shell_description_warns_about_cmd_syntax() -> None:
     note = _shell_syntax_note()
     if os.name == "nt":
         assert "cmd.exe" in note
-        assert "不要用 `;`" in note
+        assert "不要用 ;" in note
         assert "%errorlevel%" in note
     else:
         assert "/bin/sh" in note

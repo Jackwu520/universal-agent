@@ -145,7 +145,14 @@ def executor_for(
     registry = ToolRegistry()
     registry.extend(definitions)
     return ToolExecutor(
-        registry, Policy(mode=mode), approver=approver, bus=bus, remember_approvals=False
+        registry,
+        Policy(mode=mode),
+        approver=approver,
+        bus=bus,
+        remember_approvals=False,
+        # 这些用例专测外部工具（MCP）的参数契约：显式打开管理员总开关，
+        # 否则工具在准入层就被 TOOL_DENIED，根本到不了 schema 校验。
+        allow_external_tools=True,
     )
 
 

@@ -24,6 +24,7 @@ import pytest
 from _harness import harness_path
 from paho.mqtt.enums import CallbackAPIVersion
 
+from fakes.approver import AutoApprover
 from universal_agent.kernel.clock import SystemClock
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.security.permission import (
@@ -108,7 +109,12 @@ def inject(entity_id: str, fault: str | None) -> None:
 async def call(store: MqttHomeStore, name: str, args: dict) -> ToolOutcome:
     registry = ToolRegistry()
     registry.extend(build_home_tools(store))
-    executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=SystemClock())
+    executor = ToolExecutor(
+        registry,
+        Policy(mode=PermissionMode.ALLOW),
+        clock=SystemClock(),
+        approver=AutoApprover(),
+    )
     result = await executor.run(
         ToolCallBlock(id=f"c_{name}", name=name, arguments=args),
         ToolContext(session_id="s", turn=1, step=1),

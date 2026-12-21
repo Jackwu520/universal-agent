@@ -55,6 +55,8 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
         memory_file=data / "memory.jsonl",
         permission=PermissionMode.ALLOW,
         mcp_servers_file=tmp_path / "mcp.json",
+        # 本文件专测 MCP 装配：不开管理员总开关，启动门会把所有 server 拒之门外。
+        allow_external_tools=True,
     )
     return base.model_copy(update=overrides)
 
@@ -73,6 +75,8 @@ def _server(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "name": "echo",
         "command": [sys.executable, str(SERVER)],
+        # spec 默认 enabled=False（外部工具要配置显式确认），fixture 必须显式打开。
+        "enabled": True,
         "prefix": "t",
         "timeout_s": 20,
         "world": "mobile",
@@ -113,7 +117,9 @@ async def test_server_tool_images_land_in_our_attachment_dir(tmp_path: Path) -> 
     runtime = await Runtime.create(settings, llm=_registry())
     try:
         executor = ToolExecutor(
-            runtime.tools.subset(["t_picture"]), Policy(mode=PermissionMode.ALLOW)
+            runtime.tools.subset(["t_picture"]),
+            Policy(mode=PermissionMode.ALLOW),
+            allow_external_tools=True,
         )
         ctx = ToolContext(session_id="s", turn=1, step=1)
         result = await executor.run(ToolCallBlock(id="c1", name="t_picture", arguments={}), ctx)
@@ -134,7 +140,11 @@ async def test_broken_server_does_not_prevent_startup(tmp_path: Path) -> None:
     _write_servers(
         tmp_path,
         [
-            {"name": "bad", "command": [sys.executable, "-c", "import sys; sys.exit(1)"]},
+            {
+                "name": "bad",
+                "command": [sys.executable, "-c", "import sys; sys.exit(1)"],
+                "enabled": True,
+            },
             _server(),
         ],
     )
@@ -155,6 +165,7 @@ async def test_required_server_failure_is_fatal(tmp_path: Path) -> None:
             {
                 "name": "bad",
                 "command": [sys.executable, "-c", "import sys; sys.exit(1)"],
+                "enabled": True,
                 "required": True,
             }
         ],

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from fakes.approver import AutoApprover
 from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.agent.loop import (
     Agent,
@@ -64,7 +65,13 @@ def harness() -> tuple[ToolRegistry, MockHomeStore]:
 
 
 async def run(registry: ToolRegistry, name: str, args: dict) -> ToolOutcome:
-    executor = ToolExecutor(registry, Policy(mode=PermissionMode.ALLOW), clock=FrozenClock(START))
+    executor = ToolExecutor(
+        registry,
+        Policy(mode=PermissionMode.ALLOW),
+        clock=FrozenClock(START),
+        # home_lock_unlock 是 always_confirm：没有审批人就无法执行（TOOL_DENIED）。
+        approver=AutoApprover(),
+    )
     result = await executor.run(
         ToolCallBlock(id=f"c_{name}", name=name, arguments=args),
         ToolContext(session_id="s", turn=1, step=1),
