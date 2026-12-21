@@ -170,7 +170,9 @@ async def test_parent_child_paths_conflict() -> None:
             args_model=_Args,
             handler=handler,
             danger=DangerLevel.WRITE,
-            concurrency_safe=True,
+            # parallel_when 只声明"可以并行跑"；不声明 concurrency_safe——这类工具
+            # 可能写目录，祖先目录键因此保留，父路径与子路径写被判冲突串行。
+            parallel_when=lambda args: True,
         )
     )
     executor = _executor(registry)
