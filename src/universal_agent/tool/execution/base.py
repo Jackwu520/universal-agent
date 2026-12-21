@@ -6,9 +6,6 @@ Tool 只知道"读文件 / 跑命令"，不知道是本地、容器还是远端�
 
 from __future__ import annotations
 
-from typing import Protocol
-
-from universal_agent.kernel.cancel import CancelToken
 from universal_agent.model.types import StrictModel
 
 
@@ -23,22 +20,3 @@ class ExecResult(StrictModel):
     @property
     def ok(self) -> bool:
         return self.exit_code == 0 and not self.timed_out
-
-
-class ShellRunner(Protocol):
-    async def run(
-        self,
-        command: str,
-        *,
-        cwd: str | None = None,
-        timeout_s: float | None = None,
-        cancel: CancelToken | None = None,
-    ) -> ExecResult: ...
-
-
-class FileSystem(Protocol):
-    async def read_text(self, path: str, *, limit: int) -> str: ...
-
-    async def write_text(self, path: str, text: str) -> int: ...
-
-    async def list_dir(self, path: str) -> list[str]: ...

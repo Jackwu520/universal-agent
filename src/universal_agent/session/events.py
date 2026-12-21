@@ -449,7 +449,3 @@ def message_payload(message: Message) -> dict[str, Any]:
 
 def event_to_json(event: SessionEvent) -> str:
     return event.model_dump_json(exclude_none=True)
-
-
-def event_from_json(line: str) -> SessionEvent:
-    return SessionEvent.model_validate_json(line)

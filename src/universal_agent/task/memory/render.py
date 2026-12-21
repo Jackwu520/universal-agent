@@ -66,9 +66,6 @@ MODEL_KINDS: frozenset[str] = frozenset(
 # 只有这些来源的记录算权威来源：模型不能改写它们。
 AUTHORITATIVE_AUTHORS: frozenset[str] = frozenset({"user", "program"})
 
-# 任务终态（终态任务不再注入、默认不可召回，直到新任务建立）。
-TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled", "released", "expired"})
-
 # 判定"用户明确开启一个新任务"的表述。只用于轻量任务的边界；正式 Goal 由
 # `update_goal` / `clear` 驱动，不靠措辞猜测。
 _NEW_TASK_RE = re.compile(

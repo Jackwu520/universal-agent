@@ -496,8 +496,3 @@ async def _run_command(log: Any, command: commands.Command, *, bus: Any = None) 
     }
 
 
-
-class ApiSupport:
-    """支撑职责 Mixin；与主类组合使用，不单独实例化。"""
-
-

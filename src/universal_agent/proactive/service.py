@@ -119,10 +119,6 @@ _SYSTEM_PROMPT = (
 )
 
 
-class EngineInputError(ValueError):
-    """内部调用方传入非法触发（不应发生；保守拒绝）。"""
-
-
 class ProactiveEngine:
     """主动认知决策引擎：作为 `UnifiedScheduler` 的 `TriggerConsumer` 消费触发记录。"""
 

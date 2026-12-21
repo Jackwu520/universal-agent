@@ -251,8 +251,3 @@ class HeartbeatModeParseError(ValueError):
     """调度模式/策略/归属字面量非法。"""
 
 
-
-class ApiRequests:
-    """支撑职责 Mixin；与主类组合使用，不单独实例化。"""
-
-

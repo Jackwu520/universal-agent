@@ -105,15 +105,6 @@ class TaskRunState(StrEnum):
     DONE = "done"
 
 
-class TaskNotifyState(StrEnum):
-    """通知态：只记录通知投递结果，绝不参与业务状态裁决。"""
-
-    NONE = "none"
-    PENDING = "pending"
-    SENT = "sent"
-    FAILED = "failed"
-
-
 class RequirementsChangeEntry(BaseModel):
     """一次用户要求变更的规范化摘要；只有 USER 入口可以追加。"""
 

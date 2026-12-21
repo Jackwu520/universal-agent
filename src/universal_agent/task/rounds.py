@@ -839,8 +839,3 @@ async def _transition_goal(
     await log.flush(durable=True)
 
 
-
-class TaskRounds:
-    """支撑职责 Mixin；与主类组合使用，不单独实例化。"""
-
-

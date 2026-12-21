@@ -37,8 +37,6 @@ NOW_PLAYING = "now_playing"
 SEARCH = "search"
 PLAY = "play"
 
-ALL_CAPABILITIES = frozenset({NOW_PLAYING, SEARCH, PLAY})
-
 
 class MusicError(Exception):
     """播放器层可归因的失败。`status` 直接决定工具回执里的 `ActionStatus`。"""

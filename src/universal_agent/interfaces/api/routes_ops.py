@@ -186,10 +186,6 @@ class HeartbeatAutonomy(BaseModel):
     reason: str | None = None
 
 
-class ActionNote(BaseModel):
-    reason: str | None = Field(default=None, max_length=500)
-
-
 # ———————————————————————————— 注册入口 ————————————————————————————
 
 

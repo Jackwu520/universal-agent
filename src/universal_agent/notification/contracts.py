@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Any
 
@@ -211,7 +211,3 @@ def build_dedupe_key(
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def default_expiry(created_at: datetime, *, ttl: timedelta | None = None) -> datetime | None:
-    return created_at + ttl if ttl is not None else None
