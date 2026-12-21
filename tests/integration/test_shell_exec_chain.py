@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -178,6 +179,14 @@ async def test_exec_argv_cancel_cleans_up_process(tmp_path: Path) -> None:
 async def test_explicit_bash_expands_variables_without_cmd_nesting(tmp_path: Path) -> None:
     if shutil.which("bash") is None:
         pytest.skip("bash not on PATH")
+    # PATH 上的 bash 可能是 WSL 入口（System32\bash.exe）：受控环境会拦截 wsl.exe，
+    # 得到退出码 1 + 乱码 stderr——"在 PATH"不等于"可用"。先探测真可执行性，
+    # 环境不可用就跳过，不把环境拦截误判成产品缺陷。
+    probe = subprocess.run(
+        ["bash", "-c", "echo probe_ok"], capture_output=True, timeout=30
+    )
+    if probe.returncode != 0 or b"probe_ok" not in probe.stdout:
+        pytest.skip("bash on PATH is not runnable (e.g. WSL stub blocked by policy)")
     executor = build(tmp_path)
     run = await executor.run(
         call("shell", command="X=ua_test_value; echo $X", shell="bash"),

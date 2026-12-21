@@ -129,11 +129,22 @@ def test_real_backend_pending_approval_survives_restart_and_resumes(tmp_path: Pa
                 what="auto-resumed approved operation",
                 timeout=25.0,
             )
-            snapshot = httpx.get(f"{backend2.url}/authz", headers=headers2, timeout=5.0).json()
-            assert any(item["kind"] == "approval_approved" for item in snapshot["audit"])
-            assert any(item["kind"] == "resume_executed" for item in snapshot["audit"]), (
-                "批准必须产生自动恢复执行审计"
+            # 自动续跑的副作用（文件写出）与审计条目（approval_approved /
+            # resume_executed）不在同一时刻入账：文件先出现、审计稍后写回。
+            # 轮询等两个审计条目都出现再快照，避免读到中间态。
+            def resume_audited() -> dict[str, Any] | None:
+                snap = httpx.get(f"{backend2.url}/authz", headers=headers2, timeout=5.0).json()
+                kinds = {item["kind"] for item in snap["audit"]}
+                if "approval_approved" in kinds and "resume_executed" in kinds:
+                    return snap
+                return None
+
+            snapshot = _wait_until(
+                resume_audited,
+                what="approval audit with resume_executed",
+                timeout=25.0,
             )
+            assert snapshot is not None
             # 只写一次：未重复审批、未重复副作用。
             assert (workspace / "authz.txt").read_text(encoding="utf-8") == "OK"
         finally:

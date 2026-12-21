@@ -1205,10 +1205,22 @@ def test_t03_07_real_backend_restart_recovers_schedules_and_pending_triggers(
         assert schedules1["rem_t03_future"]["status"] == "active"
         future_reminder_next = schedules1["rem_t03_future"]["next_fire_at"]
 
-        triggers1 = _read_json_list(data_dir / "scheduler" / "triggers.json")
-        assert len(triggers1) == 2
-        assert {t["schedule_id"] for t in triggers1} == {"rem_t03_due", "rem_t03_recurring"}
-        assert all(t["status"] == "processed" for t in triggers1)
+        # 触发记录先以 pending 落盘、消费后才推进为 processed：状态写回与提醒
+        # 落盘不是同一事务，重启后立刻读会偶发读到中间态。轮询到稳定终态再断言。
+        def legacy_triggers_processed() -> list[dict[str, Any]] | None:
+            items = _read_json_list(data_dir / "scheduler" / "triggers.json")
+            ids = {t["schedule_id"] for t in items}
+            if (
+                len(items) == 2
+                and ids == {"rem_t03_due", "rem_t03_recurring"}
+                and all(t["status"] == "processed" for t in items)
+            ):
+                return items
+            return None
+
+        triggers1 = _wait_until(
+            legacy_triggers_processed, what="legacy triggers all processed"
+        )
         # 普通提醒不产生会话，也不调用模型（dummy 网关不可达仍照常触发）。
         assert httpx.get(f"{backend1.url}/sessions", timeout=5).json() == []
         _stop_backend(backend1)
