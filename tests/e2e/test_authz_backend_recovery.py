@@ -129,6 +129,7 @@ def test_real_backend_pending_approval_survives_restart_and_resumes(tmp_path: Pa
                 what="auto-resumed approved operation",
                 timeout=25.0,
             )
+
             # 自动续跑的副作用（文件写出）与审计条目（approval_approved /
             # resume_executed）不在同一时刻入账：文件先出现、审计稍后写回。
             # 轮询等两个审计条目都出现再快照，避免读到中间态。

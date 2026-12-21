@@ -1218,9 +1218,7 @@ def test_t03_07_real_backend_restart_recovers_schedules_and_pending_triggers(
                 return items
             return None
 
-        triggers1 = _wait_until(
-            legacy_triggers_processed, what="legacy triggers all processed"
-        )
+        _wait_until(legacy_triggers_processed, what="legacy triggers all processed")
         # 普通提醒不产生会话，也不调用模型（dummy 网关不可达仍照常触发）。
         assert httpx.get(f"{backend1.url}/sessions", timeout=5).json() == []
         _stop_backend(backend1)
