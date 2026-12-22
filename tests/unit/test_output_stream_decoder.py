@@ -88,28 +88,26 @@ def test_utf8_multibyte_split_across_chunks_is_safe() -> None:
     assert _decode([raw[:9], raw[9:]]) == UTF8_LINE
 
 
-def test_ascii_only_passthrough_holds_until_close() -> None:
-    # 探测期不向 sink 交付文本（提交后才一次性给），close 时按 UTF-8 收尾。
+def test_ascii_streams_immediately_without_commit() -> None:
+    # 流式契约：ASCII 立即交付（后台命令的增量 cursor 靠它），不得为探测扣留。
     parts: list[str] = []
     decoder = StreamDecoder(parts.append)
     decoder.feed(b"hello world 123\n")
-    assert parts == []
+    assert parts == ["hello world 123\n"]
     decoder.close()
     assert "".join(parts) == "hello world 123\n"
 
 
-def test_ascii_cap_commits_utf8_and_late_gbk_degrades(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 探测上限触发提交后，晚到的 GBK 按 UTF-8 replace 降级——这是文档写明的已知边界。
+def test_ascii_then_gbk_across_feeds_all_decodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # L2 抓出来的第一版缺陷回归：长 ASCII 先流式交付，之后到来的 GBK 仍被
+    # 正确裁决为 GBK（MSBuild 式"ASCII 进度 + 中文报错"不再退化为替换符）。
     _patch_fallback_gbk(monkeypatch)
-    monkeypatch.setattr(output_module, "_PROBE_COMMIT_BYTES", 4)
     parts: list[str] = []
     decoder = StreamDecoder(parts.append)
-    decoder.feed(b"abcd")
-    decoder.feed("目录".encode("gbk"))
+    decoder.feed(b"build ok\n")
+    decoder.feed("错误 C0001：编译失败。".encode("gbk"))
     decoder.close()
-    text = "".join(parts)
-    assert text.startswith("abcd")
-    assert "目录" not in text
+    assert "".join(parts) == "build ok\n错误 C0001：编译失败。"
 
 
 def test_forced_gbk_by_argument_decodes_gbk_bytes() -> None:

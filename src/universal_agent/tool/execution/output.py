@@ -18,10 +18,6 @@ import codecs
 import os
 from collections.abc import Callable
 
-# 探测期缓冲上限：纯 ASCII 前缀在两种编码下等价，攒够这么多字节还没有出现
-# 非 ASCII 就按 UTF-8 提交（再等下去只拖延迟，不会更准）。
-_PROBE_COMMIT_BYTES = 65_536
-
 # 可信字符区间：ASCII、CJK 统一表意/扩展 A、日文假名、韩文谚文、CJK 标点与全角。
 # GBK 字节被硬按 UTF-8 解出的典型产物是希腊/西里尔字母——正好不在这些区间里。
 _TRUSTED_RANGES: tuple[tuple[int, int], ...] = (
@@ -94,21 +90,23 @@ class StreamDecoder:
     必须用增量解码器而不是 `chunk.decode()`：UTF-8 的一个汉字跨两个 4KB 读边界时，
     每块单独解码会得到两个 `�`，日志里看起来像设备返回了乱码。
 
-    自动模式（默认）分两个阶段：
+    自动模式（默认）分两个阶段，**流式契约优先**（后台命令靠增量 cursor 读输出，
+    探测不得扣留 ASCII——这正是 L2 抓出来的第一版缺陷）：
 
-    - **探测**：UTF-8 严格增量解码器只当"合法性探测器"，期间不向 sink 交付任何
-      文本，原始字节全部攒在 `_held`。出现非法字节序列（GBK 双字节的典型形态）
-      → 直接切兜底编码；出现合法非 ASCII → 还要过一次**碰撞裁决**（`_pick_encoding`，
-      因为部分 GBK 字节恰好是合法 UTF-8 的希腊/西里尔字母，如 `系统` → `ϵͳ`）；
-      纯 ASCII 攒到 `_PROBE_COMMIT_BYTES` → 按 UTF-8 提交。提交时用胜出编码的
-      `errors="replace"` 增量解码器从 `_held` 整段重解——探测期没交付过任何文本，
-      所以重解不重不漏，跨 chunk 的多字节序列也不会在提交边界丢状态。
+    - **探测**：ASCII 快车道 + 小 pending 区。ASCII 字节在所有候选编码里都是完整
+      单字节字符，且纯 ASCII 前缀不可能是 GBK 双字节的尾字节——所以**立即交付**，
+      不等提交。遇到第一个高位字节（≥0x80）进入 pending：它可能是 UTF-8 多字节
+      序列的头，也可能是 GBK 双字节的头。用 UTF-8 严格增量解码器裁决 pending：
+      非法续字节（GBK 的 ASCII 尾字节是典型形态）→ 切系统代码页；合法完成非
+      ASCII 序列 → 过**碰撞裁决**（部分 GBK 字节恰好是合法 UTF-8 的希腊/西里尔
+      字母，如 `系统` → `ϵͳ`，按可信字符占比择优）。pending 区最多几字节就能
+      裁决，流式延迟可忽略。提交时用胜出编码的 `errors="replace"` 增量解码器从
+      pending 原始字节整段重解——ASCII 已交付且在两种编码下等价，重解不重不漏。
     - **提交后**：固定一种编码，非法字节按 `replace` 容错（与旧行为一致）。
 
-    已知边界：纯 ASCII 超过探测上限后才出现的 GBK 文本会按 UTF-8 出替换符
-    （MSBuild 这类"大量 ASCII 进度 + 中文报错"的极端情况）；真正的希腊/西里尔
-    文本 UTF-8 输出会被误判成 GBK（中文环境里两者都远少于 GBK 命令输出）；
-    遇到这类情况请设 `UA_SHELL_ENCODING` 强制指定。
+    已知边界：真正的希腊/西里尔/拉丁扩展文本 UTF-8 输出会被碰撞裁决误判成 GBK
+    （中文环境里这类输出远少于 GBK 命令输出，且裁决打平偏向 UTF-8）；遇到请设
+    `UA_SHELL_ENCODING` 强制指定。
     """
 
     def __init__(self, sink: Callable[[str], None], *, encoding: str | None = None) -> None:
@@ -119,7 +117,8 @@ class StreamDecoder:
             self._decoder = codecs.getincrementaldecoder(override)(errors="replace")
         else:
             self._decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
-        self._held = bytearray()
+        self._pending = bytearray()
+        self._seen_high = False
 
     def feed(self, chunk: bytes) -> None:
         if not self._probing:
@@ -127,27 +126,41 @@ class StreamDecoder:
             if text:
                 self._sink(text)
             return
-        self._held += chunk
+        if not self._seen_high:
+            # ASCII 快车道：本 chunk 里第一个高位字节之前的部分立即交付（见类文档）。
+            split = len(chunk)
+            for i, byte in enumerate(chunk):
+                if byte >= 0x80:
+                    split = i
+                    break
+            if split:
+                self._sink(chunk[:split].decode("ascii"))
+            rest = chunk[split:]
+            if not rest:
+                return
+            self._seen_high = True
+        else:
+            rest = chunk
+        # 探测解码器有状态：只喂新增字节（pending 只存原始字节，供提交时整段重解）。
+        self._pending += rest
         try:
-            text = self._decoder.decode(chunk)
+            text = self._decoder.decode(rest)
         except UnicodeDecodeError:
             self._commit(fallback_encoding())
             return
         if text and not text.isascii():
-            self._commit(_pick_encoding(bytes(self._held), text))
-        elif len(self._held) >= _PROBE_COMMIT_BYTES:
-            self._commit("utf-8")
+            self._commit(_pick_encoding(bytes(self._pending), text))
 
     def _commit(self, encoding: str) -> None:
         self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         self._probing = False
-        text = self._decoder.decode(bytes(self._held))
-        self._held.clear()
+        text = self._decoder.decode(bytes(self._pending))
+        self._pending.clear()
         if text:
             self._sink(text)
 
     def close(self) -> None:
-        if self._probing:  # 全程没出现非 ASCII：按 UTF-8 收尾（与 ASCII 等价）
+        if self._probing:  # pending 里至多半截多字节序列：按 UTF-8 收尾出替换符
             self._commit("utf-8")
         tail = self._decoder.decode(b"", final=True)
         if tail:
