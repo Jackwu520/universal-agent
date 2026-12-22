@@ -437,10 +437,26 @@ class Settings(StrictModel):
     def attachments_dir(self) -> Path:
         """截图等附件的落盘目录。
 
-        放在 `data_dir` 下（默认 `.ua/attachments`）而不是临时目录：引用要能被
-        人按相对工作区的路径找回来，重启后也还在。
+        附件引用要能被 agent 以**工作区相对路径** `read_file` 读到（ChatAttachmentStore
+        对此有硬断言），所以目录必须落在 workspace 之内：
+
+        - dev / 默认形态：`data_dir`（`<workspace>/.ua`）本来就在工作区内，维持
+          `data_dir/attachments` 不变，既有布局与测试全部照旧；
+        - 桌面形态：`data_dir` 在 AppData、workspace 与它是兄弟目录，`data_dir/attachments`
+          落在工作区外——每次上传都会被"附件目录不在工作区内"拒绝（2026-12-22 桌面版
+          真实故障）。这种布局回落到 `workspace/attachments`，引用仍是相对路径，重启后
+          也还在。
+
+        放在持久目录而不是临时目录：引用要能被人按相对工作区的路径找回来。
         """
-        return self.data_dir / "attachments"
+        data = self.data_dir
+        try:
+            inside = data.resolve().is_relative_to(self.workspace.resolve())
+        except OSError:
+            inside = False
+        if inside:
+            return data / "attachments"
+        return self.workspace / "attachments"
 
     @property
     def skills_root(self) -> Path:
