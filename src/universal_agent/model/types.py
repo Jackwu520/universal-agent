@@ -142,6 +142,11 @@ class DeveloperMessage(StrictModel):
 class UserMessage(StrictModel):
     role: Literal["user"] = "user"
     content: list[TextBlock | ImageBlock] = Field(default_factory=list)
+    # 程序说明（A01）：随附件自动生成的路径/读取指引等包装文本，独立保存，**不进
+    # content**——用户原话因此全程纯净（约束抽取、回查、展示都只看 content/text）。
+    # 出口渲染（openai_compat._user_content）在发请求前把它作为独立 text part 注入。
+    # 旧日志没有该字段：加载时用默认空串，行为与从前逐字一致。
+    program_note: str = ""
 
     @property
     def text(self) -> str:

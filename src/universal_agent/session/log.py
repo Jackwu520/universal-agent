@@ -202,15 +202,25 @@ class SessionLog:
             return None
         return None
 
-    def user_message(self, text: str, images: Sequence[ImageBlock] = ()) -> SessionEvent:
+    def user_message(
+        self,
+        text: str,
+        images: Sequence[ImageBlock] = (),
+        *,
+        program_note: str = "",
+    ) -> SessionEvent:
         """落一条用户消息。`images` 默认空，纯文本输入与从前逐字一致。
 
         图片以 `ImageBlock` 形式进 content：日志只存 `file://` 路径，编码推迟到
         发请求那一刻（见 `openai_compat._image_url`），避免 base64 撑爆 JSONL。
+
+        `program_note`（A01）：随附件自动生成的程序说明，**独立字段保存**，不进
+        content——`message().text` 与约束抽取因此只看到用户原话。出口渲染时才
+        注入发给模型的载荷（`openai_compat._user_content`），旧日志无此字段。
         """
         blocks: list[TextBlock | ImageBlock] = [TextBlock(text=text)]
         blocks.extend(images)
-        message = UserMessage(content=blocks)
+        message = UserMessage(content=blocks, program_note=program_note)
         return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
 
     def developer_message(self, text: str, *, source: str | None = None) -> SessionEvent:

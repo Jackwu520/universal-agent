@@ -62,6 +62,8 @@ export interface Message {
   /** 只有 tool 结果消息带：它属于哪一次调用。 */
   tool_call_id?: string
   is_error?: boolean
+  /** A01：user 消息才有的程序说明（随附件自动生成），独立于 content；聊天渲染不读它。 */
+  program_note?: string
 }
 
 export interface SessionMeta {
