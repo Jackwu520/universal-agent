@@ -65,6 +65,24 @@ def test_no_tool_call_keeps_arguments_zero() -> None:
     assert rows["tool_arguments"]["chars"] == 0
 
 
+def test_content_embedded_tool_call_compat() -> None:
+    """兼容形态：content 数组内嵌 type=tool_call（自定义适配器/旧导出）也要计入。"""
+    payload = {
+        "model": "m",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "调用工具"},
+                    {"type": "tool_call", "id": "c1", "arguments": {"blob": "z" * 500}},
+                ],
+            }
+        ],
+    }
+    rows = {row["category"]: row for row in classify_context(payload, ())}
+    assert rows["tool_arguments"]["chars"] >= 500
+
+
 def test_multiple_tool_calls_accumulate() -> None:
     payload = _payload(
         [

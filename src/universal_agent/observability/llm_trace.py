@@ -286,10 +286,16 @@ def classify_context(
                             _stringify(function.get("arguments")),
                             "message:tool_call:function",
                         )
-                    # 兼容 content 数组内嵌 type=tool_call 的内部形态（旧测试/自定义适配器）。
-                    elif call.get("type") == "tool_call":
+            # 兼容 content 数组内嵌 type=tool_call 的内部形态（自定义适配器/旧导出）。
+            # 真实 wire 的 content 是 str/None，不会与顶层 tool_calls 重复计数。
+            content = message.get("content")
+            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                for item in content:
+                    if isinstance(item, Mapping) and item.get("type") == "tool_call":
                         add(
-                            "tool_arguments", _stringify(call.get("arguments")), "message:tool_call"
+                            "tool_arguments",
+                            _stringify(item.get("arguments")),
+                            "message:content:tool_call",
                         )
             continue
         if role == "user":
