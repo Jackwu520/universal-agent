@@ -421,6 +421,25 @@ export interface LlmTraceDetail extends LlmTraceSummary {
   notes: string[]
 }
 
+// F02：请求 × 会话日志的上下文事件（压缩 / 裁剪 / 单条结果治理），只读 join。
+export interface LlmContextEvent {
+  seq: number
+  ts: string
+  kind: 'compaction' | 'context_trimmed' | 'result_governance'
+  before_request: boolean
+  summary: Record<string, unknown>
+}
+
+export interface LlmContextEvents {
+  request_id: string
+  session_id: string | null
+  turn_id: number | null
+  step_id: number | null
+  image_bytes_total: number
+  image_count: number
+  events: LlmContextEvent[]
+}
+
 export interface LlmTraceDiff {
   before: LlmTraceSummary
   after: LlmTraceSummary

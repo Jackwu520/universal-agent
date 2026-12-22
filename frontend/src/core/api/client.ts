@@ -18,6 +18,7 @@ import type {
   HeartbeatTaskDetail,
   InboxReceipt,
   JobsView,
+  LlmContextEvents,
   LlmTraceDetail,
   LlmTraceDiff,
   LlmTraceStatus,
@@ -633,6 +634,12 @@ export const api = {
 
   llmTraceDetail: (requestId: string, signal?: AbortSignal) =>
     request<LlmTraceDetail>(`/llm-trace/requests/${encodeURIComponent(requestId)}`, { signal }),
+
+  llmTraceContextEvents: (requestId: string, signal?: AbortSignal) =>
+    request<LlmContextEvents>(
+      `/llm-trace/requests/${encodeURIComponent(requestId)}/context-events`,
+      { signal },
+    ),
 
   llmTraceCompare: (before: string, after: string, signal?: AbortSignal) =>
     request<LlmTraceDiff>(`/llm-trace/compare${qs({ before, after })}`, { signal }),
