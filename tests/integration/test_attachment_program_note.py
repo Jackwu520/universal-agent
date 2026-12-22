@@ -77,15 +77,17 @@ def test_same_prompt_text_vs_image_program_note_split(note_app) -> None:
         session_id = client.post("/sessions", json={"title": "a01"}).json()["session_id"]
 
         # 第一条：纯文本，无附件。
-        r1 = client.post(
-            f"/sessions/{session_id}/messages", json={"text": prompt}
-        )
+        r1 = client.post(f"/sessions/{session_id}/messages", json={"text": prompt})
         assert r1.status_code == 200, r1.text
 
         # 第二条：同一句原话 + 图片附件。
         upload = client.post(
             f"/sessions/{session_id}/attachments",
-            json={"name": "题目.png", "mime": "image/png", "data_base64": base64.b64encode(PNG_1PX).decode()},
+            json={
+                "name": "题目.png",
+                "mime": "image/png",
+                "data_base64": base64.b64encode(PNG_1PX).decode(),
+            },
         )
         assert upload.status_code == 201, upload.text
         attachment_id = upload.json()["attachment_id"]

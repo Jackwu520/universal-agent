@@ -621,9 +621,7 @@ class Agent(AgentSupport):
         """
         if is_internal_instruction(item):
             return self._log.developer_message(item.text, source=item.source)
-        return self._log.user_message(
-            item.text, images=item.images, program_note=item.program_note
-        )
+        return self._log.user_message(item.text, images=item.images, program_note=item.program_note)
 
     async def _run_turn(self, items: list[InboxItem]) -> TurnResult:
         admitted: list[tuple[SessionEvent, InboxItem]] = []

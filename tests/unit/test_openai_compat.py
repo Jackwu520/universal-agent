@@ -647,8 +647,8 @@ def test_usage_reasoning_tokens_default_zero_for_missing_and_anthropic() -> None
 
 def test_program_note_prepended_as_separate_text_part() -> None:
     """带 program_note 的纯文本消息：说明在前、原话在后，两个独立 text part。"""
-    from universal_agent.model.types import UserMessage
     from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import UserMessage
 
     message = UserMessage(content=[TextBlock(text="解出这道题")], program_note="附件清单…")
     converted = to_openai_messages([message])
@@ -663,11 +663,14 @@ def test_program_note_prepended_as_separate_text_part() -> None:
 
 def test_program_note_with_images_stays_before_text_and_image_parts() -> None:
     """带图消息：说明 text part 在最前，原话次之，图片最后。"""
-    from universal_agent.model.types import ImageBlock, UserMessage
     from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import ImageBlock, UserMessage
 
     message = UserMessage(
-        content=[TextBlock(text="看图"), ImageBlock(media_type="image/png", data_base64="ZmFrZQ==")],
+        content=[
+            TextBlock(text="看图"),
+            ImageBlock(media_type="image/png", data_base64="ZmFrZQ=="),
+        ],
         program_note="图片已作为附图附上",
     )
     converted = to_openai_messages([message])
@@ -680,8 +683,8 @@ def test_program_note_with_images_stays_before_text_and_image_parts() -> None:
 
 def test_no_program_note_keeps_wire_format_unchanged() -> None:
     """没有 program_note：纯文本仍是字符串（不是数组），与从前逐字一致。"""
-    from universal_agent.model.types import UserMessage
     from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import UserMessage
 
     plain = to_openai_messages([UserMessage(content=[TextBlock(text="hi")])])
     assert plain[0]["content"] == "hi"
