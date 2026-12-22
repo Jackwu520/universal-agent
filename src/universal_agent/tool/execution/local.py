@@ -32,6 +32,11 @@ from universal_agent.tool.execution.process import (
     spawn,
     spawn_argv,
 )
+from universal_agent.tool.execution.sniff import (
+    PROBE_BYTES,
+    BinaryInfo,
+    sniff_bytes,
+)
 
 
 class ExecError(AgentError):
@@ -111,6 +116,20 @@ class LocalExecution:
             raise ExecError(f"file not found: {path}", details={"path": path})
         if target.is_dir():
             raise ExecError(f"is a directory: {path}", details={"path": path})
+
+        # 越界校验已过，才做类型探测：先读固定长度头部（不整读大文件），
+        # 命中二进制就返回可读说明，绝不把字节替换解码成乱码喂给模型（A02）。
+        def _probe() -> BinaryInfo:
+            with target.open("rb") as fh:
+                head = fh.read(PROBE_BYTES)
+            return sniff_bytes(head, ext=target.suffix)
+
+        info = await asyncio.to_thread(_probe)
+        if info.kind != "text":
+            note = info.describe(self._workspace.display(target))
+            # 说明文本本身不受 limit 影响（很短）；truncated=False 表示"没有原文被截"。
+            return note, False
+
         raw = await asyncio.to_thread(target.read_bytes)
         text = raw.decode("utf-8", errors="replace")
         text, truncated = truncate_middle(text, limit)
