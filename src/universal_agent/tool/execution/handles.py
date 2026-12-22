@@ -49,6 +49,20 @@ from universal_agent.tool.execution.output import (
 )
 from universal_agent.tool.execution.process import terminate
 
+# 进程创建失败的典型形态：exit 5（Access denied）+ 双流全空 + 极短时长。
+# 真实命令失败几乎总会留下点什么——cmd 对不存在的命令也会往 stderr 写错误。
+# 这个形态多半说明"进程根本没被创建"（程序从受限环境启动，系统拒绝它 spawn
+# 子进程），必须把话说明白，否则模型会把 exit 5 当成命令写错、反复换命令重试
+# （2026-12-22 桌面版真实故障：后端从受限会话拉起，所有 shell 一律 exit 5）。
+_SPAWN_DENIED_EXIT = 5
+_SPAWN_DENIED_MAX_MS = 5_000
+_SPAWN_DENIED_HINT = (
+    "[诊断] 这条命令以退出码 5 结束且没有任何输出——cmd.exe 很可能根本没有被"
+    "创建（Access denied），不是命令本身写错了：换 cmd /c、powershell 或其他命令"
+    "结果会完全一样。常见根因是程序从受限环境启动，系统策略拒绝它创建子进程。"
+    "请勿重试；把这条诊断报告给用户，并建议用正常方式（双击 start.bat）重启程序后再试。"
+)
+
 
 @dataclass(frozen=True, slots=True)
 class OutputSlice:
@@ -284,10 +298,18 @@ class ExecHandle:
         """
         stdout, t1 = truncate_middle(self._out.text(), self._max_output)
         stderr, t2 = truncate_middle(self._err.text(), self._max_output // 2)
+        exit_code = -1 if timed_out or self.exit_code is None else self.exit_code
+        if (
+            exit_code == _SPAWN_DENIED_EXIT
+            and not stdout.strip()
+            and not stderr.strip()
+            and self.duration_ms < _SPAWN_DENIED_MAX_MS
+        ):
+            stderr = _SPAWN_DENIED_HINT
         return ExecResult(
             stdout=stdout,
             stderr=stderr,
-            exit_code=-1 if timed_out or self.exit_code is None else self.exit_code,
+            exit_code=exit_code,
             timed_out=timed_out,
             duration_ms=self.duration_ms or int((time.monotonic() - self.started_at) * 1000),
             truncated=t1 or t2 or self._out.dropped > 0 or self._err.dropped > 0,
