@@ -44,6 +44,10 @@ class ResultDigest:
     status: str
     errors: tuple[str, ...]
     recall: str
+    # 异常线索：错误行的代表片段（不是计数）。组合命令末尾 exit_code=0 时，
+    # 中段 ModuleNotFoundError 不能因为没有撑到正文而消失——治理头单列它。
+    # 缺省空元组：旧调用方逐字不受影响。
+    error_clues: tuple[str, ...] = ()
     note: str = ""
     # 重复读提示：已读结果的区间/版本快照，供模型判断是否真需要再读；只用于提示，
     # 绝不替代真实读取请求。三者都可选，缺省时治理头与旧版逐字一致。
@@ -150,8 +154,15 @@ def build_digest(
     else:
         body, errors, recall = _digest_text(content, budget=budget)
 
-    body = _clip(body, budget)
+    # LOG 策略下错误行是正文的骨架：不能用 _clip 从中间一刀切把中段异常切掉。
+    # _clip_log 保留错误行优先，普通行按预算取舍，并在省略处留标记。
+    body = _clip_log(body, budget) if policy is ResultPolicy.LOG else _clip(body, budget)
     returned = len(body)
+    # 异常线索取代表片段（最多 2 条、单条有界）：让 exit_code=0 但中段报错的场景
+    # 在治理头里也有一行可见证据，不必等正文裁到这里。
+    clues = tuple(
+        line if len(line) <= 120 else line[:117] + "…" for line in errors[:2] if line.strip()
+    )
     if policy is ResultPolicy.FILE:
         read_range, line_count, content_version = _read_window_hint(
             content, arguments=arguments, value=value
@@ -166,6 +177,7 @@ def build_digest(
         policy=policy,
         status=status,
         errors=tuple(errors[:5]),
+        error_clues=clues,
         recall=recall,
         read_range=read_range,
         line_count=line_count,
@@ -197,6 +209,9 @@ def render_header(
         parts.append(f"状态={digest.status}")
     if digest.errors:
         parts.append(f"错误={len(digest.errors)}条")
+        if digest.error_clues:
+            # 代表片段单列：exit_code=0 但中段报错时，正文可能裁不到错误行。
+            parts.append("异常=" + " | ".join(digest.error_clues))
     if spill_path:
         parts.append(f"全文={spill_path}")
     elif not spill_ok:
@@ -262,6 +277,43 @@ def _clip(text: str, budget: int) -> str:
     head = keep // 2
     tail = keep - head
     return text[:head] + marker + (text[-tail:] if tail > 0 else "")
+
+
+def _clip_log(text: str, budget: int) -> str:
+    """有界裁剪，但错误行优先：不让中段异常被 _clip 的头尾机械切吞掉。
+
+    `_digest_log` 已把错误行及上下文放进 body，这里只做最后一层长度约束。
+    做法：按行标记错误行（_ERROR_RE），先保错误行与状态行，再按预算补普通行；
+    超预算时用省略标记，绝不把错误行从中间切掉。
+    """
+    if len(text) <= budget:
+        return text
+    lines = text.splitlines()
+    error_idx = [i for i, line in enumerate(lines) if _ERROR_RE.search(line)]
+    status_idx = [i for i, line in enumerate(lines) if _STATUS_RE.search(line)]
+    protected = set(error_idx) | set(status_idx)
+    if not protected:
+        return _clip(text, budget)
+
+    keep = set(protected)
+    body = _mark_gaps(lines, keep)
+    if len(body) <= budget:
+        return body
+    # 错误行本身超预算（极端长行）：按行有界裁，保住每条错误的前缀。
+    if len(body) > budget:
+        trimmed: list[str] = []
+        used = 0
+        for i in sorted(protected):
+            line = lines[i]
+            if len(line) > 120:
+                line = line[:117] + "…"
+            trimmed.append(line)
+            used += len(line) + 1
+            if used >= budget:
+                break
+        result = "\n".join(trimmed)
+        return result[:budget] if len(result) > budget else result
+    return body
 
 
 def _mark_gaps(lines: list[str], kept: set[int], marker: str = "…[省略]…") -> str:
