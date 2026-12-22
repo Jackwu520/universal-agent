@@ -1458,7 +1458,14 @@ class Agent(AgentSupport):
                 continue
             for block in message.content:
                 if isinstance(block, ToolCallBlock):
-                    total += len(json.dumps(block.arguments, ensure_ascii=False, sort_keys=True))
+                    total += len(
+                        json.dumps(
+                            block.arguments,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            default=str,  # arguments 允许任意值，不可序列化时按字符串兜底
+                        )
+                    )
         return total
 
     async def _compact_if_tool_pressure(self, spec: CallSpec, turn: int) -> bool:

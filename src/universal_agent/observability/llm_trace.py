@@ -270,16 +270,27 @@ def classify_context(
             continue
         if role == "assistant":
             add("history_summary", text, "message:assistant")
-            # D01：assistant 的 tool_calls.arguments 也是进窗口的输入，过去只统计
-            # text part 会漏掉整条参数（长文件内容可达数千字符）。单列一类，
-            # 不与 history_summary 混算，便于面板对齐"参数 vs 返回"口径。
-            content = message.get("content")
-            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-                for item in content:
-                    if not isinstance(item, Mapping) or item.get("type") != "tool_call":
+            # D01：真实 wire format 里 tool_calls 是 assistant 消息的**顶层字段**
+            # （openai_compat.to_openai_messages 生成），每项 type="function"、
+            # function.arguments 是 JSON 字符串。过去只统计 content 的 text part，
+            # 整条参数（长文件可达数千字符）被漏掉。单列一类，与工具结果分开。
+            calls = message.get("tool_calls")
+            if isinstance(calls, Sequence) and not isinstance(calls, (str, bytes)):
+                for call in calls:
+                    if not isinstance(call, Mapping):
                         continue
-                    args_text = _stringify(item.get("arguments"))
-                    add("tool_arguments", args_text, "message:assistant:tool_call")
+                    function = call.get("function")
+                    if isinstance(function, Mapping):
+                        add(
+                            "tool_arguments",
+                            _stringify(function.get("arguments")),
+                            "message:tool_call:function",
+                        )
+                    # 兼容 content 数组内嵌 type=tool_call 的内部形态（旧测试/自定义适配器）。
+                    elif call.get("type") == "tool_call":
+                        add(
+                            "tool_arguments", _stringify(call.get("arguments")), "message:tool_call"
+                        )
             continue
         if role == "user":
             if text.strip().startswith(_SUMMARY_MARK):
