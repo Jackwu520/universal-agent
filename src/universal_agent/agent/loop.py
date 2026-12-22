@@ -371,7 +371,9 @@ class Agent(AgentSupport):
         # 触发条件是"相对基线又新增了 threshold"，而不是"绝对超过 threshold"——
         # 后者会在压完后（仍留着 keep 量）立刻再次触发，反复改写同一批旧结果。
         # 基线制保证每次压的都是**新攒出来的**旧结果，符合"避免反复修改旧结果"。
-        self._tr_pressure_baseline = 0
+        # 续接已有会话时从日志末次压缩重建，不能归零：否则上次留下的 keep 量
+        # 会被当成本轮新攒出来的，立刻再压一遍同一批旧结果。
+        self._tr_pressure_baseline = self._pressure_baseline_from_log()
         self._compactor = _compactor_for(self._config)
         # token 记账 + 发前估算。没声明窗口时它照样逐步 `record`（成本是一次字段加法），
         # 但 `_drive` 里的发前闸门整段跳过——默认路径零估算、零事件、零额外调用。
@@ -519,8 +521,9 @@ class Agent(AgentSupport):
         if config is not None:
             self._config = config
             self._compactor = _compactor_for(config)
-            # 压力阈值换了就重置基线，让新阈值从当前历史重新起算。
-            self._tr_pressure_baseline = 0
+            # 压力阈值换了就按日志末次压缩重建基线（新阈值从既有历史起算，
+            # 不能归零把上次留下的 keep 量当成新压力立刻重压）。
+            self._tr_pressure_baseline = self._pressure_baseline_from_log()
             # 任务状态缓存由配置与日志派生的键控制；配置换了（例如 `context_2_0` 开关
             # 或块预算变化）直接清掉，旧的渲染结果不能跨配置复用。
             self._task_state_cache = None
@@ -1468,6 +1471,26 @@ class Agent(AgentSupport):
                     )
         return total
 
+    def _pressure_baseline_from_log(self) -> int:
+        """从日志末次压缩重建工具结果压力基线；没有压缩记录时为 0。
+
+        因为压缩事件本身带表面替换（遮蔽旧区间、插入摘要），把事件截到末次
+        压缩为止再折叠，得到的就是"那一刻可见的工具结果字符数"——与压缩成功
+        当时写的基线同口径，续接会话不会重压同一批旧结果。
+        """
+        last_compaction = None
+        for event in self._log.events:
+            if event.type is SessionEventType.COMPACTION:
+                last_compaction = event
+        if last_compaction is None:
+            return 0
+        history = [event for event in self._log.events if event.seq <= last_compaction.seq]
+        return sum(
+            estimate_chars([message])
+            for _, message in fold_surface_nodes(history)
+            if isinstance(message, ToolResultMessage)
+        )
+
     async def _compact_if_tool_pressure(self, spec: CallSpec, turn: int) -> bool:
         """工具结果相对上次压缩后又新增了一整个阈值，才集中压一次。返回是否真压掉。
 
@@ -1483,20 +1506,31 @@ class Agent(AgentSupport):
         下一 step 再试。
         """
         threshold = self._config.tool_result_compact_chars
-        if threshold <= 0:
-            return False
         chars = self._tool_result_chars()
-        if chars <= self._tr_pressure_baseline + threshold:
+        counts = {
+            "tool_result_chars": chars,
+            "baseline": self._tr_pressure_baseline,
+            "threshold": threshold,
+        }
+        if self._config.context_2_0:
+            # 诊断只在 Context 2.0 写；参数字符数也按需算，旧路径不付这次折叠代价。
+            counts["tool_arguments_chars"] = self._tool_arguments_chars()
+        if threshold <= 0:
+            self._log_context_diagnostic(
+                reason="tool_result_pressure_idle",
+                counts=counts,
+                notes=["skip=threshold_disabled"],
+            )
             return False
-        self._log_context_diagnostic(
-            reason="tool_result_pressure",
-            counts={
-                "tool_result_chars": chars,
-                "tool_arguments_chars": self._tool_arguments_chars(),
-                "baseline": self._tr_pressure_baseline,
-                "threshold": threshold,
-            },
-        )
+        if chars <= self._tr_pressure_baseline + threshold:
+            # 小请求不压，也要留下"为什么没压"：阈值、基线、当前估算与差额。
+            self._log_context_diagnostic(
+                reason="tool_result_pressure_idle",
+                counts={**counts, "headroom": self._tr_pressure_baseline + threshold - chars},
+                notes=["skip=below_threshold"],
+            )
+            return False
+        self._log_context_diagnostic(reason="tool_result_pressure", counts=counts)
         # 保留量取阈值的一半：全局 compact_keep×max_chars（0.4×300k=120k）比压力阈值
         # （90k）还大，压完仍超线等于白压。用阈值一半保留近期原文，折叠更早的结果。
         keep = max(1, threshold // 2)
@@ -1506,6 +1540,14 @@ class Agent(AgentSupport):
         if compacted:
             # 压缩后重算基线：被折叠的旧结果已退出视野，剩下的就是新的起算点。
             self._tr_pressure_baseline = self._tool_result_chars()
+        else:
+            # 到了阈值但压缩未落地（冷却/无计划/收益不足/摘要失败）：如实记下，
+            # 不然面板只看得到"触发了却什么都没有"，分不清是配置还是跳过。
+            self._log_context_diagnostic(
+                reason="tool_result_pressure_idle",
+                counts={**counts, "keep": keep},
+                notes=["skip=compaction_not_applied"],
+            )
         return compacted
 
     def _requirements_projection(self) -> str:
