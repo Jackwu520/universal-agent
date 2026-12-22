@@ -30,6 +30,41 @@ function statusClass(status: string): string {
   return status === 'ok' ? 'is-ok' : status === 'error' ? 'is-error' : 'is-warn'
 }
 
+/** 会话日志写下的压缩摘要消息固定以这个前缀开头（user 角色），
+ *  与后端 llm_trace.classify_context / session log 的识别口径逐字一致。 */
+const SUMMARY_MARK = '【上下文已压缩】'
+
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content
+      .map((part) =>
+        part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text'
+          ? String((part as Record<string, unknown>).text ?? '')
+          : '',
+      )
+      .filter((text) => text.length > 0)
+      .join('\n')
+  }
+  return ''
+}
+
+/** 追踪快照的 request.messages 存的是发往 Provider 的完整脱敏消息，
+ *  从这里抽出压缩摘要原文，供「上下文分类」面板直接查看。 */
+function extractSummaries(request: Record<string, unknown>): string[] {
+  const messages = request.messages
+  if (!Array.isArray(messages)) return []
+  const found: string[] = []
+  for (const item of messages) {
+    if (!item || typeof item !== 'object') continue
+    const message = item as { role?: unknown; content?: unknown }
+    if (message.role !== 'user') continue
+    const text = messageText(message.content)
+    if (text.startsWith(SUMMARY_MARK)) found.push(text)
+  }
+  return found
+}
+
 /**
  * 模型请求追踪：直接读取最终发往 Provider 的请求快照。
  * 列表与详情分开取，大上下文按选择加载；实时只订阅现有 SSE 转发出来的 window 事件。
@@ -45,6 +80,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
   const [selected, setSelected] = useState<LlmTraceDetail | null>(null)
   const [tab, setTab] = useState<DetailTab>('context')
   const [diff, setDiff] = useState<LlmTraceDiff | null>(null)
+  const [showSummary, setShowSummary] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [tick, setTick] = useState(0)
@@ -93,6 +129,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
       setSelected(detail)
       setTab('context')
       setDiff(null)
+      setShowSummary(false)
     } catch (err) {
       setError(errorText(err))
     }
@@ -144,6 +181,8 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
       setError(errorText(err))
     }
   }, [selected])
+
+  const summaries = selected ? extractSummaries(selected.request) : []
 
   return (
     <div className="trace">
@@ -247,21 +286,41 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
               </dl>
 
               {tab === 'context' && (
-                <table className="trace__table">
-                  <thead>
-                    <tr><th>来源</th><th>字符</th><th>Token 估算</th><th>来源明细</th></tr>
-                  </thead>
-                  <tbody>
-                    {selected.context.map((row) => (
-                      <tr key={row.category}>
-                        <td>{row.label}</td>
-                        <td>{row.chars}</td>
-                        <td>{row.tokens_estimate}（估算）</td>
-                        <td className="ops__mono">{row.sources.join('、') || '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <>
+                  <table className="trace__table">
+                    <thead>
+                      <tr><th>来源</th><th>字符</th><th>Token 估算</th><th>来源明细</th></tr>
+                    </thead>
+                    <tbody>
+                      {selected.context.map((row) => (
+                        <tr key={row.category}>
+                          <td>{row.label}</td>
+                          <td>{row.chars}</td>
+                          <td>{row.tokens_estimate}（估算）</td>
+                          <td className="ops__mono">{row.sources.join('、') || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {summaries.length > 0 && (
+                    <div className="trace__summary">
+                      <p className="ops__hint">
+                        本请求含 {summaries.length} 份压缩摘要：更早的对话原文被折叠为以下内容（原始消息仍留存在会话日志里）。
+                      </p>
+                      <button
+                        type="button"
+                        className={showSummary ? 'is-on' : ''}
+                        onClick={() => setShowSummary((value) => !value)}
+                      >
+                        {showSummary ? '收起摘要原文' : '查看摘要原文'}
+                      </button>
+                      {showSummary &&
+                        summaries.map((text, index) => (
+                          <pre key={index} className="trace__pre">{text}</pre>
+                        ))}
+                    </div>
+                  )}
+                </>
               )}
               {tab === 'raw' && (
                 <pre className="trace__pre">{JSON.stringify(selected.request, null, 2)}</pre>
