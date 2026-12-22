@@ -70,8 +70,66 @@ def test_error_reads_do_not_enter_observation_index() -> None:
     args = {"path": "missing.txt"}
 
     _read(detector, args=args, content="not found", step=1, seq=10, is_error=True)
+    _read(detector, args=args, content="not found", step=2, seq=11, is_error=True)
+    assert detector.after_step(2) is None  # 只有重复失败，没有重复读取提示
+
+    _read(detector, args=args, content="not found", step=3, seq=12, is_error=True)
+    codes = [d.code for d in detector.detect(3)]
+    assert codes == ["repeat_failure"]
+
+
+def test_same_step_batch_duplicate_read_is_not_a_repeat() -> None:
+    """同一批并发读同一内容：模型还没看到结果，不该说"上次已观察"。"""
+    detector = DriftDetector()
+    args = {"path": "x.txt"}
+
+    _read(detector, args=args, content="same", step=1, seq=10)
+    _read(detector, args=args, content="same", step=1, seq=11)
 
     assert detector.after_step(1) is None
+
+
+def test_governed_wrapper_with_volatile_header_uses_content_sha() -> None:
+    """治理头每次带递增重复计数/spill 路径，但原文指纹相同 → 仍识别为重复读取。"""
+    detector = DriftDetector()
+    args = {"path": "big.txt"}
+    wrapper = "【结果治理】策略=LOG 原文=9000 显示=3000 …\n"
+    raw_sha = "abc123def456"
+
+    detector.record_call(
+        "read_file",
+        args,
+        is_error=False,
+        code=None,
+        content=wrapper + "repeat=1 body",
+        step=1,
+        seq=10,
+        content_sha=raw_sha,
+    )
+    detector.record_call(
+        "read_file",
+        args,
+        is_error=False,
+        code=None,
+        content=wrapper + "repeat=2 body",  # 头不同、原文相同
+        step=2,
+        seq=15,
+        content_sha=raw_sha,
+    )
+
+    note = detector.after_step(2)
+    assert note is not None
+    assert "seq=10" in note
+    assert "abc123def456" in note
+
+
+def test_equivalent_arguments_with_different_key_order_are_the_same_read() -> None:
+    detector = DriftDetector()
+
+    _read(detector, args={"path": "a.txt", "offset": 1}, content="same", step=1, seq=10)
+    _read(detector, args={"offset": 1, "path": "a.txt"}, content="same", step=2, seq=11)
+
+    assert detector.after_step(2) is not None
 
 
 def test_without_step_param_behavior_is_unchanged() -> None:

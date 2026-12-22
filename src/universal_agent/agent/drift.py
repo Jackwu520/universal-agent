@@ -83,26 +83,41 @@ class DriftDetector:
         content: str,
         step: int | None = None,
         seq: int | None = None,
+        content_sha: str | None = None,
     ) -> None:
         """记一次工具调用。成功会**清掉**同签名的计数：修好了就不该再被提醒。"""
         signature = _signature(name, arguments, code=code, content=content)
         if not is_error:
             self._fails.pop(signature, None)
             if step is not None and name in _READ_TOOLS:
-                self._observe_read(name, arguments, content, step=step, seq=seq)
+                self._observe_read(
+                    name, arguments, content, step=step, seq=seq, content_sha=content_sha
+                )
             return
         if len(self._fails) >= _MAX_SIGNATURES and signature not in self._fails:
             self._fails.clear()
         self._fails[signature] = self._fails.get(signature, 0) + 1
 
     def _observe_read(
-        self, name: str, arguments: object, content: str, *, step: int, seq: int | None
+        self,
+        name: str,
+        arguments: object,
+        content: str,
+        *,
+        step: int,
+        seq: int | None,
+        content_sha: str | None,
     ) -> None:
-        """只读观察索引：同一调用 + 相同内容才算重复；内容变了就是新观察。"""
+        """只读观察索引：同一调用 + 相同内容才算重复；内容变了就是新观察。
+
+        `content_sha` 是治理前原文的指纹：治理头里带递增的重复计数与落盘路径，
+        拿治理后文本算指纹会让大文件重复读取永远不被识别。缺失时回退到正文。
+        """
         key = (name, canonical_json(arguments))
-        digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12]
+        digest = content_sha or hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12]
         previous = self._reads.get(key)
-        if previous is not None and previous[0] == digest:
+        # 同一批并发读取同一内容：模型还没看到任何一份结果，不算"重复回读"。
+        if previous is not None and previous[0] == digest and previous[2] != step:
             seen_seq, seen_step = previous[1], previous[2]
             where = f"seq={seen_seq}" if seen_seq >= 0 else f"第 {seen_step} 步"
             self._read_notes.setdefault(step, []).append(
@@ -118,6 +133,9 @@ class DriftDetector:
         if len(self._reads) >= _MAX_SIGNATURES and key not in self._reads:
             self._reads.clear()
         self._reads[key] = (digest, seq if seq is not None else -1, step)
+        # 只留当前步的提示，跨步的过期提示随手清掉（只活一步）。
+        for old in [s for s in self._read_notes if s < step]:
+            self._read_notes.pop(old, None)
 
     def record_plan(self, todos: Sequence[tuple[str, str]], *, step: int) -> None:
         """记一次计划快照。内容或状态变了就重置停滞计时——`completed` 从 1 变 2 也算推进。"""

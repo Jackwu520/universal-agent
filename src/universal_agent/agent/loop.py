@@ -2635,6 +2635,9 @@ class Agent(AgentSupport):
             # 漂移检测吃的是"模型看到的东西"：工具名 + 参数 + 是否报错 + 报错正文。
             # 用**实际执行**的参数：钩子把两次不同的调用改写成同一个，那不是"换了
             # 一次新尝试"；反过来同一个调用被改写成了不同的两个，那才是。
+            value = run.outcome.value if isinstance(run.outcome.value, dict) else {}
+            governance = value.get("$result_governance")
+            content_sha = governance.get("content_sha") if isinstance(governance, dict) else None
             self._drift.record_call(
                 run.name,
                 effective,
@@ -2643,6 +2646,7 @@ class Agent(AgentSupport):
                 content=run.outcome.content,
                 step=step,
                 seq=result_event.seq,
+                content_sha=content_sha if isinstance(content_sha, str) else None,
             )
             await self._bus.emit(
                 EVENT_TOOL_FINISH,
