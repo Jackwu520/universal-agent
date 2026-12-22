@@ -2641,6 +2641,8 @@ class Agent(AgentSupport):
                 is_error=run.outcome.is_error,
                 code=run.outcome.code,
                 content=run.outcome.content,
+                step=step,
+                seq=result_event.seq,
             )
             await self._bus.emit(
                 EVENT_TOOL_FINISH,

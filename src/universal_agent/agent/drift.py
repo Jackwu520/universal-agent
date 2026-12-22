@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -37,6 +38,10 @@ STALL_STEPS = 6
 # 防止 signature 表在失控的 turn 里无限长。超过就整体丢弃——
 # 丢掉的代价只是"这次漂移可能不报"，而留着会一直吃内存。
 _MAX_SIGNATURES = 64
+
+# 只读工具：同一调用 + 同一内容版本重复出现时，值得给一句"上次已看过"。
+# 不包含写入类工具，也不禁止重读——外部改了文件，内容指纹就会变，提示自然消失。
+_READ_TOOLS = frozenset({"read_file", "list_dir", "glob", "grep"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,20 +65,59 @@ class DriftDetector:
     _fails: dict[tuple[str, str, str, str], int] = field(default_factory=dict, repr=False)
     _plan: tuple[tuple[str, str], ...] = ()
     _plan_step: int = 0
+    # 只读观察索引：(工具名, 参数) -> (内容指纹, seq, step)。
+    # 记的是"看到了什么"，不是"不许再看"；同一 key 内容变了就更新为新观察。
+    _reads: dict[tuple[str, str], tuple[str, int, int]] = field(default_factory=dict, repr=False)
+    # 按 step 归集的重复读取提示（每步一次，天然只活一步）。
+    _read_notes: dict[int, list[Drift]] = field(default_factory=dict, repr=False)
 
     # —— 输入 ——
 
     def record_call(
-        self, name: str, arguments: object, *, is_error: bool, code: str | None, content: str
+        self,
+        name: str,
+        arguments: object,
+        *,
+        is_error: bool,
+        code: str | None,
+        content: str,
+        step: int | None = None,
+        seq: int | None = None,
     ) -> None:
         """记一次工具调用。成功会**清掉**同签名的计数：修好了就不该再被提醒。"""
         signature = _signature(name, arguments, code=code, content=content)
         if not is_error:
             self._fails.pop(signature, None)
+            if step is not None and name in _READ_TOOLS:
+                self._observe_read(name, arguments, content, step=step, seq=seq)
             return
         if len(self._fails) >= _MAX_SIGNATURES and signature not in self._fails:
             self._fails.clear()
         self._fails[signature] = self._fails.get(signature, 0) + 1
+
+    def _observe_read(
+        self, name: str, arguments: object, content: str, *, step: int, seq: int | None
+    ) -> None:
+        """只读观察索引：同一调用 + 相同内容才算重复；内容变了就是新观察。"""
+        key = (name, canonical_json(arguments))
+        digest = hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12]
+        previous = self._reads.get(key)
+        if previous is not None and previous[0] == digest:
+            seen_seq, seen_step = previous[1], previous[2]
+            where = f"seq={seen_seq}" if seen_seq >= 0 else f"第 {seen_step} 步"
+            self._read_notes.setdefault(step, []).append(
+                Drift(
+                    code="repeat_observation",
+                    text=(
+                        f"重复读取：`{name}` 同一调用上次已在 {where} 观察到相同内容"
+                        f"（内容指纹 {digest}）。已有观察可复用；除非文件被外部改过"
+                        "或上次读得不完整，否则不必再读同一范围，换参数看其他部分。"
+                    ),
+                )
+            )
+        if len(self._reads) >= _MAX_SIGNATURES and key not in self._reads:
+            self._reads.clear()
+        self._reads[key] = (digest, seq if seq is not None else -1, step)
 
     def record_plan(self, todos: Sequence[tuple[str, str]], *, step: int) -> None:
         """记一次计划快照。内容或状态变了就重置停滞计时——`completed` 从 1 变 2 也算推进。"""
@@ -96,8 +140,9 @@ class DriftDetector:
         return "\n".join(item.text for item in drifts)
 
     def detect(self, step: int) -> list[Drift]:
-        """和 `after_step` 同一套判断，但保留 `code`——UI 要靠它区分两类漂移。"""
+        """和 `after_step` 同一套判断，但保留 `code`——UI 要靠它区分各类漂移。"""
         drifts: list[Drift] = []
+        drifts.extend(self._read_notes.get(step, ()))
         repeat = self._repeat(step)
         if repeat is not None:
             drifts.append(repeat)
