@@ -56,6 +56,11 @@ class InboxItem:
     # 的行为逐字不变。图片用 `file://` 引用落盘文件，编码推迟到发请求那一刻
     # （见 openai_compat._image_url），日志里只存路径不存 base64。
     images: tuple[ImageBlock, ...] = ()
+    # 程序说明（A01）：随附件自动生成的包装文本（附件路径/读取指引），由调用方
+    # （API 层 _prepare_attachments）单独传入。**不拼进 text**——text 从此只有用户
+    # 原话，约束抽取/回查/展示不会再把包装语当成用户要求。落盘存独立字段，
+    # 出口渲染（openai_compat._user_content）才注入模型载荷。
+    program_note: str = ""
 
 
 def is_internal_instruction(item: InboxItem) -> bool:
@@ -112,6 +117,7 @@ class SteeringInbox:
         source: str = "user",
         task_id: str | None = None,
         images: tuple[ImageBlock, ...] = (),
+        program_note: str = "",
     ) -> InboxItem:
         item = InboxItem(
             id=f"in_{secrets.token_hex(4)}",
@@ -120,6 +126,7 @@ class SteeringInbox:
             source=source,
             task_id=task_id,
             images=images,
+            program_note=program_note,
         )
         (self._step if kind is InboxKind.NEXT_STEP else self._turn).append(item)
         return item

@@ -420,6 +420,7 @@ class Agent(AgentSupport):
         source: str = "user",
         task_id: str | None = None,
         images: tuple[ImageBlock, ...] = (),
+        program_note: str = "",
     ) -> InboxItem:
         """入队并**唤醒**一轮。`source` 决定它落盘时是用户原话还是内部指令。
 
@@ -433,8 +434,20 @@ class Agent(AgentSupport):
         `images` 是随消息附上的图片块（聊天窗口粘贴/上传）。默认空，纯文本输入
         与从前逐字一致。图片路径在 `_admit` 里转成 `ImageBlock` 落进 user 消息，
         由既有 `openai_compat` 多模态链路发给模型。
+
+        `program_note`（A01）：随附件自动生成的程序说明，独立于 `text` 传递与落盘，
+        **不与用户原话拼接**——`text` 从此只有用户原话，约束抽取/回查/展示不再把
+        包装语当成用户要求。出口渲染（`openai_compat._user_content`）在发请求前
+        把它作为独立 text part 注入。
         """
-        return self._inbox.push(text, kind=kind, source=source, task_id=task_id, images=images)
+        return self._inbox.push(
+            text,
+            kind=kind,
+            source=source,
+            task_id=task_id,
+            images=images,
+            program_note=program_note,
+        )
 
     def steer(self, text: str) -> InboxItem:
         return self._inbox.push(text, kind=InboxKind.NEXT_STEP)
@@ -608,7 +621,7 @@ class Agent(AgentSupport):
         """
         if is_internal_instruction(item):
             return self._log.developer_message(item.text, source=item.source)
-        return self._log.user_message(item.text, images=item.images)
+        return self._log.user_message(item.text, images=item.images, program_note=item.program_note)
 
     async def _run_turn(self, items: list[InboxItem]) -> TurnResult:
         admitted: list[tuple[SessionEvent, InboxItem]] = []

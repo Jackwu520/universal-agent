@@ -599,9 +599,19 @@ def _image_url(block: ImageBlock) -> str | None:
 
 
 def _user_content(message: UserMessage) -> str | list[dict[str, Any]]:
+    # 程序说明（A01）：落盘时独立保存的随附件说明，**出口才渲染**——作为独立
+    # text part 放在用户原话之前，带明确标记。模型能分清这不是用户的话；约束
+    # 抽取、回查、展示消费的都是落盘的 content/text，天然看不到它。
+    note_prefix: list[dict[str, Any]] = []
+    if message.program_note:
+        note_prefix.append(
+            {"type": "text", "text": f"[程序说明·随附件自动生成]\n{message.program_note}"}
+        )
     if not any(isinstance(block, ImageBlock) for block in message.content):
-        return message.text
-    parts: list[dict[str, Any]] = []
+        if not note_prefix:
+            return message.text
+        return [*note_prefix, {"type": "text", "text": message.text}]
+    parts: list[dict[str, Any]] = list(note_prefix)
     readable = 0
     missing = 0
     for block in message.content:

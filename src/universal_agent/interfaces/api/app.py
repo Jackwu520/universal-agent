@@ -1787,10 +1787,11 @@ def create_app(
                     # 非流式端点也认命令：脚本与 CLI 用它，不该只有界面能用。
                     return await _run_command(log, command)
                 inject, images = _prepare_attachments(rt, session_id, payload.attachments)
-                combined = f"{inject}\n\n{payload.text}" if inject else payload.text
+                # A01：程序说明与用户原话**分开传递**，不再拼接成一条——原话全程
+                # 纯净（落盘/约束抽取/回查都只看原话），说明在出口渲染注入。
                 state.runners[session_id] = agent
                 try:
-                    agent.send(combined, images=images)
+                    agent.send(payload.text, images=images, program_note=inject)
                     result = await agent.run_turn()
                 finally:
                     state.runners.pop(session_id, None)
@@ -1843,10 +1844,10 @@ def create_app(
                         await _run_command(log, command, bus=bus)
                         return "command"
                     inject, images = _prepare_attachments(rt, session_id, payload.attachments)
-                    combined = f"{inject}\n\n{payload.text}" if inject else payload.text
+                    # A01：与非流式端点同一纪律——原话与程序说明分开传递。
                     state.runners[session_id] = agent
                     try:
-                        agent.send(combined, images=images)
+                        agent.send(payload.text, images=images, program_note=inject)
                         return await agent.run_turn()
                     finally:
                         state.runners.pop(session_id, None)

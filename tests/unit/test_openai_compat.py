@@ -637,3 +637,65 @@ def test_usage_reasoning_tokens_default_zero_for_missing_and_anthropic() -> None
         "anthropic",
     )
     assert anthropic.reasoning_tokens == 0
+
+
+# ——— A01：程序说明出口渲染 ———
+#
+# 随附件自动生成的说明独立保存（UserMessage.program_note），**出口才渲染**：
+# 作为独立 text part 放在用户原话之前，带明确标记。没有说明时行为与从前逐字一致。
+
+
+def test_program_note_prepended_as_separate_text_part() -> None:
+    """带 program_note 的纯文本消息：说明在前、原话在后，两个独立 text part。"""
+    from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import UserMessage
+
+    message = UserMessage(content=[TextBlock(text="解出这道题")], program_note="附件清单…")
+    converted = to_openai_messages([message])
+
+    assert converted[0]["role"] == "user"
+    parts = converted[0]["content"]
+    assert [p["type"] for p in parts] == ["text", "text"]
+    assert parts[0]["text"].startswith("[程序说明·随附件自动生成]")
+    assert "附件清单…" in parts[0]["text"]
+    assert parts[1]["text"] == "解出这道题"
+
+
+def test_program_note_with_images_stays_before_text_and_image_parts() -> None:
+    """带图消息：说明 text part 在最前，原话次之，图片最后。"""
+    from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import ImageBlock, UserMessage
+
+    message = UserMessage(
+        content=[
+            TextBlock(text="看图"),
+            ImageBlock(media_type="image/png", data_base64="ZmFrZQ=="),
+        ],
+        program_note="图片已作为附图附上",
+    )
+    converted = to_openai_messages([message])
+
+    parts = converted[0]["content"]
+    assert [p["type"] for p in parts] == ["text", "text", "image_url"]
+    assert "图片已作为附图附上" in parts[0]["text"]
+    assert parts[1]["text"] == "看图"
+
+
+def test_no_program_note_keeps_wire_format_unchanged() -> None:
+    """没有 program_note：纯文本仍是字符串（不是数组），与从前逐字一致。"""
+    from universal_agent.model.openai_compat import to_openai_messages
+    from universal_agent.model.types import UserMessage
+
+    plain = to_openai_messages([UserMessage(content=[TextBlock(text="hi")])])
+    assert plain[0]["content"] == "hi"
+
+    noted = to_openai_messages([UserMessage(content=[TextBlock(text="hi")], program_note="n")])
+    assert isinstance(noted[0]["content"], list)
+
+
+def test_user_message_text_property_excludes_program_note() -> None:
+    """`.text` 只拼 content——约束抽取/回查/展示天然看不到程序说明。"""
+    from universal_agent.model.types import UserMessage
+
+    message = UserMessage(content=[TextBlock(text="原话")], program_note="程序说明")
+    assert message.text == "原话"
