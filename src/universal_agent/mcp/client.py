@@ -54,6 +54,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -913,6 +914,49 @@ class McpServerSpec(StrictModel):
     comment: str | None = Field(default=None, alias="_comment")
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+def check_mcp_dependencies(spec: McpServerSpec) -> list[str]:
+    """检查一台 MCP server 的启动依赖是否满足（只读、不启动进程、不泄露凭据值）。
+
+    覆盖 TASK-03 要求的三类：
+
+    - **外部程序**：`command[0]` 不在 PATH（或指定的可执行文件不存在）；
+    - **配置**：`command` 为空、`cwd` 指定了不存在的目录、脚本参数指向不存在的文件；
+    - **必要环境变量**：`env` 值里用 `${NAME}` 引用了父进程不存在的变量。
+
+    返回问题描述列表（空列表 = 依赖满足）。绝不返回环境变量的值。
+    """
+    issues: list[str] = []
+    if not spec.command or not str(spec.command[0]).strip():
+        return ["配置错误：command 不能为空"]
+    program = str(spec.command[0]).strip()
+    if any(sep in program for sep in ("/", "\\")) or re.match(r"^[A-Za-z]:", program):
+        executable = Path(program).expanduser()
+        if not executable.is_file():
+            issues.append(f"缺少外部程序：{program}（文件不存在）")
+    elif shutil.which(program) is None:
+        issues.append(f"缺少外部程序：{program}（不在 PATH 中）")
+    if spec.cwd:
+        cwd = Path(spec.cwd).expanduser()
+        if not cwd.is_dir():
+            issues.append(f"配置错误：cwd 目录不存在：{spec.cwd}")
+    # 脚本型入口（node xxx.js / python xxx.py）：脚本文件本身缺失属于配置错误。
+    for arg in spec.command[1:]:
+        text = str(arg)
+        if text.lower().endswith((".js", ".mjs", ".cjs", ".py")) and not text.startswith("-"):
+            candidate = Path(text).expanduser()
+            if not candidate.is_file():
+                issues.append(f"配置错误：启动脚本不存在：{text}")
+            break
+    for key, value in spec.env.items():
+        for match in _ENV_REF.finditer(value):
+            name = match.group(1)
+            if name in spec.env:
+                continue
+            if not os.environ.get(name):
+                issues.append(f"缺少环境变量：{name}（由 env.{key} 引用）")
+    return issues
 
 
 async def load_mcp_server(

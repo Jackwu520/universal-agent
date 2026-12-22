@@ -130,15 +130,18 @@ def test_skills_endpoint_lists_loaded_skills(tmp_path: Path) -> None:
     with _admin_client(app) as client:
         skills = client.get("/skills").json()
 
-    assert skills == [
-        {
-            "name": "coding",
-            "description": "写代码的约定",
-            "when": ["重构", "bug"],
-            "tools": [],
-            "path": str(skill_dir / "SKILL.md"),
-        }
-    ]
+    assert len(skills) == 1
+    item = skills[0]
+    assert item["name"] == "coding"
+    assert item["description"] == "写代码的约定"
+    assert item["when"] == ["重构", "bug"]
+    assert item["tools"] == []
+    assert item["path"] == str(skill_dir / "SKILL.md")
+    assert item["enabled"] is True
+    assert item["state"] == "enabled_available"
+    assert item["state_label"] == "已启用且可用"
+    assert item["resources"] == []
+    assert item["fingerprint"]
 
 
 def test_workspace_tree_and_text_preview(client: TestClient, tmp_path: Path) -> None:

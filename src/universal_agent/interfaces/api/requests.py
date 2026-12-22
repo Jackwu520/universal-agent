@@ -234,9 +234,17 @@ class PluginClaimRequest(BaseModel):
 
 
 class WorldToggle(BaseModel):
-    """切换一组能力的开关（手机 / 家居 / 某个 MCP server）。"""
+    """切换一组能力的开关（手机 / 家居 / 某个 MCP server / 某个 Skill）。"""
 
     enabled: bool
+
+
+class SkillInstallRequest(BaseModel):
+    """从本地技能目录或 ZIP 包导入/更新技能（路径由 Runtime 再做允许根校验）。"""
+
+    path: str = Field(min_length=1)
+    name: str | None = None
+    overwrite: bool = False
 
 
 class WorkspaceSwitchRequest(BaseModel):

@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
@@ -28,6 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 
 from universal_agent.agent.loop import (
     Agent,
@@ -104,6 +106,7 @@ from universal_agent.mcp.client import (
     ImageSink,
     McpServerSpec,
     McpStdioClient,
+    check_mcp_dependencies,
     load_mcp_server,
 )
 from universal_agent.memory.scope import MemoryScope
@@ -157,8 +160,20 @@ from universal_agent.session.store import (
     JsonlStore,
     SessionMeta,
 )
-from universal_agent.skill.install import build_skill_tools
+from universal_agent.skill.access import (
+    build_skill_access_tools,
+    read_skill_resource_view,
+)
+from universal_agent.skill.install import (
+    build_skill_tools,
+    install_from_path,
+)
+from universal_agent.skill.install import (
+    uninstall_skill as uninstall_skill_dir,
+)
 from universal_agent.skill.skill import (
+    Skill,
+    SkillError,
     SkillRegistry,
     SkillSource,
 )
@@ -230,16 +245,47 @@ class _McpServerRecord:
 
     `lock` 让同一 server 的启用/禁用串行，避免双击时出现两个子进程；不同 server
     之间互不阻塞。`enabled` 是**当前已准入并已装载工具**的状态，不等于配置默认值。
+    `spec=None` 表示配置本身校验失败（`config_error` 记录原因）。`generation` 每次
+    启停递增，旧定义闭包里的 admission 检查拿着旧代号，重新启用后也不会误放行。
     """
 
     name: str
     world_name: str
-    spec: McpServerSpec
+    spec: McpServerSpec | None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     client: McpStdioClient | None = None
     definitions: tuple[ToolDefinition, ...] = ()
     enabled: bool = False
     last_error: str | None = None
+    config_error: str | None = None
+    dependency_issues: tuple[str, ...] = ()
+    generation: int = 0
+
+
+# TASK-03 统一扩展状态（Skill 与 MCP 共用同一套语义）。
+EXT_STATE_LABELS: dict[str, str] = {
+    "not_installed": "未安装",
+    "installed_disabled": "已安装但未启用",
+    "enabled_available": "已启用且可用",
+    "missing_dependency": "缺少依赖",
+    "config_error": "配置错误",
+    "runtime_error": "运行异常",
+}
+
+_SKILL_SOURCE_DENIED = "本地技能路径必须在工作区、数据目录或技能目录内。"
+
+
+def _skill_source_guard(settings: Settings, candidate: Path) -> str | None:
+    """本地技能导入来源的目录边界：只允许工作区、数据目录与技能目录之内。"""
+    resolved = candidate.expanduser().resolve()
+    allowed_roots = (
+        settings.workspace.resolve(),
+        settings.data_dir.resolve(),
+        settings.skills_dir.resolve(),
+    )
+    if any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
+        return None
+    return _SKILL_SOURCE_DENIED
 
 
 class Runtime(RuntimeSupport):
@@ -879,8 +925,46 @@ class Runtime(RuntimeSupport):
         saved_worlds = _load_world_state(settings.data_dir)
         mcp_clients: list[McpStdioClient] = []
         mcp_records: dict[str, _McpServerRecord] = {}
-        for raw in _load_mcp_servers(settings.mcp_servers_file):
-            spec = McpServerSpec.model_validate(raw)
+        for index, raw in enumerate(_load_mcp_servers(settings.mcp_servers_file)):
+            raw_name = str(raw.get("name") or f"server-{index}")
+            world_name = f"mcp:{raw_name}"
+            try:
+                spec = McpServerSpec.model_validate(raw)
+            except (ValidationError, ValueError) as exc:
+                # TASK-03：单台配置写错不能拖垮整个 Agent 启动；留下可见的错误状态。
+                # 只记录字段名与原因：ValidationError 原文可能带 input_value（含 env 凭据）。
+                if isinstance(exc, ValidationError):
+                    parts = [
+                        f"{'.'.join(str(p) for p in err.get('loc', ())) or '<root>'}: "
+                        f"{err.get('msg', '无效')}"
+                        for err in exc.errors(include_input=False, include_url=False)
+                    ]
+                    detail = "配置错误：" + ("；".join(parts) or "字段校验失败")
+                else:
+                    detail = f"配置错误：{exc}"
+                record = _McpServerRecord(
+                    name=raw_name,
+                    world_name=world_name,
+                    spec=None,
+                    config_error=detail,
+                    last_error=detail,
+                )
+                mcp_records[raw_name] = record
+                _LOGGER.error("mcp server %r 配置错误，已跳过：%s", raw_name, exc)
+                worlds.append(
+                    WorldGroup(
+                        name=world_name,
+                        label=f"MCP · {raw_name}",
+                        detail=detail,
+                        definitions=(),
+                        enabled=False,
+                        available=False,
+                    )
+                )
+                continue
+            if spec.name in mcp_records:
+                _LOGGER.error("mcp server 名称重复 %r，后一条已跳过", spec.name)
+                continue
             world_name = f"mcp:{spec.name}"
             record = _McpServerRecord(name=spec.name, world_name=world_name, spec=spec)
             mcp_records[spec.name] = record
@@ -901,9 +985,34 @@ class Runtime(RuntimeSupport):
                 )
                 continue
 
-            # 热禁用后连上一轮已带到提示词里的工具也立刻拒绝调用。
-            def _admission_enabled(rec: _McpServerRecord = record) -> bool:
-                return bool(rec.enabled and settings.allow_external_tools)
+            dep_issues = check_mcp_dependencies(spec)
+            record.dependency_issues = tuple(dep_issues)
+            if dep_issues:
+                detail = "缺少依赖：" + "；".join(dep_issues)
+                record.last_error = detail
+                if spec.required:
+                    raise ValueError(f"mcp server {spec.name!r} {detail}")
+                _LOGGER.error("mcp server %r 依赖不满足，未启动：%s", spec.name, detail)
+                worlds.append(
+                    WorldGroup(
+                        name=world_name,
+                        label=f"MCP · {spec.name}",
+                        detail=detail,
+                        definitions=(),
+                        enabled=False,
+                        available=False,
+                    )
+                )
+                continue
+
+            gen = record.generation + 1
+
+            # 热禁用后连上一轮已带到提示词里的工具也立刻拒绝调用；代次校验避免
+            # 旧 client 的定义在重新启用后被误当成新的。
+            def _admission_enabled(rec: _McpServerRecord = record, expected: int = gen) -> bool:
+                return bool(
+                    rec.enabled and rec.generation == expected and settings.allow_external_tools
+                )
 
             try:
                 client, mcp_definitions = await load_mcp_server(
@@ -930,6 +1039,7 @@ class Runtime(RuntimeSupport):
                     )
                 )
                 continue
+            record.generation = gen
             record.client = client
             record.definitions = tuple(mcp_definitions)
             record.enabled = True
@@ -1150,9 +1260,18 @@ class Runtime(RuntimeSupport):
                 )
 
         skills = SkillRegistry.load_dir(settings.skills_dir)
-        # 安装工具必须在这里接上：它要 SkillRegistry 才能落盘并热加载，而 `tools` 层
-        # 不允许 import `extensions`（分层守门会红），所以由装配层把能力注进去。
-        tools.extend(build_skill_tools(skills))
+        # 用户偏好的技能启停（worlds.json 的 `skill:<name>` 键）优先于默认启用。
+        for skill in skills.all():
+            if saved_worlds.get(f"skill:{skill.name}") is False:
+                skills.set_enabled(skill.name, False)
+
+        def _skill_guard(candidate: Path) -> str | None:
+            return _skill_source_guard(settings, candidate)
+
+        # 安装/卸载/检索/加载/读资源工具都在这里接上：它们要共享同一个 SkillRegistry
+        # 才能落盘并热加载，而 `tools` 层不允许 import 技能域，由装配层注入能力。
+        tools.extend(build_skill_tools(skills, path_guard=_skill_guard))
+        tools.extend(build_skill_access_tools(skills))
         for broken in skills.errors:
             # 坏技能不再是致命的，但必须吵一声：不吵的话用户会以为"技能装了没生效"。
             _LOGGER.warning("skill 加载失败（已跳过）：%s: %s", broken.path, broken.message)
@@ -1709,12 +1828,36 @@ class Runtime(RuntimeSupport):
     def _mcp_status_unlocked(self, record: _McpServerRecord) -> dict[str, Any]:
         """读状态，不抢 record.lock：供同步投影与已持锁的热切换复用。"""
         group = self.worlds.get(record.world_name)
+        spec = record.spec
+        if spec is None:
+            deps: tuple[str, ...] = ()
+            startup_allowed = False
+        else:
+            deps = record.dependency_issues or tuple(check_mcp_dependencies(spec))
+            startup_allowed = bool(self.external_tools_enabled and spec.enabled)
+        client_state = record.client.state() if record.client is not None else "stopped"
+        if spec is None:
+            state = "config_error"
+        elif deps:
+            state = "missing_dependency"
+        elif record.enabled and client_state == "ready":
+            state = "enabled_available"
+        elif record.enabled:
+            state = "runtime_error"
+        elif record.last_error and record.last_error.startswith(("启动失败", "运行异常")):
+            state = "runtime_error"
+        else:
+            state = "installed_disabled"
         return {
-            "startup_allowed": bool(self.external_tools_enabled and record.spec.enabled),
+            "startup_allowed": startup_allowed,
             "admitted": record.enabled,
             "registered": bool(group is not None and group.enabled),
-            "client_state": record.client.state() if record.client is not None else "stopped",
+            "client_state": client_state,
             "last_error": record.last_error,
+            "config_error": record.config_error,
+            "missing_dependencies": list(deps),
+            "state": state,
+            "state_label": EXT_STATE_LABELS.get(state, state),
         }
 
     def mcp_server_status(self, name: str) -> dict[str, Any]:
@@ -1723,8 +1866,11 @@ class Runtime(RuntimeSupport):
         group = self.worlds.get(record.world_name)
         return {
             "name": record.name,
+            "kind": "mcp",
             "world": record.world_name,
             "enabled": record.enabled,
+            "configured_enabled": bool(record.spec is not None and record.spec.enabled),
+            "required": bool(record.spec is not None and record.spec.required),
             "detail": group.detail if group is not None else "",
             **self._mcp_status_unlocked(record),
         }
@@ -1752,16 +1898,269 @@ class Runtime(RuntimeSupport):
                     record = self._mcp_records.get(name[4:])
                     # 管理员或配置层禁用时，不把结果写成用户偏好：否则总开关一打开，
                     # 低优先级的 worlds.json 会反过来把 server 永久摁住。
-                    if record is not None and (
-                        not self.settings.allow_external_tools or not record.spec.enabled
-                    ):
+                    if record is None or record.spec is None:
+                        continue
+                    if record.dependency_issues:
+                        # 缺依赖是环境问题而非用户偏好：修好依赖后按配置恢复即可。
+                        continue
+                    if not self.settings.allow_external_tools or not record.spec.enabled:
                         continue
                 payload[name] = group.enabled
+            # Skill 启停偏好与能力组同存一份：重启后按 `skill:<name>` 恢复（TASK-03）。
+            for skill in self.skills.all():
+                payload[f"skill:{skill.name}"] = self.skills.is_enabled(skill.name)
             self._world_state.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
         except OSError as exc:  # pragma: no cover - 磁盘满/只读盘
             _LOGGER.warning("写 %s 失败，本次开关状态重启后会丢：%s", self._world_state, exc)
+
+    # —— TASK-02/03：Skill 启停、安装、更新、卸载与统一扩展状态 ——
+
+    @staticmethod
+    def _skill_dependency_issues(skill: Skill) -> list[str]:
+        """Skill 可选的依赖声明（metadata.requires）：缺什么就明确说出来。
+
+        只做检查、不自动安装：技能声明不能自己装包，脚本执行仍走受控工具。
+        """
+        issues: list[str] = []
+        metadata = skill.metadata if isinstance(skill.metadata, Mapping) else {}
+        requires = metadata.get("requires")
+        if not isinstance(requires, Mapping):
+            return issues
+        env_raw = requires.get("env")
+        env_names = (
+            [str(name) for name in env_raw]
+            if isinstance(env_raw, (list, tuple))
+            else ([str(env_raw)] if isinstance(env_raw, str) and env_raw.strip() else [])
+        )
+        for env_name in env_names:
+            if not os.environ.get(env_name.strip()):
+                issues.append(f"缺少环境变量：{env_name.strip()}")
+        cmd_raw = requires.get("commands")
+        commands = (
+            [str(name) for name in cmd_raw]
+            if isinstance(cmd_raw, (list, tuple))
+            else ([str(cmd_raw)] if isinstance(cmd_raw, str) and cmd_raw.strip() else [])
+        )
+        for command in commands:
+            program = command.strip()
+            if not program or shutil.which(program) is None:
+                issues.append(f"缺少外部程序：{program}（不在 PATH 中）")
+        return issues
+
+    def _skill_entry(self, skill: Skill) -> dict[str, Any]:
+        enabled = self.skills.is_enabled(skill.name)
+        deps = self._skill_dependency_issues(skill)
+        if deps:
+            state = "missing_dependency"
+        elif enabled:
+            state = "enabled_available"
+        else:
+            state = "installed_disabled"
+        return {
+            "name": skill.name,
+            "kind": "skill",
+            "installed": True,
+            "enabled": enabled,
+            "state": state,
+            "state_label": EXT_STATE_LABELS.get(state, state),
+            "description": skill.description,
+            "version": skill.version,
+            "license": skill.license,
+            "compatibility": skill.compatibility,
+            "when": list(skill.when),
+            "tools": list(skill.tools),
+            "resources": list(skill.resources),
+            "fingerprint": skill.fingerprint,
+            "source": skill.source,
+            "installed_at": skill.installed_at,
+            "path": str(skill.path) if skill.path else None,
+            "missing_dependencies": deps,
+            "config_error": None,
+            "last_error": "缺少依赖：" + "；".join(deps) if deps else None,
+        }
+
+    @staticmethod
+    def _broken_skill_entry(error: Any) -> dict[str, Any]:
+        """磁盘上存在但加载失败的技能目录：状态可见，不进入发现范围。"""
+        name = Path(error.path).parent.name
+        return {
+            "name": name,
+            "kind": "skill",
+            "installed": True,
+            "enabled": False,
+            "state": "config_error",
+            "state_label": EXT_STATE_LABELS["config_error"],
+            "description": "",
+            "version": "",
+            "license": "",
+            "compatibility": "",
+            "when": [],
+            "tools": [],
+            "resources": [],
+            "fingerprint": "",
+            "source": "",
+            "installed_at": "",
+            "path": str(error.path),
+            "missing_dependencies": [],
+            "config_error": error.message,
+            "last_error": error.message,
+        }
+
+    def skill_status(self, name: str) -> dict[str, Any]:
+        """单个 Skill 的扩展状态（六态之一：未安装也在内）。"""
+        skill = self.skills.get(name)
+        if skill is not None:
+            return self._skill_entry(skill)
+        broken = next(
+            (err for err in self.skills.errors if Path(err.path).parent.name == name),
+            None,
+        )
+        if broken is not None:
+            return self._broken_skill_entry(broken)
+        return {
+            "name": name,
+            "kind": "skill",
+            "installed": False,
+            "enabled": False,
+            "state": "not_installed",
+            "state_label": EXT_STATE_LABELS["not_installed"],
+            "description": "",
+            "version": "",
+            "license": "",
+            "compatibility": "",
+            "when": [],
+            "tools": [],
+            "resources": [],
+            "fingerprint": "",
+            "source": "",
+            "installed_at": "",
+            "path": None,
+            "missing_dependencies": [],
+            "config_error": None,
+            "last_error": None,
+        }
+
+    def skill_statuses(self) -> list[dict[str, Any]]:
+        """全部已安装（含损坏）的 Skill 状态。"""
+        entries = [self._skill_entry(skill) for skill in self.skills.all()]
+        loaded = set(self.skills.names)
+        for err in self.skills.errors:
+            if Path(err.path).parent.name in loaded:
+                continue
+            entries.append(self._broken_skill_entry(err))
+        return entries
+
+    def extensions_status(self) -> dict[str, Any]:
+        """统一扩展能力视图：Skill 与 MCP 共用同一套六态语义，启停彼此独立。"""
+        return {
+            "external_tools_enabled": self.external_tools_enabled,
+            "admin_gate": bool(self.settings.allow_external_tools),
+            "state_labels": dict(EXT_STATE_LABELS),
+            "skills": self.skill_statuses(),
+            "mcp_servers": self.mcp_server_statuses(),
+        }
+
+    def set_skill_enabled(self, name: str, enabled: bool) -> dict[str, Any]:
+        """Skill 启停：与 MCP 独立；禁用立即退出发现/加载/资源读取且持久化。"""
+        skill = self.skills.get(name)
+        if skill is None:
+            broken = next(
+                (err for err in self.skills.errors if Path(err.path).parent.name == name),
+                None,
+            )
+            if broken is not None:
+                entry = self._broken_skill_entry(broken)
+                return {
+                    **entry,
+                    "ok": False,
+                    "changed": False,
+                    "reason": f"技能配置错误，无法启用：{broken.message}",
+                }
+            known = ", ".join(self.skills.names) or "(none)"
+            raise KeyError(f"unknown skill {name!r}; known: {known}")
+        if enabled and not self.skills.is_enabled(name):
+            # 启用时从磁盘重读最新内容；读不出来（坏文件）就保持禁用并说明原因。
+            try:
+                skill = self.skills.reload(name)
+            except (SkillError, OSError, UnicodeDecodeError) as exc:
+                entry = self._skill_entry(skill)
+                entry.update(
+                    {
+                        "state": "config_error",
+                        "state_label": EXT_STATE_LABELS["config_error"],
+                        "enabled": False,
+                        "config_error": str(exc),
+                        "last_error": str(exc),
+                    }
+                )
+                return {
+                    **entry,
+                    "ok": False,
+                    "changed": False,
+                    "reason": f"技能配置错误：{exc}",
+                }
+        deps = self._skill_dependency_issues(skill)
+        if enabled and deps:
+            self.skills.set_enabled(name, False)
+            self.skills.active.forget(name)
+            self._save_world_state()
+            status = self.skill_status(name)
+            detail = "缺少依赖：" + "；".join(deps)
+            return {**status, "ok": False, "changed": False, "reason": detail}
+        changed = self.skills.set_enabled(name, enabled)
+        if not enabled:
+            # 禁用后正在使用它的会话也不能继续注入/读取：撤销激活。
+            self.skills.active.forget(name)
+        self._save_world_state()
+        status = self.skill_status(name)
+        _LOGGER.info("skill %s -> %s", name, "on" if enabled else "off")
+        return {**status, "ok": True, "changed": changed}
+
+    def install_skill_from_path(
+        self,
+        raw_path: str | Path,
+        *,
+        name: str | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """从本地技能目录或 ZIP 包导入/更新技能（路径受允许根约束）。"""
+        candidate = Path(str(raw_path)).expanduser()
+        denied = _skill_source_guard(self.settings, candidate)
+        if denied is not None:
+            raise SkillError(denied, details={"path": str(candidate)})
+        skill = install_from_path(self.skills, candidate, name=name, overwrite=overwrite)
+        self._save_world_state()
+        return {**self.skill_status(skill.name), "ok": True, "changed": True}
+
+    def uninstall_skill(self, name: str) -> dict[str, Any]:
+        """卸载已安装技能：删目录 + 移出注册表 + 撤销激活 + 持久化。"""
+        status = self.skill_status(name)
+        if not status["installed"]:
+            raise KeyError(f"unknown skill {name!r}")
+        if self.skills.get(name) is None:
+            raise SkillError(
+                f"技能 {name!r} 加载失败（配置错误），拒绝自动删除；请手动检查 {status['path']}"
+            )
+        removed = uninstall_skill_dir(self.skills, name)
+        self._save_world_state()
+        return {
+            "ok": True,
+            "name": name,
+            "removed": removed,
+            "state": "not_installed",
+            "state_label": EXT_STATE_LABELS["not_installed"],
+        }
+
+    def read_skill_resource(self, name: str, path: str = "") -> dict[str, Any]:
+        """供管理面查看技能附属资源（与 read_skill_resource 工具同一套边界校验）。"""
+        outcome = read_skill_resource_view(self.skills, name, path)
+        return {
+            "ok": not outcome.is_error,
+            "content": outcome.content,
+            "value": outcome.value,
+        }
 
     # —— 会话 ——
 
@@ -1885,7 +2284,11 @@ class Runtime(RuntimeSupport):
                     if getattr(log.meta, "personal", False)
                     else [AgentsMdSource(log.meta.cwd or self.settings.workspace)]
                 ),
-                SkillSource(self.skills),
+                SkillSource(
+                    self.skills,
+                    activations=self.skills.active,
+                    session_id=str(log.session_id),
+                ),
                 MemorySource(self.memory, scope=self._memory_scope),
                 # 存在性提示紧跟记忆：它回答"这里还有一类你可能忘了问的东西"。
                 # 只数 confirmed、只给数量与大致范围，正文一律不进来——理由见

@@ -968,6 +968,21 @@ class Agent(AgentSupport):
         self._task_state_note = None
         self._task_dynamic_note = None
         self._brief_change_hint = None
+        # 来源自己的任务级临时状态（例如按需加载的技能正文）随任务边界释放：
+        # 不清则旧任务激活的技能会一直留在后续任务的 system prompt 里。
+        for source in self._sources:
+            reset = getattr(source, "reset_task_state", None)
+            if not callable(reset):
+                continue
+            try:
+                reset()
+            except Exception:
+                _LOGGER.warning(
+                    "context source reset failed (session=%s source=%s)",
+                    self.session_id,
+                    getattr(source, "name", type(source).__name__),
+                    exc_info=True,
+                )
 
     def _pending_side_effects(self, *, turn: int) -> list[str]:
         """本 turn 内已发起但没有对应结果的工具调用（只列可能改变外部状态的工具）。
