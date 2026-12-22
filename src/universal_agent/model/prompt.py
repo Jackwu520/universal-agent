@@ -213,6 +213,14 @@ class ContextSource:
     def contribute(self) -> SourceBlock | None:
         return None
 
+    def reset_task_state(self) -> None:
+        """任务结束/切换时释放本来源的**临时**激活状态（默认没有）。
+
+        与 `observe` 对称：前者认任务边界，后者认用户输入。只清"任务期间才有
+        意义"的状态（例如本轮任务按需加载的技能正文），不动持久记忆与用户配置。
+        由 Agent 在既有 `_reset_task_runtime` 里调用，不引入另一套生命周期。
+        """
+
     def filter_tools(self, available: list[str]) -> list[str]:
         """按当前状态收窄这一轮的工具集。默认一个都不动。
 

@@ -12,6 +12,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -108,6 +109,207 @@ def _canonical_text(arguments: Mapping[str, Any]) -> str:
     就能放行不同 token/密钥/收款参数的操作。指纹是安全判定键，必须覆盖原始实参。
     """
     return json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+
+
+# 破坏性操作识别：只用于把"删除文件 / 破坏性命令"抬到 R4 强制逐次确认，不改变
+# 其它风险判定。ALLOW 模式下 R3 仍沿用既有放行（echo/ls/查询类不增加审批），
+# 但删除/格式化/清理类操作必须问人，不能被全自动静默放行。
+_DESTRUCTIVE_TOOL_NAME = re.compile(
+    r"(?:^|[_\-.])(?:delete|remove|uninstall|format|wipe|purge|destroy|erase|kill|terminate)"
+    r"(?:[_\-.]|$)",
+    re.IGNORECASE,
+)
+_TOKEN = re.compile(r'"[^"]*"|\'[^\']*\'|[^\s]+')
+_SHELL_WRAPPERS = frozenset(
+    {
+        "sudo",
+        "env",
+        "nohup",
+        "time",
+        "call",
+        "exec",
+        "command",
+        "start",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "bash",
+        "sh",
+        "zsh",
+        "python",
+        "python3",
+        "py",
+        "node",
+    }
+)
+_DELETE_COMMANDS = frozenset(
+    {
+        "rm",
+        "rmdir",
+        "unlink",
+        "shred",
+        "del",
+        "erase",
+        "rd",
+        "remove-item",
+        "ri",
+        "format",
+        "diskpart",
+        "fdisk",
+        "parted",
+        "wipefs",
+        "truncate",
+        "sdelete",
+        "recurse-remove",
+    }
+)
+_DESTRUCTIVE_SCRIPT = re.compile(
+    r"(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir|removedirs)|\.unlink\s*\(|send2trash|"
+    r"fs\.rmSync|rimraf)",
+    re.IGNORECASE,
+)
+_COMMAND_ARG_KEYS = ("command", "cmd", "commands", "script", "shell", "args", "argv", "arguments")
+
+
+def _unquote(token: str) -> str:
+    return token.strip().strip('"').strip("'").strip()
+
+
+def _base_command(token: str) -> str:
+    bare = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".com", ".bat", ".cmd"):
+        if bare.endswith(suffix):
+            return bare[: -len(suffix)]
+    return bare
+
+
+def _first_command_reason(base: str, rest: list[str]) -> str | None:
+    if base in _DELETE_COMMANDS or base.startswith("mkfs"):
+        return f"破坏性命令：{base}"
+    if base == "find" and any(t == "-delete" for t in rest):
+        return "破坏性命令：find -delete"
+    if base == "reg" and any(t.lower() == "delete" for t in rest):
+        return "破坏性命令：reg delete"
+    if "czkawka" in base:
+        for token in rest:
+            low = token.lower()
+            if low in {"--delete-files", "--delete-method", "--move-to-trash"}:
+                return f"czkawka 删除参数：{token}"
+            if (
+                token.startswith("-")
+                and not token.startswith("--")
+                and any(flag in token[1:] for flag in ("D", "y"))
+            ):
+                return f"czkawka 删除参数：{token}"
+        return None
+    if base in {"7z", "7za", "7zr", "7zz"}:
+        if any(t.lower() in {"-sdel", "-delete"} for t in rest):
+            return "7z 删除开关"
+        for token in rest:
+            if not token.startswith("-"):
+                if token.lower() == "d":
+                    return "7z d 删除归档内条目"
+                break
+        return None
+    return None
+
+
+def _segment_reason(segment: str) -> str | None:
+    tokens = [_unquote(t) for t in _TOKEN.findall(segment)]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return None
+    first = _base_command(tokens[0])
+    rest = tokens[1:]
+    if first in {"echo", "printf", "type", "cat"}:
+        # 只是把文本打出来，后续词不是命令。
+        return None
+    if first in _SHELL_WRAPPERS:
+        if first in {"python", "python3", "py", "node"}:
+            if _DESTRUCTIVE_SCRIPT.search(" ".join(rest)):
+                return f"破坏性脚本调用（{first}）"
+            return None
+        for token in rest:
+            if token.startswith(("-", "/")):
+                continue
+            nested = _destructive_command_reason(token) if " " in token else None
+            return nested or _segment_reason(token)
+        return None
+    return _first_command_reason(first, rest)
+
+
+def _split_segments(command: str) -> list[str]:
+    """按 shell 分隔符切段，但尊重引号内的 `; | &`（如 python -c "...; ..."）。"""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote is not None:
+            buf.append(char)
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ('"', "'"):
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char in ";|&\n":
+            segments.append("".join(buf))
+            buf = []
+            while index + 1 < len(command) and command[index + 1] in "|&":
+                index += 1
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    segments.append("".join(buf))
+    return segments
+
+
+def _destructive_command_reason(command: str) -> str | None:
+    for segment in _split_segments(command):
+        reason = _segment_reason(segment)
+        if reason is not None:
+            return reason
+    return None
+
+
+def _command_texts(arguments: Mapping[str, Any]) -> list[str]:
+    texts: list[str] = []
+    for key in _COMMAND_ARG_KEYS:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            texts.append(value)
+        elif (
+            isinstance(value, (list, tuple))
+            and value
+            and all(isinstance(item, str) for item in value)
+        ):
+            texts.append(" ".join(value))
+    return texts
+
+
+def destructive_reason(tool: str, arguments: Mapping[str, Any], danger: DangerLevel) -> str | None:
+    """识别需要强制确认的破坏性操作（删除文件、格式化、清理/终止类命令）。
+
+    只返回原因文本，不判断是否放行；真正的确认在既有 `_evaluate` R4 分支与
+    ToolExecutor 审批里完成（ALLOW 模式不绕过，full_auto_no_ask 也不放行 R4）。
+    """
+    if danger is DangerLevel.READ:
+        return None
+    if danger is DangerLevel.DESTRUCTIVE:
+        return f"破坏性工具：{tool}"
+    if _DESTRUCTIVE_TOOL_NAME.search(tool):
+        return f"破坏性工具：{tool}"
+    for text in _command_texts(arguments):
+        hit = _destructive_command_reason(text)
+        if hit is not None:
+            return hit
+    return None
 
 
 class AuthorizationService:
@@ -282,6 +484,9 @@ class AuthorizationService:
         if any(hint in text for hint in _PAYMENT_HINTS) or (
             any(hint in name for hint in _EXTERNAL_HINTS) and any(k in text for k in _SENSITIVE)
         ):
+            return RiskLevel.R4
+        if destructive_reason(tool, arguments, danger) is not None:
+            # 删除文件 / 破坏性命令 / 删除类工具：即使 ALLOW 全自动也要逐次确认。
             return RiskLevel.R4
         if danger is DangerLevel.READ:
             if any(key in text for key in _SENSITIVE) or any(h in name for h in _EXTERNAL_HINTS):

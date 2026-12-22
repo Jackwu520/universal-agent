@@ -574,6 +574,15 @@ class SkillSource(ContextSource):
                     break
                 self._activations.activate(self._session_id, name)
 
+    def reset_task_state(self) -> None:
+        """任务结束/切换时清掉本会话的激活技能：下一任务重新按需发现加载。
+
+        技能文件在磁盘上不会丢，模型需要时仍可 `search_skills` / `load_skill` 重读；
+        这里只避免旧任务加载过的正文无限期留进后续任务的 system prompt。
+        """
+        self._activations.clear_session(self._session_id)
+        self._last_loaded = None
+
     def catalog_text(self) -> str:
         """L0 目录（有界）。没有可用技能返回空串。"""
         skills = self._registry.discoverable()
