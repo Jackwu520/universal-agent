@@ -43,6 +43,7 @@ CATEGORIES: tuple[str, ...] = (
     "skill",
     "tool_definitions",
     "tool_results",
+    "tool_arguments",
     "strategy_hint",
     "user_input",
     "attachments",
@@ -60,6 +61,9 @@ _CATEGORY_LABELS: dict[str, str] = {
     "skill": "Skill",
     "tool_definitions": "工具定义",
     "tool_results": "工具执行结果",
+    # D01：assistant 消息里的 tool_calls.arguments（长文件写入参数可达数千字符），
+    # 与"工具返回结果"分开统计，避免只看 role=tool 漏掉历史输入大头。
+    "tool_arguments": "工具调用参数",
     "strategy_hint": "动态策略提示",
     "user_input": "用户当前输入",
     "attachments": "附件",
@@ -266,6 +270,16 @@ def classify_context(
             continue
         if role == "assistant":
             add("history_summary", text, "message:assistant")
+            # D01：assistant 的 tool_calls.arguments 也是进窗口的输入，过去只统计
+            # text part 会漏掉整条参数（长文件内容可达数千字符）。单列一类，
+            # 不与 history_summary 混算，便于面板对齐"参数 vs 返回"口径。
+            content = message.get("content")
+            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                for item in content:
+                    if not isinstance(item, Mapping) or item.get("type") != "tool_call":
+                        continue
+                    args_text = _stringify(item.get("arguments"))
+                    add("tool_arguments", args_text, "message:assistant:tool_call")
             continue
         if role == "user":
             if text.strip().startswith(_SUMMARY_MARK):
