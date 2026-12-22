@@ -1,8 +1,9 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { cloneElement, isValidElement, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
 import remarkGfm from 'remark-gfm'
 
+import { requestOpenFile } from './bus'
 import { Icon } from './Icon'
 
 /**
@@ -15,12 +16,97 @@ export function Markdown({ text }: { text: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-        components={{ pre: CodeBlock, table: TableBlock }}
+        components={{ pre: CodeBlock, table: TableBlock, code: InlineCode }}
       >
         {text}
       </ReactMarkdown>
     </div>
   )
+}
+
+// ————————————————— 正文里的文件路径（点击 → 右侧文件抽屉） —————————————————
+
+/**
+ * 行内 code 里的文件路径渲染成可点按钮：模型写完文件后总会在回答里提一句
+ * `two_sum.py`，用户十有八九想看一眼——以前只能自己记住路径去工作区里翻。
+ *
+ * 判定必须保守：误伤一个普通 code（比如 `n ≤ 10⁹`、`Solution.twoSum(...)`）
+ * 比少一个链接糟糕得多，所以字符集用白名单、扩展名用白名单，两条都要过。
+ * 裸文本路径（没反引号）不处理：正则拆自由文本的误伤没法兜住。
+ */
+const FILE_REF_CHARS = /^[\w.\-~:/\\]+$/
+
+const FILE_REF_EXTENSIONS = new Set([
+  // 代码
+  'py', 'pyi', 'ipynb', 'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts',
+  'go', 'rs', 'java', 'kt', 'kts', 'scala', 'c', 'h', 'cpp', 'hpp', 'cc', 'hh',
+  'cxx', 'hxx', 'cs', 'fs', 'fsx', 'php', 'rb', 'pl', 'lua', 'r', 'jl', 'swift',
+  'dart', 'vue', 'svelte', 'astro',
+  // 数据与配置
+  'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'env', 'lock',
+  'properties', 'proto', 'graphql', 'gql', 'prisma', 'tf', 'hcl', 'nix',
+  // 文档与文本
+  'md', 'markdown', 'mdx', 'txt', 'log', 'rst', 'adoc', 'tex', 'csv', 'tsv',
+  // Web
+  'html', 'htm', 'css', 'scss', 'less', 'sass', 'xml', 'svg', 'sql',
+  // Shell 与脚本
+  'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1',
+])
+
+/** 一个行内 code 的内容像不像值得预览的文件路径。 */
+function looksLikeFilePath(raw: string): boolean {
+  const value = raw.trim()
+  if (value.length < 3 || value.length > 260) return false
+  if (value.includes('://')) return false // URL 不是文件
+  if (!FILE_REF_CHARS.test(value)) return false
+  const last = value.split(/[\\/]/).pop() ?? ''
+  const dot = last.lastIndexOf('.')
+  if (dot <= 0 || dot === last.length - 1) return false
+  return FILE_REF_EXTENSIONS.has(last.slice(dot + 1).toLowerCase())
+}
+
+/**
+ * 行内 code。react-markdown v10 没有 inline prop：块级 code 是 `pre > code`，
+ * 块级标记由 CodeBlock 注入 `data-md-block`（highlight 检测不出语言时块级没有
+ * `language-*` 类，单行块也不含换行，那两条兜不住，只能靠显式标记）。
+ */
+function InlineCode({
+  className,
+  children,
+  'data-md-block': isBlock,
+}: {
+  className?: string
+  children?: ReactNode
+  'data-md-block'?: string
+}) {
+  const text = typeof children === 'string' ? children : null
+  const block =
+    isBlock === 'true' ||
+    text === null ||
+    /language-/.test(className ?? '') ||
+    text.includes('\n')
+  if (block || !looksLikeFilePath(text)) return <code className={className}>{children}</code>
+  const path = text.trim().replace(/\\/g, '/')
+  return (
+    <button
+      type="button"
+      className="md__fileref"
+      title={`在右侧文件抽屉预览 ${path}`}
+      aria-label={`预览文件 ${path}`}
+      onClick={() => requestOpenFile(path)}
+    >
+      <Icon name="file" size={11} className="md__fileref-icon" />
+      {text}
+    </button>
+  )
+}
+
+/** 给 fenced 块里的 code 打上块级标记：InlineCode 靠它区分行内与块级。 */
+function markBlockCode(children: ReactNode): ReactNode {
+  if (!isValidElement(children)) return children
+  return cloneElement(children as ReactElement<{ 'data-md-block'?: string }>, {
+    'data-md-block': 'true',
+  })
 }
 
 /**
@@ -59,7 +145,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 
   return (
     <div className="codeblock">
-      <pre ref={ref}>{children}</pre>
+      <pre ref={ref}>{markBlockCode(children)}</pre>
       <button className="codeblock__copy" type="button" onClick={() => void copy()}>
         <Icon name={copied ? 'check' : 'copy'} size={12} />
         {copied ? '已复制' : '复制'}

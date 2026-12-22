@@ -1451,6 +1451,33 @@ a {
   font-size: inherit;
 }
 
+/* 正文里的文件路径：行内 code 变可点，点开右侧文件抽屉。保留 code 的底色观感，
+   只加虚线下划线与 hover 高亮——它是链接的暗示，不是大声的按钮。 */
+.md .md__fileref {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 1px 5px;
+  cursor: pointer;
+  color: var(--ink);
+  text-decoration: underline dashed transparent;
+  text-underline-offset: 2px;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.md .md__fileref:hover {
+  color: var(--moss);
+  border-color: var(--moss);
+  text-decoration-color: var(--moss);
+}
+
+.md .md__fileref-icon {
+  margin-right: 2px;
+  vertical-align: -1px;
+}
+
 .md hr {
   margin: 18px 0;
   border: 0;
