@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { api, errorText } from '../../core/api/client'
 import type {
+  LlmContextEvent,
+  LlmContextEvents,
   LlmTraceDetail,
   LlmTraceDiff,
   LlmTraceStatus,
@@ -28,6 +30,36 @@ function formatMs(value: number | null | undefined): string {
 
 function statusClass(status: string): string {
   return status === 'ok' ? 'is-ok' : status === 'error' ? 'is-error' : 'is-warn'
+}
+
+function formatBytes(value: number): string {
+  return value >= 1024 ? `${(value / 1024).toFixed(1)} KB` : `${value} B`
+}
+
+function ctxEventKindLabel(kind: LlmContextEvent['kind']): string {
+  return kind === 'compaction'
+    ? '历史压缩'
+    : kind === 'context_trimmed'
+      ? '历史裁剪'
+      : '单条结果治理'
+}
+
+function ctxEventDetail(event: LlmContextEvent): string {
+  const s = event.summary
+  const num = (value: unknown): string => (typeof value === 'number' ? String(value) : '—')
+  const text = (value: unknown): string => (value == null ? '—' : String(value))
+  if (event.kind === 'compaction') {
+    const parts = [`覆盖 seq ${num(s.start_seq)}–${num(s.end_seq)}`, `字符 ${num(s.before_chars)}→${num(s.after_chars)}`]
+    if (s.model != null) parts.push(`模型 ${text(s.model)}`)
+    if (s.degraded === true) parts.push('降级摘要')
+    return parts.join(' · ')
+  }
+  if (event.kind === 'context_trimmed') {
+    const parts = [`省略 ${num(s.units)} 组（约 ${num(s.before_chars)} 字）`]
+    if (s.reason != null) parts.push(`原因 ${text(s.reason)}`)
+    return parts.join(' · ')
+  }
+  return `策略 ${text(s.strategy)} · 原文 ${num(s.original_chars)} 字 → 显示 ${num(s.shown_chars)} 字（省略 ${num(s.omitted_chars)}）`
 }
 
 /** 会话日志写下的压缩摘要消息固定以这个前缀开头（user 角色），
@@ -81,6 +113,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
   const [tab, setTab] = useState<DetailTab>('context')
   const [diff, setDiff] = useState<LlmTraceDiff | null>(null)
   const [showSummary, setShowSummary] = useState(false)
+  const [ctxEvents, setCtxEvents] = useState<LlmContextEvents | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [tick, setTick] = useState(0)
@@ -126,7 +159,10 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
     setError('')
     try {
       const detail = await api.llmTraceDetail(requestId)
+      // 上下文事件缺失（旧后端/端点不可用）不阻塞详情展示，事件区显示「未知」。
+      const events = await api.llmTraceContextEvents(requestId).catch(() => null)
       setSelected(detail)
+      setCtxEvents(events)
       setTab('context')
       setDiff(null)
       setShowSummary(false)
@@ -243,8 +279,10 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
                 {row.agent_role} · 轮{row.turn_id ?? '—'} 步{row.step_id ?? '—'} · {row.model}
               </span>
               <span className="trace__rowMeta">
-                {formatMs(row.duration_ms)} · 估算 {row.estimated_input_tokens} tok · 实际{' '}
-                {row.input_tokens}+{row.output_tokens} tok · 工具 {row.tool_calls}
+                {formatMs(row.duration_ms)} · 估算(文本) {row.estimated_input_tokens} tok · 实际{' '}
+                {row.input_tokens}+{row.output_tokens} tok
+                {row.cache_read_tokens > 0 && ` · 缓存读 ${row.cache_read_tokens} tok`} · 工具{' '}
+                {row.tool_calls}
                 {row.tool_names && row.tool_names.length > 0 && `：${row.tool_names.join('、')}`}
               </span>
             </button>
@@ -320,6 +358,36 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
                         ))}
                     </div>
                   )}
+                  <div className="trace__ctxevents">
+                    <p className="ops__hint">
+                      {ctxEvents
+                        ? `图片开销：${ctxEvents.image_count > 0 ? `${formatBytes(ctxEvents.image_bytes_total)}（${ctxEvents.image_count} 张，未计入左侧估算）` : '本请求无图片附件'}`
+                        : '上下文事件：未知（后端未返回，可能是旧版服务）'}
+                    </p>
+                    {ctxEvents && ctxEvents.session_log_error && (
+                      <p className="ops__hint">会话日志读取失败（{ctxEvents.session_log_error}）——事件列表不可用，不猜测。</p>
+                    )}
+                    {ctxEvents && !ctxEvents.session_log_error && ctxEvents.events.length === 0 && (
+                      <p className="ops__hint">本会话没有压缩、裁剪或单条治理事件——两次请求之间历史消息原样保留。</p>
+                    )}
+                    {ctxEvents && ctxEvents.events.length > 0 && (
+                      <table className="trace__table">
+                        <thead>
+                          <tr><th>#seq</th><th>事件</th><th>详情</th><th>时点</th></tr>
+                        </thead>
+                        <tbody>
+                          {ctxEvents.events.map((event) => (
+                            <tr key={`${event.kind}-${event.seq}`}>
+                              <td className="ops__mono">{event.seq}</td>
+                              <td>{ctxEventKindLabel(event.kind)}</td>
+                              <td>{ctxEventDetail(event)}</td>
+                              <td>{event.before_request ? '本请求前' : '本请求后'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
                 </>
               )}
               {tab === 'raw' && (
