@@ -57,6 +57,11 @@ def test_error_clue_in_header_and_governance_value() -> None:
     assert "exit_code=0" in header  # 原退出码不变
     # 治理头在小预算下也不能把异常线索截断成碎片
     assert "…[已省略]" not in header.split("异常=")[-1].split("全文=")[0]
+    # 更紧的预算（200 → cap 80）：线索与固定元数据仍完整，不成碎片
+    tight = render_header(digest, spill_path=None, spill_ok=True, repeat_count=1, budget_chars=200)
+    assert "ModuleNotFoundError" in tight
+    assert "策略=log" in tight and "错误=1条" in tight
+    assert "…[已省略]" not in tight.split("异常=")[-1]
     # executor 的 $result_governance 必须带同一份线索（追踪面板可查）
     assert "error_clues" in digest.__dataclass_fields__  # 字段存在
 

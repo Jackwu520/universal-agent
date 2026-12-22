@@ -239,36 +239,43 @@ def render_header(
         parts.append(f"说明={digest.note}")
     header = " ".join(parts) + "\n"
 
-    header_cap = (
-        min(240, int(budget_chars * 0.4), int(budget_chars) - 32)
-        if budget_chars is not None
-        else 240
-    )
-    header_cap = max(1, header_cap)
-    if len(header) > header_cap:
-        # 异常线索是核心证据，裁切时优先保住它：按 part 分段，从次要字段开始丢。
-        clue_part = next((p for p in parts if p.startswith("异常=")), None)
-        mandatory_prefixes = ("【结果治理】", "策略=", "原文=", "显示=", "省略=", "状态=", "错误=")
-        mandatory = [
-            p
-            for p in parts
-            if p != clue_part and p.startswith(mandatory_prefixes) and not p.startswith("说明=")
-        ]
-        optional = [
-            p
-            for p in parts
-            if p != clue_part and not p.startswith(mandatory_prefixes) and not p.startswith("说明=")
-        ]
-        kept = list(mandatory)
-        if clue_part:
-            kept.append(clue_part)
-        for part in optional:
-            candidate = " ".join([*kept, part]) + "\n"
-            if len(candidate) <= header_cap:
-                kept.append(part)
-        header = " ".join(kept) + "\n"
-        if len(header) > header_cap:  # 固定部分本身就超 cap（极端小预算）
+    clue_part = next((p for p in parts if p.startswith("异常=")), None)
+    if clue_part is None:
+        # 无异常线索：完全沿用原有裁切口径，逐字不变（FILE/JSON/TEXT 与无错误路径）。
+        header_cap = (
+            min(240, int(budget_chars * 0.4), int(budget_chars) - 32)
+            if budget_chars is not None
+            else 240
+        )
+        header_cap = max(1, header_cap)
+        if len(header) > header_cap:
             header = _clip(header.rstrip("\n"), header_cap) + "\n"
+        return header
+
+    # 有异常线索：它是核心证据，不能被整串 _clip 切成碎片。
+    # 按 part 分段，固定元数据 + 线索必保，次要字段（全文/回查/重复/说明）按空间丢弃。
+    mandatory_prefixes = ("【结果治理】", "策略=", "原文=", "显示=", "省略=", "状态=", "错误=")
+    mandatory = [
+        p
+        for p in parts
+        if p != clue_part and p.startswith(mandatory_prefixes) and not p.startswith("说明=")
+    ]
+    optional = [
+        p
+        for p in parts
+        if p != clue_part and not p.startswith(mandatory_prefixes) and not p.startswith("说明=")
+    ]
+    kept = [*mandatory, clue_part]
+    core = " ".join(kept) + "\n"
+    # 核心必保：cap 至少容纳它（仍不超整条结果预算，给正文留 32 字）。
+    room = max(len(core), min(240, (int(budget_chars) - 32) if budget_chars is not None else 240))
+    for part in optional:
+        candidate = " ".join([*kept, part]) + "\n"
+        if len(candidate) <= room:
+            kept.append(part)
+    header = " ".join(kept) + "\n"
+    if len(header) > room:  # 极端小预算：核心也超，只能整串裁（不常见，且此处无线索可保）
+        header = _clip(header.rstrip("\n"), max(1, room)) + "\n"
     return header
 
 
