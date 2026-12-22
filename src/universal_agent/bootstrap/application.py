@@ -564,6 +564,12 @@ class Runtime(RuntimeSupport):
         # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
         # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
+        # 工作区选择持久化：UI 里切过的工作区重启后要还在。2026-12-22 真实故障：
+        # switch_workspace 是纯内存操作，重启回落到配置默认，而会话绑着切走后的
+        # 工作区——每条消息都被 WORKSPACE_MISMATCH 拒掉，用户看到"输入没反应"。
+        # 文件缺失（绝大多数场景，含全部既有测试）时恢复是零行为 no-op。
+        self._workspace_state_path = settings.data_dir / "workspace.json"
+        self._restore_workspace_choice()
 
     # —— 装配 ——
 
@@ -1531,7 +1537,40 @@ class Runtime(RuntimeSupport):
         if attachments is not None:
             attachments._workspace = candidate
         _LOGGER.info("workspace switched: %s -> %s", old, candidate)
+        self._persist_workspace_choice(candidate)
         return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
+    def _persist_workspace_choice(self, candidate: Path) -> None:
+        """把当前工作区写进 data_dir，供下次启动恢复。写失败只降级记日志。"""
+        try:
+            self._workspace_state_path.write_text(
+                json.dumps({"workspace": str(candidate)}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            _LOGGER.warning("工作区选择持久化失败（本次切换不受影响）：%s", exc)
+
+    def _restore_workspace_choice(self) -> None:
+        """启动时恢复上次运行通过 UI 切换到的工作区。
+
+        每一道关都往"不做"的方向失效，恢复永远不让启动失败：文件缺失/损坏
+        （绝大多数场景）静默跳过；路径不在白名单或目录已消失（换机器/删目录）
+        静默跳过；等于配置默认值不重复切换；真切换失败降级回配置默认工作区。
+        """
+        try:
+            raw = json.loads(self._workspace_state_path.read_text(encoding="utf-8"))
+            candidate = Path(str(raw.get("workspace", ""))).expanduser().resolve()
+        except (OSError, ValueError, TypeError):
+            return
+        if candidate not in self._workspace_allowlist or not candidate.is_dir():
+            return
+        if candidate == self.settings.workspace.resolve():
+            return
+        try:
+            self.switch_workspace(candidate)
+            _LOGGER.info("已恢复上次工作区：%s", candidate)
+        except Exception as exc:  # 恢复是尽力而为，不许阻塞启动
+            _LOGGER.warning("恢复上次工作区失败（%s），沿用配置默认工作区", exc)
 
     def _rebind_memory(self) -> None:
         """换工作区之后重建记忆，并让四个工具指向新实例。
