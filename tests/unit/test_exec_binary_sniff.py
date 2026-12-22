@@ -118,3 +118,32 @@ def test_workspace_escape_still_rejected(exe: LocalExecution, tmp_path: Path) ->
 def test_sniff_bytes_utf8_strict_detects_corruption() -> None:
     assert sniff_bytes("中文文本".encode()).kind == "text"
     assert sniff_bytes(b"\xff\xfe\x81broken").kind == "archive"
+
+
+def test_long_chinese_text_truncated_at_probe_boundary_is_text() -> None:
+    """P0 回归：64 字节头截断在汉字中间，不能误报二进制。"""
+    head = ("中文" * 100).encode()[:64]  # 64 是 3 的倍数+1，正好切断一个汉字
+    info = sniff_bytes(head)
+    assert info.kind == "text", f"got {info}"
+
+
+def test_bm_prefix_text_is_not_bmp() -> None:
+    """P1 回归："BMW..." 这种文本不得因两字节 BM 签名被判成 BMP。"""
+    info = sniff_bytes(b"BMW is a car brand, definitely text")
+    assert info.kind == "text", f"got {info}"
+
+
+def test_real_bmp_signature_still_detected() -> None:
+    """真 BMP（DIB 头长 40）仍须识别，二次校验不误伤。"""
+    head = bytearray(b"BM" + b"\x00" * 40)
+    struct.pack_into("<I", head, 14, 40)  # BITMAPINFOHEADER
+    struct.pack_into("<ii", head, 18, 3, 7)
+    info = sniff_bytes(bytes(head))
+    assert info.kind == "image" and "BMP" in info.label
+    assert (info.width, info.height) == (3, 7)
+
+
+def test_utf8_beats_extension_hint() -> None:
+    """P1 回归：合法中文文本叫 .png 也按文本读，不单凭后缀。"""
+    info = sniff_bytes("这是一段普通中文文本".encode(), ext=".png")
+    assert info.kind == "text", f"got {info}"

@@ -8,8 +8,9 @@ errors='replace')``。PNG 被替换解码成乱码，``splitlines()`` 再把它�
 
 1. **签名优先。** PNG/JPEG/GIF/WebP/BMP/PDF/ZIP(OOXML) 都有稳定的 magic bytes；
    文件改名也骗不过签名——这是"不得仅凭后缀判断"的落地方式。
-2. **扩展名与 MIME 只是旁证。** 它们与签名冲突时以签名为准；都不认识时才用
-   严格 UTF-8 探测决定是否当文本。
+2. **UTF-8 探测先于扩展名。** 签名未命中时先做严格 UTF-8 探测（用增量解码器
+   容忍 64 字节边界截断的多字节字符）：合法中文文本即使叫 `.png` 也按文本读。
+   扩展名/MIME 只在字节已确定不是文本后才做旁证——绝不单凭后缀判二进制。
 3. **不改协议、不解码图片。** 返回的 ``BinaryInfo`` 只描述类型/尺寸/引用，
    由调用方拼成一段可读文字。图片仍走既有的图片链路（ImageBlock），这里不碰。
 
@@ -19,6 +20,7 @@ errors='replace')``。PNG 被替换解码成乱码，``splitlines()`` 再把它�
 
 from __future__ import annotations
 
+import codecs
 import struct
 from dataclasses import dataclass
 
@@ -138,24 +140,38 @@ def sniff_bytes(head: bytes, *, ext: str = "") -> BinaryInfo:
     if not head:
         return BinaryInfo("text")
 
+    # 1) 签名命中即判二进制。短签名要二次校验，避免普通文本误伤：
+    #    RIFF 也可能是 WAV/AVI；"BM" 开头的 "BMW..." 不是 BMP。
     for magic, kind, label in _SIGNATURES:
-        if head.startswith(magic):
-            if magic == b"RIFF" and head[8:12] != b"WEBP":
-                continue  # RIFF 也可能是 WAV/AVI，不当图片
-            w, h = _image_size(head, kind)
-            return BinaryInfo(kind, label, w, h)
+        if not head.startswith(magic):
+            continue
+        if magic == b"RIFF" and head[8:12] != b"WEBP":
+            continue
+        if magic == b"BM":
+            # BMP 头部 14:18 是 DIB 头长度，规范值 40/108/124；文本里不会碰巧是这些值。
+            if len(head) < 18 or struct.unpack_from("<I", head, 14)[0] not in (40, 108, 124):
+                continue
+        w, h = _image_size(head, kind)
+        return BinaryInfo(kind, label, w, h)
 
+    # 2) 严格 UTF-8 探测，优先于扩展名旁证——"不得仅凭后缀判断"。
+    #    边界处理：head 只有 64 字节，可能把一个多字节汉字截断在末尾；
+    #    用增量解码器（final=False），被截断的尾字节先缓存而不是报错。
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        decoder.decode(head, final=False)
+    except UnicodeDecodeError:
+        pass  # 真二进制：落到下面的扩展名旁证 / 兜底
+    else:
+        return BinaryInfo("text")
+
+    # 3) 字节确定不是文本后，扩展名/MIME 旁证才有意义（如被截断的 PNG 头）。
     hint = _EXT_KIND.get(ext.lower())
     if hint is not None:
         kind, label = hint
         w, h = _image_size(head, kind)
         return BinaryInfo(kind, label, w, h)
-
-    try:
-        head.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        return BinaryInfo("archive", "无法识别的二进制文件")
-    return BinaryInfo("text")
+    return BinaryInfo("archive", "无法识别的二进制文件")
 
 
 __all__ = ["PROBE_BYTES", "BinaryInfo", "sniff_bytes"]
