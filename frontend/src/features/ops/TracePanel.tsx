@@ -153,8 +153,15 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
             追踪已开启 · 记录 {status.records}/{status.max_records} · 保留 {status.retention_days} 天 ·
             <code>{status.path}</code>
           </>
-        ) : (
+        ) : status ? (
           <>追踪未开启：设置 <code>UA_LLM_TRACE=1</code> 后重启后端。当前 Agent 执行不受影响。</>
+        ) : error ? (
+          <>
+            管理面未连通（{error}）——追踪数据可能仍在记录，只是这个窗口没有有效管理会话。
+            关闭本窗口后重新运行 start.bat，新窗口会自动换发管理凭据。
+          </>
+        ) : (
+          <>正在读取追踪状态…</>
         )}
       </header>
       <div className="ops__tools">
