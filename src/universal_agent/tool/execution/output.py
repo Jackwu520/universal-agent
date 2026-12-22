@@ -4,12 +4,13 @@
 共用同一份规则：**截断必须报出被砍掉多少**，否则模型看到的是"不完整的输出
 但以为完整"——它会把没说完的报错当成说完了。
 
-解码还有一个同样致命的口径问题（2026-12-21 真实故障）：cmd 内建命令与控制台
-程序往**管道**里写的是系统 ANSI 代码页（中文 Windows = GBK/cp936），而
-git/node/Python 等写 UTF-8。固定按一种解码必然弄坏另一种——旧的固定 UTF-8
-把 GBK 中文全解成 `�`，模型读到乱码就判失败、换命令重试。所以 `StreamDecoder`
-默认**探测**：先按 UTF-8 严格校验，出现非法字节立即整段切到系统代码页重解；
-`encoding=` 参数或环境变量 `UA_SHELL_ENCODING` 可以跳过探测强制指定。
+解码还有一个同样致命的口径问题：cmd 内建命令与控制台程序往**管道**里写的
+字节取决于控制台输出代码页（中文 Windows 默认 GBK/936；start.bat 显式
+`chcp 936`；系统级 UTF-8 时 65001），而 git/node/Python 等写 UTF-8。固定按
+一种解码必然弄坏另一种——固定 UTF-8 时 GBK 中文全变 `�`，模型读到乱码就
+判失败、换命令重试。所以 `StreamDecoder` 默认**探测**：先按 UTF-8 严格校验，
+出现非法字节立即整段切到控制台代码页重解；`encoding=` 参数或环境变量
+`UA_SHELL_ENCODING` 可以跳过探测强制指定。
 """
 
 from __future__ import annotations
@@ -52,9 +53,12 @@ def truncate_middle(text: str, limit: int) -> tuple[str, bool]:
 def fallback_encoding() -> str:
     """探测失败时的兜底编码。
 
-    cmd 内建与控制台程序写管道用的是系统 ANSI 代码页（`GetACP`，中文 Windows
-    = 936/GBK）。不能用 `locale.getpreferredencoding`：Python 开 UTF-8 模式时
-    它返回 `utf-8`，会退化回老的乱码行为。cmd 只认系统代码页。
+    cmd 内建与控制台程序往管道里写的是**控制台输出代码页**：有控制台时由 `chcp`
+    决定（start.bat 显式 `chcp 936` → 936/GBK），无控制台（pythonw 后端）的子进程
+    回落 OEM 代码页。所以数据源用 `GetConsoleOutputCP`，无控制台再用 `GetOEMCP`。
+    不能用 `GetACP`/`locale.getpreferredencoding`：系统级 UTF-8（ACP=65001）机器
+    上它们返回 utf-8，GBK 兜底会失效——本机实测如此。65001 本身就是 UTF-8，
+    无需兜底，直接返回 utf-8。
     """
     if os.name != "nt":
         return "utf-8"
@@ -64,9 +68,16 @@ def fallback_encoding() -> str:
         windll = getattr(ctypes, "windll", None)
         if windll is None:  # pragma: no cover - 仅 Windows 存在
             return "cp936"
-        codepage = int(windll.kernel32.GetACP())
+        kernel32 = windll.kernel32
+        codepage = int(kernel32.GetConsoleOutputCP())
+        if codepage <= 0:  # 无控制台：子进程回落 OEM 代码页
+            codepage = int(kernel32.GetOEMCP())
     except Exception:  # pragma: no cover - 拿不到代码页时按最常见中文环境兜底
         return "cp936"
+    if codepage <= 0:  # pragma: no cover - 两个 API 都失败
+        return "cp936"
+    if codepage == 65001:
+        return "utf-8"
     try:
         return codecs.lookup(f"cp{codepage}").name
     except LookupError:  # pragma: no cover - 未知代码页
