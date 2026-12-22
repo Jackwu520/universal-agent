@@ -73,15 +73,16 @@ src/universal_agent/
 | 级别 | 何时 | 命令 | 内容 |
 |---|---|---|---|
 | **L1 定向** | 每次改动后 | `gate.py l1 <受影响的测试文件...>` | 只跑受影响测试（`-m "not live"`）+ junit，输出一行结论表 |
-| **L2 阶段门** | 阶段提交前一次 | `gate.py l2` | **完整质量门**：ruff check / ruff format --check / mypy（三项单列）+ 全量 `pytest -q -m "not live"` + 架构测试单列 + 统一验收（13 + 16 + 17 + 真实模型切换），缺一不可；**同一 cache_key 证据自动复用，不重跑** |
-| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3` | 要求工作区干净；复用同 cache_key 的 L2 完整 PASS 证据并冻结，不重复执行；无可用 L2 证据时补跑完整 L2 |
-| **merged** | 合并后在 `main` 上 | `gate.py merged` | 在新 main HEAD 上执行与 L2 相同的完整质量门并留证（不跨 commit/工作区复用） |
+| **L2 阶段门（默认快速）** | 阶段提交前一次 | `gate.py l2` | 全量 pytest 明确记 `NOT_RUN`（不跑、不伪装 PASS），执行 ruff check / ruff format --check / mypy + 架构测试单列 + 统一验收；`complete=false`，不作 L3/merged 证据 |
+| **L2 完整门（按需）** | 需要完整证据或 L3 前 | `gate.py l2 --full`（或 `UA_GATE_FULL_SUITE=1`） | **完整质量门**：ruff check / ruff format --check / mypy（三项单列）+ 全量 `pytest -q -m "not live"` + 架构测试单列 + 统一验收（13 + 16 + 17 + 真实模型切换），缺一不可；**同一 cache_key 证据自动复用，不重跑** |
+| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3 [--full]` | 要求工作区干净；复用同 cache_key 的 L2 完整 PASS 证据并冻结，不重复执行；无可用 L2 证据时补跑完整 L2（需 `--full`） |
+| **merged** | 合并后在 `main` 上 | `gate.py merged [--full]` | 在新 main HEAD 上执行质量门并留证（默认快速，加 `--full` 出完整证据；不跨 commit/工作区复用） |
 
 - **证据绑定**：`cache_key = <short_commit>-<tools_fingerprint12>[-dirty-<status_hash>]`；指纹覆盖
   `scripts/eng/*.py`、6 个验收脚本、仓库关键配置（`pyproject.toml` / `.github/workflows/ci.yml` /
   `tests/conftest.py`）与 worktree 路径；dirty 时叠加 `git status` + `git diff HEAD` 哈希。
   提交、工作区、脚本或配置任一变化都使旧证据失效。`verify.py` 的 `tree_key` 与 gate 共用同一绑定。
-- 诊断选项 `--skip-quality / --skip-arch / --no-acceptance` 只用于开发期，生成 `complete=false` 的 `_diag` 证据，**不得用于 L3/merged**。
+- 诊断选项 `--skip-quality / --skip-arch / --no-acceptance` 只用于开发期，生成 `complete=false` 的 `_diag` 证据，**不得用于 L3/merged**；默认快速门（不跑全量 pytest）生成 `complete=false` 的 `_quick` 证据，同样**不得用于 L3/merged**（2026-12-22 负责人决策：测试源码不删，全量按需 `--full` 触发）。
 - **部分验收隔离**：`verify.py --only` 经 `UA_ACCEPTANCE_RESULTS` 把结果写进 partial 输出目录，不覆盖
   `acceptance/results.json`，不更新 `LATEST.json`。
 - **版本记录与可复现**：`scripts/eng/versions.py record/check`（`E:/ua-extras/state/tool_versions.json`）；
