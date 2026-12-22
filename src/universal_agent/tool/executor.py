@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -1209,6 +1210,9 @@ class ToolExecutor:
             "repeat_count": repeat_count,
             "note": note,
             "error_clues": list(digest.error_clues),
+            # 原文（治理前）的短指纹：治理头会随重复计数/落盘路径变化，不能拿它
+            # 判断两次读取内容是否相同。只读观察索引靠这个字段识别"同一内容版本"。
+            "content_sha": hashlib.sha256(content.encode("utf-8", "replace")).hexdigest()[:12],
         }
         return outcome.model_copy(update={"content": bounded, "value": merged})
 
