@@ -87,6 +87,13 @@ PROTOCOL_VERSION = "2024-11-05"
 # 这种会让客户端死循环的协议实现 bug。
 _MAX_TOOL_PAGES = 20
 
+# 单条 stdio 消息的上限。`asyncio` 的 StreamReader 默认只有 64 KiB，而 MCP 的
+# 响应是**一行 JSON**：截图类工具把整张图的 base64 塞在 `content` 里，一条线
+# 几百 KB 到几十 MB 很正常。默认上限会让 `readline()` 直接抛 ValueError
+# （内部是 LimitOverrunError），读循环死掉、调用方只能等到超时——所以这里按
+# "够放下整屏截图"来设，不是按文本。
+_STDIO_LINE_LIMIT = 64 * 1024 * 1024
+
 # 每个外部 MCP 工具的描述后面都会跟这一句。它值这几个 token，因为它的缺席会让
 # 模型把"调用没报错"当成"事情做成了"——而这正是手机控制里最常见的失败形态。
 #
@@ -255,6 +262,7 @@ class McpStdioClient:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    limit=_STDIO_LINE_LIMIT,
                     env=self._env,
                     cwd=self._cwd,
                 )
@@ -511,7 +519,13 @@ class McpStdioClient:
         if proc is None or proc.stdout is None:  # pragma: no cover
             return
         while True:
-            line = await proc.stdout.readline()
+            try:
+                line = await proc.stdout.readline()
+            except ValueError:
+                # 单行超过 `_STDIO_LINE_LIMIT`：StreamReader 没法继续读这条线，但
+                # 连接未必坏。当前所有等待中的请求必须立刻失败，不能挂到各自超时。
+                self._fail_pending(f"stdout 单条消息超过 {_STDIO_LINE_LIMIT} 字节上限，无法解析")
+                return
             if not line:
                 self._fail_pending("server closed stdout")
                 return
@@ -539,7 +553,11 @@ class McpStdioClient:
         if proc is None or proc.stderr is None:  # pragma: no cover
             return
         while True:
-            line = await proc.stderr.readline()
+            try:
+                line = await proc.stderr.readline()
+            except ValueError:
+                # stderr 里出现超长行时放弃继续采集即可，诊断尾部不是主通道。
+                return
             if not line:
                 return
             self.stderr_tail.append(line.decode("utf-8", errors="replace").rstrip())

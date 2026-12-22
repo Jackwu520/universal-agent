@@ -727,6 +727,26 @@ async def test_real_jsonrpc_invalid_arguments_never_send_tools_call(tmp_path: Pa
 
 
 @pytest.mark.slow
+async def test_real_large_single_line_response_is_not_lost_by_stream_limit() -> None:
+    """单条响应超过 asyncio 默认 64 KiB 行上限时仍要读完整。
+
+    截图类 MCP 工具（如 Windows-MCP 的 Screenshot）把整张图的 base64 放在一行
+    JSON 的 `content` 里，一条消息几百 KB 起。读循环若按默认行上限抛出
+    LimitOverrunError 并静默退出，调用方只能等到超时报"tools/call timed out"，
+    看起来像服务端卡死。
+    """
+    client = python_server(str(SERVER), name="echo")
+    await client.start()
+    try:
+        payload = "x" * 200_000
+        result = await client.call_tool("echo", {"text": payload}, timeout_s=10)
+        assert result.is_error is False
+        assert result.text == f"echo:{payload}"
+    finally:
+        await client.close()
+
+
+@pytest.mark.slow
 async def test_real_bad_schema_tools_are_isolated_and_reported(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
