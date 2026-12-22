@@ -1208,6 +1208,7 @@ class ToolExecutor:
             "recall": digest.recall,
             "repeat_count": repeat_count,
             "note": note,
+            "error_clues": list(digest.error_clues),
         }
         return outcome.model_copy(update={"content": bounded, "value": merged})
 

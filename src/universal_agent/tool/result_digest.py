@@ -30,6 +30,12 @@ _ERROR_RE = re.compile(
     r"错误|失败|异常|超时|拒绝)"
 )
 _STATUS_RE = re.compile(r"(?i)(status|exit[_-]?code|pid|elapsed|duration|running|exited)")
+# 异常线索的收紧口径：只认"错误类名/Traceback/异常语句"，不认含 error 字样的普通正文
+# （`error_count=0`、`All 0 errors resolved` 是"无错误"，不能被当成异常线索）。
+_CLUE_RE = re.compile(
+    r"(?i)(?:^|\s)(?:[a-z_][a-z0-9_]*(?:Error|Exception|Warning):|Traceback\b|"
+    r"raise\s+\w+|错误[:：]|失败[:：]|异常[:：])"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +50,10 @@ class ResultDigest:
     status: str
     errors: tuple[str, ...]
     recall: str
+    # 异常线索：错误行的代表片段（不是计数）。组合命令末尾 exit_code=0 时，
+    # 中段 ModuleNotFoundError 不能因为没有撑到正文而消失——治理头单列它。
+    # 缺省空元组：旧调用方逐字不受影响。
+    error_clues: tuple[str, ...] = ()
     note: str = ""
     # 重复读提示：已读结果的区间/版本快照，供模型判断是否真需要再读；只用于提示，
     # 绝不替代真实读取请求。三者都可选，缺省时治理头与旧版逐字一致。
@@ -150,8 +160,16 @@ def build_digest(
     else:
         body, errors, recall = _digest_text(content, budget=budget)
 
-    body = _clip(body, budget)
+    # LOG 策略的 body 已由 _digest_log 用 _clip_log 做过错误行优先裁剪，这里不再二次 _clip。
+    # 非 LOG 策略保持原有 _clip 行为逐字不变。
+    if policy is not ResultPolicy.LOG:
+        body = _clip(body, budget)
     returned = len(body)
+    # 异常线索：只取真实异常（收紧正则），排除 `error_count=0` 这类"无错误"正文。
+    # 最多 2 条、单条有界，让 exit_code=0 但中段报错的场景在治理头有一行证据。
+    clues = tuple(
+        line if len(line) <= 60 else line[:59] + "…" for line in errors if _CLUE_RE.search(line)
+    )[:2]
     if policy is ResultPolicy.FILE:
         read_range, line_count, content_version = _read_window_hint(
             content, arguments=arguments, value=value
@@ -166,6 +184,7 @@ def build_digest(
         policy=policy,
         status=status,
         errors=tuple(errors[:5]),
+        error_clues=clues,
         recall=recall,
         read_range=read_range,
         line_count=line_count,
@@ -197,6 +216,9 @@ def render_header(
         parts.append(f"状态={digest.status}")
     if digest.errors:
         parts.append(f"错误={len(digest.errors)}条")
+        if digest.error_clues:
+            # 代表片段单列：exit_code=0 但中段报错时，正文可能裁不到错误行。
+            parts.append("异常=" + " | ".join(digest.error_clues))
     if spill_path:
         parts.append(f"全文={spill_path}")
     elif not spill_ok:
@@ -217,14 +239,43 @@ def render_header(
         parts.append(f"说明={digest.note}")
     header = " ".join(parts) + "\n"
 
-    if budget_chars is not None:
-        budget = max(1, int(budget_chars))
-        # 头最多占 40%，且至少给正文留 32 字；宁可砍头也不要把正文挤没。
-        header_cap = max(1, min(240, int(budget * 0.4), budget - 32))
+    clue_part = next((p for p in parts if p.startswith("异常=")), None)
+    if clue_part is None:
+        # 无异常线索：完全沿用原有裁切口径，逐字不变（FILE/JSON/TEXT 与无错误路径）。
+        header_cap = (
+            min(240, int(budget_chars * 0.4), int(budget_chars) - 32)
+            if budget_chars is not None
+            else 240
+        )
+        header_cap = max(1, header_cap)
         if len(header) > header_cap:
             header = _clip(header.rstrip("\n"), header_cap) + "\n"
-    elif len(header) > 240:
-        header = _clip(header.rstrip("\n"), 239) + "\n"
+        return header
+
+    # 有异常线索：它是核心证据，不能被整串 _clip 切成碎片。
+    # 按 part 分段，固定元数据 + 线索必保，次要字段（全文/回查/重复/说明）按空间丢弃。
+    mandatory_prefixes = ("【结果治理】", "策略=", "原文=", "显示=", "省略=", "状态=", "错误=")
+    mandatory = [
+        p
+        for p in parts
+        if p != clue_part and p.startswith(mandatory_prefixes) and not p.startswith("说明=")
+    ]
+    optional = [
+        p
+        for p in parts
+        if p != clue_part and not p.startswith(mandatory_prefixes) and not p.startswith("说明=")
+    ]
+    kept = [*mandatory, clue_part]
+    core = " ".join(kept) + "\n"
+    # 核心必保：cap 至少容纳它（仍不超整条结果预算，给正文留 32 字）。
+    room = max(len(core), min(240, (int(budget_chars) - 32) if budget_chars is not None else 240))
+    for part in optional:
+        candidate = " ".join([*kept, part]) + "\n"
+        if len(candidate) <= room:
+            kept.append(part)
+    header = " ".join(kept) + "\n"
+    if len(header) > room:  # 极端小预算：核心也超，只能整串裁（不常见，且此处无线索可保）
+        header = _clip(header.rstrip("\n"), max(1, room)) + "\n"
     return header
 
 
@@ -262,6 +313,42 @@ def _clip(text: str, budget: int) -> str:
     head = keep // 2
     tail = keep - head
     return text[:head] + marker + (text[-tail:] if tail > 0 else "")
+
+
+def _clip_log(text: str, budget: int) -> str:
+    """有界裁剪，但错误行优先：不让中段异常被 _clip 的头尾机械切吞掉。
+
+    `_digest_log` 已把错误行及上下文放进 body，这里只做最后一层长度约束。
+    做法：按行标记错误行（_ERROR_RE），先保错误行与状态行，再按预算补普通行；
+    超预算时用省略标记，绝不把错误行从中间切掉。
+    """
+    if len(text) <= budget:
+        return text
+    lines = text.splitlines()
+    error_idx = [i for i, line in enumerate(lines) if _ERROR_RE.search(line)]
+    status_idx = [i for i, line in enumerate(lines) if _STATUS_RE.search(line)]
+    protected = set(error_idx) | set(status_idx)
+    if not protected:
+        return _clip(text, budget)
+
+    keep = set(protected)
+    body = _mark_gaps(lines, keep)
+    if len(body) <= budget:
+        return body
+    # 错误行本身超预算：按剩余空间逐行裁，每条错误保住前缀，绝不从中间硬切。
+    trimmed: list[str] = []
+    remain = budget
+    for i in sorted(protected):
+        if remain <= 1:
+            break
+        line = lines[i][: max(0, remain - 1)]  # 预留换行
+        if len(lines[i]) > len(line):
+            line = line[: max(0, len(line) - 1)] + "…" if len(line) > 1 else ""
+        if not line:
+            break
+        trimmed.append(line)
+        remain -= len(line) + 1
+    return "\n".join(trimmed) if trimmed else text[:budget]
 
 
 def _mark_gaps(lines: list[str], kept: set[int], marker: str = "…[省略]…") -> str:
@@ -321,7 +408,9 @@ def _digest_log(
         recall = f"shell_output(job_id={job_id})"
     elif "path" in arguments:
         recall = f"read_file(path={arguments['path']})"
-    return _clip(body, budget), errors, recall
+    # 最后一裁交给 _clip_log：它按错误行优先，不让 _clip 把中段异常切掉。
+    # 注意不能在这里先 _clip——否则传给 _clip_log 的 text 已 <= budget，保护逻辑成死代码。
+    return _clip_log(body, budget), errors, recall
 
 
 def _digest_json(content: str, *, budget: int) -> tuple[str, list[str], str]:
