@@ -55,6 +55,56 @@ def test_error_clue_in_header_and_governance_value() -> None:
     assert "异常=" in header
     assert "ModuleNotFoundError" in header
     assert "exit_code=0" in header  # 原退出码不变
+    # 治理头在小预算下也不能把异常线索截断成碎片
+    assert "…[已省略]" not in header.split("异常=")[-1].split("全文=")[0]
+    # executor 的 $result_governance 必须带同一份线索（追踪面板可查）
+    assert "error_clues" in digest.__dataclass_fields__  # 字段存在
+
+
+def test_multiple_errors_survive_tight_budget() -> None:
+    lines = [f"line {i:03d}" for i in range(10)]
+    lines += [
+        "ModuleNotFoundError: No module named a",
+        "ImportError: cannot import b",
+        "ValueError: bad value",
+        "RuntimeError: boom",
+    ]
+    digest = build_digest(
+        "\n".join(lines),
+        policy=ResultPolicy.LOG,
+        budget_chars=100,
+        tool="shell",
+        arguments={"command": "x"},
+        value={"exit_code": 0},
+        is_error=False,
+        code=None,
+    )
+    clues = " ".join(digest.error_clues)
+    # 代表片段最多 2 条（任务书：超量给数量+代表片段+查找入口，不是全部塞进头）
+    assert "ModuleNotFoundError" in clues and "ImportError" in clues
+    assert len(digest.error_clues) == 2
+    assert len(digest.errors) == 4  # 完整计数保留
+    header = render_header(digest, spill_path=None, spill_ok=True, repeat_count=1, budget_chars=400)
+    assert "错误=4条" in header
+    assert len(digest.body) <= 100
+
+
+def test_non_error_error_words_are_not_clues() -> None:
+    """任务书：含 error 字样的普通正文不算异常（error_count=0 / All 0 errors resolved）。"""
+    digest = build_digest(
+        "error_count=0: all good\nAll 0 errors resolved\nfinal ok",
+        policy=ResultPolicy.LOG,
+        budget_chars=200,
+        tool="shell",
+        arguments={"command": "x"},
+        value={"exit_code": 0},
+        is_error=False,
+        code=None,
+    )
+    # 宽正则仍保护这些行（旧行为），但不得作为异常线索单列
+    assert digest.error_clues == ()
+    header = render_header(digest, spill_path=None, spill_ok=True, repeat_count=1)
+    assert "异常=" not in header
 
 
 def test_no_error_keeps_old_header_verbatim() -> None:
