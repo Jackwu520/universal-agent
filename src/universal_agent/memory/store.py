@@ -1853,6 +1853,10 @@ def build_memory_tools(
             args_model=WriteArgs,
             handler=write,
             danger=DangerLevel.WRITE,
+            # 常驻声明：记忆是"听到就该写"的被动能力，模型不主动搜就永远发现不了它。
+            # 按需发现模式下不常驻 = 用户说"我喜欢 C++"也只会被当成当轮要求。
+            category="memory",
+            always_visible=True,
         ),
         ToolDefinition(
             name="memory_search",
@@ -1874,6 +1878,7 @@ def build_memory_tools(
             args_model=SearchArgs,
             handler=search,
             concurrency_safe=True,
+            category="memory",
         ),
         ToolDefinition(
             name="memory_update",
@@ -1881,6 +1886,7 @@ def build_memory_tools(
             args_model=UpdateArgs,
             handler=update,
             danger=DangerLevel.WRITE,
+            category="memory",
         ),
         ToolDefinition(
             name="memory_forget",
@@ -1891,6 +1897,7 @@ def build_memory_tools(
             args_model=ForgetArgs,
             handler=forget,
             danger=DangerLevel.WRITE,
+            category="memory",
         ),
         # —— 经历 ——
         #
@@ -1910,6 +1917,7 @@ def build_memory_tools(
             args_model=ExperienceWriteArgs,
             handler=experience_write,
             danger=DangerLevel.WRITE,
+            category="experience",
         ),
         ToolDefinition(
             name="experience_list",
@@ -1920,6 +1928,7 @@ def build_memory_tools(
             args_model=ExperienceListArgs,
             handler=experience_list,
             concurrency_safe=True,
+            category="experience",
         ),
         ToolDefinition(
             name="experience_search",
@@ -1938,6 +1947,7 @@ def build_memory_tools(
             args_model=ExperienceSearchArgs,
             handler=experience_search,
             concurrency_safe=True,
+            category="experience",
         ),
         ToolDefinition(
             name="experience_confirm",
@@ -1949,6 +1959,7 @@ def build_memory_tools(
             args_model=ExperienceIdArgs,
             handler=experience_confirm,
             danger=DangerLevel.WRITE,
+            category="experience",
             # 每次都必须重新经过用户审批：同一轮里批准过别的操作，不构成
             # "同意把这条经验记进长期记忆"。这就是"确认必须由用户触发"的落地形态。
             always_confirm=True,
@@ -1962,6 +1973,7 @@ def build_memory_tools(
             args_model=ExperienceIdArgs,
             handler=experience_reject,
             danger=DangerLevel.WRITE,
+            category="experience",
             always_confirm=True,
         ),
         ToolDefinition(
@@ -1973,6 +1985,7 @@ def build_memory_tools(
             args_model=ExperienceUpdateArgs,
             handler=experience_update,
             danger=DangerLevel.WRITE,
+            category="experience",
         ),
         ToolDefinition(
             name="experience_forget",
@@ -1983,5 +1996,6 @@ def build_memory_tools(
             args_model=ExperienceIdArgs,
             handler=experience_forget,
             danger=DangerLevel.WRITE,
+            category="experience",
         ),
     ]
