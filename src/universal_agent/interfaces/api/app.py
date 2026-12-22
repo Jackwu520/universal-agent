@@ -118,6 +118,7 @@ from universal_agent.interfaces.api.requests import (
     RenameSession,
     SendMessage,
     SettingsPatch,
+    SkillInstallRequest,
     UnifiedTaskAutonomyRequest,
     UnifiedTaskControlRequest,
     UnifiedTaskPlanRequest,
@@ -196,6 +197,7 @@ from universal_agent.session.projection import (
     goal_of,
     latest_todos,
 )
+from universal_agent.skill.skill import SkillError
 from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
     assess_task,
@@ -2425,16 +2427,8 @@ def create_app(
 
     @api.get("/skills")
     async def skills() -> list[dict[str, Any]]:
-        return [
-            {
-                "name": skill.name,
-                "description": skill.description,
-                "when": list(skill.when),
-                "tools": list(skill.tools),
-                "path": str(skill.path) if skill.path else None,
-            }
-            for skill in get_runtime().skills.all()
-        ]
+        runtime = get_runtime()
+        return [runtime.skill_status(skill.name) for skill in runtime.skills.all()]
 
     @api.get("/skills/errors")
     async def skill_errors() -> list[dict[str, str]]:
@@ -2447,6 +2441,53 @@ def create_app(
             {"path": str(error.path), "message": error.message}
             for error in get_runtime().skills.errors
         ]
+
+    @api.get("/extensions", dependencies=_ADMIN_WITH_ORIGIN)
+    async def extensions_status() -> dict[str, Any]:
+        """统一扩展能力视图：Skill 与 MCP 同一套六态语义与启停状态。"""
+        return get_runtime().extensions_status()
+
+    @api.post("/skills/install", dependencies=_ADMIN_WITH_ORIGIN)
+    async def skill_install(payload: SkillInstallRequest) -> dict[str, Any]:
+        """从本地技能目录或 ZIP 包导入/更新技能；路径被限制在工作区/数据/技能目录内。"""
+        runtime = get_runtime()
+        try:
+            return runtime.install_skill_from_path(
+                payload.path, name=payload.name, overwrite=payload.overwrite
+            )
+        except SkillError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/skills/{name}", dependencies=_ADMIN_WITH_ORIGIN)
+    async def set_skill(name: str, payload: WorldToggle) -> dict[str, Any]:
+        """启用/禁用一个 Skill（与 MCP 独立，状态持久化）。"""
+        try:
+            result = get_runtime().set_skill_enabled(name, payload.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not result.get("ok", True):
+            raise HTTPException(status_code=409, detail=result.get("reason", "skill toggle failed"))
+        return result
+
+    @api.delete("/skills/{name}", dependencies=_ADMIN_WITH_ORIGIN)
+    async def delete_skill(name: str) -> dict[str, Any]:
+        """卸载已安装的 Skill（删除技能目录并撤销激活）。"""
+        try:
+            return get_runtime().uninstall_skill(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SkillError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @api.get("/skills/{name}/resources")
+    async def skill_resource(name: str, path: str = "") -> dict[str, Any]:
+        """只读查看技能附属资源（与 read_skill_resource 工具同一套目录边界校验）。"""
+        runtime = get_runtime()
+        if not runtime.skill_status(name)["installed"]:
+            raise HTTPException(status_code=404, detail=f"unknown skill {name!r}")
+        return runtime.read_skill_resource(name, path)
 
     @api.get("/workspaces")
     async def workspaces() -> dict[str, Any]:

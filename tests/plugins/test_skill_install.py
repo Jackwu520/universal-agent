@@ -81,14 +81,18 @@ def test_broken_skill_does_not_break_loading(tmp_path: Path) -> None:
     assert "invalid skill name" in registry.errors[0].message
 
 
-def test_yaml_block_is_reported_not_crashed(tmp_path: Path) -> None:
-    (tmp_path / "bad").mkdir()
-    (tmp_path / "bad" / "SKILL.md").write_text(BROKEN_YAML, encoding="utf-8")
+def test_yaml_block_is_parsed_not_rejected(tmp_path: Path) -> None:
+    """标准 YAML 多行块（`description: |`）应被正确解析为多行描述，而不是崩掉。"""
+    (tmp_path / "block").mkdir()
+    (tmp_path / "block" / "SKILL.md").write_text(BROKEN_YAML, encoding="utf-8")
 
     registry = SkillRegistry.load_dir(tmp_path)
 
-    assert registry.names == ()
-    assert "bad frontmatter line" in registry.errors[0].message
+    assert registry.names == ("broken-yaml",)
+    assert registry.errors == ()
+    skill = registry.get("broken-yaml")
+    assert skill is not None
+    assert "多行块" in skill.description
 
 
 def test_duplicate_name_keeps_first_and_reports(tmp_path: Path) -> None:
@@ -208,7 +212,7 @@ tools: read_flie, wrte_file
         origin=tmp_path / "SKILL.md",
     )
     source = SkillSource(SkillRegistry([skill]))
-    source.observe("拼错")
+    source.activate("typo")
     available = ["read_file", "write_file"]
 
     assert source.filter_tools(available) == available
@@ -228,7 +232,7 @@ tools: mobile_*
         origin=tmp_path / "SKILL.md",
     )
     source = SkillSource(SkillRegistry([skill]))
-    source.observe("手机")
+    source.activate("mobile-only")
     available = ["read_file", "mobile_tap", "mobile_swipe"]
 
     assert source.filter_tools(available) == ["mobile_tap", "mobile_swipe"]

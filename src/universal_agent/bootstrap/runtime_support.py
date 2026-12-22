@@ -49,6 +49,7 @@ from universal_agent.kernel.task import (
 from universal_agent.mcp.client import (
     ImageSink,
     McpServerSpec,
+    check_mcp_dependencies,
     load_mcp_server,
 )
 from universal_agent.model.openai_compat import (
@@ -785,7 +786,11 @@ class RuntimeSupport:
             record = self._mcp_records.get(name)
             if record is None or not was_enabled:
                 continue
-            if not self.settings.allow_external_tools or not record.spec.enabled:
+            if (
+                not self.settings.allow_external_tools
+                or record.spec is None
+                or not record.spec.enabled
+            ):
                 continue
             try:
                 result = await self.set_mcp_server_enabled(name, True)
@@ -842,7 +847,14 @@ class RuntimeSupport:
                 "changed": False,
                 "reason": "运行期外部工具总开关关闭，不能启用",
             }
-        if enabled and not record.spec.enabled:
+        if enabled and record.spec is None:
+            return {
+                **before,
+                "ok": False,
+                "changed": False,
+                "reason": record.config_error or "配置错误：无法启用",
+            }
+        if enabled and record.spec is not None and not record.spec.enabled:
             return {
                 **before,
                 "ok": False,
@@ -864,6 +876,8 @@ class RuntimeSupport:
                 client = record.client
                 record.client = None
                 record.definitions = ()
+                # 禁用后用旧定义闭包也必须失效：代次递增，旧闭包里的 `expected` 对不上。
+                record.generation += 1
                 drained = True
                 if client is not None:
                     self._detach_mcp_client(client)
@@ -890,6 +904,33 @@ class RuntimeSupport:
 
             if before["admitted"] and before["client_state"] == "ready":
                 return {**before, "ok": True, "changed": False, "drained": True}
+            spec = record.spec
+            if spec is None:
+                return {
+                    **before,
+                    "ok": False,
+                    "changed": False,
+                    "reason": record.config_error or "配置错误：无法启用",
+                }
+            # TASK-03：启用前检查外部程序/脚本/工作目录/必需环境变量。
+            deps = tuple(check_mcp_dependencies(spec))
+            record.dependency_issues = deps
+            if deps:
+                detail = "缺少依赖：" + "；".join(deps)
+                record.enabled = False
+                record.last_error = detail
+                if group is not None:
+                    group.detail = detail
+                    group.definitions = ()
+                    group.enabled = False
+                    group.available = True
+                self._save_world_state()
+                return {
+                    **self.mcp_server_status(record.name),
+                    "ok": False,
+                    "changed": False,
+                    "reason": detail,
+                }
             # 残留的失败/半开 client 必须先收掉，保证同一时刻只有一份子进程。
             stale = record.client
             if stale is not None:
@@ -898,14 +939,22 @@ class RuntimeSupport:
                     await stale.close()
                 record.client = None
             record.enabled = False
+            # 代次递增：禁用前遗留的凭旧代次通过的闭包在重新启用后不再有效。
+            gen = record.generation + 1
+            record.generation = gen
 
-            def _admission_enabled() -> bool:
+            def _admission_enabled(expected: int = gen) -> bool:
                 # admission_check 契约是零参调用；闭包在本次 load_mcp_server 内同步消费。
-                return bool(record.enabled and self.external_tools_enabled)
+                return bool(
+                    record.enabled
+                    and record.generation == expected
+                    and self.external_tools_enabled
+                    and self.settings.allow_external_tools
+                )
 
             try:
                 client, definitions = await load_mcp_server(
-                    record.spec,
+                    spec,
                     image_sink=self._mcp_image_sink,
                     admission_check=_admission_enabled,
                 )
@@ -918,7 +967,7 @@ class RuntimeSupport:
                     group.enabled = False
                     group.available = True  # 允许重试，不把一次失败写成永久不可用
                 self._save_world_state()
-                if record.spec.required:
+                if spec.required:
                     # 与启动语义一致：required server 起不来是配置错误，不能静默降级。
                     raise
                 return {

@@ -84,18 +84,25 @@ def test_source_activates_by_keyword_and_explicit(tmp_path: Path) -> None:
     (folder / "SKILL.md").write_text(SKILL, encoding="utf-8")
     source = SkillSource(SkillRegistry.load_dir(tmp_path))
 
-    source.observe("帮我重构一下这段代码")
+    # L0：默认只有有界目录，不把正文塞进 system prompt。
     block = source.contribute()
-    assert block is not None and "先读文件" in block.body
+    assert block is not None
+    assert "coding" in block.body
+    assert "先读文件" not in block.body
 
-    source.observe("今天天气怎么样")
-    assert source.contribute() is None
+    # `when` 关键词不再自动激活正文（TASK-02：模型自行发现与加载）。
+    source.observe("帮我重构一下这段代码")
+    assert source.active is None
+    assert "先读文件" not in source.contribute().body
 
+    # 显式 `/name` 才激活 L1。
     source.observe("/coding 做点什么")
     assert source.active is not None and source.active.name == "coding"
+    assert "先读文件" in source.contribute().body
 
 
 def test_skill_activation_is_exclusive(tmp_path: Path) -> None:
+    """TASK-02：同一任务可并行使用多个技能，两者正文都注入，互不覆盖。"""
     for name in ("alpha", "beta"):
         folder = tmp_path / name
         folder.mkdir()
@@ -104,11 +111,12 @@ def test_skill_activation_is_exclusive(tmp_path: Path) -> None:
             encoding="utf-8",
         )
     source = SkillSource(SkillRegistry.load_dir(tmp_path))
-    source.observe("通用任务")
+    source.activate("alpha")
+    source.activate("beta")
     block = source.contribute()
     assert block is not None
     assert "alpha 的说明" in block.body
-    assert "beta 的说明" not in block.body
+    assert "beta 的说明" in block.body
 
 
 SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"
