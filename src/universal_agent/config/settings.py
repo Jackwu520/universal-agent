@@ -417,6 +417,18 @@ class Settings(StrictModel):
     news_limit: int = 10
     # 单个源读超时。比 web 的 8 秒宽：RSS 是整包 XML，几家中等规模的源都要 3-6 秒。
     news_timeout_s: float = 12.0
+    # —— 语音交互（本地 sherpa-onnx，默认全关）——
+    # 总开关。关闭时 /voice/status 返回 enabled=false，/voice/tts 与 /voice/stream 明确拒绝。
+    voice_enabled: bool = False
+    # 模型根目录。空 = 依次探测 <data_dir>/models/voice 与 <仓库根>/data/models/voice；
+    # 目录下放 sherpa-onnx 流式识别目录与 vits-icefall-zh-aishell3。
+    voice_model_dir: str = ""
+    # 可选覆盖：识别 / 合成模型目录；空 = 在模型根目录下按约定名字探测。
+    voice_asr_dir: str = ""
+    voice_tts_dir: str = ""
+    # 合成音色编号（aishell3 共 174 个）与语速（0.5 ~ 2.0）。
+    voice_tts_speaker_id: int = 0
+    voice_tts_speed: float = 1.0
     log_level: str = "INFO"
     json_logs: bool = False
     # —— LLM 请求追踪（本地诊断，不进模型上下文）——
@@ -536,6 +548,12 @@ class Settings(StrictModel):
             "model_concurrency": self.llm_max_parallel,
             "tool_concurrency": self.tool_max_parallel,
             "mcp_status": mcp_status,
+            "voice": {
+                "enabled": self.voice_enabled,
+                "model_dir": "configured" if self.voice_model_dir else "auto",
+                "tts_speaker_id": self.voice_tts_speaker_id,
+                "tts_speed": self.voice_tts_speed,
+            },
             # 搜索适配：脱敏。不回显 endpoint URL 与密钥值，只显示是否配置 /
             # key 的环境变量名 / 外发授权状态；线上搜索一律 NOT_RUN。
             "web_search": {
@@ -1002,6 +1020,18 @@ class Settings(StrictModel):
             news_days=int(merged.get("UA_NEWS_DAYS") or 7),
             news_limit=int(merged.get("UA_NEWS_LIMIT") or 10),
             news_timeout_s=float(merged.get("UA_NEWS_TIMEOUT") or 12.0),
+            voice_enabled=_bool_env(
+                merged.get("UA_VOICE_ENABLED"), default=False, name="UA_VOICE_ENABLED"
+            ),
+            voice_model_dir=(merged.get("UA_VOICE_MODEL_DIR") or "").strip(),
+            voice_asr_dir=(merged.get("UA_VOICE_ASR_DIR") or "").strip(),
+            voice_tts_dir=(merged.get("UA_VOICE_TTS_DIR") or "").strip(),
+            voice_tts_speaker_id=_nonnegative_int(
+                merged.get("UA_VOICE_TTS_SPEAKER_ID"),
+                fallback=0,
+                name="UA_VOICE_TTS_SPEAKER_ID",
+            ),
+            voice_tts_speed=_voice_speed(merged.get("UA_VOICE_TTS_SPEED")),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=_bool_env(merged.get("UA_JSON_LOGS"), default=False, name="UA_JSON_LOGS"),
             llm_trace_enabled=_bool_env(
@@ -1288,6 +1318,14 @@ def _positive_int(raw: str | None, *, fallback: int, name: str) -> int:
         raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer") from exc
     if value < 1:
         raise ConfigError(f"invalid {name}={raw!r}; expected a positive integer")
+    return value
+
+
+def _voice_speed(raw: str | None) -> float:
+    """`UA_VOICE_TTS_SPEED`：默认 1.0，必须落在 [0.5, 2.0]，非法值启动即失败。"""
+    value = _positive_float(raw, fallback=1.0, name="UA_VOICE_TTS_SPEED")
+    if not 0.5 <= value <= 2.0:
+        raise ConfigError("UA_VOICE_TTS_SPEED must be within [0.5, 2.0]")
     return value
 
 

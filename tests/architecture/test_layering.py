@@ -1,6 +1,6 @@
-"""分层守门：26 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
+"""分层守门：27 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
 
-R1 重组后不再有"分区"——顶层就是 26 个功能域，每个域一个依赖坐标。
+R1 重组后不再有"分区"——顶层就是 27 个功能域，每个域一个依赖坐标。
 真正的依赖方向编码在 `RANK` 里：数字小的在下，只能被上面依赖。
 
     kernel        0   不认识任何域：不变式、错误、ID、时钟、事件总线
@@ -18,6 +18,7 @@ R1 重组后不再有"分区"——顶层就是 26 个功能域，每个域一�
     notification  12  通知
     proactive     13  主动运行体系        world          13  外部世界
     integration   13  外部接入            mcp            14  MCP 协议
+    voice         14  语音交互：ASR / TTS 引擎适配与语音会话编排
     interfaces    15  HTTP / CLI / 桌面
     bootstrap     16  组合根：唯一知道"这是一个产品"的地方
 
@@ -43,7 +44,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src" / "universal_agent"
 ROOT = "universal_agent"
 
-# 26 个功能域 -> 一句话职责。顶层只允许这些目录。
+# 27 个功能域 -> 一句话职责。顶层只允许这些目录。
 DOMAINS: dict[str, str] = {
     "kernel": "全系统汇点：不变式、错误、ID、时钟、事件总线、取消令牌",
     "model": "模型接入：LLM 路由、提示词、token 计费",
@@ -68,6 +69,7 @@ DOMAINS: dict[str, str] = {
     "world": "六类被操作的外部系统",
     "integration": "外部服务接入",
     "mcp": "MCP 协议接入",
+    "voice": "语音交互：语音识别/合成引擎适配与语音会话编排",
     "interfaces": "人和设备从哪里进来：HTTP / CLI / 桌面",
     "bootstrap": "组合根：唯一知道「这是一个产品」的地方",
 }
@@ -96,6 +98,7 @@ RANK: dict[str, int] = {
     "world": 13,
     "integration": 13,
     "mcp": 14,
+    "voice": 14,
     "interfaces": 15,
     "bootstrap": 16,
 }
@@ -411,9 +414,9 @@ def test_kernel_depends_on_nothing() -> None:
 
 
 def test_top_level_is_exactly_the_registered_domains() -> None:
-    """顶层目录必须恰好是 RANK 里登记的 26 个域。
+    """顶层目录必须恰好是 RANK 里登记的 27 个域。
 
-    一旦有人图省事在顶层建第 27 个目录，树就不再表达职责划分，而且它会落进
+    一旦有人图省事在顶层建第 28 个目录，树就不再表达职责划分，而且它会落进
     `domain_of` 的 None 分支，被所有规则静默跳过——一个新包可以毫无约束地
     import 任何东西，而测试全绿。
     """

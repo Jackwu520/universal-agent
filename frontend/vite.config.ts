@@ -40,7 +40,11 @@ export default defineConfig({
   cacheDir: '.vite',
   server: {
     port: 5173,
-    proxy: Object.fromEntries(API_ROUTES.map((route) => [route, { target: BACKEND }])),
+    proxy: {
+      ...Object.fromEntries(API_ROUTES.map((route) => [route, { target: BACKEND }])),
+      // 语音：/voice/status、/voice/tts 走 HTTP，/voice/stream 走 WebSocket（需 ws: true）。
+      '/voice': { target: BACKEND, ws: true },
+    },
   },
   build: {
     outDir: 'dist',

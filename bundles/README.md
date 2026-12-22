@@ -36,7 +36,7 @@ UA_MOBILE_SERIAL=R5CT30XXXXX
 | `personal_assistant` | 可用 | base + 音乐 + 新闻 + 家居（内存假设备） |
 | `mobile_control` | 可用 | base + 真机 adb |
 | `smart_home` | 可用 | base + MQTT / Home Assistant |
-| `voice_interaction` | **预留** | 入口与 VAD 都没有实现 |
+| `voice_interaction` | 可用 | base + 本机语音：按键讲话、流式识别、本地合成（唤醒词/连续对话未实现） |
 
 ## 字段
 

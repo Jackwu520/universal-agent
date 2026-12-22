@@ -34,6 +34,7 @@ import {
   writeAppearance,
   type AppearanceConfig,
 } from '../core/state/theme'
+import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { Composer } from '../features/chat/Composer'
 import { GoalBar } from '../features/chat/GoalBar'
@@ -551,6 +552,8 @@ export default function App() {
 
   const send = useCallback(
     async (text: string, attachments: AttachmentRef[] = []) => {
+      // 新一轮发送即打断正在播报的回答（基础打断）。
+      stopAnnounce()
       // 没有选中会话也能发：空屏上打了第一个字，就该把会话建出来再发。
       let id = currentId
       if (!id) {
@@ -576,11 +579,34 @@ export default function App() {
       let failed = false
       let failMessage = ''
       let sawTurnEnd = false
+      // 这一轮助手最后说出口的正文（按流式帧累计，避免依赖 React 渲染时机）：
+      // 每段 text-delta 攒成一个 assistant 片段，工具/注记/turn-end 到来时定稿。
+      let assistantText = ''
+      let segmentText = ''
+      const sealSegment = () => {
+        if (segmentText.trim()) assistantText = segmentText
+        segmentText = ''
+      }
       try {
         await streamTurn(id, text, {
           attachments,
           onFrame: (frame: StreamFrame) => {
             if (frame.type === 'agent/turn-end') sawTurnEnd = true
+            if (frame.type === 'agent/chunk') {
+              const chunk = (frame.data as { chunk?: { type?: string; text?: string } } | null)
+                ?.chunk
+              if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+                segmentText += chunk.text
+              }
+            } else if (
+              frame.type === 'agent/tool-start' ||
+              frame.type === 'agent/compacted' ||
+              frame.type === 'agent/drift' ||
+              frame.type === 'agent/notice' ||
+              frame.type === 'agent/turn-end'
+            ) {
+              sealSegment()
+            }
             if (frame.type === 'agent/notice') {
               pushNotice((frame.data ?? {}) as NoticePayload, 'turn')
             }
@@ -619,6 +645,12 @@ export default function App() {
         if (!controller.signal.aborted && !sawTurnEnd) {
           setResync('对话流在收到 turn-end 前中断：已重新同步后端会话状态（不视为完成）')
         }
+        // 一轮正常结束且最后一条 assistant 文本非空：尝试自动播报（去重/开关/可用性在 announcer 内判定）。
+        if (!failed && !controller.signal.aborted) {
+          const answer = (segmentText.trim() ? segmentText : assistantText).trim()
+          // 按文本去重（announcer 内同时记 key 与 text）。
+          if (answer) void announceAnswer('', answer)
+        }
         void api
           .getSession(id)
           .then((detail) => {
@@ -636,6 +668,7 @@ export default function App() {
   currentIdRef.current = currentId
 
   const stop = useCallback(async () => {
+    stopAnnounce()
     // 先取消后 abort：abort 只断开这条 SSE，后端的 turn 还在继续跑。
     if (currentId) await api.cancel(currentId).catch(() => undefined)
     abortRef.current?.abort()
