@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import platform as platform_module
 import re
 import secrets
@@ -1444,6 +1445,29 @@ class Agent(AgentSupport):
             if isinstance(message, ToolResultMessage)
         )
 
+    def _tool_arguments_chars(self) -> int:
+        """当前可见历史里 assistant tool_calls 的参数字符数（D01 独立计量）。
+
+        过去只看 ``role=tool`` 会漏掉这条大头：一条写长文件的调用参数可达数千字符。
+        这里**只用于诊断展示**，不并入 ``_tool_result_chars`` 的压缩触发线——
+        阈值语义（"工具结果相对基线新增"）保持不变，避免提前触发压缩。
+        """
+        total = 0
+        for _, message in fold_surface_nodes(self._log.events):
+            if message.role != "assistant":
+                continue
+            for block in message.content:
+                if isinstance(block, ToolCallBlock):
+                    total += len(
+                        json.dumps(
+                            block.arguments,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            default=str,  # arguments 允许任意值，不可序列化时按字符串兜底
+                        )
+                    )
+        return total
+
     async def _compact_if_tool_pressure(self, spec: CallSpec, turn: int) -> bool:
         """工具结果相对上次压缩后又新增了一整个阈值，才集中压一次。返回是否真压掉。
 
@@ -1468,6 +1492,7 @@ class Agent(AgentSupport):
             reason="tool_result_pressure",
             counts={
                 "tool_result_chars": chars,
+                "tool_arguments_chars": self._tool_arguments_chars(),
                 "baseline": self._tr_pressure_baseline,
                 "threshold": threshold,
             },

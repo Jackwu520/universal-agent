@@ -43,6 +43,7 @@ CATEGORIES: tuple[str, ...] = (
     "skill",
     "tool_definitions",
     "tool_results",
+    "tool_arguments",
     "strategy_hint",
     "user_input",
     "attachments",
@@ -60,6 +61,9 @@ _CATEGORY_LABELS: dict[str, str] = {
     "skill": "Skill",
     "tool_definitions": "工具定义",
     "tool_results": "工具执行结果",
+    # D01：assistant 消息里的 tool_calls.arguments（长文件写入参数可达数千字符），
+    # 与"工具返回结果"分开统计，避免只看 role=tool 漏掉历史输入大头。
+    "tool_arguments": "工具调用参数",
     "strategy_hint": "动态策略提示",
     "user_input": "用户当前输入",
     "attachments": "附件",
@@ -266,6 +270,33 @@ def classify_context(
             continue
         if role == "assistant":
             add("history_summary", text, "message:assistant")
+            # D01：真实 wire format 里 tool_calls 是 assistant 消息的**顶层字段**
+            # （openai_compat.to_openai_messages 生成），每项 type="function"、
+            # function.arguments 是 JSON 字符串。过去只统计 content 的 text part，
+            # 整条参数（长文件可达数千字符）被漏掉。单列一类，与工具结果分开。
+            calls = message.get("tool_calls")
+            if isinstance(calls, Sequence) and not isinstance(calls, (str, bytes)):
+                for call in calls:
+                    if not isinstance(call, Mapping):
+                        continue
+                    function = call.get("function")
+                    if isinstance(function, Mapping):
+                        add(
+                            "tool_arguments",
+                            _stringify(function.get("arguments")),
+                            "message:tool_call:function",
+                        )
+            # 兼容 content 数组内嵌 type=tool_call 的内部形态（自定义适配器/旧导出）。
+            # 真实 wire 的 content 是 str/None，不会与顶层 tool_calls 重复计数。
+            content = message.get("content")
+            if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
+                for item in content:
+                    if isinstance(item, Mapping) and item.get("type") == "tool_call":
+                        add(
+                            "tool_arguments",
+                            _stringify(item.get("arguments")),
+                            "message:content:tool_call",
+                        )
             continue
         if role == "user":
             if text.strip().startswith(_SUMMARY_MARK):
