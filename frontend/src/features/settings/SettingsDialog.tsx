@@ -166,7 +166,7 @@ export function SettingsDialog({
             {active === 'caps' && <CapsPane />}
             {active === 'look' && <LookPane appearance={appearance} onAppearance={onAppearance} />}
             {active === 'advanced' && (
-              <AdvancedPane metrics={metrics} onWorkspaceSwitched={onWorkspaceSwitched} />
+              <AdvancedPane metrics={metrics} onWorkspaceSwitched={onWorkspaceSwitched} sessionId={sessionId} />
             )}
           </div>
         </div>
@@ -772,9 +772,11 @@ function LookPane({
 function AdvancedPane({
   metrics,
   onWorkspaceSwitched,
+  sessionId,
 }: {
   metrics: Metrics | null
   onWorkspaceSwitched: () => void
+  sessionId?: string | null
 }) {
   return (
     <div className="pane">

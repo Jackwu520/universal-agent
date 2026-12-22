@@ -32,7 +32,7 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 
 const PAGE_SIZE = 50
 
-type GoalAction = 'pause' | 'resume' | 'clear' | 'reverify' | 'archive' | 'amend' | 'verify'
+type GoalAction = 'pause' | 'resume' | 'cancel' | 'clear' | 'reverify' | 'archive' | 'amend' | 'verify'
 type CancelScope = 'turn' | 'driver'
 
 function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']): boolean {
@@ -60,6 +60,7 @@ function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']):
 const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
   pause: '已暂停任务（后端相位已更新）',
   resume: '已恢复任务（后端会继续驱动）',
+  cancel: '已取消任务（后端驱动已停止）',
   clear: '已清除目标（旧会话）',
   reverify: '已重新核验（结论来自后端权威核验器）',
   archive: '已归档任务',
