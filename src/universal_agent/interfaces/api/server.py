@@ -613,7 +613,13 @@ def _run_backend_locked(
         sock = bind_local(host, 0)
     actual = sock.getsockname()[1]
     url = f"http://{host}:{actual}"
-    token = secrets.token_urlsafe(24)
+    # 管理凭据跨重启复用：桌面窗口的管理会话是 HttpOnly cookie（cookie 不分端口），
+    # 后端每次重启都换 token 会让已开窗口的管理面（操作台"模型请求"、审批）全部
+    # 403——普通聊天照常，用户只看到"数据没了"（2026-12-22 真实故障：force-new
+    # 重启后旧窗口一直 403）。token 本来就持久化在数据目录 backend.json，复用不
+    # 增加暴露面；只有首次启动（无合法控制文件）才生成新值。
+    existing = read_control(data_dir)
+    token = str(existing["token"]) if existing is not None else secrets.token_urlsafe(24)
 
     holder: dict[str, uvicorn.Server] = {}
 

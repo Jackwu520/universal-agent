@@ -1060,6 +1060,11 @@ def test_t02_10_cli_and_backend_handle_stale_or_unreachable_control_state(
             timeout=25.0,
         )
         assert server.read_control(data_dir) is not None
+        # 管理凭据必须复用残留里的旧 token：桌面窗口的管理会话 cookie 跨后端
+        # 重启仍然有效；换新 token 会让旧窗口管理面全部 403（操作台"数据没了"）。
+        control_after = server.read_control(data_dir)
+        assert control_after is not None
+        assert control_after["token"] == "dead-token"
         stop_result = _run_cli(ws, ["stop"])
         assert stop_result.returncode == 0, stop_result.stderr
         assert proc.wait(timeout=15.0) == 0
