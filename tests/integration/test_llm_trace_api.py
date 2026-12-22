@@ -307,3 +307,32 @@ def test_context_events_missing_session_and_unknown_id(trace_app) -> None:
         )
         # 与其它管理端点同权：无凭据 403。
         assert client.get("/llm-trace/requests/ghostreq/context-events").status_code == 403
+
+
+def test_context_events_reports_corrupt_session_log(trace_app) -> None:
+    """seq 断裂的损坏日志：如实上报读取失败，不伪装成「没有事件」。"""
+    app, runtime = trace_app
+    _seed_context_record(runtime, request_id="badlog", session_id="sess_bad")
+    log_path = runtime.store.log_path("sess_bad")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        json.dumps(
+            {
+                "seq": 7,
+                "ts": "2026-12-22T00:00:00+00:00",
+                "type": "compaction",
+                "data": {"start_seq": 1, "end_seq": 2, "before_chars": 10, "after_chars": 3},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.get("/llm-trace/requests/badlog/context-events", headers=headers)
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["session_log_error"] is not None
+        assert data["events"] == []

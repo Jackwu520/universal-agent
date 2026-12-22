@@ -364,7 +364,10 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
                         ? `图片开销：${ctxEvents.image_count > 0 ? `${formatBytes(ctxEvents.image_bytes_total)}（${ctxEvents.image_count} 张，未计入左侧估算）` : '本请求无图片附件'}`
                         : '上下文事件：未知（后端未返回，可能是旧版服务）'}
                     </p>
-                    {ctxEvents && ctxEvents.events.length === 0 && (
+                    {ctxEvents && ctxEvents.session_log_error && (
+                      <p className="ops__hint">会话日志读取失败（{ctxEvents.session_log_error}）——事件列表不可用，不猜测。</p>
+                    )}
+                    {ctxEvents && !ctxEvents.session_log_error && ctxEvents.events.length === 0 && (
                       <p className="ops__hint">本会话没有压缩、裁剪或单条治理事件——两次请求之间历史消息原样保留。</p>
                     )}
                     {ctxEvents && ctxEvents.events.length > 0 && (

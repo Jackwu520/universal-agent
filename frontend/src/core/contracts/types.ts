@@ -437,6 +437,7 @@ export interface LlmContextEvents {
   step_id: number | null
   image_bytes_total: number
   image_count: number
+  session_log_error: string | null
   events: LlmContextEvent[]
 }
 

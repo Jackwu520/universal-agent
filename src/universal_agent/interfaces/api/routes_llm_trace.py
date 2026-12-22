@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from universal_agent.interfaces.api.product_support import ApiDeps
+from universal_agent.kernel.errors import ErrorCode, SessionError
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.session.events import SessionEventType
 
@@ -45,10 +46,12 @@ def _governance_summary(data: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(content, str):
         text = content
     elif isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "text":
-                text = str(part.get("text") or "")
-                break
+        # 治理标记在哪个 text part 不做假设：全量拼接后再找，避免漏识别。
+        text = "\n".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
     match = _GOVERNANCE_RE.search(text)
     if match is None:
         return None
@@ -165,11 +168,17 @@ def register_llm_trace_routes(
         runtime = deps.get_runtime()
         session_store = getattr(runtime, "store", None)
         raw_events: list[Any] = []
+        session_log_error: str | None = None
         if session_id and session_store is not None and hasattr(session_store, "load"):
             try:
                 raw_events = await session_store.load(session_id)
-            except Exception:  # 会话不存在/已清理：按无事件呈现，不猜测
-                raw_events = []
+            except SessionError as exc:
+                if exc.code == ErrorCode.SESSION_NOT_FOUND:
+                    pass  # 老会话/已清理：按无事件呈现，不猜测
+                else:  # 损坏/断序日志：如实上报，不伪装成"没有事件"
+                    session_log_error = f"session log read failed: {exc.code}"
+            except Exception:
+                session_log_error = "session log read failed"
 
         started_at = _parse_ts(row.get("started_at"))
         events: list[dict[str, Any]] = []
@@ -225,6 +234,7 @@ def register_llm_trace_routes(
             "step_id": row.get("step_id"),
             "image_bytes_total": image_bytes_total,
             "image_count": image_count,
+            "session_log_error": session_log_error,
             "events": events,
         }
 
