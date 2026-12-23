@@ -532,8 +532,12 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     )
   })
 
-  it('代码工作区：对话页中间常驻目录与代码预览，分隔条可拖拽调宽，页眉文件按钮回到目录', async () => {
+  it('代码工作区：默认不显示，右键工作区分组「查看文件」才展开；分隔条可调宽，关闭后收起', async () => {
     window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.listSessions.mockResolvedValue([
+      { ...META, cwd: '/repo' },
+      { ...META, session_id: 's2', title: '个人会话', cwd: null, personal: true },
+    ])
     apiMocks.file.mockResolvedValue({
       kind: 'text',
       content: '# Universal Agent',
@@ -543,6 +547,20 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
       mime: 'text/markdown',
     })
     render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    // 一进来不显示代码工作区：不挂载目录树、没有分隔条
+    const group = await screen.findByTitle('项目：repo')
+    expect(screen.queryByRole('region', { name: '代码工作区' })).toBeNull()
+    expect(screen.queryByRole('separator', { name: '调整代码工作区与智能体的宽度' })).toBeNull()
+    expect(apiMocks.tree).not.toHaveBeenCalled()
+
+    // 个人会话分组右键不出菜单；工作区分组右键 → 「查看文件」
+    fireEvent.contextMenu(screen.getByTitle('个人会话'))
+    expect(screen.queryByRole('menu')).toBeNull()
+    fireEvent.contextMenu(group)
+    const menu = await screen.findByRole('menu', { name: 'repo 工作区操作' })
+    fireEvent.click(within(menu).getByRole('menuitem', { name: '查看文件' }))
+
     const pane = await screen.findByRole('region', { name: '代码工作区' })
     expect(pane).toHaveClass('file-drawer--inline')
     expect(await within(pane).findByText('README.md')).toBeInTheDocument()
@@ -565,6 +583,11 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() => expect(pane.querySelector('.codeview')).not.toBeNull())
     fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
     expect(await within(pane).findByText('README.md')).toBeInTheDocument()
+
+    // 关闭代码工作区 → 回到单列智能体
+    fireEvent.click(screen.getByRole('button', { name: '关闭代码工作区' }))
+    expect(screen.queryByRole('region', { name: '代码工作区' })).toBeNull()
+    expect(screen.queryByRole('separator', { name: '调整代码工作区与智能体的宽度' })).toBeNull()
   })
 
   it('?view=ops：旧操作台链接兼容跳到记忆中心；通知中心展示后端历史并上报已读游标', async () => {

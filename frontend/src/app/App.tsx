@@ -66,6 +66,7 @@ import { Icon } from '../shared/Icon'
 import {
   broadcastSessionsChanged,
   lastPermission,
+  readBrowseFromUrl,
   readFileFromUrl,
   readPermission,
   readSettingsTab,
@@ -193,7 +194,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
   const [doneUntil, setDoneUntil] = useState(0)
-  // 中间代码工作区：当前预览的文件路径（null = 浏览工作区目录树），对话页常驻。
+  // 中间代码工作区：默认收起，右键左侧工作区分组 › 查看文件（或页眉文件按钮）才展开；
+  // 展开后预览的文件路径（null = 浏览工作区目录树）。带 ?file= / ?browse=1 深链时直接展开。
+  const [codeOpen, setCodeOpen] = useState<boolean>(
+    () => readBrowseFromUrl() || readFileFromUrl() !== null,
+  )
   const [filePath, setFilePath] = useState<string | null>(readFileFromUrl)
   // 中间代码工作区与右侧智能体之间的分隔：可拖动，右侧智能体列宽度记在本地。
   const [agentWidth, setAgentWidth] = useState(readAgentWidth)
@@ -350,6 +355,7 @@ export default function App() {
   const openFile = useCallback(
     (path: string) => {
       setView('chat')
+      setCodeOpen(true)
       setFilePath(path === '.' ? null : path)
       setUrlParams({ view: null, browse: path === '.' ? '1' : null, file: path === '.' ? null : path })
     },
@@ -358,11 +364,13 @@ export default function App() {
 
   const openBrowse = useCallback(() => {
     setView('chat')
+    setCodeOpen(true)
     setFilePath(null)
     setUrlParams({ view: null, file: null, browse: '1' })
   }, [])
 
   const closeFile = useCallback(() => {
+    setCodeOpen(false)
     setFilePath(null)
     setUrlParams({ file: null, browse: null })
   }, [])
@@ -1258,6 +1266,7 @@ export default function App() {
             approvalId={approvals.length > 0 ? currentId : null}
             onRename={rename}
             onDelete={remove}
+            onViewFiles={openBrowse}
           />
         )}
         {navOpen && (
@@ -1304,35 +1313,39 @@ export default function App() {
             />
           ) : (
             <div
-              className={`split${splitDragging ? ' is-dragging' : ''}`}
+              className={`split${splitDragging ? ' is-dragging' : ''}${codeOpen ? '' : ' split--solo'}`}
               ref={splitRef}
               style={{ '--agent-w': `${agentWidth}px` } as CSSProperties}
             >
-              <FileDrawer
-                key={workspaceKey}
-                path={filePath}
-                maximized={false}
-                inline
-                onPick={openFile}
-                onMaximize={() => undefined}
-                onClose={closeFile}
-              />
-              <div
-                className="split__grip"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调整代码工作区与智能体的宽度"
-                aria-valuenow={agentWidth}
-                aria-valuemin={AGENT_WIDTH_MIN}
-                title="拖动调整代码区与智能体宽度（双击重置）"
-                tabIndex={0}
-                onPointerDown={onSplitDown}
-                onPointerMove={onSplitMove}
-                onPointerUp={onSplitUp}
-                onPointerCancel={onSplitUp}
-                onDoubleClick={resetSplit}
-                onKeyDown={onSplitKey}
-              />
+              {codeOpen && (
+                <>
+                  <FileDrawer
+                    key={workspaceKey}
+                    path={filePath}
+                    maximized={false}
+                    inline
+                    onPick={openFile}
+                    onMaximize={() => undefined}
+                    onClose={closeFile}
+                  />
+                  <div
+                    className="split__grip"
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="调整代码工作区与智能体的宽度"
+                    aria-valuenow={agentWidth}
+                    aria-valuemin={AGENT_WIDTH_MIN}
+                    title="拖动调整代码区与智能体宽度（双击重置）"
+                    tabIndex={0}
+                    onPointerDown={onSplitDown}
+                    onPointerMove={onSplitMove}
+                    onPointerUp={onSplitUp}
+                    onPointerCancel={onSplitUp}
+                    onDoubleClick={resetSplit}
+                    onKeyDown={onSplitKey}
+                  />
+                </>
+              )}
               <section className="split__agent" aria-label="智能体">
               <div className="chathead">
                 {currentId ? (

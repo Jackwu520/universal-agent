@@ -150,6 +150,17 @@ export function FileDrawer({
               <span>{browsing ? '预览' : '浏览'}</span>
             </button>
           )}
+          {inline && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onClose}
+              title="关闭代码工作区（关闭后可右键左侧工作区 › 查看文件再打开）"
+              aria-label="关闭代码工作区"
+            >
+              <Icon name="x" size={15} />
+            </button>
+          )}
           {!inline && (
             <>
               <button

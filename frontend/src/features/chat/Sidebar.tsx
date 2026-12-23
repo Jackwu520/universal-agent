@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
@@ -21,6 +22,8 @@ interface SidebarProps {
   runningId?: string | null
   /** 当前有会话在等待审批：行尾显示红点。 */
   approvalId?: string | null
+  /** 工作区分组右键菜单「查看文件」：打开中间代码工作区（浏览当前工作区目录）。 */
+  onViewFiles?: () => void
 }
 
 interface SessionGroup {
@@ -74,11 +77,48 @@ export function Sidebar({
   onDelete,
   runningId = null,
   approvalId = null,
+  onViewFiles,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readCollapsed)
+  // 工作区分组右键菜单：只在右键工作区（非个人会话）分组时出现。
+  const [menu, setMenu] = useState<{ x: number; y: number; label: string } | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!menu) return
+    const onDown = (event: PointerEvent) => {
+      if (menuRef.current?.contains(event.target as Node)) return
+      setMenu(null)
+    }
+    const close = () => setMenu(null)
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenu(null)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('blur', close)
+    window.addEventListener('resize', close)
+    window.addEventListener('scroll', close, true)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('resize', close)
+      window.removeEventListener('scroll', close, true)
+    }
+  }, [menu])
+
+  const openGroupMenu = (event: React.MouseEvent, group: SessionGroup) => {
+    if (group.personal || !onViewFiles) return
+    event.preventDefault()
+    // 估算菜单尺寸，贴边时往里收，避免溢出视口。
+    const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 176))
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 48))
+    setMenu({ x, y, label: group.label })
+  }
 
   const toggleGroup = (key: string) => {
     setCollapsed((prev) => {
@@ -208,6 +248,7 @@ export function Sidebar({
                 className="sgroup__head"
                 aria-expanded={!isCollapsed}
                 onClick={() => toggleGroup(group.key)}
+                onContextMenu={(event) => openGroupMenu(event, group)}
                 title={group.personal ? '个人会话' : `项目：${group.label}`}
               >
                 <Icon name={groupIcon} size={14} />
@@ -323,6 +364,34 @@ export function Sidebar({
       <div className="sidebar__footer">
         <span className="sidebar__count">{sessions.length} 个会话</span>
       </div>
+
+      {menu &&
+        onViewFiles &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="ctxmenu"
+            role="menu"
+            aria-label={`${menu.label} 工作区操作`}
+            style={{ left: menu.x, top: menu.y }}
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            <button
+              type="button"
+              className="ctxmenu__item"
+              role="menuitem"
+              autoFocus
+              onClick={() => {
+                setMenu(null)
+                onViewFiles()
+              }}
+            >
+              <Icon name="folderOpen" size={14} />
+              <span>查看文件</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </aside>
   )
 }
