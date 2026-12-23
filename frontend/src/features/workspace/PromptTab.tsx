@@ -369,7 +369,13 @@ export function PromptTab({
 
   return (
     <div className="pv-pane" aria-busy={refreshing}>
-      {state.kind === 'loading' && (
+      {!sessionId && (
+        <p className="pv-empty">
+          还没有当前会话。发出第一条消息后，这里会显示发给大模型的全文。
+        </p>
+      )}
+      {/* 没有会话时 effect 不会发请求，不能一直停在骨架屏；骨架只在真正请求中展示。 */}
+      {sessionId && active && state.kind === 'loading' && (
         <div className="pv-skel" aria-hidden="true">
           <i />
           <i />

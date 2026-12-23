@@ -747,6 +747,14 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(onOpenFile).toHaveBeenLastCalledWith('.')
   })
 
+  it('新对话还没有会话时不请求追踪、不停在骨架屏，如实提示先发第一条消息', () => {
+    const view = renderPanel({ sessionId: null })
+    expect(view.container.querySelector('.pv-skel')).toBeNull()
+    expect(screen.getByText(/还没有当前会话。发出第一条消息后/)).toBeInTheDocument()
+    expect(apiMocks.llmTraceRequests).not.toHaveBeenCalled()
+    expect(apiMocks.llmTraceDetail).not.toHaveBeenCalled()
+  })
+
   it('长工具结果默认折叠，可单条展开或全部展开；复制全文包含消息与工具定义', async () => {
     const user = userEvent.setup()
     const writeText = vi.fn().mockResolvedValue(undefined)
