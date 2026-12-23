@@ -11,7 +11,7 @@ import { TracePanel } from './TracePanel'
 
 export type OpsTab = 'memory' | 'experience' | 'schedule' | 'jobs' | 'runtime' | 'trace'
 
-const TABS: Array<{ key: OpsTab; label: string; icon: IconName }> = [
+export const OPS_TABS: Array<{ key: OpsTab; label: string; icon: IconName }> = [
   { key: 'memory', label: '记忆', icon: 'sliders' },
   { key: 'experience', label: '经验', icon: 'sparkles' },
   { key: 'schedule', label: '调度与提醒', icon: 'zap' },
@@ -20,46 +20,50 @@ const TABS: Array<{ key: OpsTab; label: string; icon: IconName }> = [
   { key: 'trace', label: '模型请求', icon: 'panel' },
 ]
 
-/**
- * 操作台（FE-04）：把记忆 / 经验 / 调度与提醒 / 后台作业 / 运行与上下文收进
- * 一个统一入口，用标签切换，不为每个后端模块单独建页。
- * 每个面板自己读取数据；后端缺少对应能力时如实显示不可用（503 FEATURE_UNAVAILABLE），
- * 不模拟、不伪造。
- */
-export function OpsCenter({
-  sessions,
-  currentId,
-}: {
+interface OpsPageProps {
+  title: string
+  subtitle: string
+  /** 本页只展示哪些面板（顺序即标签顺序）；只有一个面板时不再画标签条。 */
+  tabs: OpsTab[]
+  initialTab?: OpsTab
   sessions: SessionMeta[]
   currentId: string | null
-}) {
-  const [tab, setTab] = useState<OpsTab>('memory')
+}
+
+/**
+ * 领域页的公共外壳：页头 + 可选标签条 + 面板。
+ * 主动服务 / 记忆中心 / 运行观测三个页面都从这里出，面板自己读数据；后端缺少对应能力时
+ * 如实显示不可用（503 FEATURE_UNAVAILABLE），不模拟、不伪造。
+ */
+export function OpsPage({ title, subtitle, tabs, initialTab, sessions, currentId }: OpsPageProps) {
+  const items = OPS_TABS.filter((item) => tabs.includes(item.key))
+  const [tab, setTab] = useState<OpsTab>(initialTab && tabs.includes(initialTab) ? initialTab : (tabs[0] ?? 'memory'))
+
   return (
     <div className="ops">
       <header className="ops__head">
         <div>
-          <h2 className="tasks__title">操作台</h2>
-          <p className="tasks__sub">
-            记忆 / 经验 / 调度与提醒 / 后台作业 / 运行与上下文。所有数据直接来自后端持久化服务，
-            缺失的能力如实降级展示。
-          </p>
+          <h2 className="tasks__title">{title}</h2>
+          <p className="tasks__sub">{subtitle}</p>
         </div>
       </header>
-      <div className="ops__tabs" role="tablist" aria-label="操作台分类">
-        {TABS.map((item) => (
-          <button
-            key={item.key}
-            type="button"
-            role="tab"
-            aria-selected={tab === item.key}
-            className={`tasks__chip${tab === item.key ? ' is-on' : ''}`}
-            onClick={() => setTab(item.key)}
-          >
-            <Icon name={item.icon} size={13} />
-            {item.label}
-          </button>
-        ))}
-      </div>
+      {items.length > 1 && (
+        <div className="ops__tabs" role="tablist" aria-label={`${title}分类`}>
+          {items.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.key}
+              className={`tasks__chip${tab === item.key ? ' is-on' : ''}`}
+              onClick={() => setTab(item.key)}
+            >
+              <Icon name={item.icon} size={13} />
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="ops__body">
         {tab === 'memory' && <MemoryPanel />}
         {tab === 'experience' && <ExperiencePanel />}
@@ -69,5 +73,24 @@ export function OpsCenter({
         {tab === 'trace' && <TracePanel currentId={currentId} />}
       </div>
     </div>
+  )
+}
+
+/** 旧「操作台」聚合页（?view=ops 兼容与单元测试仍使用）。 */
+export function OpsCenter({
+  sessions,
+  currentId,
+}: {
+  sessions: SessionMeta[]
+  currentId: string | null
+}) {
+  return (
+    <OpsPage
+      title="操作台"
+      subtitle="记忆 / 经验 / 调度与提醒 / 后台作业 / 运行与上下文。所有数据直接来自后端持久化服务，缺失的能力如实降级展示。"
+      tabs={OPS_TABS.map((item) => item.key)}
+      sessions={sessions}
+      currentId={currentId}
+    />
   )
 }

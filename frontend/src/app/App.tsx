@@ -36,24 +36,33 @@ import {
   type AppearanceConfig,
 } from '../core/state/theme'
 import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
+import { CapabilityPage } from '../features/capability/CapabilityPage'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { Composer } from '../features/chat/Composer'
 import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
+import { NewSessionDialog, type NewSessionInput } from '../features/chat/NewSessionDialog'
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
 import { ProcessBlock } from '../features/chat/ProcessBlock'
-import { Sidebar, type SidebarView } from '../features/chat/Sidebar'
+import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
 import { HomeApp } from '../features/home/HomeApp'
-import { OpsCenter } from '../features/ops/OpsCenter'
-import { SettingsDialog, type SettingsTab } from '../features/settings/SettingsDialog'
+import { HomeLanding } from '../features/home/HomeLanding'
+import { AppNav } from '../features/nav/AppNav'
+import { MemoryPage } from '../features/ops/MemoryPage'
+import { ObservabilityPage } from '../features/ops/ObservabilityPage'
+import { ProactivePage } from '../features/ops/ProactivePage'
+import { SettingsPage } from '../features/settings/SettingsPage'
+import type { SettingsTab } from '../features/settings/SettingsDialog'
 import { TaskCenter } from '../features/tasks/TaskCenter'
 import { buildTaskView, type TaskView } from '../features/tasks/taskModel'
+import { VoicePage } from '../features/voice/VoicePage'
 import { FileDrawer } from '../features/workspace/FileDrawer'
 import { InspectorPanel } from '../features/workspace/InspectorPanel'
+import { WorkspaceSwitcher } from '../features/workspace/WorkspaceSwitcher'
 import { OPEN_FILE_EVENT } from '../shared/bus'
 import { Icon } from '../shared/Icon'
 import {
@@ -118,14 +127,25 @@ function productNotice(frame: StreamFrame): NoticePayload | null {
 }
 
 function defaultInspectorOpen(): boolean {
+  // 新外壳：右侧检视面板是折叠抽屉，默认收起；只有用户明确展开过才记住。
   try {
-    const stored = localStorage.getItem(INSPECTOR_KEY)
-    if (stored === '1') return true
-    if (stored === '0') return false
+    return localStorage.getItem(INSPECTOR_KEY) === '1'
   } catch {
-    // ignore
+    return false
   }
-  return typeof window !== 'undefined' && window.innerWidth >= 1180
+}
+
+/** 顶栏标题：桌面端对话/任务等页面有自己的页眉，这里只在窄屏显示当前页面名。 */
+const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
+  home: '对话',
+  tasks: '任务中心',
+  proactive: '主动服务',
+  memory: '记忆中心',
+  capability: '能力中心',
+  device: '设备中心',
+  voice: '语音交互',
+  observability: '运行观测',
+  settings: '系统设置',
 }
 
 export default function App() {
@@ -155,8 +175,8 @@ export default function App() {
   const [fileMax, setFileMax] = useState(false)
   // 右侧检视面板（当前任务 / 执行活动 / 任务产物 / 运行信息），与文件抽屉互斥展开。
   const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
-  // 设置对话框：顶栏齿轮与侧栏底部指向同一个入口；null = 没打开。
-  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(readSettingsTab)
+  // 系统设置整页的当前标签页（从旧 ?settings= 深链读入，默认模型与额度）。
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>(() => readSettingsTab() ?? 'model')
   // 外观：皮肤 × 明暗模式 × 角色开关 × 动效（角色与主题解耦）。
   const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance)
   const [permission, setPermission] = useState<PermissionMode>(readPermission)
@@ -188,6 +208,8 @@ export default function App() {
   const [goalEditor, setGoalEditor] = useState<
     null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
   >(null)
+  // 新建会话弹层：选个人会话或某个项目工作区（替代 window.prompt）。
+  const [newSessionOpen, setNewSessionOpen] = useState(false)
 
   const showFlash = useCallback((text: string) => {
     setFlash(text)
@@ -269,12 +291,12 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    if (inspectorOpen || settingsTab !== null) void loadEnvironmentInfo()
-  }, [inspectorOpen, settingsTab, loadEnvironmentInfo])
+    if (inspectorOpen || view === 'settings') void loadEnvironmentInfo()
+  }, [inspectorOpen, view, loadEnvironmentInfo])
 
   const switchView = useCallback((next: View) => {
     setView(next)
-    // 文件抽屉与检视面板只属于对话：去「任务中心 / 家里」时顺手合上，回来不带残留。
+    // 文件抽屉与检视面板只属于对话：去别的页面时顺手合上，回来不带残留。
     if (next !== 'chat') {
       setFilePath(null)
       setBrowseOpen(false)
@@ -282,8 +304,10 @@ export default function App() {
       setNavOpen(false)
     }
     setUrlParams({
-      view: next === 'chat' ? null : next,
+      // 首页是默认视图，不写 view 参数；其余页面写入 view。
+      view: next === 'home' ? null : next,
       ...(next === 'chat' ? {} : { file: null, browse: null }),
+      ...(next === 'settings' ? {} : { settings: null }),
     })
   }, [])
 
@@ -343,6 +367,27 @@ export default function App() {
     })
   }, [])
 
+  // 全局快捷键：Ctrl/⌘+K 聚焦会话搜索；Ctrl/⌘+\ 收起/展开右侧检视面板。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'k') {
+        event.preventDefault()
+        setNavOpen(true)
+        const focus = () =>
+          document.querySelector<HTMLInputElement>('[data-sidebar-search]')?.focus()
+        focus()
+        window.setTimeout(focus, 0)
+      } else if (key === '\\' && view === 'chat') {
+        event.preventDefault()
+        toggleInspector()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [view, toggleInspector])
+
   // 对话里的工具卡片靠这个事件把文件"送到"右侧抽屉；手机上不提供文件预览。
   useEffect(() => {
     const onOpenFile = (event: Event) => {
@@ -364,14 +409,34 @@ export default function App() {
 
   const openSettings = useCallback((tab: SettingsTab = 'model') => {
     setSettingsTab(tab)
-    setUrlParams({ settings: tab })
+    setView('settings')
+    setFilePath(null)
+    setBrowseOpen(false)
+    setFileMax(false)
+    setNavOpen(false)
+    setUrlParams({ view: 'settings', settings: tab, file: null, browse: null })
   }, [])
 
-  const closeSettings = useCallback(() => {
-    setSettingsTab(null)
-    setUrlParams({ settings: null })
-    void loadEnvironmentInfo()
-  }, [loadEnvironmentInfo])
+  /** 左导航「对话」：有当前会话就回到会话，否则回对话首页。 */
+  const openChatEntry = useCallback(() => {
+    switchView(currentId ? 'chat' : 'home')
+  }, [currentId, switchView])
+
+  /** 左导航跳转：设备中心只在设备能力启用时可见；系统设置进整页。 */
+  const navigateTo = useCallback(
+    (target: View) => {
+      if (target === 'settings') {
+        openSettings(settingsTab)
+        return
+      }
+      if (target === 'chat') {
+        openChatEntry()
+        return
+      }
+      switchView(target)
+    },
+    [openChatEntry, openSettings, settingsTab, switchView],
+  )
 
   const abortRef = useRef<AbortController | null>(null)
   const detailAbortRef = useRef<AbortController | null>(null)
@@ -505,50 +570,30 @@ export default function App() {
     [applyDetail],
   )
 
-  const createSession = useCallback(async () => {
-    try {
-      // R09：显式选择会话类型。个人会话不绑定项目；项目会话必须从后端返回的
-      // UA_WORKSPACES 候选里选一个，避免把新会话写到默认/错误的工作区。
-      const workspaces = await api.workspaces()
-      const options = workspaces.options.filter((item) => item.exists)
-      const listing = options
-        .map(
-          (item, index) =>
-            `${index + 1}. ${item.name} — ${item.path}${item.current ? '（当前）' : ''}`,
-        )
-        .join('\n')
-      const answer = window.prompt(
-        `新建会话：0 = 个人会话；1..${options.length} = 项目会话（选工作区）\n${listing || '（无可用工作区）'}`,
-        '0',
-      )
-      if (answer === null) return
-      const choice = answer.trim()
-      let input: string | { title: string; personal: boolean; workspaceRoot?: string }
-      if (choice === '0') {
-        input = { title: '个人会话', personal: true }
-      } else {
-        const index = Number(choice)
-        const selected = options[index - 1]
-        if (!Number.isInteger(index) || !selected) {
-          setError('请选择有效的工作区序号，或输入 0 创建个人会话')
-          return
-        }
-        input = {
-          title: `项目会话 · ${selected.name}`,
-          personal: false,
-          workspaceRoot: selected.path,
-        }
+  const createSession = useCallback(
+    async (choice: NewSessionInput) => {
+      try {
+        // R09：显式选择会话类型。个人会话不绑定项目；项目会话必须从后端返回的
+        // UA_WORKSPACES 候选里选一个，避免把新会话写到默认/错误的工作区。
+        const meta = await api.createSession({
+          title: choice.title,
+          personal: choice.personal,
+          ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
+        })
+        await refreshSessions()
+        setView('chat')
+        setUrlParams({ view: null })
+        await openSession(meta.session_id)
+        broadcastSessionsChanged()
+        setNewSessionOpen(false)
+      } catch (err) {
+        const message = errorText(err)
+        setError(message)
+        throw new Error(message)
       }
-      const meta = await api.createSession(input)
-      await refreshSessions()
-      setView('chat')
-      setUrlParams({ view: null })
-      await openSession(meta.session_id)
-      broadcastSessionsChanged()
-    } catch (err) {
-      setError(errorText(err))
-    }
-  }, [openSession, refreshSessions])
+    },
+    [openSession, refreshSessions],
+  )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
   useEffect(() => {
@@ -559,15 +604,18 @@ export default function App() {
   }, [sessions, currentId, openSession])
 
   const send = useCallback(
-    async (text: string, attachments: AttachmentRef[] = []) => {
+    async (text: string, attachments: AttachmentRef[] = [], fresh = false) => {
       // 新一轮发送即打断正在播报的回答（基础打断）。
       stopAnnounce()
-      // 没有选中会话也能发：空屏上打了第一个字，就该把会话建出来再发。
-      let id = currentId
+      // 没有选中会话（或从首页发起新对话 fresh）时先建会话：首页/空屏打了第一个字，
+      // 就该把会话建出来、切到对话工作区，再发。
+      let id = fresh ? null : currentId
       if (!id) {
         try {
           const meta = await api.createSession('新会话')
           id = meta.session_id
+          setView('chat')
+          setUrlParams({ view: null, file: null, browse: null, settings: null })
           await openSession(id)
           await refreshSessions()
         } catch (err) {
@@ -973,6 +1021,17 @@ export default function App() {
   }, [chat.turns])
   const latestTurn = latestTurnId !== null ? (chat.turns[latestTurnId] ?? null) : null
   const latestUsage: Usage = latestTurn?.usage ?? emptyUsage()
+  // 上下文窗口（token）：来自后端设置；界面上的占比、摘要行都共用同一个分母。
+  const contextWindow = useMemo(() => {
+    const raw =
+      settingsView?.llm_budget?.context_window ?? settingsView?.token_guard?.context_window ?? null
+    return typeof raw === 'number' && raw > 0 ? raw : null
+  }, [settingsView])
+  const currentProject = useMemo(() => {
+    if (!currentMeta || currentMeta.personal === true || !currentMeta.cwd) return null
+    const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+    return clean.split('/').filter(Boolean).pop() || clean
+  }, [currentMeta])
 
   // 当前会话的任务视图：只做后端投影的展示映射（任务中心与检视面板共用）。
   const currentTask = useMemo<TaskView | null>(() => {
@@ -1000,102 +1059,62 @@ export default function App() {
   else if (active) fishMood = 'streaming'
   else if (doneUntil > Date.now()) fishMood = 'done'
 
-  const sidebarView: SidebarView =
-    view === 'tasks' ? 'tasks' : view === 'ops' ? 'ops' : 'chat'
+  const pageTitle = view === 'chat' ? (currentId ? title : '新对话') : VIEW_TITLES[view]
+  const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
+  const sendFromHome = useCallback(
+    (text: string, attachments: AttachmentRef[]) => {
+      void send(text, attachments, true)
+    },
+    [send],
+  )
 
   return (
-    <div className={`app${view === 'home' ? ' app--home' : ''}`}>
+    <div className="app">
       <header className="topbar">
-        {view !== 'home' && (
-          <button
-            className="icon-btn topbar__menu"
-            onClick={() => setNavOpen(true)}
-            aria-label="打开导航"
-            title="导航"
-            type="button"
-          >
-            <Icon name="menu" size={18} />
-          </button>
-        )}
+        <button
+          className="icon-btn topbar__menu"
+          onClick={() => setNavOpen(true)}
+          aria-label="打开导航"
+          title="导航"
+          type="button"
+        >
+          <Icon name="menu" size={18} />
+        </button>
 
-        <div className="topbar__brand">
+        <button
+          type="button"
+          className="topbar__brand topbar__brand--btn"
+          onClick={() => switchView('home')}
+          title="回到对话首页"
+        >
           <span className="topbar__seal" aria-hidden="true" />
           <span className="topbar__brandname">Universal Agent</span>
-        </div>
+        </button>
 
-        <nav className="topbar__dest" aria-label="目的地">
-          <button
-            type="button"
-            className={`topbar__destbtn${view === 'chat' ? ' is-on' : ''}`}
-            aria-current={view === 'chat' ? 'page' : undefined}
-            onClick={() => switchView('chat')}
-          >
-            对话
-          </button>
-          <button
-            type="button"
-            className={`topbar__destbtn${view === 'tasks' ? ' is-on' : ''}`}
-            aria-current={view === 'tasks' ? 'page' : undefined}
-            onClick={() => switchView('tasks')}
-          >
-            任务
-          </button>
-          <button
-            type="button"
-            className={`topbar__destbtn${view === 'ops' ? ' is-on' : ''}`}
-            aria-current={view === 'ops' ? 'page' : undefined}
-            onClick={() => switchView('ops')}
-          >
-            操作台
-          </button>
-          {(worldEnabled === true || view === 'home') && (
-            <button
-              type="button"
-              className={`topbar__destbtn${view === 'home' ? ' is-on' : ''}`}
-              aria-current={view === 'home' ? 'page' : undefined}
-              onClick={() => switchView('home')}
-            >
-              家里
-            </button>
-          )}
-        </nav>
-
-        {/* 手机顶栏只留「☰ + 标题 + 设置」；桌面的标题在对话列自己的页眉里。 */}
-        <h1 className="topbar__title">
-          {view === 'home'
-            ? '家里'
-            : view === 'tasks'
-              ? '任务中心'
-              : view === 'ops'
-                ? '操作台'
-                : currentId
-                  ? title
-                  : '新对话'}
-        </h1>
+        <span className="topbar__title">{pageTitle}</span>
         <span className="topbar__spacer" />
 
         <div className="topbar__actions">
-          {view === 'chat' && (
+          {approvalCount > 0 && (
             <button
-              className={`icon-btn topbar__files${inspectorOpen ? ' is-on' : ''}`}
-              onClick={toggleInspector}
               type="button"
-              title={inspectorOpen ? '收起检视面板' : '展开检视面板'}
-              aria-label={inspectorOpen ? '收起检视面板' : '展开检视面板'}
-              aria-pressed={inspectorOpen}
+              className="topbar__signal"
+              onClick={() => switchView('chat')}
+              title="有待审批的工具调用"
             >
-              <Icon name="panel" size={17} />
+              <span className="topbar__sigdot" aria-hidden="true" />
+              <span>{approvalCount} 个待审批</span>
             </button>
           )}
-          {view === 'chat' && (
+          {active && view !== 'chat' && (
             <button
-              className="icon-btn topbar__files"
-              onClick={openBrowse}
               type="button"
-              title="文件：浏览工作区目录"
-              aria-label="浏览工作区文件"
+              className="topbar__signal topbar__signal--run"
+              onClick={() => switchView('chat')}
+              title="当前会话正在执行"
             >
-              <Icon name="folder" size={17} />
+              <span className="session-spin" aria-hidden="true" />
+              <span>正在执行</span>
             </button>
           )}
           <NoticeCenter
@@ -1115,6 +1134,7 @@ export default function App() {
               void openSession(id)
             }}
           />
+          <WorkspaceSwitcher onSwitched={onWorkspaceSwitched} />
           <button
             className="icon-btn topbar__theme"
             onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
@@ -1123,15 +1143,6 @@ export default function App() {
             aria-label={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
           >
             <Icon name={resolvedTheme === 'light' ? 'moon' : 'sun'} size={17} />
-          </button>
-          <button
-            className="icon-btn"
-            onClick={() => openSettings('model')}
-            type="button"
-            title="设置"
-            aria-label="设置"
-          >
-            <Icon name="settings" size={17} />
           </button>
         </div>
       </header>
@@ -1143,11 +1154,19 @@ export default function App() {
       )}
 
       <div className="app__body">
-        {view !== 'home' && (
+        <AppNav
+          view={view}
+          worldEnabled={worldEnabled}
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+          onNavigate={navigateTo}
+          running={active}
+          pendingApprovals={approvalCount}
+        />
+        {view === 'chat' && (
           <Sidebar
             sessions={sessions}
             currentId={currentId}
-            view={sidebarView}
             open={navOpen}
             onClose={() => setNavOpen(false)}
             onSelect={(id) => {
@@ -1157,29 +1176,30 @@ export default function App() {
             }}
             onCreate={() => {
               setNavOpen(false)
-              void createSession()
+              setNewSessionOpen(true)
             }}
+            runningId={active ? currentId : null}
+            approvalId={approvals.length > 0 ? currentId : null}
             onRename={rename}
             onDelete={remove}
-            onOpenTasks={() => {
-              setNavOpen(false)
-              switchView('tasks')
-            }}
-            onOpenOps={() => {
-              setNavOpen(false)
-              switchView('ops')
-            }}
-            onWorkspaceSwitched={onWorkspaceSwitched}
-            onOpenSettings={() => openSettings('model')}
           />
         )}
-        {navOpen && view !== 'home' && (
+        {navOpen && (
           <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
         )}
 
         <main className={`main${view === 'chat' && inspectorOpen ? ' main--with-inspector' : ''}`}>
           {view === 'home' ? (
-            <HomeApp />
+            <HomeLanding
+              permission={permission}
+              appearance={appearance}
+              runtimeInfo={runtimeInfo}
+              onPermissionChange={setPermission}
+              onSend={sendFromHome}
+              onSteer={steer}
+              onStop={stop}
+              onHint={showFlash}
+            />
           ) : view === 'tasks' ? (
             <TaskCenter
               sessions={sessions}
@@ -1195,27 +1215,76 @@ export default function App() {
                 void openSession(id)
               }}
             />
-          ) : view === 'ops' ? (
-            <OpsCenter sessions={sessions} currentId={currentId} />
+          ) : view === 'proactive' ? (
+            <ProactivePage sessions={sessions} currentId={currentId} />
+          ) : view === 'memory' ? (
+            <MemoryPage sessions={sessions} currentId={currentId} />
+          ) : view === 'capability' ? (
+            <CapabilityPage />
+          ) : view === 'device' ? (
+            <HomeApp />
+          ) : view === 'voice' ? (
+            <VoicePage />
+          ) : view === 'observability' ? (
+            <ObservabilityPage sessions={sessions} currentId={currentId} />
+          ) : view === 'settings' ? (
+            <SettingsPage
+              tab={settingsTab}
+              onTab={(next) => openSettings(next)}
+              appearance={appearance}
+              onAppearance={updateAppearance}
+              metrics={metrics}
+              sessionId={currentId}
+              onWorkspaceSwitched={onWorkspaceSwitched}
+            />
           ) : (
             <>
-              {currentId && (
-                <div className="chathead">
-                  <h2 className="chathead__title">{title}</h2>
-                  {active && (
-                    <span className="chathead__live" role="status">
-                      正在执行…
-                    </span>
-                  )}
-                  <ContextUsage
-                    sessionId={currentId}
-                    turn={latestTurnId}
-                    usage={latestUsage}
-                    contextTokens={latestTurn?.contextTokens ?? 0}
-                    running={active}
-                  />
-                </div>
-              )}
+              <div className="chathead">
+                {currentId ? (
+                  <>
+                    {currentProject && (
+                      <span className="chathead__project" title={currentMeta?.cwd ?? undefined}>
+                        {currentProject} /
+                      </span>
+                    )}
+                    <h2 className="chathead__title">{title}</h2>
+                    {active && (
+                      <span className="chathead__live" role="status">
+                        正在执行…
+                      </span>
+                    )}
+                    <ContextUsage
+                      sessionId={currentId}
+                      turn={latestTurnId}
+                      usage={latestUsage}
+                      contextTokens={latestTurn?.contextTokens ?? 0}
+                      running={active}
+                    />
+                  </>
+                ) : (
+                  <h2 className="chathead__title">新对话</h2>
+                )}
+                <span className="chathead__spacer" />
+                <button
+                  className="icon-btn chathead__action"
+                  onClick={toggleInspector}
+                  type="button"
+                  aria-label={inspectorOpen ? '收起检视面板' : '展开检视面板'}
+                  aria-pressed={inspectorOpen}
+                  title={inspectorOpen ? '收起检视面板 (Ctrl+\\)' : '展开检视面板 (Ctrl+\\)'}
+                >
+                  <Icon name="panel" size={17} />
+                </button>
+                <button
+                  className="icon-btn chathead__action"
+                  onClick={openBrowse}
+                  type="button"
+                  aria-label="浏览工作区文件"
+                  title="文件：浏览工作区目录"
+                >
+                  <Icon name="folder" size={17} />
+                </button>
+              </div>
               {error && (
                 <div className="err" onClick={() => setError(null)} role="alert">
                   {error}
@@ -1274,6 +1343,7 @@ export default function App() {
                             key={segment.key}
                             meta={segment.meta}
                             items={segment.items}
+                            contextWindow={contextWindow}
                           />
                         )
                       }
@@ -1320,6 +1390,9 @@ export default function App() {
             }}
             workspace={workspacePath}
             runtimeInfo={runtimeInfo}
+            usage={latestUsage}
+            contextTokens={latestTurn?.contextTokens ?? 0}
+            turn={latestTurnId}
             onOpenFile={openFile}
             onStop={() => void stop()}
           />
@@ -1337,21 +1410,15 @@ export default function App() {
         />
       )}
 
-      {settingsTab !== null && (
-        <SettingsDialog
-          tab={settingsTab}
-          onTab={(next) => openSettings(next)}
-          appearance={appearance}
-          onAppearance={updateAppearance}
-          metrics={metrics}
-          sessionId={currentId}
-          onWorkspaceSwitched={onWorkspaceSwitched}
-          onClose={closeSettings}
-        />
-      )}
-
       {approvals.length > 0 && (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />
+      )}
+
+      {newSessionOpen && (
+        <NewSessionDialog
+          onClose={() => setNewSessionOpen(false)}
+          onCreate={createSession}
+        />
       )}
 
       {goalEditor && currentId && (

@@ -69,10 +69,10 @@ export function RuntimePanel({
 
   const loadInfo = useCallback(async () => {
     try {
-      const [nextInfo, toolList] = await Promise.all([
-        api.runtimeInfo(),
-        api.tools().catch(() => null),
-      ])
+      // 旧后端/精简测试桩可能没有 /tools：按接口不可用处理，不打断运行信息展示。
+      const toolTask =
+        typeof api.tools === 'function' ? api.tools().catch(() => null) : Promise.resolve(null)
+      const [nextInfo, toolList] = await Promise.all([api.runtimeInfo(), toolTask])
       setInfo(nextInfo)
       setTools(toolList ?? [])
       setToolsUnavailable(toolList === null)

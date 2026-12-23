@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" data-skin="whale" data-motion="on">
+<html lang="zh-CN" data-theme="light" data-skin="professional" data-motion="on">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/png" href="/whale-girl.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#eef3fb" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0c1832" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#17191d" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
       content="Universal Agent 控制台：对话与任务执行、智能体工作区与虚拟角色。"
@@ -16,16 +16,16 @@
       // 在首帧之前定外观，避免深色偏好下闪一下白屏。
       // 这段必须内联：等 JS bundle 加载完再设置就已经晚了。
       // 规则与 core/state/theme.ts 的 readAppearance()/applyAppearance() 必须一致：
-      // 地址栏 ?skin=&theme=&avatar=&motion= > localStorage ua.appearance
-      // > 旧版 ua.theme（带 chosen 标记）> 默认 鲸鱼工坊 + 深色。
+      // 地址栏 ?skin=&theme=&avatar=&motion= > localStorage ua.appearance.v2
+      // > 旧版 ua.theme（带 chosen 标记）> 默认 专业工作台 + 浅色。
       try {
         var params = new URLSearchParams(location.search)
-        var cfg = { themeId: 'whale', colorMode: 'dark', avatarEnabled: true, motionEnabled: true }
+        var cfg = { themeId: 'professional', colorMode: 'light', avatarEnabled: false, motionEnabled: true }
         if (localStorage.getItem('ua.theme.chosen') === '1') {
           var legacy = localStorage.getItem('ua.theme')
           if (legacy === 'light' || legacy === 'dark') cfg.colorMode = legacy
         }
-        var raw = localStorage.getItem('ua.appearance')
+        var raw = localStorage.getItem('ua.appearance.v2')
         if (raw) {
           var saved = JSON.parse(raw)
           if (saved.themeId === 'whale' || saved.themeId === 'professional')

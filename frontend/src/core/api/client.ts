@@ -9,6 +9,7 @@ import type {
   ExperienceListPage,
   ExperiencePatchInput,
   ExperienceRecordView,
+  ExtensionsStatus,
   FilePreview,
   GoalAmendInput,
   GoalControlResult,
@@ -871,6 +872,9 @@ export const api = {
 
   /** 加载失败被跳过的技能文件列表（非致命，但用户需要知道哪个技能没生效）。 */
   skillErrors: () => request<SkillError[]>('/skills/errors'),
+
+  /** 统一扩展能力视图：Skill 与 MCP 的启停/状态（旧后端无此端点时调用方需如实降级）。 */
+  extensions: () => request<ExtensionsStatus>('/extensions'),
 
   workspaces: () => request<WorkspacesView>('/workspaces'),
 

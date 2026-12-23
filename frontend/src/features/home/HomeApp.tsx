@@ -136,7 +136,7 @@ export function HomeApp() {
     <div className="home">
       <div className="home__inner">
         <header className="home__head">
-          <h2 className="home__title">家里</h2>
+          <h2 className="home__title">设备中心</h2>
           <span className="home__sub">{subtitle}</span>
           <span
             className={`home__conn home__conn--${connection}`}

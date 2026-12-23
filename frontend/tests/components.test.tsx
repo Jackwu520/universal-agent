@@ -25,6 +25,11 @@ const apiMocks = vi.hoisted(() => ({
   approvals: vi.fn(),
   cancel: vi.fn(),
   confirmCompletion: vi.fn(),
+  skills: vi.fn(),
+  skillErrors: vi.fn(),
+  extensions: vi.fn(),
+  worlds: vi.fn(),
+  tools: vi.fn(),
 }))
 
 vi.mock('../src/core/api/client', () => {
@@ -52,13 +57,21 @@ vi.mock('../src/core/api/client', () => {
   }
 })
 
+import { CapabilityPage } from '../src/features/capability/CapabilityPage'
 import { AvatarStage } from '../src/avatar/AvatarStage'
 import { ApiError } from '../src/core/api/client'
 import { ApprovalDialog } from '../src/features/chat/ApprovalDialog'
 import { Composer } from '../src/features/chat/Composer'
+import { filterPalette, skillItems, slashQuery } from '../src/features/chat/SlashPalette'
+import { NewSessionDialog } from '../src/features/chat/NewSessionDialog'
 import { Sidebar } from '../src/features/chat/Sidebar'
+import { HomeLanding } from '../src/features/home/HomeLanding'
+import { AppNav } from '../src/features/nav/AppNav'
 import { SettingsDialog } from '../src/features/settings/SettingsDialog'
+import { SettingsPage } from '../src/features/settings/SettingsPage'
 import { TaskCenter } from '../src/features/tasks/TaskCenter'
+import { VoicePage } from '../src/features/voice/VoicePage'
+import { VOICE_AUTOPLAY_KEY } from '../src/core/voice/announcer'
 import { FileDrawer } from '../src/features/workspace/FileDrawer'
 import { InspectorPanel } from '../src/features/workspace/InspectorPanel'
 import { WorkspaceSwitcher } from '../src/features/workspace/WorkspaceSwitcher'
@@ -117,6 +130,16 @@ beforeEach(() => {
     current: '/repo',
     options: [{ path: '/repo', name: 'repo', current: true, exists: true }],
   })
+  apiMocks.skills.mockResolvedValue([])
+  apiMocks.skillErrors.mockResolvedValue([])
+  apiMocks.extensions.mockResolvedValue({
+    external_tools_enabled: false,
+    admin_gate: false,
+    skills: [],
+    mcp_servers: [],
+  })
+  apiMocks.worlds.mockResolvedValue([])
+  apiMocks.tools.mockResolvedValue([])
 })
 
 describe('AvatarStage / Composer（阿墨与输入台）', () => {
@@ -211,6 +234,104 @@ describe('AvatarStage / Composer（阿墨与输入台）', () => {
   })
 })
 
+describe('Composer（/ 技能与命令面板）', () => {
+  const baseProps = {
+    streaming: false,
+    disabled: false,
+    permission: 'ask' as const,
+    fishMood: 'idle' as const,
+    avatarId: 'amo' as const,
+    avatarEnabled: false,
+    onPermissionChange: () => undefined,
+    onSteer: () => undefined,
+    onStop: () => undefined,
+    sessionId: 's1',
+  }
+
+  it('输入 / 弹出内置命令与已安装技能，过滤、方向键选择并填入后回车发送', async () => {
+    apiMocks.skills.mockResolvedValue([
+      {
+        name: 'docx',
+        description: '整理 Word 文档',
+        when: ['处理 docx'],
+        tools: ['write_file'],
+        path: null,
+      },
+      {
+        name: 'off',
+        description: '已停用的技能',
+        when: [],
+        tools: [],
+        path: null,
+        enabled: false,
+      },
+    ])
+    const onSend = vi.fn()
+    const user = userEvent.setup()
+    render(<Composer {...baseProps} onSend={onSend} />)
+    const input = screen.getByLabelText('输入消息') as HTMLTextAreaElement
+
+    await user.type(input, '/')
+    const listbox = await screen.findByRole('listbox', { name: '技能与命令' })
+    expect(within(listbox).getByText('/goal')).toBeInTheDocument()
+    expect(within(listbox).getByText('/help')).toBeInTheDocument()
+    expect(await within(listbox).findByText('/docx')).toBeInTheDocument()
+    // 停用的技能不列出
+    expect(within(listbox).queryByText('/off')).toBeNull()
+    expect(within(listbox).getByText('/goal clear')).toBeInTheDocument()
+
+    await user.type(input, 'do')
+    expect(within(listbox).getByText('/docx')).toBeInTheDocument()
+    expect(within(listbox).queryByText('/goal')).toBeNull()
+    expect(within(listbox).queryByText('/goal clear')).toBeNull()
+
+    // 方向键下移一项再回车：只填入输入框，不直接发送
+    await user.keyboard('{ArrowDown}{Enter}')
+    expect(input).toHaveValue('/docx ')
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(onSend).not.toHaveBeenCalled()
+
+    await user.keyboard('{Enter}')
+    expect(onSend).toHaveBeenCalledWith('/docx', [])
+  })
+
+  it('Esc 收起面板；面板打开时 Enter 不发送；点选条目填入 /goal', async () => {
+    const onSend = vi.fn()
+    const user = userEvent.setup()
+    render(<Composer {...baseProps} onSend={onSend} />)
+    const input = screen.getByLabelText('输入消息')
+
+    await user.type(input, '/help')
+    expect(await screen.findByRole('listbox', { name: '技能与命令' })).toBeInTheDocument()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(onSend).not.toHaveBeenCalled()
+
+    await user.clear(input)
+    await user.type(input, '/go')
+    const listbox = await screen.findByRole('listbox', { name: '技能与命令' })
+    await user.click(within(listbox).getByText('/goal'))
+    expect(input).toHaveValue('/goal ')
+    expect(screen.queryByRole('listbox')).toBeNull()
+  })
+
+  it('斜杠解析只认整段开头的 / 且未打空格；技能条目按启用状态生成', () => {
+    expect(slashQuery('/doc')).toBe('doc')
+    expect(slashQuery('/doc 参数')).toBeNull()
+    expect(slashQuery('看下 /usr/bin')).toBeNull()
+    expect(slashQuery('')).toBeNull()
+    const items = skillItems([
+      { name: 'docx', description: '', when: ['写文档'], tools: ['write_file', 'read_file'], path: null },
+      { name: 'off', description: '停用', when: [], tools: [], path: null, enabled: false },
+    ])
+    expect(items).toHaveLength(1)
+    expect(items[0].insert).toBe('/docx ')
+    expect(items[0].description).toBe('写文档')
+    expect(items[0].hint).toBe('技能 · write_file · read_file')
+    expect(filterPalette(items, 'write').map((item) => item.name)).toEqual(['docx'])
+  })
+})
+
 describe('ApprovalDialog（审批与拒绝）', () => {
   const request: ApprovalRequest = {
     tool_call_id: 'call_1',
@@ -245,40 +366,112 @@ describe('ApprovalDialog（审批与拒绝）', () => {
 })
 
 describe('Sidebar（左侧导航）', () => {
-  it('渲染历史会话、搜索过滤、任务中心导航与设置入口', async () => {
+  it('渲染历史会话、搜索过滤；新建会话走回调，不再承载页面导航', async () => {
     const user = userEvent.setup()
-    const onOpenTasks = vi.fn()
-    const onOpenSettings = vi.fn()
+    const onCreate = vi.fn()
     const onSelect = vi.fn()
     render(
       <Sidebar
         sessions={[meta('s1', '前端联调'), meta('s2', '后端重构')]}
         currentId="s1"
-        view="chat"
         open={false}
         onClose={() => undefined}
         onSelect={onSelect}
-        onCreate={() => undefined}
+        onCreate={onCreate}
         onRename={() => undefined}
         onDelete={() => undefined}
-        onOpenTasks={onOpenTasks}
-        onWorkspaceSwitched={() => undefined}
-        onOpenSettings={onOpenSettings}
       />,
     )
     expect(screen.getByText('历史会话')).toBeInTheDocument()
+    expect(screen.getByText('个人会话')).toBeInTheDocument()
     expect(screen.getByText('前端联调')).toBeInTheDocument()
     expect(screen.getByText('后端重构')).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: /任务中心/ }))
-    expect(onOpenTasks).toHaveBeenCalledTimes(1)
 
     await user.type(screen.getByLabelText('搜索会话'), '后端')
     expect(screen.queryByText('前端联调')).not.toBeInTheDocument()
     expect(screen.getByText('后端重构')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: '设置' }))
-    expect(onOpenSettings).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: /新建会话/ }))
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    // 页面导航只在左侧主导航栏里，会话二级栏不再重复入口
+    expect(screen.queryByRole('button', { name: /任务中心/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '设置' })).not.toBeInTheDocument()
+  })
+
+  it('按项目文件夹分组会话：组头可折叠、运行中显示转圈、等待批准显示红点', async () => {
+    const user = userEvent.setup()
+    const project = (id: string, title: string, cwd: string, created: string): SessionMeta => ({
+      session_id: id,
+      title,
+      created,
+      cwd,
+      parent_session: null,
+      format_version: 1,
+    })
+    render(
+      <Sidebar
+        sessions={[
+          project('a1', '只保留 main 分支', 'E:\\work\\industry-agent', '2026-12-17T12:00:00.000Z'),
+          project('a2', '查看 UA-R2-01 会话内容', 'E:\\work\\industry-agent', '2026-12-17T11:00:00.000Z'),
+          project('b1', '固件刷写脚本整理', '/home/me/sheep_feed_huida', '2026-12-16T12:00:00.000Z'),
+        ]}
+        currentId="a1"
+        open={false}
+        onClose={() => undefined}
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
+        runningId="a2"
+        approvalId="b1"
+      />,
+    )
+    expect(screen.getByText('industry-agent')).toBeInTheDocument()
+    expect(screen.getByText('sheep_feed_huida')).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: '运行中' })).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: '等待批准' })).toBeInTheDocument()
+
+    // 折叠项目组：组内会话隐藏，组头仍在
+    const groupHead = screen.getByRole('button', { name: /industry-agent/ })
+    expect(groupHead).toHaveAttribute('aria-expanded', 'true')
+    await user.click(groupHead)
+    expect(screen.queryByText('只保留 main 分支')).not.toBeInTheDocument()
+    expect(groupHead).toHaveAttribute('aria-expanded', 'false')
+  })
+})
+
+describe('NewSessionDialog（新建会话弹层）', () => {
+  it('列出个人会话与可用工作区，选项目会话后回传绑定工作区的创建参数', async () => {
+    const user = userEvent.setup()
+    apiMocks.workspaces.mockResolvedValue({
+      current: '/repo',
+      options: [
+        { path: '/repo', name: 'repo', current: true, exists: true },
+        { path: '/gone', name: 'gone', current: false, exists: false },
+      ],
+    })
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
+    expect(await screen.findByRole('dialog', { name: '新建会话' })).toBeInTheDocument()
+    const project = await screen.findByRole('radio', { name: /repo/ })
+    expect(screen.queryByRole('radio', { name: /gone/ })).not.toBeInTheDocument()
+    await user.click(project)
+    await user.click(screen.getByRole('button', { name: '创建会话' }))
+    expect(onCreate).toHaveBeenCalledWith({
+      title: '项目会话 · repo',
+      personal: false,
+      workspaceRoot: '/repo',
+    })
+  })
+
+  it('默认选个人会话；创建失败时显示错误', async () => {
+    const user = userEvent.setup()
+    apiMocks.workspaces.mockResolvedValue({ current: '/repo', options: [] })
+    const onCreate = vi.fn().mockRejectedValue(new Error('后端拒绝创建'))
+    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
+    await user.click(await screen.findByRole('button', { name: '创建会话' }))
+    expect(onCreate).toHaveBeenCalledWith({ title: '个人会话', personal: true })
+    expect(await screen.findByRole('alert')).toHaveTextContent('后端拒绝创建')
   })
 })
 
@@ -367,7 +560,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
     )
   }
 
-  it('四个标签：当前任务 / 执行活动 / 任务产物 / 运行信息', async () => {
+  it('三个标签：概览 / 运行 / 文件', async () => {
     const user = userEvent.setup()
     const onOpenFile = vi.fn()
     const onStop = vi.fn()
@@ -375,40 +568,34 @@ describe('InspectorPanel（右侧检视面板）', () => {
 
     expect(screen.getByLabelText('检视面板')).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual([
-      '当前任务',
-      '执行活动',
-      '任务产物',
-      '运行信息',
-    ])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['概览', '运行', '文件'])
 
-    // 当前任务
+    // 概览：上下文卡 + 当前任务
+    expect(screen.getByText('上下文用量')).toBeInTheDocument()
+    expect(screen.getByText('本轮缓存命中')).toBeInTheDocument()
     expect(screen.getByText('整理前端联调清单')).toBeInTheDocument()
     expect(screen.getByText(/第 1\/2 轮/)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '停止' }))
     expect(onStop).toHaveBeenCalledTimes(1)
 
-    // 执行活动
-    await user.click(screen.getByRole('tab', { name: /执行活动/ }))
+    // 运行：执行活动 + 运行信息
+    await user.click(screen.getByRole('tab', { name: /运行/ }))
     expect(screen.getByText('write_file')).toBeInTheDocument()
     expect(screen.getByText('read_file')).toBeInTheDocument()
     expect(screen.getByText('执行中…')).toBeInTheDocument()
+    expect(screen.getByText('opencode-go · deepseek-v4.1-flash')).toBeInTheDocument()
+    expect(screen.getByText('/repo')).toBeInTheDocument()
+    expect(screen.getByText('通知 已连接')).toBeInTheDocument()
+    expect(screen.getByText('对话流运行中')).toBeInTheDocument()
 
-    // 任务产物：只列写入类工具
-    await user.click(screen.getByRole('tab', { name: /任务产物/ }))
+    // 文件：只列写入类工具产物
+    await user.click(screen.getByRole('tab', { name: /文件/ }))
     const artifact = screen.getByRole('button', { name: /docs\/清单\.md/ })
     expect(screen.queryByText('README.md')).not.toBeInTheDocument()
     await user.click(artifact)
     expect(onOpenFile).toHaveBeenCalledWith('docs/清单.md')
     await user.click(screen.getByRole('button', { name: /浏览工作区目录/ }))
     expect(onOpenFile).toHaveBeenLastCalledWith('.')
-
-    // 运行信息
-    await user.click(screen.getByRole('tab', { name: /运行信息/ }))
-    expect(screen.getByText('opencode-go · deepseek-v4.1-flash')).toBeInTheDocument()
-    expect(screen.getByText('/repo')).toBeInTheDocument()
-    expect(screen.getByText('通知 已连接')).toBeInTheDocument()
-    expect(screen.getByText('对话流运行中')).toBeInTheDocument()
   })
 
   it('收起时变成一条可点击的「检视」轨道', () => {
@@ -631,7 +818,8 @@ describe('SettingsDialog › 外观（LookPane）', () => {
     const switches = screen.getAllByRole('switch')
     expect(switches).toHaveLength(2)
     await user.click(switches[0])
-    expect(onAppearance).toHaveBeenLastCalledWith({ ...DEFAULT_APPEARANCE, avatarEnabled: false })
+    expect(onAppearance).toHaveBeenLastCalledWith({ ...DEFAULT_APPEARANCE, avatarEnabled: true })
+    expect(DEFAULT_APPEARANCE.avatarEnabled).toBe(false)
     await user.click(switches[1])
     expect(onAppearance).toHaveBeenLastCalledWith({ ...DEFAULT_APPEARANCE, motionEnabled: false })
   })
@@ -709,5 +897,169 @@ describe('FileDrawer（文件抽屉）', () => {
     expect(screen.getByText('src')).toBeInTheDocument()
     expect(screen.getByRole('dialog', { name: '工作区文件' })).toBeInTheDocument()
     expect(apiMocks.tree).toHaveBeenCalledWith('.')
+  })
+})
+
+describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
+  it('主导航：未启用设备能力时隐藏设备中心，点击回调，待审批与运行中如实标出', async () => {
+    const user = userEvent.setup()
+    const onNavigate = vi.fn()
+    const { rerender } = render(
+      <AppNav
+        view="tasks"
+        worldEnabled={false}
+        open={false}
+        onClose={() => undefined}
+        onNavigate={onNavigate}
+        running
+        pendingApprovals={2}
+      />,
+    )
+    // 8 项（设备中心没有启用，不显示）；不含抽屉关闭按钮
+    const nav = screen.getByRole('navigation', { name: '主导航' })
+    expect(within(nav).getAllByRole('button')).toHaveLength(8)
+    expect(screen.queryByRole('button', { name: /设备中心/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('status', { name: '2 个待审批' })).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: '对话运行中' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '任务中心' })).toHaveAttribute('aria-current', 'page')
+
+    await user.click(screen.getByRole('button', { name: '能力中心' }))
+    expect(onNavigate).toHaveBeenCalledWith('capability')
+
+    rerender(
+      <AppNav
+        view="capability"
+        worldEnabled
+        open={false}
+        onClose={() => undefined}
+        onNavigate={onNavigate}
+        running={false}
+        pendingApprovals={0}
+      />,
+    )
+    expect(screen.getByRole('button', { name: '设备中心' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '能力中心' })).toHaveAttribute('aria-current', 'page')
+  })
+
+  it('首页落地页：能力卡片按真实能力显示，点卡片直接把提示词发出去或聚焦输入框', async () => {
+    const user = userEvent.setup()
+    const onSend = vi.fn()
+    const onHint = vi.fn()
+    render(
+      <HomeLanding
+        permission="ask"
+        appearance={{ ...DEFAULT_APPEARANCE, avatarEnabled: false }}
+        runtimeInfo={
+          { features: { reminders: true, attachments: true } } as unknown as never
+        }
+        onPermissionChange={() => undefined}
+        onSend={onSend}
+        onSteer={() => undefined}
+        onStop={() => undefined}
+        onHint={onHint}
+      />,
+    )
+    expect(
+      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /管理电脑文件/ })).toBeInTheDocument()
+    // 没有启用的 web 世界：搜索与研究不显示（不造假）
+    expect(screen.queryByRole('button', { name: /搜索与研究/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /安排日常任务/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /处理文档资料/ })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /安排日常任务/ }))
+    expect(onSend).toHaveBeenCalledWith('每天上午 9 点提醒我整理当天的待办事项', [])
+
+    await user.click(screen.getByRole('button', { name: /处理文档资料/ }))
+    expect(screen.getByLabelText('输入消息')).toHaveFocus()
+    expect(onHint).toHaveBeenCalled()
+  })
+
+  it('能力中心：技能清单、加载失败与 MCP 扩展状态来自后端，不伪造', async () => {
+    apiMocks.skills.mockResolvedValue([
+      {
+        name: 'pdf',
+        description: '处理 PDF 文档',
+        when: ['pdf'],
+        tools: ['read_file'],
+        path: null,
+        enabled: true,
+      },
+    ])
+    apiMocks.skillErrors.mockResolvedValue([{ path: 'broken/SKILL.md', message: '缺 frontmatter' }])
+    apiMocks.extensions.mockResolvedValue({
+      external_tools_enabled: true,
+      admin_gate: false,
+      skills: [{ name: 'pdf', kind: 'skill', enabled: true, state_label: '启用' }],
+      mcp_servers: [
+        { name: 'fs', kind: 'mcp', enabled: true, state_label: '已连接', detail: '只读目录' },
+      ],
+    })
+    render(<CapabilityPage />)
+    expect(screen.getByRole('heading', { level: 2, name: '能力中心' })).toBeInTheDocument()
+    expect(await screen.findByText(/处理 PDF 文档/)).toBeInTheDocument()
+    expect(screen.getByText(/缺 frontmatter/)).toBeInTheDocument()
+    expect(await screen.findByText('fs')).toBeInTheDocument()
+    expect(screen.getByText('只读目录')).toBeInTheDocument()
+    expect(screen.getByText(/外部工具总开关：已启用/)).toBeInTheDocument()
+  })
+
+  it('语音交互：状态如实展示，自动播报开关写入本地存储', async () => {
+    const user = userEvent.setup()
+    localStorage.removeItem(VOICE_AUTOPLAY_KEY)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          enabled: true,
+          available: false,
+          reason: '未安装 asr 模型',
+          asr: null,
+          tts: 'edge',
+          sample_rate: 16000,
+          tts_sample_rate: 24000,
+          speakers: null,
+          missing: ['funasr'],
+        }),
+      })),
+    )
+    try {
+      render(<VoicePage />)
+      expect(await screen.findByText('不可用')).toBeInTheDocument()
+      expect(screen.getByText('未安装 asr 模型')).toBeInTheDocument()
+      expect(screen.getByText('funasr')).toBeInTheDocument()
+      const sw = screen.getByRole('switch', { name: /回答结束后自动播报/ })
+      expect(sw).toHaveAttribute('aria-checked', 'true')
+      await user.click(sw)
+      expect(sw).toHaveAttribute('aria-checked', 'false')
+      expect(localStorage.getItem(VOICE_AUTOPLAY_KEY)).toBe('0')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('系统设置整页：四个页签切换回调，外观面板按当前外观渲染', async () => {
+    const user = userEvent.setup()
+    const onTab = vi.fn()
+    render(
+      <SettingsPage
+        tab="look"
+        onTab={onTab}
+        appearance={DEFAULT_APPEARANCE}
+        onAppearance={() => undefined}
+        metrics={null}
+        sessionId={null}
+        onWorkspaceSwitched={() => undefined}
+      />,
+    )
+    expect(screen.getByRole('heading', { level: 2, name: '系统设置' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '外观' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('id', 'settings-pane-look')
+    await user.click(screen.getByRole('tab', { name: '模型与额度' }))
+    expect(onTab).toHaveBeenCalledWith('model')
+    expect(screen.getAllByRole('tab')).toHaveLength(4)
   })
 })

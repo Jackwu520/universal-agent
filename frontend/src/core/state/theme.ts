@@ -24,7 +24,7 @@ export interface AppearanceConfig {
   motionEnabled: boolean
 }
 
-export const APPEARANCE_KEY = 'ua.appearance'
+export const APPEARANCE_KEY = 'ua.appearance.v2'
 /** 同一标签页内的外观变化事件（storage 事件只在其他标签页触发）。 */
 export const APPEARANCE_EVENT = 'ua:appearance'
 
@@ -33,8 +33,16 @@ const LEGACY_THEME_KEY = 'ua.theme'
 const LEGACY_THEME_CHOSEN_KEY = 'ua.theme.chosen'
 
 export const SKINS: ReadonlyArray<{ id: SkinId; label: string; desc: string }> = [
-  { id: 'whale', label: '鲸鱼工坊', desc: '深海女仆皮肤，保留案头鲸阿墨的完整气质' },
-  { id: 'professional', label: '专业工作台', desc: '克制配色、清晰层级，适合长时间开发与阅读' },
+  {
+    id: 'professional',
+    label: '专业工作台',
+    desc: '暖纸底色与松绿主色，克制清晰，适合长时间开发与阅读',
+  },
+  {
+    id: 'whale',
+    label: '鲸鱼工坊',
+    desc: '深海女仆皮肤，保留案头鲸阿墨与完整角色动效（可选）',
+  },
 ]
 
 export const COLOR_MODES: ReadonlyArray<{ id: ColorMode; label: string; desc: string }> = [
@@ -44,10 +52,10 @@ export const COLOR_MODES: ReadonlyArray<{ id: ColorMode; label: string; desc: st
 ]
 
 export const DEFAULT_APPEARANCE: AppearanceConfig = {
-  themeId: 'whale',
-  colorMode: 'dark',
+  themeId: 'professional',
+  colorMode: 'light',
   avatarId: 'amo',
-  avatarEnabled: true,
+  avatarEnabled: false,
   motionEnabled: true,
 }
 
@@ -85,7 +93,7 @@ function legacyAppearance(): Partial<AppearanceConfig> {
 /**
  * 读取当前生效的外观配置。
  * 优先级：地址栏参数（`?skin=professional&theme=light&avatar=off`，截图/分享用）
- * > localStorage 里保存的用户选择 > 旧版 `ua.theme` 迁移 > 默认（鲸鱼工坊 + 深色）。
+ * > localStorage 里保存的用户选择 > 旧版 `ua.theme` 迁移 > 默认（专业工作台 + 浅色）。
  */
 export function readAppearance(): AppearanceConfig {
   let stored: Partial<AppearanceConfig> = {}

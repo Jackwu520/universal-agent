@@ -2,68 +2,128 @@ import { useMemo, useState } from 'react'
 
 import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
-import { WorkspaceSwitcher } from '../workspace/WorkspaceSwitcher'
 
-export type SidebarView = 'chat' | 'tasks' | 'ops'
-
+/**
+ * 会话二级栏：只在对话工作区左侧常驻（主导航在它左边的 AppNav）。
+ * 按项目文件夹分组、可折叠，搜索、重命名、删除、运行中/待审批状态点保持不变。
+ */
 interface SidebarProps {
   sessions: SessionMeta[]
   currentId: string | null
-  view: SidebarView
+  /** 窄屏抽屉展开态（桌面端常驻）。 */
   open: boolean
   onClose: () => void
   onSelect: (id: string) => void
   onCreate: () => void
   onRename: (id: string, title: string) => void
   onDelete: (id: string) => void
-  /** 左侧导航 —— 任务中心（TASK-05 / TASK-07）。 */
-  onOpenTasks: () => void
-  /** FE-04：统一操作台（记忆 / 经验 / 调度 / 后台作业 / 运行与上下文）。 */
-  onOpenOps?: () => void
-  /** 工作区切换成功后让文件树缓存失效。 */
-  onWorkspaceSwitched: () => void
-  /** 设置对话框由 App 持有：侧栏底部这一枚按钮与顶栏齿轮指向同一个入口。 */
-  onOpenSettings: () => void
+  /** 当前有会话在跑：行尾显示转圈（没有该会话的实时状态时不传）。 */
+  runningId?: string | null
+  /** 当前有会话在等待审批：行尾显示红点。 */
+  approvalId?: string | null
+}
+
+interface SessionGroup {
+  key: string
+  label: string
+  personal: boolean
+  items: SessionMeta[]
+  latest: number
+}
+
+const COLLAPSED_KEY = 'ua.sidebar.collapsed'
+
+function readCollapsed(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, boolean> = {}
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (value === true) out[key] = true
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function folderLabel(cwd: string): { key: string; label: string } {
+  const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+  const label = normalized.split('/').filter(Boolean).pop() || normalized || '项目'
+  return { key: normalized || label, label }
+}
+
+/** 会话归属的项目分组：个人会话单列，其余按工作区目录（cwd）聚合。 */
+function groupOf(item: SessionMeta): { key: string; label: string; personal: boolean } {
+  if (item.personal === true || !item.cwd) {
+    return { key: '__personal__', label: '个人会话', personal: true }
+  }
+  return { ...folderLabel(item.cwd), personal: false }
 }
 
 export function Sidebar({
   sessions,
   currentId,
-  view,
   open,
   onClose,
   onSelect,
   onCreate,
   onRename,
   onDelete,
-  onOpenTasks,
-  onOpenOps,
-  onWorkspaceSwitched,
-  onOpenSettings,
+  runningId = null,
+  approvalId = null,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readCollapsed)
+
+  const toggleGroup = (key: string) => {
+    setCollapsed((prev) => {
+      const next = { ...prev, [key]: !prev[key] }
+      if (!next[key]) delete next[key]
+      try {
+        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next))
+      } catch {
+        // 隐私模式写不进去：本次会话内仍然生效。
+      }
+      return next
+    })
+  }
 
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase()
-    if (!keyword) return sessions
-    return sessions.filter((item) =>
-      `${item.title ?? ''} ${item.session_id}`.toLowerCase().includes(keyword),
-    )
+    const sorted = [...sessions].sort((a, b) => timeOf(b.created) - timeOf(a.created))
+    if (!keyword) return sorted
+    return sorted.filter((item) => {
+      const group = groupOf(item)
+      return `${item.title ?? ''} ${item.session_id} ${group.label}`.toLowerCase().includes(keyword)
+    })
   }, [sessions, query])
 
-  // 按时间分组，"今天 / 昨天 / 本周 / 更早"四段。
-  // 会话一多，一条平铺的列表就没有可扫读的结构，找上周那个会话只能靠翻。
-  const groups = useMemo(() => {
-    const buckets = new Map<string, SessionMeta[]>()
+  // 按项目文件夹分组：项目在前（最近活跃的靠前），个人会话殿后。
+  const groups = useMemo<SessionGroup[]>(() => {
+    const buckets = new Map<string, SessionGroup>()
     for (const item of visible) {
-      const label = dayBucket(item.created)
-      const list = buckets.get(label)
-      if (list) list.push(item)
-      else buckets.set(label, [item])
+      const info = groupOf(item)
+      const existing = buckets.get(info.key)
+      if (existing) {
+        existing.items.push(item)
+        existing.latest = Math.max(existing.latest, timeOf(item.created))
+      } else {
+        buckets.set(info.key, {
+          ...info,
+          items: [item],
+          latest: timeOf(item.created),
+        })
+      }
     }
-    return Array.from(buckets.entries())
+    return Array.from(buckets.values()).sort((a, b) => {
+      if (a.personal !== b.personal) return a.personal ? 1 : -1
+      return b.latest - a.latest
+    })
   }, [visible])
 
   const commit = () => {
@@ -74,15 +134,17 @@ export function Sidebar({
     setEditing(null)
   }
 
+  const searching = query.trim().length > 0
+
   return (
-    <aside className={`sidebar${open ? ' is-open' : ''}`}>
+    <aside className={`sidebar${open ? ' is-open' : ''}`} aria-label="会话">
       <div className="sidebar__top">
         <div className="sidebar__toprow">
-          <span className="sidebar__eyebrow">工作台</span>
+          <span className="sidebar__eyebrow">会话</span>
           <button
             className="icon-btn sidebar__close"
             onClick={onClose}
-            title="收起侧边栏"
+            title="收起会话栏"
             aria-label="收起侧边栏"
             type="button"
           >
@@ -99,12 +161,13 @@ export function Sidebar({
           <Icon name="search" size={15} className="searchbox__icon" />
           <input
             className="searchbox__input"
-            placeholder="搜索会话"
+            data-sidebar-search
+            placeholder="搜索会话、项目"
             aria-label="搜索会话"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
-          {query.length > 0 && (
+          {query.length > 0 ? (
             <button
               className="searchbox__clear"
               type="button"
@@ -114,31 +177,12 @@ export function Sidebar({
             >
               <Icon name="x" size={12} />
             </button>
+          ) : (
+            <kbd className="searchbox__kbd" aria-hidden="true">
+              Ctrl K
+            </kbd>
           )}
         </label>
-
-        <nav className="sidenav" aria-label="主导航">
-          <button
-            type="button"
-            className={`sidenav__item${view === 'tasks' ? ' is-on' : ''}`}
-            aria-current={view === 'tasks' ? 'page' : undefined}
-            onClick={onOpenTasks}
-          >
-            <Icon name="zap" size={15} />
-            <span>任务中心</span>
-          </button>
-          {onOpenOps && (
-            <button
-              type="button"
-              className={`sidenav__item${view === 'ops' ? ' is-on' : ''}`}
-              aria-current={view === 'ops' ? 'page' : undefined}
-              onClick={onOpenOps}
-            >
-              <Icon name="sliders" size={15} />
-              <span>操作台</span>
-            </button>
-          )}
-        </nav>
       </div>
 
       <nav className="session-list" aria-label="会话列表">
@@ -150,105 +194,142 @@ export function Sidebar({
           </div>
         )}
 
-        {groups.map(([label, items]) => (
-          <div className="session-group" key={label}>
-            <div className="session-group__label">{label}</div>
-            {items.map((item) => {
-              const active = item.session_id === currentId && view === 'chat'
-              const title = item.title || '未命名会话'
+        {groups.map((group) => {
+          const isCollapsed = !searching && collapsed[group.key] === true
+          const groupIcon = group.personal ? 'message' : isCollapsed ? 'folder' : 'folderOpen'
+          return (
+            <div
+              className={`sgroup${isCollapsed ? ' is-collapsed' : ''}`}
+              key={group.key}
+              data-project={group.label}
+            >
+              <button
+                type="button"
+                className="sgroup__head"
+                aria-expanded={!isCollapsed}
+                onClick={() => toggleGroup(group.key)}
+                title={group.personal ? '个人会话' : `项目：${group.label}`}
+              >
+                <Icon name={groupIcon} size={14} />
+                <span className="sgroup__name">{group.label}</span>
+                <span className="sgroup__count">{group.items.length}</span>
+                <Icon name="chevronDown" size={13} className="sgroup__chev" />
+              </button>
 
-              if (editing === item.session_id) {
-                return (
-                  <input
-                    key={item.session_id}
-                    className="session-rename"
-                    autoFocus
-                    value={draft}
-                    aria-label="会话标题"
-                    onChange={(event) => setDraft(event.target.value)}
-                    onBlur={commit}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') commit()
-                      if (event.key === 'Escape') setEditing(null)
-                    }}
-                  />
-                )
-              }
+              {!isCollapsed && (
+                <div className="sgroup__items">
+                  {group.items.map((item) => {
+                    const active = item.session_id === currentId
+                    const title = item.title || '未命名会话'
+                    const running = runningId === item.session_id
+                    const waiting = !running && approvalId === item.session_id
 
-              return (
-                <div
-                  key={item.session_id}
-                  className={`session-item${active ? ' active' : ''}`}
-                  onClick={() => onSelect(item.session_id)}
-                  role="button"
-                  tabIndex={0}
-                  aria-current={active ? 'page' : undefined}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      onSelect(item.session_id)
+                    if (editing === item.session_id) {
+                      return (
+                        <input
+                          key={item.session_id}
+                          className="session-rename"
+                          autoFocus
+                          value={draft}
+                          aria-label="会话标题"
+                          onChange={(event) => setDraft(event.target.value)}
+                          onBlur={commit}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') commit()
+                            if (event.key === 'Escape') setEditing(null)
+                          }}
+                        />
+                      )
                     }
-                  }}
-                >
-                  <span className="session-item__title">{title}</span>
-                  <span className="session-item__time">{relative(item.created)}</span>
-                  <span className="session-item__ops">
-                    <button
-                      className="icon-btn"
-                      title="重命名"
-                      aria-label={`重命名 ${title}`}
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        setEditing(item.session_id)
-                        setDraft(title)
-                      }}
-                    >
-                      <Icon name="pencil" size={13} />
-                    </button>
-                    <button
-                      className="icon-btn icon-btn--danger"
-                      title="删除"
-                      aria-label={`删除 ${title}`}
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        if (
-                          window.confirm(
-                            `删除会话「${title}」？\n它会移入 _trash 目录，可手动恢复。`,
-                          )
-                        ) {
-                          onDelete(item.session_id)
-                        }
-                      }}
-                    >
-                      <Icon name="trash" size={13} />
-                    </button>
-                  </span>
+
+                    return (
+                      <div
+                        key={item.session_id}
+                        className={`session-item${active ? ' active' : ''}`}
+                        onClick={() => onSelect(item.session_id)}
+                        role="button"
+                        tabIndex={0}
+                        aria-current={active ? 'page' : undefined}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault()
+                            onSelect(item.session_id)
+                          }
+                        }}
+                      >
+                        <span className="session-item__title">{title}</span>
+                        {(running || waiting) && (
+                          <span className="session-item__state">
+                            {running ? (
+                              <span
+                                className="session-spin"
+                                role="status"
+                                aria-label="运行中"
+                              />
+                            ) : (
+                              <span
+                                className="session-dot"
+                                role="status"
+                                aria-label="等待批准"
+                                title="等待批准"
+                              />
+                            )}
+                          </span>
+                        )}
+                        <span className="session-item__time">{relative(item.created)}</span>
+                        <span className="session-item__ops">
+                          <button
+                            className="icon-btn"
+                            title="重命名"
+                            aria-label={`重命名 ${title}`}
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              setEditing(item.session_id)
+                              setDraft(title)
+                            }}
+                          >
+                            <Icon name="pencil" size={13} />
+                          </button>
+                          <button
+                            className="icon-btn icon-btn--danger"
+                            title="删除"
+                            aria-label={`删除 ${title}`}
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation()
+                              if (
+                                window.confirm(
+                                  `删除会话「${title}」？\n它会移入 _trash 目录，可手动恢复。`,
+                                )
+                              ) {
+                                onDelete(item.session_id)
+                              }
+                            }}
+                          >
+                            <Icon name="trash" size={13} />
+                          </button>
+                        </span>
+                      </div>
+                    )
+                  })}
                 </div>
-              )
-            })}
-          </div>
-        ))}
+              )}
+            </div>
+          )
+        })}
       </nav>
 
       <div className="sidebar__footer">
-        <WorkspaceSwitcher onSwitched={onWorkspaceSwitched} />
-        <div className="sidebar__footrow">
-          <span className="sidebar__count">{sessions.length} 个会话</span>
-          <button
-            type="button"
-            className="sidebar__action"
-            title="模型、主题、角色与高级设置"
-            onClick={onOpenSettings}
-          >
-            <Icon name="settings" size={14} />
-            设置
-          </button>
-        </div>
+        <span className="sidebar__count">{sessions.length} 个会话</span>
       </div>
     </aside>
   )
+}
+
+function timeOf(iso: string): number {
+  const value = new Date(iso).getTime()
+  return Number.isNaN(value) ? 0 : value
 }
 
 function relative(iso: string): string {
@@ -257,21 +338,9 @@ function relative(iso: string): string {
   const diff = Date.now() - created
   const minute = 60_000
   if (diff < minute) return '刚刚'
-  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分前`
+  if (diff < 60 * minute) return `${Math.floor(diff / minute)} 分钟前`
   if (diff < 24 * 60 * minute) return `${Math.floor(diff / (60 * minute))} 小时前`
+  if (diff < 7 * 24 * 60 * minute) return `${Math.floor(diff / (24 * 60 * minute))} 天前`
   const date = new Date(created)
-  return `${date.getMonth() + 1}-${String(date.getDate()).padStart(2, '0')}`
-}
-
-/** 会话按自然日归档，避免"3 天前 / 2 周前"这种要靠心算的标签。 */
-function dayBucket(iso: string): string {
-  const created = new Date(iso).getTime()
-  if (Number.isNaN(created)) return '更早'
-  const now = new Date()
-  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-  const day = 86_400_000
-  if (created >= midnight) return '今天'
-  if (created >= midnight - day) return '昨天'
-  if (created >= midnight - 6 * day) return '本周'
-  return '更早'
+  return `${date.getMonth() + 1}月${date.getDate()}日`
 }

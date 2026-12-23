@@ -23,3 +23,17 @@ export function cacheHitLabel(usage: Usage): string {
   const amount = `缓存命中 ${formatTokenCount(usage.cache_read_tokens)}`
   return rate === null ? amount : `${amount}（${Math.round(rate)}%）`
 }
+
+/**
+ * 上下文占比：最近一轮 prompt token（输入 + 缓存命中）/ 上下文窗口。
+ * 窗口来自后端配置；未知或非正数时返回 null——不拿一个假分母凑数字。
+ */
+export function contextShareLabel(
+  contextTokens: number,
+  contextWindow: number | null | undefined,
+): string | null {
+  if (!contextWindow || contextWindow <= 0 || contextTokens <= 0) return null
+  const share = (contextTokens / contextWindow) * 100
+  const text = share >= 10 ? share.toFixed(0) : share.toFixed(1)
+  return `上下文 ${text}%`
+}

@@ -19,7 +19,7 @@ function setUrl(query: string): void {
 }
 
 describe('normalizeAppearance', () => {
-  it('空值与垃圾值一律回落到默认外观（鲸鱼工坊 + 深色）', () => {
+  it('空值与垃圾值一律回落到默认外观（专业工作台 + 浅色）', () => {
     expect(normalizeAppearance(undefined)).toEqual(DEFAULT_APPEARANCE)
     expect(normalizeAppearance(null)).toEqual(DEFAULT_APPEARANCE)
     expect(normalizeAppearance('dark')).toEqual(DEFAULT_APPEARANCE)
@@ -81,9 +81,11 @@ describe('readAppearance', () => {
     expect(readAppearance().colorMode).toBe('light')
   })
 
-  it('旧版 ua.theme 没被用户选过（无 chosen 标记）时不迁移', () => {
+  it('旧版 ua.theme 没被用户选过（无 chosen 标记）时不迁移，沿用默认浅色', () => {
     localStorage.setItem('ua.theme', 'light')
-    expect(readAppearance().colorMode).toBe('dark')
+    expect(readAppearance().colorMode).toBe('light')
+    localStorage.setItem('ua.theme', 'dark')
+    expect(readAppearance().colorMode).toBe('light')
   })
 
   it('新键优先于旧键', () => {

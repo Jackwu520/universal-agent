@@ -177,7 +177,7 @@ export function SettingsDialog({
 
 // ————————————————— 模型与额度 —————————————————
 
-function ModelPane({ readOnly }: { readOnly: boolean }) {
+export function ModelPane({ readOnly }: { readOnly: boolean }) {
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [usage, setUsage] = useState<UsageView | null>(null)
   const [draft, setDraft] = useState<Record<string, string>>({})
@@ -539,7 +539,7 @@ function UsageBlocks({
  * ① 关掉只是模型看不到，不改变后台连接（MQTT 的线程还在）；
  * ② 关掉 ≠ 禁止——`shell` 还在，模型照样能敲 adb 命令碰手机。
  */
-function CapsPane() {
+export function CapsPane() {
   const [worlds, setWorlds] = useState<WorldInfo[] | null>(null)
   const [totalTools, setTotalTools] = useState<number | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -638,7 +638,7 @@ function CapsPane() {
 
 // ————————————————— 外观 —————————————————
 
-function LookPane({
+export function LookPane({
   appearance,
   onAppearance,
 }: {
@@ -769,7 +769,7 @@ function LookPane({
 
 // ————————————————— 高级 —————————————————
 
-function AdvancedPane({
+export function AdvancedPane({
   metrics,
   onWorkspaceSwitched,
   sessionId,

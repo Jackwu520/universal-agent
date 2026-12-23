@@ -1,46 +1,72 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
- * ?view=home|tasks|ops · ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
+ * ?view=home(默认)|chat|tasks|proactive|memory|capability|device|voice|observability|settings
+ * ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
+ * 旧链接兼容：`?view=home`（原「家里」）→ 设备中心；`?view=ops`（原「操作台」）→ 记忆中心。
  * 只做读写与解析，不持有 React 状态；App 在状态变化时调用 replaceState（不塞历史记录）。
  */
 
 import type { PermissionMode, SessionEvent } from '../core/contracts/types'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 
-export type View = 'chat' | 'tasks' | 'ops' | 'home'
+export type View =
+  | 'home'
+  | 'chat'
+  | 'tasks'
+  | 'proactive'
+  | 'memory'
+  | 'capability'
+  | 'device'
+  | 'voice'
+  | 'observability'
+  | 'settings'
 
-export function readView(): View {
-  const view = new URLSearchParams(window.location.search).get('view')
-  if (view === 'home') return 'home'
-  if (view === 'tasks') return 'tasks'
-  if (view === 'ops') return 'ops'
-  return 'chat'
+const VIEWS: readonly View[] = [
+  'home',
+  'chat',
+  'tasks',
+  'proactive',
+  'memory',
+  'capability',
+  'device',
+  'voice',
+  'observability',
+  'settings',
+]
+
+function isView(value: string | null): value is View {
+  return value !== null && (VIEWS as readonly string[]).includes(value)
 }
 
-/** 非 chat 视图（任务中心 / 操作台 / 家里）不显示文件抽屉与目录浏览。 */
-function isNonChatView(view: string | null): boolean {
-  return view === 'home' || view === 'tasks' || view === 'ops'
+export function readView(): View {
+  const params = new URLSearchParams(window.location.search)
+  const view = params.get('view')
+  // 旧链接：原「家里」与「操作台」分别落到设备中心与记忆中心。
+  if (view === 'home') return 'device'
+  if (view === 'ops') return 'memory'
+  if (isView(view)) return view
+  // 没有 view 参数时：带会话/文件/浏览参数直接进对话；带设置参数进系统设置；否则是首页。
+  if (params.get('session') || params.get('file') || params.get('browse') === '1') return 'chat'
+  if (params.get('settings')) return 'settings'
+  return 'home'
 }
 
 /** 旧链接 `?view=code&file=…` 与新的 `?file=…` 一样：在对话里滑出文件抽屉。 */
 export function readFileFromUrl(): string | null {
   // 手机上不提供文件预览（方案 A）：直接忽略地址里的文件参数。
   if (window.matchMedia('(max-width: 720px)').matches) return null
-  const params = new URLSearchParams(window.location.search)
-  if (isNonChatView(params.get('view'))) return null
-  const file = params.get('file')
+  if (readView() !== 'chat') return null
+  const file = new URLSearchParams(window.location.search).get('file')
   return file && file.trim() ? file : null
 }
 
 /** `?browse=1`：不点具体文件，直接把文件抽屉开在「浏览工作区目录」上。 */
 export function readBrowseFromUrl(): boolean {
   if (window.matchMedia('(max-width: 720px)').matches) return false
-  const params = new URLSearchParams(window.location.search)
-  const view = params.get('view')
-  if (isNonChatView(view)) return false
-  return params.get('browse') === '1'
+  if (readView() !== 'chat') return false
+  return new URLSearchParams(window.location.search).get('browse') === '1'
 }
 
 /** `?settings=model|caps|look|advanced` 直接打开设置到对应标签（`settings=1` 等同 model）。 */

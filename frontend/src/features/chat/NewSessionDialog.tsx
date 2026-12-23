@@ -1,0 +1,171 @@
+import { useEffect, useRef, useState } from 'react'
+
+import { api } from '../../core/api/client'
+import type { WorkspaceOption } from '../../core/contracts/types'
+import { Icon } from '../../shared/Icon'
+
+export interface NewSessionInput {
+  title: string
+  personal: boolean
+  workspaceRoot?: string
+}
+
+interface NewSessionDialogProps {
+  onClose: () => void
+  /** 创建成功后由调用方关闭弹层；失败时抛错，这里显示原因。 */
+  onCreate: (input: NewSessionInput) => Promise<void>
+}
+
+/**
+ * 新建会话弹层：显式选「个人会话」或某个项目工作区。
+ *
+ * 为什么不用 `window.prompt`：原生输入框不能列出工作区、无法校验，也不好看；
+ * 个人会话不加载项目 AGENTS.md，项目会话必须绑定后端白名单里真实存在的工作区。
+ */
+export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
+  const [options, setOptions] = useState<WorkspaceOption[] | null>(null)
+  const [selected, setSelected] = useState<string>('personal')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const boxRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .workspaces()
+      .then((view) => {
+        if (cancelled) return
+        setOptions(view.options.filter((item) => item.exists))
+      })
+      .catch(() => {
+        if (!cancelled) setOptions([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [busy, onClose])
+
+  const submit = async () => {
+    if (busy) return
+    let input: NewSessionInput
+    if (selected === 'personal') {
+      input = { title: '个人会话', personal: true }
+    } else {
+      const picked = options?.find((item) => item.path === selected)
+      if (!picked) {
+        setError('请选择一个有效的工作区')
+        return
+      }
+      input = { title: `项目会话 · ${picked.name}`, personal: false, workspaceRoot: picked.path }
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await onCreate(input)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="newsession"
+      onClick={() => {
+        if (!busy) onClose()
+      }}
+    >
+      <div
+        className="newsession__box"
+        ref={boxRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建会话"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="newsession__head">
+          <h2 className="newsession__title">新建会话</h2>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="关闭新建会话"
+            title="关闭（Esc）"
+          >
+            <Icon name="x" size={15} />
+          </button>
+        </div>
+        <p className="newsession__hint">
+          个人会话不加载项目规范；项目会话会绑定到所选工作区，文件与 Shell 都在该目录里工作。
+        </p>
+
+        <div className="newsession__list" role="radiogroup" aria-label="会话类型">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selected === 'personal'}
+            className={`newsession__opt${selected === 'personal' ? ' is-on' : ''}`}
+            onClick={() => setSelected('personal')}
+          >
+            <span className="newsession__radio" aria-hidden="true" />
+            <span className="newsession__text">
+              <span className="newsession__name">
+                个人会话 <span className="newsession__tag">不绑定项目</span>
+              </span>
+              <span className="newsession__path">日常问答与个人事务，不读取项目 AGENTS.md</span>
+            </span>
+          </button>
+
+          {options === null && <p className="railfoot">正在读取工作区列表…</p>}
+          {options?.map((item) => (
+            <button
+              key={item.path}
+              type="button"
+              role="radio"
+              aria-checked={selected === item.path}
+              className={`newsession__opt${selected === item.path ? ' is-on' : ''}`}
+              onClick={() => setSelected(item.path)}
+            >
+              <span className="newsession__radio" aria-hidden="true" />
+              <span className="newsession__text">
+                <span className="newsession__name">
+                  {item.name}
+                  {item.current && <span className="newsession__tag">当前工作区</span>}
+                </span>
+                <span className="newsession__path" title={item.path}>
+                  {item.path}
+                </span>
+              </span>
+            </button>
+          ))}
+          {options !== null && options.length === 0 && (
+            <p className="railfoot">后端没有返回可用工作区，只能创建个人会话。</p>
+          )}
+        </div>
+
+        {error && (
+          <p className="newsession__error" role="alert">
+            {error}
+          </p>
+        )}
+
+        <div className="newsession__foot">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button type="button" className="btn btn--primary" onClick={() => void submit()} disabled={busy}>
+            {busy ? '创建中…' : '创建会话'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}

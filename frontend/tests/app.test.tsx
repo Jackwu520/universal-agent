@@ -32,6 +32,8 @@ const apiMocks = vi.hoisted(() => ({
   usage: vi.fn(),
   setWorld: vi.fn(),
   skills: vi.fn(),
+  skillErrors: vi.fn(),
+  extensions: vi.fn(),
   workspaces: vi.fn(),
   switchWorkspace: vi.fn(),
   tree: vi.fn(),
@@ -268,6 +270,15 @@ beforeEach(() => {
     persistent: false,
   })
   apiMocks.ackNotices.mockResolvedValue({ acked: 0, last_id: 0, unread: 0 })
+  apiMocks.skills.mockResolvedValue([])
+  apiMocks.skillErrors.mockResolvedValue([])
+  apiMocks.extensions.mockResolvedValue({
+    external_tools_enabled: false,
+    admin_gate: false,
+    skills: [],
+    mcp_servers: [],
+  })
+  apiMocks.worlds.mockResolvedValue([])
   apiMocks.tasks.mockResolvedValue(EMPTY_TASKS_PAGE)
   apiMocks.memories.mockResolvedValue({
     items: [],
@@ -306,7 +317,17 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(await screen.findByText('read_file')).toBeInTheDocument()
   })
 
-  it('不设置 ?session= 时不自动进入任何会话，显示起手式；?view=tasks 进入任务中心', async () => {
+  it('不设置 ?session= 时不自动进入任何会话，显示首页落地页；?view=tasks 进入任务中心', async () => {
+    window.history.replaceState({}, '', '/')
+    const first = render(<App />)
+    // 新外壳：默认进入对话首页（hero + 输入框），不自动打开任何会话
+    expect(
+      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
+    ).toBeInTheDocument()
+    expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
+    expect(apiMocks.getSession).not.toHaveBeenCalled()
+    first.unmount()
+
     window.history.replaceState({}, '', '/?view=tasks')
     render(<App />)
     expect(screen.getByRole('heading', { level: 2, name: '任务中心' })).toBeInTheDocument()
@@ -317,9 +338,11 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     // 任务视图不自动打开会话：不会把任何会话详情当作「当前会话」加载
     expect(apiMocks.getSession).not.toHaveBeenCalled()
 
-    // 从顶栏目的地切回对话：回到空屏起手式
+    // 从左侧主导航切回「对话」：没有当前会话时回到首页落地页
     fireEvent.click(screen.getByRole('button', { name: '对话' }))
-    expect(screen.getByText('要做什么？')).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
+    ).toBeInTheDocument()
   })
 
   it('审批与拒绝：待审批弹出对话框，拒绝回传 approved=false 并关闭', async () => {
@@ -386,23 +409,49 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByText('实时输出中')).toBeInTheDocument()
   })
 
-  it('主题切换：顶栏按钮切到浅色并持久化到 ua.appearance，角色仍保留', async () => {
+  it('默认外观：专业工作台 + 浅色，顶栏按钮切到深色并持久化，默认不挂载阿墨', async () => {
     render(<App />)
-    expect(screen.getByRole('button', { name: /喂阿墨一口白米饭/ })).toBeInTheDocument()
-    expect(document.documentElement.dataset.skin).toBe('whale')
-    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(screen.queryByRole('button', { name: /喂阿墨一口白米饭/ })).not.toBeInTheDocument()
+    expect(document.documentElement.dataset.skin).toBe('professional')
+    expect(document.documentElement.dataset.theme).toBe('light')
 
-    fireEvent.click(screen.getByRole('button', { name: '切换到浅色' }))
-    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('light'))
-    expect(document.documentElement.dataset.skin).toBe('whale')
+    fireEvent.click(screen.getByRole('button', { name: '切换到深色' }))
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'))
+    expect(document.documentElement.dataset.skin).toBe('professional')
     const saved = JSON.parse(localStorage.getItem(APPEARANCE_KEY) ?? '{}') as {
       colorMode?: string
       themeId?: string
       avatarEnabled?: boolean
     }
-    expect(saved.colorMode).toBe('light')
-    expect(saved.themeId).toBe('whale')
-    expect(saved.avatarEnabled).toBe(true)
+    expect(saved.colorMode).toBe('dark')
+    expect(saved.themeId).toBe('professional')
+    expect(saved.avatarEnabled).toBe(false)
+  })
+
+  it('快捷键：Ctrl+K 聚焦侧栏搜索，Ctrl+\\ 收起或展开右侧检视面板', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    render(<App />)
+    await screen.findByText('帮我看看 README')
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    expect(screen.getByLabelText('搜索会话')).toHaveFocus()
+
+    const toggle = () =>
+      screen
+        .getAllByRole('button', { name: /(收起|展开)检视面板/ })
+        .find((button) => button.hasAttribute('aria-pressed'))
+        ?.getAttribute('aria-pressed')
+    const before = toggle()
+    fireEvent.keyDown(window, { key: '\\', ctrlKey: true })
+    await waitFor(() => expect(toggle()).not.toBe(before))
+  })
+
+  it('可选鲸鱼工坊皮肤：?skin=whale&theme=dark&avatar=on 仍保留阿墨角色', async () => {
+    window.history.replaceState({}, '', '/?skin=whale&theme=dark&avatar=on')
+    render(<App />)
+    expect(document.documentElement.dataset.skin).toBe('whale')
+    expect(document.documentElement.dataset.theme).toBe('dark')
+    expect(screen.getByRole('button', { name: /喂阿墨一口白米饭/ })).toBeInTheDocument()
   })
 
   it('?skin=professional&theme=light&avatar=off&motion=off：首屏即专业皮肤且不挂载角色', async () => {
@@ -413,6 +462,22 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(document.documentElement.dataset.motion).toBe('off')
     expect(screen.queryByRole('button', { name: /喂阿墨一口白米饭/ })).not.toBeInTheDocument()
     expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
+  })
+
+  it('新建会话弹层：从侧栏打开，默认创建个人会话并进入新会话', async () => {
+    window.history.replaceState({}, '', '/?view=chat')
+    apiMocks.createSession.mockResolvedValue({ ...META, session_id: 's2', title: '个人会话' })
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: /新建会话/ }))
+    const dialog = await screen.findByRole('dialog', { name: '新建会话' })
+    fireEvent.click(within(dialog).getByRole('button', { name: '创建会话' }))
+    await waitFor(() =>
+      expect(apiMocks.createSession).toHaveBeenCalledWith({ title: '个人会话', personal: true }),
+    )
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '新建会话' })).not.toBeInTheDocument(),
+    )
   })
 
   it('文件抽屉：从顶栏打开工作区目录浏览，关闭后不遮挡对话', async () => {
@@ -428,7 +493,7 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     )
   })
 
-  it('?view=ops：统一操作台可达（顶栏目的地 + 侧栏入口）；通知中心展示后端历史并上报已读游标', async () => {
+  it('?view=ops：旧操作台链接兼容跳到记忆中心；通知中心展示后端历史并上报已读游标', async () => {
     window.history.replaceState({}, '', '/?view=ops')
     apiMocks.noticesHistory.mockResolvedValue({
       items: [
@@ -447,12 +512,12 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
       persistent: false,
     })
     render(<App />)
-    expect(screen.getByRole('heading', { level: 2, name: '操作台' })).toBeInTheDocument()
+    // 旧 ?view=ops 链接映射到「记忆中心」（操作台的记忆 / 经验两个页签）
+    expect(screen.getByRole('heading', { level: 2, name: '记忆中心' })).toBeInTheDocument()
     expect(await screen.findByText('没有符合条件的记忆。')).toBeInTheDocument()
-    expect(apiMocks.runtimeInfo).toHaveBeenCalled()
     expect(apiMocks.memories).toHaveBeenCalled()
-    // 顶栏目的地与侧栏导航都提供「操作台」入口
-    expect(screen.getAllByRole('button', { name: '操作台' }).length).toBeGreaterThanOrEqual(2)
+    // 左侧主导航提供「记忆中心」入口，且内存中心为当前页
+    expect(screen.getAllByRole('button', { name: '记忆中心' }).length).toBeGreaterThanOrEqual(1)
 
     const noticeBtn = await screen.findByRole('button', { name: /通知中心（1 条未读）/ })
     fireEvent.click(noticeBtn)
@@ -462,7 +527,9 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() => expect(apiMocks.ackNotices).toHaveBeenCalledWith(1))
 
     fireEvent.click(screen.getByRole('button', { name: '对话' }))
-    expect(screen.getByText('要做什么？')).toBeInTheDocument()
+    expect(
+      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
+    ).toBeInTheDocument()
   })
 
   it('审批推送 task/approval-requested：立即触发即时轮询、生成通知，must_confirm=true 时隐藏「本会话全部允许」', async () => {

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import type { AssistantItem, ProcessItem, TurnMeta, TurnStatus } from '../../core/state/chat'
 import { formatDuration } from '../../core/state/chat'
 import { Icon, type IconName } from '../../shared/Icon'
-import { cacheHitLabel } from '../../shared/usage'
+import { cacheHitLabel, contextShareLabel } from '../../shared/usage'
 import { AssistantMessage, NoteMessage } from './Message'
 import { ToolCard } from './ToolCard'
 
@@ -21,6 +21,8 @@ import { ToolCard } from './ToolCard'
 interface ProcessBlockProps {
   meta: TurnMeta
   items: ProcessItem[]
+  /** 上下文窗口（token，来自后端设置）；未知时摘要行只显示缓存命中，不显示占比。 */
+  contextWindow?: number | null
 }
 
 const ICON: Record<TurnStatus, IconName> = {
@@ -41,7 +43,7 @@ const LABEL: Record<TurnStatus, string> = {
   incomplete: '未完成',
 }
 
-export function ProcessBlock({ meta, items }: ProcessBlockProps) {
+export function ProcessBlock({ meta, items, contextWindow }: ProcessBlockProps) {
   const running = meta.status === 'running'
   const [override, setOverride] = useState<{ running: boolean; open: boolean } | null>(null)
   const expanded = override && override.running === running ? override.open : running
@@ -106,6 +108,9 @@ export function ProcessBlock({ meta, items }: ProcessBlockProps) {
   ) {
     parts.push(cacheHitLabel(usage))
   }
+  // 上下文占比跟着同一轮走：窗口已知才有分母，不展开也能看到这一轮用了多少上下文。
+  const share = contextShareLabel(meta.contextTokens, contextWindow)
+  if (share) parts.push(share)
   if (hasDuration) parts.push(formatDuration(elapsedMs))
   if (!running && meta.error) parts.unshift(meta.error)
 

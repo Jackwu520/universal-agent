@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
 import { QuotaCard } from '../../avatar/QuotaCard'
@@ -9,6 +9,14 @@ import { stopAnnounce } from '../../core/voice/announcer'
 import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voice/voiceClient'
 import { Icon } from '../../shared/Icon'
 import { PermissionPicker } from './PermissionPicker'
+import {
+  BUILTIN_COMMANDS,
+  filterPalette,
+  skillItems,
+  slashQuery,
+  SlashPalette,
+  type PaletteItem,
+} from './SlashPalette'
 
 interface ComposerProps {
   streaming: boolean
@@ -126,6 +134,56 @@ export function Composer({
     node.style.height = 'auto'
     node.style.height = `${Math.min(node.scrollHeight, 220)}px`
   }, [text])
+
+  // —— `/` 技能与命令面板 ——
+  // 只在整段文本以 `/` 开头且还没打空格时出现（与后端斜杠命令的识别口径一致）。
+  const [skillList, setSkillList] = useState<PaletteItem[] | null>(null)
+  const [paletteLoading, setPaletteLoading] = useState(false)
+  const [paletteDismissed, setPaletteDismissed] = useState(false)
+  const [paletteActive, setPaletteActive] = useState(0)
+  const skillRequested = useRef(false)
+  const slash = slashQuery(text)
+  const paletteOpen = slash !== null && !paletteDismissed && !disabled
+  const paletteItems = useMemo(
+    () => filterPalette([...BUILTIN_COMMANDS, ...(skillList ?? [])], slash ?? ''),
+    [slash, skillList],
+  )
+  const activeIndex = paletteItems.length ? Math.min(paletteActive, paletteItems.length - 1) : 0
+
+  // 首次打开面板时懒取一次已安装技能；取不到也保留内置命令。
+  useEffect(() => {
+    if (!paletteOpen || skillRequested.current) return
+    skillRequested.current = true
+    setPaletteLoading(true)
+    Promise.resolve()
+      .then(() => api.skills())
+      .then((list) => setSkillList(skillItems(Array.isArray(list) ? list : [])))
+      .catch(() => {
+        skillRequested.current = false
+        setSkillList([])
+      })
+      .finally(() => setPaletteLoading(false))
+  }, [paletteOpen])
+
+  // 查询串变了就把高亮拉回第一条。
+  useEffect(() => {
+    setPaletteActive(0)
+  }, [slash])
+
+  const pickPaletteItem = useCallback((item: PaletteItem) => {
+    stopAnnounce()
+    setText(item.insert)
+    setPaletteDismissed(true)
+    setPaletteActive(0)
+    // 保持焦点并把光标放到末尾，方便接着补参数
+    requestAnimationFrame(() => {
+      const node = ref.current
+      if (!node) return
+      node.focus()
+      const end = item.insert.length
+      node.setSelectionRange(end, end)
+    })
+  }, [])
 
   // 语音能力探测：只有后端明确 enabled 且 available 才露出语音按钮，否则不影响现有界面。
   useEffect(() => {
@@ -388,6 +446,15 @@ export function Composer({
   return (
     <div className={`composer${permission === 'allow' ? ' composer--loose' : ''}`}>
       <div className="composer__inner">
+        {paletteOpen && (
+          <SlashPalette
+            items={paletteItems}
+            active={activeIndex}
+            loading={paletteLoading}
+            onPick={pickPaletteItem}
+            onHover={setPaletteActive}
+          />
+        )}
         <AvatarStage
           avatarId={avatarId}
           enabled={avatarEnabled}
@@ -464,10 +531,21 @@ export function Composer({
                 ? '先选择一个会话'
                 : streaming
                   ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
-                  : '输入消息，Enter 发送；可粘贴 / 拖入文件'
+                  : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
             }
             disabled={disabled}
-            onChange={(event) => setText(event.target.value)}
+            aria-expanded={paletteOpen}
+            aria-controls={paletteOpen ? 'composer-palette' : undefined}
+            aria-autocomplete="list"
+            aria-activedescendant={
+              paletteOpen && paletteItems.length
+                ? `composer-palette-opt-${activeIndex}`
+                : undefined
+            }
+            onChange={(event) => {
+              setText(event.target.value)
+              setPaletteDismissed(false)
+            }}
             onPaste={(event) => {
               const files = Array.from(event.clipboardData.items)
                 .filter((item) => item.kind === 'file')
@@ -479,6 +557,37 @@ export function Composer({
               }
             }}
             onKeyDown={(event) => {
+              if (paletteOpen && !event.nativeEvent.isComposing) {
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault()
+                  if (paletteItems.length) {
+                    setPaletteActive((activeIndex + 1) % paletteItems.length)
+                  }
+                  return
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  if (paletteItems.length) {
+                    setPaletteActive((activeIndex - 1 + paletteItems.length) % paletteItems.length)
+                  }
+                  return
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setPaletteDismissed(true)
+                  return
+                }
+                if (
+                  (event.key === 'Enter' || event.key === 'Tab') &&
+                  !event.shiftKey &&
+                  paletteItems.length
+                ) {
+                  // 面板开着时 Enter 只把选中项填进输入框，不直接发送
+                  event.preventDefault()
+                  pickPaletteItem(paletteItems[activeIndex])
+                  return
+                }
+              }
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
                 submit()

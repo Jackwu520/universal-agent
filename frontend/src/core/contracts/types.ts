@@ -283,12 +283,40 @@ export interface SkillInfo {
   when: string[]
   tools: string[]
   path: string | null
+  /** 启停状态由后端扩展视图给出；缺失时按启用处理（兼容旧 fixture）。 */
+  enabled?: boolean
 }
 
 /** `GET /skills/errors`：加载失败被跳过的技能文件（不致命，但必须让人看见）。 */
 export interface SkillError {
   path: string
   message: string
+}
+
+/** `GET /extensions`：技能与 MCP 的统一扩展状态（六态语义，启停彼此独立）。 */
+export interface ExtensionEntry {
+  name: string
+  kind: string
+  enabled?: boolean
+  state?: string
+  state_label?: string
+  description?: string
+  version?: string | null
+  when?: string[]
+  tools?: string[]
+  world?: string
+  detail?: string
+  config_error?: string | null
+  last_error?: string | null
+  missing_dependencies?: string[]
+}
+
+export interface ExtensionsStatus {
+  external_tools_enabled?: boolean
+  admin_gate?: boolean
+  state_labels?: Record<string, string>
+  skills?: ExtensionEntry[]
+  mcp_servers?: ExtensionEntry[]
 }
 
 export interface TreeEntry {
