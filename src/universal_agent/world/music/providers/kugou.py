@@ -196,10 +196,14 @@ def window_titles(*, needle: str = "酷狗") -> list[str]:
     import ctypes
     import ctypes.wintypes as wt
 
-    user32 = ctypes.windll.user32
+    # Win32 专属入口用 getattr 取：非 Windows 平台的类型桩里没有 windll / WINFUNCTYPE。
+    windll = getattr(ctypes, "windll", None)
+    winfunctype = getattr(ctypes, "WINFUNCTYPE", None)
+    if windll is None or not callable(winfunctype):
+        return []
+    user32 = windll.user32
     found: list[str] = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
     def _callback(hwnd: int, _lparam: int) -> bool:
         length = user32.GetWindowTextLengthW(hwnd)
         if length:
@@ -210,7 +214,8 @@ def window_titles(*, needle: str = "酷狗") -> list[str]:
                 found.append(text)
         return True
 
-    user32.EnumWindows(_callback, 0)
+    enum_proc = winfunctype(ctypes.c_bool, wt.HWND, wt.LPARAM)(_callback)
+    user32.EnumWindows(enum_proc, 0)
     return found
 
 
@@ -218,7 +223,12 @@ def _startfile(url: str) -> tuple[bool, str]:
     """交给系统默认浏览器打开。返回 `(是否成功, 失败原因)`。"""
     try:
         if _IS_WINDOWS:
-            os.startfile(url)  # 打开 URL，不是执行任意命令
+            startfile = getattr(
+                os, "startfile", None
+            )  # 只有 Windows 才有；打开 URL，不是执行任意命令
+            if startfile is None:
+                return False, "当前系统没有 os.startfile"
+            startfile(url)
             return True, ""
         opened = webbrowser.open(url)
         return opened, "" if opened else "系统没有可用的浏览器"

@@ -112,3 +112,9 @@ disallow_untyped_decorators = false
 # 只会变成又一份需要维护的谎言。
 module = ["jsonschema", "jsonschema.*", "referencing", "referencing.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# 可选依赖（documents / voice / desktop 用到的 pypdf、docx、numpy、webview）按需安装，
+# 默认 CI 环境不装它们；这里只忽略“找不到模块”，装了包的环境仍按包内类型正常检查。
+module = ["pypdf", "pypdf.*", "docx", "numpy", "numpy.*", "webview"]
+ignore_missing_imports = true

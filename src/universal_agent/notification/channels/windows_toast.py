@@ -85,9 +85,21 @@ def _beep() -> None:
     try:
         import winsound
 
-        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        # 用 getattr 取 Win32 专属入口：非 Windows 的类型桩里没有这两个属性。
+        beep = getattr(winsound, "MessageBeep", None)
+        if callable(beep):
+            beep(getattr(winsound, "MB_ICONASTERISK", 0))
     except Exception:  # pragma: no cover - 无音频设备/非 Windows 时静默跳过
         _LOGGER.debug("winsound beep unavailable", exc_info=True)
+
+
+def _is_win32() -> bool:
+    """运行时判断平台。
+
+    不写成函数内的 `sys.platform` 直接比较：mypy 会按目标平台把分支剪成永远成立，
+    Linux 上就会把后面的实现整段报成 unreachable。
+    """
+    return sys.platform == "win32"
 
 
 async def show_windows_toast(
@@ -97,7 +109,7 @@ async def show_windows_toast(
     timeout_s: float = TOAST_TIMEOUT_S,
 ) -> DeliveryOutcome:
     """异步弹出一条 Windows 系统 Toast。失败如实返回 accepted=False 与原因。"""
-    if sys.platform != "win32":
+    if not _is_win32():
         return DeliveryOutcome(accepted=False, error="windows toast is only available on win32")
     env = dict(os.environ)
     env["UA_TOAST_TITLE"] = title or _APP_ID
