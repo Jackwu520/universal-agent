@@ -452,9 +452,7 @@ def test_runtime_mcp_disable_persists_and_reenable(tmp_path: Path) -> None:
             assert "t_echo" not in runtime.tools.names
             assert runtime.mcp_server_status("echo")["state"] == "installed_disabled"
             # 已加载过的工具定义即使被旧一轮带到提示词里，禁用后调用也必须被拒。
-            denied = await stale.handler(
-                _ctx(), stale.args_model.model_validate({"text": "hi"})
-            )
+            denied = await stale.handler(_ctx(), stale.args_model.model_validate({"text": "hi"}))
             assert denied.is_error and "已禁用" in denied.content
             worlds = json.loads((tmp_path / ".ua" / "worlds.json").read_text(encoding="utf-8"))
             assert worlds["mcp:echo"] is False
