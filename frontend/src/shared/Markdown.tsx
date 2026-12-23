@@ -18,10 +18,42 @@ export function Markdown({ text }: { text: string }) {
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
         components={{ pre: CodeBlock, table: TableBlock, code: InlineCode }}
       >
-        {text}
+        {normalizeOrderedLists(text)}
       </ReactMarkdown>
     </div>
   )
+}
+
+const ORDERED_ITEM = /^ {0,3}\d+\.\s/
+const ANY_LIST_ITEM = /^ {0,3}(?:[-*+]|\d+\.)\s/
+const CODE_FENCE = /^(`{3,}|~{3,})/
+
+/**
+ * 给紧贴在段落后面的有序列表补空行。
+ *
+ * CommonMark 只允许以 `1.` 开头的有序列表中断段落；模型常写成
+ * `**仅见标题/摘要（…）**` 后紧跟 `4. xxx`（前一个列表停在 3），按规范会被当成
+ * 上一段的续行，整份来源清单糊成一大段。代码块内不处理，其余位置若有序列表项
+ * 紧跟非列表文字则补一个空行，让它照常渲染成列表。
+ */
+export function normalizeOrderedLists(text: string): string {
+  const out: string[] = []
+  let fence: string | null = null
+  for (const line of text.split('\n')) {
+    const fenceMatch = CODE_FENCE.exec(line.trimStart())
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0]
+      fence = fence === null ? marker : fence === marker ? null : fence
+      out.push(line)
+      continue
+    }
+    if (fence === null && ORDERED_ITEM.test(line)) {
+      const prev = out.length > 0 ? out[out.length - 1] : ''
+      if (prev.trim() !== '' && !ANY_LIST_ITEM.test(prev)) out.push('')
+    }
+    out.push(line)
+  }
+  return out.join('\n')
 }
 
 // ————————————————— 正文里的文件路径（点击 → 右侧文件抽屉） —————————————————
