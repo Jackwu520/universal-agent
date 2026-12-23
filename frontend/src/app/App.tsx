@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 
 import type { AvatarMood } from '../avatar/AvatarStage'
 import { api, errorText } from '../core/api/client'
@@ -65,7 +66,6 @@ import { Icon } from '../shared/Icon'
 import {
   broadcastSessionsChanged,
   lastPermission,
-  readBrowseFromUrl,
   readFileFromUrl,
   readPermission,
   readSettingsTab,
@@ -85,6 +85,11 @@ const PROMPTS = [
 
 const INSPECTOR_KEY = 'ua.inspector.open'
 const TERMINAL_KEY = 'ua.terminal.open'
+// 中间代码工作区与右侧智能体之间的分隔：宽度记在本地，默认给智能体 460px。
+const AGENT_WIDTH_KEY = 'ua.agent.pane.width'
+const AGENT_WIDTH_DEFAULT = 460
+const AGENT_WIDTH_MIN = 320
+const CODE_WIDTH_MIN = 280
 
 /** 产品通知流里会推动界面状态同步的结构化事件（与后端 NOTICE_STREAM_EVENTS 白名单对齐）。 */
 const PRODUCT_NOTICE_TYPES = new Set([
@@ -142,6 +147,16 @@ function defaultTerminalOpen(): boolean {
   }
 }
 
+function readAgentWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(AGENT_WIDTH_KEY))
+    if (Number.isFinite(raw) && raw >= AGENT_WIDTH_MIN) return Math.round(raw)
+  } catch {
+    // 读不到就用默认宽度。
+  }
+  return AGENT_WIDTH_DEFAULT
+}
+
 /** 顶栏标题：桌面端对话/任务等页面有自己的页眉，这里只在窄屏显示当前页面名。 */
 const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
   tasks: '任务中心',
@@ -178,11 +193,15 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
   const [doneUntil, setDoneUntil] = useState(0)
-  // 文件抽屉：只在对话里、从右侧滑出的只读浮层，默认不占列（方案 A「净台」）。
+  // 中间代码工作区：当前预览的文件路径（null = 浏览工作区目录树），对话页常驻。
   const [filePath, setFilePath] = useState<string | null>(readFileFromUrl)
-  const [browseOpen, setBrowseOpen] = useState(readBrowseFromUrl)
-  const [fileMax, setFileMax] = useState(false)
-  // 右侧检视面板（当前任务 / 执行活动 / 任务产物 / 运行信息），与文件抽屉互斥展开。
+  // 中间代码工作区与右侧智能体之间的分隔：可拖动，右侧智能体列宽度记在本地。
+  const [agentWidth, setAgentWidth] = useState(readAgentWidth)
+  const [splitDragging, setSplitDragging] = useState(false)
+  const splitRef = useRef<HTMLDivElement | null>(null)
+  const agentWidthRef = useRef(agentWidth)
+  const splitDragRef = useRef<{ startX: number; startWidth: number; max: number } | null>(null)
+  // 右侧检视面板（模型输入 / 运行 / 文件）：收展不再影响中间代码区。
   const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
   // 底部终端面板（PyCharm 式底部工具窗）：默认收起，状态记在本地。
   const [terminalOpen, setTerminalOpen] = useState(defaultTerminalOpen)
@@ -315,11 +334,9 @@ export default function App() {
 
   const switchView = useCallback((next: View) => {
     setView(next)
-    // 文件抽屉与检视面板只属于对话：去别的页面时顺手合上，回来不带残留。
+    // 代码工作区只属于对话：去别的页面时回到目录树，回来不带上次预览残留。
     if (next !== 'chat') {
       setFilePath(null)
-      setBrowseOpen(false)
-      setFileMax(false)
       setNavOpen(false)
     }
     setUrlParams({
@@ -333,20 +350,7 @@ export default function App() {
   const openFile = useCallback(
     (path: string) => {
       setView('chat')
-      setBrowseOpen(false)
-      setFilePath(path)
-      // 右侧检视面板与文件抽屉互斥：抽屉展开时先收起面板，不互相遮挡。
-      if (path !== '.') {
-        setInspectorOpen(false)
-        try {
-          localStorage.setItem(INSPECTOR_KEY, '0')
-        } catch {
-          // ignore
-        }
-      } else {
-        setFilePath(null)
-        setBrowseOpen(true)
-      }
+      setFilePath(path === '.' ? null : path)
       setUrlParams({ view: null, browse: path === '.' ? '1' : null, file: path === '.' ? null : path })
     },
     [],
@@ -355,28 +359,88 @@ export default function App() {
   const openBrowse = useCallback(() => {
     setView('chat')
     setFilePath(null)
-    setBrowseOpen(true)
-    setInspectorOpen(false)
     setUrlParams({ view: null, file: null, browse: '1' })
   }, [])
 
   const closeFile = useCallback(() => {
     setFilePath(null)
-    setBrowseOpen(false)
-    setFileMax(false)
     setUrlParams({ file: null, browse: null })
   }, [])
+
+  // 分隔条拖拽：把右侧智能体列宽度限制在 [AGENT_WIDTH_MIN, 容器宽 - 代码区下限]。
+  const applyAgentWidth = useCallback((next: number, max?: number) => {
+    const containerWidth = splitRef.current?.clientWidth ?? 0
+    const upper =
+      max ??
+      (containerWidth > 0
+        ? Math.max(AGENT_WIDTH_MIN, containerWidth - CODE_WIDTH_MIN)
+        : Number.POSITIVE_INFINITY)
+    const clamped = Math.min(Math.max(Math.round(next), AGENT_WIDTH_MIN), upper)
+    agentWidthRef.current = clamped
+    setAgentWidth(clamped)
+    return clamped
+  }, [])
+
+  const persistAgentWidth = useCallback((value: number) => {
+    try {
+      localStorage.setItem(AGENT_WIDTH_KEY, String(value))
+    } catch {
+      // 隐私模式写不进去：本次会话内拖动仍然生效。
+    }
+  }, [])
+
+  const onSplitDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const container = splitRef.current
+    const max = container
+      ? Math.max(AGENT_WIDTH_MIN, container.clientWidth - CODE_WIDTH_MIN)
+      : AGENT_WIDTH_MIN
+    splitDragRef.current = { startX: event.clientX, startWidth: agentWidthRef.current, max }
+    setSplitDragging(true)
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  }, [])
+
+  const onSplitMove = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      const drag = splitDragRef.current
+      if (!drag) return
+      // 分隔条往左拖（clientX 变小）→ 右侧智能体变宽；往右拖 → 中间代码区变宽。
+      applyAgentWidth(drag.startWidth + (drag.startX - event.clientX), drag.max)
+    },
+    [applyAgentWidth],
+  )
+
+  const onSplitUp = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (!splitDragRef.current) return
+      splitDragRef.current = null
+      setSplitDragging(false)
+      event.currentTarget.releasePointerCapture?.(event.pointerId)
+      persistAgentWidth(agentWidthRef.current)
+    },
+    [persistAgentWidth],
+  )
+
+  const onSplitKey = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+      event.preventDefault()
+      const delta = event.key === 'ArrowLeft' ? 24 : -24
+      const next = applyAgentWidth(agentWidthRef.current + delta)
+      persistAgentWidth(next)
+    },
+    [applyAgentWidth, persistAgentWidth],
+  )
+
+  const resetSplit = useCallback(() => {
+    const next = applyAgentWidth(AGENT_WIDTH_DEFAULT)
+    persistAgentWidth(next)
+  }, [applyAgentWidth, persistAgentWidth])
 
   const toggleInspector = useCallback(() => {
     setInspectorOpen((prev) => {
       const next = !prev
-      if (next) {
-        // 展开检视面板时收起文件抽屉，二者不叠在同一个右侧区域。
-        setFilePath(null)
-        setBrowseOpen(false)
-        setFileMax(false)
-        setUrlParams({ file: null, browse: null })
-      }
       try {
         localStorage.setItem(INSPECTOR_KEY, next ? '1' : '0')
       } catch {
@@ -445,8 +509,6 @@ export default function App() {
     setSettingsTab(tab)
     setView('settings')
     setFilePath(null)
-    setBrowseOpen(false)
-    setFileMax(false)
     setNavOpen(false)
     setUrlParams({ view: 'settings', settings: tab, file: null, browse: null })
   }, [])
@@ -1078,7 +1140,7 @@ export default function App() {
   const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
 
   return (
-    <div className="app">
+    <div className={`app${splitDragging ? ' app--resizing' : ''}`}>
       <header className="topbar">
         <button
           className="icon-btn topbar__menu"
@@ -1241,7 +1303,37 @@ export default function App() {
               onWorkspaceSwitched={onWorkspaceSwitched}
             />
           ) : (
-            <>
+            <div
+              className={`split${splitDragging ? ' is-dragging' : ''}`}
+              ref={splitRef}
+              style={{ '--agent-w': `${agentWidth}px` } as CSSProperties}
+            >
+              <FileDrawer
+                key={workspaceKey}
+                path={filePath}
+                maximized={false}
+                inline
+                onPick={openFile}
+                onMaximize={() => undefined}
+                onClose={closeFile}
+              />
+              <div
+                className="split__grip"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调整代码工作区与智能体的宽度"
+                aria-valuenow={agentWidth}
+                aria-valuemin={AGENT_WIDTH_MIN}
+                title="拖动调整代码区与智能体宽度（双击重置）"
+                tabIndex={0}
+                onPointerDown={onSplitDown}
+                onPointerMove={onSplitMove}
+                onPointerUp={onSplitUp}
+                onPointerCancel={onSplitUp}
+                onDoubleClick={resetSplit}
+                onKeyDown={onSplitKey}
+              />
+              <section className="split__agent" aria-label="智能体">
               <div className="chathead">
                 {currentId ? (
                   <>
@@ -1387,7 +1479,8 @@ export default function App() {
                 onStop={stop}
               />
               <TerminalDock open={terminalOpen} onToggle={toggleTerminal} workspace={workspacePath} />
-            </>
+              </section>
+            </div>
           )}
         </main>
 
@@ -1411,17 +1504,6 @@ export default function App() {
           />
         )}
       </div>
-
-      {view === 'chat' && (filePath !== null || browseOpen) && (
-        <FileDrawer
-          key={workspaceKey}
-          path={filePath}
-          maximized={fileMax}
-          onPick={openFile}
-          onMaximize={setFileMax}
-          onClose={closeFile}
-        />
-      )}
 
       {approvals.length > 0 && (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />

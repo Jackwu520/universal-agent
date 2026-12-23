@@ -2004,10 +2004,16 @@ a {
 
 .composer__footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 6px 12px;
   min-height: 24px;
   margin-top: 10px;
+}
+
+/* 输入台底栏在较窄的智能体列里放不下时整项换行，别把文字压成竖排单字 */
+.composer__footer > * {
+  flex: none;
 }
 
 .composer__meta {
@@ -2483,6 +2489,7 @@ kbd {
   font-size: 13.5px;
   color: var(--ink-3);
   border-bottom: 2px solid transparent;
+  white-space: nowrap;
   transition: color 120ms, border-color 120ms;
 }
 

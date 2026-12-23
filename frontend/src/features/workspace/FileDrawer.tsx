@@ -14,16 +14,28 @@ interface FileDrawerProps {
   onPick: (path: string) => void
   onMaximize: (next: boolean) => void
   onClose: () => void
+  /**
+   * 固定内嵌在对话页中间栏（代码工作区）：不再是从右侧滑出的浮层，
+   * 不画遮罩、不响应 Esc 关闭、不提供放大/关闭按钮；宽度由外层分隔条拖拽。
+   */
+  inline?: boolean
 }
 
 /**
- * 文件抽屉：从右侧滑出的临时浮层，只读预览一个文件，或浏览整个工作区目录树。
+ * 文件/代码面板：只读预览一个文件，或浏览整个工作区目录树。
  *
- * 方案 A「净台」：对话列永远占满宽度，文件不再是常驻的第三列，也不再把整页
- * 切成"代码工作区"。点工具卡上的文件路径就滑出来，看完关掉即走；想读整屏
- * 可以点「放大」铺满窗口。窄屏（≤720px）整个抽屉不出现——手机上只发指令、看结果。
+ * 对话页里以 `inline` 固定在中间栏（代码工作区），右侧留给智能体，中间可拖拽
+ * 调整两栏宽度；窄屏（≤1100px）中间代码区收起，只留智能体对话。
+ * 非 inline 时仍是从右侧滑出的浮层（独立用法：可放大到全屏、Esc 关闭）。
  */
-export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: FileDrawerProps) {
+export function FileDrawer({
+  path,
+  maximized,
+  onPick,
+  onMaximize,
+  onClose,
+  inline = false,
+}: FileDrawerProps) {
   const [mode, setMode] = useState<'preview' | 'browse'>(path ? 'preview' : 'browse')
   const [data, setData] = useState<FilePreview | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -83,8 +95,9 @@ export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: Fil
       })
   }, [path, mode])
 
-  // Esc：先退出全屏，再按一次关闭。
+  // Esc：先退出全屏，再按一次关闭。内嵌的代码工作区常驻，不参与 Esc 关闭。
   useEffect(() => {
+    if (inline) return
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return
       if (maximized) onMaximize(false)
@@ -92,7 +105,7 @@ export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: Fil
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [maximized, onMaximize, onClose])
+  }, [inline, maximized, onMaximize, onClose])
 
   const pick = useCallback(
     (next: string) => {
@@ -105,15 +118,8 @@ export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: Fil
   const browsing = mode === 'browse'
   const lang = path ? langOf(path) : null
 
-  return (
+  const pane = (
     <>
-      <div className="drawer-scrim" onClick={onClose} aria-hidden="true" />
-      <aside
-        className={`file-drawer${maximized ? ' is-max' : ''}`}
-        role="dialog"
-        aria-label={browsing ? '工作区文件' : '文件预览'}
-        aria-modal="false"
-      >
         <div className="file-drawer__head">
           {browsing ? (
             <>
@@ -144,24 +150,28 @@ export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: Fil
               <span>{browsing ? '预览' : '浏览'}</span>
             </button>
           )}
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => onMaximize(!maximized)}
-            title={maximized ? '还原' : '放大到全屏'}
-            aria-label={maximized ? '还原文件抽屉' : '放大到全屏'}
-          >
-            <Icon name={maximized ? 'collapse' : 'expand'} size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            title="关闭（Esc）"
-            aria-label={browsing ? '关闭文件浏览' : '关闭文件预览'}
-          >
-            <Icon name="x" size={15} />
-          </button>
+          {!inline && (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => onMaximize(!maximized)}
+                title={maximized ? '还原' : '放大到全屏'}
+                aria-label={maximized ? '还原文件抽屉' : '放大到全屏'}
+              >
+                <Icon name={maximized ? 'collapse' : 'expand'} size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onClose}
+                title="关闭（Esc）"
+                aria-label={browsing ? '关闭文件浏览' : '关闭文件预览'}
+              >
+                <Icon name="x" size={15} />
+              </button>
+            </>
+          )}
         </div>
 
         <div className="file-drawer__body">
@@ -203,6 +213,32 @@ export function FileDrawer({ path, maximized, onPick, onMaximize, onClose }: Fil
             </>
           )}
         </div>
+    </>
+  )
+
+  if (inline) {
+    return (
+      <section
+        className="file-drawer file-drawer--inline"
+        role="region"
+        aria-label="代码工作区"
+        aria-busy={loading || undefined}
+      >
+        {pane}
+      </section>
+    )
+  }
+
+  return (
+    <>
+      <div className="drawer-scrim" onClick={onClose} aria-hidden="true" />
+      <aside
+        className={`file-drawer${maximized ? ' is-max' : ''}`}
+        role="dialog"
+        aria-label={browsing ? '工作区文件' : '文件预览'}
+        aria-modal="false"
+      >
+        {pane}
       </aside>
     </>
   )

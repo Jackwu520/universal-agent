@@ -1663,3 +1663,95 @@
     width: 100vw;
   }
 }
+/* ============================================================================
+   对话页：中间代码工作区 + 右侧智能体（中间分隔条可拖动调节宽度）
+   ========================================================================== */
+.split {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  background: var(--paper);
+}
+
+.app--resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* 内嵌的代码工作区：不再 fixed 悬浮，作为中间列随分隔条伸缩 */
+.file-drawer--inline,
+:root[data-skin] .file-drawer--inline {
+  position: relative;
+  inset: auto;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  z-index: auto;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+  background: var(--rail-bg, var(--surface));
+}
+
+.split__grip {
+  position: relative;
+  flex: none;
+  width: 7px;
+  margin: 0 -3px;
+  z-index: 6;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+
+.split__grip::before {
+  content: '';
+  width: 1px;
+  background: var(--rule);
+  transition:
+    width 120ms ease,
+    background 120ms ease;
+}
+
+.split__grip:hover::before,
+.split__grip:focus-visible::before,
+.split.is-dragging .split__grip::before {
+  width: 3px;
+  background: var(--moss);
+}
+
+.split__grip:focus-visible {
+  outline: none;
+}
+
+/* 右侧智能体列：默认宽由外层 CSS 变量 --agent-w 给出，空间不够时允许收缩 */
+.split__agent {
+  flex: 0 1 var(--agent-w, 460px);
+  width: var(--agent-w, 460px);
+  min-width: 320px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+/* ≤1100：放不下代码列 + 智能体列，收起中间代码区，智能体独占对话页 */
+@media (max-width: 1100px) {
+  .file-drawer--inline,
+  :root[data-skin] .file-drawer--inline,
+  .split__grip {
+    display: none;
+  }
+
+  .split__agent {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+}

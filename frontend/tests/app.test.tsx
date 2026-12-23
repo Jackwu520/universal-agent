@@ -532,17 +532,39 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     )
   })
 
-  it('文件抽屉：从顶栏打开工作区目录浏览，关闭后不遮挡对话', async () => {
+  it('代码工作区：对话页中间常驻目录与代码预览，分隔条可拖拽调宽，页眉文件按钮回到目录', async () => {
     window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.file.mockResolvedValue({
+      kind: 'text',
+      content: '# Universal Agent',
+      size: 2048,
+      truncated: false,
+      lines: 1,
+      mime: 'text/markdown',
+    })
     render(<App />)
-    fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
-    const drawer = await screen.findByRole('dialog', { name: '工作区文件' })
-    expect(await within(drawer).findByText('README.md')).toBeInTheDocument()
+    const pane = await screen.findByRole('region', { name: '代码工作区' })
+    expect(pane).toHaveClass('file-drawer--inline')
+    expect(await within(pane).findByText('README.md')).toBeInTheDocument()
     expect(apiMocks.tree).toHaveBeenCalledWith('.')
-    fireEvent.click(screen.getByRole('button', { name: '关闭文件浏览' }))
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog', { name: '工作区文件' })).not.toBeInTheDocument(),
-    )
+
+    // 智能体列在代码区右侧，中间分隔条可聚焦调宽
+    const agent = screen.getByRole('region', { name: '智能体' })
+    expect(
+      pane.compareDocumentPosition(agent) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+    const grip = screen.getByRole('separator', { name: '调整代码工作区与智能体的宽度' })
+    const before = Number(grip.getAttribute('aria-valuenow'))
+    fireEvent.keyDown(grip, { key: 'ArrowLeft' })
+    expect(Number(grip.getAttribute('aria-valuenow'))).toBe(before + 24)
+    expect(localStorage.getItem('ua.agent.pane.width')).toBe(String(before + 24))
+
+    // 点目录里的文件 → 中间显示代码预览；页眉文件按钮回到目录浏览
+    fireEvent.click(within(pane).getByText('README.md'))
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md'))
+    await waitFor(() => expect(pane.querySelector('.codeview')).not.toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
+    expect(await within(pane).findByText('README.md')).toBeInTheDocument()
   })
 
   it('?view=ops：旧操作台链接兼容跳到记忆中心；通知中心展示后端历史并上报已读游标', async () => {
