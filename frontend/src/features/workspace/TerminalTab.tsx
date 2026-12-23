@@ -3,7 +3,6 @@ import { FitAddon } from '@xterm/addon-fit'
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 
-import type { IconName } from '../../shared/Icon'
 import { Icon } from '../../shared/Icon'
 
 type ConnState = 'connecting' | 'ready' | 'closed' | 'error'
@@ -13,6 +12,8 @@ interface TerminalTabProps {
   active: boolean
   /** 当前工作区路径（仅展示；后端把终端 cwd 固定为工作区根目录）。 */
   workspace: string | null
+  /** 关闭终端页签（由底部面板收起，后端随之终止子进程）。 */
+  onClose?: () => void
 }
 
 interface ServerFrame {
@@ -24,18 +25,31 @@ interface ServerFrame {
 }
 
 /**
- * 终端配色固定用深蓝底：PowerShell / bash 的输出大量使用白色与亮色 ANSI 序列，
- * 浅色底会看不清；深蓝与本项目的暗色主题同源，明暗两套界面下都协调。
+ * 终端配色严格对齐 PyCharm 深色（New UI / Darcula）：
+ * 底 #1e1f22、字 #bcbec4，ANSI 用 JetBrains 暗色终端那套低饱和红绿黄蓝紫青，
+ * 明暗两套界面里终端都保持 PyCharm 深色观感，不再用自定义深蓝。
  */
 const TERMINAL_THEME = {
-  background: '#0a1a38',
-  foreground: '#eef4ff',
-  cursor: '#85b7ff',
-  cursorAccent: '#0a1a38',
-  selectionBackground: 'rgba(133, 183, 255, 0.35)',
-  black: '#0c1832',
-  brightBlack: '#52688f',
-  white: '#dbe7ff',
+  background: '#1e1f22',
+  foreground: '#bcbec4',
+  cursor: '#cdcdcd',
+  cursorAccent: '#1e1f22',
+  selectionBackground: '#214283',
+  black: '#55575b',
+  red: '#cc666e',
+  green: '#6a8759',
+  yellow: '#bbb529',
+  blue: '#6d9cbe',
+  magenta: '#9876aa',
+  cyan: '#3d8f8f',
+  white: '#bcbec4',
+  brightBlack: '#72757b',
+  brightRed: '#ff6b68',
+  brightGreen: '#7bc26e',
+  brightYellow: '#e8bf6a',
+  brightBlue: '#6897bb',
+  brightMagenta: '#b98bdc',
+  brightCyan: '#56b6c2',
   brightWhite: '#ffffff',
 }
 
@@ -57,7 +71,7 @@ function errorMessage(code: string, message: string): string {
  * 只在用户点开「终端」页签后挂载；切换页签时只隐藏不卸载，会话保持；
  * 收起检视面板或离开对话页才真正断开（后端随即终止子进程）。
  */
-export function TerminalTab({ active, workspace }: TerminalTabProps) {
+export function TerminalTab({ active, workspace, onClose }: TerminalTabProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -84,9 +98,12 @@ export function TerminalTab({ active, workspace }: TerminalTabProps) {
     if (!host) return
     const term = new Terminal({
       cursorBlink: true,
-      fontFamily: '"JetBrains Mono", "Cascadia Code", Consolas, "Courier New", monospace',
-      fontSize: 12,
-      lineHeight: 1.25,
+      fontFamily: '"JetBrains Mono", "Cascadia Mono", Consolas, "Courier New", monospace',
+      fontSize: 13,
+      fontWeight: 400,
+      fontWeightBold: 600,
+      lineHeight: 1.32,
+      letterSpacing: 0,
       scrollback: 2000,
       theme: TERMINAL_THEME,
     })
@@ -251,35 +268,63 @@ export function TerminalTab({ active, workspace }: TerminalTabProps) {
           ? '不可用'
           : '已断开'
 
-  const statusIcon: IconName = conn === 'ready' ? 'terminal' : 'alert'
-  const shellName = shell ? basename(shell) : null
+  const shellName = shell ? basename(shell).toLowerCase() : null
 
   return (
     <div className="term">
+      {/* PyCharm 工具窗页签栏：左侧「终端」标题 + 会话页签「本地 ×」，右侧状态与轻量操作 */}
       <div className="term__bar">
-        <span className={`term__state is-${conn}`} title={cwd ?? workspace ?? undefined}>
-          <Icon name={statusIcon} size={13} />
+        <span className="term__title">终端</span>
+        <div
+          className="term__tab is-active"
+          role="tab"
+          aria-selected="true"
+          title={cwd ?? workspace ?? '本地终端'}
+          onClick={() => termRef.current?.focus()}
+        >
+          <span className="term__tabname">本地</span>
+          {onClose && (
+            <button
+              type="button"
+              className="term__tabclose"
+              onClick={(event) => {
+                event.stopPropagation()
+                onClose()
+              }}
+              title="关闭终端"
+              aria-label="关闭终端"
+            >
+              <Icon name="x" size={11} />
+            </button>
+          )}
+        </div>
+        <span className="term__spacer" />
+        <span
+          className={`term__state is-${conn}`}
+          role="status"
+          title={cwd ?? workspace ?? undefined}
+        >
+          <span className="term__dot" aria-hidden="true" />
           <span>{statusText}</span>
           {conn === 'ready' && shellName && <span className="term__meta">· {shellName}</span>}
         </span>
-        <span className="term__spacer" />
         <button
           type="button"
           className="term__btn"
           onClick={clear}
           title="清空终端屏幕（不结束会话）"
+          aria-label="清空终端"
         >
-          <Icon name="x" size={12} />
-          清空
+          <Icon name="x" size={13} />
         </button>
         <button
           type="button"
           className="term__btn"
           onClick={reconnect}
           title="重新连接终端（会结束当前会话并新开一个）"
+          aria-label="重新连接终端"
         >
-          <Icon name="refresh" size={12} />
-          重新连接
+          <Icon name="refresh" size={13} />
         </button>
       </div>
       {error && (

@@ -91,7 +91,7 @@ export function TerminalDock({ open, onToggle, workspace }: TerminalDockProps) {
             onPointerCancel={onGripUp}
           />
           <div className="termdock__body">
-            <TerminalTab active workspace={workspace} />
+            <TerminalTab active workspace={workspace} onClose={onToggle} />
           </div>
         </>
       )}

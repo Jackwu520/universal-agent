@@ -636,6 +636,7 @@
 
 .termdock--open {
   border-top: 1px solid var(--rule);
+  background: #1e1f22;
 }
 
 .termdock__grip {
@@ -665,12 +666,29 @@
   background: var(--ink-3);
 }
 
+/* 展开时拖拽条并入 PyCharm 深色标签栏（#2b2d30），不出现浅色夹层 */
+.termdock--open .termdock__grip {
+  background: #2b2d30;
+}
+
+.termdock--open .termdock__grip::before {
+  width: 30px;
+  height: 2px;
+  background: #393b40;
+}
+
+.termdock--open .termdock__grip:hover::before {
+  width: 48px;
+  background: #5a5d63;
+}
+
 .termdock__body {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: #1e1f22;
 }
 
 .termdock__strip {
@@ -706,6 +724,9 @@
   font-weight: 600;
 }
 
+/* 终端本体严格对齐 PyCharm New UI 深色（Darcula）：标签栏 #2b2d30、内容区 #1e1f22、
+   主字 #dfe1e5 / 终端字 #bcbec4、活动页签 3px #5a5d63 下划线、关闭 ×  #696d73。
+   明暗皮肤下终端都保持这套 PyCharm 深色观感，不随主题反色。 */
 .term {
   flex: 1;
   width: 100%;
@@ -713,87 +734,198 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #0a1a38;
-  color: #dbe7ff;
+  background: #1e1f22;
+  color: #bcbec4;
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .term__bar {
   flex: none;
   display: flex;
+  align-items: stretch;
+  gap: 4px;
+  height: 38px;
+  padding: 0 8px 0 0;
+  border-bottom: 1px solid #1b1c1f;
+  background: #2b2d30;
+  color: #dfe1e5;
+  user-select: none;
+}
+
+.term__title {
+  flex: none;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-bottom: 1px solid rgba(133, 183, 255, 0.18);
-  background: rgba(8, 20, 44, 0.85);
-  font-size: 12.5px;
-  color: #b6c9e9;
+  padding: 0 12px 0 14px;
+  font-size: 13px;
+  font-weight: 400;
+  color: #a1a3a8;
+  white-space: nowrap;
+}
+
+.term__tab {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 100%;
+  padding: 0 9px 0 12px;
+  font-size: 13px;
+  color: #9da0a8;
+  white-space: nowrap;
+  cursor: default;
+  transition: background 120ms ease;
+}
+
+.term__tab:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.term__tab.is-active {
+  color: #dfe1e5;
+}
+
+.term__tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: #5a5d63;
+}
+
+.term__tabname {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.term__tabclose {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 4px;
+  color: #696d73;
+  transition:
+    color 120ms ease,
+    background 120ms ease;
+}
+
+.term__tabclose:hover {
+  color: #dfe1e5;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.term__tabclose:focus-visible,
+.term__btn:focus-visible {
+  outline: 2px solid #3574f0;
+  outline-offset: -2px;
 }
 
 .term__state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
+  margin-right: 4px;
   overflow: hidden;
+  font-size: 12px;
+  color: #868a91;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.term__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.term__state.is-connecting {
+  color: #c9a56b;
+}
+
+.term__state.is-connecting .term__dot {
+  animation: termDockPulse 1.1s ease-in-out infinite;
+}
+
 .term__state.is-ready {
-  color: #8fd6c8;
+  color: #6aab73;
 }
 
 .term__state.is-error {
-  color: #f48fa2;
+  color: #ff6b68;
 }
 
 .term__state.is-closed {
-  color: #7f96bf;
+  color: #868a91;
+}
+
+@keyframes termDockPulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .term__meta {
   overflow: hidden;
+  color: #868a91;
   text-overflow: ellipsis;
-  color: #7f96bf;
 }
 
 .term__spacer {
   flex: 1;
+  min-width: 8px;
 }
 
 .term__btn {
   flex: none;
+  align-self: center;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: #b6c9e9;
-  white-space: nowrap;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 4px;
+  color: #868a91;
+  transition:
+    color 120ms ease,
+    background 120ms ease;
 }
 
 .term__btn:hover {
-  background: rgba(133, 183, 255, 0.16);
-  color: #eef4ff;
+  color: #dfe1e5;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .term__error {
   flex: none;
-  padding: 6px 10px;
+  padding: 6px 12px;
   font-size: 12.5px;
   line-height: 1.5;
-  color: #f48fa2;
-  background: rgba(244, 143, 162, 0.12);
-  border-bottom: 1px solid rgba(244, 143, 162, 0.25);
+  color: #ff6b68;
+  background: rgba(255, 107, 104, 0.08);
+  border-bottom: 1px solid rgba(255, 107, 104, 0.22);
 }
 
 .term__host {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: 6px 4px 4px 8px;
+  padding: 6px 8px 4px 10px;
   overflow: hidden;
+  background: #1e1f22;
 }
 
 .term__host .xterm {
