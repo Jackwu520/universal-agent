@@ -5875,9 +5875,8 @@ ul.kv li b {
 
 .bubble--reasoning {
   border: 1px dashed var(--rule-2);
-  border-left: 2px solid var(--whale-sky);
+  border-left: 2px solid var(--moss);
   border-radius: 4px 12px 12px 12px;
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
 }
 
 .msg--user::before,

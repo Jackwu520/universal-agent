@@ -138,7 +138,7 @@
 
 /* 围栏代码块在两种主题下都用深色背景。高亮和复制按钮继承块内令牌。 */
 .codeblock {
-  --code-block-bg: #111926;
+  --code-block-bg: #0d1420;
   --ink: #eef4ff;
   --ink-2: #bdcbe0;
   --surface: #202d40;
