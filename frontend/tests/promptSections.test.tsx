@@ -104,6 +104,11 @@ describe('PromptTab（模型输入按来源分节显示）', () => {
     const keys = regions.map((region) => region.querySelector('.pv-sec__key')?.textContent)
     expect(keys).toEqual(['identity', 'rules', 'extra_rules', 'memory', 'tool_catalog'])
     expect(regions[0]).toHaveAttribute('aria-label', '来源：身份')
+    expect(regions[0]).toHaveAttribute('data-source', 'identity')
+    expect(regions[4]).toHaveAttribute('data-source', 'tool_catalog')
+    expect(regions[0].querySelector('.pv-sec__dot')).not.toBeNull()
+    // key 与字数成组右对齐（标题过长时一起换行，不给字数单独甩到下一行）
+    expect(regions[0].querySelector('.pv-sec__meta .pv-sec__key')).not.toBeNull()
 
     // 无标题的硬节用中文来源名做标题，正文原样保留
     expect(regions[0].querySelector('pre')?.textContent).toBe('你是 Universal Agent。\n回答简洁。')

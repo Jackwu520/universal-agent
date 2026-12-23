@@ -440,12 +440,16 @@ export function PromptTab({
                             <section
                               key={`${section.key}-${sectionIndex}`}
                               className="pv-sec"
+                              data-source={section.key}
                               aria-label={`来源：${section.label}`}
                             >
                               <div className="pv-sec__head">
+                                <span className="pv-sec__dot" aria-hidden="true" />
                                 <span className="pv-sec__label">{section.label}</span>
-                                <span className="pv-sec__key mono">{section.key}</span>
-                                <span className="pv-sec__len mono">{section.chars} 字</span>
+                                <span className="pv-sec__meta">
+                                  <span className="pv-sec__key mono">{section.key}</span>
+                                  <span className="pv-sec__len mono">{section.chars} 字</span>
+                                </span>
                               </div>
                               <pre className="pv-text">{section.text}</pre>
                             </section>

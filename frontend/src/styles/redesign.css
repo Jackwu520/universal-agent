@@ -1375,46 +1375,137 @@
   color: var(--ink-2);
 }
 
-/* —— system 按来源分节：每节一个醒目的加粗来源标题 —— */
+/* —— system 按来源分节：淡色页眉 + 色点归类 + 舒展正文 ——
+   五色只表来源类别（主色=身份与规则 / 琥珀=任务状态 / 朱砂=长期资料 /
+   青绿=技能与工具能力 / 墨灰=运行环境），两套皮肤、明暗主题都走语义令牌。 */
 .pv-secs {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .pv-sec {
-  padding: 8px 10px;
-  border-left: 3px solid var(--moss);
-  border-radius: 6px;
+  --sec-accent: var(--moss);
+  --sec-wash: color-mix(in srgb, var(--sec-accent) 7%, var(--surface));
+  border: 1px solid var(--rule);
+  border-radius: 9px;
   background: var(--surface);
+  overflow: hidden;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.pv-sec:hover {
+  border-color: color-mix(in srgb, var(--sec-accent) 32%, var(--rule));
+  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--sec-accent) 38%, transparent);
+}
+
+/* 暗色底上 7% 的色洗几乎看不出来：提到 12% 才有同样的「这节属于哪类」提示。 */
+:root[data-theme='dark'] .pv-sec {
+  --sec-wash: color-mix(in srgb, var(--sec-accent) 12%, var(--surface));
+}
+
+.pv-sec[data-source='identity'],
+.pv-sec[data-source='rules'],
+.pv-sec[data-source='extra_rules'] {
+  --sec-accent: var(--moss);
+}
+
+.pv-sec[data-source='goal'],
+.pv-sec[data-source='task_state'],
+.pv-sec[data-source='plan'],
+.pv-sec[data-source='task_dynamic'],
+.pv-sec[data-source='drift'],
+.pv-sec[data-source='steps'],
+.pv-sec[data-source='task'] {
+  --sec-accent: var(--amber);
+}
+
+.pv-sec[data-source='memory'],
+.pv-sec[data-source='agents_md'],
+.pv-sec[data-source='experience'],
+.pv-sec[data-source='profile'] {
+  --sec-accent: var(--seal);
+}
+
+.pv-sec[data-source='skills'],
+.pv-sec[data-source='tool_catalog'] {
+  --sec-accent: var(--ok);
+}
+
+.pv-sec[data-source='env'] {
+  --sec-accent: var(--ink-3);
 }
 
 .pv-sec__head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 4px;
+  column-gap: 6px;
+  row-gap: 3px;
+  padding: 6px 10px;
+  background: var(--sec-wash);
+  border-bottom: 1px solid color-mix(in srgb, var(--sec-accent) 12%, var(--rule));
+}
+
+.pv-sec__dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sec-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--sec-accent) 16%, transparent);
 }
 
 .pv-sec__label {
-  font-size: 13px;
-  line-height: 18px;
+  flex: none;
+  font-size: 14px;
+  line-height: 20px;
   font-weight: 700;
   color: var(--ink);
-  letter-spacing: 0.01em;
+  letter-spacing: 0.02em;
+}
+
+/* key 与字数成组右对齐：标题过长时整组折到第二行，而不是只把字数甩下去。 */
+.pv-sec__meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
 }
 
 .pv-sec__key {
-  font-size: 10.5px;
-  color: var(--ink-3);
-  overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sec-accent) 11%, var(--surface));
+  color: color-mix(in srgb, var(--sec-accent) 68%, var(--ink));
+  font-size: 11px;
+  line-height: 17px;
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pv-sec__len {
-  margin-left: auto;
-  font-size: 10.5px;
+  flex: none;
+  font-size: 12px;
+  line-height: 17px;
   color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pv-sec > .pv-text {
+  padding: 9px 10px 11px;
+  font-size: 13px;
+  line-height: 1.72;
+  color: var(--ink-2);
 }
 
 /* —— 模型发起的工具调用：名称 + 参数原文 —— */
