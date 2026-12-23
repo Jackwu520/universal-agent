@@ -28,6 +28,9 @@ from universal_agent.model.types import (
     StrictModel,
 )
 
+# asyncio 可能提前一个时钟刻度派发定时器，Windows 上会影响短请求的截止时刻。
+_TIMER_RESOLUTION = time.get_clock_info("monotonic").resolution
+
 
 class RetryPolicy(StrictModel):
     max_attempts: int = 3
@@ -135,30 +138,18 @@ def _deadline(timeout_s: float | None) -> float | None:
 
 
 async def _next_before(stream: AsyncIterator[StreamChunk], deadline: float) -> StreamChunk | None:
-    """取下一个 chunk，但不超过截止时刻。`None` = 流已正常结束。
-
-    为什么要一个 `wait_for` 而不是"取完再看表"：网关卡住时**根本没有下一个 chunk**，
-    "取完再查"会永远等在那个 `__anext__` 上——那正是 G10 要解决的挂死。
-    `wait_for` 只 cancel 它自己包出来的那个 task，不会把外层任务一起取消，
-    因此不会绕过 `step_end` 配对，也不会把自定义 `Cancelled` 洗成 `TimeoutError`。
-    """
+    """等下一块数据，同时保留整条流共用的截止时刻。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _StreamTimedOut
 
-    async def one() -> StreamChunk | None:
-        # 把 `StopAsyncIteration`（正常结束）收敛成 `None`：不赌 CPython 让
-        # `StopAsyncIteration` 穿过 `wait_for` 的那层协程时的行为。
-        try:
-            return await stream.__anext__()
-        except StopAsyncIteration:
-            return None
-
+    timer = asyncio.timeout(remaining + _TIMER_RESOLUTION)
     try:
-        return await asyncio.wait_for(one(), timeout=remaining)
+        async with timer:
+            return await anext(stream)
+    except StopAsyncIteration:
+        return None
     except TimeoutError:
-        # 区分"我们的时限"与"流自己抛的 TimeoutError"：只有真过了截止时刻才算超时。
-        # 否则一个内部超时会被记成 `LLM_TIMEOUT` + `retryable=True`，白白多打一次。
-        if time.monotonic() < deadline:
-            raise
-        raise _StreamTimedOut from None
+        if timer.expired():
+            raise _StreamTimedOut from None
+        raise

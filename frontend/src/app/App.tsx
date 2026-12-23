@@ -158,6 +158,9 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionMeta[]>([])
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [chat, dispatch] = useReducer(chatReducer, emptyChat)
+  const [processChoices, setProcessChoices] = useState<
+    Record<string, { running: boolean; expanded: boolean }>
+  >({})
   const [metrics, setMetrics] = useState<Metrics | null>(null)
   const [todos, setTodos] = useState<Todo[]>([])
   // 目标和计划是两份状态，别合并：计划每几步就变一次，目标一个会话通常只有一个。
@@ -1338,12 +1341,24 @@ export default function App() {
                         return <UserMessage key={segment.key} item={segment.item} />
                       }
                       if (segment.kind === 'turn') {
+                        // 重同步会重建消息条目。手动选择跟着同一个会话和轮次走。
+                        const turnKey = `${currentId}:${segment.turn}`
+                        const running = segment.meta.status === 'running'
+                        const choice = processChoices[turnKey]
+                        const expanded = choice?.running === running ? choice.expanded : running
                         return (
                           <ProcessBlock
-                            key={segment.key}
+                            key={`${currentId}:${segment.key}`}
                             meta={segment.meta}
                             items={segment.items}
                             contextWindow={contextWindow}
+                            expanded={expanded}
+                            onToggle={() =>
+                              setProcessChoices((prev) => ({
+                                ...prev,
+                                [turnKey]: { running, expanded: !expanded },
+                              }))
+                            }
                           />
                         )
                       }

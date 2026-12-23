@@ -516,10 +516,7 @@
 }
 
 :root[data-skin='professional'] .bubble--reasoning {
-  border: 0;
-  border-left: 2px solid var(--rule-2);
   border-radius: 0 8px 8px 0;
-  background: color-mix(in srgb, var(--surface) 70%, transparent);
 }
 
 :root[data-skin='professional'] .process__toggle {

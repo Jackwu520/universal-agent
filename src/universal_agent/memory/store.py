@@ -510,7 +510,7 @@ class MemoryStore:
         # `recent()` 依赖这个顺序，否则改一条记忆就会把它顶到"最新"。
         folded: dict[str, MemoryRecord] = {}
         retired: set[str] = set()
-        for line in self._path.read_text(encoding="utf-8").splitlines():
+        for line in self._path.read_bytes().split(b"\n"):
             if not line.strip():
                 continue
             try:
@@ -553,9 +553,15 @@ class MemoryStore:
     def _append(self, op: MemoryOp) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         before = self._path.stat().st_size if self._path.exists() else 0
+        separator = ""
+        if before:
+            with self._path.open("rb") as handle:
+                handle.seek(-1, 2)
+                if handle.read(1) != b"\n":
+                    separator = "\n"
         try:
             with self._path.open("a", encoding="utf-8") as handle:
-                handle.write(op.model_dump_json() + "\n")
+                handle.write(separator + op.model_dump_json() + "\n")
         except OSError:
             # 半行 JSON 的危害不止"这条丢了"：下一次追加会直接接在半行后面，于是
             # **下一条**也变成非法行一起丢。截回写入前的字节数，把损失压成一条。
@@ -935,25 +941,7 @@ class MemoryStore:
                 "updated_at": datetime.now(UTC),
             }
         )
-        self._records[index] = self._records[index].model_copy(
-            update={"text": new_text, "experience": patched}
-        )
-        updated = self._records[index]
-        self._append(
-            MemoryOp(
-                op="update",
-                id=updated.id,
-                text=updated.text,
-                tags=updated.tags,
-                created=updated.created,
-                kind=updated.kind,
-                scope=updated.scope,
-                source=updated.source,
-                supersedes=updated.supersedes,
-                experience=updated.experience,
-            )
-        )
-        return updated
+        return self._write_experience(index, patched, text=new_text)
 
     @staticmethod
     def _require_experience(record: MemoryRecord, memory_id: str) -> ExperienceMeta:
@@ -961,9 +949,13 @@ class MemoryStore:
             raise ValueError(f"memory {memory_id} is not an experience")
         return record.experience
 
-    def _write_experience(self, index: int, meta: ExperienceMeta) -> MemoryRecord:
-        """只改元数据的落盘：文本、标签、scope 一概不动。"""
-        updated = self._records[index].model_copy(update={"experience": meta})
+    def _write_experience(
+        self, index: int, meta: ExperienceMeta, *, text: str | None = None
+    ) -> MemoryRecord:
+        current = self._records[index]
+        updated = current.model_copy(
+            update={"experience": meta, "text": current.text if text is None else text}
+        )
         self._append(
             MemoryOp(
                 op="update",
@@ -1196,54 +1188,40 @@ class MemorySource(ContextSource):
         for index, record in enumerate(records):
             line = memory_line(record)
             if used + len(line) + 1 > self._rule_chars:
-                # 装不下就明说还有几条，并给出 id 让模型能自己去看。
+                # 只列第一条未展开规则的 id，避免长 id 列表挤占预算。
                 # 静默截断会让"规则存在但没注入"和"规则不存在"变成同一件事。
-                rest = records[index:]
-                ids = "、".join(record.id for record in rest)
-                lines.append(f"（另有 {len(rest)} 条规则未展开：{ids}，可用 memory_search 查看）")
+                lines.append(
+                    f"（另有 {len(records) - index} 条规则未展开，"
+                    f"首条 [{record.id}]，可用 memory_search 查看）"
+                )
                 break
             lines.append(line)
             used += len(line) + 1
         return "必须遵守的规则（用户明确要求长期遵守）：\n" + "\n".join(lines)
 
     def _preference_section(self) -> str | None:
-        """偏好：按写入顺序取最近几条，超出预算就明说还有几条没展开。
-
-        两条与规则刻意不同的地方：
-
-        1. **条数也有限制**（`preference_limit`，默认 3）。规则是"违反即错"，多一条
-           就多一条该守的；偏好是"违反即不顺手"，第 4 条起它的价值已经低于它占的
-           位置——而位置是有限的 system 预算。
-        2. **每行带 id**。没有 id，`supersedes` 在偏好上永远用不了（见 `preference_line`）。
-
-        装不下时和规则一样明说，不静默截断：静默会让"偏好存在但没注入"和"从没记过"
-        变成同一件事，而前者恰恰是用户以为已经说清楚的那类。
-
-        例外只有一种：**一条都放不下**时返回 `None`。此时连"另有 N 条"都无处安放，
-        硬塞一个空标题只会让 prompt 多出一段不承载信息的文本。
-        """
+        """优先选择最新且放得下的偏好，按写入顺序展示。"""
         records = self._store.preferences(scopes=self._scope.visible)
         if not records:
             return None
         lines: list[str] = []
         used = 0
-        for record in records:
-            # 条数与字数两道闸，先到先停。条数的闸在预算之前，因为"第 4 条起价值低于
-            # 它占的位置"是设计而不是预算的副产物。
+        for record in reversed(records):
             if len(lines) >= self._preference_limit:
                 break
             line = preference_line(record)
-            if used + len(line) + 1 > self._preference_chars:
-                break
+            cost = len(line) + bool(lines)
+            if used + cost > self._preference_chars:
+                continue
             lines.append(line)
-            used += len(line) + 1
-        if not lines:
-            return None
-        hidden = records[len(lines) :]
+            used += cost
+        ordered = list(reversed(lines))
+        hidden = len(records) - len(lines)
         if hidden:
-            ids = "、".join(item.id for item in hidden)
-            lines.append(f"（另有 {len(hidden)} 条偏好未展开：{ids}，可用 memory_search 查看）")
-        return "用户偏好：\n" + "\n".join(lines)
+            notice = f"（另有 {hidden} 条偏好未展开，可用 memory_search 查看）"
+            if used + len(notice) + bool(lines) <= self._preference_chars:
+                ordered.append(notice)
+        return "用户偏好：\n" + "\n".join(ordered) if ordered else None
 
     def _fact_section(self) -> str | None:
         # 三处都带 `kind="fact"`：规则已由 `_rule_section` 全量注入，这里再捞一次
@@ -1269,7 +1247,7 @@ class MemorySource(ContextSource):
         for record in records:
             line = memory_line(record)
             if used + len(line) + 1 > self._max_chars:
-                break
+                continue
             lines.append(line)
             used += len(line) + 1
         if not lines:

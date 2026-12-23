@@ -41,10 +41,12 @@ def settings_for(tmp_path: Path) -> Settings:
     )
 
 
-async def runtime_for(tmp_path: Path, script: list[object]) -> Runtime:
+async def runtime_for(
+    tmp_path: Path, script: list[object], *, settings: Settings | None = None
+) -> Runtime:
     registry = LlmRegistry()
     registry.register(FakeLlm(script), name="fake", make_default=SELECTION)
-    return await Runtime.create(settings_for(tmp_path), llm=registry)
+    return await Runtime.create(settings or settings_for(tmp_path), llm=registry)
 
 
 def _admin_client(app: object) -> TestClient:
@@ -89,6 +91,16 @@ def test_stream_frames_carry_event_type(tmp_path: Path) -> None:
     assert "agent/chunk" in kinds
     assert "agent/turn-start" in kinds
     assert "agent/turn-end" in kinds
+
+
+def test_home_stream_returns_http_error_when_device_integration_is_off(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path).model_copy(update={"home_world": "off"})
+    runtime = asyncio_run(runtime_for(tmp_path, [], settings=settings))
+    with _admin_client(create_app(settings, runtime=runtime)) as client:
+        status = client.get("/api/home/status").json()
+        assert status["home_world"]["enabled"] is False
+        assert status["total"] == status["online"] == 0
+        assert client.get("/api/home/stream").status_code == 503
 
 
 def test_rename_session_updates_listing(client: TestClient) -> None:

@@ -64,7 +64,13 @@ export function subscribeHome(
   onSnapshot: (snapshot: HomeSnapshot) => void,
   onState: (state: ConnectionState) => void,
 ): () => void {
-  const source = new EventSource('/api/home/stream')
+  let source: EventSource
+  try {
+    source = new EventSource('/api/home/stream')
+  } catch {
+    onState('polling')
+    return () => undefined
+  }
   source.onopen = () => onState('live')
   source.onerror = () => onState('polling')
   source.onmessage = (event: MessageEvent<string>) => {

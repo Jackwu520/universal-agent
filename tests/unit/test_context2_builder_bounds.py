@@ -57,6 +57,16 @@ def test_builder_hint_mentions_task_recall_only_when_enabled() -> None:
     assert "task_recall" in tool_text and "seq:3" in tool_text
 
 
+def test_runtime_snapshot_is_counted_before_history_is_truncated() -> None:
+    nodes = _nodes("中段内容-" * 400)
+    snapshot = UserMessage(content=[TextBlock(text="本步状态" * 32)])
+    built = ContextBuilder(max_chars=500).build(nodes, runtime_snapshot=snapshot)
+
+    assert built.messages[1] == snapshot
+    assert built.messages[2] == nodes[1][1]
+    assert estimate_chars(built.messages) <= 500
+
+
 def test_builder_keeps_current_task_message_intact_until_other_text_exhausted() -> None:
     task_text = (
         "请阅读当前工作区的 SPEC.md，并在当前工作区实现 ledgerkit 项目：按规格创建所有模块、"

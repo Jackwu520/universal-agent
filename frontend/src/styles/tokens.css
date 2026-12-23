@@ -135,3 +135,18 @@
   --whale-gold: #d9b46a;
   --lace: #e8f1ff;
 }
+
+/* 围栏代码块在两种主题下都用深色背景。高亮和复制按钮继承块内令牌。 */
+.codeblock {
+  --code-block-bg: #0d1420;
+  --ink: #eef4ff;
+  --ink-2: #bdcbe0;
+  --surface: #202d40;
+  --rule: #384960;
+  --hl-keyword: #f0a3b8;
+  --hl-string: #9cc7f0;
+  --hl-number: #e9c37a;
+  --hl-comment: #92a8c9;
+  --hl-func: #8fc7f0;
+  --hl-type: #c9b3ea;
+}

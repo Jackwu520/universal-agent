@@ -30,6 +30,7 @@ from universal_agent.model.types import (
     TextBlock,
     ToolCallBlock,
     ToolResultMessage,
+    UserMessage,
 )
 
 # 一张图在请求里折算成多少字符。长边 1600 的 JPEG 约 110KB，本地 9B 模型看一张图
@@ -170,6 +171,7 @@ class BuiltContext:
     summary: Message | None = None
     system_chars: int = 0
     summary_chars: int = 0
+    snapshot_chars: int = 0
     # 当前任务组（最后一条 user 消息所在的那一组）的字符数。整段历史里没有 user
     # 消息时是 0——那种情况下没有任务，也就没有可保护的额度。
     task_chars: int = 0
@@ -207,7 +209,11 @@ class ContextBuilder:
         return self._max_chars
 
     def build(
-        self, nodes: Sequence[tuple[int, Message]], *, summary: Message | None = None
+        self,
+        nodes: Sequence[tuple[int, Message]],
+        *,
+        summary: Message | None = None,
+        runtime_snapshot: UserMessage | None = None,
     ) -> BuiltContext:
         """装配一次请求要发的消息。
 
@@ -245,7 +251,8 @@ class ContextBuilder:
 
         system_chars = estimate_chars([system[1]]) if system else 0
         summary_chars = estimate_chars([summary]) if summary else 0
-        budget = self._max_chars - system_chars - summary_chars
+        snapshot_chars = estimate_chars([runtime_snapshot]) if runtime_snapshot is not None else 0
+        budget = self._max_chars - system_chars - summary_chars - snapshot_chars
         total = sum(_unit_chars(unit) for unit in units)
         # 裁剪从头部开始，但**最后一条 user 消息所在的组必须留下**——它是本轮的任务。
         # 只靠 `min_units` 挡不住：那个数字数的是"还剩几组"，不是"任务还在不在"。
@@ -279,6 +286,8 @@ class ContextBuilder:
         messages: list[Message] = []
         if system is not None:
             messages.append(system[1])
+        if runtime_snapshot is not None:
+            messages.append(runtime_snapshot)
         if summary is not None:
             messages.append(summary)
         messages.extend(message for unit in units for _, message in unit)
@@ -297,6 +306,7 @@ class ContextBuilder:
             summary=summary,
             system_chars=system_chars,
             summary_chars=summary_chars,
+            snapshot_chars=snapshot_chars,
             task_chars=task_chars,
             history_chars=max(0, remaining - task_chars),
             truncated_chars=truncated_chars,

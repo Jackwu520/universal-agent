@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import functools
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from universal_agent.context.builder import (
     estimate_chars,
-    is_tool_call_message,
+    group_node_units,
 )
 from universal_agent.kernel.cancel import (
     Cancelled,
@@ -554,17 +554,6 @@ class CompactionResult:
     degraded_reason: str | None = None
 
 
-def _group(nodes: Sequence[tuple[int, Message]]) -> list[list[tuple[int, Message]]]:
-    """按"assistant(tool_calls) + 它的 tool 结果"分组，规则与 ContextBuilder 一致。"""
-    units: list[list[tuple[int, Message]]] = []
-    for node in nodes:
-        if node[1].role == "tool" and units and is_tool_call_message(units[-1][0][1]):
-            units[-1].append(node)
-            continue
-        units.append([node])
-    return units
-
-
 def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
     return sum(estimate_chars([message]) for _, message in unit)
 
@@ -652,6 +641,7 @@ class Compactor:
         carried_seq: int | None = None,
         carried_start_seq: int | None = None,
         carried: str | None = None,
+        replaced_ranges: Mapping[int, tuple[int, int]] | None = None,
     ) -> CompactionPlan | None:
         """返回 None 表示"这次不用压"。判断全在这里，调用方不需要知道阈值。
 
@@ -690,7 +680,7 @@ class Compactor:
         # 调用方漏一次就是日志损坏。
         nodes = [node for node in nodes if node[1].role != "system"]
 
-        units = _group(nodes)
+        units = group_node_units(nodes)
         if len(units) < 3:
             # 少于三组：最坏情况就是全留，压了也没收益，反而多花一次调用。
             return None
@@ -736,11 +726,19 @@ class Compactor:
         if not regular:
             # 只剩旧摘要一组：压了也不减少任何原文，没有收益。
             return None
-        end_seq = max(regular)
-        if summary_targeted and carried_start_seq is not None and carried_start_seq <= end_seq:
+        if replaced_ranges:
+            # 裁剪注记也可能排在历史最前，使用它实际覆盖的区间。
+            ranges = [replaced_ranges.get(seq, (seq, seq)) for seq in seqs]
+            start_seq = min(start for start, _ in ranges)
+            end_seq = max(end for _, end in ranges)
+        elif (
+            summary_targeted and carried_start_seq is not None and carried_start_seq <= max(regular)
+        ):
             start_seq = carried_start_seq
+            end_seq = max(regular)
         else:
             start_seq = min(seqs)
+            end_seq = max(regular)
         before = sum(_unit_chars(unit) for unit in targets)
         # 上一份摘要必须仍然参与区间端点计算（它的 seq 就是 start_seq 时才能被遮蔽），
         # 但不参与渲染：内容改由 `carried` 直接带进 prompt。

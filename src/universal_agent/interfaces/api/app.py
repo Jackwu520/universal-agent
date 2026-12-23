@@ -211,6 +211,7 @@ from universal_agent.voice.service import VoiceService
 from universal_agent.world.home.model import (
     EntityType,
     HomeError,
+    HomeSnapshot,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -2669,15 +2670,16 @@ def create_app(
             )
         return store
 
+    def home_snapshot_payload(store: Any, snapshot: HomeSnapshot) -> dict[str, Any]:
+        data = snapshot.model_dump(mode="json")
+        # 最后回报时间：MqttHomeStore 有（D-042 批准的元数据），其他实现如实缺省。
+        data["updated_at"] = store.updated_at() if hasattr(store, "updated_at") else {}
+        return data
+
     @api.get("/api/home/entities")
     async def home_entities() -> dict[str, Any]:
         store = get_home_store()
-        snapshot = store.observe()
-        data = cast(dict[str, Any], snapshot.model_dump(mode="json"))
-        # 最后回报时间：MqttHomeStore 有（D-042 批准的元数据），其他实现如实缺省。
-        updated_at = store.updated_at() if hasattr(store, "updated_at") else {}
-        data["updated_at"] = updated_at
-        return data
+        return home_snapshot_payload(store, store.observe())
 
     @api.get("/api/home/entities/{entity_id}")
     async def home_entity(entity_id: str) -> dict[str, Any]:
@@ -2701,6 +2703,9 @@ def create_app(
                 "home_world": {"enabled": False, "kind": state.settings.home_world},
                 "mqtt_connected": None,  # 无法检测就报未知，绝不根据页面可打开来推断
                 "revision": 0,
+                "counts": {},
+                "online": 0,
+                "total": 0,
                 "entities": [],
             }
         snapshot = store.observe()
@@ -2778,9 +2783,9 @@ def create_app(
     @api.get("/api/home/stream")
     async def home_stream(request: Request) -> StreamingResponse:
         """SSE：revision 变化才推全量快照。数据源是内存缓存，轮询零网络开销。"""
+        store = get_home_store()
 
         async def generator() -> AsyncIterator[bytes]:
-            store = get_home_store()
             last_revision: int | None = None
             while True:
                 if await request.is_disconnected():
@@ -2788,9 +2793,7 @@ def create_app(
                 snapshot = store.observe()
                 if snapshot.revision != last_revision:
                     last_revision = snapshot.revision
-                    data = snapshot.model_dump(mode="json")
-                    if hasattr(store, "updated_at"):
-                        data["updated_at"] = store.updated_at()
+                    data = home_snapshot_payload(store, snapshot)
                     frame = json.dumps({"type": "snapshot", "data": data}, ensure_ascii=False)
                     yield f"data: {frame}\n\n".encode()
                 else:

@@ -14,13 +14,13 @@ import { ToolCard } from './ToolCard'
  * 自动收成一行摘要：`✓ 已完成 · 3 步 · 2 个工具 · 12.4s · 展开过程`。
  * 点一下能回看全部过程，再点收起。失败 / 被拦截时不藏原因，摘要行里直接写出来。
  *
- * 折叠状态用「绑在当前相位上的手动选择」表示：
- *   override.running === running 才生效；运行结束那一刻旧选择自动失效 → 折叠。
- * 这样不用 effect 里 setState，也不会在挂载时误触发一轮重渲染。
+ * 上层按会话和轮次保存手动选择，重同步或重新挂载过程卡片时仍然生效。
  */
 interface ProcessBlockProps {
   meta: TurnMeta
   items: ProcessItem[]
+  expanded: boolean
+  onToggle: () => void
   /** 上下文窗口（token，来自后端设置）；未知时摘要行只显示缓存命中，不显示占比。 */
   contextWindow?: number | null
 }
@@ -43,10 +43,8 @@ const LABEL: Record<TurnStatus, string> = {
   incomplete: '未完成',
 }
 
-export function ProcessBlock({ meta, items, contextWindow }: ProcessBlockProps) {
+export function ProcessBlock({ meta, items, expanded, onToggle, contextWindow }: ProcessBlockProps) {
   const running = meta.status === 'running'
-  const [override, setOverride] = useState<{ running: boolean; open: boolean } | null>(null)
-  const expanded = override && override.running === running ? override.open : running
 
   // 运行中让摘要里的耗时每半秒走一格。只在计时器回调里取当前时间，渲染里不读时钟。
   const [now, setNow] = useState(0)
@@ -117,14 +115,11 @@ export function ProcessBlock({ meta, items, contextWindow }: ProcessBlockProps) 
   const showSummary = running || hasBody || meta.status !== 'done'
   if (!showSummary) return answer ? <AssistantMessage item={answer} mode="answer" /> : null
 
-  const toggle = () => setOverride({ running, open: !expanded })
   const metaText = parts.join(' · ')
   const title =
     meta.error && !metaText.includes(meta.error)
       ? meta.error
-      : running
-        ? '这一轮还在跑，点一下可以收起过程'
-        : expanded
+      : expanded
           ? '收起这一轮的思考与工具'
           : '展开这一轮的思考与工具'
 
@@ -135,7 +130,7 @@ export function ProcessBlock({ meta, items, contextWindow }: ProcessBlockProps) 
           <button
             type="button"
             className="process__toggle"
-            onClick={toggle}
+            onClick={onToggle}
             aria-expanded={expanded}
             title={title}
           >

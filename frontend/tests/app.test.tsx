@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -304,6 +304,57 @@ beforeEach(() => {
 })
 
 describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽屉 / 任务中心）', () => {
+  it('运行时收起过程后即使有新推理并重新挂载也保持收起', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.getSession.mockResolvedValue(detailWith([]))
+    let sendFrame!: (frame: StreamFrame) => void
+    let finishStream!: () => void
+    streamMocks.streamTurn.mockImplementation(
+      (_id: string, _text: string, { onFrame }: { onFrame: (frame: StreamFrame) => void }) =>
+        new Promise<void>((resolve) => {
+          sendFrame = onFrame
+          finishStream = resolve
+          onFrame({ type: 'agent/turn-start', data: { turn: 1, permission: 'ask' } })
+          onFrame({
+            type: 'agent/chunk',
+            data: { turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: '第一段推理' } },
+          })
+        }),
+    )
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    await userEvent.setup().type(screen.getByLabelText('输入消息'), '继续{Enter}')
+    const openButton = await screen.findByRole('button', { name: /收起过程/ })
+    expect(screen.getByText('第一段推理')).toBeInTheDocument()
+    fireEvent.click(openButton)
+    fireEvent.click(screen.getByRole('button', { name: '能力中心' }))
+    act(() => sendFrame({
+      type: 'agent/chunk',
+      data: { turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: '第二段推理' } },
+    }))
+    fireEvent.click(screen.getByRole('button', { name: '对话 对话运行中' }))
+
+    const closedButton = screen.getByRole('button', { name: /展开过程/ })
+    expect(closedButton).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByText(/第二段推理/)).not.toBeInTheDocument()
+    fireEvent.click(closedButton)
+    expect(screen.getByText('第一段推理第二段推理')).toBeInTheDocument()
+    await act(async () => {
+      sendFrame({ type: 'agent/turn-end', data: { turn: 1, reason: 'completed', steps: 1 } })
+      finishStream()
+    })
+  })
+
+  it('未启用设备接入时设备中心可打开且不会请求设备流', async () => {
+    window.history.replaceState({}, '', '/?view=device')
+    const eventSource = vi.fn()
+    vi.stubGlobal('EventSource', eventSource)
+    render(<App />)
+    expect(await screen.findByText('设备接入尚未启用。')).toBeInTheDocument()
+    expect(eventSource).not.toHaveBeenCalled()
+    expect(fetch).not.toHaveBeenCalledWith('/api/home/entities', expect.anything())
+  })
+
   it('按 ?session= 恢复历史会话：回放用户消息、回答与折叠的过程摘要', async () => {
     window.history.replaceState({}, '', '/?session=s1')
     render(<App />)
