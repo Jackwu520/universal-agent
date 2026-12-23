@@ -652,25 +652,20 @@
   background: var(--seal);
 }
 
-/* —— 左侧主导航栏 —— */
+/* —— 左侧主导航窄轨：3 个工作台 + 底部 2 个工具位 —— */
 .navrail {
   flex: none;
-  width: 208px;
+  width: 72px;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 10px;
+  align-items: center;
   background: var(--sunken);
   border-right: 1px solid var(--rule);
 }
 
 .navrail__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 24px;
-  padding: 0 6px 2px;
+  display: none;
 }
 
 .navrail__eyebrow {
@@ -680,32 +675,35 @@
   color: var(--ink-3);
 }
 
-.navrail__close {
-  display: none;
-}
-
 .navrail__list {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-height: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 0;
   overflow-y: auto;
 }
 
 .navrail__item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  height: 36px;
+  position: relative;
   flex: none;
-  padding: 0 10px;
+  width: 56px;
+  height: 64px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: transparent;
   color: var(--ink-2);
-  font-size: 14px;
-  text-align: left;
+  font-size: 11px;
+  line-height: 1.2;
   transition: background 120ms, color 120ms;
 }
 
@@ -720,24 +718,42 @@
   font-weight: 600;
 }
 
+.navrail__item:focus-visible {
+  outline: 2px solid var(--moss);
+  outline-offset: 0;
+}
+
 .navrail__icon {
   flex: none;
   color: inherit;
 }
 
 .navrail__label {
-  flex: 1;
-  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.navrail__dot {
+.navrail__spacer {
+  flex: 1;
+}
+
+.navrail__rule {
   flex: none;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  width: 40px;
+  height: 1px;
+  margin: 4px 0;
+  background: var(--rule);
+}
+
+.navrail__badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
   display: inline-grid;
   place-items: center;
   border-radius: 999px;
@@ -749,7 +765,14 @@
 }
 
 .navrail__spin {
+  position: absolute;
+  top: 8px;
+  left: 8px;
   flex: none;
+}
+
+.navrail__close {
+  display: none;
 }
 
 /* 紧跟在主导航后的会话二级栏：略收窄，把宽度让给对话列 */
@@ -1097,9 +1120,50 @@
   border-top: 1px solid var(--rule);
 }
 
+@media (min-width: 721px) {
+  .settings2--page {
+    grid-template-columns: 200px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .settings2--page .settings2__tabs {
+    padding: 8px 12px 0;
+  }
+}
+
 .settings2--page .settings2__tabs {
   background: transparent;
   padding: 16px 12px;
+}
+
+/* 并入系统设置的领域内容（原能力中心 / 记忆中心 / 设备中心 / 语音交互） */
+.ops__sub {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+.ops--embedded {
+  height: auto;
+  overflow: visible;
+  padding: 0;
+}
+
+.home--embedded {
+  flex: none;
+  padding: 0;
+  overflow: visible;
+}
+
+.home--embedded .home__inner {
+  max-width: none;
+  margin: 0;
+}
+
+.home--embedded .home__loading {
+  min-height: 160px;
 }
 
 /* —— 响应式 —— */
@@ -1112,25 +1176,70 @@
     z-index: 86;
     width: 268px;
     max-width: 86vw;
+    align-items: stretch;
+    padding: 12px 10px;
     transform: translateX(-104%);
     transition: transform 200ms ease;
-    box-shadow: 16px 0 48px rgba(0, 0, 0, 0.25);
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.25);
   }
 
   .navrail.is-open {
     transform: translateX(0);
   }
 
+  .navrail__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 24px;
+    padding: 0 6px 2px;
+  }
+
   .navrail__close {
     display: inline-flex;
   }
 
-  .navrail__head {
-    justify-content: flex-end;
+  .navrail__list {
+    flex: 1;
+    align-items: stretch;
+    gap: 2px;
+    padding: 0;
   }
 
-  .navrail__eyebrow {
-    display: none;
+  .navrail__item {
+    flex-direction: row;
+    justify-content: flex-start;
+    gap: 10px;
+    width: 100%;
+    height: 40px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 14px;
+  }
+
+  .navrail__icon {
+    width: 18px;
+    height: 18px;
+  }
+
+  .navrail__label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .navrail__badge {
+    position: static;
+    margin-left: auto;
+  }
+
+  .navrail__spin {
+    position: static;
+    margin-left: 4px;
+  }
+
+  .navrail__rule {
+    width: 100%;
+    margin: 6px 0;
   }
 
   .navrail + .sidebar {

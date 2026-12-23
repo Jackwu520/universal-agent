@@ -1,49 +1,55 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
- * ?view=chat(默认)|tasks|proactive|memory|capability|device|voice|observability|settings
- * ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
+ * 一级视图只剩 5 个：?view=chat(默认)|tasks|proactive|observability|settings
+ * ?session= · ?file= · ?browse=1 · ?settings=model|caps|memory|device|look|advanced
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
- * 旧链接兼容：`?view=home`（原「家里」）→ 设备中心；`?view=ops`（原「操作台」）→ 记忆中心。
+ * 旧链接兼容（原一级入口已并入系统设置）：
+ * `?view=memory` / `?view=ops`（原操作台）→ 设置 › 记忆与数据；
+ * `?view=capability` → 设置 › 能力与工具组；
+ * `?view=device` / `?view=home`（原家里）、`?view=voice` → 设置 › 设备与语音。
  * 只做读写与解析，不持有 React 状态；App 在状态变化时调用 replaceState（不塞历史记录）。
  */
 
 import type { PermissionMode, SessionEvent } from '../core/contracts/types'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 
-export type View =
-  | 'chat'
-  | 'tasks'
-  | 'proactive'
-  | 'memory'
-  | 'capability'
-  | 'device'
-  | 'voice'
-  | 'observability'
-  | 'settings'
+export type View = 'chat' | 'tasks' | 'proactive' | 'observability' | 'settings'
 
-const VIEWS: readonly View[] = [
-  'chat',
-  'tasks',
-  'proactive',
+const VIEWS: readonly View[] = ['chat', 'tasks', 'proactive', 'observability', 'settings']
+
+/** 旧一级入口 → 收拢后的系统设置分区。 */
+const LEGACY_VIEW_SETTINGS_TAB: Record<string, SettingsTab> = {
+  memory: 'memory',
+  ops: 'memory',
+  capability: 'caps',
+  device: 'device',
+  home: 'device',
+  voice: 'device',
+}
+
+const SETTINGS_TABS: readonly SettingsTab[] = [
+  'model',
+  'caps',
   'memory',
-  'capability',
   'device',
-  'voice',
-  'observability',
-  'settings',
+  'look',
+  'advanced',
 ]
 
 function isView(value: string | null): value is View {
   return value !== null && (VIEWS as readonly string[]).includes(value)
 }
 
+function isSettingsTab(value: string | null): value is SettingsTab {
+  return value !== null && (SETTINGS_TABS as readonly string[]).includes(value)
+}
+
 export function readView(): View {
   const params = new URLSearchParams(window.location.search)
   const view = params.get('view')
-  // 旧链接：原「家里」与「操作台」分别落到设备中心与记忆中心。
-  if (view === 'home') return 'device'
-  if (view === 'ops') return 'memory'
+  // 旧链接：原一级入口（记忆/能力/设备/语音）统一落到系统设置对应分区（分区由 readSettingsTab 解析）。
+  if (view !== null && view in LEGACY_VIEW_SETTINGS_TAB) return 'settings'
   if (isView(view)) return view
   // 没有 view 参数时：带设置参数进系统设置；其余一律默认进对话视图（会话目录 + 对话区）。
   if (params.get('settings')) return 'settings'
@@ -66,12 +72,15 @@ export function readBrowseFromUrl(): boolean {
   return new URLSearchParams(window.location.search).get('browse') === '1'
 }
 
-/** `?settings=model|caps|look|advanced` 直接打开设置到对应标签（`settings=1` 等同 model）。 */
+/** `?settings=model|caps|memory|device|look|advanced` 直接打开设置到对应分区（`settings=1` 等同 model）。 */
 export function readSettingsTab(): SettingsTab | null {
-  const raw = new URLSearchParams(window.location.search).get('settings')
-  if (!raw) return null
-  if (raw === 'caps' || raw === 'look' || raw === 'advanced') return raw
-  return 'model'
+  const params = new URLSearchParams(window.location.search)
+  const raw = params.get('settings')
+  if (isSettingsTab(raw)) return raw
+  if (raw) return 'model'
+  const view = params.get('view')
+  if (view !== null && view in LEGACY_VIEW_SETTINGS_TAB) return LEGACY_VIEW_SETTINGS_TAB[view]
+  return null
 }
 
 export function readPermission(): PermissionMode {

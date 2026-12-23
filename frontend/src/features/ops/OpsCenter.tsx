@@ -28,25 +28,39 @@ interface OpsPageProps {
   initialTab?: OpsTab
   sessions: SessionMeta[]
   currentId: string | null
+  /** 嵌在系统设置的标签面板里：不再画整页页头与外边距。 */
+  embedded?: boolean
 }
 
 /**
  * 领域页的公共外壳：页头 + 可选标签条 + 面板。
- * 主动服务 / 记忆中心 / 运行观测三个页面都从这里出，面板自己读数据；后端缺少对应能力时
+ * 主动服务 / 运行观测两个页面都从这里出，面板自己读数据；后端缺少对应能力时
  * 如实显示不可用（503 FEATURE_UNAVAILABLE），不模拟、不伪造。
  */
-export function OpsPage({ title, subtitle, tabs, initialTab, sessions, currentId }: OpsPageProps) {
+export function OpsPage({
+  title,
+  subtitle,
+  tabs,
+  initialTab,
+  sessions,
+  currentId,
+  embedded = false,
+}: OpsPageProps) {
   const items = OPS_TABS.filter((item) => tabs.includes(item.key))
   const [tab, setTab] = useState<OpsTab>(initialTab && tabs.includes(initialTab) ? initialTab : (tabs[0] ?? 'memory'))
 
   return (
-    <div className="ops">
-      <header className="ops__head">
-        <div>
-          <h2 className="tasks__title">{title}</h2>
-          <p className="tasks__sub">{subtitle}</p>
-        </div>
-      </header>
+    <div className={`ops${embedded ? ' ops--embedded' : ''}`}>
+      {embedded ? (
+        <p className="ops__sub">{subtitle}</p>
+      ) : (
+        <header className="ops__head">
+          <div>
+            <h2 className="tasks__title">{title}</h2>
+            <p className="tasks__sub">{subtitle}</p>
+          </div>
+        </header>
+      )}
       {items.length > 1 && (
         <div className="ops__tabs" role="tablist" aria-label={`${title}分类`}>
           {items.map((item) => (

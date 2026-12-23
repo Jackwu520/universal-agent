@@ -36,7 +36,6 @@ import {
   type AppearanceConfig,
 } from '../core/state/theme'
 import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
-import { CapabilityPage } from '../features/capability/CapabilityPage'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { Composer } from '../features/chat/Composer'
 import { ContextUsage } from '../features/chat/ContextUsage'
@@ -49,15 +48,12 @@ import { ProcessBlock } from '../features/chat/ProcessBlock'
 import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
-import { HomeApp } from '../features/home/HomeApp'
 import { AppNav } from '../features/nav/AppNav'
-import { MemoryPage } from '../features/ops/MemoryPage'
 import { ObservabilityPage } from '../features/ops/ObservabilityPage'
 import { ProactivePage } from '../features/ops/ProactivePage'
 import { SettingsPage } from '../features/settings/SettingsPage'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 import { TaskCenter } from '../features/tasks/TaskCenter'
-import { VoicePage } from '../features/voice/VoicePage'
 import { FileDrawer } from '../features/workspace/FileDrawer'
 import { InspectorPanel } from '../features/workspace/InspectorPanel'
 import { TerminalDock } from '../features/workspace/TerminalDock'
@@ -162,10 +158,6 @@ function readAgentWidth(): number {
 const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
   tasks: '任务中心',
   proactive: '主动服务',
-  memory: '记忆中心',
-  capability: '能力中心',
-  device: '设备中心',
-  voice: '语音交互',
   observability: '运行观测',
   settings: '系统设置',
 }
@@ -222,8 +214,6 @@ export default function App() {
   const [settingsView, setSettingsView] = useState<SettingsView | null>(null)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
-  // 这个进程装配了 home world 吗？没装就整个入口都不出现。
-  const [worldEnabled, setWorldEnabled] = useState<boolean | null>(null)
   // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
   const [flash, setFlash] = useState<{ text: string; sticky: boolean } | null>(null)
   const [refreshToken, setRefreshToken] = useState(0)
@@ -305,21 +295,6 @@ export default function App() {
     }
     window.addEventListener(APPEARANCE_EVENT, onAppearance)
     return () => window.removeEventListener(APPEARANCE_EVENT, onAppearance)
-  }, [])
-
-  useEffect(() => {
-    let cancelled = false
-    fetch('/api/home/status')
-      .then((response) => (response.ok ? response.json() : null))
-      .then((data: { home_world?: { enabled?: boolean } } | null) => {
-        if (!cancelled) setWorldEnabled(Boolean(data?.home_world?.enabled))
-      })
-      .catch(() => {
-        if (!cancelled) setWorldEnabled(false)
-      })
-    return () => {
-      cancelled = true
-    }
   }, [])
 
   const loadEnvironmentInfo = useCallback(async () => {
@@ -526,7 +501,7 @@ export default function App() {
     switchView('chat')
   }, [switchView])
 
-  /** 左导航跳转：设备中心只在设备能力启用时可见；系统设置进整页。 */
+  /** 左轨跳转：系统设置进整页（记忆/能力/设备/语音都收在各个分区里）。 */
   const navigateTo = useCallback(
     (target: View) => {
       if (target === 'settings') {
@@ -1240,7 +1215,6 @@ export default function App() {
       <div className="app__body">
         <AppNav
           view={view}
-          worldEnabled={worldEnabled}
           open={navOpen}
           onClose={() => setNavOpen(false)}
           onNavigate={navigateTo}
@@ -1291,14 +1265,6 @@ export default function App() {
             />
           ) : view === 'proactive' ? (
             <ProactivePage sessions={sessions} currentId={currentId} />
-          ) : view === 'memory' ? (
-            <MemoryPage sessions={sessions} currentId={currentId} />
-          ) : view === 'capability' ? (
-            <CapabilityPage />
-          ) : view === 'device' ? (
-            <HomeApp />
-          ) : view === 'voice' ? (
-            <VoicePage />
           ) : view === 'observability' ? (
             <ObservabilityPage sessions={sessions} currentId={currentId} />
           ) : view === 'settings' ? (
@@ -1309,6 +1275,7 @@ export default function App() {
               onAppearance={updateAppearance}
               metrics={metrics}
               sessionId={currentId}
+              sessions={sessions}
               onWorkspaceSwitched={onWorkspaceSwitched}
             />
           ) : (
@@ -1512,7 +1479,7 @@ export default function App() {
             workspace={workspacePath}
             runtimeInfo={runtimeInfo}
             sessionId={currentId}
-            onOpenMemoryCenter={() => switchView('memory')}
+            onOpenMemoryCenter={() => openSettings('memory')}
             onOpenFile={openFile}
           />
         )}

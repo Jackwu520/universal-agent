@@ -63,7 +63,6 @@ vi.mock('../src/core/api/client', () => {
   }
 })
 
-import { CapabilityPage } from '../src/features/capability/CapabilityPage'
 import { AvatarStage } from '../src/avatar/AvatarStage'
 import { ApiError } from '../src/core/api/client'
 import { ApprovalDialog } from '../src/features/chat/ApprovalDialog'
@@ -76,7 +75,6 @@ import { AppNav } from '../src/features/nav/AppNav'
 import { SettingsDialog } from '../src/features/settings/SettingsDialog'
 import { SettingsPage } from '../src/features/settings/SettingsPage'
 import { TaskCenter } from '../src/features/tasks/TaskCenter'
-import { VoicePage } from '../src/features/voice/VoicePage'
 import { VOICE_AUTOPLAY_KEY } from '../src/core/voice/announcer'
 import { FileDrawer } from '../src/features/workspace/FileDrawer'
 import { InspectorPanel } from '../src/features/workspace/InspectorPanel'
@@ -792,10 +790,10 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(copied).toContain('===== 工具定义（1 个）=====')
     expect(await screen.findByRole('button', { name: /已复制/ })).toBeInTheDocument()
 
-    // 页脚与记忆中心入口
+    // 页脚与记忆入口（记忆管理已收进系统设置 › 记忆与数据）
     expect(screen.getByText('只读视图 · 每轮结束自动更新')).toBeInTheDocument()
     expect(screen.getByText(/更新于 \d{2}:\d{2}/)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /记忆管理在记忆中心/ }))
+    await user.click(screen.getByRole('button', { name: /记忆管理在系统设置/ }))
     expect(onOpenMemoryCenter).toHaveBeenCalledTimes(1)
   })
 
@@ -1263,13 +1261,12 @@ describe('FileDrawer（文件抽屉）', () => {
 })
 
 describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
-  it('主导航：未启用设备能力时隐藏设备中心，点击回调，待审批与运行中如实标出', async () => {
+  it('主导航：左轨 5 项（3 工作台 + 2 工具位），点击回调，待审批与运行中如实标出', async () => {
     const user = userEvent.setup()
     const onNavigate = vi.fn()
     const { rerender } = render(
       <AppNav
         view="tasks"
-        worldEnabled={false}
         open={false}
         onClose={() => undefined}
         onNavigate={onNavigate}
@@ -1277,21 +1274,26 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
         pendingApprovals={2}
       />,
     )
-    // 8 项（设备中心没有启用，不显示）；不含抽屉关闭按钮
+    // 3 个工作台（对话/任务/主动服务）+ 2 个工具位（运行观测/设置）；不含抽屉关闭按钮
     const nav = screen.getByRole('navigation', { name: '主导航' })
-    expect(within(nav).getAllByRole('button')).toHaveLength(8)
-    expect(screen.queryByRole('button', { name: /设备中心/ })).not.toBeInTheDocument()
+    const labels = within(nav)
+      .getAllByRole('button')
+      .map((button) => button.querySelector('.navrail__label')?.textContent)
+    expect(labels).toEqual(['对话', '任务', '主动服务', '运行观测', '设置'])
+    expect(within(nav).getAllByRole('button')).toHaveLength(5)
+    expect(
+      screen.queryByRole('button', { name: /能力中心|记忆中心|设备中心|语音交互/ }),
+    ).not.toBeInTheDocument()
     expect(screen.getByRole('status', { name: '2 个待审批' })).toBeInTheDocument()
     expect(screen.getByRole('status', { name: '对话运行中' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '任务中心' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('button', { name: '任务' })).toHaveAttribute('aria-current', 'page')
 
-    await user.click(screen.getByRole('button', { name: '能力中心' }))
-    expect(onNavigate).toHaveBeenCalledWith('capability')
+    await user.click(screen.getByRole('button', { name: '设置' }))
+    expect(onNavigate).toHaveBeenCalledWith('settings')
 
     rerender(
       <AppNav
-        view="capability"
-        worldEnabled
+        view="settings"
         open={false}
         onClose={() => undefined}
         onNavigate={onNavigate}
@@ -1299,8 +1301,8 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
         pendingApprovals={0}
       />,
     )
-    expect(screen.getByRole('button', { name: '设备中心' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '能力中心' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('button', { name: '设置' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   it('首页落地页：能力卡片按真实能力显示，点卡片直接把提示词发出去或聚焦输入框', async () => {
@@ -1338,7 +1340,7 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
     expect(onHint).toHaveBeenCalled()
   })
 
-  it('能力中心：技能清单、加载失败与 MCP 扩展状态来自后端，不伪造', async () => {
+  it('设置 › 能力与工具组：技能清单、加载失败与 MCP 扩展状态来自后端，不伪造', async () => {
     apiMocks.skills.mockResolvedValue([
       {
         name: 'pdf',
@@ -1358,8 +1360,20 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
         { name: 'fs', kind: 'mcp', enabled: true, state_label: '已连接', detail: '只读目录' },
       ],
     })
-    render(<CapabilityPage />)
-    expect(screen.getByRole('heading', { level: 2, name: '能力中心' })).toBeInTheDocument()
+    render(
+      <SettingsPage
+        tab="caps"
+        onTab={() => undefined}
+        appearance={DEFAULT_APPEARANCE}
+        onAppearance={() => undefined}
+        metrics={null}
+        sessionId={null}
+        sessions={[]}
+        onWorkspaceSwitched={() => undefined}
+      />,
+    )
+    expect(screen.getByRole('heading', { level: 2, name: '系统设置' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '能力与工具组' })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByText(/处理 PDF 文档/)).toBeInTheDocument()
     expect(screen.getByText(/缺 frontmatter/)).toBeInTheDocument()
     expect(await screen.findByText('fs')).toBeInTheDocument()
@@ -1367,7 +1381,7 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
     expect(screen.getByText(/外部工具总开关：已启用/)).toBeInTheDocument()
   })
 
-  it('语音交互：状态如实展示，自动播报开关写入本地存储', async () => {
+  it('设置 › 设备与语音 › 语音：状态如实展示，自动播报开关写入本地存储', async () => {
     const user = userEvent.setup()
     localStorage.removeItem(VOICE_AUTOPLAY_KEY)
     vi.stubGlobal(
@@ -1389,7 +1403,20 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
       })),
     )
     try {
-      render(<VoicePage />)
+      render(
+        <SettingsPage
+          tab="device"
+          onTab={() => undefined}
+          appearance={DEFAULT_APPEARANCE}
+          onAppearance={() => undefined}
+          metrics={null}
+          sessionId={null}
+          sessions={[]}
+          onWorkspaceSwitched={() => undefined}
+        />,
+      )
+      // 设备与语音分区里再分「设备 / 语音」两个子页签（原设备中心 / 语音交互）
+      await user.click(screen.getByRole('tab', { name: '语音' }))
       expect(await screen.findByText('不可用')).toBeInTheDocument()
       expect(screen.getByText('未安装 asr 模型')).toBeInTheDocument()
       expect(screen.getByText('funasr')).toBeInTheDocument()
@@ -1403,7 +1430,7 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
     }
   })
 
-  it('系统设置整页：四个页签切换回调，外观面板按当前外观渲染', async () => {
+  it('系统设置整页：六个页签（含收拢的领域中心）切换回调，外观面板按当前外观渲染', async () => {
     const user = userEvent.setup()
     const onTab = vi.fn()
     render(
@@ -1414,14 +1441,22 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
         onAppearance={() => undefined}
         metrics={null}
         sessionId={null}
+        sessions={[]}
         onWorkspaceSwitched={() => undefined}
       />,
     )
     expect(screen.getByRole('heading', { level: 2, name: '系统设置' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: '外观' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel')).toHaveAttribute('id', 'settings-pane-look')
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+      '模型与额度',
+      '能力与工具组',
+      '记忆与数据',
+      '设备与语音',
+      '外观',
+      '高级',
+    ])
     await user.click(screen.getByRole('tab', { name: '模型与额度' }))
     expect(onTab).toHaveBeenCalledWith('model')
-    expect(screen.getAllByRole('tab')).toHaveLength(4)
   })
 })

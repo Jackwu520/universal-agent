@@ -327,7 +327,7 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     const openButton = await screen.findByRole('button', { name: /收起过程/ })
     expect(screen.getByText('第一段推理')).toBeInTheDocument()
     fireEvent.click(openButton)
-    fireEvent.click(screen.getByRole('button', { name: '能力中心' }))
+    fireEvent.click(screen.getByRole('button', { name: '任务' }))
     act(() => sendFrame({
       type: 'agent/chunk',
       data: { turn: 1, step: 1, chunk: { type: 'reasoning-delta', text: '第二段推理' } },
@@ -345,11 +345,13 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     })
   })
 
-  it('未启用设备接入时设备中心可打开且不会请求设备流', async () => {
+  it('旧 ?view=device 链接：进入 系统设置 › 设备与语音，未启用设备接入时如实提示且不请求设备流', async () => {
     window.history.replaceState({}, '', '/?view=device')
     const eventSource = vi.fn()
     vi.stubGlobal('EventSource', eventSource)
     render(<App />)
+    expect(screen.getByRole('heading', { level: 2, name: '系统设置' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '设备与语音' })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByText('设备接入尚未启用。')).toBeInTheDocument()
     expect(eventSource).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalledWith('/api/home/entities', expect.anything())
@@ -590,7 +592,7 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.queryByRole('separator', { name: '调整代码工作区与智能体的宽度' })).toBeNull()
   })
 
-  it('?view=ops：旧操作台链接兼容跳到记忆中心；通知中心展示后端历史并上报已读游标', async () => {
+  it('?view=ops：旧操作台链接兼容进入 系统设置 › 记忆与数据；通知中心展示后端历史并上报已读游标', async () => {
     window.history.replaceState({}, '', '/?view=ops')
     apiMocks.noticesHistory.mockResolvedValue({
       items: [
@@ -609,12 +611,13 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
       persistent: false,
     })
     render(<App />)
-    // 旧 ?view=ops 链接映射到「记忆中心」（操作台的记忆 / 经验两个页签）
-    expect(screen.getByRole('heading', { level: 2, name: '记忆中心' })).toBeInTheDocument()
+    // 旧 ?view=ops 链接映射到「系统设置 › 记忆与数据」（记忆 / 经验两个页签）
+    expect(screen.getByRole('heading', { level: 2, name: '系统设置' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: '记忆与数据' })).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByText('没有符合条件的记忆。')).toBeInTheDocument()
     expect(apiMocks.memories).toHaveBeenCalled()
-    // 左侧主导航提供「记忆中心」入口，且内存中心为当前页
-    expect(screen.getAllByRole('button', { name: '记忆中心' }).length).toBeGreaterThanOrEqual(1)
+    // 原独立的「记忆中心」不再占一级导航入口
+    expect(screen.queryByRole('button', { name: '记忆中心' })).not.toBeInTheDocument()
 
     const noticeBtn = await screen.findByRole('button', { name: /通知中心（1 条未读）/ })
     fireEvent.click(noticeBtn)

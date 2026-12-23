@@ -527,7 +527,7 @@ export function PromptTab({
           </footer>
           {onOpenMemoryCenter && (
             <button type="button" className="pv-linkbtn" onClick={onOpenMemoryCenter}>
-              记忆管理在记忆中心
+              记忆管理在系统设置
               <Icon name="chevronRight" size={12} />
             </button>
           )}

@@ -33,7 +33,7 @@ import {
   type FishMode,
 } from '../../avatar/fishBrain'
 
-export type SettingsTab = 'model' | 'caps' | 'look' | 'advanced'
+export type SettingsTab = 'model' | 'caps' | 'memory' | 'device' | 'look' | 'advanced'
 
 const TABS: Array<{ key: SettingsTab; label: string }> = [
   { key: 'model', label: '模型与额度' },

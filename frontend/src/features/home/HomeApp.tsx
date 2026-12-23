@@ -17,14 +17,14 @@ import { useSamples } from './useSamples'
  * - 两种通道都失败才显示"连接失败"横幅；
  * - 快照是唯一数据源，组件不各自拉数据，避免页面上出现两份不一致的"事实"。
  */
-export function HomeApp() {
+export function HomeApp({ embedded = false }: { embedded?: boolean }) {
   const [snapshot, setSnapshot] = useState<HomeSnapshot | null>(null)
   const [status, setStatus] = useState<HomeStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [connection, setConnection] = useState<ConnectionState>('polling')
   const [fatal, setFatal] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
-  const enabled = status?.home_world.enabled
+  const enabled = status?.home_world?.enabled
 
   const applySnapshot = useCallback((next: HomeSnapshot) => {
     setSnapshot({ ...next, updated_at: next.updated_at ?? {} })
@@ -113,11 +113,15 @@ export function HomeApp() {
   if (enabled === false || snapshot === null) {
     const error = fatal ?? statusError
     return (
-      <div className="home">
+      <div className={`home${embedded ? ' home--embedded' : ''}`}>
         <div className="home__loading">
           {enabled === false ? (
             <>
-              <h2>设备中心</h2>
+              {embedded ? (
+                <h3 className="pane__title">设备中心</h3>
+              ) : (
+                <h2>设备中心</h2>
+              )}
               <p>设备接入尚未启用。</p>
             </>
           ) : error ? (
@@ -146,10 +150,14 @@ export function HomeApp() {
   const subtitle = [...rooms, `${online} 台在线 / ${entities.length} 台设备`].join(' · ')
 
   return (
-    <div className="home">
+    <div className={`home${embedded ? ' home--embedded' : ''}`}>
       <div className="home__inner">
         <header className="home__head">
-          <h2 className="home__title">设备中心</h2>
+          {embedded ? (
+            <h3 className="pane__title">设备中心</h3>
+          ) : (
+            <h2 className="home__title">设备中心</h2>
+          )}
           <span className="home__sub">{subtitle}</span>
           <span
             className={`home__conn home__conn--${connection}`}
