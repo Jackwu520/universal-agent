@@ -528,6 +528,22 @@ class LlmTraceStore:
                 {k: v for k, v in payload.items() if k not in {"messages", "tools"}},
                 self.config,
             )
+            # system 按来源分节的轻量索引：只记 key/title/偏移/字数，不重复存正文
+            # （正文已在 request.messages 的 system 里）。前端据此把 system 渲染成
+            # 带醒目来源标题的分节，而不是一整块没法分辨变化的文本。
+            system_sections: list[dict[str, Any]] = []
+            offset = 0
+            for section in ctx.sections if ctx is not None else ():
+                size = int(section.chars) if section.chars else len(section.body)
+                system_sections.append(
+                    {
+                        "key": section.key,
+                        "title": section.title,
+                        "offset": offset,
+                        "chars": size,
+                    }
+                )
+                offset += size + 2
             record: dict[str, Any] = {
                 "request_id": request_id,
                 "session_id": ctx.session_id if ctx is not None else request.session_id,
@@ -551,6 +567,7 @@ class LlmTraceStore:
                 "first_token_ms": None,
                 "request_config": request_config,
                 "request": safe_payload,
+                "system_sections": system_sections,
                 "context": context_rows,
                 "response": {
                     "text": "",

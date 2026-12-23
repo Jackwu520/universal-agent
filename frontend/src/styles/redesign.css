@@ -1375,6 +1375,48 @@
   color: var(--ink-2);
 }
 
+/* —— system 按来源分节：每节一个醒目的加粗来源标题 —— */
+.pv-secs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pv-sec {
+  padding: 8px 10px;
+  border-left: 3px solid var(--moss);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.pv-sec__head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.pv-sec__label {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: 0.01em;
+}
+
+.pv-sec__key {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.pv-sec__len {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
 /* —— 模型发起的工具调用：名称 + 参数原文 —— */
 .pv-call {
   margin-top: 8px;

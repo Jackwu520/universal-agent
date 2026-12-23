@@ -269,6 +269,38 @@ def test_begin_finish_records_full_request(tmp_path: Path) -> None:
     assert record["duration_ms"] is not None
 
 
+def test_begin_records_system_sections_index(tmp_path: Path) -> None:
+    """system 来源分节索引：按 offset 依次排列，chars 缺失时回退正文长度。"""
+    store = LlmTraceStore(make_config(tmp_path))
+    sections = (
+        LlmTraceSection(key="identity", title="", body="你是助手", chars=4),
+        LlmTraceSection(key="memory", title="长期记忆", body="用户偏好结论先行", chars=20),
+        LlmTraceSection(key="tool_catalog", title="可用工具能力目录", body="工具目录", chars=0),
+    )
+    handle = store.begin(make_request(sections=sections), sample_payload())
+    assert handle is not None
+    handle.finish()
+
+    record = store.get("llmreq_primary_1_2")
+    assert record is not None
+    assert record["system_sections"] == [
+        {"key": "identity", "title": "", "offset": 0, "chars": 4},
+        {"key": "memory", "title": "长期记忆", "offset": 6, "chars": 20},
+        {"key": "tool_catalog", "title": "可用工具能力目录", "offset": 28, "chars": 4},
+    ]
+
+
+def test_begin_without_sections_records_empty_index(tmp_path: Path) -> None:
+    store = LlmTraceStore(make_config(tmp_path))
+    handle = store.begin(make_request(step_id=7), sample_payload())
+    assert handle is not None
+    handle.finish()
+
+    record = store.get("llmreq_primary_1_7")
+    assert record is not None
+    assert record["system_sections"] == []
+
+
 def test_subagent_identity_is_recorded(tmp_path: Path) -> None:
     store = LlmTraceStore(make_config(tmp_path))
     handle = store.begin(

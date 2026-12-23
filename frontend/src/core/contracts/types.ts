@@ -432,10 +432,19 @@ export interface LlmTraceContextRow {
   estimated: boolean
 }
 
+export interface LlmTraceSystemSection {
+  key: string
+  title?: string
+  offset: number
+  chars: number
+}
+
 export interface LlmTraceDetail extends LlmTraceSummary {
   source: string
   request_config: Record<string, unknown>
   request: Record<string, unknown>
+  /** system 提示词的来源分节（key / 标题 / 在 system 正文里的偏移与字数）。 */
+  system_sections?: LlmTraceSystemSection[]
   context: LlmTraceContextRow[]
   response: {
     text: string

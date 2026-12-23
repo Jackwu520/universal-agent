@@ -28,6 +28,27 @@ const ROLE_LABEL: Record<string, string> = {
   tool: '工具结果',
 }
 
+/** system 分节 key → 醒目显示的中文来源名（后端 PromptPart.key 与之一一对应）。 */
+const SOURCE_LABEL: Record<string, string> = {
+  identity: '身份',
+  rules: '工作规则',
+  extra_rules: '附加约束',
+  env: '运行环境',
+  goal: '目标提示',
+  task_state: '任务状态',
+  plan: '当前计划',
+  task_dynamic: '本步相关任务信息',
+  drift: '运行时提醒',
+  steps: '本步附加要求',
+  skills: '技能目录',
+  memory: '长期记忆',
+  agents_md: '项目约定',
+  experience: '经验提示',
+  profile: '产品定位',
+  task: '当前任务状态',
+  tool_catalog: '工具能力目录',
+}
+
 /** 单条内容超过这个字数默认折叠，避免一次塞进几十条几千字的工具结果。 */
 const LONG_TEXT = 4000
 /** 折叠时保留的开头字数。 */
@@ -69,12 +90,21 @@ export interface ToolCallView {
   args: string
 }
 
+export interface PromptSectionView {
+  key: string
+  label: string
+  text: string
+  chars: number
+}
+
 export interface MessageView {
   key: string
   role: string
   roleLabel: string
   toolName: string | null
   text: string
+  /** 仅 system 消息：按来源切开的各节（追踪记录里带 system_sections 时才有）。 */
+  sections: PromptSectionView[]
   calls: ToolCallView[]
   chars: number
 }
@@ -109,10 +139,47 @@ function formatArgs(raw: unknown): string {
   }
 }
 
+/** system 正文按追踪记录里的偏移切成「来源」分节；旧记录没有该字段时返回空数组。 */
+function buildSections(text: string, raw: unknown): PromptSectionView[] {
+  if (!Array.isArray(raw) || raw.length === 0) return []
+  const sections: PromptSectionView[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as Record<string, unknown>
+    const key = typeof row.key === 'string' ? row.key : ''
+    const title = typeof row.title === 'string' ? row.title.trim() : ''
+    const offset = typeof row.offset === 'number' ? row.offset : -1
+    const chars = typeof row.chars === 'number' ? row.chars : 0
+    if (!key || offset < 0 || chars <= 0 || offset >= text.length) continue
+    let slice = text.slice(offset, offset + chars)
+    const shortTitle = title.length > 0 && title.length <= 24
+    // 短标题直接作为醒目加粗标题，正文里不再重复同一行标题；
+    // 长标题（如工具能力目录带用法说明）留在正文里，避免丢掉指引。
+    let label = SOURCE_LABEL[key] ?? (title || key)
+    if (shortTitle) {
+      label = title
+      const prefix = `${title}：\n`
+      if (slice.startsWith(prefix)) slice = slice.slice(prefix.length)
+    } else if (!title) {
+      const prefix = `${label}：\n`
+      if (slice.startsWith(prefix)) slice = slice.slice(prefix.length)
+    }
+    if (!slice) continue
+    sections.push({ key, label, text: slice, chars })
+  }
+  return sections
+}
+
 /** 把追踪快照里的 request.messages / request.tools 读成按发送顺序排的可渲染视图。 */
 function readPrompt(detail: LlmTraceDetail): PromptView {
   const request = detail.request ?? {}
   const rawMessages: unknown[] = Array.isArray(request.messages) ? request.messages : []
+  const firstSystemIndex = rawMessages.findIndex(
+    (raw) =>
+      raw &&
+      typeof raw === 'object' &&
+      (raw as Record<string, unknown>).role === 'system',
+  )
 
   // 先建立 tool_call_id → 工具名：tool 角色的结果行本身不带工具名。
   const callNames = new Map<string, string>()
@@ -163,6 +230,8 @@ function readPrompt(detail: LlmTraceDetail): PromptView {
       roleLabel: ROLE_LABEL[role] ?? role,
       toolName,
       text,
+      sections:
+        index === firstSystemIndex ? buildSections(text, detail.system_sections) : [],
       calls,
       chars: text.length,
     }
@@ -356,13 +425,35 @@ export function PromptTab({
                       <span className="pv-msg__tool mono">{message.toolName}</span>
                     )}
                     <span className="pv-msg__idx mono">#{index + 1}</span>
+                    {message.sections.length > 0 && (
+                      <span className="pv-msg__len mono">{message.sections.length} 个来源</span>
+                    )}
                     {message.chars > 0 && (
                       <span className="pv-msg__len mono">{message.chars} 字</span>
                     )}
                   </div>
                   {message.text &&
                     (open ? (
-                      <pre className="pv-text">{message.text}</pre>
+                      message.sections.length > 0 ? (
+                        <div className="pv-secs">
+                          {message.sections.map((section, sectionIndex) => (
+                            <section
+                              key={`${section.key}-${sectionIndex}`}
+                              className="pv-sec"
+                              aria-label={`来源：${section.label}`}
+                            >
+                              <div className="pv-sec__head">
+                                <span className="pv-sec__label">{section.label}</span>
+                                <span className="pv-sec__key mono">{section.key}</span>
+                                <span className="pv-sec__len mono">{section.chars} 字</span>
+                              </div>
+                              <pre className="pv-text">{section.text}</pre>
+                            </section>
+                          ))}
+                        </div>
+                      ) : (
+                        <pre className="pv-text">{message.text}</pre>
+                      )
                     ) : (
                       <>
                         <pre className="pv-text pv-text--clamped">
