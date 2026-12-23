@@ -301,3 +301,72 @@ describe('状态与文案工具', () => {
     expect(formatDuration(119600)).toBe('2m')
   })
 })
+
+describe('每轮用量与缓存命中', () => {
+  const frame = (type: string, data: Record<string, unknown>): StreamFrame =>
+    ({ type, data } as unknown as StreamFrame)
+
+  it('历史重放累加每步 usage，contextTokens 取最近一次 prompt', () => {
+    const events: SessionEvent[] = [
+      ev(1, 'turn/start', { turn: 1 }),
+      ev(2, 'assistant/message', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '第一步' }] },
+        usage: { input_tokens: 100, output_tokens: 20, cache_read_tokens: 900, cache_write_tokens: 5 },
+      }),
+      ev(3, 'assistant/message', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '第二步' }] },
+        usage: { input_tokens: 30, output_tokens: 10, cache_read_tokens: 1200, cache_write_tokens: 0 },
+      }),
+      ev(4, 'turn/end', { turn: 1, reason: 'completed' }),
+    ]
+    const { turns } = rebuild(events)
+    expect(turns[1].usage).toEqual({
+      input_tokens: 130,
+      output_tokens: 30,
+      cache_read_tokens: 2100,
+      cache_write_tokens: 5,
+    })
+    expect(turns[1].contextTokens).toBe(1230)
+  })
+
+  it('流式 assistant 累加用量，turn-end 用累计值收口', () => {
+    let state = chatReducer(emptyChat, { type: 'local-user', text: 'hi' })
+    state = chatReducer(state, { type: 'frame', frame: frame('agent/turn-start', { turn: 1 }) })
+    state = chatReducer(state, {
+      type: 'frame',
+      frame: frame('agent/assistant', {
+        turn: 1,
+        step: 1,
+        usage: { input_tokens: 50, output_tokens: 10, cache_read_tokens: 450, cache_write_tokens: 0 },
+      }),
+    })
+    expect(state.turns[1].usage.cache_read_tokens).toBe(450)
+    expect(state.turns[1].contextTokens).toBe(500)
+    state = chatReducer(state, {
+      type: 'frame',
+      frame: frame('agent/turn-end', {
+        turn: 1,
+        reason: 'completed',
+        steps: 1,
+        usage: { input_tokens: 60, output_tokens: 12, cache_read_tokens: 940, cache_write_tokens: 0 },
+      }),
+    })
+    expect(state.turns[1].usage.cache_read_tokens).toBe(940)
+    expect(state.turns[1].usage.input_tokens).toBe(60)
+  })
+
+  it('hydrate 带 running 时把未收尾的最后一轮标回进行中', () => {
+    const openEvents: SessionEvent[] = [
+      ev(1, 'turn/start', { turn: 1 }),
+      ev(2, 'assistant/message', {
+        message: { role: 'assistant', content: [{ type: 'text', text: '还在跑' }] },
+        usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 90, cache_write_tokens: 0 },
+      }),
+    ]
+    const idle = chatReducer(emptyChat, { type: 'hydrate', events: openEvents })
+    expect(idle.turns[1].status).toBe('incomplete')
+    const running = chatReducer(emptyChat, { type: 'hydrate', events: openEvents, running: true })
+    expect(running.turns[1].status).toBe('running')
+    expect(running.turns[1].usage.cache_read_tokens).toBe(90)
+  })
+})

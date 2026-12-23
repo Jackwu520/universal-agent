@@ -927,7 +927,11 @@ def create_app(
                         "message": "配对码无效或已过期，请从桌面入口重新配对",
                     },
                 )
-            response: Response = RedirectResponse("/", status_code=302)
+            # 带一个每次换票都不同的查询串：绕开浏览器对 `/` 的旧缓存，
+            # 保证桌面重开窗口时拿到当前构建的 index.html（入口本身也配了 no-store）。
+            response: Response = RedirectResponse(
+                f"/?ua_rev={int(time.time() * 1000)}", status_code=302
+            )
             _set_admin_cookie(response, admin_token, request)
             return response
         presented = request.headers.get("x-ua-control-token", "")

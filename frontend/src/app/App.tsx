@@ -19,9 +19,10 @@ import type {
   StreamFrame,
   TaskProjection,
   Todo,
+  Usage,
 } from '../core/contracts/types'
 import { approvalMetaFromEvents, enrichApprovals } from '../core/state/approval'
-import { chatReducer, emptyChat, noticeHint, timelineOf } from '../core/state/chat'
+import { chatReducer, emptyChat, emptyUsage, noticeHint, timelineOf } from '../core/state/chat'
 import { goalFromFrame } from '../core/state/goal'
 import { todosFromFrame } from '../core/state/todo'
 import {
@@ -36,6 +37,7 @@ import {
 } from '../core/state/theme'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { Composer } from '../features/chat/Composer'
+import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
@@ -136,6 +138,10 @@ export default function App() {
   // 后端任务相位投影（`GET /sessions/{id}` 的 `task`）：前端不自己推断任务完成。
   const [taskProjection, setTaskProjection] = useState<TaskProjection | null>(null)
   const [streaming, setStreaming] = useState(false)
+  // 没有活跃 SSE（刷新页面 / 断线重连 / 从侧栏切回）但后端仍在跑这一轮：
+  // 靠 `/sessions/{id}/status` 探测出来，界面照常显示"正在执行"并继续刷新步骤。
+  const [remoteRunning, setRemoteRunning] = useState(false)
+  const remoteRunningRef = useRef(false)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
   // tool_call_id → must_confirm：来自会话事件 approval/asked（/approvals 路由暂不含该字段）。
   const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
@@ -442,7 +448,7 @@ export default function App() {
 
   /** 把后端会话详情套用到界面（hydrate 的单一入口，刷新/重同步都走这里）。 */
   const applyDetail = useCallback((detail: SessionDetail) => {
-    dispatch({ type: 'hydrate', events: detail.events })
+    dispatch({ type: 'hydrate', events: detail.events, running: remoteRunningRef.current })
     setMetrics(detail.metrics)
     setTodos(detail.todos ?? [])
     setGoal(detail.goal ?? null)
@@ -473,6 +479,8 @@ export default function App() {
       detailAbortRef.current = controller
       const seq = ++openSeq.current
       setStreaming(false)
+      remoteRunningRef.current = false
+      setRemoteRunning(false)
       setApprovals([])
       setRecovery(null)
       setPendingApprovals(0)
@@ -567,6 +575,8 @@ export default function App() {
 
       dispatch({ type: 'local-user', text })
       setStreaming(true)
+      remoteRunningRef.current = false
+      setRemoteRunning(false)
       setError(null)
       setResync('')
       stickToBottom.current = true
@@ -634,6 +644,38 @@ export default function App() {
   // 在 send 的闭包里读取最新 currentId（避免闭包捕获旧值导致误判）。
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = currentId
+
+  // 刷新页面 / SSE 断开后，后端这一轮可能还在跑。没有活跃的对话流时用
+  // `/sessions/{id}/status` 持续探测：还在跑就把那轮标回"进行中"并刷新步骤/工具，
+  // 跑完再补拉一次详情把最终答复和 turn/end 落进界面——不让界面停在"未完成"。
+  useEffect(() => {
+    if (!currentId || streaming) return
+    let cancelled = false
+    const probe = async () => {
+      try {
+        const res = await api.sessionStatus(currentId)
+        if (cancelled) return
+        const running = res.status === 'running'
+        const wasRunning = remoteRunningRef.current
+        remoteRunningRef.current = running
+        setRemoteRunning(running)
+        if (running) {
+          dispatch({ type: 'remote-running', running: true })
+          void refreshCurrentDetail(currentId)
+        } else if (wasRunning) {
+          void refreshCurrentDetail(currentId)
+        }
+      } catch {
+        // 偶发失败保留上一次判断，下一轮继续试，别把"进行中"误抹成空闲。
+      }
+    }
+    void probe()
+    const timer = window.setInterval(() => void probe(), 2000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [currentId, streaming, refreshCurrentDetail])
 
   const stop = useCallback(async () => {
     // 先取消后 abort：abort 只断开这条 SSE，后端的 turn 还在继续跑。
@@ -886,13 +928,25 @@ export default function App() {
     [sessions, currentId],
   )
   const title = currentMeta?.title ?? '未选择会话'
+  // 前端有活跃 SSE，或探测到后端仍在跑这一轮：都算"正在执行"。
+  // 刷新/断线后靠后者兜底，界面不会停在一行"未完成"上。
+  const active = streaming || remoteRunning
+  // 页眉上下文用量卡看最新一轮：每轮用量（含缓存命中）就记在 TurnMeta 上。
+  const latestTurnId = useMemo(() => {
+    const ids = Object.keys(chat.turns)
+      .map(Number)
+      .filter((id) => Number.isFinite(id))
+    return ids.length > 0 ? Math.max(...ids) : null
+  }, [chat.turns])
+  const latestTurn = latestTurnId !== null ? (chat.turns[latestTurnId] ?? null) : null
+  const latestUsage: Usage = latestTurn?.usage ?? emptyUsage()
 
   // 当前会话的任务视图：只做后端投影的展示映射（任务中心与检视面板共用）。
   const currentTask = useMemo<TaskView | null>(() => {
     if (!currentMeta) return null
     const status = {
       resident: true,
-      status: streaming ? 'running' : 'idle',
+      status: active ? 'running' : 'idle',
       pending_next_turn: 0,
       pending_next_step: 0,
     }
@@ -900,9 +954,9 @@ export default function App() {
       actions: taskProjection?.actions,
       recovery,
       pendingApprovals,
-      running: streaming,
+      running: active,
     })
-  }, [currentMeta, goal, taskProjection, todos, streaming, approvals, recovery, pendingApprovals])
+  }, [currentMeta, goal, taskProjection, todos, active, approvals, recovery, pendingApprovals])
 
   // 角色此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
   const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
@@ -910,7 +964,7 @@ export default function App() {
   if (approvals.length > 0) fishMood = 'approval'
   else if (error) fishMood = 'error'
   else if (toolRunning) fishMood = 'tool'
-  else if (streaming) fishMood = 'streaming'
+  else if (active) fishMood = 'streaming'
   else if (doneUntil > Date.now()) fishMood = 'done'
 
   const sidebarView: SidebarView =
@@ -1115,7 +1169,18 @@ export default function App() {
               {currentId && (
                 <div className="chathead">
                   <h2 className="chathead__title">{title}</h2>
-                  {streaming && <span className="chathead__live">生成中…</span>}
+                  {active && (
+                    <span className="chathead__live" role="status">
+                      正在执行…
+                    </span>
+                  )}
+                  <ContextUsage
+                    sessionId={currentId}
+                    turn={latestTurnId}
+                    usage={latestUsage}
+                    contextTokens={latestTurn?.contextTokens ?? 0}
+                    running={active}
+                  />
                 </div>
               )}
               {error && (
@@ -1189,7 +1254,7 @@ export default function App() {
               </div>
 
               <Composer
-                streaming={streaming}
+                streaming={active}
                 // 空屏也要能打字：发送时会自动建会话（见 `send`）。
                 disabled={false}
                 sessionId={currentId}
@@ -1217,7 +1282,7 @@ export default function App() {
             settings={settingsView}
             connection={{
               notices: notices.state,
-              streaming,
+              streaming: active,
               resync: resync || notices.lastError || '',
             }}
             workspace={workspacePath}

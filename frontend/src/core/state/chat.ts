@@ -91,6 +91,10 @@ export interface TurnMeta {
   startedAt: number | null
   endedAt: number | null
   steps: number
+  /** 本轮累计用量（各步相加）：缓存命中量 = `usage.cache_read_tokens`。 */
+  usage: Usage
+  /** 最近一次请求实际发出去的 prompt token（input + cache_read），用于上下文占比。 */
+  contextTokens: number
 }
 
 export interface ChatState {
@@ -104,7 +108,9 @@ export const emptyChat: ChatState = { items: [], turns: {}, finished: true }
 
 export type ChatAction =
   | { type: 'reset' }
-  | { type: 'hydrate'; events: SessionEvent[] }
+  | { type: 'hydrate'; events: SessionEvent[]; running?: boolean }
+  /** 后端 `/sessions/{id}/status` 探测到这一会话仍在跑：把未收尾的一轮标回进行中。 */
+  | { type: 'remote-running'; running: boolean }
   | { type: 'local-user'; text: string }
   | { type: 'frame'; frame: StreamFrame }
   | {
@@ -119,8 +125,74 @@ const uuid = (): string =>
     ? crypto.randomUUID()
     : `k${Math.random().toString(36).slice(2)}`
 
+export function emptyUsage(): Usage {
+  return { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }
+}
+
+/** 从事件 / SSE 帧的 usage 字段里解析用量；形状不对当没有，不抛。 */
+export function parseUsage(raw: unknown): Usage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const num = (key: string): number => {
+    const value = record[key]
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0
+  }
+  const hasAny = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'].some(
+    (key) => key in record,
+  )
+  if (!hasAny) return null
+  return {
+    input_tokens: num('input_tokens'),
+    output_tokens: num('output_tokens'),
+    cache_read_tokens: num('cache_read_tokens'),
+    cache_write_tokens: num('cache_write_tokens'),
+  }
+}
+
+export function addUsage(left: Usage, right: Usage): Usage {
+  return {
+    input_tokens: left.input_tokens + right.input_tokens,
+    output_tokens: left.output_tokens + right.output_tokens,
+    cache_read_tokens: left.cache_read_tokens + right.cache_read_tokens,
+    cache_write_tokens: left.cache_write_tokens + right.cache_write_tokens,
+  }
+}
+
+/** 一次请求的 prompt token：`input_tokens` 不含缓存命中，命中量单列在 cache_read。 */
+export function promptTokens(usage: Usage): number {
+  return usage.input_tokens + usage.cache_read_tokens
+}
+
 function makeTurn(id: number, status: TurnStatus, startedAt: number | null): TurnMeta {
-  return { id, status, reason: '', error: '', startedAt, endedAt: null, steps: 0 }
+  return {
+    id,
+    status,
+    reason: '',
+    error: '',
+    startedAt,
+    endedAt: null,
+    steps: 0,
+    usage: emptyUsage(),
+    contextTokens: 0,
+  }
+}
+
+/** 把一步的 usage 记到这一轮上：累计用量 + 刷新最近一次的 prompt 规模。 */
+function addStepUsage(
+  turns: Record<number, TurnMeta>,
+  id: number,
+  usage: Usage,
+  at: number | null,
+): Record<number, TurnMeta> {
+  const prev = turns[id] ?? makeTurn(id, 'incomplete', at)
+  return {
+    ...turns,
+    [id]: {
+      ...prev,
+      usage: addUsage(prev.usage, usage),
+      contextTokens: promptTokens(usage),
+    },
+  }
 }
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
@@ -129,7 +201,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return emptyChat
     case 'hydrate': {
       const { items, turns } = rebuild(action.events)
-      return { items, turns, finished: true }
+      // 刷新/重开页面时这一轮可能还在后端跑：没有 turn/end 不等于"未完成"，
+      // 由调用方按 `/status` 的 running 把它标回进行中。
+      return { items, turns: action.running ? markActiveTurnRunning(turns) : turns, finished: true }
+    }
+    case 'remote-running': {
+      if (!action.running) return state
+      const turns = markActiveTurnRunning(state.turns)
+      return turns === state.turns ? state : { ...state, turns }
     }
     case 'local-user':
       return {
@@ -215,6 +294,11 @@ export function rebuild(events: SessionEvent[]): {
             streaming: false,
             turn: currentTurn,
           })
+        }
+        // 历史重放也要有每轮用量：落盘时 usage 挂在每条 assistant/message 上。
+        const stepUsage = parseUsage(event.data.usage)
+        if (stepUsage && currentTurn > 0) {
+          turns = addStepUsage(turns, currentTurn, stepUsage, parseTs(event.ts))
         }
         break
       }
@@ -347,6 +431,8 @@ export function rebuild(events: SessionEvent[]): {
         const prev = turns[id] ?? makeTurn(id, 'incomplete', null)
         // 非 completed 且有半截文本时，明确标注"回答未完成"——避免把半成品当成品答案。
         const partialNote = partial && status !== 'done' ? '（回答未完成时中断，上方内容可能不完整）' : ''
+        // 落盘的 turn/end 往往只带 reason（不带 usage）：有就以它为准，没有保留逐步累计。
+        const finalUsage = parseUsage(event.data.usage)
         turns = {
           ...turns,
           [id]: {
@@ -356,6 +442,7 @@ export function rebuild(events: SessionEvent[]): {
             error: status === 'done' || status === 'stopped' ? '' : partialNote + describeTurnError(event.data.error, errorFallback(reason)),
             endedAt: parseTs(event.ts),
             steps: Math.max(prev.steps, currentStep),
+            usage: finalUsage ?? prev.usage,
           },
         }
         break
@@ -432,9 +519,17 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       // 正文与思考已经由 `agent/chunk` 的 delta 拼好；这条只补步数与 usage，不重复落文本。
       const payload = frame.data as { turn?: number; step?: number; usage?: Usage }
       if (typeof payload.turn !== 'number') return { ...state, finished: false }
+      const stepUsage = parseUsage(payload.usage)
       return {
         ...state,
-        turns: bumpTurn(state.turns, payload.turn, payload.step ?? 0),
+        turns: stepUsage
+          ? addStepUsage(
+              bumpTurn(state.turns, payload.turn, payload.step ?? 0),
+              payload.turn,
+              stepUsage,
+              Date.now(),
+            )
+          : bumpTurn(state.turns, payload.turn, payload.step ?? 0),
         finished: false,
       }
     }
@@ -549,6 +644,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
               (payload.error ?? null) as JsonValue,
               errorFallback(payload.reason || ''),
             )
+      const finalUsage = parseUsage(payload.usage)
       const meta: TurnMeta = {
         ...prev,
         status,
@@ -556,6 +652,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
         error,
         endedAt: Date.now(),
         steps: Math.max(prev.steps, typeof payload.steps === 'number' ? payload.steps : 0),
+        usage: finalUsage ?? prev.usage,
       }
       return {
         items: closeStreaming(state.items),
@@ -573,6 +670,22 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
     default:
       return state
   }
+}
+
+/**
+ * 重放/刷新时没有 `turn/end` 的那一轮默认是 `incomplete`（看起来像"未完成"），
+ * 只要后端确认会话仍在运行，就把它标回 `running`，让界面继续转圈、走计时。
+ * 只认最后一轮尚未收尾的：历史里更早的残缺轮次保持原样。
+ */
+function markActiveTurnRunning(turns: Record<number, TurnMeta>): Record<number, TurnMeta> {
+  let active: TurnMeta | null = null
+  for (const key of Object.keys(turns)) {
+    const meta = turns[Number(key)]
+    if (!meta || meta.endedAt !== null) continue
+    if (!active || meta.id > active.id) active = meta
+  }
+  if (!active || active.status !== 'incomplete') return turns
+  return { ...turns, [active.id]: { ...active, status: 'running', error: '', reason: '' } }
 }
 
 function bumpTurn(

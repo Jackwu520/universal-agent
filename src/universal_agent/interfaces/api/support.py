@@ -222,6 +222,15 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
     if assets.is_dir():
         api.mount("/assets", StaticFiles(directory=assets), name="assets")
 
+    # 入口 HTML 严禁缓存：文件名不带内容哈希，浏览器一旦按启发式缓存住旧 index，
+    # 重建前端后新窗口仍会加载旧 JS（用户看到的是上一版界面，Ctrl+F5 之外无从自救）。
+    # `/assets/*` 文件名带哈希，可长缓存；只要 index 每次都最新，引用就不会错。
+    no_store = {
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+
     @api.get("/{full_path:path}", include_in_schema=False)
     def spa(full_path: str, request: Request) -> FileResponse:
         candidate = ui_dir / full_path
@@ -231,11 +240,13 @@ def _mount_ui(api: FastAPI, ui_dir: Path | None, admin_token: str = "") -> None:
             and candidate.is_file()
             and candidate.resolve().is_relative_to(ui_dir.resolve())
         ):
-            # 静态资源：不携带任何管理 cookie（D9）。
+            # 静态资源：不携带任何管理 cookie（D9）；HTML 入口也不许缓存。
+            if candidate.suffix.lower() == ".html":
+                return FileResponse(candidate, headers=no_store)
             return FileResponse(candidate)
         # 首页文档导航不再下发管理 cookie：管理会话必须显式换票
         # （桌面启动器走 `/api/admin/session?pair=1` + `?code=...`）。
-        return FileResponse(index)
+        return FileResponse(index, headers=no_store)
 
 
 def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:

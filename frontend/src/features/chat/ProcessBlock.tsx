@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import type { AssistantItem, ProcessItem, TurnMeta, TurnStatus } from '../../core/state/chat'
 import { formatDuration } from '../../core/state/chat'
 import { Icon, type IconName } from '../../shared/Icon'
+import { cacheHitLabel } from '../../shared/usage'
 import { AssistantMessage, NoteMessage } from './Message'
 import { ToolCard } from './ToolCard'
 
@@ -95,6 +96,16 @@ export function ProcessBlock({ meta, items }: ProcessBlockProps) {
     parts.push(`${meta.steps} 步`)
   }
   if (tools > 0) parts.push(`${tools} 个工具`)
+  // 每轮都把缓存命中量摆在摘要行上：不用点开过程，也能知道这一轮省了多少 prompt。
+  const usage = meta.usage
+  if (
+    usage.cache_read_tokens > 0 ||
+    usage.input_tokens > 0 ||
+    usage.cache_write_tokens > 0 ||
+    usage.output_tokens > 0
+  ) {
+    parts.push(cacheHitLabel(usage))
+  }
   if (hasDuration) parts.push(formatDuration(elapsedMs))
   if (!running && meta.error) parts.unshift(meta.error)
 

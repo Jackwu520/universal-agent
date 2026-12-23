@@ -4390,6 +4390,238 @@ ul.kv li b {
   font-family: var(--mono);
   font-size: 10.5px;
   color: var(--moss-ink);
+  animation: chathead-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes chathead-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* 页眉右侧：上下文用量入口 + 浮层（占比 / 分段条 / 分类 / 本轮缓存命中） */
+.ctxusage {
+  position: relative;
+  margin-left: auto;
+  align-self: center;
+  flex: none;
+}
+
+.ctxusage__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ctxusage__btn:hover,
+.ctxusage__btn.is-on {
+  background: var(--hover);
+  border-color: var(--rule-2);
+}
+
+.ctxusage__btn.is-running b {
+  animation: chathead-pulse 1.2s ease-in-out infinite;
+}
+
+.ctxusage__btn b {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--moss-ink);
+}
+
+.ctxpop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: 300px;
+  padding: 14px 16px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--ink) 18%, transparent);
+  text-align: left;
+}
+
+.ctxpop__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ctxpop__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--ink-3);
+}
+
+.ctxpop__close:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.ctxpop__hero {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 8px 0 8px;
+}
+
+.ctxpop__hero b {
+  font-family: var(--mono);
+  font-size: 26px;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.ctxpop__hero span {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.ctxpop__bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--sunken);
+}
+
+.ctxpop__bar span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+}
+
+.ctxpop__rows {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ctxpop__rows li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.ctxpop__dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.ctxpop__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctxpop__pct {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.ctxpop__hint {
+  margin: 12px 0 0;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.ctxpop__cache {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+}
+
+.ctxpop__cachehead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.ctxpop__cachehead em {
+  font-style: normal;
+  font-family: var(--mono);
+  color: var(--ink-3);
+}
+
+.ctxpop__cachehero {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ctxpop__cachehero b {
+  font-family: var(--mono);
+  font-size: 18px;
+  color: var(--moss-ink);
+}
+
+.ctxpop__cachehero span {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.ctxpop__grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+  margin: 8px 0 0;
+  font-size: 11px;
+}
+
+.ctxpop__grid dt {
+  color: var(--ink-3);
+}
+
+.ctxpop__grid dd {
+  margin: 0;
+  text-align: right;
+  font-family: var(--mono);
+  color: var(--ink-2);
+}
+
+.ctxpop__foot {
+  margin: 10px 0 0;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--ink-3);
 }
 
 /* —— 设置对话框：一个模态，四个标签页 —— */
