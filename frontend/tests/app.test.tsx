@@ -561,6 +561,41 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(await screen.findByText(/工具 shell 请求授权/)).toBeInTheDocument()
   })
 
+  it('到点提醒推送 agent/notice：toast 常驻可点击关闭（不随 5 秒轻提示消失）', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    let onFrame: ((frame: StreamFrame) => void) | null = null
+    streamMocks.streamNotices.mockImplementation(
+      async ({ onFrame: cb }: { onFrame: (frame: StreamFrame) => void }) => {
+        onFrame = cb
+        return new Promise(() => undefined)
+      },
+    )
+    render(<App />)
+    expect(await screen.findByText('帮我看看 README')).toBeInTheDocument()
+    await waitFor(() => expect(onFrame).not.toBeNull())
+
+    onFrame!({
+      type: 'agent/notice',
+      data: {
+        text: '该吃饭了',
+        source: 'reminder',
+        reminder_id: 'r1',
+        fire_count: 1,
+        session_id: 's1',
+      },
+    } as unknown as StreamFrame)
+
+    const text = await screen.findByText('该吃饭了')
+    const toast = text.closest('.toast') as HTMLElement
+    expect(toast.className).toContain('toast--sticky')
+    expect(within(toast).getByText('点击关闭')).toBeInTheDocument()
+    // 提醒带 session_id 且即当前会话：触发会话详情刷新
+    await waitFor(() => expect(apiMocks.getSession.mock.calls.length).toBeGreaterThanOrEqual(2))
+
+    fireEvent.click(toast)
+    await waitFor(() => expect(screen.queryByText('该吃饭了')).not.toBeInTheDocument())
+  })
+
   it('元信息未知的审批：全自动档位不自动批准；只允许本次明确允许（不传记忆授权）', async () => {
     window.history.replaceState({}, '', '/?session=s1&permission=allow')
     // 空会话事件：不覆盖 URL 里的 permission=allow 档位

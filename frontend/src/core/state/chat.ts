@@ -411,6 +411,18 @@ export function rebuild(events: SessionEvent[]): {
         // 能解释"这一轮为什么自己开始了"，所以折成有正文提示的注记而不是普通用户消息。
         const text = messageText(event)
         if (text) {
+          if (asString(event.data.source) === 'reminder') {
+            // 提醒到点后写回发起会话的触发注记（source=reminder）：既让用户回看时
+            // 看到「提醒确实触发过」，也随消息序列进入下一轮模型上下文。
+            push(event.seq, {
+              key: uuid(),
+              kind: 'note',
+              text,
+              hint: '提醒到点后自动写入本会话的触发记录（计划/实际触发时间）',
+              turn: -1,
+            })
+            break
+          }
           const firstLine = text.split('\n')[0].trim()
           const short = firstLine.length > 48 ? `${firstLine.slice(0, 46)}…` : firstLine
           push(event.seq, {

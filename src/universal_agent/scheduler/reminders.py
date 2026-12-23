@@ -81,6 +81,8 @@ class Reminder(StrictModel):
     last_fired_at: datetime | None = None
     # 触发次数。周期提醒每触发一次就 +1，用于观测"有没有重复"。
     fire_count: int = 0
+    # 发起该提醒的会话 id（工具路径记录）；触发时用于给该会话写触发注记。
+    session_id: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         data = self.model_dump(mode="json")
@@ -107,6 +109,8 @@ def _to_reminder(schedule: ScheduleDefinition) -> Reminder:
     interval: timedelta | None = None
     if timing.type is ScheduleType.FIXED_INTERVAL and timing.interval_seconds is not None:
         interval = timedelta(seconds=timing.interval_seconds)
+    raw_session = schedule.payload.get("session_id")
+    session_id = raw_session if isinstance(raw_session, str) and raw_session else None
     return Reminder(
         id=schedule.id,
         text=str(schedule.payload.get("text", "")),
@@ -119,6 +123,7 @@ def _to_reminder(schedule: ScheduleDefinition) -> Reminder:
         done=schedule.status is ScheduleStatus.COMPLETED,
         last_fired_at=schedule.last_fired_at,
         fire_count=schedule.fire_count,
+        session_id=session_id,
     )
 
 
@@ -173,6 +178,7 @@ class ReminderStore:
         due_at: datetime,
         kind: ReminderKind = ReminderKind.ONCE,
         interval: timedelta | None = None,
+        session_id: str | None = None,
     ) -> Reminder:
         self.load()
         if not text.strip():
@@ -180,6 +186,7 @@ class ReminderStore:
         if kind is ReminderKind.RECURRING and (interval is None or interval.total_seconds() <= 0):
             raise ValueError("recurring reminder requires a positive interval")
         due_utc = to_utc(due_at)
+        owner = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
         if kind is ReminderKind.ONCE:
             timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_utc)
         else:
@@ -190,6 +197,10 @@ class ReminderStore:
                 interval_seconds=interval.total_seconds(),
             )
         now = to_utc(self._clock.now())
+        payload: dict[str, Any] = {"text": text.strip()}
+        if owner is not None:
+            # 只存会话 id 这一个附加字段：不存整段上下文，触发时不依赖会话仍然打开。
+            payload["session_id"] = owner
         schedule = ScheduleDefinition(
             id=self._new_id(),
             kind=ScheduleKind.REMINDER,
@@ -199,7 +210,7 @@ class ReminderStore:
             status=ScheduleStatus.ACTIVE,
             next_fire_at=due_utc,
             missed_policy=MissedPolicy.COALESCE,
-            payload={"text": text.strip()},
+            payload=payload,
             version=1,
             created_at=now,
             updated_at=now,

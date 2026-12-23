@@ -14,10 +14,18 @@ from universal_agent.notification.channels.devices import (
     DesktopChannel,
     LoggingChannel,
 )
+from universal_agent.notification.channels.windows_toast import (
+    build_desktop_channel,
+    desktop_notify_enabled,
+    show_windows_toast,
+)
 
 __all__ = [
     "CallbackChannel",
     "DesktopCapability",
     "DesktopChannel",
     "LoggingChannel",
+    "build_desktop_channel",
+    "desktop_notify_enabled",
+    "show_windows_toast",
 ]

@@ -190,7 +190,7 @@ export default function App() {
   // 这个进程装配了 home world 吗？没装就整个入口都不出现。
   const [worldEnabled, setWorldEnabled] = useState<boolean | null>(null)
   // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
-  const [flash, setFlash] = useState<string | null>(null)
+  const [flash, setFlash] = useState<{ text: string; sticky: boolean } | null>(null)
   const [refreshToken, setRefreshToken] = useState(0)
   const [resync, setResync] = useState('')
   const flashTimer = useRef<number | null>(null)
@@ -211,9 +211,18 @@ export default function App() {
   // 新建会话弹层：选个人会话或某个项目工作区（替代 window.prompt）。
   const [newSessionOpen, setNewSessionOpen] = useState(false)
 
-  const showFlash = useCallback((text: string) => {
-    setFlash(text)
-    if (flashTimer.current !== null) window.clearTimeout(flashTimer.current)
+  // sticky：到点提醒不能 5 秒就蒸发——用户没盯着屏幕时可能刚好错过；改为常驻直到
+  // 用户点击关闭。普通轻提示（插话回执/目标已更新等）仍 5 秒自动消失。
+  const showFlash = useCallback((text: string, opts?: { sticky?: boolean }) => {
+    if (flashTimer.current !== null) {
+      window.clearTimeout(flashTimer.current)
+      flashTimer.current = null
+    }
+    if (opts?.sticky) {
+      setFlash({ text, sticky: true })
+      return
+    }
+    setFlash({ text, sticky: false })
     flashTimer.current = window.setTimeout(() => setFlash(null), 5000)
   }, [])
 
@@ -916,8 +925,9 @@ export default function App() {
     (frame: StreamFrame) => {
       const id = currentIdRef.current
       if (frame.type === 'agent/notice') {
-        const data = (frame.data ?? {}) as NoticePayload & { session_id?: string; sessionId?: string }
-        if (data.text) showFlash(data.text)
+        const data = (frame.data ?? {}) as NoticePayload & { sessionId?: string }
+        const isReminder = data.source === 'reminder' || typeof data.reminder_id === 'string'
+        if (data.text) showFlash(data.text, { sticky: isReminder })
         pushNotice(data, 'notices')
         void refreshSessions()
         const target = data.session_id ?? data.sessionId
@@ -1148,8 +1158,14 @@ export default function App() {
       </header>
 
       {flash && (
-        <div className="toast" role="status" onClick={() => setFlash(null)}>
-          {flash}
+        <div
+          className={flash.sticky ? 'toast toast--sticky' : 'toast'}
+          role="status"
+          title={flash.sticky ? '提醒会一直保留到点击关闭' : undefined}
+          onClick={() => setFlash(null)}
+        >
+          {flash.text}
+          {flash.sticky && <span className="toast__hint">点击关闭</span>}
         </div>
       )}
 

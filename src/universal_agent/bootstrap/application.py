@@ -21,7 +21,7 @@ import os
 import shutil
 import time
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +44,7 @@ from universal_agent.bootstrap.lifecycle import (
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
+from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
 from universal_agent.bootstrap.runtime_support import (
     RuntimeSupport,
     WorldGroup,
@@ -93,6 +94,7 @@ from universal_agent.kernel.clock import (
 from universal_agent.kernel.errors import (
     AgentError,
     ConfigError,
+    SessionError,
 )
 from universal_agent.kernel.ids import (
     SessionId,
@@ -128,6 +130,7 @@ from universal_agent.notification.adapters import (
     build_approval_event_handler,
     build_proactive_decision_handler,
 )
+from universal_agent.notification.channels.windows_toast import build_desktop_channel
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.proactive.contracts import (
@@ -366,6 +369,10 @@ class Runtime(RuntimeSupport):
         # 共用这一份 Lock 字典（键是 session_id）。不同会话互不阻塞，仍可并行。
         # 它是进程内的 asyncio.Lock，不是跨进程文件锁（单进程 V1 假设不变）。
         self.session_locks: dict[str, asyncio.Lock] = {}
+        # 会话注记写入钩子（签名 `async (session_id, text, source) -> bool`）。API 宿主
+        # 常驻 Agent 时缓存着自己的 log 对象，由它注入钩子在每会话锁内复用那一份；
+        # 无人覆盖时 `note_session()` 走"锁内独占加载 → 追加 → 落盘"。
+        self.session_noter: Callable[[str, str, str], Awaitable[bool]] | None = None
         # 写型子代理全局串行闸门：进程内单例、跨所有 spawner 闭包共享。
         # task 工具与后台经验提炼（_make_extract_spawner 直调 spawner）都取这把锁，
         # 因此即便绕过 executor 的 parallel_when，写子代理也不会并发改工作区。
@@ -719,6 +726,7 @@ class Runtime(RuntimeSupport):
         llm: LlmRegistry | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Clock | None = None,
+        desktop_notify: bool = False,
     ) -> Runtime:
         # 提炼模式在这里校验，不在 `Settings.load()` 里：认识的三个值只有一份定义
         # （`experience.watch.MODES`），而配置层的分层坐标在 `config` 之下，
@@ -1363,10 +1371,18 @@ class Runtime(RuntimeSupport):
         if runtime.heartbeat is not None:
             runtime.tools.extend(build_heartbeat_tools())
             await runtime.heartbeat.recover()
+        # 提醒到点写回发起会话的触发注记：先于通知桥接订阅，注记落盘优先于弹窗，
+        # 即使桌面通知超时/失败，会话里仍查得到「提醒触发过」。
+        install_reminder_session_trace(runtime)
         # TASK-09 统一通知：桥接既有 notice_bus 产出点（提醒/心跳/任务/命令），
-        # 先持久化再投递；重启后恢复未完成的投递。桌面/第三方渠道由调用方注入。
+        # 先持久化再投递；重启后恢复未完成的投递。桌面渠道由后端入口按平台与
+        # UA_OS_NOTIFY 决定是否开启（桌面端/API 服务默认开，测试/嵌入式默认关）。
+        desktop_channel = build_desktop_channel(enabled=desktop_notify)
         runtime.notifications = build_notification_service(
-            settings.data_dir, notice_bus, clock=clock
+            settings.data_dir,
+            notice_bus,
+            clock=clock,
+            extra_channels=[desktop_channel] if desktop_channel is not None else None,
         )
         await runtime.notifications.recover()
         notifier = runtime.notifications
@@ -2186,6 +2202,28 @@ class Runtime(RuntimeSupport):
 
     async def open_session(self, session_id: str) -> SessionLog:
         return await SessionLog.load(self.store, self.clock, SessionId(session_id))
+
+    async def note_session(self, session_id: str, text: str, *, source: str = "reminder") -> bool:
+        """往会话追加一条内部注记（`developer/message`）；返回是否成功写入。
+
+        与 `resume_session` 一样要求"同一会话只有一个写入者"：API 进程的常驻 Agent
+        缓存着自己的 log 对象，直接另开一份会从旧 seq 续写、事件流出现重复 seq，
+        所以由 API 通过 `session_noter` 钩子覆盖（在每会话锁内写缓存的那一份）。
+        没有 API 宿主（CLI/测试）时，在每会话锁内独占加载 → 追加 → 落盘即可。
+        """
+        hook = self.session_noter
+        if hook is not None:
+            return bool(await hook(session_id, text, source))
+        lock = self.session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            try:
+                log = await self.resume_session(session_id)
+            except (FileNotFoundError, SessionError, ValueError, OSError):
+                _LOGGER.warning("session note skipped: session %s unavailable", session_id)
+                return False
+            log.developer_message(text, source=source)
+            await log.flush(durable=True)
+        return True
 
     async def resume_session(self, session_id: str) -> SessionLog:
         """打开会话并**接管写入权**：先把上一个进程留下的半开现场修好。

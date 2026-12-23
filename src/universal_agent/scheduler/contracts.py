@@ -144,6 +144,9 @@ class ReminderNotice(StrictModel):
     fired_at: datetime
     next_due_at: datetime | None = None
     trigger_id: str | None = None
+    # 发起该提醒的会话 id（`reminder_create` 从工具上下文记录）。到点后调度器据此把
+    # 「提醒已触发」写回该会话日志；通过 HTTP / 旧数据创建的提醒没有会话，为 None。
+    session_id: str | None = None
 
     @property
     def fire_key(self) -> str:

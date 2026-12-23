@@ -42,6 +42,10 @@ def install_bridge(service: NotificationService, notice_bus: Any) -> Callable[[]
     """
 
     async def bridge(payload: Any) -> None:
+        session_id: str | None = None
+        # 提醒投递到全部已启用渠道（应用内 + 已注册的桌面 Toast 等）；其它产出点保持
+        # 只走应用内，避免一次渠道策略调整波及审批/任务通知。
+        channels: list[str] | None = None
         # ReminderNotice 按字段识别（reminder_id + fire_count + text），不 import scheduler。
         if hasattr(payload, "reminder_id") and hasattr(payload, "fire_count"):
             # 到点提醒用 fire_key 做稳定去重。
@@ -51,6 +55,10 @@ def install_bridge(service: NotificationService, notice_bus: Any) -> Callable[[]
             event_id = getattr(payload, "trigger_id", None)
             discriminator = getattr(payload, "fire_key", None)
             bridge_name = "reminder"
+            raw_session = getattr(payload, "session_id", None)
+            if isinstance(raw_session, str) and raw_session.strip():
+                session_id = raw_session.strip()
+            channels = None  # None → 通知服务按当前启用的渠道投递
         else:
             text = getattr(payload, "text", None)
             raw_source = getattr(payload, "source", None)
@@ -68,6 +76,7 @@ def install_bridge(service: NotificationService, notice_bus: Any) -> Callable[[]
             event_id = None
             discriminator = None
             bridge_name = raw_source
+            channels = ["inapp"]
         try:
             await service.raise_notice(
                 NoticeRequest(
@@ -77,7 +86,8 @@ def install_bridge(service: NotificationService, notice_bus: Any) -> Callable[[]
                     body=body,
                     priority=_priority_from_source(source),
                     sensitivity=Sensitivity.INTERNAL,
-                    channels=["inapp"],
+                    channels=channels,
+                    session_id=session_id,
                     event_id=event_id,
                     discriminator=discriminator,
                     attention={"status": "emitted", "bridge": bridge_name},

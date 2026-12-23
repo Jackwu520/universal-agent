@@ -997,6 +997,22 @@
   cursor: pointer;
 }
 
+/* 到点提醒：常驻不自动消失，点击关闭；和转瞬即逝的普通轻提示区分开。 */
+.toast--sticky {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--amber);
+  cursor: pointer;
+}
+
+.toast__hint {
+  flex: none;
+  font-size: 11px;
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
 .resync {
   margin: 0 24px 6px;
   padding: 6px 11px;

@@ -547,6 +547,10 @@ class UnifiedScheduler:
             and schedule.next_fire_at is not None
         ):
             next_due = schedule.next_fire_at
+        raw_session = trigger.payload.get("session_id")
+        session_id = (
+            raw_session.strip() if isinstance(raw_session, str) and raw_session.strip() else None
+        )
         notice = ReminderNotice(
             text=str(trigger.payload.get("text", "")),
             reminder_id=schedule_id,
@@ -555,6 +559,7 @@ class UnifiedScheduler:
             fired_at=trigger.fired_at,
             next_due_at=next_due,
             trigger_id=trigger.id,
+            session_id=session_id,
         )
         try:
             await self._bus.emit(EVENT_NOTICE, notice)

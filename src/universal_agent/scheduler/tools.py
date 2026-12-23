@@ -115,9 +115,17 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
                 return ToolOutcome(content="周期提醒必须提供正整数 interval_minutes", is_error=True)
             interval = timedelta(minutes=args.interval_minutes)
         store = scheduler.store
+        # 记下发起会话：到点触发时据此把「提醒已触发」写回该会话，下一轮对话与
+        # 历史回看都能看到；会话不存在/已删除时只是不写注记，不影响提醒本身。
+        session_id = ctx.session_id if isinstance(ctx.session_id, str) else None
         try:
             reminder = await asyncio.to_thread(
-                store.create, args.text, due_at=due, kind=kind, interval=interval
+                store.create,
+                args.text,
+                due_at=due,
+                kind=kind,
+                interval=interval,
+                session_id=session_id,
             )
         except ValueError as exc:
             return ToolOutcome(content=str(exc), is_error=True)

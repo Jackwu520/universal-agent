@@ -351,6 +351,34 @@ describe('chat 事件重建：预算裁剪/重试/审批/后台轮次都留下�
     expect(notes).toEqual(['等待审批：write_file（写文件）'])
   })
 
+  it('提醒到点写回的 developer/message（source=reminder）渲染为独立提醒注记', () => {
+    const { items } = rebuild([
+      ev(1, 'developer/message', {
+        message: {
+          role: 'developer',
+          content: [
+            {
+              type: 'text',
+              text: '定时提醒已触发：吃饭（计划 2026-12-17 09:00:00，实际触发 09:00:01，第 1 次）',
+            },
+          ],
+        },
+        source: 'reminder',
+      }),
+      ev(2, 'developer/message', {
+        message: { role: 'developer', content: [{ type: 'text', text: '继续推进目标' }] },
+        source: 'driver',
+      }),
+    ])
+    const notes = items.filter((item) => item.kind === 'note')
+    const reminder = notes.find((item) => item.text.startsWith('定时提醒已触发：吃饭'))
+    expect(reminder).toBeDefined()
+    expect(reminder?.turn).toBe(-1)
+    expect(reminder?.text).not.toContain('后台任务续跑指令')
+    // 既有 driver 注记不受影响
+    expect(notes.some((item) => item.text === '后台任务续跑指令：继续推进目标')).toBe(true)
+  })
+
   it('noticeHint 展示提醒类通知的调度字段', () => {
     expect(
       noticeHint({

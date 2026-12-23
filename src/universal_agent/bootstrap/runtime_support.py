@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -468,6 +468,7 @@ class RuntimeSupport:
     heartbeat: HeartbeatService | None
     worlds: dict[str, WorldGroup]
     session_locks: dict[str, asyncio.Lock]
+    session_noter: Callable[[str, str, str], Awaitable[bool]] | None
     _subagent_write_lock: asyncio.Lock
     _extract_cancel: CancelToken
     _extract_tasks: set[asyncio.Task[object]]
@@ -496,6 +497,10 @@ class RuntimeSupport:
         readonly: bool = False,
         personal: bool = False,
     ) -> SessionLog:
+        raise NotImplementedError
+
+    async def note_session(self, session_id: str, text: str, *, source: str = "reminder") -> bool:
+        """往会话追加一条内部注记（`developer/message`）；实现在 `Runtime.note_session`。"""
         raise NotImplementedError
 
     def agent(

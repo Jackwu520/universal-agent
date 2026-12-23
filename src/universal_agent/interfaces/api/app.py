@@ -473,6 +473,12 @@ class AppState:
         # R07：一次性管理配对码 code -> 过期时刻（monotonic）。只用于桌面启动器把
         # 管理会话交给浏览器；短期、单次使用，码本身不是长期凭据，不写日志/配置响应。
         self.admin_pair_codes: dict[str, float] = {}
+        # 语音交互服务：由 `create_app` 在构造 state 后立即填入（此处只声明类型）。
+        self.voice: Any = None
+        # 后端入口是否开启 Windows 系统通知（桌面/API 服务默认开，测试/嵌入式默认关）。
+        self.desktop_notify: bool = False
+        # 等轮次结束后补写的会话注记任务（持强引用，防止 asyncio 只持弱引用被回收）。
+        self.note_tasks: set[asyncio.Task[Any]] = set()
 
     def issue_admin_pair_code(self, ttl_s: float = 60.0) -> str:
         """换发一次性配对码：只有持管理凭据的本机调用方能拿到。"""
@@ -511,14 +517,20 @@ def create_app(
     runtime: Runtime | None = None,
     control_token: str | None = None,
     request_stop: Callable[[], None] | None = None,
+    desktop_notify: bool = False,
 ) -> FastAPI:
     """创建 HTTP 应用。
 
     `control_token` / `request_stop` 只由独立后端入口传入：前者启用唯一一个
     本机控制面停止端点（仍要求回环请求 + 令牌），后者把"停止"接到 uvicorn 的
     `should_exit`。测试与嵌入式调用不传，控制端点不存在。
+
+    `desktop_notify=True` 时装配 Runtime 会注册系统通知渠道（目前仅 Windows Toast）；
+    只有真实后端入口（`server.run_backend`）按 `UA_OS_NOTIFY` 传入，测试与嵌入式
+    调用保持默认关闭，避免测试跑出真实弹窗。
     """
     state = AppState(settings or Settings.load())
+    state.desktop_notify = desktop_notify
     # 语音交互服务：只用 Settings 构造，引擎在首次 WS / TTS 时懒加载（status 不加载模型）。
     state.voice = VoiceService(state.settings)
 
@@ -751,12 +763,61 @@ def create_app(
             await rt.authorization.mark_resume(intent.id, ResumeStatus.EXECUTED, reason=evidence)
             await _notify_executed(intent, evidence)
 
+    async def _append_session_note(session_id: str, text: str, source: str = "reminder") -> bool:
+        """把一条内部注记写进会话日志：复用常驻 log，没有就独占加载后追加。
+
+        只在持有每会话锁时写。常驻 Agent 缓存着它自己的 log 对象（见 `_resident`），
+        另开一份会从旧 seq 续写、事件流出现重复 seq；所以缓存命中时写缓存的那份，
+        没命中才加载（并顺手修复半开现场，与 `_resident` 新建分支的约束一致）。
+        """
+        rt = state.runtime
+        if rt is None:
+            return False
+        async with state.lock(session_id):
+            async with state.create_lock(session_id):
+                cached = state.residents.get(session_id)
+                if cached is not None:
+                    log, agent = cached
+                    if agent.status is not AgentStatus.IDLE:
+                        return False
+                else:
+                    try:
+                        log = await _open(rt, session_id, recover=True)
+                    except HTTPException:
+                        return False
+                log.developer_message(text, source=source)
+                await log.flush(durable=True)
+                return True
+
+    async def _safe_append_session_note(
+        session_id: str, text: str, source: str = "reminder"
+    ) -> bool:
+        try:
+            return await _append_session_note(session_id, text, source)
+        except Exception:
+            _LOGGER.exception("session note write failed (session=%s)", session_id)
+            return False
+
+    async def _note_session(session_id: str, text: str, source: str = "reminder") -> bool:
+        """`Runtime.session_noter` 钩子：会话正忙时等这一轮结束再补写，绝不抢写。"""
+        if state.runtime is None:
+            return False
+        if state.lock(session_id).locked():
+            # 轮次进行中：log 由 loop 独占写；排到锁后再写，不阻塞通知派发。
+            task = asyncio.create_task(_safe_append_session_note(session_id, text, source))
+            state.note_tasks.add(task)
+            task.add_done_callback(state.note_tasks.discard)
+            return True
+        return await _safe_append_session_note(session_id, text, source)
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
-        rt = runtime or await Runtime.create(state.settings)
+        rt = runtime or await Runtime.create(state.settings, desktop_notify=state.desktop_notify)
         state.runtime = rt
+        # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
+        rt.session_noter = _note_session
 
         # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
         # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。

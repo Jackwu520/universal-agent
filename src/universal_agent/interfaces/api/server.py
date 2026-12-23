@@ -54,6 +54,7 @@ from universal_agent.config.settings import (
     Settings,
     load_dotenv,
 )
+from universal_agent.notification.channels.windows_toast import desktop_notify_enabled
 
 APP_NAME = "UniversalAgent"
 PORT_FILE = "ui-port"
@@ -633,7 +634,12 @@ def _run_backend_locked(
     try:
         from universal_agent.interfaces.api.app import create_app
 
-        app = create_app(settings, control_token=token, request_stop=request_stop)
+        app = create_app(
+            settings,
+            control_token=token,
+            request_stop=request_stop,
+            desktop_notify=desktop_notify_enabled(),
+        )
         config = uvicorn.Config(
             app,
             log_config=None,

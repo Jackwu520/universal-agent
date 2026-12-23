@@ -561,6 +561,8 @@ export interface DriftPayload {
 export interface NoticePayload {
   text: string
   source?: string
+  /** 发起该提醒的会话 id（工具创建时有）；仅用于关联展示，前端不据此调度。 */
+  session_id?: string | null
   /** 提醒类通知（ReminderNotice）的附加字段：只给展示用，前端不据此调度。 */
   reminder_id?: string
   fire_count?: number
