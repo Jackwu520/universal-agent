@@ -11,7 +11,6 @@ import type {
   NoticeHistoryView,
   NoticePayload,
   PermissionMode,
-  RecoveryView,
   RuntimeInfo,
   SessionDetail,
   SessionMeta,
@@ -57,7 +56,6 @@ import { ProactivePage } from '../features/ops/ProactivePage'
 import { SettingsPage } from '../features/settings/SettingsPage'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 import { TaskCenter } from '../features/tasks/TaskCenter'
-import { buildTaskView, type TaskView } from '../features/tasks/taskModel'
 import { VoicePage } from '../features/voice/VoicePage'
 import { FileDrawer } from '../features/workspace/FileDrawer'
 import { InspectorPanel } from '../features/workspace/InspectorPanel'
@@ -196,8 +194,7 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInfo | null>(null)
   const [noticeHistory, setNoticeHistory] = useState<NoticeHistoryView | null>(null)
   const [approvalPushTick, setApprovalPushTick] = useState(0)
-  // 当前会话的恢复诊断与后端挂起审批计数（来自 GET /sessions/{id}，只做展示）。
-  const [recovery, setRecovery] = useState<RecoveryView | null>(null)
+  // 后端挂起审批计数（来自 GET /sessions/{id}，只做展示）。
   const [pendingApprovals, setPendingApprovals] = useState(0)
   // 通知中心：本轮页面打开期间收到的通知（仅内存，不冒充后端的通知历史）。
   const [noticeLog, setNoticeLog] = useState<NoticeRecord[]>([])
@@ -526,7 +523,6 @@ export default function App() {
     setTodos(detail.todos ?? [])
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
-    setRecovery(detail.recovery ?? null)
     setPendingApprovals(detail.pending_approvals ?? 0)
     for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
       approvalMetaRef.current.set(callId, mustConfirm)
@@ -555,7 +551,6 @@ export default function App() {
       remoteRunningRef.current = false
       setRemoteRunning(false)
       setApprovals([])
-      setRecovery(null)
       setPendingApprovals(0)
       approvalMetaRef.current = new Map()
       setError(null)
@@ -906,8 +901,7 @@ export default function App() {
           setTodos([])
           setGoal(null)
           setTaskProjection(null)
-          setRecovery(null)
-          setPendingApprovals(0)
+              setPendingApprovals(0)
         }
         await refreshSessions()
         broadcastSessionsChanged()
@@ -1040,23 +1034,6 @@ export default function App() {
     const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
     return clean.split('/').filter(Boolean).pop() || clean
   }, [currentMeta])
-
-  // 当前会话的任务视图：只做后端投影的展示映射（任务中心与检视面板共用）。
-  const currentTask = useMemo<TaskView | null>(() => {
-    if (!currentMeta) return null
-    const status = {
-      resident: true,
-      status: active ? 'running' : 'idle',
-      pending_next_turn: 0,
-      pending_next_step: 0,
-    }
-    return buildTaskView(currentMeta, goal, taskProjection, todos, status, approvals, {
-      actions: taskProjection?.actions,
-      recovery,
-      pendingApprovals,
-      running: active,
-    })
-  }, [currentMeta, goal, taskProjection, todos, active, approvals, recovery, pendingApprovals])
 
   // 角色此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
   const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
@@ -1376,7 +1353,6 @@ export default function App() {
           <InspectorPanel
             open={inspectorOpen}
             onToggle={toggleInspector}
-            task={currentTask}
             items={chat.items}
             metrics={metrics}
             settings={settingsView}
@@ -1387,14 +1363,9 @@ export default function App() {
             }}
             workspace={workspacePath}
             runtimeInfo={runtimeInfo}
-            usage={latestUsage}
-            contextTokens={latestTurn?.contextTokens ?? 0}
-            turn={latestTurnId}
             sessionId={currentId}
-            onOpenTaskCenter={() => switchView('tasks')}
             onOpenMemoryCenter={() => switchView('memory')}
             onOpenFile={openFile}
-            onStop={() => void stop()}
           />
         )}
       </div>

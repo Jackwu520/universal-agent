@@ -1,18 +1,11 @@
 import { useMemo, useState } from 'react'
 
-import type {
-  JsonValue,
-  Metrics,
-  RuntimeInfo,
-  SettingsView,
-  Usage,
-} from '../../core/contracts/types'
+import type { JsonValue, Metrics, RuntimeInfo, SettingsView } from '../../core/contracts/types'
 import type { ChatItem } from '../../core/state/chat'
 import { Icon, type IconName } from '../../shared/Icon'
-import type { TaskView } from '../tasks/taskModel'
-import { MemoryTab } from './MemoryTab'
+import { PromptTab } from './PromptTab'
 
-export type InspectorTab = 'memory' | 'run' | 'files'
+export type InspectorTab = 'prompt' | 'run' | 'files'
 
 export interface ConnectionInfo {
   /** `/notices` 常驻通知连接：连接中 / 正常 / 断开。 */
@@ -26,7 +19,6 @@ export interface ConnectionInfo {
 interface InspectorPanelProps {
   open: boolean
   onToggle: () => void
-  task: TaskView | null
   items: ChatItem[]
   metrics: Metrics | null
   settings: SettingsView | null
@@ -34,20 +26,14 @@ interface InspectorPanelProps {
   workspace: string | null
   /** FE-04：后端运行信息（/runtime/info），缺失时按旧后端展示。 */
   runtimeInfo?: RuntimeInfo | null
-  /** 最新一轮的用量与上下文占用（记忆页签的水位块展示；缺失时显示占位）。 */
-  usage?: Usage
-  contextTokens?: number
-  turn?: number | null
-  /** 当前会话 id（记忆页签的只读投影接口按会话拉取；没有会话时仍显示跨会话长期记忆）。 */
+  /** 当前会话 id（「模型输入」页签按会话拉取本轮发给模型的全文）。 */
   sessionId?: string | null
-  onOpenTaskCenter?: () => void
   onOpenMemoryCenter?: () => void
   onOpenFile: (path: string) => void
-  onStop: () => void
 }
 
 const TABS: Array<{ key: InspectorTab; label: string; icon: IconName }> = [
-  { key: 'memory', label: '记忆', icon: 'brain' },
+  { key: 'prompt', label: '模型输入', icon: 'brain' },
   { key: 'run', label: '运行', icon: 'sliders' },
   { key: 'files', label: '文件', icon: 'folderOpen' },
 ]
@@ -71,32 +57,21 @@ function argPath(args: Record<string, JsonValue>): string | null {
   return null
 }
 
-function contextWindowOf(settings: SettingsView | null): number | null {
-  const value = settings?.llm_budget?.context_window ?? settings?.token_guard?.context_window ?? null
-  return typeof value === 'number' && value > 0 ? value : null
-}
-
-/** 右侧可折叠检视面板：记忆 / 运行 / 文件（「记忆」为默认首屏）。 */
+/** 右侧可折叠检视面板：模型输入 / 运行 / 文件（「模型输入」为默认首屏）。 */
 export function InspectorPanel({
   open,
   onToggle,
-  task,
   items,
   metrics,
   settings,
   connection,
   workspace,
   runtimeInfo,
-  usage,
-  contextTokens = 0,
-  turn = null,
   sessionId = null,
-  onOpenTaskCenter,
   onOpenMemoryCenter,
   onOpenFile,
-  onStop,
 }: InspectorPanelProps) {
-  const [tab, setTab] = useState<InspectorTab>('memory')
+  const [tab, setTab] = useState<InspectorTab>('prompt')
 
   const tools = useMemo(
     () => items.filter((item): item is Extract<ChatItem, { kind: 'tool' }> => item.kind === 'tool'),
@@ -122,7 +97,7 @@ export function InspectorPanel({
         className="inspector-rail"
         onClick={onToggle}
         aria-label="展开检视面板"
-        title="展开检视面板：记忆 / 运行 / 文件"
+        title="展开检视面板：模型输入 / 运行 / 文件"
       >
         <Icon name="panel" size={16} />
         <span className="inspector-rail__text">检视</span>
@@ -169,21 +144,14 @@ export function InspectorPanel({
       </div>
 
       <div className="inspector__body">
-        {tab === 'memory' && (
-          <MemoryTab
+        {tab === 'prompt' && (
+          <PromptTab
             key={sessionId ?? 'none'}
-            active={open && tab === 'memory'}
-            refreshKey={`${turn ?? 'none'}:${connection.streaming ? 'run' : 'idle'}`}
+            active={open && tab === 'prompt'}
+            refreshKey={`${connection.streaming ? 'run' : 'idle'}:${metrics?.turns_completed ?? 0}`}
             sessionId={sessionId}
-            task={task}
-            usage={usage}
-            contextTokens={contextTokens}
-            windowTokens={contextWindowOf(settings)}
-            turn={turn}
             streaming={connection.streaming}
-            onOpenTaskCenter={onOpenTaskCenter}
             onOpenMemoryCenter={onOpenMemoryCenter}
-            onStop={onStop}
           />
         )}
         {tab === 'run' && (

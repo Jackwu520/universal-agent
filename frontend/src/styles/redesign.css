@@ -1184,554 +1184,297 @@
 }
 
 /* ============================================================================
-   检视面板 · 记忆页签（对话页右侧上下文记忆）
+   检视面板 · 模型输入页签（对话页右侧：本轮发给大模型的全文）
    ----------------------------------------------------------------------------
-   结构顺序固定：水位与命中 → 本轮注入 → 当前任务 → 任务记忆 → 长期记忆 → 遗忘与压缩。
-   颜色沿用现有皮肤令牌；不新增色值。
+   只展示最终请求快照里的 messages / tools 原文，不做汇总；颜色沿用现有令牌。
    ========================================================================== */
 
-.mp-pane {
+.pv-pane {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
-.mp-group + .mp-group {
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--rule);
+.pv-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.mp-group__head {
+.pv-head__row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 16px;
-  margin-bottom: 8px;
 }
 
-.mp-group__title {
-  margin: 0;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.mp-group__count {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.mp-group__toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.mp-group__toggle svg {
-  color: var(--ink-2);
-  transition: transform 120ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.mp-group__toggle[aria-expanded='false'] svg {
-  transform: rotate(-90deg);
-}
-
-.mp-group__toggle:hover svg {
-  color: var(--moss-ink, var(--moss));
-}
-
-/* —— S1 水位与命中 —— */
-.mp-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 4px;
-  background: var(--moss-soft);
-  color: var(--moss-ink, var(--moss));
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.mp-badge--amber {
-  background: var(--amber-soft);
-  color: var(--ink);
-}
-
-.mp-meter-line {
-  display: flex;
-  align-items: baseline;
-  gap: 4px;
-}
-
-.mp-meter-num {
-  font-family: var(--mono);
-  font-size: 20px;
-  line-height: 28px;
-  font-weight: 600;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.mp-meter-unit {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-}
-
-.mp-track {
-  height: 4px;
-  margin-top: 8px;
-  border-radius: 999px;
-  background: var(--seg4, var(--sunken));
-  overflow: hidden;
-}
-
-.mp-track__fill {
-  display: block;
-  height: 4px;
-  min-width: 4px;
-  border-radius: 999px;
-  background: var(--moss);
-}
-
-.mp-track__fill--amber {
-  background: var(--amber);
-}
-
-.mp-hitrow {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  margin-top: 8px;
-}
-
-.mp-hitrow__rate {
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.mp-hitrow__rate b {
-  font-family: var(--mono);
-  font-weight: 600;
-  color: var(--moss-ink, var(--moss));
-}
-
-.mp-hitrow__detail {
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--ink-2);
-  font-variant-numeric: tabular-nums;
-}
-
-.mp-note {
-  margin: 8px 0 0;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-}
-
-/* —— S2 本轮注入（账本式行） —— */
-.mp-inject {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mp-inject__row {
-  display: grid;
-  grid-template-columns: 96px minmax(0, 1fr) 48px;
-  align-items: center;
-  gap: 8px;
-  width: calc(100% + 8px);
-  margin: 0 -4px;
-  padding: 0 4px;
-  min-height: 20px;
-  border-radius: 4px;
-  text-align: left;
-  transition: background 120ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.mp-inject__row:hover,
-.mp-inject__row.is-open {
-  background: var(--hover);
-}
-
-.mp-inject__name {
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mp-inject__bar {
-  display: block;
-  height: 4px;
-  border-radius: 999px;
-  background: var(--sunken);
-  overflow: hidden;
-}
-
-.mp-inject__bar i {
-  display: block;
-  height: 4px;
-  border-radius: 999px;
-}
-
-.mp-seg--seg-1 {
-  background: var(--seg1, var(--moss));
-}
-.mp-seg--seg-2 {
-  background: var(--seg2, var(--ok));
-}
-.mp-seg--seg-3 {
-  background: var(--seg3, var(--moss));
-}
-
-.mp-inject__val {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.mp-inject__src {
-  padding: 4px 0 0 4px;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-  word-break: break-word;
-}
-
-.mp-inject__src .mono {
-  font-size: 11px;
-}
-
-.mp-linkbtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 8px 0 0;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  color: var(--moss-ink, var(--moss));
-  text-align: left;
-}
-
-.mp-linkbtn:hover {
-  text-decoration: underline;
-}
-
-.mp-linkbtn svg {
-  flex: none;
-}
-
-.mp-empty {
-  margin: 0;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--ink-2);
-}
-
-.mp-empty--13 {
-  font-size: 12.5px;
-  line-height: 19px;
-}
-
-.mp-inline-link {
-  padding: 0;
-  font-size: inherit;
-  color: var(--moss-ink, var(--moss));
-  font-weight: 500;
-}
-
-.mp-inline-link:hover {
-  text-decoration: underline;
-}
-
-.mp-skel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mp-skel i {
-  display: block;
-  height: 12px;
-  border-radius: 4px;
-  background: var(--sunken);
-}
-
-.mp-skel i:nth-child(2) {
-  width: 80%;
-}
-
-.mp-skel i:nth-child(3) {
-  width: 60%;
-}
-
-/* —— S3 当前任务 —— */
-.mp-goal {
+.pv-title {
   margin: 0;
   font-size: 13px;
   line-height: 18px;
   font-weight: 600;
   color: var(--ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
-.mp-task-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.mp-phase {
+.pv-copy {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 4px;
-  background: var(--moss-soft);
-  color: var(--moss-ink, var(--moss));
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-2);
   font-size: 11.5px;
   line-height: 16px;
-  font-weight: 500;
+  cursor: pointer;
 }
 
-.mp-phase--amber {
-  background: var(--amber-soft);
+.pv-copy:hover {
+  background: var(--hover);
   color: var(--ink);
 }
 
-.mp-todo-prog {
-  display: flex;
-  gap: 4px;
-  margin-top: 8px;
-}
-
-.mp-todo-prog span {
-  flex: 0 0 0;
-  height: 4px;
-  min-width: 4px;
-  border-radius: 999px;
-}
-
-.mp-todo-prog__done {
-  background: var(--moss);
-}
-
-.mp-todo-prog__doing {
-  background: var(--amber);
-}
-
-.mp-todo-prog__todo {
-  background: var(--sunken);
-}
-
-.mp-todo-meta {
+.pv-meta {
+  margin: 0;
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 16px;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
 
-.mp-todos {
+.pv-empty {
+  margin: 8px 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.pv-linkbtn {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 2px 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--moss);
+  cursor: pointer;
+}
+
+.pv-linkbtn:hover {
+  color: var(--moss-deep);
+  text-decoration: underline;
+}
+
+.pv-linkbtn svg {
+  flex: none;
+  transition: transform 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.pv-linkbtn[aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+
+/* —— 消息列表 —— */
+.pv-msgs {
   list-style: none;
-  margin: 8px 0 0;
+  margin: 12px 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 10px;
 }
 
-.mp-todos li {
+.pv-msg {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.pv-msg--system,
+.pv-msg--developer {
+  background: var(--sunken);
+  border-color: var(--rule-2);
+}
+
+.pv-msg__head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--ink);
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
 }
 
-.mp-dot {
-  flex: none;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  border: 1px solid var(--rule-2);
-  background: transparent;
-}
-
-.mp-todos li.is-completed .mp-dot {
-  width: 6px;
-  height: 6px;
-  border: 0;
-  background: var(--moss);
-}
-
-.mp-todos li.is-in_progress .mp-dot {
-  width: 6px;
-  height: 6px;
-  border: 0;
-  background: var(--amber);
-}
-
-.mp-todo-more {
-  margin: 4px 0 0;
-  padding-left: 14px;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-}
-
-.mp-reason {
-  margin: 8px 0 0;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--ink-2);
-}
-
-/* —— S4 / S5 记忆条目 —— */
-.mp-mem + .mp-mem {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule);
-}
-
-.mp-mem__top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mp-tag {
+.pv-role {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 8px;
+  height: 18px;
+  padding: 0 6px;
   border-radius: 4px;
-  font-size: 11.5px;
-  line-height: 16px;
-  font-weight: 500;
-}
-
-.mp-tag--moss {
   background: var(--moss-soft);
   color: var(--moss-ink, var(--moss));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
-.mp-tag--amber {
+.pv-role--user {
   background: var(--amber-soft);
   color: var(--ink);
 }
 
-.mp-tag--neutral {
+.pv-role--tool {
   background: var(--sunken);
   color: var(--ink-2);
+  border: 1px solid var(--rule);
 }
 
-.mp-tag--seal {
-  background: var(--seal-soft, var(--danger-soft, transparent));
+.pv-msg__tool {
+  font-size: 11px;
   color: var(--ink);
-  box-shadow: inset 0 0 0 1px var(--danger, var(--seal));
+  overflow-wrap: anywhere;
 }
 
-.mp-mem__text {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  line-height: 18px;
-  color: var(--ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+.pv-msg__idx {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ink-3);
 }
 
-.mp-mem__meta {
-  margin-top: 4px;
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-  word-break: break-word;
+.pv-msg__len {
+  font-size: 10.5px;
+  color: var(--ink-3);
 }
 
-.mp-exp-line {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 12px;
-  padding-top: 8px;
-  border-top: 1px solid var(--rule);
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--ink-2);
-}
-
-.mp-exp-line .mono {
-  color: var(--ink);
-}
-
-/* —— S6 遗忘与压缩 —— */
-.mp-forget-line {
+.pv-text {
   margin: 0;
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-family: var(--sans);
   font-size: 12px;
-  line-height: 18px;
+  line-height: 1.65;
   color: var(--ink);
 }
 
-.mp-forget-line + .mp-forget-line {
-  margin-top: 4px;
+.pv-text--code {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
 }
 
-/* —— S7 页脚 —— */
-.mp-foot {
+.pv-text--clamped {
+  color: var(--ink-2);
+}
+
+/* —— 模型发起的工具调用：名称 + 参数原文 —— */
+.pv-call {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--rule);
+}
+
+.pv-call__head {
+  margin-bottom: 4px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--ink-2);
+}
+
+.pv-call__head b {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-weight: 600;
+}
+
+/* —— 工具定义（默认折叠） —— */
+.pv-tools {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.pv-tools__toggle {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.pv-tools__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.pv-tool__name {
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.pv-tool__desc {
+  margin: 0 0 4px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+/* —— 页脚与骨架屏 —— */
+.pv-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   margin-top: 16px;
-  padding-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--rule);
   font-size: 11.5px;
   line-height: 16px;
   color: var(--ink-2);
 }
 
-.mp-foot .mono {
+.pv-foot .mono {
   font-size: 11px;
 }
 
-.mp-sr {
+.pv-skel {
+  display: grid;
+  gap: 8px;
+}
+
+.pv-skel i {
+  display: block;
+  height: 14px;
+  border-radius: 6px;
+  background: var(--sunken);
+  animation: pv-pulse 1.2s ease-in-out infinite;
+}
+
+.pv-skel i:nth-child(2) {
+  width: 86%;
+}
+
+.pv-skel i:nth-child(3) {
+  width: 62%;
+}
+
+@keyframes pv-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.pv-sr {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -1739,6 +1482,7 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
 
 /* —— ≤1024：检视面板改为右侧覆盖抽屉（由对话页眉的检视按钮开合） —— */
 .inspector-scrim {
@@ -1774,15 +1518,8 @@
     padding: 0 12px;
   }
 
-  .mp-group__toggle {
-    min-height: 44px;
-  }
-
-  .mp-inject__row {
-    min-height: 44px;
-  }
-
-  .mp-linkbtn {
+  .pv-linkbtn,
+  .pv-copy {
     min-height: 44px;
     align-items: center;
   }

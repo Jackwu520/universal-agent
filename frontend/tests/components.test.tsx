@@ -11,7 +11,6 @@ import type {
   UsageView,
 } from '../src/core/contracts/types'
 import { DEFAULT_APPEARANCE, type AppearanceConfig } from '../src/core/state/theme'
-import { buildTaskView, type TaskView } from '../src/features/tasks/taskModel'
 
 const apiMocks = vi.hoisted(() => ({
   workspaces: vi.fn(),
@@ -573,15 +572,6 @@ describe('WorkspaceSwitcher（工作区切换）', () => {
 })
 
 describe('InspectorPanel（右侧检视面板）', () => {
-  const task: TaskView = buildTaskView(
-    meta('s1', '前端联调'),
-    goal(),
-    { status: 'active', drivable: true, reason: null, completion_verified: null },
-    [{ content: '整理联调清单', status: 'in_progress' }],
-    { resident: true, status: 'running', pending_next_turn: 0, pending_next_step: 0 },
-    [],
-  )
-
   const items = [
     {
       key: 't1',
@@ -613,46 +603,110 @@ describe('InspectorPanel（右侧检视面板）', () => {
     },
   ]
 
+  const LONG_TAIL = '——长内容末尾标记——'
+  const LONG_TOOL_TEXT = `${'日志行 '.repeat(1400)}${LONG_TAIL}`
+
+  function traceDetail(overrides: Record<string, unknown> = {}) {
+    return {
+      request_id: 'r1',
+      session_id: 's1',
+      turn_id: 2,
+      step_id: 3,
+      estimated_input_tokens: 12800,
+      model: 'deepseek-v4.1-flash',
+      request: {
+        model: 'deepseek-v4.1-flash',
+        messages: [
+          { role: 'system', content: '你是 Universal Agent。\n注入的长期记忆：回答先给结论。' },
+          { role: 'user', content: '帮我看下这个报错' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_1',
+                type: 'function',
+                function: { name: 'shell', arguments: '{"command":"dir"}' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            tool_call_id: 'call_1',
+            content: 'exit_code: 0\nstdout:/nfile.txt',
+          },
+          { role: 'tool', tool_call_id: 'call_1', content: LONG_TOOL_TEXT },
+        ],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'shell',
+              description: '在终端执行命令',
+              parameters: { type: 'object', properties: { command: { type: 'string' } } },
+            },
+          },
+        ],
+      },
+      ...overrides,
+    }
+  }
+
   function renderPanel(overrides: Partial<Parameters<typeof InspectorPanel>[0]> = {}) {
     return render(
       <InspectorPanel
         open
         onToggle={() => undefined}
-        task={task}
         items={items}
         metrics={null}
         settings={SETTINGS}
         connection={{ notices: 'live', streaming: true, resync: '' }}
         workspace="/repo"
         onOpenFile={() => undefined}
-        onStop={() => undefined}
         {...overrides}
       />,
     )
   }
 
-  it('默认落在「记忆」页签：水位 + 当前任务；运行、文件保持不变', async () => {
+  it('默认落在「模型输入」页签：消息全文按顺序展示；运行、文件保持不变', async () => {
     const user = userEvent.setup()
     const onOpenFile = vi.fn()
-    const onStop = vi.fn()
-    renderPanel({ onOpenFile, onStop })
+    apiMocks.llmTraceRequests.mockResolvedValue({ total: 1, items: [{ request_id: 'r1' }] })
+    apiMocks.llmTraceDetail.mockResolvedValue(traceDetail())
+
+    renderPanel({ onOpenFile, sessionId: 's1' })
 
     expect(screen.getByLabelText('检视面板')).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['记忆', '运行', '文件'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['模型输入', '运行', '文件'])
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
 
-    // 记忆：水位块 + 当前任务（目标、轮次、Todo、停止）
-    expect(screen.getByText('上下文')).toBeInTheDocument()
-    expect(screen.getByText('窗口未知')).toBeInTheDocument()
-    expect(screen.getByText('整理前端联调清单')).toBeInTheDocument()
-    expect(screen.getByText(/第 1\/2 轮/)).toBeInTheDocument()
-    expect(screen.getByText('Todo 0/1')).toBeInTheDocument()
-    expect(
-      await screen.findByText('还没有任务记忆。对话中它会把关键结论记在这里。'),
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '停止' }))
-    expect(onStop).toHaveBeenCalledTimes(1)
+    // 模型输入：标题、轮次/步数/消息数、system / user / assistant / tool 原文都在
+    expect(await screen.findByText('发给大模型的全文')).toBeInTheDocument()
+    expect(screen.getByText(/第 2 轮 · 第 3 步 · 5 条消息/)).toBeInTheDocument()
+    expect(screen.getByText(/估算输入 12\.8K tok/)).toBeInTheDocument()
+    const list = screen.getByLabelText('发给模型的消息')
+    const blocks = within(list).getAllByRole('listitem')
+    expect(blocks).toHaveLength(5)
+    expect(blocks[0]).toHaveTextContent('系统')
+    expect(blocks[0]).toHaveTextContent('注入的长期记忆：回答先给结论。')
+    expect(blocks[1]).toHaveTextContent('用户')
+    expect(blocks[1]).toHaveTextContent('帮我看下这个报错')
+    expect(blocks[2]).toHaveTextContent('模型')
+    expect(blocks[2]).toHaveTextContent('调用工具')
+    expect(blocks[2]).toHaveTextContent('shell')
+    expect(blocks[2]).toHaveTextContent('"command": "dir"')
+    expect(blocks[3]).toHaveTextContent('工具结果')
+    expect(blocks[3]).toHaveTextContent('shell')
+    expect(blocks[3]).toHaveTextContent('exit_code: 0')
+
+    // 工具定义默认折叠；点开后给出描述与参数 schema
+    const toolsToggle = screen.getByRole('button', { name: /工具定义（1 个）/ })
+    expect(toolsToggle).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByText('在终端执行命令')).not.toBeInTheDocument()
+    await user.click(toolsToggle)
+    expect(toolsToggle).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('在终端执行命令')).toBeInTheDocument()
 
     // 运行：执行活动 + 运行信息
     await user.click(screen.getByRole('tab', { name: /运行/ }))
@@ -674,255 +728,110 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(onOpenFile).toHaveBeenLastCalledWith('.')
   })
 
-  it('记忆页签：水位、注入账本、任务记忆、长期记忆与压缩都来自只读接口', async () => {
+  it('长工具结果默认折叠，可单条展开或全部展开；复制全文包含消息与工具定义', async () => {
     const user = userEvent.setup()
-    const onOpenTaskCenter = vi.fn()
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
     const onOpenMemoryCenter = vi.fn()
-    const richTask = buildTaskView(
-      meta('s1', '前端联调'),
-      goal({ rounds_started: 2, max_rounds: 6, objective: '排查语音服务握手 403' }),
-      { status: 'active', drivable: true, reason: null, completion_verified: null },
-      [
-        { content: '步骤一 已完成', status: 'completed' },
-        { content: '步骤二 已完成', status: 'completed' },
-        { content: '步骤三 进行中', status: 'in_progress' },
-        { content: '步骤四 未开始', status: 'pending' },
-        { content: '步骤五 未开始', status: 'pending' },
-      ],
-      { resident: true, status: 'running', pending_next_turn: 0, pending_next_step: 0 },
-      [],
-    )
     apiMocks.llmTraceRequests.mockResolvedValue({ total: 1, items: [{ request_id: 'r1' }] })
-    apiMocks.llmTraceDetail.mockResolvedValue({
-      context: [
-        {
-          category: 'system_rules',
-          label: 'System Rules',
-          chars: 6000,
-          tokens_estimate: 6200,
-          sources: ['prompt:system_rules'],
-          estimated: true,
-        },
-        {
-          category: 'history_summary',
-          label: '对话历史及摘要',
-          chars: 16000,
-          tokens_estimate: 16400,
-          sources: ['session.history', 'turn_summary'],
-          estimated: true,
-        },
-        {
-          category: 'tool_results',
-          label: '工具执行结果',
-          chars: 9000,
-          tokens_estimate: 9100,
-          sources: ['tool:read_file', 'tool:bash'],
-          estimated: true,
-        },
-        {
-          category: 'tool_definitions',
-          label: '工具定义',
-          chars: 5800,
-          tokens_estimate: 5800,
-          sources: ['tool:registry'],
-          estimated: true,
-        },
-        {
-          category: 'long_term_memory',
-          label: '长期记忆',
-          chars: 2600,
-          tokens_estimate: 2700,
-          sources: ['memory:preference'],
-          estimated: true,
-        },
-        {
-          category: 'experience',
-          label: '经验记录',
-          chars: 1800,
-          tokens_estimate: 1900,
-          sources: [],
-          estimated: true,
-        },
-      ],
-    })
-    apiMocks.sessionTaskMemory.mockResolvedValue({
-      session_id: 's1',
-      context_2_0: true,
-      current_task_id: 't1',
-      active: [
-        {
-          kind: 'goal',
-          text: '定位 403 的具体拦截环节',
-          author: 'program',
-          source: { type: 'event', seq: 41 },
-          created_at: '2026-12-17T14:31:00.000Z',
-        },
-        {
-          kind: 'progress',
-          text: '已确认不是 token 校验',
-          author: 'program',
-          source: { type: 'event', tool: 'bash' },
-          created_at: '2026-12-17T14:32:00.000Z',
-        },
-        {
-          kind: 'constraint',
-          text: '只查原因，不改代码',
-          author: 'user',
-          source: { type: 'event', seq: 38 },
-          created_at: '2026-12-17T14:33:00.000Z',
-        },
-        {
-          kind: 'decision',
-          text: '先对照中间件注册顺序',
-          author: 'model',
-          source: { type: 'event', seq: 44 },
-          created_at: '2026-12-17T14:34:00.000Z',
-        },
-      ],
-      records: [],
-      lifecycle: [],
-    })
-    apiMocks.memories.mockResolvedValue({
-      items: [
-        {
-          id: 'm1',
-          text: '回答先给结论，再给依据。',
-          tags: [],
-          created: '2026-12-17T10:00:00.000Z',
-          kind: 'preference',
-          scope: 'global',
-          source: 'manual',
-          active: true,
-        },
-        {
-          id: 'm2',
-          text: '改动前先读 AGENTS.md。',
-          tags: ['流程'],
-          created: '2026-12-17T10:00:00.000Z',
-          kind: 'rule',
-          scope: 'workspace',
-          source: 'manual',
-          active: true,
-        },
-      ],
-      total: 2,
-      limit: 4,
-      next_cursor: null,
-      scopes: [],
-      persistent: true,
-    })
-    apiMocks.experiences.mockImplementation(async (params: { status?: string } = {}) => ({
-      items: [],
-      total: params.status === 'confirmed' ? 12 : 3,
-      limit: 1,
-      next_cursor: null,
-      scopes: [],
-    }))
-    apiMocks.sessionContext.mockResolvedValue({
-      session_id: 's1',
-      context_2_0: true,
-      context_dynamic: true,
-      context_recall: false,
-      budgets: {},
-      token_guard: {},
-      compactions: [
-        { seq: 10, ts: '2026-12-17T14:32:00', before_chars: 18400, after_chars: 6200 },
-      ],
-      trims: [{ seq: 12, ts: '2026-12-17T14:36:00', reason: 'budget' }],
-      diagnostics: [],
-    })
+    apiMocks.llmTraceDetail.mockResolvedValue(traceDetail())
 
-    renderPanel({
-      task: richTask,
-      sessionId: 's1',
-      usage: { input_tokens: 12800, output_tokens: 1300, cache_read_tokens: 35300, cache_write_tokens: 0 },
-      contextTokens: 48100,
-      turn: 2,
-      settings: {
-        ...SETTINGS,
-        llm_budget: {
-          context_window: 1_000_000,
-          max_output_tokens: null,
-          safety_margin_tokens: null,
-          source: 'explicit',
-          enabled: true,
-          reason: null,
-          effective_input_budget: null,
-          output_reserve: null,
-        },
-      },
-      onOpenTaskCenter,
-      onOpenMemoryCenter,
-    })
+    renderPanel({ sessionId: 's1', onOpenMemoryCenter })
 
-    // S1 水位与命中
-    expect(screen.getByText('48.1K')).toBeInTheDocument()
-    expect(screen.getByText('/ 1.0M tok')).toBeInTheDocument()
-    expect(screen.getByText('4.8%')).toBeInTheDocument()
-    expect(screen.getByText('73%')).toBeInTheDocument()
-    expect(screen.getByText(/按最近一次请求的 prompt token 与模型窗口计算 · 第 2 轮/)).toBeInTheDocument()
+    const list = await screen.findByLabelText('发给模型的消息')
+    const blocks = within(list).getAllByRole('listitem')
+    const longBlock = blocks[4]
+    // 默认只显示开头 600 字，末尾标记看不到，并给出展开按钮
+    expect(longBlock).not.toHaveTextContent(LONG_TAIL)
+    const expand = within(longBlock).getByRole('button', { name: /展开全文（\d+ 字）/ })
+    expect(expand).toHaveAttribute('aria-expanded', 'false')
+    await user.click(expand)
+    expect(longBlock).toHaveTextContent(LONG_TAIL)
+    await user.click(within(longBlock).getByRole('button', { name: '收起' }))
+    expect(longBlock).not.toHaveTextContent(LONG_TAIL)
 
-    // S2 本轮注入：默认 4 类，展开全部 6 类，可展开来源
-    expect(await screen.findByText('对话历史及摘要')).toBeInTheDocument()
-    expect(screen.getByText('42.1K tok')).toBeInTheDocument()
-    expect(screen.queryByText('经验记录')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '展开全部 6 项' }))
-    expect(screen.getByText('经验记录')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '收起' })).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /System Rules/ }))
-    expect(screen.getByText(/来源：/)).toHaveTextContent('来源：prompt:system_rules')
+    // 全部展开 / 收起
+    await user.click(screen.getByRole('button', { name: /展开全部长内容（1 条）/ }))
+    expect(longBlock).toHaveTextContent(LONG_TAIL)
+    await user.click(screen.getByRole('button', { name: '收起长内容' }))
+    expect(longBlock).not.toHaveTextContent(LONG_TAIL)
 
-    // S3 当前任务：轮次、Todo 进度、3 条 Todo + 还有 2 条
-    expect(screen.getByText('第 2/6 轮')).toBeInTheDocument()
-    expect(screen.getByText('排查语音服务握手 403')).toBeInTheDocument()
-    expect(screen.getByText('Todo 2/5')).toBeInTheDocument()
-    expect(screen.getByText('还有 2 条')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /去任务中心/ }))
-    expect(onOpenTaskCenter).toHaveBeenCalledTimes(1)
+    // 复制全文：按顺序带角色、正文、工具调用与工具定义
+    await user.click(screen.getByRole('button', { name: /复制全文/ }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    const copied = writeText.mock.calls[0][0] as string
+    expect(copied).toContain('你是 Universal Agent。')
+    expect(copied).toContain('帮我看下这个报错')
+    expect(copied).toContain('—— 调用工具 shell ——')
+    expect(copied).toContain('"command": "dir"')
+    expect(copied.indexOf('帮我看下这个报错')).toBeLessThan(copied.indexOf('—— 调用工具 shell ——'))
+    expect(copied).toContain('===== 工具定义（1 个）=====')
+    expect(await screen.findByRole('button', { name: /已复制/ })).toBeInTheDocument()
 
-    // S4 任务记忆：标签映射、出处、展开其余 1 条
-    expect(screen.getByText('定位 403 的具体拦截环节')).toBeInTheDocument()
-    expect(screen.getByText('程序 · #seq:41')).toBeInTheDocument()
-    expect(screen.getByText('约束')).toBeInTheDocument()
-    expect(screen.queryByText('先对照中间件注册顺序')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '展开其余 1 条' }))
-    expect(screen.getByText('先对照中间件注册顺序')).toBeInTheDocument()
-    expect(screen.getByText('模型笔记 · #seq:44')).toBeInTheDocument()
-
-    // S5 长期记忆：偏好/规则、作用域、经验计数、记忆中心入口
-    expect(screen.getByText('回答先给结论，再给依据。')).toBeInTheDocument()
-    expect(screen.getByText('全局')).toBeInTheDocument()
-    expect(screen.getByText('工作区 · 流程')).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        (_content, element) =>
-          element?.classList.contains('mp-exp-line') === true &&
-          element.textContent?.replace(/\s+/g, ' ').includes('已确认 12 条') === true &&
-          element.textContent?.includes('候选 3 条') === true,
-      ),
-    ).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: /在记忆中心管理/ }))
-    expect(onOpenMemoryCenter).toHaveBeenCalledTimes(1)
-
-    // S6 遗忘与压缩
-    expect(screen.getByText('压缩 1 · 裁剪 1')).toBeInTheDocument()
-    expect(screen.getByText('最近压缩：18,400 字 → 6,200 字 · 14:32')).toBeInTheDocument()
-    expect(screen.getByText('最近裁剪：预算裁剪 · 14:36')).toBeInTheDocument()
-
-    // 页脚：只读说明 + 更新时间
+    // 页脚与记忆中心入口
     expect(screen.getByText('只读视图 · 每轮结束自动更新')).toBeInTheDocument()
     expect(screen.getByText(/更新于 \d{2}:\d{2}/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /记忆管理在记忆中心/ }))
+    expect(onOpenMemoryCenter).toHaveBeenCalledTimes(1)
   })
 
-  it('注入明细不可用时只显示一行降级文案，不显示类目或数字', async () => {
+  it('对话流结束（轮次刷新）后自动重拉本轮全文', async () => {
+    apiMocks.llmTraceRequests.mockResolvedValue({ total: 1, items: [{ request_id: 'r1' }] })
+    apiMocks.llmTraceDetail.mockResolvedValue(traceDetail())
+    const view = renderPanel({
+      sessionId: 's1',
+      connection: { notices: 'live', streaming: true, resync: '' },
+    })
+    await screen.findByText('发给大模型的全文')
+    expect(apiMocks.llmTraceRequests).toHaveBeenCalledTimes(1)
+
+    apiMocks.llmTraceRequests.mockResolvedValue({ total: 1, items: [{ request_id: 'r2' }] })
+    apiMocks.llmTraceDetail.mockResolvedValue(
+      traceDetail({
+        request_id: 'r2',
+        turn_id: 3,
+        request: {
+          model: 'deepseek-v4.1-flash',
+          messages: [{ role: 'user', content: '第二轮的新输入' }],
+          tools: [],
+        },
+      }),
+    )
+    view.rerender(
+      <InspectorPanel
+        open
+        onToggle={() => undefined}
+        items={items}
+        metrics={null}
+        settings={SETTINGS}
+        connection={{ notices: 'live', streaming: false, resync: '' }}
+        workspace="/repo"
+        sessionId="s1"
+        onOpenFile={() => undefined}
+      />,
+    )
+    expect(await screen.findByText('第二轮的新输入')).toBeInTheDocument()
+    expect(apiMocks.llmTraceRequests).toHaveBeenCalledTimes(2)
+    expect(apiMocks.llmTraceDetail).toHaveBeenLastCalledWith('r2')
+  })
+
+  it('请求追踪不可用时只显示一行降级文案', async () => {
     apiMocks.llmTraceRequests.mockRejectedValue(new Error('403 ADMIN_TOKEN_INVALID'))
     renderPanel({ sessionId: 's1' })
+    expect(await screen.findByText(/全文暂不可用/)).toBeInTheDocument()
+    expect(screen.queryByText('发给大模型的全文')).not.toBeInTheDocument()
+  })
+
+  it('会话还没有请求时显示空态提示', async () => {
+    apiMocks.llmTraceRequests.mockResolvedValue({ total: 0, items: [] })
+    renderPanel({ sessionId: 's1' })
     expect(
-      await screen.findByText('注入明细暂不可用：请求追踪未开启或本次会话未取得管理授权。'),
+      await screen.findByText('这条会话还没发出过模型请求。发出第一条消息后，这里会显示发给大模型的全文。'),
     ).toBeInTheDocument()
-    expect(screen.queryByText('System Rules')).not.toBeInTheDocument()
-    expect(screen.queryByText('本轮注入')).toBeInTheDocument()
-    expect(screen.queryByText('展开全部 6 项')).not.toBeInTheDocument()
+    expect(apiMocks.llmTraceDetail).not.toHaveBeenCalled()
   })
 
   it('收起时变成一条可点击的「检视」轨道', () => {
@@ -931,20 +840,19 @@ describe('InspectorPanel（右侧检视面板）', () => {
       <InspectorPanel
         open={false}
         onToggle={onToggle}
-        task={null}
         items={[]}
         metrics={null}
         settings={null}
         connection={{ notices: 'connecting', streaming: false, resync: '' }}
         workspace={null}
         onOpenFile={() => undefined}
-        onStop={() => undefined}
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: '展开检视面板' }))
     expect(onToggle).toHaveBeenCalledTimes(1)
   })
 })
+
 
 describe('TaskCenter（任务中心）', () => {
   const metaRunning = meta('s_run', '前端联调')
