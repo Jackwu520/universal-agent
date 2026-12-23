@@ -6908,3 +6908,131 @@ ul.kv li b {
     display: none;
   }
 }
+
+/* ============================================================================
+   25. 电脑端语音交互：语音按钮 / 录音态 / partial 识别预览
+   ========================================================================== */
+
+.composer__voice-btn {
+  flex: none;
+  height: 34px;
+  min-width: 34px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--rule-2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: background 120ms, border-color 120ms, color 120ms;
+}
+
+.composer__voice-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--moss);
+  color: var(--moss);
+}
+
+.composer__voice-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.composer__voice-btn.is-active {
+  border-color: var(--seal);
+  background: var(--seal-soft);
+  color: var(--seal);
+}
+
+.composer__voice-btn.is-active:hover:not(:disabled) {
+  background: var(--seal-soft);
+  border-color: var(--seal);
+  color: var(--seal);
+}
+
+.composer__voice-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.composer__voice-dot.is-live {
+  background: var(--seal);
+  animation: composer-voice-pulse 1.1s ease-in-out infinite;
+}
+
+.composer__voice-preview {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--seal-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.composer__voice-state {
+  flex: none;
+  color: var(--seal);
+  font-weight: 600;
+}
+
+.composer__voice-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+.composer__voice-done {
+  flex: none;
+  height: 34px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #4f86e0, #2f5bb7);
+  color: var(--on-moss);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: 0 3px 8px rgba(47, 91, 183, 0.34);
+  transition: background 120ms, opacity 120ms;
+}
+
+.composer__voice-done:hover:not(:disabled) {
+  background: linear-gradient(180deg, #5c94ee, #23479a);
+}
+
+.composer__voice-done:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+@keyframes composer-voice-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.4;
+    transform: scale(0.82);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer__voice-dot.is-live {
+    animation: none;
+  }
+}

@@ -5,6 +5,8 @@ import { QuotaCard } from '../../avatar/QuotaCard'
 import { api } from '../../core/api/client'
 import type { AttachmentRef, AttachmentUploadResult, PermissionMode } from '../../core/contracts/types'
 import type { AvatarId } from '../../core/state/theme'
+import { stopAnnounce } from '../../core/voice/announcer'
+import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voice/voiceClient'
 import { Icon } from '../../shared/Icon'
 import { PermissionPicker } from './PermissionPicker'
 
@@ -27,6 +29,16 @@ interface ComposerProps {
   /** 当前会话 id；有会话才能上传附件（字节落盘到该会话 name 下）。 */
   sessionId: string | null
 }
+
+/** 一次语音输入会话（录音采集 + 识别 WS）；`gen` 用于丢弃被取消后的迟到回调。 */
+interface VoiceSession {
+  gen: number
+  capture: ReturnType<typeof createMicCapture>
+  stream: VoiceStream | null
+  ready: boolean
+}
+
+type VoicePhase = 'idle' | 'recording' | 'finishing'
 
 /** 输入框里的一枚附件：上传中 / 已就绪 / 失败三态。 */
 interface PendingAttachment {
@@ -91,10 +103,21 @@ export function Composer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [dragOver, setDragOver] = useState(false)
   const [notice, setNotice] = useState('')
+  const [voiceReady, setVoiceReady] = useState(false)
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>('idle')
+  const [partial, setPartial] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const closeQuota = useCallback(() => setQuotaOpen(false), [])
   const toggleQuota = useCallback(() => setQuotaOpen((prev) => !prev), [])
+  const voiceRef = useRef<VoiceSession | null>(null)
+  const voiceGen = useRef(0)
+  const finalTimer = useRef<number | null>(null)
+  // 识别回调可能晚于发起录音时的那次渲染：始终用最新的 props 决定「发送还是插话」。
+  const liveRef = useRef({ streaming, onSend, onSteer })
+  useEffect(() => {
+    liveRef.current = { streaming, onSend, onSteer }
+  }, [streaming, onSend, onSteer])
 
   // 高度跟着内容长，但到上限就内部滚动，避免输入框把对话区顶没。
   useEffect(() => {
@@ -103,6 +126,172 @@ export function Composer({
     node.style.height = 'auto'
     node.style.height = `${Math.min(node.scrollHeight, 220)}px`
   }, [text])
+
+  // 语音能力探测：只有后端明确 enabled 且 available 才露出语音按钮，否则不影响现有界面。
+  useEffect(() => {
+    let cancelled = false
+    fetchVoiceStatus()
+      .then((status) => {
+        if (cancelled) return
+        const ready = status.enabled && status.available
+        setVoiceReady((prev) => (prev === ready ? prev : ready))
+      })
+      .catch(() => {
+        if (cancelled) return
+        setVoiceReady((prev) => (prev ? false : prev))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 卸载时释放麦克风与 WS；不在这里 setState。
+  useEffect(() => {
+    return () => {
+      voiceGen.current += 1
+      if (finalTimer.current !== null) {
+        window.clearTimeout(finalTimer.current)
+        finalTimer.current = null
+      }
+      const session = voiceRef.current
+      voiceRef.current = null
+      if (session) {
+        try {
+          session.capture.stop()
+        } catch {
+          // ignore
+        }
+        try {
+          session.stream?.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [])
+
+  const teardownVoice = () => {
+    voiceGen.current += 1
+    if (finalTimer.current !== null) {
+      window.clearTimeout(finalTimer.current)
+      finalTimer.current = null
+    }
+    const session = voiceRef.current
+    voiceRef.current = null
+    if (session) {
+      try {
+        session.capture.stop()
+      } catch {
+        // ignore
+      }
+      try {
+        session.stream?.close()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const failVoice = (gen: number, err: unknown) => {
+    if (voiceRef.current?.gen !== gen) return
+    teardownVoice()
+    setVoicePhase('idle')
+    setPartial('')
+    const message = err instanceof Error ? err.message : String(err)
+    setNotice(message || '语音输入出错，请重试')
+  }
+
+  /** 收到 final：收尾并像回车一样把转写发出去（运行中等价于插话）。 */
+  const completeVoice = (gen: number, raw: string) => {
+    if (voiceRef.current?.gen !== gen) return
+    teardownVoice()
+    setVoicePhase('idle')
+    setPartial('')
+    const value = raw.trim()
+    if (!value) {
+      setNotice('没听清，请再说一次')
+      return
+    }
+    setNotice('')
+    const live = liveRef.current
+    if (live.streaming) live.onSteer(value)
+    else live.onSend(value, [])
+  }
+
+  const startVoice = async () => {
+    if (!voiceReady || disabled || voicePhase !== 'idle' || voiceRef.current) return
+    stopAnnounce()
+    setNotice('')
+    setPartial('')
+    setVoicePhase('recording')
+    voiceGen.current += 1
+    const gen = voiceGen.current
+    const capture = createMicCapture()
+    const session: VoiceSession = { gen, capture, stream: null, ready: false }
+    voiceRef.current = session
+    try {
+      const stream = new VoiceStream({
+        onPartial: (text) => {
+          if (voiceRef.current?.gen === gen) setPartial(text)
+        },
+        onFinal: (text) => completeVoice(gen, text),
+        onError: (err) => failVoice(gen, err),
+      })
+      session.stream = stream
+      await stream.open()
+      if (voiceRef.current?.gen !== gen) {
+        stream.close()
+        return
+      }
+      await capture.start((pcm) => {
+        if (voiceRef.current?.gen !== gen) return
+        try {
+          stream.sendPcm(pcm)
+        } catch (err) {
+          failVoice(gen, err)
+        }
+      })
+      if (voiceRef.current?.gen !== gen) {
+        capture.stop()
+        stream.close()
+        return
+      }
+      session.ready = true
+    } catch (err) {
+      failVoice(gen, err)
+    }
+  }
+
+  const finishVoice = () => {
+    const session = voiceRef.current
+    if (!session || voicePhase !== 'recording') return
+    if (!session.ready) {
+      // 还在连 WS / 等麦克风授权：这次点击视为取消。
+      teardownVoice()
+      setVoicePhase('idle')
+      setPartial('')
+      return
+    }
+    try {
+      session.capture.stop()
+      session.stream?.commit()
+    } catch (err) {
+      failVoice(session.gen, err)
+      return
+    }
+    setVoicePhase('finishing')
+    if (finalTimer.current !== null) window.clearTimeout(finalTimer.current)
+    const gen = session.gen
+    finalTimer.current = window.setTimeout(() => {
+      finalTimer.current = null
+      failVoice(gen, new Error('识别超时，请再说一次'))
+    }, 10000)
+  }
+
+  const handleStop = () => {
+    stopAnnounce()
+    onStop()
+  }
 
   const addFiles = useCallback(
     (files: File[]) => {
@@ -174,6 +363,7 @@ export function Composer({
   const submit = () => {
     const value = text.trim()
     if ((!value && !readyRefs.length) || disabled || uploading) return
+    stopAnnounce()
     if (streaming) {
       onSteer(value || '（附件）')
       setText('')
@@ -213,6 +403,21 @@ export function Composer({
             addFiles(Array.from(event.dataTransfer.files))
           }}
         >
+          {voicePhase !== 'idle' && (
+            <div className="composer__voice-preview" role="status" aria-live="polite">
+              <span
+                className={`composer__voice-dot${voicePhase === 'recording' ? ' is-live' : ''}`}
+                aria-hidden="true"
+              />
+              <span className="composer__voice-state">
+                {voicePhase === 'finishing' ? '识别中…' : '正在听…'}
+              </span>
+              <span className="composer__voice-text">
+                {partial ||
+                  (voicePhase === 'finishing' ? '' : '请说话，说完点「完成」')}
+              </span>
+            </div>
+          )}
           {attachments.length > 0 && (
             <div className="composer__attachments">
               {attachments.map((a) => (
@@ -280,7 +485,78 @@ export function Composer({
               event.target.value = ''
             }}
           />
-          {streaming ? (
+          {voiceReady && (
+            <button
+              type="button"
+              className={`composer__voice-btn${voicePhase !== 'idle' ? ' is-active' : ''}`}
+              onClick={() => {
+                if (voicePhase === 'idle') void startVoice()
+                else if (voicePhase === 'recording') finishVoice()
+              }}
+              disabled={disabled || voicePhase === 'finishing'}
+              aria-label={
+                voicePhase === 'recording'
+                  ? '结束语音输入'
+                  : voicePhase === 'finishing'
+                    ? '正在识别语音'
+                    : '语音输入'
+              }
+              aria-pressed={voicePhase === 'recording'}
+              title={
+                voicePhase === 'recording'
+                  ? '正在听… 再点一次结束并发送'
+                  : voicePhase === 'finishing'
+                    ? '正在识别语音…'
+                    : '语音输入：点一下开始说话，再点一下结束'
+              }
+            >
+              {voicePhase === 'recording' ? (
+                <>
+                  <span className="composer__voice-dot is-live" aria-hidden="true" />
+                  <span>正在听…</span>
+                </>
+              ) : (
+                <Icon name="mic" size={16} />
+              )}
+            </button>
+          )}
+          {voicePhase !== 'idle' ? (
+            <div className="composer__running">
+              {streaming && text.trim() ? (
+                <button
+                  className="composer__steer"
+                  onClick={submit}
+                  type="button"
+                  aria-label="发送插话"
+                  title="插话：下一个 step 边界进入上下文"
+                >
+                  <Icon name="arrowUp" size={14} />
+                  插话
+                </button>
+              ) : null}
+              <button
+                className="composer__voice-done"
+                onClick={finishVoice}
+                disabled={voicePhase === 'finishing'}
+                type="button"
+                aria-label={voicePhase === 'finishing' ? '正在识别语音' : '完成语音输入'}
+                title={voicePhase === 'finishing' ? '正在识别语音…' : '结束录音，识别后作为消息发送'}
+              >
+                {voicePhase === 'finishing' ? '识别中…' : '完成'}
+              </button>
+              {streaming && (
+                <button
+                  className="composer__stop"
+                  onClick={handleStop}
+                  type="button"
+                  aria-label="停止生成"
+                >
+                  <Icon name="stop" size={13} />
+                  停止
+                </button>
+              )}
+            </div>
+          ) : streaming ? (
             <div className="composer__running">
               {text.trim() ? (
                 <button
@@ -294,7 +570,7 @@ export function Composer({
                   插话
                 </button>
               ) : null}
-              <button className="composer__stop" onClick={onStop} type="button" aria-label="停止生成">
+              <button className="composer__stop" onClick={handleStop} type="button" aria-label="停止生成">
                 <Icon name="stop" size={13} />
                 停止
               </button>

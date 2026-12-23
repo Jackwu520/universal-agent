@@ -149,6 +149,7 @@ from universal_agent.interfaces.api.support import (
     resume_dispatch_state,
     resume_execution_evidence,
 )
+from universal_agent.interfaces.voice.routes import register_voice_routes
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.errors import (
@@ -205,6 +206,7 @@ from universal_agent.task.driver import (
 from universal_agent.task.rounds import RoundBody
 from universal_agent.task.service import TaskManagementError
 from universal_agent.tool.types import ActionStatus
+from universal_agent.voice.service import VoiceService
 from universal_agent.world.home.model import (
     EntityType,
     HomeError,
@@ -517,6 +519,8 @@ def create_app(
     `should_exit`。测试与嵌入式调用不传，控制端点不存在。
     """
     state = AppState(settings or Settings.load())
+    # 语音交互服务：只用 Settings 构造，引擎在首次 WS / TTS 时懒加载（status 不加载模型）。
+    state.voice = VoiceService(state.settings)
 
     # FIX-02：管理面凭据。独立后端形态复用 control_token（与 /control/stop 同源，
     # 已写入数据目录 backend.json，该文件在工作区之外，普通工作区读文件工具拿不到）；
@@ -3028,6 +3032,7 @@ def create_app(
     register_ops_routes(api, deps)
     register_llm_trace_routes(api, deps, _require_admin)
     register_notification_routes(api, deps, _ADMIN)
+    register_voice_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

@@ -58,6 +58,14 @@ UA_HOME_WORLD: mock           # mock | mqtt | ha | off
 UA_MOBILE_WORLD: off          # off | adb | fake
 UA_MUSIC_PROVIDER: off        # off | kugou | fake
 UA_NEWS_PROVIDER: rss         # off | rss | fake
+
+# —— 语音交互（本地 sherpa-onnx，默认关闭）——
+UA_VOICE_ENABLED: false       # 总开关；关闭时 /voice/tts 与 /voice/stream 明确拒绝
+UA_VOICE_MODEL_DIR:           # 空 = 依次探测 <data_dir>/models/voice、data/models/voice
+UA_VOICE_ASR_DIR:             # 空 = 模型目录下 sherpa-onnx-streaming-zipformer-zh* 目录
+UA_VOICE_TTS_DIR:             # 空 = 模型目录下 vits-icefall-zh-aishell3
+UA_VOICE_TTS_SPEAKER_ID: 0    # aishell3 音色编号（0~173）
+UA_VOICE_TTS_SPEED: 1.0       # 语速，范围 0.5 ~ 2.0
 UA_WEB_PROVIDER: http         # http（当前唯一实现）
 
 # —— 家居 ——

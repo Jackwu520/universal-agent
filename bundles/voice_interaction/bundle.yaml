@@ -1,15 +1,18 @@
-# 语音交互：基础 + 语音入口。
+# 语音交互：本机语音入口（第一批：按键讲话 + 流式识别 + 语音合成）。
 #
-# **这个包现在是空的，这是刻意的。** `interfaces/voice/` 还没有实现，
-# 所以这里只有声明，不 pretend 它能跑。它存在的意义是先把"语音这件事
-# 需要哪些件"写下来：
-#   1. 入口：interfaces/voice/（ASR -> 文本 -> turn -> TTS）
-#   2. 组合：base 的全部工具
-#   3. 缺的那一块：一个能把音频流切成 utterance 的门（VAD），当前没有
+# 只写已经落地的能力，不把规划中的功能写进来：
+#   1. 入口与路由：interfaces/voice/（GET /voice/status、WS /voice/stream、POST /voice/tts）
+#   2. 引擎：voice/ 域内的本地 sherpa-onnx 流式中文识别（16kHz 单声道 PCM）与
+#      本地 VITS 中文合成（输出 WAV）
+#   3. 录音 / 播放由浏览器负责，后端不访问任何音频设备
+#   4. 唤醒词、连续对话（全双工）与播放中打断属于后续批次，当前未实现
+#
+# 打开方式：UA_VOICE_ENABLED=1；模型默认在 <data_dir>/models/voice 或
+# <仓库根>/data/models/voice，也可用 UA_VOICE_MODEL_DIR 指定。
 name: voice_interaction
 label: 语音交互
-detail: 预留。入口与 VAD 都还没有实现
-status: 预留
+detail: 按键讲话 + 流式语音识别 + 本地语音合成（唤醒词与连续对话未实现）
+status: 可用
 depends_on: [base]
 
 worlds: []
