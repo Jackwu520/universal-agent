@@ -59,6 +59,7 @@ import { TaskCenter } from '../features/tasks/TaskCenter'
 import { VoicePage } from '../features/voice/VoicePage'
 import { FileDrawer } from '../features/workspace/FileDrawer'
 import { InspectorPanel } from '../features/workspace/InspectorPanel'
+import { TerminalDock } from '../features/workspace/TerminalDock'
 import { OPEN_FILE_EVENT } from '../shared/bus'
 import { Icon } from '../shared/Icon'
 import {
@@ -83,6 +84,7 @@ const PROMPTS = [
 ]
 
 const INSPECTOR_KEY = 'ua.inspector.open'
+const TERMINAL_KEY = 'ua.terminal.open'
 
 /** 产品通知流里会推动界面状态同步的结构化事件（与后端 NOTICE_STREAM_EVENTS 白名单对齐）。 */
 const PRODUCT_NOTICE_TYPES = new Set([
@@ -131,6 +133,15 @@ function defaultInspectorOpen(): boolean {
   }
 }
 
+function defaultTerminalOpen(): boolean {
+  // 底部终端面板默认收起，展开过才记住；每次展开是一次新终端会话。
+  try {
+    return localStorage.getItem(TERMINAL_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 /** 顶栏标题：桌面端对话/任务等页面有自己的页眉，这里只在窄屏显示当前页面名。 */
 const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
   tasks: '任务中心',
@@ -170,6 +181,8 @@ export default function App() {
   const [fileMax, setFileMax] = useState(false)
   // 右侧检视面板（当前任务 / 执行活动 / 任务产物 / 运行信息），与文件抽屉互斥展开。
   const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
+  // 底部终端面板（PyCharm 式底部工具窗）：默认收起，状态记在本地。
+  const [terminalOpen, setTerminalOpen] = useState(defaultTerminalOpen)
   // 系统设置整页的当前标签页（从旧 ?settings= 深链读入，默认模型与额度）。
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(() => readSettingsTab() ?? 'model')
   // 外观：皮肤 × 明暗模式 × 角色开关 × 动效（角色与主题解耦）。
@@ -370,7 +383,19 @@ export default function App() {
     })
   }, [])
 
-  // 全局快捷键：Ctrl/⌘+K 聚焦会话搜索；Ctrl/⌘+\ 收起/展开右侧检视面板。
+  const toggleTerminal = useCallback(() => {
+    setTerminalOpen((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem(TERMINAL_KEY, next ? '1' : '0')
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }, [])
+
+  // 全局快捷键：Ctrl/⌘+K 聚焦会话搜索；Ctrl/⌘+\ 收展右侧检视面板；Ctrl/⌘+` 收展底部终端。
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
@@ -385,11 +410,14 @@ export default function App() {
       } else if (key === '\\' && view === 'chat') {
         event.preventDefault()
         toggleInspector()
+      } else if (event.key === '`' && view === 'chat') {
+        event.preventDefault()
+        toggleTerminal()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [view, toggleInspector])
+  }, [view, toggleInspector, toggleTerminal])
 
   // 对话里的工具卡片靠这个事件把文件"送到"右侧抽屉；手机上不提供文件预览。
   useEffect(() => {
@@ -1343,6 +1371,7 @@ export default function App() {
                 onSteer={steer}
                 onStop={stop}
               />
+              <TerminalDock open={terminalOpen} onToggle={toggleTerminal} workspace={workspacePath} />
             </>
           )}
         </main>

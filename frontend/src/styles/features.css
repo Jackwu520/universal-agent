@@ -625,13 +625,85 @@
   color: var(--ink-3);
 }
 
-/* 检视面板 · 终端页签：铺满面板内容区（抵消 .inspector__body 的 12px 内边距） */
-.inspector__term {
+/* —— 底部终端面板（PyCharm 式底部工具窗，固定在对话列最下方、整宽展开）—— */
+.termdock {
+  flex: none;
+  display: flex;
   flex-direction: column;
-  height: calc(100% + 24px);
   min-height: 0;
-  margin: -12px;
+  background: var(--surface);
+}
+
+.termdock--open {
+  border-top: 1px solid var(--rule);
+}
+
+.termdock__grip {
+  flex: none;
+  height: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.termdock__grip::before {
+  content: '';
+  width: 40px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--rule);
+  transition:
+    width 120ms ease,
+    background 120ms ease;
+}
+
+.termdock__grip:hover::before {
+  width: 56px;
+  background: var(--ink-3);
+}
+
+.termdock__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
+}
+
+.termdock__strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  border-top: 1px solid var(--rule);
+  background: var(--surface);
+}
+
+.termdock__trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.termdock__trigger:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.termdock__trigger.is-on {
+  color: var(--ink);
+  background: var(--sunken);
+  font-weight: 600;
 }
 
 .term {

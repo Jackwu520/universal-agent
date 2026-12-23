@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -79,6 +80,7 @@ import { VoicePage } from '../src/features/voice/VoicePage'
 import { VOICE_AUTOPLAY_KEY } from '../src/core/voice/announcer'
 import { FileDrawer } from '../src/features/workspace/FileDrawer'
 import { InspectorPanel } from '../src/features/workspace/InspectorPanel'
+import { TerminalDock } from '../src/features/workspace/TerminalDock'
 
 const xtermMock = vi.hoisted(() => {
   class FakeTerminal {
@@ -697,7 +699,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
 
     expect(screen.getByLabelText('检视面板')).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['模型输入', '运行', '文件', '终端'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['模型输入', '运行', '文件'])
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
 
     // 模型输入：标题、轮次/步数/消息数、system / user / assistant / tool 原文都在
@@ -853,7 +855,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(apiMocks.llmTraceDetail).not.toHaveBeenCalled()
   })
 
-  it('「终端」页签：连 /terminal/stream，输出写入终端、输入与尺寸发回后端，断开后能重连', async () => {
+  it('底部终端面板：展开即连 /terminal/stream，输出写入终端、输入与尺寸发回后端，收起断开、重连可用', async () => {
     const user = userEvent.setup()
     xtermMock.instances.length = 0
     xtermMock.fits.length = 0
@@ -892,12 +894,16 @@ describe('InspectorPanel（右侧检视面板）', () => {
     FakeSocket.instances.length = 0
     vi.stubGlobal('WebSocket', FakeSocket)
 
-    renderPanel()
-    await user.click(screen.getByRole('tab', { name: /终端/ }))
+    function DockHarness() {
+      const [open, setOpen] = useState(true)
+      return <TerminalDock open={open} onToggle={() => setOpen((value) => !value)} workspace="/repo" />
+    }
+    render(<DockHarness />)
 
     const socket = FakeSocket.instances[0]
     expect(socket.url).toContain('/terminal/stream?cols=80&rows=24')
     expect(screen.getByText('正在连接…')).toBeInTheDocument()
+    expect(screen.getByRole('separator', { name: '调整终端高度' })).toBeInTheDocument()
 
     socket.readyState = FakeSocket.OPEN
     socket.emit({
@@ -927,22 +933,29 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(term.clear).toHaveBeenCalledTimes(1)
     expect(FakeSocket.instances).toHaveLength(1)
 
-    // 切走再切回：终端保持挂载、WebSocket 不重建
-    await user.click(screen.getByRole('tab', { name: /运行/ }))
-    await user.click(screen.getByRole('tab', { name: /终端/ }))
-    expect(FakeSocket.instances).toHaveLength(1)
+    // 收起：终端卸载并关闭 WebSocket（后端终止子进程），只留底部「终端」触发条
+    await user.click(screen.getByRole('button', { name: '终端' }))
+    expect(socket.readyState).toBe(3)
+    expect(screen.queryByText('已连接')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '终端' })).toHaveAttribute('aria-expanded', 'false')
+
+    // 再展开：起一条新的终端会话
+    await user.click(screen.getByRole('button', { name: '终端' }))
+    expect(FakeSocket.instances).toHaveLength(2)
+    const second = FakeSocket.instances[1]
 
     // 后端报不可用（如缺 pywinpty / 工作区不可用）时展示原因
-    socket.emit({ type: 'error', code: 'UNAVAILABLE', message: '缺少终端依赖 pywinpty' })
+    second.readyState = FakeSocket.OPEN
+    second.emit({ type: 'error', code: 'UNAVAILABLE', message: '缺少终端依赖 pywinpty' })
     expect(await screen.findByRole('alert')).toHaveTextContent('缺少终端依赖 pywinpty')
     expect(screen.getByText('不可用')).toBeInTheDocument()
 
     // 重新连接：新建 WebSocket，ready 后恢复已连接
     await user.click(screen.getByRole('button', { name: /重新连接/ }))
-    expect(FakeSocket.instances).toHaveLength(2)
-    const next = FakeSocket.instances[1]
-    next.readyState = FakeSocket.OPEN
-    next.emit({ type: 'ready', shell: '/bin/bash', cwd: '/repo', cols: 80, rows: 24 })
+    expect(FakeSocket.instances).toHaveLength(3)
+    const third = FakeSocket.instances[2]
+    third.readyState = FakeSocket.OPEN
+    third.emit({ type: 'ready', shell: '/bin/bash', cwd: '/repo', cols: 80, rows: 24 })
     expect(await screen.findByText('已连接')).toBeInTheDocument()
     expect(screen.getByText('· bash')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
