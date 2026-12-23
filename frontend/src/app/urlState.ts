@@ -1,6 +1,6 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
- * ?view=home(默认)|chat|tasks|proactive|memory|capability|device|voice|observability|settings
+ * ?view=chat(默认)|tasks|proactive|memory|capability|device|voice|observability|settings
  * ?session= · ?file= · ?browse=1 · ?settings=model|caps|look|advanced
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
@@ -12,7 +12,6 @@ import type { PermissionMode, SessionEvent } from '../core/contracts/types'
 import type { SettingsTab } from '../features/settings/SettingsDialog'
 
 export type View =
-  | 'home'
   | 'chat'
   | 'tasks'
   | 'proactive'
@@ -24,7 +23,6 @@ export type View =
   | 'settings'
 
 const VIEWS: readonly View[] = [
-  'home',
   'chat',
   'tasks',
   'proactive',
@@ -47,10 +45,9 @@ export function readView(): View {
   if (view === 'home') return 'device'
   if (view === 'ops') return 'memory'
   if (isView(view)) return view
-  // 没有 view 参数时：带会话/文件/浏览参数直接进对话；带设置参数进系统设置；否则是首页。
-  if (params.get('session') || params.get('file') || params.get('browse') === '1') return 'chat'
+  // 没有 view 参数时：带设置参数进系统设置；其余一律默认进对话视图（会话目录 + 对话区）。
   if (params.get('settings')) return 'settings'
-  return 'home'
+  return 'chat'
 }
 
 /** 旧链接 `?view=code&file=…` 与新的 `?file=…` 一样：在对话里滑出文件抽屉。 */

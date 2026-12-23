@@ -317,13 +317,13 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(await screen.findByText('read_file')).toBeInTheDocument()
   })
 
-  it('不设置 ?session= 时不自动进入任何会话，显示首页落地页；?view=tasks 进入任务中心', async () => {
+  it('默认进入对话视图（带会话目录），但不自动打开任何会话；?view=tasks 进入任务中心', async () => {
     window.history.replaceState({}, '', '/')
     const first = render(<App />)
-    // 新外壳：默认进入对话首页（hero + 输入框），不自动打开任何会话
-    expect(
-      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
-    ).toBeInTheDocument()
+    // 新外壳：默认落在对话视图——左侧会话目录 + 对话空屏 + 输入框，不自动打开任何会话
+    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
+    expect(screen.getByLabelText('搜索会话')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
     expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
     expect(apiMocks.getSession).not.toHaveBeenCalled()
     first.unmount()
@@ -338,11 +338,10 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     // 任务视图不自动打开会话：不会把任何会话详情当作「当前会话」加载
     expect(apiMocks.getSession).not.toHaveBeenCalled()
 
-    // 从左侧主导航切回「对话」：没有当前会话时回到首页落地页
+    // 从左侧主导航切回「对话」：没有当前会话时回到对话视图（会话目录仍在）
     fireEvent.click(screen.getByRole('button', { name: '对话' }))
-    expect(
-      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
-    ).toBeInTheDocument()
+    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
   })
 
   it('审批与拒绝：待审批弹出对话框，拒绝回传 approved=false 并关闭', async () => {
@@ -527,9 +526,8 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() => expect(apiMocks.ackNotices).toHaveBeenCalledWith(1))
 
     fireEvent.click(screen.getByRole('button', { name: '对话' }))
-    expect(
-      screen.getByRole('heading', { level: 1, name: '你好，我是 Universal Agent' }),
-    ).toBeInTheDocument()
+    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
   })
 
   it('审批推送 task/approval-requested：立即触发即时轮询、生成通知，must_confirm=true 时隐藏「本会话全部允许」', async () => {

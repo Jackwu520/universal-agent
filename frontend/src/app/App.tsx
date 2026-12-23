@@ -50,7 +50,6 @@ import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
 import { HomeApp } from '../features/home/HomeApp'
-import { HomeLanding } from '../features/home/HomeLanding'
 import { AppNav } from '../features/nav/AppNav'
 import { MemoryPage } from '../features/ops/MemoryPage'
 import { ObservabilityPage } from '../features/ops/ObservabilityPage'
@@ -137,7 +136,6 @@ function defaultInspectorOpen(): boolean {
 
 /** 顶栏标题：桌面端对话/任务等页面有自己的页眉，这里只在窄屏显示当前页面名。 */
 const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
-  home: '对话',
   tasks: '任务中心',
   proactive: '主动服务',
   memory: '记忆中心',
@@ -313,8 +311,8 @@ export default function App() {
       setNavOpen(false)
     }
     setUrlParams({
-      // 首页是默认视图，不写 view 参数；其余页面写入 view。
-      view: next === 'home' ? null : next,
+      // 对话是默认视图，不写 view 参数；其余页面写入 view。
+      view: next === 'chat' ? null : next,
       ...(next === 'chat' ? {} : { file: null, browse: null }),
       ...(next === 'settings' ? {} : { settings: null }),
     })
@@ -426,10 +424,10 @@ export default function App() {
     setUrlParams({ view: 'settings', settings: tab, file: null, browse: null })
   }, [])
 
-  /** 左导航「对话」：有当前会话就回到会话，否则回对话首页。 */
+  /** 左导航「对话」：回到对话视图（有当前会话就回到会话，否则是带会话目录的新对话空屏）。 */
   const openChatEntry = useCallback(() => {
-    switchView(currentId ? 'chat' : 'home')
-  }, [currentId, switchView])
+    switchView('chat')
+  }, [switchView])
 
   /** 左导航跳转：设备中心只在设备能力启用时可见；系统设置进整页。 */
   const navigateTo = useCallback(
@@ -1071,12 +1069,6 @@ export default function App() {
 
   const pageTitle = view === 'chat' ? (currentId ? title : '新对话') : VIEW_TITLES[view]
   const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
-  const sendFromHome = useCallback(
-    (text: string, attachments: AttachmentRef[]) => {
-      void send(text, attachments, true)
-    },
-    [send],
-  )
 
   return (
     <div className="app">
@@ -1094,8 +1086,8 @@ export default function App() {
         <button
           type="button"
           className="topbar__brand topbar__brand--btn"
-          onClick={() => switchView('home')}
-          title="回到对话首页"
+          onClick={() => switchView('chat')}
+          title="回到对话"
         >
           <span className="topbar__seal" aria-hidden="true" />
           <span className="topbar__brandname">Universal Agent</span>
@@ -1205,18 +1197,7 @@ export default function App() {
         )}
 
         <main className={`main${view === 'chat' && inspectorOpen ? ' main--with-inspector' : ''}`}>
-          {view === 'home' ? (
-            <HomeLanding
-              permission={permission}
-              appearance={appearance}
-              runtimeInfo={runtimeInfo}
-              onPermissionChange={setPermission}
-              onSend={sendFromHome}
-              onSteer={steer}
-              onStop={stop}
-              onHint={showFlash}
-            />
-          ) : view === 'tasks' ? (
+          {view === 'tasks' ? (
             <TaskCenter
               sessions={sessions}
               currentId={currentId}

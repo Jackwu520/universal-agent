@@ -5,16 +5,16 @@ import { Icon, type IconName } from '../../shared/Icon'
 
 /** 左侧九项导航：与「对话首页 + 各领域页面」一一对应。 */
 interface NavItem {
-  /** 点击后去哪；「对话」由外层决定是回当前会话还是首页。 */
+  /** 点击后去哪；「对话」由外层回到对话视图。 */
   target: View
   label: string
   icon: IconName
-  /** 哪些视图算这一项选中（「对话」在首页与对话页都高亮）。 */
+  /** 哪些视图算这一项选中（「对话」在对话页高亮）。 */
   active: View[]
 }
 
 const ITEMS: NavItem[] = [
-  { target: 'chat', label: '对话', icon: 'message', active: ['home', 'chat'] },
+  { target: 'chat', label: '对话', icon: 'message', active: ['chat'] },
   { target: 'tasks', label: '任务中心', icon: 'list', active: ['tasks'] },
   { target: 'proactive', label: '主动服务', icon: 'bell', active: ['proactive'] },
   { target: 'memory', label: '记忆中心', icon: 'brain', active: ['memory'] },
