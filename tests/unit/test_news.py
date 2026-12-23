@@ -290,11 +290,16 @@ def test_time_formats_rss_and_atom_both_parse() -> None:
     assert rfc == iso
 
 
-def test_naive_time_is_read_as_local_not_utc() -> None:
-    """中文站给的时间就是东八区。按 UTC 读会让"今天下午"变成"昨天深夜"。"""
+def test_naive_time_is_read_as_beijing_not_utc() -> None:
+    """中文站给的时间就是东八区。按 UTC 读会让"今天下午"变成"昨天深夜"。
+
+    断言直接对齐 UTC 时刻而不是拿它和本机时区比：CI runner 是 UTC，
+    按本机时区补齐的实现在那里会整体偏 8 小时。
+    """
     naive = _parse_time("2026-12-10 16:00:00")
     aware = _parse_time("2026-12-10T16:00:00+08:00")
-    assert naive == aware, "naive 时间应按本机时区补齐"
+    assert naive == aware, "naive 时间应按东八区补齐，不随运行机器时区变化"
+    assert naive == datetime(2026, 12, 10, 8, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("raw", [None, "", "   ", "不是时间"])

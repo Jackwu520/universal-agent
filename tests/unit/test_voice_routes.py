@@ -7,7 +7,7 @@ ready → partial → final 流程、累计音频上限与断开释放。
 
 from __future__ import annotations
 
-import time
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -34,6 +34,8 @@ class _FakeStream:
         self.final_text = "你好世界"
         self.reset_calls = 0
         self.closed = False
+        # 关闭发生在服务端清理线程里，用事件等待而不是固定时长轮询（CI 负载下会误判）。
+        self.closed_event = threading.Event()
 
     def feed_pcm16(self, pcm: bytes) -> None:
         self.fed.append(pcm)
@@ -50,6 +52,7 @@ class _FakeStream:
 
     def close(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 class _StubService:
@@ -273,9 +276,7 @@ def test_voice_stream_ready_partial_commit_final() -> None:
             assert ws.receive_json()["type"] == "ready"
     assert service.opened == 2
 
-    deadline = time.monotonic() + 2.0
-    while not stream.closed and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert stream.closed_event.wait(10.0) is True, "断开后应释放识别流"
     assert stream.closed is True
 
 
@@ -303,9 +304,7 @@ def test_voice_stream_rejects_oversized_session_audio(
             }
             with pytest.raises(WebSocketDisconnect):
                 ws.receive_json()
-    deadline = time.monotonic() + 2.0
-    while not stream.closed and time.monotonic() < deadline:
-        time.sleep(0.01)
+    assert stream.closed_event.wait(10.0) is True, "超限断开后应释放识别流"
     assert stream.closed is True
     assert len(stream.fed) == 1
 

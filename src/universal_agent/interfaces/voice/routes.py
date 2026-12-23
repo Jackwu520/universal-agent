@@ -28,6 +28,7 @@ import contextlib
 import hmac
 import json
 import logging
+import threading
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -275,8 +276,7 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
             pass
         finally:
             session.close()
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(stream.close)
+            await _close_stream(stream)
 
     api.include_router(router)
 
@@ -297,6 +297,29 @@ async def _feed_audio(
     except Exception as exc:
         await _send_error(websocket, "ENGINE", f"语音识别失败：{exc}")
     return None
+
+
+async def _close_stream(stream: Any) -> None:
+    """断开时释放引擎流，且保证 close 一定会被调用。
+
+    不直接写 `await asyncio.to_thread(stream.close)`：处理协程在 await 挂起时若被
+    取消（TestClient 退出 ws 上下文会先发 disconnect 再立刻取消；服务端关停同理），
+    取消会在 `to_thread` 提交任务之前抢先抛出，close 就从未执行、引擎流泄漏。
+    这里先同步起一条关闭线程（不依赖事件循环存活），再等待它完成；等不到/被取消
+    也只是提前返回，线程本身照常把 close 跑完。
+    """
+    done = threading.Event()
+
+    def _run() -> None:
+        try:
+            with contextlib.suppress(Exception):
+                stream.close()
+        finally:
+            done.set()
+
+    threading.Thread(target=_run, name="ua-voice-stream-close", daemon=True).start()
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(done.wait, 5.0)
 
 
 __all__ = [

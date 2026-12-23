@@ -69,7 +69,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
@@ -176,11 +176,16 @@ def _clean_text(raw: str, *, limit: int = SUMMARY_LIMIT) -> tuple[str, bool]:
     return text, complete
 
 
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
 def _parse_time(raw: str | None) -> datetime | None:
     """RSS 是 RFC 822，Atom 是 ISO 8601，两种都要认。
 
-    naive 时间按**本机时区**补齐：这些源都是中文站，发的时间就是东八区；
+    naive 时间固定按**东八区**补齐：这些源都是中文站，发的时间就是东八区；
     按 UTC 处理会让"今天下午"变成"昨天深夜"，一周窗口在边界上就错位了。
+    不能用本机时区——开发者机器在 UTC+8 时看不出区别，但 CI / 境外服务器是
+    UTC，同一份 feed 会被整体读早 8 小时。
     """
     if not raw or not raw.strip():
         return None
@@ -193,7 +198,7 @@ def _parse_time(raw: str | None) -> datetime | None:
         except ValueError:
             return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        dt = dt.replace(tzinfo=_BEIJING_TZ)
     return dt.astimezone(UTC)
 
 

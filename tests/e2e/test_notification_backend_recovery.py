@@ -157,13 +157,22 @@ def test_notification_survives_restart_and_approval_resume_completes(tmp_path: P
                 what="auto-resumed notification task",
                 timeout=25.0,
             )
-            final_types = _wait_until(
-                lambda: {
+
+            def approval_and_completion_types() -> set[str]:
+                # 两种通知是先后写入的（批准 → 续跑写入 → 任务完成）。_wait_until 见到
+                # 第一个真值就返回，只等集合非空会停在只有 approval_approved 的瞬间。
+                types = {
                     n["type"]
                     for n in _notices(backend2.url)
                     if n["approval_id"] == approval_id
                     or (n["type"] == "task_completed" and n["session_id"] == session_id)
-                },
+                }
+                if {"approval_approved", "task_completed"} <= types:
+                    return types
+                return set()
+
+            final_types = _wait_until(
+                approval_and_completion_types,
                 what="approval and completion notifications",
                 timeout=15.0,
             )
