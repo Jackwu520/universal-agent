@@ -18,7 +18,7 @@
   padding: 6px 8px;
   border-radius: 7px;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   text-align: left;
   transition: background 120ms;
@@ -45,7 +45,7 @@
 .sgroup__count {
   flex: none;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 400;
   color: var(--ink-3);
 }
@@ -111,7 +111,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-3);
 }
 
@@ -120,7 +120,7 @@
   display: flex;
   justify-content: space-between;
   gap: 10px;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .railkv span {
@@ -130,7 +130,7 @@
 .railkv b {
   font-weight: 500;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -147,7 +147,7 @@
 }
 
 .railbignum small {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
   letter-spacing: 0;
   color: var(--ink-3);
@@ -188,7 +188,7 @@
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 3px 10px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-2);
 }
 
@@ -209,7 +209,7 @@
 .railhitrow {
   display: flex;
   justify-content: space-between;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-2);
 }
 
@@ -221,7 +221,7 @@
 
 .railfoot {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
   color: var(--ink-3);
 }
@@ -231,14 +231,14 @@
   align-items: center;
   justify-content: space-between;
   margin: 6px 0 0;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink-2);
 }
 
 .inspector__sectiontitle span {
   font-weight: 400;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -281,7 +281,7 @@
 .newsession__hint {
   margin: 0;
   padding: 0 16px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.55;
   color: var(--ink-3);
 }
@@ -346,7 +346,7 @@
 }
 
 .newsession__name {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   display: flex;
   align-items: center;
@@ -355,7 +355,7 @@
 
 .newsession__path {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -367,7 +367,7 @@
   border-radius: 999px;
   background: var(--surface);
   border: 1px solid var(--rule);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink-3);
 }
@@ -378,7 +378,7 @@
   border-radius: 7px;
   background: var(--seal-soft);
   color: var(--danger);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .newsession__foot {
@@ -394,7 +394,7 @@
   height: 32px;
   padding: 0 14px;
   border-radius: 8px;
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 /* —— 输入栏 `/` 技能与命令面板 —— */
@@ -467,7 +467,7 @@
 
 .palette__name {
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -476,7 +476,7 @@
 }
 
 .palette__desc {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -491,7 +491,7 @@
   border: 1px solid var(--rule);
   background: var(--paper);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--ink-3);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -500,7 +500,7 @@
 
 .palette__empty {
   padding: 14px 10px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-3);
   text-align: center;
 }
@@ -512,7 +512,7 @@
   padding: 6px 10px;
   border-top: 1px solid var(--rule);
   background: var(--paper);
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -532,7 +532,7 @@
   border-radius: 4px;
   background: var(--surface);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10.5px;
   color: var(--ink-2);
 }
 
@@ -560,7 +560,7 @@
   border-radius: 5px;
   background: var(--surface);
   font-family: var(--mono);
-  font-size: 9.5px;
+  font-size: 10.5px;
   line-height: 1.3;
   color: var(--ink-3);
 }
@@ -626,7 +626,7 @@
   border-radius: 999px;
   background: var(--surface);
   color: var(--seal);
-  font-size: 12px;
+  font-size: 13px;
   white-space: nowrap;
   transition: border-color 120ms, background 120ms;
 }
@@ -675,7 +675,7 @@
 
 .navrail__eyebrow {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 12px;
   letter-spacing: 0.16em;
   color: var(--ink-3);
 }
@@ -704,7 +704,7 @@
   border-radius: 8px;
   background: transparent;
   color: var(--ink-2);
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   transition: background 120ms, color 120ms;
 }
@@ -744,7 +744,7 @@
   background: var(--seal);
   color: #fff;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
 }
 
@@ -826,7 +826,7 @@
 .landing__sub {
   margin: 0;
   max-width: 520px;
-  font-size: 14px;
+  font-size: 15px;
   line-height: 1.7;
   color: var(--ink-2);
 }
@@ -877,13 +877,13 @@
 }
 
 .landing__cardtext b {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--ink);
 }
 
 .landing__cardtext span {
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--ink-3);
 }
@@ -917,7 +917,7 @@
 }
 
 .landing__chipslabel {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-3);
 }
 
@@ -927,7 +927,7 @@
   border-radius: 999px;
   background: transparent;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   transition: border-color 120ms, color 120ms, background 120ms;
 }
@@ -1001,7 +1001,7 @@
   border-radius: 8px;
   background: var(--sunken);
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -1013,7 +1013,7 @@
 .capnote code {
   margin-left: 4px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -1033,7 +1033,7 @@
   height: 20px;
   padding: 0 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   background: var(--sunken);
   color: var(--ink-2);
@@ -1060,7 +1060,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.7;
   color: var(--ink-2);
 }
@@ -1210,7 +1210,7 @@
 
 .pv-title {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 18px;
   font-weight: 600;
   color: var(--ink);
@@ -1225,7 +1225,7 @@
   border-radius: 6px;
   background: var(--surface);
   color: var(--ink-2);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 16px;
   cursor: pointer;
 }
@@ -1238,7 +1238,7 @@
 .pv-meta {
   margin: 0;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
@@ -1246,7 +1246,7 @@
 
 .pv-empty {
   margin: 8px 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.7;
   color: var(--ink-2);
 }
@@ -1257,7 +1257,7 @@
   align-self: flex-start;
   gap: 4px;
   padding: 2px 0;
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 16px;
   color: var(--moss);
   cursor: pointer;
@@ -1317,7 +1317,7 @@
   border-radius: 4px;
   background: var(--moss-soft);
   color: var(--moss-ink, var(--moss));
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -1334,19 +1334,19 @@
 }
 
 .pv-msg__tool {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 
 .pv-msg__idx {
   margin-left: auto;
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
 .pv-msg__len {
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -1357,7 +1357,7 @@
   overflow-wrap: anywhere;
   word-break: break-word;
   font-family: var(--sans);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.65;
   color: var(--ink);
 }
@@ -1367,7 +1367,7 @@
   border-radius: 6px;
   background: var(--code-bg);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
 }
 
@@ -1517,7 +1517,7 @@
 
 .pv-call__head {
   margin-bottom: 4px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 16px;
   color: var(--ink-2);
 }
@@ -1549,7 +1549,7 @@
 
 .pv-tool__name {
   margin-bottom: 2px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
   overflow-wrap: anywhere;
@@ -1557,7 +1557,7 @@
 
 .pv-tool__desc {
   margin: 0 0 4px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--ink-2);
 }
@@ -1571,13 +1571,13 @@
   margin-top: 16px;
   padding-top: 10px;
   border-top: 1px solid var(--rule);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 16px;
   color: var(--ink-2);
 }
 
 .pv-foot .mono {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .pv-skel {

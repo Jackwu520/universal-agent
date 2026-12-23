@@ -20,9 +20,27 @@
 :root {
   --serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STZhongsong", "华文中宋",
     "STSong", "华文宋体", "SimSun", serif;
-  --sans: "Noto Sans SC", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
+  --sans: "Inter", "Segoe UI", "Noto Sans SC", "PingFang SC", "HarmonyOS Sans SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
+
+  /* 排版尺度（对齐主流 agent 产品的阅读密度）：
+     · 界面信息不低于 11px，元信息 11.5–12.5px，界面常规 13.5–14px；
+     · 对话与 Markdown 阅读正文 15px / 行高 1.8 / 段落间距 14px；
+     · 标题层级 h1 24 / h2 20 / h3 17 / h4 15.5，粗体无衬线，靠字号与留白分层。 */
+  --fs-2xs: 11px;
+  --fs-xs: 12px;
+  --fs-sm: 12.5px;
+  --fs-ui: 13.5px;
+  --fs-body: 14px;
+  --fs-read: 15px;
+  --fs-h4: 15.5px;
+  --fs-h3: 17px;
+  --fs-h2: 20px;
+  --fs-h1: 24px;
+  --lh-ui: 1.55;
+  --lh-read: 1.8;
+  --lh-heading: 1.4;
 }
 
 :root[data-theme='light'] {

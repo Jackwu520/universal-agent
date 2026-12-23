@@ -71,7 +71,7 @@
   border: 1px solid var(--rule);
   background: var(--surface);
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 .ops__interval {
@@ -80,7 +80,7 @@
 
 .ops__hint {
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
   color: var(--ink-3);
 }
@@ -97,14 +97,14 @@
 
 .ops__h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--ink);
 }
 
 .ops__h4 {
   margin: 6px 0 0;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--ink-2);
 }
@@ -139,7 +139,7 @@
   border: 1px solid var(--rule);
   background: var(--surface);
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.55;
   resize: vertical;
   box-sizing: border-box;
@@ -149,7 +149,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-2);
 }
 
@@ -179,7 +179,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-3);
 }
 
@@ -188,13 +188,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
 .ops__text {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.6;
   color: var(--ink);
   white-space: pre-wrap;
@@ -202,14 +202,14 @@
 }
 
 .ops__text--inline {
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.55;
   color: var(--ink-2);
 }
 
 .ops__meta {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.55;
   color: var(--ink-3);
   display: flex;
@@ -220,14 +220,14 @@
 
 .ops__id {
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 12px;
   color: var(--ink-3);
   overflow-wrap: anywhere;
 }
 
 .ops__mono {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-2);
   overflow-wrap: anywhere;
 }
@@ -239,7 +239,7 @@
   background: var(--code-bg);
   color: var(--ink-2);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
@@ -262,7 +262,7 @@
 .ops__trace {
   margin: 0;
   padding-left: 18px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.6;
   color: var(--ink-2);
 }
@@ -272,7 +272,7 @@
   padding: 14px;
   border: 1px dashed var(--rule);
   border-radius: 10px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   color: var(--ink-3);
   text-align: center;
 }
@@ -282,7 +282,7 @@
   border-radius: 10px;
   border: 1px dashed var(--rule);
   background: var(--paper);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.6;
   color: var(--ink-2);
 }
@@ -294,7 +294,7 @@
 }
 
 .ops__feature {
-  font-size: 11px;
+  font-size: 12px;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--rule);
@@ -318,7 +318,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px 14px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-2);
 }
 
@@ -334,7 +334,7 @@
 }
 
 .approval-must-confirm > div:last-child {
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.55;
   color: var(--ink-2);
 }
@@ -354,7 +354,7 @@
   border: 1px solid var(--rule);
   background: var(--paper);
   color: var(--ink-2);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .noticecenter__filter.is-on {
@@ -389,14 +389,14 @@
   padding: 9px 11px;
   border-radius: 8px;
   background: var(--sunken);
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.55;
   color: var(--ink-2);
 }
 
 .taskdetail__recovery code {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
 }
 
 .taskdetail__actionrow {
@@ -436,7 +436,7 @@
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 5px 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .ops__tools button.is-on {
@@ -448,7 +448,7 @@
   grid-template-columns: 110px 1fr;
   gap: 5px 10px;
   margin: 10px 0;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .ops__grid dt {
@@ -462,7 +462,7 @@
 
 .ops__error {
   color: var(--danger);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .trace__layout {
@@ -502,11 +502,11 @@
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .trace__rowMeta {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -519,7 +519,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -530,7 +530,7 @@
 .trace__table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .trace__table th,
@@ -548,7 +548,7 @@
   border-radius: 8px;
   background: var(--sunken);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

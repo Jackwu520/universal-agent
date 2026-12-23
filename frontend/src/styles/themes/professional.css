@@ -13,10 +13,10 @@
 :root[data-skin='professional'] {
   --pro-radius: 10px;
   --pro-radius-sm: 7px;
-  --serif: "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
-  --sans: "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI",
-    "Microsoft YaHei", system-ui, sans-serif;
+  --serif: "Inter", "Segoe UI", "Noto Sans SC", "PingFang SC", "HarmonyOS Sans SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --sans: "Inter", "Segoe UI", "Noto Sans SC", "PingFang SC", "HarmonyOS Sans SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
 }
 
@@ -171,7 +171,7 @@
   width: 100%;
   height: 100%;
   color: var(--on-moss);
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 700;
   letter-spacing: 0.02em;
 }
@@ -194,7 +194,7 @@
   padding: 0 11px;
   border-radius: 7px;
   color: var(--ink-2);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 :root[data-skin='professional'] .topbar__destbtn:hover {
@@ -291,7 +291,7 @@
 
 :root[data-skin='professional'] .sidebar .sidebar__eyebrow {
   font-family: var(--sans);
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
   padding-left: 4px;
@@ -331,7 +331,7 @@
 
 :root[data-skin='professional'] .sidebar .searchbox__input {
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: 13.5px;
 }
 
 :root[data-skin='professional'] .sidebar .searchbox__input::placeholder {
@@ -351,7 +351,7 @@
   justify-content: center;
   height: 28px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   color: var(--ink-2);
 }
 
@@ -374,7 +374,7 @@
 :root[data-skin='professional'] .sidebar .session-group__label {
   padding: 8px 6px 4px;
   border: 0;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
@@ -386,7 +386,7 @@
 :root[data-skin='professional'] .sidebar .session-item {
   border-radius: 7px;
   color: var(--ink-2);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 :root[data-skin='professional'] .sidebar .session-item:hover {
@@ -406,7 +406,7 @@
 }
 
 :root[data-skin='professional'] .sidebar .session-item__time {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -554,7 +554,7 @@
 }
 
 :root[data-skin='professional'] .composer__input {
-  font-size: 13.5px;
+  font-size: 15px;
   line-height: 1.65;
   color: var(--ink);
 }
@@ -622,9 +622,9 @@
 }
 
 :root[data-skin='professional'] .inspector__head {
-  height: 48px;
+  min-height: 48px;
   align-items: center;
-  padding: 0 10px 0 12px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--rule);
 }
 
@@ -632,7 +632,7 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 13.5px;
   color: var(--ink-2);
 }
 
@@ -668,12 +668,12 @@
 }
 
 :root[data-skin='professional'] .railcard__label {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-2);
 }
 
 :root[data-skin='professional'] .railcard__hint {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
 }
 
@@ -685,7 +685,7 @@
   border: 1px solid var(--rule);
   background: var(--surface);
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 :root[data-skin='professional'] .ctxusage__btn:hover {
