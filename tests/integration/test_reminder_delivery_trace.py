@@ -198,6 +198,34 @@ async def test_non_reminder_notice_keeps_inapp_only(tmp_path: Path) -> None:
     assert calls == []
 
 
+async def test_stale_desktop_config_is_not_a_target_when_unregistered(tmp_path: Path) -> None:
+    """曾启用桌面渠道、本次启动未注册（UA_OS_NOTIFY=0 / 非 Windows）时，不再列为投递目标。"""
+
+    async def fake_show(title: str, content: str) -> DeliveryOutcome:
+        return DeliveryOutcome(accepted=True, confirmed=False, detail="fake toast")
+
+    desktop = build_desktop_channel(enabled=True, platform="win32", show_fn=fake_show)
+    assert desktop is not None
+    bus1 = TypedEventBus()
+    svc1 = build_notification_service(tmp_path, bus1, extra_channels=[desktop])
+    await bus1.emit(EVENT_NOTICE, _notice(reminder_id="r-desktop"))
+    first = svc1.list_notifications()[-1]
+    assert set(first.channels) == {"inapp", "desktop"}
+
+    # 同一 data_dir 二次启动：本次不注册 desktop，但 channels.json 里还留着旧的
+    # desktop enabled=true 配置（桌面渠道注册过就会持久化）。它不能被当成投递目标。
+    bus2 = TypedEventBus()
+    svc2 = build_notification_service(tmp_path, bus2, extra_channels=None)
+    assert any(c.name == "desktop" and c.enabled for c in svc2.list_channels())
+    await bus2.emit(EVENT_NOTICE, _notice(reminder_id="r-no-desktop"))
+
+    second = svc2.list_notifications()[-1]
+    assert second.body == "该吃饭了"
+    assert second.channels == ["inapp"]
+    assert [a.channel for a in second.attempts] == ["inapp"]
+    assert not any(a.state is DeliveryState.FAILED for a in second.attempts)
+
+
 # —— 3. 工具路径：发起会话落进 reminder payload，触发时带回 notice ——
 
 

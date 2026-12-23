@@ -270,7 +270,15 @@ class NotificationService:
         return result
 
     def _default_channels(self) -> list[str]:
-        return [c.name for c in self._store.list_channels() if c.enabled]
+        """默认投递渠道：配置中启用、且本进程已注册（可用）的渠道。
+
+        只看配置会把「曾经启用、但本次启动不再注册」的渠道（例如关掉
+        `UA_OS_NOTIFY=0` 或换到非 Windows 后遗留的 `desktop`）记成投递目标，
+        每条通知都带着一个永远不会尝试的渠道；这里与已注册渠道取交集。
+        """
+        return [
+            c.name for c in self._store.list_channels() if c.enabled and c.name in self._channels
+        ]
 
     def _aggregate_notice(self, note_id: str, latest_title: str) -> None:
         """同类通知聚合：更新原通知计数，不新建、不重复投递。"""
