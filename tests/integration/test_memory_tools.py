@@ -607,6 +607,33 @@ def test_preference_count_overflow_is_reported(tmp_path: Path) -> None:
     section = _split(block.body)[_PREF_HEAD]
     assert "另有 2 条偏好未展开" in section
     assert section.count("- [m_") == 3
+    assert "偏好 0：" not in section
+    assert "偏好 1：" not in section
+    assert section.index("偏好 2：") < section.index("偏好 3：") < section.index("偏好 4：")
+
+
+def test_preference_budget_includes_overflow_notice(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memory.jsonl")
+    for index in range(50):
+        store.remember(f"偏好 {index}：" + "简短" * 20, kind="preference")
+
+    block = MemorySource(store).contribute()
+
+    assert block is not None
+    assert len(_split(block.body)[_PREF_HEAD]) <= 400
+
+
+def test_oversized_fact_does_not_hide_other_relevant_facts(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "memory.jsonl")
+    short = store.remember("部署使用 uvicorn")
+    store.remember("部署使用 uvicorn gateway " + "背景" * 400)
+    source = MemorySource(store, max_chars=100)
+    source.observe("部署 uvicorn gateway")
+
+    block = source.contribute()
+
+    assert block is not None
+    assert short.text in block.body
 
 
 def test_no_preference_keeps_the_other_sections_byte_identical(tmp_path: Path) -> None:

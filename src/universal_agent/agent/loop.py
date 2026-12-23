@@ -2793,8 +2793,15 @@ class Agent(AgentSupport):
         # 留在队首意味着裁剪第一刀就砍它，而那一刀会把它永久遮蔽掉（见 `BuiltContext`）。
         summary_seq = self._visible_summary_seq()
         summary = self._summary_for_prompt()
+        # 快照是本步状态，不参与历史裁剪，仍要从实际请求预算扣除。
+        snapshot = self._last_prompt.runtime_snapshot if self._last_prompt is not None else ""
+        runtime_snapshot = (
+            UserMessage(content=[TextBlock(text=f"[运行时快照·仅本步有效]\n{snapshot}")])
+            if snapshot
+            else None
+        )
         nodes = self._surface_nodes(summary_seq)
-        built = self._context.build(nodes, summary=summary)
+        built = self._context.build(nodes, summary=summary, runtime_snapshot=runtime_snapshot)
         if built.trimmed:
             start_seq, end_seq = self._trimmed_range(built.dropped_seqs)
             self._log.context_trimmed(
@@ -2811,7 +2818,9 @@ class Agent(AgentSupport):
                 },
                 notes=[f"start_seq={start_seq} end_seq={end_seq}"],
             )
-            built = self._context.build(self._surface_nodes(summary_seq), summary=summary)
+            built = self._context.build(
+                self._surface_nodes(summary_seq), summary=summary, runtime_snapshot=runtime_snapshot
+            )
         if built.truncated:
             # 硬上限触发：超大消息被头尾截断（完整原文可按 seq 回查）。
             self._log_context_diagnostic(
@@ -2828,6 +2837,7 @@ class Agent(AgentSupport):
                 "messages": len(built.messages),
                 "system_chars": built.system_chars,
                 "summary_chars": built.summary_chars,
+                "snapshot_chars": built.snapshot_chars,
                 "task_chars": built.task_chars,
                 "history_chars": built.history_chars,
             },
@@ -2835,19 +2845,7 @@ class Agent(AgentSupport):
         )
         self._report_context_usage(built)
         self._warn_if_system_too_large(built)
-        messages = list(built.messages)
-        # 段级增量：把从 system 移出的瞬时节作为 user 快照注入。位置在 system（以及
-        # 可能的摘要）之后、历史之前——它是"这一步的当下指令"，不该混进可裁剪的历史，
-        # 也不能让 system 前缀因它而每步变化。不进 surface、不写日志：它可由本步状态
-        # 重算，重放时一致。system 仍是单例，折叠/压缩/预算体系完全不动。
-        snapshot = self._last_prompt.runtime_snapshot if self._last_prompt is not None else ""
-        if snapshot:
-            insert_at = 1 if messages and messages[0].role == "system" else 0
-            messages.insert(
-                insert_at,
-                UserMessage(content=[TextBlock(text=f"[运行时快照·仅本步有效]\n{snapshot}")]),
-            )
-        return messages
+        return list(built.messages)
 
     def _trimmed_range(self, dropped_seqs: Sequence[int]) -> tuple[int, int]:
         """把一批被丢弃的节点折成一个合法的 `surface.replace` 区间。

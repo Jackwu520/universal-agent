@@ -191,6 +191,21 @@ async def test_below_threshold_does_nothing(tmp_path: Path) -> None:
     assert fake.calls == 1
 
 
+async def test_compaction_of_trimmed_prefix_reuses_original_start(tmp_path: Path) -> None:
+    agent, _, log = await Harness(tmp_path, [text_stream("摘要正文"), text_stream("好的")]).build()
+    history = fold_surface_nodes(log.events)
+    start, end = history[0][0], history[5][0]
+    trimmed = log.context_trimmed(start_seq=start, end_seq=end, before_chars=600, units=6)
+
+    agent.send("继续")
+    await agent.run_turn()
+
+    [event] = compaction_events(log)
+    assert isinstance(event.surface, SurfaceReplace)
+    assert event.surface.start_seq == start
+    assert trimmed.seq not in visible_seqs(log)
+
+
 async def test_compaction_replaces_old_messages(tmp_path: Path) -> None:
     harness = Harness(tmp_path, [text_stream("摘要正文"), text_stream("好的")])
     agent, fake, log = await harness.build()

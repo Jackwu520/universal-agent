@@ -23,6 +23,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.tool.execution.local import ExecError
@@ -118,6 +119,15 @@ def shell_argv(kind: ShellKind, env: ShellEnvironment, command: str) -> list[str
         return None
     if kind is ShellKind.POWERSHELL:
         return [resolved, "-NoProfile", "-NonInteractive", "-Command", command]
+    if kind is ShellKind.BASH and os.name == "nt":
+        system_root = os.environ.get("SystemRoot")
+        if system_root:
+            system_dir = Path(system_root) / "System32"
+            wsl = system_dir / "wsl.exe"
+            if Path(resolved) == system_dir / "bash.exe" and wsl.is_file():
+                # 旧 WSL 启动器会先经一层登录 shell 展开命令中的变量。直接运行 distro
+                # 内的 Bash，使整条命令只被解释一次。Git Bash 仍走普通 argv。
+                return [str(wsl), "--exec", "/bin/bash", "-c", command]
     # bash / sh：刻意不加 -l，避免加载 profile 打出一堆与命令无关的噪音
     # （`/etc/msystem: line 26 ...` 那类）。
     return [resolved, "-c", command]

@@ -70,6 +70,7 @@ from universal_agent.model.types import (
 )
 from universal_agent.session.events import (
     SessionEventType,
+    SurfaceReplace,
     TurnEndReason,
 )
 from universal_agent.session.projection import latest_todos
@@ -987,6 +988,11 @@ class AgentSupport:
             # 正文从事件读：裁剪可能已经把摘要节点遮蔽掉了，那时按 seq 在 targets 里
             # 找不到它，新摘要会以为自己是第一次压缩，把旧摘要整段丢掉。
             carried=self._visible_summary_body(),
+            replaced_ranges={
+                event.seq: (event.surface.start_seq, event.surface.end_seq)
+                for event in self._log.events
+                if isinstance(event.surface, SurfaceReplace)
+            },
         )
         if plan is None:
             return False
@@ -1232,7 +1238,9 @@ class AgentSupport:
         prompt = self._last_prompt
         usage = {
             "rules": prompt.group_chars("rules") if prompt is not None else built.system_chars,
-            "task": (prompt.group_chars("task") if prompt is not None else 0) + built.task_chars,
+            "task": (prompt.group_chars("task") if prompt is not None else 0)
+            + built.task_chars
+            + built.snapshot_chars,
             "memory": prompt.group_chars("memory") if prompt is not None else 0,
             "recent": built.history_chars,
             "summary": built.summary_chars,

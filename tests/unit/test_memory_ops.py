@@ -758,6 +758,17 @@ def test_partial_write_is_rolled_back_and_next_append_is_readable(
     assert [record.text for record in MemoryStore(path).all()] == ["第一条", "第三条"]
 
 
+@pytest.mark.parametrize("tail", [b"", b'\n{"text":"\xe4\xb8'])
+def test_append_after_unterminated_memory_line(tmp_path: Path, tail: bytes) -> None:
+    path = tmp_path / "memory.jsonl"
+    MemoryStore(path).remember("第一条")
+    path.write_bytes(path.read_bytes().rstrip(b"\r\n") + tail)
+
+    MemoryStore(path).remember("第二条")
+
+    assert [record.text for record in MemoryStore(path).all()] == ["第一条", "第二条"]
+
+
 # ————————————————————————— 旧文件兼容 —————————————————————————
 
 
@@ -1169,6 +1180,23 @@ def test_update_experience_keeps_status_and_edits_scope(tmp_path: Path) -> None:
     assert updated.experience.applies_to.os == ("linux",)
     assert updated.experience.status == "candidate"
     assert updated.created == record.created
+
+
+def test_update_experience_leaves_old_record_on_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "memory.jsonl"
+    store = MemoryStore(path)
+    original = store.remember("原文", kind="experience", experience=_exp())
+
+    def fail_append(self: MemoryStore, op: MemoryOp) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(MemoryStore, "_append", fail_append)
+    with pytest.raises(OSError):
+        store.update_experience(original.id, text="改写后的内容")
+
+    assert store.get(original.id) == MemoryStore(path).get(original.id) == original
 
 
 def test_kind_cannot_be_flipped_away_from_experience(tmp_path: Path) -> None:
