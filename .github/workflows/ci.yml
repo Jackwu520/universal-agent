@@ -23,16 +23,17 @@ jobs:
           cache: pip
 
       - name: 安装依赖
-        # api / mqtt / image 是测试会真实执行到的可选依赖，缺了会失败或收集错误，
+        # api / mqtt / image / voice 是测试会真实执行到的可选依赖，缺了会失败或收集错误，
         # 不是"跳过"：
         #   - api：FastAPI 在 tests/e2e 顶层 import；
         #   - mqtt：家居世界测试顶层 import paho；
         #   - image：3 个 MCP 图片落盘用例会真的压缩图片，缺 Pillow 直接失败（它们
         #     没有 importorskip 兜底）。F0 审计已实证这一点。
+        #   - voice：tests/unit/test_voice_core.py 顶层 import numpy，缺了 pytest 收集即报错。
         # web / desktop 有 importorskip 兜住，不装也能跑。
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,api,mqtt,image]"
+          pip install -e ".[dev,api,mqtt,image,voice]"
 
       # 各道门分开跑：每一步独立可见，失败时能立刻定位是哪一道，而不是一个大脚本的黑盒。
       # ruff lint（F0 基线 0 违规）

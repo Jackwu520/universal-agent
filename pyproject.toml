@@ -42,6 +42,8 @@ desktop = ["pywebview>=5"]
 # 不压就把本地 9B 的首 token 拖到几十秒。没装 Pillow 时附图会**明确失败**，
 # 不会静默退回发送原图（那等于没压），也不会静默不附图（模型会以为自己看过了）。
 image = ["Pillow>=10"]
+# 语音（ASR/TTS）波形处理。代码里是函数内导入 numpy：不装不影响其他功能，用到语音时才会缺。
+voice = ["numpy>=1.26"]
 # MQTT 家居世界。用 paho 的同步客户端 + 后台线程，不用 aiomqtt：
 # aiomqtt 依赖 `loop.add_reader`，而 Windows 默认的 ProactorEventLoop 不支持它；
 # 换成 SelectorEventLoop 又会让 shell 工具的 `create_subprocess_shell` 失效。
