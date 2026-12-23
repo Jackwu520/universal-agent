@@ -65,3 +65,16 @@ build/
 
 # 本轮隔离测试环境
 .testenv/
+
+# 前端依赖与通用工具缓存
+node_modules/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# 桌面端运行时附件目录（<workspace>/attachments，见 Settings.attachments_dir）
+/attachments/
+
+# 操作系统杂项
+.DS_Store
+Thumbs.db
