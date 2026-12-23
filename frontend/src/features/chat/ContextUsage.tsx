@@ -13,6 +13,8 @@ interface ContextUsageProps {
   contextTokens: number
   /** 会话正在运行：按钮上带一点呼吸，表示数值还会涨。 */
   running: boolean
+  /** 当前会话实际生效的上下文窗口（外层按会话绑定的模型算好）；undefined = 自己读默认设置。 */
+  windowTokens?: number | null
 }
 
 interface Group {
@@ -81,15 +83,24 @@ function groupContext(detail: LlmTraceDetail | null): Group[] {
  * `/settings` 拿上下文窗口，`/llm-trace` 拿最近一次请求的分类估算，
  * 每轮用量来自会话事件里的 assistant/message usage（前端已累计在 TurnMeta 上）。
  */
-export function ContextUsage({ sessionId, turn, usage, contextTokens, running }: ContextUsageProps) {
+export function ContextUsage({
+  sessionId,
+  turn,
+  usage,
+  contextTokens,
+  running,
+  windowTokens: windowTokensProp,
+}: ContextUsageProps) {
   const [open, setOpen] = useState(false)
-  const [windowTokens, setWindowTokens] = useState<number | null>(null)
+  const [fallbackWindow, setFallbackWindow] = useState<number | null>(null)
+  const windowTokens = windowTokensProp !== undefined ? windowTokensProp : fallbackWindow
   const [detail, setDetail] = useState<LlmTraceDetail | null>(null)
   const [loadingBreakdown, setLoadingBreakdown] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
 
-  // 窗口大小挂载时就取一次（很便宜）；取不到只是不显示百分比，不影响卡片。
+  // 窗口由外层按会话绑定的模型给出时不自己读；缺失时才回退到 /settings 的默认模型口径。
   useEffect(() => {
+    if (windowTokensProp !== undefined) return
     let cancelled = false
     api
       .settings()
@@ -97,13 +108,13 @@ export function ContextUsage({ sessionId, turn, usage, contextTokens, running }:
         if (cancelled) return
         const window =
           settings.llm_budget?.context_window ?? settings.token_guard?.context_window ?? null
-        setWindowTokens(typeof window === 'number' && window > 0 ? window : null)
+        setFallbackWindow(typeof window === 'number' && window > 0 ? window : null)
       })
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [windowTokensProp])
 
   // 只有打开卡片才拉 trace 分类明细；轮次变了（或还开着）就重取最近一次请求。
   useEffect(() => {

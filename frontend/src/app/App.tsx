@@ -9,6 +9,7 @@ import type {
   AttachmentRef,
   Goal,
   Metrics,
+  ModelsView,
   NoticeHistoryView,
   NoticePayload,
   PermissionMode,
@@ -212,6 +213,8 @@ export default function App() {
   const [workspaceKey, setWorkspaceKey] = useState(0)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
   const [settingsView, setSettingsView] = useState<SettingsView | null>(null)
+  // 模型档案（models.json）：页眉上下文窗口按「当前会话绑定的模型」取值，而不是一律读默认模型。
+  const [modelsView, setModelsView] = useState<ModelsView | null>(null)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
   // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
@@ -308,10 +311,15 @@ export default function App() {
       .workspaces()
       .then((res) => setWorkspacePath(res.current))
       .catch(() => undefined)
+    // 旧后端 / 测试替身可能没有 /models：拿不到就退回设置视图口径，不显示假数据。
+    Promise.resolve()
+      .then(() => api.models())
+      .then((view) => setModelsView(view))
+      .catch(() => undefined)
   }, [])
 
   useEffect(() => {
-    if (inspectorOpen || view === 'settings') void loadEnvironmentInfo()
+    if (view === 'chat' || view === 'settings' || inspectorOpen) void loadEnvironmentInfo()
   }, [inspectorOpen, view, loadEnvironmentInfo])
 
   const switchView = useCallback((next: View) => {
@@ -1122,12 +1130,19 @@ export default function App() {
   }, [chat.turns])
   const latestTurn = latestTurnId !== null ? (chat.turns[latestTurnId] ?? null) : null
   const latestUsage: Usage = latestTurn?.usage ?? emptyUsage()
-  // 上下文窗口（token）：来自后端设置；界面上的占比、摘要行都共用同一个分母。
+  // 上下文窗口（token）：会话绑定了某条模型档案时用该档案声明的窗口（0 = 未声明 → 未知），
+  // 否则沿用设置视图里的默认模型口径；界面上的占比、摘要行都共用同一个分母。
+  const boundModel = useMemo(() => {
+    const modelId = currentMeta?.model_id ?? null
+    if (!modelId || !modelsView) return null
+    return modelsView.models.find((item) => item.id === modelId) ?? null
+  }, [currentMeta, modelsView])
   const contextWindow = useMemo(() => {
+    if (boundModel) return boundModel.context_window > 0 ? boundModel.context_window : null
     const raw =
       settingsView?.llm_budget?.context_window ?? settingsView?.token_guard?.context_window ?? null
     return typeof raw === 'number' && raw > 0 ? raw : null
-  }, [settingsView])
+  }, [boundModel, settingsView])
   const currentProject = useMemo(() => {
     if (!currentMeta || currentMeta.personal === true || !currentMeta.cwd) return null
     const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
@@ -1358,6 +1373,7 @@ export default function App() {
                       usage={latestUsage}
                       contextTokens={latestTurn?.contextTokens ?? 0}
                       running={active}
+                      windowTokens={contextWindow}
                     />
                   </>
                 ) : (
