@@ -79,7 +79,52 @@ import { VoicePage } from '../src/features/voice/VoicePage'
 import { VOICE_AUTOPLAY_KEY } from '../src/core/voice/announcer'
 import { FileDrawer } from '../src/features/workspace/FileDrawer'
 import { InspectorPanel } from '../src/features/workspace/InspectorPanel'
-import { WorkspaceSwitcher } from '../src/features/workspace/WorkspaceSwitcher'
+
+const xtermMock = vi.hoisted(() => {
+  class FakeTerminal {
+    cols = 80
+    rows = 24
+    options: Record<string, unknown> = {}
+    writes: unknown[] = []
+    dataHandlers: Array<(data: string) => void> = []
+    resizeHandlers: Array<(size: { cols: number; rows: number }) => void> = []
+    write = vi.fn((data: unknown) => {
+      this.writes.push(data)
+    })
+    clear = vi.fn()
+    focus = vi.fn()
+    dispose = vi.fn()
+    loadAddon = vi.fn()
+    open = vi.fn()
+    onData = vi.fn((cb: (data: string) => void) => {
+      this.dataHandlers.push(cb)
+      return { dispose: vi.fn() }
+    })
+    onResize = vi.fn((cb: (size: { cols: number; rows: number }) => void) => {
+      this.resizeHandlers.push(cb)
+      return { dispose: vi.fn() }
+    })
+    constructor(options?: Record<string, unknown>) {
+      this.options = options ?? {}
+      xtermMock.instances.push(this)
+    }
+  }
+  class FakeFitAddon {
+    fit = vi.fn()
+    constructor() {
+      xtermMock.fits.push(this)
+    }
+  }
+  return {
+    instances: [] as FakeTerminal[],
+    fits: [] as FakeFitAddon[],
+    FakeTerminal,
+    FakeFitAddon,
+  }
+})
+
+vi.mock('@xterm/xterm', () => ({ Terminal: xtermMock.FakeTerminal }))
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: xtermMock.FakeFitAddon }))
 
 function meta(id: string, title: string, created = '2026-12-17T12:00:00.000Z'): SessionMeta {
   return { session_id: id, title, created, cwd: null, parent_session: null, format_version: 1 }
@@ -545,32 +590,6 @@ describe('NewSessionDialog（新建会话弹层）', () => {
   })
 })
 
-describe('WorkspaceSwitcher（工作区切换）', () => {
-  it('列出工作区选项，路径不存在的禁用，选择可用项调用 POST /workspace/switch', async () => {
-    const user = userEvent.setup()
-    const onSwitched = vi.fn()
-    apiMocks.workspaces.mockResolvedValue({
-      current: '/repo/a',
-      options: [
-        { path: '/repo/a', name: 'a', current: true, exists: true },
-        { path: '/repo/b', name: 'b', current: false, exists: true },
-        { path: '/repo/gone', name: 'gone', current: false, exists: false },
-      ],
-    })
-    apiMocks.switchWorkspace.mockResolvedValue({ path: '/repo/b', name: 'b' })
-    render(<WorkspaceSwitcher onSwitched={onSwitched} />)
-    const trigger = await screen.findByRole('button', { name: /a/ })
-    expect(trigger).toHaveTextContent('a')
-    await user.click(trigger)
-    const optionB = screen.getByRole('option', { name: /b/ })
-    const optionGone = screen.getByRole('option', { name: /gone/ })
-    expect(optionGone).toBeDisabled()
-    await user.click(optionB)
-    expect(apiMocks.switchWorkspace).toHaveBeenCalledWith('/repo/b')
-    await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1))
-  })
-})
-
 describe('InspectorPanel（右侧检视面板）', () => {
   const items = [
     {
@@ -678,7 +697,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
 
     expect(screen.getByLabelText('检视面板')).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['模型输入', '运行', '文件'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['模型输入', '运行', '文件', '终端'])
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
 
     // 模型输入：标题、轮次/步数/消息数、system / user / assistant / tool 原文都在
@@ -832,6 +851,101 @@ describe('InspectorPanel（右侧检视面板）', () => {
       await screen.findByText('这条会话还没发出过模型请求。发出第一条消息后，这里会显示发给大模型的全文。'),
     ).toBeInTheDocument()
     expect(apiMocks.llmTraceDetail).not.toHaveBeenCalled()
+  })
+
+  it('「终端」页签：连 /terminal/stream，输出写入终端、输入与尺寸发回后端，断开后能重连', async () => {
+    const user = userEvent.setup()
+    xtermMock.instances.length = 0
+    xtermMock.fits.length = 0
+    class FakeSocket {
+      static readonly CONNECTING = 0
+      static readonly OPEN = 1
+      static readonly CLOSING = 2
+      static readonly CLOSED = 3
+      static readonly instances: FakeSocket[] = []
+      readonly url: string
+      readyState = 0
+      binaryType = 'blob'
+      sent: string[] = []
+      onmessage: ((event: { data: unknown }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(url: string) {
+        this.url = url
+        FakeSocket.instances.push(this)
+      }
+      send(data: string) {
+        this.sent.push(data)
+      }
+      close() {
+        this.readyState = 3
+      }
+      emit(frame: unknown) {
+        this.onmessage?.({
+          data: typeof frame === 'string' ? frame : JSON.stringify(frame),
+        })
+      }
+      emitBytes(buffer: ArrayBuffer) {
+        this.onmessage?.({ data: buffer })
+      }
+    }
+    FakeSocket.instances.length = 0
+    vi.stubGlobal('WebSocket', FakeSocket)
+
+    renderPanel()
+    await user.click(screen.getByRole('tab', { name: /终端/ }))
+
+    const socket = FakeSocket.instances[0]
+    expect(socket.url).toContain('/terminal/stream?cols=80&rows=24')
+    expect(screen.getByText('正在连接…')).toBeInTheDocument()
+
+    socket.readyState = FakeSocket.OPEN
+    socket.emit({
+      type: 'ready',
+      shell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      cwd: '/repo',
+      cols: 80,
+      rows: 24,
+    })
+    expect(await screen.findByText('已连接')).toBeInTheDocument()
+    expect(screen.getByText('· powershell.exe')).toBeInTheDocument()
+    expect(socket.sent).toContain(JSON.stringify({ type: 'resize', cols: 80, rows: 24 }))
+
+    // 服务端 binary 输出原样写入 xterm
+    const term = xtermMock.instances[0]
+    const bytes = new Uint8Array([80, 83, 62, 32])
+    socket.emitBytes(bytes.buffer as ArrayBuffer)
+    expect(term.write).toHaveBeenCalledTimes(1)
+    expect(new TextDecoder().decode(term.writes[0] as Uint8Array)).toBe('PS> ')
+
+    // 键盘输入 → input 帧
+    term.dataHandlers[0]('dir\r')
+    expect(socket.sent).toContain(JSON.stringify({ type: 'input', data: 'dir\r' }))
+
+    // 清空只清屏，不断开会话
+    await user.click(screen.getByRole('button', { name: /清空/ }))
+    expect(term.clear).toHaveBeenCalledTimes(1)
+    expect(FakeSocket.instances).toHaveLength(1)
+
+    // 切走再切回：终端保持挂载、WebSocket 不重建
+    await user.click(screen.getByRole('tab', { name: /运行/ }))
+    await user.click(screen.getByRole('tab', { name: /终端/ }))
+    expect(FakeSocket.instances).toHaveLength(1)
+
+    // 后端报不可用（如缺 pywinpty / 工作区不可用）时展示原因
+    socket.emit({ type: 'error', code: 'UNAVAILABLE', message: '缺少终端依赖 pywinpty' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('缺少终端依赖 pywinpty')
+    expect(screen.getByText('不可用')).toBeInTheDocument()
+
+    // 重新连接：新建 WebSocket，ready 后恢复已连接
+    await user.click(screen.getByRole('button', { name: /重新连接/ }))
+    expect(FakeSocket.instances).toHaveLength(2)
+    const next = FakeSocket.instances[1]
+    next.readyState = FakeSocket.OPEN
+    next.emit({ type: 'ready', shell: '/bin/bash', cwd: '/repo', cols: 80, rows: 24 })
+    expect(await screen.findByText('已连接')).toBeInTheDocument()
+    expect(screen.getByText('· bash')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('收起时变成一条可点击的「检视」轨道', () => {

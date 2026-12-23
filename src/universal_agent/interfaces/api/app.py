@@ -130,6 +130,7 @@ from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_r
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
 from universal_agent.interfaces.api.routes_ops import register_ops_routes
 from universal_agent.interfaces.api.routes_tasks import register_task_routes
+from universal_agent.interfaces.api.routes_terminal import register_terminal_routes
 from universal_agent.interfaces.api.support import (
     _heartbeat_enum,
     _heartbeat_http_error,
@@ -3094,6 +3095,7 @@ def create_app(
     register_llm_trace_routes(api, deps, _require_admin)
     register_notification_routes(api, deps, _ADMIN)
     register_voice_routes(api, deps, _ADMIN)
+    register_terminal_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

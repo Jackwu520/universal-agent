@@ -44,6 +44,9 @@ desktop = ["pywebview>=5"]
 image = ["Pillow>=10"]
 # 语音（ASR/TTS）波形处理。代码里是函数内导入 numpy：不装不影响其他功能，用到语音时才会缺。
 voice = ["numpy>=1.26"]
+# 网页内嵌终端的 Windows 伪终端（ConPTY）。POSIX 用标准库 pty，不需要它；
+# 代码里是函数内导入：不装不影响其他功能，Windows 上点开终端时会明确报缺依赖。
+terminal = ["pywinpty>=2; sys_platform == 'win32'"]
 # MQTT 家居世界。用 paho 的同步客户端 + 后台线程，不用 aiomqtt：
 # aiomqtt 依赖 `loop.add_reader`，而 Windows 默认的 ProactorEventLoop 不支持它；
 # 换成 SelectorEventLoop 又会让 shell 工具的 `create_subprocess_shell` 失效。
@@ -118,5 +121,5 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 # 可选依赖（documents / voice / desktop 用到的 pypdf、docx、numpy、webview）按需安装，
 # 默认 CI 环境不装它们；这里只忽略“找不到模块”，装了包的环境仍按包内类型正常检查。
-module = ["pypdf", "pypdf.*", "docx", "numpy", "numpy.*", "webview"]
+module = ["pypdf", "pypdf.*", "docx", "numpy", "numpy.*", "webview", "winpty"]
 ignore_missing_imports = true

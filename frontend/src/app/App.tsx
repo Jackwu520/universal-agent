@@ -59,7 +59,6 @@ import { TaskCenter } from '../features/tasks/TaskCenter'
 import { VoicePage } from '../features/voice/VoicePage'
 import { FileDrawer } from '../features/workspace/FileDrawer'
 import { InspectorPanel } from '../features/workspace/InspectorPanel'
-import { WorkspaceSwitcher } from '../features/workspace/WorkspaceSwitcher'
 import { OPEN_FILE_EVENT } from '../shared/bus'
 import { Icon } from '../shared/Icon'
 import {
@@ -1113,7 +1112,6 @@ export default function App() {
               void openSession(id)
             }}
           />
-          <WorkspaceSwitcher onSwitched={onWorkspaceSwitched} />
           <button
             className="icon-btn topbar__theme"
             onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}

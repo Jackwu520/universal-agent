@@ -326,6 +326,8 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
     expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
     expect(apiMocks.getSession).not.toHaveBeenCalled()
+    // 顶栏不再重复放工作区切换（已收进设置 → 工作区 / 新建会话弹层）
+    expect(document.querySelector('.topbar .ws')).toBeNull()
     first.unmount()
 
     window.history.replaceState({}, '', '/?view=tasks')

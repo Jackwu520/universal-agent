@@ -4,8 +4,9 @@ import type { JsonValue, Metrics, RuntimeInfo, SettingsView } from '../../core/c
 import type { ChatItem } from '../../core/state/chat'
 import { Icon, type IconName } from '../../shared/Icon'
 import { PromptTab } from './PromptTab'
+import { TerminalTab } from './TerminalTab'
 
-export type InspectorTab = 'prompt' | 'run' | 'files'
+export type InspectorTab = 'prompt' | 'run' | 'files' | 'terminal'
 
 export interface ConnectionInfo {
   /** `/notices` 常驻通知连接：连接中 / 正常 / 断开。 */
@@ -36,6 +37,7 @@ const TABS: Array<{ key: InspectorTab; label: string; icon: IconName }> = [
   { key: 'prompt', label: '模型输入', icon: 'brain' },
   { key: 'run', label: '运行', icon: 'sliders' },
   { key: 'files', label: '文件', icon: 'folderOpen' },
+  { key: 'terminal', label: '终端', icon: 'terminal' },
 ]
 
 const WRITE_TOOLS = new Set([
@@ -57,7 +59,7 @@ function argPath(args: Record<string, JsonValue>): string | null {
   return null
 }
 
-/** 右侧可折叠检视面板：模型输入 / 运行 / 文件（「模型输入」为默认首屏）。 */
+/** 右侧可折叠检视面板：模型输入 / 运行 / 文件 / 终端（「模型输入」为默认首屏）。 */
 export function InspectorPanel({
   open,
   onToggle,
@@ -72,6 +74,13 @@ export function InspectorPanel({
   onOpenFile,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<InspectorTab>('prompt')
+  // 终端页签首次打开后保持挂载：切到别的页签只隐藏，终端会话不中断。
+  const [terminalMounted, setTerminalMounted] = useState(false)
+
+  const selectTab = (next: InspectorTab) => {
+    setTab(next)
+    if (next === 'terminal') setTerminalMounted(true)
+  }
 
   const tools = useMemo(
     () => items.filter((item): item is Extract<ChatItem, { kind: 'tool' }> => item.kind === 'tool'),
@@ -97,7 +106,7 @@ export function InspectorPanel({
         className="inspector-rail"
         onClick={onToggle}
         aria-label="展开检视面板"
-        title="展开检视面板：模型输入 / 运行 / 文件"
+        title="展开检视面板：模型输入 / 运行 / 文件 / 终端"
       >
         <Icon name="panel" size={16} />
         <span className="inspector-rail__text">检视</span>
@@ -124,7 +133,7 @@ export function InspectorPanel({
               role="tab"
               aria-selected={tab === item.key}
               className={`inspector__tab${tab === item.key ? ' is-on' : ''}`}
-              onClick={() => setTab(item.key)}
+              onClick={() => selectTab(item.key)}
               title={item.label}
             >
               <Icon name={item.icon} size={13} />
@@ -317,6 +326,11 @@ export function InspectorPanel({
               <Icon name="folderOpen" size={14} />
               浏览工作区目录
             </button>
+          </div>
+        )}
+        {terminalMounted && (
+          <div className="inspector__term" style={{ display: tab === 'terminal' ? 'flex' : 'none' }}>
+            <TerminalTab active={open && tab === 'terminal'} workspace={workspace} />
           </div>
         )}
       </div>

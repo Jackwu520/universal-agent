@@ -44,6 +44,8 @@ export default defineConfig({
       ...Object.fromEntries(API_ROUTES.map((route) => [route, { target: BACKEND }])),
       // 语音：/voice/status、/voice/tts 走 HTTP，/voice/stream 走 WebSocket（需 ws: true）。
       '/voice': { target: BACKEND, ws: true },
+      // 内嵌终端：/terminal/stream 走 WebSocket（需 ws: true）。
+      '/terminal': { target: BACKEND, ws: true },
     },
   },
   build: {
