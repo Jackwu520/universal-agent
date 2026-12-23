@@ -1270,8 +1270,8 @@ a {
 .bubble--reasoning {
   margin: 0 0 14px;
   padding: 10px 14px;
-  background: var(--surface);
-  border-left: 2px solid var(--rule-2);
+  background: var(--moss-soft);
+  border-left: 2px solid var(--moss);
   border-radius: 0 6px 6px 0;
   font-size: 14px;
   line-height: 1.75;
@@ -1575,7 +1575,7 @@ a {
   position: relative;
   margin: 0 0 16px;
   overflow: hidden;
-  background: var(--code-bg);
+  background: var(--code-block-bg);
   border: 1px solid var(--rule);
   border-radius: 6px;
 }
@@ -6637,8 +6637,10 @@ ul.kv li b {
   flex-direction: column;
   gap: 14px;
   min-width: 0;
-  padding-left: 14px;
-  border-left: 2px dashed var(--rule);
+  padding: 12px 14px;
+  background: color-mix(in srgb, var(--moss-soft) 55%, var(--paper));
+  border: 1px solid var(--rule);
+  border-radius: 8px;
 }
 
 /* 过程块里的条目已经整体右移过 72px 了，内部的账目缩进与头像脊线全部归零 */

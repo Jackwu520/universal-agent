@@ -24,14 +24,16 @@ export function HomeApp() {
   const [connection, setConnection] = useState<ConnectionState>('polling')
   const [fatal, setFatal] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
+  const enabled = status?.home_world.enabled
 
   const applySnapshot = useCallback((next: HomeSnapshot) => {
-    setSnapshot(next)
+    setSnapshot({ ...next, updated_at: next.updated_at ?? {} })
     setFatal(null)
   }, [])
 
   // 初始拉一次：SSE 只在 revision 变化时推，首屏必须先有快照。
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
     homeApi
       .entities()
@@ -44,10 +46,12 @@ export function HomeApp() {
     return () => {
       cancelled = true
     }
-  }, [applySnapshot])
+  }, [applySnapshot, enabled])
 
   // SSE 主通道；断开时启动轮询兜底，恢复时停掉。
   useEffect(() => {
+    if (!enabled) return
+    let cancelled = false
     let pollId: number | null = null
     const stop = subscribeHome(applySnapshot, (state) => {
       setConnection(state)
@@ -59,16 +63,21 @@ export function HomeApp() {
         pollId = window.setInterval(() => {
           homeApi
             .entities()
-            .then(applySnapshot)
-            .catch(() => setFatal('后端连接失败：无法获取设备状态'))
+            .then((data) => {
+              if (!cancelled) applySnapshot(data)
+            })
+            .catch(() => {
+              if (!cancelled) setFatal('后端连接失败：无法获取设备状态')
+            })
         }, 2000)
       }
     })
     return () => {
+      cancelled = true
       stop()
       if (pollId !== null) window.clearInterval(pollId)
     }
-  }, [applySnapshot])
+  }, [applySnapshot, enabled])
 
   // 系统状态由这里统一探测：首页底部的折叠区用它，不各拉各的。
   const probeStatus = useCallback(() => {
@@ -79,7 +88,6 @@ export function HomeApp() {
         setStatusError(null)
       })
       .catch((err: unknown) => {
-        setStatus(null)
         setStatusError(err instanceof Error ? err.message : String(err))
       })
   }, [])
@@ -102,15 +110,20 @@ export function HomeApp() {
   // 必须在 early return 之前调用——hook 的调用顺序不能随渲染分支变化。
   const samples = useSamples(snapshot)
 
-  if (snapshot === null) {
+  if (enabled === false || snapshot === null) {
+    const error = fatal ?? statusError
     return (
       <div className="home">
         <div className="home__loading">
-          {fatal ? (
+          {enabled === false ? (
+            <>
+              <h2>设备中心</h2>
+              <p>设备接入尚未启用。</p>
+            </>
+          ) : error ? (
             <>
               <h2>连接失败</h2>
-              <p className="small">{fatal}</p>
-              <p className="small">请确认后端已启动：scripts/serve_api.py（UA_HOME_WORLD=mqtt）</p>
+              <p className="small">{error}</p>
             </>
           ) : (
             <h2>正在连接家里…</h2>
@@ -152,12 +165,17 @@ export function HomeApp() {
           </div>
         )}
 
-        <Dashboard
-          snapshot={snapshot}
-          samples={samples}
-          onOpenDevice={setSelected}
-          onRefresh={refresh}
-        />
+        {status?.mqtt_connected === false && <p role="status">设备网关离线，正在等待重新连接。</p>}
+        {entities.length === 0 ? (
+          <div className="card" role="status">暂无设备上报状态。</div>
+        ) : (
+          <Dashboard
+            snapshot={snapshot}
+            samples={samples}
+            onOpenDevice={setSelected}
+            onRefresh={refresh}
+          />
+        )}
 
         <details className="home__sys">
           <summary>

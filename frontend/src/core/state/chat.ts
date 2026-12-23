@@ -796,6 +796,7 @@ export type TimelineSegment =
 
 export function timelineOf(state: ChatState): TimelineSegment[] {
   const segments: TimelineSegment[] = []
+  const turnSegments = new Map<number, number>()
   let open: Extract<TimelineSegment, { kind: 'turn' }> | null = null
   for (const item of state.items) {
     if (item.kind === 'user') {
@@ -810,9 +811,11 @@ export function timelineOf(state: ChatState): TimelineSegment[] {
     }
     if (!open || open.turn !== item.turn) {
       const meta = state.turns[item.turn] ?? makeTurn(item.turn, 'incomplete', null)
+      const position = turnSegments.get(item.turn) ?? 0
+      turnSegments.set(item.turn, position + 1)
       open = {
         kind: 'turn',
-        key: `turn-${item.turn}-${item.key}`,
+        key: `turn-${item.turn}-${position}`,
         turn: item.turn,
         meta,
         items: [],
