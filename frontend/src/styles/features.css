@@ -641,12 +641,12 @@
 
 .inspector {
   flex: none;
-  width: 328px;
+  width: 304px;
   min-width: 0;
   display: flex;
   flex-direction: column;
   border-left: 1px solid var(--rule);
-  background: var(--surface);
+  background: var(--rail-bg, var(--surface));
   color: var(--ink);
   min-height: 0;
 }

@@ -8,13 +8,11 @@ import type {
   Usage,
 } from '../../core/contracts/types'
 import type { ChatItem } from '../../core/state/chat'
-import { verificationSourceLabel } from '../../core/state/goal'
-import { cacheHitRate, formatTokenCount } from '../../shared/usage'
 import { Icon, type IconName } from '../../shared/Icon'
 import type { TaskView } from '../tasks/taskModel'
-import { TASK_STATUS_TONE, taskTitle } from '../tasks/taskModel'
+import { MemoryTab } from './MemoryTab'
 
-export type InspectorTab = 'overview' | 'run' | 'files'
+export type InspectorTab = 'memory' | 'run' | 'files'
 
 export interface ConnectionInfo {
   /** `/notices` 常驻通知连接：连接中 / 正常 / 断开。 */
@@ -36,16 +34,20 @@ interface InspectorPanelProps {
   workspace: string | null
   /** FE-04：后端运行信息（/runtime/info），缺失时按旧后端展示。 */
   runtimeInfo?: RuntimeInfo | null
-  /** 最新一轮的用量与上下文占用（概览卡展示；缺失时显示占位）。 */
+  /** 最新一轮的用量与上下文占用（记忆页签的水位块展示；缺失时显示占位）。 */
   usage?: Usage
   contextTokens?: number
   turn?: number | null
+  /** 当前会话 id（记忆页签的只读投影接口按会话拉取；没有会话时仍显示跨会话长期记忆）。 */
+  sessionId?: string | null
+  onOpenTaskCenter?: () => void
+  onOpenMemoryCenter?: () => void
   onOpenFile: (path: string) => void
   onStop: () => void
 }
 
 const TABS: Array<{ key: InspectorTab; label: string; icon: IconName }> = [
-  { key: 'overview', label: '概览', icon: 'zap' },
+  { key: 'memory', label: '记忆', icon: 'brain' },
   { key: 'run', label: '运行', icon: 'sliders' },
   { key: 'files', label: '文件', icon: 'folderOpen' },
 ]
@@ -74,7 +76,7 @@ function contextWindowOf(settings: SettingsView | null): number | null {
   return typeof value === 'number' && value > 0 ? value : null
 }
 
-/** 右侧可折叠检视面板：概览 / 运行 / 文件（阶段 2 合并版）。 */
+/** 右侧可折叠检视面板：记忆 / 运行 / 文件（「记忆」为默认首屏）。 */
 export function InspectorPanel({
   open,
   onToggle,
@@ -88,10 +90,13 @@ export function InspectorPanel({
   usage,
   contextTokens = 0,
   turn = null,
+  sessionId = null,
+  onOpenTaskCenter,
+  onOpenMemoryCenter,
   onOpenFile,
   onStop,
 }: InspectorPanelProps) {
-  const [tab, setTab] = useState<InspectorTab>('overview')
+  const [tab, setTab] = useState<InspectorTab>('memory')
 
   const tools = useMemo(
     () => items.filter((item): item is Extract<ChatItem, { kind: 'tool' }> => item.kind === 'tool'),
@@ -117,7 +122,7 @@ export function InspectorPanel({
         className="inspector-rail"
         onClick={onToggle}
         aria-label="展开检视面板"
-        title="展开检视面板：概览 / 运行 / 文件"
+        title="展开检视面板：记忆 / 运行 / 文件"
       >
         <Icon name="panel" size={16} />
         <span className="inspector-rail__text">检视</span>
@@ -126,7 +131,15 @@ export function InspectorPanel({
   }
 
   return (
-    <aside className="inspector" aria-label="检视面板">
+    <>
+      <button
+        type="button"
+        className="inspector-scrim"
+        tabIndex={-1}
+        aria-label="关闭检视面板"
+        onClick={onToggle}
+      />
+      <aside className="inspector" aria-label="检视面板">
       <div className="inspector__head">
         <div className="inspector__tabs" role="tablist" aria-label="检视面板标签">
           {TABS.map((item) => (
@@ -156,16 +169,22 @@ export function InspectorPanel({
       </div>
 
       <div className="inspector__body">
-        {tab === 'overview' && (
-          <div className="inspector__list">
-            <ContextCard
-              usage={usage}
-              contextTokens={contextTokens}
-              windowTokens={contextWindowOf(settings)}
-              turn={turn}
-            />
-            <TaskTab task={task} onStop={onStop} />
-          </div>
+        {tab === 'memory' && (
+          <MemoryTab
+            key={sessionId ?? 'none'}
+            active={open && tab === 'memory'}
+            refreshKey={`${turn ?? 'none'}:${connection.streaming ? 'run' : 'idle'}`}
+            sessionId={sessionId}
+            task={task}
+            usage={usage}
+            contextTokens={contextTokens}
+            windowTokens={contextWindowOf(settings)}
+            turn={turn}
+            streaming={connection.streaming}
+            onOpenTaskCenter={onOpenTaskCenter}
+            onOpenMemoryCenter={onOpenMemoryCenter}
+            onStop={onStop}
+          />
         )}
         {tab === 'run' && (
           <div className="inspector__list">
@@ -334,242 +353,6 @@ export function InspectorPanel({
         )}
       </div>
     </aside>
-  )
-}
-
-function ContextCard({
-  usage,
-  contextTokens,
-  windowTokens,
-  turn,
-}: {
-  usage?: Usage
-  contextTokens: number
-  windowTokens: number | null
-  turn: number | null
-}) {
-  const used = Math.max(0, contextTokens)
-  const percent = windowTokens ? Math.min(100, (used / windowTokens) * 100) : null
-  const prompt = usage ? usage.input_tokens + usage.cache_read_tokens : 0
-  const hitRate = usage ? cacheHitRate(usage) : null
-  const hasUsage = usage
-    ? usage.input_tokens > 0 ||
-      usage.cache_read_tokens > 0 ||
-      usage.cache_write_tokens > 0 ||
-      usage.output_tokens > 0
-    : false
-
-  return (
-    <>
-      <div className="railcard">
-        <div className="railcard__head">
-          <span className="railcard__label">上下文用量</span>
-          <span className="railcard__hint">
-            {percent !== null ? `${percent.toFixed(1)}%` : '窗口未知'}
-          </span>
-        </div>
-        <div className="railbignum">
-          {formatTokenCount(used)}
-          {windowTokens ? <small> / {formatTokenCount(windowTokens)} tok</small> : <small> tok</small>}
-        </div>
-        <div className="railbar" aria-hidden="true">
-          {windowTokens && (
-            <i
-              className="seg-1"
-              style={{ width: `${Math.min(100, Math.max(percent ?? 0, used > 0 ? 1 : 0))}%` }}
-            />
-          )}
-        </div>
-        <p className="railfoot">按最近一次请求的 prompt token 与模型上下文窗口计算。</p>
-      </div>
-
-      <div className="railcard">
-        <div className="railcard__head">
-          <span className="railcard__label">本轮缓存命中</span>
-          <span className="railcard__hint">{turn ? `第 ${turn} 轮` : '尚无轮次'}</span>
-        </div>
-        {hasUsage && usage ? (
-          <>
-            <div className="railbignum">
-              {hitRate !== null ? `${hitRate.toFixed(0)}%` : '—'}{' '}
-              <small>
-                命中 {formatTokenCount(usage.cache_read_tokens)} / 本轮 prompt{' '}
-                {formatTokenCount(prompt)}
-              </small>
-            </div>
-            <div className="railbar railbar--hit" aria-hidden="true">
-              <i
-                className="seg-1"
-                style={{ width: `${hitRate !== null ? Math.max(0, Math.min(100, hitRate)) : 0}%` }}
-              />
-              <i
-                className="seg-4"
-                style={{ width: `${hitRate !== null ? Math.max(0, 100 - hitRate) : 100}%` }}
-              />
-            </div>
-            <div className="railhitrow">
-              <span>
-                命中 <b>{formatTokenCount(usage.cache_read_tokens)}</b>
-              </span>
-              <span>
-                未命中输入 <b>{formatTokenCount(usage.input_tokens)}</b>
-              </span>
-            </div>
-            <div className="railhitrow">
-              <span>
-                输出 <b>{formatTokenCount(usage.output_tokens)}</b>
-              </span>
-              <span>
-                缓存写入 <b>{formatTokenCount(usage.cache_write_tokens)}</b>
-              </span>
-            </div>
-          </>
-        ) : (
-          <p className="railfoot">这一轮还没有用量记录：发出第一条消息后会显示缓存命中与 token 数。</p>
-        )}
-      </div>
     </>
-  )
-}
-
-function RecoveryNote({ task }: { task: TaskView }) {
-  const recovery = task.recovery
-  if (!recovery) return null
-  const show =
-    recovery.needs_repair ||
-    recovery.notes.length > 0 ||
-    recovery.can_resume ||
-    recovery.can_reverify ||
-    Boolean(recovery.message)
-  if (!show) return null
-  return (
-    <div className="inspector__verify">
-      恢复诊断：
-      {recovery.needs_repair ? <b>需要修复</b> : '无需修复'}
-      {recovery.pending_turn !== null && recovery.pending_turn !== undefined
-        ? ` · 挂起轮次 ${recovery.pending_turn}`
-        : ''}
-      {recovery.message ? ` — ${recovery.message}` : ''}
-      {recovery.notes.length > 0 && (
-        <div className="inspector__meta">
-          未完成调用：
-          {recovery.notes.map((note) => `${note.tool || note.code}（${note.code}）`).join('、')}
-        </div>
-      )}
-      {recovery.tool_outcome_unknown > 0 && (
-        <div className="inspector__meta">
-          结果未知的工具调用 {recovery.tool_outcome_unknown} 个（不会自动重放）
-        </div>
-      )}
-    </div>
-  )
-}
-
-function TaskTab({ task, onStop }: { task: TaskView | null; onStop: () => void }) {
-  if (!task) {
-    return <p className="inspector__empty">当前没有选中会话。</p>
-  }
-  if (task.status === 'no_goal' && !task.goal) {
-    return (
-      <div className="inspector__list">
-        <p className="inspector__empty">
-          这个会话还没有登记任务目标。描述要做的事，智能体会规划步骤并在需要时创建目标。
-        </p>
-        <dl className="runtime">
-          <div>
-            <dt>会话</dt>
-            <dd>{task.meta.title || '未命名会话'}</dd>
-          </div>
-          <div>
-            <dt>任务状态</dt>
-            <dd>{task.label}</dd>
-          </div>
-          <div>
-            <dt>Todo</dt>
-            <dd>{task.todos.length ? `${task.todos.length} 项` : '暂无计划'}</dd>
-          </div>
-        </dl>
-      </div>
-    )
-  }
-  const goal = task.goal
-  const done = task.todos.filter((item) => item.status === 'completed').length
-  return (
-    <div className="inspector__list">
-      <div className="railcard">
-        <div className="inspector__taskhead">
-          <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>
-            {task.label}
-          </span>
-          {task.canStop && (
-            <button type="button" className="btn btn--danger btn--tiny" onClick={onStop}>
-              停止
-            </button>
-          )}
-        </div>
-        <h4 className="inspector__objective">{taskTitle(task)}</h4>
-        {task.reason && <p className="inspector__reason">{task.reason}</p>}
-        {goal && (
-          <p className="inspector__meta">
-            第 {goal.rounds_started}/{goal.max_rounds} 轮 · revision r{goal.revision} · 相位{' '}
-            {goal.phase}
-          </p>
-        )}
-        {task.todos.length > 0 && (
-          <>
-            <div className="inspector__subhead">
-              Todo 计划{' '}
-              <span>
-                {done}/{task.todos.length}
-              </span>
-            </div>
-            <ul className="inspector__todos">
-              {task.todos.map((todo, index) => (
-                <li key={`${todo.content}-${index}`} className={`is-${todo.status}`}>
-                  <span className="inspector__tick" aria-hidden="true" />
-                  <span>{todo.content}</span>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-        {task.recovery && <RecoveryNote task={task} />}
-        {task.verification && (
-          <div className="inspector__verify">
-            核验：<b>{task.verification.state}</b>（
-            {verificationSourceLabel(task.verification.source)}） · {task.verification.label}
-            {task.verification.reason ? ` — ${task.verification.reason}` : ''}
-            {task.verification.evidence.length > 0 && (
-              <div className="inspector__meta">证据：{task.verification.evidence.join('；')}</div>
-            )}
-            {task.verification.live && (
-              <div className="inspector__meta">
-                结论来自后端对当前工作区的实时核验（与目标条、任务中心一致）。
-              </div>
-            )}
-          </div>
-        )}
-        {goal?.acceptance && (
-          <div className="inspector__verify">
-            权威验收条件（{goal.acceptance.source || '未记录'} · v{goal.acceptance.version}）：
-            {goal.acceptance.conditions.length === 0 ? (
-              <span className="inspector__meta">无自动条件 → 只能人工确认</span>
-            ) : (
-              <ul className="inspector__todos">
-                {goal.acceptance.conditions.map((cond, index) => (
-                  <li key={`${cond.kind}-${cond.path}-${index}`}>
-                    <span className="inspector__tick" aria-hidden="true" />
-                    <span>
-                      <code>{cond.kind}</code> {cond.path}
-                      {cond.value ? ` = ${JSON.stringify(cond.value)}` : ''}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
   )
 }

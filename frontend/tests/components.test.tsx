@@ -30,6 +30,12 @@ const apiMocks = vi.hoisted(() => ({
   extensions: vi.fn(),
   worlds: vi.fn(),
   tools: vi.fn(),
+  memories: vi.fn(),
+  experiences: vi.fn(),
+  sessionTaskMemory: vi.fn(),
+  sessionContext: vi.fn(),
+  llmTraceRequests: vi.fn(),
+  llmTraceDetail: vi.fn(),
 }))
 
 vi.mock('../src/core/api/client', () => {
@@ -140,6 +146,71 @@ beforeEach(() => {
   })
   apiMocks.worlds.mockResolvedValue([])
   apiMocks.tools.mockResolvedValue([])
+  apiMocks.memories.mockResolvedValue({
+    items: [],
+    total: 0,
+    limit: 4,
+    next_cursor: null,
+    scopes: [],
+    persistent: true,
+  })
+  apiMocks.experiences.mockResolvedValue({
+    items: [],
+    total: 0,
+    limit: 1,
+    next_cursor: null,
+    scopes: [],
+  })
+  apiMocks.sessionTaskMemory.mockResolvedValue({
+    session_id: 's1',
+    context_2_0: true,
+    current_task_id: null,
+    active: [],
+    records: [],
+    lifecycle: [],
+  })
+  apiMocks.sessionContext.mockResolvedValue({
+    session_id: 's1',
+    context_2_0: true,
+    context_dynamic: false,
+    context_recall: false,
+    budgets: {},
+    token_guard: {},
+    compactions: [],
+    trims: [],
+    diagnostics: [],
+  })
+  apiMocks.llmTraceRequests.mockResolvedValue({ total: 0, items: [] })
+  apiMocks.llmTraceDetail.mockResolvedValue({
+    request_id: 'r1',
+    session_id: 's1',
+    turn_id: 1,
+    step_id: 1,
+    task_id: null,
+    agent_role: 'main',
+    parent_session_id: null,
+    model: 'deepseek-v4.1-flash',
+    provider: 'opencode-go',
+    status: 'ok',
+    attempt: 1,
+    retry_group: null,
+    duration_ms: 100,
+    first_token_ms: 20,
+    estimated_input_tokens: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    tool_calls: 0,
+    tool_names: [],
+    error: null,
+    started_at: '2026-12-17T12:00:00.000Z',
+    source: 'session',
+    request_config: {},
+    request: {},
+    context: [],
+    response: { text: '', reasoning: '', tool_calls: [], finish_reason: null },
+    tokens: { estimated_input: 0, estimated: true, provider: {} },
+  })
 })
 
 describe('AvatarStage / Composer（阿墨与输入台）', () => {
@@ -560,7 +631,7 @@ describe('InspectorPanel（右侧检视面板）', () => {
     )
   }
 
-  it('三个标签：概览 / 运行 / 文件', async () => {
+  it('默认落在「记忆」页签：水位 + 当前任务；运行、文件保持不变', async () => {
     const user = userEvent.setup()
     const onOpenFile = vi.fn()
     const onStop = vi.fn()
@@ -568,13 +639,18 @@ describe('InspectorPanel（右侧检视面板）', () => {
 
     expect(screen.getByLabelText('检视面板')).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['概览', '运行', '文件'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['记忆', '运行', '文件'])
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
 
-    // 概览：上下文卡 + 当前任务
-    expect(screen.getByText('上下文用量')).toBeInTheDocument()
-    expect(screen.getByText('本轮缓存命中')).toBeInTheDocument()
+    // 记忆：水位块 + 当前任务（目标、轮次、Todo、停止）
+    expect(screen.getByText('上下文')).toBeInTheDocument()
+    expect(screen.getByText('窗口未知')).toBeInTheDocument()
     expect(screen.getByText('整理前端联调清单')).toBeInTheDocument()
     expect(screen.getByText(/第 1\/2 轮/)).toBeInTheDocument()
+    expect(screen.getByText('Todo 0/1')).toBeInTheDocument()
+    expect(
+      await screen.findByText('还没有任务记忆。对话中它会把关键结论记在这里。'),
+    ).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '停止' }))
     expect(onStop).toHaveBeenCalledTimes(1)
 
@@ -596,6 +672,257 @@ describe('InspectorPanel（右侧检视面板）', () => {
     expect(onOpenFile).toHaveBeenCalledWith('docs/清单.md')
     await user.click(screen.getByRole('button', { name: /浏览工作区目录/ }))
     expect(onOpenFile).toHaveBeenLastCalledWith('.')
+  })
+
+  it('记忆页签：水位、注入账本、任务记忆、长期记忆与压缩都来自只读接口', async () => {
+    const user = userEvent.setup()
+    const onOpenTaskCenter = vi.fn()
+    const onOpenMemoryCenter = vi.fn()
+    const richTask = buildTaskView(
+      meta('s1', '前端联调'),
+      goal({ rounds_started: 2, max_rounds: 6, objective: '排查语音服务握手 403' }),
+      { status: 'active', drivable: true, reason: null, completion_verified: null },
+      [
+        { content: '步骤一 已完成', status: 'completed' },
+        { content: '步骤二 已完成', status: 'completed' },
+        { content: '步骤三 进行中', status: 'in_progress' },
+        { content: '步骤四 未开始', status: 'pending' },
+        { content: '步骤五 未开始', status: 'pending' },
+      ],
+      { resident: true, status: 'running', pending_next_turn: 0, pending_next_step: 0 },
+      [],
+    )
+    apiMocks.llmTraceRequests.mockResolvedValue({ total: 1, items: [{ request_id: 'r1' }] })
+    apiMocks.llmTraceDetail.mockResolvedValue({
+      context: [
+        {
+          category: 'system_rules',
+          label: 'System Rules',
+          chars: 6000,
+          tokens_estimate: 6200,
+          sources: ['prompt:system_rules'],
+          estimated: true,
+        },
+        {
+          category: 'history_summary',
+          label: '对话历史及摘要',
+          chars: 16000,
+          tokens_estimate: 16400,
+          sources: ['session.history', 'turn_summary'],
+          estimated: true,
+        },
+        {
+          category: 'tool_results',
+          label: '工具执行结果',
+          chars: 9000,
+          tokens_estimate: 9100,
+          sources: ['tool:read_file', 'tool:bash'],
+          estimated: true,
+        },
+        {
+          category: 'tool_definitions',
+          label: '工具定义',
+          chars: 5800,
+          tokens_estimate: 5800,
+          sources: ['tool:registry'],
+          estimated: true,
+        },
+        {
+          category: 'long_term_memory',
+          label: '长期记忆',
+          chars: 2600,
+          tokens_estimate: 2700,
+          sources: ['memory:preference'],
+          estimated: true,
+        },
+        {
+          category: 'experience',
+          label: '经验记录',
+          chars: 1800,
+          tokens_estimate: 1900,
+          sources: [],
+          estimated: true,
+        },
+      ],
+    })
+    apiMocks.sessionTaskMemory.mockResolvedValue({
+      session_id: 's1',
+      context_2_0: true,
+      current_task_id: 't1',
+      active: [
+        {
+          kind: 'goal',
+          text: '定位 403 的具体拦截环节',
+          author: 'program',
+          source: { type: 'event', seq: 41 },
+          created_at: '2026-12-17T14:31:00.000Z',
+        },
+        {
+          kind: 'progress',
+          text: '已确认不是 token 校验',
+          author: 'program',
+          source: { type: 'event', tool: 'bash' },
+          created_at: '2026-12-17T14:32:00.000Z',
+        },
+        {
+          kind: 'constraint',
+          text: '只查原因，不改代码',
+          author: 'user',
+          source: { type: 'event', seq: 38 },
+          created_at: '2026-12-17T14:33:00.000Z',
+        },
+        {
+          kind: 'decision',
+          text: '先对照中间件注册顺序',
+          author: 'model',
+          source: { type: 'event', seq: 44 },
+          created_at: '2026-12-17T14:34:00.000Z',
+        },
+      ],
+      records: [],
+      lifecycle: [],
+    })
+    apiMocks.memories.mockResolvedValue({
+      items: [
+        {
+          id: 'm1',
+          text: '回答先给结论，再给依据。',
+          tags: [],
+          created: '2026-12-17T10:00:00.000Z',
+          kind: 'preference',
+          scope: 'global',
+          source: 'manual',
+          active: true,
+        },
+        {
+          id: 'm2',
+          text: '改动前先读 AGENTS.md。',
+          tags: ['流程'],
+          created: '2026-12-17T10:00:00.000Z',
+          kind: 'rule',
+          scope: 'workspace',
+          source: 'manual',
+          active: true,
+        },
+      ],
+      total: 2,
+      limit: 4,
+      next_cursor: null,
+      scopes: [],
+      persistent: true,
+    })
+    apiMocks.experiences.mockImplementation(async (params: { status?: string } = {}) => ({
+      items: [],
+      total: params.status === 'confirmed' ? 12 : 3,
+      limit: 1,
+      next_cursor: null,
+      scopes: [],
+    }))
+    apiMocks.sessionContext.mockResolvedValue({
+      session_id: 's1',
+      context_2_0: true,
+      context_dynamic: true,
+      context_recall: false,
+      budgets: {},
+      token_guard: {},
+      compactions: [
+        { seq: 10, ts: '2026-12-17T14:32:00', before_chars: 18400, after_chars: 6200 },
+      ],
+      trims: [{ seq: 12, ts: '2026-12-17T14:36:00', reason: 'budget' }],
+      diagnostics: [],
+    })
+
+    renderPanel({
+      task: richTask,
+      sessionId: 's1',
+      usage: { input_tokens: 12800, output_tokens: 1300, cache_read_tokens: 35300, cache_write_tokens: 0 },
+      contextTokens: 48100,
+      turn: 2,
+      settings: {
+        ...SETTINGS,
+        llm_budget: {
+          context_window: 1_000_000,
+          max_output_tokens: null,
+          safety_margin_tokens: null,
+          source: 'explicit',
+          enabled: true,
+          reason: null,
+          effective_input_budget: null,
+          output_reserve: null,
+        },
+      },
+      onOpenTaskCenter,
+      onOpenMemoryCenter,
+    })
+
+    // S1 水位与命中
+    expect(screen.getByText('48.1K')).toBeInTheDocument()
+    expect(screen.getByText('/ 1.0M tok')).toBeInTheDocument()
+    expect(screen.getByText('4.8%')).toBeInTheDocument()
+    expect(screen.getByText('73%')).toBeInTheDocument()
+    expect(screen.getByText(/按最近一次请求的 prompt token 与模型窗口计算 · 第 2 轮/)).toBeInTheDocument()
+
+    // S2 本轮注入：默认 4 类，展开全部 6 类，可展开来源
+    expect(await screen.findByText('对话历史及摘要')).toBeInTheDocument()
+    expect(screen.getByText('42.1K tok')).toBeInTheDocument()
+    expect(screen.queryByText('经验记录')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '展开全部 6 项' }))
+    expect(screen.getByText('经验记录')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '收起' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /System Rules/ }))
+    expect(screen.getByText(/来源：/)).toHaveTextContent('来源：prompt:system_rules')
+
+    // S3 当前任务：轮次、Todo 进度、3 条 Todo + 还有 2 条
+    expect(screen.getByText('第 2/6 轮')).toBeInTheDocument()
+    expect(screen.getByText('排查语音服务握手 403')).toBeInTheDocument()
+    expect(screen.getByText('Todo 2/5')).toBeInTheDocument()
+    expect(screen.getByText('还有 2 条')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /去任务中心/ }))
+    expect(onOpenTaskCenter).toHaveBeenCalledTimes(1)
+
+    // S4 任务记忆：标签映射、出处、展开其余 1 条
+    expect(screen.getByText('定位 403 的具体拦截环节')).toBeInTheDocument()
+    expect(screen.getByText('程序 · #seq:41')).toBeInTheDocument()
+    expect(screen.getByText('约束')).toBeInTheDocument()
+    expect(screen.queryByText('先对照中间件注册顺序')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '展开其余 1 条' }))
+    expect(screen.getByText('先对照中间件注册顺序')).toBeInTheDocument()
+    expect(screen.getByText('模型笔记 · #seq:44')).toBeInTheDocument()
+
+    // S5 长期记忆：偏好/规则、作用域、经验计数、记忆中心入口
+    expect(screen.getByText('回答先给结论，再给依据。')).toBeInTheDocument()
+    expect(screen.getByText('全局')).toBeInTheDocument()
+    expect(screen.getByText('工作区 · 流程')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        (_content, element) =>
+          element?.classList.contains('mp-exp-line') === true &&
+          element.textContent?.replace(/\s+/g, ' ').includes('已确认 12 条') === true &&
+          element.textContent?.includes('候选 3 条') === true,
+      ),
+    ).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /在记忆中心管理/ }))
+    expect(onOpenMemoryCenter).toHaveBeenCalledTimes(1)
+
+    // S6 遗忘与压缩
+    expect(screen.getByText('压缩 1 · 裁剪 1')).toBeInTheDocument()
+    expect(screen.getByText('最近压缩：18,400 字 → 6,200 字 · 14:32')).toBeInTheDocument()
+    expect(screen.getByText('最近裁剪：预算裁剪 · 14:36')).toBeInTheDocument()
+
+    // 页脚：只读说明 + 更新时间
+    expect(screen.getByText('只读视图 · 每轮结束自动更新')).toBeInTheDocument()
+    expect(screen.getByText(/更新于 \d{2}:\d{2}/)).toBeInTheDocument()
+  })
+
+  it('注入明细不可用时只显示一行降级文案，不显示类目或数字', async () => {
+    apiMocks.llmTraceRequests.mockRejectedValue(new Error('403 ADMIN_TOKEN_INVALID'))
+    renderPanel({ sessionId: 's1' })
+    expect(
+      await screen.findByText('注入明细暂不可用：请求追踪未开启或本次会话未取得管理授权。'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('System Rules')).not.toBeInTheDocument()
+    expect(screen.queryByText('本轮注入')).toBeInTheDocument()
+    expect(screen.queryByText('展开全部 6 项')).not.toBeInTheDocument()
   })
 
   it('收起时变成一条可点击的「检视」轨道', () => {

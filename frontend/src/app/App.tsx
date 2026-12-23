@@ -1409,6 +1409,9 @@ export default function App() {
             usage={latestUsage}
             contextTokens={latestTurn?.contextTokens ?? 0}
             turn={latestTurnId}
+            sessionId={currentId}
+            onOpenTaskCenter={() => switchView('tasks')}
+            onOpenMemoryCenter={() => switchView('memory')}
             onOpenFile={openFile}
             onStop={() => void stop()}
           />
