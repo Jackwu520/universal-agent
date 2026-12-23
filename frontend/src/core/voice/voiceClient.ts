@@ -325,11 +325,24 @@ function describeMicError(error: unknown): string {
   }
 }
 
+export interface MicCaptureStats {
+  /** 已采集并送给回调的分片数。 */
+  frames: number
+  /** 已送出的 16k Int16 采样点数（bytes = samples * 2）。 */
+  samples: number
+  /** 采集期间见过的最大原始振幅（0~1+）；接近 0 说明麦克风没在出声或静音。 */
+  peak: number
+  /** AudioContext 实际采样率。 */
+  rate: number
+}
+
 export interface MicCapture {
   /** 申请麦克风并开始采集；每 ~100ms 通过 `onChunk` 吐出一段 16k Int16 PCM。 */
   start(onChunk: (pcm: Int16Array) => void): Promise<void>
   /** 释放麦克风轨道与 AudioContext；可重复调用。 */
   stop(): void
+  /** 采集统计快照（stop 之后仍可读，用于「没听清」时给出可定位的提示）。 */
+  stats(): MicCaptureStats
 }
 
 const MIC_CONSTRAINTS: MediaStreamConstraints = {
@@ -348,6 +361,10 @@ interface CaptureState {
   processor: ScriptProcessorNode | null
   gain: GainNode | null
   stopped: boolean
+  frames: number
+  samples: number
+  peak: number
+  rate: number
 }
 
 /**
@@ -365,6 +382,10 @@ export function createMicCapture(): MicCapture {
     processor: null,
     gain: null,
     stopped: false,
+    frames: 0,
+    samples: 0,
+    peak: 0,
+    rate: VOICE_SAMPLE_RATE,
   }
 
   const release = () => {
@@ -449,8 +470,15 @@ export function createMicCapture(): MicCapture {
         try {
           await context.resume()
         } catch {
-          // 浏览器未放行时保持原状，后续无数据会体现出来。
+          // 浏览器未放行时保持原状，下面统一检查状态并给出明确提示。
         }
+      }
+      if (context.state !== 'running') {
+        const detail = `AudioContext.state=${context.state}`
+        release()
+        throw new Error(
+          `音频采集没有启动（${detail}）：浏览器未放行音频。请再点一次语音按钮重试`,
+        )
       }
       if (state.stopped) {
         release()
@@ -468,14 +496,25 @@ export function createMicCapture(): MicCapture {
         gain.gain.value = 0
         state.gain = gain
         const inputRate = context.sampleRate || VOICE_SAMPLE_RATE
+        state.rate = inputRate
         processor.onaudioprocess = (event: AudioProcessingEvent) => {
           if (state.stopped) return
           const channel = event.inputBuffer.getChannelData(0)
           // inputBuffer 会被复用，先拷一份再降采样。
           const frame = new Float32Array(channel.length)
           frame.set(channel)
+          let peak = state.peak
+          for (let i = 0; i < frame.length; i += 1) {
+            const amp = Math.abs(frame[i])
+            if (amp > peak) peak = amp
+          }
+          state.peak = peak
           const pcm = float32ToPcm16k(frame, inputRate)
-          if (pcm.length > 0) onChunk(pcm)
+          if (pcm.length > 0) {
+            state.frames += 1
+            state.samples += pcm.length
+            onChunk(pcm)
+          }
         }
         source.connect(processor)
         // ScriptProcessor 需要连到 destination 才会被驱动；中间串一个 0 增益节点避免回声。
@@ -489,6 +528,14 @@ export function createMicCapture(): MicCapture {
     },
     stop() {
       release()
+    },
+    stats(): MicCaptureStats {
+      return {
+        frames: state.frames,
+        samples: state.samples,
+        peak: state.peak,
+        rate: state.rate,
+      }
     },
   }
 }

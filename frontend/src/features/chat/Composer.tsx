@@ -204,12 +204,22 @@ export function Composer({
   /** 收到 final：收尾并像回车一样把转写发出去（运行中等价于插话）。 */
   const completeVoice = (gen: number, raw: string) => {
     if (voiceRef.current?.gen !== gen) return
+    const stats = voiceRef.current?.capture.stats()
     teardownVoice()
     setVoicePhase('idle')
     setPartial('')
     const value = raw.trim()
     if (!value) {
-      setNotice('没听清，请再说一次')
+      // 空结果时带出可定位的采集统计：0 帧 = 没采到数据；峰值≈0 = 麦克风静音/选错设备。
+      if (!stats || stats.frames === 0) {
+        setNotice('没听清：麦克风没有采到任何音频，请检查系统输入设备是否静音或被占用')
+      } else if (stats.peak < 0.01) {
+        setNotice(
+          `没听清：收到 ${stats.frames} 帧但音量几乎为 0（麦克风静音或输入设备选错），请检查系统录音设备`,
+        )
+      } else {
+        setNotice(`没听清，请再说一次（已采集 ${stats.frames} 帧，峰值 ${stats.peak.toFixed(3)}）`)
+      }
       return
     }
     setNotice('')

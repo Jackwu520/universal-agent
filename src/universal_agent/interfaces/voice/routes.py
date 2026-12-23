@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -50,6 +51,8 @@ MAX_SESSION_AUDIO_BYTES = 5 * 60 * ASR_SAMPLE_RATE * 2
 # 未授权时在 accept 前以该码关闭；Starlette/uvicorn 实际表现为握手 HTTP 403，
 # TestClient 才能看到 4403 关闭码。
 WS_BAD_AUTH_CODE = 4403
+
+logger = logging.getLogger(__name__)
 
 
 class TtsRequest(BaseModel):
@@ -252,6 +255,12 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
                     # 出 final 后自动回到 listening：下一句音频无需重新握手。
                     session.begin()
                     last_partial = ""
+                    # 观测：只记字节数与文本长度，不落音频与转写原文。
+                    logger.info(
+                        "voice ws commit: audio_bytes=%d final_chars=%d",
+                        received_bytes,
+                        len(final),
+                    )
                     await websocket.send_json({"type": "final", "text": final})
                 elif kind == "reset":
                     session.interrupt()
