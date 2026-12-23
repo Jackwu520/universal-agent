@@ -98,6 +98,8 @@ class NewSession(BaseModel):
     # R09：项目会话必须绑定工作区。缺省保持向后兼容（沿用当前工作区）；
     # 前端创建项目会话时必传，后端按 UA_WORKSPACES 允许列表规范化校验。
     workspace_root: str | None = Field(default=None, max_length=1_000)
+    # 可选模型档案 id（models.json）；缺省/null = 跟随默认模型。
+    model_id: str | None = Field(default=None, max_length=64)
 
 
 class ExternalToolsToggle(BaseModel):
@@ -267,6 +269,61 @@ class SettingsPatch(BaseModel):
     context_window: int | None = None
     max_output_tokens: int | None = None
     safety_margin_tokens: int | None = None
+
+
+class ModelProfileCreate(BaseModel):
+    """新增一条模型档案（`models.json`）。`api_key` 可缺省（本地无鉴权网关）。"""
+
+    name: str = Field(min_length=1, max_length=80)
+    provider: str = Field(default="openai_compat", min_length=1, max_length=64)
+    base_url: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    api_key: str | None = None
+    session_header: str | None = None
+    usage_schema: Literal["openai", "anthropic"] | None = None
+    timeout: float | None = Field(default=None, gt=0)
+    max_tokens: int | None = Field(default=None, ge=1)
+    images: bool | None = None
+    context_window: int | None = Field(default=None, ge=0)
+    max_output_tokens: int | None = Field(default=None, ge=0)
+    safety_margin_tokens: int | None = Field(default=None, ge=0)
+    reasoning_effort: str | None = None
+    reasoning_in_output: bool | None = None
+    temperature: float | None = None
+
+
+class ModelProfilePatch(BaseModel):
+    """修改模型档案：只改显式出现的字段；`api_key` 留空/None = 不改密钥。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    provider: str | None = Field(default=None, min_length=1, max_length=64)
+    base_url: str | None = Field(default=None, min_length=1)
+    model: str | None = Field(default=None, min_length=1)
+    api_key: str | None = None
+    session_header: str | None = None
+    usage_schema: Literal["openai", "anthropic"] | None = None
+    timeout: float | None = Field(default=None, gt=0)
+    max_tokens: int | None = Field(default=None, ge=1)
+    images: bool | None = None
+    context_window: int | None = Field(default=None, ge=0)
+    max_output_tokens: int | None = Field(default=None, ge=0)
+    safety_margin_tokens: int | None = Field(default=None, ge=0)
+    reasoning_effort: str | None = None
+    reasoning_in_output: bool | None = None
+    temperature: float | None = None
+
+
+class ModelPreferences(BaseModel):
+    """默认模型与辅助任务模型选择。省略 = 不改；`aux_id=null` = 辅助任务跟随默认。"""
+
+    default_id: str | None = None
+    aux_id: str | None = None
+
+
+class SessionModelPatch(BaseModel):
+    """会话级模型切换：`model_id=null` 回到跟随默认模型。"""
+
+    model_id: str | None = None
 
 
 class HeartbeatTaskCreate(BaseModel):

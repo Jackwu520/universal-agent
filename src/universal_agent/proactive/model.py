@@ -89,25 +89,37 @@ class ProactiveModelClient:
         *,
         local: bool | None = None,
         owns_registry: bool = False,
+        use_aux: bool = False,
     ) -> None:
         self._registry = registry
         self._selection = selection
         self._local_override = local
         self._owns_registry = owns_registry
+        self._use_aux = use_aux
 
     @classmethod
     def for_main_registry(cls, registry: LlmRegistry) -> ProactiveModelClient:
-        """共享主模型：不复制 registry，跟随主默认选择。"""
-        return cls(registry, selection=None, local=None, owns_registry=False)
+        """共享主模型 registry：不复制 registry；辅助任务模型配置了就跟随它，否则默认模型。"""
+        return cls(
+            registry,
+            selection=None,
+            local=None,
+            owns_registry=False,
+            use_aux=True,
+        )
 
     def _current_selection(self) -> ModelSelection:
         if self._selection is not None:
             return self._selection
+        if self._use_aux:
+            return self._registry.aux_selection
         return self._registry.default_selection
 
     def _resolve_local(self, selection: ModelSelection) -> bool:
         if self._local_override is not None:
             return self._local_override
+        if self._registry.provider_is_local(selection.provider):
+            return True
         return infer_local_provider(selection.provider)
 
     @property
@@ -149,7 +161,8 @@ class ProactiveModelClient:
             local = (
                 self._local_override
                 if self._local_override is not None
-                else infer_local_provider(spec.provider)
+                else self._registry.provider_is_local(spec.provider)
+                or infer_local_provider(spec.provider)
             )
             adapter = self._registry.adapter_for(spec.provider)
             request = self._build_request(spec, messages, max_output_tokens=max_output_tokens)

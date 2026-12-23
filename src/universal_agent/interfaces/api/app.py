@@ -36,7 +36,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from universal_agent.agent.inbox import InboxKind
 from universal_agent.agent.loop import (
@@ -113,10 +113,14 @@ from universal_agent.interfaces.api.requests import (
     HeartbeatTaskPatch,
     HomeAction,
     InboxText,
+    ModelPreferences,
+    ModelProfileCreate,
+    ModelProfilePatch,
     NewSession,
     PluginClaimRequest,
     RenameSession,
     SendMessage,
+    SessionModelPatch,
     SettingsPatch,
     SkillInstallRequest,
     UnifiedTaskAutonomyRequest,
@@ -175,6 +179,7 @@ from universal_agent.kernel.task import (
     TaskVerification,
     UnifiedTaskStatus,
 )
+from universal_agent.model.catalog import ModelCatalog, ModelProfile, new_model_id
 from universal_agent.model.registry import LlmRegistry
 from universal_agent.model.types import ImageBlock
 from universal_agent.notification.adapters import emit_security_notice
@@ -1122,6 +1127,42 @@ def create_app(
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
         """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
         rt = get_runtime()
+        # models.json 存在时它是事实源：旧设置页改的是「默认模型」档案，两套入口一致。
+        catalog = _load_catalog() if rt.models_file.exists() else None
+        default = catalog.default_profile() if catalog is not None else None
+        if catalog is not None and default is not None:
+            update: dict[str, Any] = {}
+            for field in (
+                "base_url",
+                "model",
+                "provider",
+                "session_header",
+                "usage_schema",
+                "timeout",
+                "max_tokens",
+                "images",
+                "context_window",
+                "max_output_tokens",
+                "safety_margin_tokens",
+            ):
+                value = getattr(payload, field)
+                if value is not None:
+                    update[field] = value
+            if payload.api_key:
+                update["api_key"] = payload.api_key
+            if not update:
+                return settings_with_budget(rt)
+            try:
+                patched = ModelProfile.model_validate({**default.model_dump(), **update})
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=_invalid_detail(exc)) from exc
+            models = [patched if item.id == default.id else item for item in catalog.models]
+            updated = catalog.model_copy(update={"models": models})
+            try:
+                rt.apply_model_catalog(updated)
+            except (ConfigError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return settings_with_budget(rt)
         path = rt.settings.env_file
         if path is None:
             raise HTTPException(status_code=400, detail="这个实例没有可写的 .env")
@@ -1163,6 +1204,155 @@ def create_app(
         update_env_file(path, updates)
         rt.reload_llm(candidate)
         return settings_with_budget(rt)
+
+    # ——— 多模型档案（models.json）：列表 / 增删改 / 测试连接 / 默认与辅助模型 ———
+
+    def _load_catalog() -> ModelCatalog:
+        """读当前档案表；缺文件时按 `.env` 迁移出「默认」档案（首次访问落盘）。"""
+        try:
+            return get_runtime().model_catalog(create=True)
+        except ConfigError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    def _catalog_response(rt: Any) -> dict[str, Any]:
+        try:
+            return cast(dict[str, Any], rt.model_catalog_view())
+        except ConfigError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    def _save_catalog(rt: Any, catalog: ModelCatalog) -> dict[str, Any]:
+        """先校验并热替换、再回显；校验失败 400 且磁盘与运行时都不动。"""
+        try:
+            rt.apply_model_catalog(catalog)
+        except (ConfigError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _catalog_response(rt)
+
+    def _invalid_detail(exc: ValidationError) -> str:
+        # 不拼 pydantic 原文：那里会带上输入值（可能是 api_key）。
+        fields = sorted(
+            {".".join(str(part) for part in err["loc"]) for err in exc.errors()}
+        )
+        return f"invalid model fields: {', '.join(fields) or 'unknown'}"
+
+    @api.get("/models")
+    async def list_models() -> dict[str, Any]:
+        """全部模型档案（密钥只回掩码）+ 默认/辅助模型选择。"""
+        return _catalog_response(get_runtime())
+
+    @api.post("/models", dependencies=_ADMIN_WITH_ORIGIN)
+    async def create_model(payload: ModelProfileCreate) -> dict[str, Any]:
+        rt = get_runtime()
+        catalog = _load_catalog()
+        try:
+            profile = ModelProfile(
+                id=new_model_id(),
+                name=payload.name,
+                provider=payload.provider,
+                base_url=payload.base_url,
+                model=payload.model,
+                api_key=payload.api_key or "",
+                session_header=payload.session_header or "",
+                usage_schema=payload.usage_schema or "openai",
+                timeout=payload.timeout if payload.timeout is not None else 120.0,
+                max_tokens=payload.max_tokens if payload.max_tokens is not None else 2048,
+                images=bool(payload.images),
+                context_window=payload.context_window or 0,
+                max_output_tokens=payload.max_output_tokens or 0,
+                safety_margin_tokens=payload.safety_margin_tokens or 0,
+                reasoning_effort=payload.reasoning_effort or "",
+                reasoning_in_output=payload.reasoning_in_output,
+                temperature=payload.temperature,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=_invalid_detail(exc)) from exc
+        updated = catalog.model_copy(
+            update={
+                "models": [*catalog.models, profile],
+                # 第一条档案天然是默认模型；已有默认时不动它（新增不等于切换）。
+                "default_id": catalog.default_id or profile.id,
+            }
+        )
+        return _save_catalog(rt, updated)
+
+    @api.patch("/models/{model_id}", dependencies=_ADMIN_WITH_ORIGIN)
+    async def patch_model(model_id: str, payload: ModelProfilePatch) -> dict[str, Any]:
+        rt = get_runtime()
+        catalog = _load_catalog()
+        profile = catalog.find(model_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"unknown model: {model_id}")
+        update = {
+            key: value
+            for key, value in payload.model_dump(exclude_unset=True).items()
+            if value is not None
+        }
+        # 密钥留空 / null = 不改：GET 只回掩码，把掩码写回去等于把密钥毁掉。
+        if not update.get("api_key"):
+            update.pop("api_key", None)
+        if not update:
+            return _catalog_response(rt)
+        try:
+            patched = ModelProfile.model_validate({**profile.model_dump(), **update})
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=_invalid_detail(exc)) from exc
+        models = [patched if item.id == model_id else item for item in catalog.models]
+        return _save_catalog(rt, catalog.model_copy(update={"models": models}))
+
+    @api.delete("/models/{model_id}", dependencies=_ADMIN_WITH_ORIGIN)
+    async def delete_model(model_id: str) -> dict[str, Any]:
+        rt = get_runtime()
+        catalog = _load_catalog()
+        if catalog.find(model_id) is None:
+            raise HTTPException(status_code=404, detail=f"unknown model: {model_id}")
+        remaining = [item for item in catalog.models if item.id != model_id]
+        if not remaining:
+            raise HTTPException(status_code=400, detail="至少保留一个模型")
+        current_default = catalog.default_profile()
+        if current_default is not None and current_default.id == model_id:
+            raise HTTPException(
+                status_code=409, detail="当前默认模型不能删除，请先切换默认模型"
+            )
+        update: dict[str, Any] = {"models": remaining}
+        if catalog.aux_id == model_id:
+            update["aux_id"] = None
+        return _save_catalog(rt, catalog.model_copy(update=update))
+
+    @api.put("/models/preferences", dependencies=_ADMIN_WITH_ORIGIN)
+    async def set_model_preferences(payload: ModelPreferences) -> dict[str, Any]:
+        """切换默认模型 / 辅助任务模型（`aux_id=null` = 辅助任务跟随默认）。"""
+        rt = get_runtime()
+        catalog = _load_catalog()
+        fields = payload.model_fields_set
+        update: dict[str, Any] = {}
+        if "default_id" in fields:
+            target = catalog.find(payload.default_id)
+            if target is None:
+                raise HTTPException(
+                    status_code=404, detail=f"unknown model: {payload.default_id}"
+                )
+            update["default_id"] = target.id
+        if "aux_id" in fields:
+            if payload.aux_id is None:
+                update["aux_id"] = None
+            else:
+                aux = catalog.find(payload.aux_id)
+                if aux is None:
+                    raise HTTPException(status_code=404, detail=f"unknown model: {payload.aux_id}")
+                update["aux_id"] = aux.id
+        if not update:
+            return _catalog_response(rt)
+        return _save_catalog(rt, catalog.model_copy(update=update))
+
+    @api.post("/models/{model_id}/test", dependencies=_ADMIN_WITH_ORIGIN)
+    async def test_model(model_id: str) -> dict[str, Any]:
+        """发一次最小补全请求验证这条档案能连上（不回显密钥）。"""
+        rt = get_runtime()
+        catalog = _load_catalog()
+        profile = catalog.find(model_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=f"unknown model: {model_id}")
+        return await rt.test_model(profile)
 
     @api.get("/worlds")
     async def worlds() -> list[dict[str, Any]]:
@@ -1241,10 +1431,14 @@ def create_app(
                 )
             rt.switch_workspace(candidate)
             _drop_idle_residents()
+        if payload.model_id:
+            if _load_catalog().find(payload.model_id) is None:
+                raise HTTPException(status_code=404, detail=f"unknown model: {payload.model_id}")
         log = await rt.new_session(
             title=payload.title,
             personal=payload.personal,
             cwd=candidate or rt.execution.workspace.root,
+            model_id=payload.model_id or None,
         )
         return log.meta.model_dump(mode="json")
 
@@ -2234,6 +2428,28 @@ def create_app(
         log = await _open(rt, session_id)
         meta = log.meta.model_copy(update={"title": payload.title})
         await rt.store.update_meta(meta)
+        return cast(dict[str, Any], meta.model_dump(mode="json"))
+
+    @api.patch("/sessions/{session_id}/model")
+    async def set_session_model(session_id: str, payload: SessionModelPatch) -> dict[str, Any]:
+        """切换会话使用的模型档案（下一轮生效）；`model_id=null` 回到跟随默认模型。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        model_id = payload.model_id or None
+        if model_id is not None:
+            catalog = _load_catalog()
+            if catalog.find(model_id) is None:
+                raise HTTPException(status_code=404, detail=f"unknown model: {model_id}")
+        meta = log.meta.model_copy(update={"model_id": model_id})
+        await rt.store.update_meta(meta)
+        # 常驻 Agent 记着旧的选择：空闲就丢掉让它下次按新档案重建；
+        # 正在跑的这一轮不打断，只记 stale，等它结束后下一次请求再换。
+        cached = state.residents.get(session_id)
+        if cached is not None and cached[1].status is AgentStatus.IDLE:
+            state.residents.pop(session_id, None)
+            state.stale.discard(session_id)
+        elif cached is not None:
+            state.stale.add(session_id)
         return cast(dict[str, Any], meta.model_dump(mode="json"))
 
     @api.delete("/sessions/{session_id}")

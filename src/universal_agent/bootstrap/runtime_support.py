@@ -496,6 +496,7 @@ class RuntimeSupport:
         parent_session: str | None = None,
         readonly: bool = False,
         personal: bool = False,
+        model_id: str | None = None,
     ) -> SessionLog:
         raise NotImplementedError
 
@@ -1385,6 +1386,8 @@ class RuntimeSupport:
                 readonly=request.readonly,
                 # 个人会话的子代理同样不加载项目约定（作用域随父会话继承）。
                 personal=getattr(parent_log.meta, "personal", False),
+                # 子代理继承父会话选的模型；父会话用默认时这里也是 None（跟随默认）。
+                model_id=getattr(parent_log.meta, "model_id", None),
             )
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))

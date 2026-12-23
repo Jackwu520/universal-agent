@@ -3,7 +3,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
 import { QuotaCard } from '../../avatar/QuotaCard'
 import { api } from '../../core/api/client'
-import type { AttachmentRef, AttachmentUploadResult, PermissionMode } from '../../core/contracts/types'
+import type {
+  AttachmentRef,
+  AttachmentUploadResult,
+  ModelsView,
+  PermissionMode,
+} from '../../core/contracts/types'
 import type { AvatarId } from '../../core/state/theme'
 import { stopAnnounce } from '../../core/voice/announcer'
 import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voice/voiceClient'
@@ -36,6 +41,10 @@ interface ComposerProps {
   onStop: () => void
   /** 当前会话 id；有会话才能上传附件（字节落盘到该会话 name 下）。 */
   sessionId: string | null
+  /** 当前会话绑定的模型档案 id（null/缺省 = 跟随默认模型）。 */
+  modelId?: string | null
+  /** 切换当前会话使用的模型（下一轮生效）；不传则不显示模型切换。 */
+  onModelChange?: (modelId: string | null) => void | Promise<void>
 }
 
 /** 一次语音输入会话（录音采集 + 识别 WS）；`gen` 用于丢弃被取消后的迟到回调。 */
@@ -105,9 +114,15 @@ export function Composer({
   onSteer,
   onStop,
   sessionId,
+  modelId,
+  onModelChange,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [quotaOpen, setQuotaOpen] = useState(false)
+  const [catalog, setCatalog] = useState<ModelsView | null>(null)
+  const [modelOpen, setModelOpen] = useState(false)
+  const [modelBusy, setModelBusy] = useState(false)
+  const modelRef = useRef<HTMLDivElement>(null)
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [dragOver, setDragOver] = useState(false)
   const [notice, setNotice] = useState('')
@@ -118,6 +133,34 @@ export function Composer({
   const fileInput = useRef<HTMLInputElement>(null)
   const closeQuota = useCallback(() => setQuotaOpen(false), [])
   const toggleQuota = useCallback(() => setQuotaOpen((prev) => !prev), [])
+
+  // 模型档案：挂载时读一次；旧后端没有 /models 时整块不显示，不伪造可选项。
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const view = await api.models()
+        if (alive) setCatalog(view)
+      } catch {
+        // 接口不可用：模型切换不出现，输入台其余功能不受影响。
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  // 点菜单外面收起模型下拉。
+  useEffect(() => {
+    if (!modelOpen) return
+    const onDocDown = (event: MouseEvent) => {
+      if (modelRef.current && !modelRef.current.contains(event.target as Node)) {
+        setModelOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onDocDown)
+    return () => document.removeEventListener('mousedown', onDocDown)
+  }, [modelOpen])
   const voiceRef = useRef<VoiceSession | null>(null)
   const voiceGen = useRef(0)
   const finalTimer = useRef<number | null>(null)
@@ -428,6 +471,35 @@ export function Composer({
     .map((a) => a.ref as AttachmentRef)
   const uploading = attachments.some((a) => a.status === 'uploading')
 
+  // 当前会话生效的模型：会话有绑定用绑定的，没有跟随默认模型。
+  const modelOptions = catalog?.models ?? []
+  const defaultModel = modelOptions.find((item) => item.is_default) ?? null
+  const boundModel = modelId ? (modelOptions.find((item) => item.id === modelId) ?? null) : null
+  const effectiveModel = boundModel ?? defaultModel
+  const showModelPicker =
+    catalog !== null && modelOptions.length > 0 && typeof onModelChange === 'function'
+
+  async function chooseModel(nextId: string | null) {
+    if (modelBusy) return
+    // 点已选中的那项只是收起菜单，不发请求。
+    if (nextId === (boundModel?.id ?? null)) {
+      setModelOpen(false)
+      return
+    }
+    if (!onModelChange) return
+    setModelBusy(true)
+    setNotice('')
+    try {
+      await onModelChange(nextId)
+      setModelOpen(false)
+      setNotice('已切换模型，下一轮对话生效')
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      setModelBusy(false)
+    }
+  }
+
   const submit = () => {
     const value = text.trim()
     if ((!value && !readyRefs.length) || disabled || uploading) return
@@ -720,6 +792,67 @@ export function Composer({
             <span>附件</span>
           </button>
           <PermissionPicker value={permission} onChange={onPermissionChange} />
+          {showModelPicker && (
+            <div className="composer__model" ref={modelRef}>
+              <button
+                type="button"
+                className={`composer__model-btn${modelOpen ? ' is-on' : ''}`}
+                aria-haspopup="listbox"
+                aria-expanded={modelOpen}
+                disabled={modelBusy}
+                onClick={() => setModelOpen((prev) => !prev)}
+                title="切换当前会话使用的模型（下一轮生效）"
+              >
+                <Icon name="zap" size={12} />
+                <span className="composer__model-name">
+                  {effectiveModel?.name ?? '默认模型'}
+                </span>
+                {!boundModel && <span className="composer__model-tag">默认</span>}
+                <Icon name="chevronDown" size={12} />
+              </button>
+              {modelOpen && (
+                <div className="modelmenu" role="listbox" aria-label="选择当前会话使用的模型">
+                  <div className="modelmenu__head">
+                    <span>本会话使用的模型</span>
+                    <span className="faint small">切换后下一轮生效</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!boundModel}
+                    className={`modelmenu__item${!boundModel ? ' is-on' : ''}`}
+                    onClick={() => void chooseModel(null)}
+                  >
+                    <span className="modelmenu__text">
+                      <b>跟随默认模型</b>
+                      <span className="small faint">
+                        {defaultModel ? `${defaultModel.name} · ${defaultModel.model}` : '未设置默认模型'}
+                      </span>
+                    </span>
+                    {!boundModel && <Icon name="check" size={14} />}
+                  </button>
+                  {modelOptions.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={boundModel?.id === item.id}
+                      className={`modelmenu__item${boundModel?.id === item.id ? ' is-on' : ''}`}
+                      onClick={() => void chooseModel(item.id)}
+                    >
+                      <span className="modelmenu__text">
+                        <b>{item.name}</b>
+                        <span className="small faint">
+                          {item.provider} · {item.model}
+                        </span>
+                      </span>
+                      {boundModel?.id === item.id && <Icon name="check" size={14} />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           <button
             type="button"
             className={`composer__quota${quotaOpen ? ' is-on' : ''}`}

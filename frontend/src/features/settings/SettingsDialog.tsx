@@ -9,7 +9,10 @@ import {
 } from '../../core/api/client'
 import type {
   Metrics,
-  SettingsPatch,
+  ModelProfileInput,
+  ModelProfileView,
+  ModelsView,
+  ModelTestResult,
   SettingsView,
   SkillError,
   SkillInfo,
@@ -177,35 +180,162 @@ export function SettingsDialog({
 
 // ————————————————— 模型与额度 —————————————————
 
+/** 新增 / 编辑弹层的表单草稿：数字按字符串收，提交前统一校验。 */
+interface ModelDraft {
+  name: string
+  provider: string
+  base_url: string
+  model: string
+  api_key: string
+  session_header: string
+  usage_schema: 'openai' | 'anthropic'
+  timeout: string
+  max_tokens: string
+  images: boolean
+  context_window: string
+  max_output_tokens: string
+  safety_margin_tokens: string
+  reasoning_effort: string
+  temperature: string
+}
+
+/** 常见 provider 标签（只是输入建议；后端把它当类型标签随档案保存）。 */
+const MODEL_PROVIDERS = [
+  'openai_compat',
+  'anthropic_compat',
+  'openai',
+  'anthropic',
+  'deepseek',
+  'opencode-go',
+  'ollama',
+]
+
+function modelDraft(profile: ModelProfileView | null): ModelDraft {
+  return {
+    name: profile?.name ?? '',
+    provider: profile?.provider ?? 'openai_compat',
+    base_url: profile?.base_url ?? '',
+    model: profile?.model ?? '',
+    api_key: '',
+    session_header: profile?.session_header ?? '',
+    usage_schema: profile?.usage_schema === 'anthropic' ? 'anthropic' : 'openai',
+    timeout: String(profile?.timeout ?? 120),
+    max_tokens: String(profile?.max_tokens ?? 2048),
+    images: profile?.images ?? false,
+    context_window: profile && profile.context_window > 0 ? String(profile.context_window) : '',
+    max_output_tokens:
+      profile && profile.max_output_tokens > 0 ? String(profile.max_output_tokens) : '',
+    safety_margin_tokens:
+      profile && profile.safety_margin_tokens > 0 ? String(profile.safety_margin_tokens) : '',
+    reasoning_effort: profile?.reasoning_effort ?? '',
+    temperature: profile?.temperature == null ? '' : String(profile.temperature),
+  }
+}
+
+function nonNegIntText(raw: string): number | null {
+  const text = raw.trim()
+  if (text === '') return 0
+  const value = Number(text)
+  return Number.isInteger(value) && value >= 0 ? value : null
+}
+
+/** 把草稿校验成提交体；不合法时只回一句人能看懂的原因。 */
+function buildModelPayload(
+  draft: ModelDraft,
+  editing: ModelProfileView | null,
+): { payload: ModelProfileInput } | { error: string } {
+  const name = draft.name.trim()
+  const baseUrl = draft.base_url.trim()
+  const model = draft.model.trim()
+  if (!name || !baseUrl || !model) return { error: '显示名称、Base URL、模型名都不能为空' }
+  const timeout = Number(draft.timeout.trim() || '120')
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    return { error: '超时必须是大于 0 的数字（秒）' }
+  }
+  const maxTokens = Number(draft.max_tokens.trim() || '2048')
+  if (!Number.isInteger(maxTokens) || maxTokens < 1) {
+    return { error: '最大输出 tokens 必须是不小于 1 的整数' }
+  }
+  const contextWindow = nonNegIntText(draft.context_window)
+  if (contextWindow === null) return { error: '上下文窗口必须是非负整数（0 或留空 = 未声明）' }
+  const maxOutput = nonNegIntText(draft.max_output_tokens)
+  if (maxOutput === null) return { error: '输出预留必须是非负整数（0 或留空 = 沿用最大输出）' }
+  const safetyMargin = nonNegIntText(draft.safety_margin_tokens)
+  if (safetyMargin === null) return { error: '安全余量必须是非负整数（0 或留空 = 自动 5%）' }
+  const payload: ModelProfileInput = {
+    name,
+    provider: draft.provider.trim() || 'openai_compat',
+    base_url: baseUrl,
+    model,
+    session_header: draft.session_header.trim(),
+    usage_schema: draft.usage_schema,
+    timeout,
+    max_tokens: maxTokens,
+    images: draft.images,
+    context_window: contextWindow,
+    max_output_tokens: maxOutput,
+    safety_margin_tokens: safetyMargin,
+    reasoning_effort: draft.reasoning_effort.trim(),
+  }
+  const temp = draft.temperature.trim()
+  if (temp !== '') {
+    const value = Number(temp)
+    if (!Number.isFinite(value) || value < 0 || value > 2) {
+      return { error: '温度需在 0 到 2 之间（留空 = 用接口默认）' }
+    }
+    payload.temperature = value
+  }
+  const key = draft.api_key.trim()
+  if (key !== '') payload.api_key = key
+  // 编辑时密钥留空 = 不改（GET 只回掩码，把掩码写回去等于把密钥毁掉）；
+  // 新增时留空 = 明确无鉴权（本地网关）。
+  else if (editing === null) payload.api_key = ''
+  return { payload }
+}
+
+interface TestOutcome {
+  ok: boolean
+  text: string
+}
+
+function describeTest(res: ModelTestResult): TestOutcome {
+  if (res.ok) {
+    return {
+      ok: true,
+      text: `连接正常 · ${res.latency_ms}ms${res.reply ? ` · 回复「${res.reply}」` : ''}`,
+    }
+  }
+  return { ok: false, text: `连接失败：${res.error ?? '未知错误'}` }
+}
+
+/**
+ * 模型与额度：多模型档案列表（增删改 + 测试连接）+ 默认 / 辅助任务模型选择 + 上下文保护 + 用量。
+ *
+ * 所有写操作走 `/models*`（先校验、热替换运行时、再原子落盘）；模型切换对下一轮生效，
+ * 正在跑的这一轮不被打断。密钥只回显前缀，编辑时留空表示不改。
+ */
 export function ModelPane({ readOnly }: { readOnly: boolean }) {
+  const [catalog, setCatalog] = useState<ModelsView | null>(null)
   const [settings, setSettings] = useState<SettingsView | null>(null)
   const [usage, setUsage] = useState<UsageView | null>(null)
-  const [draft, setDraft] = useState<Record<string, string>>({})
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState<string | null>(null)
+  const [testing, setTesting] = useState<string | null>(null)
+  const [results, setResults] = useState<Record<string, TestOutcome>>({})
+  const [editing, setEditing] = useState<{ profile: ModelProfileView | null; seq: number } | null>(
+    null,
+  )
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
   useEffect(() => {
     let alive = true
-    Promise.all([api.settings(), api.usage()])
-      .then(([nextSettings, nextUsage]) => {
+    Promise.all([api.models(), api.usage(), api.settings()])
+      .then(([nextCatalog, nextUsage, nextSettings]) => {
         if (!alive) return
-        setSettings(nextSettings)
+        setCatalog(nextCatalog)
         setUsage(nextUsage)
-        setDraft({
-          base_url: nextSettings.base_url,
-          model: nextSettings.model,
-          provider: nextSettings.provider,
-          session_header: nextSettings.session_header,
-          timeout: String(nextSettings.timeout),
-          max_tokens: String(nextSettings.max_tokens),
-          api_key: '',
-          // 预算三项后端 `GET /settings` 只回**解析后**的 token_guard，不回原始配置值，
-          // 所以不预填：留空 = 不修改，避免把"当前生效的窗口"误写成显式覆盖。
-          context_window: '',
-          max_output_tokens: '',
-          safety_margin_tokens: '',
-        })
+        setSettings(nextSettings)
       })
       .catch((exc: unknown) => {
         if (alive) setError(message(exc))
@@ -215,61 +345,13 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
     }
   }, [])
 
-  function set(key: string, value: string) {
-    setDraft((prev) => ({ ...prev, [key]: value }))
-    setNotice('')
-  }
-
-  async function save() {
-    if (busy) return
-    setBusy(true)
-    setError(null)
-    setNotice('')
+  const refreshSettings = useCallback(async () => {
     try {
-      const patch: SettingsPatch = {
-        base_url: draft.base_url ?? '',
-        model: draft.model ?? '',
-        provider: draft.provider ?? '',
-        session_header: draft.session_header ?? '',
-        timeout: Number(draft.timeout) || 120,
-        max_tokens: Number(draft.max_tokens) || 2048,
-      }
-      // 上下文预算三项只在填了数字时提交：空 = 不改（后端 0 表示"未声明/自动"）。
-      const budget: Array<['context_window' | 'max_output_tokens' | 'safety_margin_tokens', string]> = [
-        ['context_window', draft.context_window ?? ''],
-        ['max_output_tokens', draft.max_output_tokens ?? ''],
-        ['safety_margin_tokens', draft.safety_margin_tokens ?? ''],
-      ]
-      for (const [key, raw] of budget) {
-        const trimmed = raw.trim()
-        if (trimmed === '') continue
-        const value = Number(trimmed)
-        if (!Number.isInteger(value) || value < 0) {
-          setError(
-            key === 'context_window'
-              ? '上下文窗口必须是非负整数（0 = 未声明）'
-              : key === 'max_output_tokens'
-                ? '输出预留必须是非负整数（0 = 沿用 max_tokens）'
-                : '安全余量必须是非负整数（0 = 自动 5%）',
-          )
-          setBusy(false)
-          return
-        }
-        patch[key] = value
-      }
-      // 密钥输入框留空表示"不改"：GET 只回掩码，把掩码写回去等于把密钥毁掉。
-      if (draft.api_key) patch.api_key = draft.api_key
-      const next = await api.patchSettings(patch)
-      setSettings(next)
-      setDraft((prev) => ({ ...prev, api_key: '' }))
-      setNotice('已保存，下一轮对话起生效')
-      setUsage(await api.usage())
-    } catch (exc: unknown) {
-      setError(message(exc))
-    } finally {
-      setBusy(false)
+      setSettings(await api.settings())
+    } catch {
+      // 设置视图刷新失败不覆盖已成功的模型保存结果；下次进入设置页会重新读。
     }
-  }
+  }, [])
 
   async function refreshUsage() {
     try {
@@ -279,36 +361,117 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
     }
   }
 
+  async function setPreference(patch: { default_id?: string; aux_id?: string | null }) {
+    if (busy) return
+    setBusy('pref')
+    setError(null)
+    setNotice('')
+    try {
+      const next = await api.setModelPreferences(patch)
+      setCatalog(next)
+      void refreshSettings()
+      setNotice(patch.default_id ? '已切换默认模型，下一轮对话生效' : '已更新辅助任务模型，下一轮生效')
+    } catch (exc: unknown) {
+      setError(message(exc))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function runTest(id: string) {
+    if (testing) return
+    setTesting(id)
+    setError(null)
+    setResults((prev) => {
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+    try {
+      const res = await api.testModel(id)
+      setResults((prev) => ({ ...prev, [id]: describeTest(res) }))
+    } catch (exc: unknown) {
+      setResults((prev) => ({ ...prev, [id]: { ok: false, text: `测试失败：${message(exc)}` } }))
+    } finally {
+      setTesting(null)
+    }
+  }
+
+  async function remove(id: string) {
+    if (busy) return
+    setBusy(id)
+    setError(null)
+    setNotice('')
+    try {
+      const next = await api.deleteModel(id)
+      setCatalog(next)
+      setConfirmDelete(null)
+      void refreshSettings()
+      setNotice('已删除模型')
+    } catch (exc: unknown) {
+      setError(message(exc))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  function handleSaved(next: ModelsView, savedId: string, keepOpen: boolean) {
+    setCatalog(next)
+    void refreshSettings()
+    setNotice('已保存，下一轮对话生效')
+    if (!keepOpen) {
+      setEditing(null)
+      return
+    }
+    if (savedId) {
+      // 新建后保持弹层打开：把编辑目标换成刚保存的档案，第二次保存走 PATCH 而不是再建一条。
+      setEditing((prev) =>
+        prev
+          ? { ...prev, profile: next.models.find((item) => item.id === savedId) ?? prev.profile }
+          : prev,
+      )
+    }
+  }
+
   const remote = usage?.remote
+  const models = catalog?.models ?? []
 
   if (readOnly) {
     return (
       <div className="pane">
         <h3 className="pane__title">
-          模型连接 <span className="pane__tag">只读</span>
+          模型 <span className="pane__tag">只读</span>
         </h3>
         {error ? (
           <div className="small cap__error">{error}</div>
-        ) : !settings ? (
+        ) : !catalog ? (
           <div className="small faint">读取中…</div>
+        ) : models.length === 0 ? (
+          <div className="small faint">还没有配置模型。</div>
         ) : (
-          <dl className="readlist">
-            <div>
-              <dt>模型</dt>
-              <dd>{settings.model || '未设置'}</dd>
-            </div>
-            <div>
-              <dt>服务地址</dt>
-              <dd className="mono">{settings.base_url || '未设置'}</dd>
-            </div>
-            <div>
-              <dt>API Key</dt>
-              <dd className="mono">{settings.api_key_set ? settings.api_key_masked : '未设置'}</dd>
-            </div>
-          </dl>
+          <div className="modellist">
+            {models.map((item) => (
+              <div className="modelrow modelrow--static" key={item.id}>
+                <div className="modelrow__glyph" aria-hidden="true">
+                  {(item.name.trim()[0] ?? 'M').toUpperCase()}
+                </div>
+                <div className="modelrow__main">
+                  <div className="modelrow__name">
+                    <b>{item.name}</b>
+                    {item.is_default && <span className="badge badge--ok">默认</span>}
+                    {item.is_aux && <span className="badge badge--unknown">辅助</span>}
+                  </div>
+                  <div className="modelrow__meta">
+                    <span className="tag">{item.provider}</span>
+                    <span className="mono">{item.model}</span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
         )}
         <p className="pane__hint">
-          手机上不提供修改模型与能力开关，避免误触把助手关掉；要改这些请到桌面端。
+          手机上不提供修改模型，避免误触；要添加、编辑或切换模型请到桌面端。
         </p>
         <UsageBlocks usage={usage} remote={remote} />
       </div>
@@ -318,127 +481,516 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
   return (
     <div className="pane">
       <div className="pane__head">
-        <h3 className="pane__title">模型连接</h3>
-        <span className="small faint mono">{settings?.config_path ?? '读取中…'}</span>
+        <h3 className="pane__title">自定义模型</h3>
+        {catalog?.path ? <span className="small faint mono">{catalog.path}</span> : null}
         <div className="grow" />
         <button type="button" className="btn btn--ghost btn--tiny" onClick={() => void refreshUsage()}>
           刷新用量
         </button>
-      </div>
-
-      {!settings && !error ? (
-        <div className="small faint">读取中…</div>
-      ) : (
-        <div className="settings__grid">
-          <label className="field">
-            <span className="field__label">Base URL</span>
-            <input
-              className="field__input"
-              value={draft.base_url ?? ''}
-              onChange={(event) => set('base_url', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">模型</span>
-            <input
-              className="field__input"
-              value={draft.model ?? ''}
-              onChange={(event) => set('model', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">Provider 名</span>
-            <input
-              className="field__input"
-              value={draft.provider ?? ''}
-              onChange={(event) => set('provider', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">API Key（留空不改）</span>
-            <input
-              className="field__input"
-              type="password"
-              placeholder={settings?.api_key_set ? settings.api_key_masked : '未设置'}
-              value={draft.api_key ?? ''}
-              onChange={(event) => set('api_key', event.target.value)}
-              autoComplete="off"
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">会话头</span>
-            <input
-              className="field__input"
-              value={draft.session_header ?? ''}
-              onChange={(event) => set('session_header', event.target.value)}
-              placeholder="无则留空"
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">超时 / 秒</span>
-            <input
-              className="field__input"
-              type="number"
-              min="1"
-              value={draft.timeout ?? ''}
-              onChange={(event) => set('timeout', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">上下文窗口 / tokens（0 或留空 = 未声明）</span>
-            <input
-              className="field__input"
-              type="number"
-              min="0"
-              value={draft.context_window ?? ''}
-              placeholder="例如 128000"
-              onChange={(event) => set('context_window', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">输出预留 / tokens（0 或留空 = 沿用最大输出）</span>
-            <input
-              className="field__input"
-              type="number"
-              min="0"
-              value={draft.max_output_tokens ?? ''}
-              placeholder="例如 8192"
-              onChange={(event) => set('max_output_tokens', event.target.value)}
-            />
-          </label>
-          <label className="field">
-            <span className="field__label">安全余量 / tokens（0 或留空 = 自动 5%）</span>
-            <input
-              className="field__input"
-              type="number"
-              min="0"
-              value={draft.safety_margin_tokens ?? ''}
-              placeholder="例如 4000"
-              onChange={(event) => set('safety_margin_tokens', event.target.value)}
-            />
-          </label>
-        </div>
-      )}
-
-      {settings?.token_guard && <TokenGuardCard guard={settings.token_guard} />}
-
-      <div className="pane__actions">
-        <span className="small faint grow">
-          密钥只回显前缀；保存后立即重建 provider，无需重启。
-        </span>
-        {notice ? <span className="small settings__notice">{notice}</span> : null}
-        {error ? <span className="small cap__error">{error}</span> : null}
         <button
           type="button"
-          className="btn btn--primary"
-          disabled={busy || !settings}
-          onClick={() => void save()}
+          className="btn btn--primary btn--tiny"
+          disabled={!catalog}
+          onClick={() => setEditing({ profile: null, seq: Date.now() })}
         >
-          {busy ? '保存中…' : '保存'}
+          <Icon name="plus" size={13} />
+          添加模型
         </button>
       </div>
 
+      {error ? <div className="small cap__error">{error}</div> : null}
+
+      {!catalog && !error ? (
+        <div className="small faint">读取中…</div>
+      ) : models.length === 0 ? (
+        <div className="small faint">还没有配置模型，点「添加模型」新建一条。</div>
+      ) : (
+        <div className="modellist" aria-label="自定义模型列表">
+          {models.map((item) => {
+            const result = results[item.id]
+            return (
+              <div
+                className={`modelrow${item.is_default ? ' is-default' : ''}`}
+                key={item.id}
+                data-model-id={item.id}
+              >
+                <div className="modelrow__glyph" aria-hidden="true">
+                  {(item.name.trim()[0] ?? 'M').toUpperCase()}
+                </div>
+                <div className="modelrow__main">
+                  <div className="modelrow__name">
+                    <b>{item.name}</b>
+                    {item.is_default && <span className="badge badge--ok">默认</span>}
+                    {item.is_aux && <span className="badge badge--unknown">辅助</span>}
+                  </div>
+                  <div className="modelrow__meta">
+                    <span className="tag">{item.provider}</span>
+                    <span className="mono">{item.model}</span>
+                  </div>
+                  <div className="modelrow__url mono" title={item.base_url}>
+                    {item.base_url}
+                  </div>
+                  {result ? (
+                    <div
+                      className={`modelrow__test ${result.ok ? 'is-ok' : 'is-fail'}`}
+                      role="status"
+                    >
+                      {result.ok ? <Icon name="check" size={12} /> : <Icon name="alert" size={12} />}
+                      <span>{result.text}</span>
+                    </div>
+                  ) : null}
+                  {confirmDelete === item.id ? (
+                    <div className="modelrow__confirm" role="alert">
+                      <span>确定删除「{item.name}」？</span>
+                      <button
+                        type="button"
+                        className="btn btn--danger btn--tiny"
+                        disabled={busy !== null}
+                        onClick={() => void remove(item.id)}
+                      >
+                        {busy === item.id ? '删除中…' : '确认删除'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--tiny"
+                        disabled={busy !== null}
+                        onClick={() => setConfirmDelete(null)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+                <div className="modelrow__actions">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="测试连接：发一次最小补全请求验证这条档案能连上"
+                    aria-label={`测试连接 ${item.name}`}
+                    disabled={testing !== null}
+                    onClick={() => void runTest(item.id)}
+                  >
+                    {testing === item.id ? (
+                      <Icon name="loader" size={15} />
+                    ) : (
+                      <Icon name="zap" size={15} />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="编辑模型"
+                    aria-label={`编辑 ${item.name}`}
+                    onClick={() => setEditing({ profile: item, seq: Date.now() })}
+                  >
+                    <Icon name="pencil" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn--danger"
+                    title={
+                      item.is_default ? '默认模型不能删除，请先切换默认模型' : '删除模型'
+                    }
+                    aria-label={`删除 ${item.name}`}
+                    disabled={item.is_default || busy !== null}
+                    onClick={() => setConfirmDelete(item.id)}
+                  >
+                    <Icon name="trash" size={15} />
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {catalog && models.length > 0 ? (
+        <>
+          <div className="modelprefs">
+            <label className="field">
+              <span className="field__label">默认模型</span>
+              <select
+                className="field__input"
+                aria-label="默认模型"
+                value={catalog.default_id ?? ''}
+                disabled={busy !== null}
+                onChange={(event) => void setPreference({ default_id: event.target.value })}
+              >
+                {models.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}（{item.model}）
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span className="field__label">辅助任务模型（标题、摘要、记忆抽取等后台小任务）</span>
+              <select
+                className="field__input"
+                aria-label="辅助任务模型"
+                value={catalog.aux_id ?? ''}
+                disabled={busy !== null}
+                onChange={(event) =>
+                  void setPreference({ aux_id: event.target.value ? event.target.value : null })
+                }
+              >
+                <option value="">跟随默认模型</option>
+                {models.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}（{item.model}）
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <p className="pane__hint">
+            会话没有单独指定模型时使用默认模型；辅助任务模型留空则跟随默认模型。切换后下一轮对话生效，
+            正在跑的这一轮不会被打断；每个会话也可以在输入框下方单独切换模型。
+          </p>
+        </>
+      ) : null}
+
+      {notice ? <div className="small settings__notice">{notice}</div> : null}
+
+      {settings?.token_guard && <TokenGuardCard guard={settings.token_guard} />}
+
       <UsageBlocks usage={usage} remote={remote} />
+
+      {editing ? (
+        <ModelEditor
+          key={editing.seq}
+          profile={editing.profile}
+          existingIds={models.map((item) => item.id)}
+          onClose={() => setEditing(null)}
+          onSaved={handleSaved}
+        />
+      ) : null}
+    </div>
+  )
+}
+
+/** 添加 / 编辑模型弹层：保存即生效；「保存并测试」会先保存再对刚保存的档案测一次连接。 */
+function ModelEditor({
+  profile,
+  existingIds,
+  onClose,
+  onSaved,
+}: {
+  profile: ModelProfileView | null
+  existingIds: string[]
+  onClose: () => void
+  onSaved: (next: ModelsView, savedId: string, keepOpen: boolean) => void
+}) {
+  const [draft, setDraft] = useState<ModelDraft>(() => modelDraft(profile))
+  const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState('')
+  const [result, setResult] = useState<TestOutcome | null>(null)
+
+  const set = <K extends keyof ModelDraft>(key: K, value: ModelDraft[K]) => {
+    setDraft((prev) => ({ ...prev, [key]: value }))
+    setNotice('')
+    setError(null)
+  }
+
+  async function save(alsoTest: boolean) {
+    if (busy || testing) return
+    const built = buildModelPayload(draft, profile)
+    if ('error' in built) {
+      setError(built.error)
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setNotice('')
+    setResult(null)
+    try {
+      let next: ModelsView
+      let savedId: string
+      if (profile) {
+        next = await api.patchModel(profile.id, built.payload)
+        savedId = profile.id
+      } else {
+        next = await api.createModel(built.payload)
+        const created = next.models.find((item) => !existingIds.includes(item.id))
+        savedId = created?.id ?? ''
+      }
+      onSaved(next, savedId, alsoTest)
+      if (!alsoTest) {
+        if (!profile) onClose()
+        return
+      }
+      if (!savedId) {
+        setNotice('已保存；未定位到新模型，未能自动测试连接')
+        return
+      }
+      setTesting(true)
+      try {
+        setResult(describeTest(await api.testModel(savedId)))
+      } catch (exc: unknown) {
+        setResult({ ok: false, text: `测试失败：${message(exc)}` })
+      } finally {
+        setTesting(false)
+      }
+    } catch (exc: unknown) {
+      setError(message(exc))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const working = busy || testing
+
+  return (
+    <div
+      className="backdrop"
+      onClick={() => {
+        if (!working) onClose()
+      }}
+    >
+      <div
+        className="dialog dialog--model"
+        role="dialog"
+        aria-modal="true"
+        aria-label={profile ? `编辑模型 ${profile.name}` : '添加模型'}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="dialog__head dialog__head--row">
+          <div className="dialog__title">
+            {profile ? '编辑模型' : '添加模型'}
+            <span className="faint small">保存即生效 · 密钥只回显前缀</span>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            disabled={working}
+            aria-label="关闭"
+            title="关闭（Esc）"
+          >
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        <div className="dialog__body modeldlg__body">
+          <div className="settings__grid">
+            <label className="field">
+              <span className="field__label">显示名称</span>
+              <input
+                className="field__input"
+                value={draft.name}
+                placeholder="例如 DeepSeek V3.2"
+                onChange={(event) => set('name', event.target.value)}
+                autoFocus
+              />
+            </label>
+            <label className="field">
+              <span className="field__label">模型名</span>
+              <input
+                className="field__input"
+                value={draft.model}
+                placeholder="例如 deepseek-chat"
+                onChange={(event) => set('model', event.target.value)}
+              />
+            </label>
+            <label className="field field--wide">
+              <span className="field__label">Base URL</span>
+              <input
+                className="field__input mono"
+                value={draft.base_url}
+                placeholder="https://api.deepseek.com/v1"
+                onChange={(event) => set('base_url', event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span className="field__label">类型（provider 标签）</span>
+              <input
+                className="field__input"
+                value={draft.provider}
+                list="ua-model-providers"
+                placeholder="openai_compat"
+                onChange={(event) => set('provider', event.target.value)}
+              />
+              <datalist id="ua-model-providers">
+                {MODEL_PROVIDERS.map((name) => (
+                  <option key={name} value={name} />
+                ))}
+              </datalist>
+            </label>
+            <label className="field">
+              <span className="field__label">
+                API Key
+                {profile?.api_key_set
+                  ? `（已设置 ${profile.api_key_masked}，留空不改）`
+                  : '（留空 = 无鉴权）'}
+              </span>
+              <input
+                className="field__input"
+                type="password"
+                autoComplete="off"
+                value={draft.api_key}
+                placeholder={profile?.api_key_set ? profile.api_key_masked : 'sk-…'}
+                onChange={(event) => set('api_key', event.target.value)}
+              />
+            </label>
+          </div>
+
+          <details className="adv__fold modeldlg__adv">
+            <summary>
+              高级设置
+              <span className="faint small">上下文窗口、超时、用量协议、推理强度</span>
+            </summary>
+            <div className="settings__grid modeldlg__advgrid">
+              <label className="field">
+                <span className="field__label">会话头</span>
+                <input
+                  className="field__input"
+                  value={draft.session_header}
+                  placeholder="无则留空"
+                  onChange={(event) => set('session_header', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">用量协议</span>
+                <select
+                  className="field__input"
+                  value={draft.usage_schema}
+                  onChange={(event) =>
+                    set(
+                      'usage_schema',
+                      event.target.value === 'anthropic' ? 'anthropic' : 'openai',
+                    )
+                  }
+                >
+                  <option value="openai">openai（兼容接口）</option>
+                  <option value="anthropic">anthropic</option>
+                </select>
+              </label>
+              <label className="field">
+                <span className="field__label">超时 / 秒</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="1"
+                  value={draft.timeout}
+                  onChange={(event) => set('timeout', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">最大输出 / tokens</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="1"
+                  value={draft.max_tokens}
+                  onChange={(event) => set('max_tokens', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">上下文窗口 / tokens（0 或留空 = 未声明）</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="0"
+                  value={draft.context_window}
+                  placeholder="例如 128000"
+                  onChange={(event) => set('context_window', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">输出预留 / tokens（0 或留空 = 沿用最大输出）</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="0"
+                  value={draft.max_output_tokens}
+                  placeholder="例如 8192"
+                  onChange={(event) => set('max_output_tokens', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">安全余量 / tokens（0 或留空 = 自动 5%）</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="0"
+                  value={draft.safety_margin_tokens}
+                  placeholder="例如 4000"
+                  onChange={(event) => set('safety_margin_tokens', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">推理强度（留空 = 不传）</span>
+                <input
+                  className="field__input"
+                  value={draft.reasoning_effort}
+                  placeholder="low / medium / high"
+                  onChange={(event) => set('reasoning_effort', event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span className="field__label">温度（0–2，留空 = 用接口默认）</span>
+                <input
+                  className="field__input"
+                  type="number"
+                  min="0"
+                  max="2"
+                  step="0.1"
+                  value={draft.temperature}
+                  placeholder="例如 0.7"
+                  onChange={(event) => set('temperature', event.target.value)}
+                />
+              </label>
+              <label className="field field--check">
+                <span className="field__label">输入能力</span>
+                <span className="modeldlg__check">
+                  <input
+                    type="checkbox"
+                    checked={draft.images}
+                    onChange={(event) => set('images', event.target.checked)}
+                  />
+                  <span>支持图片输入</span>
+                </span>
+              </label>
+            </div>
+          </details>
+
+          {result ? (
+            <div className={`modeldlg__result ${result.ok ? 'is-ok' : 'is-fail'}`} role="status">
+              {result.ok ? <Icon name="check" size={13} /> : <Icon name="alert" size={13} />}
+              <span>{result.text}</span>
+            </div>
+          ) : null}
+          {notice ? <div className="small settings__notice">{notice}</div> : null}
+          {error ? <div className="small cap__error">{error}</div> : null}
+        </div>
+
+        <div className="dialog__foot">
+          <span className="small faint grow">
+            {profile ? '名称、地址、模型与参数改动保存后下一轮生效。' : '新建后可在列表里点 ⚡ 随时测试连接。'}
+          </span>
+          <button type="button" className="btn btn--ghost" disabled={working} onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn--ghost"
+            disabled={working}
+            onClick={() => void save(true)}
+          >
+            {testing ? '测试中…' : '保存并测试'}
+          </button>
+          <button
+            type="button"
+            className="btn btn--primary"
+            disabled={working}
+            onClick={() => void save(false)}
+          >
+            {busy ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </div>
     </div>
   )
 }

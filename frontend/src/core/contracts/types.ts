@@ -74,6 +74,8 @@ export interface SessionMeta {
   parent_session: string | null
   personal?: boolean
   format_version: number
+  /** 会话绑定的模型档案 id（models.json）；null/缺省 = 跟随默认模型。 */
+  model_id?: string | null
 }
 
 /** 落盘事件的信封：seq 连续、type 是闭集、data 是载荷。 */
@@ -658,6 +660,71 @@ export interface SettingsPatch {
   max_output_tokens?: number
   /** 安全余量（0 = 自动 5%）。 */
   safety_margin_tokens?: number
+}
+
+/** 一条模型档案（`GET /models` 的单项投影；密钥只回掩码，不回完整 key）。 */
+export interface ModelProfileView {
+  id: string
+  name: string
+  provider: string
+  base_url: string
+  model: string
+  api_key_masked: string
+  api_key_set: boolean
+  api_key_len: number
+  session_header: string
+  usage_schema: string
+  timeout: number
+  max_tokens: number
+  images: boolean
+  context_window: number
+  max_output_tokens: number
+  safety_margin_tokens: number
+  reasoning_effort: string
+  reasoning_in_output: boolean | null
+  temperature: number | null
+  is_default: boolean
+  is_aux: boolean
+}
+
+/** `GET /models`：全部模型档案 + 默认模型 / 辅助任务模型选择 + 存储路径。 */
+export interface ModelsView {
+  version: number
+  default_id: string | null
+  aux_id: string | null
+  models: ModelProfileView[]
+  path?: string
+}
+
+/** 新增 / 修改模型档案的提交体；编辑时 `api_key` 留空 = 不改密钥。 */
+export interface ModelProfileInput {
+  name: string
+  provider?: string
+  base_url: string
+  model: string
+  api_key?: string
+  session_header?: string
+  usage_schema?: 'openai' | 'anthropic'
+  timeout?: number
+  max_tokens?: number
+  images?: boolean
+  context_window?: number
+  max_output_tokens?: number
+  safety_margin_tokens?: number
+  reasoning_effort?: string
+  reasoning_in_output?: boolean | null
+  temperature?: number | null
+}
+
+export type ModelProfilePatch = Partial<ModelProfileInput>
+
+/** 测试连接结果（后端最小补全探测；失败信息已抹掉密钥）。 */
+export interface ModelTestResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+  reply?: string
+  error?: string
 }
 
 /**

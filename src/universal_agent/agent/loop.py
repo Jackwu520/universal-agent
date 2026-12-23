@@ -34,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from universal_agent.agent.drift import DriftDetector
 from universal_agent.agent.inbox import (
@@ -238,6 +238,10 @@ class _PresendOutcome:
     # 压后重建的消息列表；未压缩时为 None（调用方沿用原列表，不重复 `_messages`）。
     messages: list[Message] | None = None
     reason: str = ""
+
+
+# `rebind(selection=...)` 的"不传 = 保持原选择"哨兵：None 本身是有意义的值（跟随默认模型）。
+_REBIND_KEEP = object()
 
 
 class Agent(AgentSupport):
@@ -476,6 +480,7 @@ class Agent(AgentSupport):
         config: AgentConfig | None = None,
         services: Mapping[str, object] | None = None,
         llm: LlmRegistry | None = None,
+        selection: ModelSelection | object | None = _REBIND_KEEP,
     ) -> None:
         """常驻 Agent 在两个 turn 之间换掉**每轮参数**。
 
@@ -488,6 +493,9 @@ class Agent(AgentSupport):
         手里还握着旧对象时，设置页写着新模型、实际请求仍走旧 provider——而且
         `CallSpec.capability` 会一直停在旧模型的窗口。
 
+        `selection` 是会话级模型选择（`SessionMeta.model_id`）：传 None = 跟随新
+        registry 的默认模型；不传 = 保持原选择（`_REBIND_KEEP`）。
+
         运行中拒绝：换掉正在用的执行器，等于让同一次工具调用前后看到两套策略。
         """
         if self._running:
@@ -497,6 +505,8 @@ class Agent(AgentSupport):
             )
         if llm is not None:
             self._llm = llm
+        if selection is not _REBIND_KEEP:
+            self._selection = cast(ModelSelection | None, selection)
         if executor is not None:
             self._executor = executor
             # 换了执行器（权限档位/注册表可能不同）：旧的按需加载集合不能沿用。

@@ -9,6 +9,9 @@ Agent Core 只认 `ModelSelection`（provider + model + params），不认厂商
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import time
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -21,6 +24,8 @@ from universal_agent.model.adapter import (
     LlmAdapter,
     LlmConcurrency,
 )
+from universal_agent.model.catalog import ModelCatalog, ModelProfile
+from universal_agent.model.fold import fold_chunks
 from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
@@ -30,6 +35,8 @@ from universal_agent.model.types import (
     Message,
     StrictModel,
     ToolSchema,
+    message_text,
+    user_text,
 )
 
 # 能力来源的优先级：explicit（用户显式配置）> declared（provider 声明，本轮不实现，
@@ -92,6 +99,10 @@ class LlmRegistry:
         # C5（D11）：Runtime 级共享额度。默认不限制；装配层从 Settings 注入上限。
         self._concurrency = concurrency or LlmConcurrency()
         self._limited_adapters: dict[str, ConcurrencyLimitedAdapter] = {}
+        # 多模型档案（`models.json`）：按档案 id 记住选择与是否本地（隐私审计用）。
+        self._selections: dict[str, ModelSelection] = {}
+        self._local_providers: dict[str, bool] = {}
+        self._aux: ModelSelection | None = None
 
     # —— 注册 ——
 
@@ -101,20 +112,42 @@ class LlmRegistry:
         *,
         name: str | None = None,
         make_default: ModelSelection | None = None,
+        local: bool = False,
     ) -> None:
         """`name` 是**部署名**（如 `opencode-go`），默认取协议名（如 `openai_compat`）。
 
         两者必须分开：同一个 `openai_compat` 适配器可以被装配成多个网关实例，
         session 里记录的应该是用户认识的那个名字，而不是协议名。
+        `local` 标记该部署是否本地（回环地址），供主动认知的隐私审计沿用。
         """
         key = name or adapter.name
         if key in self._adapters:
             raise ValueError(f"adapter already registered: {key}")
         self._adapters[key] = adapter
+        self._local_providers[key] = local
         if make_default is not None:
             self._default = make_default
+            self._selections[key] = make_default
             if make_default.capability is not None:
                 self._capabilities[key] = make_default.capability
+
+    def selection_for_profile(self, profile_id: str) -> ModelSelection | None:
+        """档案 id → `ModelSelection`；不存在返回 None（调用方回落到默认模型）。"""
+        return self._selections.get(profile_id)
+
+    def provider_is_local(self, provider: str) -> bool:
+        """注册时标记的本地部署（回环 Base URL）。未登记的按非本地处理。"""
+        return self._local_providers.get(provider, False)
+
+    def set_aux_selection(self, selection: ModelSelection | None) -> None:
+        """辅助任务模型（主动认知/后台提炼等）；None = 跟随默认模型。"""
+        self._aux = selection
+
+    @property
+    def aux_selection(self) -> ModelSelection:
+        if self._aux is not None:
+            return self._aux
+        return self.default_selection
 
     def set_trace_store(self, store: Any | None) -> None:
         """把旁路追踪器注入所有支持它的适配器；关闭时传 None 即完全静默。"""
@@ -124,6 +157,7 @@ class LlmRegistry:
 
     def set_default(self, selection: ModelSelection) -> None:
         self._default = selection
+        self._selections.setdefault(selection.provider, selection)
         if selection.capability is not None:
             self._capabilities[selection.provider] = selection.capability
 
@@ -272,8 +306,90 @@ class LlmRegistry:
                 params=_params_from_env(env),
                 capability=_capability_from_env(env),
             ),
+            local=_url_is_local(env["UA_LLM_BASE_URL"]),
         )
         return registry
+
+    @classmethod
+    def from_catalog(
+        cls,
+        catalog: ModelCatalog,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> LlmRegistry:
+        """按 `models.json` 装配**全部**模型档案。
+
+        注册键 = 档案 id（`m_xxx`），因此两份指向同一网关的档案互不覆盖；会话里
+        `model_id` 直接映射到档案选择。缺默认档案（空表）必须 `ConfigError`，
+        不允许留下一个没有默认选择的 registry。
+        """
+        if not catalog.models:
+            raise ConfigError("model catalog has no models")
+        default = catalog.default_profile()
+        if default is None:  # pragma: no cover - 上面已挡空表
+            raise ConfigError("model catalog has no default model")
+        registry = cls()
+        for profile in catalog.models:
+            selection = _selection_from_profile(profile)
+            registry.register(
+                OpenAiCompatAdapter(_config_from_profile(profile), transport=transport),
+                name=profile.id,
+                make_default=selection if profile.id == default.id else None,
+                local=_url_is_local(profile.base_url),
+            )
+            registry._selections[profile.id] = selection
+        registry._default = registry._selections[default.id]
+        aux = catalog.aux_profile()
+        if aux is not None:
+            registry._aux = registry._selections[aux.id]
+        return registry
+
+
+def _url_is_local(base_url: str) -> bool:
+    host = (base_url or "").strip().lower()
+    return host.startswith(
+        ("http://127.0.0.1", "http://localhost", "http://[::1]", "https://127.0.0.1")
+    )
+
+
+def _config_from_profile(profile: ModelProfile) -> OpenAiCompatConfig:
+    return OpenAiCompatConfig(
+        base_url=profile.base_url,
+        api_key=SecretStr(profile.api_key),
+        usage_schema="anthropic" if profile.usage_schema == "anthropic" else "openai",
+        timeout=profile.timeout,
+        session_header=profile.session_header or None,
+        extra_body={"reasoning_effort": profile.reasoning_effort}
+        if profile.reasoning_effort
+        else {},
+    )
+
+
+def _capability_from_profile(profile: ModelProfile) -> ModelCapability:
+    if profile.context_window <= 0 and profile.max_output_tokens <= 0:
+        return ModelCapability(
+            reasoning_in_output=profile.reasoning_in_output,
+            note=f"no explicit capability in model profile {profile.id}",
+        )
+    return ModelCapability(
+        context_window=profile.context_window or None,
+        max_output_tokens=profile.max_output_tokens or None,
+        reasoning_in_output=profile.reasoning_in_output,
+        source="explicit",
+        note=f"from model profile {profile.id}",
+    )
+
+
+def _selection_from_profile(profile: ModelProfile) -> ModelSelection:
+    params: dict[str, Any] = {"max_tokens": profile.max_tokens}
+    if profile.temperature is not None:
+        params["temperature"] = profile.temperature
+    return ModelSelection(
+        provider=profile.id,
+        model=profile.model,
+        params=params,
+        capability=_capability_from_profile(profile),
+    )
 
 
 _SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
@@ -332,3 +448,63 @@ def _params_from_env(env: Mapping[str, str]) -> dict[str, Any]:
     if env.get("UA_LLM_TEMPERATURE"):
         params["temperature"] = float(env["UA_LLM_TEMPERATURE"])
     return params
+
+
+async def probe_profile(
+    profile: ModelProfile,
+    *,
+    request_timeout: float = 20.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """对一条模型档案发一次最小补全请求测试连接。
+
+    只回 `ok` / `latency_ms` / `reply`（截断）或 `error`（截断且抹掉密钥），
+    不建第二套注册体系、不改运行时状态；调用方（设置页「测试连接」）自己决定
+    失败怎么展示。`transport` 只给测试注入假网关，生产不传。
+    """
+    timeout = max(1.0, min(profile.timeout, request_timeout))
+    started = time.perf_counter()
+    adapter = OpenAiCompatAdapter(
+        _config_from_profile(profile).model_copy(update={"timeout": timeout}),
+        transport=transport,
+    )
+
+    def _elapsed_ms() -> int:
+        return int((time.perf_counter() - started) * 1000)
+
+    try:
+        registry = LlmRegistry()
+        registry.register(
+            adapter,
+            name=profile.id,
+            make_default=_selection_from_profile(profile),
+            local=_url_is_local(profile.base_url),
+        )
+        spec = registry.prepare()
+        request = registry.build_request(spec, [user_text("ping")]).model_copy(
+            update={"max_tokens": min(profile.max_tokens, 16), "tools": []}
+        )
+        chunks = []
+        async with asyncio.timeout(timeout):
+            async for chunk in adapter.stream(request):
+                chunks.append(chunk)
+        folded = fold_chunks(chunks)
+        return {
+            "ok": True,
+            "latency_ms": _elapsed_ms(),
+            "model": profile.model,
+            "reply": message_text(folded.message)[:80],
+        }
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {str(exc)[:200]}"
+        if profile.api_key:
+            detail = detail.replace(profile.api_key, "***")
+        return {
+            "ok": False,
+            "latency_ms": _elapsed_ms(),
+            "model": profile.model,
+            "error": detail,
+        }
+    finally:
+        with contextlib.suppress(Exception):
+            await adapter.aclose()

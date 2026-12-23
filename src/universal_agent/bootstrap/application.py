@@ -117,11 +117,14 @@ from universal_agent.memory.store import (
     MemoryStore,
     build_memory_tools,
 )
+from universal_agent.model.catalog import MODELS_FILE, ModelCatalog, ModelProfile
 from universal_agent.model.meter import effective_input_budget
 from universal_agent.model.prompt import ContextSource
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelCapability,
+    ModelSelection,
+    probe_profile,
 )
 from universal_agent.model.types import (
     Usage,
@@ -737,8 +740,28 @@ class Runtime(RuntimeSupport):
                 f"invalid UA_EXPERIENCE_EXTRACT={settings.experience_extract!r}; "
                 f"expected one of {sorted(MODES)}"
             )
-        # `llm` 注入点：测试用假 provider，生产用环境变量装配。
-        registry = llm or LlmRegistry.from_env(settings.llm, transport=transport)
+        # `llm` 注入点：测试用假 provider；生产优先按 `models.json` 多档案装配，
+        # 没有档案文件时退回 `.env` 的 `UA_LLM_*`（保持既有部署行为）。
+        startup_catalog: ModelCatalog | None = None
+        if llm is None:
+            try:
+                startup_catalog = ModelCatalog.load(settings.data_dir / MODELS_FILE)
+            except ConfigError as exc:
+                _LOGGER.warning("model catalog ignored at startup: %s", exc)
+                startup_catalog = None
+            if startup_catalog is not None and not startup_catalog.models:
+                startup_catalog = None
+        if llm is not None:
+            registry: LlmRegistry = llm
+        elif startup_catalog is not None:
+            registry = LlmRegistry.from_catalog(startup_catalog, transport=transport)
+            default_profile = startup_catalog.default_profile()
+            if default_profile is not None:
+                settings = refresh_model_budget(
+                    settings, {**settings.llm, **default_profile.to_env()}
+                )
+        else:
+            registry = LlmRegistry.from_env(settings.llm, transport=transport)
         # C5（D11）：从 Settings 注入模型请求并发上限（UA_LLM_MAX_PARALLEL）。
         # 0 = 不限制；正整数 = 全 Runtime（主/子/摘要/提炼/主动/心跳）共享的在途 stream 上限。
         registry.set_max_parallel(settings.llm_max_parallel)
@@ -1419,9 +1442,76 @@ class Runtime(RuntimeSupport):
         }
         return {**from_file, **overridden}
 
+    # ——— 多模型档案（models.json） ———
+
+    @property
+    def models_file(self) -> Path:
+        return self.settings.data_dir / MODELS_FILE
+
+    def _effective_llm_env(self) -> dict[str, str]:
+        """当前生效的默认模型环境：`.env` 之上覆盖 models.json 里的默认档案。"""
+        env = self._llm_env()
+        try:
+            catalog = ModelCatalog.load(self.models_file)
+        except ConfigError:
+            catalog = None
+        if catalog is not None:
+            profile = catalog.default_profile()
+            if profile is not None:
+                return {**env, **profile.to_env()}
+        return env
+
+    def model_catalog(self, *, create: bool = False) -> ModelCatalog:
+        """当前档案表；缺文件时按 `.env` 迁移出一条「默认」档案（`create` 才落盘）。"""
+        catalog = ModelCatalog.load(self.models_file)
+        if catalog is not None:
+            return catalog
+        migrated = ModelCatalog.from_env(self._llm_env())
+        if create and migrated.models:
+            migrated.save(self.models_file)
+        return migrated
+
+    def apply_model_catalog(self, catalog: ModelCatalog) -> ModelCatalog:
+        """校验 → 重算预算 → 落盘 → 热替换 registry；任一步失败都不改动现有运行时。"""
+        if not catalog.models:
+            raise ConfigError("model catalog needs at least one model")
+        llm = LlmRegistry.from_catalog(catalog)
+        default = catalog.default_profile()
+        if default is None:  # pragma: no cover - 上面已挡空表
+            raise ConfigError("model catalog needs a default model")
+        settings = refresh_model_budget(self.settings, {**self._llm_env(), **default.to_env()})
+        shared = getattr(self.llm, "concurrency", None)
+        if shared is not None:
+            llm.attach_concurrency(shared)
+        llm.concurrency.set_max_parallel(settings.llm_max_parallel)
+        catalog.save(self.models_file)
+        self.llm = llm
+        self.settings = settings
+        self.llm_trace_store = LlmTraceStore.from_settings(settings)
+        self.llm.set_trace_store(
+            self.llm_trace_store if self.llm_trace_store.config.enabled else None
+        )
+        return catalog
+
+    def selection_for_meta(self, meta: Any) -> ModelSelection | None:
+        """会话绑定的模型选择；没绑定/档案已删时返回 None（走 registry 默认模型）。"""
+        model_id = getattr(meta, "model_id", None)
+        if not model_id:
+            return None
+        return self.llm.selection_for_profile(str(model_id))
+
+    def model_catalog_view(self) -> dict[str, Any]:
+        catalog = self.model_catalog(create=True)
+        payload = catalog.public()
+        payload["path"] = str(self.models_file)
+        return payload
+
+    async def test_model(self, profile: ModelProfile) -> dict[str, Any]:
+        return await probe_profile(profile)
+
     def settings_view(self) -> dict[str, Any]:
         """给前端的配置投影。**密钥只回掩码**，完整 key 不进 HTTP 响应与日志。"""
-        env = self._llm_env()
+        env = self._effective_llm_env()
         key = env.get("UA_LLM_API_KEY", "")
         # 只回前缀：尾部 4 位同样敏感，别为了"好认"把它也送进 HTTP 响应。
         masked = key[:8] + "…" if key else ""
@@ -1461,7 +1551,7 @@ class Runtime(RuntimeSupport):
             source = "explicit"
         if window is not None:
             cap = cap.model_copy(update={"context_window": window})
-        env = self._llm_env()
+        env = self._effective_llm_env()
         requested_output = (
             self.settings.max_output_tokens
             if self.settings.max_output_tokens > 0
@@ -1524,7 +1614,7 @@ class Runtime(RuntimeSupport):
         两件事刻意分开：opencode 的官方接口只给**百分比**（用掉多少），
         本地事件里才有**真实 token 数**。合起来才回答得了"还剩多少、花了多少"。
         """
-        env = self._llm_env()
+        env = self._effective_llm_env()
         remote = await self._remote_quota(env)
 
         local = Usage()
@@ -2188,6 +2278,7 @@ class Runtime(RuntimeSupport):
         parent_session: str | None = None,
         readonly: bool = False,
         personal: bool = False,
+        model_id: str | None = None,
     ) -> SessionLog:
         return await SessionLog.create(
             self.store,
@@ -2198,6 +2289,7 @@ class Runtime(RuntimeSupport):
             parent_session=parent_session,
             readonly=readonly,
             personal=personal,
+            model_id=model_id,
         )
 
     async def open_session(self, session_id: str) -> SessionLog:
@@ -2310,6 +2402,7 @@ class Runtime(RuntimeSupport):
         created = Agent(
             log=log,
             llm=self.llm,
+            selection=self.selection_for_meta(log.meta),
             executor=executor,
             bus=bus,
             sources=[
@@ -2418,6 +2511,7 @@ class Runtime(RuntimeSupport):
             config=cfg,
             services=services,
             llm=self.llm,
+            selection=self.selection_for_meta(log.meta),
         )
         self._last_agent_ref = weakref.ref(agent)
 

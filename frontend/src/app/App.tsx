@@ -234,6 +234,8 @@ export default function App() {
   >(null)
   // 新建会话弹层：选个人会话或某个项目工作区（替代 window.prompt）。
   const [newSessionOpen, setNewSessionOpen] = useState(false)
+  // 还没有会话时在输入框选的模型：首次发送自动建会话时随请求带上，建完清空。
+  const [pendingModelId, setPendingModelId] = useState<string | null>(null)
 
   // sticky：到点提醒不能 5 秒就蒸发——用户没盯着屏幕时可能刚好错过；改为常驻直到
   // 用户点击关闭。普通轻提示（插话回执/目标已更新等）仍 5 秒自动消失。
@@ -656,7 +658,9 @@ export default function App() {
           title: choice.title,
           personal: choice.personal,
           ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
+          ...(pendingModelId ? { modelId: pendingModelId } : {}),
         })
+        setPendingModelId(null)
         await refreshSessions()
         setView('chat')
         setUrlParams({ view: null })
@@ -669,7 +673,7 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [openSession, refreshSessions],
+    [openSession, refreshSessions, pendingModelId],
   )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
@@ -689,7 +693,12 @@ export default function App() {
       let id = fresh ? null : currentId
       if (!id) {
         try {
-          const meta = await api.createSession('新会话')
+          const meta = await api.createSession(
+            pendingModelId
+              ? { title: '新会话', personal: true, modelId: pendingModelId }
+              : '新会话',
+          )
+          setPendingModelId(null)
           id = meta.session_id
           setView('chat')
           setUrlParams({ view: null, file: null, browse: null, settings: null })
@@ -795,12 +804,27 @@ export default function App() {
           .catch(() => undefined)
       }
     },
-    [applyDetail, currentId, openSession, permission, pushNotice, refreshSessions],
+    [applyDetail, currentId, openSession, pendingModelId, permission, pushNotice, refreshSessions],
   )
 
   // 在 send 的闭包里读取最新 currentId（避免闭包捕获旧值导致误判）。
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = currentId
+
+  // 切换当前会话使用的模型（下一轮生效）；还没有会话时先记下来，首次建会话时带上。
+  const changeModel = useCallback(async (nextModelId: string | null) => {
+    const id = currentIdRef.current
+    if (!id) {
+      setPendingModelId(nextModelId)
+      return
+    }
+    const meta = await api.setSessionModel(id, nextModelId)
+    setSessions((prev) =>
+      prev.map((item) =>
+        item.session_id === id ? { ...item, model_id: meta.model_id ?? null } : item,
+      ),
+    )
+  }, [])
 
   // 刷新页面 / SSE 断开后，后端这一轮可能还在跑。没有活跃的对话流时用
   // `/sessions/{id}/status` 持续探测：还在跑就把那轮标回"进行中"并刷新步骤/工具，
@@ -1448,6 +1472,8 @@ export default function App() {
                 // 空屏也要能打字：发送时会自动建会话（见 `send`）。
                 disabled={false}
                 sessionId={currentId}
+                modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
+                onModelChange={changeModel}
                 permission={permission}
                 fishMood={fishMood}
                 avatarId={appearance.avatarId}

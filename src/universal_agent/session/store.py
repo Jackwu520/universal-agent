@@ -61,6 +61,8 @@ class SessionMeta(StrictModel):
     # 从聊天 UI 新建的会话由前端显式置 True，避免默认 cwd 落在服务安装仓库时
     # 无端继承那份项目规范。判据在会话上，切换工作区进入项目后新建的会话仍可置 False。
     personal: bool = False
+    # 会话级模型选择（`models.json` 档案 id）。None = 跟随默认模型；子代理会话继承父会话。
+    model_id: str | None = None
     format_version: int = FORMAT_VERSION
 
 

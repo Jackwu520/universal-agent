@@ -29,6 +29,10 @@ import type {
   MemoryListPage,
   MemoryPatchInput,
   MemoryRecordView,
+  ModelProfileInput,
+  ModelProfilePatch,
+  ModelsView,
+  ModelTestResult,
   NoticeAckResult,
   NoticeHistoryView,
   ProactiveDecisionView,
@@ -233,18 +237,36 @@ export const api = {
 
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
-  /** 旧调用传字符串仍建个人会话；项目会话显式传 personal:false + workspaceRoot。 */
+  /**
+   * 新建会话。旧调用传字符串仍建个人会话；项目会话显式传 personal:false + workspaceRoot；
+   * `modelId` 可选，新会话从第一轮起就绑定该模型档案（缺省跟随默认模型）。
+   */
   createSession: (
-    input?: string | { title?: string; personal?: boolean; workspaceRoot?: string },
+    input?:
+      | string
+      | {
+          title?: string
+          personal?: boolean
+          workspaceRoot?: string
+          modelId?: string | null
+        },
   ) => {
-    const options: { title?: string; personal?: boolean; workspaceRoot?: string } =
-      typeof input === 'string' || input === undefined ? { title: input, personal: true } : input
+    const options: {
+      title?: string
+      personal?: boolean
+      workspaceRoot?: string
+      modelId?: string | null
+    } =
+      typeof input === 'string' || input === undefined
+        ? { title: input, personal: true }
+        : input
     return request<SessionMeta>('/sessions', {
       method: 'POST',
       body: JSON.stringify({
         title: options.title ?? null,
         personal: options.personal ?? true,
         ...(options.workspaceRoot ? { workspace_root: options.workspaceRoot } : {}),
+        ...(options.modelId ? { model_id: options.modelId } : {}),
       }),
     })
   },
@@ -861,6 +883,43 @@ export const api = {
     }),
 
   usage: () => request<UsageView>('/usage'),
+
+  // —— 多模型档案（models.json）：列表 / 增删改 / 测试连接 / 默认与辅助模型 ——
+
+  models: () => request<ModelsView>('/models'),
+
+  createModel: (input: ModelProfileInput) =>
+    request<ModelsView>('/models', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  patchModel: (id: string, patch: ModelProfilePatch) =>
+    request<ModelsView>(`/models/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteModel: (id: string) =>
+    request<ModelsView>(`/models/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  /** 切换默认模型 / 辅助任务模型；`aux_id: null` = 辅助任务跟随默认。 */
+  setModelPreferences: (prefs: { default_id?: string; aux_id?: string | null }) =>
+    request<ModelsView>('/models/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    }),
+
+  /** 对已保存的档案发一次最小补全请求测试连接。 */
+  testModel: (id: string) =>
+    request<ModelTestResult>(`/models/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  /** 切换会话使用的模型（下一轮生效）；`modelId=null` 回到跟随默认模型。 */
+  setSessionModel: (sessionId: string, modelId: string | null) =>
+    request<SessionMeta>(`/sessions/${encodeURIComponent(sessionId)}/model`, {
+      method: 'PATCH',
+      body: JSON.stringify({ model_id: modelId }),
+    }),
 
   setWorld: (name: string, enabled: boolean) =>
     request<WorldInfo>(`/worlds/${encodeURIComponent(name)}`, {
