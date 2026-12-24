@@ -166,6 +166,8 @@ export interface SessionDetail {
   recovery?: RecoveryView | null
   /** FE-04：后端当前挂起的待审批数量（只计数，不带参数）。 */
   pending_approvals?: number
+  /** P1-B：`ask_user` 当前待答的结构化问题（与 `pending_approvals` 分表）。 */
+  pending_questions?: PendingQuestion[]
 }
 
 /** `GET /sessions/{id}/status`：这个会话现在在忙吗，inbox 里压着几条。 */
@@ -401,6 +403,30 @@ export interface ApprovalRequest {
   delete_wording?: string | null
   /** 命中 shell 删除命令时的守则提示：改用 delete_path。 */
   delete_hint?: string | null
+}
+
+/** `ask_user` 问题的一个可选项（label 必填；description 为补充说明）。 */
+export interface PendingQuestionOption {
+  label: string
+  description?: string
+}
+
+/** `ask_user` 的一个问题：有 options 时点选（可多选），无 options 时自由文本。 */
+export interface PendingQuestionItem {
+  question: string
+  header?: string
+  options?: PendingQuestionOption[]
+  multi_select?: boolean
+}
+
+/** `GET /sessions/{id}/questions` 的待答问题（进程内等待表；不持久化）。 */
+export interface PendingQuestion {
+  session_id: string
+  question_id: string
+  tool_call_id?: string
+  questions: PendingQuestionItem[]
+  created_at?: string
+  timeout_at?: string
 }
 
 /** 工具附图引用（`ToolOutcome.images` 单项）：后端只存路径，前端按需拉 data URL。 */

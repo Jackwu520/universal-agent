@@ -64,6 +64,8 @@ def default_registry() -> ProjectionRegistry:
     registry.register("todos", latest_todos)
     # 目标和计划一样属于"外部状态"：刷新、重启、导出，看到的必须是同一个。
     registry.register("goal", goal_of)
+    # 规划模式开关：状态同样只从事件流投影，不另存内存标志。
+    registry.register("plan_mode", plan_mode_of)
     return registry
 
 
@@ -159,6 +161,19 @@ def latest_todos(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
         if isinstance(raw, list):
             todos = [item for item in raw if isinstance(item, dict)]
     return todos
+
+
+def plan_mode_of(events: Sequence[SessionEvent]) -> bool:
+    """当前是否处于规划模式：倒序取最后一条 `plan/mode` 的 `enabled`。
+
+    没有任何 `plan/mode` 事件时默认 `False`（旧日志/旧行为不受影响）；
+    只有明确观察到 `enabled is True` 才视为开启（异常值一律按关闭处理）。
+    """
+    for event in reversed(events):
+        if event.type is not SessionEventType.PLAN_MODE:
+            continue
+        return event.data.get("enabled") is True
+    return False
 
 
 def goal_of(events: Sequence[SessionEvent]) -> dict[str, Any] | None:

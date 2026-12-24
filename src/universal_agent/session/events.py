@@ -59,6 +59,9 @@ class SessionEventType(StrEnum):
     APPROVAL_DECIDED = "approval/decided"
     TODO_UPDATE = "todo/update"
     GOAL_CHANGE = "goal/change"
+    # 规划模式开关（P1-B）：控制面事件，表示最近一次规划模式切换；默认关闭，
+    # 由 `session/projection.py::plan_mode_of` 取最后一条的 `enabled`。
+    PLAN_MODE = "plan/mode"
     COMPACTION = "compaction"
     CONTEXT_TRIMMED = "context/trimmed"
     # 任务工作记忆（Context 2.0）：程序/模型登记的任务记录、跨任务边界的生命周期

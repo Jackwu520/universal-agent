@@ -45,6 +45,7 @@ from universal_agent.bootstrap.lifecycle import (
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
+from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
 from universal_agent.bootstrap.runtime_support import (
     RuntimeSupport,
@@ -637,6 +638,15 @@ class Runtime(RuntimeSupport):
         self.reset_lifecycle()
         # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
         self.notice_bus = notice_bus or TypedEventBus()
+        # P1-B 结构化提问：进程内待答问题表（不持久化，重启丢弃未答问题）；问题事件
+        # 旁路发布到常驻通知总线（通知历史可选），问答主流程不依赖 emit 成功。
+        self.questions = QuestionBroker()
+        self.questions.bind_emit(self._publish_question_notice)
+        # 旁路通知事件的后台任务引用（避免任务被 GC；完成后自动移除）。
+        self._notice_tasks: set[asyncio.Task[Any]] = set()
+        # 只有交互宿主（API lifespan）把它置 True；CLI/测试默认 False →
+        # `ask_user` 立即 fail-closed 返回 no_host，不白等。
+        self.question_host = False
         # TASK-09 统一通知服务：由 create() 装配并注入（桥接既有 notice_bus 产出点）。
         # 直接构造 Runtime（单元测试）时不装配，调用方需判空。
         self.notifications: Any = None
@@ -658,6 +668,20 @@ class Runtime(RuntimeSupport):
         self._restore_workspace_choice()
 
     # —— 装配 ——
+
+    def _publish_question_notice(self, event_type: str, data: dict[str, Any]) -> None:
+        """把问答事件旁路到常驻通知总线（`QuestionBroker` 的同步 emit 回调）。
+
+        当前没有运行中的事件循环时安全跳过（例如同步清理路径）；任务调度失败不影响
+        问答本身（等待表已经独立工作）。
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.notice_bus.emit(event_type, data))
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
 
     def reset_lifecycle(self) -> None:
         """重建生命周期登记表（仅用于同一个 Runtime 上一轮已完整停止后的重复进入）。

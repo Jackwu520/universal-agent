@@ -20,6 +20,7 @@ from universal_agent.agent.loop import (
     AgentConfig,
     TurnResult,
 )
+from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.config.settings import (
     Settings,
 )
@@ -41,6 +42,8 @@ from universal_agent.kernel.errors import (
     SessionError,
 )
 from universal_agent.kernel.task import (
+    PlanMode,
+    PlanStep,
     PlanStepStatus,
     TaskActor,
     TaskSource,
@@ -77,6 +80,7 @@ from universal_agent.security.permission import (
 )
 from universal_agent.security.policy import UnifiedAuthorizationPolicy
 from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import plan_mode_of
 from universal_agent.session.repair import (
     UncertainCallTracker,
     call_signature,
@@ -85,6 +89,10 @@ from universal_agent.subagent.tools import (
     SubagentRequest,
     SubagentResult,
     SubagentSpawner,
+)
+from universal_agent.task.tools.plan_mode import (
+    PLAN_MODE_BLOCK_MESSAGE,
+    tool_allowed_in_plan_mode,
 )
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import (
@@ -205,6 +213,88 @@ def _replay_guard_for(
         )
 
     return check
+
+
+class _SessionPlanMode:
+    """`plan_mode` 服务（P1-B）：状态完全来自会话事件的 `plan/mode` 投影。
+
+    写路径只有 `set_enabled`：落一条 `plan/mode` 事件并 flush，重启/重放后
+    `plan_mode_of` 推出同一个开关；失败时异常向上抛（工具层报错，不静默改状态）。
+    """
+
+    def __init__(self, log: SessionLog) -> None:
+        self._log = log
+
+    def enabled(self) -> bool:
+        return plan_mode_of(self._log.events)
+
+    async def set_enabled(self, enabled: bool) -> bool:
+        self._log.plan_mode(enabled=enabled, source="model")
+        await self._log.flush()
+        return plan_mode_of(self._log.events)
+
+
+class _SubmitPlan:
+    """`submit_plan` 服务（P1-B）：批准后把计划写入活动任务 DAG 并退出规划模式。
+
+    工具层已由执行器完成 R4 审批（`submit_plan` 静态 `danger=DESTRUCTIVE`）；
+    本服务只负责落地。`set_plan` 校验/持久化失败时返回 `ok=False` 且**不退出**
+    规划模式，让模型修正计划后重试；没有活动任务时不写 DAG，但仍退出规划模式。
+    """
+
+    def __init__(self, log: SessionLog, unified_tasks: UnifiedTaskService) -> None:
+        self._log = log
+        self._unified_tasks = unified_tasks
+
+    async def submit(
+        self, *, session_id: str, summary: str, steps: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        plan_steps: list[PlanStep] = []
+        for raw in steps:
+            item: Any = raw
+            if not isinstance(item, Mapping):
+                return {"ok": False, "error": "steps 的每一项必须是对象", "plan_mode": True}
+            plan_steps.append(
+                PlanStep(
+                    id=str(item.get("id", "")),
+                    title=str(item.get("title", "")),
+                    depends_on=tuple(str(dep) for dep in (item.get("depends_on") or ())),
+                )
+            )
+        if any(step.depends_on for step in plan_steps):
+            mode = PlanMode.DAG
+        elif len(plan_steps) == 1:
+            mode = PlanMode.DIRECT
+        else:
+            mode = PlanMode.LIGHTWEIGHT
+        task = self._unified_tasks.current_for_session(session_id)
+        task_id: str | None = None
+        if task is not None and task.status.value in ("active", "blocked"):
+            try:
+                written = self._unified_tasks.set_plan(
+                    task.id,
+                    plan_steps,
+                    mode=mode,
+                    actor=TaskActor.MODEL,
+                    reason="submit_plan approved",
+                )
+            except Exception as exc:  # TaskManagementError / 持久化异常：保持规划模式
+                return {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "plan_mode": True,
+                }
+            task_id = getattr(written, "id", None) or task.id
+        # 只有计划落地（或本就没有活动任务可写）后才退出规划模式：写事件 + flush。
+        self._log.plan_mode(enabled=False, source="approved")
+        await self._log.flush()
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "steps": len(plan_steps),
+            "plan_mode": False,
+            "summary": summary[:500],
+        }
 
 
 @dataclass(slots=True)
@@ -474,6 +564,10 @@ class RuntimeSupport:
     # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子时走 Runtime 的
     # `session_locks + resume_session + agent(log).run_turn()` 回退。
     session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None
+    # 结构化提问（P1-B）：进程内待答问题表；`question_host` 只有交互宿主（API lifespan）
+    # 置 True，CLI/测试默认 False → `ask_user` 立即 fail-closed（no_host），不白等。
+    questions: QuestionBroker
+    question_host: bool
     # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
     # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
     _live_subagents: dict[str, Agent]
@@ -517,6 +611,24 @@ class RuntimeSupport:
     ) -> dict[str, Any]:
         """向同工作区另一会话发送一条用户消息并运行一轮；实现在 `Runtime`。"""
         raise NotImplementedError
+
+    async def ask_user(
+        self, session_id: str, questions: list[dict[str, Any]], timeout_s: float
+    ) -> dict[str, Any]:
+        """`ask_user` 的问答通道（实现在本基类，`Runtime` 继承即用）。
+
+        没有交互宿主（`question_host=False`，如 CLI/测试）时立即返回 `error="no_host"`
+        让工具 fail-closed，不白等到超时；交互宿主则由 `QuestionBroker` 挂起等待，
+        前端经 API 提交答案后唤醒；超时/取消都不产生答案。
+        """
+        if not self.question_host:
+            return {"answered": False, "timed_out": False, "error": "no_host"}
+        return await self.questions.ask(
+            session_id=session_id,
+            tool_call_id="",
+            questions=questions,
+            timeout_s=timeout_s,
+        )
 
     def agent(
         self,
@@ -1109,6 +1221,18 @@ class RuntimeSupport:
             # R11：总开关在运行中关闭后，所有执行器（含已建好的常驻/子代理）都在
             # handler 前这道同步门被拒；不依赖"重新取 schemas()"这种下一轮才生效的路径。
             definition = registry.get(tool_name) or self.tools.get(tool_name)
+            # P1-B 规划模式闸门：会话处于规划模式时，除显式白名单（规划/问答/待办类）与
+            # 静态 danger=READ 的工具外，写/执行类工具一律在 handler 前拒绝（含审批等待后
+            # 与子代理委派）。投影只看 `log.events` 里最后一条 `plan/mode`，无事件默认
+            # 关闭；读取异常时 fail-closed（视为在规划模式），不让日志故障打开闸门。
+            try:
+                plan_mode_on = plan_mode_of(log.events)
+            except Exception:
+                plan_mode_on = True
+            if plan_mode_on and not tool_allowed_in_plan_mode(
+                tool_name, definition.danger if definition is not None else None
+            ):
+                return PLAN_MODE_BLOCK_MESSAGE
             if definition is not None:
                 external_reason = self._external_block_reason(definition)
                 if external_reason is not None:
@@ -1278,6 +1402,12 @@ class RuntimeSupport:
             # 团队语义：向运行中的子代理注入消息 / 请求压缩（诚实 MVP，无通路时如实报不可用）。
             "subagent_steer": self.steer_subagent,
             "subagent_compact": self.compact_subagent,
+            # P1-B 规划模式与结构化提问：服务实现都在装配层（状态来自本会话事件流 /
+            # 进程内 QuestionBroker）；子代理的服务袋同样有它们，但工具按 `is_subagent`
+            # 自行拒绝（子代理 log 没有父会话的 `plan/mode`，默认不在规划模式）。
+            "plan_mode": _SessionPlanMode(log),
+            "submit_plan": _SubmitPlan(log, self.unified_tasks),
+            "ask_user": self.ask_user,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。

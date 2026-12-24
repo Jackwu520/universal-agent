@@ -39,6 +39,7 @@ import type {
   ModelTestResult,
   NoticeAckResult,
   NoticeHistoryView,
+  PendingQuestion,
   ProactiveDecisionView,
   ProactiveStatusView,
   RecoveryView,
@@ -896,6 +897,17 @@ export const api = {
     request<{ resolved: boolean }>(
       `/sessions/${encodeURIComponent(id)}/approvals/${encodeURIComponent(callId)}`,
       { method: 'POST', body: JSON.stringify({ approved, note: note ?? null }) },
+    ),
+
+  /** P1-B `ask_user`：该会话当前待答的结构化问题（前端轮询；与审批分表）。 */
+  questions: (id: string) =>
+    request<PendingQuestion[]>(`/sessions/${encodeURIComponent(id)}/questions`),
+
+  /** 提交某条待答问题的回答（按问题顺序每题一个答案；唤醒等待中的工具）。 */
+  answerQuestion: (id: string, questionId: string, answers: string[]) =>
+    request<{ resolved: boolean; question_id: string }>(
+      `/sessions/${encodeURIComponent(id)}/questions/${encodeURIComponent(questionId)}/answer`,
+      { method: 'POST', body: JSON.stringify({ answers }) },
     ),
 
   /** sessionId 可选：传了才返回该会话真实的 declared/invoked 证据。 */

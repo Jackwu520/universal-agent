@@ -425,6 +425,19 @@ class SessionLog:
         ).model_dump(mode="json")
         return self.append(SessionEventType.GOAL_CHANGE, payload)
 
+    def plan_mode(
+        self, *, enabled: bool, source: str = "model", turn: int = 0, step: int = 0
+    ) -> SessionEvent:
+        """规划模式开关落盘（控制面事件）。
+
+        每次切换都写一条完整状态（而不是 toggle）：折叠时只看最后一条的 `enabled`，
+        日志重放/重启/导出都能推出同一个开关状态。调用方负责 `await flush()`。
+        """
+        return self.append(
+            SessionEventType.PLAN_MODE,
+            {"enabled": bool(enabled), "source": source, "turn": turn, "step": step},
+        )
+
     def compaction(
         self,
         summary: str,
