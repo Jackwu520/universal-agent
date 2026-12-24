@@ -41,6 +41,12 @@ def tool_summary(
         case "edit_file":
             replaced = _int(val.get("replacements"))
             return f"编辑 {path}" + (f"（替换 {replaced} 处）" if replaced is not None else "")
+        case "propose_patch":
+            replaced = _int(val.get("replacements"))
+            return f"提议修改 {path}" + (f"（替换 {replaced} 处）" if replaced is not None else "")
+        case "apply_change":
+            rel = _text(val.get("path")) or path
+            return f"应用变更 {rel}"
         case "revert_change":
             rel = _text(val.get("path")) or path
             return f"回滚 {rel}"

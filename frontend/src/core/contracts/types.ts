@@ -996,6 +996,63 @@ export interface CancelResult {
   approvals_rejected?: number
 }
 
+/** 变更审阅（GAP-P0-B）：ChangeJournal 里一条写入/补丁记录的状态闭集。 */
+export type ChangeStatus = 'pending' | 'applied' | 'discarded' | 'reverted'
+
+/** `GET /sessions/{id}/changes` 列表项（服务端是状态的唯一真相）。 */
+export interface ChangeRecord {
+  id: string
+  path: string
+  tool: string
+  status: ChangeStatus
+  existed: boolean
+  backup: boolean
+  created_at: string
+  bytes_before: number
+  bytes_after: number
+  sha_before: string | null
+  sha_after: string | null
+}
+
+export interface ChangeListResponse {
+  changes: ChangeRecord[]
+}
+
+/** `POST .../changes/{change_id}/apply` 的结果。 */
+export interface ChangeApplyResult {
+  change_id: string
+  path: string
+  applied: boolean
+  status: ChangeStatus
+  sha_after?: string
+  diff?: string
+  diff_truncated?: boolean
+}
+
+/** `POST .../changes/{change_id}/revert` 的结果：pending 丢弃（discarded）或 applied 回滚。 */
+export interface ChangeRevertResult {
+  change_id: string
+  path: string
+  reverted: boolean
+  removed: boolean
+  discarded?: boolean
+  status: ChangeStatus
+  action?: string
+}
+
+export interface ChangeFailure {
+  change_id: string
+  code: string
+  message: string
+}
+
+/** `POST .../changes/revert-all` 的结果：遇首败即停，remaining 是未撤销的剩余条数。 */
+export interface ChangeRevertAllResult {
+  reverted: ChangeRevertResult[]
+  failed: ChangeFailure | null
+  remaining: number
+}
+
 export interface ReplayEvent {
   seq: number
   ts: string | null

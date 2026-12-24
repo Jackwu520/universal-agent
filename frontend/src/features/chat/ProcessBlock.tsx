@@ -23,6 +23,8 @@ interface ProcessBlockProps {
   onToggle: () => void
   /** 上下文窗口（token，来自后端设置）；未知时摘要行只显示缓存命中，不显示占比。 */
   contextWindow?: number | null
+  /** 当前会话 ID：透传给工具卡做变更审阅（只读本会话的变更台账）。 */
+  sessionId?: string | null
 }
 
 const ICON: Record<TurnStatus, IconName> = {
@@ -43,7 +45,14 @@ const LABEL: Record<TurnStatus, string> = {
   incomplete: '未完成',
 }
 
-export function ProcessBlock({ meta, items, expanded, onToggle, contextWindow }: ProcessBlockProps) {
+export function ProcessBlock({
+  meta,
+  items,
+  expanded,
+  onToggle,
+  contextWindow,
+  sessionId,
+}: ProcessBlockProps) {
   const running = meta.status === 'running'
 
   // 运行中让摘要里的耗时每半秒走一格。只在计时器回调里取当前时间，渲染里不读时钟。
@@ -157,7 +166,9 @@ export function ProcessBlock({ meta, items, expanded, onToggle, contextWindow }:
         {expanded && hasBody && (
           <div className="process__body">
             {bodyItems.map((item) => {
-              if (item.kind === 'tool') return <ToolCard key={item.key} item={item} />
+              if (item.kind === 'tool') {
+                return <ToolCard key={item.key} item={item} sessionId={sessionId} />
+              }
               if (item.kind === 'note') return <NoteMessage key={item.key} item={item} />
               // 已经作为回答放在外面的那条：过程里只留它的思考，正文不重复显示。
               const reasoningOnly = answer !== null && item.key === answer.key
