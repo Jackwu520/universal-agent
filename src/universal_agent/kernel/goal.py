@@ -50,6 +50,8 @@ _BLOCKER_MAX = 500
 _ACCEPTANCE_NOTE_MAX = 500
 _ACCEPTANCE_PATH_MAX = 500
 _ACCEPTANCE_VALUE_MAX = 20_000
+_ACCEPTANCE_COMMAND_MAX = 4_000
+_ACCEPTANCE_COMMAND_TIMEOUT_MAX = 600
 _ACCEPTANCE_MAX_CONDITIONS = 20
 _ACCEPTANCE_SOURCE_MAX = 120
 
@@ -109,11 +111,18 @@ class VerificationSource(StrEnum):
 
 
 class AcceptanceKind(StrEnum):
-    """第一版支持的通用、确定性声明式验收条件（直接读实际环境，不执行 Shell）。"""
+    """权威验收条件的类型。
+
+    文件类（file_exists / file_equals / file_contains）直接读取实际环境；
+    `command_exit_zero` 执行一条命令并要求退出码为 0。命令型条件只允许来自
+    用户/可信入口设定的权威目标验收（`GoalAcceptance`），模型工具不能设定；
+    核验器只在明确放行的入口执行命令，其他入口 fail-closed 拒绝。
+    """
 
     FILE_EXISTS = "file_exists"
     FILE_EQUALS = "file_equals"
     FILE_CONTAINS = "file_contains"
+    COMMAND_EXIT_ZERO = "command_exit_zero"
 
 
 class AcceptanceCondition(BaseModel):
@@ -121,15 +130,45 @@ class AcceptanceCondition(BaseModel):
 
     - `file_exists`：目标文件必须存在；
     - `file_equals`：目标文件必须是 UTF-8 文本且内容与 `value` 完全一致；
-    - `file_contains`：目标文件必须是 UTF-8 文本且包含 `value`。
+    - `file_contains`：目标文件必须是 UTF-8 文本且包含 `value`；
+    - `command_exit_zero`：在 `path`（相对工作区的目录，`"."` 表示工作区根）下
+      执行 `command`，退出码必须为 0；`timeout_s` 可空，空按默认 120 秒。
+      该类型只允许来自用户/可信入口设定的权威目标验收，模型工具不能设定。
     """
 
     kind: AcceptanceKind
     path: str = Field(min_length=1, max_length=_ACCEPTANCE_PATH_MAX)
     value: str | None = Field(default=None, max_length=_ACCEPTANCE_VALUE_MAX)
+    # 命令型条件专用字段；文件类条件不允许携带（见校验器）。
+    # exclude_if：None 时不进入 JSON（旧文件类条件的序列化形状保持不变）。
+    command: str | None = Field(
+        default=None,
+        max_length=_ACCEPTANCE_COMMAND_MAX,
+        exclude_if=lambda value: value is None,
+    )
+    timeout_s: int | None = Field(
+        default=None,
+        ge=1,
+        le=_ACCEPTANCE_COMMAND_TIMEOUT_MAX,
+        exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def _check_value(self) -> AcceptanceCondition:
+        if self.kind is AcceptanceKind.COMMAND_EXIT_ZERO:
+            if self.value is not None:
+                raise ValueError("command_exit_zero 不接受 value（退出码由命令本身决定）")
+            if self.command is None or not self.command.strip():
+                raise ValueError("command_exit_zero 需要非空的 command")
+            return self
+        if self.command is not None:
+            raise ValueError(
+                f"{self.kind.value} 不接受 command（只有 command_exit_zero 可执行命令）"
+            )
+        if self.timeout_s is not None:
+            raise ValueError(
+                f"{self.kind.value} 不接受 timeout_s（只有 command_exit_zero 需要超时）"
+            )
         if self.kind is AcceptanceKind.FILE_EXISTS:
             if self.value is not None:
                 raise ValueError("file_exists 不接受 value")

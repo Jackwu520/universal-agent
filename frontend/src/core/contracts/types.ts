@@ -217,9 +217,13 @@ export interface GoalVerification {
 }
 
 export interface AcceptanceCondition {
-  kind: 'file_exists' | 'file_equals' | 'file_contains'
+  kind: 'file_exists' | 'file_equals' | 'file_contains' | 'command_exit_zero'
   path: string
   value?: string | null
+  /** 仅 command_exit_zero：要执行的命令（退出码必须为 0；只能由用户入口设定）。 */
+  command?: string | null
+  /** 仅 command_exit_zero：超时秒数（1–600，空/缺省按 120 秒）。 */
+  timeout_s?: number | null
 }
 
 export interface GoalAcceptance {
@@ -931,7 +935,13 @@ export interface TaskViewRecord extends TaskAggregateItem {
     requirements: string[]
     constraints: string[]
     deliverables: string[]
-    acceptance: Array<{ kind: string; path: string; value: string | null }>
+    acceptance: Array<{
+      kind: string
+      path: string
+      value: string | null
+      command?: string | null
+      timeout_s?: number | null
+    }>
   }
   /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
   brief_change_proposal?: {

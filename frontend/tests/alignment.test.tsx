@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api } from '../src/core/api/client'
 import type { Goal, SessionEvent } from '../src/core/contracts/types'
 import { noticeHint, rebuild } from '../src/core/state/chat'
-import { goalPhaseLabel, parseGoal } from '../src/core/state/goal'
+import { conditionText, goalPhaseLabel, parseGoal } from '../src/core/state/goal'
 import { GoalBar } from '../src/features/chat/GoalBar'
 import {
   GoalEditor,
@@ -140,6 +140,38 @@ describe('goal 状态：流式解析不丢核验与验收条件，完成声明�
     expect(parsed?.verification?.state).toBe('unverified')
     expect(parsed?.acceptance?.conditions[0]).toMatchObject({ kind: 'file_contains', path: 'a.md', value: 'done' })
     expect(parsed?.acceptance?.version).toBe(2)
+  })
+
+  it('parseGoal / conditionText 支持 command_exit_zero（command、timeout_s、cwd）', () => {
+    const parsed = parseGoal({
+      id: 'g1',
+      objective: '跑通测试',
+      phase: 'active',
+      revision: 1,
+      rounds_started: 0,
+      max_rounds: 8,
+      blocker: null,
+      created_at: '',
+      updated_at: '',
+      acceptance: {
+        conditions: [
+          { kind: 'command_exit_zero', path: '.', value: null, command: 'pytest -q', timeout_s: 300 },
+          { kind: 'command_exit_zero', path: 'sub', command: 'make check' },
+        ],
+        source: 'user:api',
+        version: 1,
+      },
+    })
+    const conditions = parsed?.acceptance?.conditions ?? []
+    expect(conditions).toHaveLength(2)
+    expect(conditions[0]).toMatchObject({
+      kind: 'command_exit_zero',
+      path: '.',
+      command: 'pytest -q',
+      timeout_s: 300,
+    })
+    expect(conditionText(conditions[0])).toBe('命令退出码为 0：pytest -q（cwd .，超时 300s）')
+    expect(conditionText(conditions[1])).toBe('命令退出码为 0：make check（cwd sub，超时 120s）')
   })
 
   it('goalPhaseLabel：only 明确 verified 才是已完成（已核验）；未核验/未通过分别显示', () => {
@@ -301,6 +333,85 @@ describe('GoalEditor：校验、只提交变化字段、错误解释', () => {
     fireEvent.click(screen.getByRole('button', { name: /创建目标/ }))
     expect(screen.getByRole('alert').textContent).toMatch(/目标内容不能为空/)
     expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('命令型验收条件：校验、构建字段、草稿往返与选择类型后的输入', () => {
+    expect(
+      validateDraft({
+        objective: 'x',
+        maxRounds: '',
+        rows: [{ kind: 'command_exit_zero', path: '.', value: '', command: ' ', timeoutS: '' }],
+        note: '',
+      }),
+    ).toMatch(/需要填写要执行的命令/)
+    expect(
+      validateDraft({
+        objective: 'x',
+        maxRounds: '',
+        rows: [{ kind: 'command_exit_zero', path: '.', value: '', command: 'echo 1', timeoutS: '601' }],
+        note: '',
+      }),
+    ).toMatch(/1–600/)
+    expect(
+      validateDraft({
+        objective: 'x',
+        maxRounds: '',
+        rows: [{ kind: 'command_exit_zero', path: '../out', value: '', command: 'echo 1', timeoutS: '' }],
+        note: '',
+      }),
+    ).toMatch(/相对路径/)
+    expect(
+      validateDraft({
+        objective: 'x',
+        maxRounds: '',
+        rows: [{ kind: 'command_exit_zero', path: '.', value: '', command: 'pytest -q', timeoutS: '300' }],
+        note: '',
+      }),
+    ).toBeNull()
+
+    expect(
+      buildConditions([
+        { kind: 'command_exit_zero', path: ' ', value: '', command: ' pytest -q ', timeoutS: '300' },
+        { kind: 'command_exit_zero', path: 'sub', value: '', command: 'make', timeoutS: '' },
+        { kind: 'file_contains', path: 'a.md', value: 'ok' },
+      ]),
+    ).toEqual([
+      { kind: 'command_exit_zero', path: '.', command: 'pytest -q', timeout_s: 300 },
+      { kind: 'command_exit_zero', path: 'sub', command: 'make' },
+      { kind: 'file_contains', path: 'a.md', value: 'ok' },
+    ])
+
+    const target = goal({
+      acceptance: {
+        conditions: [
+          { kind: 'command_exit_zero', path: '.', value: null, command: 'pytest -q', timeout_s: 300 },
+        ],
+        source: 'user:api',
+        version: 1,
+      },
+    })
+    const draft = draftFromGoal(target)
+    expect(draft.rows[0]).toMatchObject({
+      kind: 'command_exit_zero',
+      path: '.',
+      command: 'pytest -q',
+      timeoutS: '300',
+    })
+    expect(buildAmendInput(target, draft)).toBeNull()
+
+    render(
+      <GoalEditor sessionId="s1" mode="create" onSaved={vi.fn()} onClose={() => undefined} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /添加验收条件/ }))
+    fireEvent.change(screen.getByLabelText('验收条件 1 类型'), {
+      target: { value: 'command_exit_zero' },
+    })
+    const pathInput = screen.getByLabelText('验收条件 1 路径') as HTMLInputElement
+    expect(pathInput.value).toBe('.')
+    const commandInput = screen.getByLabelText('验收条件 1 命令') as HTMLInputElement
+    fireEvent.change(commandInput, { target: { value: 'pytest -q' } })
+    expect(commandInput.value).toBe('pytest -q')
+    expect(screen.getByLabelText('验收条件 1 超时秒数')).toBeTruthy()
   })
 })
 

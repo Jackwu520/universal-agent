@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { ApiError, api, errorText } from '../../core/api/client'
-import { verificationSourceLabel } from '../../core/state/goal'
+import { conditionText, verificationSourceLabel } from '../../core/state/goal'
 import type { SessionMeta, SubagentsView, TaskAggregateItem } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import {
@@ -751,8 +751,7 @@ function TaskDetail({
                 <ul className="taskdetail__list">
                   {acceptance.conditions.map((cond, index) => (
                     <li key={`${cond.kind}-${cond.path}-${index}`}>
-                      <code>{cond.kind}</code> {cond.path}
-                      {cond.value ? ` = ${JSON.stringify(cond.value)}` : ''}
+                      <code>{cond.kind}</code> {conditionText(cond)}
                     </li>
                   ))}
                 </ul>

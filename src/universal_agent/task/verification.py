@@ -6,7 +6,13 @@
   绝不拿模型自己的写入参数、模型声明或工具回显当作期望结果；
 - **直接读实际环境**：文件是否存在、内容是否完全匹配、是否包含必要文本，全部由
   本核验器读盘判断，不信任模型转述；
-- **没有通用 shell 条件**：第一版只有少量确定性声明式条件，不执行任意命令；
+- **命令型条件默认禁止执行（fail-closed）**：`command_exit_zero` 只在调用方显式传
+  `allow_commands=True`（即条件来自用户/可信入口设定的 `Goal.acceptance`）时才会
+  执行；task brief、计划步骤证据等模型可提议的入口一律 `allow_commands=False`，
+  返回未通过且不跑任何命令。模型工具无法设定权威验收条件，也就无法注入命令；
+- **命令执行边界**：工作目录必须是解析后仍位于工作区内的现有目录；用系统 shell
+  执行并只看退出码，标准输入关闭、输出捕获后仅取尾部用于报告；超时默认 120 秒、
+  上限由条件校验限制在 600 秒；
 - **路径限制在工作区内**：相对路径解析后必须仍位于会话工作区根目录下（防目录穿越）；
 - **不硬编码**：不针对任何测试文件名或固定内容做特判，条件全部由入参驱动。
 """
@@ -14,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +35,9 @@ from universal_agent.kernel.goal import (
 _REASON_MAX = 480
 _EVIDENCE_LIMIT = 20
 _EVIDENCE_ITEM_MAX = 200
+_DEFAULT_COMMAND_TIMEOUT_S = 120
+_COMMAND_LABEL_MAX = 80
+_OUTPUT_TAIL_MAX = 200
 
 # 证据新旧程度：默认 unknown，只有调用方给出可核对的基线时才推导，不伪造。
 FRESHNESS_CREATED_THIS_ROUND = "created_this_round"
@@ -53,6 +63,9 @@ class AcceptanceOutcome:
 
 
 def _label(condition: AcceptanceCondition) -> str:
+    if condition.kind is AcceptanceKind.COMMAND_EXIT_ZERO:
+        command = " ".join((condition.command or "").split())[:_COMMAND_LABEL_MAX]
+        return f"acceptance:command_exit_zero:{command}"[:_EVIDENCE_ITEM_MAX]
     return f"acceptance:{condition.kind.value}:{condition.path}"[:_EVIDENCE_ITEM_MAX]
 
 
@@ -66,9 +79,63 @@ def _resolve_within(root: Path, raw_path: str) -> Path | None:
     return candidate
 
 
-def _check_one(root: Path, condition: AcceptanceCondition) -> tuple[str | None, str]:
+def _output_tail(completed: subprocess.CompletedProcess[bytes]) -> str:
+    """命令输出尾部（≤200 字符，压成一行）：只作失败原因，不进任何权威判定。"""
+    parts: list[str] = []
+    for raw in (completed.stdout, completed.stderr):
+        if not raw:
+            continue
+        text = " ".join(raw.decode("utf-8", errors="replace").split())
+        if text:
+            parts.append(text)
+    if not parts:
+        return ""
+    return " ".join(parts)[-_OUTPUT_TAIL_MAX:]
+
+
+def _check_command(
+    root: Path, condition: AcceptanceCondition, label: str
+) -> tuple[str | None, str]:
+    """检查 `command_exit_zero`：cwd 必须在工作区内，退出码必须为 0。"""
+    cwd = _resolve_within(root, condition.path or ".")
+    if cwd is None:
+        return f"验收条件工作目录超出工作区：{condition.path}", label
+    if not cwd.is_dir():
+        return f"验收命令的工作目录不存在：{condition.path}", label
+    command = (condition.command or "").strip()
+    if not command:
+        return "command_exit_zero 缺少可执行的 command", label
+    timeout_s = condition.timeout_s or _DEFAULT_COMMAND_TIMEOUT_S
+    try:
+        completed: subprocess.CompletedProcess[bytes] = subprocess.run(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"验收命令执行超时（{timeout_s} 秒）", label
+    except OSError as exc:
+        return f"验收命令无法执行（{type(exc).__name__}）", label
+    if completed.returncode == 0:
+        return None, label
+    tail = _output_tail(completed)
+    detail = f"：{tail}" if tail else ""
+    return f"验收命令退出码 {completed.returncode}（期望 0）{detail}", label
+
+
+def _check_one(
+    root: Path, condition: AcceptanceCondition, *, allow_commands: bool
+) -> tuple[str | None, str]:
     """检查一条条件：返回 (问题描述或 None, 证据标签)。"""
     label = _label(condition)
+    if condition.kind is AcceptanceKind.COMMAND_EXIT_ZERO:
+        if not allow_commands:
+            return "命令类验收条件只允许来自用户设定的权威目标验收，当前入口禁止执行", label
+        return _check_command(root, condition, label)
     target = _resolve_within(root, condition.path)
     if target is None:
         return f"验收条件路径超出工作区：{condition.path}", label
@@ -120,7 +187,10 @@ def _freshness_one(
     基线值为 `None` 表示基线时该路径不存在；非 `None` 是当时的 sha256。
     当前指纹与基线相同 → preexisting（内容未变）；不同 → updated_this_round；
     基线不存在但现在有文件 → created_this_round。不可读/越界/无基线键 → unknown。
+    命令型条件不涉及文件新鲜度，一律返回 unknown。
     """
+    if condition.kind is AcceptanceKind.COMMAND_EXIT_ZERO:
+        return FRESHNESS_UNKNOWN
     if baseline is None:
         return FRESHNESS_UNKNOWN
     key = _baseline_key(condition.path)
@@ -162,12 +232,18 @@ def evaluate_acceptance(
     baseline_snapshot: Mapping[str, str | None] | None = None,
     require_fresh: bool = False,
     execution_evidence: Mapping[str, str] | None = None,
+    allow_commands: bool = False,
 ) -> AcceptanceOutcome:
     """逐条核验权威验收条件。
 
     - 没有权威条件 / 条件为空 → 不能自动判断，明确返回"等待人工确认"；
     - 缺少工作区路径 → 无法读取实际环境，按未通过处理（不能伪造 verified）；
     - 全部条件满足 → passed；任一不满足 → 汇总问题并返回未通过原因；
+    - `allow_commands` 默认 False（fail-closed）：`command_exit_zero` 只有在调用方
+      确认条件来自用户/可信入口设定的权威目标验收（`Goal.acceptance`）时才传 True；
+      否则不执行命令并判该项未通过（见模块 docstring 的安全边界）；
+    - 命令型条件不涉及文件新鲜度：freshness 恒为 unknown，`require_fresh` 的
+      "与基线相同且无本轮证据"检查只针对文件型条件；
     - `baseline_snapshot` 默认只影响 `freshness`（历史行为兼容）。仅当显式
       `require_fresh=True`（本轮交付语义）且该路径有基线时，freshness 才真正参与
       判定：内容指纹与基线一致（未变化）且没有本轮执行证据 → 判为未通过/待核验；
@@ -189,17 +265,20 @@ def evaluate_acceptance(
     freshness: list[str] = []
     evidence_by_path = execution_evidence or {}
     for condition in acceptance.conditions[:_EVIDENCE_LIMIT]:
-        problem, label = _check_one(root, condition)
+        problem, label = _check_one(root, condition, allow_commands=allow_commands)
         labels.append(label)
         key = _baseline_key(condition.path)
         fresh = _freshness_one(root, condition, baseline_snapshot)
+        is_command = condition.kind is AcceptanceKind.COMMAND_EXIT_ZERO
         freshness.append(fresh)
         if problem is not None:
             problems.append(problem)
         # 本轮交付语义：内容与基线完全相同且没有可核对的本轮执行证据 → 待核验。
         # 没有基线 / 基线没有该路径 / require_fresh=False 时保持原有"只作信息"行为。
+        # 命令型条件不涉及文件新鲜度，跳过本检查。
         if (
-            require_fresh
+            not is_command
+            and require_fresh
             and baseline_snapshot is not None
             and key in baseline_snapshot
             and fresh == FRESHNESS_PREEXISTING

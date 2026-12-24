@@ -335,7 +335,13 @@ def serialize_unified_task_view(
             "constraints": list(getattr(brief, "constraints", []) or []),
             "deliverables": list(getattr(brief, "deliverables", []) or []),
             "acceptance": [
-                {"kind": c.kind.value, "path": c.path, "value": c.value}
+                {
+                    "kind": c.kind.value,
+                    "path": c.path,
+                    "value": c.value,
+                    "command": c.command,
+                    "timeout_s": c.timeout_s,
+                }
                 for c in getattr(brief, "acceptance", []) or []
             ],
         }

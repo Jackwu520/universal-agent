@@ -72,7 +72,12 @@ export function parseGoal(value: JsonValue | undefined): Goal | null | undefined
 }
 
 const VERIFICATION_STATES = new Set(['declared', 'verified', 'unverified'])
-const ACCEPTANCE_KINDS = new Set(['file_exists', 'file_equals', 'file_contains'])
+const ACCEPTANCE_KINDS = new Set([
+  'file_exists',
+  'file_equals',
+  'file_contains',
+  'command_exit_zero',
+])
 
 function asObject(value: JsonValue | undefined): Record<string, JsonValue> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
@@ -113,11 +118,16 @@ export function parseConditions(value: JsonValue | undefined): AcceptanceConditi
     const kind = typeof raw.kind === 'string' ? raw.kind : ''
     const path = typeof raw.path === 'string' ? raw.path : ''
     if (!ACCEPTANCE_KINDS.has(kind) || !path) continue
-    conditions.push({
+    const condition: AcceptanceCondition = {
       kind: kind as AcceptanceCondition['kind'],
       path,
       value: typeof raw.value === 'string' ? raw.value : null,
-    })
+    }
+    if (kind === 'command_exit_zero') {
+      condition.command = typeof raw.command === 'string' ? raw.command : null
+      condition.timeout_s = typeof raw.timeout_s === 'number' ? raw.timeout_s : null
+    }
+    conditions.push(condition)
   }
   return conditions
 }
@@ -266,5 +276,9 @@ export function goalPhaseLabel(goal: Goal, task?: TaskProjection | null): string
 export function conditionText(condition: AcceptanceCondition): string {
   if (condition.kind === 'file_exists') return `文件存在：${condition.path}`
   if (condition.kind === 'file_equals') return `${condition.path} 等于 ${JSON.stringify(condition.value ?? '')}`
+  if (condition.kind === 'command_exit_zero') {
+    const timeout = condition.timeout_s ?? 120
+    return `命令退出码为 0：${condition.command ?? ''}（cwd ${condition.path || '.'}，超时 ${timeout}s）`
+  }
   return `${condition.path} 包含 ${JSON.stringify(condition.value ?? '')}`
 }

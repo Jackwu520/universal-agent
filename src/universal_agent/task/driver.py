@@ -192,13 +192,16 @@ def verify_completion(
        重启后不需要重新猜，也不会因为外部环境变化把"未验证"悄悄变成"已验证"。
     3. 尚未核验（`declared` 或旧日志的 None）时按**权威验收条件**核验：
        - 目标必须带有用户/可信创建入口提供的 `acceptance` 条件；
-       - 核验器直接读取工作区实际文件，与条件逐条比较（不使用模型写入参数当期望值，
-         不执行 Shell 命令）；
+       - 核验器直接读取工作区实际环境：文件型条件读盘比较；用户权威验收里的
+         命令型条件（`command_exit_zero`）在工作区内执行并按退出码判定；
+         不使用模型写入参数当期望值；
        - 全部条件满足 → 通过；任一不满足 → 未通过并保留原因；
        - 没有权威条件 → 无法自动判断，判为未验证并等待人工确认（不得伪造 verified）。
 
     `acceptance` 可选：统一任务传入 `task.brief.acceptance` 时，与 Goal.acceptance
-    走同一个 evaluator；不传时保持原有 Goal 语义。
+    走同一个 evaluator；但 brief/步骤证据可由模型提议，因此**不放行命令型条件**
+    （`allow_commands=False`，fail-closed：不执行命令并判未通过）。不传时使用
+    `goal.acceptance`（用户权威，可放行命令型条件），保持原有 Goal 语义。
     """
     completion: SessionEvent | None = None
     for event in events:
@@ -333,11 +336,21 @@ def _evidence_check(
     # 返回"无权威条件、等待人工确认"，绝不能在 None 上取 .conditions 抛 AttributeError。
     if acceptance is not None:
         conditions: list[AcceptanceCondition] = list(acceptance)
+        # 调用方传进来的 acceptance（可能是 task.brief.acceptance）可由模型提议：
+        # 一律 fail-closed 禁止执行命令型验收条件。
+        allow_commands = False
     elif goal.acceptance is not None:
         conditions = list(goal.acceptance.conditions)
+        # goal.acceptance 只能来自用户/可信入口，是唯一放行命令型验收的来源。
+        allow_commands = True
     else:
         conditions = []
-    outcome = evaluate_acceptance(GoalAcceptance(conditions=conditions), workspace=workspace)
+        allow_commands = False
+    outcome = evaluate_acceptance(
+        GoalAcceptance(conditions=conditions),
+        workspace=workspace,
+        allow_commands=allow_commands,
+    )
     if not outcome.passed:
         return CompletionCheck(False, outcome.reason, outcome.evidence)
 

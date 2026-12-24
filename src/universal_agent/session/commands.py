@@ -123,6 +123,11 @@ def describe(goal: Goal | None) -> str:
                 parts.append(f"文件存在 {condition.path}")
             elif condition.kind.value == "file_equals":
                 parts.append(f"{condition.path} 内容 = {condition.value!r}")
+            elif condition.kind.value == "command_exit_zero":
+                timeout_s = condition.timeout_s or 120
+                parts.append(
+                    f"命令退出码为 0 {condition.command}（cwd {condition.path}，超时 {timeout_s}s）"
+                )
             else:
                 parts.append(f"{condition.path} 包含 {condition.value!r}")
         lines.append(

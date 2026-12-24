@@ -12,7 +12,9 @@ license = { text = "MIT" }
 authors = [{ name = "Universal Agent" }]
 
 dependencies = [
-    "pydantic>=2.7",
+    # 下限 2.12：`AcceptanceCondition` 用 Field(exclude_if=...) 让文件型验收条件的
+    # JSON 形状保持旧样（可选 command/timeout_s 为 None 时不出现），该参数 2.12 才引入。
+    "pydantic>=2.12",
     "httpx>=0.27",
     "typer>=0.12",
     "rich>=13.7",

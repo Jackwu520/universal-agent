@@ -108,6 +108,12 @@ def _render_acceptance(goal: Goal) -> str:
             parts.append(f"{index}. 文件存在：{condition.path}")
         elif condition.kind.value == "file_equals":
             parts.append(f"{index}. 文件内容完全匹配 {condition.path} = {condition.value!r}")
+        elif condition.kind.value == "command_exit_zero":
+            timeout_s = condition.timeout_s or 120
+            parts.append(
+                f"{index}. 命令退出码为 0：{condition.command}"
+                f"（cwd {condition.path}，超时 {timeout_s}s）"
+            )
         else:
             parts.append(f"{index}. 文件包含必要内容 {condition.path} ⊇ {condition.value!r}")
     return f"验收条件（来源 {acceptance.source}，v{acceptance.version}）：" + "；".join(parts)

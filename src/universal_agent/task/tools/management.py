@@ -153,6 +153,11 @@ def _state_hint(service: UnifiedTaskService, session_id: str) -> str:
 
 
 def _evidence(raw: object) -> tuple[AcceptanceCondition, ...]:
+    """解析模型提议的步骤证据：只允许文件型条件。
+
+    `command_exit_zero` 只能来自用户/可信入口设定的权威目标验收（GoalAcceptance），
+    模型不能在计划步骤证据里定义可执行命令；遇到即拒绝（抛错由工具层转成失败回显）。
+    """
     result: list[AcceptanceCondition] = []
     for item in cast(list[Any], raw or []):
         if not isinstance(item, dict):
@@ -162,6 +167,11 @@ def _evidence(raw: object) -> tuple[AcceptanceCondition, ...]:
             kind = AcceptanceKind(kind_value)
         except ValueError:
             continue
+        if kind is AcceptanceKind.COMMAND_EXIT_ZERO:
+            raise ValueError(
+                "模型不能定义命令型验收证据（command_exit_zero）："
+                "命令型验收只能由用户/可信入口设定权威目标验收；步骤证据只支持文件型条件"
+            )
         path = str(item.get("path") or "")
         if not path:
             continue
