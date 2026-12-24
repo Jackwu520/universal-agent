@@ -122,6 +122,7 @@ from universal_agent.interfaces.api.requests import (
     ModelProfilePatch,
     NewSession,
     PluginClaimRequest,
+    QuestionAnswerRequest,
     RenameSession,
     SendMessage,
     SessionModelPatch,
@@ -354,6 +355,11 @@ _HIDDEN_DIRS = {
 # 实体 id 必须形如 `light.living_room_main`：与 MqttHomeStore.topic_for 的要求一致，
 # 校验挡在路由层，坏输入到不了世界层。
 _ENTITY_ID_RE = re.compile(r"^[a-z]+\.[a-z0-9_]+$")
+
+# P1-B 结构化提问的旁路通知事件（与 `bootstrap/question_wiring.py` 常量同值；interfaces
+# 层不 import bootstrap，常量在此就近声明，仅用于进程内通知历史/SSE 可观测）。
+EVENT_QUESTION_ASKED = "question/asked"
+EVENT_QUESTION_ANSWERED = "question/answered"
 
 
 class ApprovalBroker:
@@ -863,6 +869,42 @@ def create_app(
             return True
         return await _safe_append_session_note(session_id, text, source)
 
+    async def _send_session_message(
+        target_session: str, text: str, from_session: str
+    ) -> dict[str, Any]:
+        """`Runtime.session_sender` 钩子：向同工作区另一会话投递一条用户消息并运行一轮。
+
+        与 `_note_session` 同一条约束：同一会话只能有一个写入者，所以复用 `_resident`
+        缓存里的 log/agent；锁用 `state.lock`（目标会话的锁，与 API turn/后台驱动/心跳
+        共用同一把）。目标正在运行时直接报 busy，不排队等待——避免父会话的工具调用被
+        另一个长轮次挂住。异常一律收敛成结果字典，不向工具层抛。
+        """
+        rt = state.runtime
+        if rt is None:
+            return {"ok": False, "error": "unavailable"}
+        lock = state.lock(target_session)
+        if lock.locked():
+            return {"ok": False, "error": "busy"}
+        try:
+            async with lock:
+                _log, agent = await _resident(rt, target_session)
+                if agent.status is not AgentStatus.IDLE:
+                    return {"ok": False, "error": "busy"}
+                agent.send(text)
+                result = await agent.run_turn()
+                return {
+                    "ok": True,
+                    "session_id": target_session,
+                    "reason": str(result.reason) if result is not None else "no_turn",
+                    "text": (result.text if result is not None else "")[:500],
+                    "from_session": from_session,
+                }
+        except HTTPException as exc:
+            return {"ok": False, "error": f"http_{exc.status_code}"}
+        except Exception as exc:
+            _LOGGER.exception("session send failed (target=%s)", target_session)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
@@ -871,6 +913,26 @@ def create_app(
         state.runtime = rt
         # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
         rt.session_noter = _note_session
+        # 会话互访发送：审批通过后由 API 宿主在目标会话锁内复用常驻 log/agent（见 _send_session_message）。
+        rt.session_sender = _send_session_message
+        # P1-B：API 是交互宿主，`ask_user` 的等待表在这里才允许挂起等待用户回答；
+        # CLI/测试默认 `question_host=False`，`ask_user` 立即 fail-closed。
+        rt.question_host = True
+
+        # P1-C1 隔离工作区：`worktree_manage` 经 `Runtime.switch_workspace` 切换共享
+        # `Workspace` 根之后，宿主只把该会话**常驻** `(log, agent)` 里 `log.meta.cwd`
+        # 这一个内存字段同步到新根——否则下一次请求的 `_assert_workspace(log)` 会因
+        # 会话 cwd 与当前工作区不一致而 409（`WORKSPACE_MISMATCH`）。落盘 meta 由
+        # `WorktreeManager` 自己写（`update_meta`），这里不重复 IO；不淘汰常驻、不动
+        # `state.stale`、也不触碰正在跑的 turn（它读的是已切好根的共享 `Workspace`）。
+        def _workspace_routed(session_id: str, path: str) -> None:
+            resident = state.residents.get(session_id)
+            if resident is None:
+                return
+            log, _agent = resident
+            log.meta.cwd = path
+
+        rt.workspace_routed = _workspace_routed
 
         # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
         # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。
@@ -880,6 +942,31 @@ def create_app(
                 state.notice_history.add(EVENT_NOTICE, data)
 
         unsubscribe_notice = rt.notice_bus.on(EVENT_NOTICE, _record_notice)
+
+        # P1-B：问答事件同样写入进程内通知历史（`/notices/history` 可回看；问答主流程
+        # 不依赖这条旁路——前端仍以 `/sessions/{id}/questions` 轮询为准）。
+        def _record_question_notice(event_type: str) -> Any:
+            async def _record(payload_: Any) -> None:
+                data = (
+                    payload_.model_dump(mode="json")
+                    if isinstance(payload_, BaseModel)
+                    else payload_
+                )
+                if isinstance(data, dict):
+                    state.notice_history.add(event_type, data)
+
+            return _record
+
+        unsubscribe_question_notices = [
+            rt.notice_bus.on(name, _record_question_notice(name))
+            for name in (EVENT_QUESTION_ASKED, EVENT_QUESTION_ANSWERED)
+        ]
+
+        def _unsubscribe_notices() -> None:
+            unsubscribe_notice()
+            for unsubscribe in unsubscribe_question_notices:
+                unsubscribe()
+
         # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
         state.broker = rt.approvals
         # FE 产品接口层：审批事件同时写入进程内通知历史（/notices/history 回看）。
@@ -954,7 +1041,7 @@ def create_app(
             if lifecycle_already_running and state.driver is not None:
                 state.driver.start()
         except BaseException:
-            unsubscribe_notice()
+            _unsubscribe_notices()
             state.driver = None
             state.runtime = None
             with contextlib.suppress(Exception):
@@ -963,7 +1050,7 @@ def create_app(
         try:
             yield
         finally:
-            unsubscribe_notice()
+            _unsubscribe_notices()
             # 统一关闭：Runtime.close 先停生命周期（先拒收新任务，再事件生产 → 任务执行），
             # 再释放执行器/MCP/存储等资源。关闭期间后台驱动不会再开新轮次。
             try:
@@ -1547,6 +1634,8 @@ def create_app(
             "recovery": recovery_view(log, rt, assessment),
             # 该会话当前待审批请求（含完整元信息、参数脱敏）。
             "pending_approvals": state.broker.pending_payloads(session_id),
+            # P1-B：该会话当前待答的结构化问题（`ask_user` 进程内等待表；与审批分表）。
+            "pending_questions": rt.questions.pending(session_id),
         }
 
     @api.post("/sessions/{session_id}/goal")
@@ -2531,6 +2620,39 @@ def create_app(
         if not resolved:
             raise HTTPException(409, detail="approval is no longer valid")
         return JSONResponse({"resolved": True, "approval_id": record.id})
+
+    # —— P1-B 结构化提问（`ask_user`）：与审批分表，语义是"用户回答内容"而非"是否允许" ——
+
+    @api.get("/sessions/{session_id}/questions", dependencies=_ADMIN)
+    async def pending_questions(session_id: str) -> list[dict[str, Any]]:
+        """该会话当前待答的结构化问题（前端轮询；每条含 question_id/questions/timeout_at）。"""
+        rt = get_runtime()
+        return list(rt.questions.pending(session_id))
+
+    @api.post("/sessions/{session_id}/questions/{question_id}/answer", dependencies=_ADMIN)
+    async def answer_question(
+        session_id: str, question_id: str, payload: QuestionAnswerRequest
+    ) -> dict[str, Any]:
+        """提交答案并唤醒等待中的 `ask_user`；长度不符 400、已答/超时 409、未知 404。"""
+        rt = get_runtime()
+        record = rt.questions.pending_meta(question_id)
+        if record is None:
+            # 已结束（已回答/超时/取消）的问题：属同一会话 → 409（重复回答），否则 404。
+            closed_session = rt.questions.closed_session(question_id)
+            if closed_session is None or closed_session != session_id:
+                raise HTTPException(status_code=404, detail="no pending question with that id")
+            raise HTTPException(status_code=409, detail="question is no longer pending")
+        if record.get("session_id") != session_id:
+            raise HTTPException(status_code=404, detail="no pending question with that id")
+        expected = len(record.get("questions") or [])
+        if len(payload.answers) != expected:
+            raise HTTPException(
+                status_code=400,
+                detail=f"expected {expected} answers, got {len(payload.answers)}",
+            )
+        if not rt.questions.resolve(question_id, payload.answers):
+            raise HTTPException(status_code=409, detail="question is no longer pending")
+        return {"resolved": True, "question_id": question_id}
 
     # —— 统一授权管理（FIX-02：本机回环 + 管理凭据；不是跨设备身份鉴权）——
 

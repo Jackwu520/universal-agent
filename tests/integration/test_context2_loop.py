@@ -284,11 +284,15 @@ async def test_loop_degraded_compaction_on_summarizer_max_tokens(tmp_path: Path)
 async def test_conservative_window_only_with_context_2_0_and_tool_trimming(
     tmp_path: Path,
 ) -> None:
+    # 本用例验证的是"全量工具定义 + 紧预算按优先级精简"这条兼容路径（发现模式
+    # 按注册元数据筛选常驻工具，由 test_context2_repair_loop 覆盖）；P1 新增工具后
+    # 注册数已超过默认发现阈值，这里显式关闭按需发现以固定路径。
     agent, _fake, log = await _build(
         tmp_path / "on",
         [],
         context_window_tokens=0,
         conservative_window_tokens=4_096,
+        tool_discovery=False,
     )
     cap = agent._effective_capability(SimpleNamespace(capability=ModelCapability()))  # type: ignore[arg-type]
     assert cap.context_window == 4_096 and cap.source == "conservative"

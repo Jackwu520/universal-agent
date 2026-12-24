@@ -131,6 +131,9 @@ ORIGIN_EXCLUDED_TYPES: dict[SessionEventType, str] = {
         "证据应指向原始工具结果或用户消息"
     ),
     SessionEventType.TASK_LIFECYCLE: "任务边界控制面事件，只记录归属切换/释放，不承载执行结果",
+    SessionEventType.PLAN_MODE: (
+        "规划模式开关控制面事件，只记录模式切换；切换本身已有 tool/call 与 tool/result 可引"
+    ),
     SessionEventType.CONTEXT_DIAGNOSTIC: "上下文装配与预算诊断记录，纯观测信息，不能当证据",
 }
 

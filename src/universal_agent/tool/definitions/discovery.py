@@ -27,21 +27,18 @@ from universal_agent.tool.types import (
 
 
 class ToolSearchArgs(BaseModel):
-    query: str = Field(default="", description="能力关键词；为空时列出目录概览（有界）。")
-    limit: int = Field(default=8, ge=1, le=20, description="最多返回多少条能力描述。")
+    query: str = Field(default="", description="能力关键词；留空列目录")
+    limit: int = Field(default=8, ge=1, le=20, description="最多返回条数")
     auto_load: bool = Field(
         default=False,
-        description=(
-            "搜索即加载：明确指定工具名、或高度确定（命中很少）时，直接提供其完整参数定义，"
-            "省去再次调用 tool_load 的往返；不影响继续搜索其他能力。"
-        ),
+        description="已知工具名或命中很少时直接加载其完整定义",
     )
 
 
 class ToolLoadArgs(BaseModel):
     names: list[str] = Field(
         default_factory=list,
-        description="要提供完整参数定义的工具名（来自 tool_search 的结果）。",
+        description="要加载的工具名列表",
     )
 
 
@@ -122,9 +119,8 @@ def build_tool_search_tool() -> ToolDefinition:
     return ToolDefinition(
         name="tool_search",
         description=(
-            "按关键词发现已注册但未展示的工具，返回工具名与短描述。"
-            "需要调用时用 tool_load 加载完整 schema；明确工具名或命中≤3 可传 auto_load=true 直接加载。"
-            "发现/加载不等于授权，执行仍按权限审批。"
+            "按关键词检索未展示的工具（返回名称与短描述）；用 tool_load 加载完整 schema，"
+            "或 auto_load=true 直接加载。发现不等于授权，执行仍按权限审批。"
         ),
         args_model=ToolSearchArgs,
         handler=_tool_search,
@@ -141,8 +137,7 @@ def build_tool_load_tool() -> ToolDefinition:
     return ToolDefinition(
         name="tool_load",
         description=(
-            "把 tool_search 找到的工具名标记为下一次请求提供完整参数定义；"
-            "名称不存在、已卸载或未授权时不会生效并明确说明。"
+            "把工具设为下一次请求提供完整参数定义；不存在、已卸载或未授权时不会生效并明确说明。"
         ),
         args_model=ToolLoadArgs,
         handler=_tool_load,

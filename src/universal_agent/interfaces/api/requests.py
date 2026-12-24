@@ -385,5 +385,11 @@ class HeartbeatAutonomy(BaseModel):
     reason: str | None = None
 
 
+class QuestionAnswerRequest(BaseModel):
+    """`ask_user` 待答问题的回答（按问题顺序每题一个答案；长度与题数一致）。"""
+
+    answers: list[str] = Field(default_factory=list)
+
+
 class HeartbeatModeParseError(ValueError):
     """调度模式/策略/归属字面量非法。"""

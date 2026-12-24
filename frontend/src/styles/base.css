@@ -7373,3 +7373,118 @@ ul.kv li b {
     animation: none;
   }
 }
+
+/* ============================================================================
+   P1-B：规划审批「执行计划」区块（submit_plan）与结构化问答弹窗（ask_user）
+   仅使用主题变量（paper/surface/sunken/code-bg/ink/rule/moss），不写死颜色。
+   ========================================================================== */
+
+.approval-plan__summary {
+  margin: 0 0 8px;
+  color: var(--ink);
+  line-height: var(--lh-ui, 1.55);
+  white-space: pre-wrap;
+}
+
+.approval-plan__steps {
+  margin: 0 0 8px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.approval-plan__step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.approval-plan__id {
+  font-family: var(--mono);
+  font-size: var(--fs-xs, 12px);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  color: var(--ink-2);
+  border: 1px solid var(--rule);
+}
+
+.approval-plan__title {
+  color: var(--ink);
+}
+
+.approval-plan__deps {
+  flex-basis: 100%;
+}
+
+.ask-dialog {
+  max-width: min(560px, 92vw);
+}
+
+.ask-question + .ask-question {
+  margin-top: 10px;
+}
+
+.ask-question__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ask-question__text {
+  color: var(--ink);
+  line-height: var(--lh-ui, 1.55);
+}
+
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ask-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.ask-option:hover {
+  border-color: var(--rule-2);
+  background: var(--hover);
+}
+
+.ask-option--selected,
+.ask-option--selected:hover {
+  border-color: var(--moss);
+  background: var(--moss-soft);
+  color: var(--moss-ink);
+}
+
+.ask-option__label {
+  font-weight: 600;
+}
+
+.ask-option__desc {
+  line-height: 1.45;
+}
+
+.ask-input {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+}

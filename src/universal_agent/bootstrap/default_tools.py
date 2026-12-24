@@ -5,12 +5,17 @@
 
 from pathlib import Path
 
+from universal_agent.session.tools import build_session_tools
+from universal_agent.subagent.team_tools import build_agent_team_tools
 from universal_agent.subagent.tools import (
     build_task_status_tool,
     build_task_tool,
 )
 from universal_agent.task.tools.goal import build_goal_tools
+from universal_agent.task.tools.orchestration import build_orchestration_tools
+from universal_agent.task.tools.plan_mode import build_plan_mode_tools
 from universal_agent.task.tools.todo import build_todo_tool
+from universal_agent.tool.definitions.ask_user import build_ask_user_tool
 from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
@@ -23,6 +28,7 @@ from universal_agent.tool.definitions.media import (
     build_media_tools,
 )
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.definitions.worktree import build_worktree_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
@@ -86,15 +92,30 @@ def build_default_tools(
         *build_code_outline_tools(execution),
         *build_shell_tools(execution, registry, shell_env, sandbox_mode=shell_sandbox),
         *build_goal_tools(),
+        # 规划模式与结构化提问（P1-B）：plan_mode/submit_plan 与 ask_user；服务经
+        # `ctx.services` 注入（见 runtime_support._turn_deps），子代理由工具自行拒绝。
+        *build_plan_mode_tools(),
+        # 编排（P1-C2）：orchestration_plan/status/control/report 四件套；服务经
+        # `ctx.services["orchestrations"]` 注入（见 runtime_support._turn_deps）。
+        *build_orchestration_tools(),
+        build_ask_user_tool(),
         build_todo_tool(),
         build_task_tool(),
         build_task_status_tool(),
+        # 团队语义（子代理树/停止/注入/压缩）与会话互访（同工作区 session_*）：
+        # 全量绑定在唯一装配点，权限/边界由各工具静态声明与执行器把守。
+        *build_agent_team_tools(),
+        *build_session_tools(),
         # 变更回滚与文件工具同源：共享观察守卫与同一份工作区路径监狱。
         *build_change_tools(execution, changes, observation=observation),
+        # 隔离工作区管理（P1-C1）：只声明 worktree_manage，服务经 ctx.services["worktrees"] 注入。
+        *build_worktree_tools(),
     ]
 
 
 __all__ = [
+    "build_agent_team_tools",
+    "build_ask_user_tool",
     "build_change_tools",
     "build_code_outline_tools",
     "build_default_tools",
@@ -102,8 +123,12 @@ __all__ = [
     "build_file_tools",
     "build_goal_tools",
     "build_media_tools",
+    "build_orchestration_tools",
+    "build_plan_mode_tools",
+    "build_session_tools",
     "build_shell_tools",
     "build_task_status_tool",
     "build_task_tool",
     "build_todo_tool",
+    "build_worktree_tools",
 ]

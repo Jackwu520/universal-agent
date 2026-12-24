@@ -345,10 +345,10 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             name="task_propose_brief_change",
             description=(
                 "把用户明确要求的正式变更（'正式改成/输出改为/旧方案作废'）登记为候选提案："
-                "objective/requirements/constraints/deliverables/acceptance 为补丁，source_event_seq 为"
-                "触发该诉求的真实用户消息 seq。纯查询/继续/讨论/假设不要调用。只写提案，"
-                "MODEL 身份不改任务书、不提升版本；须可信用户经 PATCH /tasks/{id}/brief 确认才生效，"
-                "歧义/削弱验收/安全授权修改会返回 confirm_token 并要求显式确认。"
+                "objective/requirements/constraints/deliverables/acceptance 为补丁，"
+                "source_event_seq 为触发该诉求的真实用户消息 seq；纯查询/继续/讨论/假设不要调用。"
+                "只写提案，不提升版本；须用户经 PATCH /tasks/{id}/brief 确认才生效，"
+                "歧义/削弱验收/安全授权修改会返回 confirm_token 要求显式确认。"
             ),
             args_model=TaskProposeBriefChangeArgs,
             handler=task_propose_brief_change,

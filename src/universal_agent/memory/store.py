@@ -1284,9 +1284,8 @@ def build_memory_tools(
         kind: Literal["fact", "rule", "preference"] = Field(
             default="fact",
             description=(
-                "rule = 用户要求长期遵守的规矩（不要做/必须做）；"
-                "preference = 用户的习惯与风格偏好（说话方式、输出格式、常用工具），"
-                "违反不算错但会不合他意；fact = 一般事实"
+                "rule=用户要求长期遵守的规矩（不要做/必须做）；"
+                "preference=习惯与风格偏好（说话方式/输出格式/常用工具）；fact=一般事实"
             ),
         )
         # **刻意没有 `scope` 参数**，将来也不该加：写进哪个作用域是服务端的决定
@@ -1294,7 +1293,7 @@ def build_memory_tools(
         # 猜"这条该写全局还是写当前项目"，而它没有任何依据做这个判断。
         supersedes: str = Field(
             default="",
-            description="（可选）这条新记忆要替代的旧记忆 id；替代后旧的那条不再出现",
+            description="（可选）要替代的旧记忆 id；替代后旧的不再出现",
         )
 
     class SearchArgs(BaseModel):
@@ -1321,58 +1320,49 @@ def build_memory_tools(
     class ExperienceWriteArgs(BaseModel):
         text: str = Field(
             description=(
-                "经验本身：一句可复用的结论或做法。写'该怎么做'，不写'发生过什么'。"
-                "原因只写证据直接支持的那种——推断出来的原因放 inference，不要写成定论"
+                "经验结论：一句可复用的做法。写'该怎么做'，不写'发生过什么'。"
+                "原因只写证据直接支持的，推断放 inference 不要写成定论"
             )
         )
         type: Literal["solution", "procedure", "pitfall"] = Field(
-            description=(
-                "solution = 某个问题在什么条件下怎么解决；"
-                "procedure = 一组经过验证的操作步骤；"
-                "pitfall = 别这么做/这么做的后果"
-            )
+            description="solution=条件与解法；procedure=已验证步骤；pitfall=别这么做及后果"
         )
         observed: str = Field(
             description=(
-                "从被引用事件里**逐字**摘录的一段原文（工具结果、报错、用户原话都行），"
-                "6~300 字符，不要改写、不要摘要、不要拼接两处。"
-                "服务端做子串核对：核不到就整条拒绝。这段原文是这条经验的唯一凭据"
+                "从被引用事件逐字摘录的原文（工具结果、报错、用户原话都行），6~300 字符，"
+                "不改写、不摘要、不拼接；服务端做子串核对，核不到整条拒绝。这是唯一凭据"
             )
         )
         inference: str = Field(
             default="",
             description=(
-                "（可选）由观察推出、但没有被原文直接证明的结论，例如原因猜测。"
-                "会以'推断（未验证）'展示给审核者。有证据的原因直接写进 text，不要放这里"
+                "（可选）由观察推出但未被原文直接证明的结论（如原因猜测），"
+                "以'推断（未验证）'展示；有证据的原因直接写进 text"
             ),
         )
         conditions: str = Field(
             default="",
-            description="自然语言适用条件，逗号分隔。例如：需要管理员权限,设备已连 USB",
+            description="适用条件，逗号分隔，如：需要管理员权限,设备已连 USB",
         )
-        tools: str = Field(default="", description="涉及的工具名，逗号分隔")
-        worlds: str = Field(default="", description="执行环境：computer / home / mobile，逗号分隔")
-        os: str = Field(default="", description="操作系统：windows / linux / darwin / android 等")
+        tools: str = Field(default="", description="涉及工具名，逗号分隔")
+        worlds: str = Field(default="", description="执行环境：computer/home/mobile，逗号分隔")
+        os: str = Field(default="", description="系统：windows/linux/darwin/android，逗号分隔")
         paths: str = Field(default="", description="工作区相对路径前缀，逗号分隔")
         seqs: str = Field(
             default="",
             description=(
-                "支撑这条经验的会话事件序号，逗号分隔（来自本轮或上一轮已发生的工具调用）。"
-                "工具结果在会话里显示为 [seq=N] 正文，N 就是这里的序号；[seq=N] 只是定位前缀，"
-                "observed 仍只抄正文。turn/start 等非工具结果事件不能作为证据。"
-                "服务端会逐条核对：必须存在于当前会话、类型可作证据、落在本轮或上一轮，"
-                "且至少有一条属于本轮；核不过就整条拒绝，不会留下'过滤后'的来源。"
-                "所以'上一轮解决问题、这一轮让我记下来'时，可以引用上一轮的工具结果，"
-                "但本轮也要有一条真实证据（例如你本轮回查到的那条结果）"
+                "支撑事件的会话序号，逗号分隔（对应工具结果上的 [seq=N] 前缀，observed 只抄正文；"
+                "turn/start 等非工具结果不能作证据）。服务端逐条核对：须在当前会话、"
+                "类型可作证据、来自本轮或上一轮，且至少有一条属于本轮；核不过整条拒绝"
             ),
         )
 
     class ExperienceListArgs(BaseModel):
         status: Literal["candidate", "confirmed", "rejected", "all"] = Field(
-            default="candidate", description="要看哪一档；默认 candidate（待审核队列）"
+            default="candidate", description="看哪一档，默认 candidate（待审核）"
         )
         type: Literal["solution", "procedure", "pitfall"] | None = Field(
-            default=None, description="按类型筛选；不填则不限"
+            default=None, description="按类型筛选"
         )
         limit: int = Field(default=10, ge=1, le=50)
 
@@ -1385,34 +1375,30 @@ def build_memory_tools(
         服务端能做的是**不轻信**：某一维没填时，结果里会标"范围未校验"。
         """
 
-        query: str = Field(description="当前要做什么/遇到什么，用自然语言写，不要只写关键词")
+        query: str = Field(description="现在要做什么/遇到什么，自然语言描述，别只写关键词")
         type: Literal["solution", "procedure", "pitfall"] | None = Field(
-            default=None, description="只看某一类：solution / procedure / pitfall；不填则不限"
+            default=None, description="只看某类"
         )
-        tools: str = Field(default="", description="本次涉及的工具名，逗号分隔；不填则不做工具过滤")
-        worlds: str = Field(
-            default="", description="本次涉及的环境：computer / home / mobile，逗号分隔"
-        )
-        os: str = Field(
-            default="", description="当前操作系统（windows / linux / darwin）；留空则用本机实际系统"
-        )
-        paths: str = Field(default="", description="本次涉及的路径或目录（工作区相对），逗号分隔")
+        tools: str = Field(default="", description="涉及工具名，逗号分隔")
+        worlds: str = Field(default="", description="环境：computer/home/mobile，逗号分隔")
+        os: str = Field(default="", description="操作系统（windows/linux/darwin），留空用本机")
+        paths: str = Field(default="", description="路径或目录（工作区相对），逗号分隔")
         limit: int = Field(default=5, ge=1, le=20)
 
     class ExperienceIdArgs(BaseModel):
-        id: str = Field(description="经历 id（experience_list 的输出里带）")
+        id: str = Field(description="经历 id（见 experience_list 输出）")
 
     class ExperienceUpdateArgs(BaseModel):
         id: str = Field(description="经历 id")
-        text: str | None = Field(default=None, description="新的经验正文；不改就省略")
+        text: str | None = Field(default=None, description="新正文；不改省略")
         type: Literal["solution", "procedure", "pitfall"] | None = Field(
-            default=None, description="新的类型；不改就省略"
+            default=None, description="新类型；不改省略"
         )
-        conditions: str | None = Field(default=None, description="新的适用条件；不改就省略")
-        tools: str | None = Field(default=None, description="新的适用工具；不改就省略")
-        worlds: str | None = Field(default=None, description="新的执行环境；不改就省略")
-        os: str | None = Field(default=None, description="新的操作系统；不改就省略")
-        paths: str | None = Field(default=None, description="新的路径前缀；不改就省略")
+        conditions: str | None = Field(default=None, description="新适用条件；不改省略")
+        tools: str | None = Field(default=None, description="新适用工具；不改省略")
+        worlds: str | None = Field(default=None, description="新执行环境；不改省略")
+        os: str | None = Field(default=None, description="新操作系统；不改省略")
+        paths: str | None = Field(default=None, description="新路径前缀；不改省略")
 
     # 下面每个 handler 内部现取 `gateway.visible`，绝不在 build 期算好：同一个工具集
     # 会跨很多轮复用，而 profile 可能已经换了。
@@ -1823,10 +1809,9 @@ def build_memory_tools(
         ToolDefinition(
             name="memory_write",
             description=(
-                "把一条值得长期记住的内容写入记忆（跨会话保留）。"
-                "只写稳定信息，不写过程细节。用户明确要求长期遵守的禁令/必须项用 kind=rule；"
-                "用户的习惯与风格偏好（说话方式、输出格式、常用工具）用 kind=preference。"
-                "旧记忆说法不再成立时用 supersedes 指向它的 id，让新的那条顶掉旧的。"
+                "写入一条长期记忆（跨会话保留）；只写稳定信息，不写过程细节。"
+                "禁令/必须项用 kind=rule，习惯与风格偏好用 kind=preference。"
+                "旧记忆不再成立时用 supersedes 指向它的 id，让新的顶掉旧的。"
             ),
             args_model=WriteArgs,
             handler=write,
@@ -1839,19 +1824,17 @@ def build_memory_tools(
         ToolDefinition(
             name="memory_search",
             description=(
-                "按关键词检索**长期记忆**（不含经验，经验用 experience_search）。"
-                "每条结果带 id、kind、scope：kind 决定怎么用——"
-                "rule 是用户要求长期遵守的硬约束，必须照做；"
+                "按关键词检索长期记忆（经验用 experience_search）。"
+                "每条带 id/kind/scope：rule 是必须遵守的硬约束；"
                 "preference 是习惯与风格偏好，违反不算错但会不合他意；"
-                "fact 是已知为真的一般信息，可能过时，与新观察冲突时以新观察为准。"
-                "结果里的 id 可用于 memory_update / memory_forget。"
+                "fact 可能过时，与新观察冲突时以新观察为准。\n"
                 # 先看再查。system 里「相关记忆」一节已经按本轮输入挑过一遍，重复检索
                 # 拿到的是同一批记录——多一次调用、多一轮延迟，信息量却是零。
-                "**调用前先看 system 里的「相关记忆」一节：那里已经是与你当前任务相关的内容，"
-                "直接拿来用，不要为了同一件事再查一遍。**"
-                "只有三种情况需要调用：那里没有你需要的信息；那里的信息不够具体（缺路径、"
-                "缺结论、缺 id）；或者你要核实它是否仍然成立。"
-                "要修改或删除某条记忆、却手上没有它的 id 时，也必须查一次。"
+                "调用前先看 system 里的「相关记忆」一节：那里已有的直接拿来用，"
+                "不要为了同一件事再查一遍。\n"
+                "只有三种情况需要查：那里没有你需要的信息；不够具体（缺路径/结论/id）；"
+                "要核实它是否仍然成立——或要改/删却手上没有 id。\n"
+                "结果里的 id 可用于 memory_update / memory_forget。"
             ),
             args_model=SearchArgs,
             handler=search,
@@ -1885,8 +1868,8 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_write",
             description=(
-                "把可复用经验写成**候选**（未生效）。只在真踩过坑或验证过做法时写，猜的不要写；"
-                "candidate 不进 experience_search，须用户确认才生效。"
+                "把可复用经验写成候选（未生效；经用户 experience_confirm 确认后才进 experience_search）。"
+                "只在真踩过坑或验证过做法时写，猜的不要写。"
                 "text 写'该怎么做/别怎么做'，不写'发生过什么'；条件不清就不要写。"
                 # 引用是唯一能核的东西：必须逐字摘原文，否则会变成"看起来有出处"的伪证据。
                 "**observed 必须逐字摘一段被引用事件原文**：服务端做子串核对，摘不到整条拒绝。"
@@ -1900,8 +1883,8 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_list",
             description=(
-                "列出经历。默认列出待审核的 candidate——用户要集中确认时用它。"
-                "status 可选 candidate / confirmed / rejected / all。"
+                "列出经历；默认列出待审核的 candidate（用户集中确认时用）。"
+                "status 可选 candidate/confirmed/rejected/all。"
             ),
             args_model=ExperienceListArgs,
             handler=experience_list,
@@ -1911,16 +1894,13 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_search",
             description=(
-                "检索**已确认的可复用经验**（以前真的做过、并被用户确认过的做法）。"
-                "只返回 confirmed；候选与否决过的永远搜不到，所以搜不到不等于没发生过。\n"
-                "**该主动查的时机**：① 又要做一件以前做过的类似任务；"
-                "② 要用某个工具、某个环境（computer/home/mobile）或某台设备执行操作；"
-                "③ 遇到了以前遇到过的报错或卡点；④ 需要复用一套以前总结过的操作流程；"
-                "⑤ 当前操作可能踩到已知的坑（改配置、删文件、动设备）。\n"
-                "**不该查的时机**：普通闲聊、知识问答、一次就能做完的简单读写。"
-                "不要每轮都查——它是按需工具，不是开场仪式。\n"
-                "query 写清「现在要做什么」，不要只写关键词；涉及的工具/环境/路径尽量填，"
-                "填了才会按适用范围过滤，没填的维度会在结果里标「范围未校验」。"
+                "检索已确认的可复用经验（以前真做过并由用户确认的做法）；"
+                "只返回 confirmed，候选与否决过的搜不到，搜不到不等于没发生过。\n"
+                "该查：①又要做类似任务；②要用某工具、环境（computer/home/mobile）或设备；"
+                "③遇到以前遇到过的报错或卡点；④复用总结过的操作流程；⑤可能踩到已知的坑。\n"
+                "不该查：普通闲聊、知识问答、一次能做完的简单读写。不要每轮都查。\n"
+                "query 用自然语言写清现在要做什么；涉及的工具/环境/路径尽量填，"
+                "未填维度结果会标「范围未校验」。"
             ),
             args_model=ExperienceSearchArgs,
             handler=experience_search,
@@ -1930,9 +1910,8 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_confirm",
             description=(
-                "把一条候选经历确认为正式经历，之后可以被 experience_search 检索到。"
-                "**只有在用户明确同意保存这条经验之后才能调用**；"
-                "用户没回应、任务做完了、工具执行成功，都不是同意。"
+                "把候选经历确认为正式经历，之后可被 experience_search 检索。"
+                "**只有用户明确同意保存后才能调用**；没回应、任务完成、执行成功都不是同意。"
             ),
             args_model=ExperienceIdArgs,
             handler=experience_confirm,
@@ -1945,8 +1924,8 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_reject",
             description=(
-                "否决一条候选经历。不删除记录，只是标记为 rejected，"
-                "以免同一个候选被反复提出。同样必须由用户明确表示不要它。"
+                "否决候选经历：标记 rejected，不删除记录，以免同一候选反复提出。"
+                "同样须用户明确表示不要。"
             ),
             args_model=ExperienceIdArgs,
             handler=experience_reject,
@@ -1957,8 +1936,8 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_update",
             description=(
-                "修改一条经历的内容、类型、适用条件或适用范围。不改变它的状态："
-                "候选改完仍是候选，已确认改完仍是已确认。已否决的经历不能改，只能遗忘。"
+                "修改经历的内容、类型、适用条件或范围，不改变状态：候选改完仍是候选，"
+                "已确认仍是已确认。已否决的不能改，只能遗忘。"
             ),
             args_model=ExperienceUpdateArgs,
             handler=experience_update,
@@ -1968,7 +1947,7 @@ def build_memory_tools(
         ToolDefinition(
             name="experience_forget",
             description=(
-                "退役一条经历（候选、已确认、已否决都可以）。之后不再出现在任何检索结果里，"
+                "退役一条经历（任意状态）。之后不再出现在检索结果里，"
                 "原文仍留在记忆文件中可人工恢复。"
             ),
             args_model=ExperienceIdArgs,

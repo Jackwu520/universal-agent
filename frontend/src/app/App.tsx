@@ -12,6 +12,7 @@ import type {
   ModelsView,
   NoticeHistoryView,
   NoticePayload,
+  PendingQuestion,
   PermissionMode,
   RuntimeInfo,
   SessionDetail,
@@ -38,6 +39,7 @@ import {
 } from '../core/state/theme'
 import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
+import { AskUserDialog } from '../features/chat/AskUserDialog'
 import { Composer } from '../features/chat/Composer'
 import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
@@ -184,6 +186,10 @@ export default function App() {
   const [remoteRunning, setRemoteRunning] = useState(false)
   const remoteRunningRef = useRef(false)
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([])
+  // P1-B：`ask_user` 的待答问题（轮询 `/sessions/{id}/questions`；与审批分表）。
+  const [questions, setQuestions] = useState<PendingQuestion[]>([])
+  // 用户点了「稍后回答」的问题：隐藏该条弹窗，但问题仍待答（轮询继续保留它）。
+  const [dismissedQuestionId, setDismissedQuestionId] = useState<string | null>(null)
   // tool_call_id → must_confirm：来自会话事件 approval/asked（/approvals 路由暂不含该字段）。
   const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
   const [error, setError] = useState<string | null>(null)
@@ -628,6 +634,7 @@ export default function App() {
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
     setPendingApprovals(detail.pending_approvals ?? 0)
+    setQuestions(detail.pending_questions ?? [])
     for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
       approvalMetaRef.current.set(callId, mustConfirm)
     }
@@ -655,6 +662,8 @@ export default function App() {
       remoteRunningRef.current = false
       setRemoteRunning(false)
       setApprovals([])
+      setQuestions([])
+      setDismissedQuestionId(null)
       setPendingApprovals(0)
       approvalMetaRef.current = new Map()
       setError(null)
@@ -1000,6 +1009,59 @@ export default function App() {
       }
     },
     [approvals, currentId],
+  )
+
+  // P1-B：`ask_user` 的待答问题同样走带外通道（工具在 handler 内等用户回答），
+  // 与审批同一轮询思路、独立端点。审批优先：approvals 非空时先显示审批弹窗，
+  // 问答弹窗顺延到审批处理完后出现（问题仍在等待表中，不会丢）。
+  useEffect(() => {
+    if (!currentId) return
+    let cancelled = false
+
+    const tick = async () => {
+      try {
+        const list = await api.questions(currentId)
+        if (cancelled) return
+        setQuestions(list)
+      } catch {
+        // 轮询失败不弹错：下一轮会重试，频繁报错只会淹没真正的问题。
+      }
+    }
+
+    void tick()
+    const timer = window.setInterval(tick, streaming ? 900 : 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [streaming, currentId])
+
+  // 当前应展示的待答问题：跳过用户已选「稍后回答」的那条（其它新问题仍会弹出）。
+  const visibleQuestion = useMemo(
+    () => questions.find((item) => item.question_id !== dismissedQuestionId) ?? null,
+    [questions, dismissedQuestionId],
+  )
+
+  const submitAnswers = useCallback(
+    async (answers: string[]) => {
+      if (!visibleQuestion || !currentId) return
+      const target = visibleQuestion
+      try {
+        await api.answerQuestion(currentId, target.question_id, answers)
+        setDismissedQuestionId(null)
+        setQuestions((prev) => prev.filter((item) => item.question_id !== target.question_id))
+      } catch (err) {
+        setError(errorText(err))
+        // 失败时刷新一次列表：可能已被答复/超时（后端 404/409），弹窗应随之关闭。
+        try {
+          const list = await api.questions(currentId)
+          setQuestions(list)
+        } catch {
+          // 忽略：下一轮轮询会再试。
+        }
+      }
+    },
+    [currentId, visibleQuestion],
   )
 
   const rename = useCallback(
@@ -1594,8 +1656,17 @@ export default function App() {
         )}
       </div>
 
-      {approvals.length > 0 && (
+      {approvals.length > 0 ? (
         <ApprovalDialog request={approvals[0]} queued={approvals.length} onDecide={decide} />
+      ) : (
+        visibleQuestion && (
+          <AskUserDialog
+            key={visibleQuestion.question_id}
+            question={visibleQuestion}
+            onSubmit={submitAnswers}
+            onDismiss={() => setDismissedQuestionId(visibleQuestion.question_id)}
+          />
+        )
       )}
 
       {newSessionOpen && (

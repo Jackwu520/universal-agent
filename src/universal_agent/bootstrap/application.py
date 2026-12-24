@@ -44,7 +44,9 @@ from universal_agent.bootstrap.lifecycle import (
     ServicePhase,
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
+from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
+from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
 from universal_agent.bootstrap.runtime_support import (
     RuntimeSupport,
@@ -56,6 +58,7 @@ from universal_agent.bootstrap.runtime_support import (
     _mcp_image_sink,
     _mcp_startup_gate_reason,
 )
+from universal_agent.bootstrap.worktree_wiring import WorktreeManager
 from universal_agent.config.settings import (
     Settings,
     load_dotenv,
@@ -65,6 +68,10 @@ from universal_agent.context.agents_md import AgentsMdSource
 from universal_agent.context.profiles import (
     StaticSource,
     resolve,
+)
+from universal_agent.context.workspace_state import (
+    RECENT_CHANGE_LIMIT,
+    WorkspaceStateSource,
 )
 from universal_agent.event.service import EventTriggerService
 from universal_agent.event.store import EventStore
@@ -238,6 +245,49 @@ from universal_agent.world.web.tools import build_web_tools
 _LOGGER = logging.getLogger(__name__)
 
 
+def _norm_workspace(raw: str | None) -> str | None:
+    """规范化工作区路径（同工作区判定与 session/tools.py 同一口径）：空/无效 → None。"""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return os.path.normcase(str(resolved))
+
+
+def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
+    """工作台感知的「活动任务」摘要（一行）；无活动任务/读取异常 → None（该行省略）。"""
+    try:
+        task = unified_tasks.current_for_session(session_id)
+        if task is None:
+            return None
+        steps = task.plan.steps
+        total = len(steps)
+        done = sum(1 for step in steps if step.status.value == "done")
+        return f"{task.id} · {task.name[:60]} · {done}/{total} 步完成 · {task.status.value}"
+    except Exception:
+        return None
+
+
+def _workspace_recent_changes(journal: ChangeJournal | None, session_id: str) -> str | None:
+    """工作台感知的「最近变更」摘要（≤5 条，最新在前）；台账缺失/异常 → None。"""
+    if journal is None:
+        return None
+    try:
+        records = journal.list_records(session_id=session_id)
+    except Exception:
+        return None
+    if not records:
+        return None
+    return "；".join(
+        f"{record.tool} {record.path} [{record.status}]" for record in records[:RECENT_CHANGE_LIMIT]
+    )
+
+
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
@@ -369,6 +419,13 @@ class Runtime(RuntimeSupport):
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
+        # P1-C2 多智能体编排：记录落 `<data_dir>/orchestrations/<orch_id>.json`，驱动复用
+        # 上面这份统一任务 DAG 与既有子代理 spawner；构造时加载记录（running→interrupted）。
+        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["orchestrations"]
+        # 与编排驱动看到的是同一个 UnifiedTaskService 实例。
+        self.orchestrations = OrchestrationService(
+            tasks=self.unified_tasks, data_dir=settings.data_dir, clock=self.clock
+        )
         # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
         # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
         self.subagent_runs = subagent_runs or SubagentRunRegistry(
@@ -382,6 +439,17 @@ class Runtime(RuntimeSupport):
         # 常驻 Agent 时缓存着自己的 log 对象，由它注入钩子在每会话锁内复用那一份；
         # 无人覆盖时 `note_session()` 走"锁内独占加载 → 追加 → 落盘"。
         self.session_noter: Callable[[str, str, str], Awaitable[bool]] | None = None
+        # 会话发送钩子（签名 `async (target_session, text, from_session) -> dict`）：API 宿主
+        # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子走
+        # `send_session_message` 的锁内回退。工作区校验在 bootstrap 侧再做一遍。
+        self.session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None
+        # 运行中的子代理 Agent（子会话 id -> Agent）：`_make_spawner` 登记/清理，
+        # `agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
+        self._live_subagents: dict[str, Agent] = {}
+        # P1-C2 编排批次子会话的文件所有权（子会话 id -> owns glob 元组）：`_make_spawner`
+        # 只在 `request.owns` 非空时登记、finally 清理；`_validity_guard` /
+        # `_finalize_admission` 据此在执行层强制路径所有权。未登记的会话不受限制。
+        self._batch_owns: dict[str, tuple[str, ...]] = {}
         # 写型子代理全局串行闸门：进程内单例、跨所有 spawner 闭包共享。
         # task 工具与后台经验提炼（_make_extract_spawner 直调 spawner）都取这把锁，
         # 因此即便绕过 executor 的 parallel_when，写子代理也不会并发改工作区。
@@ -616,6 +684,15 @@ class Runtime(RuntimeSupport):
         self.reset_lifecycle()
         # 常驻通知总线：会话外的通知（到点提醒）发这里。入口层订阅它来真正触达用户。
         self.notice_bus = notice_bus or TypedEventBus()
+        # P1-B 结构化提问：进程内待答问题表（不持久化，重启丢弃未答问题）；问题事件
+        # 旁路发布到常驻通知总线（通知历史可选），问答主流程不依赖 emit 成功。
+        self.questions = QuestionBroker()
+        self.questions.bind_emit(self._publish_question_notice)
+        # 旁路通知事件的后台任务引用（避免任务被 GC；完成后自动移除）。
+        self._notice_tasks: set[asyncio.Task[Any]] = set()
+        # 只有交互宿主（API lifespan）把它置 True；CLI/测试默认 False →
+        # `ask_user` 立即 fail-closed 返回 no_host，不白等。
+        self.question_host = False
         # TASK-09 统一通知服务：由 create() 装配并注入（桥接既有 notice_bus 产出点）。
         # 直接构造 Runtime（单元测试）时不装配，调用方需判空。
         self.notifications: Any = None
@@ -629,6 +706,13 @@ class Runtime(RuntimeSupport):
         # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
         # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
+        # P1-C1 隔离工作区（目录快照）管理器与路由钩子：`create()` 才装配 manager；
+        # 直接构造 Runtime 的测试保持 None（`switch_workspace` 只认静态白名单，工具层
+        # 见服务缺失走 TOOL_BLOCKED）。必须在 `_restore_workspace_choice()` 之前声明。
+        self.worktrees: WorktreeManager | None = None
+        # 路由钩子（签名 `(session_id, path) -> None`）：API 宿主据此同步常驻会话内存里的
+        # `log.meta.cwd`；无宿主时不调用（磁盘 meta 由 WorktreeManager 自己更新）。
+        self.workspace_routed: Callable[[str, str], None] | None = None
         # 工作区选择持久化：UI 里切过的工作区重启后要还在。2026-12-22 真实故障：
         # switch_workspace 是纯内存操作，重启回落到配置默认，而会话绑着切走后的
         # 工作区——每条消息都被 WORKSPACE_MISMATCH 拒掉，用户看到"输入没反应"。
@@ -637,6 +721,20 @@ class Runtime(RuntimeSupport):
         self._restore_workspace_choice()
 
     # —— 装配 ——
+
+    def _publish_question_notice(self, event_type: str, data: dict[str, Any]) -> None:
+        """把问答事件旁路到常驻通知总线（`QuestionBroker` 的同步 emit 回调）。
+
+        当前没有运行中的事件循环时安全跳过（例如同步清理路径）；任务调度失败不影响
+        问答本身（等待表已经独立工作）。
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.notice_bus.emit(event_type, data))
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
 
     def reset_lifecycle(self) -> None:
         """重建生命周期登记表（仅用于同一个 Runtime 上一轮已完整停止后的重复进入）。
@@ -1425,6 +1523,20 @@ class Runtime(RuntimeSupport):
             mock_home_store=mock_home_store,
             proactive=proactive,
         )
+        # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
+        # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
+        # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。
+        runtime.worktrees = WorktreeManager(
+            data_dir=settings.data_dir,
+            store=session_store,
+            current_root=lambda: runtime.execution.workspace.root,
+            switch_workspace=runtime.switch_workspace,
+            on_routed=lambda session_id, path: (
+                runtime.workspace_routed(session_id, path)
+                if runtime.workspace_routed is not None
+                else None
+            ),
+        )
         # TASK-06：心跳服务挂到统一调度器（有绑定任务的 HEARTBEAT 触发才接管；
         # 未绑定的继续委托既有 ProactiveEngine，保持 TASK-05 行为不变）。
         runtime.heartbeat = build_heartbeat_service(runtime)
@@ -1792,6 +1904,10 @@ class Runtime(RuntimeSupport):
             resolved = path.resolve()
             if resolved in seen:
                 continue
+            # 内部快照/回收站目录不是用户工作区候选：即使配置把 data_dir 纳进白名单，
+            # 也不让快照根以「可切换工作区」的身份出现在 UI 列表里。
+            if self.worktrees is not None and self.worktrees.is_internal_path(resolved):
+                continue
             seen.add(resolved)
             options.append(
                 {
@@ -1814,10 +1930,22 @@ class Runtime(RuntimeSupport):
         from universal_agent.tool.execution.local import ExecError
 
         candidate = Path(raw).expanduser().resolve()
-        if candidate not in self._workspace_allowlist:
+        if candidate not in self._workspace_allowlist and not self._is_managed_root(candidate):
             raise ConfigError(
                 f"workspace not in allowlist: {candidate}",
-                details={"allowed": [str(p) for p in sorted(self._workspace_allowlist)]},
+                details={
+                    "allowed": [
+                        str(p)
+                        for p in sorted(
+                            self._workspace_allowlist
+                            | (
+                                self.worktrees.managed_roots()
+                                if self.worktrees is not None
+                                else frozenset()
+                            )
+                        )
+                    ]
+                },
             )
         try:
             old = self.execution.workspace.switch(candidate)
@@ -1838,6 +1966,16 @@ class Runtime(RuntimeSupport):
         _LOGGER.info("workspace switched: %s -> %s", old, candidate)
         self._persist_workspace_choice(candidate)
         return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
+    def _is_managed_root(self, candidate: Path) -> bool:
+        """受管快照根（P1-C1）：只认 `WorktreeManager.managed_roots()`。
+
+        不绕过白名单：该方法只返回 registry 里 active、位于 `<data_dir>/worktrees/`
+        之下且目录真实存在的快照根；未装配管理器（`worktrees is None`）时恒 False。
+        配置白名单 `_workspace_allowlist` 本身保持冻结、不被快照根写回。
+        """
+        worktrees = self.worktrees
+        return worktrees is not None and candidate in worktrees.managed_roots()
 
     def _persist_workspace_choice(self, candidate: Path) -> None:
         """把当前工作区写进 data_dir，供下次启动恢复。写失败只降级记日志。"""
@@ -1861,7 +1999,8 @@ class Runtime(RuntimeSupport):
             candidate = Path(str(raw.get("workspace", ""))).expanduser().resolve()
         except (OSError, ValueError, TypeError):
             return
-        if candidate not in self._workspace_allowlist or not candidate.is_dir():
+        allowed = candidate in self._workspace_allowlist or self._is_managed_root(candidate)
+        if not allowed or not candidate.is_dir():
             return
         if candidate == self.settings.workspace.resolve():
             return
@@ -2391,6 +2530,70 @@ class Runtime(RuntimeSupport):
             await log.flush(durable=True)
         return True
 
+    async def _session_meta_exact(self, session_id: str) -> SessionMeta | None:
+        """按会话 id 精确匹配 meta（先 `list_meta()`，不把外部输入拼进路径）。"""
+        try:
+            metas = await self.store.list_meta()
+        except (SessionError, OSError, ValueError):
+            return None
+        return next((meta for meta in metas if meta.session_id == session_id), None)
+
+    async def send_session_message(
+        self, target_session: str, text: str, *, from_session: str
+    ) -> dict[str, Any]:
+        """经审批后向同工作区另一会话发送一条用户消息并运行一轮。
+
+        与 `note_session` 同样的单写入者约束：API 宿主通过 `session_sender` 钩子在目标
+        会话锁内复用常驻 log/agent；没有 API 宿主（CLI/测试）时走这里的回退——在
+        `session_locks`（与 API `state.lock` 同一把）里 `resume_session` + `agent(log)`。
+
+        工作区边界在 bootstrap 侧**再校验一次**（不依赖工具层）：两者 cwd 规范化后必须
+        相等且非空，否则 `workspace_mismatch`；目标只读子会话 → `readonly`；目标正在
+        运行（锁被占）→ `busy`，不排队等待避免父工具调用被长轮次挂住。
+        """
+        target = await self._session_meta_exact(target_session)
+        origin = await self._session_meta_exact(from_session)
+        if target is None or origin is None:
+            return {"ok": False, "error": "not_found"}
+        origin_ws = _norm_workspace(origin.cwd)
+        target_ws = _norm_workspace(target.cwd)
+        if origin_ws is None or target_ws is None or origin_ws != target_ws:
+            return {"ok": False, "error": "workspace_mismatch"}
+        if target.readonly:
+            return {"ok": False, "error": "readonly"}
+        hook = self.session_sender
+        if hook is not None:
+            try:
+                return await hook(target_session, text, from_session)
+            except Exception as exc:  # 钩子异常收敛为结果字典，不向工具层抛
+                _LOGGER.warning("session_sender hook failed (target=%s): %s", target_session, exc)
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        lock = self.session_locks.setdefault(target_session, asyncio.Lock())
+        if lock.locked():
+            return {"ok": False, "error": "busy"}
+        async with lock:
+            # 拿到锁后重查一次：等锁期间目标可能已被删除/改为只读/被别的入口占用。
+            again = await self._session_meta_exact(target_session)
+            if again is None:
+                return {"ok": False, "error": "not_found"}
+            if again.readonly:
+                return {"ok": False, "error": "readonly"}
+            if _norm_workspace(again.cwd) != origin_ws:
+                return {"ok": False, "error": "workspace_mismatch"}
+            try:
+                log = await self.resume_session(target_session)
+            except (FileNotFoundError, SessionError, ValueError, OSError):
+                return {"ok": False, "error": "not_found"}
+            agent = self.agent(log)
+            agent.send(text)
+            result = await agent.run_turn()
+            return {
+                "ok": True,
+                "session_id": target_session,
+                "reason": str(result.reason) if result is not None else "no_turn",
+                "text": (result.text if result is not None else "")[:500],
+            }
+
     async def resume_session(self, session_id: str) -> SessionLog:
         """打开会话并**接管写入权**：先把上一个进程留下的半开现场修好。
 
@@ -2510,6 +2713,18 @@ class Runtime(RuntimeSupport):
                     self.unified_tasks,
                     str(log.session_id),
                     Path(log.meta.cwd or self.settings.workspace),
+                ),
+                # 工作台状态（P1-C1）：工作区 / Git / 活动任务 / 最近变更；每轮经
+                # observe() 失效重算。任务与变更摘要由闭包提供——context 域不 import
+                # task/tool；任一闭包抛异常只省略对应行，不影响提示词构建。
+                WorkspaceStateSource(
+                    lambda: self.execution.workspace.root,
+                    task_summary=lambda: _workspace_task_summary(
+                        self.unified_tasks, str(log.session_id)
+                    ),
+                    recent_changes=lambda: _workspace_recent_changes(
+                        self.change_journal, str(log.session_id)
+                    ),
                 ),
                 *sources,
             ],
@@ -2661,6 +2876,10 @@ class Runtime(RuntimeSupport):
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
         await self.lifecycle.stop()
+        # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
+        # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
+        with contextlib.suppress(Exception):
+            await self.orchestrations.shutdown()
         # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):

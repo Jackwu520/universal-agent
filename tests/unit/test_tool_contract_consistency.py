@@ -18,19 +18,25 @@ from typing import Any
 
 import pytest
 
+from universal_agent.session.tools import build_session_tools
+from universal_agent.subagent.team_tools import build_agent_team_tools
 from universal_agent.subagent.tools import (
     build_task_status_tool,
     build_task_tool,
 )
 from universal_agent.task.tools.goal import build_goal_tools
+from universal_agent.task.tools.orchestration import build_orchestration_tools
+from universal_agent.task.tools.plan_mode import build_plan_mode_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.ask_user import build_ask_user_tool
 from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.definitions.worktree import build_worktree_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution, Workspace
@@ -52,10 +58,16 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_change_tools(execution, ChangeJournal(workspace=execution.workspace)),
         *build_shell_tools(execution, jobs),
         *build_goal_tools(),
+        *build_plan_mode_tools(),
+        *build_orchestration_tools(),
+        build_ask_user_tool(),
         build_todo_tool(),
         build_task_tool(),
         build_task_status_tool(),
+        *build_agent_team_tools(),
+        *build_session_tools(),
         *build_visual_tools(),
+        *build_worktree_tools(),
     ]
 
 

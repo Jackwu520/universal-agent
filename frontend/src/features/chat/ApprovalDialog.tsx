@@ -42,6 +42,9 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
   // 批准意味着以后完成核验时会自动执行它，必须让人看清楚命令本身。
   const acceptanceCommands =
     request.tool === 'update_goal' ? commandAcceptance(request.arguments.acceptance) : []
+  // P1-B：`submit_plan` 审批即代表「批准按此计划写/执行并退出规划模式」，
+  // 把 summary 与步骤（id/title/depends_on）单独列出来，不用用户去读参数 JSON。
+  const plan = request.tool === 'submit_plan' ? planProposal(request.arguments) : null
   const mustConfirm = request.must_confirm === true
   const metaKnown =
     typeof request.must_confirm === 'boolean' || request.rememberable_known === true
@@ -233,6 +236,36 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             </div>
           )}
 
+          {plan && (
+            <div
+              className="kv approval-plan"
+              role="region"
+              aria-label="执行计划"
+              data-testid="plan-approval"
+            >
+              <div className="kv__key">执行计划（批准后退出规划模式并写入任务 DAG）</div>
+              <div>
+                {plan.summary && <p className="approval-plan__summary">{plan.summary}</p>}
+                <ol className="approval-plan__steps">
+                  {plan.steps.map((step, index) => (
+                    <li key={`${step.id}-${index}`} className="approval-plan__step">
+                      <code className="approval-plan__id">{step.id}</code>
+                      <span className="approval-plan__title">{step.title}</span>
+                      {step.dependsOn.length > 0 && (
+                        <span className="small faint approval-plan__deps">
+                          依赖：{step.dependsOn.join('、')}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ol>
+                <p className="small faint">
+                  批准前写/执行类工具仍被规划模式闸门拒绝；拒绝则保持规划模式。
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="kv">
             <div className="kv__key">参数</div>
             <pre className="tool__code">{JSON.stringify(request.arguments, null, 2)}</pre>
@@ -301,6 +334,42 @@ function commandAcceptance(raw: JsonValue | undefined): CommandAcceptance[] {
     items.push({ command, path, timeout_s: timeout })
   }
   return items
+}
+
+interface PlanStepView {
+  id: string
+  title: string
+  dependsOn: string[]
+}
+
+interface PlanProposalView {
+  summary: string
+  steps: PlanStepView[]
+}
+
+/**
+ * 从 `submit_plan` 审批参数里提取执行计划（summary + steps）。
+ *
+ * 只读已知字段并逐项做运行时类型守卫：非 submit_plan、steps 不是数组、或没有
+ * 有效步骤时返回 null，不渲染「执行计划」区块（参数 JSON 区块逐字不变）。
+ */
+function planProposal(args: Record<string, JsonValue>): PlanProposalView | null {
+  const rawSteps = args.steps
+  if (!Array.isArray(rawSteps)) return null
+  const steps: PlanStepView[] = []
+  rawSteps.forEach((entry, index) => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return
+    const title = typeof entry.title === 'string' ? entry.title : ''
+    if (!title.trim()) return
+    const id = typeof entry.id === 'string' && entry.id ? entry.id : `s${index + 1}`
+    const dependsOn = Array.isArray(entry.depends_on)
+      ? entry.depends_on.filter((dep): dep is string => typeof dep === 'string' && dep.length > 0)
+      : []
+    steps.push({ id, title, dependsOn })
+  })
+  if (steps.length === 0) return null
+  const summary = typeof args.summary === 'string' ? args.summary : ''
+  return { summary, steps }
 }
 
 function formatBytes(size: number): string {

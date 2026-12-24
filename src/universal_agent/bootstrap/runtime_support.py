@@ -20,6 +20,8 @@ from universal_agent.agent.loop import (
     AgentConfig,
     TurnResult,
 )
+from universal_agent.bootstrap.orchestration_wiring import ownership_block
+from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.config.settings import (
     Settings,
 )
@@ -38,8 +40,11 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.errors import (
     AgentError,
+    SessionError,
 )
 from universal_agent.kernel.task import (
+    PlanMode,
+    PlanStep,
     PlanStepStatus,
     TaskActor,
     TaskSource,
@@ -76,6 +81,7 @@ from universal_agent.security.permission import (
 )
 from universal_agent.security.policy import UnifiedAuthorizationPolicy
 from universal_agent.session.log import SessionLog
+from universal_agent.session.projection import plan_mode_of
 from universal_agent.session.repair import (
     UncertainCallTracker,
     call_signature,
@@ -84,6 +90,10 @@ from universal_agent.subagent.tools import (
     SubagentRequest,
     SubagentResult,
     SubagentSpawner,
+)
+from universal_agent.task.tools.plan_mode import (
+    PLAN_MODE_BLOCK_MESSAGE,
+    tool_allowed_in_plan_mode,
 )
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import (
@@ -101,6 +111,8 @@ from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
 if TYPE_CHECKING:
     from universal_agent.agent.runtime_config import AgentConfig
     from universal_agent.bootstrap.application import _McpServerRecord
+    from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
+    from universal_agent.bootstrap.worktree_wiring import WorktreeManager
     from universal_agent.heartbeat.service import HeartbeatService
     from universal_agent.kernel.clock import Clock
     from universal_agent.mcp.client import ImageSink, McpStdioClient
@@ -115,7 +127,7 @@ if TYPE_CHECKING:
         PermissionMode,
     )
     from universal_agent.security.service import AuthorizationService
-    from universal_agent.session.store import JsonlStore
+    from universal_agent.session.store import JsonlStore, SessionMeta
     from universal_agent.skill.skill import SkillRegistry
     from universal_agent.subagent.runs import SubagentRunRegistry
     from universal_agent.task.service import UnifiedTaskService
@@ -132,6 +144,16 @@ _SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
 # 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
 # 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
 _HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
+
+# P1-C2 文件所有权隔离：编排批次子代理（`_batch_owns[session]` 非空）的非 READ 工具白名单。
+# 只有写文件三件套由 `_finalize_admission` 的 `ownership_block` 做参数级路径校验；
+# 其余非 READ 工具（shell / exec_argv / delete_path / apply_change / revert_change /
+# task / session_send 等）一律在 `_validity_guard` 拒绝。`orchestration_report` 是批次
+# 子代理的**唯一上报通道**：它不写工作区（只往 data_dir/orchestrations 记录上报），
+# 且 handler 校验调用者必须是绑定该批次的活动子会话——放行它不放松任何文件写入边界。
+_OWNED_ALLOWED_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"write_file", "edit_file", "propose_patch", "orchestration_report"}
+)
 
 
 # MCP 热禁用时给在途 tools/call 的有界收敛窗口。超时后仍会 close()，由 client
@@ -204,6 +226,88 @@ def _replay_guard_for(
         )
 
     return check
+
+
+class _SessionPlanMode:
+    """`plan_mode` 服务（P1-B）：状态完全来自会话事件的 `plan/mode` 投影。
+
+    写路径只有 `set_enabled`：落一条 `plan/mode` 事件并 flush，重启/重放后
+    `plan_mode_of` 推出同一个开关；失败时异常向上抛（工具层报错，不静默改状态）。
+    """
+
+    def __init__(self, log: SessionLog) -> None:
+        self._log = log
+
+    def enabled(self) -> bool:
+        return plan_mode_of(self._log.events)
+
+    async def set_enabled(self, enabled: bool) -> bool:
+        self._log.plan_mode(enabled=enabled, source="model")
+        await self._log.flush()
+        return plan_mode_of(self._log.events)
+
+
+class _SubmitPlan:
+    """`submit_plan` 服务（P1-B）：批准后把计划写入活动任务 DAG 并退出规划模式。
+
+    工具层已由执行器完成 R4 审批（`submit_plan` 静态 `danger=DESTRUCTIVE`）；
+    本服务只负责落地。`set_plan` 校验/持久化失败时返回 `ok=False` 且**不退出**
+    规划模式，让模型修正计划后重试；没有活动任务时不写 DAG，但仍退出规划模式。
+    """
+
+    def __init__(self, log: SessionLog, unified_tasks: UnifiedTaskService) -> None:
+        self._log = log
+        self._unified_tasks = unified_tasks
+
+    async def submit(
+        self, *, session_id: str, summary: str, steps: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        plan_steps: list[PlanStep] = []
+        for raw in steps:
+            item: Any = raw
+            if not isinstance(item, Mapping):
+                return {"ok": False, "error": "steps 的每一项必须是对象", "plan_mode": True}
+            plan_steps.append(
+                PlanStep(
+                    id=str(item.get("id", "")),
+                    title=str(item.get("title", "")),
+                    depends_on=tuple(str(dep) for dep in (item.get("depends_on") or ())),
+                )
+            )
+        if any(step.depends_on for step in plan_steps):
+            mode = PlanMode.DAG
+        elif len(plan_steps) == 1:
+            mode = PlanMode.DIRECT
+        else:
+            mode = PlanMode.LIGHTWEIGHT
+        task = self._unified_tasks.current_for_session(session_id)
+        task_id: str | None = None
+        if task is not None and task.status.value in ("active", "blocked"):
+            try:
+                written = self._unified_tasks.set_plan(
+                    task.id,
+                    plan_steps,
+                    mode=mode,
+                    actor=TaskActor.MODEL,
+                    reason="submit_plan approved",
+                )
+            except Exception as exc:  # TaskManagementError / 持久化异常：保持规划模式
+                return {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "plan_mode": True,
+                }
+            task_id = getattr(written, "id", None) or task.id
+        # 只有计划落地（或本就没有活动任务可写）后才退出规划模式：写事件 + flush。
+        self._log.plan_mode(enabled=False, source="approved")
+        await self._log.flush()
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "steps": len(plan_steps),
+            "plan_mode": False,
+            "summary": summary[:500],
+        }
 
 
 @dataclass(slots=True)
@@ -469,6 +573,26 @@ class RuntimeSupport:
     worlds: dict[str, WorldGroup]
     session_locks: dict[str, asyncio.Lock]
     session_noter: Callable[[str, str, str], Awaitable[bool]] | None
+    # 会话发送钩子（签名 `async (target_session, text, from_session) -> dict`）。API 宿主
+    # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子时走 Runtime 的
+    # `session_locks + resume_session + agent(log).run_turn()` 回退。
+    session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None
+    # 结构化提问（P1-B）：进程内待答问题表；`question_host` 只有交互宿主（API lifespan）
+    # 置 True，CLI/测试默认 False → `ask_user` 立即 fail-closed（no_host），不白等。
+    questions: QuestionBroker
+    question_host: bool
+    # 隔离工作区（P1-C1）：快照登记/切换/对比/导出/丢弃；Runtime.create 装配，缺省 None。
+    worktrees: WorktreeManager | None
+    # 多智能体编排（P1-C2）：记录落 `<data_dir>/orchestrations/`，驱动复用统一任务 DAG
+    # 与既有子代理 spawner；`Runtime.__init__` 在 unified_tasks 之后立即装配。
+    orchestrations: OrchestrationService
+    # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
+    # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
+    _live_subagents: dict[str, Agent]
+    # 编排批次子会话的文件所有权（子会话 id -> owns glob 元组）：`_make_spawner` 只在
+    # `request.owns` 非空时登记（写型批次），finally 清理；未登记的会话（主会话 /
+    # 普通 task 委派 / 只读批次）不受所有权限制（只读批次由 READONLY 档位约束）。
+    _batch_owns: dict[str, tuple[str, ...]]
     _subagent_write_lock: asyncio.Lock
     _extract_cancel: CancelToken
     _extract_tasks: set[asyncio.Task[object]]
@@ -503,6 +627,30 @@ class RuntimeSupport:
     async def note_session(self, session_id: str, text: str, *, source: str = "reminder") -> bool:
         """往会话追加一条内部注记（`developer/message`）；实现在 `Runtime.note_session`。"""
         raise NotImplementedError
+
+    async def send_session_message(
+        self, target_session: str, text: str, *, from_session: str
+    ) -> dict[str, Any]:
+        """向同工作区另一会话发送一条用户消息并运行一轮；实现在 `Runtime`。"""
+        raise NotImplementedError
+
+    async def ask_user(
+        self, session_id: str, questions: list[dict[str, Any]], timeout_s: float
+    ) -> dict[str, Any]:
+        """`ask_user` 的问答通道（实现在本基类，`Runtime` 继承即用）。
+
+        没有交互宿主（`question_host=False`，如 CLI/测试）时立即返回 `error="no_host"`
+        让工具 fail-closed，不白等到超时；交互宿主则由 `QuestionBroker` 挂起等待，
+        前端经 API 提交答案后唤醒；超时/取消都不产生答案。
+        """
+        if not self.question_host:
+            return {"answered": False, "timed_out": False, "error": "no_host"}
+        return await self.questions.ask(
+            session_id=session_id,
+            tool_call_id="",
+            questions=questions,
+            timeout_s=timeout_s,
+        )
 
     def agent(
         self,
@@ -1095,10 +1243,38 @@ class RuntimeSupport:
             # R11：总开关在运行中关闭后，所有执行器（含已建好的常驻/子代理）都在
             # handler 前这道同步门被拒；不依赖"重新取 schemas()"这种下一轮才生效的路径。
             definition = registry.get(tool_name) or self.tools.get(tool_name)
+            # P1-B 规划模式闸门：会话处于规划模式时，除显式白名单（规划/问答/待办类）与
+            # 静态 danger=READ 的工具外，写/执行类工具一律在 handler 前拒绝（含审批等待后
+            # 与子代理委派）。投影只看 `log.events` 里最后一条 `plan/mode`，无事件默认
+            # 关闭；读取异常时 fail-closed（视为在规划模式），不让日志故障打开闸门。
+            try:
+                plan_mode_on = plan_mode_of(log.events)
+            except Exception:
+                plan_mode_on = True
+            if plan_mode_on and not tool_allowed_in_plan_mode(
+                tool_name, definition.danger if definition is not None else None
+            ):
+                return PLAN_MODE_BLOCK_MESSAGE
             if definition is not None:
                 external_reason = self._external_block_reason(definition)
                 if external_reason is not None:
                     return external_reason
+            # P1-C2 文件所有权隔离（编排批次子代理）：只放行写文件三件套（参数级路径由
+            # `_finalize_admission` 的 ownership_block 校验）与批次上报通道；其余非 READ
+            # 工具（shell / exec_argv / delete_path / apply_change / revert_change 等）
+            # 在 handler 前确定性拒绝。白名单只做收窄，不放宽任何写/执行能力。
+            batch_owns = self._batch_owns.get(str(log.session_id))
+            if (
+                batch_owns is not None
+                and definition is not None
+                and definition.danger is not DangerLevel.READ
+                and tool_name not in _OWNED_ALLOWED_WRITE_TOOLS
+            ):
+                return (
+                    "文件所有权隔离：编排批次子代理只能修改本批次 owns 范围内的文件"
+                    "（可用工具：write_file / edit_file / propose_patch / orchestration_report；"
+                    f"{tool_name} 属于写/执行类工具，已被拒绝）"
+                )
             if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
                 return None
             active = heartbeat.active_check()
@@ -1165,6 +1341,22 @@ class RuntimeSupport:
             danger: DangerLevel,
             pre_check: Callable[[], str | None] | None = None,
         ) -> Decision | None:
+            # P1-C2 文件所有权路径校验：并入交给授权服务的 `pre_check` 闭包（授权锁内、
+            # 消费额度前执行）——路径越界/不在 owns 内 → DENY 且不扣额度。`owns is None`
+            # （主会话 / 普通 task 委派 / 只读批次）时原样透传 pre_check，行为与现状一致。
+            batch_owns = self._batch_owns.get(str(log.session_id))
+            effective_pre_check = pre_check
+            if batch_owns is not None:
+                base_pre = pre_check
+                workspace_root = self.execution.workspace.root
+
+                def _pre_with_owns() -> str | None:
+                    reason = base_pre() if base_pre is not None else None
+                    if reason is not None:
+                        return reason
+                    return ownership_block(batch_owns, tool, arguments, workspace_root)
+
+                effective_pre_check = _pre_with_owns
             result = await self.authorization.finalize_admission(
                 decision.grant_id,
                 tool,
@@ -1179,7 +1371,7 @@ class RuntimeSupport:
                 # CLOSE-04：执行器注入的最终有效性复检在授权锁内、消费额度之前
                 # 执行——复检未通过则额度分文不扣，任务书"确定未执行的操作不得
                 # 错误消耗授权额度"在最终准入点落实。
-                pre_check=pre_check,
+                pre_check=effective_pre_check,
             )
             if result is None:
                 return None
@@ -1257,6 +1449,23 @@ class RuntimeSupport:
             # 子代理自身 services 里同样有它——但子代理默认 allow_subagents=False，
             # 拿不到 spawner，因此无法再派后台子代理（递归边界不变）。
             "subagent_runs": self.subagent_runs,
+            # 会话互访：仅同工作区；发送经 session_send 回调（API 宿主复用常驻缓存，
+            # 无宿主时走 Runtime.send_session_message 的锁内回退）。
+            "session_store": self.store,
+            "session_send": self.send_session_message,
+            # 团队语义：向运行中的子代理注入消息 / 请求压缩（诚实 MVP，无通路时如实报不可用）。
+            "subagent_steer": self.steer_subagent,
+            "subagent_compact": self.compact_subagent,
+            # P1-B 规划模式与结构化提问：服务实现都在装配层（状态来自本会话事件流 /
+            # 进程内 QuestionBroker）；子代理的服务袋同样有它们，但工具按 `is_subagent`
+            # 自行拒绝（子代理 log 没有父会话的 `plan/mode`，默认不在规划模式）。
+            "plan_mode": _SessionPlanMode(log),
+            "submit_plan": _SubmitPlan(log, self.unified_tasks),
+            "ask_user": self.ask_user,
+            # P1-C1 隔离工作区：worktree_manage 经服务袋拿管理器；未装配时工具返回 TOOL_BLOCKED。
+            "worktrees": self.worktrees,
+            # P1-C2 多智能体编排：orchestration_* 经服务袋拿编排服务（bootstrap 装配）。
+            "orchestrations": self.orchestrations,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。
@@ -1352,6 +1561,59 @@ class RuntimeSupport:
             cfg = replace(cfg, max_chars=max_chars_override)
         return executor, services, cfg
 
+    async def _subagent_meta(self, target_session: str) -> SessionMeta | None:
+        """按会话 id 精确匹配 meta（先 `list_meta()`，不把外部输入拼进路径）。"""
+        try:
+            metas = await self.store.list_meta()
+        except (SessionError, OSError, ValueError):
+            return None
+        return next((meta for meta in metas if meta.session_id == target_session), None)
+
+    async def steer_subagent(
+        self, target_session: str, message: str, *, requester_session: str
+    ) -> dict[str, Any]:
+        """向运行中的子代理注入一条消息（`Agent.steer`，下一步即生效）。
+
+        仅父会话可发（`meta.parent_session == requester_session`）；子代理不在
+        `_live_subagents`（已结束、或不是本进程在跑）时如实返回 `not_running`。
+        不改变子代理「一次性跑完一个 turn」的模型，不新建第二套调度。
+        """
+        base: dict[str, Any] = {
+            "ok": False,
+            "delivered": False,
+            "session_id": target_session,
+        }
+        meta = await self._subagent_meta(target_session)
+        if meta is None:
+            return {**base, "error": "not_found"}
+        if meta.parent_session != requester_session:
+            return {**base, "error": "not_owner"}
+        agent = self._live_subagents.get(target_session)
+        if agent is None:
+            return {**base, "error": "not_running"}
+        agent.steer(message)
+        return {"ok": True, "delivered": True, "error": None, "session_id": target_session}
+
+    async def compact_subagent(
+        self, target_session: str, *, requester_session: str
+    ) -> dict[str, Any]:
+        """诚实 MVP：不修改压缩算法，也没有安全的「现在压缩运行中子代理」通路。
+
+        子代理在 step 边界按预算自动压缩；已结束的子会话不再进入模型请求。这里只做
+        归属校验后如实返回 `unavailable`，不假装成功。
+        """
+        base: dict[str, Any] = {
+            "ok": False,
+            "compacted": False,
+            "session_id": target_session,
+        }
+        meta = await self._subagent_meta(target_session)
+        if meta is None:
+            return {**base, "error": "not_found"}
+        if meta.parent_session != requester_session:
+            return {**base, "error": "not_owner"}
+        return {**base, "error": "unavailable"}
+
     def _make_spawner(
         self,
         parent_log: SessionLog,
@@ -1403,6 +1665,14 @@ class RuntimeSupport:
                 # 子代理继承父会话选的模型；父会话用默认时这里也是 None（跟随默认）。
                 model_id=getattr(parent_log.meta, "model_id", None),
             )
+            # P1-C2 文件所有权：`request.owns` 非空（编排写型批次）时在 `agent(...)` 装配
+            # 之前登记子会话的所有权范围——子会话执行层的 `_validity_guard` 与
+            # `_finalize_admission` 据此强制"只能写 owns 匹配路径、其余非 READ 工具拒绝"。
+            # 先算好 child_key 再登记，保证 agent(...) 抛异常时 finally 也能清理。
+            child_key = str(child_log.session_id)
+            owns = tuple(request.owns)
+            if owns:
+                self._batch_owns[child_key] = owns
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
             step_id = request.step_id
@@ -1523,6 +1793,9 @@ class RuntimeSupport:
                     # 子代理标记：`shell_sandbox=subagent`（默认）据此启用进程级沙箱。
                     is_subagent=True,
                 )
+                # 登记为"运行中的子代 Agent"：`agent_send` 仅对这里仍在跑的注入消息。
+                # finally 负责清理，异常/取消路径同样不会留下悬空引用（child_key 已提前算好）。
+                self._live_subagents[child_key] = agent
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
                 # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。
@@ -1588,6 +1861,10 @@ class RuntimeSupport:
                 reason = f"subagent aborted: {type(exc).__name__}: {exc}"
                 _abort_bound(reason)
                 raise
+            finally:
+                # 同时清理文件所有权登记（仅 request.owns 非空时会登记）与运行中引用。
+                self._batch_owns.pop(child_key, None)
+                self._live_subagents.pop(child_key, None)
 
         return spawn
 
