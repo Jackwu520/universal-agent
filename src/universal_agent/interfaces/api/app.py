@@ -919,6 +919,21 @@ def create_app(
         # CLI/测试默认 `question_host=False`，`ask_user` 立即 fail-closed。
         rt.question_host = True
 
+        # P1-C1 隔离工作区：`worktree_manage` 经 `Runtime.switch_workspace` 切换共享
+        # `Workspace` 根之后，宿主只把该会话**常驻** `(log, agent)` 里 `log.meta.cwd`
+        # 这一个内存字段同步到新根——否则下一次请求的 `_assert_workspace(log)` 会因
+        # 会话 cwd 与当前工作区不一致而 409（`WORKSPACE_MISMATCH`）。落盘 meta 由
+        # `WorktreeManager` 自己写（`update_meta`），这里不重复 IO；不淘汰常驻、不动
+        # `state.stale`、也不触碰正在跑的 turn（它读的是已切好根的共享 `Workspace`）。
+        def _workspace_routed(session_id: str, path: str) -> None:
+            resident = state.residents.get(session_id)
+            if resident is None:
+                return
+            log, _agent = resident
+            log.meta.cwd = path
+
+        rt.workspace_routed = _workspace_routed
+
         # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
         # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。
         async def _record_notice(payload_: Any) -> None:

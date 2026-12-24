@@ -35,6 +35,7 @@ from universal_agent.tool.definitions.delete import build_delete_tools
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.definitions.worktree import build_worktree_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution, Workspace
@@ -64,6 +65,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_agent_team_tools(),
         *build_session_tools(),
         *build_visual_tools(),
+        *build_worktree_tools(),
     ]
 
 

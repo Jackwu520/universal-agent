@@ -1919,7 +1919,8 @@ class Agent(AgentSupport):
     _CATALOG_DOMAINS: ClassVar[
         tuple[tuple[str, frozenset[str], frozenset[str], tuple[str, ...]], ...]
     ] = (
-        ("文件与代码", frozenset({"files", "search_files"}), frozenset(), ()),
+        # P1-C1：worktree_manage（category="workspace"）归入「文件与代码」域。
+        ("文件与代码", frozenset({"files", "search_files", "workspace"}), frozenset(), ()),
         ("命令执行", frozenset({"shell"}), frozenset(), ()),
         (
             "任务规划与子代理",

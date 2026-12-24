@@ -110,6 +110,7 @@ from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
 if TYPE_CHECKING:
     from universal_agent.agent.runtime_config import AgentConfig
     from universal_agent.bootstrap.application import _McpServerRecord
+    from universal_agent.bootstrap.worktree_wiring import WorktreeManager
     from universal_agent.heartbeat.service import HeartbeatService
     from universal_agent.kernel.clock import Clock
     from universal_agent.mcp.client import ImageSink, McpStdioClient
@@ -568,6 +569,8 @@ class RuntimeSupport:
     # 置 True，CLI/测试默认 False → `ask_user` 立即 fail-closed（no_host），不白等。
     questions: QuestionBroker
     question_host: bool
+    # 隔离工作区（P1-C1）：快照登记/切换/对比/导出/丢弃；Runtime.create 装配，缺省 None。
+    worktrees: WorktreeManager | None
     # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
     # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
     _live_subagents: dict[str, Agent]
@@ -1408,6 +1411,8 @@ class RuntimeSupport:
             "plan_mode": _SessionPlanMode(log),
             "submit_plan": _SubmitPlan(log, self.unified_tasks),
             "ask_user": self.ask_user,
+            # P1-C1 隔离工作区：worktree_manage 经服务袋拿管理器；未装配时工具返回 TOOL_BLOCKED。
+            "worktrees": self.worktrees,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。

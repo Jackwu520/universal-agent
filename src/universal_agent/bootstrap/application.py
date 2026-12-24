@@ -57,6 +57,7 @@ from universal_agent.bootstrap.runtime_support import (
     _mcp_image_sink,
     _mcp_startup_gate_reason,
 )
+from universal_agent.bootstrap.worktree_wiring import WorktreeManager
 from universal_agent.config.settings import (
     Settings,
     load_dotenv,
@@ -66,6 +67,10 @@ from universal_agent.context.agents_md import AgentsMdSource
 from universal_agent.context.profiles import (
     StaticSource,
     resolve,
+)
+from universal_agent.context.workspace_state import (
+    RECENT_CHANGE_LIMIT,
+    WorkspaceStateSource,
 )
 from universal_agent.event.service import EventTriggerService
 from universal_agent.event.store import EventStore
@@ -251,6 +256,35 @@ def _norm_workspace(raw: str | None) -> str | None:
     except (OSError, RuntimeError, ValueError):
         return None
     return os.path.normcase(str(resolved))
+
+
+def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
+    """工作台感知的「活动任务」摘要（一行）；无活动任务/读取异常 → None（该行省略）。"""
+    try:
+        task = unified_tasks.current_for_session(session_id)
+        if task is None:
+            return None
+        steps = task.plan.steps
+        total = len(steps)
+        done = sum(1 for step in steps if step.status.value == "done")
+        return f"{task.id} · {task.name[:60]} · {done}/{total} 步完成 · {task.status.value}"
+    except Exception:
+        return None
+
+
+def _workspace_recent_changes(journal: ChangeJournal | None, session_id: str) -> str | None:
+    """工作台感知的「最近变更」摘要（≤5 条，最新在前）；台账缺失/异常 → None。"""
+    if journal is None:
+        return None
+    try:
+        records = journal.list_records(session_id=session_id)
+    except Exception:
+        return None
+    if not records:
+        return None
+    return "；".join(
+        f"{record.tool} {record.path} [{record.status}]" for record in records[:RECENT_CHANGE_LIMIT]
+    )
 
 
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
@@ -660,6 +694,13 @@ class Runtime(RuntimeSupport):
         # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
         # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
+        # P1-C1 隔离工作区（目录快照）管理器与路由钩子：`create()` 才装配 manager；
+        # 直接构造 Runtime 的测试保持 None（`switch_workspace` 只认静态白名单，工具层
+        # 见服务缺失走 TOOL_BLOCKED）。必须在 `_restore_workspace_choice()` 之前声明。
+        self.worktrees: WorktreeManager | None = None
+        # 路由钩子（签名 `(session_id, path) -> None`）：API 宿主据此同步常驻会话内存里的
+        # `log.meta.cwd`；无宿主时不调用（磁盘 meta 由 WorktreeManager 自己更新）。
+        self.workspace_routed: Callable[[str, str], None] | None = None
         # 工作区选择持久化：UI 里切过的工作区重启后要还在。2026-12-22 真实故障：
         # switch_workspace 是纯内存操作，重启回落到配置默认，而会话绑着切走后的
         # 工作区——每条消息都被 WORKSPACE_MISMATCH 拒掉，用户看到"输入没反应"。
@@ -1470,6 +1511,20 @@ class Runtime(RuntimeSupport):
             mock_home_store=mock_home_store,
             proactive=proactive,
         )
+        # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
+        # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
+        # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。
+        runtime.worktrees = WorktreeManager(
+            data_dir=settings.data_dir,
+            store=session_store,
+            current_root=lambda: runtime.execution.workspace.root,
+            switch_workspace=runtime.switch_workspace,
+            on_routed=lambda session_id, path: (
+                runtime.workspace_routed(session_id, path)
+                if runtime.workspace_routed is not None
+                else None
+            ),
+        )
         # TASK-06：心跳服务挂到统一调度器（有绑定任务的 HEARTBEAT 触发才接管；
         # 未绑定的继续委托既有 ProactiveEngine，保持 TASK-05 行为不变）。
         runtime.heartbeat = build_heartbeat_service(runtime)
@@ -1837,6 +1892,10 @@ class Runtime(RuntimeSupport):
             resolved = path.resolve()
             if resolved in seen:
                 continue
+            # 内部快照/回收站目录不是用户工作区候选：即使配置把 data_dir 纳进白名单，
+            # 也不让快照根以「可切换工作区」的身份出现在 UI 列表里。
+            if self.worktrees is not None and self.worktrees.is_internal_path(resolved):
+                continue
             seen.add(resolved)
             options.append(
                 {
@@ -1859,10 +1918,22 @@ class Runtime(RuntimeSupport):
         from universal_agent.tool.execution.local import ExecError
 
         candidate = Path(raw).expanduser().resolve()
-        if candidate not in self._workspace_allowlist:
+        if candidate not in self._workspace_allowlist and not self._is_managed_root(candidate):
             raise ConfigError(
                 f"workspace not in allowlist: {candidate}",
-                details={"allowed": [str(p) for p in sorted(self._workspace_allowlist)]},
+                details={
+                    "allowed": [
+                        str(p)
+                        for p in sorted(
+                            self._workspace_allowlist
+                            | (
+                                self.worktrees.managed_roots()
+                                if self.worktrees is not None
+                                else frozenset()
+                            )
+                        )
+                    ]
+                },
             )
         try:
             old = self.execution.workspace.switch(candidate)
@@ -1883,6 +1954,16 @@ class Runtime(RuntimeSupport):
         _LOGGER.info("workspace switched: %s -> %s", old, candidate)
         self._persist_workspace_choice(candidate)
         return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
+    def _is_managed_root(self, candidate: Path) -> bool:
+        """受管快照根（P1-C1）：只认 `WorktreeManager.managed_roots()`。
+
+        不绕过白名单：该方法只返回 registry 里 active、位于 `<data_dir>/worktrees/`
+        之下且目录真实存在的快照根；未装配管理器（`worktrees is None`）时恒 False。
+        配置白名单 `_workspace_allowlist` 本身保持冻结、不被快照根写回。
+        """
+        worktrees = self.worktrees
+        return worktrees is not None and candidate in worktrees.managed_roots()
 
     def _persist_workspace_choice(self, candidate: Path) -> None:
         """把当前工作区写进 data_dir，供下次启动恢复。写失败只降级记日志。"""
@@ -1906,7 +1987,8 @@ class Runtime(RuntimeSupport):
             candidate = Path(str(raw.get("workspace", ""))).expanduser().resolve()
         except (OSError, ValueError, TypeError):
             return
-        if candidate not in self._workspace_allowlist or not candidate.is_dir():
+        allowed = candidate in self._workspace_allowlist or self._is_managed_root(candidate)
+        if not allowed or not candidate.is_dir():
             return
         if candidate == self.settings.workspace.resolve():
             return
@@ -2619,6 +2701,18 @@ class Runtime(RuntimeSupport):
                     self.unified_tasks,
                     str(log.session_id),
                     Path(log.meta.cwd or self.settings.workspace),
+                ),
+                # 工作台状态（P1-C1）：工作区 / Git / 活动任务 / 最近变更；每轮经
+                # observe() 失效重算。任务与变更摘要由闭包提供——context 域不 import
+                # task/tool；任一闭包抛异常只省略对应行，不影响提示词构建。
+                WorkspaceStateSource(
+                    lambda: self.execution.workspace.root,
+                    task_summary=lambda: _workspace_task_summary(
+                        self.unified_tasks, str(log.session_id)
+                    ),
+                    recent_changes=lambda: _workspace_recent_changes(
+                        self.change_journal, str(log.session_id)
+                    ),
                 ),
                 *sources,
             ],

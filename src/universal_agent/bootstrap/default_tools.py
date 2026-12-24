@@ -27,6 +27,7 @@ from universal_agent.tool.definitions.media import (
     build_media_tools,
 )
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.definitions.worktree import build_worktree_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
@@ -103,6 +104,8 @@ def build_default_tools(
         *build_session_tools(),
         # 变更回滚与文件工具同源：共享观察守卫与同一份工作区路径监狱。
         *build_change_tools(execution, changes, observation=observation),
+        # 隔离工作区管理（P1-C1）：只声明 worktree_manage，服务经 ctx.services["worktrees"] 注入。
+        *build_worktree_tools(),
     ]
 
 
@@ -122,4 +125,5 @@ __all__ = [
     "build_task_status_tool",
     "build_task_tool",
     "build_todo_tool",
+    "build_worktree_tools",
 ]
