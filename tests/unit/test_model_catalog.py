@@ -157,7 +157,9 @@ def test_probe_profile_reports_success_and_masks_errors() -> None:
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"].startswith("Bearer sk-key-")
-        return httpx.Response(200, content=_sse_body("pong"), headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200, content=_sse_body("pong"), headers={"content-type": "text/event-stream"}
+        )
 
     async def run_ok() -> dict[str, object]:
         return await probe_profile(profile, transport=httpx.MockTransport(ok_handler))
