@@ -347,6 +347,15 @@ class Settings(StrictModel):
     # 默认关：它让每次观察多一次截屏、多约 100KB 上下文，还要求装了可选依赖 Pillow。
     # 开关不交给模型自己决定，是因为真机实测过：交给模型，一个会话 31 次工具调用它一次都没开。
     llm_images: bool = False
+    # `read_image` 单张图片的大小上限（字节）。超过直接拒绝并提示压缩/缩小——
+    # 图片会以 data URL 随请求发送（base64 约 ×1.33），过大既拖慢请求又很吃上下文。
+    media_max_image_bytes: int = 5 * 1024 * 1024
+    # `read_video` 单文件大小上限（字节）。视频通常比图片大一个量级，默认 100 MiB；
+    # ffmpeg 按时间点 seek 抽帧，不会整段读入内存，但更大的文件仍应先裁剪。
+    media_max_video_bytes: int = 100 * 1024 * 1024
+    # `read_video` 默认抽帧数（实际在工具层夹紧到 1–12）。每帧都会作为图片发给模型，
+    # 默认 6 帧兼顾覆盖与 token 成本（每帧约 800–1600 tokens）。
+    media_max_video_frames: int = 6
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -469,6 +478,15 @@ class Settings(StrictModel):
         if inside:
             return data / "attachments"
         return self.workspace / "attachments"
+
+    @property
+    def media_frames_dir(self) -> Path:
+        """`read_video` 抽帧图片的落盘目录（随数据目录持久化）。
+
+        帧图片以 `ToolImage` 路径进入会话事件，后续请求还会按 `file://` 再读，
+        所以不能放临时目录；按调用再分子目录（工具层生成唯一目录名）。
+        """
+        return self.data_dir / "media" / "frames"
 
     @property
     def skills_root(self) -> Path:
@@ -968,6 +986,13 @@ class Settings(StrictModel):
                 name="UA_MOBILE_VISION_AUTO",
             ),
             llm_images=_bool_env(merged.get("UA_LLM_IMAGES"), default=False, name="UA_LLM_IMAGES"),
+            media_max_image_bytes=max(
+                1, int(merged.get("UA_MEDIA_MAX_IMAGE_BYTES") or 5 * 1024 * 1024)
+            ),
+            media_max_video_bytes=max(
+                1, int(merged.get("UA_MEDIA_MAX_VIDEO_BYTES") or 100 * 1024 * 1024)
+            ),
+            media_max_video_frames=max(1, int(merged.get("UA_MEDIA_MAX_VIDEO_FRAMES") or 6)),
             remember_approvals=_bool_env(
                 merged.get("UA_REMEMBER_APPROVALS"), default=True, name="UA_REMEMBER_APPROVALS"
             ),

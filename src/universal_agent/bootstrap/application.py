@@ -192,6 +192,7 @@ from universal_agent.task.service import UnifiedTaskService
 from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
@@ -787,7 +788,16 @@ class Runtime(RuntimeSupport):
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
-        tools.extend(build_default_tools(execution, jobs=exec_jobs))
+        tools.extend(
+            build_default_tools(
+                execution,
+                jobs=exec_jobs,
+                max_image_bytes=settings.media_max_image_bytes,
+                max_video_bytes=settings.media_max_video_bytes,
+                max_video_frames=settings.media_max_video_frames,
+                frames_dir=settings.media_frames_dir,
+            )
+        )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
         # 权限收窄仍由 ToolExecutor + Policy 决定，工具本身不提供绕过审批的通路。
         tools.extend(build_unified_task_tools())
@@ -1527,6 +1537,10 @@ class Runtime(RuntimeSupport):
             "timeout": float(env.get("UA_LLM_TIMEOUT") or 120),
             "max_tokens": int(env.get("UA_LLM_MAX_TOKENS") or 2048),
             "images": env.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"},
+            # 媒体读取上限：设置页展示与修改用（read_image / read_video）。
+            "media_max_image_bytes": self.settings.media_max_image_bytes,
+            "media_max_video_bytes": self.settings.media_max_video_bytes,
+            "media_max_video_frames": self.settings.media_max_video_frames,
             "config_path": str(self.settings.env_file or ""),
             "token_guard": self._token_guard_view(),
         }
@@ -1607,6 +1621,39 @@ class Runtime(RuntimeSupport):
         self.llm.set_trace_store(
             self.llm_trace_store if self.llm_trace_store.config.enabled else None
         )
+
+    def apply_media_limits(
+        self,
+        *,
+        media_max_image_bytes: int | None = None,
+        media_max_video_bytes: int | None = None,
+        media_max_video_frames: int | None = None,
+    ) -> None:
+        """改 `read_image` / `read_video` 的上限并立即重建这两个工具定义。
+
+        上限值被闭包在工具 handler 里，改 `self.settings` 不会影响已经建好的
+        定义；必须整体替换注册表里的同名工具（`replace=True`）。在下一轮生效：
+        `Agent._drive()` 每轮开始时才取 `schemas()`，正在跑的一轮不会中途换。
+        """
+        update: dict[str, int] = {}
+        if media_max_image_bytes is not None:
+            update["media_max_image_bytes"] = media_max_image_bytes
+        if media_max_video_bytes is not None:
+            update["media_max_video_bytes"] = media_max_video_bytes
+        if media_max_video_frames is not None:
+            update["media_max_video_frames"] = media_max_video_frames
+        if not update:
+            return
+        settings = self.settings.model_copy(update=update)
+        definitions = build_media_tools(
+            self.execution,
+            max_image_bytes=settings.media_max_image_bytes,
+            max_video_bytes=settings.media_max_video_bytes,
+            max_video_frames=settings.media_max_video_frames,
+            frames_dir=settings.media_frames_dir,
+        )
+        self.settings = settings
+        self.tools.extend(definitions, replace=True)
 
     async def usage_view(self) -> dict[str, Any]:
         """远端额度 + 本地实际消耗的 token。

@@ -28,6 +28,9 @@ class ErrorCode(StrEnum):
     LLM_RATE_LIMITED = "LLM_RATE_LIMITED"
     LLM_AUTH = "LLM_AUTH"
     LLM_BAD_RESPONSE = "LLM_BAD_RESPONSE"
+    # 图片/视频工具调用时才发现当前模型没有对应的输入模态：不是参数错，
+    # 重试同一调用不会成功，必须换模型或打开档案里的图片输入开关。
+    LLM_NO_IMAGE_INPUT = "LLM_NO_IMAGE_INPUT"
 
     # —— Session ——
     SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
@@ -59,6 +62,12 @@ class ErrorCode(StrEnum):
     # —— 执行环境 ——
     EXEC_FAILED = "EXEC_FAILED"
     EXEC_PATH_ESCAPE = "EXEC_PATH_ESCAPE"
+
+    # —— 媒体（read_image / read_video）——
+    # 文件存在且路径合法，但不是可用的媒体：格式不支持、空文件、超过大小上限，
+    # 或视频读不出时长/抽不出任何帧。
+    # 与 TOOL_INVALID_ARGUMENTS 分开：参数没写错，重试同一参数也不会变，只能换文件。
+    MEDIA_UNSUPPORTED = "MEDIA_UNSUPPORTED"
 
     # —— 扩展（MCP / Skill / Connector）——
     MCP_ERROR = "MCP_ERROR"

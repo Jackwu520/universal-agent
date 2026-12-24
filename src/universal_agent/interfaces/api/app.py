@@ -20,6 +20,7 @@ import inspect
 import json
 import logging
 import mimetypes
+import os
 import re
 import secrets
 import time
@@ -28,6 +29,8 @@ from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -211,6 +214,7 @@ from universal_agent.task.driver import (
 )
 from universal_agent.task.rounds import RoundBody
 from universal_agent.task.service import TaskManagementError
+from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
 from universal_agent.tool.types import ActionStatus
 from universal_agent.voice.service import VoiceService
 from universal_agent.world.home.model import (
@@ -283,6 +287,37 @@ _TEXT_SUFFIXES = {
     ".log",
 }
 _MAX_PREVIEW_BYTES = 2_000_000
+
+
+def _media_ref_path(raw: str, *, base: Path | None = None) -> Path:
+    """把工具附图引用解析成绝对路径：接受裸路径与 `file://` URI。
+
+    两个来源：流式帧里的 `ToolImage.path`（绝对路径）与会话事件里的
+    `ImageBlock.url`（`file://` URI，见 `agent/loop.py::_image_blocks`）。
+    浏览器读不了本地文件，所以由 `/media/file` 统一读成 data URL。相对路径
+    按工作区根解析（与其它工作区接口一致），随后仍要过根目录白名单。
+    """
+    value = raw.strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="missing path")
+    if value.startswith("file://"):
+        parsed = urlparse(value)
+        if parsed.netloc not in ("", "localhost"):
+            raise HTTPException(status_code=400, detail="unsupported file url")
+        local = url2pathname(parsed.path)
+        # Windows 上 url2pathname 可能留下前导斜杠；去掉才是真实盘符路径。
+        if os.name == "nt" and local.startswith("/"):
+            local = local[1:]
+        candidate = Path(local)
+    else:
+        candidate = Path(value).expanduser()
+    if not candidate.is_absolute() and base is not None:
+        candidate = base / candidate
+    try:
+        return candidate.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid path: {exc}") from exc
+
 
 # 常驻 Agent 的个数上限。每个都持有一份事件流与一个工具注册表；超过就淘汰最久没用的
 # 空闲会话（正在跑 turn 的不淘汰，见 `_evict_residents`）。
@@ -1127,6 +1162,33 @@ def create_app(
     async def patch_settings(payload: SettingsPatch) -> dict[str, Any]:
         """改配置并立即重建 provider——下一轮对话就用新值，不用重启。"""
         rt = get_runtime()
+        # 媒体上限独立于模型档案：models.json 存在与否都要生效。工具闭包持有上限，
+        # 所以除了写 .env，还要经 `apply_media_limits` 就地替换 read_image/read_video。
+        media_updates: dict[str, str] = {}
+        media_values: dict[str, int] = {}
+        for field, env_key in (
+            ("media_max_image_bytes", "UA_MEDIA_MAX_IMAGE_BYTES"),
+            ("media_max_video_bytes", "UA_MEDIA_MAX_VIDEO_BYTES"),
+            ("media_max_video_frames", "UA_MEDIA_MAX_VIDEO_FRAMES"),
+        ):
+            value = getattr(payload, field)
+            if value is None:
+                continue
+            if value < 1:
+                raise HTTPException(status_code=400, detail=f"{env_key} 必须是正整数")
+            if field == "media_max_video_frames" and value > MAX_VIDEO_FRAMES:
+                raise HTTPException(
+                    status_code=400, detail=f"{env_key} 不能超过 {MAX_VIDEO_FRAMES}"
+                )
+            media_updates[env_key] = str(value)
+            media_values[field] = value
+        if media_updates:
+            env_path = rt.settings.env_file
+            if env_path is None:
+                raise HTTPException(status_code=400, detail="这个实例没有可写的 .env")
+            update_env_file(env_path, media_updates)
+            rt.apply_media_limits(**media_values)
+
         # models.json 存在时它是事实源：旧设置页改的是「默认模型」档案，两套入口一致。
         catalog = _load_catalog() if rt.models_file.exists() else None
         default = catalog.default_profile() if catalog is not None else None
@@ -1190,6 +1252,10 @@ def create_app(
                 updates[env_key] = "1" if value else "0"
             else:
                 updates[env_key] = str(value)
+
+        if not updates:
+            # 只改了媒体上限（上面已经应用）或没有任何可改字段：不必重建 provider。
+            return settings_with_budget(rt)
 
         # 先拿合并后的 env 试装一次，失败就不写盘——避免把一份坏配置存下来。
         # 预算重算也要一起试：窗口 / 输出 / 余量非法时 `refresh_model_budget` 抛
@@ -2868,6 +2934,41 @@ def create_app(
                 "mime": mime,
             }
         return {"kind": "binary", "size": size, "mime": mime}
+
+    @api.get("/media/file")
+    async def media_file(path: str) -> dict[str, Any]:
+        """工具附图（`read_image` / `read_video` 抽帧）的只读预览。
+
+        会话事件只落 `file://` 路径、不落 base64（一张 1080p 截图进 JSONL 会让
+        日志按 GB 增长）；前端要展示缩略图时才按需读成 data URL。只允许工作区与
+        `media_frames_dir` 所在的媒体目录（`data_dir/media`，同时覆盖抽帧与
+        `read_image` 的降采样副本）内的**图片**——否则这里就是任意文件读取。
+        """
+        rt = get_runtime()
+        target = _media_ref_path(path, base=rt.execution.workspace.root)
+        roots = (
+            rt.execution.workspace.root.resolve(),
+            rt.settings.media_frames_dir.parent.resolve(),
+        )
+        if not any(target.is_relative_to(root) for root in roots):
+            raise HTTPException(status_code=400, detail="path outside allowed media roots")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="file not found")
+
+        size = target.stat().st_size
+        mime, _ = mimetypes.guess_type(target.name)
+        if not (mime and mime.startswith("image/")):
+            raise HTTPException(status_code=400, detail="not an image")
+        if size > _MAX_PREVIEW_BYTES:
+            return {"kind": "too-large", "size": size, "mime": mime}
+        raw = await asyncio.to_thread(target.read_bytes)
+        encoded = base64.b64encode(raw).decode("ascii")
+        return {
+            "kind": "image",
+            "mime": mime,
+            "dataUrl": f"data:{mime};base64,{encoded}",
+            "size": size,
+        }
 
     # —— Virtual Home API（D-042）——
     #

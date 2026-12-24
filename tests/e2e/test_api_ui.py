@@ -392,6 +392,111 @@ def test_settings_patch_exposes_context_budget_fields(client, tmp_path: Path) ->
     assert env_file.read_text(encoding="utf-8") == before
 
 
+def test_settings_media_limits_patch_persists_and_rebuilds_tools(client, tmp_path: Path) -> None:
+    """媒体上限可从设置页改：写 .env、立即重建 read_image/read_video、非法值 400。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text("UA_LLM_MODEL=m\n", encoding="utf-8")
+
+    view = client.get("/settings").json()
+    assert view["media_max_image_bytes"] == 5 * 1024 * 1024
+    assert view["media_max_video_bytes"] == 100 * 1024 * 1024
+    assert view["media_max_video_frames"] == 6
+
+    patched = client.patch(
+        "/settings",
+        json={
+            "media_max_image_bytes": 2048,
+            "media_max_video_bytes": 1024,
+            "media_max_video_frames": 3,
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    body = patched.json()
+    assert body["media_max_image_bytes"] == 2048
+    assert body["media_max_video_bytes"] == 1024
+    assert body["media_max_video_frames"] == 3
+
+    raw = env_file.read_text(encoding="utf-8")
+    assert "UA_MEDIA_MAX_IMAGE_BYTES=2048" in raw
+    assert "UA_MEDIA_MAX_VIDEO_BYTES=1024" in raw
+    assert "UA_MEDIA_MAX_VIDEO_FRAMES=3" in raw
+
+    tools = {item["name"]: item for item in client.get("/tools").json()}
+    assert "2.0 KB" in tools["read_image"]["description"]
+    assert "1.0 KB" in tools["read_video"]["description"]
+    assert "默认抽 3 帧" in tools["read_video"]["description"]
+
+    before = env_file.read_text(encoding="utf-8")
+    for bad_payload in ({"media_max_video_bytes": 0}, {"media_max_video_frames": 13}):
+        bad = client.patch("/settings", json=bad_payload)
+        assert bad.status_code == 400
+    assert env_file.read_text(encoding="utf-8") == before
+    assert client.get("/settings").json()["media_max_video_frames"] == 3
+
+
+def test_media_file_serves_tool_images_and_rejects_outside_paths(client, tmp_path: Path) -> None:
+    """`/media/file` 只读工作区与抽帧目录里的图片；两种引用形态都认。"""
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    frame_dir = tmp_path / ".ua" / "media" / "frames" / "call1"
+    frame_dir.mkdir(parents=True)
+    frame = frame_dir / "frame_01.png"
+    frame.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+    for ref in (str(frame), frame.as_uri(), "shot.png"):
+        response = client.get("/media/file", params={"path": ref})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["kind"] == "image"
+        assert body["mime"] == "image/png"
+        assert body["dataUrl"].startswith("data:image/png;base64,")
+
+    outside = tmp_path.parent / "ua-media-outside.png"
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n")
+    (tmp_path / "notes.txt").write_text("hi", encoding="utf-8")
+    try:
+        assert client.get("/media/file", params={"path": str(outside)}).status_code == 400
+        assert client.get("/media/file", params={"path": "notes.txt"}).status_code == 400
+        assert client.get("/media/file", params={"path": "missing.png"}).status_code == 404
+        assert client.get("/media/file", params={"path": ""}).status_code == 400
+    finally:
+        outside.unlink(missing_ok=True)
+
+
+def test_media_file_allows_frames_outside_workspace(tmp_path: Path) -> None:
+    """桌面形态 data_dir 在工作区外：抽帧目录仍是合法根，但 data_dir 其他文件不行。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    data = tmp_path / "data"
+    settings = Settings(
+        workspace=workspace,
+        env_file=tmp_path / ".env",
+        data_dir=data,
+        skills_dir=data / "skills",
+        memory_file=data / "memory.jsonl",
+        permission=PermissionMode.ALLOW,
+        task_driver=False,
+    )
+    runtime = asyncio_run(runtime_for(tmp_path, [text_stream("hi")], settings=settings))
+    app = create_app(settings, runtime=runtime)
+    frame = data / "media" / "frames" / "c" / "frame_01.png"
+    frame.parent.mkdir(parents=True)
+    frame.write_bytes(b"\x89PNG\r\n\x1a\n")
+    resized = data / "media" / "images" / "abc_2048.jpg"
+    resized.parent.mkdir(parents=True)
+    resized.write_bytes(b"\xff\xd8\xff\xe0")
+    stray = data / "secret.png"
+    stray.write_bytes(b"\x89PNG\r\n\x1a\n")
+    with _admin_client(app) as client:
+        assert client.get("/media/file", params={"path": str(frame)}).status_code == 200
+        # read_image 的降采样副本与抽帧同在 media/ 下，也必须能预览
+        resized_resp = client.get("/media/file", params={"path": str(resized)})
+        assert resized_resp.status_code == 200
+        assert resized_resp.json()["mime"] == "image/jpeg"
+        assert client.get("/media/file", params={"path": str(stray)}).status_code == 400
+        assert client.get("/media/file", params={"path": "../data/secret.png"}).status_code == 400
+
+
 def test_usage_reports_unsupported_provider(client) -> None:
     body = client.get("/usage").json()
     assert body["remote"]["available"] is False

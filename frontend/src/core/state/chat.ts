@@ -14,6 +14,7 @@ import type {
   ChunkPayload,
   CompactedPayload,
   DriftPayload,
+  ImageBlock,
   JsonValue,
   Message,
   NoticePayload,
@@ -21,6 +22,7 @@ import type {
   StepStartedPayload,
   StreamFrame,
   ToolFinishedPayload,
+  ToolImagePayload,
   ToolStartedPayload,
   TurnFinishedPayload,
   TurnStartedPayload,
@@ -44,6 +46,14 @@ export interface AssistantItem {
   turn: number
 }
 
+/** 工具附图（read_image / read_video 抽帧）：只存引用，展示时才按需拉 data URL。 */
+export interface ToolImage {
+  /** 后端 `/media/file` 能解析的引用：file:// URI 或绝对路径。 */
+  path: string
+  mediaType: string
+  caption: string
+}
+
 export interface ToolItem {
   key: string
   kind: 'tool'
@@ -52,6 +62,7 @@ export interface ToolItem {
   args: Record<string, JsonValue>
   status: 'running' | 'ok' | 'error'
   content: string
+  images: ToolImage[]
   widgets: WidgetBlock[]
   value: JsonValue
   durationMs: number
@@ -324,6 +335,7 @@ export function rebuild(events: SessionEvent[]): {
           args: meta?.args ?? {},
           status: code ? 'error' : 'ok',
           content: messageText(event),
+          images: messageImages(event),
           widgets: messageWidgets(event),
           value: (event.data.value ?? null) as JsonValue,
           durationMs: asNumber(event.data.duration_ms) ?? 0,
@@ -581,6 +593,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
             args: payload.arguments ?? {},
             status: 'running',
             content: '',
+            images: [],
             widgets: [],
             value: null,
             durationMs: 0,
@@ -773,6 +786,7 @@ function settleTool(items: ChatItem[], payload: ToolFinishedPayload): ChatItem[]
           ...item,
           status: outcome.is_error ? 'error' : 'ok',
           content: outcome.content,
+          images: outcome.images ? toolImages(outcome.images) : item.images,
           widgets: outcome.widgets ?? item.widgets,
           value: outcome.value,
           durationMs: payload.duration_ms,
@@ -780,6 +794,16 @@ function settleTool(items: ChatItem[], payload: ToolFinishedPayload): ChatItem[]
         }
       : item,
   )
+}
+
+function toolImages(images: ToolImagePayload[]): ToolImage[] {
+  return images
+    .map((image) => ({
+      path: typeof image.path === 'string' ? image.path : '',
+      mediaType: image.media_type || 'image/png',
+      caption: image.caption || '',
+    }))
+    .filter((image) => image.path.length > 0)
 }
 
 /** 把一遍性的条目按 `turn` 收成段：用户消息 / 独立的注记 / 一轮过程，供渲染顺序消费。 */
@@ -888,6 +912,35 @@ function messageText(event: SessionEvent): string {
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
     .map((block) => block.text)
     .join('')
+}
+
+/**
+ * 历史 `tool/result` 里的附图：`message.content` 的 `image` 块只带 `file://` URL，
+ * 帧顺序与 `value.frames` 一一对应（抽帧工具按顺序 append），据此把时间戳补回 caption。
+ */
+function messageImages(event: SessionEvent): ToolImage[] {
+  const message = asMessage(event.data.message)
+  if (!message) return []
+  const value = asRecord(event.data.value)
+  const frames = Array.isArray(value.frames) ? value.frames : []
+  return message.content
+    .filter((block): block is ImageBlock => block.type === 'image')
+    .map((block, index) => {
+      const path =
+        typeof block.url === 'string' && block.url.length > 0
+          ? block.url
+          : block.data_base64
+            ? `data:${block.media_type || 'image/png'};base64,${block.data_base64}`
+            : ''
+      const frame = asRecord(frames[index] as JsonValue | undefined)
+      const timestamp = asNumber(frame.timestamp_s)
+      const caption =
+        timestamp !== null && frames.length > 0
+          ? `第 ${index + 1}/${frames.length} 帧 · ${timestamp.toFixed(2)}s`
+          : ''
+      return { path, mediaType: block.media_type || 'image/png', caption }
+    })
+    .filter((image) => image.path.length > 0)
 }
 
 function messageWidgets(event: SessionEvent): WidgetBlock[] {

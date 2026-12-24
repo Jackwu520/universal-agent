@@ -158,6 +158,9 @@ const SETTINGS: SettingsView = {
   timeout: 60,
   max_tokens: 4096,
   images: false,
+  media_max_image_bytes: 5 * 1024 * 1024,
+  media_max_video_bytes: 100 * 1024 * 1024,
+  media_max_video_frames: 6,
   config_path: '/tmp/settings.json',
 }
 
