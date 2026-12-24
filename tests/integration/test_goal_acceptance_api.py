@@ -350,5 +350,7 @@ def test_model_tool_contract_only_allows_approved_command_acceptance() -> None:
         }
     )
     assert valid.acceptance is not None
-    assert valid.acceptance[0].kind is AcceptanceKind.COMMAND_EXIT_ZERO
+    # 工具参数用紧凑的 CommandAcceptanceProposal（kind 为 Literal），落盘时才转成
+    # kernel 的 AcceptanceCondition（kind 为 AcceptanceKind 枚举）；两者值相等。
+    assert valid.acceptance[0].kind == AcceptanceKind.COMMAND_EXIT_ZERO
     assert valid.acceptance[0].timeout_s == 30

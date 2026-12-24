@@ -47,18 +47,41 @@ _ACTION_LABEL: dict[str, str] = {
 }
 
 
+class CommandAcceptanceProposal(BaseModel):
+    """模型可提议的命令型验收条件（只有 command_exit_zero 一种）。
+
+    为什么不直接用 kernel 的 `AcceptanceCondition` 做参数模型：后者要覆盖 3 类文件条件
+    与 `value`，JSON schema 约 860 token；进入 `update_goal` 工具声明后会在 4K 小窗口下
+    把 `read_file/write_file/list_dir` 挤出预算（`test_context2_loop` 的紧预算回归）。
+    这里只暴露命令型 4 个字段，schema 紧凑；落盘前统一转成 `AcceptanceCondition`。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["command_exit_zero"] = "command_exit_zero"
+    command: str = Field(min_length=1)
+    path: str = Field(default=".", min_length=1)
+    timeout_s: int | None = Field(default=None, ge=1, le=600)
+
+    def to_condition(self) -> AcceptanceCondition:
+        return AcceptanceCondition(
+            kind=AcceptanceKind.COMMAND_EXIT_ZERO,
+            path=self.path,
+            command=self.command,
+            timeout_s=self.timeout_s,
+        )
+
+
 class UpdateGoalArgs(BaseModel):
     # 未知字段直接拒绝：模型不能夹带 verification / source / acceptance_approved 等权威字段绕过边界。
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["create", "edit", "pause", "resume", "complete", "block", "clear"] = Field(
         description=(
-            "create 立新目标（可带 acceptance 经审批提议 command_exit_zero 验收条件，"
-            "否则完成后只能等待人工确认）；"
-            "edit 可调整轮数预算，或在目标尚无任何验收条件时经审批补上 command_exit_zero；"
-            "pause/resume 暂停与恢复；"
-            "complete 声明目标达成（系统会按权威验收条件独立核验）；"
-            "block 卡在外部条件上；clear 仅可清除你自己创建且未完成、无验收条件的目标"
+            "create 立新目标（可带 acceptance 经审批提议命令型验收条件）；"
+            "edit 改轮数预算或补空 acceptance；pause/resume 暂停恢复；"
+            "complete 声明达成（按权威验收条件独立核验）；block 标记阻塞；"
+            "clear 仅清除自己创建且未完成、无验收条件的目标"
         )
     )
     objective: str | None = Field(
@@ -69,13 +92,12 @@ class UpdateGoalArgs(BaseModel):
             "模型不能通过 edit 修改目标原文或已有验收条件。"
         ),
     )
-    acceptance: list[AcceptanceCondition] | None = Field(
+    acceptance: list[CommandAcceptanceProposal] | None = Field(
         default=None,
         description=(
-            "可选的命令型验收条件：仅 create，或 edit 且当前目标没有任何验收条件时可用。"
-            "只能 command_exit_zero（必须带 command，可带 timeout_s，path 为相对工作区目录，"
-            '通常 "."）；批准后会写入目标，完成时由核验器自动执行，退出码为 0 视为达成。'
-            "文件类条件只能由用户/API 设定。"
+            "命令型验收条件（仅 create 或目标无验收条件时 edit）：command_exit_zero 列表"
+            "（path 为相对工作区目录，通常 .；timeout_s 默认 120）；批准后写入，完成时自动执行；"
+            "文件类条件只由用户/API 设定"
         ),
     )
     max_rounds: int | None = Field(
@@ -83,9 +105,9 @@ class UpdateGoalArgs(BaseModel):
         ge=1,
         le=1_000,
         description=(
-            "续跑轮数上限，默认 256。create / edit 用。"
-            "仅当本服务运行时，后台任务驱动才会按这个上限为 active 目标自动续跑"
-            "（一轮一个 turn）；轮次用尽仍未完成会被标记为 blocked。"
+            "续跑轮数上限，默认 256（create/edit）。"
+            "仅当本服务运行时，后台任务驱动才会按此上限为 active 目标自动续跑"
+            "（一轮一个 turn）；用尽仍未完成会标记 blocked。"
         ),
     )
     reason: str | None = Field(
@@ -106,12 +128,8 @@ class UpdateGoalArgs(BaseModel):
             raise ValueError("只有 create/edit 可以携带 acceptance（验收条件）")
         if not self.acceptance:
             raise ValueError("acceptance 不能为空：至少需要一条 command_exit_zero 验收条件")
-        for condition in self.acceptance:
-            if condition.kind is not AcceptanceKind.COMMAND_EXIT_ZERO:
-                raise ValueError(
-                    "模型只能经审批设定 command_exit_zero 命令型验收条件，"
-                    "文件类条件只能由用户/API 设定"
-                )
+        # kind 字段是 Literal["command_exit_zero"]：文件类条件与非命令类型在字段解析阶段
+        # 就已被 pydantic 拒绝（ValidationError），到不了这里，也到不了审批。
         return self
 
 
@@ -218,7 +236,7 @@ def build_goal_tools() -> list[ToolDefinition]:
                     max_rounds=args.max_rounds,
                     blocker=args.reason,
                     revision=args.revision,
-                    acceptance=args.acceptance,
+                    acceptance=[item.to_condition() for item in args.acceptance],
                     acceptance_source=MODEL_APPROVED_ACCEPTANCE_SOURCE,
                     acceptance_note="经用户审批，由 update_goal 添加的命令型验收条件",
                     acceptance_approved=True,
@@ -277,12 +295,10 @@ def build_goal_tools() -> list[ToolDefinition]:
             # 计划要求"保证必要的任务管理可达"——update_goal 是目标收尾的唯一入口。
             always_visible=True,
             description=(
-                "维护当前目标。create 仅用于跨多轮且有明确完成标志的长任务；"
-                "complete 只是声明，系统按权威验收条件独立核验；block 需说明外部原因。"
-                "不能改用户目标原文或已有验收条件；仅在 create 或目标尚无验收条件时可经审批"
-                "提议 command_exit_zero 验收条件（审批卡会展示命令）。"
-                "不能清用户目标或已完成/未核验目标（换话题请提示 /goal clear）。"
-                "除 create 外都要先 get_goal 取 revision。分几步用 todo_write，两者不重复。"
+                "维护当前目标：create 用于跨多轮长任务；complete 仅声明，系统按权威验收条件核验；"
+                "block 说明原因。仅 create 或目标无验收条件时可经审批加 command_exit_zero"
+                "（审批卡展示命令）；不能改目标原文或已有验收条件，不能清用户目标或已完成目标；"
+                "除 create 外先 get_goal 取 revision；分几步用 todo_write。"
             ),
             args_model=UpdateGoalArgs,
             handler=update_goal,
