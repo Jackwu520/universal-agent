@@ -8,8 +8,10 @@ kernel 里只有形状（`Goal` / `GoalService` 协议），工具拿到的就�
 消息事件，碰不到它。这是刻意的：摘要会丢细节，而"用户要什么"恰恰是最不能丢的细节。
 
 **权威入口与模型入口分开**：`author` 默认 `MODEL`（fail-closed），工具调用必须显式
-按模型身份落盘；用户/可信入口（API、CLI 清除）显式传 `USER`。权威验收条件的写入
-与修改只允许可信入口路径，历史版本随事件日志保留。
+按模型身份落盘；用户/可信入口（API、CLI 清除）显式传 `USER`。权威验收条件的可信入口
+只有两类：用户/API 直接设定（`author=USER`），或模型经 R4 审批后由工具 handler 传
+`acceptance_approved=True` 补写的 `command_exit_zero`（仅补空，文件类条件仍只允许
+用户/API 设定）。历史版本随事件日志保留。
 """
 
 from __future__ import annotations
@@ -93,6 +95,7 @@ class SessionGoalService:
         acceptance: Sequence[AcceptanceCondition] | None = None,
         acceptance_source: str = "user",
         acceptance_note: str | None = None,
+        acceptance_approved: bool = False,
         author: GoalOrigin = GoalOrigin.MODEL,
         turn: int | None = None,
         step: int | None = None,
@@ -102,8 +105,10 @@ class SessionGoalService:
         `turn`/`step` 缺省时取日志里的当前值：工具调用总在某个 step 里，
         但"取不到"不该让目标改不了——归属信息是给人看的，不是状态机的一部分。
 
-        `author` 默认 `MODEL`：模型不能设定/修改权威验收条件、不能改目标原文、不能
-        清除用户目标或已完成（含未核验）的目标。可信入口显式传 `GoalOrigin.USER`。
+        `author` 默认 `MODEL`：模型默认不能设定/修改权威验收条件、不能改目标原文、
+        不能清除用户目标或已完成（含未核验）的目标。可信入口显式传 `GoalOrigin.USER`；
+        工具 handler 在 R4 审批通过后传 `acceptance_approved=True`，仅限补写
+        `command_exit_zero`（模型不可控该参数）。
         """
         current = self.get()
         goal = transition(
@@ -118,6 +123,7 @@ class SessionGoalService:
             acceptance=acceptance,
             acceptance_source=acceptance_source,
             acceptance_note=acceptance_note,
+            acceptance_approved=acceptance_approved,
             author=author,
         )
         self._log.goal_change(

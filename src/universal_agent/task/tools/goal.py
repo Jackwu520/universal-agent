@@ -16,15 +16,19 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from universal_agent.kernel.errors import AgentError
 from universal_agent.kernel.goal import (
+    MODEL_APPROVED_ACCEPTANCE_SOURCE,
+    AcceptanceCondition,
+    AcceptanceKind,
     Goal,
     GoalAction,
     GoalOrigin,
     GoalService,
 )
+from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
@@ -44,13 +48,15 @@ _ACTION_LABEL: dict[str, str] = {
 
 
 class UpdateGoalArgs(BaseModel):
-    # 未知字段直接拒绝：模型不能夹带 acceptance / verification 等权威字段绕过边界。
+    # 未知字段直接拒绝：模型不能夹带 verification / source / acceptance_approved 等权威字段绕过边界。
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["create", "edit", "pause", "resume", "complete", "block", "clear"] = Field(
         description=(
-            "create 立新目标（由你发起的目标没有用户设定的权威验收条件，完成后只能等待人工确认）；"
-            "edit 仅可调整轮数预算；pause/resume 暂停与恢复；"
+            "create 立新目标（可带 acceptance 经审批提议 command_exit_zero 验收条件，"
+            "否则完成后只能等待人工确认）；"
+            "edit 可调整轮数预算，或在目标尚无任何验收条件时经审批补上 command_exit_zero；"
+            "pause/resume 暂停与恢复；"
             "complete 声明目标达成（系统会按权威验收条件独立核验）；"
             "block 卡在外部条件上；clear 仅可清除你自己创建且未完成、无验收条件的目标"
         )
@@ -60,7 +66,16 @@ class UpdateGoalArgs(BaseModel):
         max_length=2_000,
         description=(
             '目标原文，一句话说清"做完的标志是什么"。仅 create 用；'
-            "模型不能通过 edit 修改目标原文或验收条件。"
+            "模型不能通过 edit 修改目标原文或已有验收条件。"
+        ),
+    )
+    acceptance: list[AcceptanceCondition] | None = Field(
+        default=None,
+        description=(
+            "可选的命令型验收条件：仅 create，或 edit 且当前目标没有任何验收条件时可用。"
+            "只能 command_exit_zero（必须带 command，可带 timeout_s，path 为相对工作区目录，"
+            '通常 "."）；批准后会写入目标，完成时由核验器自动执行，退出码为 0 视为达成。'
+            "文件类条件只能由用户/API 设定。"
         ),
     )
     max_rounds: int | None = Field(
@@ -81,6 +96,23 @@ class UpdateGoalArgs(BaseModel):
         ge=1,
         description="当前目标的修订号，必须是从 get_goal 读到的那个。除 create 外都需要。",
     )
+
+    @model_validator(mode="after")
+    def _check_acceptance(self) -> UpdateGoalArgs:
+        """参数层先挡住非法提议：非法参数不会走到审批（执行器先校验再判定危险等级）。"""
+        if self.acceptance is None:
+            return self
+        if self.action not in ("create", "edit"):
+            raise ValueError("只有 create/edit 可以携带 acceptance（验收条件）")
+        if not self.acceptance:
+            raise ValueError("acceptance 不能为空：至少需要一条 command_exit_zero 验收条件")
+        for condition in self.acceptance:
+            if condition.kind is not AcceptanceKind.COMMAND_EXIT_ZERO:
+                raise ValueError(
+                    "模型只能经审批设定 command_exit_zero 命令型验收条件，"
+                    "文件类条件只能由用户/API 设定"
+                )
+        return self
 
 
 def _render_verification(goal: Goal) -> str:
@@ -149,6 +181,17 @@ def _service(ctx: ToolContext) -> GoalService | None:
     return ctx.optional("goal", GoalService)  # type: ignore[type-abstract]
 
 
+def _update_goal_danger(arguments: dict[str, JsonValue]) -> DangerLevel:
+    """按参数细化危险等级：携带 acceptance 的 update_goal 必须走审批（DESTRUCTIVE → R4）。
+
+    普通 update_goal 不改危险等级（仍 READ，不弹审批卡）；只有带非空 acceptance 时
+    抬到 DESTRUCTIVE，由执行器经统一授权判定为 R4 逐次确认。静态 `danger` 仍是 READ。
+    """
+    if arguments.get("acceptance"):
+        return DangerLevel.DESTRUCTIVE
+    return DangerLevel.READ
+
+
 def build_goal_tools() -> list[ToolDefinition]:
     async def get_goal(ctx: ToolContext, args: BaseModel) -> ToolOutcome:
         service = _service(ctx)
@@ -166,16 +209,34 @@ def build_goal_tools() -> list[ToolDefinition]:
             return _unavailable()
         try:
             # 模型身份显式落为 MODEL：即使这里被复用到别的入口也不会获得用户权限。
-            goal = service.apply(
-                GoalAction(args.action),
-                objective=args.objective,
-                max_rounds=args.max_rounds,
-                blocker=args.reason,
-                revision=args.revision,
-                author=GoalOrigin.MODEL,
-                turn=ctx.turn,
-                step=ctx.step,
-            )
+            if args.acceptance is not None:
+                # 能拿到 acceptance 说明执行器已完成 R4 审批（handler 在审批之后才运行）；
+                # 模型不能传 acceptance_approved（不在 UpdateGoalArgs 里，extra=forbid 拒绝）。
+                goal = service.apply(
+                    GoalAction(args.action),
+                    objective=args.objective,
+                    max_rounds=args.max_rounds,
+                    blocker=args.reason,
+                    revision=args.revision,
+                    acceptance=args.acceptance,
+                    acceptance_source=MODEL_APPROVED_ACCEPTANCE_SOURCE,
+                    acceptance_note="经用户审批，由 update_goal 添加的命令型验收条件",
+                    acceptance_approved=True,
+                    author=GoalOrigin.MODEL,
+                    turn=ctx.turn,
+                    step=ctx.step,
+                )
+            else:
+                goal = service.apply(
+                    GoalAction(args.action),
+                    objective=args.objective,
+                    max_rounds=args.max_rounds,
+                    blocker=args.reason,
+                    revision=args.revision,
+                    author=GoalOrigin.MODEL,
+                    turn=ctx.turn,
+                    step=ctx.step,
+                )
         except AgentError as exc:
             # 失败也要把"现在是什么状态"带上：模型下一步通常就是重试，
             # 让它再花一次调用去 get_goal 纯属浪费一步。
@@ -218,13 +279,15 @@ def build_goal_tools() -> list[ToolDefinition]:
             description=(
                 "维护当前目标。create 仅用于跨多轮且有明确完成标志的长任务；"
                 "complete 只是声明，系统按权威验收条件独立核验；block 需说明外部原因。"
-                "不能改用户目标原文/验收条件，不能清用户目标或已完成/未核验目标"
-                "（换话题请提示 /goal clear）。除 create 外都要先 get_goal 取 revision。"
-                "分几步用 todo_write，两者不重复。"
+                "不能改用户目标原文或已有验收条件；仅在 create 或目标尚无验收条件时可经审批"
+                "提议 command_exit_zero 验收条件（审批卡会展示命令）。"
+                "不能清用户目标或已完成/未核验目标（换话题请提示 /goal clear）。"
+                "除 create 外都要先 get_goal 取 revision。分几步用 todo_write，两者不重复。"
             ),
             args_model=UpdateGoalArgs,
             handler=update_goal,
             danger=DangerLevel.READ,
+            danger_when=_update_goal_danger,
             # 状态机是 CAS 的，但同批并行两条会有一条拿到过期修订号并失败——那是对的，
             # 但要串行才能在模型看来像"排队"而不是"随机失败"。
             concurrency_safe=False,
