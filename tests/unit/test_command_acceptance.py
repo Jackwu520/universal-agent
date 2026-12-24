@@ -289,7 +289,9 @@ async def test_verify_completion_brief_acceptance_never_executes_commands(
 
 
 def test_task_brief_evaluation_does_not_execute_commands(tmp_path: Path) -> None:
-    svc = UnifiedTaskService(tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1)))
+    svc = UnifiedTaskService(
+        tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1, tzinfo=UTC))
+    )
     condition = _cond(_code("open('brief_side.txt','w').write('x')"))
     svc.create("t1", "t1", "带命令验收的任务", acceptance=[condition], actor=TaskActor.USER)
     outcome = svc.evaluate_task_verification("t1", workspace=tmp_path)
@@ -305,7 +307,9 @@ def test_task_plan_evidence_rejects_command_exit_zero(tmp_path: Path) -> None:
     kept = _evidence([{"kind": "file_exists", "path": "a.txt"}])
     assert len(kept) == 1 and kept[0].kind is AcceptanceKind.FILE_EXISTS
 
-    svc = UnifiedTaskService(tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1)))
+    svc = UnifiedTaskService(
+        tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1, tzinfo=UTC))
+    )
     svc.create("t1", "t1", "任务", acceptance=[], actor=TaskActor.USER)
     tools = {d.name: d for d in build_unified_task_tools()}
     ctx = ToolContext(session_id="s1", turn=1, step=1, services={"unified_task": svc})
@@ -347,3 +351,47 @@ def test_display_surfaces_render_command_condition_not_as_file_contains() -> Non
     cli_text = describe(goal)
     assert "命令退出码为 0 python -c pass" in cli_text
     assert "包含" not in cli_text
+
+
+def test_brief_proposal_rejects_command_acceptance(tmp_path: Path) -> None:
+    """提案入口拒绝命令型验收；文件型提案保持可用（不削弱既有能力）。"""
+    from universal_agent.task.service import TaskManagementError
+
+    async def scenario() -> None:
+        svc = UnifiedTaskService(
+            tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1, tzinfo=UTC))
+        )
+        svc.create(
+            "t1",
+            "t1",
+            "任务",
+            acceptance=[AcceptanceCondition(kind=AcceptanceKind.FILE_EXISTS, path="a.txt")],
+            actor=TaskActor.USER,
+        )
+        log = await SessionLog.create(
+            JsonlStore(tmp_path / "sessions"),
+            FrozenClock(datetime(2026, 12, 1, tzinfo=UTC)),
+            session_id=new_session_id(),
+            cwd=str(tmp_path),
+        )
+        event = log.user_message("把验收条件改成跑一条命令")
+        svc.record_session_events("t1", log.events)
+        with pytest.raises(TaskManagementError) as exc:
+            svc.propose_brief_change(
+                "t1",
+                {"acceptance": [{"kind": "command_exit_zero", "path": ".", "command": "echo hi"}]},
+                source_event_seq=event.seq,
+            )
+        assert exc.value.code == "TASK_INVALID_PATCH"
+        assert "命令型验收条件不能写入任务书提案" in str(exc.value)
+
+        proposal = svc.propose_brief_change(
+            "t1",
+            {"acceptance": [{"kind": "file_exists", "path": "b.txt"}]},
+            source_event_seq=event.seq,
+        )
+        assert proposal["patch"]["acceptance"] == [
+            {"kind": "file_exists", "path": "b.txt", "value": None}
+        ]
+
+    asyncio.run(scenario())
