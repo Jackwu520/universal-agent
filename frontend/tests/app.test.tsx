@@ -402,6 +402,26 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
   })
 
+  it('带 ?companion=1 直接进角色模式（桌面双击入口）；点「完整对话」退出并回到普通对话', () => {
+    window.history.replaceState({}, '', '/?companion=1')
+    render(<App />)
+    // 人物舞台 + 输入台；会话目录侧栏隐藏
+    expect(screen.getByRole('button', { name: /完整对话/ })).toBeInTheDocument()
+    expect(screen.queryByRole('complementary', { name: '会话' })).toBeNull()
+    expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
+
+    fireEvent.click(screen.getByRole('button', { name: /完整对话/ }))
+    expect(new URLSearchParams(window.location.search).get('companion')).toBeNull()
+    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
+
+    // 普通对话里点顶栏的星星按钮也能进角色模式，地址同步 ?companion=1
+    fireEvent.click(screen.getByRole('button', { name: '进入角色模式' }))
+    expect(screen.getByRole('button', { name: /完整对话/ })).toBeInTheDocument()
+    expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
+  })
+
   it('审批与拒绝：待审批弹出对话框，拒绝回传 approved=false 并关闭', async () => {
     window.history.replaceState({}, '', '/?session=s1')
     let pending: ApprovalRequest[] = [APPROVAL]

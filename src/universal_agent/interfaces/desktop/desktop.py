@@ -91,6 +91,7 @@ __all__ = [
     "bind_local",
     "bootstrap_env",
     "build_parser",
+    "companion_enabled",
     "configure_logging",
     "desktop_settings",
     "find_browser",
@@ -143,13 +144,31 @@ def find_browser() -> Path | None:
     return next((path for path in candidates if path.is_file()), None)
 
 
-def pair_admin_url(url: str, data_dir: Path, host: str = "127.0.0.1") -> str:
+def companion_enabled(no_companion: bool = False) -> bool:
+    """桌面启动默认直接进角色模式（人物舞台 + 输入台）。
+
+    `--no-companion` 或环境变量 `UA_DESKTOP_COMPANION=0/false/no/off` 关闭，
+    回到普通对话界面。命令行开关优先于环境变量。
+    """
+    if no_companion:
+        return False
+    raw = os.environ.get("UA_DESKTOP_COMPANION", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def pair_admin_url(
+    url: str, data_dir: Path, host: str = "127.0.0.1", *, companion: bool = True
+) -> str:
     """桌面可信初始化：把管理会话交给即将打开的浏览器。
 
     读 `backend.json` 里的控制凭据，用 header 调 `/api/admin/session?pair=1` 换
     **一次性配对码**，再让浏览器访问 `/api/admin/session?code=...` 领取 HttpOnly
     cookie 并 302 回首页。长期 token 只出现在请求 header，不进 URL、日志、前端
     源码或可读配置响应；配对码短时单次，泄露也无法复用。
+
+    `companion=True`（默认）时在配对码 URL 上带 `companion=1`，后端 302 回首页
+    时保留该参数，前端据此直接进入角色模式——双击桌面图标看到的就是人物舞台。
+    `--no-companion` / `UA_DESKTOP_COMPANION=0` 关闭。
 
     读不到凭据或换票失败时返回原 URL 并给出明确提示，不打印 token/配对码。
     """
@@ -177,7 +196,10 @@ def pair_admin_url(url: str, data_dir: Path, host: str = "127.0.0.1") -> str:
     except Exception as exc:  # 网络/HTTP/JSON 任一失败都退回非管理会话
         _log.warning("管理会话换票失败（%s），浏览器将以普通会话启动", type(exc).__name__)
         return base
-    return f"{base}/api/admin/session?code={urllib.parse.quote(code)}"
+    pair_url = f"{base}/api/admin/session?code={urllib.parse.quote(code)}"
+    if companion:
+        pair_url += "&companion=1"
+    return pair_url
 
 
 def run_edge_app(url: str, *, home: Path) -> bool:
@@ -432,6 +454,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="edge = 用 Edge/Chrome 的 --app 窗口（默认）；webview = 内嵌 pywebview",
     )
     parser.add_argument(
+        "--no-companion",
+        action="store_true",
+        help="启动时不直接进角色模式（人物舞台），保持普通对话界面（也可设 UA_DESKTOP_COMPANION=0）",
+    )
+    parser.add_argument(
         "--selftest", action="store_true", help="跑几条命令并把结果写进日志（排障用）"
     )
     return parser
@@ -545,7 +572,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
     # 日志只记不含配对码的原始 URL，避免任何凭据进入日志文件。
-    browser_url = pair_admin_url(url, data_dir, args.host)
+    # 默认把 companion=1 一并带给前端：双击 exe 直接进角色模式（人物舞台）。
+    browser_url = pair_admin_url(
+        url, data_dir, args.host, companion=companion_enabled(args.no_companion)
+    )
     # 窗口只是后端的一个客户端：关窗只退出本进程，后端与常驻组件继续运行。
     if args.shell == "webview":
         run_window(browser_url, debug=args.debug)
