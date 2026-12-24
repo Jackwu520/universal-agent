@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -152,12 +153,22 @@ def test_command_nonzero_reports_exit_code_and_tail(tmp_path: Path) -> None:
 
 
 def test_command_timeout_is_reported(tmp_path: Path) -> None:
-    (tmp_path / "slow.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    # 子进程再派生一个 sleep(30) 的孙进程并继承输出句柄：只杀 shell 的实现会被
+    # 孙进程拖到 30 秒才返回；整树终止必须在超时后很快返回。
+    (tmp_path / "slow.py").write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
     outcome = evaluate_acceptance(
         _acc(_cond(_cmd("slow.py"), timeout_s=1)), workspace=tmp_path, allow_commands=True
     )
+    elapsed = time.monotonic() - started
     assert not outcome.passed
     assert "超时" in outcome.reason
+    assert elapsed < 10.0, f"超时后未终止整棵进程树，核验耗时 {elapsed:.1f}s"
 
 
 def test_command_cwd_must_stay_inside_workspace(tmp_path: Path) -> None:

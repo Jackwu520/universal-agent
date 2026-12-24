@@ -11,20 +11,24 @@
   执行；task brief、计划步骤证据等模型可提议的入口一律 `allow_commands=False`，
   返回未通过且不跑任何命令。模型工具无法设定权威验收条件，也就无法注入命令；
 - **命令执行边界**：工作目录必须是解析后仍位于工作区内的现有目录；用系统 shell
-  执行并只看退出码，标准输入关闭、输出捕获后仅取尾部用于报告；超时默认 120 秒、
-  上限由条件校验限制在 600 秒；
+  执行并只看退出码，标准输入关闭、输出写入临时文件（只读尾部用于报告，避免管道阻塞与
+  无界内存占用）；超时默认 120 秒、上限由条件校验限制在 600 秒；超时后终止**整棵进程树**
+  （POSIX 进程组 / Windows `taskkill /T`），否则孙进程仍持有输出句柄会让核验被拖住；
 - **路径限制在工作区内**：相对路径解析后必须仍位于会话工作区根目录下（防目录穿越）；
 - **不硬编码**：不针对任何测试文件名或固定内容做特判，条件全部由入参驱动。
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
 import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import assert_never
+from typing import IO, assert_never
 
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
@@ -38,6 +42,10 @@ _EVIDENCE_ITEM_MAX = 200
 _DEFAULT_COMMAND_TIMEOUT_S = 120
 _COMMAND_LABEL_MAX = 80
 _OUTPUT_TAIL_MAX = 200
+# 输出落临时文件后，每条流最多回读这么多字节用于失败原因（只要尾部）。
+_OUTPUT_TAIL_BYTES = 8_192
+# 超时后等待整棵进程树退出的上限；超过就放弃等待并强杀直接子进程。
+_TERMINATE_WAIT_S = 5
 
 # 证据新旧程度：默认 unknown，只有调用方给出可核对的基线时才推导，不伪造。
 FRESHNESS_CREATED_THIS_ROUND = "created_this_round"
@@ -79,10 +87,18 @@ def _resolve_within(root: Path, raw_path: str) -> Path | None:
     return candidate
 
 
-def _output_tail(completed: subprocess.CompletedProcess[bytes]) -> str:
+def _read_tail(handle: IO[bytes]) -> bytes:
+    """从临时输出文件尾部读取有限字节，内存占用与命令输出总量无关。"""
+    handle.seek(0, os.SEEK_END)
+    size = handle.tell()
+    handle.seek(max(0, size - _OUTPUT_TAIL_BYTES))
+    return handle.read()
+
+
+def _output_tail(stdout: bytes, stderr: bytes) -> str:
     """命令输出尾部（≤200 字符，压成一行）：只作失败原因，不进任何权威判定。"""
     parts: list[str] = []
-    for raw in (completed.stdout, completed.stderr):
+    for raw in (stdout, stderr):
         if not raw:
             continue
         text = " ".join(raw.decode("utf-8", errors="replace").split())
@@ -91,6 +107,70 @@ def _output_tail(completed: subprocess.CompletedProcess[bytes]) -> str:
     if not parts:
         return ""
     return " ".join(parts)[-_OUTPUT_TAIL_MAX:]
+
+
+def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
+    """超时后终止整棵进程树。
+
+    只杀 shell 不够：命令派生的子/孙进程会继承输出句柄并继续运行，核验会一直等到
+    它们退出（旧实现实测被 sleep(30) 的孙进程拖满 30 秒）。POSIX 按进程组杀，
+    Windows 用 `taskkill /F /T` 按父子关系整树杀；之后等直接子进程落定。
+    """
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=_TERMINATE_WAIT_S,
+            )
+    else:
+        killpg = getattr(os, "killpg", None)
+        getpgid = getattr(os, "getpgid", None)
+        killed = False
+        if killpg is not None and getpgid is not None:
+            try:
+                killpg(getpgid(proc.pid), 9)
+                killed = True
+            except OSError:
+                killed = False
+        if not killed:
+            with contextlib.suppress(OSError):
+                proc.kill()
+    try:
+        proc.wait(timeout=_TERMINATE_WAIT_S)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def _spawn_command(
+    command: str, cwd: Path, out_file: IO[bytes], err_file: IO[bytes]
+) -> subprocess.Popen[bytes]:
+    """启动验收命令（系统 shell）。POSIX 建新进程组，Windows 建新进程组便于整树终止。"""
+    if os.name == "nt":
+        return subprocess.Popen(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=out_file,
+            stderr=err_file,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    return subprocess.Popen(
+        command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=out_file,
+        stderr=err_file,
+        start_new_session=True,
+    )
 
 
 def _check_command(
@@ -107,24 +187,25 @@ def _check_command(
         return "command_exit_zero 缺少可执行的 command", label
     timeout_s = condition.timeout_s or _DEFAULT_COMMAND_TIMEOUT_S
     try:
-        completed: subprocess.CompletedProcess[bytes] = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return f"验收命令执行超时（{timeout_s} 秒）", label
+        # 输出落临时文件而不是 PIPE：既不关心输出总量（内存有界），也不存在
+        # 管道写满阻塞；失败原因只回读尾部字节。
+        with (
+            tempfile.TemporaryFile() as out_file,
+            tempfile.TemporaryFile() as err_file,
+        ):
+            proc = _spawn_command(command, cwd, out_file, err_file)
+            try:
+                returncode = proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                _terminate_tree(proc)
+                return f"验收命令执行超时（{timeout_s} 秒）", label
+            if returncode == 0:
+                return None, label
+            tail = _output_tail(_read_tail(out_file), _read_tail(err_file))
     except OSError as exc:
         return f"验收命令无法执行（{type(exc).__name__}）", label
-    if completed.returncode == 0:
-        return None, label
-    tail = _output_tail(completed)
     detail = f"：{tail}" if tail else ""
-    return f"验收命令退出码 {completed.returncode}（期望 0）{detail}", label
+    return f"验收命令退出码 {returncode}（期望 0）{detail}", label
 
 
 def _check_one(
