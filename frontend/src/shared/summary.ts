@@ -35,6 +35,24 @@ export function toolSummary(
       const replaced = num(bag.replacements)
       return `编辑 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
     }
+    case 'delete_path': {
+      const list = Array.isArray(args.paths) ? args.paths : args.path ? [args.path] : []
+      const label = list.length === 1 ? str(list[0]) || path : `共 ${list.length} 个条目`
+      const verb = args.permanent === true ? '彻底删除' : '删除（进回收站）'
+      const done = num(bag.deleted)
+      return `${verb} ${label}${done === null ? '' : `（成功 ${done} 条）`}`
+    }
+    case 'code_outline': {
+      if (args.action === 'maintain') {
+        const inserted = num(bag.inserted)
+        return `维护大纲 ${path}${inserted === null ? '' : `（插入 ${inserted} 处分节注释）`}`
+      }
+      const sections = num(bag.sections_count)
+      const symbols = num(bag.symbols_count)
+      const stats =
+        sections === null || symbols === null ? '' : `（分节 ${sections} 个，符号 ${symbols} 个）`
+      return `查看大纲 ${path}${stats}`
+    }
     case 'list_dir': {
       const count = num(bag.count)
       if (count === null) return `列出 ${path}`

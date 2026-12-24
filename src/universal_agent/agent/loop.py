@@ -1783,6 +1783,12 @@ class Agent(AgentSupport):
         goal = self._goal.get()
         if goal is not None and not getattr(goal, "finished", False):
             must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
+        elif not discovery:
+            # 发现关闭时声明集合就是全量工具：紧预算下即使尚未创建 Goal，也必须保住
+            # get_goal/update_goal（创建/收尾正式 Goal 的唯一入口）。否则默认工具表一
+            # 变厚（如 read_image/read_video 常驻）就会把它们挤出预算，模型直接报告
+            # "工具列表里没有 update_goal"（回归用例见 test_context2_loop 的 4K 窗口）。
+            must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
         if discovery:
             must_have.extend(name for name in sorted(self._loaded_tools) if name in by_name)
         must_have = list(dict.fromkeys(must_have))

@@ -1082,6 +1082,14 @@ class RuntimeSupport:
         heartbeat = self.heartbeat
 
         def _validity_guard(ctx: ToolContext, tool_name: str) -> str | None:
+            # 删除路径完全对齐：子代理没有审批通道，delete_path 一律确定性拒绝。
+            # 依据是子会话的既有事实 log.meta.parent_session（委派时由 new_session 写入），
+            # 不新造权限桶 / worktree 抽象，也不改 tool/executor.py 的审批判定逻辑。
+            if tool_name == "delete_path" and getattr(log.meta, "parent_session", None):
+                return (
+                    "子代理没有审批通道，不能删除文件，"
+                    "请在最终结论中说明需要删除的路径，由主代理发起删除"
+                )
             # R11：总开关在运行中关闭后，所有执行器（含已建好的常驻/子代理）都在
             # handler 前这道同步门被拒；不依赖"重新取 schemas()"这种下一轮才生效的路径。
             definition = registry.get(tool_name) or self.tools.get(tool_name)

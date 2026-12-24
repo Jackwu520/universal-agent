@@ -79,6 +79,7 @@ _READ_TOOLS = frozenset(
         "list_dir",
         "glob_files",
         "grep",
+        "code_outline",
         "recall",
         "experience_search",
         "task_manage",

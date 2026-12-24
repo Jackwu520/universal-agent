@@ -41,6 +41,36 @@ def tool_summary(
         case "edit_file":
             replaced = _int(val.get("replacements"))
             return f"编辑 {path}" + (f"（替换 {replaced} 处）" if replaced is not None else "")
+        case "delete_path":
+            listed = args.get("paths")
+            if isinstance(listed, list):
+                entries = list(listed)
+            elif _text(args.get("path")):
+                entries = [args.get("path")]
+            else:
+                entries = []
+            if len(entries) == 1:
+                label = _text(entries[0]) or path
+            else:
+                label = f"共 {len(entries)} 个条目"
+            verb = "彻底删除" if args.get("permanent") is True else "删除（进回收站）"
+            done = _int(val.get("deleted"))
+            tail = f"（成功 {done} 条）" if done is not None else ""
+            return f"{verb} {label}{tail}"
+        case "code_outline":
+            if args.get("action") == "maintain":
+                inserted = _int(val.get("inserted"))
+                return f"维护大纲 {path}" + (
+                    f"（插入 {inserted} 处分节注释）" if inserted is not None else ""
+                )
+            sections = _int(val.get("sections_count"))
+            symbols = _int(val.get("symbols_count"))
+            stats = (
+                f"（分节 {sections} 个，符号 {symbols} 个）"
+                if sections is not None and symbols is not None
+                else ""
+            )
+            return f"查看大纲 {path}{stats}"
         case "list_dir":
             count = _int(val.get("count"))
             if count is None:

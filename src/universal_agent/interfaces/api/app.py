@@ -1296,9 +1296,7 @@ def create_app(
 
     def _invalid_detail(exc: ValidationError) -> str:
         # 不拼 pydantic 原文：那里会带上输入值（可能是 api_key）。
-        fields = sorted(
-            {".".join(str(part) for part in err["loc"]) for err in exc.errors()}
-        )
+        fields = sorted({".".join(str(part) for part in err["loc"]) for err in exc.errors()})
         return f"invalid model fields: {', '.join(fields) or 'unknown'}"
 
     @api.get("/models")
@@ -1376,9 +1374,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="至少保留一个模型")
         current_default = catalog.default_profile()
         if current_default is not None and current_default.id == model_id:
-            raise HTTPException(
-                status_code=409, detail="当前默认模型不能删除，请先切换默认模型"
-            )
+            raise HTTPException(status_code=409, detail="当前默认模型不能删除，请先切换默认模型")
         update: dict[str, Any] = {"models": remaining}
         if catalog.aux_id == model_id:
             update["aux_id"] = None
@@ -1394,9 +1390,7 @@ def create_app(
         if "default_id" in fields:
             target = catalog.find(payload.default_id)
             if target is None:
-                raise HTTPException(
-                    status_code=404, detail=f"unknown model: {payload.default_id}"
-                )
+                raise HTTPException(status_code=404, detail=f"unknown model: {payload.default_id}")
             update["default_id"] = target.id
         if "aux_id" in fields:
             if payload.aux_id is None:

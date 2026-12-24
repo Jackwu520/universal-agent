@@ -127,7 +127,9 @@ class ModelProfile(StrictModel):
             ),
             "UA_LLM_REASONING_EFFORT": self.reasoning_effort,
             "UA_LLM_REASONING_IN_OUTPUT": (
-                "" if self.reasoning_in_output is None else ("1" if self.reasoning_in_output else "0")
+                ""
+                if self.reasoning_in_output is None
+                else ("1" if self.reasoning_in_output else "0")
             ),
             "UA_LLM_TEMPERATURE": "" if self.temperature is None else str(self.temperature),
         }

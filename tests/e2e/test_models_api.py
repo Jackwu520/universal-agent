@@ -146,14 +146,14 @@ def test_preferences_aux_and_unknown_ids(client: TestClient) -> None:
     assert clear.status_code == 200
     assert clear.json()["aux_id"] is None
 
-    assert (
-        client.put("/models/preferences", json={"default_id": "nope"}).status_code == 404
-    )
+    assert client.put("/models/preferences", json={"default_id": "nope"}).status_code == 404
     assert client.put("/models/preferences", json={"aux_id": "nope"}).status_code == 404
 
 
 def test_session_model_binding_roundtrip(client: TestClient) -> None:
-    created = client.post("/models", json={"name": "备用", "base_url": "https://b.test/v1", "model": "b"}).json()
+    created = client.post(
+        "/models", json={"name": "备用", "base_url": "https://b.test/v1", "model": "b"}
+    ).json()
     model_id = next(item["id"] for item in created["models"] if item["name"] == "备用")
 
     # 新建会话时可直接带上 model_id：第一轮起就绑定该档案；未知 id 拒绝。
@@ -161,16 +161,16 @@ def test_session_model_binding_roundtrip(client: TestClient) -> None:
     assert new_session.status_code == 200, new_session.text
     assert new_session.json()["model_id"] == model_id
     session_id = new_session.json()["session_id"]
-    assert (
-        client.post("/sessions", json={"title": "坏模型", "model_id": "nope"}).status_code == 404
-    )
+    assert client.post("/sessions", json={"title": "坏模型", "model_id": "nope"}).status_code == 404
 
     bound = client.patch(f"/sessions/{session_id}/model", json={"model_id": model_id})
     assert bound.status_code == 200, bound.text
     assert bound.json()["model_id"] == model_id
 
     listing = client.get("/sessions").json()
-    assert next(item for item in listing if item["session_id"] == session_id)["model_id"] == model_id
+    assert (
+        next(item for item in listing if item["session_id"] == session_id)["model_id"] == model_id
+    )
 
     # 回到默认模型
     reset = client.patch(f"/sessions/{session_id}/model", json={"model_id": None})
@@ -178,8 +178,7 @@ def test_session_model_binding_roundtrip(client: TestClient) -> None:
     assert reset.json()["model_id"] is None
 
     assert (
-        client.patch(f"/sessions/{session_id}/model", json={"model_id": "nope"}).status_code
-        == 404
+        client.patch(f"/sessions/{session_id}/model", json={"model_id": "nope"}).status_code == 404
     )
     assert client.patch("/sessions/missing/model", json={"model_id": None}).status_code == 404
 
@@ -206,7 +205,9 @@ def test_legacy_settings_patch_updates_default_profile_when_catalog_exists(
     client: TestClient, tmp_path: Path
 ) -> None:
     client.get("/models")  # 迁移出 models.json
-    patched = client.patch("/settings", json={"model": "new-default-model", "api_key": "sk-new-key-999"})
+    patched = client.patch(
+        "/settings", json={"model": "new-default-model", "api_key": "sk-new-key-999"}
+    )
     assert patched.status_code == 200, patched.text
     body = patched.json()
     assert body["model"] == "new-default-model"
