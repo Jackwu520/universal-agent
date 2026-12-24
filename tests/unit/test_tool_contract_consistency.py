@@ -18,6 +18,8 @@ from typing import Any
 
 import pytest
 
+from universal_agent.session.tools import build_session_tools
+from universal_agent.subagent.team_tools import build_agent_team_tools
 from universal_agent.subagent.tools import (
     build_task_status_tool,
     build_task_tool,
@@ -55,6 +57,8 @@ def _all_tool_defs() -> list[ToolDefinition]:
         build_todo_tool(),
         build_task_tool(),
         build_task_status_tool(),
+        *build_agent_team_tools(),
+        *build_session_tools(),
         *build_visual_tools(),
     ]
 

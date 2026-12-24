@@ -1927,7 +1927,12 @@ class Agent(AgentSupport):
             frozenset(),
             (),
         ),
-        ("记忆与历史", frozenset({"task_memory", "memory", "experience"}), frozenset(), ()),
+        (
+            "记忆与历史",
+            frozenset({"task_memory", "memory", "experience", "session"}),
+            frozenset(),
+            (),
+        ),
         ("网络与信息检索", frozenset(), frozenset({"web", "news"}), ()),
         ("定时与主动任务", frozenset(), frozenset(), ("reminder_", "heartbeat_")),
         (

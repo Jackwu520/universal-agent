@@ -38,6 +38,7 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.errors import (
     AgentError,
+    SessionError,
 )
 from universal_agent.kernel.task import (
     PlanStepStatus,
@@ -115,7 +116,7 @@ if TYPE_CHECKING:
         PermissionMode,
     )
     from universal_agent.security.service import AuthorizationService
-    from universal_agent.session.store import JsonlStore
+    from universal_agent.session.store import JsonlStore, SessionMeta
     from universal_agent.skill.skill import SkillRegistry
     from universal_agent.subagent.runs import SubagentRunRegistry
     from universal_agent.task.service import UnifiedTaskService
@@ -469,6 +470,13 @@ class RuntimeSupport:
     worlds: dict[str, WorldGroup]
     session_locks: dict[str, asyncio.Lock]
     session_noter: Callable[[str, str, str], Awaitable[bool]] | None
+    # 会话发送钩子（签名 `async (target_session, text, from_session) -> dict`）。API 宿主
+    # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子时走 Runtime 的
+    # `session_locks + resume_session + agent(log).run_turn()` 回退。
+    session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None
+    # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
+    # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
+    _live_subagents: dict[str, Agent]
     _subagent_write_lock: asyncio.Lock
     _extract_cancel: CancelToken
     _extract_tasks: set[asyncio.Task[object]]
@@ -502,6 +510,12 @@ class RuntimeSupport:
 
     async def note_session(self, session_id: str, text: str, *, source: str = "reminder") -> bool:
         """往会话追加一条内部注记（`developer/message`）；实现在 `Runtime.note_session`。"""
+        raise NotImplementedError
+
+    async def send_session_message(
+        self, target_session: str, text: str, *, from_session: str
+    ) -> dict[str, Any]:
+        """向同工作区另一会话发送一条用户消息并运行一轮；实现在 `Runtime`。"""
         raise NotImplementedError
 
     def agent(
@@ -1257,6 +1271,13 @@ class RuntimeSupport:
             # 子代理自身 services 里同样有它——但子代理默认 allow_subagents=False，
             # 拿不到 spawner，因此无法再派后台子代理（递归边界不变）。
             "subagent_runs": self.subagent_runs,
+            # 会话互访：仅同工作区；发送经 session_send 回调（API 宿主复用常驻缓存，
+            # 无宿主时走 Runtime.send_session_message 的锁内回退）。
+            "session_store": self.store,
+            "session_send": self.send_session_message,
+            # 团队语义：向运行中的子代理注入消息 / 请求压缩（诚实 MVP，无通路时如实报不可用）。
+            "subagent_steer": self.steer_subagent,
+            "subagent_compact": self.compact_subagent,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。
@@ -1352,6 +1373,59 @@ class RuntimeSupport:
             cfg = replace(cfg, max_chars=max_chars_override)
         return executor, services, cfg
 
+    async def _subagent_meta(self, target_session: str) -> SessionMeta | None:
+        """按会话 id 精确匹配 meta（先 `list_meta()`，不把外部输入拼进路径）。"""
+        try:
+            metas = await self.store.list_meta()
+        except (SessionError, OSError, ValueError):
+            return None
+        return next((meta for meta in metas if meta.session_id == target_session), None)
+
+    async def steer_subagent(
+        self, target_session: str, message: str, *, requester_session: str
+    ) -> dict[str, Any]:
+        """向运行中的子代理注入一条消息（`Agent.steer`，下一步即生效）。
+
+        仅父会话可发（`meta.parent_session == requester_session`）；子代理不在
+        `_live_subagents`（已结束、或不是本进程在跑）时如实返回 `not_running`。
+        不改变子代理「一次性跑完一个 turn」的模型，不新建第二套调度。
+        """
+        base: dict[str, Any] = {
+            "ok": False,
+            "delivered": False,
+            "session_id": target_session,
+        }
+        meta = await self._subagent_meta(target_session)
+        if meta is None:
+            return {**base, "error": "not_found"}
+        if meta.parent_session != requester_session:
+            return {**base, "error": "not_owner"}
+        agent = self._live_subagents.get(target_session)
+        if agent is None:
+            return {**base, "error": "not_running"}
+        agent.steer(message)
+        return {"ok": True, "delivered": True, "error": None, "session_id": target_session}
+
+    async def compact_subagent(
+        self, target_session: str, *, requester_session: str
+    ) -> dict[str, Any]:
+        """诚实 MVP：不修改压缩算法，也没有安全的「现在压缩运行中子代理」通路。
+
+        子代理在 step 边界按预算自动压缩；已结束的子会话不再进入模型请求。这里只做
+        归属校验后如实返回 `unavailable`，不假装成功。
+        """
+        base: dict[str, Any] = {
+            "ok": False,
+            "compacted": False,
+            "session_id": target_session,
+        }
+        meta = await self._subagent_meta(target_session)
+        if meta is None:
+            return {**base, "error": "not_found"}
+        if meta.parent_session != requester_session:
+            return {**base, "error": "not_owner"}
+        return {**base, "error": "unavailable"}
+
     def _make_spawner(
         self,
         parent_log: SessionLog,
@@ -1446,6 +1520,7 @@ class RuntimeSupport:
                             parent_task.id, child_task_id, reason, ok=False
                         )
 
+            child_key: str | None = None
             try:
                 if step_id:
                     # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
@@ -1523,6 +1598,10 @@ class RuntimeSupport:
                     # 子代理标记：`shell_sandbox=subagent`（默认）据此启用进程级沙箱。
                     is_subagent=True,
                 )
+                # 登记为"运行中的子代 Agent"：`agent_send` 仅对这里仍在跑的注入消息。
+                # finally 负责清理，异常/取消路径同样不会留下悬空引用。
+                child_key = str(child_log.session_id)
+                self._live_subagents[child_key] = agent
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
                 # 无关——即使模型把 danger 判成 READ，也越不过这道闸门。
@@ -1588,6 +1667,9 @@ class RuntimeSupport:
                 reason = f"subagent aborted: {type(exc).__name__}: {exc}"
                 _abort_bound(reason)
                 raise
+            finally:
+                if child_key is not None:
+                    self._live_subagents.pop(child_key, None)
 
         return spawn
 

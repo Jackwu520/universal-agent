@@ -863,6 +863,42 @@ def create_app(
             return True
         return await _safe_append_session_note(session_id, text, source)
 
+    async def _send_session_message(
+        target_session: str, text: str, from_session: str
+    ) -> dict[str, Any]:
+        """`Runtime.session_sender` 钩子：向同工作区另一会话投递一条用户消息并运行一轮。
+
+        与 `_note_session` 同一条约束：同一会话只能有一个写入者，所以复用 `_resident`
+        缓存里的 log/agent；锁用 `state.lock`（目标会话的锁，与 API turn/后台驱动/心跳
+        共用同一把）。目标正在运行时直接报 busy，不排队等待——避免父会话的工具调用被
+        另一个长轮次挂住。异常一律收敛成结果字典，不向工具层抛。
+        """
+        rt = state.runtime
+        if rt is None:
+            return {"ok": False, "error": "unavailable"}
+        lock = state.lock(target_session)
+        if lock.locked():
+            return {"ok": False, "error": "busy"}
+        try:
+            async with lock:
+                _log, agent = await _resident(rt, target_session)
+                if agent.status is not AgentStatus.IDLE:
+                    return {"ok": False, "error": "busy"}
+                agent.send(text)
+                result = await agent.run_turn()
+                return {
+                    "ok": True,
+                    "session_id": target_session,
+                    "reason": str(result.reason) if result is not None else "no_turn",
+                    "text": (result.text if result is not None else "")[:500],
+                    "from_session": from_session,
+                }
+        except HTTPException as exc:
+            return {"ok": False, "error": f"http_{exc.status_code}"}
+        except Exception as exc:
+            _LOGGER.exception("session send failed (target=%s)", target_session)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         # 统一生命周期：装配 Runtime → 登记启用的后台组件 → 一次性启动。
@@ -871,6 +907,8 @@ def create_app(
         state.runtime = rt
         # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
         rt.session_noter = _note_session
+        # 会话互访发送：审批通过后由 API 宿主在目标会话锁内复用常驻 log/agent（见 _send_session_message）。
+        rt.session_sender = _send_session_message
 
         # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
         # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。

@@ -238,6 +238,20 @@ from universal_agent.world.web.tools import build_web_tools
 _LOGGER = logging.getLogger(__name__)
 
 
+def _norm_workspace(raw: str | None) -> str | None:
+    """规范化工作区路径（同工作区判定与 session/tools.py 同一口径）：空/无效 → None。"""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return os.path.normcase(str(resolved))
+
+
 # 关停时等后台提炼收敛的上限（秒）。比 `_run_child` 内部那个 10s 收尾窗口短不了
 # 太多：它自己也要等子会话写完 `turn/end`，这里再套一层只是防止"网关彻底不响应"。
 EXTRACT_CLOSE_TIMEOUT_S = 8.0
@@ -382,6 +396,13 @@ class Runtime(RuntimeSupport):
         # 常驻 Agent 时缓存着自己的 log 对象，由它注入钩子在每会话锁内复用那一份；
         # 无人覆盖时 `note_session()` 走"锁内独占加载 → 追加 → 落盘"。
         self.session_noter: Callable[[str, str, str], Awaitable[bool]] | None = None
+        # 会话发送钩子（签名 `async (target_session, text, from_session) -> dict`）：API 宿主
+        # 常驻 Agent 时由它注入，在目标会话锁内复用常驻 log/agent；无钩子走
+        # `send_session_message` 的锁内回退。工作区校验在 bootstrap 侧再做一遍。
+        self.session_sender: Callable[[str, str, str], Awaitable[dict[str, Any]]] | None = None
+        # 运行中的子代理 Agent（子会话 id -> Agent）：`_make_spawner` 登记/清理，
+        # `agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
+        self._live_subagents: dict[str, Agent] = {}
         # 写型子代理全局串行闸门：进程内单例、跨所有 spawner 闭包共享。
         # task 工具与后台经验提炼（_make_extract_spawner 直调 spawner）都取这把锁，
         # 因此即便绕过 executor 的 parallel_when，写子代理也不会并发改工作区。
@@ -2390,6 +2411,70 @@ class Runtime(RuntimeSupport):
             log.developer_message(text, source=source)
             await log.flush(durable=True)
         return True
+
+    async def _session_meta_exact(self, session_id: str) -> SessionMeta | None:
+        """按会话 id 精确匹配 meta（先 `list_meta()`，不把外部输入拼进路径）。"""
+        try:
+            metas = await self.store.list_meta()
+        except (SessionError, OSError, ValueError):
+            return None
+        return next((meta for meta in metas if meta.session_id == session_id), None)
+
+    async def send_session_message(
+        self, target_session: str, text: str, *, from_session: str
+    ) -> dict[str, Any]:
+        """经审批后向同工作区另一会话发送一条用户消息并运行一轮。
+
+        与 `note_session` 同样的单写入者约束：API 宿主通过 `session_sender` 钩子在目标
+        会话锁内复用常驻 log/agent；没有 API 宿主（CLI/测试）时走这里的回退——在
+        `session_locks`（与 API `state.lock` 同一把）里 `resume_session` + `agent(log)`。
+
+        工作区边界在 bootstrap 侧**再校验一次**（不依赖工具层）：两者 cwd 规范化后必须
+        相等且非空，否则 `workspace_mismatch`；目标只读子会话 → `readonly`；目标正在
+        运行（锁被占）→ `busy`，不排队等待避免父工具调用被长轮次挂住。
+        """
+        target = await self._session_meta_exact(target_session)
+        origin = await self._session_meta_exact(from_session)
+        if target is None or origin is None:
+            return {"ok": False, "error": "not_found"}
+        origin_ws = _norm_workspace(origin.cwd)
+        target_ws = _norm_workspace(target.cwd)
+        if origin_ws is None or target_ws is None or origin_ws != target_ws:
+            return {"ok": False, "error": "workspace_mismatch"}
+        if target.readonly:
+            return {"ok": False, "error": "readonly"}
+        hook = self.session_sender
+        if hook is not None:
+            try:
+                return await hook(target_session, text, from_session)
+            except Exception as exc:  # 钩子异常收敛为结果字典，不向工具层抛
+                _LOGGER.warning("session_sender hook failed (target=%s): %s", target_session, exc)
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        lock = self.session_locks.setdefault(target_session, asyncio.Lock())
+        if lock.locked():
+            return {"ok": False, "error": "busy"}
+        async with lock:
+            # 拿到锁后重查一次：等锁期间目标可能已被删除/改为只读/被别的入口占用。
+            again = await self._session_meta_exact(target_session)
+            if again is None:
+                return {"ok": False, "error": "not_found"}
+            if again.readonly:
+                return {"ok": False, "error": "readonly"}
+            if _norm_workspace(again.cwd) != origin_ws:
+                return {"ok": False, "error": "workspace_mismatch"}
+            try:
+                log = await self.resume_session(target_session)
+            except (FileNotFoundError, SessionError, ValueError, OSError):
+                return {"ok": False, "error": "not_found"}
+            agent = self.agent(log)
+            agent.send(text)
+            result = await agent.run_turn()
+            return {
+                "ok": True,
+                "session_id": target_session,
+                "reason": str(result.reason) if result is not None else "no_turn",
+                "text": (result.text if result is not None else "")[:500],
+            }
 
     async def resume_session(self, session_id: str) -> SessionLog:
         """打开会话并**接管写入权**：先把上一个进程留下的半开现场修好。

@@ -5,6 +5,8 @@
 
 from pathlib import Path
 
+from universal_agent.session.tools import build_session_tools
+from universal_agent.subagent.team_tools import build_agent_team_tools
 from universal_agent.subagent.tools import (
     build_task_status_tool,
     build_task_tool,
@@ -89,12 +91,17 @@ def build_default_tools(
         build_todo_tool(),
         build_task_tool(),
         build_task_status_tool(),
+        # 团队语义（子代理树/停止/注入/压缩）与会话互访（同工作区 session_*）：
+        # 全量绑定在唯一装配点，权限/边界由各工具静态声明与执行器把守。
+        *build_agent_team_tools(),
+        *build_session_tools(),
         # 变更回滚与文件工具同源：共享观察守卫与同一份工作区路径监狱。
         *build_change_tools(execution, changes, observation=observation),
     ]
 
 
 __all__ = [
+    "build_agent_team_tools",
     "build_change_tools",
     "build_code_outline_tools",
     "build_default_tools",
@@ -102,6 +109,7 @@ __all__ = [
     "build_file_tools",
     "build_goal_tools",
     "build_media_tools",
+    "build_session_tools",
     "build_shell_tools",
     "build_task_status_tool",
     "build_task_tool",
