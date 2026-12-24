@@ -114,6 +114,44 @@ def test_grep_and_glob_show_counts() -> None:
     )
 
 
+def test_delete_path_summary_shows_channel_and_count() -> None:
+    single = tool_summary(
+        "delete_path",
+        {"path": "tmp/a.txt"},
+        {"deleted": 1, "total": 1, "permanent": False},
+    )
+    assert single == "删除（进回收站） tmp/a.txt（成功 1 条）"
+    many = tool_summary(
+        "delete_path",
+        {"paths": ["a.txt", "b.txt", "c.txt"], "permanent": True},
+        {"deleted": 2, "total": 3, "permanent": True},
+    )
+    assert many == "彻底删除 共 3 个条目（成功 2 条）"
+    # 老日志没有 value：不给成功计数，措辞仍按参数区分
+    assert tool_summary("delete_path", {"path": "x"}, None) == "删除（进回收站） x"
+
+
+def test_code_outline_summary_read_and_maintain() -> None:
+    read = tool_summary(
+        "code_outline",
+        {"path": "app.py"},
+        {"sections_count": 4, "symbols_count": 12},
+    )
+    assert read == "查看大纲 app.py（分节 4 个，符号 12 个）"
+    maintain = tool_summary(
+        "code_outline",
+        {"path": "app.py", "action": "maintain"},
+        {"inserted": 3},
+    )
+    assert maintain == "维护大纲 app.py（插入 3 处分节注释）"
+    # 老日志缺字段：省略括号，不报错
+    assert tool_summary("code_outline", {"path": "app.py"}, None) == "查看大纲 app.py"
+    assert (
+        tool_summary("code_outline", {"path": "app.py", "action": "maintain"}, None)
+        == "维护大纲 app.py"
+    )
+
+
 def test_unknown_tool_falls_back_to_first_line() -> None:
     # 摘要不带工具名：调用方左边已经写了名字（`✓ custom_tool <摘要>`）。
     # 带名字会渲染成 "custom_tool custom_tool 第一行内容"。
