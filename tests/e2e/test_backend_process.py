@@ -95,6 +95,9 @@ def _clean_env(home: Path, **extra: str) -> dict[str, str]:
     env["UA_LLM_BASE_URL"] = "http://127.0.0.1:9/v1"
     env["UA_LLM_API_KEY"] = "test-key"
     env["UA_LLM_MODEL"] = "test-model"
+    # 测试起的真实后端默认会注册桌面渠道，种下的到期提醒会真的弹系统 Toast；
+    # 这里与 create_app(desktop_notify=False) 的测试默认保持一致，只保留应用内通知。
+    env["UA_OS_NOTIFY"] = "0"
     previous = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(SRC) + (os.pathsep + previous if previous else "")
     env.update({key: str(value) for key, value in extra.items()})
