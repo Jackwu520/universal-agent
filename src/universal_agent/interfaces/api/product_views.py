@@ -22,6 +22,7 @@ from universal_agent.task.driver import (
     recovery_notes,
     verify_completion,
 )
+from universal_agent.tool.definitions.delete import delete_command_hint
 
 _CLIP = 400
 
@@ -464,6 +465,38 @@ def count_tool_calls(events: Any) -> int:
     return sum(1 for event in events if event.type is SessionEventType.TOOL_CALL)
 
 
+def _delete_approval_fields(item: Any) -> dict[str, Any]:
+    """删除审批卡的可选展示字段 + shell 删除命令的守则提示。
+
+    影响面由 `delete_path` 定义在 `ApprovalRequest.arguments['delete_impact']` 里承载
+    （审批表结构不变、字段可选、旧审批请求没有这些键）；这里只做透传与脱敏。
+    """
+    arguments = getattr(item, "arguments", None) or {}
+    out: dict[str, Any] = {}
+    command = arguments.get("command") if isinstance(arguments, dict) else None
+    if isinstance(command, str):
+        hint = delete_command_hint(command)
+        if hint is not None:
+            out["delete_hint"] = hint
+    if str(getattr(item, "tool", "")) != "delete_path" or not isinstance(arguments, dict):
+        return out
+    card = arguments.get("delete_impact")
+    if not isinstance(card, dict):
+        return out
+    impact = card.get("impact")
+    entries = card.get("entries")
+    out["delete_impact"] = redact_value(impact if isinstance(impact, dict) else {})
+    out["delete_entries"] = redact_value(entries if isinstance(entries, list) else [])
+    out["delete_permanent"] = bool(card.get("permanent", False))
+    out["delete_risky"] = bool(card.get("risky", False))
+    # 卡面措辞与实际通道同源：直接透传执行层算出的 channel / wording。
+    if isinstance(card.get("channel"), str):
+        out["delete_channel"] = card["channel"]
+    if isinstance(card.get("wording"), str):
+        out["delete_wording"] = card["wording"]
+    return out
+
+
 def approval_payload(item: Any, meta: dict[str, Any] | None) -> dict[str, Any]:
     """审批条目的完整产品元信息；敏感参数脱敏后再给界面。
 
@@ -473,7 +506,7 @@ def approval_payload(item: Any, meta: dict[str, Any] | None) -> dict[str, Any]:
     info = meta or {}
     must_confirm = bool(getattr(item, "must_confirm", False))
     rememberable = bool(info.get("rememberable", not must_confirm)) and not must_confirm
-    return {
+    payload = {
         "approval_id": item.tool_call_id,
         "session_id": item.session_id,
         "tool_call_id": item.tool_call_id,
@@ -487,6 +520,9 @@ def approval_payload(item: Any, meta: dict[str, Any] | None) -> dict[str, Any]:
         "requested_at": info.get("requested_at"),
         "timeout_at": info.get("timeout_at"),
     }
+    # 可选字段：只在 delete_path 或命中 shell 删除命令引导时出现，其它审批形状逐字不变。
+    payload.update(_delete_approval_fields(item))
+    return payload
 
 
 def settings_with_budget(runtime: Any) -> dict[str, Any]:

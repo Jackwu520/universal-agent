@@ -13,6 +13,8 @@ const DANGER_CLASS: Record<string, string> = {
   read: 'badge--read',
   write: 'badge--write',
   exec: 'badge--exec',
+  // 复用既有 seal 配色（badge--exec），不新增 CSS 类。
+  destructive: 'badge--exec',
 }
 
 /**
@@ -31,11 +33,18 @@ const DANGER_CLASS: Record<string, string> = {
  */
 export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProps) {
   const badge = DANGER_CLASS[request.danger] ?? 'badge--neutral'
+  const isDelete = request.tool === 'delete_path'
+  const deleteEntries = request.delete_entries ?? []
+  const deleteImpact = request.delete_impact
+  const deletePermanent =
+    request.delete_permanent === true || (isDelete && request.arguments.permanent === true)
   const mustConfirm = request.must_confirm === true
   const metaKnown =
     typeof request.must_confirm === 'boolean' || request.rememberable_known === true
   const unknownMeta = !metaKnown
+  // delete_path 无「记住」通道：即使后端元信息缺失也不给「本会话全部允许」。
   const rememberAllowed =
+    !isDelete &&
     request.must_confirm === false &&
     request.rememberable === true &&
     request.rememberable_known !== false
@@ -62,8 +71,8 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
       <div className="dialog" role="dialog" aria-modal="true">
         <div className="dialog__head">
           <div className="dialog__title">
-            <Icon name="alert" size={16} />
-            <span>需要确认工具调用</span>
+            <Icon name={isDelete ? 'trash' : 'alert'} size={16} />
+            <span>{isDelete ? '需要确认删除操作' : '需要确认工具调用'}</span>
           </div>
           <div className="small faint" style={{ marginTop: 4 }}>
             {request.tool}
@@ -144,6 +153,63 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             </div>
           )}
 
+          {request.delete_hint && (
+            <div className="kv approval-must-confirm" role="note">
+              <div className="kv__key">删除命令引导</div>
+              <div>{request.delete_hint}</div>
+            </div>
+          )}
+
+          {isDelete && (
+            <div
+              className="kv approval-delete"
+              role="region"
+              aria-label="删除清单"
+              data-testid="delete-approval"
+            >
+              <div className="kv__key">删除清单（{deleteEntries.length} 项）</div>
+              <div>
+                <p className={deletePermanent ? 'approval-delete__warn' : undefined}>
+                  {request.delete_wording ??
+                    (deletePermanent
+                      ? '彻底删除：不进回收站，不可恢复，由你本次拍板。'
+                      : '移入系统回收站：可在系统回收站还原。')}
+                </p>
+                {deleteEntries.length > 0 ? (
+                  <ul className="approval-delete__list">
+                    {deleteEntries.map((entry, index) => (
+                      <li key={`${entry.relPath}-${index}`}>
+                        <code>{entry.relPath}</code>
+                        {' · '}
+                        {entry.impact.isDir
+                          ? `目录，${entry.impact.truncated ? '超过 ' : ''}${entry.impact.entries} 项${
+                              entry.impact.truncated ? '（枚举截断）' : ''
+                            }`
+                          : `文件，${formatBytes(entry.impact.size)}`}
+                        {entry.outOfWorkspace ? ' · 越界' : ''}
+                        {entry.riskyPath ? ' · 风险路径' : ''}
+                        {entry.dirty ? ' · 脏文件' : ''}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>清单见下方参数（path / paths）。</p>
+                )}
+                {deleteImpact && (
+                  <p>
+                    影响面：清单 {deleteImpact.entriesCount} 条，展开 {deleteImpact.totalEntries} 项，
+                    总大小 {formatBytes(deleteImpact.totalSize)}
+                    {deleteImpact.anyTruncated ? '，目录树枚举已截断' : ''}
+                    {deleteImpact.risky ? '，命中风险条件需人工拍板' : ''}。
+                  </p>
+                )}
+                {request.delete_risky === true && (
+                  <p className="approval-delete__warn">风险条件命中：请逐条核对后再决定。</p>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="kv">
             <div className="kv__key">参数</div>
             <pre className="tool__code">{JSON.stringify(request.arguments, null, 2)}</pre>
@@ -182,6 +248,17 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
       </div>
     </div>
   )
+}
+
+function formatBytes(size: number): string {
+  let value = Number.isFinite(size) ? Math.max(0, size) : 0
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return unit === 0 ? `${value.toFixed(0)} ${units[unit]}` : `${value.toFixed(1)} ${units[unit]}`
 }
 
 function formatClock(iso: string | null | undefined): string {

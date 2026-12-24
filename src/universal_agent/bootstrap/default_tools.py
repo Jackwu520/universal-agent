@@ -11,6 +11,7 @@ from universal_agent.subagent.tools import (
 )
 from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
+from universal_agent.tool.definitions.delete import build_delete_tools
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import (
     DEFAULT_MAX_IMAGE_BYTES,
@@ -63,6 +64,8 @@ def build_default_tools(
             max_video_frames=video_frames,
             frames_dir=frames_dir,
         ),
+        # 删除与文件工具同一装配点：共用 execution.workspace 这一份路径监狱。
+        *build_delete_tools(execution),
         *build_shell_tools(execution, registry, shell_env),
         *build_goal_tools(),
         build_todo_tool(),
@@ -73,6 +76,7 @@ def build_default_tools(
 
 __all__ = [
     "build_default_tools",
+    "build_delete_tools",
     "build_file_tools",
     "build_goal_tools",
     "build_media_tools",

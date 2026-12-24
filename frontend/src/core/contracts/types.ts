@@ -339,6 +339,33 @@ export type FilePreview =
   | { kind: 'binary'; size: number; mime: string | null }
   | { kind: 'too-large'; size: number; mime: string | null }
 
+/** delete_path 审批卡的单条影响面（可选字段，旧审批请求没有这些键）。 */
+export interface DeleteImpactEntry {
+  relPath: string
+  impact: {
+    isDir: boolean
+    entries: number
+    truncated: boolean
+    size: number
+  }
+  outOfWorkspace?: boolean
+  riskyPath?: boolean
+  dirty?: boolean
+  verdict?: string
+  reasons?: string[]
+}
+
+/** delete_path 审批卡的影响面汇总。 */
+export interface DeleteImpactSummary {
+  entriesCount: number
+  totalEntries: number
+  totalSize: number
+  anyTruncated: boolean
+  risky?: boolean
+  permanent?: boolean
+  reasons?: string[]
+}
+
 export interface ApprovalRequest {
   tool_call_id: string
   tool: string
@@ -360,6 +387,16 @@ export interface ApprovalRequest {
   rememberable_known?: boolean
   requested_at?: string | null
   timeout_at?: string | null
+  /** 删除审批卡可选字段：逐条清单 + 影响面汇总 + permanent 标记（无「记住」）。 */
+  delete_entries?: DeleteImpactEntry[]
+  delete_impact?: DeleteImpactSummary
+  delete_permanent?: boolean
+  delete_risky?: boolean
+  /** 与执行通道同源的卡面措辞 / 通道标记（可选，旧后端缺失时前端自行推导）。 */
+  delete_channel?: string
+  delete_wording?: string | null
+  /** 命中 shell 删除命令时的守则提示：改用 delete_path。 */
+  delete_hint?: string | null
 }
 
 /** 工具附图引用（`ToolOutcome.images` 单项）：后端只存路径，前端按需拉 data URL。 */
