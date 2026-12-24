@@ -1,8 +1,6 @@
 """TASK-05 集成测试：Proactive Engine 统一决策入口、规则/模型路径、预算、注意力与恢复。
 
 覆盖验收项：T05-01..T05-20（T05-21 由既有 UA-1/T03/T04 定向回归与 Runtime 装配测试覆盖）。
-真实模型与真实后端进程恢复分别见 `tests/e2e/test_proactive_live.py` 与
-`tests/e2e/test_backend_process.py` 的 T05 用例。
 """
 
 from __future__ import annotations

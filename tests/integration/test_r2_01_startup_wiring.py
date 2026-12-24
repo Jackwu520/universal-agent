@@ -8,10 +8,6 @@
 - R201-T04：驱动停止后可以在同一 Runtime 上重新启动；
 - R201-T06：通知服务不存在时按既有降级行为继续工作；
 - R201-T07：默认驱动配置下的重复进入/退出不产生重复驱动或残留循环。
-
-生命周期默认启动 / 历史 5 个后台 E2E 用例 / 服务重启续跑 / 真实独立后端进程
-分别由 `tests/e2e/test_persistent_api.py`、`tests/e2e/test_api_lifecycle.py`、
-`tests/e2e/test_task_driver_runtime.py`、`tests/e2e/test_backend_process.py` 覆盖。
 """
 
 from __future__ import annotations

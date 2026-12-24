@@ -12,7 +12,7 @@ config 是配置项的参考模板。声明最容易出的问题是漂移——�
    里真的被读到（不是靠记忆写的键名）；
 3. bundle 里写的世界名必须真的存在于 `world/`；
 4. 每个 profile 都有对应的 `applications/<name>/main.py` 在用；
-5. 测试文件必须都在 5 个桶里，`tests/` 根下不许再躺 `test_*.py`；
+5. 测试文件必须都在 4 个桶里，`tests/` 根下不许再躺 `test_*.py`；
 6. `docs/` 只能是六个桶，文档不许躺回根下——平铺的 docs 等于没有分类。
 """
 
@@ -58,7 +58,7 @@ PARTITIONS = {
 }
 RUN_AREAS = {"applications", "bundles", "profiles", "config", "data"}
 
-BUCKETS = {"unit", "integration", "plugins", "e2e", "architecture"}
+BUCKETS = {"unit", "integration", "plugins", "architecture"}
 
 # 文档六个桶。桶名回答的是"这份文档要回答什么问题"，见 `docs/README.md`。
 

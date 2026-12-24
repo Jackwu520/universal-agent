@@ -1,7 +1,7 @@
 """持续任务驱动纯逻辑（agent/runtime/task/driver.py）的契约测试。
 
 这里不跑 Agent、不碰 HTTP：只把事件流摆成各种相位，验证"下一步该做什么"的判定。
-真正写日志、跑 turn 的装配由 integration/e2e 的驱动测试覆盖。
+真正写日志、跑 turn 的装配由 integration 的驱动测试覆盖。
 """
 
 from __future__ import annotations

@@ -42,8 +42,7 @@ SELECTION = ModelSelection(provider="fake", model="m")
 
 
 def settings_with(tmp_path: Path, mode: str, *, permission: PermissionMode) -> Settings:
-    """不 import `test_product.settings_for`：那要靠 pytest 的收集顺序把 `tests/e2e`
-    塞进 `sys.path`（`e` 在 `i` 前面才碰巧成立），换一个 `-k` 就会 ImportError。"""
+    """独立构造 Settings，不依赖其它测试文件或 pytest 的收集顺序。"""
     data = tmp_path / ".ua"
     return Settings(
         workspace=tmp_path,

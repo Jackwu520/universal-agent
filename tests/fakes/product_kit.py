@@ -1,8 +1,7 @@
-"""产品层测试的共享装配（原 `e2e/test_product.py` 的 `ScriptedApprover` 等）。
+"""产品层测试的共享装配（`ScriptedApprover` 等）。
 
-`integration/test_subagent.py` 与 `e2e/test_profiles.py` 都要用这几个助手。
-留在 `e2e/test_product.py` 里，单独跑 integration 桶就会 `ModuleNotFoundError`
-（此前靠 pytest 先收集 e2e 再收集 integration 才碰巧可用）。
+`integration/test_subagent.py` 等测试需要用这几个助手；抽到 `fakes/` 共享，
+各桶单独运行都能 import。
 """
 
 from __future__ import annotations

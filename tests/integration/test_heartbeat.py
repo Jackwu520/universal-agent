@@ -2,8 +2,7 @@
 
 **模拟边界（显式标注）**：本文件使用受控时钟 `FrozenClock`、脚本化假模型 `FakeLlm`
 与注入的假执行宿主（`SlowRunner`/`HangingRunner` 等）驱动确定性场景；不访问真实 LLM、
-不发真实网络请求。真实独立后端进程启停/重启恢复见 `tests/e2e/test_backend_process.py`
-的 T06-17 用例，HTTP 控制面见 `tests/e2e/test_heartbeat_api.py`。
+不发真实网络请求。
 
 覆盖：
 - T06-01 无任务持续运行零模型调用、禁用配置零触发；

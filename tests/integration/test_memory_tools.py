@@ -1,7 +1,6 @@
-"""记忆三工具端到端：write → search 拿 id → update → forget。
+"""记忆三工具接力：write → search 拿 id → update → forget。
 
-写在集成桶而不是 `tests/e2e/test_product.py`：那边守的是"Runtime 装配后工具真的被调起来"，
-一个用例就够；这里要的是**工具之间的接力**——search 给的 id 必须能被 update/forget 吃进去，
+这里要的是**工具之间的接力**——search 给的 id 必须能被 update/forget 吃进去，
 而这条链条只有把四个 handler 串起来才看得见。
 """
 

@@ -1,8 +1,7 @@
 """TASK-04 集成测试：外部事件接入、规则匹配、去重/冷却/限流、恢复与安全边界。
 
 覆盖验收项：T04-01、T04-03..T04-17（端到端事件生产→接收→匹配→持久化触发证据见
-`test_t04_01_03_04_home_bridge_end_to_end` 与 Runtime 装配测试；真实后端重启恢复见
-`tests/e2e/test_backend_process.py` 的 T04-12/13 用例）。
+`test_t04_01_03_04_home_bridge_end_to_end` 与 Runtime 装配测试）。
 """
 
 from __future__ import annotations

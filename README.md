@@ -42,7 +42,7 @@ profiles/       运行方案：一组 UA_* 环境变量预设
 config/         配置参考模板（default.yaml）与 MCP 示例
 data/           运行时默认数据目录（记忆 / 会话 / 存储）
 frontend/       前端 SPA（React 19 + TypeScript + Vite）
-tests/          unit / integration / plugins / e2e / architecture 五个桶
+tests/          unit / integration / plugins / architecture 四个桶
 ```
 
 ## 快速开始

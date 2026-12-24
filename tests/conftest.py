@@ -1,6 +1,6 @@
 """测试包的公共入口：把 `tests/` 放到 `sys.path`，让各桶都能 import 共享夹具。
 
-测试按**验证强度**分 5 桶（`unit` / `integration` / `plugins` / `e2e` /
+测试按**验证强度**分 4 桶（`unit` / `integration` / `plugins` /
 `architecture`），分桶之后 `tests/fakes/` 与 `tests/fixtures/` 不再是"测试文件的
 兄弟目录"，而成了要从任何一桶按顶层包 import 的共享件——所以需要这个文件。
 

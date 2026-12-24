@@ -25,7 +25,7 @@ jobs:
       - name: 安装依赖
         # api / mqtt / image / voice / documents 是测试会真实执行到的可选依赖，缺了会失败或
         # 收集错误，不是"跳过"：
-        #   - api：FastAPI 在 tests/e2e 顶层 import；
+        #   - api：integration/unit 的 API 与路由测试直接 import fastapi；
         #   - mqtt：家居世界测试顶层 import paho；
         #   - image：3 个 MCP 图片落盘用例会真的压缩图片，缺 Pillow 直接失败（它们
         #     没有 importorskip 兜底）。F0 审计已实证这一点。
