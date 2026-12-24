@@ -103,6 +103,7 @@ from universal_agent.interfaces.api.requests import (
     ApprovalDecision,
     AttachmentRef,
     BriefChangeDecisionRequest,
+    ChangeForceRequest,
     ConfirmCompletion,
     CreateGoalRequest,
     CreateUnifiedTaskRequest,
@@ -162,6 +163,7 @@ from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.errors import (
     ConfigError,
+    ErrorCode,
     SessionError,
 )
 from universal_agent.kernel.goal import (
@@ -214,7 +216,16 @@ from universal_agent.task.driver import (
 )
 from universal_agent.task.rounds import RoundBody
 from universal_agent.task.service import TaskManagementError
+from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
+from universal_agent.tool.execution.changes import (
+    ChangeError,
+    ChangeJournal,
+    ChangeRecord,
+    apply_pending,
+    revert_record,
+    revert_session_changes,
+)
 from universal_agent.tool.types import ActionStatus
 from universal_agent.voice.service import VoiceService
 from universal_agent.world.home.model import (
@@ -1512,7 +1523,11 @@ def create_app(
         rt = get_runtime()
         log = await _open(rt, session_id)
         metrics = SessionMetrics.from_events(log.events)
-        assessment = assess_task(log.events, workspace=_session_workspace(log, rt))
+        assessment = assess_task(
+            log.events,
+            workspace=_session_workspace(log, rt),
+            shell_sandbox=shell_sandbox_of(rt),
+        )
         return {
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
@@ -1717,6 +1732,142 @@ def create_app(
                 "confirmed": True,
                 "audit": audit,
             }
+
+    # —— 变更审阅流（GAP-P0-B）：列出本会话变更 / 应用待审阅提议 / 撤销 / 全部撤销 ——
+    #
+    # 读写口径与模型工具共用 `execution.changes` 里的同一套实现（apply_pending /
+    # revert_record / revert_session_changes），这里只做 HTTP 校验与错误映射：
+    # - 变更记录属于该 session：不存在与属于别的会话统一 404，不泄露别的会话；
+    # - 写操作仅接受本机回环请求（并叠 Origin/Referer CSRF 守卫），与 goal 写入口同源；
+    # - 应用/撤销与正在跑的 turn 互斥：回合锁被占用时返回 409，不并发改写工作区。
+
+    def _require_change_journal() -> ChangeJournal:
+        journal: ChangeJournal | None = getattr(get_runtime(), "change_journal", None)
+        if journal is None:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "FEATURE_UNAVAILABLE",
+                    "message": "change journal is not configured",
+                },
+            )
+        return journal
+
+    def _change_view(record: ChangeRecord) -> dict[str, Any]:
+        return {
+            "id": record.id,
+            "path": record.path,
+            "tool": record.tool,
+            "status": record.status,
+            "existed": record.existed,
+            "backup": record.backup,
+            "created_at": record.created_at,
+            "bytes_before": record.bytes_before,
+            "bytes_after": record.bytes_after,
+            "sha_before": record.sha_before,
+            "sha_after": record.sha_after,
+        }
+
+    def _change_record(journal: ChangeJournal, session_id: str, change_id: str) -> ChangeRecord:
+        record = journal.get(change_id)
+        if record is None or record.session_id != session_id:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": str(ErrorCode.TOOL_INVALID_ARGUMENTS),
+                    "message": f"change not found: {change_id}",
+                },
+            )
+        return record
+
+    def _change_http_error(exc: ChangeError) -> HTTPException:
+        if exc.code in (str(ErrorCode.FS_STALE_VERSION), str(ErrorCode.TOOL_FAILED)):
+            status = 409
+        else:
+            status = 400
+        return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+
+    def _change_lock(session_id: str) -> asyncio.Lock:
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(status_code=409, detail="session is already running a turn")
+        return lock
+
+    @api.get("/sessions/{session_id}/changes")
+    async def list_session_changes(session_id: str) -> dict[str, Any]:
+        """列出该会话在变更台账里的全部记录（含 pending / applied / discarded / reverted）。"""
+        rt = get_runtime()
+        await _open(rt, session_id)
+        journal = _require_change_journal()
+        records = journal.list_records(session_id=session_id)
+        return {"changes": [_change_view(record) for record in records]}
+
+    @api.post("/sessions/{session_id}/changes/revert-all")
+    async def revert_all_session_changes(
+        session_id: str, request: Request, payload: ChangeForceRequest | None = None
+    ) -> dict[str, Any]:
+        """按时间倒序撤销本会话全部已应用变更；遇第一条失败即停并如实报告 failed/remaining。"""
+        _require_loopback_client(request)
+        _require_trusted_origin(request)
+        rt = get_runtime()
+        journal = _require_change_journal()
+        await _open(rt, session_id)
+        force = bool(payload.force) if payload is not None else False
+        lock = _change_lock(session_id)
+        async with lock:
+            return await revert_session_changes(
+                rt.execution.workspace, journal, session_id, force=force
+            )
+
+    @api.post("/sessions/{session_id}/changes/{change_id}/apply")
+    async def apply_session_change(
+        session_id: str, change_id: str, request: Request
+    ) -> dict[str, Any]:
+        """应用一条待审阅提议；文件在提议后被改过返回 409 FS_STALE_VERSION。"""
+        _require_loopback_client(request)
+        _require_trusted_origin(request)
+        rt = get_runtime()
+        journal = _require_change_journal()
+        await _open(rt, session_id)
+        lock = _change_lock(session_id)
+        async with lock:
+            record = _change_record(journal, session_id, change_id)
+            try:
+                result = await apply_pending(
+                    rt.execution.workspace, journal, record, session_id=session_id
+                )
+            except ChangeError as exc:
+                raise _change_http_error(exc) from exc
+            return dict(result)
+
+    @api.post("/sessions/{session_id}/changes/{change_id}/revert")
+    async def revert_session_change(
+        session_id: str,
+        change_id: str,
+        request: Request,
+        payload: ChangeForceRequest | None = None,
+    ) -> dict[str, Any]:
+        """撤销单条变更：pending 丢弃（不改盘）；applied 回滚；stale 未 force 返回 409。"""
+        _require_loopback_client(request)
+        _require_trusted_origin(request)
+        rt = get_runtime()
+        journal = _require_change_journal()
+        await _open(rt, session_id)
+        force = bool(payload.force) if payload is not None else False
+        lock = _change_lock(session_id)
+        async with lock:
+            record = _change_record(journal, session_id, change_id)
+            try:
+                result = await revert_record(
+                    rt.execution.workspace,
+                    journal,
+                    record,
+                    session_id=session_id,
+                    force=force,
+                )
+            except ChangeError as exc:
+                raise _change_http_error(exc) from exc
+            return dict(result)
 
     async def _resident(
         rt: Runtime,

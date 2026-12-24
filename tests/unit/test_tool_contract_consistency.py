@@ -25,11 +25,13 @@ from universal_agent.subagent.tools import (
 from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution, Workspace
 from universal_agent.tool.types import (
@@ -47,6 +49,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_media_tools(execution),
         *build_delete_tools(execution),
         *build_code_outline_tools(execution),
+        *build_change_tools(execution, ChangeJournal(workspace=execution.workspace)),
         *build_shell_tools(execution, jobs),
         *build_goal_tools(),
         build_todo_tool(),

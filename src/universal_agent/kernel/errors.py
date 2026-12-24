@@ -63,6 +63,12 @@ class ErrorCode(StrEnum):
     EXEC_FAILED = "EXEC_FAILED"
     EXEC_PATH_ESCAPE = "EXEC_PATH_ESCAPE"
 
+    # —— 文件写入守卫（read-before-edit）——
+    # 与 TOOL_FAILED 分开：两者下一步都是"先读文件"，但一个是"从没读过"（FS_NOT_OBSERVED），
+    # 一个是"读过但文件在阅读后被改过"（FS_STALE_VERSION），归因不同不能混成一个码。
+    FS_NOT_OBSERVED = "FS_NOT_OBSERVED"
+    FS_STALE_VERSION = "FS_STALE_VERSION"
+
     # —— 媒体（read_image / read_video）——
     # 文件存在且路径合法，但不是可用的媒体：格式不支持、空文件、超过大小上限，
     # 或视频读不出时长/抽不出任何帧。

@@ -62,6 +62,15 @@ _SPAWN_DENIED_HINT = (
     "结果会完全一样。常见根因是程序从受限环境启动，系统策略拒绝它创建子进程。"
     "请勿重试；把这条诊断报告给用户，并建议用正常方式（双击 start.bat）重启程序后再试。"
 )
+# 沙箱内版本的同一形态：命令确实是在受限令牌 + Low 完整性下启动的，exit 5 + 双流全空
+# 通常意味着进程在沙箱里没能起来（宿主注入的 DLL 在 Low 完整性下无法加载，或沙箱策略
+# 拒绝该可执行文件），不是命令写错，也不该套用"重启程序"那条旧提示。
+_SANDBOX_SPAWN_DENIED_HINT = (
+    "[诊断] 这条沙箱内的命令以退出码 5 结束且没有任何输出——进程很可能没有在沙箱里"
+    "启动（受限令牌 / Low 完整性下宿主注入的 DLL 无法加载，或沙箱策略拒绝了该可执行"
+    "文件），不是命令本身写错了。请检查 UA_SHELL_SANDBOX 配置，或换一个正常环境重试；"
+    "不要把退出码 5 当成命令语法问题反复改命令。"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +164,7 @@ class ExecHandle:
         proc: asyncio.subprocess.Process,
         *,
         max_output_chars: int = 30_000,
+        sandboxed: bool = False,
     ) -> None:
         self.id = f"sh_{secrets.token_hex(4)}"
         self.command = command
@@ -163,6 +173,8 @@ class ExecHandle:
         self.exit_code: int | None = None
         self.started_at = time.monotonic()
         self.duration_ms = 0
+        # 这条命令是否经进程沙箱启动：只影响 exit 5 空输出时的诊断口径。
+        self.sandboxed = sandboxed
 
         self._proc = proc
         self._max_output = max_output_chars
@@ -305,7 +317,7 @@ class ExecHandle:
             and not stderr.strip()
             and self.duration_ms < _SPAWN_DENIED_MAX_MS
         ):
-            stderr = _SPAWN_DENIED_HINT
+            stderr = _SANDBOX_SPAWN_DENIED_HINT if self.sandboxed else _SPAWN_DENIED_HINT
         return ExecResult(
             stdout=stdout,
             stderr=stderr,

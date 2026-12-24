@@ -35,6 +35,18 @@ export function toolSummary(
       const replaced = num(bag.replacements)
       return `编辑 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
     }
+    case 'propose_patch': {
+      const replaced = num(bag.replacements)
+      return `提议修改 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
+    }
+    case 'apply_change': {
+      const rel = str(bag.path) || path
+      return `应用变更 ${rel}`
+    }
+    case 'revert_change': {
+      const rel = str(bag.path) || path
+      return `回滚 ${rel}`
+    }
     case 'delete_path': {
       const list = Array.isArray(args.paths) ? args.paths : args.path ? [args.path] : []
       const label = list.length === 1 ? str(list[0]) || path : `共 ${list.length} 个条目`

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -193,6 +194,7 @@ from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
 from universal_agent.tool.definitions.media import build_media_tools
+from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
@@ -319,6 +321,9 @@ class Runtime(RuntimeSupport):
         mcp_image_sink: ImageSink | None = None,
         vision: OpenAiVisionLocator | None = None,
         exec_jobs: ExecRegistry | None = None,
+        # 变更台账（工作区外的写前备份 / 待审阅提议）：API 变更审阅流直接读它；
+        # 兼容默认 None（只构造 Runtime 不建工具的测试不需要它）。
+        change_journal: ChangeJournal | None = None,
         # 记忆作用域与 store 一样，必须是**装配期注入、全局只有一份**的东西；
         # 默认值让只关心某个子系统的测试不必每次都传。
         memory_scope: MemoryScope | None = None,
@@ -410,6 +415,9 @@ class Runtime(RuntimeSupport):
         self._vision = vision
         # 与 `_mcp_clients` 同样的理由：不持有引用，`close()` 就收不掉后台进程。
         self.exec_jobs = exec_jobs or ExecRegistry()
+        # 与工具闭包用的是同一个 ChangeJournal 实例：REST 的变更列表/应用/撤销与
+        # 模型工具看到同一份台账与同一份状态。
+        self.change_journal = change_journal
         # 可开关的能力组。顺序即 UI 顺序，所以用 dict（3.7+ 保序）而不是按名字排序。
         self.worlds: dict[str, WorldGroup] = {w.name: w for w in worlds}
         self._world_state = settings.data_dir / "worlds.json"
@@ -788,6 +796,22 @@ class Runtime(RuntimeSupport):
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
+        # 变更台账（write_file/edit_file 的写前备份）必须住在工作区之外：放进工作区会被
+        # grep/glob 扫到，也可能被 delete_path 删掉。data_dir 与工作区互相包含（台账在工作区
+        # 内，或工作区恰好在 data_dir/changes 内）时都退回系统临时目录，否则台账根目录校验
+        # 会在首次写入时失败。
+        changes_root = settings.data_dir / "changes"
+        changes_root_resolved = changes_root.resolve()
+        workspace_resolved = workspace.root.resolve()
+        if changes_root_resolved.is_relative_to(
+            workspace_resolved
+        ) or workspace_resolved.is_relative_to(changes_root_resolved):
+            changes_root = (
+                Path(tempfile.gettempdir())
+                / "ua-changes"
+                / hashlib.sha256(str(workspace.root).encode("utf-8")).hexdigest()[:12]
+            )
+        change_journal = ChangeJournal(changes_root, workspace=workspace)
         tools.extend(
             build_default_tools(
                 execution,
@@ -796,6 +820,8 @@ class Runtime(RuntimeSupport):
                 max_video_bytes=settings.media_max_video_bytes,
                 max_video_frames=settings.media_max_video_frames,
                 frames_dir=settings.media_frames_dir,
+                changes=change_journal,
+                shell_sandbox=settings.shell_sandbox,
             )
         )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
@@ -1390,6 +1416,7 @@ class Runtime(RuntimeSupport):
             mcp_image_sink=image_sink,
             vision=vision,
             exec_jobs=exec_jobs,
+            change_journal=change_journal,
             worlds=worlds,
             reminders=reminders,
             notice_bus=notice_bus,
@@ -2429,6 +2456,7 @@ class Runtime(RuntimeSupport):
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
         max_chars_override: int | None = None,
+        is_subagent: bool = False,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -2445,6 +2473,7 @@ class Runtime(RuntimeSupport):
             permission_grant=permission_grant,
             subject=subject,
             max_chars_override=max_chars_override,
+            is_subagent=is_subagent,
         )
         created = Agent(
             log=log,

@@ -18,6 +18,10 @@ export interface ConditionDraft {
   kind: AcceptanceCondition['kind']
   path: string
   value: string
+  /** 仅 command_exit_zero：要执行的命令。 */
+  command?: string
+  /** 仅 command_exit_zero：超时秒数（字符串形式，空表示默认 120 秒）。 */
+  timeoutS?: string
 }
 
 export interface GoalDraft {
@@ -27,13 +31,24 @@ export interface GoalDraft {
   note: string
 }
 
-const KINDS: Array<{ value: AcceptanceCondition['kind']; label: string; needsValue: boolean }> = [
+const KINDS: Array<{
+  value: AcceptanceCondition['kind']
+  label: string
+  needsValue: boolean
+  /** 命令型条件：输入命令、工作目录与超时。 */
+  needsCommand?: boolean
+}> = [
   { value: 'file_exists', label: '文件存在', needsValue: false },
   { value: 'file_equals', label: '文件内容等于', needsValue: true },
   { value: 'file_contains', label: '文件内容包含', needsValue: true },
+  { value: 'command_exit_zero', label: '命令退出码为 0', needsValue: false, needsCommand: true },
 ]
 
 export const MAX_CONDITIONS = 20
+
+function emptyRow(): ConditionDraft {
+  return { kind: 'file_exists', path: '', value: '', command: '', timeoutS: '' }
+}
 
 export function emptyDraft(): GoalDraft {
   return { objective: '', maxRounds: '', rows: [], note: '' }
@@ -47,6 +62,8 @@ export function draftFromGoal(goal: Goal): GoalDraft {
       kind: cond.kind,
       path: cond.path,
       value: cond.value ?? '',
+      command: cond.command ?? '',
+      timeoutS: cond.timeout_s != null ? String(cond.timeout_s) : '',
     })),
     note: '',
   }
@@ -55,11 +72,22 @@ export function draftFromGoal(goal: Goal): GoalDraft {
 /** 把表单行转成后端 `AcceptanceCondition[]`（空行忽略）。 */
 export function buildConditions(rows: ConditionDraft[]): AcceptanceCondition[] {
   return rows
-    .map((row) => ({
-      kind: row.kind,
-      path: row.path.trim(),
-      ...(row.kind === 'file_exists' ? {} : { value: row.value }),
-    }))
+    .map((row): AcceptanceCondition => {
+      if (row.kind === 'command_exit_zero') {
+        const timeout = (row.timeoutS ?? '').trim()
+        return {
+          kind: row.kind,
+          path: row.path.trim() || '.',
+          command: (row.command ?? '').trim(),
+          ...(timeout ? { timeout_s: Number(timeout) } : {}),
+        }
+      }
+      return {
+        kind: row.kind,
+        path: row.path.trim(),
+        ...(row.kind === 'file_exists' ? {} : { value: row.value }),
+      }
+    })
     .filter((cond) => cond.path.length > 0)
 }
 
@@ -73,10 +101,27 @@ export function validateDraft(draft: GoalDraft): string | null {
       return '轮次上限必须是 1–1000 的整数（留空表示使用后端默认值）'
     }
   }
-  const active = draft.rows.filter((row) => row.path.trim().length > 0 || row.value.length > 0)
+  const active = draft.rows.filter(
+    (row) => row.path.trim().length > 0 || row.value.length > 0 || (row.command ?? '').trim().length > 0,
+  )
   if (active.length > MAX_CONDITIONS) return `验收条件最多 ${MAX_CONDITIONS} 条`
   for (const [index, row] of active.entries()) {
     const label = `第 ${index + 1} 条验收条件`
+    if (row.kind === 'command_exit_zero') {
+      if (!row.path.trim()) return `${label}缺少工作目录（可填 . 表示工作区根目录）`
+      if (row.path.startsWith('/') || row.path.includes('..')) {
+        return `${label}的路径必须是工作区内的相对路径，且不能包含 ".."`
+      }
+      if (!(row.command ?? '').trim()) return `${label}需要填写要执行的命令`
+      const timeout = (row.timeoutS ?? '').trim()
+      if (timeout) {
+        const seconds = Number(timeout)
+        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 600) {
+          return `${label}的超时秒数必须是 1–600 的整数（留空默认 120 秒）`
+        }
+      }
+      continue
+    }
     if (!row.path.trim()) return `${label}缺少文件路径`
     if (row.path.startsWith('/') || row.path.includes('..')) {
       return `${label}的路径必须是工作区内的相对路径，且不能包含 ".."`
@@ -126,7 +171,9 @@ export function conditionsEqual(a: AcceptanceCondition[], b: AcceptanceCondition
     (cond, index) =>
       cond.kind === b[index].kind &&
       cond.path === b[index].path &&
-      (cond.value ?? '') === (b[index].value ?? ''),
+      (cond.value ?? '') === (b[index].value ?? '') &&
+      (cond.command ?? '') === (b[index].command ?? '') &&
+      (cond.timeout_s ?? null) === (b[index].timeout_s ?? null),
   )
 }
 
@@ -187,9 +234,7 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
 
   const addRow = () => {
     setDraft((prev) =>
-      prev.rows.length >= MAX_CONDITIONS
-        ? prev
-        : { ...prev, rows: [...prev.rows, { kind: 'file_exists', path: '', value: '' }] },
+      prev.rows.length >= MAX_CONDITIONS ? prev : { ...prev, rows: [...prev.rows, emptyRow()] },
     )
     setNotice(null)
   }
@@ -305,7 +350,19 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
                     className="field__input goalform__kind"
                     value={row.kind}
                     aria-label={`验收条件 ${index + 1} 类型`}
-                    onChange={(event) => setRow(index, { kind: event.target.value as ConditionDraft['kind'] })}
+                    onChange={(event) => {
+                      const kind = event.target.value as ConditionDraft['kind']
+                      const next: Partial<ConditionDraft> = { kind }
+                      if (kind === 'command_exit_zero') {
+                        // 命令型条件默认在工作区根目录执行。
+                        if (!row.path.trim()) next.path = '.'
+                        next.value = ''
+                      } else {
+                        next.command = ''
+                        next.timeoutS = ''
+                      }
+                      setRow(index, next)
+                    }}
                   >
                     {KINDS.map((item) => (
                       <option key={item.value} value={item.value}>
@@ -317,7 +374,11 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
                     className="field__input"
                     value={row.path}
                     aria-label={`验收条件 ${index + 1} 路径`}
-                    placeholder="相对工作区的路径，例如 outputs/report.md"
+                    placeholder={
+                      meta.needsCommand
+                        ? '命令工作目录（相对工作区，默认 .）'
+                        : '相对工作区的路径，例如 outputs/report.md'
+                    }
                     onChange={(event) => setRow(index, { path: event.target.value })}
                   />
                   {meta.needsValue && (
@@ -328,6 +389,25 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
                       placeholder="期望文本"
                       onChange={(event) => setRow(index, { value: event.target.value })}
                     />
+                  )}
+                  {meta.needsCommand && (
+                    <>
+                      <input
+                        className="field__input"
+                        value={row.command ?? ''}
+                        aria-label={`验收条件 ${index + 1} 命令`}
+                        placeholder="要执行的命令（退出码须为 0）"
+                        onChange={(event) => setRow(index, { command: event.target.value })}
+                      />
+                      <input
+                        className="field__input"
+                        value={row.timeoutS ?? ''}
+                        inputMode="numeric"
+                        aria-label={`验收条件 ${index + 1} 超时秒数`}
+                        placeholder="超时秒数（可选，默认 120）"
+                        onChange={(event) => setRow(index, { timeoutS: event.target.value })}
+                      />
+                    </>
                   )}
                   <button
                     type="button"

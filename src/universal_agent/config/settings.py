@@ -367,6 +367,10 @@ class Settings(StrictModel):
     # 同时保留的后台命令数上限。超了就让 `shell` 明确报 TOOL_BLOCKED 并杀掉新命令，
     # 而不是静默地把最老的一条挤出去——挤出去之后模型手里那个 job_id 就成了悬空引用。
     shell_max_jobs: int = 8
+    # 子代理命令的进程级沙箱：`off` / `subagent` / `always`（见 shell 工具族的 sandbox_mode）。
+    # 仅 Windows 支持（受限令牌 + Low 完整性 + 工作区 ACL）；非 Windows 时命中沙箱的命令
+    # 会被 fail-closed 拒绝（命令不执行），不会静默裸跑。主会话默认不受影响（subagent）。
+    shell_sandbox: str = "subagent"
     # 只读子代理并行上限。>1 才能让同一批 `task(readonly=true)` 并发；写任务仍串行。
     # 由 spawner 的 Semaphore 在**执行层**强制，模型无法越过；设为 1 即退回完全串行。
     subagent_max_parallel: int = 3
@@ -999,6 +1003,7 @@ class Settings(StrictModel):
             spill_max_inline_chars=int(merged.get("UA_SPILL_MAX_INLINE_CHARS") or 6_000),
             shell_max_output_chars=int(merged.get("UA_SHELL_MAX_OUTPUT_CHARS") or 120_000),
             shell_max_jobs=int(merged.get("UA_SHELL_MAX_JOBS") or 8),
+            shell_sandbox=_shell_sandbox(merged),
             subagent_max_parallel=max(1, int(merged.get("UA_SUBAGENT_MAX_PARALLEL") or 3)),
             tool_max_parallel=max(0, int(merged.get("UA_TOOL_MAX_PARALLEL") or 0)),
             llm_max_parallel=max(0, int(merged.get("UA_LLM_MAX_PARALLEL") or 0)),
@@ -1129,6 +1134,20 @@ def _home_world(env: Mapping[str, str]) -> str:
     if not _bool_env(env.get("UA_MOCK_WORLD"), default=True, name="UA_MOCK_WORLD"):
         return "off"
     return "mock"
+
+
+def _shell_sandbox(env: Mapping[str, str]) -> str:
+    """`UA_SHELL_SANDBOX=off|subagent|always`（默认 `subagent`）。
+
+    非法值**启动即失败**，与 `_mobile_world` 同口径：写错一个字符若静默落回 off，
+    子代理命令会在没有任何提示的情况下裸跑——这正是沙箱要防的。
+    """
+    raw = (env.get("UA_SHELL_SANDBOX") or "subagent").strip().lower()
+    if raw not in {"off", "subagent", "always"}:
+        raise ConfigError(
+            f"invalid UA_SHELL_SANDBOX={raw!r}; expected one of ['always', 'off', 'subagent']"
+        )
+    return raw
 
 
 def _mobile_world(env: Mapping[str, str]) -> str:

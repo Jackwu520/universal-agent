@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 
-import type { ApprovalRequest } from '../../core/contracts/types'
+import type { ApprovalRequest, JsonValue } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
 interface ApprovalDialogProps {
@@ -38,6 +38,10 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
   const deleteImpact = request.delete_impact
   const deletePermanent =
     request.delete_permanent === true || (isDelete && request.arguments.permanent === true)
+  // update_goal 携带 command_exit_zero 验收条件时，单独把待批准的命令列出来：
+  // 批准意味着以后完成核验时会自动执行它，必须让人看清楚命令本身。
+  const acceptanceCommands =
+    request.tool === 'update_goal' ? commandAcceptance(request.arguments.acceptance) : []
   const mustConfirm = request.must_confirm === true
   const metaKnown =
     typeof request.must_confirm === 'boolean' || request.rememberable_known === true
@@ -210,6 +214,25 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             </div>
           )}
 
+          {acceptanceCommands.length > 0 && (
+            <div className="kv approval-command" role="region" aria-label="验收命令">
+              <div className="kv__key">验收命令（批准后系统将自动执行，退出码为 0 视为达成）</div>
+              <div>
+                {acceptanceCommands.map((item, index) => (
+                  <div key={`${index}-${item.command}`}>
+                    <pre className="tool__code">{item.command}</pre>
+                    <div className="small faint">
+                      cwd {item.path} · 超时 {item.timeout_s ?? 120}s
+                    </div>
+                  </div>
+                ))}
+                <p className="small faint">
+                  批准后核验器会在目标完成时自动执行上述命令，仍受超时与工作区约束。
+                </p>
+              </div>
+            </div>
+          )}
+
           <div className="kv">
             <div className="kv__key">参数</div>
             <pre className="tool__code">{JSON.stringify(request.arguments, null, 2)}</pre>
@@ -248,6 +271,36 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
       </div>
     </div>
   )
+}
+
+interface CommandAcceptance {
+  command: string
+  path: string
+  timeout_s?: number
+}
+
+/**
+ * 从 update_goal 审批参数里提取待批准的命令型验收条件。
+ *
+ * 只读已知字段并逐一做运行时类型守卫：普通 update_goal 或旧后端没有 acceptance 时
+ * 返回空数组，不渲染验收命令区域（原有参数区块逐字不变）。
+ */
+function commandAcceptance(raw: JsonValue | undefined): CommandAcceptance[] {
+  if (!Array.isArray(raw)) return []
+  const items: CommandAcceptance[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
+    if (entry.kind !== 'command_exit_zero') continue
+    const command = typeof entry.command === 'string' ? entry.command : ''
+    if (!command.trim()) continue
+    const path = typeof entry.path === 'string' && entry.path ? entry.path : '.'
+    const timeout =
+      typeof entry.timeout_s === 'number' && Number.isFinite(entry.timeout_s)
+        ? entry.timeout_s
+        : undefined
+    items.push({ command, path, timeout_s: timeout })
+  }
+  return items
 }
 
 function formatBytes(size: number): string {

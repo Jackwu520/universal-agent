@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
-import { api } from '../../core/api/client'
+import { api, errorText } from '../../core/api/client'
+import type { ChangeStatus } from '../../core/contracts/types'
 import type { ToolImage, ToolItem } from '../../core/state/chat'
-import { requestOpenFile } from '../../shared/bus'
+import { notifyChangesChanged, onChangesChanged, requestOpenFile } from '../../shared/bus'
 import { failureReason, toolSummary } from '../../shared/summary'
 import { Icon, type IconName } from '../../shared/Icon'
 import { WidgetView } from '../../shared/WidgetView'
@@ -15,6 +16,27 @@ const ICON: Record<ToolItem['status'], IconName> = {
 
 /** 只有"对一个文件动手"的工具才值得给"打开"入口；list_dir 的 path 是目录。 */
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file'])
+
+/** 变更卡：从 unified diff 统计增删行数（`+++`/`---` 文件头不计）。 */
+function diffStats(diff: string): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) added += 1
+    else if (line.startsWith('-')) removed += 1
+  }
+  return { added, removed }
+}
+
+/** diff 行的语义分类：文件头 / hunk 头 / 新增 / 删除 / 上下文。 */
+function diffLineKind(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'file'
+  if (line.startsWith('@@')) return 'hunk'
+  if (line.startsWith('+')) return 'add'
+  if (line.startsWith('-')) return 'del'
+  return 'ctx'
+}
 
 /**
  * 附图 data URL 缓存：同一张图在折叠/展开、切换会话时反复渲染，
@@ -136,18 +158,112 @@ function ImageLightbox({
   )
 }
 
+/** 变更状态的中文标签：非可操作状态在卡片上以纯文本呈现，避免误以为还能再点。 */
+const CHANGE_STATUS_LABEL: Record<ChangeStatus, string> = {
+  pending: '待应用',
+  applied: '已应用',
+  discarded: '已丢弃',
+  reverted: '已撤销',
+}
+
+/** 结果 value 里没带 status 时的推断：提议恒为 pending，其余写入工具落盘即 applied。 */
+function initialChangeStatus(raw: unknown, toolName: string): ChangeStatus {
+  if (raw === 'pending' || raw === 'applied' || raw === 'discarded' || raw === 'reverted') {
+    return raw
+  }
+  return toolName === 'propose_patch' ? 'pending' : 'applied'
+}
+
+/** 把应用/撤销失败的领域错误翻成中文；409 FS_STALE_VERSION 是最常见的可恢复冲突。 */
+function changeErrorText(err: unknown): string {
+  const code =
+    err !== null && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : ''
+  if (code === 'FS_STALE_VERSION') {
+    return '文件在变更之后又被修改过，无法直接应用或撤销；请重新读取文件后再试。'
+  }
+  return errorText(err)
+}
+
 /**
  * 一次工具调用。默认折叠——对话里工具输出往往比回答长得多，
  * 全部展开会把正文挤到屏幕外。失败时自动展开，因为那时原因才是重点。
+ *
+ * `sessionId` 用于变更审阅：带 `change_id` 的结果（propose_patch / write_file / edit_file /
+ * apply_change / revert_change）会按服务端 `GET /changes` 校准状态，并提供应用/丢弃/撤销。
  */
-export function ToolCard({ item }: { item: ToolItem }) {
+export function ToolCard({ item, sessionId }: { item: ToolItem; sessionId?: string | null }) {
   const [open, setOpen] = useState(item.status === 'error')
   const [zoom, setZoom] = useState<{ image: ToolImage; src: string } | null>(null)
+
+  const valueBag =
+    item.value !== null && typeof item.value === 'object' && !Array.isArray(item.value)
+      ? (item.value as Record<string, unknown>)
+      : {}
+  const changeId = typeof valueBag.change_id === 'string' ? valueBag.change_id : ''
+  const rawStatus = valueBag.status
+  const [changeStatus, setChangeStatus] = useState<ChangeStatus>(() =>
+    initialChangeStatus(rawStatus, item.name),
+  )
+  const [changeBusy, setChangeBusy] = useState<'' | 'apply' | 'revert'>('')
+  const [changeError, setChangeError] = useState('')
 
   useEffect(() => {
     // 从"运行中"变成"失败"时自动展开；成功则保持用户当前的折叠选择。
     if (item.status === 'error') setOpen(true)
   }, [item.status])
+
+  // 工具结果本身也带 status（例如 propose_patch 的 pending、revert_change 的 reverted），
+  // 重放/重同步换了 item 时先同步回本地推断，再由服务端列表校准。
+  useEffect(() => {
+    setChangeStatus(initialChangeStatus(rawStatus, item.name))
+    setChangeError('')
+  }, [changeId, rawStatus, item.name])
+
+  const refreshChangeStatus = useCallback(async () => {
+    if (!changeId || !sessionId) return
+    // 旧测试/旧后端的 api mock 可能没有该方法：有就查，查不到就保留本地推断，不让卡片崩。
+    if (typeof api.listChanges !== 'function') return
+    try {
+      const result = await api.listChanges(sessionId)
+      const record = result.changes.find((entry) => entry.id === changeId)
+      if (record) setChangeStatus(record.status)
+    } catch {
+      // 列表拉不到不影响卡片展示本地已知状态；用户点按钮时仍会得到明确的失败原因。
+    }
+  }, [changeId, sessionId])
+
+  useEffect(() => {
+    // 页面刷新后以服务端台账为准：卡片挂载时核对一次真实的 change 状态。
+    void refreshChangeStatus()
+  }, [refreshChangeStatus])
+
+  useEffect(() => {
+    if (!sessionId) return
+    return onChangesChanged((changed) => {
+      if (!changed || changed === sessionId) void refreshChangeStatus()
+    })
+  }, [refreshChangeStatus, sessionId])
+
+  const runChangeAction = async (action: 'apply' | 'revert') => {
+    if (!sessionId || !changeId || changeBusy) return
+    setChangeBusy(action)
+    setChangeError('')
+    try {
+      if (action === 'apply') await api.applyChange(sessionId, changeId)
+      else await api.revertChange(sessionId, changeId)
+      // 先按动作落一个本地状态（防连点），随后以服务端列表为准校准。
+      if (action === 'apply') setChangeStatus('applied')
+      else setChangeStatus(item.name === 'propose_patch' && changeStatus === 'pending' ? 'discarded' : 'reverted')
+      notifyChangesChanged(sessionId)
+      await refreshChangeStatus()
+    } catch (err) {
+      setChangeError(changeErrorText(err))
+    } finally {
+      setChangeBusy('')
+    }
+  }
 
   const summary =
     item.status === 'error'
@@ -159,6 +275,12 @@ export function ToolCard({ item }: { item: ToolItem }) {
 
   const hasArgs = Object.keys(item.args).length > 0
   const hasResult = item.content.trim().length > 0
+
+  // 变更卡：write_file / edit_file 的结果 value 里带 unified diff（diff / diff_truncated）。
+  // 折叠时也能在头部看到 +N/−M 的改动规模，展开后按行着色显示完整 diff。
+  const diffText = typeof valueBag.diff === 'string' ? valueBag.diff : ''
+  const diffTruncated = valueBag.diff_truncated === true
+  const stats = diffText.length > 0 ? diffStats(diffText) : null
 
   // 参数里的路径：模型改了这个文件，用户十有八九想看一眼——原来只能自己记住路径，
   // 再去工作区里一层层点开。
@@ -183,6 +305,12 @@ export function ToolCard({ item }: { item: ToolItem }) {
           </span>
           <span className="tool__name">{item.name}</span>
           {showSummary && <span className="tool__summary">{summary}</span>}
+          {stats && stats.added + stats.removed > 0 && (
+            <span className="tool__diff-stat" aria-label="变更行数">
+              <span className="tool__diff-stat--add">+{stats.added}</span>
+              <span className="tool__diff-stat--del">−{stats.removed}</span>
+            </span>
+          )}
           <span className="tool__meta">
             {item.status === 'running' ? '运行中' : `${item.durationMs} ms`}
           </span>
@@ -206,6 +334,47 @@ export function ToolCard({ item }: { item: ToolItem }) {
           className="tool__chev"
         />
       </div>
+
+      {changeId.length > 0 && (
+        <div className="tool__change" role="group" aria-label="变更操作">
+          {changeStatus === 'pending' && item.name === 'propose_patch' ? (
+            <>
+              <button
+                type="button"
+                className="btn btn--tiny tool__change-btn tool__change-btn--primary"
+                disabled={changeBusy !== '' || !sessionId}
+                onClick={() => void runChangeAction('apply')}
+              >
+                {changeBusy === 'apply' ? '应用中…' : '应用'}
+              </button>
+              <button
+                type="button"
+                className="btn btn--ghost btn--tiny tool__change-btn"
+                disabled={changeBusy !== '' || !sessionId}
+                onClick={() => void runChangeAction('revert')}
+              >
+                {changeBusy === 'revert' ? '丢弃中…' : '丢弃'}
+              </button>
+            </>
+          ) : changeStatus === 'applied' ? (
+            <button
+              type="button"
+              className="btn btn--ghost btn--tiny tool__change-btn"
+              disabled={changeBusy !== '' || !sessionId}
+              onClick={() => void runChangeAction('revert')}
+            >
+              {changeBusy === 'revert' ? '撤销中…' : '撤销'}
+            </button>
+          ) : (
+            <span className="tool__change-state">{CHANGE_STATUS_LABEL[changeStatus]}</span>
+          )}
+          {changeError && (
+            <span className="tool__change-err" role="alert">
+              {changeError}
+            </span>
+          )}
+        </div>
+      )}
 
       {item.images.length > 0 && (
         <div
@@ -232,6 +401,21 @@ export function ToolCard({ item }: { item: ToolItem }) {
             <div className="tool__section">
               <div className="tool__label">参数</div>
               <pre className="tool__code">{JSON.stringify(item.args, null, 2)}</pre>
+            </div>
+          )}
+          {diffText.length > 0 && (
+            <div className="tool__section">
+              <div className="tool__label">变更{diffTruncated ? '（已截断）' : ''}</div>
+              <pre className="tool__diff" aria-label="文件变更 diff">
+                {diffText.split('\n').map((line, index) => (
+                  <span
+                    key={index}
+                    className={`tool__diff-line tool__diff-line--${diffLineKind(line)}`}
+                  >
+                    {line || ' '}
+                  </span>
+                ))}
+              </pre>
             </div>
           )}
           {hasResult && (

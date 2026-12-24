@@ -217,9 +217,13 @@ export interface GoalVerification {
 }
 
 export interface AcceptanceCondition {
-  kind: 'file_exists' | 'file_equals' | 'file_contains'
+  kind: 'file_exists' | 'file_equals' | 'file_contains' | 'command_exit_zero'
   path: string
   value?: string | null
+  /** 仅 command_exit_zero：要执行的命令（退出码必须为 0；只能由用户入口设定）。 */
+  command?: string | null
+  /** 仅 command_exit_zero：超时秒数（1–600，空/缺省按 120 秒）。 */
+  timeout_s?: number | null
 }
 
 export interface GoalAcceptance {
@@ -931,7 +935,13 @@ export interface TaskViewRecord extends TaskAggregateItem {
     requirements: string[]
     constraints: string[]
     deliverables: string[]
-    acceptance: Array<{ kind: string; path: string; value: string | null }>
+    acceptance: Array<{
+      kind: string
+      path: string
+      value: string | null
+      command?: string | null
+      timeout_s?: number | null
+    }>
   }
   /** FIX-05：待确认的任务要求变更提案（后端已脱敏，不含 confirm_token/hash）。 */
   brief_change_proposal?: {
@@ -984,6 +994,63 @@ export interface CancelResult {
   goal_paused?: boolean
   goal?: Goal | null
   approvals_rejected?: number
+}
+
+/** 变更审阅（GAP-P0-B）：ChangeJournal 里一条写入/补丁记录的状态闭集。 */
+export type ChangeStatus = 'pending' | 'applied' | 'discarded' | 'reverted'
+
+/** `GET /sessions/{id}/changes` 列表项（服务端是状态的唯一真相）。 */
+export interface ChangeRecord {
+  id: string
+  path: string
+  tool: string
+  status: ChangeStatus
+  existed: boolean
+  backup: boolean
+  created_at: string
+  bytes_before: number
+  bytes_after: number
+  sha_before: string | null
+  sha_after: string | null
+}
+
+export interface ChangeListResponse {
+  changes: ChangeRecord[]
+}
+
+/** `POST .../changes/{change_id}/apply` 的结果。 */
+export interface ChangeApplyResult {
+  change_id: string
+  path: string
+  applied: boolean
+  status: ChangeStatus
+  sha_after?: string
+  diff?: string
+  diff_truncated?: boolean
+}
+
+/** `POST .../changes/{change_id}/revert` 的结果：pending 丢弃（discarded）或 applied 回滚。 */
+export interface ChangeRevertResult {
+  change_id: string
+  path: string
+  reverted: boolean
+  removed: boolean
+  discarded?: boolean
+  status: ChangeStatus
+  action?: string
+}
+
+export interface ChangeFailure {
+  change_id: string
+  code: string
+  message: string
+}
+
+/** `POST .../changes/revert-all` 的结果：遇首败即停，remaining 是未撤销的剩余条数。 */
+export interface ChangeRevertAllResult {
+  reverted: ChangeRevertResult[]
+  failed: ChangeFailure | null
+  remaining: number
 }
 
 export interface ReplayEvent {

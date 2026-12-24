@@ -22,6 +22,7 @@ from universal_agent.task.driver import (
     recovery_notes,
     verify_completion,
 )
+from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.delete import delete_command_hint
 
 _CLIP = 400
@@ -63,7 +64,9 @@ def task_projection(
 ) -> dict[str, Any]:
     """任务相位投影（`GET /sessions/{id}` 的 `task` 的完整形态）。"""
     workspace = session_workspace(log, runtime)
-    current = assessment or assess_task(log.events, workspace=workspace)
+    current = assessment or assess_task(
+        log.events, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
+    )
     goal = current.goal
     verification = goal.verification if goal is not None else None
     phase = str(goal.phase) if goal is not None else None
@@ -102,7 +105,9 @@ def recovery_view(
 ) -> dict[str, Any]:
     """恢复诊断：中断原因、未定论工具调用、是否可继续/可重核验。"""
     workspace = session_workspace(log, runtime)
-    current = assessment or assess_task(log.events, workspace=workspace)
+    current = assessment or assess_task(
+        log.events, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
+    )
     notes = recovery_notes(log.events)
     goal = current.goal
     pending_turn = open_turn_no(log.events)
@@ -173,7 +178,9 @@ def serialize_task(
     meta = log.meta
     sid = str(meta.session_id)
     workspace = session_workspace(log, runtime)
-    current = assessment or assess_task(log.events, workspace=workspace)
+    current = assessment or assess_task(
+        log.events, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
+    )
     goal = current.goal
     phase = str(goal.phase) if goal is not None else None
     verification = goal.verification if goal is not None else None
@@ -335,7 +342,13 @@ def serialize_unified_task_view(
             "constraints": list(getattr(brief, "constraints", []) or []),
             "deliverables": list(getattr(brief, "deliverables", []) or []),
             "acceptance": [
-                {"kind": c.kind.value, "path": c.path, "value": c.value}
+                {
+                    "kind": c.kind.value,
+                    "path": c.path,
+                    "value": c.value,
+                    "command": c.command,
+                    "timeout_s": c.timeout_s,
+                }
                 for c in getattr(brief, "acceptance", []) or []
             ],
         }
@@ -593,7 +606,9 @@ def reverify_goal(log: Any, runtime: Any, goal: Any) -> tuple[bool, str, list[st
         return True, persisted.reason, list(persisted.evidence)
     # 绕过已持久化结论：以"尚未核验"的目标快照重算（结构校验 + 权威验收条件比对）。
     probe = goal.model_copy(update={"verification": None})
-    check = verify_completion(log.events, probe, workspace=workspace)
+    check = verify_completion(
+        log.events, probe, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
+    )
     return check.verified, check.reason, list(check.evidence)
 
 

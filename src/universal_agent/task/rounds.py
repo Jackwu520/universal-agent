@@ -70,6 +70,7 @@ from universal_agent.task.driver import (
     recovery_notes,
 )
 from universal_agent.task.service import TaskNotifyPhase, UnifiedTaskService
+from universal_agent.task.verification import shell_sandbox_of
 
 
 class RoundRuntime(Protocol):
@@ -595,7 +596,9 @@ async def execute_driven_round(
     入站消息），返回 `ran=False`——不做任何写入。
     """
     workspace = _workspace_for(log, runtime)
-    assessment = assess_task(log.events, workspace=workspace)
+    assessment = assess_task(
+        log.events, workspace=workspace, shell_sandbox=shell_sandbox_of(runtime)
+    )
     unified = runtime.unified_tasks.current_for_session(session_id)
     if assessment.status is not TaskStatus.ACTIVE and (
         unified is None or unified.status.value not in ("active", "blocked")
@@ -670,6 +673,7 @@ async def execute_driven_round(
         round_start_seq=round_start_seq,
         goal_id=next_goal.id,
         workspace=workspace,
+        shell_sandbox=shell_sandbox_of(runtime),
     )
     await _apply_followup(
         runtime,

@@ -2,6 +2,10 @@ import type {
   ApprovalRequest,
   AttachmentUploadResult,
   CancelResult,
+  ChangeApplyResult,
+  ChangeListResponse,
+  ChangeRevertAllResult,
+  ChangeRevertResult,
   ConfirmCompletionResult,
   EventRuleView,
   ExperienceCreateInput,
@@ -321,6 +325,33 @@ export const api = {
         note: input.note ?? null,
       }),
     }),
+
+  // —— 变更审阅（GAP-P0-B）：列表只读；应用/撤销/全部撤销仅本机回环 ——
+
+  /** 本会话的变更台账（含 pending 提议），按创建时间倒序。 */
+  listChanges: (sessionId: string) =>
+    request<ChangeListResponse>(`/sessions/${encodeURIComponent(sessionId)}/changes`),
+
+  /** 应用一条 pending 提议；文件在提议后被改过时 409 + code=FS_STALE_VERSION。 */
+  applyChange: (sessionId: string, changeId: string) =>
+    request<ChangeApplyResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/${encodeURIComponent(changeId)}/apply`,
+      { method: 'POST' },
+    ),
+
+  /** pending → 丢弃（不改盘）；applied → 回滚到变更前；stale 未 force 时 409 FS_STALE_VERSION。 */
+  revertChange: (sessionId: string, changeId: string, force = false) =>
+    request<ChangeRevertResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/${encodeURIComponent(changeId)}/revert`,
+      { method: 'POST', body: JSON.stringify({ force }) },
+    ),
+
+  /** 倒序撤销本会话全部 applied 变更（跳过 revert_change 自身），遇首败即停。 */
+  revertAllChanges: (sessionId: string, force = false) =>
+    request<ChangeRevertAllResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/changes/revert-all`,
+      { method: 'POST', body: JSON.stringify({ force }) },
+    ),
 
   /** 人工确认完成：必须带后端真实 goal_id + revision（CAS），冲突返回 409 + code。 */
   confirmCompletion: (id: string, goalId: string, revision: number, note?: string) =>

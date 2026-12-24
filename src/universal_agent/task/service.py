@@ -791,8 +791,12 @@ class UnifiedTaskService:
                 continue
             if step.status is PlanStepStatus.PENDING and step.id not in ready:
                 continue
+            # 步骤证据可由模型经 task_plan_set 提议：禁止执行命令型验收条件
+            # （fail-closed）；命令只能来自用户/可信入口设定的权威目标验收。
             outcome = evaluate_acceptance(
-                GoalAcceptance(conditions=list(step.evidence)), workspace=workspace
+                GoalAcceptance(conditions=list(step.evidence)),
+                workspace=workspace,
+                allow_commands=False,
             )
             if not outcome.passed:
                 continue
@@ -1008,9 +1012,18 @@ class UnifiedTaskService:
                             "TASK_INVALID_PATCH", "acceptance items must be objects"
                         )
                     item_value = item.get("value")
+                    kind_value = str(item.get("kind") or AcceptanceKind.FILE_EXISTS.value)
+                    if kind_value == AcceptanceKind.COMMAND_EXIT_ZERO.value:
+                        # 命令型验收只能由用户/可信入口直接设定权威目标验收；任务书提案
+                        # 即使经用户确认也永不执行命令（核验入口 allow_commands=False），
+                        # 写入只会得到永远无法核验的验收条件，直接在提案入口拒绝。
+                        raise TaskManagementError(
+                            "TASK_INVALID_PATCH",
+                            "命令型验收条件不能写入任务书提案，只允许用户直接设定目标验收",
+                        )
                     items.append(
                         {
-                            "kind": str(item.get("kind") or AcceptanceKind.FILE_EXISTS.value),
+                            "kind": kind_value,
                             "path": str(item.get("path") or ""),
                             "value": None if item_value is None else str(item_value),
                         }
@@ -1774,6 +1787,8 @@ class UnifiedTaskService:
             self._baseline_key(path): self.execution_evidence_for(task_id, path).value
             for path in (snapshot or {})
         }
+        # task.brief.acceptance 可由模型提案（经用户确认）或步骤证据影响：
+        # 不放行命令型验收条件（fail-closed），避免模型侧注入可执行命令。
         outcome = evaluate_acceptance(
             GoalAcceptance(
                 conditions=list(task.brief.acceptance),
@@ -1783,6 +1798,7 @@ class UnifiedTaskService:
             baseline_snapshot=snapshot,
             require_fresh=need_fresh,
             execution_evidence=execution,
+            allow_commands=False,
         )
         declared_by_model = actor is TaskActor.MODEL
         reason = outcome.reason

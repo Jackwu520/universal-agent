@@ -32,6 +32,7 @@ from universal_agent.tool.execution.process import (
     spawn,
     spawn_argv,
 )
+from universal_agent.tool.execution.sandbox import SandboxSetupError
 from universal_agent.tool.execution.sniff import (
     PROBE_BYTES,
     BinaryInfo,
@@ -176,38 +177,63 @@ class LocalExecution:
 
     # —— 进程 ——
 
-    async def start(self, command: str, *, cwd: str | None = None) -> ExecHandle:
+    async def start(
+        self, command: str, *, cwd: str | None = None, sandbox: bool = False
+    ) -> ExecHandle:
         """起一条命令，立刻返回句柄。
 
         注意 `cwd` 仍然受工作区监狱约束——但**命令字符串不受**：想扫 C 盘就在命令里写绝对路径
         （`dir C:\\ /s`），不需要把 `cwd` 设到 `C:\\`。这是刻意的：cwd 是 Agent 的"落点"，
         越界会让 `read_file` 这类相对路径工具失去意义；而绝对路径出现在命令行里，是模型
         明确表达的目标，审批时人看到的就是它。
+
+        `sandbox=True` 时命令经进程级沙箱启动（只能写工作区）。沙箱不可用或初始化失败
+        时抛 `ExecError`——绝不降级为裸跑（fail-closed）。
         """
         workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
-        proc = await spawn(command, workdir)
+        try:
+            proc = await spawn(
+                command,
+                workdir,
+                sandbox_workspace=self._workspace.root if sandbox else None,
+            )
+        except SandboxSetupError as exc:
+            raise ExecError(f"命令未执行（进程沙箱初始化失败）：{exc}") from exc
         return ExecHandle(
             command,
             self._workspace.display(workdir),
             proc,
             max_output_chars=self._max_output,
+            sandboxed=sandbox,
         )
 
-    async def start_argv(self, argv: list[str], *, cwd: str | None = None) -> ExecHandle:
+    async def start_argv(
+        self, argv: list[str], *, cwd: str | None = None, sandbox: bool = False
+    ) -> ExecHandle:
         """按 argv 数组启动程序，返回同一类句柄。
 
         `ExecHandle.command` 只用于展示、日志与 job 列表，`shlex.join` 的 POSIX
         引号在 Windows 上读起来可能不习惯，但**绝不参与执行**——真正的参数在
         `proc` 里已经是分开的字符串。宁可展示得朴素一点，也不要为了好看再拼
         一次命令行：那正是这次要消灭的转义风险的来源。
+
+        `sandbox` 与 `start()` 同义：走沙箱，失败/不可用时 fail-closed 抛 `ExecError`。
         """
         workdir = self._workspace.resolve(cwd) if cwd else self._workspace.root
-        proc = await spawn_argv(argv, workdir)
+        try:
+            proc = await spawn_argv(
+                argv,
+                workdir,
+                sandbox_workspace=self._workspace.root if sandbox else None,
+            )
+        except SandboxSetupError as exc:
+            raise ExecError(f"命令未执行（进程沙箱初始化失败）：{exc}") from exc
         return ExecHandle(
             shlex.join(argv),
             self._workspace.display(workdir),
             proc,
             max_output_chars=self._max_output,
+            sandboxed=sandbox,
         )
 
     async def run(
@@ -217,12 +243,13 @@ class LocalExecution:
         cwd: str | None = None,
         timeout_s: float | None = None,
         cancel: CancelToken | None = None,
+        sandbox: bool = False,
     ) -> ExecResult:
         """启动并等到结束；超时就把进程树杀掉并如实报告 `timed_out`。
 
         需要"超时不杀"的调用方用 `start()` 自己决定——那是 `shell` 工具的路径。
         """
-        handle = await self.start(command, cwd=cwd)
+        handle = await self.start(command, cwd=cwd, sandbox=sandbox)
         return await self._wait_and_close(handle, timeout_s=timeout_s, cancel=cancel)
 
     async def run_argv(
@@ -232,9 +259,10 @@ class LocalExecution:
         cwd: str | None = None,
         timeout_s: float | None = None,
         cancel: CancelToken | None = None,
+        sandbox: bool = False,
     ) -> ExecResult:
         """`run()` 的结构化参数版本，超时/取消/收尸口径逐字一致。"""
-        handle = await self.start_argv(argv, cwd=cwd)
+        handle = await self.start_argv(argv, cwd=cwd, sandbox=sandbox)
         return await self._wait_and_close(handle, timeout_s=timeout_s, cancel=cancel)
 
     @staticmethod

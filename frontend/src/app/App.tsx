@@ -46,6 +46,7 @@ import { NewSessionDialog, type NewSessionInput } from '../features/chat/NewSess
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
 import { ProcessBlock } from '../features/chat/ProcessBlock'
+import { RevertAllChanges } from '../features/chat/RevertAllChanges'
 import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
@@ -1449,6 +1450,7 @@ export default function App() {
                   <h2 className="chathead__title">新对话</h2>
                 )}
                 <span className="chathead__spacer" />
+                <RevertAllChanges sessionId={currentId} />
                 <button
                   className="icon-btn chathead__action"
                   onClick={enterCompanion}
@@ -1542,6 +1544,7 @@ export default function App() {
                             meta={segment.meta}
                             items={segment.items}
                             contextWindow={contextWindow}
+                            sessionId={currentId}
                             expanded={expanded}
                             onToggle={() =>
                               setProcessChoices((prev) => ({
@@ -1553,7 +1556,9 @@ export default function App() {
                         )
                       }
                       const item = segment.item
-                      if (item.kind === 'tool') return <ToolCard key={segment.key} item={item} />
+                      if (item.kind === 'tool') {
+                        return <ToolCard key={segment.key} item={item} sessionId={currentId} />
+                      }
                       if (item.kind === 'note') return <NoteMessage key={segment.key} item={item} />
                       return <AssistantMessage key={segment.key} item={item} />
                     })

@@ -34,7 +34,12 @@ class ScriptedApprover:
         return ApprovalOutcome(approved=self.approved, note="scripted")
 
 
-def settings_for(tmp_path: Path, *, permission: PermissionMode = PermissionMode.ASK) -> Settings:
+def settings_for(
+    tmp_path: Path,
+    *,
+    permission: PermissionMode = PermissionMode.ASK,
+    shell_sandbox: str = "subagent",
+) -> Settings:
     data = tmp_path / ".ua"
     return Settings(
         workspace=tmp_path,
@@ -42,14 +47,21 @@ def settings_for(tmp_path: Path, *, permission: PermissionMode = PermissionMode.
         skills_dir=data / "skills",
         memory_file=data / "memory.jsonl",
         permission=permission,
+        shell_sandbox=shell_sandbox,
     )
 
 
 async def runtime_for(
-    tmp_path: Path, script: list[object], *, permission: PermissionMode = PermissionMode.ASK
+    tmp_path: Path,
+    script: list[object],
+    *,
+    permission: PermissionMode = PermissionMode.ASK,
+    shell_sandbox: str = "subagent",
 ) -> tuple[Runtime, FakeLlm]:
     fake = FakeLlm(script)
     registry = LlmRegistry()
     registry.register(fake, name="fake", make_default=SELECTION)
-    runtime = await Runtime.create(settings_for(tmp_path, permission=permission), llm=registry)
+    runtime = await Runtime.create(
+        settings_for(tmp_path, permission=permission, shell_sandbox=shell_sandbox), llm=registry
+    )
     return runtime, fake

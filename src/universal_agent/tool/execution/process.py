@@ -17,16 +17,28 @@ import asyncio
 import os
 from pathlib import Path
 
+from universal_agent.tool.execution import sandbox
+
 # Windows: CREATE_NEW_PROCESS_GROUP。取消时能整组杀掉，而不是留下孙进程。
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
-async def spawn(command: str, workdir: Path) -> asyncio.subprocess.Process:
+async def spawn(
+    command: str, workdir: Path, *, sandbox_workspace: Path | None = None
+) -> asyncio.subprocess.Process:
     """起一个非交互式 shell 进程。
 
     `create_subprocess_shell` 而不是 exec + argv 拆分：模型给的是完整的命令行，
     我们明确**不做**命令解析：白名单永远漏，真正的防线是审批与工作区监狱。
+
+    `sandbox_workspace` 不为 None 时改走进程级沙箱（`sandbox.spawn_sandboxed`）：
+    命令被限制为只能写该工作区，且初始化失败/非 Windows 时抛 `SandboxSetupError`
+    而不是裸跑（fail-closed）；为 None 时是原来的普通进程行为。
     """
+    if sandbox_workspace is not None:
+        return await sandbox.spawn_sandboxed(
+            sandbox.shell_cmdline(command), workdir, sandbox_workspace
+        )
     if os.name == "nt":
         return await asyncio.create_subprocess_shell(
             command,
@@ -49,7 +61,9 @@ async def spawn(command: str, workdir: Path) -> asyncio.subprocess.Process:
     )
 
 
-async def spawn_argv(argv: list[str], workdir: Path) -> asyncio.subprocess.Process:
+async def spawn_argv(
+    argv: list[str], workdir: Path, *, sandbox_workspace: Path | None = None
+) -> asyncio.subprocess.Process:
     """按结构化参数启动一个程序，完全不经过 shell 解析。
 
     与 `spawn()` 共用同一套进程组设置，所以取消、整树终止、输出管道的行为
@@ -58,9 +72,14 @@ async def spawn_argv(argv: list[str], workdir: Path) -> asyncio.subprocess.Proce
 
     Git / Python / java 这类固定程序都应走这里。空 argv 直接拒绝——
     `create_subprocess_exec()` 会给一个很难懂的 `IndexError`。
+
+    `sandbox_workspace` 与 `spawn()` 同义：走沙箱 runner，命令行由
+    `sandbox.argv_cmdline(argv)` 生成（`list2cmdline` 口径，保持每个参数一个 token）。
     """
     if not argv:
         raise ValueError("argv must contain at least the program name")
+    if sandbox_workspace is not None:
+        return await sandbox.spawn_sandboxed(sandbox.argv_cmdline(argv), workdir, sandbox_workspace)
     if os.name == "nt":
         return await asyncio.create_subprocess_exec(
             *argv,

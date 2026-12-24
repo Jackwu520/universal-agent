@@ -67,6 +67,7 @@ from universal_agent.task.driver import (
     TaskStatus,
     assess_task,
 )
+from universal_agent.task.verification import shell_sandbox_of
 
 # 不允许无界扫描：单次聚合最多打开这么多会话（按创建时间倒序取最新的）。
 _MAX_TASK_SCAN = 400
@@ -217,7 +218,11 @@ def register_task_routes(
         except GoalError as exc:
             raise _goal_conflict(exc, current) from exc
         await log.flush(durable=True)
-        assessment = assess_task(log.events, workspace=session_workspace(log, rt))
+        assessment = assess_task(
+            log.events,
+            workspace=session_workspace(log, rt),
+            shell_sandbox=shell_sandbox_of(rt),
+        )
         projection = task_projection(log, rt, assessment)
         emit_product_event(
             state,
@@ -280,7 +285,11 @@ def register_task_routes(
             )
         existing = current.verification
         if existing is not None and existing.state is VerificationState.VERIFIED:
-            assessment = assess_task(log.events, workspace=session_workspace(log, rt))
+            assessment = assess_task(
+                log.events,
+                workspace=session_workspace(log, rt),
+                shell_sandbox=shell_sandbox_of(rt),
+            )
             return {
                 "goal": current.model_dump(mode="json"),
                 "task": task_projection(log, rt, assessment),
@@ -297,7 +306,11 @@ def register_task_routes(
             source=VerificationSource.PROGRAM,
         )
         await log.flush(durable=True)
-        assessment = assess_task(log.events, workspace=session_workspace(log, rt))
+        assessment = assess_task(
+            log.events,
+            workspace=session_workspace(log, rt),
+            shell_sandbox=shell_sandbox_of(rt),
+        )
         projection = task_projection(log, rt, assessment)
         emit_product_event(
             state,
@@ -514,7 +527,14 @@ def register_task_routes(
             if sid in bound_sessions:
                 continue
             try:
-                if assess_task(log.events, workspace=session_workspace(log, rt)).goal is None:
+                if (
+                    assess_task(
+                        log.events,
+                        workspace=session_workspace(log, rt),
+                        shell_sandbox=shell_sandbox_of(rt),
+                    ).goal
+                    is None
+                ):
                     continue
                 items.append(serialize_legacy_goal_view(rt, state, log))
             except Exception:
@@ -606,7 +626,11 @@ def register_task_routes(
         """任务恢复诊断：中断原因、未定论工具调用、可采取的恢复动作。"""
         rt = deps.get_runtime()
         log = await deps.open_session(rt, session_id)
-        assessment = assess_task(log.events, workspace=session_workspace(log, rt))
+        assessment = assess_task(
+            log.events,
+            workspace=session_workspace(log, rt),
+            shell_sandbox=shell_sandbox_of(rt),
+        )
         return {
             "session_id": session_id,
             "task": task_projection(log, rt, assessment),

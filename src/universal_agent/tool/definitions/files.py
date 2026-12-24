@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 
 from pydantic import BaseModel, Field
@@ -14,6 +15,8 @@ from pydantic import BaseModel, Field
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.definitions.edit_guard import ReadObservation, check_observed
+from universal_agent.tool.execution.changes import ChangeJournal, unified_diff_text
 from universal_agent.tool.execution.local import (
     ExecError,
     LocalExecution,
@@ -94,7 +97,25 @@ def _numbered(text: str, start: int) -> str:
     return "\n".join(f"{start + i:>{width}}| {line}" for i, line in enumerate(lines))
 
 
-def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_file_tools(
+    execution: LocalExecution,
+    *,
+    observation: ReadObservation | None = None,
+    changes: ChangeJournal | None = None,
+) -> list[ToolDefinition]:
+    """文件工具。
+
+    `observation` 是编辑前观察守卫（read-before-edit）的共享记录：不传就现造一个，
+    于是只调 `build_file_tools(execution)` 的调用点无需改动；`build_default_tools`
+    会把同一个实例同时交给 `revert_change`，让回滚后的版本状态也保持一致。
+    `changes` 是变更台账：不传则不记录写前备份（回滚工具不可用），产品层始终注入。
+    """
+    seen = observation if observation is not None else ReadObservation()
+
     async def read_file(ctx: ToolContext, args: ReadFileArgs) -> ToolOutcome:
         text, truncated = await execution.read_text(args.path, limit=400_000)
         lines = text.splitlines()
@@ -105,6 +126,11 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
                 is_error=True,
                 code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
             )
+        # 成功读到内容后登记观察指纹：之后覆盖/编辑这个文件时，守卫据此判断
+        # "本会话读过"且"读后未变"。指纹按磁盘原始字节算，不受分页/解码影响。
+        target = execution.workspace.resolve(args.path)
+        raw = await asyncio.to_thread(target.read_bytes)
+        seen.record(ctx.session_id, execution.workspace.display(target), _sha256(raw))
         body = _numbered("\n".join(window), args.offset)
         notes: list[str] = []
         if truncated:
@@ -115,8 +141,51 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
         return ToolOutcome(content=body + suffix, value={"lines": len(lines)})
 
     async def write_file(ctx: ToolContext, args: WriteFileArgs) -> ToolOutcome:
+        target = execution.workspace.resolve(args.path)
+        rel = execution.workspace.display(target)
+        existed = target.is_file()
+        before_raw: bytes | None = None
+        before_text: str | None = None
+        sha_before: str | None = None
+        if existed:
+            before_raw = await asyncio.to_thread(target.read_bytes)
+            sha_before = _sha256(before_raw)
+            # 覆盖已有文件必须先读过且读后未变；新建文件不拦。
+            guard = check_observed(
+                seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before
+            )
+            if guard is not None:
+                return guard
+            before_text = before_raw.decode("utf-8", errors="replace")
+        after_raw = args.content.encode("utf-8")
+        sha_after = _sha256(after_raw)
+        record_id: str | None = None
+        if changes is not None and not (target.exists() and not target.is_file()):
+            record = changes.record(
+                path=rel,
+                existed=existed,
+                before=before_raw,
+                sha_before=sha_before,
+                sha_after=sha_after,
+                tool="write_file",
+                session_id=ctx.session_id,
+                after_size=len(after_raw),
+            )
+            record_id = record.id
         size = await execution.write_text(args.path, args.content)
-        return ToolOutcome(content=f"wrote {size} bytes to {args.path}", value={"bytes": size})
+        seen.record(ctx.session_id, rel, sha_after)
+        diff, diff_truncated = unified_diff_text(before_text, args.content, path=rel)
+        value: dict[str, JsonValue] = {
+            "bytes": size,
+            "created": not existed,
+            "diff": diff,
+            "diff_truncated": diff_truncated,
+        }
+        content = f"wrote {size} bytes to {args.path}"
+        if record_id is not None:
+            value["change_id"] = record_id
+            content = f"{content} (change {record_id})"
+        return ToolOutcome(content=content, value=value)
 
     async def edit_file(ctx: ToolContext, args: EditFileArgs) -> ToolOutcome:
         text, _ = await execution.read_text(args.path, limit=4_000_000)
@@ -136,12 +205,45 @@ def build_file_tools(execution: LocalExecution) -> list[ToolDefinition]:
                 is_error=True,
                 code=str(ErrorCode.TOOL_FAILED),
             )
+        # 唯一匹配检查放在守卫之前：它不改文件，先把"匹配到几处"这个更具体的诊断
+        # 告诉模型；守卫只负责拦截"没读过 / 读后文件变了"。既有调用语义保持不变。
+        target = execution.workspace.resolve(args.path)
+        rel = execution.workspace.display(target)
+        before_raw = await asyncio.to_thread(target.read_bytes)
+        sha_before = _sha256(before_raw)
+        guard = check_observed(seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before)
+        if guard is not None:
+            return guard
         updated = text.replace(args.old_string, args.new_string, -1 if args.replace_all else 1)
+        updated_bytes = updated.encode("utf-8")
+        sha_after = _sha256(updated_bytes)
+        record_id = None
+        if changes is not None:
+            record = changes.record(
+                path=rel,
+                existed=True,
+                before=before_raw,
+                sha_before=sha_before,
+                sha_after=sha_after,
+                tool="edit_file",
+                session_id=ctx.session_id,
+                after_size=len(updated_bytes),
+            )
+            record_id = record.id
         await execution.write_text(args.path, updated)
+        seen.record(ctx.session_id, rel, sha_after)
+        diff, diff_truncated = unified_diff_text(text, updated, path=rel)
         replaced = count if args.replace_all else 1
-        return ToolOutcome(
-            content=f"replaced {replaced} occurrence(s)", value={"replacements": replaced}
-        )
+        value: dict[str, JsonValue] = {
+            "replacements": replaced,
+            "diff": diff,
+            "diff_truncated": diff_truncated,
+        }
+        content = f"replaced {replaced} occurrence(s)"
+        if record_id is not None:
+            value["change_id"] = record_id
+            content = f"{content} (change {record_id})"
+        return ToolOutcome(content=content, value=value)
 
     async def list_dir(ctx: ToolContext, args: ListDirArgs) -> ToolOutcome:
         entries = await execution.list_dir(args.path)
