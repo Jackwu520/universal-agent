@@ -1026,6 +1026,7 @@ def create_app(
         request: Request,
         pair: int = Query(0, ge=0, le=1),
         code: str | None = Query(None),
+        companion: int = Query(0, ge=0, le=1),
     ) -> Response:
         """唯一可信管理初始化入口：回环 + 控制凭据，或一次性配对码。
 
@@ -1033,6 +1034,9 @@ def create_app(
         - `?pair=1`（桌面启动器）：同上鉴权后只发一次性配对码，长期 token 不进 URL。
         - `?code=<一次性码>`（浏览器导航）：核销配对码、下发 cookie 并 302 回首页。
           静态导航与普通资源读取都不再自动授予管理权（R07）。
+        - 配对码 URL 上带 `companion=1`（桌面启动器默认带，`--no-companion` 关闭）时，
+          302 回首页的地址同样附 `companion=1`：双击桌面图标直接进角色模式
+          （人物舞台 + 输入台），普通浏览器直连 `/` 不受影响。
         """
         _require_loopback_client(request)
         if code is not None:
@@ -1046,9 +1050,10 @@ def create_app(
                 )
             # 带一个每次换票都不同的查询串：绕开浏览器对 `/` 的旧缓存，
             # 保证桌面重开窗口时拿到当前构建的 index.html（入口本身也配了 no-store）。
-            response: Response = RedirectResponse(
-                f"/?ua_rev={int(time.time() * 1000)}", status_code=302
-            )
+            target = f"/?ua_rev={int(time.time() * 1000)}"
+            if companion:
+                target += "&companion=1"
+            response: Response = RedirectResponse(target, status_code=302)
             _set_admin_cookie(response, admin_token, request)
             return response
         presented = request.headers.get("x-ua-control-token", "")

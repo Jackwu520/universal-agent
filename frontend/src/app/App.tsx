@@ -50,6 +50,7 @@ import { RevertAllChanges } from '../features/chat/RevertAllChanges'
 import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
+import { CompanionView } from '../features/companion/CompanionView'
 import { AppNav } from '../features/nav/AppNav'
 import { ObservabilityPage } from '../features/ops/ObservabilityPage'
 import { ProactivePage } from '../features/ops/ProactivePage'
@@ -210,6 +211,10 @@ export default function App() {
   const [appearance, setAppearance] = useState<AppearanceConfig>(readAppearance)
   const [permission, setPermission] = useState<PermissionMode>(readPermission)
   const [view, setView] = useState<View>(readView)
+  // 角色模式：对话的子模式（人物舞台 + 气泡 + 输入台），地址栏 ?companion=1 可直达。
+  const [companion, setCompanion] = useState(
+    () => new URLSearchParams(window.location.search).get('companion') === '1',
+  )
   // 工作区切换时自增：文件抽屉里的目录树与文件缓存按工作区失效，换 key 强制重挂载。
   const [workspaceKey, setWorkspaceKey] = useState(0)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
@@ -507,10 +512,23 @@ export default function App() {
     setUrlParams({ view: 'settings', settings: tab, file: null, browse: null })
   }, [])
 
+  /** 进入/退出角色模式（对话内的子模式）：状态同时写进地址栏，刷新后仍在。 */
+  const enterCompanion = useCallback(() => {
+    setCompanion(true)
+    setNavOpen(false)
+    setUrlParams({ companion: '1' })
+  }, [])
+
+  const exitCompanion = useCallback(() => {
+    setCompanion(false)
+    setUrlParams({ companion: null })
+  }, [])
+
   /** 左导航「对话」：回到对话视图（有当前会话就回到会话，否则是带会话目录的新对话空屏）。 */
   const openChatEntry = useCallback(() => {
+    if (companion) exitCompanion()
     switchView('chat')
-  }, [switchView])
+  }, [companion, exitCompanion, switchView])
 
   /** 左轨跳转：系统设置进整页（记忆/能力/设备/语音都收在各个分区里）。 */
   const navigateTo = useCallback(
@@ -1159,8 +1177,42 @@ export default function App() {
   else if (active) fishMood = 'streaming'
   else if (doneUntil > Date.now()) fishMood = 'done'
 
-  const pageTitle = view === 'chat' ? (currentId ? title : '新对话') : VIEW_TITLES[view]
+  // 角色模式的气泡：最近一条助手输出（流式中持续增长）；没有正文时退回思考摘要。
+  const lastAssistant = useMemo(() => {
+    for (let index = chat.items.length - 1; index >= 0; index -= 1) {
+      const item = chat.items[index]
+      if (item.kind === 'assistant') return item
+    }
+    return null
+  }, [chat.items])
+  const companionReply = lastAssistant?.text ?? ''
+  const companionThinking =
+    lastAssistant && !lastAssistant.text ? lastAssistant.reasoning : ''
+
+  const pageTitle =
+    view === 'chat' ? (companion ? '角色模式' : currentId ? title : '新对话') : VIEW_TITLES[view]
   const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
+
+  // 对话页的输入台：普通对话与角色模式共用（角色模式下关掉输入框上沿的小号立绘）。
+  const composer = (
+    <Composer
+      streaming={active}
+      // 空屏也要能打字：发送时会自动建会话（见 `send`）。
+      disabled={false}
+      sessionId={currentId}
+      modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
+      onModelChange={changeModel}
+      permission={permission}
+      fishMood={fishMood}
+      avatarId={appearance.avatarId}
+      avatarEnabled={companion ? false : appearance.avatarEnabled}
+      onFishPoke={() => setError(null)}
+      onPermissionChange={setPermission}
+      onSend={send}
+      onSteer={steer}
+      onStop={stop}
+    />
+  )
 
   return (
     <div className={`app${splitDragging ? ' app--resizing' : ''}`}>
@@ -1178,7 +1230,7 @@ export default function App() {
         <button
           type="button"
           className="topbar__brand topbar__brand--btn"
-          onClick={() => switchView('chat')}
+          onClick={openChatEntry}
           title="回到对话"
         >
           <span className="topbar__seal" aria-hidden="true" />
@@ -1193,7 +1245,7 @@ export default function App() {
             <button
               type="button"
               className="topbar__signal"
-              onClick={() => switchView('chat')}
+              onClick={openChatEntry}
               title="有待审批的工具调用"
             >
               <span className="topbar__sigdot" aria-hidden="true" />
@@ -1204,7 +1256,7 @@ export default function App() {
             <button
               type="button"
               className="topbar__signal topbar__signal--run"
-              onClick={() => switchView('chat')}
+              onClick={openChatEntry}
               title="当前会话正在执行"
             >
               <span className="session-spin" aria-hidden="true" />
@@ -1261,7 +1313,7 @@ export default function App() {
           running={active}
           pendingApprovals={approvalCount}
         />
-        {view === 'chat' && (
+        {view === 'chat' && !companion && (
           <Sidebar
             sessions={sessions}
             currentId={currentId}
@@ -1287,7 +1339,9 @@ export default function App() {
           <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />
         )}
 
-        <main className={`main${view === 'chat' && inspectorOpen ? ' main--with-inspector' : ''}`}>
+        <main
+          className={`main${view === 'chat' && inspectorOpen && !companion ? ' main--with-inspector' : ''}`}
+        >
           {view === 'tasks' ? (
             <TaskCenter
               sessions={sessions}
@@ -1318,6 +1372,21 @@ export default function App() {
               sessions={sessions}
               onWorkspaceSwitched={onWorkspaceSwitched}
             />
+          ) : companion ? (
+            <CompanionView
+              title={currentId ? title : '新对话'}
+              mood={fishMood}
+              reply={companionReply}
+              thinking={companionThinking}
+              active={active}
+              prompts={PROMPTS}
+              onPrompt={(text) => {
+                void send(text)
+              }}
+              onExit={exitCompanion}
+            >
+              {composer}
+            </CompanionView>
           ) : (
             <div
               className={`split${splitDragging ? ' is-dragging' : ''}${codeOpen ? '' : ' split--solo'}`}
@@ -1382,6 +1451,15 @@ export default function App() {
                 )}
                 <span className="chathead__spacer" />
                 <RevertAllChanges sessionId={currentId} />
+                <button
+                  className="icon-btn chathead__action"
+                  onClick={enterCompanion}
+                  type="button"
+                  aria-label="进入角色模式"
+                  title="角色模式：和人物直接对话"
+                >
+                  <Icon name="sparkles" size={17} />
+                </button>
                 <button
                   className="icon-btn chathead__action"
                   onClick={toggleInspector}
@@ -1488,30 +1566,14 @@ export default function App() {
                 </div>
               </div>
 
-              <Composer
-                streaming={active}
-                // 空屏也要能打字：发送时会自动建会话（见 `send`）。
-                disabled={false}
-                sessionId={currentId}
-                modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
-                onModelChange={changeModel}
-                permission={permission}
-                fishMood={fishMood}
-                avatarId={appearance.avatarId}
-                avatarEnabled={appearance.avatarEnabled}
-                onFishPoke={() => setError(null)}
-                onPermissionChange={setPermission}
-                onSend={send}
-                onSteer={steer}
-                onStop={stop}
-              />
+              {composer}
               <TerminalDock open={terminalOpen} onToggle={toggleTerminal} workspace={workspacePath} />
               </section>
             </div>
           )}
         </main>
 
-        {view === 'chat' && (
+        {view === 'chat' && !companion && (
           <InspectorPanel
             open={inspectorOpen}
             onToggle={toggleInspector}

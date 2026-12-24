@@ -325,3 +325,75 @@ def test_main_force_new_still_refuses_healthy_backend(tmp_path: Path, monkeypatc
     monkeypatch.setattr(desktop, "probe_backend", lambda *a, **k: _Probe("running", url="http://x"))
 
     assert desktop.main(["--home", str(tmp_path), "--force-new"]) == 1
+
+
+# —— 双击进角色模式：配对码 URL 默认带 companion=1（`--no-companion` 可关）——
+
+
+def test_parser_no_companion_flag_and_default() -> None:
+    assert desktop.build_parser().parse_args([]).no_companion is False
+    assert desktop.build_parser().parse_args(["--no-companion"]).no_companion is True
+
+
+def test_companion_enabled_defaults_on_and_can_be_turned_off(monkeypatch) -> None:
+    monkeypatch.delenv("UA_DESKTOP_COMPANION", raising=False)
+    assert desktop.companion_enabled() is True
+    monkeypatch.setenv("UA_DESKTOP_COMPANION", "0")
+    assert desktop.companion_enabled() is False
+    monkeypatch.setenv("UA_DESKTOP_COMPANION", "1")
+    assert desktop.companion_enabled() is True
+    # 命令行开关优先于环境变量
+    assert desktop.companion_enabled(no_companion=True) is False
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: dict[str, str]) -> None:
+        self._payload = payload
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        return desktop.json.dumps(self._payload).encode("utf-8")
+
+
+def test_pair_admin_url_opens_companion_stage_by_default(tmp_path: Path, monkeypatch) -> None:
+    """配对码 URL 默认带 companion=1；关闭时保持原样。长期 token 不进 URL。"""
+    seen: list[str] = []
+
+    def fake_urlopen(request, timeout: float = 0) -> _FakeHttpResponse:
+        seen.append(request.full_url)
+        return _FakeHttpResponse({"code": "pair-code"})
+
+    monkeypatch.setattr(desktop, "read_control", lambda data_dir: {"token": "secret-token"})
+    monkeypatch.setattr(desktop.urllib.request, "urlopen", fake_urlopen)
+
+    with_stage = desktop.pair_admin_url("http://127.0.0.1:5/", tmp_path)
+    assert with_stage == "http://127.0.0.1:5/api/admin/session?code=pair-code&companion=1"
+    without_stage = desktop.pair_admin_url("http://127.0.0.1:5/", tmp_path, companion=False)
+    assert without_stage == "http://127.0.0.1:5/api/admin/session?code=pair-code"
+    # 长期 token 只在 header 里；换票请求本身不携带 companion
+    assert "secret-token" not in with_stage
+    assert seen and all("pair=1" in url for url in seen)
+    assert all("companion" not in url for url in seen)
+
+
+def test_main_passes_companion_flag_to_pair_url(tmp_path: Path, monkeypatch) -> None:
+    captured: list[bool] = []
+    monkeypatch.delenv("UA_DESKTOP_COMPANION", raising=False)
+    monkeypatch.setattr(
+        desktop, "probe_backend", lambda *a, **k: _Probe("running", url="http://127.0.0.1:57702")
+    )
+    monkeypatch.setattr(
+        desktop,
+        "pair_admin_url",
+        lambda url, *a, **k: captured.append(bool(k.get("companion"))) or url,
+    )
+    monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
+
+    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-companion"]) == 0
+    assert captured == [True, False]
