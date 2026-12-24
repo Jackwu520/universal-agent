@@ -9,7 +9,10 @@
 
 - `read_image`：路径校验（工作区监狱）→ 大小与格式校验（**按文件头，不看后缀**）
   → 当前模型是否真的启用图片输入（`ToolContext.capability.image_input`，fail-closed）
-  → 返回 `ToolImage`。不在这里编码、不在这里调模型。
+  → 长边超过 `IMAGE_MAX_EDGE` 的图用 Pillow（可选依赖）等比缩成 JPEG 副本落盘
+  → 返回 `ToolImage`。不在这里发请求、不在这里调模型。
+  SVG 明确不支持：它是可含脚本的 XML 文本，多数网关也不收 `image/svg+xml`，
+  返回可操作提示让调用方先栅格化成 PNG。
 - `read_video`：同一套能力闸门与路径监狱；用本机 `ffmpeg`/`ffprobe` 按时间均匀抽帧
   到 `frames_dir`（产品层传 `data_dir/media/frames`），每帧一个 PNG 交给同一条链路。
   **不直传视频**：模型消息里只有图片输入块（`ImageBlock`），没有视频块，抽帧是让
@@ -20,7 +23,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import math
+import os
 import shutil
 import struct
 import uuid
@@ -59,6 +65,11 @@ from universal_agent.tool.types import (
 # 单张 5 MiB 是保守上限：图片会以 data URL 随请求发送（base64 约 ×1.33），
 # 再大就会把单次请求体推到十几 MB，且一张图本身也吃大量视觉 token。
 DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# 发送给模型前的长边上限：超过就等比缩小并转成 JPEG 副本。2048px 足够看清
+# 截图/照片里的文字与细节；再大对视觉模型识别没有收益，只是白吃 token。
+IMAGE_MAX_EDGE = 2048
+_RESIZED_QUALITY = 85
+_RESIZED_MEDIA_TYPE = "image/jpeg"
 # 视频通常比图片大一个量级；默认 100 MiB。ffmpeg 按时间点 seek 抽帧，不会整段
 # 读进内存，但更大的文件仍应让用户先裁剪片段。
 DEFAULT_MAX_VIDEO_BYTES = 100 * 1024 * 1024
@@ -116,6 +127,90 @@ def _image_media_type(head: bytes) -> str | None:
         if struct.unpack_from("<I", head, 14)[0] in (40, 108, 124):
             return "image/bmp"
     return None
+
+
+def _looks_like_svg(suffix: str, head: bytes) -> bool:
+    """SVG 是 XML 文本，走不到文件头签名；按扩展名与起始标签做明确识别。"""
+    if suffix.lower() in (".svg", ".svgz"):
+        return True
+    text = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    return text.startswith(b"<svg") or (text.startswith(b"<?xml") and b"<svg" in text)
+
+
+class _ResizeError(Exception):
+    """图片解码/降采样失败；调用方转成 `MEDIA_UNSUPPORTED`，绝不静默发送原图。"""
+
+
+def _resize_to_jpeg(data: bytes, *, max_edge: int) -> tuple[bytes, int, int]:
+    """把图片等比缩到长边 `max_edge` 并转 JPEG；返回 (字节, 新宽, 新高)。
+
+    只在确实要缩图时才导入 Pillow（可选依赖 `image`）：不超限的小图不依赖它。
+    缩图失败绝不退回原图——一张 8000px 的照片直接发出去，视觉 token 与请求体
+    都会成倍膨胀，比明确报错糟得多。手机照片按 EXIF 方向先转正；动图只取
+    第一帧（要逐帧看请用 read_video 抽帧）。
+    """
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as exc:  # pragma: no cover - 依赖缺失是环境问题
+        raise _ResizeError(
+            f"本机未安装 Pillow（可选依赖 image），无法把长边超过 {max_edge}px 的图片降采样。"
+            f"请安装 Pillow（pip install Pillow），或先把图片缩到长边 {max_edge}px 以内再读取。"
+        ) from exc
+
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            upright = ImageOps.exif_transpose(source) or source
+            rgb = upright.convert("RGB")
+            width, height = rgb.size
+            scale = min(1.0, max_edge / max(width, height))
+            if scale < 1.0:
+                rgb = rgb.resize(
+                    (max(1, round(width * scale)), max(1, round(height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+            buffer = io.BytesIO()
+            rgb.save(buffer, format="JPEG", quality=_RESIZED_QUALITY, optimize=True)
+            out_width, out_height = rgb.size
+            return buffer.getvalue(), int(out_width), int(out_height)
+    except Exception as exc:
+        raise _ResizeError(
+            f"无法解码图片（{len(data)} 字节）：{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+async def _read_image_bytes(target: Path, requested: str) -> bytes:
+    """整读图片字节（只在需要降采样时调用）；OS 层错误包成 `EXEC_FAILED`。"""
+    try:
+        return await asyncio.to_thread(target.read_bytes)
+    except OSError as exc:
+        raise ExecError(
+            f"cannot read image {requested}: {type(exc).__name__}: {exc}",
+            code=ErrorCode.EXEC_FAILED,
+            details={"path": requested},
+        ) from exc
+
+
+async def _store_derived(path: Path, payload: bytes) -> None:
+    """把降采样副本写入派生目录；按内容哈希命名，同一张图重复读取不重复写。"""
+
+    def _write() -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            return
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    try:
+        await asyncio.to_thread(_write)
+    except OSError as exc:
+        raise ExecError(
+            f"cannot write resized image {path}: {type(exc).__name__}: {exc}",
+            code=ErrorCode.EXEC_FAILED,
+        ) from exc
 
 
 def _describe_image(info: BinaryInfo, width: int | None, height: int | None) -> str:
@@ -328,6 +423,10 @@ def build_media_tools(
         if frames_dir is not None
         else execution.workspace.root / ".ua" / "media" / "frames"
     ).resolve()
+    # 降采样副本与抽帧同属媒体派生产物：放 frames 的兄弟目录（产品层即
+    # data_dir/media/images），/media/file 的媒体根白名单覆盖它们的共同父目录。
+    images_root = frames_root.parent / "images"
+    image_max_edge = max(1, int(IMAGE_MAX_EDGE))
 
     async def read_image(ctx: ToolContext, args: ReadImageArgs) -> ToolOutcome:
         # 先判模型能力再碰文件：模型看不了图时，读文件、探格式都没有意义。
@@ -361,6 +460,19 @@ def build_media_tools(
         media_type = _image_media_type(head)
         info = sniff_bytes(head, ext=target.suffix)
         if media_type is None:
+            if _looks_like_svg(target.suffix, head):
+                return ToolOutcome(
+                    content=(
+                        f"{display} 是 SVG 矢量图，read_image 不支持直接读取。"
+                        "SVG 是 XML 文本而非位图：多数模型网关不接受 image/svg+xml，"
+                        "且可内嵌脚本，不适合直接交给模型。请先把 SVG 渲染成 PNG"
+                        "（浏览器打开截图，或用 rsvg-convert / ImageMagick / Inkscape 转换），"
+                        "再用 read_image 查看。"
+                    ),
+                    is_error=True,
+                    code=str(ErrorCode.MEDIA_UNSUPPORTED),
+                    value={"path": display, "bytes": size, "reason": "svg"},
+                )
             detail = info.label or "文本或其他非图片内容"
             return ToolOutcome(
                 content=(
@@ -374,8 +486,55 @@ def build_media_tools(
             )
 
         width, height = info.width, info.height
-        summary = _describe_image(info, width, height)
-        caption = f"{display}（{summary}，{_format_size(size)}）"
+        image_path = target
+        sent_media_type = media_type
+        sent_width, sent_height = width, height
+        sent_bytes = size
+        resized_value: dict[str, JsonValue] | None = None
+        if width and height and max(width, height) > image_max_edge:
+            raw = await _read_image_bytes(target, args.path)
+            try:
+                payload, sent_width, sent_height = await asyncio.to_thread(
+                    _resize_to_jpeg, raw, max_edge=image_max_edge
+                )
+            except _ResizeError as exc:
+                return ToolOutcome(
+                    content=f"无法处理图片 {display}：{exc}",
+                    is_error=True,
+                    code=str(ErrorCode.MEDIA_UNSUPPORTED),
+                    value={"path": display, "bytes": size, "max_edge": image_max_edge},
+                )
+            digest = hashlib.sha256(raw).hexdigest()[:24]
+            derived = images_root / f"{digest}_{image_max_edge}.jpg"
+            await _store_derived(derived, payload)
+            image_path = derived
+            sent_media_type = _RESIZED_MEDIA_TYPE
+            sent_bytes = len(payload)
+            resized_value = {
+                "media_type": sent_media_type,
+                "bytes": sent_bytes,
+                "width": sent_width,
+                "height": sent_height,
+                "path": str(derived),
+            }
+
+        if resized_value is not None:
+            summary = (
+                f"{info.label or '图片'} {width}×{height} → {sent_width}×{sent_height}，"
+                f"{_format_size(size)} → {_format_size(sent_bytes)}"
+            )
+            content = (
+                f"已附上图片 {display}（原图 {width}×{height}，长边超过 "
+                f"{image_max_edge}px，已等比缩至 {sent_width}×{sent_height} 并转成 "
+                f"JPEG 后发送）。请直接查看图片内容后继续；同一张图不要重复读取。"
+            )
+        else:
+            summary = _describe_image(info, width, height)
+            content = (
+                f"已附上图片 {display}（{summary}，{_format_size(size)}）。"
+                "请直接查看图片内容后继续；同一张图不要重复读取。"
+            )
+        caption = f"{display}（{summary}）"
         value: dict[str, JsonValue] = {
             "path": display,
             "media_type": media_type,
@@ -383,16 +542,16 @@ def build_media_tools(
             "width": width,
             "height": height,
         }
+        if resized_value is not None:
+            value["max_edge"] = image_max_edge
+            value["resized"] = resized_value
         return ToolOutcome(
-            content=(
-                f"已附上图片 {display}（{summary}，{_format_size(size)}）。"
-                "请直接查看图片内容后继续；同一张图不要重复读取。"
-            ),
+            content=content,
             value=value,
             images=[
                 ToolImage(
-                    path=str(target),
-                    media_type=media_type,
+                    path=str(image_path),
+                    media_type=sent_media_type,
                     caption=caption,
                 )
             ],
@@ -559,7 +718,9 @@ def build_media_tools(
             always_visible=True,
             description=(
                 "查看工作区内的图片文件并把图片附给模型。只支持 png/jpg/jpeg/webp/gif/bmp，"
-                f"按文件头识别格式（不看后缀），单张不超过 {image_limit_text}。"
+                f"按文件头识别格式（不看后缀），单张不超过 {image_limit_text}；长边超过 "
+                f"{image_max_edge}px 的图会等比缩到 {image_max_edge}px 并转 JPEG 后发送"
+                "（需要 Pillow）。不支持 SVG（请先栅格化成 PNG）。"
                 "只有当前模型启用图片输入（模型档案「图片输入」/ UA_LLM_IMAGES=1）时可用，"
                 "否则返回 LLM_NO_IMAGE_INPUT。每张图约消耗 800–1600 tokens："
                 "同一张图不要重复读取，只需要文字时用 read_file。"
@@ -602,6 +763,7 @@ __all__ = [
     "DEFAULT_MAX_IMAGE_BYTES",
     "DEFAULT_MAX_VIDEO_BYTES",
     "DEFAULT_MAX_VIDEO_FRAMES",
+    "IMAGE_MAX_EDGE",
     "MAX_VIDEO_FRAMES",
     "ReadImageArgs",
     "ReadVideoArgs",

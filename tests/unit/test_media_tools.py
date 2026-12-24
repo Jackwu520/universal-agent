@@ -4,6 +4,8 @@
 1. 正常路径：合法图片 → `ToolOutcome.images`（只存绝对路径，不存字节）+ 元数据；
    视频 → 用 ffmpeg 均匀抽帧落盘到 `frames_dir`，每帧一个 `ToolImage`；
 2. 格式/大小/路径校验：按文件头识别、越界拒绝、超限/空文件/伪装图片/伪装视频明确失败；
+   长边超过 2048 的图缩成 JPEG 副本（缺 Pillow 或解码失败明确报错，不静默发原图），
+   SVG 明确拒绝并提示先栅格化成 PNG；
 3. 模型能力：`image_input` 未开启或未知时 fail-closed（`LLM_NO_IMAGE_INPUT`），
    且能力判定发生在读文件、找 ffmpeg 之前；
 4. 外部依赖：缺 ffmpeg/ffprobe 报 `EXEC_FAILED`（带缺失清单），时长读不出/抽帧全失败
@@ -234,6 +236,132 @@ def test_oversized_image_is_rejected(tmp_path: Path) -> None:
     assert outcome.images == []
 
 
+def _png_header(width: int, height: int) -> bytes:
+    """只有签名 + IHDR 的坏 PNG：头里声明大尺寸，但没有可解码的像素数据。"""
+    payload = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    crc = struct.pack(">I", zlib.crc32(b"IHDR" + payload) & 0xFFFFFFFF)
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(payload)) + b"IHDR" + payload + crc
+
+
+def _save_big_png(path: Path, width: int, height: int) -> None:
+    from PIL import Image  # 测试造图：Pillow 是可选依赖，缺了这组用例会跳过
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (width, height), (40, 120, 200)).save(path, format="PNG")
+
+
+def test_large_image_is_downscaled_to_jpeg_copy(tmp_path: Path) -> None:
+    """长边超过 2048 的图缩成 JPEG 副本再附给模型，原图与原始信息不动。"""
+    pytest.importorskip("PIL")
+    pic = tmp_path / "pics" / "big.png"
+    _save_big_png(pic, 2200, 100)
+    original_bytes = pic.stat().st_size
+    tool = _media_tools(tmp_path)["read_image"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadImageArgs(path="pics/big.png"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is False
+    assert len(outcome.images) == 1
+    image = outcome.images[0]
+    assert image.media_type == "image/jpeg"
+    assert image.path != str(pic.resolve())
+    derived = Path(image.path)
+    assert derived.exists()
+    # 副本落在 media/images 下（与抽帧目录同级的派生目录），按内容+边长命名
+    assert derived.parent.name == "images" and derived.parent.parent.name == "media"
+    assert derived.name.endswith("_2048.jpg")
+    assert "2200×100 → 2048×93" in image.caption
+    assert "已等比缩至 2048×93" in outcome.content
+    assert "长边超过 2048px" in outcome.content
+
+    from PIL import Image
+
+    with Image.open(derived) as resized:
+        assert resized.format == "JPEG"
+        assert resized.size == (2048, 93)
+
+    assert isinstance(outcome.value, dict)
+    assert outcome.value["path"] == "pics/big.png"
+    assert outcome.value["media_type"] == "image/png"
+    assert outcome.value["bytes"] == original_bytes
+    assert outcome.value["width"] == 2200 and outcome.value["height"] == 100
+    assert outcome.value["max_edge"] == 2048
+    assert outcome.value["resized"] == {
+        "media_type": "image/jpeg",
+        "bytes": derived.stat().st_size,
+        "width": 2048,
+        "height": 93,
+        "path": str(derived),
+    }
+
+    # 同一张图再读一次：复用同一个副本文件（内容哈希命名），不重复堆积
+    again = asyncio.run(
+        tool.handler(_vision_ctx(), ReadImageArgs(path="pics/big.png"))  # type: ignore[attr-defined]
+    )
+    assert again.images[0].path == str(derived)
+    assert [p.name for p in derived.parent.iterdir()] == [derived.name]
+
+
+def test_large_image_without_pillow_fails_explicitly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """需要缩图但 Pillow 不可用：明确失败，不能静默发原图。"""
+    import sys
+
+    pic = tmp_path / "big.png"
+    pic.write_bytes(_png_header(3000, 2000))
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    tool = _media_tools(tmp_path)["read_image"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadImageArgs(path="big.png"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert outcome.images == []
+    assert "Pillow" in outcome.content and "2048" in outcome.content
+
+
+def test_undecodable_large_image_reports_resize_error(tmp_path: Path) -> None:
+    """文件头声明超限但像素数据损坏：报 MEDIA_UNSUPPORTED，不附半张图。"""
+    pytest.importorskip("PIL")
+    (tmp_path / "broken.png").write_bytes(_png_header(3000, 2000))
+    tool = _media_tools(tmp_path)["read_image"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadImageArgs(path="broken.png"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert outcome.images == []
+    assert "无法处理图片 broken.png" in outcome.content
+    assert isinstance(outcome.value, dict) and outcome.value["max_edge"] == 2048
+
+
+@pytest.mark.parametrize("name", ["icon.svg", "icon.xml"], ids=["svg-suffix", "xml-suffix"])
+def test_svg_is_rejected_with_rasterize_hint(tmp_path: Path, name: str) -> None:
+    """SVG 不当作图片读取：明确拒绝并给出转 PNG 的可操作提示。"""
+    svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>'
+    (tmp_path / name).write_text(svg, encoding="utf-8")
+    size = (tmp_path / name).stat().st_size
+    tool = _media_tools(tmp_path)["read_image"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadImageArgs(path=name))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert outcome.images == []
+    assert "SVG" in outcome.content and "PNG" in outcome.content
+    assert isinstance(outcome.value, dict)
+    assert outcome.value == {"path": name, "bytes": size, "reason": "svg"}
+
+
 def test_default_tools_register_read_image(tmp_path: Path) -> None:
     execution = LocalExecution(Workspace(tmp_path))
     tools = {tool.name: tool for tool in build_default_tools(execution)}
@@ -245,6 +373,8 @@ def test_default_tools_register_read_image(tmp_path: Path) -> None:
     assert definition.always_visible is True
     assert "5.0 MB" in definition.description
     assert "LLM_NO_IMAGE_INPUT" in definition.description
+    assert "2048px" in definition.description and "Pillow" in definition.description
+    assert "SVG" in definition.description
 
     tiny = {tool.name: tool for tool in build_default_tools(execution, max_image_bytes=1024)}[
         "read_image"
