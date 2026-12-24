@@ -1,12 +1,16 @@
-"""`read_image` 与模型图片输入能力（`ModelCapability.image_input`）的契约测试。
+"""`read_image` / `read_video` 与模型图片输入能力（`ModelCapability.image_input`）的契约测试。
 
-守四件事：
+守五件事：
 1. 正常路径：合法图片 → `ToolOutcome.images`（只存绝对路径，不存字节）+ 元数据；
-2. 格式/大小/路径校验：按文件头识别、越界拒绝、超限/空文件/伪装图片明确失败；
+   视频 → 用 ffmpeg 均匀抽帧落盘到 `frames_dir`，每帧一个 `ToolImage`；
+2. 格式/大小/路径校验：按文件头识别、越界拒绝、超限/空文件/伪装图片/伪装视频明确失败；
 3. 模型能力：`image_input` 未开启或未知时 fail-closed（`LLM_NO_IMAGE_INPUT`），
-   且能力判定发生在读文件之前；
-4. 装配：`UA_LLM_IMAGES` / 模型档案 `images` / `UA_MEDIA_MAX_IMAGE_BYTES` 真的
-   流到能力声明、默认工具与 `read_image` 上限。
+   且能力判定发生在读文件、找 ffmpeg 之前；
+4. 外部依赖：缺 ffmpeg/ffprobe 报 `EXEC_FAILED`（带缺失清单），时长读不出/抽帧全失败
+   报 `MEDIA_UNSUPPORTED`（并清理空目录），单帧超时收尸进程树并报 `TOOL_TIMEOUT`；
+5. 装配：`UA_LLM_IMAGES` / 模型档案 `images` / `UA_MEDIA_MAX_IMAGE_BYTES` /
+   `UA_MEDIA_MAX_VIDEO_BYTES` / `UA_MEDIA_MAX_VIDEO_FRAMES` 真的流到能力声明、
+   默认工具与 `read_image` / `read_video` 上限与默认帧数。
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import asyncio
 import struct
 import zlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -28,9 +33,14 @@ from universal_agent.model.registry import (
     _capability_from_profile,
 )
 from universal_agent.security.permission import DangerLevel
+from universal_agent.tool.definitions import media as media_module
 from universal_agent.tool.definitions.media import (
     DEFAULT_MAX_IMAGE_BYTES,
+    DEFAULT_MAX_VIDEO_BYTES,
+    DEFAULT_MAX_VIDEO_FRAMES,
+    MAX_VIDEO_FRAMES,
     ReadImageArgs,
+    ReadVideoArgs,
     build_media_tools,
 )
 from universal_agent.tool.execution.local import (
@@ -66,7 +76,7 @@ def _png(width: int = 4, height: int = 3) -> bytes:
     )
 
 
-def _media_tools(tmp_path: Path, **kwargs: int) -> dict[str, object]:
+def _media_tools(tmp_path: Path, **kwargs: Any) -> dict[str, Any]:
     execution = LocalExecution(Workspace(tmp_path))
     return {tool.name: tool for tool in build_media_tools(execution, **kwargs)}
 
@@ -290,3 +300,372 @@ def test_read_file_on_image_points_to_read_image(tmp_path: Path) -> None:
     assert truncated is False
     assert "read_image" in text
     assert "\ufffd" not in text
+
+
+# ---------------------------------------------------------------------------
+# read_video：ffmpeg 均匀抽帧（本机未装 ffmpeg 也必须能测——外部进程一律打桩）
+# ---------------------------------------------------------------------------
+def _mp4_bytes(extra: int = 64) -> bytes:
+    """最小 MP4 头：偏移 4 的 `ftyp` box，足够让 sniff 识别为视频容器。"""
+    return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * extra
+
+
+def _fake_media_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """假装本机 PATH 里有 ffmpeg/ffprobe。"""
+    monkeypatch.setattr(
+        media_module,
+        "_find_media_tools",
+        lambda: ("/usr/bin/ffmpeg", "/usr/bin/ffprobe"),
+    )
+
+
+def _fake_duration(value: float | None) -> Any:
+    async def _probe(ffprobe: str, target: Path, **_kwargs: Any) -> float | None:
+        return value
+
+    return _probe
+
+
+def test_read_video_extracts_uniform_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(_mp4_bytes())
+    frames_dir = tmp_path / "frames"
+    tool = _media_tools(tmp_path, frames_dir=frames_dir)["read_video"]
+    timestamps: list[float] = []
+
+    async def fake_extract(
+        ffmpeg: str, target: Path, output: Path, *, timestamp_s: float, **_kwargs: Any
+    ) -> tuple[bool, str]:
+        timestamps.append(timestamp_s)
+        await asyncio.to_thread(output.write_bytes, _png(2, 2))
+        return True, ""
+
+    _fake_media_tools(monkeypatch)
+    monkeypatch.setattr(media_module, "_probe_duration", _fake_duration(10.0))
+    monkeypatch.setattr(media_module, "_extract_frame", fake_extract)
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="clip.mp4", frames=3))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is False
+    assert outcome.code is None
+    assert len(outcome.images) == 3
+    # 均匀取每段中点：10s 分 3 段 → 1.667 / 5.0 / 8.333
+    assert timestamps == pytest.approx([10 * (i + 0.5) / 3 for i in range(3)])
+    for index, image in enumerate(outcome.images):
+        frame = Path(image.path)
+        assert frame.exists()
+        assert frame.name == f"frame_{index + 1:02d}.png"
+        # 帧落在 frames_dir/<单次调用目录>/ 下，不是随手丢临时目录
+        assert frame.parent.parent == frames_dir.resolve()
+        assert image.media_type == "image/png"
+        assert f"clip.mp4 第 {index + 1}/3 帧" in image.caption
+    assert "· 1.67s" in outcome.images[0].caption
+    assert isinstance(outcome.value, dict)
+    assert outcome.value["path"] == "clip.mp4"
+    assert outcome.value["duration_s"] == 10.0
+    assert outcome.value["frames_requested"] == 3
+    assert len(outcome.value["frames"]) == 3
+    assert outcome.value["frames"][0]["index"] == 1
+    assert outcome.value["frames"][0]["timestamp_s"] == pytest.approx(1.667)
+    assert "已从视频 clip.mp4" in outcome.content
+    assert "均匀抽取 3 帧" in outcome.content
+    assert "时长 10.0s" in outcome.content
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [None, ModelCapability(), ModelCapability(image_input=False)],
+    ids=["no-capability", "unknown", "disabled"],
+)
+def test_read_video_fails_closed_without_image_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: ModelCapability | None
+) -> None:
+    """未声明/未开启图片输入：直接失败，且不找 ffmpeg、不碰文件。"""
+
+    def _no_lookup() -> tuple[str | None, str | None]:
+        raise AssertionError("能力未开启时不应查找 ffmpeg")
+
+    monkeypatch.setattr(media_module, "_find_media_tools", _no_lookup)
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_ctx(capability), ReadVideoArgs(path="missing.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.LLM_NO_IMAGE_INPUT)
+    assert outcome.images == []
+    assert "read_video" in outcome.content and "UA_LLM_IMAGES" in outcome.content
+
+
+def test_read_video_path_escape_is_rejected(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside.mp4"
+    outside.write_bytes(_mp4_bytes())
+    tool = _media_tools(workspace)["read_video"]
+
+    with pytest.raises(ExecError) as exc:
+        asyncio.run(
+            tool.handler(_vision_ctx(), ReadVideoArgs(path=str(outside)))  # type: ignore[attr-defined]
+        )
+
+    assert exc.value.code is ErrorCode.EXEC_PATH_ESCAPE
+
+
+def test_read_video_missing_file_reports_exec_failed(tmp_path: Path) -> None:
+    tool = _media_tools(tmp_path)["read_video"]
+
+    with pytest.raises(ExecError) as exc:
+        asyncio.run(
+            tool.handler(_vision_ctx(), ReadVideoArgs(path="nope.mp4"))  # type: ignore[attr-defined]
+        )
+
+    assert exc.value.code is ErrorCode.EXEC_FAILED
+    assert "video not found" in exc.value.message
+
+
+def test_read_video_empty_file_is_media_unsupported(tmp_path: Path) -> None:
+    (tmp_path / "empty.mp4").write_bytes(b"")
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="empty.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "空文件" in outcome.content
+
+
+def test_read_video_oversized_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "big.mp4").write_bytes(_mp4_bytes())
+    tool = _media_tools(tmp_path, max_video_bytes=10)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="big.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "超过 read_video 上限" in outcome.content
+    assert isinstance(outcome.value, dict) and outcome.value["max_bytes"] == 10
+    assert outcome.images == []
+
+
+def test_read_video_rejects_image_with_read_image_hint(tmp_path: Path) -> None:
+    """图片改名 .mp4：按文件头认出图片，指回 read_image，不交给 ffmpeg。"""
+    (tmp_path / "pic.mp4").write_bytes(_png(3, 3))
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="pic.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "是图片，不是视频" in outcome.content and "read_image" in outcome.content
+
+
+def test_read_video_rejects_text_renamed_to_mp4(tmp_path: Path) -> None:
+    """文本改名 .mp4 仍是文本：UTF-8 探测先于扩展名旁证。"""
+    (tmp_path / "fake.mp4").write_text("这不是视频，只是改了后缀的文本。", encoding="utf-8")
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="fake.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "不是 read_video 可读取的视频" in outcome.content
+    assert "文本内容" in outcome.content
+    assert "改后缀名不会改变结果" in outcome.content
+
+
+@pytest.mark.parametrize(
+    ("found", "missing"),
+    [
+        ((None, "/usr/bin/ffprobe"), ["ffmpeg"]),
+        (("/usr/bin/ffmpeg", None), ["ffprobe"]),
+        ((None, None), ["ffmpeg", "ffprobe"]),
+    ],
+    ids=["no-ffmpeg", "no-ffprobe", "no-both"],
+)
+def test_read_video_without_ffmpeg_reports_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    found: tuple[str | None, str | None],
+    missing: list[str],
+) -> None:
+    (tmp_path / "clip.mp4").write_bytes(_mp4_bytes())
+    monkeypatch.setattr(media_module, "_find_media_tools", lambda: found)
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="clip.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.EXEC_FAILED)
+    assert isinstance(outcome.value, dict) and outcome.value["missing"] == missing
+    assert "未找到" in outcome.content and "安装 ffmpeg" in outcome.content
+
+
+def test_read_video_unknown_duration_is_media_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "clip.mp4").write_bytes(_mp4_bytes())
+    _fake_media_tools(monkeypatch)
+    monkeypatch.setattr(media_module, "_probe_duration", _fake_duration(None))
+    tool = _media_tools(tmp_path)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="clip.mp4"))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "无法读取" in outcome.content and "视频时长" in outcome.content
+
+
+def test_read_video_partial_frames_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "clip.mp4").write_bytes(_mp4_bytes())
+    frames_dir = tmp_path / "frames"
+    _fake_media_tools(monkeypatch)
+    monkeypatch.setattr(media_module, "_probe_duration", _fake_duration(9.0))
+    calls = 0
+
+    async def fake_extract(
+        ffmpeg: str, target: Path, output: Path, *, timestamp_s: float, **_kwargs: Any
+    ) -> tuple[bool, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return False, "no frame at this position"
+        await asyncio.to_thread(output.write_bytes, _png(2, 2))
+        return True, ""
+
+    monkeypatch.setattr(media_module, "_extract_frame", fake_extract)
+    tool = _media_tools(tmp_path, frames_dir=frames_dir)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="clip.mp4", frames=3))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is False
+    assert len(outcome.images) == 2
+    # 第 2 帧缺失后，第 3 帧的编号与时间点仍按原计划走（不重新编号）
+    assert "第 1/3 帧" in outcome.images[0].caption
+    assert "第 3/3 帧" in outcome.images[1].caption
+    assert "均匀抽取 2 帧，其中 1 帧在该时间点未取到" in outcome.content
+    assert isinstance(outcome.value, dict)
+    assert outcome.value["frames_requested"] == 3
+    assert len(outcome.value["frames"]) == 2
+
+
+def test_read_video_all_frames_fail_cleans_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "clip.mp4").write_bytes(_mp4_bytes())
+    frames_dir = tmp_path / "frames"
+    _fake_media_tools(monkeypatch)
+    monkeypatch.setattr(media_module, "_probe_duration", _fake_duration(4.0))
+
+    async def failing_extract(
+        ffmpeg: str, target: Path, output: Path, *, timestamp_s: float, **_kwargs: Any
+    ) -> tuple[bool, str]:
+        return False, "decoder error: invalid NAL unit"
+
+    monkeypatch.setattr(media_module, "_extract_frame", failing_extract)
+    tool = _media_tools(tmp_path, frames_dir=frames_dir)["read_video"]
+
+    outcome = asyncio.run(
+        tool.handler(_vision_ctx(), ReadVideoArgs(path="clip.mp4", frames=2))  # type: ignore[attr-defined]
+    )
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.MEDIA_UNSUPPORTED)
+    assert "未得到任何图片" in outcome.content
+    assert "（ffmpeg：decoder error: invalid NAL unit）" in outcome.content
+    assert outcome.images == []
+    # 一帧都没出来：单次调用目录必须清掉，不留空壳
+    assert frames_dir.exists()
+    assert list(frames_dir.iterdir()) == []
+
+
+def test_run_argv_timeout_terminates_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ffmpeg 超时：收掉进程树并报 TOOL_TIMEOUT，不能挂死工具调用。"""
+    stopped: list[object] = []
+
+    class HangingProc:
+        returncode: int | None = None
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await asyncio.sleep(5)
+            return b"", b""
+
+    async def fake_spawn(argv: list[str], workdir: Path) -> HangingProc:
+        return HangingProc()
+
+    async def fake_terminate(proc: object) -> None:
+        stopped.append(proc)
+
+    monkeypatch.setattr(media_module, "spawn_argv", fake_spawn)
+    monkeypatch.setattr(media_module, "terminate", fake_terminate)
+
+    with pytest.raises(ExecError) as exc:
+        asyncio.run(media_module._run_argv(["ffmpeg"], tmp_path, timeout_s=0.01))
+
+    assert exc.value.code is ErrorCode.TOOL_TIMEOUT
+    assert len(stopped) == 1
+
+
+def test_default_tools_register_read_video(tmp_path: Path) -> None:
+    execution = LocalExecution(Workspace(tmp_path))
+    tools = {tool.name: tool for tool in build_default_tools(execution)}
+
+    assert "read_video" in tools
+    definition = tools["read_video"]
+    assert definition.danger is DangerLevel.READ
+    assert definition.always_visible is True
+    # 抽帧要起 ffmpeg 子进程，必须串行，不能与并发工具一起跑
+    assert definition.concurrency_safe is False
+    assert definition.timeout_s == 120.0
+    assert "100.0 MB" in definition.description
+    assert "LLM_NO_IMAGE_INPUT" in definition.description
+    assert "ffmpeg" in definition.description
+
+    tuned = {
+        tool.name: tool
+        for tool in build_default_tools(execution, max_video_bytes=1024, max_video_frames=3)
+    }["read_video"]
+    assert "1.0 KB" in tuned.description
+    assert "默认抽 3 帧" in tuned.description
+
+    clamped = {
+        tool.name: tool
+        for tool in build_default_tools(execution, max_video_frames=MAX_VIDEO_FRAMES + 5)
+    }["read_video"]
+    assert f"默认抽 {MAX_VIDEO_FRAMES} 帧" in clamped.description
+
+
+def test_settings_media_video_defaults(tmp_path: Path) -> None:
+    default = Settings.load(workspace=tmp_path, env={}, dotenv=False)
+    assert default.media_max_video_bytes == DEFAULT_MAX_VIDEO_BYTES
+    assert default.media_max_video_frames == DEFAULT_MAX_VIDEO_FRAMES
+    assert default.media_frames_dir == default.data_dir / "media" / "frames"
+
+    loaded = Settings.load(
+        workspace=tmp_path,
+        env={"UA_MEDIA_MAX_VIDEO_BYTES": "4096", "UA_MEDIA_MAX_VIDEO_FRAMES": "4"},
+        dotenv=False,
+    )
+    assert loaded.media_max_video_bytes == 4096
+    assert loaded.media_max_video_frames == 4

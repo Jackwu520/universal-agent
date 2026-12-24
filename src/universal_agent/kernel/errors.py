@@ -63,8 +63,9 @@ class ErrorCode(StrEnum):
     EXEC_FAILED = "EXEC_FAILED"
     EXEC_PATH_ESCAPE = "EXEC_PATH_ESCAPE"
 
-    # —— 媒体（read_image / 后续 read_video）——
-    # 文件存在且路径合法，但不是可用的媒体：格式不支持、空文件、超过大小上限。
+    # —— 媒体（read_image / read_video）——
+    # 文件存在且路径合法，但不是可用的媒体：格式不支持、空文件、超过大小上限，
+    # 或视频读不出时长/抽不出任何帧。
     # 与 TOOL_INVALID_ARGUMENTS 分开：参数没写错，重试同一参数也不会变，只能换文件。
     MEDIA_UNSUPPORTED = "MEDIA_UNSUPPORTED"
 

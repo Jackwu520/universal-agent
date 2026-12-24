@@ -87,6 +87,8 @@ UA_MOBILE_VISION_MODEL:
 UA_MOBILE_VISION_AUTO: false  # 控件树不可用时自动看图；布尔开关（on/off 均可），默认关
 UA_LLM_IMAGES: false          # 主模型直接看截图；布尔开关（on/off 均可），默认关
 UA_MEDIA_MAX_IMAGE_BYTES: 5242880  # read_image 单张图片上限（字节，默认 5 MiB）；超限拒绝并提示压缩
+UA_MEDIA_MAX_VIDEO_BYTES: 104857600  # read_video 单文件上限（字节，默认 100 MiB）；超限拒绝并提示裁剪
+UA_MEDIA_MAX_VIDEO_FRAMES: 6         # read_video 默认抽帧数（1–12）；每帧作为图片发给模型
 
 # —— 新闻 ——
 UA_NEWS_DAYS: 7

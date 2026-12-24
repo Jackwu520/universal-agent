@@ -792,6 +792,9 @@ class Runtime(RuntimeSupport):
                 execution,
                 jobs=exec_jobs,
                 max_image_bytes=settings.media_max_image_bytes,
+                max_video_bytes=settings.media_max_video_bytes,
+                max_video_frames=settings.media_max_video_frames,
+                frames_dir=settings.media_frames_dir,
             )
         )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，

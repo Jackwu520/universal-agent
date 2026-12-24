@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,7 +29,7 @@ from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.tool.execution.handles import ExecRegistry
-from universal_agent.tool.execution.local import LocalExecution
+from universal_agent.tool.execution.local import LocalExecution, Workspace
 from universal_agent.tool.types import (
     ToolDefinition,
     _compact_tool_parameters,
@@ -37,7 +38,7 @@ from universal_agent.tool.types import (
 
 
 def _all_tool_defs() -> list[ToolDefinition]:
-    execution = LocalExecution(__import__("pathlib").Path("."))
+    execution = LocalExecution(Workspace(Path(".")))
     jobs = ExecRegistry()
     return [
         *build_file_tools(execution),

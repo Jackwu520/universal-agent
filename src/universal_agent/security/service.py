@@ -75,6 +75,7 @@ _READ_TOOLS = frozenset(
     {
         "read_file",
         "read_image",
+        "read_video",
         "list_dir",
         "glob_files",
         "grep",

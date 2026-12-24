@@ -147,3 +147,55 @@ def test_utf8_beats_extension_hint() -> None:
     """P1 回归：合法中文文本叫 .png 也按文本读，不单凭后缀。"""
     info = sniff_bytes("这是一段普通中文文本".encode(), ext=".png")
     assert info.kind == "text", f"got {info}"
+
+
+# ---------------------------------------------------------------------------
+# read_video 前置初筛：常见视频容器按文件头识别（不依赖 ffprobe）
+# ---------------------------------------------------------------------------
+_MP4_HEAD = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 40
+_WEBM_HEAD = b"\x1a\x45\xdf\xa3\x01\x00\x00\x00\x00\x00\x00\x1f" + b"\x00" * 40
+_AVI_HEAD = b"RIFF\x00\x00\x00\x00AVI LIST" + b"\x00" * 40
+_FLV_HEAD = b"FLV\x01\x05\x00\x00\x00\x09" + b"\x00" * 40
+
+
+@pytest.mark.parametrize(
+    ("head", "label"),
+    [
+        (_MP4_HEAD, "MP4/MOV"),
+        (_WEBM_HEAD, "WebM/MKV"),
+        (_AVI_HEAD, "AVI"),
+        (_FLV_HEAD, "FLV"),
+    ],
+    ids=["mp4", "webm", "avi", "flv"],
+)
+def test_video_containers_detected_by_magic(head: bytes, label: str) -> None:
+    """视频容器走 magic 判定；MP4 的 ftyp 在偏移 4 且零字节是合法 UTF-8，必须先于文本探测。"""
+    info = sniff_bytes(head)
+    assert info.kind == "video", f"got {info}"
+    assert label in info.label
+    assert "read_video" in info.describe("clip")
+
+
+def test_video_head_describe_points_to_read_video(exe: LocalExecution, tmp_path: Path) -> None:
+    """read_file 读到视频：不返回乱码，说明这是视频并指向 read_video。"""
+    (tmp_path / "clip.mp4").write_bytes(_MP4_HEAD)
+
+    text, trunc = asyncio.run(exe.read_text("clip.mp4"))
+
+    assert trunc is False
+    assert "MP4/MOV 视频" in text
+    assert "不是文本" in text and "read_video" in text
+    assert "\ufffd" not in text
+
+
+def test_video_extension_hint_when_signature_truncated() -> None:
+    """文件头既不是文本也够不到 ftyp 时，视频扩展名做旁证。"""
+    info = sniff_bytes(b"\xff\xfe\x81\x00cut", ext=".mp4")
+    assert info.kind == "video", f"got {info}"
+    assert info.label == "MP4 视频"
+
+
+def test_text_renamed_to_mp4_is_still_text() -> None:
+    """合法的中文文本叫 .mp4 也按文本读——后缀不能把文本判成视频。"""
+    info = sniff_bytes("这其实是一段文字，只是改了后缀。".encode(), ext=".mp4")
+    assert info.kind == "text", f"got {info}"

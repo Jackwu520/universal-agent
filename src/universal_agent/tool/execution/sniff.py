@@ -6,7 +6,8 @@ errors='replace')``。PNG 被替换解码成乱码，``splitlines()`` 再把它�
 
 本模块只回答一个问题：**这批字节能不能当文本读？** 三条原则：
 
-1. **签名优先。** PNG/JPEG/GIF/WebP/BMP/PDF/ZIP(OOXML) 都有稳定的 magic bytes；
+1. **签名优先。** PNG/JPEG/GIF/WebP/BMP/PDF/ZIP(OOXML) 与常见视频容器
+   （MP4/MOV 的 `ftyp`、WebM/MKV 的 EBML、AVI、FLV）都有稳定的 magic bytes；
    文件改名也骗不过签名——这是"不得仅凭后缀判断"的落地方式。
 2. **UTF-8 探测先于扩展名。** 签名未命中时先做严格 UTF-8 探测（用增量解码器
    容忍 64 字节边界截断的多字节字符）：合法中文文本即使叫 `.png` 也按文本读。
@@ -51,6 +52,18 @@ _EXT_KIND: dict[str, tuple[str, str]] = {
     ".gif": ("image", "GIF 图片"),
     ".webp": ("image", "WebP 图片"),
     ".bmp": ("image", "BMP 图片"),
+    ".mp4": ("video", "MP4 视频"),
+    ".m4v": ("video", "MP4 视频"),
+    ".mov": ("video", "MOV 视频"),
+    ".webm": ("video", "WebM 视频"),
+    ".mkv": ("video", "MKV 视频"),
+    ".avi": ("video", "AVI 视频"),
+    ".flv": ("video", "FLV 视频"),
+    ".wmv": ("video", "WMV 视频"),
+    ".mpg": ("video", "MPEG 视频"),
+    ".mpeg": ("video", "MPEG 视频"),
+    ".3gp": ("video", "3GP 视频"),
+    ".ts": ("video", "MPEG-TS 视频"),
     ".pdf": ("document", "PDF 文档"),
     ".docx": ("document", "Word 文档（docx）"),
     ".xlsx": ("document", "Excel 文档（xlsx）"),
@@ -61,12 +74,34 @@ _EXT_KIND: dict[str, tuple[str, str]] = {
     ".rar": ("archive", "RAR 压缩包"),
 }
 
+# `read_video` 用来初筛"这是不是可能为视频"的扩展名旁证（最终由 ffprobe 判定）。
+VIDEO_EXTENSIONS: frozenset[str] = frozenset(
+    ext for ext, (kind, _label) in _EXT_KIND.items() if kind == "video"
+)
+
+
+def video_container_label(head: bytes) -> str | None:
+    """按文件头识别常见视频容器；看不懂返回 None（不替代 ffprobe 的解码判定）。
+
+    MP4/MOV 的 `ftyp` 在偏移 4（前面是 4 字节 box 长度），所以不能走前缀式
+    `_SIGNATURES` 循环；AVI 与 WebP 共享 `RIFF` 前缀，靠偏移 8 的 `AVI ` 区分。
+    """
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "MP4/MOV 视频"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "WebM/MKV 视频"
+    if head.startswith(b"RIFF") and head[8:12] == b"AVI ":
+        return "AVI 视频"
+    if head.startswith(b"FLV\x01"):
+        return "FLV 视频"
+    return None
+
 
 @dataclass(frozen=True, slots=True)
 class BinaryInfo:
     """探测结果：``kind`` 为 text 时没有 ``note``，调用方照常解码。"""
 
-    kind: str  # text | image | document | archive
+    kind: str  # text | image | video | document | archive
     label: str = ""
     width: int | None = None
     height: int | None = None
@@ -80,6 +115,12 @@ class BinaryInfo:
                 f"{head}。这是图片文件，不是文本；read_file 不返回二进制乱码。"
                 "请改用 read_image 工具查看（需要模型支持图片输入；"
                 "聊天窗口直接附图也可以）。"
+            )
+        if self.kind == "video":
+            return (
+                f"{head}。这是视频文件，不是文本；read_file 不解析视频画面。"
+                "请改用 read_video 工具查看（用本机 ffmpeg 均匀抽帧成图片交给模型，"
+                "需要模型支持图片输入）。"
             )
         if self.kind == "document":
             return (
@@ -155,6 +196,12 @@ def sniff_bytes(head: bytes, *, ext: str = "") -> BinaryInfo:
         w, h = _image_size(head, kind)
         return BinaryInfo(kind, label, w, h)
 
+    # 1b) 视频容器：magic 不在文件开头（MP4 的 ftyp 在偏移 4），单独判定。
+    #     必须放在 UTF-8 探测之前——"ftyp" + 零字节是合法 UTF-8，会被误判成文本。
+    video_label = video_container_label(head)
+    if video_label is not None:
+        return BinaryInfo("video", video_label)
+
     # 2) 严格 UTF-8 探测，优先于扩展名旁证——"不得仅凭后缀判断"。
     #    边界处理：head 只有 64 字节，可能把一个多字节汉字截断在末尾；
     #    用增量解码器（final=False），被截断的尾字节先缓存而不是报错。
@@ -175,4 +222,10 @@ def sniff_bytes(head: bytes, *, ext: str = "") -> BinaryInfo:
     return BinaryInfo("archive", "无法识别的二进制文件")
 
 
-__all__ = ["PROBE_BYTES", "BinaryInfo", "sniff_bytes"]
+__all__ = [
+    "PROBE_BYTES",
+    "VIDEO_EXTENSIONS",
+    "BinaryInfo",
+    "sniff_bytes",
+    "video_container_label",
+]
