@@ -228,7 +228,13 @@ async def test_foreground_subagent_keeps_foreground_semantics(tmp_path: Path) ->
         text_stream("子任务结束"),
         text_stream("父代理结束"),
     ]
-    runtime, _ = await runtime_for(tmp_path, script, permission=PermissionMode.ALLOW)
+    # 本用例验证的是"前台子代理不继承后台无人值守守卫"这一语义，需要真实 cmd 落盘。
+    # 默认 shell_sandbox=subagent 会在子代理 shell 上叠加进程沙箱；本开发机宿主注入的
+    # DLL 在 Low 完整性下无法加载（cmd.exe exit 5），与本用例要验证的守卫语义无关，
+    # 故此处固定关闭沙箱。沙箱本身由 tests/unit/test_shell_sandbox.py 与实测证据覆盖。
+    runtime, _ = await runtime_for(
+        tmp_path, script, permission=PermissionMode.ALLOW, shell_sandbox="off"
+    )
     try:
         log = await runtime.new_session(title="前台父会话")
         agent = runtime.agent(log, permission=PermissionMode.ALLOW, background=False)

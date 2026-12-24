@@ -821,6 +821,7 @@ class Runtime(RuntimeSupport):
                 max_video_frames=settings.media_max_video_frames,
                 frames_dir=settings.media_frames_dir,
                 changes=change_journal,
+                shell_sandbox=settings.shell_sandbox,
             )
         )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
@@ -2455,6 +2456,7 @@ class Runtime(RuntimeSupport):
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
         max_chars_override: int | None = None,
+        is_subagent: bool = False,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -2471,6 +2473,7 @@ class Runtime(RuntimeSupport):
             permission_grant=permission_grant,
             subject=subject,
             max_chars_override=max_chars_override,
+            is_subagent=is_subagent,
         )
         created = Agent(
             log=log,

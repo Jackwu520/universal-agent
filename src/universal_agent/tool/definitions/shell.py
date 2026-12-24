@@ -306,6 +306,8 @@ def build_shell_tools(
     execution: LocalExecution,
     jobs: ExecRegistry | None = None,
     shell_env: ShellEnvironment | None = None,
+    *,
+    sandbox_mode: str = "off",
 ) -> list[ToolDefinition]:
     """装配 `shell` / `exec_argv` / `shell_output` / `shell_kill`。
 
@@ -315,9 +317,25 @@ def build_shell_tools(
 
     `shell_env` 可注入以便测试固定环境；不传就现场探测一次。工具描述据此动态生成，
     不再用 `os.name` 猜 shell 方言。
+
+    `sandbox_mode` 决定哪些调用走进程级沙箱（仅 Windows 实现，非 Windows fail-closed）：
+    `off` 永不沙箱；`always` 始终沙箱；`subagent` 只在子代理里沙箱（看本回合服务袋的
+    `is_subagent` 标记）。**未知值按开启沙箱处理（fail-closed）**：配置写错不能静默
+    把子代理命令降级成裸跑。
     """
     registry = jobs or ExecRegistry()
     env = shell_env or detect_shell_environment()
+    normalized_mode = sandbox_mode.strip().lower() if isinstance(sandbox_mode, str) else ""
+
+    def _sandbox_for(ctx: ToolContext) -> bool:
+        if normalized_mode == "off":
+            return False
+        if normalized_mode == "always":
+            return True
+        if normalized_mode == "subagent":
+            return bool(ctx.services.get("is_subagent"))
+        # 未知模式：保守按"开启沙箱"（fail-closed），绝不裸跑。
+        return True
 
     async def _finish(
         handle: ExecHandle,
@@ -421,10 +439,11 @@ def build_shell_tools(
                     is_error=True,
                     code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
                 )
+        sandbox = _sandbox_for(ctx)
         handle = (
-            await execution.start_argv(argv, cwd=args.cwd)
+            await execution.start_argv(argv, cwd=args.cwd, sandbox=sandbox)
             if argv is not None
-            else await execution.start(args.command, cwd=args.cwd)
+            else await execution.start(args.command, cwd=args.cwd, sandbox=sandbox)
         )
         effective = args.shell if args.shell is not ShellKind.AUTO else env.default
         return await _finish(
@@ -435,7 +454,7 @@ def build_shell_tools(
         )
 
     async def exec_argv(ctx: ToolContext, args: ExecArgvArgs) -> ToolOutcome:
-        handle = await execution.start_argv(args.argv, cwd=args.cwd)
+        handle = await execution.start_argv(args.argv, cwd=args.cwd, sandbox=_sandbox_for(ctx))
         return await _finish(handle, timeout_s=args.timeout_s, cancel=ctx.cancel)
 
     async def shell_output(ctx: ToolContext, args: ShellOutputArgs) -> ToolOutcome:

@@ -522,6 +522,7 @@ class RuntimeSupport:
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
         max_chars_override: int | None = None,
+        is_subagent: bool = False,
     ) -> Agent:
         raise NotImplementedError
 
@@ -1025,6 +1026,7 @@ class RuntimeSupport:
         permission_grant: PermissionGrant | None = None,
         subject: str | None = None,
         max_chars_override: int | None = None,
+        is_subagent: bool = False,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1256,6 +1258,10 @@ class RuntimeSupport:
             # 拿不到 spawner，因此无法再派后台子代理（递归边界不变）。
             "subagent_runs": self.subagent_runs,
         }
+        # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
+        # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。
+        if is_subagent:
+            services["is_subagent"] = True
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:
             services["reminders"] = self.reminders
@@ -1514,6 +1520,8 @@ class RuntimeSupport:
                     config=None,
                     max_chars_override=max_chars if request.readonly else None,
                     subject=f"subagent:{child_task_id or child_log.session_id}",
+                    # 子代理标记：`shell_sandbox=subagent`（默认）据此启用进程级沙箱。
+                    is_subagent=True,
                 )
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级

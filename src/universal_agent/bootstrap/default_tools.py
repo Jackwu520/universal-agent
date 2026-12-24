@@ -40,6 +40,7 @@ def build_default_tools(
     max_video_frames: int | None = None,
     frames_dir: Path | None = None,
     changes: ChangeJournal | None = None,
+    shell_sandbox: str = "off",
 ) -> list[ToolDefinition]:
     """装配全部内置工具。
 
@@ -56,6 +57,10 @@ def build_default_tools(
 
     `changes` 是变更台账（写前备份，用于 `revert_change`）：不传时写入仍带 diff 与观察
     守卫，但不留备份；产品层传 `data_dir/changes`，测试可按需注入。
+
+    `shell_sandbox` 透传给 `build_shell_tools(sandbox_mode=...)`：`off`/`subagent`/`always`。
+    默认 `off` 保持测试与工具装配的旧行为；产品层（`Runtime`）传 `settings.shell_sandbox`
+    （默认 `subagent`）。未知值在工具层按开启沙箱处理（fail-closed）。
     """
     registry = jobs or ExecRegistry()
     image_limit = DEFAULT_MAX_IMAGE_BYTES if max_image_bytes is None else max_image_bytes
@@ -79,7 +84,7 @@ def build_default_tools(
         *build_delete_tools(execution),
         # 源码大纲与文件工具同源：只读定位 + 可选分节注释维护（写动作由 danger_when 细化）。
         *build_code_outline_tools(execution),
-        *build_shell_tools(execution, registry, shell_env),
+        *build_shell_tools(execution, registry, shell_env, sandbox_mode=shell_sandbox),
         *build_goal_tools(),
         build_todo_tool(),
         build_task_tool(),
