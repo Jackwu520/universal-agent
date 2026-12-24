@@ -173,6 +173,15 @@ class AmendGoalRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class ChangeForceRequest(BaseModel):
+    """变更审阅写操作（回滚/全部回滚）的请求体。
+
+    `force=true` 才允许覆盖"变更之后又被改过"的文件；默认拒绝（409 FS_STALE_VERSION）。
+    """
+
+    force: bool = False
+
+
 class InboxText(BaseModel):
     """`/steer` 与 `/inject` 的请求体。
 
