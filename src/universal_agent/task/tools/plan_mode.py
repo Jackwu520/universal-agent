@@ -81,7 +81,7 @@ class PlanModeArgs(BaseModel):
 
     action: Literal["enter", "exit", "status"] = Field(
         default="status",
-        description="enter 进入规划模式；exit 退出恢复写/执行；status 查询当前状态（默认）",
+        description="enter 进入；exit 退出；status 查询（默认）",
     )
 
 
@@ -94,12 +94,10 @@ class PlanStepProposal(BaseModel):
     id: str = Field(
         default="",
         max_length=64,
-        description="步骤 id（可省略，自动生成 s1..sN；显式给出时 1..64 位字母/数字/下划线/连字符）",
+        description="步骤 id（可省略，自动生成 s1..sN）",
     )
-    title: str = Field(min_length=1, max_length=200, description="步骤标题（要做什么）")
-    depends_on: list[str] = Field(
-        default_factory=list, description="前置步骤 id 列表（必须引用同一计划内已给出的 id）"
-    )
+    title: str = Field(min_length=1, max_length=200, description="步骤标题")
+    depends_on: list[str] = Field(default_factory=list, description="前置步骤 id")
 
     @model_validator(mode="after")
     def _check_id(self) -> PlanStepProposal:
@@ -111,11 +109,9 @@ class PlanStepProposal(BaseModel):
 class SubmitPlanArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    summary: str = Field(
-        min_length=1, max_length=2000, description="计划摘要：要做什么、为什么、验收口径"
-    )
+    summary: str = Field(min_length=1, max_length=2000, description="计划摘要与验收口径")
     steps: list[PlanStepProposal] = Field(
-        min_length=1, max_length=30, description="执行步骤（1–30 步）；每项 id/title/depends_on"
+        min_length=1, max_length=30, description="执行步骤（1–30 步）"
     )
 
     @model_validator(mode="after")
@@ -257,10 +253,9 @@ def build_plan_mode_tools() -> list[ToolDefinition]:
             category="planning",
             always_visible=False,
             description=(
-                "规划模式开关：进入后写/执行类工具在执行前被拒绝（只读与规划类工具仍可用）；"
-                "用 submit_plan 提交计划待用户批准（批准后退出规划模式并写入任务 DAG），"
-                '或 action="exit" 直接退出恢复写/执行。action 取 enter / exit / status（默认 status）。'
-                "仅主会话可用（子代理禁用）。"
+                "规划模式开关：进入后写/执行类工具被拒绝（只读与规划类可用）；"
+                "用 submit_plan 提交计划待批（批准后退出并写入任务 DAG），"
+                '或 action="exit" 退出。仅主会话可用。'
             ),
             args_model=PlanModeArgs,
             handler=plan_mode,
@@ -275,11 +270,9 @@ def build_plan_mode_tools() -> list[ToolDefinition]:
             category="planning",
             always_visible=False,
             description=(
-                "提交执行计划待用户批准（强制逐次确认）：批准后退出规划模式，并把计划写入"
-                "当前统一任务的计划 DAG（若有活动任务）；拒绝则保持规划模式。"
-                "summary 说明目标与验收口径；steps 为 1–30 步，每项含 id（可省略，自动生成 "
-                "s1..sN）、title、depends_on（前置步骤 id；有依赖即按 DAG 排程）。"
-                "仅主会话可用（子代理禁用）。"
+                "提交执行计划待用户批准（强制逐次确认）：批准后退出规划模式并把步骤写入当前"
+                "任务 DAG（若有活动任务）；拒绝则保持规划模式。steps 为 1–30 步"
+                "（id 可省略自动生成 s1..sN，title，depends_on）。仅主会话可用。"
             ),
             args_model=SubmitPlanArgs,
             handler=submit_plan,

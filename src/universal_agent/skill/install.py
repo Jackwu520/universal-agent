@@ -156,27 +156,23 @@ def _parse_reason(exc: BaseException) -> str:
 class InstallSkillArgs(BaseModel):
     url: str | None = Field(
         default=None,
-        description=(
-            "SKILL.md 直链或 ZIP 技能包链接（https；GitHub 要用 raw/release 直链）。与 path 二选一"
-        ),
+        description=("SKILL.md 或 ZIP 链接（https；GitHub 用 raw/release 直链）；与 path 二选一"),
     )
     path: str | None = Field(
         default=None,
         description=(
-            "本地完整技能文件夹或 ZIP 包路径（与 url 二选一）。"
-            "文件夹内应有 SKILL.md，可包含 scripts/ references/ assets/ templates/ 等资源"
+            "本地技能文件夹或 ZIP 路径（与 url 二选一）；"
+            "文件夹内须有 SKILL.md，可含 scripts/ references/ assets/ templates/ 等资源"
         ),
     )
     name: str | None = Field(
-        default=None, description=f"覆盖技能名；不填就用 frontmatter 里的 name。格式：{_NAME_HINT}"
+        default=None, description=f"覆盖技能名；不填用 frontmatter 的 name。格式：{_NAME_HINT}"
     )
-    overwrite: bool = Field(
-        default=False, description="同名技能已存在时是否覆盖（更新技能；会替换旧目录内容）"
-    )
+    overwrite: bool = Field(default=False, description="同名技能已存在时是否覆盖（替换旧目录内容）")
 
 
 class UninstallSkillArgs(BaseModel):
-    name: str = Field(description="要卸载的技能名（删除 <skills_dir>/<name> 目录）")
+    name: str = Field(description="要卸载的技能名")
 
 
 # —— 路径与条目校验 ——
@@ -704,10 +700,10 @@ def build_skill_tools(
         ToolDefinition(
             name="install_skill",
             description=(
-                "安装技能：从 https 链接下载 SKILL.md 或 ZIP 技能包，或从本地技能文件夹/ZIP 导入。"
-                "完整保留脚本、参考资料、模板等附属资源，记录来源与内容指纹；"
+                "安装技能：从 https 链接下载 SKILL.md/ZIP，或从本地技能文件夹/ZIP 导入；"
+                "保留脚本、参考资料、模板等资源，记录来源与内容指纹；"
                 "安装前校验格式与安全边界（路径穿越/符号链接/大小），失败不落盘。"
-                "技能是注入提示词的指令与资源，不会自动执行脚本或安装依赖。"
+                "技能只是注入提示词的指令与资源，不会自动执行脚本或安装依赖。"
             ),
             args_model=InstallSkillArgs,
             handler=install_skill,
@@ -715,7 +711,7 @@ def build_skill_tools(
         ),
         ToolDefinition(
             name="uninstall_skill",
-            description="卸载（删除）一个已安装的技能及其附属资源目录。不可恢复。",
+            description="卸载已安装技能及其资源目录，不可恢复。",
             args_model=UninstallSkillArgs,
             handler=uninstall_skill_tool,
             danger=DangerLevel.DESTRUCTIVE,

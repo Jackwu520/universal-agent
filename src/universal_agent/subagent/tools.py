@@ -102,44 +102,37 @@ class TaskArgs(BaseModel):
     description: str = Field(
         min_length=2,
         max_length=40,
-        description="3–6 个字的任务标题，会成为子会话的名字，用于事后回看",
+        description="3–6 字任务标题，用作子会话名",
     )
     prompt: str = Field(
         min_length=1,
         description=(
-            "交给子代理的完整任务描述。它看不到当前对话，所以背景、目标、"
-            "验收标准都要写进来；不要写「参考上面的内容」。"
+            "自包含任务说明：子代理看不到当前对话，背景、目标、"
+            "验收标准都要写进来；别写「参考上面」。"
         ),
     )
     capabilities: list[str] | None = Field(
         default=None,
-        description=(
-            '只把这些工具交给子代理（glob，如 ["home_*"]）。不填则继承当前 Agent 的工具集。'
-            "子代理不会得到比你更多的工具。"
-        ),
+        description=('只给子代理这些工具（glob，如 ["home_*"]）；不填继承当前工具集，不会更多。'),
     )
     readonly: bool = Field(
         default=False,
         description=(
-            "只读子代理：只能读文件/搜索/查询，不能写文件或执行命令（由执行层强制）。"
-            "调查、梳理、资料分析类任务用 true——这类子代理可并行，快且不会改坏工作区。"
-            "需要改文件的实现任务用 false（默认），会串行执行。"
+            "true=只读（只能读/搜/查，执行层强制），适合调查梳理，可并行；"
+            "false（默认）=可写，串行执行。"
         ),
     )
     step_id: str | None = Field(
         default=None,
         description=(
-            "当前统一任务中的计划步骤 id（可选）。DAG 节点委派给子代理时传它，"
-            "完成后结论会写回该节点；不传则只作为独立子会话/子任务。"
+            "（可选）统一任务的计划步骤 id：DAG 节点委派时传，结论写回该节点；不传则是独立子会话。"
         ),
     )
     mode: Literal["blocking", "background"] = Field(
         default="blocking",
         description=(
-            "执行模式：blocking（默认，等待子代理完成并拿回结论）或 "
-            "background（提交后立即返回 run_id，主代理继续做别的事；"
-            "之后用 task_status 查询（传 wait=true 可等待并取回结果）。"
-            "写入型子代理（readonly=false）一律阻塞，避免写入并发竞争。"
+            "blocking（默认，等子代理完成拿结论）或 background（立即返回 run_id，"
+            "再用 task_status 查结果，wait=true 等待）；写入型（readonly=false）强制阻塞。"
         ),
     )
 
@@ -257,13 +250,12 @@ def build_task_tool() -> ToolDefinition:
         always_visible=False,
         description=(
             "把可独立完成、会产生大量中间输出的子任务交给子代理，只拿回结论。"
-            "【适合】跨文件/模块的调查梳理、独立资料分析、需读很多文件再归纳——用 readonly=true，可并行、不碰工作区。"
-            "【不适合】需和用户来回确认的事、一两次调用就能完成的琐事——自己做。"
-            "【用法】一条消息里发多个 readonly=true 的 task 即并行；改文件的任务用 readonly=false，串行。"
-            "子代理看不到当前对话，prompt 必须自包含。"
-            "DAG 节点委派传 step_id，结论写回该节点（不等于核验通过）；子代理继承当前权限档位。"
-            "【后台】多个独立只读调查传 mode=background 立即拿 run_id，再用 task_status 取结果（wait=true 等待）；"
-            "写入型强制阻塞。"
+            "【适合】跨文件/模块调查、独立资料分析——readonly=true，可并行、不碰工作区。"
+            "【不适合】需与用户来回确认的事、一两次调用能做完的琐事——自己做。"
+            "【用法】一条消息里发多个 readonly=true 的 task 即并行；改文件用 readonly=false，串行；"
+            "子代理看不到当前对话，prompt 必须自包含；DAG 节点委派传 step_id，结论写回该节点（不等于核验通过）；"
+            "继承当前权限档位。"
+            "【后台】只读调查传 mode=background 立即拿 run_id，再用 task_status 取结果；写入型强制阻塞。"
         ),
         args_model=TaskArgs,
         handler=task,
@@ -282,12 +274,12 @@ def build_task_tool() -> ToolDefinition:
 
 
 class TaskStatusArgs(BaseModel):
-    run_id: str = Field(default="", description="后台子代理 run_id；留空列出本会话全部后台子代理。")
+    run_id: str = Field(default="", description="后台子代理 run_id；留空列出本会话全部")
     wait: bool = Field(
         default=False,
-        description="为真时等待运行结束（有上限，不轮询），否则只查当前状态。",
+        description="true 时等待结束（有上限，不轮询），否则只查当前状态。",
     )
-    timeout_s: float = Field(default=60.0, ge=1, le=600, description="wait 的最长等待秒数。")
+    timeout_s: float = Field(default=60.0, ge=1, le=600, description="wait 最长秒数")
 
 
 def build_task_status_tool() -> ToolDefinition:
@@ -333,8 +325,8 @@ def build_task_status_tool() -> ToolDefinition:
         category="delegation",
         always_visible=False,
         description=(
-            "查询后台子代理状态：传 run_id 查单个（wait=true 可等待完成并取回结果），"
-            "不传则列出本会话全部后台子代理。结果回传后完整结论在子会话里。"
+            "查询后台子代理状态：传 run_id 查单个（wait=true 等待并取回结果），"
+            "不传列出本会话全部；完整结论在子会话里。"
         ),
         args_model=TaskStatusArgs,
         handler=task_status,

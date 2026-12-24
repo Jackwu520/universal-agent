@@ -110,16 +110,14 @@ def _registry(ctx: ToolContext) -> tuple[TeamRunRegistryLike | None, ToolOutcome
 
 
 class AgentTreeArgs(BaseModel):
-    depth: int = Field(default=3, ge=1, le=5, description="向下展开的层数（1 = 只看直接子会话）。")
-    max_nodes: int = Field(default=100, ge=1, le=200, description="最多返回多少个会话节点。")
+    depth: int = Field(default=3, ge=1, le=5, description="展开层数（1=只看直接子会话）")
+    max_nodes: int = Field(default=100, ge=1, le=200, description="节点上限")
 
 
 class AgentStopArgs(BaseModel):
-    run_id: str = Field(
-        default="", description="后台子代理 run_id（与 child_session 至少给一个）。"
-    )
-    child_session: str = Field(default="", description="子代理会话 id（与 run_id 至少给一个）。")
-    reason: str = Field(default="", max_length=200, description="停止原因（写入取消记录）。")
+    run_id: str = Field(default="", description="后台子代理 run_id（与 child_session 至少一个）")
+    child_session: str = Field(default="", description="子代理会话 id（与 run_id 至少一个）")
+    reason: str = Field(default="", max_length=200, description="停止原因")
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentStopArgs:
@@ -129,15 +127,9 @@ class AgentStopArgs(BaseModel):
 
 
 class AgentSendArgs(BaseModel):
-    child_session: str = Field(
-        default="", description="目标子代理会话 id（与 run_id 至少给一个）。"
-    )
-    run_id: str = Field(
-        default="", description="后台子代理 run_id（与 child_session 至少给一个）。"
-    )
-    message: str = Field(
-        min_length=1, max_length=4000, description="注入给运行中子代理的消息（下一步即生效）。"
-    )
+    child_session: str = Field(default="", description="目标子代理会话 id（与 run_id 至少一个）")
+    run_id: str = Field(default="", description="后台子代理 run_id（与 child_session 至少一个）")
+    message: str = Field(min_length=1, max_length=4000, description="要注入的消息")
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentSendArgs:
@@ -147,10 +139,8 @@ class AgentSendArgs(BaseModel):
 
 
 class AgentCompactArgs(BaseModel):
-    run_id: str = Field(
-        default="", description="后台子代理 run_id（与 child_session 至少给一个）。"
-    )
-    child_session: str = Field(default="", description="子代理会话 id（与 run_id 至少给一个）。")
+    run_id: str = Field(default="", description="后台子代理 run_id（与 child_session 至少一个）")
+    child_session: str = Field(default="", description="子代理会话 id（与 run_id 至少一个）")
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentCompactArgs:
@@ -280,8 +270,8 @@ def build_agent_tree_tool() -> ToolDefinition:
         category="delegation",
         always_visible=False,
         description=(
-            "只读聚合当前会话派出的子代理树：子会话（含标题/创建时间/只读标记）与后台 run 状态。"
-            "只包含当前会话的后代；depth 控制展开层数，max_nodes 控制节点上限（截断时 truncated=true）。"
+            "只读查看当前会话派出的子代理树（子会话与后台 run 状态）；depth/max_nodes 控制"
+            "展开与上限，截断时 truncated=true。"
         ),
         args_model=AgentTreeArgs,
         handler=agent_tree,
@@ -379,8 +369,7 @@ def build_agent_stop_tool() -> ToolDefinition:
         category="delegation",
         always_visible=False,
         description=(
-            "停止本会话派出的后台子代理（按 run_id 或 child_session 定位）。"
-            "只能停本会话派出的（父可停子）；已结束的子代理返回 changed=false；"
+            "停止本会话派出的后台子代理（run_id 或 child_session）；已结束返回 changed=false；"
             "阻塞型子代理随父轮次执行，不能单独停止。"
         ),
         args_model=AgentStopArgs,
@@ -499,9 +488,8 @@ def build_agent_send_tool() -> ToolDefinition:
         category="delegation",
         always_visible=False,
         description=(
-            "向运行中的后台子代理注入一条消息（Agent.steer，下一步即生效）。"
-            "只能发给本会话派出且仍在运行的子代理；已结束的子会话不能续发消息，"
-            "请用 task 重新派发。按 run_id 定位需要该 run 已登记 child_session，否则请用 child_session。"
+            "向运行中的本会话后台子代理注入消息（下一步生效，Agent.steer）；已结束的子会话"
+            "请用 task 重新派发；按 run_id 定位需已登记 child_session。"
         ),
         args_model=AgentSendArgs,
         handler=agent_send,
@@ -589,9 +577,8 @@ def build_agent_compact_tool() -> ToolDefinition:
         category="delegation",
         always_visible=False,
         description=(
-            "请求压缩子代理上下文。子代理是一次性跑完一个 turn 的模型：没有安全通路时"
-            "明确返回 compacted=false（不假装成功）；子代理会在 step 边界按预算自动压缩，"
-            "已结束的子会话不再进入模型请求，无需压缩。"
+            "请求压缩子代理上下文；无安全通路时返回 compacted=false；子代理会在 step 边界"
+            "自动压缩，已结束子会话无需压缩。"
         ),
         args_model=AgentCompactArgs,
         handler=agent_compact,

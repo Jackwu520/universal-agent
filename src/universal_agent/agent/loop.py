@@ -1775,22 +1775,18 @@ class Agent(AgentSupport):
             key=lambda name: order_key(name),
         )
         # 紧预算下先保"说了要给"的集合，避免被逐 step 增长的对话历史挤掉：
-        # 发现模式常驻 tool_search/tool_load（否则模型无法继续发现）；活跃 Goal 的
-        # update_goal/get_goal（收尾必需）；已 tool_load 的工具（已承诺下一次提供定义）。
+        # 发现模式常驻 tool_search/tool_load（否则模型无法继续发现）、已 tool_load 的
+        # 工具（已承诺下一次提供定义），再保 Goal 入口 update_goal/get_goal（创建/收尾
+        # 正式 Goal 的唯一入口）。Goal 工具排在已承诺项之后：累加时 `continue` 不增加
+        # used，装不下就跳过而不是硬塞，这样发现模式的小预算不会被它挤掉已加载工具；
+        # 但发现模式无活跃 Goal 时也必须列入（否则紧预算下会被更便宜的常驻工具
+        # read_image/read_video 等挤掉，模型直接报告"工具列表里没有 update_goal"，
+        # 回归用例见 test_context2_loop 的 4K 窗口）。
         must_have: list[str] = []
         if discovery:
             must_have.extend(name for name in ("tool_search", "tool_load") if name in by_name)
-        goal = self._goal.get()
-        if goal is not None and not getattr(goal, "finished", False):
-            must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
-        elif not discovery:
-            # 发现关闭时声明集合就是全量工具：紧预算下即使尚未创建 Goal，也必须保住
-            # get_goal/update_goal（创建/收尾正式 Goal 的唯一入口）。否则默认工具表一
-            # 变厚（如 read_image/read_video 常驻）就会把它们挤出预算，模型直接报告
-            # "工具列表里没有 update_goal"（回归用例见 test_context2_loop 的 4K 窗口）。
-            must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
-        if discovery:
             must_have.extend(name for name in sorted(self._loaded_tools) if name in by_name)
+        must_have.extend(name for name in ("update_goal", "get_goal") if name in by_name)
         must_have = list(dict.fromkeys(must_have))
         must_set = set(must_have)
         ordered = must_have + [name for name in ordered_names if name not in must_set]

@@ -48,22 +48,20 @@ class AskUserService(Protocol):
 class QuestionOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    label: str = Field(min_length=1, max_length=80, description="选项文本（用户可点选）")
-    description: str = Field(default="", max_length=200, description="选项补充说明（可选）")
+    label: str = Field(min_length=1, max_length=80, description="选项文本")
+    description: str = Field(default="", max_length=200, description="选项说明（可选）")
 
 
 class QuestionItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    question: str = Field(min_length=1, max_length=500, description="要问用户的问题")
+    question: str = Field(min_length=1, max_length=500, description="问题")
     header: str = Field(default="", max_length=20, description="短标题（可选）")
     options: list[QuestionOption] | None = Field(
         default=None,
-        description="2–4 个选项；不填则自由文本回答",
+        description="2–4 个选项；不填则自由文本",
     )
-    multi_select: bool = Field(
-        default=False, description="选项是否可多选（仅当提供 options 时可用）"
-    )
+    multi_select: bool = Field(default=False, description="是否可多选（仅 options 可用）")
 
     @model_validator(mode="after")
     def _check_options(self) -> QuestionItem:
@@ -78,13 +76,13 @@ class AskUserArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     questions: list[QuestionItem] = Field(
-        min_length=1, max_length=8, description="要问用户的问题列表（1–8 个）"
+        min_length=1, max_length=8, description="问题列表（1–8 个）"
     )
     timeout_s: int = Field(
         default=300,
         ge=10,
         le=1800,
-        description="等待用户回答的超时秒数（10–1800，默认 300）",
+        description="超时秒数（10–1800，默认 300）",
     )
 
 
@@ -160,10 +158,9 @@ def build_ask_user_tool() -> ToolDefinition:
         category="planning",
         always_visible=False,
         description=(
-            "向用户提出 1–8 个结构化问题并等待回答；适合需求澄清、方案选择与需要用户拍板的取舍。"
-            "每题可带 2–4 个选项（用户点选；multi_select=true 可多选），不填 options 则由用户"
-            "自由文本回答；timeout_s 默认 300（10–1800）。超时未答或没有交互界面会返回错误"
-            "（不要臆造答案）。仅主会话可用（子代理禁用）。"
+            "向用户提出 1–8 个结构化问题并等待回答（需求澄清/方案取舍）。每题可带 2–4 个选项"
+            "（multi_select 可多选），否则自由文本；timeout_s 默认 300。超时或无交互界面会报错"
+            "（不要臆造答案）。仅主会话可用。"
         ),
         args_model=AskUserArgs,
         handler=_ask_user,

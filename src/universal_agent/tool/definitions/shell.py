@@ -66,22 +66,21 @@ _BLOCKED_MAX_MS = 300
 
 class ShellArgs(BaseModel):
     command: str = Field(description="要执行的 shell 命令，非交互式")
-    cwd: str | None = Field(default=None, description="工作目录（相对工作区根），默认根目录")
+    cwd: str | None = Field(default=None, description="工作目录（相对工作区根），默认根")
     timeout_s: float = Field(
         default=120.0,
         ge=0,
         le=600,
         description=(
             "最多等多少秒。0 = 不等待，立刻转后台。"
-            "预计跑很久的命令（扫描磁盘、装依赖、全量测试）先给 30 左右，转后台后再轮询输出。"
+            "慢命令（扫描磁盘、装依赖、全量测试）先给 30 左右，转后台后再轮询输出。"
         ),
     )
     shell: ShellKind = Field(
         default=ShellKind.AUTO,
         description=(
-            "用哪个解释器执行 command。auto=本机默认（Windows cmd / POSIX sh，兼容旧行为）；"
-            "也可显式选 cmd / powershell / bash / sh。显式选择时直接以 argv 启动解释器，"
-            "不再经过外层 cmd，适合必须写 bash 语法或多一层会被吃掉引号的场景。"
+            "解释器：auto=本机默认（Windows cmd / POSIX sh）；也可显式选 cmd/powershell/bash/sh"
+            "（直接以 argv 启动，不再经外层 cmd，适合必须写 bash 语法或引号会被吃掉的场景）。"
         ),
     )
 
@@ -90,16 +89,16 @@ class ExecArgvArgs(BaseModel):
     argv: list[str] = Field(
         min_length=1,
         description=(
-            "程序与参数组成的数组，逐项给出，例如 ['git', 'status', '--short']。"
-            "参数不经任何 shell 解析：空格、中文、$、引号都是普通字符。"
+            "程序与参数数组，如 ['git', 'status', '--short']；"
+            "不经任何 shell 解析（空格、中文、$、引号都是普通字符）。"
         ),
     )
-    cwd: str | None = Field(default=None, description="工作目录（相对工作区根），默认根目录")
+    cwd: str | None = Field(default=None, description="工作目录（相对工作区根），默认根")
     timeout_s: float = Field(
         default=120.0,
         ge=0,
         le=600,
-        description="最多等多少秒。0 = 不等待，立刻转后台；语义与 shell 完全相同。",
+        description="最多等多少秒；0 = 立刻转后台（语义同 shell）。",
     )
 
 
@@ -560,12 +559,12 @@ def build_shell_tools(
             # 按需发现：shell 常驻覆盖基础执行，argv 变体按需加载。
             always_visible=False,
             description=(
-                "按 argv 数组直接启动一个程序，参数**不经过任何 shell 解析**："
-                "空格、中文、$、引号都是普通字符。"
-                "固定程序（git / python / java / node 等）优先用这个，而不是拼命令字符串。"
-                "在 timeout_s 内结束就直接返回结果；没结束会**转入后台**并返回 job_id，"
-                "用 shell_output / shell_kill 读输出或终止（与 shell 同一套后台句柄）。\n"
-                "cwd 只能在当前工作区内。需要管道、重定向、通配符时才改用 shell。"
+                "按 argv 数组直接启动程序，参数不经过任何 shell 解析"
+                "（空格、中文、$、引号都是普通字符）；"
+                "固定程序（git/python/java/node 等）优先用它，别拼命令字符串。\n"
+                "timeout_s 内结束直接返回；否则转入后台并返回 job_id，"
+                "用 shell_output/shell_kill 读输出或终止（与 shell 同一套句柄）。"
+                "cwd 限工作区内；需要管道、重定向、通配符时改用 shell。"
             ),
             args_model=ExecArgvArgs,
             handler=exec_argv,

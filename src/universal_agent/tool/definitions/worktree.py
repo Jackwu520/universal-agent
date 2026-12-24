@@ -77,26 +77,22 @@ class WorktreeArgs(BaseModel):
 
     action: WorktreeAction = Field(
         default="list",
-        description=(
-            "操作：create 创建当前工作区的隔离快照并路由过去；list 列出本会话快照；"
-            "stat 对比快照与源目录的改动；export 生成补丁预览（只读源目录）；"
-            "discard 切回源目录并归档快照（移入 _trash/，不物理删除）"
-        ),
+        description="create/list/stat/export/discard（含义见工具说明）",
     )
     label: str = Field(
         default="",
         max_length=60,
-        description="快照目录短标签（仅 create 使用，可省略；默认 snap，非法字符会被替换）",
+        description="快照短标签（仅 create，可省略）",
     )
     snapshot_id: str = Field(
         default="",
         max_length=64,
-        description="快照 id，形如 wt_1a2b3c4d（stat / export / discard 必填）",
+        description="快照 id（stat/export/discard 必填）",
     )
     reason: str = Field(
         default="",
         max_length=200,
-        description="操作原因（create / discard 可填，仅记入注册表）",
+        description="操作原因（可选）",
     )
 
 
@@ -291,13 +287,12 @@ def build_worktree_tools() -> list[ToolDefinition]:
             category="workspace",
             always_visible=False,
             description=(
-                "隔离工作区（目录快照，不依赖 git）：create 把当前工作区快照到 "
-                "data_dir/worktrees 下的隔离目录并让本会话后续文件/命令工具在快照内执行"
-                "（DESTRUCTIVE，逐次确认；同会话同时只允许一个活动快照）；list 列出本会话快照；"
-                "stat/export 对比快照与源目录给出改动清单与补丁预览（export 只读源目录、"
-                "不回写）；discard 切回源目录并把快照归档到 _trash/（DESTRUCTIVE，不物理删除）。"
-                "stat/export/discard 需传 snapshot_id。隔离只约束文件工具与相对路径命令，"
-                "不构成 OS 级沙箱。仅主会话可用（子代理禁用）。"
+                "隔离工作区（目录快照，不依赖 git）：create 快照当前工作区并路由本会话文件/命令"
+                "工具到快照（DESTRUCTIVE，逐次确认；同会话仅一个活动快照）；list 列出快照；"
+                "stat/export 对比快照给改动清单与补丁（export 只读源目录）；discard 切回源目录并"
+                "把快照归档到 _trash/（DESTRUCTIVE，不物理删除）。stat/export/discard 需 "
+                "snapshot_id。隔离只约束文件工具与相对路径命令，不构成 OS 级沙箱。"
+                "仅主会话可用。"
             ),
             args_model=WorktreeArgs,
             handler=_worktree_manage,

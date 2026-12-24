@@ -565,48 +565,44 @@ def apply_section_edits(text: str, edits: Sequence[SectionEdit]) -> str:
 
 
 class SectionPlan(BaseModel):
-    title: str = Field(description="分区标题（单行；插入分节注释用，超过 120 字符会截断）")
+    title: str = Field(description="分区标题（单行，超 120 字符截断）")
     start_name: str | None = Field(
-        default=None, description="该分区首个符号的准确名字（优先于 symbol_names）"
+        default=None, description="该分区首个符号名（优先于 symbol_names）"
     )
     symbol_names: list[str] | None = Field(
         default=None,
-        description="候选符号名列表；取在源码中出现最早的那个符号来定位该分区",
+        description="候选符号名；取源码中最早出现者定位分区",
     )
 
 
 class CodeOutlineArgs(BaseModel):
-    path: str = Field(description="相对工作区根目录的源码文件路径")
+    path: str = Field(description="相对工作区根的源码文件路径")
     action: Literal["read", "maintain"] = Field(
         default="read",
-        description=("read（默认）只输出大纲；maintain 按 sections 把分节注释写进源码后再输出大纲"),
+        description=("read（默认）只读大纲；maintain 按 sections 插入分节注释后输出大纲"),
     )
     language: str | None = Field(
         default=None,
         description=(
             "强制指定语言（python/javascript/typescript/go/rust/java/c/cpp/csharp/"
             "ruby/php/swift/kotlin/sql/shell/markdown/html/xml/yaml/plaintext）；"
-            "不填按扩展名识别"
+            "默认按扩展名识别"
         ),
     )
-    sections_only: bool = Field(default=False, description="只输出分节导航，不列符号索引")
-    offset: int = Field(
-        default=0, ge=0, description="符号索引起始偏移（0 基）；续取时填上次返回的条数"
-    )
+    sections_only: bool = Field(default=False, description="只输出分节导航")
+    offset: int = Field(default=0, ge=0, description="符号索引偏移（0 基）；续取填上次返回条数")
     limit: int = Field(
         default=DEFAULT_OUTLINE_LIMIT,
         ge=1,
         le=MAX_OUTLINE_LIMIT,
-        description=f"符号索引本次最多返回多少条（默认 {DEFAULT_OUTLINE_LIMIT}，上限 {MAX_OUTLINE_LIMIT}）",
+        description=f"符号索引条数（默认 {DEFAULT_OUTLINE_LIMIT}，上限 {MAX_OUTLINE_LIMIT}）",
     )
-    section: str | None = Field(
-        default=None, description="按分节标题子串过滤符号索引（只看落在该分节行区间内的符号）"
-    )
+    section: str | None = Field(default=None, description="按分节标题子串过滤符号索引")
     sections: list[SectionPlan] | None = Field(
         default=None,
         description=(
-            f"仅 action=maintain 使用：语义分区列表（建议 5~10 个，最多 {MAX_OUTLINE_SECTIONS} 个），"
-            "每项含 title 与 start_name / symbol_names"
+            f"仅 maintain 用：语义分区列表（建议 5~10 个，最多 {MAX_OUTLINE_SECTIONS} 个），"
+            "每项含 title 与 start_name/symbol_names"
         ),
     )
 
@@ -767,10 +763,10 @@ def build_code_outline_tools(execution: LocalExecution) -> list[ToolDefinition]:
                 "查看源码大纲：按语言规则提取分节导航与函数/类/箭头函数/case 符号（带行号），"
                 "用于在大文件中先定位再 read_file，不必整篇通读。"
                 "支持 Python/JavaScript/TypeScript/Go/Rust/Java/C/C++/C#/Swift/Kotlin/"
-                "Ruby/PHP/SQL/Shell/Markdown/HTML/XML/YAML（未知扩展名按纯文本做通用分节/函数猜测），"
-                "二进制文件不支持。read（默认）是只读，可用 sections_only / section / offset / limit "
-                "分页过滤；maintain 按 sections 把 `// ===== 标题 =====` 风格的分节注释插入源码"
-                "（幂等：已有分节注释的符号跳过；只写合法 UTF-8，保留换行符与 BOM；作为写操作需确认）。"
+                "Ruby/PHP/SQL/Shell/Markdown/HTML/XML/YAML（未知扩展名按纯文本猜测），二进制不支持。"
+                "read（默认）只读，可用 sections_only/section/offset/limit 分页过滤；"
+                "maintain 按 sections 插入 `// ===== 标题 =====` 风格分节注释"
+                "（幂等：已有分节注释的符号跳过；只写合法 UTF-8，保留换行符与 BOM；写操作需确认）。"
             ),
             args_model=CodeOutlineArgs,
             handler=code_outline,

@@ -283,43 +283,37 @@ def _event_summary(event: SessionEvent) -> str:
 
 
 class SessionListArgs(BaseModel):
-    limit: int = Field(default=50, ge=1, le=200, description="最多返回多少个会话。")
-    include_subagents: bool = Field(
-        default=False, description="是否把子代理会话（parent_session 非空）也列出来。"
-    )
+    limit: int = Field(default=50, ge=1, le=200, description="最多返回条数")
+    include_subagents: bool = Field(default=False, description="是否包含子代理会话")
 
 
 class SessionReadArgs(BaseModel):
-    session_id: str = Field(min_length=1, description="目标会话 id（同工作区）。")
-    limit: int = Field(default=30, ge=1, le=200, description="只取最近多少条可见消息。")
-    max_chars: int = Field(
-        default=1500, ge=100, le=4000, description="单条消息文本的截断上限（字符）。"
-    )
+    session_id: str = Field(min_length=1, description="目标会话 id（同工作区）")
+    limit: int = Field(default=30, ge=1, le=200, description="最近多少条可见消息")
+    max_chars: int = Field(default=1500, ge=100, le=4000, description="单条字符上限")
 
 
 class SessionSearchArgs(BaseModel):
-    query: str = Field(min_length=1, max_length=200, description="关键字（大小写不敏感子串匹配）。")
-    session_id: str = Field(
-        default="", description="限定在某个会话内检索；留空表示同工作区全部会话。"
-    )
-    limit: int = Field(default=20, ge=1, le=100, description="最多返回多少条命中。")
+    query: str = Field(min_length=1, max_length=200, description="关键字（不区分大小写）")
+    session_id: str = Field(default="", description="限定会话；留空查同工作区")
+    limit: int = Field(default=20, ge=1, le=100, description="最多命中条数")
 
 
 class SessionHistoryArgs(BaseModel):
-    session_id: str = Field(min_length=1, description="目标会话 id（同工作区）。")
-    limit: int = Field(default=50, ge=1, le=200, description="只取最近多少条事件。")
+    session_id: str = Field(min_length=1, description="目标会话 id（同工作区）")
+    limit: int = Field(default=50, ge=1, le=200, description="最近多少条事件")
     event_types: list[str] | None = Field(
         default=None,
-        description='只看这些事件类型（如 ["tool/call", "turn/end"]，也可写短名 "tool_call"）；留空看全部。',
+        description='只看这些事件类型（如 ["tool/call"]，也接受短名 tool_call）；留空全部。',
     )
 
 
 class SessionSendArgs(BaseModel):
-    session_id: str = Field(min_length=1, description="目标会话 id（同工作区、非只读）。")
+    session_id: str = Field(min_length=1, description="目标会话 id（同工作区、非只读）")
     message: str = Field(
         min_length=1,
         max_length=4000,
-        description="发给目标会话的一条用户消息（会触发它运行一轮）。",
+        description="发给目标会话的用户消息（触发运行一轮）",
     )
 
 
@@ -391,9 +385,7 @@ def build_session_list_tool() -> ToolDefinition:
         category="session",
         always_visible=False,
         description=(
-            "列出与当前会话同一工作区的其他会话（只含元数据，不含消息正文）。"
-            "默认不含子代理会话（include_subagents=true 才列出）。"
-            "跨工作区的会话不会出现，也无法通过本工具访问。"
+            "列出同工作区的其他会话（只含元数据；默认不含子代理会话）。跨工作区不可访问。"
         ),
         args_model=SessionListArgs,
         handler=session_list,
@@ -455,10 +447,7 @@ def build_session_read_tool() -> ToolDefinition:
         priority=20,
         category="session",
         always_visible=False,
-        description=(
-            "读取同工作区某个会话的可见消息（模型实际看到的 surface 折叠结果），"
-            "只取最近 limit 条，单条超过 max_chars 会截断。可用于了解另一个会话聊到哪了。"
-        ),
+        description=("读取同工作区某会话的可见消息（最近 limit 条，单条超 max_chars 截断）。"),
         args_model=SessionReadArgs,
         handler=session_read,
         danger=DangerLevel.READ,
@@ -568,9 +557,8 @@ def build_session_search_tool() -> ToolDefinition:
         category="session",
         always_visible=False,
         description=(
-            "在同工作区会话的可见消息里按关键字检索（大小写不敏感子串匹配），"
-            "返回命中的会话、角色与上下文片段。可用 session_id 限定单个会话，"
-            "留空则扫描同工作区最近 50 个会话。"
+            "在同工作区会话可见消息里按关键字检索（不区分大小写），返回会话、角色与片段；"
+            "session_id 留空则扫描最近 50 个会话。"
         ),
         args_model=SessionSearchArgs,
         handler=session_search,
@@ -648,10 +636,7 @@ def build_session_history_tool() -> ToolDefinition:
         priority=20,
         category="session",
         always_visible=False,
-        description=(
-            "读同工作区某个会话的事件时间线摘要（轮次/步骤/工具调用/审批等控制面事件），"
-            "只取最近 limit 条，可用 event_types 过滤（如 tool/call、turn/end）。"
-        ),
+        description=("读同工作区某会话的事件时间线（最近 limit 条，可按 event_types 过滤）。"),
         args_model=SessionHistoryArgs,
         handler=session_history,
         danger=DangerLevel.READ,
@@ -748,10 +733,8 @@ def build_session_send_tool() -> ToolDefinition:
         category="session",
         always_visible=False,
         description=(
-            "经用户审批后，向同一工作区的另一个会话发送一条用户消息并让它运行一轮。"
-            "会消耗模型调用，且目标会话正在运行时会被拒绝（busy）；"
-            "不能给自己发、不能跨工作区、不能发给只读子代理会话。"
-            "【审批】每次调用都会请求确认（R4），不会自动放行。"
+            "经用户审批（R4，每次确认）向同工作区另一会话发送用户消息并运行一轮；"
+            "消耗模型调用，busy 时拒绝；不能发给自己、跨工作区或只读子代理会话。"
         ),
         args_model=SessionSendArgs,
         handler=session_send,

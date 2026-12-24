@@ -231,26 +231,21 @@ class BatchSpec(BaseModel):
     id: str = Field(
         default="",
         max_length=32,
-        description=(
-            "批次 id（可省略，按位置自动补 b1..bN；显式给出时 1..32 位字母/数字/下划线/连字符）"
-        ),
+        description="批次 id（可省略，自动补 b1..bN）",
     )
-    title: str = Field(min_length=1, max_length=120, description="批次标题（一句话说明要做什么）")
+    title: str = Field(min_length=1, max_length=120, description="批次标题")
     spec: str = Field(
         min_length=1,
         max_length=4000,
-        description="交给该批次子代理的任务说明（子代理看不到主对话，必须自包含）",
+        description="交给该批次子代理的自包含任务说明",
     )
     owns: list[str] = Field(
         default_factory=list,
-        description=(
-            "本批次可写的相对工作区 posix glob（如 src/a/**）；执行层强制隔离，只能写匹配路径。"
-            "留空表示只读批次（子代理只有只读权限）"
-        ),
+        description="可写路径 glob（相对工作区，如 src/a/**）；空=只读批次",
     )
     depends_on: list[str] = Field(
         default_factory=list,
-        description="前置批次 id 列表（必须引用同一计划内的批次；有依赖即按 DAG 分波派发）",
+        description="前置批次 id",
     )
 
     @model_validator(mode="after")
@@ -261,22 +256,19 @@ class BatchSpec(BaseModel):
 
 
 class OrchestrationPolicy(BaseModel):
-    """编排驱动策略：并发上限 / 单批次最大尝试次数 / 创建后是否自动启动。"""
-
+    # 不要加 docstring：pydantic 会把它写进嵌套 $defs 的 description，计入每次请求的 schema 预算。
     model_config = ConfigDict(extra="forbid")
 
-    max_parallel: int = Field(
-        default=2, ge=1, le=4, description="同时派发的批次数上限（1..4，默认 2）"
-    )
+    max_parallel: int = Field(default=2, ge=1, le=4, description="并发上限 1..4（默认 2）")
     max_attempts: int = Field(
         default=2,
         ge=1,
         le=2,
-        description="单批次最大尝试次数（1..2，默认 2；失败未达上限自动重试）",
+        description="单批次最大尝试次数 1..2（默认 2）",
     )
     auto_run: bool = Field(
         default=False,
-        description="为真时创建后立即在后台启动波次派发；默认 false（需 control start）",
+        description="创建后立即后台启动",
     )
 
 
@@ -284,9 +276,9 @@ class OrchestrationPlanArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=120, description="编排标题")
-    goal: str = Field(min_length=1, max_length=2000, description="编排目标（总任务说明与验收口径）")
+    goal: str = Field(min_length=1, max_length=2000, description="编排目标与验收口径")
     batches: list[BatchSpec] = Field(
-        min_length=1, max_length=_BATCHES_MAX, description="批次列表（1–12 个，构成依赖图）"
+        min_length=1, max_length=_BATCHES_MAX, description="批次列表（1–12 个）"
     )
     policy: OrchestrationPolicy = Field(default_factory=OrchestrationPolicy, description="驱动策略")
 
@@ -321,7 +313,7 @@ class OrchestrationStatusArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     orchestration_id: str = Field(
-        default="", max_length=40, description="编排 id（形如 orch_xxxxxxxx）；留空取本会话最近一条"
+        default="", max_length=40, description="编排 id；留空取本会话最近一条"
     )
 
 
@@ -338,18 +330,12 @@ class OrchestrationControlArgs(BaseModel):
         "update_batch",
         "answer",
         "resolve_arbitration",
-    ] = Field(
-        description=(
-            "操作：start 启动波次派发；pause 暂停（在跑批次收尾后不再派新批次）；resume 恢复；"
-            "stop 停止并取消编排任务；retry 重置指定失败批次并重新派发（需 batch_id）。"
-            "skip / update_batch / answer / resolve_arbitration 为 MVP 未支持动作"
-        )
-    )
+    ] = Field(description="start/pause/resume/stop/retry；其余为未支持动作")
     orchestration_id: str = Field(
         default="", max_length=40, description="编排 id；留空取本会话最近一条"
     )
     batch_id: str = Field(default="", max_length=32, description="批次 id（retry 必填）")
-    reason: str = Field(default="", max_length=200, description="操作原因（stop/retry 可填）")
+    reason: str = Field(default="", max_length=200, description="操作原因（可选）")
 
     @model_validator(mode="after")
     def _check_retry_batch(self) -> OrchestrationControlArgs:
@@ -363,16 +349,14 @@ class OrchestrationReportArgs(BaseModel):
 
     batch_id: str = Field(min_length=1, max_length=32, description="你负责的批次 id")
     status: Literal["done", "blocked"] = Field(
-        default="done", description="上报状态：done 完成 / blocked 被阻塞"
+        default="done", description="done 完成 / blocked 阻塞"
     )
     changed_files: list[str] = Field(
         default_factory=list,
-        description="本批次实际改动的文件（相对工作区路径；会与 owns 比对，越界记入 out_of_owns）",
+        description="实际改动的相对路径（与 owns 比对，越界记入 out_of_owns）",
     )
-    notes: str = Field(default="", max_length=2000, description="结论 / 说明（给主会话看的摘要）")
-    blocking_issue: str = Field(
-        default="", max_length=1000, description="阻塞原因（status=blocked 时填写）"
-    )
+    notes: str = Field(default="", max_length=2000, description="结论摘要")
+    blocking_issue: str = Field(default="", max_length=1000, description="阻塞原因（blocked 时填）")
 
 
 def _control_danger(arguments: dict[str, JsonValue]) -> DangerLevel:
@@ -679,14 +663,10 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             category="orchestration",
             always_visible=False,
             description=(
-                "提交多智能体编排计划（R4 强制逐次确认）：批次按 depends_on 构成 DAG，"
-                "批准后写入当前会话的统一任务计划，并记录到 data_dir/orchestrations/。"
-                "每项批次含 id（可省略自动补 b1..bN）、title、spec（交给该批次子代理的自包含说明）、"
-                "owns（可写的相对工作区 glob；空=只读批次；有交叉的批次必须有依赖先后）、"
-                "depends_on；policy 含 max_parallel(1..4)/max_attempts(1..2)/auto_run。"
-                "驱动按依赖分波派发子代理，成功以系统身份推进步骤，失败自动重试；"
-                "批次子代理在执行层被限制只能写 owns 匹配的文件。"
-                "创建后用 orchestration_status 查进度、orchestration_control 控制。仅主会话可用。"
+                "提交多智能体编排计划（R4 逐次确认）：批次按 depends_on 构成 DAG，批准后写入"
+                "任务计划并派发子代理。每批次用 owns 声明可写 glob（空=只读，交叉须有依赖先后），"
+                "执行层强制隔离；用 orchestration_status 查进度、orchestration_control 控制。"
+                "仅主会话可用。"
             ),
             args_model=OrchestrationPlanArgs,
             handler=orchestration_plan,
@@ -702,8 +682,8 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             category="orchestration",
             always_visible=False,
             description=(
-                "查询多智能体编排状态：批次步骤状态、尝试次数、子会话 id、批次上报摘要与任务状态。"
-                "orchestration_id 留空取本会话最近一条编排。仅主会话可用。"
+                "查询编排状态（批次进度、尝试次数、子会话 id、上报摘要）；"
+                "orchestration_id 留空取本会话最近一条。仅主会话可用。"
             ),
             args_model=OrchestrationStatusArgs,
             handler=orchestration_status,
@@ -717,9 +697,8 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             category="orchestration",
             always_visible=False,
             description=(
-                "控制多智能体编排：start 启动波次派发（EXEC）；pause 暂停（在跑批次收尾后不再派新批次）；"
-                "resume 恢复；stop 停止并取消编排任务；retry 重置并重试某个失败批次（需 batch_id）。"
-                "skip / update_batch / answer / resolve_arbitration 为 MVP 未支持动作。"
+                "控制多智能体编排：start 启动派发（EXEC）；pause 暂停；resume 恢复；stop 停止；"
+                "retry 重试失败批次（需 batch_id）；其余动作未支持。"
                 "orchestration_id 留空取本会话最近一条。仅主会话可用。"
             ),
             args_model=OrchestrationControlArgs,
@@ -736,9 +715,9 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             category="orchestration",
             always_visible=False,
             description=(
-                "编排批次子代理上报（批次会话专用）：上报 batch_id、status（done/blocked）、"
-                "changed_files（实际改动的相对路径，与 owns 比对，越界记入 out_of_owns）、notes、"
-                "blocking_issue。只有绑定到该批次的活动子会话可以上报；越界改动不计为成功。"
+                "编排批次子代理上报：batch_id、status（done/blocked）、changed_files"
+                "（与 owns 比对，越界记入 out_of_owns）、notes、blocking_issue；"
+                "仅绑定该批次的活动子会话可上报。"
             ),
             args_model=OrchestrationReportArgs,
             handler=orchestration_report,

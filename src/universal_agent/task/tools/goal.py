@@ -77,26 +77,20 @@ class UpdateGoalArgs(BaseModel):
 
     action: Literal["create", "edit", "pause", "resume", "complete", "block", "clear"] = Field(
         description=(
-            "create 立新目标（可带 acceptance 经审批提议命令型验收条件）；"
-            "edit 改轮数预算或补空 acceptance；pause/resume 暂停恢复；"
-            "complete 声明达成（按权威验收条件独立核验）；block 标记阻塞；"
-            "clear 仅清除自己创建且未完成、无验收条件的目标"
+            "create/edit/pause/resume/complete/block/clear"
+            "（clear 仅限自己创建、未完成且无验收条件的目标）"
         )
     )
     objective: str | None = Field(
         default=None,
         max_length=2_000,
-        description=(
-            '目标原文，一句话说清"做完的标志是什么"。仅 create 用；'
-            "模型不能通过 edit 修改目标原文或已有验收条件。"
-        ),
+        description="目标原文（仅 create 用，edit 不可改）",
     )
     acceptance: list[CommandAcceptanceProposal] | None = Field(
         default=None,
         description=(
-            "命令型验收条件（仅 create 或目标无验收条件时 edit）：command_exit_zero 列表"
-            "（path 为相对工作区目录，通常 .；timeout_s 默认 120）；批准后写入，完成时自动执行；"
-            "文件类条件只由用户/API 设定"
+            "命令型验收列表（仅 create 或无验收条件时 edit）：退出码 0 通过，完成时自动执行；"
+            "path 相对工作区，timeout_s 默认 120"
         ),
     )
     max_rounds: int | None = Field(
@@ -104,18 +98,15 @@ class UpdateGoalArgs(BaseModel):
         ge=1,
         le=1_000,
         description=(
-            "续跑轮数上限，默认 256（create/edit）。"
-            "仅当本服务运行时，后台任务驱动才会按此上限为 active 目标自动续跑"
-            "（一轮一个 turn）；用尽仍未完成会标记 blocked。"
+            "续跑轮数上限（默认 256，create/edit）。仅当本服务运行时后台任务驱动才会按此上限"
+            "为 active 目标自动续跑；用尽仍未完成标 blocked。"
         ),
     )
-    reason: str | None = Field(
-        default=None, max_length=500, description="block 的外部原因：卡在什么条件上。"
-    )
+    reason: str | None = Field(default=None, max_length=500, description="block 原因")
     revision: int | None = Field(
         default=None,
         ge=1,
-        description="当前目标的修订号，必须是从 get_goal 读到的那个。除 create 外都需要。",
+        description="当前修订号（除 create 外必填）",
     )
 
     @model_validator(mode="after")
@@ -275,10 +266,7 @@ def build_goal_tools() -> list[ToolDefinition]:
             priority=4,
             category="goal",
             always_visible=True,
-            description=(
-                "读当前目标（跨多轮的长任务用什么算做完）。目标不在提示词里，"
-                '需要确认"现在到底在做什么"时读一次。返回里带 revision，改之前必须先读它。'
-            ),
+            description="读当前目标（含 revision）；改目标前先读它。",
             args_model=_NoArgs,
             handler=get_goal,
             danger=DangerLevel.READ,
@@ -294,10 +282,9 @@ def build_goal_tools() -> list[ToolDefinition]:
             # 计划要求"保证必要的任务管理可达"——update_goal 是目标收尾的唯一入口。
             always_visible=True,
             description=(
-                "维护当前目标：create 用于跨多轮长任务；complete 仅声明，系统按权威验收条件核验；"
-                "block 说明原因。仅 create 或目标无验收条件时可经审批加 command_exit_zero"
-                "（审批卡展示命令）；不能改目标原文或已有验收条件，不能清用户目标或已完成目标；"
-                "除 create 外先 get_goal 取 revision；分几步用 todo_write。"
+                "维护当前目标：create 立跨多轮目标；complete 声明达成（按验收条件核验）；"
+                "block 记原因。经审批可对 create 或无验收条件目标加 command_exit_zero。"
+                "不能改目标原文或已有验收条件；除 create 外先 get_goal 取 revision。"
             ),
             args_model=UpdateGoalArgs,
             handler=update_goal,
