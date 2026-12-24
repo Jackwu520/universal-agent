@@ -47,15 +47,14 @@ _ACTION_LABEL: dict[str, str] = {
 }
 
 
+# 模型可提议的命令型验收条件（只有 command_exit_zero 一种）。
+# 为什么不直接用 kernel 的 AcceptanceCondition 做参数模型：后者要覆盖 3 类文件条件与 value，
+# JSON schema 约 860 token；进入 update_goal 工具声明后会在 4K 小窗口下把
+# read_file/write_file/list_dir 挤出预算（test_context2_loop 的紧预算回归）。
+# 这里只暴露命令型 4 个字段，schema 紧凑；落盘前统一转成 AcceptanceCondition。
+# 注意：不要给这个类加 docstring——pydantic 会把 docstring 写进 JSON schema 的
+# description，等于把整段说明算进每次请求的工具声明预算。
 class CommandAcceptanceProposal(BaseModel):
-    """模型可提议的命令型验收条件（只有 command_exit_zero 一种）。
-
-    为什么不直接用 kernel 的 `AcceptanceCondition` 做参数模型：后者要覆盖 3 类文件条件
-    与 `value`，JSON schema 约 860 token；进入 `update_goal` 工具声明后会在 4K 小窗口下
-    把 `read_file/write_file/list_dir` 挤出预算（`test_context2_loop` 的紧预算回归）。
-    这里只暴露命令型 4 个字段，schema 紧凑；落盘前统一转成 `AcceptanceCondition`。
-    """
-
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["command_exit_zero"] = "command_exit_zero"
