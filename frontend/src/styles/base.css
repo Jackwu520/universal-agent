@@ -1859,6 +1859,63 @@ a {
   color: var(--danger);
 }
 
+/* 变更卡（write_file / edit_file 的 value.diff）：折叠时头部显示 +N/−M，展开按行着色。 */
+.tool__diff-stat {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.tool__diff-stat--add {
+  color: var(--ok);
+}
+
+.tool__diff-stat--del {
+  color: var(--danger);
+}
+
+.tool__diff {
+  margin: 0;
+  padding: 6px 0;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.tool__diff-line {
+  display: block;
+  min-height: 1.6em;
+  padding: 0 10px;
+}
+
+.tool__diff-line--add {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.tool__diff-line--del {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.tool__diff-line--hunk {
+  color: var(--ink-3);
+}
+
+.tool__diff-line--file {
+  color: var(--ink-3);
+  font-weight: 600;
+}
+
 /* 工具附图（read_image / read_video 抽帧）：折叠时也露出来，一眼看到模型看了什么。 */
 .tool__images {
   display: flex;

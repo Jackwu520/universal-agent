@@ -16,6 +16,27 @@ const ICON: Record<ToolItem['status'], IconName> = {
 /** 只有"对一个文件动手"的工具才值得给"打开"入口；list_dir 的 path 是目录。 */
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file'])
 
+/** 变更卡：从 unified diff 统计增删行数（`+++`/`---` 文件头不计）。 */
+function diffStats(diff: string): { added: number; removed: number } {
+  let added = 0
+  let removed = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) added += 1
+    else if (line.startsWith('-')) removed += 1
+  }
+  return { added, removed }
+}
+
+/** diff 行的语义分类：文件头 / hunk 头 / 新增 / 删除 / 上下文。 */
+function diffLineKind(line: string): string {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'file'
+  if (line.startsWith('@@')) return 'hunk'
+  if (line.startsWith('+')) return 'add'
+  if (line.startsWith('-')) return 'del'
+  return 'ctx'
+}
+
 /**
  * 附图 data URL 缓存：同一张图在折叠/展开、切换会话时反复渲染，
  * 每次都回后端读一遍既浪费也会闪一下加载态。只缓内存，不写存储。
@@ -160,6 +181,16 @@ export function ToolCard({ item }: { item: ToolItem }) {
   const hasArgs = Object.keys(item.args).length > 0
   const hasResult = item.content.trim().length > 0
 
+  // 变更卡：write_file / edit_file 的结果 value 里带 unified diff（diff / diff_truncated）。
+  // 折叠时也能在头部看到 +N/−M 的改动规模，展开后按行着色显示完整 diff。
+  const valueBag =
+    item.value !== null && typeof item.value === 'object' && !Array.isArray(item.value)
+      ? (item.value as Record<string, unknown>)
+      : {}
+  const diffText = typeof valueBag.diff === 'string' ? valueBag.diff : ''
+  const diffTruncated = valueBag.diff_truncated === true
+  const stats = diffText.length > 0 ? diffStats(diffText) : null
+
   // 参数里的路径：模型改了这个文件，用户十有八九想看一眼——原来只能自己记住路径，
   // 再去工作区里一层层点开。
   const targetPath = typeof item.args.path === 'string' ? item.args.path : ''
@@ -183,6 +214,12 @@ export function ToolCard({ item }: { item: ToolItem }) {
           </span>
           <span className="tool__name">{item.name}</span>
           {showSummary && <span className="tool__summary">{summary}</span>}
+          {stats && stats.added + stats.removed > 0 && (
+            <span className="tool__diff-stat" aria-label="变更行数">
+              <span className="tool__diff-stat--add">+{stats.added}</span>
+              <span className="tool__diff-stat--del">−{stats.removed}</span>
+            </span>
+          )}
           <span className="tool__meta">
             {item.status === 'running' ? '运行中' : `${item.durationMs} ms`}
           </span>
@@ -232,6 +269,21 @@ export function ToolCard({ item }: { item: ToolItem }) {
             <div className="tool__section">
               <div className="tool__label">参数</div>
               <pre className="tool__code">{JSON.stringify(item.args, null, 2)}</pre>
+            </div>
+          )}
+          {diffText.length > 0 && (
+            <div className="tool__section">
+              <div className="tool__label">变更{diffTruncated ? '（已截断）' : ''}</div>
+              <pre className="tool__diff" aria-label="文件变更 diff">
+                {diffText.split('\n').map((line, index) => (
+                  <span
+                    key={index}
+                    className={`tool__diff-line tool__diff-line--${diffLineKind(line)}`}
+                  >
+                    {line || ' '}
+                  </span>
+                ))}
+              </pre>
             </div>
           )}
           {hasResult && (

@@ -11,8 +11,10 @@ from universal_agent.subagent.tools import (
 )
 from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
+from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
+from universal_agent.tool.definitions.edit_guard import ReadObservation
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.media import (
     DEFAULT_MAX_IMAGE_BYTES,
@@ -21,6 +23,7 @@ from universal_agent.tool.definitions.media import (
     build_media_tools,
 )
 from universal_agent.tool.definitions.shell import build_shell_tools
+from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
 from universal_agent.tool.execution.shells import ShellEnvironment
@@ -36,6 +39,7 @@ def build_default_tools(
     max_video_bytes: int | None = None,
     max_video_frames: int | None = None,
     frames_dir: Path | None = None,
+    changes: ChangeJournal | None = None,
 ) -> list[ToolDefinition]:
     """装配全部内置工具。
 
@@ -49,15 +53,21 @@ def build_default_tools(
     `max_image_bytes` / `max_video_bytes` / `max_video_frames` / `frames_dir` 都是
     **可选**的：不传用 `read_image`/`read_video` 的保守默认值（5 MiB / 100 MiB /
     6 帧 / `<workspace>/.ua/media/frames`），产品层从 `UA_MEDIA_*` 与 `data_dir` 传入。
+
+    `changes` 是变更台账（写前备份，用于 `revert_change`）：不传时写入仍带 diff 与观察
+    守卫，但不留备份；产品层传 `data_dir/changes`，测试可按需注入。
     """
     registry = jobs or ExecRegistry()
     image_limit = DEFAULT_MAX_IMAGE_BYTES if max_image_bytes is None else max_image_bytes
     video_limit = DEFAULT_MAX_VIDEO_BYTES if max_video_bytes is None else max_video_bytes
     video_frames = DEFAULT_MAX_VIDEO_FRAMES if max_video_frames is None else max_video_frames
+    # 观察守卫的记录由 read_file/write_file/edit_file 与 revert_change 共用同一个实例，
+    # 这样回滚后的文件版本状态对守卫仍然成立。
+    observation = ReadObservation()
     # todo_write 不碰工作区，但仍从同一入口装配：调用方只需要记住一个函数，
     # 也不用维护"哪些工具需要 execution"的名单。
     return [
-        *build_file_tools(execution),
+        *build_file_tools(execution, observation=observation, changes=changes),
         *build_media_tools(
             execution,
             max_image_bytes=image_limit,
@@ -74,10 +84,13 @@ def build_default_tools(
         build_todo_tool(),
         build_task_tool(),
         build_task_status_tool(),
+        # 变更回滚与文件工具同源：共享观察守卫与同一份工作区路径监狱。
+        *build_change_tools(execution, changes, observation=observation),
     ]
 
 
 __all__ = [
+    "build_change_tools",
     "build_code_outline_tools",
     "build_default_tools",
     "build_delete_tools",

@@ -41,6 +41,9 @@ def tool_summary(
         case "edit_file":
             replaced = _int(val.get("replacements"))
             return f"编辑 {path}" + (f"（替换 {replaced} 处）" if replaced is not None else "")
+        case "revert_change":
+            rel = _text(val.get("path")) or path
+            return f"回滚 {rel}"
         case "delete_path":
             listed = args.get("paths")
             if isinstance(listed, list):

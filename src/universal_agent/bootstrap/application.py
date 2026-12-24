@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -193,6 +194,7 @@ from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
 from universal_agent.tool.definitions.media import build_media_tools
+from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
@@ -788,6 +790,17 @@ class Runtime(RuntimeSupport):
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
+        # 变更台账（write_file/edit_file 的写前备份）必须住在工作区之外：放进工作区会被
+        # grep/glob 扫到，也可能被 delete_path 删掉。data_dir 被配到工作区里时退回系统临时目录，
+        # 否则每次写入都会在台账根目录校验处失败。
+        changes_root = settings.data_dir / "changes"
+        if changes_root.resolve().is_relative_to(workspace.root):
+            changes_root = (
+                Path(tempfile.gettempdir())
+                / "ua-changes"
+                / hashlib.sha256(str(workspace.root).encode("utf-8")).hexdigest()[:12]
+            )
+        change_journal = ChangeJournal(changes_root, workspace=workspace)
         tools.extend(
             build_default_tools(
                 execution,
@@ -796,6 +809,7 @@ class Runtime(RuntimeSupport):
                 max_video_bytes=settings.media_max_video_bytes,
                 max_video_frames=settings.media_max_video_frames,
                 frames_dir=settings.media_frames_dir,
+                changes=change_journal,
             )
         )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
