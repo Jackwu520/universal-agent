@@ -10,6 +10,10 @@ from universal_agent.subagent.tools import (
 from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.definitions.files import build_file_tools
+from universal_agent.tool.definitions.media import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    build_media_tools,
+)
 from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
@@ -22,6 +26,7 @@ def build_default_tools(
     *,
     jobs: ExecRegistry | None = None,
     shell_env: ShellEnvironment | None = None,
+    max_image_bytes: int | None = None,
 ) -> list[ToolDefinition]:
     """装配全部内置工具。
 
@@ -31,12 +36,17 @@ def build_default_tools(
     `jobs` 是**可选**的：不传就现造一个，于是测试可以只 `build_default_tools(execution)`
     而三件 shell 工具之间仍然共享同一个注册表。产品层传自己的那个，这样它才能在
     `close()` 里把所有后台进程收掉——否则会话结束时后台进程会活过 Runtime。
+
+    `max_image_bytes` 也是**可选**的：不传用 `read_image` 的保守默认上限（5 MiB），
+    产品层从 `UA_MEDIA_MAX_IMAGE_BYTES` 传入。
     """
     registry = jobs or ExecRegistry()
+    image_limit = DEFAULT_MAX_IMAGE_BYTES if max_image_bytes is None else max_image_bytes
     # todo_write 不碰工作区，但仍从同一入口装配：调用方只需要记住一个函数，
     # 也不用维护"哪些工具需要 execution"的名单。
     return [
         *build_file_tools(execution),
+        *build_media_tools(execution, max_image_bytes=image_limit),
         *build_shell_tools(execution, registry, shell_env),
         *build_goal_tools(),
         build_todo_tool(),
@@ -49,6 +59,7 @@ __all__ = [
     "build_default_tools",
     "build_file_tools",
     "build_goal_tools",
+    "build_media_tools",
     "build_shell_tools",
     "build_task_status_tool",
     "build_task_tool",

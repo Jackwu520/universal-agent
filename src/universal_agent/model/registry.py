@@ -60,6 +60,10 @@ class ModelCapability(StrictModel):
     output_shares_window: bool = True
     # 推理 token 是否计入输出配额，None = 未知（保守按"计入"处理，见 C2 实测）。
     reasoning_in_output: bool | None = None
+    # 当前模型是否接受图片输入。None = 未知（按"未开启"处理，不猜）。
+    # 事实源是模型档案的 `images`（`UA_LLM_IMAGES`）：`read_image` 等媒体工具据此
+    # 在调用时 fail-closed——把图发给不支持视觉的模型只会换来 400 或白花 token。
+    image_input: bool | None = None
     source: CapabilitySource = "unknown"
     note: str = ""
 
@@ -369,12 +373,16 @@ def _capability_from_profile(profile: ModelProfile) -> ModelCapability:
     if profile.context_window <= 0 and profile.max_output_tokens <= 0:
         return ModelCapability(
             reasoning_in_output=profile.reasoning_in_output,
+            # 窗口与输出没声明（source 仍是 unknown），但「能不能看图」是档案里
+            # 显式勾选的布尔事实，必须一并带过去，否则 read_image 会一直判成未知。
+            image_input=profile.images,
             note=f"no explicit capability in model profile {profile.id}",
         )
     return ModelCapability(
         context_window=profile.context_window or None,
         max_output_tokens=profile.max_output_tokens or None,
         reasoning_in_output=profile.reasoning_in_output,
+        image_input=profile.images,
         source="explicit",
         note=f"from model profile {profile.id}",
     )
@@ -416,6 +424,7 @@ def _capability_from_env(env: Mapping[str, str]) -> ModelCapability:
     window_raw = (env.get("UA_LLM_CONTEXT_WINDOW") or "").strip()
     output_raw = (env.get("UA_LLM_MAX_OUTPUT_TOKENS") or "").strip()
     reasoning_raw = (env.get("UA_LLM_REASONING_IN_OUTPUT") or "").strip().lower()
+    images_raw = (env.get("UA_LLM_IMAGES") or "").strip().lower()
 
     window = _positive_size(window_raw, name="UA_LLM_CONTEXT_WINDOW") if window_raw else None
     max_output = _positive_size(output_raw, name="UA_LLM_MAX_OUTPUT_TOKENS") if output_raw else None
@@ -429,13 +438,22 @@ def _capability_from_env(env: Mapping[str, str]) -> ModelCapability:
             raise ConfigError(
                 f"invalid UA_LLM_REASONING_IN_OUTPUT={reasoning_raw!r}; expected true/false"
             )
+    image_input: bool | None = None
+    if images_raw:
+        if images_raw in {"1", "true", "yes", "on"}:
+            image_input = True
+        elif images_raw in {"0", "false", "no", "off"}:
+            image_input = False
+        else:
+            raise ConfigError(f"invalid UA_LLM_IMAGES={images_raw!r}; expected true/false")
 
-    if window is None and max_output is None and reasoning is None:
+    if window is None and max_output is None and reasoning is None and image_input is None:
         return ModelCapability(note="no explicit capability env")
     return ModelCapability(
         context_window=window,
         max_output_tokens=max_output,
         reasoning_in_output=reasoning,
+        image_input=image_input,
         source="explicit",
         note="from UA_LLM_* env",
     )

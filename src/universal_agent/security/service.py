@@ -74,6 +74,7 @@ DEFAULT_RULE_VERSION = "authz-rules-v1"
 _READ_TOOLS = frozenset(
     {
         "read_file",
+        "read_image",
         "list_dir",
         "glob_files",
         "grep",

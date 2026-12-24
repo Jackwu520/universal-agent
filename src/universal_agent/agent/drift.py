@@ -41,7 +41,7 @@ _MAX_SIGNATURES = 64
 
 # 只读工具：同一调用 + 同一内容版本重复出现时，值得给一句"上次已看过"。
 # 不包含写入类工具，也不禁止重读——外部改了文件，内容指纹就会变，提示自然消失。
-_READ_TOOLS = frozenset({"read_file", "list_dir", "glob", "grep"})
+_READ_TOOLS = frozenset({"read_file", "read_image", "list_dir", "glob", "grep"})
 
 
 @dataclass(frozen=True, slots=True)

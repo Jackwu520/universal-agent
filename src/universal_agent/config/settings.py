@@ -347,6 +347,9 @@ class Settings(StrictModel):
     # 默认关：它让每次观察多一次截屏、多约 100KB 上下文，还要求装了可选依赖 Pillow。
     # 开关不交给模型自己决定，是因为真机实测过：交给模型，一个会话 31 次工具调用它一次都没开。
     llm_images: bool = False
+    # `read_image` 单张图片的大小上限（字节）。超过直接拒绝并提示压缩/缩小——
+    # 图片会以 data URL 随请求发送（base64 约 ×1.33），过大既拖慢请求又很吃上下文。
+    media_max_image_bytes: int = 5 * 1024 * 1024
     # 同一 turn 内，同名工具批准过一次就不再问（高风险工具用 always_confirm 单独收紧）。
     remember_approvals: bool = True
     # 工具结果超过这个长度就落盘，只把预览与定位符交给模型（见 tools/spill.py）。
@@ -968,6 +971,9 @@ class Settings(StrictModel):
                 name="UA_MOBILE_VISION_AUTO",
             ),
             llm_images=_bool_env(merged.get("UA_LLM_IMAGES"), default=False, name="UA_LLM_IMAGES"),
+            media_max_image_bytes=max(
+                1, int(merged.get("UA_MEDIA_MAX_IMAGE_BYTES") or 5 * 1024 * 1024)
+            ),
             remember_approvals=_bool_env(
                 merged.get("UA_REMEMBER_APPROVALS"), default=True, name="UA_REMEMBER_APPROVALS"
             ),

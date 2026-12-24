@@ -25,6 +25,7 @@ from universal_agent.task.tools.goal import build_goal_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.charts import build_visual_tools
 from universal_agent.tool.definitions.files import build_file_tools
+from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import LocalExecution
@@ -40,6 +41,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
     jobs = ExecRegistry()
     return [
         *build_file_tools(execution),
+        *build_media_tools(execution),
         *build_shell_tools(execution, jobs),
         *build_goal_tools(),
         build_todo_tool(),

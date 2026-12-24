@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.model.registry import ModelCapability
 from universal_agent.model.types import (
     JsonValue,
     StrictModel,
@@ -135,6 +136,10 @@ class ToolContext:
 
     `services` 是刻意保留的服务袋：工具是插件，不能反过来 import 具体实现，
     否则内置工具与扩展工具就有了两套依赖规则，扩展点立刻变成特例。
+
+    `capability` 是本轮调用实际生效的模型能力（`_effective_capability(spec)`），
+    由 Agent Loop 在执行工具前写入。媒体类工具（`read_image`）需要它判断"当前
+    模型能不能看图"；为 None（直接构造上下文/无模型信息）时按不可用处理。
     """
 
     session_id: str
@@ -143,6 +148,7 @@ class ToolContext:
     cancel: CancelToken | None = None
     services: Mapping[str, object] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    capability: ModelCapability | None = None
 
     def require(self, key: str, typ: type[T]) -> T:
         value = self.services.get(key)

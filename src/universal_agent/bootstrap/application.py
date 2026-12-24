@@ -787,7 +787,13 @@ class Runtime(RuntimeSupport):
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
-        tools.extend(build_default_tools(execution, jobs=exec_jobs))
+        tools.extend(
+            build_default_tools(
+                execution,
+                jobs=exec_jobs,
+                max_image_bytes=settings.media_max_image_bytes,
+            )
+        )
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
         # 权限收窄仍由 ToolExecutor + Policy 决定，工具本身不提供绕过审批的通路。
         tools.extend(build_unified_task_tools())

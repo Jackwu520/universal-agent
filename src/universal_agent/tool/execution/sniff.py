@@ -78,7 +78,8 @@ class BinaryInfo:
         if self.kind == "image":
             return (
                 f"{head}。这是图片文件，不是文本；read_file 不返回二进制乱码。"
-                "请用图片方式查看（聊天窗口直接附图，或用支持视觉的模型读取）。"
+                "请改用 read_image 工具查看（需要模型支持图片输入；"
+                "聊天窗口直接附图也可以）。"
             )
         if self.kind == "document":
             return (

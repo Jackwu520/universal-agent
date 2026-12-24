@@ -2503,7 +2503,7 @@ class Agent(AgentSupport):
                 if stop.decision is TurnStopDecision.NUDGE:
                     self._turn_stop_notes = stop.notes
 
-                await self._run_tools(calls, turn, step)
+                await self._run_tools(calls, turn, step, spec=spec)
 
                 # 工具结果压力：本步执行完、历史已追加后再判定。压掉的是**更早**的
                 # 一段（from-tail 保留），刚产出的结果仍在近期保留区，不影响本步产出。
@@ -2580,7 +2580,14 @@ class Agent(AgentSupport):
         target_args = getattr(definition, "target_args", ())
         return tuple(target_args) if target_args else ()
 
-    async def _run_tools(self, calls: Sequence[ToolCallBlock], turn: int, step: int) -> None:
+    async def _run_tools(
+        self,
+        calls: Sequence[ToolCallBlock],
+        turn: int,
+        step: int,
+        *,
+        spec: CallSpec | None = None,
+    ) -> None:
         for call in calls:
             self._log.tool_call(
                 call.id,
@@ -2614,6 +2621,9 @@ class Agent(AgentSupport):
             step=step,
             cancel=self._cancel,
             services=self._services,
+            # 工具（如 read_image）需要知道本轮实际生效的模型能力；与 token 预算
+            # 共用 `_effective_capability` 的合并口径，避免两处对"能力"各算一套。
+            capability=self._effective_capability(spec) if spec is not None else None,
         )
         allowed_names = set(self._tool_specs_by_names())
         # 来源收窄（技能/扩展撤权）后移除的工具不再执行：即使模型仍发出同名调用，
