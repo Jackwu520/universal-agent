@@ -64,6 +64,7 @@ from universal_agent.task.rounds import (
     execute_unified_task_round,
     finalize_task_terminal,
 )
+from universal_agent.task.verification import shell_sandbox_of
 
 if TYPE_CHECKING:
     from universal_agent.bootstrap.application import Runtime
@@ -354,7 +355,11 @@ class PersistentTaskDriver:
                         "task driver skipped unreadable session %s", session_id, exc_info=True
                     )
                     continue
-                assessment = assess_task(log.events, workspace=_workspace_for(log, self._runtime))
+                assessment = assess_task(
+                    log.events,
+                    workspace=_workspace_for(log, self._runtime),
+                    shell_sandbox=shell_sandbox_of(self._runtime),
+                )
                 unified = self._runtime.unified_tasks.current_for_session(session_id)
                 unified_ready = (
                     unified is not None

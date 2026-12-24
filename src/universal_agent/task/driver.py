@@ -179,6 +179,7 @@ def verify_completion(
     *,
     workspace: Path | None = None,
     acceptance: Sequence[AcceptanceCondition] | None = None,
+    shell_sandbox: str = "off",
 ) -> CompletionCheck:
     """核验 `complete` 声明：结构 + 权威验收条件对实际环境的比对。
 
@@ -202,6 +203,7 @@ def verify_completion(
     走同一个 evaluator；但 brief/步骤证据可由模型提议，因此**不放行命令型条件**
     （`allow_commands=False`，fail-closed：不执行命令并判未通过）。不传时使用
     `goal.acceptance`（用户权威，可放行命令型条件），保持原有 Goal 语义。
+    `shell_sandbox` 透传核验器：只有 `always` 时命令型验收也进受限令牌沙箱。
     """
     completion: SessionEvent | None = None
     for event in events:
@@ -265,6 +267,7 @@ def verify_completion(
         turn=turn,
         workspace=workspace,
         acceptance=acceptance,
+        shell_sandbox=shell_sandbox,
     )
 
 
@@ -297,6 +300,7 @@ def _evidence_check(
     turn: int,
     workspace: Path | None,
     acceptance: Sequence[AcceptanceCondition] | None = None,
+    shell_sandbox: str = "off",
 ) -> CompletionCheck:
     turn_events = events[start_index : end_index + 1]
 
@@ -350,6 +354,7 @@ def _evidence_check(
         GoalAcceptance(conditions=conditions),
         workspace=workspace,
         allow_commands=allow_commands,
+        shell_sandbox=shell_sandbox,
     )
     if not outcome.passed:
         return CompletionCheck(False, outcome.reason, outcome.evidence)
@@ -386,6 +391,7 @@ def assess_task(
     *,
     workspace: Path | None = None,
     acceptance: Sequence[AcceptanceCondition] | None = None,
+    shell_sandbox: str = "off",
 ) -> TaskAssessment:
     """判定一个会话当前的目标相位。
 
@@ -406,7 +412,13 @@ def assess_task(
         )
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal, workspace=workspace, acceptance=acceptance)
+        check = verify_completion(
+            events,
+            goal,
+            workspace=workspace,
+            acceptance=acceptance,
+            shell_sandbox=shell_sandbox,
+        )
         status = TaskStatus.COMPLETE if check.verified else TaskStatus.UNVERIFIED
         return TaskAssessment(
             status=status,
@@ -657,6 +669,7 @@ def decide_after_round(
     goal_id: str,
     workspace: Path | None = None,
     acceptance: Sequence[AcceptanceCondition] | None = None,
+    shell_sandbox: str = "off",
 ) -> RoundFollowUp:
     """一轮跑完后：目标该继续、暂停、阻塞，还是算完成？"""
     start_index: int | None = None
@@ -691,7 +704,13 @@ def decide_after_round(
         return RoundFollowUp(RoundDisposition.CLEARED, reason="目标已被清除或替换")
 
     if goal.phase is GoalPhase.COMPLETE:
-        check = verify_completion(events, goal, workspace=workspace, acceptance=acceptance)
+        check = verify_completion(
+            events,
+            goal,
+            workspace=workspace,
+            acceptance=acceptance,
+            shell_sandbox=shell_sandbox,
+        )
         if check.verified:
             return RoundFollowUp(
                 RoundDisposition.COMPLETE,

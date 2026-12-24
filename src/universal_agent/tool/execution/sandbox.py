@@ -56,7 +56,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 SETUP_FAILED_EXIT_CODE = 126
 SETUP_FAILED_MARKER = "SANDBOX_SETUP_FAILED"
@@ -214,18 +214,8 @@ def _abs_path(path: str | Path) -> str:
     return os.path.abspath(str(path))
 
 
-async def spawn_sandboxed(
-    cmdline: str, workdir: Path, workspace: Path
-) -> asyncio.subprocess.Process:
-    """在沙箱里启动 `cmdline`，返回代表 **runner** 子进程的 asyncio Process。
-
-    返回的进程就是目标命令的代理：它的 stdout/stderr 是目标命令的管道，`returncode`
-    是目标命令的退出码（沙箱初始化失败时为 126 + stderr 带 `SANDBOX_SETUP_FAILED`）。
-
-    `-I`（隔离模式）启动 runner：忽略 `PYTHON*` 环境变量与用户 site-packages，避免
-    外部环境往这个可信引导进程里注入代码。非 Windows / 工作区保护命中时在创建任何
-    进程之前抛 `SandboxSetupError`（fail-closed）。
-    """
+def _runner_argv(cmdline: str, workspace: Path) -> list[str]:
+    """启动前置校验 + runner 命令行（异步/同步入口共用，失败抛 `SandboxSetupError`）。"""
     if not is_supported():
         raise SandboxSetupError(
             "unsupported_platform",
@@ -241,19 +231,59 @@ async def spawn_sandboxed(
     root_error = workspace_root_error(workspace)
     if root_error is not None:
         raise SandboxSetupError("unsafe_workspace", root_error)
-    ws = _abs_path(workspace)
-    return await asyncio.create_subprocess_exec(
+    # `-I`（隔离模式）启动 runner：忽略 `PYTHON*` 环境变量与用户 site-packages，
+    # 避免外部环境往这个可信引导进程里注入代码。
+    return [
         sys.executable,
         "-I",
         RUNNER,
         "--workspace",
-        ws,
+        _abs_path(workspace),
         "--",
         cmdline,
+    ]
+
+
+async def spawn_sandboxed(
+    cmdline: str, workdir: Path, workspace: Path
+) -> asyncio.subprocess.Process:
+    """在沙箱里启动 `cmdline`，返回代表 **runner** 子进程的 asyncio Process。
+
+    返回的进程就是目标命令的代理：它的 stdout/stderr 是目标命令的管道，`returncode`
+    是目标命令的退出码（沙箱初始化失败时为 126 + stderr 带 `SANDBOX_SETUP_FAILED`）。
+    非 Windows / 打包运行时 / 工作区保护命中时在创建任何进程之前抛
+    `SandboxSetupError`（fail-closed）。
+    """
+    return await asyncio.create_subprocess_exec(
+        *_runner_argv(cmdline, workspace),
         cwd=str(workdir),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+    )
+
+
+def popen_sandboxed(
+    cmdline: str,
+    workdir: Path,
+    workspace: Path,
+    *,
+    stdout: IO[bytes] | int | None = None,
+    stderr: IO[bytes] | int | None = None,
+) -> subprocess.Popen[bytes]:
+    """同步版沙箱启动：同一个 runner 与前置校验，给同步调用方（如验收核验器）复用。
+
+    与 `spawn_sandboxed` 的差别只是启动方式：这里用 `subprocess.Popen` 并允许调用方
+    直接把 stdout/stderr 指向临时文件（输出不经过管道，内存有界），由调用方
+    `wait(timeout=...)` 并整树终止。runner 失败（退出码 126 + stderr 带
+    `SANDBOX_SETUP_FAILED`）或这里的 `SandboxSetupError` 都表示目标命令**未执行**。
+    """
+    return subprocess.Popen(
+        _runner_argv(cmdline, workspace),
+        cwd=str(workdir),
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=stderr,
     )
 
 

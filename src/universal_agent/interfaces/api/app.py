@@ -216,6 +216,7 @@ from universal_agent.task.driver import (
 )
 from universal_agent.task.rounds import RoundBody
 from universal_agent.task.service import TaskManagementError
+from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
 from universal_agent.tool.execution.changes import (
     ChangeError,
@@ -1522,7 +1523,11 @@ def create_app(
         rt = get_runtime()
         log = await _open(rt, session_id)
         metrics = SessionMetrics.from_events(log.events)
-        assessment = assess_task(log.events, workspace=_session_workspace(log, rt))
+        assessment = assess_task(
+            log.events,
+            workspace=_session_workspace(log, rt),
+            shell_sandbox=shell_sandbox_of(rt),
+        )
         return {
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],

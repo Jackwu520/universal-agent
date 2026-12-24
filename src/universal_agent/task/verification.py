@@ -15,6 +15,11 @@
   执行并只看退出码，标准输入关闭、输出写入临时文件（只读尾部用于报告，避免管道阻塞与
   无界内存占用）；超时默认 120 秒、上限由条件校验限制在 600 秒；超时后终止**整棵进程树**
   （POSIX 进程组 / Windows `taskkill /T`），否则孙进程仍持有输出句柄会让核验被拖住；
+- **命令沙箱跟随开关**：默认（`shell_sandbox` 为 `off` / `subagent`）核验器命令维持
+  本机 shell 执行；只有 `always` 才经 `tool/execution/sandbox.py` 的受限令牌 runner
+  执行（Windows）。非 Windows、打包运行时、不安全工作区在创建任何进程前 fail-closed
+  判未通过；runner 以 126 退出且 stderr 带 `SANDBOX_SETUP_FAILED` 同样判未通过
+  （命令未执行，不降级为裸跑）；
 - **路径限制在工作区内**：相对路径解析后必须仍位于会话工作区根目录下（防目录穿越）；
 - **不硬编码**：不针对任何测试文件名或固定内容做特判，条件全部由入参驱动。
 """
@@ -29,13 +34,14 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, assert_never
+from typing import IO, Any, assert_never
 
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
     GoalAcceptance,
 )
+from universal_agent.tool.execution import sandbox as _sandbox
 
 _REASON_MAX = 480
 _EVIDENCE_LIMIT = 20
@@ -69,6 +75,21 @@ class AcceptanceOutcome:
     reason: str
     evidence: tuple[str, ...] = ()
     freshness: str = FRESHNESS_UNKNOWN
+
+
+def shell_sandbox_of(runtime: Any) -> str:
+    """从运行时读取 `shell_sandbox`（`off` / `subagent` / `always`）；缺失按 `off`。"""
+    settings = getattr(runtime, "settings", None)
+    value = getattr(settings, "shell_sandbox", "off")
+    return value if isinstance(value, str) else "off"
+
+
+def _sandbox_enabled(shell_sandbox: str) -> bool:
+    """核验器命令是否进沙箱：只有显式 `off` / `subagent` 不进；`always` 与未知值都进。
+
+    未知值按开启处理是 fail-closed：不能把不明开关当裸跑。
+    """
+    return shell_sandbox not in ("off", "subagent")
 
 
 def _label(condition: AcceptanceCondition) -> str:
@@ -175,9 +196,13 @@ def _spawn_command(
 
 
 def _check_command(
-    root: Path, condition: AcceptanceCondition, label: str
+    root: Path, condition: AcceptanceCondition, label: str, *, shell_sandbox: str = "off"
 ) -> tuple[str | None, str]:
-    """检查 `command_exit_zero`：cwd 必须在工作区内，退出码必须为 0。"""
+    """检查 `command_exit_zero`：cwd 必须在工作区内，退出码必须为 0。
+
+    `shell_sandbox == "always"` 时改经受限令牌 runner 执行（fail-closed：非 Windows /
+    打包运行时 / 不安全工作区在启动前拒绝，命令不执行）；默认不沙箱。
+    """
     cwd = _resolve_within(root, condition.path or ".")
     if cwd is None:
         return f"验收条件工作目录超出工作区：{condition.path}", label
@@ -187,6 +212,7 @@ def _check_command(
     if not command:
         return "command_exit_zero 缺少可执行的 command", label
     timeout_s = condition.timeout_s or _DEFAULT_COMMAND_TIMEOUT_S
+    use_sandbox = _sandbox_enabled(shell_sandbox)
     try:
         # 输出落临时文件而不是 PIPE：既不关心输出总量（内存有界），也不存在
         # 管道写满阻塞；失败原因只回读尾部字节。
@@ -194,7 +220,19 @@ def _check_command(
             tempfile.TemporaryFile() as out_file,
             tempfile.TemporaryFile() as err_file,
         ):
-            proc = _spawn_command(command, cwd, out_file, err_file)
+            if use_sandbox:
+                try:
+                    sandbox_cmdline = _sandbox.shell_cmdline(command)
+                    proc = _sandbox.popen_sandboxed(
+                        sandbox_cmdline, cwd, root, stdout=out_file, stderr=err_file
+                    )
+                except _sandbox.SandboxSetupError as exc:
+                    return (
+                        f"验收命令未在沙箱中执行（stage={exc.stage}）：{exc.message}",
+                        label,
+                    )
+            else:
+                proc = _spawn_command(command, cwd, out_file, err_file)
             try:
                 returncode = proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
@@ -202,7 +240,15 @@ def _check_command(
                 return f"验收命令执行超时（{timeout_s} 秒）", label
             if returncode == 0:
                 return None, label
-            tail = _output_tail(_read_tail(out_file), _read_tail(err_file))
+            raw_err = _read_tail(err_file)
+            tail = _output_tail(_read_tail(out_file), raw_err)
+            if (
+                use_sandbox
+                and returncode == _sandbox.SETUP_FAILED_EXIT_CODE
+                and (_sandbox.SETUP_FAILED_MARKER.encode("utf-8") in raw_err)
+            ):
+                detail = f"：{tail}" if tail else ""
+                return f"验收命令沙箱初始化失败（命令未执行）{detail}", label
     except OSError as exc:
         return f"验收命令无法执行（{type(exc).__name__}）", label
     detail = f"：{tail}" if tail else ""
@@ -210,7 +256,11 @@ def _check_command(
 
 
 def _check_one(
-    root: Path, condition: AcceptanceCondition, *, allow_commands: bool
+    root: Path,
+    condition: AcceptanceCondition,
+    *,
+    allow_commands: bool,
+    shell_sandbox: str = "off",
 ) -> tuple[str | None, str]:
     """检查一条条件：返回 (问题描述或 None, 证据标签)。"""
     label = _label(condition)
@@ -220,7 +270,7 @@ def _check_one(
                 "命令类验收条件只允许来自用户设定的权威目标验收（由用户/API 直接设定，"
                 "或模型经审批写入的 command_exit_zero），当前入口禁止执行"
             ), label
-        return _check_command(root, condition, label)
+        return _check_command(root, condition, label, shell_sandbox=shell_sandbox)
     target = _resolve_within(root, condition.path)
     if target is None:
         return f"验收条件路径超出工作区：{condition.path}", label
@@ -318,6 +368,7 @@ def evaluate_acceptance(
     require_fresh: bool = False,
     execution_evidence: Mapping[str, str] | None = None,
     allow_commands: bool = False,
+    shell_sandbox: str = "off",
 ) -> AcceptanceOutcome:
     """逐条核验权威验收条件。
 
@@ -328,6 +379,8 @@ def evaluate_acceptance(
       确认条件来自权威目标验收（`Goal.acceptance`：用户/API 设定，或经审批写入的
       `command_exit_zero`）时才传 True；否则不执行命令并判该项未通过（见模块 docstring
       的安全边界）；
+    - `shell_sandbox` 默认 `off`：只有 `always`（或未知配置值）时验收命令经受限令牌
+      沙箱执行，非 Windows / 沙箱初始化失败一律 fail-closed 判未通过，命令不执行；
     - 命令型条件不涉及文件新鲜度：freshness 恒为 unknown，`require_fresh` 的
       "与基线相同且无本轮证据"检查只针对文件型条件；
     - `baseline_snapshot` 默认只影响 `freshness`（历史行为兼容）。仅当显式
@@ -351,7 +404,9 @@ def evaluate_acceptance(
     freshness: list[str] = []
     evidence_by_path = execution_evidence or {}
     for condition in acceptance.conditions[:_EVIDENCE_LIMIT]:
-        problem, label = _check_one(root, condition, allow_commands=allow_commands)
+        problem, label = _check_one(
+            root, condition, allow_commands=allow_commands, shell_sandbox=shell_sandbox
+        )
         labels.append(label)
         key = _baseline_key(condition.path)
         fresh = _freshness_one(root, condition, baseline_snapshot)
@@ -394,4 +449,5 @@ __all__ = [
     "FRESHNESS_UPDATED_THIS_ROUND",
     "AcceptanceOutcome",
     "evaluate_acceptance",
+    "shell_sandbox_of",
 ]
