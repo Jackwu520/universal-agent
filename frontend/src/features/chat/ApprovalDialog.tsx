@@ -227,7 +227,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
                   </div>
                 ))}
                 <p className="small faint">
-                  批准后核验器会在目标完成时自动执行上述命令，仍受超时、工作区与沙箱约束。
+                  批准后核验器会在目标完成时自动执行上述命令，仍受超时与工作区约束。
                 </p>
               </div>
             </div>

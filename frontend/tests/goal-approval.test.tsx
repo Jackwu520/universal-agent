@@ -35,7 +35,7 @@ describe('update_goal 验收命令审批卡', () => {
     expect(within(card).getByText('pytest -q')).toBeTruthy()
     expect(within(card).getByText('cwd . · 超时 90s')).toBeTruthy()
     expect(card.textContent).toContain('批准后核验器会在目标完成时自动执行上述命令')
-    expect(card.textContent).toContain('仍受超时、工作区与沙箱约束')
+    expect(card.textContent).toContain('仍受超时与工作区约束')
 
     // 原「参数」JSON 区块原样保留
     expect(screen.getByText('参数')).toBeTruthy()
