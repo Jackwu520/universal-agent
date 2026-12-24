@@ -157,6 +157,9 @@ const SETTINGS: SettingsView = {
   timeout: 60,
   max_tokens: 4096,
   images: false,
+  media_max_image_bytes: 5 * 1024 * 1024,
+  media_max_video_bytes: 100 * 1024 * 1024,
+  media_max_video_frames: 6,
   config_path: '/tmp/settings.json',
 }
 
@@ -1349,6 +1352,7 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
   })
 
   it('设置 › 能力与工具组：技能清单、加载失败与 MCP 扩展状态来自后端，不伪造', async () => {
+    apiMocks.settings.mockResolvedValue(SETTINGS)
     apiMocks.skills.mockResolvedValue([
       {
         name: 'pdf',

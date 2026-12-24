@@ -947,4 +947,8 @@ export const api = {
 
   file: (path: string) =>
     request<FilePreview>(`/workspace/file?path=${encodeURIComponent(path)}`),
+
+  /** 工具附图（read_image / read_video 抽帧）只读预览：只回工作区与抽帧目录内的图片。 */
+  mediaFile: (path: string) =>
+    request<FilePreview>(`/media/file?path=${encodeURIComponent(path)}`),
 }

@@ -1091,6 +1091,154 @@ function UsageBlocks({
  * ① 关掉只是模型看不到，不改变后台连接（MQTT 的线程还在）；
  * ② 关掉 ≠ 禁止——`shell` 还在，模型照样能敲 adb 命令碰手机。
  */
+const MIB = 1024 * 1024
+
+function mibText(bytes: number): string {
+  const mib = bytes / MIB
+  return Number.isInteger(mib) ? String(mib) : String(Number(mib.toFixed(2)))
+}
+
+/**
+ * 设置 › 能力与工具组 › 媒体读取上限（read_image / read_video）。
+ *
+ * 两个视频键（UA_MEDIA_MAX_VIDEO_BYTES / UA_MEDIA_MAX_VIDEO_FRAMES）与图片上限
+ * 一起编辑：保存走 PATCH /settings，后端写 .env 并立即重建两个工具定义，
+ * 下一轮对话生效、不用重启。表单单位是 MiB，提交时换算成字节。
+ */
+export function MediaLimitsSection() {
+  const [loading, setLoading] = useState(true)
+  const [imageMiB, setImageMiB] = useState('5')
+  const [videoMiB, setVideoMiB] = useState('100')
+  const [frames, setFrames] = useState('6')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState('')
+
+  const apply = (view: SettingsView) => {
+    setImageMiB(mibText(view.media_max_image_bytes))
+    setVideoMiB(mibText(view.media_max_video_bytes))
+    setFrames(String(view.media_max_video_frames))
+  }
+
+  useEffect(() => {
+    let alive = true
+    api
+      .settings()
+      .then((view) => {
+        if (alive) apply(view)
+      })
+      .catch((exc: unknown) => {
+        if (alive) setError(message(exc))
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  async function save() {
+    if (busy) return
+    setError(null)
+    setNotice('')
+    const image = Number(imageMiB)
+    const video = Number(videoMiB)
+    const frameCount = Number(frames)
+    if (!Number.isFinite(image) || image <= 0) {
+      setError('图片上限必须是大于 0 的数字（MiB）')
+      return
+    }
+    if (!Number.isFinite(video) || video <= 0) {
+      setError('视频上限必须是大于 0 的数字（MiB）')
+      return
+    }
+    if (!Number.isInteger(frameCount) || frameCount < 1 || frameCount > 12) {
+      setError('默认抽帧数必须是 1–12 的整数')
+      return
+    }
+    setBusy(true)
+    try {
+      const view = await api.patchSettings({
+        media_max_image_bytes: Math.round(image * MIB),
+        media_max_video_bytes: Math.round(video * MIB),
+        media_max_video_frames: frameCount,
+      })
+      apply(view)
+      setNotice('已保存，下一轮对话生效')
+    } catch (exc: unknown) {
+      setError(message(exc))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="cap-media" aria-label="媒体读取上限">
+      <div className="pane__head">
+        <h3 className="pane__title">媒体读取上限</h3>
+        <span className="small faint mono">read_image / read_video</span>
+      </div>
+      <p className="pane__hint">
+        单张图片与单个视频的大小上限，以及 read_video 默认抽多少帧。保存后写入 .env，
+        下一轮对话生效。视频抽帧需要本机安装 ffmpeg。
+      </p>
+      {loading ? (
+        <div className="small faint">读取中…</div>
+      ) : (
+        <div className="cap-media__grid">
+          <label className="field">
+            <span className="field__label">图片单张上限（MiB）</span>
+            <input
+              className="field__input"
+              type="number"
+              min={0.1}
+              step={0.5}
+              value={imageMiB}
+              onChange={(event) => setImageMiB(event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field__label">视频单文件上限（MiB）</span>
+            <input
+              className="field__input"
+              type="number"
+              min={1}
+              step={1}
+              value={videoMiB}
+              onChange={(event) => setVideoMiB(event.target.value)}
+            />
+          </label>
+          <label className="field">
+            <span className="field__label">默认抽帧数（1–12）</span>
+            <input
+              className="field__input"
+              type="number"
+              min={1}
+              max={12}
+              step={1}
+              value={frames}
+              onChange={(event) => setFrames(event.target.value)}
+            />
+          </label>
+        </div>
+      )}
+      <div className="cap-media__actions">
+        <button
+          type="button"
+          className="btn btn--primary btn--tiny"
+          disabled={busy || loading}
+          onClick={() => void save()}
+        >
+          {busy ? '保存中…' : '保存媒体上限'}
+        </button>
+        {notice ? <span className="small settings__notice">{notice}</span> : null}
+      </div>
+      {error !== null ? <div className="small cap__error">{error}</div> : null}
+    </section>
+  )
+}
+
 export function CapsPane() {
   const [worlds, setWorlds] = useState<WorldInfo[] | null>(null)
   const [totalTools, setTotalTools] = useState<number | null>(null)
@@ -1179,6 +1327,8 @@ export function CapsPane() {
 
       {worlds?.length === 0 ? <div className="small faint">这个版本没有可开关的能力组。</div> : null}
       {error !== null ? <div className="small cap__error">{error}</div> : null}
+
+      <MediaLimitsSection />
 
       <p className="pane__hint pane__hint--last">
         开关只决定模型能不能看到这组工具，不会断开后台连接。它也不等于禁用——

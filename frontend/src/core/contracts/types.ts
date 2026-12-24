@@ -362,11 +362,19 @@ export interface ApprovalRequest {
   timeout_at?: string | null
 }
 
+/** 工具附图引用（`ToolOutcome.images` 单项）：后端只存路径，前端按需拉 data URL。 */
+export interface ToolImagePayload {
+  path: string
+  media_type: string
+  caption?: string | null
+}
+
 export interface ToolOutcome {
   content: string
   is_error: boolean
   code: string | null
   value: JsonValue
+  images?: ToolImagePayload[]
   widgets?: WidgetBlock[]
 }
 
@@ -638,6 +646,10 @@ export interface SettingsView {
   timeout: number
   max_tokens: number
   images: boolean
+  /** read_image / read_video 的上限与默认抽帧数（设置页展示与修改）。 */
+  media_max_image_bytes: number
+  media_max_video_bytes: number
+  media_max_video_frames: number
   config_path: string
   token_guard?: TokenGuardView | null
   /** FE-04 SETTINGS-BUDGET-RAW-01：后端原始 LLM 预算视图。 */
@@ -660,6 +672,10 @@ export interface SettingsPatch {
   max_output_tokens?: number
   /** 安全余量（0 = 自动 5%）。 */
   safety_margin_tokens?: number
+  /** 媒体读取上限（字节 / 帧数）；缺省 = 不改。 */
+  media_max_image_bytes?: number
+  media_max_video_bytes?: number
+  media_max_video_frames?: number
 }
 
 /** 一条模型档案（`GET /models` 的单项投影；密钥只回掩码，不回完整 key）。 */

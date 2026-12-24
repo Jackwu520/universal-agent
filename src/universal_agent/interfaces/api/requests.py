@@ -269,6 +269,11 @@ class SettingsPatch(BaseModel):
     context_window: int | None = None
     max_output_tokens: int | None = None
     safety_margin_tokens: int | None = None
+    # 媒体读取上限（read_image / read_video）：None = 不改；正整数校验在路由层做
+    # （帧数上限复用工具层的 MAX_VIDEO_FRAMES，避免请求模型反向依赖工具实现）。
+    media_max_image_bytes: int | None = None
+    media_max_video_bytes: int | None = None
+    media_max_video_frames: int | None = None
 
 
 class ModelProfileCreate(BaseModel):

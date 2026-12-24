@@ -83,6 +83,49 @@ describe('rebuild：历史会话回放', () => {
     expect(turn.kind === 'turn' && turn.items.length).toBe(2)
   })
 
+  it('历史 tool/result 里的图片块变成工具附图，抽帧时间戳补进 caption', () => {
+    const events: SessionEvent[] = [
+      ev(1, 'turn/start', { turn: 1 }),
+      ev(2, 'tool/call', {
+        tool_call_id: 'v1',
+        name: 'read_video',
+        arguments: { path: 'clip.mp4', frames: 2 },
+      }),
+      ev(3, 'tool/result', {
+        message: {
+          role: 'tool',
+          tool_call_id: 'v1',
+          content: [
+            { type: 'text', text: '已从视频 clip.mp4 均匀抽取 2 帧' },
+            { type: 'image', media_type: 'image/png', url: 'file:///tmp/frames/frame_01.png' },
+            { type: 'image', media_type: 'image/png', url: 'file:///tmp/frames/frame_02.png' },
+          ],
+        },
+        value: {
+          frames: [
+            { index: 1, timestamp_s: 1.5, path: '/tmp/frames/frame_01.png' },
+            { index: 2, timestamp_s: 4.5, path: '/tmp/frames/frame_02.png' },
+          ],
+        },
+      }),
+      ev(4, 'turn/end', { turn: 1, reason: 'completed' }),
+    ]
+    const { items } = rebuild(events)
+    const tool = items[0] as ToolItem
+    expect(tool.images).toEqual([
+      {
+        path: 'file:///tmp/frames/frame_01.png',
+        mediaType: 'image/png',
+        caption: '第 1/2 帧 · 1.50s',
+      },
+      {
+        path: 'file:///tmp/frames/frame_02.png',
+        mediaType: 'image/png',
+        caption: '第 2/2 帧 · 4.50s',
+      },
+    ])
+  })
+
   it('工具返回带 code 时记为 error', () => {
     const events: SessionEvent[] = [
       ev(1, 'turn/start', { turn: 1 }),
@@ -214,6 +257,49 @@ describe('chatReducer：SSE 实时帧', () => {
     expect(tool.status).toBe('ok')
     expect(tool.content).toBe('a.py\nb.py')
     expect(tool.durationMs).toBe(30)
+    expect(tool.images).toEqual([])
+  })
+
+  it('agent/tool-finish 的 outcome.images 落到工具附图', () => {
+    const state = play([
+      frame('agent/turn-start', { turn: 1, permission: 'ask' }),
+      frame('agent/tool-start', {
+        turn: 1,
+        step: 1,
+        tool_call_id: 'v1',
+        name: 'read_video',
+        arguments: { path: 'clip.mp4' },
+      }),
+      frame('agent/tool-finish', {
+        turn: 1,
+        step: 1,
+        tool_call_id: 'v1',
+        duration_ms: 40,
+        decision: { kind: 'allow' },
+        outcome: {
+          content: '已从视频 clip.mp4 均匀抽取 1 帧',
+          is_error: false,
+          code: null,
+          value: { frames: [{ index: 1, timestamp_s: 0.5, path: 'E:/data/frame_01.png' }] },
+          images: [
+            {
+              path: 'E:/data/frames/frame_01.png',
+              media_type: 'image/png',
+              caption: 'clip.mp4 第 1/1 帧 · 0.50s',
+            },
+          ],
+        },
+      }),
+    ])
+    const tool = state.items.find((item) => item.kind === 'tool') as ToolItem
+    expect(tool.status).toBe('ok')
+    expect(tool.images).toEqual([
+      {
+        path: 'E:/data/frames/frame_01.png',
+        mediaType: 'image/png',
+        caption: 'clip.mp4 第 1/1 帧 · 0.50s',
+      },
+    ])
   })
 
   it('运行中追加的 delta 在新 assistant 条目里继续，不会写回已经关掉流的那条', () => {
