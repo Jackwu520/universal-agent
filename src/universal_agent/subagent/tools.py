@@ -57,6 +57,12 @@ class SubagentRequest:
     # 并把注册表裁到只读子集。即便 prompt 让它写，写工具也会被执行器拒绝（fail-closed）。
     # 只读子代理可并行（受全局并发上限约束）；写子代理一律串行。
     readonly: bool = False
+    # 编排批次（P1-C2）的文件所有权：相对工作区的 posix glob 元组。非空=写型批次——
+    # 装配层据此在该子会话的执行层强制隔离：只能写 owns 匹配的路径（write_file /
+    # edit_file / propose_patch 由准入前路径校验把关），其余非 READ 工具（shell /
+    # exec_argv / delete_path / apply_change / revert_change 等）一律拒绝。
+    # 空元组=只读批次或普通委派，不登记所有权限制（行为与引入前完全一致）。
+    owns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

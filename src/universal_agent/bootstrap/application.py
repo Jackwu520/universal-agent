@@ -44,6 +44,7 @@ from universal_agent.bootstrap.lifecycle import (
     ServicePhase,
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
+from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
@@ -418,6 +419,13 @@ class Runtime(RuntimeSupport):
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
+        # P1-C2 多智能体编排：记录落 `<data_dir>/orchestrations/<orch_id>.json`，驱动复用
+        # 上面这份统一任务 DAG 与既有子代理 spawner；构造时加载记录（running→interrupted）。
+        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["orchestrations"]
+        # 与编排驱动看到的是同一个 UnifiedTaskService 实例。
+        self.orchestrations = OrchestrationService(
+            tasks=self.unified_tasks, data_dir=settings.data_dir, clock=self.clock
+        )
         # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
         # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
         self.subagent_runs = subagent_runs or SubagentRunRegistry(
@@ -438,6 +446,10 @@ class Runtime(RuntimeSupport):
         # 运行中的子代理 Agent（子会话 id -> Agent）：`_make_spawner` 登记/清理，
         # `agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
         self._live_subagents: dict[str, Agent] = {}
+        # P1-C2 编排批次子会话的文件所有权（子会话 id -> owns glob 元组）：`_make_spawner`
+        # 只在 `request.owns` 非空时登记、finally 清理；`_validity_guard` /
+        # `_finalize_admission` 据此在执行层强制路径所有权。未登记的会话不受限制。
+        self._batch_owns: dict[str, tuple[str, ...]] = {}
         # 写型子代理全局串行闸门：进程内单例、跨所有 spawner 闭包共享。
         # task 工具与后台经验提炼（_make_extract_spawner 直调 spawner）都取这把锁，
         # 因此即便绕过 executor 的 parallel_when，写子代理也不会并发改工作区。
@@ -2864,6 +2876,10 @@ class Runtime(RuntimeSupport):
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
         await self.lifecycle.stop()
+        # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
+        # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
+        with contextlib.suppress(Exception):
+            await self.orchestrations.shutdown()
         # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):

@@ -12,6 +12,7 @@ from universal_agent.subagent.tools import (
     build_task_tool,
 )
 from universal_agent.task.tools.goal import build_goal_tools
+from universal_agent.task.tools.orchestration import build_orchestration_tools
 from universal_agent.task.tools.plan_mode import build_plan_mode_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.definitions.ask_user import build_ask_user_tool
@@ -94,6 +95,9 @@ def build_default_tools(
         # 规划模式与结构化提问（P1-B）：plan_mode/submit_plan 与 ask_user；服务经
         # `ctx.services` 注入（见 runtime_support._turn_deps），子代理由工具自行拒绝。
         *build_plan_mode_tools(),
+        # 编排（P1-C2）：orchestration_plan/status/control/report 四件套；服务经
+        # `ctx.services["orchestrations"]` 注入（见 runtime_support._turn_deps）。
+        *build_orchestration_tools(),
         build_ask_user_tool(),
         build_todo_tool(),
         build_task_tool(),
@@ -119,6 +123,7 @@ __all__ = [
     "build_file_tools",
     "build_goal_tools",
     "build_media_tools",
+    "build_orchestration_tools",
     "build_plan_mode_tools",
     "build_session_tools",
     "build_shell_tools",

@@ -20,6 +20,7 @@ from universal_agent.agent.loop import (
     AgentConfig,
     TurnResult,
 )
+from universal_agent.bootstrap.orchestration_wiring import ownership_block
 from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.config.settings import (
     Settings,
@@ -110,6 +111,7 @@ from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
 if TYPE_CHECKING:
     from universal_agent.agent.runtime_config import AgentConfig
     from universal_agent.bootstrap.application import _McpServerRecord
+    from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
     from universal_agent.bootstrap.worktree_wiring import WorktreeManager
     from universal_agent.heartbeat.service import HeartbeatService
     from universal_agent.kernel.clock import Clock
@@ -142,6 +144,16 @@ _SHELL_FAMILY = ("shell", "shell_output", "shell_kill")
 # 心跳检查回合的两个控制面工具：由 HeartbeatService 自行按最新任务状态校验并返回
 # 稳定错误码（如 config_version_mismatch），有效性守卫不重复拦截它们。
 _HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
+
+# P1-C2 文件所有权隔离：编排批次子代理（`_batch_owns[session]` 非空）的非 READ 工具白名单。
+# 只有写文件三件套由 `_finalize_admission` 的 `ownership_block` 做参数级路径校验；
+# 其余非 READ 工具（shell / exec_argv / delete_path / apply_change / revert_change /
+# task / session_send 等）一律在 `_validity_guard` 拒绝。`orchestration_report` 是批次
+# 子代理的**唯一上报通道**：它不写工作区（只往 data_dir/orchestrations 记录上报），
+# 且 handler 校验调用者必须是绑定该批次的活动子会话——放行它不放松任何文件写入边界。
+_OWNED_ALLOWED_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"write_file", "edit_file", "propose_patch", "orchestration_report"}
+)
 
 
 # MCP 热禁用时给在途 tools/call 的有界收敛窗口。超时后仍会 close()，由 client
@@ -571,9 +583,16 @@ class RuntimeSupport:
     question_host: bool
     # 隔离工作区（P1-C1）：快照登记/切换/对比/导出/丢弃；Runtime.create 装配，缺省 None。
     worktrees: WorktreeManager | None
+    # 多智能体编排（P1-C2）：记录落 `<data_dir>/orchestrations/`，驱动复用统一任务 DAG
+    # 与既有子代理 spawner；`Runtime.__init__` 在 unified_tasks 之后立即装配。
+    orchestrations: OrchestrationService
     # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
     # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
     _live_subagents: dict[str, Agent]
+    # 编排批次子会话的文件所有权（子会话 id -> owns glob 元组）：`_make_spawner` 只在
+    # `request.owns` 非空时登记（写型批次），finally 清理；未登记的会话（主会话 /
+    # 普通 task 委派 / 只读批次）不受所有权限制（只读批次由 READONLY 档位约束）。
+    _batch_owns: dict[str, tuple[str, ...]]
     _subagent_write_lock: asyncio.Lock
     _extract_cancel: CancelToken
     _extract_tasks: set[asyncio.Task[object]]
@@ -1240,6 +1259,22 @@ class RuntimeSupport:
                 external_reason = self._external_block_reason(definition)
                 if external_reason is not None:
                     return external_reason
+            # P1-C2 文件所有权隔离（编排批次子代理）：只放行写文件三件套（参数级路径由
+            # `_finalize_admission` 的 ownership_block 校验）与批次上报通道；其余非 READ
+            # 工具（shell / exec_argv / delete_path / apply_change / revert_change 等）
+            # 在 handler 前确定性拒绝。白名单只做收窄，不放宽任何写/执行能力。
+            batch_owns = self._batch_owns.get(str(log.session_id))
+            if (
+                batch_owns is not None
+                and definition is not None
+                and definition.danger is not DangerLevel.READ
+                and tool_name not in _OWNED_ALLOWED_WRITE_TOOLS
+            ):
+                return (
+                    "文件所有权隔离：编排批次子代理只能修改本批次 owns 范围内的文件"
+                    "（可用工具：write_file / edit_file / propose_patch / orchestration_report；"
+                    f"{tool_name} 属于写/执行类工具，已被拒绝）"
+                )
             if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
                 return None
             active = heartbeat.active_check()
@@ -1306,6 +1341,22 @@ class RuntimeSupport:
             danger: DangerLevel,
             pre_check: Callable[[], str | None] | None = None,
         ) -> Decision | None:
+            # P1-C2 文件所有权路径校验：并入交给授权服务的 `pre_check` 闭包（授权锁内、
+            # 消费额度前执行）——路径越界/不在 owns 内 → DENY 且不扣额度。`owns is None`
+            # （主会话 / 普通 task 委派 / 只读批次）时原样透传 pre_check，行为与现状一致。
+            batch_owns = self._batch_owns.get(str(log.session_id))
+            effective_pre_check = pre_check
+            if batch_owns is not None:
+                base_pre = pre_check
+                workspace_root = self.execution.workspace.root
+
+                def _pre_with_owns() -> str | None:
+                    reason = base_pre() if base_pre is not None else None
+                    if reason is not None:
+                        return reason
+                    return ownership_block(batch_owns, tool, arguments, workspace_root)
+
+                effective_pre_check = _pre_with_owns
             result = await self.authorization.finalize_admission(
                 decision.grant_id,
                 tool,
@@ -1320,7 +1371,7 @@ class RuntimeSupport:
                 # CLOSE-04：执行器注入的最终有效性复检在授权锁内、消费额度之前
                 # 执行——复检未通过则额度分文不扣，任务书"确定未执行的操作不得
                 # 错误消耗授权额度"在最终准入点落实。
-                pre_check=pre_check,
+                pre_check=effective_pre_check,
             )
             if result is None:
                 return None
@@ -1413,6 +1464,8 @@ class RuntimeSupport:
             "ask_user": self.ask_user,
             # P1-C1 隔离工作区：worktree_manage 经服务袋拿管理器；未装配时工具返回 TOOL_BLOCKED。
             "worktrees": self.worktrees,
+            # P1-C2 多智能体编排：orchestration_* 经服务袋拿编排服务（bootstrap 装配）。
+            "orchestrations": self.orchestrations,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。
@@ -1612,6 +1665,14 @@ class RuntimeSupport:
                 # 子代理继承父会话选的模型；父会话用默认时这里也是 None（跟随默认）。
                 model_id=getattr(parent_log.meta, "model_id", None),
             )
+            # P1-C2 文件所有权：`request.owns` 非空（编排写型批次）时在 `agent(...)` 装配
+            # 之前登记子会话的所有权范围——子会话执行层的 `_validity_guard` 与
+            # `_finalize_admission` 据此强制"只能写 owns 匹配路径、其余非 READ 工具拒绝"。
+            # 先算好 child_key 再登记，保证 agent(...) 抛异常时 finally 也能清理。
+            child_key = str(child_log.session_id)
+            owns = tuple(request.owns)
+            if owns:
+                self._batch_owns[child_key] = owns
             # 当前统一任务的委派自动登记父子关系；子任务用隔离会话，授权只继承不放大。
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
             step_id = request.step_id
@@ -1655,7 +1716,6 @@ class RuntimeSupport:
                             parent_task.id, child_task_id, reason, ok=False
                         )
 
-            child_key: str | None = None
             try:
                 if step_id:
                     # step_id 是可信绑定点：只允许绑到当前活动/阻塞任务的就绪节点，
@@ -1734,8 +1794,7 @@ class RuntimeSupport:
                     is_subagent=True,
                 )
                 # 登记为"运行中的子代 Agent"：`agent_send` 仅对这里仍在跑的注入消息。
-                # finally 负责清理，异常/取消路径同样不会留下悬空引用。
-                child_key = str(child_log.session_id)
+                # finally 负责清理，异常/取消路径同样不会留下悬空引用（child_key 已提前算好）。
                 self._live_subagents[child_key] = agent
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
@@ -1803,8 +1862,9 @@ class RuntimeSupport:
                 _abort_bound(reason)
                 raise
             finally:
-                if child_key is not None:
-                    self._live_subagents.pop(child_key, None)
+                # 同时清理文件所有权登记（仅 request.owns 非空时会登记）与运行中引用。
+                self._batch_owns.pop(child_key, None)
+                self._live_subagents.pop(child_key, None)
 
         return spawn
 

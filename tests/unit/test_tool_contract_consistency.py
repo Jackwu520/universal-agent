@@ -25,6 +25,7 @@ from universal_agent.subagent.tools import (
     build_task_tool,
 )
 from universal_agent.task.tools.goal import build_goal_tools
+from universal_agent.task.tools.orchestration import build_orchestration_tools
 from universal_agent.task.tools.plan_mode import build_plan_mode_tools
 from universal_agent.task.tools.todo import build_todo_tool
 from universal_agent.tool.charts import build_visual_tools
@@ -58,6 +59,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_shell_tools(execution, jobs),
         *build_goal_tools(),
         *build_plan_mode_tools(),
+        *build_orchestration_tools(),
         build_ask_user_tool(),
         build_todo_tool(),
         build_task_tool(),
