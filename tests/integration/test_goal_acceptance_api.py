@@ -290,15 +290,22 @@ def test_user_amend_invalidates_verification_and_keeps_history(tmp_path: Path) -
         asyncio.run(runtime.close())
 
 
-def test_model_tool_contract_cannot_carry_or_forge_verification() -> None:
-    """模型工具参数里不存在 acceptance/verification/source 字段；夹带会被拒绝。"""
+def test_model_tool_contract_only_allows_approved_command_acceptance() -> None:
+    """P0-D 契约更新：无法伪造核验/来源字段；acceptance 仅接受非空 command_exit_zero。
+
+    决策出处：P0-D 阶段简报（负责人 2026-12-24 拍板「定义时审批一次」「仅补空」）。
+    原「acceptance 不在参数里」的绝对契约改为：acceptance 进入字段，但只允许
+    create/edit 携带非空的 command_exit_zero；文件类条件、空列表、非 create/edit
+    动作携带均被参数校验拒绝。verification / source / confirmed_goal_id /
+    acceptance_approved 仍不在字段里，夹带被拒。
+    """
     fields = set(UpdateGoalArgs.model_fields)
-    assert "acceptance" not in fields
+    assert "acceptance" in fields
+    assert "acceptance_approved" not in fields
+    assert "acceptance_source" not in fields
     assert "verification" not in fields
     assert "source" not in fields
     assert "confirmed_goal_id" not in fields
-    with pytest.raises(ValidationError):
-        UpdateGoalArgs.model_validate({"action": "edit", "revision": 1, "acceptance": []})
     with pytest.raises(ValidationError):
         UpdateGoalArgs.model_validate(
             {
@@ -307,3 +314,41 @@ def test_model_tool_contract_cannot_carry_or_forge_verification() -> None:
                 "verification": {"state": "verified", "source": "manual"},
             }
         )
+    # 文件类条件只允许用户/API 设定：经模型工具提议一律拒绝。
+    for file_condition in (
+        {"kind": "file_exists", "path": "result.txt"},
+        {"kind": "file_equals", "path": "result.txt", "value": "OK"},
+        {"kind": "file_contains", "path": "result.txt", "value": "OK"},
+    ):
+        with pytest.raises(ValidationError):
+            UpdateGoalArgs.model_validate(
+                {"action": "create", "objective": "x", "acceptance": [file_condition]}
+            )
+    # 空列表视为无效/试图删除验收条件。
+    with pytest.raises(ValidationError):
+        UpdateGoalArgs.model_validate({"action": "edit", "revision": 1, "acceptance": []})
+    # 非 create/edit 动作不能携带 acceptance（即使内容是合法命令）。
+    for action in ("pause", "resume", "complete", "block", "clear"):
+        with pytest.raises(ValidationError):
+            UpdateGoalArgs.model_validate(
+                {
+                    "action": action,
+                    "revision": 1,
+                    "acceptance": [
+                        {"kind": "command_exit_zero", "path": ".", "command": "echo ok"}
+                    ],
+                }
+            )
+    # 合法 command_exit_zero（action=create）通过参数校验。
+    valid = UpdateGoalArgs.model_validate(
+        {
+            "action": "create",
+            "objective": "生成 result.txt 并让检查通过",
+            "acceptance": [
+                {"kind": "command_exit_zero", "path": ".", "command": "echo ok", "timeout_s": 30}
+            ],
+        }
+    )
+    assert valid.acceptance is not None
+    assert valid.acceptance[0].kind is AcceptanceKind.COMMAND_EXIT_ZERO
+    assert valid.acceptance[0].timeout_s == 30

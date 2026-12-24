@@ -2,14 +2,15 @@
 
 设计约束（写在这里防止以后有人"顺手"改坏）：
 
-- **期望值只能来自权威验收条件**（用户/可信创建入口提供的 `GoalAcceptance`），
-  绝不拿模型自己的写入参数、模型声明或工具回显当作期望结果；
+- **期望值只能来自权威验收条件**（用户/API 直接设定的 `GoalAcceptance`，或经审批写入的
+  `command_exit_zero`），绝不拿模型自己的写入参数、模型声明或工具回显当作期望结果；
 - **直接读实际环境**：文件是否存在、内容是否完全匹配、是否包含必要文本，全部由
   本核验器读盘判断，不信任模型转述；
 - **命令型条件默认禁止执行（fail-closed）**：`command_exit_zero` 只在调用方显式传
-  `allow_commands=True`（即条件来自用户/可信入口设定的 `Goal.acceptance`）时才会
-  执行；task brief、计划步骤证据等模型可提议的入口一律 `allow_commands=False`，
-  返回未通过且不跑任何命令。模型工具无法设定权威验收条件，也就无法注入命令；
+  `allow_commands=True`（即条件来自权威目标验收 `Goal.acceptance`：用户/API 设定，
+  或模型经审批写入）时才会执行；task brief、计划步骤证据等模型可提议的入口一律
+  `allow_commands=False`，返回未通过且不跑任何命令。模型不能绕过审批设定权威验收条件，
+  也就无法注入命令；
 - **命令执行边界**：工作目录必须是解析后仍位于工作区内的现有目录；用系统 shell
   执行并只看退出码，标准输入关闭、输出写入临时文件（只读尾部用于报告，避免管道阻塞与
   无界内存占用）；超时默认 120 秒、上限由条件校验限制在 600 秒；超时后终止**整棵进程树**
@@ -215,7 +216,10 @@ def _check_one(
     label = _label(condition)
     if condition.kind is AcceptanceKind.COMMAND_EXIT_ZERO:
         if not allow_commands:
-            return "命令类验收条件只允许来自用户设定的权威目标验收，当前入口禁止执行", label
+            return (
+                "命令类验收条件只允许来自用户设定的权威目标验收（由用户/API 直接设定，"
+                "或模型经审批写入的 command_exit_zero），当前入口禁止执行"
+            ), label
         return _check_command(root, condition, label)
     target = _resolve_within(root, condition.path)
     if target is None:
@@ -321,8 +325,9 @@ def evaluate_acceptance(
     - 缺少工作区路径 → 无法读取实际环境，按未通过处理（不能伪造 verified）；
     - 全部条件满足 → passed；任一不满足 → 汇总问题并返回未通过原因；
     - `allow_commands` 默认 False（fail-closed）：`command_exit_zero` 只有在调用方
-      确认条件来自用户/可信入口设定的权威目标验收（`Goal.acceptance`）时才传 True；
-      否则不执行命令并判该项未通过（见模块 docstring 的安全边界）；
+      确认条件来自权威目标验收（`Goal.acceptance`：用户/API 设定，或经审批写入的
+      `command_exit_zero`）时才传 True；否则不执行命令并判该项未通过（见模块 docstring
+      的安全边界）；
     - 命令型条件不涉及文件新鲜度：freshness 恒为 unknown，`require_fresh` 的
       "与基线相同且无本轮证据"检查只针对文件型条件；
     - `baseline_snapshot` 默认只影响 `freshness`（历史行为兼容）。仅当显式

@@ -18,11 +18,13 @@
    "要不要自动接着干"是另一个决定（DSH 放在 `goal-round-driver`），在装配层由
    后台任务驱动实现，本文件不 import 任何调度代码。
 
-**完成验证（FIX-R1）的权威边界**：
+**完成验证（FIX-R1 / P0-D）的权威边界**：
 "模型认为完成"、"工具成功执行"、"实际产物存在"都不能单独证明"用户目标与验收条件
-真正满足"。权威验收条件（`GoalAcceptance`）只能来自用户/可信创建入口，模型工具
-`update_goal` 不能设定、降低、替换或删除它；模型也不能通过 edit/clear 篡改用户目标
-或删除未通过核验的目标。系统核验器直接读取实际环境并与权威条件比较。
+真正满足"。权威验收条件（`GoalAcceptance`）的可信入口只有两类：用户/API 直接设定，
+或模型通过 `update_goal` 提议 `command_exit_zero` 经 R4 审批通过后写入（仅可补空，
+文件类条件仍只允许用户/API 设定）。模型不能降低、覆盖或删除已有验收条件，也不能
+通过 edit/clear 篡改用户目标或删除未通过核验的目标。系统核验器直接读取实际环境并与
+权威条件比较。
 
 为什么放在 kernel：tools（参数与回显）、session（事件载荷）、product（接口与前端）
 三边都要用，放任何一侧都会逼出反向依赖——和 `todo.py` 同一个理由。
@@ -55,6 +57,9 @@ _ACCEPTANCE_COMMAND_TIMEOUT_MAX = 600
 _ACCEPTANCE_MAX_CONDITIONS = 20
 _ACCEPTANCE_SOURCE_MAX = 120
 
+# 模型经 R4 审批补写的命令型验收条件的来源标记（可辨识、可审计）。
+MODEL_APPROVED_ACCEPTANCE_SOURCE = "model:approved"
+
 
 class GoalPhase(StrEnum):
     """相位。四个值对应四种**不同的下一步**，不是"错误分类"。"""
@@ -78,10 +83,12 @@ class GoalAction(StrEnum):
 class GoalOrigin(StrEnum):
     """目标的来源 / 操作者身份（用于权限边界，不是展示标签）。
 
-    - `USER`：用户或可信创建入口（CLI/API/装配种子）；只有它可以设定/修改/清除
+    - `USER`：用户或可信创建入口（CLI/API/装配种子）；它可以设定/修改/清除任意
       权威验收条件，也可以清除已完成（含未核验）的目标。
     - `MODEL`：模型通过 `update_goal` 工具操作。默认值取 `MODEL`（fail-closed：
-      忘记传身份时按权限更小的一方处理）。
+      忘记传身份时按权限更小的一方处理）。模型只能在 create 或目标尚无验收条件时，
+      经 R4 审批后补上 `command_exit_zero` 命令型条件（`acceptance_approved=True`），
+      不能修改/覆盖/删除已有验收条件，也不能设定文件类条件。
     """
 
     USER = "user"
@@ -115,8 +122,10 @@ class AcceptanceKind(StrEnum):
 
     文件类（file_exists / file_equals / file_contains）直接读取实际环境；
     `command_exit_zero` 执行一条命令并要求退出码为 0。命令型条件只允许来自
-    用户/可信入口设定的权威目标验收（`GoalAcceptance`），模型工具不能设定；
-    核验器只在明确放行的入口执行命令，其他入口 fail-closed 拒绝。
+    权威目标验收（`GoalAcceptance`）：可信入口 = 用户/API 直接设定，或模型经
+    R4 审批后通过 `update_goal` 写入的 `command_exit_zero`（仅补空）。文件类条件
+    仍只允许用户/API 设定。核验器只在明确放行的入口执行命令，其他入口 fail-closed
+    拒绝。
     """
 
     FILE_EXISTS = "file_exists"
@@ -133,7 +142,8 @@ class AcceptanceCondition(BaseModel):
     - `file_contains`：目标文件必须是 UTF-8 文本且包含 `value`；
     - `command_exit_zero`：在 `path`（相对工作区的目录，`"."` 表示工作区根）下
       执行 `command`，退出码必须为 0；`timeout_s` 可空，空按默认 120 秒。
-      该类型只允许来自用户/可信入口设定的权威目标验收，模型工具不能设定。
+      该类型只允许来自权威目标验收：用户/API 直接设定，或模型经 R4 审批后通过
+      `update_goal` 写入（仅可补空）；模型不能自行设定。
     """
 
     kind: AcceptanceKind
@@ -178,9 +188,10 @@ class AcceptanceCondition(BaseModel):
 
 
 class GoalAcceptance(BaseModel):
-    """权威验收条件：由用户/可信入口提供，带来源与版本，供独立核验器比对。
+    """权威验收条件：由用户/API 直接设定，或模型经审批补写的命令型条件，带来源与版本。
 
-    `version` 在每次用户明确的修改后 +1；历史版本保留在会话事件日志里。
+    `version` 在每次用户明确的修改后 +1（模型经审批补空时也从 1 起算）；历史版本保留在
+    会话事件日志里。
     `conditions` 为空表示没有可自动判断的权威条件 → 完成声明只能等待人工确认。
     """
 
@@ -270,10 +281,13 @@ class GoalService(Protocol):
         max_rounds: int | None = None,
         blocker: str | None = None,
         revision: int | None = None,
-        # 权威验收条件：只有 author=USER 的可信入口能提供；模型工具不传（传则拒绝）。
+        # 权威验收条件：author=USER 的可信入口直接提供；模型默认不能设（传则拒绝），
+        # 只有工具 handler 在 R4 审批通过后传 `acceptance_approved=True` 才能补写
+        # command_exit_zero（模型不可控该参数）。
         acceptance: Sequence[AcceptanceCondition] | None = None,
         acceptance_source: str = "user",
         acceptance_note: str | None = None,
+        acceptance_approved: bool = False,
         # 操作者身份：默认按权限更小的 MODEL 处理（fail-closed）。
         author: GoalOrigin = GoalOrigin.MODEL,
         # turn/step 只用于把变更归属到某个位置，进不了状态机。
@@ -335,6 +349,24 @@ def _build_acceptance(
     )
 
 
+def _check_model_acceptance(conditions: Sequence[AcceptanceCondition]) -> None:
+    """校验模型经审批提供的验收条件：只能是非空的 command_exit_zero 列表。
+
+    空列表视为试图删除/无效；文件类条件仍只允许用户/API 设定。
+    """
+    items = list(conditions)
+    if not items:
+        raise GoalError("验收条件不能为空：模型不能借此设置或删除验收条件。")
+    if len(items) > _ACCEPTANCE_MAX_CONDITIONS:
+        raise GoalError(f"验收条件最多 {_ACCEPTANCE_MAX_CONDITIONS} 条。")
+    for condition in items:
+        if condition.kind is not AcceptanceKind.COMMAND_EXIT_ZERO:
+            raise GoalError(
+                "模型只能经审批设定 command_exit_zero 命令型验收条件，"
+                "文件类条件只能由用户/API 设定。"
+            )
+
+
 def transition(
     current: Goal | None,
     action: GoalAction,
@@ -348,6 +380,7 @@ def transition(
     acceptance: Sequence[AcceptanceCondition] | None = None,
     acceptance_source: str = "user",
     acceptance_note: str | None = None,
+    acceptance_approved: bool = False,
     author: GoalOrigin = GoalOrigin.MODEL,
 ) -> Goal | None:
     """纯函数：给定当前状态与动作，算出下一个状态。
@@ -355,15 +388,19 @@ def transition(
     返回 `None` 只有一个含义——**目标被清掉了**（`clear`）。调用方据此决定是写
     "新快照"还是写"墓碑"，不需要再猜一次。
 
-    `author` 默认 `MODEL`（权限更小）：模型不能设定/修改验收条件、不能改目标原文、
-    不能清除用户目标或已完成（含未核验）的目标。
+    `author` 默认 `MODEL`（权限更小）：模型不能修改/删除已有验收条件、不能改目标原文、
+    不能清除用户目标或已完成（含未核验）的目标。`acceptance_approved=True` 只由工具
+    handler 在 R4 审批通过后传入：模型可以 create 带条件，或在目标尚无任何验收条件时
+    补上 command_exit_zero；文件类条件与已有验收条件仍只允许用户/API 修改。
     """
     if action is GoalAction.CREATE:
         text = _normalize(objective)
         if not text:
             raise GoalError("create 需要 objective（一句话说清做完的标志）。")
         if acceptance is not None and author is not GoalOrigin.USER:
-            raise GoalError("模型不能设定权威验收条件：验收条件只能由用户/可信入口提供。")
+            if not acceptance_approved:
+                raise GoalError("模型不能设定权威验收条件：验收条件只能由用户/可信入口提供。")
+            _check_model_acceptance(acceptance)
         if current is not None and not current.finished:
             raise GoalError(
                 f"已有一个未完成的目标（{current.phase}）：{_clip(current.objective)}。"
@@ -372,7 +409,8 @@ def transition(
                 details={"goal_id": current.id, "revision": current.revision},
             )
         built: GoalAcceptance | None = None
-        if author is GoalOrigin.USER and acceptance is not None:
+        if acceptance is not None:
+            # USER 可信入口直接提供；模型侧仅接受已通过 R4 审批的 command_exit_zero（上方已校验）。
             built = _build_acceptance(
                 None, now, acceptance, source=acceptance_source, note=acceptance_note, version=1
             )
@@ -390,6 +428,10 @@ def transition(
     if current is None:
         raise GoalError(f'当前没有目标，{action} 无从谈起。要立新目标用 action="create"。')
     _require_revision(current, revision)
+
+    # 防御直接调用：模型只能在 create/edit 携带验收条件（工具层参数校验也会先拒）。
+    if action is not GoalAction.EDIT and author is not GoalOrigin.USER and acceptance is not None:
+        raise GoalError("模型只能在 create/edit 使用验收条件参数。")
 
     if action is GoalAction.CLEAR:
         if author is not GoalOrigin.USER:
@@ -416,19 +458,41 @@ def transition(
         changes: dict[str, object] = {}
         if author is not GoalOrigin.USER:
             if acceptance is not None:
-                raise GoalError(
-                    "模型不能修改或删除验收条件：验收条件只能由用户/可信入口更改。",
-                    details={"goal_id": current.id, "revision": current.revision},
-                )
+                if not acceptance_approved:
+                    raise GoalError(
+                        "模型不能修改或删除验收条件：验收条件只能由用户/可信入口更改。",
+                        details={"goal_id": current.id, "revision": current.revision},
+                    )
+                _check_model_acceptance(acceptance)
+                if current.acceptance is not None and current.acceptance.conditions:
+                    # 仅补空：用户设定的或此前批准的验收条件，模型不能覆盖或删除。
+                    raise GoalError(
+                        "目标已有验收条件：模型不能覆盖或删除已有验收条件，请由用户/API 修改。",
+                        details={"goal_id": current.id, "revision": current.revision},
+                    )
             if text and text != current.objective:
                 raise GoalError(
                     "模型不能修改目标原文：目标由用户/可信入口设定。"
                     "可以调整计划（todo_write）、执行策略或轮数预算。",
                     details={"goal_id": current.id, "revision": current.revision},
                 )
-            if max_rounds is None:
+            if max_rounds is None and acceptance is None:
                 raise GoalError("edit 至少要改一样：max_rounds。")
-            changes["max_rounds"] = max_rounds
+            if max_rounds is not None:
+                changes["max_rounds"] = max_rounds
+            if acceptance is not None:
+                prev_version = current.acceptance.version if current.acceptance is not None else 0
+                changes["acceptance"] = _build_acceptance(
+                    current,
+                    now,
+                    acceptance,
+                    source=acceptance_source,
+                    note=acceptance_note,
+                    version=prev_version + 1,
+                )
+            if "acceptance" in changes and current.finished:
+                # 模型到不了 finished 分支（上方已拒绝），此处只为与用户分支保持一致。
+                changes["verification"] = None
             return _next(current, now, **changes)
 
         # 可信用户入口：可改目标原文 / 轮数 / 验收条件；改原文或验收条件 → 作废旧核验结论。
@@ -539,6 +603,7 @@ def amend_goal(
 
 __all__ = [
     "DEFAULT_MAX_ROUNDS",
+    "MODEL_APPROVED_ACCEPTANCE_SOURCE",
     "AcceptanceCondition",
     "AcceptanceKind",
     "Goal",
