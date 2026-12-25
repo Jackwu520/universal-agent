@@ -419,6 +419,59 @@ def _generation_providers(settings: Settings) -> dict[GenerationKind, Generation
     return providers
 
 
+class _AgentCancelControl:
+    """绑定单个 Agent 实例的受管取消通道。
+
+    所有权：Runtime 为每个 `Runtime.agent()` 造出的 Agent 登记一条通道，通道只弱引用
+    Agent（不延长 Agent 寿命）；Agent 释放时 finalizer 兜底注销，显式释放（替换 Agent、
+    子代理结束、Runtime 关闭）走 `dispose()`。注销按对象身份校验，旧通道不会误删同会话
+    新 Agent 的通道；释放幂等，释放后再次调用是无操作。
+    """
+
+    __slots__ = (
+        "__weakref__",
+        "_agent_ref",
+        "_finalizer",
+        "_released",
+        "_service_ref",
+        "_session_id",
+    )
+
+    def __init__(self, agent: Agent, session_id: str, service: UnifiedTaskService) -> None:
+        self._session_id = session_id
+        self._agent_ref: weakref.ReferenceType[Agent] = weakref.ref(agent)
+        self._service_ref: weakref.ReferenceType[UnifiedTaskService] = weakref.ref(service)
+        self._released = False
+        self._finalizer = weakref.finalize(agent, self._release)
+
+    @property
+    def agent(self) -> Agent | None:
+        return self._agent_ref()
+
+    def __call__(self, _session_id: str, reason: str) -> None:
+        if self._released:
+            return
+        agent = self._agent_ref()
+        if agent is None:
+            self._release()
+            return
+        agent.cancel(CancelCause.USER, reason=reason)
+
+    def dispose(self) -> None:
+        """显式释放（幂等）：先摘掉 finalizer，再按身份注销注册。"""
+        with contextlib.suppress(Exception):
+            self._finalizer.detach()
+        self._release()
+
+    def _release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        service = self._service_ref()
+        if service is not None:
+            service.release_control(self._session_id, self)
+
+
 class Runtime(RuntimeSupport):
     def __init__(
         self,
@@ -792,6 +845,11 @@ class Runtime(RuntimeSupport):
         # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
         # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
+        # 每会话当前生效的 Agent 取消通道（弱值：注册表本身在 unified_tasks 持有强引用，
+        # 释放/Agent 回收后自动从表里消失）。用于按身份释放，避免旧 Agent 误删新通道。
+        self._agent_controls: weakref.WeakValueDictionary[str, _AgentCancelControl] = (
+            weakref.WeakValueDictionary()
+        )
         # P1-C1 隔离工作区（目录快照）管理器与路由钩子：`create()` 才装配 manager；
         # 直接构造 Runtime 的测试保持 None（`switch_workspace` 只认静态白名单，工具层
         # 见服务缺失走 TOOL_BLOCKED）。必须在 `_restore_workspace_choice()` 之前声明。
@@ -3030,14 +3088,38 @@ class Runtime(RuntimeSupport):
                 ).handle
             )
 
-        def _cancel_unified(_session_id: str, reason: str) -> None:
-            created.cancel(CancelCause.USER, reason=reason)
-
-        self.unified_tasks.register_control(str(log.session_id), _cancel_unified)
+        session_id = str(log.session_id)
+        # 替换同会话旧 Agent 时显式释放旧通道：旧控制对象此后调用为 no-op，
+        # 其释放也不会误删下面新注册的通道（`release_control` 按身份校验）。
+        previous = self._agent_controls.get(session_id)
+        if previous is not None:
+            previous.dispose()
+        control = _AgentCancelControl(created, session_id, self.unified_tasks)
+        self.unified_tasks.register_control(session_id, control)
+        self._agent_controls[session_id] = control
         # 只记顶层 Agent（子代理 `tools` 非 None，且很快回收，不该覆盖快照）。
         if tools is None:
             self._last_agent_ref = weakref.ref(created)
         return created
+
+    def release_agent_control(self, session_id: str, agent: Agent | None = None) -> bool:
+        """显式释放某会话的 Agent 取消通道（幂等）。
+
+        给定 `agent` 时只在当前通道仍属于该 Agent 时释放：旧 Agent 迟到的释放
+        不得误删同会话新 Agent 的有效通道。未给 `agent` 时释放当前通道。
+        """
+        control = self._agent_controls.get(session_id)
+        if control is None:
+            if agent is not None:
+                return False
+            self.unified_tasks.unregister_control(session_id)
+            return True
+        if agent is not None and control.agent is not agent:
+            return False
+        control.dispose()
+        if self._agent_controls.get(session_id) is control:
+            self._agent_controls.pop(session_id, None)
+        return True
 
     def rebind_agent(
         self,
@@ -3142,6 +3224,12 @@ class Runtime(RuntimeSupport):
 
     async def close(self) -> None:
         self._runtime_closed = True
+        # 取消通道随 Runtime 一并失效：先显式释放受管控制对象（停掉 finalizer），
+        # 再清空服务表（含测试/直接注册的通道），避免关闭后旧回调还被任务取消命中。
+        for control in list(self._agent_controls.values()):
+            control.dispose()
+        self._agent_controls.clear()
+        self.unified_tasks.clear_controls()
         # 与热切换串行：先把 record 里的 client 交给统一的回收列表，避免 close 与
         # set_mcp_server_enabled 各收一次、或切换刚创建新进程就没人收。
         for record in self._mcp_records.values():
