@@ -32,7 +32,14 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 
 const PAGE_SIZE = 50
 
-type GoalAction = 'pause' | 'resume' | 'cancel' | 'clear' | 'reverify' | 'archive' | 'amend' | 'verify'
+type GoalAction =
+  | 'pause'
+  | 'resume'
+  | 'cancel'
+  | 'clear'
+  | 'reverify'
+  | 'archive'
+  | 'verify'
 type CancelScope = 'turn' | 'driver'
 
 function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']): boolean {
@@ -62,10 +69,9 @@ const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
   resume: '已恢复任务（后端会继续驱动）',
   cancel: '已取消任务（后端驱动已停止）',
   clear: '已清除目标（旧会话）',
-  reverify: '已重新核验（结论来自后端权威核验器）',
+  reverify: '已提交系统重新核验（由后端权威核验器重算）',
   archive: '已归档任务',
-  amend: '已提交要求变更（按 task_id 写入任务书）',
-  verify: '已写入人工核验结论',
+  verify: '已写入人工核验结论（用户人工确认，非系统重新核验）',
 }
 
 export function TaskCenter({
@@ -267,20 +273,20 @@ export function TaskCenter({
           // 正式任务：全部按 task_id 调统一任务 API，不再借会话 Goal 裁决。
           if (action === 'pause' || action === 'resume' || action === 'cancel' || action === 'archive') {
             await api.taskControl(task.taskId, action, reason)
-          } else if (action === 'amend') {
-            await api.taskAmend(task.taskId, {
-              ...(reason ? { requirements: [reason] } : {}),
-              ...(task.revision ? { expected_revision: task.revision } : {}),
-              reason: reason ?? '',
-            })
+            setNotice(GOAL_ACTION_TEXT[action])
           } else if (action === 'verify') {
             await api.taskVerify(task.taskId, { verified: true, reason: reason ?? '' })
+            setNotice(GOAL_ACTION_TEXT.verify)
           } else if (action === 'reverify') {
-            await api.taskVerify(task.taskId, { verified: true, reason: reason ?? '重新核验' })
+            // B3/D1：重新核验必须由后端权威验收器重算，前端不得写 verified:true 冒充。
+            const result = await api.taskReverify(task.taskId, reason ?? '')
+            const verified = result?.task?.verification?.verified === true
+            const detail = result?.task?.verification?.reason || (verified ? '验收条件满足' : '验收条件未满足')
+            setNotice(verified ? `系统重新核验通过：${detail}` : `系统重新核验未通过：${detail}`)
           } else {
             await api.taskControl(task.taskId, 'cancel', reason)
+            setNotice(GOAL_ACTION_TEXT[action])
           }
-          setNotice(GOAL_ACTION_TEXT[action])
         } else {
           // 旧 Goal-only 会话：只读兼容投影，控制走原有会话 Goal 接口。
           if (!goal) return
@@ -292,7 +298,7 @@ export function TaskCenter({
                 : `重新核验未通过：${result.reason || '验收条件不满足'}`,
             )
           } else {
-            if (action === 'archive' || action === 'amend' || action === 'verify') return
+            if (action === 'archive' || action === 'verify') return
             const fn =
               action === 'pause'
                 ? api.pauseGoal
@@ -323,6 +329,39 @@ export function TaskCenter({
     [note, onChanged, refreshDetail, reload],
   )
 
+  const amend = useCallback(
+    async (task: TaskView, requirements: string[]) => {
+      // B3/D2=A：提交完整 requirements 列表（保留原条目 + 编辑/追加/明确删除），
+      // 不再用单条备注覆盖原列表；后端 PATCH /brief 契约保持不变。
+      setBusy(true)
+      setNotice(null)
+      try {
+        await api.taskAmend(task.taskId, {
+          requirements,
+          ...(task.revision ? { expected_revision: task.revision } : {}),
+          reason: note.trim() || '用户修改任务要求',
+        })
+        setNotice(`已提交要求变更（完整写入 ${requirements.length} 条 requirements）`)
+        setNote('')
+        await reload()
+        await refreshDetail(task.taskId)
+        onChanged()
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          setNotice(confirmConflictMessage(err.code))
+          await reload()
+          await refreshDetail(task.taskId)
+          onChanged()
+        } else {
+          setError(errorText(err))
+        }
+      } finally {
+        setBusy(false)
+      }
+    },
+    [note, onChanged, refreshDetail, reload],
+  )
+
   const confirm = useCallback(
     async (task: TaskView) => {
       const goal = task.goal
@@ -331,7 +370,7 @@ export function TaskCenter({
       try {
         if (task.source === 'unified') {
           await api.taskVerify(task.taskId, { verified: true, reason: note.trim() || '人工核验通过' })
-          setNotice('已按 task_id 写入人工核验结论')
+          setNotice('已写入人工确认结论（由用户确认，非系统重新核验）')
         } else {
           if (!goal) return
           await api.confirmCompletion(task.sessionId, goal.id, goal.revision, note.trim() || undefined)
@@ -528,6 +567,7 @@ export function TaskCenter({
               onCancelScope={(scope) => void cancelScope(detail, scope)}
               onControl={(action) => void control(detail, action)}
               onConfirm={() => void confirm(detail)}
+              onAmend={(requirements) => void amend(detail, requirements)}
               onBriefChange={(action) => void briefChange(detail, action)}
               onOpen={() => {
                 if (detail.sessionId) onOpenSession(detail.sessionId)
@@ -550,6 +590,7 @@ function TaskDetail({
   onCancelScope,
   onControl,
   onConfirm,
+  onAmend,
   onBriefChange,
   onOpen,
 }: {
@@ -562,6 +603,7 @@ function TaskDetail({
   onCancelScope: (scope: CancelScope) => void
   onControl: (action: GoalAction) => void
   onConfirm: () => void
+  onAmend: (requirements: string[]) => void
   onBriefChange: (action: 'confirm' | 'reject') => void
   onOpen: () => void
 }) {
@@ -570,6 +612,30 @@ function TaskDetail({
   const acceptance = goal?.acceptance ?? null
   const done = task.todos.filter((item) => item.status === 'completed').length
   const recovery = task.recovery
+  const briefRequirementsKey = (task.brief?.requirements ?? []).join('\u0000')
+  const draftKey = `${task.taskId}\u0000${task.requirementsVersion ?? ''}\u0000${briefRequirementsKey}`
+  const [amendDraft, setAmendDraft] = useState<{ key: string; items: string[] }>(() => ({
+    key: draftKey,
+    items: [...(task.brief?.requirements ?? [])],
+  }))
+  // 任务 / 要求版本 / 权威 requirements 内容变化时重置草稿；普通轮询刷新不覆盖用户编辑。
+  const draftRequirements =
+    amendDraft.key === draftKey ? amendDraft.items : [...(task.brief?.requirements ?? [])]
+  const editRequirements = (update: (prev: string[]) => string[]) => {
+    setAmendDraft((prev) => {
+      const base = prev.key === draftKey ? prev.items : [...(task.brief?.requirements ?? [])]
+      return { key: draftKey, items: update(base) }
+    })
+  }
+  const updateRequirement = (index: number, value: string) => {
+    editRequirements((prev) => prev.map((item, itemIndex) => (itemIndex === index ? value : item)))
+  }
+  const addRequirement = () => {
+    editRequirements((prev) => [...prev, ''])
+  }
+  const removeRequirement = (index: number) => {
+    editRequirements((prev) => prev.filter((_, itemIndex) => itemIndex !== index))
+  }
   const recoveryWorthShowing =
     recovery !== null &&
     (recovery.needs_repair ||
@@ -900,6 +966,7 @@ function TaskDetail({
                   className="btn"
                   onClick={() => onControl('reverify')}
                   disabled={busy}
+                  title="由后端权威验收器重新核验（不伪造人工通过）"
                 >
                   重新核验
                 </button>
@@ -910,9 +977,10 @@ function TaskDetail({
                   className="btn btn--primary"
                   onClick={onConfirm}
                   disabled={busy}
+                  title="人工确认完成（由用户确认，非系统重新核验）"
                 >
                   <Icon name="check" size={14} />
-                  确认已完成
+                  人工确认已完成
                 </button>
               )}
               {task.canClear && (
@@ -931,19 +999,9 @@ function TaskDetail({
                   className="btn"
                   onClick={() => onControl('verify')}
                   disabled={busy}
+                  title="写入人工核验结论（用户人工确认，非系统重新核验）"
                 >
-                  人工核验
-                </button>
-              )}
-              {task.canAmend && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => onControl('amend')}
-                  disabled={busy}
-                  title="用上方备注作为新要求写入任务书"
-                >
-                  改要求
+                  人工核验通过
                 </button>
               )}
               {task.canArchive && (
@@ -968,6 +1026,67 @@ function TaskDetail({
               )}
             </div>
           </div>
+          {task.source === 'unified' && task.canAmend && (
+            <div className="taskdetail__amend" role="region" aria-label="修改任务要求">
+              <h4 className="taskdetail__h4">
+                改要求（完整 requirements 列表）
+                <span className="taskdetail__faint">
+                  当前 {task.brief?.requirements?.length ?? 0} 条 · 提交时整表写入并提升要求版本
+                </span>
+              </h4>
+              <p className="taskdetail__faint">
+                支持编辑条目、追加新要求与明确删除；提交的是完整列表（不会用单条备注覆盖原要求）。
+              </p>
+              {draftRequirements.length === 0 ? (
+                <p className="taskdetail__faint">任务书当前没有 requirements 条目，可点击追加要求。</p>
+              ) : (
+                <ul className="taskdetail__list">
+                  {draftRequirements.map((item, index) => (
+                    <li
+                      key={index}
+                      style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}
+                    >
+                      <input
+                        className="field__input"
+                        aria-label={`要求 ${index + 1}`}
+                        value={item}
+                        onChange={(event) => updateRequirement(index, event.target.value)}
+                        disabled={busy}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn--ghost"
+                        aria-label={`删除要求 ${index + 1}`}
+                        onClick={() => removeRequirement(index)}
+                        disabled={busy}
+                      >
+                        删除
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="taskdetail__actionrow" style={{ marginTop: 8 }}>
+                <button type="button" className="btn" onClick={addRequirement} disabled={busy}>
+                  追加要求
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() =>
+                    onAmend(
+                      draftRequirements
+                        .map((item) => item.trim())
+                        .filter((item) => item.length > 0),
+                    )
+                  }
+                  disabled={busy}
+                >
+                  提交要求变更
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

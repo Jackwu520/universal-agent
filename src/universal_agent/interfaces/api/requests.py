@@ -84,6 +84,12 @@ class UnifiedTaskVerifyRequest(BaseModel):
     evidence: list[str] = Field(default_factory=list)
 
 
+class UnifiedTaskReverifyRequest(BaseModel):
+    """B3/D1：触发后端权威重新核验（不接收前端 verified 结论）。"""
+
+    reason: str = ""
+
+
 class UnifiedTaskPlanRequest(BaseModel):
     steps: list[PlanStep]
     mode: PlanMode | None = None

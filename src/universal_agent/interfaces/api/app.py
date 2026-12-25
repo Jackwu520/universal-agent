@@ -131,6 +131,7 @@ from universal_agent.interfaces.api.requests import (
     UnifiedTaskAutonomyRequest,
     UnifiedTaskControlRequest,
     UnifiedTaskPlanRequest,
+    UnifiedTaskReverifyRequest,
     UnifiedTaskVerifyRequest,
     WorkspaceSwitchRequest,
     WorldToggle,
@@ -3669,6 +3670,62 @@ def create_app(
         )
         try:
             task = get_runtime().unified_tasks.complete(task_id, verification, actor=TaskActor.USER)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/reverify", dependencies=_ADMIN_SESSION)
+    async def reverify_unified_task(
+        task_id: str, payload: UnifiedTaskReverifyRequest, request: Request
+    ) -> dict[str, Any]:
+        """B3/D1：对统一任务重跑权威验收器（SYSTEM 来源），不写人工 verified 结论。
+
+        复用 `evaluate_task_verification`（`allow_commands=False` 保持命令型验收
+        权限限制、基线/新鲜度以任务工作区与任务对象为准）：
+        - 无有效验收依据 / 条件未满足 → `verified=False`，不得标 COMPLETED；
+        - 通过 → 由 SYSTEM 记录核验结论并按既有终态链完成；
+        - 已核验完成的重复点击幂等返回，不重复触发终态副作用。
+        """
+        _require_loopback_client(request)
+        rt = get_runtime()
+        service = rt.unified_tasks
+        try:
+            task = service.get(task_id)
+            if task is None:
+                raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+            status = str(getattr(task.status, "value", task.status))
+            if status in ("cancelled", "archived"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "TASK_CONFLICT",
+                        "message": f"task {task_id!r} is {status}; cannot reverify",
+                    },
+                )
+            existing = getattr(task, "verification", None)
+            if status == "completed" and bool(getattr(existing, "verified", False)):
+                # 重复点击：结论与状态未变，不重复通知/修订号自增。
+                return {"task": task.model_dump(mode="json")}
+            workspace: Path | None = None
+            raw_workspace = getattr(getattr(task, "links", None), "workspace", None)
+            if raw_workspace:
+                workspace = Path(raw_workspace)
+            primary = getattr(getattr(task, "links", None), "primary_session_id", None)
+            if workspace is None and primary:
+                try:
+                    log = await _open(rt, primary)
+                except Exception:  # 会话日志缺失时回退到默认工作区
+                    log = None
+                if log is not None:
+                    workspace = _session_workspace(log, rt)
+            if workspace is None:
+                fallback = getattr(getattr(rt, "settings", None), "workspace", None)
+                if fallback:
+                    workspace = Path(fallback)
+            verification = service.evaluate_task_verification(
+                task_id, workspace=workspace, actor=TaskActor.SYSTEM
+            )
+            task = service.complete(task_id, verification, actor=TaskActor.SYSTEM)
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
