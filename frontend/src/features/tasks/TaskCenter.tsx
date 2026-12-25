@@ -618,10 +618,12 @@ function TaskDetail({
     key: draftKey,
     items: [...(task.brief?.requirements ?? [])],
   }))
+  const [amendError, setAmendError] = useState<string | null>(null)
   // 任务 / 要求版本 / 权威 requirements 内容变化时重置草稿；普通轮询刷新不覆盖用户编辑。
   const draftRequirements =
     amendDraft.key === draftKey ? amendDraft.items : [...(task.brief?.requirements ?? [])]
   const editRequirements = (update: (prev: string[]) => string[]) => {
+    setAmendError(null)
     setAmendDraft((prev) => {
       const base = prev.key === draftKey ? prev.items : [...(task.brief?.requirements ?? [])]
       return { key: draftKey, items: update(base) }
@@ -635,6 +637,20 @@ function TaskDetail({
   }
   const removeRequirement = (index: number) => {
     editRequirements((prev) => prev.filter((_, itemIndex) => itemIndex !== index))
+  }
+  const submitAmend = () => {
+    // R3-2：删除必须有明确用户意图（点「删除」按钮）。清空输入框只是把条目改成空
+    // 内容，不能在下标过滤时被静默丢弃——空条目阻止提交并要求填写或显式删除。
+    const trimmed = draftRequirements.map((item) => item.trim())
+    const blankIndex = trimmed.findIndex((item) => item.length === 0)
+    if (blankIndex >= 0) {
+      setAmendError(
+        `第 ${blankIndex + 1} 条要求内容为空：请填写内容，或点击「删除」明确移除该条目`,
+      )
+      return
+    }
+    setAmendError(null)
+    onAmend(trimmed)
   }
   const recoveryWorthShowing =
     recovery !== null &&
@@ -1073,18 +1089,17 @@ function TaskDetail({
                 <button
                   type="button"
                   className="btn btn--primary"
-                  onClick={() =>
-                    onAmend(
-                      draftRequirements
-                        .map((item) => item.trim())
-                        .filter((item) => item.length > 0),
-                    )
-                  }
+                  onClick={submitAmend}
                   disabled={busy}
                 >
                   提交要求变更
                 </button>
               </div>
+              {amendError && (
+                <div className="err" role="alert" style={{ marginTop: 6 }}>
+                  {amendError}
+                </div>
+              )}
             </div>
           )}
         </div>

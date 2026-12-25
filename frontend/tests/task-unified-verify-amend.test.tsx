@@ -207,4 +207,29 @@ describe('TaskCenter 统一任务重新核验与改要求（B3 / 12-01、12-02�
       }),
     )
   })
+
+  it('清空原有要求输入后不会静默删除条目，必须明确点删除或填写内容', async () => {
+    const user = userEvent.setup()
+    renderCenter()
+    const detail = await screen.findByLabelText('任务详情')
+    const first = await within(detail).findByLabelText('要求 1')
+    await user.clear(first)
+    await user.click(within(detail).getByRole('button', { name: /提交要求变更/ }))
+
+    expect(apiMocks.taskAmend).not.toHaveBeenCalled()
+    const alert = await within(detail).findByRole('alert')
+    expect(alert).toHaveTextContent('第 1 条要求内容为空')
+    expect(within(detail).getByLabelText('要求 1')).toHaveValue('')
+
+    // 明确点「删除」才允许把原条目从完整列表中移除。
+    await user.click(within(detail).getByRole('button', { name: '删除要求 1' }))
+    await user.click(within(detail).getByRole('button', { name: /提交要求变更/ }))
+    await waitFor(() =>
+      expect(apiMocks.taskAmend).toHaveBeenCalledWith('u1', {
+        requirements: ['原要求二'],
+        expected_revision: 7,
+        reason: '用户修改任务要求',
+      }),
+    )
+  })
 })

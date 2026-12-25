@@ -3712,13 +3712,40 @@ def create_app(
                 workspace = Path(raw_workspace)
             primary = getattr(getattr(task, "links", None), "primary_session_id", None)
             if workspace is None and primary:
+                # R3-1：任务有主会话时，工作区只能来自该会话自身记录。原会话打开失败
+                # （或会话没有记录 cwd）意味着任务工作区无法确定——不得退回无关的默认
+                # 工作区去做文件验收，否则可能用另一个项目的文件把任务误判为通过。
                 try:
                     log = await _open(rt, primary)
-                except Exception:  # 会话日志缺失时回退到默认工作区
-                    log = None
-                if log is not None:
-                    workspace = _session_workspace(log, rt)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "TASK_WORKSPACE_UNRESOLVED",
+                            "message": (
+                                f"cannot determine workspace for task {task_id!r}: "
+                                f"session {primary!r} failed to open ({exc}); refusing to "
+                                "verify against the default workspace"
+                            ),
+                        },
+                    ) from exc
+                cwd = getattr(getattr(log, "meta", None), "cwd", None)
+                if not cwd:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "TASK_WORKSPACE_UNRESOLVED",
+                            "message": (
+                                f"cannot determine workspace for task {task_id!r}: "
+                                f"session {primary!r} has no recorded workspace; refusing "
+                                "to verify against the default workspace"
+                            ),
+                        },
+                    )
+                workspace = Path(cwd)
             if workspace is None:
+                # 无工作区绑定且无主会话的兼容任务（旧调用方未绑定会话）：保留既有
+                # 默认工作区回退，不影响未关联会话的任务核验语义。
                 fallback = getattr(getattr(rt, "settings", None), "workspace", None)
                 if fallback:
                     workspace = Path(fallback)

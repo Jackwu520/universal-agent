@@ -22,6 +22,7 @@ from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.app import create_app
 from universal_agent.model.registry import LlmRegistry, ModelSelection
 from universal_agent.security.permission import PermissionMode
+from universal_agent.session.store import SessionMeta
 
 START = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
 SELECTION = ModelSelection(provider="fake", model="m")
@@ -278,3 +279,65 @@ async def test_amend_brief_keeps_full_requirements_contract(tmp_path: Path) -> N
             "原要求 2（已编辑）",
             "新增要求 3",
         ]
+
+
+async def test_reverify_rejects_when_primary_session_cannot_be_opened(tmp_path: Path) -> None:
+    """R3-1：主会话打不开导致工作区无法确定时，不得拿默认工作区的文件误判通过。"""
+    async with _client(tmp_path) as (client, rt):
+        await _create_task(
+            client,
+            "orphan-session",
+            conditions=[{"kind": "file_exists", "path": "report.md"}],
+        )
+        rt.unified_tasks.bind_session("orphan-session", "missing-session-id")
+        # 默认工作区放一份能通过验收的文件：修复前会借此把任务误判为已完成。
+        (tmp_path / "report.md").write_text("wrong workspace", encoding="utf-8")
+        response = await client.post("/tasks/orphan-session/reverify", json={})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "TASK_WORKSPACE_UNRESOLVED"
+        task = rt.unified_tasks.get("orphan-session")
+        assert task is not None
+        assert task.verification is None or task.verification.verified is False
+        assert str(getattr(task.status, "value", task.status)) != "completed"
+
+
+async def test_reverify_rejects_when_primary_session_has_no_workspace(tmp_path: Path) -> None:
+    """R3-1：会话记录里没有工作区时同样算无法确定，不得退回默认工作区。"""
+    async with _client(tmp_path) as (client, rt):
+        await _create_task(
+            client,
+            "cwdless-task",
+            conditions=[{"kind": "file_exists", "path": "report.md"}],
+        )
+        await rt.store.create(
+            SessionMeta(session_id="cwdless-session", created=START, cwd=None, personal=True)
+        )
+        rt.unified_tasks.bind_session("cwdless-task", "cwdless-session")
+        (tmp_path / "report.md").write_text("wrong workspace", encoding="utf-8")
+        response = await client.post("/tasks/cwdless-task/reverify", json={})
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "TASK_WORKSPACE_UNRESOLVED"
+        task = rt.unified_tasks.get("cwdless-task")
+        assert task is not None
+        assert task.verification is None or task.verification.verified is False
+        assert str(getattr(task.status, "value", task.status)) != "completed"
+
+
+async def test_reverify_uses_primary_session_workspace(tmp_path: Path) -> None:
+    """主会话有明确工作区时按该工作区验收（不依赖默认工作区）。"""
+    session_ws = tmp_path / "session_ws"
+    session_ws.mkdir()
+    async with _client(tmp_path) as (client, rt):
+        await _create_task(
+            client,
+            "session-ws-task",
+            conditions=[{"kind": "file_exists", "path": "report.md"}],
+        )
+        log = await rt.new_session(cwd=session_ws)
+        rt.unified_tasks.bind_session("session-ws-task", log.meta.session_id)
+        (session_ws / "report.md").write_text("delivered", encoding="utf-8")
+        response = await client.post("/tasks/session-ws-task/reverify", json={})
+        assert response.status_code == 200, response.text
+        task = response.json()["task"]
+        assert task["verification"]["verified"] is True
+        assert task["status"] == "completed"
