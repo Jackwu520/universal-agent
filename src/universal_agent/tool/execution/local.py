@@ -25,6 +25,7 @@ from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.tool.execution.base import ExecResult
 from universal_agent.tool.execution.handles import ExecHandle
 from universal_agent.tool.execution.output import truncate_middle
@@ -42,6 +43,16 @@ from universal_agent.tool.execution.sniff import (
 
 class ExecError(AgentError):
     code = ErrorCode.EXEC_FAILED
+
+
+class UneditableTextError(AgentError):
+    """文件不能安全地作为文本读改写（二进制 / 非法 UTF-8 / 超过编辑上限）。
+
+    编辑会写回整份文本，所以读取侧不能像展示读取那样 `errors="replace"` 容错或
+    截断中间；这类文件必须明确拒绝，原文件字节保持不变（07-01）。
+    """
+
+    code = ErrorCode.TOOL_FAILED
 
 
 class Workspace:
@@ -136,11 +147,71 @@ class LocalExecution:
         text, truncated = truncate_middle(text, limit)
         return text, truncated or len(raw) > len(text.encode("utf-8", errors="replace"))
 
+    async def read_text_for_edit(self, path: str, *, limit: int) -> tuple[str, bytes]:
+        """严格读取用于写回的文本，返回 `(text, 原始字节)`。
+
+        与面向展示的 `read_text`（容错解码 + 截断中间）不同：编辑会写回整份内容，
+        因此这里必须保证读到的文本与原始字节可无损往返：
+        - 超过 `limit` 字节直接拒绝，绝不把截断后的文本写回（07-01）；
+        - 二进制签名文件与含 NUL 字节的文件拒绝；
+        - 必须严格 UTF-8 解码；UTF-8 BOM 解码为 U+FEFF 并原样编码回去，CRLF
+          解码为 `\\r\\n` 原样保留；非法字节拒绝而不是替换成 U+FFFD 写回。
+        """
+        target = self._workspace.resolve(path)
+        if not target.exists():
+            raise ExecError(f"file not found: {path}", details={"path": path})
+        if target.is_dir():
+            raise ExecError(f"is a directory: {path}", details={"path": path})
+        rel = self._workspace.display(target)
+        limit_title = f"{limit}-byte edit limit"
+
+        def _read() -> bytes:
+            size = target.stat().st_size
+            if size > limit:
+                raise UneditableTextError(
+                    f"{rel} is too large to edit safely: {size} bytes exceeds the "
+                    f"{limit_title}; refusing to write back truncated content",
+                    details={"path": rel, "size": size, "limit": limit},
+                )
+            with target.open("rb") as handle:
+                head = handle.read(PROBE_BYTES)
+                info = sniff_bytes(head, ext=target.suffix)
+                if info.kind != "text":
+                    raise UneditableTextError(
+                        f"{rel} is not editable text: {info.describe(rel)}",
+                        details={"path": rel, "kind": info.kind},
+                    )
+                raw = head + handle.read(limit + 1 - len(head))
+            if len(raw) > limit:
+                raise UneditableTextError(
+                    f"{rel} is too large to edit safely: more than {limit_title}; "
+                    "refusing to write back truncated content",
+                    details={"path": rel, "limit": limit},
+                )
+            if b"\x00" in raw:
+                raise UneditableTextError(
+                    f"{rel} contains NUL bytes (binary data); refusing to rewrite it as text",
+                    details={"path": rel},
+                )
+            return raw
+
+        raw = await asyncio.to_thread(_read)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise UneditableTextError(
+                f"{rel} is not valid UTF-8 text (invalid byte at offset {exc.start}); "
+                "refusing to rewrite it losslessly",
+                details={"path": rel, "offset": exc.start},
+            ) from exc
+        return text, raw
+
     async def write_text(self, path: str, text: str) -> int:
         target = self._workspace.resolve(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
         data = text.encode("utf-8")
-        await asyncio.to_thread(target.write_bytes, data)
+        # 原子落盘：临时文件 + os.replace，写入/替换失败时保留原文件完整内容，
+        # 并保留目标文件既有权限位（07-02）。
+        await asyncio.to_thread(atomic_write_bytes, target, data)
         return len(data)
 
     async def list_dir(self, path: str) -> list[str]:
@@ -283,4 +354,4 @@ class LocalExecution:
         return handle.result(timed_out=not finished)
 
 
-__all__ = ["ExecError", "LocalExecution", "Workspace", "truncate_middle"]
+__all__ = ["ExecError", "LocalExecution", "UneditableTextError", "Workspace", "truncate_middle"]

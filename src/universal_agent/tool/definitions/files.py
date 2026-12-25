@@ -20,6 +20,7 @@ from universal_agent.tool.execution.changes import ChangeJournal, unified_diff_t
 from universal_agent.tool.execution.local import (
     ExecError,
     LocalExecution,
+    UneditableTextError,
 )
 from universal_agent.tool.types import (
     ResultPolicy,
@@ -29,6 +30,9 @@ from universal_agent.tool.types import (
 )
 
 MAX_READ_LINES = 2000
+# edit_file 的整文件读取上限：编辑要写回整份文本，超过上限必须拒绝而不是
+# 把截断后的中间省略内容写回磁盘（07-01，D5 复用 TOOL_FAILED 明确告知原因）。
+MAX_EDIT_BYTES = 4_000_000
 # `.ua` 是运行数据（会话、记忆、落盘的大输出）。它不是项目内容，被 grep 扫到只会
 # 让"搜一下这个符号"返回一堆工具自己的日志。
 _SKIP_DIRS = {
@@ -159,8 +163,25 @@ def build_file_tools(
             before_text = before_raw.decode("utf-8", errors="replace")
         after_raw = args.content.encode("utf-8")
         sha_after = _sha256(after_raw)
+        can_record = changes is not None and not (target.exists() and not target.is_file())
+        if can_record:
+            assert changes is not None
+            # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
+            changes.ensure_root()
+        try:
+            size = await execution.write_text(args.path, args.content)
+        except OSError as exc:
+            # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
+            return ToolOutcome(
+                content=f"failed to write {rel}: {exc}; original file left unchanged",
+                is_error=True,
+                code=str(ErrorCode.TOOL_FAILED),
+                value={"path": rel},
+            )
+        seen.record(ctx.session_id, rel, sha_after)
         record_id: str | None = None
-        if changes is not None and not (target.exists() and not target.is_file()):
+        if can_record:
+            assert changes is not None
             record = changes.record(
                 path=rel,
                 existed=existed,
@@ -172,8 +193,6 @@ def build_file_tools(
                 after_size=len(after_raw),
             )
             record_id = record.id
-        size = await execution.write_text(args.path, args.content)
-        seen.record(ctx.session_id, rel, sha_after)
         diff, diff_truncated = unified_diff_text(before_text, args.content, path=rel)
         value: dict[str, JsonValue] = {
             "bytes": size,
@@ -188,7 +207,15 @@ def build_file_tools(
         return ToolOutcome(content=content, value=value)
 
     async def edit_file(ctx: ToolContext, args: EditFileArgs) -> ToolOutcome:
-        text, _ = await execution.read_text(args.path, limit=4_000_000)
+        try:
+            text, before_raw = await execution.read_text_for_edit(args.path, limit=MAX_EDIT_BYTES)
+        except UneditableTextError as exc:
+            return ToolOutcome(
+                content=exc.message,
+                is_error=True,
+                code=str(exc.code),
+                value={"path": args.path},
+            )
         count = text.count(args.old_string)
         if count == 0:
             return ToolOutcome(
@@ -209,7 +236,6 @@ def build_file_tools(
         # 告诉模型；守卫只负责拦截"没读过 / 读后文件变了"。既有调用语义保持不变。
         target = execution.workspace.resolve(args.path)
         rel = execution.workspace.display(target)
-        before_raw = await asyncio.to_thread(target.read_bytes)
         sha_before = _sha256(before_raw)
         guard = check_observed(seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before)
         if guard is not None:
@@ -217,6 +243,20 @@ def build_file_tools(
         updated = text.replace(args.old_string, args.new_string, -1 if args.replace_all else 1)
         updated_bytes = updated.encode("utf-8")
         sha_after = _sha256(updated_bytes)
+        if changes is not None:
+            # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
+            changes.ensure_root()
+        try:
+            await execution.write_text(args.path, updated)
+        except OSError as exc:
+            # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
+            return ToolOutcome(
+                content=f"failed to write {rel}: {exc}; original file left unchanged",
+                is_error=True,
+                code=str(ErrorCode.TOOL_FAILED),
+                value={"path": rel},
+            )
+        seen.record(ctx.session_id, rel, sha_after)
         record_id = None
         if changes is not None:
             record = changes.record(
@@ -230,8 +270,6 @@ def build_file_tools(
                 after_size=len(updated_bytes),
             )
             record_id = record.id
-        await execution.write_text(args.path, updated)
-        seen.record(ctx.session_id, rel, sha_after)
         diff, diff_truncated = unified_diff_text(text, updated, path=rel)
         replaced = count if args.replace_all else 1
         value: dict[str, JsonValue] = {

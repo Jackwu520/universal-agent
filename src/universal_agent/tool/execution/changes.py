@@ -38,6 +38,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.model.types import JsonValue
 from universal_agent.tool.execution.local import ExecError, Workspace
 
@@ -148,6 +149,10 @@ class ChangeJournal:
             raise ExecError(f"change journal root must be outside the workspace: {root}")
         root.mkdir(parents=True, exist_ok=True)
         return root
+
+    def ensure_root(self) -> Path:
+        """校验并创建台账根目录（写盘前预检：台账不可用时先失败，不触碰目标文件）。"""
+        return self._ensure_root()
 
     def _write_meta(self, folder: Path, record: ChangeRecord) -> None:
         """原子写 meta.json：先写同目录临时文件再 replace，读侧不会看到半截 JSON。"""
@@ -319,6 +324,21 @@ def _not_in_session(record: ChangeRecord) -> ChangeError:
     )
 
 
+async def _atomic_write_target(target: Path, data: bytes, *, change_id: str, rel: str) -> None:
+    """把变更字节原子写回工作区目标；失败转 `ChangeError(TOOL_FAILED)` 且不改目标。
+
+    临时文件与目标同目录、替换成功前目标始终完整；kernel 原语负责异常时清理临时文件。
+    """
+    try:
+        await asyncio.to_thread(atomic_write_bytes, target, data)
+    except OSError as exc:
+        raise ChangeError(
+            str(ErrorCode.TOOL_FAILED),
+            f"failed to write {rel} for change {change_id}: {exc}; original file left unchanged",
+            value={"change_id": change_id, "path": rel},
+        ) from exc
+
+
 async def apply_pending(
     workspace: Workspace,
     journal: ChangeJournal,
@@ -363,8 +383,7 @@ async def apply_pending(
             f"{rel} changed after change {record.id} was proposed; propose the patch again",
             value={"change_id": record.id, "path": rel},
         )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(target.write_bytes, after)
+    await _atomic_write_target(target, after, change_id=record.id, rel=rel)
     journal.set_status(record.id, APPLIED)
     before = journal.backup_bytes(record)
     before_text = before.decode("utf-8", errors="replace") if before is not None else None
@@ -453,6 +472,15 @@ async def revert_record(
     if not record.existed:
         # 该变更是"新建文件"：回滚 = 删除它（并登记一条删除记录，使回滚本身也可撤回）。
         if target.is_file():
+            try:
+                await asyncio.to_thread(target.unlink)
+            except OSError as exc:
+                raise ChangeError(
+                    str(ErrorCode.TOOL_FAILED),
+                    f"failed to remove {rel} for change {record.id}: {exc}",
+                    value={"change_id": record.id, "path": rel},
+                ) from exc
+            # 删除成功后才登记回滚记录：删除失败不得留下虚假撤销记录。
             if current_raw is not None:
                 journal.record(
                     path=rel,
@@ -464,7 +492,6 @@ async def revert_record(
                     session_id=session_id,
                     after_size=0,
                 )
-            await asyncio.to_thread(target.unlink)
             removed = True
         else:
             removed = False
@@ -479,8 +506,10 @@ async def revert_record(
             "status": REVERTED,
             "action": "removed" if removed else "already_absent",
         }
-    # 原本存在的文件：登记本次回滚（备份"回滚前"的内容），再把写前备份写回。
+    # 原本存在的文件：把写前备份原子写回；成功后才登记回滚记录并更新状态，
+    # 写失败时目标文件保持当前内容且不产生虚假撤销记录。
     assert before is not None
+    await _atomic_write_target(target, before, change_id=record.id, rel=rel)
     journal.record(
         path=rel,
         existed=current_raw is not None,
@@ -491,8 +520,6 @@ async def revert_record(
         session_id=session_id,
         after_size=len(before),
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    await asyncio.to_thread(target.write_bytes, before)
     restored_sha = _sha256(before)
     if observation is not None:
         observation.record(session_id, rel, restored_sha)
