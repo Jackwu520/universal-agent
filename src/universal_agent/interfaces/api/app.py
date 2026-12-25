@@ -967,11 +967,6 @@ def create_app(
             for name in (EVENT_QUESTION_ASKED, EVENT_QUESTION_ANSWERED)
         ]
 
-        def _unsubscribe_notices() -> None:
-            unsubscribe_notice()
-            for unsubscribe in unsubscribe_question_notices:
-                unsubscribe()
-
         # 统一审批事实源替换进程内临时 broker：重启后待审批事项仍可查询与答复。
         state.broker = rt.approvals
         # FE 产品接口层：审批事件同时写入进程内通知历史（/notices/history 回看）。
@@ -1004,6 +999,15 @@ def create_app(
                 )
 
         rt.approvals._on_approval_event = _approval_event_with_history
+
+        def _unsubscribe_notices() -> None:
+            unsubscribe_notice()
+            for unsubscribe in unsubscribe_question_notices:
+                unsubscribe()
+            # 同一 Runtime 重复进入 lifespan 时恢复宿主原有钩子，避免历史回写 wrapper
+            # 层层叠加，导致同一审批事件被重复记入 notice_history。
+            rt.approvals._on_approval_event = _base_approval_event
+
         # FIX-03：重启后批准原审批时，原 turn 的 future 已随进程消失。用回调把这次
         # 批准转成一次自动续跑（复用统一任务体系与每会话锁），无需用户重发消息。
         rt.approvals._on_resume_needed = lambda record: asyncio.create_task(
@@ -1051,6 +1055,8 @@ def create_app(
             state.runtime = None
             with contextlib.suppress(Exception):
                 await rt.close()
+            with contextlib.suppress(Exception):
+                await rt.lifecycle.stop()
             raise
         try:
             yield
@@ -1058,11 +1064,17 @@ def create_app(
             _unsubscribe_notices()
             # 统一关闭：Runtime.close 先停生命周期（先拒收新任务，再事件生产 → 任务执行），
             # 再释放执行器/MCP/存储等资源。关闭期间后台驱动不会再开新轮次。
+            # Runtime.close 的资源拆卸是一次性闭锁：同一 Runtime 重复进入 lifespan 时，
+            # reset_lifecycle() 换上的新登记表不会触发第二次 _perform_close，因此这里
+            # 必须再幂等停一次当前 lifecycle，确保每轮注册的常驻组件都收干净。
             try:
                 await rt.close()
             finally:
-                state.driver = None
-                state.runtime = None
+                try:
+                    await rt.lifecycle.stop()
+                finally:
+                    state.driver = None
+                    state.runtime = None
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
     api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
