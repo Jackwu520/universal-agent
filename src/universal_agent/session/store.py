@@ -69,16 +69,29 @@ def _log_path_lock(path: Path) -> threading.RLock:
 class _PendingAppend:
     """一次“是否/写到哪”不确定的追加尝试（写入或同步报错，但尾部可能已有本次字节）。
 
-    重试时据此核对磁盘真实状态：完整在盘则跳过追加（不重复写事件），只有确认
-    尾部就是本次 payload 的前缀才允许截回；出现他方内容则显式失败，不覆盖不删除。
+    `payload` 是本次缓冲区原始事件字节（不含为分隔补的前导换行），`write_payload`
+    是实际期望出现在 `start` 起的字节（可能含一个前导 `\n`）。
+    `confirmed_payload_len` 表示 `payload` 前缀中已确认完整落盘的字节数：
+    重试时旧事件已确认落盘但新增事件仍可能失败，此时只记录新增部分，绝不重复追加
+    或回滚已确认的旧事件。
     """
 
-    __slots__ = ("error", "payload", "start")
+    __slots__ = ("confirmed_payload_len", "error", "payload", "start", "write_payload")
 
-    def __init__(self, start: int, payload: bytes, error: BaseException) -> None:
+    def __init__(
+        self,
+        start: int,
+        payload: bytes,
+        write_payload: bytes,
+        error: BaseException,
+        *,
+        confirmed_payload_len: int = 0,
+    ) -> None:
         self.start = start
         self.payload = payload
+        self.write_payload = write_payload
         self.error = error
+        self.confirmed_payload_len = confirmed_payload_len
 
     @property
     def error_text(self) -> str:
@@ -278,14 +291,65 @@ class JsonlStore:
                     )
                 _UNRESOLVED_TAILS.pop(key, None)
             pending = _PENDING_APPENDS.get(key)
-            if pending is not None and self._resolve_pending_append(path, key, pending, durable):
+            confirmed_raw = 0
+            if pending is not None:
+                # R5：未决的旧 payload 必须仍是本次缓冲 payload 的前缀，否则无法判断
+                # 哪些事件已落盘/哪些是新增，明确失败而不是猜测追加。
+                if not payload.startswith(pending.payload):
+                    raise SessionError(
+                        "session log pending append no longer matches buffered events; "
+                        f"refusing to append; original_error={pending.error_text}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={
+                            "session_id": str(session_id),
+                            "original_error": pending.error_text,
+                        },
+                        cause=pending.error,
+                    )
+                mode = self._resolve_pending_append(path, pending)
+                if mode == "reset":
+                    # 起点处没有本次残留（已精确回滚/本就未写入）：重写全部缓冲事件。
+                    _PENDING_APPENDS.pop(key, None)
+                    confirmed_raw = 0
+                elif mode == "prefix":
+                    # 仅已确认前缀仍在盘上，其后的不确定尾字节已回滚：只记录已确认前缀，
+                    # 直到本次完整成功前保留，避免下次重试重复写已确认事件。
+                    confirmed_raw = pending.confirmed_payload_len
+                    sep_len = len(pending.write_payload) - len(pending.payload)
+                    _PENDING_APPENDS[key] = _PendingAppend(
+                        pending.start,
+                        pending.payload[:confirmed_raw],
+                        pending.write_payload[: sep_len + confirmed_raw],
+                        pending.error,
+                        confirmed_payload_len=confirmed_raw,
+                    )
+                else:
+                    # old payload 已完整在盘：绝不重复追加，仅追加其后的新增事件。
+                    confirmed_raw = len(pending.payload)
+                    if mode == "complete_extra" and len(payload) > confirmed_raw:
+                        raise SessionError(
+                            "session log tail has foreign bytes after uncertain append; "
+                            f"refusing to append; original_error={pending.error_text}",
+                            code=ErrorCode.SESSION_CORRUPT,
+                            details={
+                                "session_id": str(session_id),
+                                "original_error": pending.error_text,
+                            },
+                            cause=pending.error,
+                        )
+            remaining = payload[confirmed_raw:]
+            if not remaining:
+                if pending is not None:
+                    if durable:
+                        self._fsync_confirmed_append(path, pending)
+                    _PENDING_APPENDS.pop(key, None)
                 return
             start = path.stat().st_size if path.exists() else 0
-            write_payload = payload
+            write_payload = remaining
             if start > 0 and not self._ends_with_newline(path, start):
                 # 最后一条完整记录缺尾部换行（崩溃或外部编辑）：先补换行分隔，
                 # 否则新事件会与上一行 JSON 粘连，重读时整条记录解析失败。
-                write_payload = b"\n" + payload
+                write_payload = b"\n" + remaining
             try:
                 with path.open("ab") as handle:
                     handle.write(write_payload)
@@ -295,11 +359,26 @@ class JsonlStore:
             except BaseException as exc:
                 status, rollback_error = self._rollback_partial_append(path, start, write_payload)
                 if status in ("none", "truncated"):
-                    # 确认尾部没有本次残留（或已精确回滚）：保留缓冲，原样抛出供重试。
+                    # 本次追加未落盘（或已精确回滚）：保留缓冲与已确认前缀标记，原样抛出供重试。
                     raise
                 # 结果不确定（完整已落盘但同步失败 / 回滚失败 / 出现他方字节）：
                 # 登记待核对状态并显式失败，保留完整原始异常信息。
-                _PENDING_APPENDS[key] = _PendingAppend(start, write_payload, exc)
+                old_marker = pending if (pending is not None and confirmed_raw > 0) else None
+                if old_marker is not None and write_payload == remaining:
+                    sep_len = len(old_marker.write_payload) - len(old_marker.payload)
+                    base_wp = old_marker.write_payload[: sep_len + confirmed_raw]
+                    _PENDING_APPENDS[key] = _PendingAppend(
+                        old_marker.start,
+                        payload,
+                        base_wp + write_payload,
+                        exc,
+                        confirmed_payload_len=confirmed_raw,
+                    )
+                elif confirmed_raw > 0:
+                    # 已确认前缀之后的写入附带意外分隔字节：只登记新增段，下次显式失败不死循环。
+                    _PENDING_APPENDS[key] = _PendingAppend(start, remaining, write_payload, exc)
+                else:
+                    _PENDING_APPENDS[key] = _PendingAppend(start, payload, write_payload, exc)
                 original_error = f"{type(exc).__name__}: {exc}"
                 raise SessionError(
                     f"session log append status uncertain: {original_error}; rollback={status}"
@@ -313,14 +392,31 @@ class JsonlStore:
                     },
                     cause=exc,
                 ) from exc
+            _PENDING_APPENDS.pop(key, None)
+            return
 
-    def _resolve_pending_append(
-        self, path: Path, key: str, pending: _PendingAppend, durable: bool
-    ) -> bool:
+    def _fsync_confirmed_append(self, path: Path, pending: _PendingAppend) -> None:
+        """pending 覆盖的字节已确认在盘，durable 追加补 fsync；失败显式报错并保留未决记录。"""
+        try:
+            with path.open("r+b") as handle:
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise SessionError(
+                "previous append is on disk but fsync is still failing: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=pending.error,
+            ) from exc
+
+    def _resolve_pending_append(self, path: Path, pending: _PendingAppend) -> str:
         """核对上次“结果不确定”的写入在磁盘上的实际状态。
 
-        返回 True：payload 已完整在盘（不重复追加，已按需 fsync）。
-        返回 False：磁盘尾部确认无本次残留（已回滚或本就未写入），可安全继续追加。
+        返回：
+        - "reset"：起点处没有本次残留（或已精确回滚），可从当前文件尾重写全部缓冲事件；
+        - "prefix"：仅已确认前缀（`confirmed_payload_len`）在盘，其后不确定尾已精确回滚；
+        - "complete"：pending.payload 已完整在盘，其后无额外字节；
+        - "complete_extra"：pending.payload 已完整在盘，其后另有他方字节（不删除他方数据）。
         无法安全判断时显式失败，绝不重复追加，也不截断他方数据。
         """
         try:
@@ -334,8 +430,7 @@ class JsonlStore:
                 cause=exc,
             ) from exc
         if size < pending.start:
-            _PENDING_APPENDS.pop(key, None)
-            return False
+            return "reset"
         try:
             with path.open("rb") as handle:
                 handle.seek(pending.start)
@@ -348,30 +443,57 @@ class JsonlStore:
                 details={"original_error": pending.error_text},
                 cause=exc,
             ) from exc
-        if tail.startswith(pending.payload):
-            # 上次 payload 已完整在盘（可能其后另有他方字节）：跳过重复追加，按需补 fsync。
-            if durable:
-                try:
-                    with path.open("r+b") as handle:
-                        os.fsync(handle.fileno())
-                except OSError as exc:
-                    raise SessionError(
-                        "previous append is on disk but fsync is still failing: "
-                        f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
-                        code=ErrorCode.SESSION_CORRUPT,
-                        details={"original_error": pending.error_text},
-                        cause=pending.error,
-                    ) from exc
-            _PENDING_APPENDS.pop(key, None)
-            return True
-        if pending.payload.startswith(tail):
-            # 尾部只是本次 payload 的前缀：再尝试精确回滚。
-            status, rollback_error = self._rollback_partial_append(
-                path, pending.start, pending.payload
+        wp = pending.write_payload
+        sep_len = len(wp) - len(pending.payload)
+        confirmed_w = sep_len + pending.confirmed_payload_len
+        if confirmed_w > 0:
+            if len(tail) < confirmed_w or tail[:confirmed_w] != wp[:confirmed_w]:
+                raise SessionError(
+                    "session log previously confirmed append no longer matches disk; "
+                    f"refusing to append; original_error={pending.error_text}",
+                    code=ErrorCode.SESSION_CORRUPT,
+                    details={"original_error": pending.error_text},
+                    cause=pending.error,
+                )
+            expected_rest = wp[confirmed_w:]
+            actual_rest = tail[confirmed_w:]
+            if actual_rest.startswith(expected_rest):
+                return "complete_extra" if len(actual_rest) > len(expected_rest) else "complete"
+            if expected_rest.startswith(actual_rest):
+                # 仅已确认前缀之后的新增字节不确定：只回滚这一段，保留全部已确认旧事件。
+                if actual_rest:
+                    status, rollback_error = self._rollback_partial_append(
+                        path, pending.start + confirmed_w, expected_rest
+                    )
+                    if status not in ("none", "truncated"):
+                        raise SessionError(
+                            "cannot roll back uncertain append suffix: "
+                            f"status={status}"
+                            + (f" ({rollback_error})" if rollback_error else "")
+                            + f"; original_error={pending.error_text}",
+                            code=ErrorCode.SESSION_CORRUPT,
+                            details={
+                                "original_error": pending.error_text,
+                                "rollback": status,
+                                "rollback_error": rollback_error,
+                            },
+                            cause=pending.error,
+                        )
+                return "prefix"
+            raise SessionError(
+                "session log tail changed after uncertain append (foreign content); "
+                f"refusing to append; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=pending.error,
             )
+        if tail.startswith(wp):
+            return "complete_extra" if len(tail) > len(wp) else "complete"
+        if wp.startswith(tail):
+            # 尾部只是本次期望字节的前缀：再尝试精确回滚。
+            status, rollback_error = self._rollback_partial_append(path, pending.start, wp)
             if status in ("none", "truncated"):
-                _PENDING_APPENDS.pop(key, None)
-                return False
+                return "reset"
             raise SessionError(
                 "cannot roll back previous uncertain append tail: "
                 f"status={status}"

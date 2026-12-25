@@ -511,3 +511,185 @@ async def test_unresolved_torn_tail_with_foreign_append_refuses_append(
     with pytest.raises(SessionError):
         await store.flush(sid)
     assert path.read_bytes() == after_foreign
+
+
+# —— 第二次独立复核返工 R5（07-03 / 07-04）——
+
+
+def _fail_fsync_and_truncate(monkeypatch: pytest.MonkeyPatch, state: dict[str, bool]) -> None:
+    original_fsync = os.fsync
+    original_ftruncate = os.ftruncate
+
+    def flaky_fsync(fd: int) -> None:
+        if state["fail_fsync"]:
+            raise OSError("fsync boom")
+        original_fsync(fd)
+
+    def flaky_ftruncate(fd: int, length: int) -> None:
+        if state["fail_truncate"]:
+            raise OSError("ftruncate boom")
+        original_ftruncate(fd, length)
+
+    monkeypatch.setattr(os, "fsync", flaky_fsync)
+    monkeypatch.setattr(os, "ftruncate", flaky_ftruncate)
+
+
+async def test_pending_append_then_one_new_event_persists_after_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-1：旧事件已完整落盘但结果不确定后新增 1 条事件，重试必须落盘为 [0,1]。"""
+    store, sid, path = _init(tmp_path)
+    state = {"fail_fsync": True, "fail_truncate": True}
+    _fail_fsync_and_truncate(monkeypatch, state)
+    store.append(sid, _event(0))
+
+    with pytest.raises(SessionError):
+        await store.flush(sid, durable=True)
+    assert len(path.read_bytes().splitlines()) == 1
+    assert [event.seq for event in await store.load(sid)] == [0]
+
+    # 恢复文件系统后向同一缓冲区追加 seq=1，再次 flush。
+    state["fail_fsync"] = False
+    state["fail_truncate"] = False
+    store.append(sid, _event(1))
+    await store.flush(sid, durable=True)
+
+    raw_lines = path.read_bytes().splitlines()
+    assert len(raw_lines) == 2
+    assert [event.seq for event in await store.load(sid)] == [0, 1]
+
+    # 模拟重启（新实例、同一数据目录）后重读完整顺序，无重复无缺口。
+    restarted = JsonlStore(tmp_path / "runs")
+    assert [event.seq for event in await restarted.load(sid)] == [0, 1]
+    assert len(path.read_bytes().splitlines()) == 2
+
+
+async def test_pending_append_then_multiple_new_events_persist_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-2：未决写入后新增多条事件，重试后必须完整落盘且顺序连续。"""
+    store, sid, path = _init(tmp_path)
+    state = {"fail_fsync": True, "fail_truncate": True}
+    _fail_fsync_and_truncate(monkeypatch, state)
+    store.append(sid, _event(0))
+
+    with pytest.raises(SessionError):
+        await store.flush(sid, durable=True)
+
+    state["fail_fsync"] = False
+    state["fail_truncate"] = False
+    for seq in (1, 2, 3):
+        store.append(sid, _event(seq))
+    await store.flush(sid, durable=True)
+
+    assert [event.seq for event in await store.load(sid)] == [0, 1, 2, 3]
+    assert len(path.read_bytes().splitlines()) == 4
+    restarted = JsonlStore(tmp_path / "runs")
+    assert [event.seq for event in await restarted.load(sid)] == [0, 1, 2, 3]
+
+
+async def test_pending_append_retry_failure_keeps_new_event_for_next_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-3：未决写入后新增事件在重试中再次写入失败，不得移出缓冲区或重复落盘。"""
+    store, sid, path = _init(tmp_path)
+    state = {"fail_fsync": True, "fail_truncate": True}
+    _fail_fsync_and_truncate(monkeypatch, state)
+    store.append(sid, _event(0))
+    with pytest.raises(SessionError):
+        await store.flush(sid, durable=True)
+    assert len(path.read_bytes().splitlines()) == 1
+
+    # 重试时在打开文件阶段再次失败：新增事件未落盘，必须仍在缓冲区。
+    state["fail_fsync"] = False
+    state["fail_truncate"] = False
+    store.append(sid, _event(1))
+    original_open = Path.open
+    fail_append = {"on": True}
+
+    def flaky_open(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if self == path and "a" in mode and fail_append["on"]:
+            fail_append["on"] = False
+            raise OSError("simulated append open failure")
+        return original_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    with pytest.raises(OSError, match="append open failure"):
+        await store.flush(sid, durable=True)
+    assert len(store._buffers[sid]) == 2
+    assert len(path.read_bytes().splitlines()) == 1
+    assert [event.seq for event in await store.load(sid)] == [0]
+
+    # 恢复后重试：已落盘的 seq=0 不得重复追加，未落盘的 seq=1 必须落盘。
+    await store.flush(sid, durable=True)
+    assert [event.seq for event in await store.load(sid)] == [0, 1]
+    assert len(path.read_bytes().splitlines()) == 2
+    restarted = JsonlStore(tmp_path / "runs")
+    assert [event.seq for event in await restarted.load(sid)] == [0, 1]
+    assert len(path.read_bytes().splitlines()) == 2
+
+
+async def test_pending_append_retry_partial_failure_rolls_back_only_new_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5-3/R5-4：重试时新增事件部分写入且回滚失败，恢复后只回滚新增段，保留旧事件。"""
+    store, sid, path = _init(tmp_path)
+    state = {"fail_fsync": True, "fail_truncate": True}
+    _fail_fsync_and_truncate(monkeypatch, state)
+    store.append(sid, _event(0))
+    with pytest.raises(SessionError):
+        await store.flush(sid, durable=True)
+
+    store.append(sid, _event(1))
+    state["fail_fsync"] = False
+    original_open = Path.open
+    partial_used = {"done": False}
+
+    class _PartialWriter:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _PartialWriter:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            self._inner.close()  # type: ignore[attr-defined]
+            return False
+
+        def write(self, data: bytes) -> int:
+            if not partial_used["done"]:
+                partial_used["done"] = True
+                self._inner.write(data[: max(1, len(data) // 2)])  # type: ignore[attr-defined]
+                self._inner.flush()  # type: ignore[attr-defined]
+                raise OSError("simulated retry partial write failure")
+            return self._inner.write(data)  # type: ignore[attr-defined,no-any-return]
+
+        def flush(self) -> None:
+            self._inner.flush()  # type: ignore[attr-defined]
+
+        def fileno(self) -> int:
+            return self._inner.fileno()  # type: ignore[attr-defined,no-any-return]
+
+    def patched_open(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        handle = original_open(self, mode, *args, **kwargs)
+        if self == path and "a" in mode and not partial_used["done"]:
+            return _PartialWriter(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", patched_open)
+    with pytest.raises(SessionError):
+        await store.flush(sid, durable=True)
+    # 回滚失败但旧 seq=0 仍在盘且完整出现一次；新增事件仍在缓冲区等待恢复。
+    assert len(store._buffers[sid]) == 2
+    disk_after_failure = path.read_bytes()
+    first_line = disk_after_failure.split(b"\n", 1)[0]
+    assert json.loads(first_line)["seq"] == 0
+    assert len(disk_after_failure.split(b"\n", 1)[0]) > 0
+
+    # 恢复文件系统：只回滚新增事件的不完整尾字节，再写入完整的新增事件。
+    state["fail_truncate"] = False
+    await store.flush(sid, durable=True)
+    assert [event.seq for event in await store.load(sid)] == [0, 1]
+    assert len(path.read_bytes().splitlines()) == 2
+    restarted = JsonlStore(tmp_path / "runs")
+    assert [event.seq for event in await restarted.load(sid)] == [0, 1]
