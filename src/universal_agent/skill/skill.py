@@ -670,12 +670,6 @@ def _explicit_skills(text: str) -> list[str]:
     return found
 
 
-def _explicit_skill(text: str) -> str | None:
-    """兼容旧调用：返回第一个显式技能名。"""
-    names = _explicit_skills(text)
-    return names[0] if names else None
-
-
 __all__ = [
     "ACTIVE_SKILLS_MAX",
     "CATALOG_MAX_CHARS",
