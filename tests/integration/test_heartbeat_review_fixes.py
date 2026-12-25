@@ -1075,7 +1075,8 @@ async def test_fix03_manual_timeout_and_exception_do_not_change_plan(tmp_path: P
     """手动检查超时/异常：既定计划、归属与配置版本保持不变，原计划仍正常触发。"""
     clock = FrozenClock(START)
     # 全局预算保持正常值：超时由任务级 budget + 门控确定性制造；异常路径用真实
-    # RuntimeError，不依赖 delay 与极短墙钟预算在全量负载下碰运气。
+    # RuntimeError，不依赖 delay 与极短墙钟预算在全量负载下碰运气。任务级 2.0s 给
+    # 异常路径留出全量并发下的调度余量（0.5s 曾在全量负载下把 FAILED 误判成 TIMEOUT）。
     llm = _GatedFakeLlm(
         [text_stream("手动挂起"), RuntimeError("manual boom"), text_stream("按原计划检查")],
         gates={0},
@@ -1086,7 +1087,7 @@ async def test_fix03_manual_timeout_and_exception_do_not_change_plan(tmp_path: P
             objective="观察",
             schedule_mode="fixed",
             interval_seconds=5.0,
-            budget=HeartbeatBudget(max_duration_s=0.5),
+            budget=HeartbeatBudget(max_duration_s=2.0),
         )
         plan = task.next_check_at
         schedule_id = task.schedule_id
@@ -1104,7 +1105,7 @@ async def test_fix03_manual_timeout_and_exception_do_not_change_plan(tmp_path: P
         assert detail["schedule"]["schedule_next_fire_at"] == plan.isoformat()
 
         # 异常路径：第二次手动检查模型抛错（script[1] 真实 RuntimeError，不依赖
-        # delay）；0.5s 任务级预算足够完成，计划与配置版本仍不变。
+        # delay）；2.0s 任务级预算足够完成，计划与配置版本仍不变。
         failed = await asyncio.wait_for(rt.heartbeat.run_now(task.task_id), 5.0)
         assert failed.status is CheckStatus.FAILED
         detail2 = _detail(rt, task.task_id)

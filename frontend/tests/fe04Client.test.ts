@@ -60,11 +60,13 @@ describe('FE-04 产品 API 客户端', () => {
   })
 
   it('任务聚合：查询参数用 snake_case 且跳过空值', async () => {
-    await capture('/tasks?status=paused&limit=50', () =>
+    await capture('/task-views?status=paused&limit=50', () =>
       api.tasks({ status: 'paused', goalId: undefined, limit: 50 }),
     )
-    await capture('/tasks?goal_id=g1&cursor=abc', () => api.tasks({ goalId: 'g1', cursor: 'abc' }))
-    await capture('/tasks/s1', () => api.task('s1'))
+    await capture('/task-views?goal_id=g1&cursor=abc', () =>
+      api.tasks({ goalId: 'g1', cursor: 'abc' }),
+    )
+    await capture('/task-views/s1', () => api.task('s1'))
     await capture('/sessions/s1/subagents', () => api.subagents('s1'))
     await capture('/sessions/s1/events?after_seq=7&limit=100', () =>
       api.events('s1', { afterSeq: 7, limit: 100 }),
