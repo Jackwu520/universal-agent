@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from universal_agent.agent.loop import AgentStatus
+from universal_agent.interfaces.api.common import session_workspace
 from universal_agent.interfaces.api.product_support import iso_ts, redact_value
 from universal_agent.kernel.goal import GoalPhase
 from universal_agent.memory.store import MemoryRecord
@@ -26,15 +26,6 @@ from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.delete import delete_command_hint
 
 _CLIP = 400
-
-
-def session_workspace(log: Any, runtime: Any) -> Path | None:
-    meta = getattr(log, "meta", None)
-    cwd = getattr(meta, "cwd", None)
-    if cwd:
-        return Path(cwd)
-    workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
-    return Path(workspace) if workspace else None
 
 
 def open_turn_no(events: Any) -> int | None:

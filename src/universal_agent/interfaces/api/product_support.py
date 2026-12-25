@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -18,7 +17,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException
+
+from universal_agent.interfaces.api.common import is_loopback_host, require_loopback
 
 # 产品层事件名（经 Runtime.notice_bus 广播，由 /notices 转发给前端）。
 EVENT_APPROVAL_REQUESTED = "task/approval-requested"
@@ -34,8 +35,6 @@ NOTICE_STREAM_EVENTS: tuple[str, ...] = (
     EVENT_TASK_CHANGED,
     EVENT_SCHEDULE_CHANGED,
 )
-
-_LOOPBACK_HOSTS = frozenset({"localhost"})
 
 
 @dataclass
@@ -141,29 +140,6 @@ def emit_product_event(state: Any, event_type: str, data: dict[str, Any]) -> Non
     task = loop.create_task(bus.emit(event_type, data))
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
-
-
-def is_loopback_host(host: str) -> bool:
-    if host in _LOOPBACK_HOSTS:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def require_loopback(request: Request, *, what: str = "该操作") -> None:
-    """写操作只接受本机回环请求（与既有 /goal 可信入口同一口径，不等于身份鉴权）。"""
-    client = request.client
-    host = client.host if client is not None else ""
-    if not is_loopback_host(host):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "LOCAL_LOOPBACK_ONLY",
-                "message": f"{what}只接受来自本机回环地址的请求；本部署没有身份鉴权，不能直接开放到外部网络",
-            },
-        )
 
 
 def feature_unavailable(feature: str, message: str) -> HTTPException:
