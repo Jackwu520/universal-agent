@@ -600,6 +600,8 @@ class Runtime(RuntimeSupport):
         self._mcp_records: dict[str, _McpServerRecord] = {rec.name: rec for rec in mcp_records}
         self._mcp_image_sink = mcp_image_sink
         self._runtime_closed = False
+        # 唯一的清理任务：并发 close() 等待同一次清理；调用方取消等待不会取消它。
+        self._close_task: asyncio.Task[None] | None = None
         # R11：运行期外部工具总开关。初始门仍是 settings.allow_external_tools（管理员
         # 配置），这里只多一层"运行中立即关"的进程内状态；关闭不清配置、不写 .env。
         self._external_tools_enabled = bool(settings.allow_external_tools)
@@ -3276,14 +3278,39 @@ class Runtime(RuntimeSupport):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        """关闭 Runtime（幂等）。重复调用是无操作，不会二次释放资源。"""
+        """关闭 Runtime（幂等且并发安全）。
+
+        首次调用创建唯一的清理任务；并发调用等待同一次清理完成。调用方取消等待
+        不会取消底层清理任务，剩余资源仍继续释放，后续 close() 仍可安全等待。
+        """
         await self._close_runtime()
 
     async def _close_runtime(self, *, close_llm: bool = True) -> None:
-        """关闭 Runtime 的内部实现；`close_llm=False` 供启动失败回滚时跳过调用方共享的模型注册表。"""
-        if self._runtime_closed:
-            return
-        self._runtime_closed = True
+        """关闭 Runtime 的入口；`close_llm=False` 供启动失败回滚时跳过调用方共享的模型注册表。"""
+        task = self._close_task
+        if task is None:
+            if self._runtime_closed:
+                return
+            task = asyncio.create_task(self._run_close(close_llm=close_llm), name="runtime-close")
+            self._close_task = task
+            self._runtime_closed = True
+            task.add_done_callback(self._consume_close_result)
+        # shield：调用方取消只取消等待，不取消底层清理；并发调用共同等待同一个 task。
+        await asyncio.shield(task)
+
+    @staticmethod
+    def _consume_close_result(task: asyncio.Task[None]) -> None:
+        """无等待者时也取回清理任务异常，避免 asyncio 报“异常未取回”。"""
+        if not task.cancelled():
+            task.exception()
+
+    async def _run_close(self, *, close_llm: bool) -> None:
+        try:
+            await self._perform_close(close_llm=close_llm)
+        except Exception:
+            _LOGGER.exception("runtime close failed")
+
+    async def _perform_close(self, *, close_llm: bool) -> None:
         # 取消通道随 Runtime 一并失效：先显式释放受管控制对象（停掉 finalizer），
         # 再清空服务表（含测试/直接注册的通道），避免关闭后旧回调还被任务取消命中。
         for control in list(self._agent_controls.values()):

@@ -246,6 +246,77 @@ async def test_close_is_idempotent_and_releases_each_resource_once(tmp_path: Pat
     assert calls == {"store": 1, "llm": 1}
 
 
+async def test_concurrent_close_waits_for_inflight_cleanup(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"store": 0}
+    store_close = runtime.store.close
+
+    async def blocking_store_close() -> None:
+        calls["store"] += 1
+        entered.set()
+        await release.wait()
+        await store_close()
+
+    runtime.store.close = blocking_store_close  # type: ignore[method-assign]
+
+    first = asyncio.create_task(runtime.close())
+    second: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        second = asyncio.create_task(runtime.close())
+        await asyncio.sleep(0)
+        assert not second.done(), "第二个 close 必须等待首个清理完成"
+    finally:
+        release.set()
+        waiters = [first] + ([second] if second is not None else [])
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+    assert calls["store"] == 1
+    await runtime.close()
+    assert calls["store"] == 1
+
+
+async def test_cancelled_first_close_still_releases_store_once(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    store_closed = asyncio.Event()
+    calls = {"llm": 0, "store": 0}
+    llm_close = runtime.llm.aclose
+    store_close = runtime.store.close
+
+    async def blocking_llm_close() -> None:
+        calls["llm"] += 1
+        entered.set()
+        await release.wait()
+        await llm_close()
+
+    async def counting_store_close() -> None:
+        calls["store"] += 1
+        store_closed.set()
+        await store_close()
+
+    runtime.llm.aclose = blocking_llm_close  # type: ignore[method-assign]
+    runtime.store.close = counting_store_close  # type: ignore[method-assign]
+
+    first = asyncio.create_task(runtime.close())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not store_closed.is_set()
+    finally:
+        release.set()
+
+    # 调用方取消等待后，底层清理仍继续；无需新的 close() 也会关闭 Store。
+    await asyncio.wait_for(store_closed.wait(), timeout=10)
+    await runtime.close()
+    assert calls == {"llm": 1, "store": 1}
+
+
 async def test_close_isolates_cleanup_errors_and_keeps_releasing(tmp_path: Path) -> None:
     runtime = await _runtime(tmp_path)
     released = {"store": False}
