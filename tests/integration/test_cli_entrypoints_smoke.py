@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
@@ -27,6 +28,16 @@ from universal_agent.interfaces.cli.cli import app
 
 _TIMEOUT = 30.0
 _ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_state() -> None:
+    """CLI 进入时可能把 root logger 调到 UA_LOG_LEVEL；退出后恢复，避免污染后续用例。"""
+    root_level = logging.root.level
+    disable = logging.root.manager.disable
+    yield
+    logging.root.setLevel(root_level)
+    logging.root.manager.disable = disable
 
 
 def _isolated_env(tmp_path: Path) -> dict[str, str]:
