@@ -37,6 +37,7 @@ class NoticeSource(StrEnum):
     APPROVAL = "approval"
     SYSTEM = "system"
     DIGEST = "digest"
+    AGENT = "agent"
 
 
 class NoticeType(StrEnum):
@@ -54,6 +55,7 @@ class NoticeType(StrEnum):
     SYSTEM_ERROR = "system_error"
     SECURITY_EVENT = "security_event"
     DAILY_DIGEST = "daily_digest"
+    AGENT_NOTICE = "agent_notice"
 
 
 class Sensitivity(StrEnum):

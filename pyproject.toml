@@ -49,6 +49,10 @@ voice = ["numpy>=1.26"]
 # 网页内嵌终端的 Windows 伪终端（ConPTY）。POSIX 用标准库 pty，不需要它；
 # 代码里是函数内导入：不装不影响其他功能，Windows 上点开终端时会明确报缺依赖。
 terminal = ["pywinpty>=2; sys_platform == 'win32'"]
+# 内置浏览器世界（browser_* / hidden_browser_read）。Playwright 是可选依赖：
+# 不装时浏览器世界组标为不可用并给出安装提示，不影响其他功能；装完还需
+# `python -m playwright install chromium` 下载浏览器内核。
+browser = ["playwright>=1.40"]
 # MQTT 家居世界。用 paho 的同步客户端 + 后台线程，不用 aiomqtt：
 # aiomqtt 依赖 `loop.add_reader`，而 Windows 默认的 ProactorEventLoop 不支持它；
 # 换成 SelectorEventLoop 又会让 shell 工具的 `create_subprocess_shell` 失效。
@@ -121,7 +125,18 @@ module = ["jsonschema", "jsonschema.*", "referencing", "referencing.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-# 可选依赖（documents / voice / desktop 用到的 pypdf、docx、numpy、webview）按需安装，
-# 默认 CI 环境不装它们；这里只忽略“找不到模块”，装了包的环境仍按包内类型正常检查。
-module = ["pypdf", "pypdf.*", "docx", "numpy", "numpy.*", "webview", "winpty"]
+# 可选依赖（documents / voice / desktop / browser 用到的 pypdf、docx、numpy、
+# webview、playwright）按需安装，默认 CI 环境不装它们；这里只忽略“找不到模块”，
+# 装了包的环境仍按包内类型正常检查。
+module = [
+    "pypdf",
+    "pypdf.*",
+    "docx",
+    "numpy",
+    "numpy.*",
+    "webview",
+    "winpty",
+    "playwright",
+    "playwright.*",
+]
 ignore_missing_imports = true

@@ -27,6 +27,7 @@ from universal_agent.agent.runtime_events import (
     ToolStarted,
 )
 from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.mcp_serve import serve_mcp
 from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.server import (
     WriterBusyError,
@@ -353,6 +354,28 @@ def run(
     settings = _settings(permission or ("allow" if yes else None))
     with _writer_lock_guard(settings, "run"):
         code = asyncio.run(_single_turn(settings, prompt, session_id=session, approver=None))
+    raise typer.Exit(code)
+
+
+@app.command("mcp-serve")
+def mcp_serve(
+    permission: Annotated[
+        str | None,
+        typer.Option(
+            "--permission",
+            "-p",
+            help="ask|allow|readonly|deny（默认 ask：只读放行，写/执行类无审批人按 fail-closed 拒绝）",
+        ),
+    ] = None,
+) -> None:
+    """以 MCP 服务端（stdio JSON-RPC）对外暴露本机工具。
+
+    stdout 只输出协议消息；日志走 stderr。没有交互审批宿主，被策略要求确认的调用
+    会直接返回 TOOL_DENIED；确需放开写/执行类工具时显式传 `-p allow`。
+    """
+    settings = _settings(permission or "ask")
+    with _writer_lock_guard(settings, "mcp-serve"):
+        code = asyncio.run(serve_mcp(settings))
     raise typer.Exit(code)
 
 

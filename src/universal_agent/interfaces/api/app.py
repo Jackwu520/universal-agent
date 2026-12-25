@@ -135,6 +135,7 @@ from universal_agent.interfaces.api.requests import (
     WorkspaceSwitchRequest,
     WorldToggle,
 )
+from universal_agent.interfaces.api.routes_env import register_env_routes
 from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
 from universal_agent.interfaces.api.routes_ops import register_ops_routes
@@ -911,6 +912,9 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings, desktop_notify=state.desktop_notify)
         state.runtime = rt
+        # 语音工具与 WS 语音入口共用同一份 VoiceService（模型缓存与状态一致）。
+        if getattr(rt, "voice", None) is not None:
+            state.voice = rt.voice
         # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
         rt.session_noter = _note_session
         # 会话互访发送：审批通过后由 API 宿主在目标会话锁内复用常驻 log/agent（见 _send_session_message）。
@@ -3688,6 +3692,8 @@ def create_app(
     register_notification_routes(api, deps, _ADMIN)
     register_voice_routes(api, deps, _ADMIN)
     register_terminal_routes(api, deps, _ADMIN)
+    # env 环境变量管理：值只写不读（PUT 只落存储，响应永不回显）；沿用管理面守卫。
+    register_env_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

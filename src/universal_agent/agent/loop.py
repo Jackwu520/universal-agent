@@ -1917,7 +1917,8 @@ class Agent(AgentSupport):
     ] = (
         # P1-C1：worktree_manage（category="workspace"）归入「文件与代码」域。
         ("文件与代码", frozenset({"files", "search_files", "workspace"}), frozenset(), ()),
-        ("命令执行", frozenset({"shell"}), frozenset(), ()),
+        # env_*（category="env"）归入「命令执行」域（环境变量配置给终端命令用）。
+        ("命令执行", frozenset({"shell", "env"}), frozenset(), ()),
         (
             "任务规划与子代理",
             # P1-C2：orchestration_*（category="orchestration"）归入本域。
@@ -1931,12 +1932,18 @@ class Agent(AgentSupport):
             frozenset(),
             (),
         ),
-        ("网络与信息检索", frozenset(), frozenset({"web", "news"}), ()),
-        ("定时与主动任务", frozenset(), frozenset(), ("reminder_", "heartbeat_")),
+        ("网络与信息检索", frozenset(), frozenset({"web", "news", "browser"}), ()),
+        (
+            "定时与主动任务",
+            # P2-1：schedule_* / timer_* / notify_send 归入本域（Cron 调度与计时器）。
+            frozenset({"schedule", "timer", "notify"}),
+            frozenset(),
+            ("reminder_", "heartbeat_"),
+        ),
         (
             "设备与外部服务",
             frozenset(),
-            frozenset({"mobile", "home", "music", "computer"}),
+            frozenset({"mobile", "home", "music", "computer", "desktop"}),
             ("chart_", "diagram_", "install_"),
         ),
     )

@@ -119,12 +119,15 @@ from universal_agent.mcp.client import (
     check_mcp_dependencies,
     load_mcp_server,
 )
+from universal_agent.memory.cognition import build_cognition_tools
+from universal_agent.memory.preferences import build_preference_tools
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import (
     MemorySource,
     MemoryStore,
     build_memory_tools,
 )
+from universal_agent.memory.worklog import build_worklog_tools
 from universal_agent.model.catalog import MODELS_FILE, ModelCatalog, ModelProfile
 from universal_agent.model.meter import effective_input_budget
 from universal_agent.model.prompt import ContextSource
@@ -142,6 +145,7 @@ from universal_agent.notification.adapters import (
     build_proactive_decision_handler,
 )
 from universal_agent.notification.channels.windows_toast import build_desktop_channel
+from universal_agent.notification.tools import build_notify_tools
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.proactive.contracts import (
@@ -159,7 +163,9 @@ from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.scheduler.timers import TimerRegistry, build_timer_tools
+from universal_agent.scheduler.tools import build_reminder_tools, build_schedule_tools
+from universal_agent.security.env_store import EnvVarStore
 from universal_agent.security.permission import (
     Approver,
     PermissionGrant,
@@ -200,6 +206,8 @@ from universal_agent.task.service import UnifiedTaskService
 from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.env import build_env_tools
+from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
@@ -215,6 +223,18 @@ from universal_agent.tool.spill import SpillStore
 from universal_agent.tool.types import (
     ToolDefinition,
 )
+from universal_agent.voice.service import VoiceService
+from universal_agent.voice.tools import build_voice_tools
+from universal_agent.world.browser.runtime import BrowserRuntime, playwright_available
+from universal_agent.world.browser.tools import build_browser_tools
+from universal_agent.world.desktop.controller import DesktopControl
+from universal_agent.world.desktop.tools import build_desktop_tools
+from universal_agent.world.generation.service import (
+    GenerationKind,
+    GenerationProvider,
+    GenerationService,
+)
+from universal_agent.world.generation.tools import build_generation_tools
 from universal_agent.world.home.caps import build_home_tools
 from universal_agent.world.home.events import HomeEventBridge
 from universal_agent.world.home.ha import HaHomeStore
@@ -345,6 +365,58 @@ def _skill_source_guard(settings: Settings, candidate: Path) -> str | None:
     if any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
         return None
     return _SKILL_SOURCE_DENIED
+
+
+def _generation_providers(settings: Settings) -> dict[GenerationKind, GenerationProvider]:
+    """按环境变量装配图像 / 视频生成 provider（三项齐备才启用）。
+
+    未配置的类别不入表：`generate_image` / `generate_video` 会明确报未配置并
+    不发起任何请求。只配了一部分时启动日志提醒一次（不打印 api_key），避免
+    "以为配好了却没生效"。
+    """
+    specs: tuple[
+        tuple[GenerationKind, str, str, str, str, str, str],
+        ...,
+    ] = (
+        (
+            GenerationKind.IMAGE,
+            "UA_IMAGE_GEN_BASE_URL",
+            "UA_IMAGE_GEN_API_KEY",
+            "UA_IMAGE_GEN_MODEL",
+            settings.image_gen_base_url,
+            settings.image_gen_api_key,
+            settings.image_gen_model,
+        ),
+        (
+            GenerationKind.VIDEO,
+            "UA_VIDEO_GEN_BASE_URL",
+            "UA_VIDEO_GEN_API_KEY",
+            "UA_VIDEO_GEN_MODEL",
+            settings.video_gen_base_url,
+            settings.video_gen_api_key,
+            settings.video_gen_model,
+        ),
+    )
+    providers: dict[GenerationKind, GenerationProvider] = {}
+    for kind, base_url_env, api_key_env, model_env, base_url, api_key, model in specs:
+        if not (base_url or api_key or model):
+            continue
+        if not (base_url and api_key and model):
+            _LOGGER.warning(
+                "%s 生成配置不完整：需要同时设置 %s / %s / %s 三项，已跳过（对应工具会明确报未配置）",
+                kind.value,
+                base_url_env,
+                api_key_env,
+                model_env,
+            )
+            continue
+        if not base_url.lower().startswith(("http://", "https://")):
+            _LOGGER.warning("%s 生成配置无效：base_url 需要 http:// 或 https:// 开头", kind.value)
+            continue
+        providers[kind] = GenerationProvider(
+            kind=kind, base_url=base_url, model=model, api_key=api_key
+        )
+    return providers
 
 
 class Runtime(RuntimeSupport):
@@ -696,6 +768,20 @@ class Runtime(RuntimeSupport):
         # TASK-09 统一通知服务：由 create() 装配并注入（桥接既有 notice_bus 产出点）。
         # 直接构造 Runtime（单元测试）时不装配，调用方需判空。
         self.notifications: Any = None
+        # P2-1 进程内计时器（不跨重启持久化）；由 create() 装配。
+        self.timers: TimerRegistry | None = None
+        # P2-3 语音服务与外部生成服务：由 create() 装配；直接构造 Runtime 的测试
+        # 保持 None（语音/生成工具会明确返回不可用/未配置）。
+        self.voice: VoiceService | None = None
+        self.generation: GenerationService | None = None
+        # P2-4 内置浏览器（Playwright 可选依赖）：由 create() 在可用时装配；
+        # 直接构造 Runtime 的测试保持 None（浏览器世界组不注册）。
+        self.browser: BrowserRuntime | None = None
+        # P2-5 Windows 桌面控制：所有平台都装配（非 Windows 调用返回不可用），
+        # 由 create() 装配；直接构造 Runtime 的测试保持 None（工具返回未装配）。
+        self.desktop_control: DesktopControl | None = None
+        # env 环境变量登记存储：由 create() 装配；工具只能看名称/描述/是否已填值。
+        self.env_store: EnvVarStore | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -735,6 +821,48 @@ class Runtime(RuntimeSupport):
         task = loop.create_task(self.notice_bus.emit(event_type, data))
         self._notice_tasks.add(task)
         task.add_done_callback(self._notice_tasks.discard)
+
+    def _spawn_notice_task(self, coro: Any) -> None:
+        """在运行中的事件循环里起一个旁路任务并持有引用（没有循环时安全跳过）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            return
+        task = loop.create_task(coro)
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
+
+    async def _run_scheduled_prompt(
+        self, name: str, prompt: str, session_id: str | None, new_session: bool
+    ) -> None:
+        """调度到点：向目标会话（或新会话）投递 prompt 并运行一轮。"""
+        try:
+            target = session_id
+            if new_session or not target:
+                log = await self.new_session(title=f"定时任务：{name}" if name else "定时任务")
+                target = str(log.session_id)
+            result = await self.send_session_message(target, prompt, from_session=target)
+            if not isinstance(result, dict) or not result.get("ok"):
+                await self.note_session(target, f"[定时任务] {prompt}", source="schedule")
+        except Exception:
+            _LOGGER.exception("scheduled prompt delivery failed (name=%s)", name)
+
+    async def _run_timer_fired(self, timer: Any) -> None:
+        """倒计时到点：唤醒发起会话；会话不可用时退回内部注记。"""
+        session_id = getattr(timer, "session_id", None)
+        if not isinstance(session_id, str) or not session_id:
+            return
+        label = str(getattr(timer, "label", "") or "").strip()
+        text = f"计时器到点：{label}" if label else "计时器到点"
+        try:
+            result = await self.send_session_message(session_id, text, from_session=session_id)
+            if not isinstance(result, dict) or not result.get("ok"):
+                await self.note_session(session_id, text, source="timer")
+        except Exception:
+            _LOGGER.exception("timer delivery failed (id=%s)", getattr(timer, "id", "?"))
 
     def reset_lifecycle(self) -> None:
         """重建生命周期登记表（仅用于同一个 Runtime 上一轮已完整停止后的重复进入）。
@@ -943,9 +1071,27 @@ class Runtime(RuntimeSupport):
                 verify_evidence=build_evidence_verifier(session_store),
             )
         )
+        # P2-2：偏好工具与 memory_* 共用同一个 MemoryStore/MemoryScope（偏好就是
+        # kind="preference" 的记录），不另建存储；认知卷与工作日志经 execution 的当前
+        # 工作区读写，切换工作区后自动跟随，无需重建工具。
+        tools.extend(build_preference_tools(memory, scope=memory_scope))
+        tools.extend(build_cognition_tools())
+        tools.extend(build_worklog_tools(clock=clock))
         # 附件目录只建一个实例：手机截图与 MCP 附图写同一个目录（文件名是内容哈希，
         # 不会撞名），两个实例共存也没错，但"哪张图落在哪"会变成需要推理的事。
         attachments = AttachmentStore(settings.attachments_dir, workspace_root=settings.workspace)
+        # P2-4 内置浏览器：Playwright 是可选依赖，可用时才创建运行时与 18 个工具；
+        # 不可用时世界组保留但标为不可用、definitions 为空（不占工具 schema 预算）。
+        browser_runtime: BrowserRuntime | None = None
+        browser_definitions: tuple[ToolDefinition, ...] = ()
+        if playwright_available():
+            browser_runtime = BrowserRuntime(attachments=attachments)
+            browser_definitions = tuple(build_browser_tools())
+        # P2-5 桌面控制：控制模式状态是进程级的（跨会话可见、进模式须逐次确认），
+        # 所有平台都装配并注册工具；非 Windows 调用 app_control / windows_control_mode
+        # 会得到明确的不可用错误（query_app_action 是静态目录，始终可用）。
+        desktop_control = DesktopControl(clock=clock)
+        desktop_definitions = tuple(build_desktop_tools())
         # World 的装配只有这几行。接入第二个世界改的是"装哪个工具集"与"用哪个 store"，
         # 不是"Agent 怎么跑"。capability 定义（caps.py）两边共用。
         # 世界的工具不再直接 `tools.extend`：留成 `WorldGroup`，前端才能整体开关。
@@ -1316,6 +1462,42 @@ class Runtime(RuntimeSupport):
                 )
             )
 
+        # P2-4 内置浏览器世界：Playwright 不可用时保留不可用状态与安装提示，
+        # 前端能力面板能看到原因，但模型看不到任何 browser_* 工具。
+        worlds.append(
+            WorldGroup(
+                name="browser",
+                label="浏览器",
+                detail=(
+                    "Playwright 无头 Chromium：会话级页面（快照/点击/输入/批量/截图）"
+                    "与独立匿名只读读取"
+                    if browser_runtime is not None
+                    else "不可用：未安装 playwright（pip install playwright && "
+                    "python -m playwright install chromium）"
+                ),
+                definitions=browser_definitions,
+                enabled=browser_runtime is not None,
+                available=browser_runtime is not None,
+            )
+        )
+
+        # P2-5 Windows 桌面控制：所有平台都装（非 Windows 调用返回不可用错误）；
+        # 进入控制模式必须经 windows_control_mode 审批，任务结束交还控制。
+        worlds.append(
+            WorldGroup(
+                name="desktop",
+                label="桌面控制",
+                detail=(
+                    "Windows 桌面控制（ctypes Win32）：窗口枚举/聚焦/移动、点击、输入、"
+                    "按键与截屏；输入/点击/截屏前须先进入控制模式（逐次确认），结束即退出"
+                    if desktop_control.available
+                    else f"当前平台（{desktop_control.platform}）不支持："
+                    "仅 Windows 提供桌面控制，调用会返回不可用"
+                ),
+                definitions=desktop_definitions,
+            )
+        )
+
         # 音乐世界（M0）：读当前曲目 / 搜歌 / 把用户送到能播的页面。
         # `off` 时 `build_music_tools()` 返回空、整组不存在——模型看不到音乐工具，
         # 也就不会声称自己能放歌。与 web 同一条 fail-closed 规矩。
@@ -1415,6 +1597,10 @@ class Runtime(RuntimeSupport):
             # 判过；这里的通用覆盖不能反过来让低优先级偏好翻案。
             if group.name.startswith("mcp:"):
                 continue
+            if not group.available:
+                # 装不起来的组不该被历史偏好重新打开（与 set_world_enabled 同一口径）。
+                group.enabled = False
+                continue
             if group.name in saved_worlds:
                 group.enabled = saved_worlds[group.name]
         for group in worlds:
@@ -1459,6 +1645,19 @@ class Runtime(RuntimeSupport):
             interval_s=settings.scheduler_poll_s,
         )
         tools.extend(build_reminder_tools(reminders))
+        # P2-1：定时调度 / 进程内计时器 / Agent 主动通知工具；服务由 _turn_deps 注入。
+        tools.extend(build_schedule_tools())
+        tools.extend(build_timer_tools())
+        tools.extend(build_notify_tools())
+        # P2-3：语音（本地 TTS/ASR）/ 复用会话模型的翻译与 OCR / 外部可配置 provider
+        # 的异步图像与视频生成。服务由 Runtime 持有、经 _turn_deps 注入服务袋。
+        tools.extend(build_voice_tools())
+        tools.extend(build_llm_media_tools())
+        tools.extend(build_generation_tools())
+        # env 环境变量管理：模型只能登记/查看名称与描述；值由用户在设置或 API 填写，
+        # 不注入 shell、不进工具结果（存储落 data_dir/env_vars.json）。
+        env_store = EnvVarStore(settings.data_dir, clock=clock)
+        tools.extend(build_env_tools())
         # 外部事件触发（TASK-04）：事件/规则/规则运行状态落 data_dir/events/；
         # 触发记录复用统一调度存储（同一 triggers.json、同一 TriggerRecord 契约）。
         event_store = EventStore(
@@ -1523,6 +1722,21 @@ class Runtime(RuntimeSupport):
             mock_home_store=mock_home_store,
             proactive=proactive,
         )
+        # P2-3：语音服务（构造轻量，不加载模型）+ 外部生成服务（按环境变量装配
+        # provider；任务记录落 `<data_dir>/generated_jobs.json`）。工具经服务袋取用。
+        runtime.voice = VoiceService(settings)
+        runtime.generation = GenerationService(
+            settings.data_dir,
+            providers=_generation_providers(settings),
+            clock=runtime.clock,
+            transport=transport,
+        )
+        # P2-4：内置浏览器运行时（Playwright 可用时在前面世界装配处创建）。
+        runtime.browser = browser_runtime
+        # P2-5：桌面控制服务（控制模式状态 + 控制器；非 Windows 仍装配，调用时明确不可用）。
+        runtime.desktop_control = desktop_control
+        # env：环境变量登记存储（模型只能看名称/描述/是否已填值）。
+        runtime.env_store = env_store
         # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
         # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
         # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。
@@ -1569,6 +1783,64 @@ class Runtime(RuntimeSupport):
         scheduler = runtime.scheduler
         if scheduler is not None and notifier is not None:
             scheduler.register_maintenance(notifier.tick)
+        # P2-1：进程内计时器（不跨重启持久化）；倒计时到点经旁路任务唤醒发起会话。
+        runtime.timers = TimerRegistry(
+            clock=clock,
+            on_fire=lambda timer: runtime._spawn_notice_task(runtime._run_timer_fired(timer)),
+        )
+        if scheduler is not None:
+            # P2-1：SCHEDULE 触发消费者——向指定/新会话注入 prompt；不阻塞调度 tick。
+            async def _cancel_schedule_after_resolve(schedule_id: str, trigger_id: str) -> None:
+                # 触发记录还在 PENDING 时直接 cancel_schedule 会把本次触发一起标成
+                # cancelled（引擎随后无法把它落成 PROCESSED）。等引擎把本次触发落定
+                # 终态后再取消调度。
+                for _ in range(500):
+                    record = await asyncio.to_thread(scheduler.get_trigger, trigger_id)
+                    if record is None or record.status is not TriggerStatus.PENDING:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.to_thread(scheduler.cancel_schedule, schedule_id)
+
+            async def _consume_schedule_trigger(
+                trigger: TriggerRecord,
+            ) -> tuple[TriggerStatus, str]:
+                payload = trigger.payload or {}
+                raw_prompt = payload.get("prompt")
+                if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+                    return TriggerStatus.FAILED, "missing_prompt"
+                max_runs = payload.get("max_runs")
+                if isinstance(max_runs, int) and max_runs > 0 and trigger.fire_count > max_runs:
+                    if trigger.schedule_id:
+                        runtime._spawn_notice_task(
+                            _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
+                        )
+                    return TriggerStatus.SKIPPED, "max_runs_reached"
+                raw_session = payload.get("session_id")
+                session_id = (
+                    raw_session.strip()
+                    if isinstance(raw_session, str) and raw_session.strip()
+                    else None
+                )
+                runtime._spawn_notice_task(
+                    runtime._run_scheduled_prompt(
+                        str(payload.get("name") or ""),
+                        raw_prompt,
+                        session_id,
+                        bool(payload.get("new_session")),
+                    )
+                )
+                if (
+                    isinstance(max_runs, int)
+                    and max_runs > 0
+                    and trigger.fire_count >= max_runs
+                    and trigger.schedule_id
+                ):
+                    runtime._spawn_notice_task(
+                        _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
+                    )
+                return TriggerStatus.PROCESSED, "prompt_queued"
+
+            scheduler.register_consumer(ScheduleKind.SCHEDULE, _consume_schedule_trigger)
         return runtime
 
     # ——— 运行时能力开关 ———
@@ -2039,6 +2311,12 @@ class Runtime(RuntimeSupport):
                 verify_origin=build_origin_verifier(self.store, span=MAIN_SESSION_ORIGIN_SPAN),
                 verify_evidence=build_evidence_verifier(self.store),
             ),
+            replace=True,
+        )
+        # P2-2：偏好工具也闭包了旧 store，必须随工作区一起重建（认知卷/工作日志读
+        # execution.workspace，天然跟随，无需重建）。
+        self.tools.extend(
+            build_preference_tools(self.memory, scope=self._memory_scope),
             replace=True,
         )
 
@@ -2910,5 +3188,13 @@ class Runtime(RuntimeSupport):
         # 必须在事件循环关闭前显式取消并等待，否则会把半开的 turn 留在会话日志里。
         with contextlib.suppress(Exception):
             await self.subagent_runs.shutdown()
+        # 外部生成后台任务：取消在飞任务（记录标 failed）后关闭客户端，不阻断收尾。
+        if self.generation is not None:
+            with contextlib.suppress(Exception):
+                await self.generation.aclose()
+        # P2-4 内置浏览器：关闭全部会话上下文与浏览器进程，不阻断收尾。
+        if self.browser is not None:
+            with contextlib.suppress(Exception):
+                await self.browser.aclose()
         await self.llm.aclose()
         await self.store.close()

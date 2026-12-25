@@ -442,6 +442,16 @@ class Settings(StrictModel):
     # 合成音色编号（aishell3 共 174 个）与语速（0.5 ~ 2.0）。
     voice_tts_speaker_id: int = 0
     voice_tts_speed: float = 1.0
+    # —— 图像 / 视频生成（可选外部 provider；base_url/api_key/model 三项齐备才可用）——
+    # base_url 需包含版本前缀（如 https://api.openai.com/v1），服务在其后追加
+    # `/images/generations` 与 `/videos/generations`；api_key 永不回显、不进日志。
+    # 未配置时 generate_image / generate_video 明确报「未配置」，不静默假装成功。
+    image_gen_base_url: str = ""
+    image_gen_api_key: str = ""
+    image_gen_model: str = ""
+    video_gen_base_url: str = ""
+    video_gen_api_key: str = ""
+    video_gen_model: str = ""
     log_level: str = "INFO"
     json_logs: bool = False
     # —— LLM 请求追踪（本地诊断，不进模型上下文）——
@@ -1062,6 +1072,12 @@ class Settings(StrictModel):
                 name="UA_VOICE_TTS_SPEAKER_ID",
             ),
             voice_tts_speed=_voice_speed(merged.get("UA_VOICE_TTS_SPEED")),
+            image_gen_base_url=(merged.get("UA_IMAGE_GEN_BASE_URL") or "").strip(),
+            image_gen_api_key=(merged.get("UA_IMAGE_GEN_API_KEY") or "").strip(),
+            image_gen_model=(merged.get("UA_IMAGE_GEN_MODEL") or "").strip(),
+            video_gen_base_url=(merged.get("UA_VIDEO_GEN_BASE_URL") or "").strip(),
+            video_gen_api_key=(merged.get("UA_VIDEO_GEN_API_KEY") or "").strip(),
+            video_gen_model=(merged.get("UA_VIDEO_GEN_MODEL") or "").strip(),
             log_level=merged.get("UA_LOG_LEVEL", "INFO"),
             json_logs=_bool_env(merged.get("UA_JSON_LOGS"), default=False, name="UA_JSON_LOGS"),
             llm_trace_enabled=_bool_env(
