@@ -204,6 +204,11 @@ export default function App() {
   const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
   // B4(12-03)：正在提交中的审批（`sessionId:tool_call_id`），防止重复点击/轮询并发重发。
   const decideInFlightRef = useRef<Set<string>>(new Set())
+  // B4/R4：审批状态修订号——本地任何"已确认的审批结果"都递增它，用于拒绝迟到的
+  // 旧轮询/旧重查快照把已处理的审批重新写回；pollSeq 防止旧轮询响应覆盖新轮询。
+  const approvalRevisionRef = useRef(0)
+  const approvalPollSeqRef = useRef(0)
+  const reconcileSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
   // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
   const [doneUntil, setDoneUntil] = useState(0)
@@ -934,9 +939,15 @@ export default function App() {
     let cancelled = false
 
     const tick = async () => {
+      const pollSeq = ++approvalPollSeqRef.current
+      let expectedRevision = approvalRevisionRef.current
+      const isStale = () =>
+        cancelled ||
+        pollSeq !== approvalPollSeqRef.current ||
+        approvalRevisionRef.current !== expectedRevision
       try {
         let list = await api.approvals(currentId)
-        if (cancelled) return
+        if (isStale()) return
         if (list.length > 0) {
           // 旧后端的 `/approvals` 不含 must_confirm（APPROVAL-META-01）：仅在字段缺失时
           // 从会话事件补齐；新后端直接返回完整元信息（must_confirm / rememberable / 超时）。
@@ -951,7 +962,7 @@ export default function App() {
           ) {
             try {
               const detail = await api.getSession(currentId)
-              if (cancelled) return
+              if (isStale()) return
               for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
                 approvalMetaRef.current.set(callId, mustConfirm)
               }
@@ -973,6 +984,10 @@ export default function App() {
                 )
               : []
           if (auto.length > 0) {
+            // 本轮即将自动提交：先递增修订号，让同时开始的旧重查/旧轮询快照失效；
+            // 任何外部手动决定也会继续递增，后续校验据此丢弃过期快照。
+            approvalRevisionRef.current += 1
+            expectedRevision = approvalRevisionRef.current
             const resolvedAutoIds = new Set<string>()
             await Promise.all(
               auto.map(async (item) => {
@@ -985,7 +1000,9 @@ export default function App() {
                     true,
                     'allowed by permission=allow',
                   )
-                  if (result?.resolved !== false) resolvedAutoIds.add(item.tool_call_id)
+                  // R4：只有后端明确 resolved===true 才算自动批准成功；undefined/null/
+                  // 空对象/204 等不确定响应保留审批项，交给后续轮询重新查询权威状态。
+                  if (result?.resolved === true) resolvedAutoIds.add(item.tool_call_id)
                 } catch {
                   // 自动批准提交失败/结果不确定：不移除审批项，留给用户或下一轮轮询处理。
                 } finally {
@@ -993,12 +1010,13 @@ export default function App() {
                 }
               }),
             )
-            if (cancelled) return
+            if (isStale()) return
             if (resolvedAutoIds.size > 0) {
               list = list.filter((item) => !resolvedAutoIds.has(item.tool_call_id))
             }
           }
         }
+        if (isStale()) return
         setApprovals(list)
       } catch {
         // 轮询失败不弹错：下一轮会重试，频繁报错只会淹没真正的问题。
@@ -1015,9 +1033,15 @@ export default function App() {
 
   // B4(12-03)：失败/结果不确定时从后端重查权威审批列表，不靠本地猜测。
   const reconcileApprovals = useCallback(async (id: string) => {
+    const seq = ++reconcileSeqRef.current
+    const revisionAtStart = approvalRevisionRef.current
     try {
       const list = await api.approvals(id)
       if (currentIdRef.current !== id) return
+      // 迟到的旧重查不得覆盖更新的重查结果或已确认的本地决定。
+      if (seq !== reconcileSeqRef.current) return
+      if (approvalRevisionRef.current !== revisionAtStart) return
+      approvalRevisionRef.current += 1
       setApprovals(enrichApprovals(list, approvalMetaRef.current))
     } catch {
       // 权威列表也查不到：保留当前审批项，等待下一轮轮询对齐。
@@ -1047,13 +1071,17 @@ export default function App() {
           apply ? 'allowed for session' : undefined,
         )
         if (currentIdRef.current !== currentId) return
-        if (result && result.resolved === false) {
-          // 后端未确认本次裁决（如已过期/已被处理）：不放宽档位、不静默吞掉，向权威状态对齐。
+        if (result?.resolved !== true) {
+          // R4：只有后端明确 resolved===true 才可认为审批成功。false、undefined/null、
+          // 空对象、204 等不确定响应一律视为"未确认"：不放宽档位、不在本地移除审批项，
+          // 先按权威列表重新查询，再由查询结果决定界面状态。
           setError('审批未生效：后端未确认本次决定，已重新同步审批状态')
           await reconcileApprovals(currentId)
           return
         }
-        // 只有服务端确认成功后才更新本地状态：成功后放宽档位并按 id 精确移除。
+        // 只有服务端明确确认成功后才更新本地状态：成功后放宽档位并按 id 精确移除，
+        // 同时递增修订号使迟到的旧轮询/旧重查快照不得把该审批重新写回。
+        approvalRevisionRef.current += 1
         if (apply) setPermission('allow')
         setApprovals((prev) =>
           prev.filter((item) => item.tool_call_id !== target.tool_call_id),

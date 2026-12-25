@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ApprovalRequest, SessionDetail, SessionMeta } from '../src/core/contracts/types'
@@ -427,5 +427,107 @@ describe('B4 审批 decide 失败恢复、权威重查与防重复（12-03）', 
     resolveDecide!({ resolved: true })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(apiMocks.decide).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['undefined（如 204 空响应）', undefined],
+    ['null', null],
+    ['空对象', {}],
+  ])('不确定响应 %s 不视为审批成功：保留审批与权限档位并重新查询', async (_label, payload) => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    apiMocks.approvals.mockResolvedValue([approval()])
+    apiMocks.decide.mockResolvedValue(payload)
+
+    render(<App />)
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '本会话全部允许' }))
+
+    await waitFor(() =>
+      expect(apiMocks.decide).toHaveBeenCalledWith(
+        's1',
+        'call_1',
+        true,
+        'allowed for session',
+      ),
+    )
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('审批未生效')
+    // 后端未明确 resolved===true：审批项保留、权限档位不放宽，并已重查权威列表
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    expect(within(screen.getByRole('dialog')).getByText('需要确认工具调用')).toBeInTheDocument()
+    expectAskPermission()
+    expect(apiMocks.approvals.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('旧轮询快照迟到返回时不会把已处理的审批重新写回', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=ask')
+    let onFrame: ((frame: { type: string; data?: Record<string, unknown> }) => void) | null = null
+    streamMocks.streamNotices.mockImplementation(
+      (opts: { onFrame?: (frame: { type: string; data?: Record<string, unknown> }) => void }) => {
+        onFrame = opts.onFrame ?? null
+        return new Promise(() => undefined)
+      },
+    )
+    let poll = 0
+    let resolveStale: ((value: ApprovalRequest[]) => void) | null = null
+    apiMocks.approvals.mockImplementation(() => {
+      poll += 1
+      if (poll === 1) return Promise.resolve([approval()])
+      return new Promise<ApprovalRequest[]>((resolve) => {
+        resolveStale = resolve
+      })
+    })
+    apiMocks.decide.mockResolvedValue({ resolved: true })
+
+    render(<App />)
+    const dialog = await screen.findByRole('dialog')
+    await waitFor(() => expect(onFrame).not.toBeNull())
+
+    // 审批推送触发下一轮轮询；该轮拿到的仍是包含此审批的旧快照（响应被挂起）
+    act(() => {
+      onFrame!({
+        type: 'task/approval-requested',
+        data: { session_id: 's1', tool_call_id: 'call_1', tool: 'shell' },
+      })
+    })
+    await waitFor(() => expect(resolveStale).not.toBeNull())
+
+    // 用户已处理该审批且后端明确确认成功
+    fireEvent.click(within(dialog).getByRole('button', { name: '允许' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+
+    // 旧轮询快照迟到返回：不得把已经处理掉的审批重新写回界面
+    await act(async () => {
+      resolveStale!([approval()])
+    })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('自动批准只有 resolved===true 才移除审批项，不确定响应保留审批项', async () => {
+    window.history.replaceState({}, '', '/?session=s1&permission=allow')
+    apiMocks.approvals.mockResolvedValue([approval()])
+    let resolveDecide: ((value: unknown) => void) | null = null
+    apiMocks.decide.mockImplementation(
+      () =>
+        new Promise<unknown>((resolve) => {
+          resolveDecide = resolve
+        }),
+    )
+
+    render(<App />)
+    await waitFor(() =>
+      expect(apiMocks.decide).toHaveBeenCalledWith(
+        's1',
+        'call_1',
+        true,
+        'allowed by permission=allow',
+      ),
+    )
+    await act(async () => {
+      resolveDecide!({})
+    })
+    // 响应缺少 resolved===true：不得本地删除审批项，界面保留等待重新查询
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText('需要确认工具调用')).toBeInTheDocument()
   })
 })
