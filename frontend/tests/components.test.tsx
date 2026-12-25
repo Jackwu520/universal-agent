@@ -9,6 +9,8 @@ import type {
   SessionDetail,
   SessionMeta,
   SettingsView,
+  TaskActions,
+  TaskViewRecord,
   UsageView,
 } from '../src/core/contracts/types'
 import { DEFAULT_APPEARANCE, type AppearanceConfig } from '../src/core/state/theme'
@@ -23,6 +25,12 @@ const apiMocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   sessionStatus: vi.fn(),
   approvals: vi.fn(),
+  tasks: vi.fn(),
+  task: vi.fn(),
+  taskControl: vi.fn(),
+  taskVerify: vi.fn(),
+  taskAmend: vi.fn(),
+  subagents: vi.fn(),
   cancel: vi.fn(),
   confirmCompletion: vi.fn(),
   skills: vi.fn(),
@@ -294,7 +302,7 @@ describe('AvatarStage / Composer（阿墨与输入台）', () => {
     await user.type(input, '你好{Shift>}{Enter}{/Shift}')
     expect(onSend).not.toHaveBeenCalled()
     await user.type(input, '{Enter}')
-    expect(onSend).toHaveBeenCalledWith('你好')
+    expect(onSend).toHaveBeenCalledWith('你好', [])
     expect(input).toHaveValue('')
   })
 
@@ -1001,6 +1009,101 @@ describe('TaskCenter（任务中心）', () => {
     arguments: {},
   }
 
+  const EMPTY_ACTIONS: TaskActions = {
+    pause: false,
+    resume: false,
+    clear: false,
+    cancel_turn: false,
+    cancel_driver: false,
+    confirm: false,
+    reverify: false,
+    cancel: false,
+    archive: false,
+    amend: false,
+    verify: false,
+  }
+
+  const TASK_RECORDS: Record<'s_run' | 's_done', TaskViewRecord> = {
+    s_run: {
+      task_id: 'goal:s_run',
+      source: 'legacy_goal',
+      primary_session_id: 's_run',
+      session_ids: ['s_run'],
+      session_id: 's_run',
+      title: '前端联调',
+      name: '前端联调',
+      description: '',
+      cwd: null,
+      parent_session: null,
+      created_at: '2026-12-17T12:00:00.000Z',
+      updated_at: '2026-12-17T12:05:00.000Z',
+      goal_id: 'g_1',
+      objective: '整理前端联调清单',
+      phase: 'active',
+      task_status: 'needs_repair',
+      drivable: true,
+      reason: null,
+      round_no: 1,
+      max_rounds: 2,
+      rounds_started: 1,
+      revision: 3,
+      blocker: null,
+      completion_verified: null,
+      verification_state: null,
+      verification_source: null,
+      verification_reason: null,
+      pending_approvals: 1,
+      running: true,
+      driver_inflight: true,
+      open_turn: 1,
+      status: 'unknown',
+      verification: 'unknown',
+      run_state: 'unknown',
+      notify_state: 'unknown',
+      requirements_version: null,
+      actions: { ...EMPTY_ACTIONS, pause: true, clear: true },
+    },
+    s_done: {
+      task_id: 'goal:s_done',
+      source: 'legacy_goal',
+      primary_session_id: 's_done',
+      session_ids: ['s_done'],
+      session_id: 's_done',
+      title: '核验样本',
+      name: '核验样本',
+      description: '',
+      cwd: null,
+      parent_session: null,
+      created_at: '2026-12-16T12:00:00.000Z',
+      updated_at: '2026-12-16T12:30:00.000Z',
+      goal_id: 'g_2',
+      objective: '核对 README 存在',
+      phase: 'complete',
+      task_status: 'unverified',
+      drivable: false,
+      reason: '目标没有可信、可自动判断的验收条件，等待人工确认',
+      round_no: 1,
+      max_rounds: 2,
+      rounds_started: 1,
+      revision: 5,
+      blocker: null,
+      completion_verified: null,
+      verification_state: 'unverified',
+      verification_source: 'program',
+      verification_reason: '目标没有可信、可自动判断的验收条件，等待人工确认',
+      pending_approvals: 0,
+      running: false,
+      driver_inflight: false,
+      open_turn: null,
+      status: 'unknown',
+      verification: 'unverified',
+      run_state: 'unknown',
+      notify_state: 'unknown',
+      requirements_version: null,
+      actions: { ...EMPTY_ACTIONS, clear: true, confirm: true, reverify: true },
+    },
+  }
+
   function detailFor(sessionMeta: SessionMeta): SessionDetail {
     if (sessionMeta.session_id === 's_run') {
       return {
@@ -1045,6 +1148,20 @@ describe('TaskCenter（任务中心）', () => {
   }
 
   beforeEach(() => {
+    apiMocks.tasks.mockResolvedValue({
+      items: [TASK_RECORDS.s_run, TASK_RECORDS.s_done],
+      total: 2,
+      scanned: 2,
+      truncated: false,
+      errors: 0,
+      next_cursor: null,
+    })
+    apiMocks.task.mockImplementation(async (id: string) => {
+      if (id === 'goal:s_run') return TASK_RECORDS.s_run
+      if (id === 'goal:s_done') return TASK_RECORDS.s_done
+      throw new Error('not found')
+    })
+    apiMocks.subagents.mockResolvedValue({ parent_session_id: 's_run', count: 0, items: [] })
     apiMocks.getSession.mockImplementation(async (id: string) => {
       const found = [metaRunning, metaUnverified].find((item) => item.session_id === id)
       if (!found) throw new Error('not found')
@@ -1080,8 +1197,8 @@ describe('TaskCenter（任务中心）', () => {
     // 任务目标同时出现在标题与「任务目标」字段里（详情在列表加载后的下一拍才落位）
     expect((await within(detail).findAllByText('整理前端联调清单')).length).toBeGreaterThanOrEqual(2)
     expect(within(detail).getByText(/已开始 1 \/ 上限 2 轮/)).toBeInTheDocument()
-    expect(within(detail).getByText(/shell/)).toBeInTheDocument()
-    expect(within(detail).getByText('整理联调清单')).toBeInTheDocument()
+    expect(await within(detail).findByText(/shell/)).toBeInTheDocument()
+    expect(await within(detail).findByText('整理联调清单')).toBeInTheDocument()
   })
 
   it('人工确认：只对未核验的已完成目标开放，提交带真实 goal id + revision', async () => {
@@ -1092,7 +1209,13 @@ describe('TaskCenter（任务中心）', () => {
     const list = screen.getByLabelText('任务列表')
     await user.click(await within(list).findByRole('button', { name: /核对 README 存在/ }))
     const detail = screen.getByLabelText('任务详情')
-    expect(within(detail).getByText(/file_exists/)).toBeInTheDocument()
+    // 聚合投影只带目标与核验结论（验收条件明细在会话详情里），这里核对真实状态与确认入口。
+    expect(
+      within(detail).getAllByText(/目标没有可信、可自动判断的验收条件/).length,
+    ).toBeGreaterThan(0)
+    expect(
+      within(detail).getAllByText('核对 README 存在').length,
+    ).toBeGreaterThanOrEqual(1)
     const note = within(detail).getByLabelText('人工确认备注')
     await user.type(note, '已人工核对')
     await user.click(within(detail).getByRole('button', { name: /确认已完成/ }))

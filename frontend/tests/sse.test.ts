@@ -119,7 +119,11 @@ describe('streamTurn', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(url).toBe('/sessions/s_1/stream')
     expect(init.method).toBe('POST')
-    expect(JSON.parse(String(init.body))).toEqual({ text: '帮我看看', permission: 'ask' })
+    expect(JSON.parse(String(init.body))).toEqual({
+      text: '帮我看看',
+      permission: 'ask',
+      attachments: [],
+    })
     expect(frames.map((frame) => frame.type)).toEqual(['agent/chunk', 'agent/turn-end'])
   })
 
