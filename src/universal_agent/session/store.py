@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -47,6 +48,22 @@ BLOB_DIR = "blobs"
 # 删除的会话移到这里而不是物理删除。`list_meta` 只遍历一层且要求 meta.json，
 # 所以 `_trash/<session>_<ts>/` 天然不会被当成会话列出来。
 TRASH_DIR = "_trash"
+
+# 同一日志文件的进程内排他锁（跨 store 实例 / to_thread 工作线程共享）。
+# 文件 IO 都在 `asyncio.to_thread` 的线程里做；按解析后的日志路径取同一把锁，
+# 避免并发 flush、取消后仍在执行的写线程、torn-tail 截断互相踩踏。
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _log_path_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 class SessionMeta(StrictModel):
@@ -92,6 +109,15 @@ class JsonlStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._buffers: dict[SessionId, list[str]] = {}
+        # 每会话一把异步锁：串行化 flush（含取消后仍在收尾的后台写线程）。
+        self._flush_locks: dict[SessionId, asyncio.Lock] = {}
+
+    def _flush_lock(self, session_id: SessionId) -> asyncio.Lock:
+        lock = self._flush_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._flush_locks[session_id] = lock
+        return lock
 
     # —— 路径 ——
 
@@ -126,20 +152,138 @@ class JsonlStore:
         self._buffers.setdefault(session_id, []).append(event_to_json(event))
 
     async def flush(self, session_id: SessionId, *, durable: bool = False) -> None:
-        lines = self._buffers.get(session_id)
-        if not lines:
+        """把缓冲追加落盘；只有写入成功后才移除本次已写的缓冲前缀。
+
+        - 每会话串行化：并发 flush 不会各自并发写同一个文件导致行交错/倒序。
+        - 写失败保留缓冲供重试（磁盘尾部回滚在 `_write_sync` 内完成）。
+        - 调用方异步取消时后台写线程可能仍在执行：锁与缓冲清理延后到线程结束，
+          下一个 flush 会等待它完成，不会并发写或重复写同一批事件。
+        """
+        lock = self._flush_lock(session_id)
+        await lock.acquire()
+        released = False
+        try:
+            buffer = self._buffers.get(session_id)
+            if not buffer:
+                released = True
+                lock.release()
+                return
+            flushed = list(buffer)
+            payload = ("\n".join(flushed) + "\n").encode("utf-8")
+            write_task: asyncio.Task[None] = asyncio.ensure_future(
+                asyncio.to_thread(self._write_sync, session_id, payload, durable)
+            )
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # 调用方取消：写线程仍在跑。把"成功则移除已写前缀 / 释放锁"延后到线程结束。
+                def _finish_cancelled(task: asyncio.Future[None]) -> None:
+                    try:
+                        self._finish_flush(session_id, flushed, task, suppress=True)
+                    finally:
+                        lock.release()
+
+                write_task.add_done_callback(_finish_cancelled)
+                released = True
+                raise
+            except BaseException:
+                if not write_task.done():
+
+                    def _finish_abandoned(task: asyncio.Future[None]) -> None:
+                        try:
+                            task.exception()
+                        finally:
+                            lock.release()
+
+                    write_task.add_done_callback(_finish_abandoned)
+                    released = True
+                else:
+                    # 写线程已失败（如 OSError）：缓冲保持原样，释放锁后由调用方重试。
+                    try:
+                        write_task.exception()
+                    finally:
+                        released = True
+                        lock.release()
+                raise
+            self._finish_flush(session_id, flushed, write_task, suppress=False)
+            released = True
+            lock.release()
+        finally:
+            if not released:
+                lock.release()
+
+    def _finish_flush(
+        self,
+        session_id: SessionId,
+        flushed: list[str],
+        task: asyncio.Future[None],
+        *,
+        suppress: bool,
+    ) -> None:
+        try:
+            task.result()
+        except BaseException:
+            # 失败时不删除缓冲：调用方重试会重新写入同一批事件（尾部已由 _write_sync 回滚）。
+            if suppress:
+                return
+            raise
+        self._remove_flushed_prefix(session_id, flushed)
+
+    def _remove_flushed_prefix(self, session_id: SessionId, flushed: list[str]) -> None:
+        """只移除本次成功写入的前缀；写入期间新 append 的事件保留在缓冲中。"""
+        buffer = self._buffers.get(session_id)
+        if not buffer:
             return
-        payload = ("\n".join(lines) + "\n").encode("utf-8")
-        lines.clear()
-        await asyncio.to_thread(self._write_sync, session_id, payload, durable)
+        count = len(flushed)
+        if len(buffer) >= count and buffer[:count] == flushed:
+            del buffer[:count]
 
     def _write_sync(self, session_id: SessionId, payload: bytes, durable: bool) -> None:
         path = self.log_path(session_id)
-        with path.open("ab") as handle:
-            handle.write(payload)
-            handle.flush()
-            if durable:
-                os.fsync(handle.fileno())
+        with _log_path_lock(path):
+            start = path.stat().st_size if path.exists() else 0
+            try:
+                with path.open("ab") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    if durable:
+                        os.fsync(handle.fileno())
+            except BaseException:
+                self._rollback_partial_append(path, start, payload)
+                raise
+
+    @staticmethod
+    def _rollback_partial_append(path: Path, start: int, payload: bytes) -> None:
+        """回滚本次失败写入已落到尾部的字节，且只在能确认这些字节确实属于本次写入时。
+
+        `start` 之后磁盘上的字节必须恰为本次 payload 的前缀才截回 `start`；若出现
+        额外/不同的内容（其他写入者已追加），放弃截断，避免误删别人的事件。
+        """
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            return
+        try:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            length = end - start
+            if length <= 0 or length > len(payload):
+                return
+            os.lseek(fd, start, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    return
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            if b"".join(chunks) != payload[:length]:
+                return
+            os.ftruncate(fd, start)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
     # —— 读 ——
 
@@ -151,48 +295,78 @@ class JsonlStore:
         if not path.exists():
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
 
-        raw = path.read_bytes()
-        events: list[SessionEvent] = []
-        offset = 0
-        good_end = 0
+        with _log_path_lock(path):
+            raw = path.read_bytes()
+            events: list[SessionEvent] = []
+            offset = 0
+            good_end = 0
 
-        for line in raw.splitlines(keepends=True):
-            start = offset
-            offset += len(line)
-            if not line.strip():
+            for line in raw.splitlines(keepends=True):
+                start = offset
+                offset += len(line)
+                if not line.strip():
+                    good_end = offset
+                    continue
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    if offset >= len(raw):
+                        # torn tail：进程在写这一行时被杀。仅在确认文件未被其他写入者
+                        # 改动时原地截断到最后完整事件；否则保留文件原样，不盲目 truncate。
+                        self._truncate_torn_tail(path, raw, good_end)
+                        break
+                    raise SessionError(
+                        f"corrupt session log at byte {start}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": session_id, "byte_offset": start},
+                    ) from None
+                try:
+                    event = SessionEvent.model_validate(payload)
+                except ValidationError as exc:
+                    # JSON 合法但事件不合法：这是版本/类型问题，不是断电，绝不截断。
+                    raise SessionError(
+                        f"invalid event at seq {len(events)}: {exc}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": session_id, "byte_offset": start},
+                    ) from exc
+                if event.seq != len(events):
+                    raise SessionError(
+                        f"event sequence gap: expected {len(events)}, got {event.seq}",
+                        code=ErrorCode.SESSION_SEQ_GAP,
+                        details={
+                            "session_id": session_id,
+                            "expected": len(events),
+                            "got": event.seq,
+                        },
+                    )
+                events.append(event)
                 good_end = offset
-                continue
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                if offset >= len(raw):
-                    # torn tail：进程在写这一行时被杀。截断到最后一个完整事件。
-                    path.write_bytes(raw[:good_end])
-                    break
-                raise SessionError(
-                    f"corrupt session log at byte {start}",
-                    code=ErrorCode.SESSION_CORRUPT,
-                    details={"session_id": session_id, "byte_offset": start},
-                ) from None
-            try:
-                event = SessionEvent.model_validate(payload)
-            except ValidationError as exc:
-                # JSON 合法但事件不合法：这是版本/类型问题，不是断电，绝不截断。
-                raise SessionError(
-                    f"invalid event at seq {len(events)}: {exc}",
-                    code=ErrorCode.SESSION_CORRUPT,
-                    details={"session_id": session_id, "byte_offset": start},
-                ) from exc
-            if event.seq != len(events):
-                raise SessionError(
-                    f"event sequence gap: expected {len(events)}, got {event.seq}",
-                    code=ErrorCode.SESSION_SEQ_GAP,
-                    details={"session_id": session_id, "expected": len(events), "got": event.seq},
-                )
-            events.append(event)
-            good_end = offset
 
-        return events
+            return events
+
+    @staticmethod
+    def _truncate_torn_tail(path: Path, snapshot_raw: bytes, good_end: int) -> bool:
+        """只在能确认文件未被其他写入者改动时截掉 torn tail（保留全部有效事件）。
+
+        不整文件重写：打开同一文件 `r+b` 读取当前完整字节并逐字节比对解析快照；
+        一致才 `seek(good_end)+truncate()`，只截掉尾部损坏字节，之前的完整事件
+        原封不动。若文件已变化或无法打开写句柄，放弃截断而非用旧快照覆盖。
+        """
+        try:
+            with path.open("r+b") as handle:
+                current = handle.read()
+                if current != snapshot_raw:
+                    return False
+                handle.seek(good_end)
+                handle.truncate()
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+                return True
+        except OSError:
+            return False
 
     async def read_meta(self, session_id: SessionId) -> SessionMeta:
         return await asyncio.to_thread(self._read_meta_sync, session_id)
@@ -257,12 +431,13 @@ class JsonlStore:
         directory = self.session_dir(session_id)
         if not directory.exists():
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
-        # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
-        self._buffers.pop(session_id, None)
-        trash = self.root / TRASH_DIR
-        trash.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-        directory.rename(trash / f"{session_id}_{stamp}")
+        with _log_path_lock(self.log_path(session_id)):
+            # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
+            self._buffers.pop(session_id, None)
+            trash = self.root / TRASH_DIR
+            trash.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+            directory.rename(trash / f"{session_id}_{stamp}")
 
 
 class BlobStore:
