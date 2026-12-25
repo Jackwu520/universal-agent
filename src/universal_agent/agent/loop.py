@@ -85,7 +85,6 @@ from universal_agent.context.builder import (
     estimate_chars,
 )
 from universal_agent.context.compact import (
-    Compactor,
     compress_summary,
     summary_body,
 )
@@ -1226,7 +1225,8 @@ class Agent(AgentSupport):
         `max_output_tokens` 是既有装配通道（`Settings` → `AgentConfig`），两种来源
         都有时以 `spec.capability` 为准，缺字段时回落到配置——两条入口配置同一个
         窗口/输出上限时取值一致，`_input_budget_decision`、`_summary_budget_decision`
-        与压缩器预算（`_compactor_for_spec`）共用这一份结果（P3-04）。
+        与压缩器预算（`loop_support._maybe_compact` 经 `_compactor_for(..., capability=...)`
+        现造压缩器）共用这一份结果（P3-04）。
         """
         base = spec.capability if spec.capability is not None else ModelCapability()
         updates: dict[str, int] = {}
@@ -1250,16 +1250,6 @@ class Agent(AgentSupport):
                 }
             )
         return merged
-
-    def _compactor_for_spec(self, spec: CallSpec) -> Compactor | None:
-        """本次调用实际生效的压缩器：摘要输入/输出预算与 `_summary_budget_decision` 同源。
-
-        `rebind(llm=...)` 只换 registry 不传 config 时，旧 `self._compactor` 仍按旧
-        `AgentConfig.context_window_tokens` 计算，而发前闸门已按新 `spec.capability`
-        判断——单换模型/自定义注册 capability 时两者会分叉（P3-04）。这里在每次压缩前
-        按本次生效能力现造，只在 `compaction` 关闭时返回 None。
-        """
-        return _compactor_for(self._config, capability=self._effective_capability(spec))
 
     def _requested_output(self, spec: CallSpec) -> int:
         """本次对话请求的输出预留：配置覆盖（D9）> `max_tokens` 参数 > 2048。"""

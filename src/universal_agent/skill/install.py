@@ -124,15 +124,6 @@ async def _fetch_bytes(url: str, *, limit: int) -> bytes:
         raise SkillError(_download_error(exc)) from exc
 
 
-async def _fetch_text(url: str) -> str:
-    """兼容旧调用：下载单份 SKILL.md 文本。"""
-    body = await _fetch_bytes(url, limit=MAX_BYTES)
-    try:
-        return body.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise SkillError("文件不是 UTF-8 编码") from exc
-
-
 def _parse_reason(exc: BaseException) -> str:
     """把解析错误翻译成"下一步该改哪里"。"""
     text = str(exc)
