@@ -66,6 +66,31 @@ def _log_path_lock(path: Path) -> threading.RLock:
         return lock
 
 
+class _PendingAppend:
+    """一次“是否/写到哪”不确定的追加尝试（写入或同步报错，但尾部可能已有本次字节）。
+
+    重试时据此核对磁盘真实状态：完整在盘则跳过追加（不重复写事件），只有确认
+    尾部就是本次 payload 的前缀才允许截回；出现他方内容则显式失败，不覆盖不删除。
+    """
+
+    __slots__ = ("error", "payload", "start")
+
+    def __init__(self, start: int, payload: bytes, error: BaseException) -> None:
+        self.start = start
+        self.payload = payload
+        self.error = error
+
+    @property
+    def error_text(self) -> str:
+        return f"{type(self.error).__name__}: {self.error}"
+
+
+# 按解析后的日志路径登记（与 _PATH_LOCKS 同样的进程内共享范围），读写都在路径锁内。
+_PENDING_APPENDS: dict[str, _PendingAppend] = {}
+# torn tail 安全截断失败时的读取快照与最后完整事件结尾：修复前拒绝对该日志追加。
+_UNRESOLVED_TAILS: dict[str, tuple[bytes, int]] = {}
+
+
 class SessionMeta(StrictModel):
     session_id: str
     title: str | None = None
@@ -241,49 +266,195 @@ class JsonlStore:
     def _write_sync(self, session_id: SessionId, payload: bytes, durable: bool) -> None:
         path = self.log_path(session_id)
         with _log_path_lock(path):
+            key = str(path.resolve())
+            unresolved = _UNRESOLVED_TAILS.get(key)
+            if unresolved is not None:
+                snapshot_raw, good_end = unresolved
+                if not self._truncate_torn_tail(path, snapshot_raw, good_end):
+                    raise SessionError(
+                        "session log has an unresolved torn tail; refusing to append",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": str(session_id)},
+                    )
+                _UNRESOLVED_TAILS.pop(key, None)
+            pending = _PENDING_APPENDS.get(key)
+            if pending is not None and self._resolve_pending_append(path, key, pending, durable):
+                return
             start = path.stat().st_size if path.exists() else 0
+            write_payload = payload
+            if start > 0 and not self._ends_with_newline(path, start):
+                # 最后一条完整记录缺尾部换行（崩溃或外部编辑）：先补换行分隔，
+                # 否则新事件会与上一行 JSON 粘连，重读时整条记录解析失败。
+                write_payload = b"\n" + payload
             try:
                 with path.open("ab") as handle:
-                    handle.write(payload)
+                    handle.write(write_payload)
                     handle.flush()
                     if durable:
                         os.fsync(handle.fileno())
-            except BaseException:
-                self._rollback_partial_append(path, start, payload)
-                raise
+            except BaseException as exc:
+                status, rollback_error = self._rollback_partial_append(path, start, write_payload)
+                if status in ("none", "truncated"):
+                    # 确认尾部没有本次残留（或已精确回滚）：保留缓冲，原样抛出供重试。
+                    raise
+                # 结果不确定（完整已落盘但同步失败 / 回滚失败 / 出现他方字节）：
+                # 登记待核对状态并显式失败，保留完整原始异常信息。
+                _PENDING_APPENDS[key] = _PendingAppend(start, write_payload, exc)
+                original_error = f"{type(exc).__name__}: {exc}"
+                raise SessionError(
+                    f"session log append status uncertain: {original_error}; rollback={status}"
+                    + (f" ({rollback_error})" if rollback_error else ""),
+                    code=ErrorCode.SESSION_CORRUPT,
+                    details={
+                        "session_id": str(session_id),
+                        "original_error": original_error,
+                        "rollback": status,
+                        "rollback_error": rollback_error,
+                    },
+                    cause=exc,
+                ) from exc
 
-    @staticmethod
-    def _rollback_partial_append(path: Path, start: int, payload: bytes) -> None:
-        """回滚本次失败写入已落到尾部的字节，且只在能确认这些字节确实属于本次写入时。
+    def _resolve_pending_append(
+        self, path: Path, key: str, pending: _PendingAppend, durable: bool
+    ) -> bool:
+        """核对上次“结果不确定”的写入在磁盘上的实际状态。
 
-        `start` 之后磁盘上的字节必须恰为本次 payload 的前缀才截回 `start`；若出现
-        额外/不同的内容（其他写入者已追加），放弃截断，避免误删别人的事件。
+        返回 True：payload 已完整在盘（不重复追加，已按需 fsync）。
+        返回 False：磁盘尾部确认无本次残留（已回滚或本就未写入），可安全继续追加。
+        无法安全判断时显式失败，绝不重复追加，也不截断他方数据。
         """
         try:
-            fd = os.open(path, os.O_RDWR)
+            size = path.stat().st_size
+        except OSError as exc:
+            raise SessionError(
+                "cannot verify previous uncertain append: stat failed: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=exc,
+            ) from exc
+        if size < pending.start:
+            _PENDING_APPENDS.pop(key, None)
+            return False
+        try:
+            with path.open("rb") as handle:
+                handle.seek(pending.start)
+                tail = handle.read()
+        except OSError as exc:
+            raise SessionError(
+                "cannot verify previous uncertain append: read failed: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=exc,
+            ) from exc
+        if tail.startswith(pending.payload):
+            # 上次 payload 已完整在盘（可能其后另有他方字节）：跳过重复追加，按需补 fsync。
+            if durable:
+                try:
+                    with path.open("r+b") as handle:
+                        os.fsync(handle.fileno())
+                except OSError as exc:
+                    raise SessionError(
+                        "previous append is on disk but fsync is still failing: "
+                        f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"original_error": pending.error_text},
+                        cause=pending.error,
+                    ) from exc
+            _PENDING_APPENDS.pop(key, None)
+            return True
+        if pending.payload.startswith(tail):
+            # 尾部只是本次 payload 的前缀：再尝试精确回滚。
+            status, rollback_error = self._rollback_partial_append(
+                path, pending.start, pending.payload
+            )
+            if status in ("none", "truncated"):
+                _PENDING_APPENDS.pop(key, None)
+                return False
+            raise SessionError(
+                "cannot roll back previous uncertain append tail: "
+                f"status={status}"
+                + (f" ({rollback_error})" if rollback_error else "")
+                + f"; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={
+                    "original_error": pending.error_text,
+                    "rollback": status,
+                    "rollback_error": rollback_error,
+                },
+                cause=pending.error,
+            )
+        raise SessionError(
+            "session log tail changed after uncertain append (foreign content); "
+            f"refusing to append; original_error={pending.error_text}",
+            code=ErrorCode.SESSION_CORRUPT,
+            details={"original_error": pending.error_text},
+            cause=pending.error,
+        )
+
+    @staticmethod
+    def _ends_with_newline(path: Path, size: int) -> bool:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(size - 1)
+                return handle.read(1) == b"\n"
         except OSError:
-            return
+            # 无法确认时按“缺换行”处理：多一个空行对解析无害，粘连会让历史不可读。
+            return False
+
+    @staticmethod
+    def _rollback_partial_append(path: Path, start: int, payload: bytes) -> tuple[str, str]:
+        """核对并回滚本次失败写入落到尾部的字节。
+
+        返回 (status, error_text)：
+        - "none"：文件不存在或尾部未增长，没有本次残留；
+        - "truncated"：尾部恰为本次 payload 前缀且已截回 start；
+        - "already_present"：尾部已包含完整 payload（可能其后还有他方字节），不截断；
+        - "failed"：需要回滚但无法确认/截断失败，磁盘状态不确定；
+        - "foreign"：尾部内容与本次 payload 不匹配（他方写入），不得截断。
+        """
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return "none", ""
+        if size <= start:
+            return "none", ""
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError as exc:
+            return "failed", f"{type(exc).__name__}: {exc}"
         try:
             end = os.lseek(fd, 0, os.SEEK_END)
             length = end - start
-            if length <= 0 or length > len(payload):
-                return
+            if length <= 0:
+                return "none", ""
+            read_len = min(length, len(payload))
             os.lseek(fd, start, os.SEEK_SET)
             chunks: list[bytes] = []
-            remaining = length
+            remaining = read_len
             while remaining > 0:
                 chunk = os.read(fd, remaining)
                 if not chunk:
-                    return
+                    return "failed", "short read while verifying tail"
                 chunks.append(chunk)
                 remaining -= len(chunk)
-            if b"".join(chunks) != payload[:length]:
-                return
-            os.ftruncate(fd, start)
-        except OSError:
-            pass
+            if b"".join(chunks) != payload[:read_len]:
+                return "foreign", ""
+            if length >= len(payload):
+                return "already_present", ""
+            try:
+                os.ftruncate(fd, start)
+            except OSError as exc:
+                return "failed", f"{type(exc).__name__}: {exc}"
+            return "truncated", ""
+        except OSError as exc:
+            return "failed", f"{type(exc).__name__}: {exc}"
         finally:
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     # —— 读 ——
 
@@ -296,29 +467,45 @@ class JsonlStore:
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
 
         with _log_path_lock(path):
+            key = str(path.resolve())
             raw = path.read_bytes()
             events: list[SessionEvent] = []
-            offset = 0
             good_end = 0
+            # 按字节 '\n' 切分（不能用 bytes.splitlines：损坏尾部里的裸 \r/控制字符
+            # 会被当成换行切碎，使真正的中间损坏被误判成尾部）。
+            slices: list[tuple[int, bytes]] = []
+            cursor = 0
+            while cursor < len(raw):
+                newline = raw.find(b"\n", cursor)
+                if newline == -1:
+                    slices.append((cursor, raw[cursor:]))
+                    break
+                slices.append((cursor, raw[cursor : newline + 1]))
+                cursor = newline + 1
+            tail_unresolved = False
 
-            for line in raw.splitlines(keepends=True):
-                start = offset
-                offset += len(line)
+            for start, line in slices:
+                offset = start + len(line)
                 if not line.strip():
                     good_end = offset
                     continue
                 try:
                     payload = json.loads(line)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     if offset >= len(raw):
-                        # torn tail：进程在写这一行时被杀。仅在确认文件未被其他写入者
-                        # 改动时原地截断到最后完整事件；否则保留文件原样，不盲目 truncate。
-                        self._truncate_torn_tail(path, raw, good_end)
+                        # torn tail：进程在写这一行时被杀（可能截在 UTF-8 多字节中间）。
+                        # 仅在确认文件未被其他写入者改动时原地截断到最后完整事件；
+                        # 截断失败时保留文件原样并登记未决尾部，阻止后续追加造成二次损坏。
+                        if self._truncate_torn_tail(path, raw, good_end):
+                            _UNRESOLVED_TAILS.pop(key, None)
+                        else:
+                            _UNRESOLVED_TAILS[key] = (raw, good_end)
+                            tail_unresolved = True
                         break
                     raise SessionError(
                         f"corrupt session log at byte {start}",
                         code=ErrorCode.SESSION_CORRUPT,
-                        details={"session_id": session_id, "byte_offset": start},
+                        details={"session_id": str(session_id), "byte_offset": start},
                     ) from None
                 try:
                     event = SessionEvent.model_validate(payload)
@@ -327,14 +514,14 @@ class JsonlStore:
                     raise SessionError(
                         f"invalid event at seq {len(events)}: {exc}",
                         code=ErrorCode.SESSION_CORRUPT,
-                        details={"session_id": session_id, "byte_offset": start},
+                        details={"session_id": str(session_id), "byte_offset": start},
                     ) from exc
                 if event.seq != len(events):
                     raise SessionError(
                         f"event sequence gap: expected {len(events)}, got {event.seq}",
                         code=ErrorCode.SESSION_SEQ_GAP,
                         details={
-                            "session_id": session_id,
+                            "session_id": str(session_id),
                             "expected": len(events),
                             "got": event.seq,
                         },
@@ -342,6 +529,8 @@ class JsonlStore:
                 events.append(event)
                 good_end = offset
 
+            if not tail_unresolved:
+                _UNRESOLVED_TAILS.pop(key, None)
             return events
 
     @staticmethod
@@ -434,6 +623,9 @@ class JsonlStore:
         with _log_path_lock(self.log_path(session_id)):
             # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
             self._buffers.pop(session_id, None)
+            key = str(self.log_path(session_id).resolve())
+            _PENDING_APPENDS.pop(key, None)
+            _UNRESOLVED_TAILS.pop(key, None)
             trash = self.root / TRASH_DIR
             trash.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")

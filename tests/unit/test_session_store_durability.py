@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from universal_agent.kernel.errors import ErrorCode, SessionError
 from universal_agent.kernel.ids import SessionId
 from universal_agent.session.events import SessionEvent, SessionEventType
 from universal_agent.session.store import JsonlStore
@@ -330,3 +331,183 @@ async def test_torn_tail_truncation_does_not_delete_concurrently_appended_events
     # 不得用旧快照前缀覆盖文件：另一写入者追加的完整事件必须保留。
     assert raw_after.endswith(appended_lines)
     assert len(raw_after) == snapshot_size + len(appended_lines)
+
+
+# —— 独立复核返工 R1（07-03 / 07-04）——
+
+
+async def test_uncertain_fsync_and_rollback_failure_retry_no_duplicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-01：fsync 失败且 ftruncate 回滚失败 → 显式失败保住原始异常；重试不得重复追加。"""
+    store, sid, path = _init(tmp_path)
+    state = {"fail_fsync": True, "fail_truncate": True}
+    original_fsync = os.fsync
+    original_ftruncate = os.ftruncate
+
+    def flaky_fsync(fd: int) -> None:
+        if state["fail_fsync"]:
+            raise OSError("fsync boom")
+        original_fsync(fd)
+
+    def flaky_ftruncate(fd: int, length: int) -> None:
+        if state["fail_truncate"]:
+            raise OSError("ftruncate boom")
+        original_ftruncate(fd, length)
+
+    monkeypatch.setattr(os, "fsync", flaky_fsync)
+    monkeypatch.setattr(os, "ftruncate", flaky_ftruncate)
+    store.append(sid, _event(0))
+
+    with pytest.raises(SessionError) as excinfo:
+        await store.flush(sid, durable=True)
+
+    # 显式失败，且原始异常信息完整保留（消息 + cause 链）。
+    assert "fsync boom" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert "fsync boom" in str(excinfo.value.__cause__)
+
+    # 恢复环境后重试：磁盘已完整写入的 seq=0 不得被再次追加。
+    state["fail_fsync"] = False
+    state["fail_truncate"] = False
+    await store.flush(sid, durable=True)
+    raw_lines = path.read_bytes().splitlines()
+    assert len(raw_lines) == 1
+    events = await store.load(sid)
+    assert [event.seq for event in events] == [0]
+
+
+async def test_append_after_missing_trailing_newline_preserves_history(tmp_path: Path) -> None:
+    """R1-02：最后一条完整 JSON 缺尾部换行时，追加后必须保留历史并保持连续 seq。"""
+    store, sid, path = _init(tmp_path)
+    store.append(sid, _event(0))
+    await store.flush(sid)
+    raw = path.read_bytes()
+    assert raw.endswith(b"\n")
+    path.write_bytes(raw.rstrip(b"\n"))
+
+    # 缺尾换行的完整记录仍可正常读取。
+    assert [event.seq for event in await store.load(sid)] == [0]
+
+    store.append(sid, _event(1))
+    await store.flush(sid)
+    events = await store.load(sid)
+    assert [event.seq for event in events] == [0, 1]
+    text = path.read_text(encoding="utf-8")
+    assert len(text.splitlines()) == 2
+    assert text.endswith("\n")
+
+
+async def test_torn_tail_with_incomplete_utf8_recovers_and_allows_append(tmp_path: Path) -> None:
+    """R1-03：损坏尾部含不完整多字节 UTF-8 时应识别为 torn tail，保留完整事件并可继续追加。"""
+    store, sid, path = _init(tmp_path)
+    for seq in (0, 1):
+        store.append(sid, _event(seq))
+    await store.flush(sid)
+    good = path.read_bytes()
+    # 未完成 JSON，且末尾是未写完的中文 UTF-8 字节（"中" = e4 b8 ad 只写前两字节）。
+    path.write_bytes(
+        good
+        + b'{"seq":2,"ts":"2026-01-01T00:00:00Z","type":"user/message",'
+        + b'"data":{"message":{"role":"user","content":[{"type":"text","text":"\xe4\xb8'
+    )
+
+    events = await store.load(sid)
+    assert [event.seq for event in events] == [0, 1]
+    assert path.read_bytes() == good
+
+    store.append(sid, _event(2))
+    await store.flush(sid)
+    reloaded = await store.load(sid)
+    assert [event.seq for event in reloaded] == [0, 1, 2]
+
+
+async def test_mid_file_invalid_utf8_is_corrupt_and_not_truncated(tmp_path: Path) -> None:
+    """R1-03：中间行的非法 UTF-8 是损坏而非 torn tail，不得被自动截断删除。"""
+    store, sid, path = _init(tmp_path)
+    store.append(sid, _event(0))
+    await store.flush(sid)
+    corrupt_mid = (
+        b'{"seq":1,"ts":"2026-01-01T00:00:00Z","type":"user/message","data":{"x":"\xff"}}\n'
+    )
+    tail_valid = _event_line(_event(1, "after"))
+    path.write_bytes(path.read_bytes() + corrupt_mid + tail_valid)
+    before = path.read_bytes()
+
+    with pytest.raises(SessionError) as excinfo:
+        await store.load(sid)
+    assert excinfo.value.code == ErrorCode.SESSION_CORRUPT
+    assert path.read_bytes() == before
+
+
+async def test_unresolved_torn_tail_blocks_append_until_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-04：torn tail 截断失败时 load 仍返回有效事件，但后续追加必须显式失败。"""
+    store, sid, path = _init(tmp_path)
+    store.append(sid, _event(0))
+    await store.flush(sid)
+    good = path.read_bytes()
+    torn = good + b'{"seq":1,"ts":"2026-01-01T00:00:00Z","type":"user/mess'
+    path.write_bytes(torn)
+
+    original_truncate = JsonlStore._truncate_torn_tail
+    state = {"allow": False}
+
+    def flaky_truncate(p: Path, snapshot_raw: bytes, good_end: int) -> bool:
+        if not state["allow"]:
+            return False
+        return original_truncate(p, snapshot_raw, good_end)
+
+    monkeypatch.setattr(JsonlStore, "_truncate_torn_tail", staticmethod(flaky_truncate))
+
+    assert [event.seq for event in await store.load(sid)] == [0]
+    assert path.read_bytes() == torn
+
+    store.append(sid, _event(1))
+    with pytest.raises(SessionError) as excinfo:
+        await store.flush(sid)
+    assert excinfo.value.code == ErrorCode.SESSION_CORRUPT
+    # 修复未成功前不得追加任何字节造成二次损坏。
+    assert path.read_bytes() == torn
+
+    # 修复可用后，再次 flush 能安全截断 torn tail 并写入新事件。
+    state["allow"] = True
+    await store.flush(sid)
+    events = await store.load(sid)
+    assert [event.seq for event in events] == [0, 1]
+
+
+async def test_unresolved_torn_tail_with_foreign_append_refuses_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1-04：截断失败且文件已被其他写入者改动时，仍拒绝追加且不删除他方事件。"""
+    store, sid, path = _init(tmp_path)
+    store.append(sid, _event(0))
+    await store.flush(sid)
+    torn = path.read_bytes() + b'{"seq":1,"ts":"2026-01-01T00:00:00Z","type":"user/mess'
+    path.write_bytes(torn)
+
+    original_truncate = JsonlStore._truncate_torn_tail
+    state = {"allow": False}
+
+    def flaky_truncate(p: Path, snapshot_raw: bytes, good_end: int) -> bool:
+        if not state["allow"]:
+            return False
+        return original_truncate(p, snapshot_raw, good_end)
+
+    monkeypatch.setattr(JsonlStore, "_truncate_torn_tail", staticmethod(flaky_truncate))
+    assert [event.seq for event in await store.load(sid)] == [0]
+
+    # 另一写入者追加了一条完整事件：此时旧快照不再匹配。
+    other_line = _event_line(_event(1, "from other writer"))
+    with path.open("ab") as handle:
+        handle.write(other_line)
+        handle.flush()
+    after_foreign = path.read_bytes()
+    state["allow"] = True
+
+    store.append(sid, _event(1))
+    with pytest.raises(SessionError):
+        await store.flush(sid)
+    assert path.read_bytes() == after_foreign
