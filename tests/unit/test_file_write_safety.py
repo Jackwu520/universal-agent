@@ -13,10 +13,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 
 import pytest
@@ -244,7 +246,14 @@ def test_edit_write_failure_leaves_original_and_no_change_record(
     target.write_bytes(raw)
     _run(tools["read_file"], _ctx(), ReadFileArgs(path="a.txt"))
 
-    async def fail_write_text(self: LocalExecution, path: str, text: str) -> int:
+    async def fail_write_text(
+        self: LocalExecution,
+        path: str,
+        text: str,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> int:
         raise OSError("simulated disk failure")
 
     monkeypatch.setattr(LocalExecution, "write_text", fail_write_text)
@@ -270,7 +279,14 @@ def test_write_file_failure_leaves_original_and_no_change_record(
     target.write_bytes(raw)
     _run(tools["read_file"], _ctx(), ReadFileArgs(path="a.txt"))
 
-    async def fail_write_text(self: LocalExecution, path: str, text: str) -> int:
+    async def fail_write_text(
+        self: LocalExecution,
+        path: str,
+        text: str,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> int:
         raise OSError("simulated disk failure")
 
     monkeypatch.setattr(LocalExecution, "write_text", fail_write_text)
@@ -486,3 +502,359 @@ def test_revert_new_file_unlink_failure_keeps_file_and_no_bogus_record(
     stored = journal.get(record.id)
     assert stored is not None and stored.status == APPLIED
     assert [r.id for r in journal.list_records()] == [record.id]
+
+
+# —— 独立复核返工 R2（07-01 / 07-02）——
+
+
+def test_cancel_during_write_file_keeps_disk_and_ledger_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写入线程被取消时不得留下"文件已替换但台账/已读记录未更新"的不一致。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = _ctx()
+    target = workspace.root / "note.txt"
+    target.write_text("original\n", encoding="utf-8")
+    read = _run(tools["read_file"], ctx, ReadFileArgs(path="note.txt"))
+    assert not read.is_error
+
+    started = threading.Event()
+    release = threading.Event()
+    replaced = threading.Event()
+    real_write_bytes = Path.write_bytes
+
+    def blocking_write_bytes(self: Path, data: bytes) -> int:
+        if ".tmp." in self.name:
+            started.set()
+            assert release.wait(5)
+        return real_write_bytes(self, data)
+
+    real_replace_retry = kernel_fs._replace_with_retry
+
+    def tracking_replace(tmp: Path, path: Path) -> None:
+        real_replace_retry(tmp, path)
+        replaced.set()
+
+    monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
+    monkeypatch.setattr(kernel_fs, "_replace_with_retry", tracking_replace)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            tools["write_file"].handler(
+                ctx, WriteFileArgs(path="note.txt", content="overwritten\n")
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # 修前实现的后台线程可能在任务取消后仍完成替换：等它落定再断言，避免竞态。
+        await asyncio.to_thread(replaced.wait, 0.5)
+
+    asyncio.run(scenario())
+    monkeypatch.undo()
+
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert journal.list_records(ctx.session_id) == []
+    assert sorted(p.name for p in workspace.root.iterdir()) == ["note.txt"]
+    # 取消后已读记录未被破坏：无需重读即可正常写入并登记一条台账。
+    outcome = _run(
+        tools["write_file"], ctx, WriteFileArgs(path="note.txt", content="after cancel\n")
+    )
+    assert not outcome.is_error, outcome.content
+    assert target.read_text(encoding="utf-8") == "after cancel\n"
+    assert len(journal.list_records(ctx.session_id)) == 1
+
+
+def test_cancel_during_apply_pending_keeps_disk_and_status_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from universal_agent.kernel import fs as kernel_fs
+
+    workspace_root = tmp_path / "ws"
+    workspace_root.mkdir()
+    workspace = Workspace(workspace_root)
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+    target = workspace_root / "note.txt"
+    target.write_bytes(b"v1\n")
+    record = journal.record_pending(
+        path="note.txt",
+        existed=True,
+        before=b"v1\n",
+        after=b"v2\n",
+        sha_before=_sha(b"v1\n"),
+        sha_after=_sha(b"v2\n"),
+        tool="propose_patch",
+        session_id="s1",
+    )
+    started = threading.Event()
+    release = threading.Event()
+    replaced = threading.Event()
+    real_write_bytes = Path.write_bytes
+
+    def blocking_write_bytes(self: Path, data: bytes) -> int:
+        if ".tmp." in self.name:
+            started.set()
+            assert release.wait(5)
+        return real_write_bytes(self, data)
+
+    real_replace_retry = kernel_fs._replace_with_retry
+
+    def tracking_replace(tmp: Path, path: Path) -> None:
+        real_replace_retry(tmp, path)
+        replaced.set()
+
+    monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
+    monkeypatch.setattr(kernel_fs, "_replace_with_retry", tracking_replace)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(apply_pending(workspace, journal, record, session_id="s1"))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.to_thread(replaced.wait, 0.5)
+
+    asyncio.run(scenario())
+    monkeypatch.undo()
+
+    assert target.read_bytes() == b"v1\n"
+    stored = journal.get(record.id)
+    assert stored is not None and stored.status == PENDING
+    assert [r.id for r in journal.list_records()] == [record.id]
+    assert sorted(p.name for p in workspace_root.iterdir()) == ["note.txt"]
+
+
+def test_cancel_during_revert_restore_keeps_disk_status_and_records_consistent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from universal_agent.kernel import fs as kernel_fs
+
+    workspace_root = tmp_path / "ws"
+    workspace_root.mkdir()
+    workspace = Workspace(workspace_root)
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+    target = workspace_root / "note.txt"
+    target.write_bytes(b"v1\n")
+    record = journal.record(
+        path="note.txt",
+        existed=True,
+        before=b"v1\n",
+        sha_before=_sha(b"v1\n"),
+        sha_after=_sha(b"v2\n"),
+        tool="edit_file",
+        session_id="s1",
+        after_size=3,
+    )
+    target.write_bytes(b"v2\n")
+    started = threading.Event()
+    release = threading.Event()
+    replaced = threading.Event()
+    real_write_bytes = Path.write_bytes
+
+    def blocking_write_bytes(self: Path, data: bytes) -> int:
+        if ".tmp." in self.name:
+            started.set()
+            assert release.wait(5)
+        return real_write_bytes(self, data)
+
+    real_replace_retry = kernel_fs._replace_with_retry
+
+    def tracking_replace(tmp: Path, path: Path) -> None:
+        real_replace_retry(tmp, path)
+        replaced.set()
+
+    monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
+    monkeypatch.setattr(kernel_fs, "_replace_with_retry", tracking_replace)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(revert_record(workspace, journal, record, session_id="s1"))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.to_thread(replaced.wait, 0.5)
+
+    asyncio.run(scenario())
+    monkeypatch.undo()
+
+    assert target.read_bytes() == b"v2\n"
+    stored = journal.get(record.id)
+    assert stored is not None and stored.status == APPLIED
+    assert [r.id for r in journal.list_records()] == [record.id]
+    assert sorted(p.name for p in workspace_root.iterdir()) == ["note.txt"]
+
+
+def test_atomic_write_bytes_cleans_readonly_tmp_after_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows 语义：目标只读导致替换失败后，只读临时副本也必须能删掉。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "readonly.bin"
+    target.write_bytes(b"old")
+    os.chmod(target, stat.S_IRUSR)
+    real_unlink = os.unlink
+
+    def windows_like_unlink(path: object, *args: object, **kwargs: object) -> None:
+        mode = 0
+        with contextlib.suppress(OSError):
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        if os.path.isfile(path) and not (mode & stat.S_IWUSR):
+            raise PermissionError(f"readonly file cannot be removed: {path}")
+        real_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def always_locked(src: object, dst: object) -> None:
+        raise PermissionError("readonly target locked")
+
+    monkeypatch.setattr(kernel_fs.os, "replace", always_locked)
+    monkeypatch.setattr(kernel_fs.os, "unlink", windows_like_unlink)
+    try:
+        with pytest.raises(PermissionError):
+            kernel_fs.atomic_write_bytes(target, b"new")
+        leftovers = sorted(p.name for p in tmp_path.iterdir())
+        assert leftovers == ["readonly.bin"], leftovers
+        assert target.read_bytes() == b"old"
+    finally:
+        monkeypatch.undo()
+        for item in tmp_path.iterdir():
+            with contextlib.suppress(OSError):
+                os.chmod(item, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_atomic_write_creates_tmp_with_private_permissions_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """临时文件必须在写入任何内容之前就以 0o600 创建。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "secret.txt"
+    real_open = os.open
+    opened: list[tuple[str, int, int]] = []
+
+    def tracking_open(
+        path: object, flags: int, mode: int = 0o777, *args: object, **kw: object
+    ) -> int:
+        opened.append((str(path), flags, mode))
+        return real_open(path, flags, mode, *args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(kernel_fs.os, "open", tracking_open)
+    kernel_fs.atomic_write_bytes(target, b"secret-bytes")
+    monkeypatch.undo()
+
+    tmp_calls = [item for item in opened if ".tmp." in item[0]]
+    assert tmp_calls, "temporary file must be created explicitly with restricted mode"
+    _, flags, mode = tmp_calls[0]
+    assert flags & os.O_CREAT
+    assert mode == 0o600
+    assert target.read_bytes() == b"secret-bytes"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["secret.txt"]
+
+
+def test_write_file_rejects_change_between_guard_and_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = _ctx()
+    target = workspace.root / "a.txt"
+    target.write_bytes(b"v1\n")
+    _run(tools["read_file"], ctx, ReadFileArgs(path="a.txt"))
+    armed = {"on": False}
+    real_write_bytes = Path.write_bytes
+
+    def racing_write_bytes(self: Path, data: bytes) -> int:
+        result = real_write_bytes(self, data)
+        if armed["on"] and ".tmp." in self.name:
+            real_write_bytes(target, b"concurrent edit\n")
+        return result
+
+    monkeypatch.setattr(Path, "write_bytes", racing_write_bytes)
+    armed["on"] = True
+    outcome = _run(tools["write_file"], ctx, WriteFileArgs(path="a.txt", content="agent\n"))
+    armed["on"] = False
+    monkeypatch.undo()
+
+    assert outcome.is_error
+    assert outcome.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"concurrent edit\n"
+    assert journal.list_records() == []
+    assert sorted(p.name for p in workspace.root.iterdir()) == ["a.txt"]
+
+
+def test_edit_file_rejects_change_between_read_and_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = _ctx()
+    target = workspace.root / "a.txt"
+    target.write_bytes(b"alpha\n")
+    _run(tools["read_file"], ctx, ReadFileArgs(path="a.txt"))
+    armed = {"on": False}
+    real_write_bytes = Path.write_bytes
+
+    def racing_write_bytes(self: Path, data: bytes) -> int:
+        result = real_write_bytes(self, data)
+        if armed["on"] and ".tmp." in self.name:
+            real_write_bytes(target, b"concurrent edit\n")
+        return result
+
+    monkeypatch.setattr(Path, "write_bytes", racing_write_bytes)
+    armed["on"] = True
+    outcome = _run(
+        tools["edit_file"],
+        ctx,
+        EditFileArgs(path="a.txt", old_string="alpha", new_string="omega"),
+    )
+    armed["on"] = False
+    monkeypatch.undo()
+
+    assert outcome.is_error
+    assert outcome.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"concurrent edit\n"
+    assert journal.list_records() == []
+    assert sorted(p.name for p in workspace.root.iterdir()) == ["a.txt"]
+
+
+def test_apply_pending_rejects_change_between_check_and_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace_root = tmp_path / "ws"
+    workspace_root.mkdir()
+    workspace = Workspace(workspace_root)
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+    target = workspace_root / "note.txt"
+    target.write_bytes(b"v1\n")
+    record = journal.record_pending(
+        path="note.txt",
+        existed=True,
+        before=b"v1\n",
+        after=b"v2\n",
+        sha_before=_sha(b"v1\n"),
+        sha_after=_sha(b"v2\n"),
+        tool="propose_patch",
+        session_id="s1",
+    )
+    real_write_bytes = Path.write_bytes
+
+    def racing_write_bytes(self: Path, data: bytes) -> int:
+        result = real_write_bytes(self, data)
+        if ".tmp." in self.name:
+            real_write_bytes(target, b"concurrent\n")
+        return result
+
+    monkeypatch.setattr(Path, "write_bytes", racing_write_bytes)
+    with pytest.raises(ChangeError) as excinfo:
+        asyncio.run(apply_pending(workspace, journal, record, session_id="s1"))
+    monkeypatch.undo()
+
+    assert excinfo.value.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"concurrent\n"
+    stored = journal.get(record.id)
+    assert stored is not None and stored.status == PENDING
+    assert [r.id for r in journal.list_records()] == [record.id]
+    assert sorted(p.name for p in workspace_root.iterdir()) == ["note.txt"]

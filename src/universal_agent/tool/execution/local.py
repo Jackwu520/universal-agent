@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shlex
 from pathlib import Path
 
@@ -25,7 +26,11 @@ from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
-from universal_agent.kernel.fs import atomic_write_bytes
+from universal_agent.kernel.fs import (
+    commit_atomic_write,
+    discard_prepared_write,
+    prepare_atomic_write,
+)
 from universal_agent.tool.execution.base import ExecResult
 from universal_agent.tool.execution.handles import ExecHandle
 from universal_agent.tool.execution.output import truncate_middle
@@ -53,6 +58,46 @@ class UneditableTextError(AgentError):
     """
 
     code = ErrorCode.TOOL_FAILED
+
+
+async def atomic_write_bytes_async(
+    target: Path,
+    data: bytes,
+    *,
+    expected_sha256: str | None = None,
+    expect_absent: bool = False,
+) -> None:
+    """取消安全的两阶段原子写：线程里只做"准备 tmp"，替换提交在事件循环同步完成。
+
+    取消只可能落在准备阶段：此时目标文件尚未被触碰，等准备线程结束后删除 tmp 并
+    继续抛出 `CancelledError`——不会出现"协程已取消但后台线程随后完成替换"导致
+    文件已改而台账/已读记录未更新的不一致。提交阶段（版本校验 + chmod + replace）
+    是同步代码，与随后的台账登记之间没有 await，取消无法插队。
+    """
+    prepare_task: asyncio.Task[Path] = asyncio.ensure_future(
+        asyncio.to_thread(prepare_atomic_write, target, data)
+    )
+    try:
+        tmp = await asyncio.shield(prepare_task)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None:
+            current.uncancel()
+        prepared: Path | None = None
+        with contextlib.suppress(BaseException):
+            prepared = await asyncio.wait_for(asyncio.shield(prepare_task), timeout=10)
+        if prepared is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.to_thread(discard_prepared_write, prepared)
+        raise
+    try:
+        commit_atomic_write(
+            tmp, target, expected_sha256=expected_sha256, expect_absent=expect_absent
+        )
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            await asyncio.to_thread(discard_prepared_write, tmp)
+        raise
 
 
 class Workspace:
@@ -206,12 +251,26 @@ class LocalExecution:
             ) from exc
         return text, raw
 
-    async def write_text(self, path: str, text: str) -> int:
+    async def write_text(
+        self,
+        path: str,
+        text: str,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> int:
+        """原子写入文本（07-02）。
+
+        `expected_sha256` / `expect_absent` 用于在提交替换前复核目标版本，关闭
+        "读取/观察判断 → 实际替换"之间的并发修改窗口（R2）。取消安全：替换提交
+        不可被取消打断，且提交与后续调用方的台账登记之间无 await（见
+        `atomic_write_bytes_async`）。
+        """
         target = self._workspace.resolve(path)
         data = text.encode("utf-8")
-        # 原子落盘：临时文件 + os.replace，写入/替换失败时保留原文件完整内容，
-        # 并保留目标文件既有权限位（07-02）。
-        await asyncio.to_thread(atomic_write_bytes, target, data)
+        await atomic_write_bytes_async(
+            target, data, expected_sha256=expected_sha256, expect_absent=expect_absent
+        )
         return len(data)
 
     async def list_dir(self, path: str) -> list[str]:
@@ -354,4 +413,11 @@ class LocalExecution:
         return handle.result(timed_out=not finished)
 
 
-__all__ = ["ExecError", "LocalExecution", "UneditableTextError", "Workspace", "truncate_middle"]
+__all__ = [
+    "ExecError",
+    "LocalExecution",
+    "UneditableTextError",
+    "Workspace",
+    "atomic_write_bytes_async",
+    "truncate_middle",
+]

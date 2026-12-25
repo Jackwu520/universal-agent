@@ -13,6 +13,7 @@ import re
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import FileChangedDuringWrite
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.definitions.edit_guard import ReadObservation, check_observed
@@ -169,7 +170,24 @@ def build_file_tools(
             # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
             changes.ensure_root()
         try:
-            size = await execution.write_text(args.path, args.content)
+            # 提交替换前复核目标仍等于刚读到的版本（新建文件则要求仍不存在），关闭
+            # "读取/观察判断 → 实际替换"之间的并发修改窗口（R2）。
+            size = await execution.write_text(
+                args.path,
+                args.content,
+                expected_sha256=sha_before,
+                expect_absent=not existed,
+            )
+        except FileChangedDuringWrite as exc:
+            return ToolOutcome(
+                content=(
+                    f"{rel} changed after it was inspected ({exc}); refusing to overwrite it; "
+                    "re-read the file and try again"
+                ),
+                is_error=True,
+                code=str(ErrorCode.FS_STALE_VERSION),
+                value={"path": rel},
+            )
         except OSError as exc:
             # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
             return ToolOutcome(
@@ -247,7 +265,18 @@ def build_file_tools(
             # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
             changes.ensure_root()
         try:
-            await execution.write_text(args.path, updated)
+            # 提交替换前复核目标仍等于编辑读取时的版本，关闭并发修改窗口（R2）。
+            await execution.write_text(args.path, updated, expected_sha256=sha_before)
+        except FileChangedDuringWrite as exc:
+            return ToolOutcome(
+                content=(
+                    f"{rel} changed after it was read ({exc}); refusing to overwrite it; "
+                    "re-read the file and try again"
+                ),
+                is_error=True,
+                code=str(ErrorCode.FS_STALE_VERSION),
+                value={"path": rel},
+            )
         except OSError as exc:
             # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
             return ToolOutcome(

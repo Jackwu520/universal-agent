@@ -38,9 +38,13 @@ from typing import Protocol
 from uuid import uuid4
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.fs import atomic_write_bytes
+from universal_agent.kernel.fs import FileChangedDuringWrite
 from universal_agent.model.types import JsonValue
-from universal_agent.tool.execution.local import ExecError, Workspace
+from universal_agent.tool.execution.local import (
+    ExecError,
+    Workspace,
+    atomic_write_bytes_async,
+)
 
 # 上下文行数：与常见 diff 工具一致，3 行足够看清改动落在哪段代码里。
 DIFF_CONTEXT = 3
@@ -324,13 +328,36 @@ def _not_in_session(record: ChangeRecord) -> ChangeError:
     )
 
 
-async def _atomic_write_target(target: Path, data: bytes, *, change_id: str, rel: str) -> None:
-    """把变更字节原子写回工作区目标；失败转 `ChangeError(TOOL_FAILED)` 且不改目标。
+async def _atomic_write_target(
+    target: Path,
+    data: bytes,
+    *,
+    change_id: str,
+    rel: str,
+    expected_sha256: str | None = None,
+    expect_absent: bool = False,
+) -> None:
+    """把变更字节原子写回工作区目标；失败转 `ChangeError` 且不改目标。
 
-    临时文件与目标同目录、替换成功前目标始终完整；kernel 原语负责异常时清理临时文件。
+    - 取消安全：提交替换在事件循环内同步完成，与随后调用方的台账/观察状态更新
+      之间没有 await，不会出现"协程已取消但后台线程完成了替换"的不一致（R2）。
+    - 提交前复核目标版本（`expected_sha256` / `expect_absent`）：若在读取校验与
+      实际替换之间被其他写入者修改，抛 `ChangeError(FS_STALE_VERSION)` 不覆盖。
+    - 其他写入失败转 `ChangeError(TOOL_FAILED)`；临时文件由 kernel 原语负责清理。
     """
     try:
-        await asyncio.to_thread(atomic_write_bytes, target, data)
+        await atomic_write_bytes_async(
+            target,
+            data,
+            expected_sha256=expected_sha256,
+            expect_absent=expect_absent,
+        )
+    except FileChangedDuringWrite as exc:
+        raise ChangeError(
+            str(ErrorCode.FS_STALE_VERSION),
+            f"{rel} changed while writing change {change_id}: {exc}; nothing was overwritten",
+            value={"change_id": change_id, "path": rel},
+        ) from exc
     except OSError as exc:
         raise ChangeError(
             str(ErrorCode.TOOL_FAILED),
@@ -383,7 +410,14 @@ async def apply_pending(
             f"{rel} changed after change {record.id} was proposed; propose the patch again",
             value={"change_id": record.id, "path": rel},
         )
-    await _atomic_write_target(target, after, change_id=record.id, rel=rel)
+    await _atomic_write_target(
+        target,
+        after,
+        change_id=record.id,
+        rel=rel,
+        expected_sha256=current_sha,
+        expect_absent=current_sha is None,
+    )
     journal.set_status(record.id, APPLIED)
     before = journal.backup_bytes(record)
     before_text = before.decode("utf-8", errors="replace") if before is not None else None
@@ -472,8 +506,21 @@ async def revert_record(
     if not record.existed:
         # 该变更是"新建文件"：回滚 = 删除它（并登记一条删除记录，使回滚本身也可撤回）。
         if target.is_file():
+            if not force:
+                # 删除前复核文件仍等于刚才校验的版本，缩小并发修改窗口（R2）；
+                # unlink 本身同步执行，与后续台账登记之间没有 await（取消安全）。
+                latest_raw = await asyncio.to_thread(target.read_bytes)
+                if _sha256(latest_raw) != current_sha:
+                    raise ChangeError(
+                        str(ErrorCode.FS_STALE_VERSION),
+                        (
+                            f"{rel} was modified after change {record.id}; "
+                            "set force=true to overwrite those changes"
+                        ),
+                        value={"change_id": record.id, "path": rel},
+                    )
             try:
-                await asyncio.to_thread(target.unlink)
+                target.unlink()
             except OSError as exc:
                 raise ChangeError(
                     str(ErrorCode.TOOL_FAILED),
@@ -509,7 +556,14 @@ async def revert_record(
     # 原本存在的文件：把写前备份原子写回；成功后才登记回滚记录并更新状态，
     # 写失败时目标文件保持当前内容且不产生虚假撤销记录。
     assert before is not None
-    await _atomic_write_target(target, before, change_id=record.id, rel=rel)
+    await _atomic_write_target(
+        target,
+        before,
+        change_id=record.id,
+        rel=rel,
+        expected_sha256=current_sha,
+        expect_absent=current_sha is None,
+    )
     journal.record(
         path=rel,
         existed=current_raw is not None,
