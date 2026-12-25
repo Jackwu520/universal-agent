@@ -376,7 +376,8 @@ async def test_undeclared_window_reports_disabled_and_logs_once(
 
 async def test_rebind_from_large_to_small_model_compresses_next_turn(tmp_path: Path) -> None:
     """T08：大窗口模型不压；切到小窗口模型后下一 turn 按新窗口触发压缩。"""
-    large_window = 32_768
+    # 64k：随内置工具 schema 增长仍留足余量（窗口只用于把"大/小"区分开）。
+    large_window = 65_536
     settings = _settings(tmp_path, context_window=large_window)
     runtime, big_fake = await _runtime(
         tmp_path,
@@ -389,7 +390,7 @@ async def test_rebind_from_large_to_small_model_compresses_next_turn(tmp_path: P
     agent.send("继续")
     first = await agent.run_turn()
     assert first is not None and first.reason is TurnEndReason.COMPLETED
-    # 7k token 远低于大窗口的有效预算（32768 − 2048 − 1638），一次也不压。
+    # 7k token 远低于大窗口的有效预算（65536 − 2048 − 1638），一次也不压。
     assert _summary_requests(big_fake) == []
     assert _compaction_events(log) == []
 
@@ -449,7 +450,7 @@ async def test_rebind_from_small_to_large_model_stops_compressing(tmp_path: Path
         make_default=ModelSelection(
             provider="large",
             model="large-model",
-            capability=ModelCapability(context_window=32_768, source="explicit"),
+            capability=ModelCapability(context_window=65_536, source="explicit"),
         ),
     )
     agent.rebind(
@@ -459,7 +460,7 @@ async def test_rebind_from_small_to_large_model_stops_compressing(tmp_path: Path
             retry=_no_retry(),
             compact_at=settings.compact_at,
             compact_keep=settings.compact_keep,
-            context_window_tokens=32_768,
+            context_window_tokens=65_536,
         ),
     )
 

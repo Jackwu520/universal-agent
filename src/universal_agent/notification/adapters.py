@@ -105,6 +105,7 @@ def _source_from_legacy(legacy_source: str) -> NoticeSource:
         "heartbeat": NoticeSource.HEARTBEAT,
         "task": NoticeSource.TASK,
         "reminder": NoticeSource.REMINDER,
+        "agent": NoticeSource.AGENT,
     }
     return mapping.get(legacy_source, NoticeSource.SYSTEM)
 
@@ -118,6 +119,7 @@ def _type_from_source(source: NoticeSource) -> NoticeType:
         NoticeSource.APPROVAL: NoticeType.APPROVAL_REQUESTED,
         NoticeSource.SYSTEM: NoticeType.SYSTEM_ERROR,
         NoticeSource.DIGEST: NoticeType.DAILY_DIGEST,
+        NoticeSource.AGENT: NoticeType.AGENT_NOTICE,
     }[source]
 
 
@@ -130,6 +132,7 @@ def _priority_from_source(source: NoticeSource) -> NoticePriority:
         NoticeSource.REMINDER: NoticePriority.P2,
         NoticeSource.PROACTIVE: NoticePriority.P3,
         NoticeSource.DIGEST: NoticePriority.P3,
+        NoticeSource.AGENT: NoticePriority.P2,
     }[source]
 
 

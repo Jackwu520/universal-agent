@@ -1474,6 +1474,17 @@ class RuntimeSupport:
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         if self.reminders is not None:
             services["reminders"] = self.reminders
+        # P2-1：调度引擎 / 进程内计时器 / 统一通知服务（由 Runtime.create 装配，
+        # 直接构造 Runtime 的测试可能为 None → 对应工具返回明确不可用）。
+        scheduler = getattr(self, "scheduler", None)
+        if scheduler is not None:
+            services["scheduler"] = scheduler
+        timers = getattr(self, "timers", None)
+        if timers is not None:
+            services["timers"] = timers
+        notifications = getattr(self, "notifications", None)
+        if notifications is not None:
+            services["notifications"] = notifications
         # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
         # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
         if self.heartbeat is not None:

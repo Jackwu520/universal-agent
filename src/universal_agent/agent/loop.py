@@ -1932,7 +1932,13 @@ class Agent(AgentSupport):
             (),
         ),
         ("网络与信息检索", frozenset(), frozenset({"web", "news"}), ()),
-        ("定时与主动任务", frozenset(), frozenset(), ("reminder_", "heartbeat_")),
+        (
+            "定时与主动任务",
+            # P2-1：schedule_* / timer_* / notify_send 归入本域（Cron 调度与计时器）。
+            frozenset({"schedule", "timer", "notify"}),
+            frozenset(),
+            ("reminder_", "heartbeat_"),
+        ),
         (
             "设备与外部服务",
             frozenset(),

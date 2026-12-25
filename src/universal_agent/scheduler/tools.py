@@ -20,6 +20,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from universal_agent.scheduler.contracts import (
+    ScheduleDefinition,
+    ScheduleKind,
+    ScheduleStatus,
+    ScheduleTiming,
+    ScheduleType,
+    TriggerRecord,
+    resolve_timezone,
+    to_utc,
+)
+from universal_agent.scheduler.engine import UnifiedScheduler
 from universal_agent.scheduler.reminders import (
     Reminder,
     ReminderKind,
@@ -221,10 +232,305 @@ def build_reminder_tools(scheduler: ReminderScheduler) -> list[ToolDefinition]:
     ]
 
 
+# ---------------------------------------------------------------- schedule_*（P2-1）
+
+
+class ScheduleCreateArgs(BaseModel):
+    name: str = Field(min_length=1, max_length=80, description="调度名称（≤80 字）")
+    prompt: str = Field(min_length=1, max_length=8192, description="到点后注入目标会话的提示语")
+    kind: Literal["once", "interval", "cron"] = Field(
+        description="once=一次性；interval=固定间隔；cron=5 字段 cron 表达式"
+    )
+    at: str | None = Field(default=None, description=f"once 的触发时间；{_ISO_HINT}")
+    delay_minutes: int | None = Field(default=None, description="once 的延迟分钟数（与 at 二选一）")
+    interval_minutes: int | None = Field(default=None, description="interval 的间隔分钟数（≥1）")
+    cron: str | None = Field(default=None, description="cron 的 5 字段表达式：分 时 日 月 周")
+    timezone: str | None = Field(
+        default=None,
+        description="IANA 时区（如 Asia/Shanghai）；cron 省略时按 UTC，at 不带时区时按本机时区",
+    )
+    session_id: str | None = Field(
+        default=None, description="目标会话 id；省略且 new_session=false 时用当前会话"
+    )
+    new_session: bool = Field(default=False, description="每次触发新开一个会话执行 prompt")
+    max_runs: int | None = Field(default=None, description="最多触发次数（可选，≥1）")
+
+
+class ScheduleListArgs(BaseModel):
+    include_inactive: bool = Field(default=False, description="是否包含已暂停/已取消/已完成的调度")
+
+
+class ScheduleDeleteArgs(BaseModel):
+    id: str = Field(min_length=1, description="要删除的调度 id，来自 schedule_list")
+
+
+class ScheduleToggleArgs(BaseModel):
+    id: str = Field(min_length=1, description="要启停的调度 id，来自 schedule_list")
+    enabled: bool = Field(description="true=启用（恢复），false=暂停")
+
+
+def _scheduler_engine(ctx: ToolContext) -> UnifiedScheduler:
+    return ctx.require("scheduler", UnifiedScheduler)
+
+
+def _parse_at(value: str, tz_name: str | None) -> datetime:
+    raw = value.strip()
+    if not raw:
+        raise ValueError("时间不能为空")
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise ValueError(f"时间格式不对（需要 {_ISO_HINT}）：{value!r}") from exc
+    if parsed.tzinfo is None:
+        if tz_name:
+            parsed = parsed.replace(tzinfo=resolve_timezone(tz_name))
+        else:
+            parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo or UTC)
+    return parsed.astimezone(UTC)
+
+
+def _fmt_timing(timing: ScheduleTiming) -> str:
+    if timing.type is ScheduleType.ONE_SHOT:
+        return f"at {timing.run_at.isoformat() if timing.run_at else '?'}"
+    if timing.type is ScheduleType.FIXED_INTERVAL:
+        every = timing.interval_seconds or 0
+        return f"every {int(every) if every == int(every) else every}s from {timing.first_fire_at}"
+    if timing.type is ScheduleType.CRON:
+        return f"cron {timing.cron}"
+    hour, minute = timing.hour or 0, timing.minute or 0
+    if timing.type is ScheduleType.WEEKLY:
+        days = ",".join(str(d) for d in timing.weekdays)
+        return f"weekly [{days}] {hour:02d}:{minute:02d}"
+    return f"daily {hour:02d}:{minute:02d}"
+
+
+def _fmt_schedule(schedule: ScheduleDefinition, last: TriggerRecord | None = None) -> str:
+    payload = schedule.payload or {}
+    name = str(payload.get("name") or schedule.id)
+    prompt = str(payload.get("prompt") or "").replace("\n", " ")[:80]
+    next_fire = schedule.next_fire_at.isoformat() if schedule.next_fire_at else "-"
+    last_part = f" last={last.status.value}" if last is not None else ""
+    return (
+        f"[{schedule.id}] {name} [{schedule.status.value}] next={next_fire} "
+        f"runs={schedule.fire_count}{last_part} ({_fmt_timing(schedule.timing)}, "
+        f"tz={schedule.timezone}) prompt={prompt}"
+    )
+
+
+def build_schedule_tools() -> list[ToolDefinition]:
+    """装配定时调度工具（到点向目标会话注入 prompt）；调度器经 ctx.services 注入。"""
+
+    async def schedule_create(ctx: ToolContext, args: ScheduleCreateArgs) -> ToolOutcome:
+        scheduler = _scheduler_engine(ctx)
+        raw_kind = args.kind.strip().lower()
+        if raw_kind not in ("once", "interval", "cron"):
+            return ToolOutcome(content="kind 只能是 once、interval 或 cron", is_error=True)
+        tz_name = (args.timezone or "").strip() or None
+        if tz_name is not None:
+            try:
+                resolve_timezone(tz_name)
+            except ValueError as exc:
+                return ToolOutcome(content=f"时区非法：{exc}", is_error=True)
+        if args.max_runs is not None and args.max_runs < 1:
+            return ToolOutcome(content="max_runs 必须是正整数", is_error=True)
+        now = to_utc(scheduler.clock.now())
+        timing: ScheduleTiming
+        try:
+            if raw_kind == "once":
+                if (args.at is None) == (args.delay_minutes is None):
+                    return ToolOutcome(
+                        content="once 需要且只能提供 at 或 delay_minutes 之一", is_error=True
+                    )
+                if args.delay_minutes is not None:
+                    if args.delay_minutes < 0:
+                        return ToolOutcome(content="delay_minutes 不能为负", is_error=True)
+                    run_at = now + timedelta(minutes=args.delay_minutes)
+                else:
+                    assert args.at is not None
+                    run_at = _parse_at(args.at, tz_name)
+                timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=run_at)
+                tz_name = tz_name or "UTC"
+            elif raw_kind == "interval":
+                if args.interval_minutes is None or args.interval_minutes < 1:
+                    return ToolOutcome(
+                        content="interval 需要正整数 interval_minutes（≥1）", is_error=True
+                    )
+                timing = ScheduleTiming(
+                    type=ScheduleType.FIXED_INTERVAL,
+                    first_fire_at=now + timedelta(minutes=args.interval_minutes),
+                    interval_seconds=args.interval_minutes * 60.0,
+                )
+                tz_name = tz_name or "UTC"
+            else:
+                if not args.cron or not args.cron.strip():
+                    return ToolOutcome(
+                        content="cron 需要 5 字段表达式（分 时 日 月 周）", is_error=True
+                    )
+                timing = ScheduleTiming(type=ScheduleType.CRON, cron=args.cron)
+                tz_name = tz_name or "UTC"
+        except ValueError as exc:
+            return ToolOutcome(content=str(exc), is_error=True)
+
+        session_id = args.session_id or (
+            ctx.session_id if isinstance(ctx.session_id, str) and ctx.session_id else None
+        )
+        payload: dict[str, Any] = {
+            "name": args.name.strip(),
+            "prompt": args.prompt,
+            "new_session": bool(args.new_session),
+            "session_id": session_id,
+            "max_runs": args.max_runs,
+            "created_by": ctx.session_id if isinstance(ctx.session_id, str) else None,
+        }
+        try:
+            schedule = await asyncio.to_thread(
+                scheduler.create_schedule,
+                kind=ScheduleKind.SCHEDULE,
+                timing=timing,
+                timezone=tz_name,
+                scope="local",
+                payload=payload,
+            )
+        except ValueError as exc:
+            return ToolOutcome(content=f"创建调度失败：{exc}", is_error=True)
+        next_fire = schedule.next_fire_at.isoformat() if schedule.next_fire_at else "-"
+        return ToolOutcome(
+            content=f"已创建调度 [{schedule.id}] {args.name.strip()}：下次触发 {next_fire}",
+            value={"id": schedule.id, "next_fire_at": next_fire, "status": schedule.status.value},
+        )
+
+    async def schedule_list(ctx: ToolContext, args: ScheduleListArgs) -> ToolOutcome:
+        scheduler = _scheduler_engine(ctx)
+        items = await asyncio.to_thread(
+            scheduler.list_schedules,
+            kind=ScheduleKind.SCHEDULE,
+            include_cancelled=args.include_inactive,
+        )
+        if not args.include_inactive:
+            items = [
+                item
+                for item in items
+                if item.status not in (ScheduleStatus.PAUSED, ScheduleStatus.COMPLETED)
+            ]
+        if not items:
+            return ToolOutcome(content="（没有调度任务）", value={"count": 0, "schedules": []})
+        triggers = await asyncio.to_thread(scheduler.list_triggers, kind=ScheduleKind.SCHEDULE)
+        last_by_schedule: dict[str, TriggerRecord] = {}
+        for trigger in triggers:
+            if trigger.schedule_id:
+                last_by_schedule[trigger.schedule_id] = trigger
+        lines = [_fmt_schedule(item, last_by_schedule.get(item.id)) for item in items]
+        return ToolOutcome(
+            content=f"共 {len(items)} 条调度：\n" + "\n".join(lines),
+            value={
+                "count": len(items),
+                "schedules": [
+                    {
+                        "id": item.id,
+                        "name": item.payload.get("name", item.id),
+                        "status": item.status.value,
+                        "next_fire_at": item.next_fire_at.isoformat()
+                        if item.next_fire_at
+                        else None,
+                        "fire_count": item.fire_count,
+                        "timing": item.timing.model_dump(mode="json"),
+                        "timezone": item.timezone,
+                    }
+                    for item in items
+                ],
+            },
+        )
+
+    async def schedule_delete(ctx: ToolContext, args: ScheduleDeleteArgs) -> ToolOutcome:
+        scheduler = _scheduler_engine(ctx)
+        schedule = await asyncio.to_thread(scheduler.get_schedule, args.id)
+        if schedule is None or schedule.kind is not ScheduleKind.SCHEDULE:
+            return ToolOutcome(content=f"没有找到调度 {args.id}", is_error=True)
+        if schedule.status is ScheduleStatus.CANCELLED:
+            return ToolOutcome(content=f"调度 {args.id} 已经删除", value={"deleted": True})
+        await asyncio.to_thread(scheduler.cancel_schedule, args.id)
+        return ToolOutcome(content=f"已删除调度 {args.id}", value={"deleted": True, "id": args.id})
+
+    async def schedule_toggle(ctx: ToolContext, args: ScheduleToggleArgs) -> ToolOutcome:
+        scheduler = _scheduler_engine(ctx)
+        schedule = await asyncio.to_thread(scheduler.get_schedule, args.id)
+        if schedule is None or schedule.kind is not ScheduleKind.SCHEDULE:
+            return ToolOutcome(content=f"没有找到调度 {args.id}", is_error=True)
+        try:
+            if args.enabled:
+                if schedule.status is ScheduleStatus.ACTIVE:
+                    return ToolOutcome(
+                        content=f"调度 {args.id} 已经是启用状态", value={"status": "active"}
+                    )
+                updated = await asyncio.to_thread(scheduler.resume_schedule, args.id)
+            else:
+                if schedule.status is ScheduleStatus.PAUSED:
+                    return ToolOutcome(
+                        content=f"调度 {args.id} 已经是暂停状态", value={"status": "paused"}
+                    )
+                updated = await asyncio.to_thread(scheduler.pause_schedule, args.id)
+        except (KeyError, ValueError) as exc:
+            return ToolOutcome(content=f"切换调度状态失败：{exc}", is_error=True)
+        return ToolOutcome(
+            content=f"调度 {args.id} 已{'启用' if args.enabled else '暂停'}（{updated.status.value}）",
+            value={"id": args.id, "status": updated.status.value},
+        )
+
+    return [
+        ToolDefinition(
+            name="schedule_create",
+            description=(
+                "创建定时任务：到点向会话注入 prompt 并自动运行一轮。支持 once（at/delay_minutes）、"
+                "interval（interval_minutes）、cron（5 字段：分 时 日 月 周，如 `0 9 * * 1-5`）。"
+                "仅当用户明确要求定时/循环执行时才创建，创建前先向用户确认执行内容与频率。"
+            ),
+            args_model=ScheduleCreateArgs,
+            handler=schedule_create,
+            danger=DangerLevel.WRITE,
+            category="schedule",
+            timeout_s=15.0,
+        ),
+        ToolDefinition(
+            name="schedule_list",
+            description="列出定时任务（id、名称、状态、下次触发时间、触发次数、最近一次结果）。",
+            args_model=ScheduleListArgs,
+            handler=schedule_list,
+            danger=DangerLevel.READ,
+            category="schedule",
+            concurrency_safe=True,
+            timeout_s=15.0,
+        ),
+        ToolDefinition(
+            name="schedule_delete",
+            description="删除定时任务（需要先经 schedule_list 拿到 id）。",
+            args_model=ScheduleDeleteArgs,
+            handler=schedule_delete,
+            danger=DangerLevel.WRITE,
+            category="schedule",
+            timeout_s=15.0,
+        ),
+        ToolDefinition(
+            name="schedule_toggle",
+            description="启用或暂停定时任务（enabled=true 恢复，false 暂停）。",
+            args_model=ScheduleToggleArgs,
+            handler=schedule_toggle,
+            danger=DangerLevel.WRITE,
+            category="schedule",
+            timeout_s=15.0,
+        ),
+    ]
+
+
 __all__ = [
     "ReminderCancelArgs",
     "ReminderCreateArgs",
     "ReminderListArgs",
     "ReminderUpdateArgs",
+    "ScheduleCreateArgs",
+    "ScheduleDeleteArgs",
+    "ScheduleListArgs",
+    "ScheduleToggleArgs",
     "build_reminder_tools",
+    "build_schedule_tools",
 ]

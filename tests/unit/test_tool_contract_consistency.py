@@ -13,11 +13,19 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from universal_agent.memory.cognition import build_cognition_tools
+from universal_agent.memory.preferences import build_preference_tools
+from universal_agent.memory.store import MemoryStore
+from universal_agent.memory.worklog import build_worklog_tools
+from universal_agent.notification.tools import build_notify_tools
+from universal_agent.scheduler.timers import build_timer_tools
+from universal_agent.scheduler.tools import build_schedule_tools
 from universal_agent.session.tools import build_session_tools
 from universal_agent.subagent.team_tools import build_agent_team_tools
 from universal_agent.subagent.tools import (
@@ -68,6 +76,14 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_session_tools(),
         *build_visual_tools(),
         *build_worktree_tools(),
+        *build_schedule_tools(),
+        *build_timer_tools(),
+        *build_notify_tools(),
+        *build_preference_tools(
+            MemoryStore(Path(tempfile.gettempdir()) / "ua-contract-memory.jsonl")
+        ),
+        *build_cognition_tools(),
+        *build_worklog_tools(),
     ]
 
 

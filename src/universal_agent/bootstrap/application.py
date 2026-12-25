@@ -119,12 +119,15 @@ from universal_agent.mcp.client import (
     check_mcp_dependencies,
     load_mcp_server,
 )
+from universal_agent.memory.cognition import build_cognition_tools
+from universal_agent.memory.preferences import build_preference_tools
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import (
     MemorySource,
     MemoryStore,
     build_memory_tools,
 )
+from universal_agent.memory.worklog import build_worklog_tools
 from universal_agent.model.catalog import MODELS_FILE, ModelCatalog, ModelProfile
 from universal_agent.model.meter import effective_input_budget
 from universal_agent.model.prompt import ContextSource
@@ -142,6 +145,7 @@ from universal_agent.notification.adapters import (
     build_proactive_decision_handler,
 )
 from universal_agent.notification.channels.windows_toast import build_desktop_channel
+from universal_agent.notification.tools import build_notify_tools
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.observability.metrics import SessionMetrics
 from universal_agent.proactive.contracts import (
@@ -159,7 +163,8 @@ from universal_agent.scheduler.reminders import (
     ReminderScheduler,
     ReminderStore,
 )
-from universal_agent.scheduler.tools import build_reminder_tools
+from universal_agent.scheduler.timers import TimerRegistry, build_timer_tools
+from universal_agent.scheduler.tools import build_reminder_tools, build_schedule_tools
 from universal_agent.security.permission import (
     Approver,
     PermissionGrant,
@@ -696,6 +701,8 @@ class Runtime(RuntimeSupport):
         # TASK-09 统一通知服务：由 create() 装配并注入（桥接既有 notice_bus 产出点）。
         # 直接构造 Runtime（单元测试）时不装配，调用方需判空。
         self.notifications: Any = None
+        # P2-1 进程内计时器（不跨重启持久化）；由 create() 装配。
+        self.timers: TimerRegistry | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -735,6 +742,48 @@ class Runtime(RuntimeSupport):
         task = loop.create_task(self.notice_bus.emit(event_type, data))
         self._notice_tasks.add(task)
         task.add_done_callback(self._notice_tasks.discard)
+
+    def _spawn_notice_task(self, coro: Any) -> None:
+        """在运行中的事件循环里起一个旁路任务并持有引用（没有循环时安全跳过）。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            return
+        task = loop.create_task(coro)
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
+
+    async def _run_scheduled_prompt(
+        self, name: str, prompt: str, session_id: str | None, new_session: bool
+    ) -> None:
+        """调度到点：向目标会话（或新会话）投递 prompt 并运行一轮。"""
+        try:
+            target = session_id
+            if new_session or not target:
+                log = await self.new_session(title=f"定时任务：{name}" if name else "定时任务")
+                target = str(log.session_id)
+            result = await self.send_session_message(target, prompt, from_session=target)
+            if not isinstance(result, dict) or not result.get("ok"):
+                await self.note_session(target, f"[定时任务] {prompt}", source="schedule")
+        except Exception:
+            _LOGGER.exception("scheduled prompt delivery failed (name=%s)", name)
+
+    async def _run_timer_fired(self, timer: Any) -> None:
+        """倒计时到点：唤醒发起会话；会话不可用时退回内部注记。"""
+        session_id = getattr(timer, "session_id", None)
+        if not isinstance(session_id, str) or not session_id:
+            return
+        label = str(getattr(timer, "label", "") or "").strip()
+        text = f"计时器到点：{label}" if label else "计时器到点"
+        try:
+            result = await self.send_session_message(session_id, text, from_session=session_id)
+            if not isinstance(result, dict) or not result.get("ok"):
+                await self.note_session(session_id, text, source="timer")
+        except Exception:
+            _LOGGER.exception("timer delivery failed (id=%s)", getattr(timer, "id", "?"))
 
     def reset_lifecycle(self) -> None:
         """重建生命周期登记表（仅用于同一个 Runtime 上一轮已完整停止后的重复进入）。
@@ -943,6 +992,12 @@ class Runtime(RuntimeSupport):
                 verify_evidence=build_evidence_verifier(session_store),
             )
         )
+        # P2-2：偏好工具与 memory_* 共用同一个 MemoryStore/MemoryScope（偏好就是
+        # kind="preference" 的记录），不另建存储；认知卷与工作日志经 execution 的当前
+        # 工作区读写，切换工作区后自动跟随，无需重建工具。
+        tools.extend(build_preference_tools(memory, scope=memory_scope))
+        tools.extend(build_cognition_tools())
+        tools.extend(build_worklog_tools(clock=clock))
         # 附件目录只建一个实例：手机截图与 MCP 附图写同一个目录（文件名是内容哈希，
         # 不会撞名），两个实例共存也没错，但"哪张图落在哪"会变成需要推理的事。
         attachments = AttachmentStore(settings.attachments_dir, workspace_root=settings.workspace)
@@ -1459,6 +1514,10 @@ class Runtime(RuntimeSupport):
             interval_s=settings.scheduler_poll_s,
         )
         tools.extend(build_reminder_tools(reminders))
+        # P2-1：定时调度 / 进程内计时器 / Agent 主动通知工具；服务由 _turn_deps 注入。
+        tools.extend(build_schedule_tools())
+        tools.extend(build_timer_tools())
+        tools.extend(build_notify_tools())
         # 外部事件触发（TASK-04）：事件/规则/规则运行状态落 data_dir/events/；
         # 触发记录复用统一调度存储（同一 triggers.json、同一 TriggerRecord 契约）。
         event_store = EventStore(
@@ -1569,6 +1628,64 @@ class Runtime(RuntimeSupport):
         scheduler = runtime.scheduler
         if scheduler is not None and notifier is not None:
             scheduler.register_maintenance(notifier.tick)
+        # P2-1：进程内计时器（不跨重启持久化）；倒计时到点经旁路任务唤醒发起会话。
+        runtime.timers = TimerRegistry(
+            clock=clock,
+            on_fire=lambda timer: runtime._spawn_notice_task(runtime._run_timer_fired(timer)),
+        )
+        if scheduler is not None:
+            # P2-1：SCHEDULE 触发消费者——向指定/新会话注入 prompt；不阻塞调度 tick。
+            async def _cancel_schedule_after_resolve(schedule_id: str, trigger_id: str) -> None:
+                # 触发记录还在 PENDING 时直接 cancel_schedule 会把本次触发一起标成
+                # cancelled（引擎随后无法把它落成 PROCESSED）。等引擎把本次触发落定
+                # 终态后再取消调度。
+                for _ in range(500):
+                    record = await asyncio.to_thread(scheduler.get_trigger, trigger_id)
+                    if record is None or record.status is not TriggerStatus.PENDING:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.to_thread(scheduler.cancel_schedule, schedule_id)
+
+            async def _consume_schedule_trigger(
+                trigger: TriggerRecord,
+            ) -> tuple[TriggerStatus, str]:
+                payload = trigger.payload or {}
+                raw_prompt = payload.get("prompt")
+                if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+                    return TriggerStatus.FAILED, "missing_prompt"
+                max_runs = payload.get("max_runs")
+                if isinstance(max_runs, int) and max_runs > 0 and trigger.fire_count > max_runs:
+                    if trigger.schedule_id:
+                        runtime._spawn_notice_task(
+                            _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
+                        )
+                    return TriggerStatus.SKIPPED, "max_runs_reached"
+                raw_session = payload.get("session_id")
+                session_id = (
+                    raw_session.strip()
+                    if isinstance(raw_session, str) and raw_session.strip()
+                    else None
+                )
+                runtime._spawn_notice_task(
+                    runtime._run_scheduled_prompt(
+                        str(payload.get("name") or ""),
+                        raw_prompt,
+                        session_id,
+                        bool(payload.get("new_session")),
+                    )
+                )
+                if (
+                    isinstance(max_runs, int)
+                    and max_runs > 0
+                    and trigger.fire_count >= max_runs
+                    and trigger.schedule_id
+                ):
+                    runtime._spawn_notice_task(
+                        _cancel_schedule_after_resolve(trigger.schedule_id, trigger.id)
+                    )
+                return TriggerStatus.PROCESSED, "prompt_queued"
+
+            scheduler.register_consumer(ScheduleKind.SCHEDULE, _consume_schedule_trigger)
         return runtime
 
     # ——— 运行时能力开关 ———
@@ -2039,6 +2156,12 @@ class Runtime(RuntimeSupport):
                 verify_origin=build_origin_verifier(self.store, span=MAIN_SESSION_ORIGIN_SPAN),
                 verify_evidence=build_evidence_verifier(self.store),
             ),
+            replace=True,
+        )
+        # P2-2：偏好工具也闭包了旧 store，必须随工作区一起重建（认知卷/工作日志读
+        # execution.workspace，天然跟随，无需重建）。
+        self.tools.extend(
+            build_preference_tools(self.memory, scope=self._memory_scope),
             replace=True,
         )
 

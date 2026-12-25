@@ -32,11 +32,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, field_validator, model_validator
 
 from universal_agent.model.types import StrictModel
+from universal_agent.scheduler.cron import CronError, next_cron_after, parse_cron
 
 # 事件名与 notice 载荷刻意**不 import `agent`**：事件名是跨域字符串契约，
 # 不让调度契约绑定运行时的事件常量。提醒的载荷就是"一句话 + 来源"，自己定义一个同样形状的模型即可；
 # 事件名与前端约定一致，SSE 转发 model_dump 后与 runtime 的 NoticeRaised 完全同形。
 EVENT_NOTICE = "agent/notice"
+
+# cron 到期窗口最多枚举的实例数（防止长时间停机 + 高频表达式在 tick 中爆炸）。
+_CRON_DUE_LIMIT = 1000
 
 
 class ScheduleKind(StrEnum):
@@ -45,6 +49,7 @@ class ScheduleKind(StrEnum):
     REMINDER = "reminder"
     TASK = "task"
     HEARTBEAT = "heartbeat"
+    SCHEDULE = "schedule"
 
 
 class ScheduleType(StrEnum):
@@ -54,6 +59,7 @@ class ScheduleType(StrEnum):
     FIXED_INTERVAL = "fixed_interval"
     DAILY = "daily"
     WEEKLY = "weekly"
+    CRON = "cron"
 
 
 class ScheduleStatus(StrEnum):
@@ -192,6 +198,8 @@ class ScheduleTiming(StrictModel):
     hour: int | None = None
     minute: int | None = None
     weekdays: tuple[int, ...] = ()
+    # cron（5 字段：分 时 日 月 周）；与其它类型字段严格互斥
+    cron: str | None = None
 
     @field_validator("run_at", "first_fire_at", mode="after")
     @classmethod
@@ -209,6 +217,7 @@ class ScheduleTiming(StrictModel):
                 or self.hour is not None
                 or self.minute is not None
                 or self.weekdays
+                or self.cron is not None
             ):
                 raise ValueError("one_shot must not set interval/calendar fields")
         elif self.type is ScheduleType.FIXED_INTERVAL:
@@ -225,6 +234,7 @@ class ScheduleTiming(StrictModel):
                 or self.hour is not None
                 or self.minute is not None
                 or self.weekdays
+                or self.cron is not None
             ):
                 raise ValueError("fixed_interval must not set one_shot/calendar fields")
         elif self.type is ScheduleType.DAILY:
@@ -237,6 +247,7 @@ class ScheduleTiming(StrictModel):
                 or self.first_fire_at is not None
                 or self.interval_seconds is not None
                 or self.weekdays
+                or self.cron is not None
             ):
                 raise ValueError("daily must not set one_shot/interval/weekday fields")
         elif self.type is ScheduleType.WEEKLY:
@@ -252,9 +263,28 @@ class ScheduleTiming(StrictModel):
                 self.run_at is not None
                 or self.first_fire_at is not None
                 or self.interval_seconds is not None
+                or self.cron is not None
             ):
                 raise ValueError("weekly must not set one_shot/interval fields")
             self.weekdays = tuple(sorted(set(self.weekdays)))
+        elif self.type is ScheduleType.CRON:
+            if not self.cron or not self.cron.strip():
+                raise ValueError("cron requires a 5-field cron expression")
+            if (
+                self.run_at is not None
+                or self.first_fire_at is not None
+                or self.interval_seconds is not None
+                or self.hour is not None
+                or self.minute is not None
+                or self.weekdays
+            ):
+                raise ValueError("cron must not set one_shot/interval/calendar fields")
+            normalized_cron = " ".join(self.cron.split())
+            try:
+                parse_cron(normalized_cron)
+            except CronError as exc:
+                raise ValueError(str(exc)) from exc
+            self.cron = normalized_cron
         return self
 
 
@@ -560,6 +590,9 @@ def initial_next_fire(schedule: ScheduleDefinition, *, now: datetime) -> datetim
     if timing.type is ScheduleType.FIXED_INTERVAL:
         assert timing.first_fire_at is not None
         return timing.first_fire_at
+    if timing.type is ScheduleType.CRON:
+        assert timing.cron is not None
+        return next_cron_after(parse_cron(timing.cron), schedule.timezone, moment, inclusive=True)
     assert timing.hour is not None and timing.minute is not None
     weekdays = set(timing.weekdays) if timing.type is ScheduleType.WEEKLY else None
     return _next_local_occurrence(
@@ -584,6 +617,9 @@ def next_future_after(
     if timing.type is ScheduleType.FIXED_INTERVAL:
         assert timing.interval_seconds is not None
         return _next_fixed_interval_after(current, timing.interval_seconds, moment)
+    if timing.type is ScheduleType.CRON:
+        assert timing.cron is not None
+        return next_cron_after(parse_cron(timing.cron), schedule.timezone, moment, inclusive=False)
     assert timing.hour is not None and timing.minute is not None
     weekdays = set(timing.weekdays) if timing.type is ScheduleType.WEEKLY else None
     return _next_local_occurrence(
@@ -622,6 +658,30 @@ def _due_window(
             return latest_due - timedelta(seconds=i * interval)
 
         return due_count, latest_due, nth_fixed
+
+    if timing.type is ScheduleType.CRON:
+        assert timing.cron is not None
+        spec = parse_cron(timing.cron)
+        # 有界枚举：长停机 + 高频 cron（如每分钟）不应在 tick 里展开百万条积压。
+        # 超过上限时按上限计数（触发侧本来也会按 missed_policy 合并/截断）。
+        times: list[datetime] = []
+        cursor = current
+        inclusive = True
+        while len(times) < _CRON_DUE_LIMIT:
+            nxt = next_cron_after(spec, tz_name, cursor, inclusive=inclusive)
+            if nxt > now:
+                break
+            times.append(nxt)
+            cursor = nxt
+            inclusive = False
+        if not times:
+            return 0, current, None
+        due_count = len(times)
+
+        def nth_cron(i: int) -> datetime:
+            return times[-1 - i]
+
+        return due_count, times[-1], nth_cron
 
     hour = timing.hour
     minute = timing.minute
