@@ -42,6 +42,7 @@ from universal_agent.bootstrap.heartbeat_wiring import build_heartbeat_service
 from universal_agent.bootstrap.lifecycle import (
     RuntimeLifecycle,
     ServicePhase,
+    StartupCleanup,
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
 from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
@@ -419,6 +420,59 @@ def _generation_providers(settings: Settings) -> dict[GenerationKind, Generation
     return providers
 
 
+class _AgentCancelControl:
+    """绑定单个 Agent 实例的受管取消通道。
+
+    所有权：Runtime 为每个 `Runtime.agent()` 造出的 Agent 登记一条通道，通道只弱引用
+    Agent（不延长 Agent 寿命）；Agent 释放时 finalizer 兜底注销，显式释放（替换 Agent、
+    子代理结束、Runtime 关闭）走 `dispose()`。注销按对象身份校验，旧通道不会误删同会话
+    新 Agent 的通道；释放幂等，释放后再次调用是无操作。
+    """
+
+    __slots__ = (
+        "__weakref__",
+        "_agent_ref",
+        "_finalizer",
+        "_released",
+        "_service_ref",
+        "_session_id",
+    )
+
+    def __init__(self, agent: Agent, session_id: str, service: UnifiedTaskService) -> None:
+        self._session_id = session_id
+        self._agent_ref: weakref.ReferenceType[Agent] = weakref.ref(agent)
+        self._service_ref: weakref.ReferenceType[UnifiedTaskService] = weakref.ref(service)
+        self._released = False
+        self._finalizer = weakref.finalize(agent, self._release)
+
+    @property
+    def agent(self) -> Agent | None:
+        return self._agent_ref()
+
+    def __call__(self, _session_id: str, reason: str) -> None:
+        if self._released:
+            return
+        agent = self._agent_ref()
+        if agent is None:
+            self._release()
+            return
+        agent.cancel(CancelCause.USER, reason=reason)
+
+    def dispose(self) -> None:
+        """显式释放（幂等）：先摘掉 finalizer，再按身份注销注册。"""
+        with contextlib.suppress(Exception):
+            self._finalizer.detach()
+        self._release()
+
+    def _release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        service = self._service_ref()
+        if service is not None:
+            service.release_control(self._session_id, self)
+
+
 class Runtime(RuntimeSupport):
     def __init__(
         self,
@@ -546,6 +600,8 @@ class Runtime(RuntimeSupport):
         self._mcp_records: dict[str, _McpServerRecord] = {rec.name: rec for rec in mcp_records}
         self._mcp_image_sink = mcp_image_sink
         self._runtime_closed = False
+        # 唯一的清理任务：并发 close() 等待同一次清理；调用方取消等待不会取消它。
+        self._close_task: asyncio.Task[None] | None = None
         # R11：运行期外部工具总开关。初始门仍是 settings.allow_external_tools（管理员
         # 配置），这里只多一层"运行中立即关"的进程内状态；关闭不清配置、不写 .env。
         self._external_tools_enabled = bool(settings.allow_external_tools)
@@ -792,6 +848,11 @@ class Runtime(RuntimeSupport):
         # 观测快照用（D6：全局预算 + 常驻 agent 快照）。**不强持有**：Runtime 不拥有
         # 会话 Agent 的生命周期，会话被淘汰后这份引用自然失效，快照字段回落为 None。
         self._last_agent_ref: weakref.ReferenceType[Agent] | None = None
+        # 每会话当前生效的 Agent 取消通道（弱值：注册表本身在 unified_tasks 持有强引用，
+        # 释放/Agent 回收后自动从表里消失）。用于按身份释放，避免旧 Agent 误删新通道。
+        self._agent_controls: weakref.WeakValueDictionary[str, _AgentCancelControl] = (
+            weakref.WeakValueDictionary()
+        )
         # P1-C1 隔离工作区（目录快照）管理器与路由钩子：`create()` 才装配 manager；
         # 直接构造 Runtime 的测试保持 None（`switch_workspace` 只认静态白名单，工具层
         # 见服务缺失走 TOOL_BLOCKED）。必须在 `_restore_workspace_choice()` 之前声明。
@@ -966,6 +1027,41 @@ class Runtime(RuntimeSupport):
         clock: Clock | None = None,
         desktop_notify: bool = False,
     ) -> Runtime:
+        """装配 Runtime；初始化中途失败或取消时释放本次已创建的归 Runtime 所有的资源。
+
+        清理失败只记日志，不掩盖原始启动异常；调用方传入的共享 `llm`/`transport`
+        不属于 Runtime，失败回滚不会关闭它们。
+        """
+        cleanup = StartupCleanup()
+        try:
+            runtime = await cls._create_runtime(
+                settings,
+                llm=llm,
+                transport=transport,
+                clock=clock,
+                desktop_notify=desktop_notify,
+                cleanup=cleanup,
+            )
+        except BaseException:
+            try:
+                await cleanup.aclose()
+            except BaseException:
+                _LOGGER.exception("runtime startup cleanup failed")
+            raise
+        cleanup.commit()
+        return runtime
+
+    @classmethod
+    async def _create_runtime(
+        cls,
+        settings: Settings,
+        *,
+        llm: LlmRegistry | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Clock | None = None,
+        desktop_notify: bool = False,
+        cleanup: StartupCleanup,
+    ) -> Runtime:
         # 提炼模式在这里校验，不在 `Settings.load()` 里：认识的三个值只有一份定义
         # （`experience.watch.MODES`），而配置层的分层坐标在 `config` 之下，
         # import 过来就是逆流边。装配层看得见两边，而且这是**启动时**，比等到第一次
@@ -1000,6 +1096,11 @@ class Runtime(RuntimeSupport):
         # C5（D11）：从 Settings 注入模型请求并发上限（UA_LLM_MAX_PARALLEL）。
         # 0 = 不限制；正整数 = 全 Runtime（主/子/摘要/提炼/主动/心跳）共享的在途 stream 上限。
         registry.set_max_parallel(settings.llm_max_parallel)
+        # 只有 Runtime 自己装配的模型注册表与 HTTP 传输才归它关闭：调用方注入的
+        # `llm`/`transport` 是共享资源，启动失败回滚不得关闭它们。
+        owns_llm = llm is None and transport is None
+        if owns_llm:
+            cleanup.track("llm", registry.aclose)
         workspace = Workspace(settings.workspace)
         execution = LocalExecution(workspace, max_output_chars=settings.shell_max_output_chars)
         # 落盘目录固定在工作区内的 `.ua/spill`：模型已经有 read_file，能直接读回全文。
@@ -1015,6 +1116,7 @@ class Runtime(RuntimeSupport):
         # 构造 `JsonlStore` 不碰盘（只有 `root` 与写缓冲），提前造没有副作用；
         # 而顺序必须是"先有它再有工具"——校验器在建工具时就被闭进去了，事后补不上。
         session_store = JsonlStore(settings.session_dir)
+        cleanup.track("session_store", session_store.close)
         # 先有 scope 再注册工具：`build_memory_tools` 在构造期就把它闭进去，之后再补
         # 是补不上的（工具是闭包，不是对象）。
         memory_scope = MemoryScope(device=settings.device_id)
@@ -1022,6 +1124,7 @@ class Runtime(RuntimeSupport):
         # 后台命令表由 Runtime 持有，而不是让 `build_default_tools` 内部现造一个：
         # 会话结束时必须能整批收掉，否则后台扫描进程会活在 Runtime 之后。
         exec_jobs = ExecRegistry(max_jobs=settings.shell_max_jobs)
+        cleanup.track("exec_jobs", exec_jobs.close_all)
         # 变更台账（write_file/edit_file 的写前备份）必须住在工作区之外：放进工作区会被
         # grep/glob 扫到，也可能被 delete_path 删掉。data_dir 与工作区互相包含（台账在工作区
         # 内，或工作区恰好在 data_dir/changes 内）时都退回系统临时目录，否则台账根目录校验
@@ -1086,6 +1189,7 @@ class Runtime(RuntimeSupport):
         browser_definitions: tuple[ToolDefinition, ...] = ()
         if playwright_available():
             browser_runtime = BrowserRuntime(attachments=attachments)
+            cleanup.track("browser", browser_runtime.aclose)
             browser_definitions = tuple(build_browser_tools())
         # P2-5 桌面控制：控制模式状态是进程级的（跨会话可见、进模式须逐次确认），
         # 所有平台都装配并注册工具；非 Windows 调用 app_control / windows_control_mode
@@ -1123,6 +1227,8 @@ class Runtime(RuntimeSupport):
                 prefix=settings.home_topic_prefix,
                 timeout_s=settings.mqtt_timeout_s,
             )
+            # 先登记再启动：启动自身失败（握手超时等）也由清理路径幂等关闭连接。
+            cleanup.track("home_mqtt", home_store.close)
             # 连不上**就让启动失败**，不静默降级到 mock：用户以为在控制真设备，
             # 实际在操作内存里的假灯，是比启动失败严重得多的错误。
             home_store.start()
@@ -1178,6 +1284,8 @@ class Runtime(RuntimeSupport):
             )
         else:
             vision = _build_vision_locator(settings)
+            if vision is not None:
+                cleanup.track("vision", vision.aclose)
             connected = settings.mobile_world == "adb"
             try:
                 definitions = tuple(
@@ -1224,6 +1332,7 @@ class Runtime(RuntimeSupport):
         for raw in _load_connectors(settings.connectors_file):
             connector = load_connector(raw)
             connectors.append(connector)
+            cleanup.track(f"connector:{len(connectors)}", connector.aclose)
             tools.extend(connector.tools())
 
         # MCP server：与 Connector 并列的"外部工具来源"，区别只在传输方式
@@ -1355,6 +1464,7 @@ class Runtime(RuntimeSupport):
             record.definitions = tuple(mcp_definitions)
             record.enabled = True
             mcp_clients.append(client)
+            cleanup.track(f"mcp:{spec.name}", client.close)
             # 每个 MCP server 自成一组，可以在前端整体关掉。这不只是省 token：
             # 同一件事常常有内置实现和 MCP 实现两套（`mobile_*` 与 `phone_*`），
             # 同时在场时模型会随机挑一套，行为变得不可预测。
@@ -1692,6 +1802,7 @@ class Runtime(RuntimeSupport):
             exec_jobs=exec_jobs,
         )
         if proactive is not None:
+            cleanup.track("proactive", proactive.aclose)
             proactive.attach(reminders.scheduler)
         runtime = cls(
             settings,
@@ -1722,6 +1833,10 @@ class Runtime(RuntimeSupport):
             mock_home_store=mock_home_store,
             proactive=proactive,
         )
+        # 所有权一旦移交 Runtime，后续任何步骤失败都走 `Runtime._close_runtime()` 统一回收；
+        # 浏览器运行时也在这里立即挂上，避免"已构造但尚未赋值"的失败窗口漏关。
+        runtime.browser = browser_runtime
+        cleanup.attach(lambda: runtime._close_runtime(close_llm=owns_llm))
         # P2-3：语音服务（构造轻量，不加载模型）+ 外部生成服务（按环境变量装配
         # provider；任务记录落 `<data_dir>/generated_jobs.json`）。工具经服务袋取用。
         runtime.voice = VoiceService(settings)
@@ -1731,8 +1846,6 @@ class Runtime(RuntimeSupport):
             clock=runtime.clock,
             transport=transport,
         )
-        # P2-4：内置浏览器运行时（Playwright 可用时在前面世界装配处创建）。
-        runtime.browser = browser_runtime
         # P2-5：桌面控制服务（控制模式状态 + 控制器；非 Windows 仍装配，调用时明确不可用）。
         runtime.desktop_control = desktop_control
         # env：环境变量登记存储（模型只能看名称/描述/是否已填值）。
@@ -3030,14 +3143,38 @@ class Runtime(RuntimeSupport):
                 ).handle
             )
 
-        def _cancel_unified(_session_id: str, reason: str) -> None:
-            created.cancel(CancelCause.USER, reason=reason)
-
-        self.unified_tasks.register_control(str(log.session_id), _cancel_unified)
+        session_id = str(log.session_id)
+        # 替换同会话旧 Agent 时显式释放旧通道：旧控制对象此后调用为 no-op，
+        # 其释放也不会误删下面新注册的通道（`release_control` 按身份校验）。
+        previous = self._agent_controls.get(session_id)
+        if previous is not None:
+            previous.dispose()
+        control = _AgentCancelControl(created, session_id, self.unified_tasks)
+        self.unified_tasks.register_control(session_id, control)
+        self._agent_controls[session_id] = control
         # 只记顶层 Agent（子代理 `tools` 非 None，且很快回收，不该覆盖快照）。
         if tools is None:
             self._last_agent_ref = weakref.ref(created)
         return created
+
+    def release_agent_control(self, session_id: str, agent: Agent | None = None) -> bool:
+        """显式释放某会话的 Agent 取消通道（幂等）。
+
+        给定 `agent` 时只在当前通道仍属于该 Agent 时释放：旧 Agent 迟到的释放
+        不得误删同会话新 Agent 的有效通道。未给 `agent` 时释放当前通道。
+        """
+        control = self._agent_controls.get(session_id)
+        if control is None:
+            if agent is not None:
+                return False
+            self.unified_tasks.unregister_control(session_id)
+            return True
+        if agent is not None and control.agent is not agent:
+            return False
+        control.dispose()
+        if self._agent_controls.get(session_id) is control:
+            self._agent_controls.pop(session_id, None)
+        return True
 
     def rebind_agent(
         self,
@@ -3141,19 +3278,71 @@ class Runtime(RuntimeSupport):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        self._runtime_closed = True
-        # 与热切换串行：先把 record 里的 client 交给统一的回收列表，避免 close 与
+        """关闭 Runtime（幂等且并发安全）。
+
+        首次调用创建唯一的清理任务；并发调用等待同一次清理完成。调用方取消等待
+        不会取消底层清理任务，剩余资源仍继续释放，后续 close() 仍可安全等待。
+        """
+        await self._close_runtime()
+
+    async def _close_runtime(self, *, close_llm: bool = True) -> None:
+        """关闭 Runtime 的入口；`close_llm=False` 供启动失败回滚时跳过调用方共享的模型注册表。"""
+        task = self._close_task
+        if task is None:
+            if self._runtime_closed:
+                return
+            task = asyncio.create_task(self._run_close(close_llm=close_llm), name="runtime-close")
+            self._close_task = task
+            self._runtime_closed = True
+            task.add_done_callback(self._consume_close_result)
+        # shield：调用方取消只取消等待，不取消底层清理；并发调用共同等待同一个 task。
+        await asyncio.shield(task)
+
+    @staticmethod
+    def _consume_close_result(task: asyncio.Task[None]) -> None:
+        """无等待者时也取回清理任务异常，避免 asyncio 报“异常未取回”。"""
+        if not task.cancelled():
+            task.exception()
+
+    async def _run_close(self, *, close_llm: bool) -> None:
+        try:
+            await self._perform_close(close_llm=close_llm)
+        except Exception:
+            _LOGGER.exception("runtime close failed")
+
+    async def _perform_close(self, *, close_llm: bool) -> None:
+        # 取消通道随 Runtime 一并失效：先显式释放受管控制对象（停掉 finalizer），
+        # 再清空服务表（含测试/直接注册的通道），避免关闭后旧回调还被任务取消命中。
+        for control in list(self._agent_controls.values()):
+            control.dispose()
+        self._agent_controls.clear()
+        self.unified_tasks.clear_controls()
+        # 与热切换串行：先把 record 里的 client 收归本次关闭清单，避免 close 与
         # set_mcp_server_enabled 各收一次、或切换刚创建新进程就没人收。
+        # 注意：不能只从 `_mcp_clients` 摘除而忘记关闭——record 里的 client 必须
+        # 进入待关闭清单，否则 `_mcp_clients` 已被摘空的子进程会泄漏到关闭之后。
+        closing_mcp_clients = list(self._mcp_clients)
         for record in self._mcp_records.values():
             async with record.lock:
                 client = record.client
                 record.client = None
                 record.enabled = False
-                if client is not None:
-                    self._detach_mcp_client(client)
+                if client is not None and all(
+                    existing is not client for existing in closing_mcp_clients
+                ):
+                    closing_mcp_clients.append(client)
+        self._mcp_clients.clear()
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
-        await self.lifecycle.stop()
+        with contextlib.suppress(Exception):
+            await self.lifecycle.stop()
+        # 进程内计时器：取消仍在跑的倒计时 task，避免关闭后到点触发已关闭的 Runtime。
+        if self.timers is not None:
+            with contextlib.suppress(Exception):
+                self.timers.stop(None)
+        # 旁路通知任务（定时触发/计时器唤醒等）：先取消并等待，避免在 llm/store 关闭后继续写。
+        with contextlib.suppress(Exception):
+            await self._cancel_notice_tasks()
         # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
         # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
         with contextlib.suppress(Exception):
@@ -3164,16 +3353,19 @@ class Runtime(RuntimeSupport):
             await self._close_extract()
         # mock/ha store 没有 close()：只有真正持有连接的对象才需要收尾。
         if self.home_store is not None and hasattr(self.home_store, "close"):
-            self.home_store.close()
+            with contextlib.suppress(Exception):
+                self.home_store.close()
         for connector in self._connectors:
-            await connector.aclose()
-        for client in self._mcp_clients:
+            with contextlib.suppress(Exception):
+                await connector.aclose()
+        for client in closing_mcp_clients:
             # 关不掉不能阻断其它资源释放：`close()` 是收尾路径，抛异常会让
             # 调用方以为清理失败，但真正泄漏的往往只是最后那个子进程。
             with contextlib.suppress(Exception):
                 await client.close()
         if self._vision is not None:
-            await self._vision.aclose()
+            with contextlib.suppress(Exception):
+                await self._vision.aclose()
         # 后台子进程最先收：它们是唯一会**活过本进程**的资源。剩下的都是 socket/文件句柄，
         # 进程退出时操作系统会兜住；漏掉一个还在跑的扫描进程则不会。
         with contextlib.suppress(Exception):
@@ -3196,5 +3388,23 @@ class Runtime(RuntimeSupport):
         if self.browser is not None:
             with contextlib.suppress(Exception):
                 await self.browser.aclose()
-        await self.llm.aclose()
-        await self.store.close()
+        if close_llm:
+            with contextlib.suppress(Exception):
+                await self.llm.aclose()
+        with contextlib.suppress(Exception):
+            await self.store.close()
+
+    async def _cancel_notice_tasks(self, timeout_s: float = 5.0) -> None:
+        """取消并等待在飞旁路任务；超时不响应取消的任务只记录，不挂住关闭流程。"""
+        pending = [task for task in self._notice_tasks if not task.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        _, still_running = await asyncio.wait(pending, timeout=timeout_s)
+        for task in still_running:
+            task.cancel()
+        if still_running:
+            _LOGGER.warning("runtime close left %d notice task(s) running", len(still_running))
+        else:
+            await asyncio.gather(*pending, return_exceptions=True)

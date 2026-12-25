@@ -681,7 +681,24 @@ class UnifiedTaskService:
         self._cancel_callbacks[session_id] = cancel
 
     def unregister_control(self, session_id: str) -> None:
+        """按会话注销取消通道（无条件；归属明确的释放请用 `release_control`）。"""
         self._cancel_callbacks.pop(session_id, None)
+
+    def release_control(self, session_id: str, cancel: Callable[[str, str], None]) -> bool:
+        """仅当当前注册仍是 `cancel` 时才注销，返回是否移除。
+
+        供 Agent 生命周期显式释放使用：旧 Agent 迟到的释放不能把同会话
+        新 Agent 刚注册的有效取消通道一起删掉。
+        """
+        if self._cancel_callbacks.get(session_id) is not cancel:
+            return False
+        self._cancel_callbacks.pop(session_id, None)
+        return True
+
+    def clear_controls(self) -> None:
+        """清空全部取消通道（Runtime 关闭时调用；逐条走 `unregister_control`）。"""
+        for session_id in list(self._cancel_callbacks):
+            self.unregister_control(session_id)
 
     def register_terminal_callback(self, callback: Callable[[str, str, str | None], None]) -> None:
         """登记任务终态回调（授权服务据此拒绝排队中的旧调用）。"""

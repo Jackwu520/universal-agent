@@ -695,6 +695,10 @@ class RuntimeSupport:
     ) -> Agent:
         raise NotImplementedError
 
+    def release_agent_control(self, session_id: str, agent: Agent | None = None) -> bool:
+        """显式释放某会话的 Agent 取消通道（实现在 `Runtime`，幂等）。"""
+        raise NotImplementedError
+
     def commit_decision_claim_binding(self, trigger_id: str, session_id: str) -> bool:
         raise NotImplementedError
 
@@ -1734,6 +1738,8 @@ class RuntimeSupport:
             parent_task = self.unified_tasks.current_for_session(str(parent_log.session_id))
             step_id = request.step_id
             child_task_id: str | None = None
+            # 子代理 Agent 的取消通道在 finally 显式释放（不能只等 GC）。
+            child_agent: Agent | None = None
 
             def _abort_bound(reason: str) -> None:
                 """异常/取消/超时后释放已占用的 DAG 节点，并如实回传子任务失败。"""
@@ -1852,6 +1858,7 @@ class RuntimeSupport:
                 )
                 # 登记为"运行中的子代 Agent"：`agent_send` 仅对这里仍在跑的注入消息。
                 # finally 负责清理，异常/取消路径同样不会留下悬空引用（child_key 已提前算好）。
+                child_agent = agent
                 self._live_subagents[child_key] = agent
                 agent.send(request.prompt)
                 # 只读子代理进入并发闸门：并发数由装配层的 Semaphore 强制，与 danger 降级
@@ -1922,6 +1929,9 @@ class RuntimeSupport:
                 # 同时清理文件所有权登记（仅 request.owns 非空时会登记）与运行中引用。
                 self._batch_owns.pop(child_key, None)
                 self._live_subagents.pop(child_key, None)
+                # 子代理取消通道随这次运行结束显式释放；异常/取消路径同样执行。
+                if child_agent is not None:
+                    self.release_agent_control(child_key, child_agent)
 
         return spawn
 
