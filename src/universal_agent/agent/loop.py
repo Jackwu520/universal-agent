@@ -1931,7 +1931,7 @@ class Agent(AgentSupport):
             frozenset(),
             (),
         ),
-        ("网络与信息检索", frozenset(), frozenset({"web", "news"}), ()),
+        ("网络与信息检索", frozenset(), frozenset({"web", "news", "browser"}), ()),
         (
             "定时与主动任务",
             # P2-1：schedule_* / timer_* / notify_send 归入本域（Cron 调度与计时器）。

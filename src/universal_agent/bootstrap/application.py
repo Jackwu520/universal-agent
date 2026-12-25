@@ -223,6 +223,8 @@ from universal_agent.tool.types import (
 )
 from universal_agent.voice.service import VoiceService
 from universal_agent.voice.tools import build_voice_tools
+from universal_agent.world.browser.runtime import BrowserRuntime, playwright_available
+from universal_agent.world.browser.tools import build_browser_tools
 from universal_agent.world.generation.service import (
     GenerationKind,
     GenerationProvider,
@@ -768,6 +770,9 @@ class Runtime(RuntimeSupport):
         # 保持 None（语音/生成工具会明确返回不可用/未配置）。
         self.voice: VoiceService | None = None
         self.generation: GenerationService | None = None
+        # P2-4 内置浏览器（Playwright 可选依赖）：由 create() 在可用时装配；
+        # 直接构造 Runtime 的测试保持 None（浏览器世界组不注册）。
+        self.browser: BrowserRuntime | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -1066,6 +1071,13 @@ class Runtime(RuntimeSupport):
         # 附件目录只建一个实例：手机截图与 MCP 附图写同一个目录（文件名是内容哈希，
         # 不会撞名），两个实例共存也没错，但"哪张图落在哪"会变成需要推理的事。
         attachments = AttachmentStore(settings.attachments_dir, workspace_root=settings.workspace)
+        # P2-4 内置浏览器：Playwright 是可选依赖，可用时才创建运行时与 18 个工具；
+        # 不可用时世界组保留但标为不可用、definitions 为空（不占工具 schema 预算）。
+        browser_runtime: BrowserRuntime | None = None
+        browser_definitions: tuple[ToolDefinition, ...] = ()
+        if playwright_available():
+            browser_runtime = BrowserRuntime(attachments=attachments)
+            browser_definitions = tuple(build_browser_tools())
         # World 的装配只有这几行。接入第二个世界改的是"装哪个工具集"与"用哪个 store"，
         # 不是"Agent 怎么跑"。capability 定义（caps.py）两边共用。
         # 世界的工具不再直接 `tools.extend`：留成 `WorldGroup`，前端才能整体开关。
@@ -1436,6 +1448,25 @@ class Runtime(RuntimeSupport):
                 )
             )
 
+        # P2-4 内置浏览器世界：Playwright 不可用时保留不可用状态与安装提示，
+        # 前端能力面板能看到原因，但模型看不到任何 browser_* 工具。
+        worlds.append(
+            WorldGroup(
+                name="browser",
+                label="浏览器",
+                detail=(
+                    "Playwright 无头 Chromium：会话级页面（快照/点击/输入/批量/截图）"
+                    "与独立匿名只读读取"
+                    if browser_runtime is not None
+                    else "不可用：未安装 playwright（pip install playwright && "
+                    "python -m playwright install chromium）"
+                ),
+                definitions=browser_definitions,
+                enabled=browser_runtime is not None,
+                available=browser_runtime is not None,
+            )
+        )
+
         # 音乐世界（M0）：读当前曲目 / 搜歌 / 把用户送到能播的页面。
         # `off` 时 `build_music_tools()` 返回空、整组不存在——模型看不到音乐工具，
         # 也就不会声称自己能放歌。与 web 同一条 fail-closed 规矩。
@@ -1534,6 +1565,10 @@ class Runtime(RuntimeSupport):
             # MCP 的开关已在自己的装配块里按"管理员 > server.enabled > worlds.json"
             # 判过；这里的通用覆盖不能反过来让低优先级偏好翻案。
             if group.name.startswith("mcp:"):
+                continue
+            if not group.available:
+                # 装不起来的组不该被历史偏好重新打开（与 set_world_enabled 同一口径）。
+                group.enabled = False
                 continue
             if group.name in saved_worlds:
                 group.enabled = saved_worlds[group.name]
@@ -1661,6 +1696,8 @@ class Runtime(RuntimeSupport):
             clock=runtime.clock,
             transport=transport,
         )
+        # P2-4：内置浏览器运行时（Playwright 可用时在前面世界装配处创建）。
+        runtime.browser = browser_runtime
         # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
         # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
         # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。
@@ -3116,5 +3153,9 @@ class Runtime(RuntimeSupport):
         if self.generation is not None:
             with contextlib.suppress(Exception):
                 await self.generation.aclose()
+        # P2-4 内置浏览器：关闭全部会话上下文与浏览器进程，不阻断收尾。
+        if self.browser is not None:
+            with contextlib.suppress(Exception):
+                await self.browser.aclose()
         await self.llm.aclose()
         await self.store.close()
