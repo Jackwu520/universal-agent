@@ -1917,7 +1917,8 @@ class Agent(AgentSupport):
     ] = (
         # P1-C1：worktree_manage（category="workspace"）归入「文件与代码」域。
         ("文件与代码", frozenset({"files", "search_files", "workspace"}), frozenset(), ()),
-        ("命令执行", frozenset({"shell"}), frozenset(), ()),
+        # env_*（category="env"）归入「命令执行」域（环境变量配置给终端命令用）。
+        ("命令执行", frozenset({"shell", "env"}), frozenset(), ()),
         (
             "任务规划与子代理",
             # P1-C2：orchestration_*（category="orchestration"）归入本域。

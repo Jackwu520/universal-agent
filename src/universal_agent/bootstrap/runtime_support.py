@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     from universal_agent.model.registry import LlmRegistry, ModelSelection
     from universal_agent.proactive.service import ProactiveEngine
     from universal_agent.scheduler.reminders import ReminderScheduler
+    from universal_agent.security.env_store import EnvVarStore
     from universal_agent.security.permission import (
         Approver,
         PermissionGrant,
@@ -581,6 +582,8 @@ class RuntimeSupport:
     browser: BrowserRuntime | None
     # P2-5 Windows 桌面控制服务：Runtime.create 装配；直接构造 Runtime 的测试为 None。
     desktop_control: DesktopControl | None
+    # env 环境变量登记存储：Runtime.create 装配；直接构造 Runtime 的测试为 None。
+    env_store: EnvVarStore | None
     reminders: ReminderScheduler | None
     proactive: ProactiveEngine | None
     heartbeat: HeartbeatService | None
@@ -1524,6 +1527,10 @@ class RuntimeSupport:
         desktop_control = getattr(self, "desktop_control", None)
         if desktop_control is not None:
             services["desktop_control"] = desktop_control
+        # env：环境变量登记存储（模型只能经 env_list/env_create 看名称与描述）。
+        env_store = getattr(self, "env_store", None)
+        if env_store is not None:
+            services["env_store"] = env_store
         # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
         # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
         if self.heartbeat is not None:

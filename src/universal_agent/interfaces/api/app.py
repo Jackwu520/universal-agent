@@ -135,6 +135,7 @@ from universal_agent.interfaces.api.requests import (
     WorkspaceSwitchRequest,
     WorldToggle,
 )
+from universal_agent.interfaces.api.routes_env import register_env_routes
 from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
 from universal_agent.interfaces.api.routes_ops import register_ops_routes
@@ -3691,6 +3692,8 @@ def create_app(
     register_notification_routes(api, deps, _ADMIN)
     register_voice_routes(api, deps, _ADMIN)
     register_terminal_routes(api, deps, _ADMIN)
+    # env 环境变量管理：值只写不读（PUT 只落存储，响应永不回显）；沿用管理面守卫。
+    register_env_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

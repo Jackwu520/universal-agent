@@ -41,6 +41,7 @@ from universal_agent.tool.definitions.ask_user import build_ask_user_tool
 from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
+from universal_agent.tool.definitions.env import build_env_tools
 from universal_agent.tool.definitions.files import build_file_tools
 from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
@@ -94,6 +95,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_generation_tools(),
         *build_browser_tools(),
         *build_desktop_tools(),
+        *build_env_tools(),
     ]
 
 

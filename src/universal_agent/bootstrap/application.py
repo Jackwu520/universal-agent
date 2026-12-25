@@ -165,6 +165,7 @@ from universal_agent.scheduler.reminders import (
 )
 from universal_agent.scheduler.timers import TimerRegistry, build_timer_tools
 from universal_agent.scheduler.tools import build_reminder_tools, build_schedule_tools
+from universal_agent.security.env_store import EnvVarStore
 from universal_agent.security.permission import (
     Approver,
     PermissionGrant,
@@ -205,6 +206,7 @@ from universal_agent.task.service import UnifiedTaskService
 from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.env import build_env_tools
 from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.execution.changes import ChangeJournal
@@ -778,6 +780,8 @@ class Runtime(RuntimeSupport):
         # P2-5 Windows 桌面控制：所有平台都装配（非 Windows 调用返回不可用），
         # 由 create() 装配；直接构造 Runtime 的测试保持 None（工具返回未装配）。
         self.desktop_control: DesktopControl | None = None
+        # env 环境变量登记存储：由 create() 装配；工具只能看名称/描述/是否已填值。
+        self.env_store: EnvVarStore | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -1650,6 +1654,10 @@ class Runtime(RuntimeSupport):
         tools.extend(build_voice_tools())
         tools.extend(build_llm_media_tools())
         tools.extend(build_generation_tools())
+        # env 环境变量管理：模型只能登记/查看名称与描述；值由用户在设置或 API 填写，
+        # 不注入 shell、不进工具结果（存储落 data_dir/env_vars.json）。
+        env_store = EnvVarStore(settings.data_dir, clock=clock)
+        tools.extend(build_env_tools())
         # 外部事件触发（TASK-04）：事件/规则/规则运行状态落 data_dir/events/；
         # 触发记录复用统一调度存储（同一 triggers.json、同一 TriggerRecord 契约）。
         event_store = EventStore(
@@ -1727,6 +1735,8 @@ class Runtime(RuntimeSupport):
         runtime.browser = browser_runtime
         # P2-5：桌面控制服务（控制模式状态 + 控制器；非 Windows 仍装配，调用时明确不可用）。
         runtime.desktop_control = desktop_control
+        # env：环境变量登记存储（模型只能看名称/描述/是否已填值）。
+        runtime.env_store = env_store
         # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
         # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
         # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。
