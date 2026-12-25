@@ -116,17 +116,24 @@ async def test_cancel_cascades_to_subagent(tmp_path: Path) -> None:
         agent = runtime.agent(log)
         agent.send("派一个")
         running = asyncio.create_task(agent.run_turn())
-        await asyncio.sleep(0.6)
+        # 等子会话真正出现再取消：固定 sleep 在高负载下可能在父代理还没派生子代理时就取消，
+        # 测到的就不是"级联取消"了（全量并发时曾出现 children == 0）。
+        children: list = []
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            children = [
+                meta
+                for meta in await runtime.list_sessions()
+                if meta.parent_session == str(log.session_id)
+            ]
+            if children:
+                break
+            await asyncio.sleep(0.02)
+        assert len(children) == 1
         agent.cancel()
         result = await running
 
         assert result is not None and result.reason is TurnEndReason.ABORTED
-        children = [
-            meta
-            for meta in await runtime.list_sessions()
-            if meta.parent_session == str(log.session_id)
-        ]
-        assert len(children) == 1
         child = await runtime.open_session(children[0].session_id)
         ends = [e for e in child.events if e.type is SessionEventType.TURN_END]
         assert ends, [e.type for e in child.events]
