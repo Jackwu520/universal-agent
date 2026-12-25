@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import gc
 from pathlib import Path
+from types import SimpleNamespace
 
 from fakes.fake_llm import FakeLlm, text_stream
 from universal_agent.bootstrap.application import Runtime
@@ -207,3 +209,93 @@ async def test_close_clears_all_controls_even_on_exception_exit(tmp_path: Path) 
     await runtime.close()
     assert _controls(runtime) == {}
     assert session_id not in _controls(runtime)
+
+
+# —— B3：Runtime.close 幂等 / 异常隔离 / 释放残留任务 ——
+
+
+async def test_close_is_idempotent_and_releases_each_resource_once(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    calls = {"store": 0, "llm": 0}
+    store_close = runtime.store.close
+
+    async def counting_store_close() -> None:
+        calls["store"] += 1
+        await store_close()
+
+    llm_close = runtime.llm.aclose
+
+    async def counting_llm_close() -> None:
+        calls["llm"] += 1
+        await llm_close()
+
+    runtime.store.close = counting_store_close  # type: ignore[method-assign]
+    runtime.llm.aclose = counting_llm_close  # type: ignore[method-assign]
+
+    await runtime.close()
+    await runtime.close()
+
+    assert calls == {"store": 1, "llm": 1}
+
+
+async def test_close_isolates_cleanup_errors_and_keeps_releasing(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    released = {"store": False}
+
+    async def boom() -> None:
+        raise RuntimeError("llm close failed")
+
+    runtime.llm.aclose = boom  # type: ignore[method-assign]
+
+    def broken_home_close() -> None:
+        raise RuntimeError("home close failed")
+
+    runtime.home_store = SimpleNamespace(close=broken_home_close)
+
+    store_close = runtime.store.close
+
+    async def mark_store_closed() -> None:
+        released["store"] = True
+        await store_close()
+
+    runtime.store.close = mark_store_closed  # type: ignore[method-assign]
+
+    # 收尾路径不允许因单个资源抛错中断，也不应把清理异常抛给调用方。
+    await runtime.close()
+    assert released["store"] is True
+
+
+async def test_close_stops_pending_timers(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    runtime.timers.start("countdown", 3600, label="long countdown")
+    assert runtime.timers.list_timers()
+
+    await runtime.close()
+    await asyncio.sleep(0)
+
+    assert runtime.timers.list_timers() == []
+    leftovers = [task for task in asyncio.all_tasks() if "_run_countdown" in repr(task.get_coro())]
+    assert leftovers == []
+
+
+async def test_close_cancels_in_flight_notice_tasks(tmp_path: Path) -> None:
+    runtime = await _runtime(tmp_path)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def waiter() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    runtime._spawn_notice_task(waiter())
+    await started.wait()
+
+    await runtime.close()
+    await asyncio.sleep(0)
+
+    assert cancelled.is_set()
+    assert not runtime._notice_tasks

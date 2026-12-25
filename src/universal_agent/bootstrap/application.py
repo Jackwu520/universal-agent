@@ -3223,6 +3223,13 @@ class Runtime(RuntimeSupport):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
+        """关闭 Runtime（幂等）。重复调用是无操作，不会二次释放资源。"""
+        await self._close_runtime()
+
+    async def _close_runtime(self, *, close_llm: bool = True) -> None:
+        """关闭 Runtime 的内部实现；`close_llm=False` 供启动失败回滚时跳过调用方共享的模型注册表。"""
+        if self._runtime_closed:
+            return
         self._runtime_closed = True
         # 取消通道随 Runtime 一并失效：先显式释放受管控制对象（停掉 finalizer），
         # 再清空服务表（含测试/直接注册的通道），避免关闭后旧回调还被任务取消命中。
@@ -3241,7 +3248,15 @@ class Runtime(RuntimeSupport):
                     self._detach_mcp_client(client)
         # 统一生命周期最先停：先拒收新后台任务，再按阶段停止事件生产（提醒）→ 任务执行
         # （任务驱动）；尚无任务驱动登记的 Runtime 也没有额外动作，单轮 CLI 不会因此常驻。
-        await self.lifecycle.stop()
+        with contextlib.suppress(Exception):
+            await self.lifecycle.stop()
+        # 进程内计时器：取消仍在跑的倒计时 task，避免关闭后到点触发已关闭的 Runtime。
+        if self.timers is not None:
+            with contextlib.suppress(Exception):
+                self.timers.stop(None)
+        # 旁路通知任务（定时触发/计时器唤醒等）：先取消并等待，避免在 llm/store 关闭后继续写。
+        with contextlib.suppress(Exception):
+            await self._cancel_notice_tasks()
         # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
         # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
         with contextlib.suppress(Exception):
@@ -3252,16 +3267,21 @@ class Runtime(RuntimeSupport):
             await self._close_extract()
         # mock/ha store 没有 close()：只有真正持有连接的对象才需要收尾。
         if self.home_store is not None and hasattr(self.home_store, "close"):
-            self.home_store.close()
+            with contextlib.suppress(Exception):
+                self.home_store.close()
         for connector in self._connectors:
-            await connector.aclose()
-        for client in self._mcp_clients:
+            with contextlib.suppress(Exception):
+                await connector.aclose()
+        for client in list(self._mcp_clients):
             # 关不掉不能阻断其它资源释放：`close()` 是收尾路径，抛异常会让
             # 调用方以为清理失败，但真正泄漏的往往只是最后那个子进程。
             with contextlib.suppress(Exception):
                 await client.close()
+        # 清空引用：重复 close 或热切换路径不会再遍历已关闭的 client。
+        self._mcp_clients.clear()
         if self._vision is not None:
-            await self._vision.aclose()
+            with contextlib.suppress(Exception):
+                await self._vision.aclose()
         # 后台子进程最先收：它们是唯一会**活过本进程**的资源。剩下的都是 socket/文件句柄，
         # 进程退出时操作系统会兜住；漏掉一个还在跑的扫描进程则不会。
         with contextlib.suppress(Exception):
@@ -3284,5 +3304,23 @@ class Runtime(RuntimeSupport):
         if self.browser is not None:
             with contextlib.suppress(Exception):
                 await self.browser.aclose()
-        await self.llm.aclose()
-        await self.store.close()
+        if close_llm:
+            with contextlib.suppress(Exception):
+                await self.llm.aclose()
+        with contextlib.suppress(Exception):
+            await self.store.close()
+
+    async def _cancel_notice_tasks(self, timeout_s: float = 5.0) -> None:
+        """取消并等待在飞旁路任务；超时不响应取消的任务只记录，不挂住关闭流程。"""
+        pending = [task for task in self._notice_tasks if not task.done()]
+        if not pending:
+            return
+        for task in pending:
+            task.cancel()
+        _, still_running = await asyncio.wait(pending, timeout=timeout_s)
+        for task in still_running:
+            task.cancel()
+        if still_running:
+            _LOGGER.warning("runtime close left %d notice task(s) running", len(still_running))
+        else:
+            await asyncio.gather(*pending, return_exceptions=True)
