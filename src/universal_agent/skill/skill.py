@@ -396,6 +396,9 @@ class SkillRegistry:
     def errors(self) -> tuple[SkillLoadError, ...]:
         return self._errors
 
+    def record_error(self, path: Path, message: str) -> None:
+        self._errors = (*self._errors, SkillLoadError(path=path, message=message))
+
     def add(self, skill: Skill) -> None:
         """运行时装入一个技能（安装工具用）。同名直接覆盖，因为调用方已确认过。"""
         self._skills[skill.name] = skill
@@ -554,6 +557,14 @@ class SkillSource(ContextSource):
 
     # 兼容旧名：load 与 activate 语义一致
     load = activate
+
+    def deactivate(self, name: str) -> None:
+        names = list(self._activations.active_for(self._session_id))
+        if name in names:
+            names.remove(name)
+        self._activations.clear_session(self._session_id)
+        for item in names:
+            self._activations.activate(self._session_id, item)
 
     def observe(self, text: str) -> None:
         """用户显式 `/skill-name` 仍然直接激活（可一次多个）。"""

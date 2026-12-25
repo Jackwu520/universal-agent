@@ -1651,6 +1651,25 @@ class TaskMemoryService:
 
     # —— 生命周期 ——
 
+    def bind_goal(self, goal: Any, *, turn: int | None = None) -> bool:
+        snap = self.snapshot
+        task = snap.current_task_id
+        if task is None or goal is None or not _goal_is_active(goal):
+            return False
+        goal_id = str(getattr(goal, "id", "") or "")
+        if snap.current_goal_id == goal_id and snap.current_origin == "goal":
+            return False
+        self._emit_lifecycle(
+            task_id=task,
+            operation="bind_goal",
+            goal_id=goal_id,
+            goal_revision=getattr(goal, "revision", None),
+            previous_task_id=task,
+            origin="goal",
+            turn=turn,
+        )
+        return True
+
     def pause(self, reason: str = "user_pause", *, turn: int | None = None) -> bool:
         snap = self.snapshot
         if not snap.current():
@@ -1669,6 +1688,23 @@ class TaskMemoryService:
             return False
         self._emit_lifecycle(task_id=snap.current_task_id, operation="resume", turn=turn)
         return True
+
+    def share_records(self, record_ids: list[str], *, task_id: str | None = None) -> int:
+        """用户明确指定可共享事实：把这些记录标为可被其他任务引用。"""
+        snap = self.snapshot
+        task = task_id or snap.current_task_id
+        if task is None:
+            return 0
+        valid = [rid for rid in record_ids if rid in snap.records]
+        if not valid:
+            return 0
+        self._emit_lifecycle(
+            task_id=task,
+            operation="share",
+            reason="user_shared_facts",
+            record_ids=valid,
+        )
+        return len(valid)
 
     def finish(
         self,
