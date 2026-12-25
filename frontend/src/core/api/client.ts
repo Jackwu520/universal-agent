@@ -459,6 +459,17 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  /** B3/D1：按 task_id 触发后端权威重新核验（SYSTEM 重算，前端不得伪造 verified）。 */
+  taskReverify: (taskId: string, reason?: string) =>
+    request<{
+      task: {
+        verification?: { verified?: boolean; reason?: string; source?: string } | null
+      }
+    }>(`/tasks/${encodeURIComponent(taskId)}/reverify`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? '' }),
+    }),
+
   /** FIX-05：确认模型提出的要求变更提案（管理会话身份，服务端校验 hash/令牌/版本）。 */
   /** FIX-05/CLOSE-03：确认变更提案——必须携带页面展示的 proposal_hash，
    * 后端不一致返回 409（提案已被替换或已处理）。 */

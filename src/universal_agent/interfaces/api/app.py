@@ -131,6 +131,7 @@ from universal_agent.interfaces.api.requests import (
     UnifiedTaskAutonomyRequest,
     UnifiedTaskControlRequest,
     UnifiedTaskPlanRequest,
+    UnifiedTaskReverifyRequest,
     UnifiedTaskVerifyRequest,
     WorkspaceSwitchRequest,
     WorldToggle,
@@ -3669,6 +3670,89 @@ def create_app(
         )
         try:
             task = get_runtime().unified_tasks.complete(task_id, verification, actor=TaskActor.USER)
+        except TaskManagementError as exc:
+            raise _task_error(exc) from exc
+        return {"task": task.model_dump(mode="json")}
+
+    @api.post("/tasks/{task_id}/reverify", dependencies=_ADMIN_SESSION)
+    async def reverify_unified_task(
+        task_id: str, payload: UnifiedTaskReverifyRequest, request: Request
+    ) -> dict[str, Any]:
+        """B3/D1：对统一任务重跑权威验收器（SYSTEM 来源），不写人工 verified 结论。
+
+        复用 `evaluate_task_verification`（`allow_commands=False` 保持命令型验收
+        权限限制、基线/新鲜度以任务工作区与任务对象为准）：
+        - 无有效验收依据 / 条件未满足 → `verified=False`，不得标 COMPLETED；
+        - 通过 → 由 SYSTEM 记录核验结论并按既有终态链完成；
+        - 已核验完成的重复点击幂等返回，不重复触发终态副作用。
+        """
+        _require_loopback_client(request)
+        rt = get_runtime()
+        service = rt.unified_tasks
+        try:
+            task = service.get(task_id)
+            if task is None:
+                raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+            status = str(getattr(task.status, "value", task.status))
+            if status in ("cancelled", "archived"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "TASK_CONFLICT",
+                        "message": f"task {task_id!r} is {status}; cannot reverify",
+                    },
+                )
+            existing = getattr(task, "verification", None)
+            if status == "completed" and bool(getattr(existing, "verified", False)):
+                # 重复点击：结论与状态未变，不重复通知/修订号自增。
+                return {"task": task.model_dump(mode="json")}
+            workspace: Path | None = None
+            raw_workspace = getattr(getattr(task, "links", None), "workspace", None)
+            if raw_workspace:
+                workspace = Path(raw_workspace)
+            primary = getattr(getattr(task, "links", None), "primary_session_id", None)
+            if workspace is None and primary:
+                # R3-1：任务有主会话时，工作区只能来自该会话自身记录。原会话打开失败
+                # （或会话没有记录 cwd）意味着任务工作区无法确定——不得退回无关的默认
+                # 工作区去做文件验收，否则可能用另一个项目的文件把任务误判为通过。
+                try:
+                    log = await _open(rt, primary)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "TASK_WORKSPACE_UNRESOLVED",
+                            "message": (
+                                f"cannot determine workspace for task {task_id!r}: "
+                                f"session {primary!r} failed to open ({exc}); refusing to "
+                                "verify against the default workspace"
+                            ),
+                        },
+                    ) from exc
+                cwd = getattr(getattr(log, "meta", None), "cwd", None)
+                if not cwd:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "TASK_WORKSPACE_UNRESOLVED",
+                            "message": (
+                                f"cannot determine workspace for task {task_id!r}: "
+                                f"session {primary!r} has no recorded workspace; refusing "
+                                "to verify against the default workspace"
+                            ),
+                        },
+                    )
+                workspace = Path(cwd)
+            if workspace is None:
+                # 无工作区绑定且无主会话的兼容任务（旧调用方未绑定会话）：保留既有
+                # 默认工作区回退，不影响未关联会话的任务核验语义。
+                fallback = getattr(getattr(rt, "settings", None), "workspace", None)
+                if fallback:
+                    workspace = Path(fallback)
+            verification = service.evaluate_task_verification(
+                task_id, workspace=workspace, actor=TaskActor.SYSTEM
+            )
+            task = service.complete(task_id, verification, actor=TaskActor.SYSTEM)
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}

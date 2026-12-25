@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -47,6 +48,60 @@ BLOB_DIR = "blobs"
 # 删除的会话移到这里而不是物理删除。`list_meta` 只遍历一层且要求 meta.json，
 # 所以 `_trash/<session>_<ts>/` 天然不会被当成会话列出来。
 TRASH_DIR = "_trash"
+
+# 同一日志文件的进程内排他锁（跨 store 实例 / to_thread 工作线程共享）。
+# 文件 IO 都在 `asyncio.to_thread` 的线程里做；按解析后的日志路径取同一把锁，
+# 避免并发 flush、取消后仍在执行的写线程、torn-tail 截断互相踩踏。
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _log_path_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+class _PendingAppend:
+    """一次“是否/写到哪”不确定的追加尝试（写入或同步报错，但尾部可能已有本次字节）。
+
+    `payload` 是本次缓冲区原始事件字节（不含为分隔补的前导换行），`write_payload`
+    是实际期望出现在 `start` 起的字节（可能含一个前导 `\n`）。
+    `confirmed_payload_len` 表示 `payload` 前缀中已确认完整落盘的字节数：
+    重试时旧事件已确认落盘但新增事件仍可能失败，此时只记录新增部分，绝不重复追加
+    或回滚已确认的旧事件。
+    """
+
+    __slots__ = ("confirmed_payload_len", "error", "payload", "start", "write_payload")
+
+    def __init__(
+        self,
+        start: int,
+        payload: bytes,
+        write_payload: bytes,
+        error: BaseException,
+        *,
+        confirmed_payload_len: int = 0,
+    ) -> None:
+        self.start = start
+        self.payload = payload
+        self.write_payload = write_payload
+        self.error = error
+        self.confirmed_payload_len = confirmed_payload_len
+
+    @property
+    def error_text(self) -> str:
+        return f"{type(self.error).__name__}: {self.error}"
+
+
+# 按解析后的日志路径登记（与 _PATH_LOCKS 同样的进程内共享范围），读写都在路径锁内。
+_PENDING_APPENDS: dict[str, _PendingAppend] = {}
+# torn tail 安全截断失败时的读取快照与最后完整事件结尾：修复前拒绝对该日志追加。
+_UNRESOLVED_TAILS: dict[str, tuple[bytes, int]] = {}
 
 
 class SessionMeta(StrictModel):
@@ -92,6 +147,15 @@ class JsonlStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._buffers: dict[SessionId, list[str]] = {}
+        # 每会话一把异步锁：串行化 flush（含取消后仍在收尾的后台写线程）。
+        self._flush_locks: dict[SessionId, asyncio.Lock] = {}
+
+    def _flush_lock(self, session_id: SessionId) -> asyncio.Lock:
+        lock = self._flush_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._flush_locks[session_id] = lock
+        return lock
 
     # —— 路径 ——
 
@@ -126,20 +190,393 @@ class JsonlStore:
         self._buffers.setdefault(session_id, []).append(event_to_json(event))
 
     async def flush(self, session_id: SessionId, *, durable: bool = False) -> None:
-        lines = self._buffers.get(session_id)
-        if not lines:
+        """把缓冲追加落盘；只有写入成功后才移除本次已写的缓冲前缀。
+
+        - 每会话串行化：并发 flush 不会各自并发写同一个文件导致行交错/倒序。
+        - 写失败保留缓冲供重试（磁盘尾部回滚在 `_write_sync` 内完成）。
+        - 调用方异步取消时后台写线程可能仍在执行：锁与缓冲清理延后到线程结束，
+          下一个 flush 会等待它完成，不会并发写或重复写同一批事件。
+        """
+        lock = self._flush_lock(session_id)
+        await lock.acquire()
+        released = False
+        try:
+            buffer = self._buffers.get(session_id)
+            if not buffer:
+                released = True
+                lock.release()
+                return
+            flushed = list(buffer)
+            payload = ("\n".join(flushed) + "\n").encode("utf-8")
+            write_task: asyncio.Task[None] = asyncio.ensure_future(
+                asyncio.to_thread(self._write_sync, session_id, payload, durable)
+            )
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # 调用方取消：写线程仍在跑。把"成功则移除已写前缀 / 释放锁"延后到线程结束。
+                def _finish_cancelled(task: asyncio.Future[None]) -> None:
+                    try:
+                        self._finish_flush(session_id, flushed, task, suppress=True)
+                    finally:
+                        lock.release()
+
+                write_task.add_done_callback(_finish_cancelled)
+                released = True
+                raise
+            except BaseException:
+                if not write_task.done():
+
+                    def _finish_abandoned(task: asyncio.Future[None]) -> None:
+                        try:
+                            task.exception()
+                        finally:
+                            lock.release()
+
+                    write_task.add_done_callback(_finish_abandoned)
+                    released = True
+                else:
+                    # 写线程已失败（如 OSError）：缓冲保持原样，释放锁后由调用方重试。
+                    try:
+                        write_task.exception()
+                    finally:
+                        released = True
+                        lock.release()
+                raise
+            self._finish_flush(session_id, flushed, write_task, suppress=False)
+            released = True
+            lock.release()
+        finally:
+            if not released:
+                lock.release()
+
+    def _finish_flush(
+        self,
+        session_id: SessionId,
+        flushed: list[str],
+        task: asyncio.Future[None],
+        *,
+        suppress: bool,
+    ) -> None:
+        try:
+            task.result()
+        except BaseException:
+            # 失败时不删除缓冲：调用方重试会重新写入同一批事件（尾部已由 _write_sync 回滚）。
+            if suppress:
+                return
+            raise
+        self._remove_flushed_prefix(session_id, flushed)
+
+    def _remove_flushed_prefix(self, session_id: SessionId, flushed: list[str]) -> None:
+        """只移除本次成功写入的前缀；写入期间新 append 的事件保留在缓冲中。"""
+        buffer = self._buffers.get(session_id)
+        if not buffer:
             return
-        payload = ("\n".join(lines) + "\n").encode("utf-8")
-        lines.clear()
-        await asyncio.to_thread(self._write_sync, session_id, payload, durable)
+        count = len(flushed)
+        if len(buffer) >= count and buffer[:count] == flushed:
+            del buffer[:count]
 
     def _write_sync(self, session_id: SessionId, payload: bytes, durable: bool) -> None:
         path = self.log_path(session_id)
-        with path.open("ab") as handle:
-            handle.write(payload)
-            handle.flush()
-            if durable:
+        with _log_path_lock(path):
+            key = str(path.resolve())
+            unresolved = _UNRESOLVED_TAILS.get(key)
+            if unresolved is not None:
+                snapshot_raw, good_end = unresolved
+                if not self._truncate_torn_tail(path, snapshot_raw, good_end):
+                    raise SessionError(
+                        "session log has an unresolved torn tail; refusing to append",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": str(session_id)},
+                    )
+                _UNRESOLVED_TAILS.pop(key, None)
+            pending = _PENDING_APPENDS.get(key)
+            confirmed_raw = 0
+            if pending is not None:
+                # R5：未决的旧 payload 必须仍是本次缓冲 payload 的前缀，否则无法判断
+                # 哪些事件已落盘/哪些是新增，明确失败而不是猜测追加。
+                if not payload.startswith(pending.payload):
+                    raise SessionError(
+                        "session log pending append no longer matches buffered events; "
+                        f"refusing to append; original_error={pending.error_text}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={
+                            "session_id": str(session_id),
+                            "original_error": pending.error_text,
+                        },
+                        cause=pending.error,
+                    )
+                mode = self._resolve_pending_append(path, pending)
+                if mode == "reset":
+                    # 起点处没有本次残留（已精确回滚/本就未写入）：重写全部缓冲事件。
+                    _PENDING_APPENDS.pop(key, None)
+                    confirmed_raw = 0
+                elif mode == "prefix":
+                    # 仅已确认前缀仍在盘上，其后的不确定尾字节已回滚：只记录已确认前缀，
+                    # 直到本次完整成功前保留，避免下次重试重复写已确认事件。
+                    confirmed_raw = pending.confirmed_payload_len
+                    sep_len = len(pending.write_payload) - len(pending.payload)
+                    _PENDING_APPENDS[key] = _PendingAppend(
+                        pending.start,
+                        pending.payload[:confirmed_raw],
+                        pending.write_payload[: sep_len + confirmed_raw],
+                        pending.error,
+                        confirmed_payload_len=confirmed_raw,
+                    )
+                else:
+                    # old payload 已完整在盘：绝不重复追加，仅追加其后的新增事件。
+                    confirmed_raw = len(pending.payload)
+                    if mode == "complete_extra" and len(payload) > confirmed_raw:
+                        raise SessionError(
+                            "session log tail has foreign bytes after uncertain append; "
+                            f"refusing to append; original_error={pending.error_text}",
+                            code=ErrorCode.SESSION_CORRUPT,
+                            details={
+                                "session_id": str(session_id),
+                                "original_error": pending.error_text,
+                            },
+                            cause=pending.error,
+                        )
+            remaining = payload[confirmed_raw:]
+            if not remaining:
+                if pending is not None:
+                    if durable:
+                        self._fsync_confirmed_append(path, pending)
+                    _PENDING_APPENDS.pop(key, None)
+                return
+            start = path.stat().st_size if path.exists() else 0
+            write_payload = remaining
+            if start > 0 and not self._ends_with_newline(path, start):
+                # 最后一条完整记录缺尾部换行（崩溃或外部编辑）：先补换行分隔，
+                # 否则新事件会与上一行 JSON 粘连，重读时整条记录解析失败。
+                write_payload = b"\n" + remaining
+            try:
+                with path.open("ab") as handle:
+                    handle.write(write_payload)
+                    handle.flush()
+                    if durable:
+                        os.fsync(handle.fileno())
+            except BaseException as exc:
+                status, rollback_error = self._rollback_partial_append(path, start, write_payload)
+                if status in ("none", "truncated"):
+                    # 本次追加未落盘（或已精确回滚）：保留缓冲与已确认前缀标记，原样抛出供重试。
+                    raise
+                # 结果不确定（完整已落盘但同步失败 / 回滚失败 / 出现他方字节）：
+                # 登记待核对状态并显式失败，保留完整原始异常信息。
+                old_marker = pending if (pending is not None and confirmed_raw > 0) else None
+                if old_marker is not None and write_payload == remaining:
+                    sep_len = len(old_marker.write_payload) - len(old_marker.payload)
+                    base_wp = old_marker.write_payload[: sep_len + confirmed_raw]
+                    _PENDING_APPENDS[key] = _PendingAppend(
+                        old_marker.start,
+                        payload,
+                        base_wp + write_payload,
+                        exc,
+                        confirmed_payload_len=confirmed_raw,
+                    )
+                elif confirmed_raw > 0:
+                    # 已确认前缀之后的写入附带意外分隔字节：只登记新增段，下次显式失败不死循环。
+                    _PENDING_APPENDS[key] = _PendingAppend(start, remaining, write_payload, exc)
+                else:
+                    _PENDING_APPENDS[key] = _PendingAppend(start, payload, write_payload, exc)
+                original_error = f"{type(exc).__name__}: {exc}"
+                raise SessionError(
+                    f"session log append status uncertain: {original_error}; rollback={status}"
+                    + (f" ({rollback_error})" if rollback_error else ""),
+                    code=ErrorCode.SESSION_CORRUPT,
+                    details={
+                        "session_id": str(session_id),
+                        "original_error": original_error,
+                        "rollback": status,
+                        "rollback_error": rollback_error,
+                    },
+                    cause=exc,
+                ) from exc
+            _PENDING_APPENDS.pop(key, None)
+            return
+
+    def _fsync_confirmed_append(self, path: Path, pending: _PendingAppend) -> None:
+        """pending 覆盖的字节已确认在盘，durable 追加补 fsync；失败显式报错并保留未决记录。"""
+        try:
+            with path.open("r+b") as handle:
                 os.fsync(handle.fileno())
+        except OSError as exc:
+            raise SessionError(
+                "previous append is on disk but fsync is still failing: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=pending.error,
+            ) from exc
+
+    def _resolve_pending_append(self, path: Path, pending: _PendingAppend) -> str:
+        """核对上次“结果不确定”的写入在磁盘上的实际状态。
+
+        返回：
+        - "reset"：起点处没有本次残留（或已精确回滚），可从当前文件尾重写全部缓冲事件；
+        - "prefix"：仅已确认前缀（`confirmed_payload_len`）在盘，其后不确定尾已精确回滚；
+        - "complete"：pending.payload 已完整在盘，其后无额外字节；
+        - "complete_extra"：pending.payload 已完整在盘，其后另有他方字节（不删除他方数据）。
+        无法安全判断时显式失败，绝不重复追加，也不截断他方数据。
+        """
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            raise SessionError(
+                "cannot verify previous uncertain append: stat failed: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=exc,
+            ) from exc
+        if size < pending.start:
+            return "reset"
+        try:
+            with path.open("rb") as handle:
+                handle.seek(pending.start)
+                tail = handle.read()
+        except OSError as exc:
+            raise SessionError(
+                "cannot verify previous uncertain append: read failed: "
+                f"{type(exc).__name__}: {exc}; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=exc,
+            ) from exc
+        wp = pending.write_payload
+        sep_len = len(wp) - len(pending.payload)
+        confirmed_w = sep_len + pending.confirmed_payload_len
+        if confirmed_w > 0:
+            if len(tail) < confirmed_w or tail[:confirmed_w] != wp[:confirmed_w]:
+                raise SessionError(
+                    "session log previously confirmed append no longer matches disk; "
+                    f"refusing to append; original_error={pending.error_text}",
+                    code=ErrorCode.SESSION_CORRUPT,
+                    details={"original_error": pending.error_text},
+                    cause=pending.error,
+                )
+            expected_rest = wp[confirmed_w:]
+            actual_rest = tail[confirmed_w:]
+            if actual_rest.startswith(expected_rest):
+                return "complete_extra" if len(actual_rest) > len(expected_rest) else "complete"
+            if expected_rest.startswith(actual_rest):
+                # 仅已确认前缀之后的新增字节不确定：只回滚这一段，保留全部已确认旧事件。
+                if actual_rest:
+                    status, rollback_error = self._rollback_partial_append(
+                        path, pending.start + confirmed_w, expected_rest
+                    )
+                    if status not in ("none", "truncated"):
+                        raise SessionError(
+                            "cannot roll back uncertain append suffix: "
+                            f"status={status}"
+                            + (f" ({rollback_error})" if rollback_error else "")
+                            + f"; original_error={pending.error_text}",
+                            code=ErrorCode.SESSION_CORRUPT,
+                            details={
+                                "original_error": pending.error_text,
+                                "rollback": status,
+                                "rollback_error": rollback_error,
+                            },
+                            cause=pending.error,
+                        )
+                return "prefix"
+            raise SessionError(
+                "session log tail changed after uncertain append (foreign content); "
+                f"refusing to append; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={"original_error": pending.error_text},
+                cause=pending.error,
+            )
+        if tail.startswith(wp):
+            return "complete_extra" if len(tail) > len(wp) else "complete"
+        if wp.startswith(tail):
+            # 尾部只是本次期望字节的前缀：再尝试精确回滚。
+            status, rollback_error = self._rollback_partial_append(path, pending.start, wp)
+            if status in ("none", "truncated"):
+                return "reset"
+            raise SessionError(
+                "cannot roll back previous uncertain append tail: "
+                f"status={status}"
+                + (f" ({rollback_error})" if rollback_error else "")
+                + f"; original_error={pending.error_text}",
+                code=ErrorCode.SESSION_CORRUPT,
+                details={
+                    "original_error": pending.error_text,
+                    "rollback": status,
+                    "rollback_error": rollback_error,
+                },
+                cause=pending.error,
+            )
+        raise SessionError(
+            "session log tail changed after uncertain append (foreign content); "
+            f"refusing to append; original_error={pending.error_text}",
+            code=ErrorCode.SESSION_CORRUPT,
+            details={"original_error": pending.error_text},
+            cause=pending.error,
+        )
+
+    @staticmethod
+    def _ends_with_newline(path: Path, size: int) -> bool:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(size - 1)
+                return handle.read(1) == b"\n"
+        except OSError:
+            # 无法确认时按“缺换行”处理：多一个空行对解析无害，粘连会让历史不可读。
+            return False
+
+    @staticmethod
+    def _rollback_partial_append(path: Path, start: int, payload: bytes) -> tuple[str, str]:
+        """核对并回滚本次失败写入落到尾部的字节。
+
+        返回 (status, error_text)：
+        - "none"：文件不存在或尾部未增长，没有本次残留；
+        - "truncated"：尾部恰为本次 payload 前缀且已截回 start；
+        - "already_present"：尾部已包含完整 payload（可能其后还有他方字节），不截断；
+        - "failed"：需要回滚但无法确认/截断失败，磁盘状态不确定；
+        - "foreign"：尾部内容与本次 payload 不匹配（他方写入），不得截断。
+        """
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return "none", ""
+        if size <= start:
+            return "none", ""
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError as exc:
+            return "failed", f"{type(exc).__name__}: {exc}"
+        try:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            length = end - start
+            if length <= 0:
+                return "none", ""
+            read_len = min(length, len(payload))
+            os.lseek(fd, start, os.SEEK_SET)
+            chunks: list[bytes] = []
+            remaining = read_len
+            while remaining > 0:
+                chunk = os.read(fd, remaining)
+                if not chunk:
+                    return "failed", "short read while verifying tail"
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            if b"".join(chunks) != payload[:read_len]:
+                return "foreign", ""
+            if length >= len(payload):
+                return "already_present", ""
+            try:
+                os.ftruncate(fd, start)
+            except OSError as exc:
+                return "failed", f"{type(exc).__name__}: {exc}"
+            return "truncated", ""
+        except OSError as exc:
+            return "failed", f"{type(exc).__name__}: {exc}"
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     # —— 读 ——
 
@@ -151,48 +588,96 @@ class JsonlStore:
         if not path.exists():
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
 
-        raw = path.read_bytes()
-        events: list[SessionEvent] = []
-        offset = 0
-        good_end = 0
-
-        for line in raw.splitlines(keepends=True):
-            start = offset
-            offset += len(line)
-            if not line.strip():
-                good_end = offset
-                continue
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                if offset >= len(raw):
-                    # torn tail：进程在写这一行时被杀。截断到最后一个完整事件。
-                    path.write_bytes(raw[:good_end])
+        with _log_path_lock(path):
+            key = str(path.resolve())
+            raw = path.read_bytes()
+            events: list[SessionEvent] = []
+            good_end = 0
+            # 按字节 '\n' 切分（不能用 bytes.splitlines：损坏尾部里的裸 \r/控制字符
+            # 会被当成换行切碎，使真正的中间损坏被误判成尾部）。
+            slices: list[tuple[int, bytes]] = []
+            cursor = 0
+            while cursor < len(raw):
+                newline = raw.find(b"\n", cursor)
+                if newline == -1:
+                    slices.append((cursor, raw[cursor:]))
                     break
-                raise SessionError(
-                    f"corrupt session log at byte {start}",
-                    code=ErrorCode.SESSION_CORRUPT,
-                    details={"session_id": session_id, "byte_offset": start},
-                ) from None
-            try:
-                event = SessionEvent.model_validate(payload)
-            except ValidationError as exc:
-                # JSON 合法但事件不合法：这是版本/类型问题，不是断电，绝不截断。
-                raise SessionError(
-                    f"invalid event at seq {len(events)}: {exc}",
-                    code=ErrorCode.SESSION_CORRUPT,
-                    details={"session_id": session_id, "byte_offset": start},
-                ) from exc
-            if event.seq != len(events):
-                raise SessionError(
-                    f"event sequence gap: expected {len(events)}, got {event.seq}",
-                    code=ErrorCode.SESSION_SEQ_GAP,
-                    details={"session_id": session_id, "expected": len(events), "got": event.seq},
-                )
-            events.append(event)
-            good_end = offset
+                slices.append((cursor, raw[cursor : newline + 1]))
+                cursor = newline + 1
+            tail_unresolved = False
 
-        return events
+            for start, line in slices:
+                offset = start + len(line)
+                if not line.strip():
+                    good_end = offset
+                    continue
+                try:
+                    payload = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    if offset >= len(raw):
+                        # torn tail：进程在写这一行时被杀（可能截在 UTF-8 多字节中间）。
+                        # 仅在确认文件未被其他写入者改动时原地截断到最后完整事件；
+                        # 截断失败时保留文件原样并登记未决尾部，阻止后续追加造成二次损坏。
+                        if self._truncate_torn_tail(path, raw, good_end):
+                            _UNRESOLVED_TAILS.pop(key, None)
+                        else:
+                            _UNRESOLVED_TAILS[key] = (raw, good_end)
+                            tail_unresolved = True
+                        break
+                    raise SessionError(
+                        f"corrupt session log at byte {start}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": str(session_id), "byte_offset": start},
+                    ) from None
+                try:
+                    event = SessionEvent.model_validate(payload)
+                except ValidationError as exc:
+                    # JSON 合法但事件不合法：这是版本/类型问题，不是断电，绝不截断。
+                    raise SessionError(
+                        f"invalid event at seq {len(events)}: {exc}",
+                        code=ErrorCode.SESSION_CORRUPT,
+                        details={"session_id": str(session_id), "byte_offset": start},
+                    ) from exc
+                if event.seq != len(events):
+                    raise SessionError(
+                        f"event sequence gap: expected {len(events)}, got {event.seq}",
+                        code=ErrorCode.SESSION_SEQ_GAP,
+                        details={
+                            "session_id": str(session_id),
+                            "expected": len(events),
+                            "got": event.seq,
+                        },
+                    )
+                events.append(event)
+                good_end = offset
+
+            if not tail_unresolved:
+                _UNRESOLVED_TAILS.pop(key, None)
+            return events
+
+    @staticmethod
+    def _truncate_torn_tail(path: Path, snapshot_raw: bytes, good_end: int) -> bool:
+        """只在能确认文件未被其他写入者改动时截掉 torn tail（保留全部有效事件）。
+
+        不整文件重写：打开同一文件 `r+b` 读取当前完整字节并逐字节比对解析快照；
+        一致才 `seek(good_end)+truncate()`，只截掉尾部损坏字节，之前的完整事件
+        原封不动。若文件已变化或无法打开写句柄，放弃截断而非用旧快照覆盖。
+        """
+        try:
+            with path.open("r+b") as handle:
+                current = handle.read()
+                if current != snapshot_raw:
+                    return False
+                handle.seek(good_end)
+                handle.truncate()
+                handle.flush()
+                try:
+                    os.fsync(handle.fileno())
+                except OSError:
+                    pass
+                return True
+        except OSError:
+            return False
 
     async def read_meta(self, session_id: SessionId) -> SessionMeta:
         return await asyncio.to_thread(self._read_meta_sync, session_id)
@@ -257,12 +742,16 @@ class JsonlStore:
         directory = self.session_dir(session_id)
         if not directory.exists():
             raise SessionError(f"session not found: {session_id}", code=ErrorCode.SESSION_NOT_FOUND)
-        # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
-        self._buffers.pop(session_id, None)
-        trash = self.root / TRASH_DIR
-        trash.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-        directory.rename(trash / f"{session_id}_{stamp}")
+        with _log_path_lock(self.log_path(session_id)):
+            # 先丢缓冲：否则后续 flush 会把已删除会话的事件文件重新创建出来。
+            self._buffers.pop(session_id, None)
+            key = str(self.log_path(session_id).resolve())
+            _PENDING_APPENDS.pop(key, None)
+            _UNRESOLVED_TAILS.pop(key, None)
+            trash = self.root / TRASH_DIR
+            trash.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+            directory.rename(trash / f"{session_id}_{stamp}")
 
 
 class BlobStore:

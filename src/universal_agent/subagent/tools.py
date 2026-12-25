@@ -89,6 +89,7 @@ class SubagentRunRegistryLike(Protocol):
         title: str,
         body: Callable[[CancelToken], Awaitable[tuple[str, str, str, int]]],
         parent_cancel: CancelToken | None = None,
+        task_id: str | None = None,
     ) -> Any: ...
 
     def get(self, run_id: str) -> Any: ...
@@ -157,6 +158,60 @@ def _background_mode(args: TaskArgs) -> bool:
     return args.mode == "background" and args.readonly
 
 
+def _task_status_value(task: object) -> str:
+    status = getattr(task, "status", None)
+    value = getattr(status, "value", status)
+    return value if isinstance(value, str) else ""
+
+
+def _task_primary_session(task: object) -> str | None:
+    links = getattr(task, "links", None)
+    session_id = getattr(links, "primary_session_id", None)
+    return session_id if isinstance(session_id, str) else None
+
+
+def _background_task_id(ctx: ToolContext) -> str | None:
+    """后台子代理归属的统一任务 id；无法确认真实归属时返回 None。
+
+    经既有服务袋取 `unified_task` 服务（duck typing，不 import task 域，避免分层倒挂）：
+    - 缺失/异常/无当前任务 → None（保持无统一任务会话的后台提交兼容）；
+    - 只绑定活动任务（ACTIVE）：PENDING/PAUSED/BLOCKED 均不绑定；
+    - 同会话若存在多个活动任务（旧任务未终态、已被新任务替代）则无法确认唯一真实
+      归属 → 保守返回 None，宁可不绑定也不误绑到旧/被替代任务。
+    """
+    service = ctx.services.get("unified_task")
+    if service is None:
+        return None
+    try:
+        current = service.current_for_session(ctx.session_id)  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    if current is None:
+        return None
+    task_id = getattr(current, "id", None)
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    if _task_status_value(current) != "active":
+        return None
+    bound_session = _task_primary_session(current)
+    if bound_session is not None and bound_session != ctx.session_id:
+        return None
+    list_tasks = getattr(service, "list_tasks", None)
+    if callable(list_tasks):
+        try:
+            active_ids = {
+                str(getattr(task, "id", ""))
+                for task in list(list_tasks())
+                if _task_primary_session(task) == ctx.session_id
+                and _task_status_value(task) == "active"
+            }
+        except Exception:
+            return None
+        if active_ids != {task_id}:
+            return None
+    return task_id
+
+
 def build_task_tool() -> ToolDefinition:
     async def task(ctx: ToolContext, args: TaskArgs) -> ToolOutcome:
         spawner = ctx.services.get("subagent")
@@ -204,6 +259,7 @@ def build_task_tool() -> ToolDefinition:
                 title=args.description,
                 body=run_body,
                 parent_cancel=ctx.cancel,
+                task_id=_background_task_id(ctx),
             )
             return ToolOutcome(
                 content=(
