@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
+from universal_agent.task import scope
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
@@ -119,75 +120,23 @@ class OrchestrationServiceLike(Protocol):
 
 
 def _normalize_pattern(pattern: str) -> str:
-    """owns 模式规范化（与装配层 `normalize_rel` 同一口径：反斜杠→'/'、去 './'、去首尾空白）。"""
-    text = pattern.strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    return text
+    """薄适配：工具层只规范化相对路径，末尾 '/' 的目录通配在重叠判断时由公共模块补齐。"""
+    return scope.normalize_rel(pattern)
 
 
 def _check_own_pattern(batch_id: str, pattern: str) -> None:
-    text = pattern.strip()
-    if not text or len(text) > _OWN_PATTERN_MAX:
-        raise ValueError(f"批次 {batch_id} 的 owns 元素必须为 1..{_OWN_PATTERN_MAX} 个字符")
-    if ".." in text:
-        raise ValueError(f"批次 {batch_id} 的 owns 元素不能包含 '..'：{pattern!r}")
-    normalized = _normalize_pattern(text)
-    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
-        raise ValueError(f"批次 {batch_id} 的 owns 元素必须是相对工作区的路径模式：{pattern!r}")
+    scope.normalize_own_pattern(batch_id, pattern, _OWN_PATTERN_MAX)
 
 
-def _literal_prefix(pattern: str) -> tuple[str, bool]:
-    """返回 (首个通配符之前的字面前缀, 是否含通配符)。"""
-    for index, char in enumerate(pattern):
-        if char in "*?[":
-            return pattern[:index], True
-    return pattern, False
-
-
-def _owns_patterns_overlap(left: str, right: str) -> bool:
-    """两个 owns glob 是否可能匹配同一路径（保守判断：证据不足时按重叠处理）。"""
-    a = _normalize_pattern(left)
-    b = _normalize_pattern(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    if a.endswith("/"):
-        a = a + "**"
-    if b.endswith("/"):
-        b = b + "**"
-    pa, wa = _literal_prefix(a)
-    pb, wb = _literal_prefix(b)
-    if pa == pb:
-        return True
-    if pb.startswith(pa) and (pa.endswith("/") or wa):
-        return True
-    if pa.startswith(pb) and (pb.endswith("/") or wb):
-        return True
-    return False
-
-
-def _owns_overlap(left: list[str], right: list[str]) -> bool:
-    return any(_owns_patterns_overlap(a, b) for a in left for b in right)
+_literal_prefix = scope.literal_prefix
+_owns_patterns_overlap = scope.patterns_overlap
+_owns_overlap = scope.owns_overlap
 
 
 def _check_ownership_conflicts(batches: list[BatchSpec]) -> None:
     """owns 有交叉的两批次必须存在（传递）依赖关系，否则并发写同一文件无法归因。"""
     deps: dict[str, list[str]] = {batch.id: list(batch.depends_on) for batch in batches}
-
-    def reachable(start: str) -> set[str]:
-        seen: set[str] = set()
-        frontier = list(deps.get(start, ()))
-        while frontier:
-            current = frontier.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            frontier.extend(deps.get(current, ()))
-        return seen
-
-    closures = {batch.id: reachable(batch.id) for batch in batches}
+    closures = {batch.id: scope.reachable_nodes(deps, batch.id) for batch in batches}
     for index, left in enumerate(batches):
         for right in batches[index + 1 :]:
             if not _owns_overlap(left.owns, right.owns):
@@ -202,25 +151,7 @@ def _check_ownership_conflicts(batches: list[BatchSpec]) -> None:
 
 def _check_cycles(batches: list[BatchSpec]) -> None:
     deps: dict[str, list[str]] = {batch.id: list(batch.depends_on) for batch in batches}
-    state: dict[str, int] = {}
-    stack: list[str] = []
-
-    def visit(node: str) -> None:
-        current = state.get(node, 0)
-        if current == 1:
-            cycle = " -> ".join([*stack[stack.index(node) :], node])
-            raise ValueError(f"批次依赖成环：{cycle}")
-        if current == 2:
-            return
-        state[node] = 1
-        stack.append(node)
-        for dep in deps.get(node, ()):
-            visit(dep)
-        stack.pop()
-        state[node] = 2
-
-    for batch in batches:
-        visit(batch.id)
+    scope.check_batch_cycles(deps, [batch.id for batch in batches])
 
 
 class BatchSpec(BaseModel):
