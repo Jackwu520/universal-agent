@@ -10,15 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.bootstrap import application as application_module
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.task import TaskActor
+from universal_agent.mcp.client import McpStdioClient
 from universal_agent.model.registry import LlmRegistry, ModelSelection
+from universal_agent.notification.service import NotificationService
 from universal_agent.security.permission import PermissionMode
 from universal_agent.subagent.tools import SubagentRequest
 
@@ -299,3 +307,185 @@ async def test_close_cancels_in_flight_notice_tasks(tmp_path: Path) -> None:
 
     assert cancelled.is_set()
     assert not runtime._notice_tasks
+
+
+# —— B2：Runtime.create 初始化中途失败/取消时的资源回收 ——
+
+MCP_SERVER = Path(__file__).parents[1] / "fixtures" / "mcp_echo_server.py"
+
+
+def _mcp_settings(tmp_path: Path, **overrides: object) -> dict[str, object]:
+    servers = tmp_path / "mcp.json"
+    servers.write_text(
+        json.dumps(
+            {
+                "servers": [
+                    {
+                        "name": "echo",
+                        "command": [sys.executable, str(MCP_SERVER)],
+                        "enabled": True,
+                        "prefix": "t",
+                        "timeout_s": 20,
+                        "world": "mobile",
+                        "danger_by_tool": {"echo": "read", "picture": "read"},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload: dict[str, object] = {
+        "mcp_servers_file": servers,
+        "allow_external_tools": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _track_mcp_starts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[McpStdioClient, Any]]:
+    started: list[tuple[McpStdioClient, Any]] = []
+    real = application_module.load_mcp_server
+
+    async def tracking(spec: Any, **kwargs: Any) -> Any:
+        client, definitions = await real(spec, **kwargs)
+        started.append((client, client._proc))
+        return client, definitions
+
+    monkeypatch.setattr(application_module, "load_mcp_server", tracking)
+    return started
+
+
+async def test_create_failure_after_mcp_start_closes_child_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _track_mcp_starts(monkeypatch)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path, web_provider="bogus"))
+
+    with pytest.raises(ValueError, match="unknown UA_WEB_PROVIDER"):
+        await Runtime.create(settings, llm=_registry())
+
+    assert len(started) == 1
+    client, proc = started[0]
+    assert proc is not None
+    assert proc.returncode is not None, "已启动的 MCP 子进程必须在启动失败时被回收"
+    assert client._proc is None
+
+
+async def test_create_failure_after_runtime_built_closes_owned_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _track_mcp_starts(monkeypatch)
+
+    async def broken_recover(self: NotificationService) -> dict[str, int]:
+        raise RuntimeError("notification recover exploded")
+
+    monkeypatch.setattr(NotificationService, "recover", broken_recover)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path))
+
+    with pytest.raises(RuntimeError, match="notification recover exploded"):
+        await Runtime.create(settings, llm=_registry())
+
+    assert len(started) == 1
+    client, proc = started[0]
+    assert proc is not None
+    assert proc.returncode is not None
+    assert client._proc is None
+
+
+async def test_create_failure_does_not_close_caller_shared_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry()
+    aclose_calls = {"count": 0}
+    original_aclose = registry.aclose
+
+    async def counting_aclose() -> None:
+        aclose_calls["count"] += 1
+        await original_aclose()
+
+    registry.aclose = counting_aclose  # type: ignore[method-assign]
+
+    # 失败点在 Runtime 构造之前（MCP 启动之后）。
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path, web_provider="bogus"))
+    with pytest.raises(ValueError, match="unknown UA_WEB_PROVIDER"):
+        await Runtime.create(settings, llm=registry)
+    assert aclose_calls["count"] == 0
+
+    # 失败点在 Runtime 构造之后。
+    async def broken_recover(self: NotificationService) -> dict[str, int]:
+        raise RuntimeError("recover failed")
+
+    monkeypatch.setattr(NotificationService, "recover", broken_recover)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path))
+    with pytest.raises(RuntimeError, match="recover failed"):
+        await Runtime.create(settings, llm=registry)
+    assert aclose_calls["count"] == 0
+
+
+async def test_create_failure_cleanup_error_does_not_mask_original_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _track_mcp_starts(monkeypatch)
+
+    from universal_agent.session.store import JsonlStore
+
+    def broken_store_close(self: JsonlStore) -> None:
+        raise RuntimeError("store close exploded")
+
+    monkeypatch.setattr(JsonlStore, "close", broken_store_close)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path, web_provider="bogus"))
+
+    with pytest.raises(ValueError, match="unknown UA_WEB_PROVIDER"):
+        await Runtime.create(settings, llm=_registry())
+
+    # 清理阶段 store.close 抛错不能掩盖原始启动异常，也不能阻断更早登记资源的释放。
+    assert len(started) == 1
+    client, proc = started[0]
+    assert proc is not None
+    assert proc.returncode is not None
+    assert client._proc is None
+
+
+async def test_create_cancelled_while_starting_releases_started_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _track_mcp_starts(monkeypatch)
+    entered = asyncio.Event()
+
+    async def blocking_recover(self: NotificationService) -> dict[str, int]:
+        entered.set()
+        await asyncio.sleep(3600)
+        return {}
+
+    monkeypatch.setattr(NotificationService, "recover", blocking_recover)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path))
+
+    task = asyncio.create_task(Runtime.create(settings, llm=_registry()))
+    await asyncio.wait_for(entered.wait(), timeout=20)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(started) == 1
+    client, proc = started[0]
+    assert proc is not None
+    assert proc.returncode is not None
+    assert client._proc is None
+
+
+async def test_close_terminates_mcp_child_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = _track_mcp_starts(monkeypatch)
+    settings = _settings(tmp_path, **_mcp_settings(tmp_path))
+
+    runtime = await Runtime.create(settings, llm=_registry())
+    assert len(started) == 1
+    client, proc = started[0]
+    assert proc is not None
+    assert proc.returncode is None, "子进程在 Runtime 存活期间应仍在运行"
+
+    await runtime.close()
+    assert proc.returncode is not None, "Runtime.close() 必须回收 record 持有的 MCP 子进程"
+    assert client._proc is None
+    await runtime.close()

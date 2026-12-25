@@ -25,6 +25,7 @@ PersistentTaskDriver 只在 API lifespan 启动；后续的常驻组件如果继
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -184,10 +185,67 @@ class RuntimeLifecycle:
                 _LOGGER.exception("service %s stop failed", service.name)
 
 
+class StartupCleanup:
+    """启动期资源登记与失败回滚（一次性；不替代 Runtime 的常规生命周期）。
+
+    只解决一件事：构造函数在造到一半失败时，把**本次已创建且归自己所有**的资源按
+    创建顺序的逆序释放。不是通用服务容器——不启动、不注册、不做依赖解析。
+
+    - `track(name, closer)`：登记 owned 资源；`aclose()` 时按 LIFO 逐个释放，
+      单步抛错只记日志，不阻断其余步骤，也不向外抛清理异常。
+    - `attach(close)`：Runtime 构造成功后把所有权移交给 Runtime，丢弃逐项登记，
+      改由 `Runtime.close()` 统一回收（避免同一资源被关两次）。
+    - `commit()`：启动成功后解除清理；`aclose()` 幂等。
+    """
+
+    def __init__(self) -> None:
+        self._steps: list[tuple[str, Callable[[], object]]] = []
+        self._attached: Callable[[], object] | None = None
+        self._finished = False
+
+    def track(self, name: str, closer: Callable[[], object]) -> None:
+        if self._finished or self._attached is not None:
+            raise LifecycleError("startup cleanup already handed over; cannot track more resources")
+        self._steps.append((name, closer))
+
+    def attach(self, close: Callable[[], object]) -> None:
+        if self._finished:
+            raise LifecycleError("startup cleanup already finished")
+        self._steps.clear()
+        self._attached = close
+
+    def commit(self) -> None:
+        self._steps.clear()
+        self._attached = None
+        self._finished = True
+
+    async def aclose(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        attached, self._attached = self._attached, None
+        if attached is not None:
+            await self._run("runtime", attached)
+            return
+        steps, self._steps = self._steps, []
+        for name, closer in reversed(steps):
+            await self._run(name, closer)
+
+    @staticmethod
+    async def _run(name: str, closer: Callable[[], object]) -> None:
+        try:
+            result = closer()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            _LOGGER.exception("startup cleanup step %s failed", name)
+
+
 __all__ = [
     "LifecycleError",
     "LifecycleState",
     "ManagedService",
     "RuntimeLifecycle",
     "ServicePhase",
+    "StartupCleanup",
 ]
