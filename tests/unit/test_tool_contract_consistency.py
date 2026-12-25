@@ -56,6 +56,7 @@ from universal_agent.tool.types import (
 )
 from universal_agent.voice.tools import build_voice_tools
 from universal_agent.world.browser.tools import build_browser_tools
+from universal_agent.world.desktop.tools import build_desktop_tools
 from universal_agent.world.generation.tools import build_generation_tools
 
 
@@ -92,6 +93,7 @@ def _all_tool_defs() -> list[ToolDefinition]:
         *build_llm_media_tools(),
         *build_generation_tools(),
         *build_browser_tools(),
+        *build_desktop_tools(),
     ]
 
 

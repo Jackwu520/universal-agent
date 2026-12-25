@@ -1942,7 +1942,7 @@ class Agent(AgentSupport):
         (
             "设备与外部服务",
             frozenset(),
-            frozenset({"mobile", "home", "music", "computer"}),
+            frozenset({"mobile", "home", "music", "computer", "desktop"}),
             ("chart_", "diagram_", "install_"),
         ),
     )

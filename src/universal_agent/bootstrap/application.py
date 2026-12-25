@@ -225,6 +225,8 @@ from universal_agent.voice.service import VoiceService
 from universal_agent.voice.tools import build_voice_tools
 from universal_agent.world.browser.runtime import BrowserRuntime, playwright_available
 from universal_agent.world.browser.tools import build_browser_tools
+from universal_agent.world.desktop.controller import DesktopControl
+from universal_agent.world.desktop.tools import build_desktop_tools
 from universal_agent.world.generation.service import (
     GenerationKind,
     GenerationProvider,
@@ -773,6 +775,9 @@ class Runtime(RuntimeSupport):
         # P2-4 内置浏览器（Playwright 可选依赖）：由 create() 在可用时装配；
         # 直接构造 Runtime 的测试保持 None（浏览器世界组不注册）。
         self.browser: BrowserRuntime | None = None
+        # P2-5 Windows 桌面控制：所有平台都装配（非 Windows 调用返回不可用），
+        # 由 create() 装配；直接构造 Runtime 的测试保持 None（工具返回未装配）。
+        self.desktop_control: DesktopControl | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -1078,6 +1083,11 @@ class Runtime(RuntimeSupport):
         if playwright_available():
             browser_runtime = BrowserRuntime(attachments=attachments)
             browser_definitions = tuple(build_browser_tools())
+        # P2-5 桌面控制：控制模式状态是进程级的（跨会话可见、进模式须逐次确认），
+        # 所有平台都装配并注册工具；非 Windows 调用 app_control / windows_control_mode
+        # 会得到明确的不可用错误（query_app_action 是静态目录，始终可用）。
+        desktop_control = DesktopControl(clock=clock)
+        desktop_definitions = tuple(build_desktop_tools())
         # World 的装配只有这几行。接入第二个世界改的是"装哪个工具集"与"用哪个 store"，
         # 不是"Agent 怎么跑"。capability 定义（caps.py）两边共用。
         # 世界的工具不再直接 `tools.extend`：留成 `WorldGroup`，前端才能整体开关。
@@ -1467,6 +1477,23 @@ class Runtime(RuntimeSupport):
             )
         )
 
+        # P2-5 Windows 桌面控制：所有平台都装（非 Windows 调用返回不可用错误）；
+        # 进入控制模式必须经 windows_control_mode 审批，任务结束交还控制。
+        worlds.append(
+            WorldGroup(
+                name="desktop",
+                label="桌面控制",
+                detail=(
+                    "Windows 桌面控制（ctypes Win32）：窗口枚举/聚焦/移动、点击、输入、"
+                    "按键与截屏；输入/点击/截屏前须先进入控制模式（逐次确认），结束即退出"
+                    if desktop_control.available
+                    else f"当前平台（{desktop_control.platform}）不支持："
+                    "仅 Windows 提供桌面控制，调用会返回不可用"
+                ),
+                definitions=desktop_definitions,
+            )
+        )
+
         # 音乐世界（M0）：读当前曲目 / 搜歌 / 把用户送到能播的页面。
         # `off` 时 `build_music_tools()` 返回空、整组不存在——模型看不到音乐工具，
         # 也就不会声称自己能放歌。与 web 同一条 fail-closed 规矩。
@@ -1698,6 +1725,8 @@ class Runtime(RuntimeSupport):
         )
         # P2-4：内置浏览器运行时（Playwright 可用时在前面世界装配处创建）。
         runtime.browser = browser_runtime
+        # P2-5：桌面控制服务（控制模式状态 + 控制器；非 Windows 仍装配，调用时明确不可用）。
+        runtime.desktop_control = desktop_control
         # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
         # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
         # 经 `on_routed` 让宿主同步常驻会话的 `meta.cwd`（无宿主时只由管理器写盘）。

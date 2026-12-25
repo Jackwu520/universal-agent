@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     from universal_agent.tool.spill import SpillStore
     from universal_agent.voice.service import VoiceService
     from universal_agent.world.browser.runtime import BrowserRuntime
+    from universal_agent.world.desktop.controller import DesktopControl
     from universal_agent.world.generation.service import GenerationService
 
 _LOGGER = logging.getLogger(__name__)
@@ -578,6 +579,8 @@ class RuntimeSupport:
     generation: GenerationService | None
     # P2-4 内置浏览器（Playwright 可选依赖）：Runtime.create 装配；无 Playwright 时为 None。
     browser: BrowserRuntime | None
+    # P2-5 Windows 桌面控制服务：Runtime.create 装配；直接构造 Runtime 的测试为 None。
+    desktop_control: DesktopControl | None
     reminders: ReminderScheduler | None
     proactive: ProactiveEngine | None
     heartbeat: HeartbeatService | None
@@ -1517,6 +1520,10 @@ class RuntimeSupport:
         browser = getattr(self, "browser", None)
         if browser is not None:
             services["browser"] = browser
+        # P2-5：Windows 桌面控制服务（控制模式状态 + 控制器）。
+        desktop_control = getattr(self, "desktop_control", None)
+        if desktop_control is not None:
+            services["desktop_control"] = desktop_control
         # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
         # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
         if self.heartbeat is not None:
