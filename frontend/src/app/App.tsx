@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import type { CSSProperties } from 'react'
 
 import type { AvatarMood } from '../avatar/AvatarStage'
-import { api, errorText } from '../core/api/client'
+import { ApiError, api, errorText } from '../core/api/client'
 import { streamTurn } from '../core/api/stream'
 import type {
   ApprovalRequest,
@@ -167,6 +167,16 @@ const VIEW_TITLES: Record<Exclude<View, 'chat'>, string> = {
   settings: '系统设置',
 }
 
+/**
+ * B4(12-03)：审批提交失败是否属于“结果不确定”。
+ * 连不上后端（status=0）、超时/网关错误与 5xx 时请求可能已到达并已生效，必须重新
+ * 查询权威审批状态；明确 4xx 则本次提交被后端拒绝，保持原状态等待重试。
+ */
+function isUncertainDecisionError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return true
+  return err.status === 0 || err.status === 408 || err.status === 504 || err.status >= 500
+}
+
 export default function App() {
   const [sessions, setSessions] = useState<SessionMeta[]>([])
   const [currentId, setCurrentId] = useState<string | null>(null)
@@ -192,6 +202,8 @@ export default function App() {
   const [dismissedQuestionId, setDismissedQuestionId] = useState<string | null>(null)
   // tool_call_id → must_confirm：来自会话事件 approval/asked（/approvals 路由暂不含该字段）。
   const approvalMetaRef = useRef<Map<string, boolean>>(new Map())
+  // B4(12-03)：正在提交中的审批（`sessionId:tool_call_id`），防止重复点击/轮询并发重发。
+  const decideInFlightRef = useRef<Set<string>>(new Set())
   const [error, setError] = useState<string | null>(null)
   // 案头鲸的「干完了」只演 4 秒：时间戳到了自动收回，不然它会一直笑。
   const [doneUntil, setDoneUntil] = useState(0)
@@ -954,19 +966,37 @@ export default function App() {
           // 但不会被记为“本会话已批准”（记忆授权只走显式点击）。
           const auto =
             permission === 'allow'
-              ? list.filter((item) => item.must_confirm === false)
+              ? list.filter(
+                  (item) =>
+                    item.must_confirm === false &&
+                    !decideInFlightRef.current.has(`${currentId}:${item.tool_call_id}`),
+                )
               : []
           if (auto.length > 0) {
+            const resolvedAutoIds = new Set<string>()
             await Promise.all(
-              auto.map((item) =>
-                api
-                  .decide(currentId, item.tool_call_id, true, 'allowed by permission=allow')
-                  .catch(() => undefined),
-              ),
+              auto.map(async (item) => {
+                const key = `${currentId}:${item.tool_call_id}`
+                decideInFlightRef.current.add(key)
+                try {
+                  const result = await api.decide(
+                    currentId,
+                    item.tool_call_id,
+                    true,
+                    'allowed by permission=allow',
+                  )
+                  if (result?.resolved !== false) resolvedAutoIds.add(item.tool_call_id)
+                } catch {
+                  // 自动批准提交失败/结果不确定：不移除审批项，留给用户或下一轮轮询处理。
+                } finally {
+                  decideInFlightRef.current.delete(key)
+                }
+              }),
             )
             if (cancelled) return
-            const autoIds = new Set(auto.map((item) => item.tool_call_id))
-            list = list.filter((item) => !autoIds.has(item.tool_call_id))
+            if (resolvedAutoIds.size > 0) {
+              list = list.filter((item) => !resolvedAutoIds.has(item.tool_call_id))
+            }
           }
         }
         setApprovals(list)
@@ -983,10 +1013,23 @@ export default function App() {
     }
   }, [streaming, currentId, permission, approvalPushTick])
 
+  // B4(12-03)：失败/结果不确定时从后端重查权威审批列表，不靠本地猜测。
+  const reconcileApprovals = useCallback(async (id: string) => {
+    try {
+      const list = await api.approvals(id)
+      if (currentIdRef.current !== id) return
+      setApprovals(enrichApprovals(list, approvalMetaRef.current))
+    } catch {
+      // 权威列表也查不到：保留当前审批项，等待下一轮轮询对齐。
+    }
+  }, [])
+
   const decide = useCallback(
     async (approved: boolean, applyToSession: boolean) => {
       const target = approvals[0]
       if (!target || !currentId) return
+      const key = `${currentId}:${target.tool_call_id}`
+      if (decideInFlightRef.current.has(key)) return
       // must_confirm 的调用必须逐次确认：即便调用方传了 applyToSession 也不扩大权限档位；
       // “本会话全部允许”只在后端明确 rememberable=true 且 must_confirm=false 时才生效。
       const apply =
@@ -995,20 +1038,38 @@ export default function App() {
         target.must_confirm === false &&
         target.rememberable === true &&
         target.rememberable_known !== false
-      if (apply) setPermission('allow')
-      setApprovals((prev) => prev.slice(1))
+      decideInFlightRef.current.add(key)
       try {
-        await api.decide(
+        const result = await api.decide(
           currentId,
           target.tool_call_id,
           approved,
           apply ? 'allowed for session' : undefined,
         )
+        if (currentIdRef.current !== currentId) return
+        if (result && result.resolved === false) {
+          // 后端未确认本次裁决（如已过期/已被处理）：不放宽档位、不静默吞掉，向权威状态对齐。
+          setError('审批未生效：后端未确认本次决定，已重新同步审批状态')
+          await reconcileApprovals(currentId)
+          return
+        }
+        // 只有服务端确认成功后才更新本地状态：成功后放宽档位并按 id 精确移除。
+        if (apply) setPermission('allow')
+        setApprovals((prev) =>
+          prev.filter((item) => item.tool_call_id !== target.tool_call_id),
+        )
+        setError(null)
       } catch (err) {
         setError(errorText(err))
+        if (currentIdRef.current !== currentId) return
+        // 断网/超时/5xx：请求可能已被后端处理，重查权威状态；明确 4xx 失败时本地
+        // 从未提前修改审批项与档位，保持原状态等待用户重试即可。
+        if (isUncertainDecisionError(err)) await reconcileApprovals(currentId)
+      } finally {
+        decideInFlightRef.current.delete(key)
       }
     },
-    [approvals, currentId],
+    [approvals, currentId, reconcileApprovals],
   )
 
   // P1-B：`ask_user` 的待答问题同样走带外通道（工具在 handler 内等用户回答），
