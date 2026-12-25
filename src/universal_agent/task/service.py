@@ -32,6 +32,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
@@ -286,9 +287,7 @@ class UnifiedTaskService:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "tasks": [t.model_dump(mode="json") for t in self._tasks.values()]}
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        atomic_write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _now(self) -> str:
         return self._clock.now().isoformat()

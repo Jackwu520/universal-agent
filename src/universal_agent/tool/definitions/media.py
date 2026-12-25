@@ -26,7 +26,6 @@ import asyncio
 import hashlib
 import io
 import math
-import os
 import shutil
 import struct
 import uuid
@@ -36,6 +35,7 @@ from typing import cast
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.model.registry import ModelCapability
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
@@ -197,12 +197,7 @@ async def _store_derived(path: Path, payload: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             return
-        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            tmp.write_bytes(payload)
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write_bytes(path, payload)
 
     try:
         await asyncio.to_thread(_write)

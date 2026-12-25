@@ -19,6 +19,7 @@ from pathlib import Path
 
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.model.types import JsonValue
 
 ENV_STORE_FILE_NAME = "env_vars.json"
@@ -238,11 +239,11 @@ class EnvVarStore:
             },
         }
         self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_name(f".{self._path.name}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, self._path)
+        # 私密存储强制 0600：先收紧既有目标权限，再走共享原子写
+        # （atomic_write_text 会保留目标既有权限位，且私有 tmp 本身以 0600 创建）。
+        if os.name == "posix" and self._path.exists():
+            self._path.chmod(0o600)
+        atomic_write_text(self._path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 __all__ = [

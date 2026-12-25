@@ -34,6 +34,7 @@ from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,
 )
+from universal_agent.kernel.fs import atomic_write_bytes as _atomic_write
 from universal_agent.kernel.ids import SessionId
 from universal_agent.model.types import StrictModel
 from universal_agent.session.events import (
@@ -776,12 +777,6 @@ class BlobStore:
 
     def path_for(self, digest: str) -> Path:
         return self.root / digest
-
-
-def _atomic_write(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
 
 
 def new_meta(

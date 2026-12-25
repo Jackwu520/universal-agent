@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import inspect
 import json
-import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -25,6 +24,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.security.contracts import (
     RISK_RANK,
     TASK_TERMINAL_STATUSES,
@@ -436,9 +436,7 @@ class AuthorizationService:
             "resume_intents": [r.model_dump(mode="json") for r in self._resume_intents.values()],
             "terminal_tasks": dict(self._terminal_tasks),
         }
-        temp = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, self._path)
+        atomic_write_text(self._path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _new_id(self, prefix: str) -> str:
         return f"{prefix}_{uuid4().hex[:12]}"
@@ -1439,13 +1437,6 @@ class AuthorizationService:
     def get_resume(self, resume_id: str) -> ResumeIntent | None:
         return self._resume_intents.get(resume_id)
 
-    def pending_resumes_for_approval(self, approval_id: str) -> list[ResumeIntent]:
-        return [
-            item
-            for item in self._resume_intents.values()
-            if item.approval_id == approval_id and item.status is ResumeStatus.PENDING
-        ]
-
     def pending_approvals(self, session_id: str | None = None) -> list[ApprovalRecord]:
         return [
             item
@@ -1466,13 +1457,6 @@ class AuthorizationService:
             ),
             None,
         )
-
-    def cancelled_approvals_for_task(self, task_id: str) -> list[ApprovalRecord]:
-        return [
-            item
-            for item in self._approvals.values()
-            if item.task_id == task_id and item.status is ApprovalStatus.CANCELLED
-        ]
 
     async def cancel_approvals_for_task(self, task_id: str, *, actor: str) -> int:
         count = 0
@@ -1663,36 +1647,6 @@ class AuthorizationService:
     def emergency(self) -> bool:
         return self._emergency
 
-    async def mark_task_terminal(
-        self,
-        task_id: str,
-        status: str,
-        *,
-        session_id: str | None = None,
-        actor: str = "system",
-    ) -> None:
-        """登记终态任务（CANCELLED / ARCHIVED），供执行前守卫按 ID 拦截。
-
-        幂等；不改授权额度、不消费审批。终态任务仍可按显式 task_id 命中——
-        这正是 `current_for_session` 只返回活动任务时缺失的可见性（F05）。
-        由宿主在任务转终态时调用；本服务不 import runtime 层。
-        """
-        normalized = str(status).lower()
-        if normalized not in TASK_TERMINAL_STATUSES:
-            raise ValueError(f"not a terminal task status: {status}")
-        async with self._lock:
-            if self._terminal_tasks.get(task_id) == normalized:
-                return
-            self._terminal_tasks[task_id] = normalized
-            self._record_audit(
-                AuditKind.TASK_TERMINAL,
-                actor=actor,
-                session_id=session_id,
-                task_id=task_id,
-                reason=f"task entered terminal state {normalized}",
-            )
-            self._save()
-
     def mark_task_terminal_sync(
         self,
         task_id: str,
@@ -1703,7 +1657,7 @@ class AuthorizationService:
     ) -> None:
         """同步版终态登记，供任务服务在同步状态迁移中调用。
 
-        与 `mark_task_terminal` 写入同一份 `_terminal_tasks`；不在事件循环内
+        写入 `_terminal_tasks` 供执行前守卫按 ID 拦截；不在事件循环内
         抢占 `_lock`（字典赋值在 CPython 下是原子的，审计与落盘沿用同一实例）。
         """
         normalized = str(status).lower()

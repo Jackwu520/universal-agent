@@ -4,7 +4,7 @@
 （`ctx.services["subagent"]` / `SubagentSpawner`）与执行层准入（`_finalize_admission` /
 `_validity_guard`），不新增第二套调度器、锁、存储或审批通道：
 
-- **记录**：`<data_dir>/orchestrations/<orch_id>.json`（临时文件 + `os.replace` 原子写）。
+- **记录**：`<data_dir>/orchestrations/<orch_id>.json`（`atomic_write_text` 原子写）。
   构造时加载；缺失/损坏按无记录处理；`status == "running"` 的记录在重启后标为
   `interrupted`（`last_error="driver lost on process restart"`），保留 attempts/reports，
   可用 `orchestration_control(action="resume"|"start")` 重新驱动。
@@ -35,7 +35,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 import re
 import secrets
 from collections.abc import Callable, Mapping, Sequence
@@ -44,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
@@ -331,15 +331,13 @@ class OrchestrationService:
         return self._root / f"{orch_id}.json"
 
     def _save(self, record: Mapping[str, Any]) -> None:
-        """原子写：临时文件写完再 `os.replace`（损坏/半截 JSON 不会被当成合法记录）。"""
+        """原子写：经 `atomic_write_text` 落盘（损坏/半截 JSON 不会被当成合法记录）。"""
         orch_id = str(record.get("orchestration_id") or "")
         if _ORCH_ID_PATTERN.fullmatch(orch_id) is None:
             raise OSError(f"非法编排 id：{orch_id!r}")
         self._root.mkdir(parents=True, exist_ok=True)
         path = self._record_path(orch_id)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_write_text(path, json.dumps(record, ensure_ascii=False, indent=2))
 
     def _save_quiet(self, record: dict[str, Any]) -> bool:
         """落盘失败不抛（驱动/控制面继续可用），但把原因写进 last_error。"""

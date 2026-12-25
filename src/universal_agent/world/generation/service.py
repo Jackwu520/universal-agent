@@ -25,7 +25,6 @@ import binascii
 import contextlib
 import json
 import logging
-import os
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -38,6 +37,7 @@ import httpx
 from pydantic import Field
 
 from universal_agent.kernel.clock import Clock, SystemClock
+from universal_agent.kernel.fs import atomic_write_bytes, atomic_write_text
 from universal_agent.model.types import JsonValue, StrictModel
 
 _log = logging.getLogger(__name__)
@@ -534,12 +534,7 @@ class GenerationService:
         if not target.is_relative_to(root):
             raise GenerationError("生成产物路径越界（不在提交时的工作区内）")
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
-        try:
-            tmp.write_bytes(data)
-            os.replace(tmp, target)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write_bytes(target, data)
         return target.relative_to(root).as_posix()
 
     # —— 状态与持久化 ——
@@ -567,17 +562,10 @@ class GenerationService:
                 for job in sorted(self._jobs.values(), key=lambda item: item.created_at)
             ],
         }
-        tmp: Path | None = None
         try:
-            self._jobs_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._jobs_path.with_name(f".{self._jobs_path.name}.{uuid.uuid4().hex[:8]}.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self._jobs_path)
+            atomic_write_text(self._jobs_path, json.dumps(payload, ensure_ascii=False, indent=2))
         except OSError as exc:
             _log.warning("无法写入生成任务记录 %s：%s", self._jobs_path, exc)
-        finally:
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
 
     def _load(self) -> None:
         try:

@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import json
-import os
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -22,6 +21,7 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from universal_agent.kernel.errors import ConfigError
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.model.types import StrictModel
 
 MODELS_FILE = "models.json"
@@ -226,13 +226,8 @@ class ModelCatalog(StrictModel):
         """原子落盘（先写临时文件再替换），半截文件不会破坏已保存的档案。"""
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = self.model_dump(mode="json")
-        tmp = path.with_name(path.name + ".tmp")
         try:
-            tmp.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(tmp, path)
+            atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         except OSError as exc:
             raise ConfigError(f"cannot write model catalog: {exc}") from exc
 

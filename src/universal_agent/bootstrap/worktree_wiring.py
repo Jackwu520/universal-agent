@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from universal_agent.kernel.errors import SessionError
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.kernel.ids import SessionId
 from universal_agent.session.store import JsonlStore
 
@@ -503,11 +504,10 @@ class WorktreeManager:
     def _persist_registry(self) -> None:
         self._worktrees_root.mkdir(parents=True, exist_ok=True)
         payload = {"snapshots": self._records}
-        tmp = self._registry_path.with_name(self._registry_path.name + ".tmp")
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+        atomic_write_text(
+            self._registry_path,
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
         )
-        tmp.replace(self._registry_path)
 
     def _active_record_for(self, session_id: str) -> tuple[str, dict[str, Any]] | None:
         for snapshot_id, record in self._records.items():

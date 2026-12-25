@@ -24,11 +24,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import difflib
 import hashlib
 import json
-import os
 import re
 import tempfile
 from dataclasses import asdict, dataclass, replace
@@ -38,7 +36,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.fs import FileChangedDuringWrite
+from universal_agent.kernel.fs import FileChangedDuringWrite, atomic_write_text
 from universal_agent.model.types import JsonValue
 from universal_agent.tool.execution.local import (
     ExecError,
@@ -161,15 +159,7 @@ class ChangeJournal:
     def _write_meta(self, folder: Path, record: ChangeRecord) -> None:
         """原子写 meta.json：先写同目录临时文件再 replace，读侧不会看到半截 JSON。"""
         payload = json.dumps(record.to_json(), ensure_ascii=False, indent=2)
-        fd, tmp_name = tempfile.mkstemp(prefix=".meta-", suffix=".json", dir=folder)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_name, folder / "meta.json")
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
+        atomic_write_text(folder / "meta.json", payload)
 
     def record(
         self,
