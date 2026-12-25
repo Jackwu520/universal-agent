@@ -42,6 +42,7 @@ from universal_agent.tool.definitions.changes import build_change_tools
 from universal_agent.tool.definitions.code_outline import build_code_outline_tools
 from universal_agent.tool.definitions.delete import build_delete_tools
 from universal_agent.tool.definitions.files import build_file_tools
+from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.definitions.shell import build_shell_tools
 from universal_agent.tool.definitions.worktree import build_worktree_tools
@@ -53,6 +54,8 @@ from universal_agent.tool.types import (
     _compact_tool_parameters,
     _drop_root_docstring,
 )
+from universal_agent.voice.tools import build_voice_tools
+from universal_agent.world.generation.tools import build_generation_tools
 
 
 def _all_tool_defs() -> list[ToolDefinition]:
@@ -84,6 +87,9 @@ def _all_tool_defs() -> list[ToolDefinition]:
         ),
         *build_cognition_tools(),
         *build_worklog_tools(),
+        *build_voice_tools(),
+        *build_llm_media_tools(),
+        *build_generation_tools(),
     ]
 
 

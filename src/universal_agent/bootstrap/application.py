@@ -205,6 +205,7 @@ from universal_agent.task.service import UnifiedTaskService
 from universal_agent.task.tools.management import build_unified_task_tools
 from universal_agent.task.tools.memory import build_task_memory_tools
 from universal_agent.tool.charts import build_visual_tools
+from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.handles import ExecRegistry
@@ -220,6 +221,14 @@ from universal_agent.tool.spill import SpillStore
 from universal_agent.tool.types import (
     ToolDefinition,
 )
+from universal_agent.voice.service import VoiceService
+from universal_agent.voice.tools import build_voice_tools
+from universal_agent.world.generation.service import (
+    GenerationKind,
+    GenerationProvider,
+    GenerationService,
+)
+from universal_agent.world.generation.tools import build_generation_tools
 from universal_agent.world.home.caps import build_home_tools
 from universal_agent.world.home.events import HomeEventBridge
 from universal_agent.world.home.ha import HaHomeStore
@@ -350,6 +359,58 @@ def _skill_source_guard(settings: Settings, candidate: Path) -> str | None:
     if any(resolved == root or resolved.is_relative_to(root) for root in allowed_roots):
         return None
     return _SKILL_SOURCE_DENIED
+
+
+def _generation_providers(settings: Settings) -> dict[GenerationKind, GenerationProvider]:
+    """按环境变量装配图像 / 视频生成 provider（三项齐备才启用）。
+
+    未配置的类别不入表：`generate_image` / `generate_video` 会明确报未配置并
+    不发起任何请求。只配了一部分时启动日志提醒一次（不打印 api_key），避免
+    "以为配好了却没生效"。
+    """
+    specs: tuple[
+        tuple[GenerationKind, str, str, str, str, str, str],
+        ...,
+    ] = (
+        (
+            GenerationKind.IMAGE,
+            "UA_IMAGE_GEN_BASE_URL",
+            "UA_IMAGE_GEN_API_KEY",
+            "UA_IMAGE_GEN_MODEL",
+            settings.image_gen_base_url,
+            settings.image_gen_api_key,
+            settings.image_gen_model,
+        ),
+        (
+            GenerationKind.VIDEO,
+            "UA_VIDEO_GEN_BASE_URL",
+            "UA_VIDEO_GEN_API_KEY",
+            "UA_VIDEO_GEN_MODEL",
+            settings.video_gen_base_url,
+            settings.video_gen_api_key,
+            settings.video_gen_model,
+        ),
+    )
+    providers: dict[GenerationKind, GenerationProvider] = {}
+    for kind, base_url_env, api_key_env, model_env, base_url, api_key, model in specs:
+        if not (base_url or api_key or model):
+            continue
+        if not (base_url and api_key and model):
+            _LOGGER.warning(
+                "%s 生成配置不完整：需要同时设置 %s / %s / %s 三项，已跳过（对应工具会明确报未配置）",
+                kind.value,
+                base_url_env,
+                api_key_env,
+                model_env,
+            )
+            continue
+        if not base_url.lower().startswith(("http://", "https://")):
+            _LOGGER.warning("%s 生成配置无效：base_url 需要 http:// 或 https:// 开头", kind.value)
+            continue
+        providers[kind] = GenerationProvider(
+            kind=kind, base_url=base_url, model=model, api_key=api_key
+        )
+    return providers
 
 
 class Runtime(RuntimeSupport):
@@ -703,6 +764,10 @@ class Runtime(RuntimeSupport):
         self.notifications: Any = None
         # P2-1 进程内计时器（不跨重启持久化）；由 create() 装配。
         self.timers: TimerRegistry | None = None
+        # P2-3 语音服务与外部生成服务：由 create() 装配；直接构造 Runtime 的测试
+        # 保持 None（语音/生成工具会明确返回不可用/未配置）。
+        self.voice: VoiceService | None = None
+        self.generation: GenerationService | None = None
         # 所有后台提炼任务共同的祖先令牌。`close()` 取消它，在飞的子会话就都收到
         # `DISPOSED`、各自写下 `turn/end{aborted}` 后退出——不会留下半开的 turn。
         self._extract_cancel = CancelToken()
@@ -1518,6 +1583,11 @@ class Runtime(RuntimeSupport):
         tools.extend(build_schedule_tools())
         tools.extend(build_timer_tools())
         tools.extend(build_notify_tools())
+        # P2-3：语音（本地 TTS/ASR）/ 复用会话模型的翻译与 OCR / 外部可配置 provider
+        # 的异步图像与视频生成。服务由 Runtime 持有、经 _turn_deps 注入服务袋。
+        tools.extend(build_voice_tools())
+        tools.extend(build_llm_media_tools())
+        tools.extend(build_generation_tools())
         # 外部事件触发（TASK-04）：事件/规则/规则运行状态落 data_dir/events/；
         # 触发记录复用统一调度存储（同一 triggers.json、同一 TriggerRecord 契约）。
         event_store = EventStore(
@@ -1581,6 +1651,15 @@ class Runtime(RuntimeSupport):
             home_bridge=home_bridge,
             mock_home_store=mock_home_store,
             proactive=proactive,
+        )
+        # P2-3：语音服务（构造轻量，不加载模型）+ 外部生成服务（按环境变量装配
+        # provider；任务记录落 `<data_dir>/generated_jobs.json`）。工具经服务袋取用。
+        runtime.voice = VoiceService(settings)
+        runtime.generation = GenerationService(
+            settings.data_dir,
+            providers=_generation_providers(settings),
+            clock=runtime.clock,
+            transport=transport,
         )
         # P1-C1 隔离工作区：管理器在组合根装配；快照落在 `<data_dir>/worktrees/`，
         # 切换复用 `switch_workspace`（白名单放行 registry-active 的快照根），路由后
@@ -3033,5 +3112,9 @@ class Runtime(RuntimeSupport):
         # 必须在事件循环关闭前显式取消并等待，否则会把半开的 turn 留在会话日志里。
         with contextlib.suppress(Exception):
             await self.subagent_runs.shutdown()
+        # 外部生成后台任务：取消在飞任务（记录标 failed）后关闭客户端，不阻断收尾。
+        if self.generation is not None:
+            with contextlib.suppress(Exception):
+                await self.generation.aclose()
         await self.llm.aclose()
         await self.store.close()

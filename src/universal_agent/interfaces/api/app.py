@@ -911,6 +911,9 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings, desktop_notify=state.desktop_notify)
         state.runtime = rt
+        # 语音工具与 WS 语音入口共用同一份 VoiceService（模型缓存与状态一致）。
+        if getattr(rt, "voice", None) is not None:
+            state.voice = rt.voice
         # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
         rt.session_noter = _note_session
         # 会话互访发送：审批通过后由 API 宿主在目标会话锁内复用常驻 log/agent（见 _send_session_message）。

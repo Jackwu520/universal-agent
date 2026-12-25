@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from universal_agent.memory.scope import MemoryScope
     from universal_agent.memory.store import MemoryStore
     from universal_agent.model.prompt import ContextSource
+    from universal_agent.model.registry import LlmRegistry, ModelSelection
     from universal_agent.proactive.service import ProactiveEngine
     from universal_agent.scheduler.reminders import ReminderScheduler
     from universal_agent.security.permission import (
@@ -134,6 +135,8 @@ if TYPE_CHECKING:
     from universal_agent.tool.execution.local import LocalExecution
     from universal_agent.tool.registry import ToolRegistry
     from universal_agent.tool.spill import SpillStore
+    from universal_agent.voice.service import VoiceService
+    from universal_agent.world.generation.service import GenerationService
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -567,6 +570,11 @@ class RuntimeSupport:
     unified_tasks: UnifiedTaskService
     subagent_runs: SubagentRunRegistry
     authorization: AuthorizationService
+    # 模型注册表（Runtime 持有；reload_llm 会替换为新实例，经 self.llm 现取）。
+    llm: LlmRegistry
+    # P2-3 语音 / 外部生成服务：Runtime.create 装配；直接构造 Runtime 的测试为 None。
+    voice: VoiceService | None
+    generation: GenerationService | None
     reminders: ReminderScheduler | None
     proactive: ProactiveEngine | None
     heartbeat: HeartbeatService | None
@@ -610,6 +618,10 @@ class RuntimeSupport:
         raise NotImplementedError
 
     def mcp_server_status(self, name: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def selection_for_meta(self, meta: Any) -> ModelSelection | None:
+        """会话元数据对应的模型选择（实现在 `Runtime.selection_for_meta`）。"""
         raise NotImplementedError
 
     async def new_session(
@@ -1485,6 +1497,19 @@ class RuntimeSupport:
         notifications = getattr(self, "notifications", None)
         if notifications is not None:
             services["notifications"] = notifications
+        # P2-3：翻译 / OCR 复用当前会话模型（注册表是 Runtime 属性，reload_llm 后自动
+        # 取到新对象；llm_selection 是当前会话绑定的模型档案，缺省时回落默认模型）。
+        services["llm"] = self.llm
+        selection = self.selection_for_meta(log.meta)
+        if selection is not None:
+            services["llm_selection"] = selection
+        # P2-3：语音与外部生成服务（由 Runtime.create 装配；直接构造 Runtime 的测试为 None）。
+        voice = getattr(self, "voice", None)
+        if voice is not None:
+            services["voice"] = voice
+        generation = getattr(self, "generation", None)
+        if generation is not None:
+            services["generation"] = generation
         # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
         # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
         if self.heartbeat is not None:
