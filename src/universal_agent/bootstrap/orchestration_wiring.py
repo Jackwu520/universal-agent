@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fnmatch
 import json
 import logging
 import os
@@ -59,6 +58,7 @@ from universal_agent.subagent.tools import (
     SubagentResult,
     SubagentSpawner,
 )
+from universal_agent.task import scope
 from universal_agent.task.service import TaskManagementError, UnifiedTaskService
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,41 +111,15 @@ def _now(clock: Clock | Callable[[], datetime]) -> datetime:
     return datetime.now(UTC)
 
 
-# —— 文件所有权（执行层强制） ——
+# —— 文件所有权（执行层强制）；纯函数统一在 `task/scope.py` ——
 
-
-def normalize_rel(path: str) -> str:
-    """把路径规范为相对工作区的 posix 文本：反斜杠→'/'、去首尾空白、去前导 './'。"""
-    text = str(path).strip().replace("\\", "/")
-    while text.startswith("./"):
-        text = text[2:]
-    return text
+normalize_rel = scope.normalize_rel
+owns_matches = scope.owns_matches
 
 
 def _normalize_pattern(pattern: str) -> str:
-    """owns 模式规范化：`normalize_rel` + 末尾 '/' 视为目录通配（`src/` → `src/**`）。"""
-    text = normalize_rel(pattern)
-    if text.endswith("/"):
-        text = text + "**"
-    return text
-
-
-def owns_matches(owns: Sequence[str], rel: str) -> bool:
-    """`rel`（相对工作区 posix 路径）是否落在 owns 任一模式内。
-
-    匹配口径写清：每个 owns 元素是 **posix glob**，用 `fnmatch.fnmatchcase` 对
-    `normalize_rel(rel)` 逐条匹配（区分大小写）。fnmatch 的 `*` 会跨越 `/`（例如
-    `src/*` 也匹配 `src/a/b.py`）；需要严格单层时用 `src/*/*.py` 之类写法。以 `/` 结尾
-    的模式按目录通配处理（`src/` 等价 `src/**`）。空 owns 列表不匹配任何路径。
-    """
-    target = normalize_rel(rel)
-    if not target:
-        return False
-    for pattern in owns:
-        normalized = _normalize_pattern(pattern)
-        if normalized and fnmatch.fnmatchcase(target, normalized):
-            return True
-    return False
+    """薄适配：保留本模块「末尾 '/' → '**'」的目录通配口径。"""
+    return scope.normalize_scope_pattern(pattern)
 
 
 def ownership_block(
@@ -190,73 +164,16 @@ def ownership_block(
     return None
 
 
-# —— 批次图校验（纯函数） ——
+# —— 批次图校验；纯函数统一在 `task/scope.py` ——
 
-
-def _literal_prefix(pattern: str) -> tuple[str, bool]:
-    for index, char in enumerate(pattern):
-        if char in "*?[":
-            return pattern[:index], True
-    return pattern, False
-
-
-def _patterns_overlap(left: str, right: str) -> bool:
-    """两个 owns glob 是否可能匹配同一路径（保守判断：证据不足时按重叠处理）。"""
-    a = _normalize_pattern(left)
-    b = _normalize_pattern(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    pa, wa = _literal_prefix(a)
-    pb, wb = _literal_prefix(b)
-    if pa == pb:
-        return True
-    if pb.startswith(pa) and (pa.endswith("/") or wa):
-        return True
-    if pa.startswith(pb) and (pb.endswith("/") or wb):
-        return True
-    return False
-
-
-def _owns_overlap(left: Sequence[str], right: Sequence[str]) -> bool:
-    return any(_patterns_overlap(a, b) for a in left for b in right)
-
-
-def _check_cycles(deps: Mapping[str, Sequence[str]], order: Sequence[str]) -> None:
-    state: dict[str, int] = {}
-    stack: list[str] = []
-
-    def visit(node: str) -> None:
-        current = state.get(node, 0)
-        if current == 1:
-            cycle = " -> ".join([*stack[stack.index(node) :], node])
-            raise ValueError(f"批次依赖成环：{cycle}")
-        if current == 2:
-            return
-        state[node] = 1
-        stack.append(node)
-        for dep in deps.get(node, ()):
-            visit(dep)
-        stack.pop()
-        state[node] = 2
-
-    for node in order:
-        visit(node)
+_literal_prefix = scope.literal_prefix
+_patterns_overlap = scope.patterns_overlap
+_owns_overlap = scope.owns_overlap
+_check_cycles = scope.check_batch_cycles
 
 
 def _normalize_own_pattern(batch_id: str, pattern: object) -> str:
-    if not isinstance(pattern, str):
-        raise ValueError(f"批次 {batch_id} 的 owns 元素必须是字符串")
-    text = pattern.strip()
-    if not text or len(text) > OWN_PATTERN_MAX:
-        raise ValueError(f"批次 {batch_id} 的 owns 元素必须为 1..{OWN_PATTERN_MAX} 个字符")
-    if ".." in text:
-        raise ValueError(f"批次 {batch_id} 的 owns 元素不能包含 '..'：{pattern!r}")
-    normalized = normalize_rel(text)
-    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
-        raise ValueError(f"批次 {batch_id} 的 owns 元素必须是相对工作区的路径模式：{pattern!r}")
-    return normalized
+    return scope.normalize_own_pattern(batch_id, pattern, OWN_PATTERN_MAX)
 
 
 def validate_batches(batches: object) -> list[dict[str, Any]]:
@@ -330,18 +247,7 @@ def validate_batches(batches: object) -> list[dict[str, Any]]:
         deps[batch_id] = depends
     _check_cycles(deps, ids)
 
-    def reachable(start: str) -> set[str]:
-        seen: set[str] = set()
-        frontier = list(deps.get(start, ()))
-        while frontier:
-            current = frontier.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            frontier.extend(deps.get(current, ()))
-        return seen
-
-    closures = {batch_id: reachable(batch_id) for batch_id in ids}
+    closures = {batch_id: scope.reachable_nodes(deps, batch_id) for batch_id in ids}
     for index, left in enumerate(normalized):
         for right in normalized[index + 1 :]:
             left_id = str(left["id"])

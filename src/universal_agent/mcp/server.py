@@ -33,6 +33,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from universal_agent.mcp.protocol import (
+    JSONRPC_VERSION,
+    PROTOCOL_VERSION,
+    strip_drive_leading_slash,
+)
 from universal_agent.model.types import ToolCallBlock
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
@@ -40,7 +45,6 @@ from universal_agent.tool.types import ToolContext, ToolImage, ToolOutcome
 
 _LOGGER = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "universal-agent"
 SERVER_VERSION = "0.1.0"
 
@@ -65,11 +69,15 @@ class _RpcError(Exception):
 
 
 def _error_response(request_id: Any, code: int, message: str) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
+    return {
+        "jsonrpc": JSONRPC_VERSION,
+        "id": request_id,
+        "error": {"code": code, "message": message},
+    }
 
 
 def _result_response(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
-    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+    return {"jsonrpc": JSONRPC_VERSION, "id": request_id, "result": result}
 
 
 def _file_uri_to_path(value: str) -> Path:
@@ -77,9 +85,7 @@ def _file_uri_to_path(value: str) -> Path:
     if value.startswith("file://"):
         raw = value[len("file://") :]
         # file:///C:/x → /C:/x：Windows 盘符路径去掉多余的前导斜杠。
-        if len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
-            raw = raw[1:]
-        return Path(unquote(raw))
+        return Path(strip_drive_leading_slash(unquote(raw)))
     return Path(value)
 
 
@@ -203,7 +209,7 @@ class McpServer:
         request_id = message.get("id")
         valid_id = request_id is None or isinstance(request_id, (str, int))
         method = message.get("method")
-        if message.get("jsonrpc") != "2.0" or not isinstance(method, str) or not method:
+        if message.get("jsonrpc") != JSONRPC_VERSION or not isinstance(method, str) or not method:
             error_id = request_id if has_id and valid_id else None
             return _error_response(
                 error_id,

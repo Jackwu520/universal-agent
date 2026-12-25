@@ -67,6 +67,11 @@ from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
+from universal_agent.mcp.protocol import (
+    JSONRPC_VERSION,
+    PROTOCOL_VERSION,
+    strip_drive_leading_slash,
+)
 from universal_agent.model.types import StrictModel
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.parameter_schema import (
@@ -81,8 +86,6 @@ from universal_agent.tool.types import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-PROTOCOL_VERSION = "2024-11-05"
 
 # `tools/list` 的分页上限。不是为了性能：是为了拦住"server 每页都返回同一个 cursor"
 # 这种会让客户端死循环的协议实现 bug。
@@ -458,7 +461,12 @@ class McpStdioClient:
             request_id = self._next_id
             future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
             self._pending[request_id] = future
-            payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            payload = {
+                "jsonrpc": JSONRPC_VERSION,
+                "id": request_id,
+                "method": method,
+                "params": params,
+            }
             await self._write(payload)
             # 每个请求的等待窗口可以单独给：`initialize` 要求秒回，而 `screencap + 上传`
             # 这类调用本来就要几秒。共用一个值只有两种结局——要么正常调用被误判超时，
@@ -497,7 +505,7 @@ class McpStdioClient:
                 self._idle.notify_all()
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
-        await self._write({"jsonrpc": "2.0", "method": method, "params": params})
+        await self._write({"jsonrpc": JSONRPC_VERSION, "method": method, "params": params})
 
     async def _write(self, payload: dict[str, Any]) -> None:
         proc = self._require_proc()
@@ -652,8 +660,9 @@ def _file_uri_path(uri: str) -> Path | None:
         return None
     raw = unquote(parsed.path)
     # Windows 的 file:///E:/x 会多一个前导斜杠，去掉它才是真实盘符路径。
+    # 这里保留客户端更严格的盘符形态校验，公共函数只负责去前导斜杠本身。
     if re.match(r"^/[A-Za-z]:[/\\]", raw):
-        raw = raw[1:]
+        raw = strip_drive_leading_slash(raw)
     return Path(raw)
 
 
