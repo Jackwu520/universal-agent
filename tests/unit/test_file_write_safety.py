@@ -19,6 +19,7 @@ import json
 import os
 import stat
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -533,8 +534,14 @@ def test_cancel_during_write_file_keeps_disk_and_ledger_consistent(
 
     real_replace_retry = kernel_fs._replace_with_retry
 
-    def tracking_replace(tmp: Path, path: Path) -> None:
-        real_replace_retry(tmp, path)
+    def tracking_replace(
+        tmp: Path,
+        path: Path,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> None:
+        real_replace_retry(tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent)
         replaced.set()
 
     monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
@@ -603,8 +610,14 @@ def test_cancel_during_apply_pending_keeps_disk_and_status_consistent(
 
     real_replace_retry = kernel_fs._replace_with_retry
 
-    def tracking_replace(tmp: Path, path: Path) -> None:
-        real_replace_retry(tmp, path)
+    def tracking_replace(
+        tmp: Path,
+        path: Path,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> None:
+        real_replace_retry(tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent)
         replaced.set()
 
     monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
@@ -664,8 +677,14 @@ def test_cancel_during_revert_restore_keeps_disk_status_and_records_consistent(
 
     real_replace_retry = kernel_fs._replace_with_retry
 
-    def tracking_replace(tmp: Path, path: Path) -> None:
-        real_replace_retry(tmp, path)
+    def tracking_replace(
+        tmp: Path,
+        path: Path,
+        *,
+        expected_sha256: str | None = None,
+        expect_absent: bool = False,
+    ) -> None:
+        real_replace_retry(tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent)
         replaced.set()
 
     monkeypatch.setattr(Path, "write_bytes", blocking_write_bytes)
@@ -857,4 +876,245 @@ def test_apply_pending_rejects_change_between_check_and_replace(
     stored = journal.get(record.id)
     assert stored is not None and stored.status == PENDING
     assert [r.id for r in journal.list_records()] == [record.id]
+    assert sorted(p.name for p in workspace_root.iterdir()) == ["note.txt"]
+
+
+# —— 第二次独立复核返工 R6（07-01 / 07-02）——
+
+
+def _contended_replace(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    on_contention: Callable[[], None] | None = None,
+    *,
+    contention_attempts: int = 1,
+) -> dict[str, int]:
+    """模拟 Windows 替换占用：目标路径的前 N 次 os.replace 抛 PermissionError。
+
+    第一次占用时可选执行 `on_contention`（模拟外部写入者修改/删除/创建目标）；
+    其它路径与恢复后的调用走真实 os.replace。返回 {"attempts": 次数} 计数。
+    """
+    from universal_agent.kernel import fs as kernel_fs
+
+    real_replace = os.replace
+    state = {"attempts": 0}
+
+    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst) == target:
+            state["attempts"] += 1
+            if state["attempts"] <= contention_attempts:
+                if state["attempts"] == 1 and on_contention is not None:
+                    on_contention()
+                raise PermissionError(f"simulated contention on {dst}")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(kernel_fs.os, "replace", flaky_replace)
+    return state
+
+
+def test_atomic_write_rechecks_version_when_retry_target_modified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """占用重试期间目标被外部修改：重试前复核发现版本变化，保留外部修改。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+    state = _contended_replace(monkeypatch, target, lambda: target.write_bytes(b"user edit\n"))
+    with pytest.raises(kernel_fs.FileChangedDuringWrite):
+        kernel_fs.atomic_write_bytes(target, b"agent edit\n", expected_sha256=_sha(b"old\n"))
+    monkeypatch.undo()
+
+    assert target.read_bytes() == b"user edit\n"
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["note.txt"]
+
+
+def test_atomic_write_rechecks_version_when_retry_target_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """占用重试期间目标被删除：重试前复核发现目标消失，不重新创建。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+    state = _contended_replace(monkeypatch, target, lambda: target.unlink())
+    with pytest.raises(kernel_fs.FileChangedDuringWrite) as excinfo:
+        kernel_fs.atomic_write_bytes(target, b"agent edit\n", expected_sha256=_sha(b"old\n"))
+    monkeypatch.undo()
+
+    assert "disappeared" in str(excinfo.value)
+    assert not target.exists()
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == []
+
+
+def test_atomic_write_rechecks_version_when_retry_target_recreated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """占用重试期间目标被删除后重新创建：重试前复核发现版本变化并保留重建内容。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+
+    def replace_externally() -> None:
+        target.unlink()
+        target.write_bytes(b"recreated\n")
+
+    state = _contended_replace(monkeypatch, target, replace_externally)
+    with pytest.raises(kernel_fs.FileChangedDuringWrite) as excinfo:
+        kernel_fs.atomic_write_bytes(target, b"agent edit\n", expected_sha256=_sha(b"old\n"))
+    monkeypatch.undo()
+
+    assert "changed" in str(excinfo.value)
+    assert target.read_bytes() == b"recreated\n"
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["note.txt"]
+
+
+def test_atomic_write_rejects_target_created_when_retry_expect_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """原目标不存在：占用重试期间被外部创建时必须检测到并保留外部文件。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "new.txt"
+    state = _contended_replace(monkeypatch, target, lambda: target.write_bytes(b"user created\n"))
+    with pytest.raises(kernel_fs.FileChangedDuringWrite) as excinfo:
+        kernel_fs.atomic_write_bytes(target, b"agent\n", expect_absent=True)
+    monkeypatch.undo()
+
+    assert "appeared" in str(excinfo.value)
+    assert target.read_bytes() == b"user created\n"
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.txt"]
+
+
+def test_atomic_write_retry_succeeds_after_transient_contention_and_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本未变时保留 Windows 占用重试能力：占用解除后照常替换成功。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+    state = _contended_replace(monkeypatch, target, contention_attempts=2)
+    kernel_fs.atomic_write_bytes(target, b"agent edit\n", expected_sha256=_sha(b"old\n"))
+    monkeypatch.undo()
+
+    assert state["attempts"] == 3
+    assert target.read_bytes() == b"agent edit\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["note.txt"]
+
+
+def test_atomic_write_retry_exhaustion_stays_bounded_and_cleans_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """占用一直不解除：重试次数有上限（10 次），失败后清理临时文件且目标不变。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+    state = _contended_replace(monkeypatch, target, contention_attempts=100)
+    with pytest.raises(PermissionError):
+        kernel_fs.atomic_write_bytes(target, b"agent edit\n", expected_sha256=_sha(b"old\n"))
+    monkeypatch.undo()
+
+    assert state["attempts"] == 10
+    assert target.read_bytes() == b"old\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["note.txt"]
+
+
+def test_atomic_write_text_retries_transient_contention_without_version_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无版本条件的兼容调用（atomic_write_text）不重新校验目标，重试行为不变。"""
+    from universal_agent.kernel import fs as kernel_fs
+
+    target = tmp_path / "note.txt"
+    target.write_bytes(b"old\n")
+    state = _contended_replace(
+        monkeypatch, target, lambda: target.write_bytes(b"external\n"), contention_attempts=1
+    )
+    kernel_fs.atomic_write_text(target, "new\n")
+    monkeypatch.undo()
+
+    assert state["attempts"] == 2
+    assert target.read_text(encoding="utf-8") == "new\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["note.txt"]
+
+
+def test_write_file_rejects_external_edit_during_replace_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_file 占用重试期间外部修改目标：映射 FS_STALE_VERSION，保留外部修改，无台账。"""
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = _ctx()
+    target = workspace.root / "a.txt"
+    target.write_bytes(b"old\n")
+    read = _run(tools["read_file"], ctx, ReadFileArgs(path="a.txt"))
+    assert not read.is_error
+    state = _contended_replace(monkeypatch, target, lambda: target.write_bytes(b"user edit\n"))
+    outcome = _run(tools["write_file"], ctx, WriteFileArgs(path="a.txt", content="agent edit\n"))
+    monkeypatch.undo()
+
+    assert outcome.is_error
+    assert outcome.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"user edit\n"
+    assert journal.list_records() == []
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in workspace.root.iterdir()) == ["a.txt"]
+
+
+def test_write_file_rejects_target_created_during_replace_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_file 新建目标时占用重试期间被外部创建：拒绝覆盖，无台账，无临时文件残留。"""
+    tools, journal, _, workspace = _setup(tmp_path)
+    ctx = _ctx()
+    target = workspace.root / "new.txt"
+    state = _contended_replace(monkeypatch, target, lambda: target.write_bytes(b"user created\n"))
+    outcome = _run(tools["write_file"], ctx, WriteFileArgs(path="new.txt", content="agent\n"))
+    monkeypatch.undo()
+
+    assert outcome.is_error
+    assert outcome.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"user created\n"
+    assert journal.list_records() == []
+    assert state["attempts"] == 1
+    assert sorted(p.name for p in workspace.root.iterdir()) == ["new.txt"]
+
+
+def test_apply_pending_rejects_external_edit_during_replace_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apply_pending 占用重试期间外部修改目标：冲突返回，保持 PENDING，不产生虚假记录。"""
+    workspace_root = tmp_path / "ws"
+    workspace_root.mkdir()
+    workspace = Workspace(workspace_root)
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+    target = workspace_root / "note.txt"
+    target.write_bytes(b"v1\n")
+    record = journal.record_pending(
+        path="note.txt",
+        existed=True,
+        before=b"v1\n",
+        after=b"v2\n",
+        sha_before=_sha(b"v1\n"),
+        sha_after=_sha(b"v2\n"),
+        tool="propose_patch",
+        session_id="s1",
+    )
+    state = _contended_replace(monkeypatch, target, lambda: target.write_bytes(b"concurrent\n"))
+    with pytest.raises(ChangeError) as excinfo:
+        asyncio.run(apply_pending(workspace, journal, record, session_id="s1"))
+    monkeypatch.undo()
+
+    assert excinfo.value.code == str(ErrorCode.FS_STALE_VERSION)
+    assert target.read_bytes() == b"concurrent\n"
+    stored = journal.get(record.id)
+    assert stored is not None and stored.status == PENDING
+    assert [r.id for r in journal.list_records()] == [record.id]
+    assert state["attempts"] == 1
     assert sorted(p.name for p in workspace_root.iterdir()) == ["note.txt"]

@@ -18,6 +18,14 @@ UA-STABLE-01（07-02）：新增字节级 `atomic_write_bytes` 共享原语，�
 - 拆出 `prepare_atomic_write` / `commit_atomic_write` / `discard_prepared_write`，
   让调用方把"准备（线程 IO）"与"提交替换（同步、不可被取消打断）"分开，
   取消只可能发生在准备阶段（目标未被触碰）。
+
+第二次独立复核返工（R6）：
+- 带版本条件时，`_replace_with_retry` 在**每次** `os.replace` 尝试（含 Windows
+  占用重试）前都重新校验 `expected_sha256` / `expect_absent` 并恢复目标当前权限位；
+  重试等待期间目标被外部修改、删除、删除后重建，或 `expect_absent` 下被创建，
+  立即抛 `FileChangedDuringWrite` 终止，不再继续重试覆盖外部改动。
+- 版本校验与 `os.replace` 之间仍非原子（无锁），该固有竞态窗口见
+  `commit_atomic_write` 文档说明；无版本条件的调用保持原有兼容行为。
 """
 
 from __future__ import annotations
@@ -35,9 +43,59 @@ class FileChangedDuringWrite(OSError):
     """提交替换前发现目标与期望版本不一致（被其他写入者修改/创建/删除）。"""
 
 
-def _replace_with_retry(tmp: Path, path: Path) -> None:
-    """`os.replace` 在 Windows 上目标被短暂占用时重试；重试耗尽照常抛出。"""
+def _verify_expected_version(
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    expect_absent: bool = False,
+) -> int | None:
+    """校验目标此刻仍匹配期望版本；返回目标当前权限位（不存在返回 None）。
+
+    - `expect_absent=True` 且目标存在：抛 `FileChangedDuringWrite`。
+    - `expected_sha256` 非空且目标不存在 / 读取失败 / 摘要不一致：抛
+      `FileChangedDuringWrite`。
+    """
+    try:
+        existing_mode: int | None = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        existing_mode = None
+    if expect_absent and existing_mode is not None:
+        raise FileChangedDuringWrite(f"{path} appeared before commit")
+    if expected_sha256 is not None:
+        if existing_mode is None:
+            raise FileChangedDuringWrite(f"{path} disappeared before commit")
+        try:
+            current = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise FileChangedDuringWrite(f"cannot re-read {path} before commit: {exc}") from exc
+        if current != expected_sha256:
+            raise FileChangedDuringWrite(f"{path} changed before commit")
+    return existing_mode
+
+
+def _replace_with_retry(
+    tmp: Path,
+    path: Path,
+    *,
+    expected_sha256: str | None = None,
+    expect_absent: bool = False,
+) -> None:
+    """`os.replace` 在 Windows 上目标被短暂占用时重试；重试耗尽照常抛出。
+
+    R6：带版本条件（`expected_sha256` 或 `expect_absent`）时，每次替换尝试前都重新
+    校验目标期望版本，并把临时文件 chmod 成目标此刻的权限位；占用重试期间目标被
+    外部修改/删除/重建（或 `expect_absent` 下被创建）立即抛 `FileChangedDuringWrite`
+    终止，不再覆盖外部改动。校验与 `os.replace` 之间仍非原子，见
+    `commit_atomic_write` 的并发限制说明。无版本条件的调用保持原有重试行为。
+    """
+    versioned = expected_sha256 is not None or expect_absent
     for attempt in range(10):
+        if versioned:
+            existing_mode = _verify_expected_version(
+                path, expected_sha256=expected_sha256, expect_absent=expect_absent
+            )
+            if existing_mode is not None:
+                os.chmod(tmp, existing_mode)
         try:
             os.replace(tmp, path)
             return
@@ -93,30 +151,28 @@ def commit_atomic_write(
 ) -> None:
     """提交阶段（同步执行，不应被取消打断）：版本校验 → chmod 权限 → replace。
 
-    - `expect_absent=True`：要求目标此刻仍不存在，否则抛 `FileChangedDuringWrite`。
+    - `expect_absent=True`：要求目标此刻仍不存在，否则抛 `FileChangedDuringWrite`；
+      占用重试期间目标被创建同样在下次尝试前被检测并拒绝。
     - `expected_sha256` 非空：要求目标此刻仍存在且内容 sha256 一致，否则抛
-      `FileChangedDuringWrite`（调用方据此报并发修改冲突并丢弃临时文件）。
-    - 目标已存在时把临时文件 chmod 成其原有权限位再替换。
+      `FileChangedDuringWrite`（调用方据此报并发修改冲突并丢弃临时文件）；占用
+      重试期间目标被修改、删除或删除后重建，同样在每次重试前重新检测并拒绝。
+    - 目标已存在时把临时文件 chmod 成其当前权限位再替换。
+    - 无版本条件（`expected_sha256 is None and not expect_absent`）保持原有行为：
+      只校验一次目标权限位，不重新读目标内容。
+    - 并发限制（R6）：版本校验（stat / read_bytes）与随后 `os.replace` 是两次独立
+      系统调用，中间仍存在"校验通过后、替换完成前"被外部改写的固有竞态窗口，本
+      原语不提供锁或文件系统事务，无法完全消除该窗口；R6 关闭的是"只在首次替换前
+      校验一次、随后占用重试等待期间外部改动被覆盖"的窗口。
     """
-    existing_mode: int | None
-    try:
-        existing_mode = stat.S_IMODE(path.stat().st_mode)
-    except OSError:
-        existing_mode = None
-    if expect_absent and existing_mode is not None:
-        raise FileChangedDuringWrite(f"{path} appeared before commit")
-    if expected_sha256 is not None:
-        if existing_mode is None:
-            raise FileChangedDuringWrite(f"{path} disappeared before commit")
+    versioned = expected_sha256 is not None or expect_absent
+    if not versioned:
         try:
-            current = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise FileChangedDuringWrite(f"cannot re-read {path} before commit: {exc}") from exc
-        if current != expected_sha256:
-            raise FileChangedDuringWrite(f"{path} changed before commit")
-    if existing_mode is not None:
-        os.chmod(tmp, existing_mode)
-    _replace_with_retry(tmp, path)
+            existing_mode: int | None = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            existing_mode = None
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
+    _replace_with_retry(tmp, path, expected_sha256=expected_sha256, expect_absent=expect_absent)
 
 
 def atomic_write_bytes(
@@ -148,7 +204,8 @@ def atomic_write_text(path: Path, text: str) -> None:
     目标目录不存在则先创建。重试 10 次（每次间隔递增 10ms）避免杀毒/索引/
     外部读取方的瞬时读写竞争被误判为持久化失败；重试耗尽后写失败照常抛出。
     临时文件先以 0o600 创建再写入内容（R2-3），目标已存在时替换前恢复其既有权限位；
-    保持既有文本写入行为兼容（UTF-8 文本写入路径不变）。
+    保持既有文本写入行为兼容（UTF-8 文本写入路径不变）。无版本条件，重试前不重新
+    校验目标内容（原有兼容调用行为不变，R6）。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = _create_private_tmp(path)
