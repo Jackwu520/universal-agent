@@ -541,7 +541,10 @@ class Runtime(RuntimeSupport):
         # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["orchestrations"]
         # 与编排驱动看到的是同一个 UnifiedTaskService 实例。
         self.orchestrations = OrchestrationService(
-            tasks=self.unified_tasks, data_dir=settings.data_dir, clock=self.clock
+            tasks=self.unified_tasks,
+            data_dir=settings.data_dir,
+            clock=self.clock,
+            on_cancel_settlement=self._settle_orchestration_cancel,
         )
         # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
         # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
@@ -979,6 +982,12 @@ class Runtime(RuntimeSupport):
             at=self.clock.now(),
         )
         return updated is not None
+
+    async def _settle_orchestration_cancel(self, task_id: str, reason: str) -> None:
+        """编排停止/清理取消任务后走 task 域统一取消结算链（审批/授权/子代理）。"""
+        from universal_agent.task.rounds import settle_task_cancellation
+
+        await settle_task_cancellation(self, task_id, reason=reason, actor=TaskActor.USER)
 
     def _suspend_uncommitted_claim_task(
         self, task_id: str, trigger_id: str, *, reason: str | None = None

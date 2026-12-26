@@ -213,7 +213,12 @@ from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
     assess_task,
 )
-from universal_agent.task.rounds import RoundBody
+from universal_agent.task.rounds import (
+    RoundBody,
+    cancel_unified_task,
+    control_heartbeat_unified_task,
+    finalize_task_terminal,
+)
 from universal_agent.task.service import TaskManagementError
 from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
@@ -2914,12 +2919,7 @@ def create_app(
             task = await hb.pause_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
-        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
-        if unified is not None:
-            try:
-                get_runtime().unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
-            except TaskManagementError:
-                pass
+        await control_heartbeat_unified_task(get_runtime(), task_id, "pause", reason=reason)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/resume", dependencies=_HEARTBEAT_LOOPBACK)
@@ -2932,12 +2932,7 @@ def create_app(
             task = await hb.resume_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
-        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
-        if unified is not None:
-            try:
-                get_runtime().unified_tasks.resume(unified.id, actor=TaskActor.USER)
-            except TaskManagementError:
-                pass
+        await control_heartbeat_unified_task(get_runtime(), task_id, "resume", reason=reason)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/cancel", dependencies=_HEARTBEAT_LOOPBACK)
@@ -2950,15 +2945,7 @@ def create_app(
             task = await hb.cancel_task(task_id, actor="user", reason=reason)
         except HeartbeatError as exc:
             raise _heartbeat_http_error(exc) from exc
-        unified = get_runtime().unified_tasks.find_by_heartbeat(task_id)
-        if unified is not None:
-            get_runtime().unified_tasks.cancel(unified.id, actor=TaskActor.USER, reason=reason)
-        await get_runtime().approvals.cancel_for_task_settlement(
-            unified.id if unified is not None else task_id,
-            reason,
-            actor="user",
-            subagent_runs=getattr(get_runtime(), "subagent_runs", None),
-        )
+        await control_heartbeat_unified_task(get_runtime(), task_id, "cancel", reason=reason)
         return cast(dict[str, Any], hb.describe_task(task.task_id))
 
     @api.post("/heartbeat/tasks/{task_id}/run-now", dependencies=_HEARTBEAT_LOOPBACK)
@@ -3559,13 +3546,9 @@ def create_app(
                 task = service.resume(task_id, actor=TaskActor.USER)
             elif action == "cancel":
                 cancel_reason = (payload.reason or "user cancelled")[:200]
-                task = service.cancel(task_id, actor=TaskActor.USER, reason=cancel_reason)
-                # B5：任务取消同时撤回审批/grant/token/resume，并级联子代理登记处。
-                settlement = await get_runtime().approvals.cancel_for_task_settlement(
-                    task_id,
-                    cancel_reason,
-                    actor="user",
-                    subagent_runs=getattr(get_runtime(), "subagent_runs", None),
+                # B5：统一任务取消走唯一取消链（业务取消 + 审批/grant/token/子代理结算）。
+                task, settlement = await cancel_unified_task(
+                    get_runtime(), task_id, actor=TaskActor.USER, reason=cancel_reason
                 )
             elif action == "archive":
                 task = service.archive(task_id, actor=TaskActor.USER)
@@ -3606,8 +3589,15 @@ def create_app(
             evidence=tuple(payload.evidence),
             source=TaskActor.USER,
         )
+        rt = get_runtime()
         try:
-            task = get_runtime().unified_tasks.complete(task_id, verification, actor=TaskActor.USER)
+            # 统一终态链：业务核验落盘 + 同步授权登记 + 权限结算 + 通知回写（幂等）。
+            report = await finalize_task_terminal(rt, task_id, verification, actor=TaskActor.USER)
+            if not report.ran:
+                raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
+            task = rt.unified_tasks.get(task_id)
+            if task is None:
+                raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}
@@ -3690,7 +3680,13 @@ def create_app(
             verification = service.evaluate_task_verification(
                 task_id, workspace=workspace, actor=TaskActor.SYSTEM
             )
-            task = service.complete(task_id, verification, actor=TaskActor.SYSTEM)
+            # 通过/未通过都走统一终态链（未通过只记录核验结论，不标完成）。
+            report = await finalize_task_terminal(rt, task_id, verification, actor=TaskActor.SYSTEM)
+            if not report.ran:
+                raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
+            task = service.get(task_id)
+            if task is None:
+                raise HTTPException(status_code=404, detail={"code": "TASK_NOT_FOUND"})
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
         return {"task": task.model_dump(mode="json")}

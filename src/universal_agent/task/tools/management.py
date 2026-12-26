@@ -10,6 +10,7 @@ R08 起 `task_propose_brief_change` 只能把自然语言变更登记为 MODEL �
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
@@ -29,6 +30,7 @@ from universal_agent.kernel.task import (
 )
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
+from universal_agent.task.rounds import cancel_unified_task
 from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
@@ -253,7 +255,15 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                 task = service.resume(task_id, actor=TaskActor.MODEL, session_id=ctx.session_id)
                 return ToolOutcome(content=f"resumed {task.id}", value=_render(task))
             if action == "cancel":
-                task = service.cancel(
+                # 与 HTTP/心跳/编排取消共用唯一取消链（业务取消 + 异步权限/审批/子代理结算）；
+                # 工具上下文的最小服务袋未装配 approvals 时结算自动跳过。
+                runtime = SimpleNamespace(
+                    unified_tasks=service,
+                    approvals=ctx.services.get("approvals"),
+                    subagent_runs=ctx.services.get("subagent_runs"),
+                )
+                task, _settlement = await cancel_unified_task(
+                    runtime,
                     task_id,
                     actor=TaskActor.MODEL,
                     reason=args.reason,

@@ -37,7 +37,7 @@ import json
 import logging
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -310,10 +310,14 @@ class OrchestrationService:
         tasks: UnifiedTaskService,
         data_dir: Path,
         clock: Clock | Callable[[], datetime],
+        on_cancel_settlement: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._tasks = tasks
         self._root = Path(data_dir) / ORCHESTRATIONS_DIRNAME
         self._clock = clock
+        # 取消编排任务后的统一异步结算回调（组合根注入 task 域取消结算链）；
+        # 未注入（纯单测）时跳过，保持既有行为。
+        self._on_cancel_settlement = on_cancel_settlement
         self._records: dict[str, dict[str, Any]] = {}
         self._controls: dict[str, _DriverControl] = {}
         self._drivers: dict[str, asyncio.Task[None]] = {}
@@ -323,6 +327,17 @@ class OrchestrationService:
 
     def _now_iso(self) -> str:
         return _now(self._clock).isoformat()
+
+    async def _settle_cancel(self, task_id: str, reason: str) -> None:
+        """编排取消任务后调用统一取消结算链；失败只记日志，不影响 stop/清理结果。"""
+        if self._on_cancel_settlement is None:
+            return
+        try:
+            await self._on_cancel_settlement(task_id, reason)
+        except Exception:
+            _LOGGER.warning(
+                "orchestration cancel settlement failed for task %s", task_id, exc_info=True
+            )
 
     def _touch(self, record: dict[str, Any]) -> None:
         record["updated_at"] = self._now_iso()
@@ -515,6 +530,7 @@ class OrchestrationService:
                 self._tasks.cancel(
                     task_id, actor=TaskActor.SYSTEM, reason="orchestration plan rejected"
                 )
+            await self._settle_cancel(task_id, "orchestration plan rejected")
             return _fail("invalid", f"编排计划写入任务 DAG 失败：{exc.message}")
         now = self._now_iso()
         record: dict[str, Any] = {
@@ -542,6 +558,7 @@ class OrchestrationService:
                 self._tasks.cancel(
                     task_id, actor=TaskActor.SYSTEM, reason="orchestration record save failed"
                 )
+            await self._settle_cancel(task_id, "orchestration record save failed")
             return _fail("failed", f"编排记录落盘失败：{exc}")
         started = False
         if policy_norm["auto_run"]:
@@ -813,10 +830,10 @@ class OrchestrationService:
                 _LOGGER.debug("orchestration driver drain failed for %s", orch_id, exc_info=True)
         task = self._tasks.get(str(record["task_id"]))
         if task is not None and task.status.value not in ("completed", "cancelled", "archived"):
+            stop_reason = reason or "orchestration stopped"
             with contextlib.suppress(TaskManagementError):
-                self._tasks.cancel(
-                    task.id, actor=TaskActor.USER, reason=reason or "orchestration stopped"
-                )
+                self._tasks.cancel(task.id, actor=TaskActor.USER, reason=stop_reason)
+                await self._settle_cancel(task.id, stop_reason)
         record["status"] = "stopped"
         self._touch(record)
         self._save_quiet(record)

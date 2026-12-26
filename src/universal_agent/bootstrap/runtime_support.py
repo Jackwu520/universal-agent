@@ -1491,6 +1491,11 @@ class RuntimeSupport:
         notifications = getattr(self, "notifications", None)
         if notifications is not None:
             services["notifications"] = notifications
+        # 统一任务取消结算链：task_manage 取消工具与其它入口共用
+        # `task/rounds.py::cancel_unified_task`（缺 approvals 时自动跳过结算）。
+        approvals = getattr(self, "approvals", None)
+        if approvals is not None:
+            services["approvals"] = approvals
         # P2-3：翻译 / OCR 复用当前会话模型（注册表是 Runtime 属性，reload_llm 后自动
         # 取到新对象；llm_selection 是当前会话绑定的模型档案，缺省时回落默认模型）。
         services["llm"] = self.llm

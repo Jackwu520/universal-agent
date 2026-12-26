@@ -355,18 +355,26 @@ class PersistentTaskDriver:
                         "task driver skipped unreadable session %s", session_id, exc_info=True
                     )
                     continue
-                assessment = assess_task(
-                    log.events,
-                    workspace=_workspace_for(log, self._runtime),
-                    shell_sandbox=shell_sandbox_of(self._runtime),
+                find = getattr(self._runtime.unified_tasks, "find_for_session", None)
+                unified = (
+                    find(session_id)
+                    if find is not None
+                    else self._runtime.unified_tasks.current_for_session(session_id)
                 )
-                unified = self._runtime.unified_tasks.current_for_session(session_id)
-                unified_ready = (
-                    unified is not None
-                    and unified.status.value in ("active", "blocked")
-                    and _unified_run_state_ready(self._runtime.unified_tasks, unified, log)
-                )
-                if not assessment.drivable and not unified_ready:
+                if unified is not None:
+                    # 绑定正式任务的会话只走统一任务链（正式任务唯一权威）：
+                    # PAUSED/BLOCKED(运行态未就绪)/PENDING/终态都不启动驱动，也不退回 Goal。
+                    drivable = unified.status.value in ("active", "blocked") and (
+                        _unified_run_state_ready(self._runtime.unified_tasks, unified, log)
+                    )
+                else:
+                    assessment = assess_task(
+                        log.events,
+                        workspace=_workspace_for(log, self._runtime),
+                        shell_sandbox=shell_sandbox_of(self._runtime),
+                    )
+                    drivable = assessment.drivable
+                if not drivable:
                     continue
                 task = asyncio.create_task(
                     self._run_session(session_id), name=f"task-driver:{session_id}"
