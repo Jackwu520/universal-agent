@@ -26,7 +26,6 @@ import secrets
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -90,7 +89,6 @@ from universal_agent.interfaces.api.product_support import (
     NoticeHistory,
 )
 from universal_agent.interfaces.api.product_views import (
-    approval_payload,
     recovery_view,
     sanitize_event_data,
     settings_diagnostic_view,
@@ -198,8 +196,6 @@ from universal_agent.security.contracts import (
     ResumeStatus,
 )
 from universal_agent.security.permission import (
-    ApprovalOutcome,
-    ApprovalRequest,
     PermissionMode,
 )
 from universal_agent.session import commands
@@ -364,145 +360,6 @@ EVENT_QUESTION_ASKED = "question/asked"
 EVENT_QUESTION_ANSWERED = "question/answered"
 
 
-class ApprovalBroker:
-    """把"工具在等审批"变成可查询、可答复的状态（带产品元信息与事件推送）。"""
-
-    def __init__(self) -> None:
-        self._pending: dict[str, asyncio.Future[ApprovalOutcome]] = {}
-        self._requests: dict[str, ApprovalRequest] = {}
-        self._by_session: dict[str, set[str]] = {}
-        self._meta: dict[str, dict[str, Any]] = {}
-        # 由 create_app 装配：通知总线 + 审批超时秒数（与执行器同一份配置）。
-        self._emit: Any = None
-        self._timeout_s: float = 300.0
-
-    def bind(
-        self,
-        *,
-        timeout_s: float,
-        emit: Any | None = None,
-    ) -> None:
-        self._timeout_s = float(timeout_s)
-        self._emit = emit
-
-    def _notify(self, event_type: str, data: dict[str, Any]) -> None:
-        emit = self._emit
-        if emit is None:
-            return
-        try:
-            emit(event_type, data)
-        except Exception:  # pragma: no cover - 推送失败不影响审批本身
-            pass
-
-    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[ApprovalOutcome] = loop.create_future()
-        now = datetime.now(UTC)
-        must_confirm = bool(getattr(request, "must_confirm", False))
-        meta = {
-            "requested_at": now.isoformat(timespec="seconds"),
-            "timeout_at": (now + timedelta(seconds=self._timeout_s)).isoformat(timespec="seconds"),
-            "must_confirm": must_confirm,
-            # 只有后端明确允许记忆授权（非强制逐次确认）才允许"本会话全部允许"。
-            "rememberable": not must_confirm,
-        }
-        self._pending[request.tool_call_id] = future
-        self._requests[request.tool_call_id] = request
-        self._meta[request.tool_call_id] = meta
-        self._by_session.setdefault(request.session_id, set()).add(request.tool_call_id)
-        self._notify(
-            EVENT_APPROVAL_REQUESTED,
-            approval_payload(request, meta),
-        )
-        try:
-            outcome = await future
-        except asyncio.CancelledError:
-            # 执行器超时（wait_for）或轮次取消：审批生命周期结束，明确通知界面关闭弹窗。
-            decided: dict[str, Any] = {
-                "session_id": request.session_id,
-                "approval_id": request.tool_call_id,
-                "tool_call_id": request.tool_call_id,
-                "tool": request.tool,
-                "approved": False,
-                "note": "cancelled or timed out",
-                "by": "timeout",
-                "decided_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            }
-            self._cleanup(request.tool_call_id, request.session_id)
-            self._notify(EVENT_APPROVAL_DECIDED, decided)
-            raise
-        except BaseException:
-            self._cleanup(request.tool_call_id, request.session_id)
-            raise
-        decided = {
-            "session_id": request.session_id,
-            "approval_id": request.tool_call_id,
-            "tool_call_id": request.tool_call_id,
-            "tool": request.tool,
-            "approved": outcome.approved,
-            "note": outcome.note,
-            "by": "user",
-            "decided_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        }
-        self._cleanup(request.tool_call_id, request.session_id)
-        self._notify(EVENT_APPROVAL_DECIDED, decided)
-        return outcome
-
-    def _cleanup(self, call_id: str, session_id: str) -> None:
-        self._pending.pop(call_id, None)
-        self._requests.pop(call_id, None)
-        self._meta.pop(call_id, None)
-        bucket = self._by_session.get(session_id)
-        if bucket is not None:
-            bucket.discard(call_id)
-
-    def pending(self, session_id: str) -> list[ApprovalRequest]:
-        ids = self._by_session.get(session_id, set())
-        return [self._requests[call_id] for call_id in sorted(ids) if call_id in self._requests]
-
-    def pending_meta(self, call_id: str) -> dict[str, Any] | None:
-        return self._meta.get(call_id)
-
-    def pending_payloads(self, session_id: str) -> list[dict[str, Any]]:
-        return [
-            approval_payload(item, self._meta.get(item.tool_call_id))
-            for item in self.pending(session_id)
-        ]
-
-    def all_pending_payloads(self) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for session_id in sorted(self._by_session):
-            result.extend(self.pending_payloads(session_id))
-        return result
-
-    def resolve(self, call_id: str, decision: ApprovalDecision) -> bool:
-        future = self._pending.get(call_id)
-        if future is None or future.done():
-            return False
-        future.set_result(
-            ApprovalOutcome(approved=decision.approved, note=decision.note or "http approval")
-        )
-        return True
-
-    def resolve_for_session(self, session_id: str, call_id: str, decision: Any) -> bool:
-        """按会话绑定答复：跨会话的 call_id 不得被另一个会话的请求放行。"""
-        request = self._requests.get(call_id)
-        if request is None or request.session_id != session_id:
-            return False
-        return self.resolve(call_id, decision)
-
-    def reject_for_session(self, session_id: str, call_id: str, *, note: str = "") -> bool:
-        """按会话绑定拒绝（用于取消任务时清掉该会话的待审批请求）。"""
-        request = self._requests.get(call_id)
-        if request is None or request.session_id != session_id:
-            return False
-        future = self._pending.get(call_id)
-        if future is None or future.done():
-            return False
-        future.set_result(ApprovalOutcome(approved=False, note=note or "rejected"))
-        return True
-
-
 # 创建互斥锁表的有界上限。`create_locks` 按 session_id 累积、会话删除后也未必清空；
 # 设上限防止长跑进程无限增长。超限时只回收最早的"无人持有且无人等待"的锁——
 # 正在使用/排队的锁绝不回收，否则同会话会同时存在两把锁，破坏常驻 Agent 的
@@ -514,7 +371,9 @@ class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.runtime: Runtime | None = None
-        self.broker: Any = ApprovalBroker()
+        # 审批代理：lifespan 启动时装配为 `rt.approvals`（UnifiedApprovalBroker），
+        # 此前不对外提供审批能力（与历史上"启动后即被覆写"的时序一致）。
+        self.broker: Any = None
         # 进程内通知历史（有界，不落盘）：只服务通知中心回看，不是第二套通知存储。
         self.notice_history = NoticeHistory()
         # 通知中心已读游标（进程内偏好，不落盘；重启后归零）。
@@ -3862,4 +3721,4 @@ def create_app(
     return api
 
 
-__all__ = ["ApprovalBroker", "create_app"]
+__all__ = ["create_app"]
