@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import secrets
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -37,6 +38,14 @@ EVENT_SUBAGENT_SUBMITTED = "subagent/submitted"
 EVENT_SUBAGENT_FINISHED = "subagent/finished"
 
 _LOGGER = logging.getLogger(__name__)
+
+# 内存里保留的运行记录上限（活动 + 最近终态）。超出时把最老的终态记录移出常驻表，
+# 归入归档查询层：有 JSONL 路径时按需从磁盘回读（历史仍可查，不丢）；纯内存登记处
+# 保留最近 MAX_ARCHIVED_RECORDS 条到内存归档区，更老的才淘汰。
+# UNKNOWN 记录永不逐出：B5 的"存在未知结果则拒绝自动重派"必须始终覆盖它，
+# 不能被内存上限静默遗忘；未终态（running）也不逐出。
+MAX_MEMORY_RECORDS = 256
+MAX_ARCHIVED_RECORDS = 1024
 
 
 class SubagentRunState(StrEnum):
@@ -104,6 +113,8 @@ class SubagentRunRegistry:
     def __init__(self, *, path: Path | None = None) -> None:
         self._path = path
         self._records: dict[str, SubagentRunRecord] = {}
+        # 已移出常驻表的终态记录（最近 MAX_ARCHIVED_RECORDS 条）；更老的由 JSONL 按需回读。
+        self._archived: OrderedDict[str, SubagentRunRecord] = OrderedDict()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._tokens: dict[str, CancelToken] = {}
         self._done: dict[str, asyncio.Event] = {}
@@ -174,10 +185,21 @@ class SubagentRunRegistry:
         self._relays[run_id] = task
 
     def get(self, run_id: str) -> SubagentRunRecord | None:
-        return self._records.get(run_id)
+        """按 run_id 查记录：常驻表未命中时查归档（内存归档 → JSONL 历史）。"""
+        record = self._records.get(run_id)
+        if record is not None:
+            return record
+        return self._archived_lookup(run_id)
 
     def list_runs(self, *, parent_session: str | None = None) -> list[SubagentRunRecord]:
-        items = list(self._records.values())
+        items: list[SubagentRunRecord] = []
+        seen: set[str] = set()
+        for source in (self._records, self._archived):
+            for run_id, record in source.items():
+                if run_id in seen:
+                    continue
+                seen.add(run_id)
+                items.append(record)
         if parent_session is not None:
             items = [item for item in items if item.parent_session == parent_session]
         return items
@@ -187,18 +209,23 @@ class SubagentRunRegistry:
     ) -> list[SubagentRunRecord]:
         """等待一个或多个运行结束；完成即返回，无轮询。未知 run_id 直接跳过。"""
         events = [self._done[rid] for rid in run_ids if rid in self._done]
-        if not events:
-            return []
         waiters = [asyncio.create_task(event.wait()) for event in events]
         try:
-            await asyncio.wait_for(asyncio.gather(*waiters), timeout=timeout_s)
-        except TimeoutError:
-            pass
+            if waiters:
+                try:
+                    await asyncio.wait_for(asyncio.gather(*waiters), timeout=timeout_s)
+                except TimeoutError:
+                    pass
         finally:
             for waiter in waiters:
                 if not waiter.done():
                     waiter.cancel()
-        return [self._records[rid] for rid in run_ids if rid in self._records]
+        results: list[SubagentRunRecord] = []
+        for rid in run_ids:
+            record = self.get(rid)
+            if record is not None:
+                results.append(record)
+        return results
 
     def cancel(
         self,
@@ -208,7 +235,7 @@ class SubagentRunRegistry:
     ) -> bool:
         token = self._tokens.get(run_id)
         if token is None:
-            record = self._records.get(run_id)
+            record = self.get(run_id)
             if record is None or record.state.terminal:
                 return False
             # 已恢复但无运行态（重启后）：直接落取消终态。
@@ -328,7 +355,67 @@ class SubagentRunRegistry:
             relay = getattr(self, "_relays", {}).pop(run_id, None)
             if relay is not None and not relay.done():
                 relay.cancel()
-            self._append(self._records[run_id])
+            record = self._records.get(run_id)
+            if record is not None:
+                self._append(record)
+            # 终态已落 JSONL；常驻表超上限时把最老的终态记录移入归档查询层。
+            self._trim_records()
+
+    # —— 归档 / 上限 ——
+
+    def _trim_records(self) -> None:
+        """常驻表超过上限时，按提交顺序把最老的终态记录移出内存（归档而非直接删除）。"""
+        excess = len(self._records) - MAX_MEMORY_RECORDS
+        if excess <= 0:
+            return
+        for run_id in list(self._records):
+            if excess <= 0:
+                break
+            record = self._records[run_id]
+            if not record.state.terminal or record.state is SubagentRunState.UNKNOWN:
+                continue
+            self._records.pop(run_id, None)
+            self._done.pop(run_id, None)
+            self._archived[run_id] = record
+            self._archived.move_to_end(run_id)
+            excess -= 1
+        while len(self._archived) > MAX_ARCHIVED_RECORDS:
+            self._archived.popitem(last=False)
+
+    def _archived_lookup(self, run_id: str) -> SubagentRunRecord | None:
+        record = self._archived.get(run_id)
+        if record is not None:
+            self._archived.move_to_end(run_id)
+            return record
+        if self._path is None:
+            return None
+        loaded = self._read_record_from_disk(run_id)
+        if loaded is not None:
+            self._archived[run_id] = loaded
+            self._archived.move_to_end(run_id)
+            while len(self._archived) > MAX_ARCHIVED_RECORDS:
+                self._archived.popitem(last=False)
+        return loaded
+
+    def _read_record_from_disk(self, run_id: str) -> SubagentRunRecord | None:
+        """从 JSONL 历史里按 run_id 取最新一条（归档记录的历史查询）。"""
+        if self._path is None or not self._path.exists():
+            return None
+        try:
+            lines = self._path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        latest: SubagentRunRecord | None = None
+        for line in lines:
+            if run_id not in line:
+                continue
+            try:
+                record = SubagentRunRecord.model_validate_json(line)
+            except Exception:  # 跳过损坏行
+                continue
+            if record.run_id == run_id:
+                latest = record
+        return latest
 
     def _update(self, run_id: str, **fields: Any) -> None:
         record = self._records[run_id]
@@ -405,6 +492,8 @@ class SubagentRunRegistry:
             self._records[run_id] = record
             self._done[run_id] = asyncio.Event()
             self._done[run_id].set()
+        # 重启加载同样受内存上限约束：更老的终态记录移入归档，仍可从 JSONL 按需回读。
+        self._trim_records()
 
     async def shutdown(self) -> None:
         for run_id in list(self._tasks):

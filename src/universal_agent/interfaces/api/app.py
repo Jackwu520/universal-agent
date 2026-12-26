@@ -503,6 +503,13 @@ class ApprovalBroker:
         return True
 
 
+# 创建互斥锁表的有界上限。`create_locks` 按 session_id 累积、会话删除后也未必清空；
+# 设上限防止长跑进程无限增长。超限时只回收最早的"无人持有且无人等待"的锁——
+# 正在使用/排队的锁绝不回收，否则同会话会同时存在两把锁，破坏常驻 Agent 的
+# 单写入者互斥。
+MAX_CREATE_LOCKS = 256
+
+
 class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -569,7 +576,44 @@ class AppState:
         return self.locks.setdefault(session_id, asyncio.Lock())
 
     def create_lock(self, session_id: str) -> asyncio.Lock:
-        return self.create_locks.setdefault(session_id, asyncio.Lock())
+        lock = self.create_locks.get(session_id)
+        if lock is not None:
+            return lock
+        lock = asyncio.Lock()
+        self.create_locks[session_id] = lock
+        # 刚建好的这把可能还无人持有，但它是本次调用要返回的锁：必须保留，
+        # 否则调用方拿到的锁不在表里，下一次同会话调用会另建一把，破坏互斥。
+        self._trim_create_locks(keep=session_id)
+        return lock
+
+    def release_create_lock(self, session_id: str) -> bool:
+        """释放某会话的创建互斥（仅当无人持有/等待时移除）；返回是否移除。"""
+        return self._drop_idle_create_lock(session_id)
+
+    def release_idle_create_locks(self) -> None:
+        """回收所有空闲的创建互斥（关闭/会话删除时调用，幂等）。"""
+        for session_id in list(self.create_locks):
+            self._drop_idle_create_lock(session_id)
+
+    def _drop_idle_create_lock(self, session_id: str) -> bool:
+        lock = self.create_locks.get(session_id)
+        if lock is None:
+            return False
+        # 有人持有或排队时移除会让后续请求另建一把锁，破坏同会话互斥，必须跳过。
+        if lock.locked() or getattr(lock, "_waiters", None):
+            return False
+        self.create_locks.pop(session_id, None)
+        return True
+
+    def _trim_create_locks(self, *, keep: str | None = None) -> None:
+        if len(self.create_locks) <= MAX_CREATE_LOCKS:
+            return
+        for session_id in list(self.create_locks):
+            if len(self.create_locks) <= MAX_CREATE_LOCKS:
+                break
+            if session_id == keep:
+                continue
+            self._drop_idle_create_lock(session_id)
 
 
 def create_app(
@@ -915,7 +959,14 @@ def create_app(
         state.runtime = rt
         # 语音工具与 WS 语音入口共用同一份 VoiceService（模型缓存与状态一致）。
         if getattr(rt, "voice", None) is not None:
+            previous_voice = state.voice
             state.voice = rt.voice
+            # create_app 预建的独立实例未被 Runtime 接管：换下时释放，避免成孤儿。
+            if previous_voice is not None and previous_voice is not state.voice:
+                close_previous = getattr(previous_voice, "close", None)
+                if callable(close_previous):
+                    with contextlib.suppress(Exception):
+                        close_previous()
         # 提醒到点写回会话的注记：由 API 宿主在每会话锁内复用常驻 log（见 _note_session）。
         rt.session_noter = _note_session
         # 会话互访发送：审批通过后由 API 宿主在目标会话锁内复用常驻 log/agent（见 _send_session_message）。
@@ -1019,6 +1070,17 @@ def create_app(
         if heartbeat is not None:
             heartbeat.set_runner(_HeartbeatApiRunner(state))
             heartbeat.set_interaction_probe(_heartbeat_interaction_probe)
+
+        def _close_voice() -> None:
+            # 语音引擎释放（幂等）。Runtime 持有的那份已由 `Runtime.close()` 统一释放；
+            # 这里再调一次兜底：既覆盖 create_app 建好、未被 Runtime 接管的独立实例，
+            # 也覆盖 Runtime 关闭中途异常导致 voice 没来得及释放的情况。
+            voice = state.voice
+            close_voice = getattr(voice, "close", None) if voice is not None else None
+            if callable(close_voice):
+                with contextlib.suppress(Exception):
+                    close_voice()
+
         try:
             # 同一个 Runtime/App 被重复进入 lifespan（测试或嵌入式）且上一轮已完整
             # 停止时，重建登记表再启动；否则保留原生命周期（首次进入为 IDLE）。
@@ -1053,6 +1115,8 @@ def create_app(
             _unsubscribe_notices()
             state.driver = None
             state.runtime = None
+            _close_voice()
+            state.release_idle_create_locks()
             with contextlib.suppress(Exception):
                 await rt.close()
             with contextlib.suppress(Exception):
@@ -1075,6 +1139,8 @@ def create_app(
                 finally:
                     state.driver = None
                     state.runtime = None
+                    _close_voice()
+                    state.release_idle_create_locks()
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
     api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
@@ -2824,6 +2890,7 @@ def create_app(
         except SessionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         state.locks.pop(session_id, None)
+        state.release_create_lock(session_id)
         # TASK-04：会话锁统一到 runtime.session_locks。这里**刻意不删**共享锁条目：
         # 上面的 locked() 检查与 store.delete() 之间有 await，期间可能有新 turn 占用该锁；
         # 若此刻 pop，新 turn 持有的旧 Lock 与后续新建的 Lock 会并存，反而破坏互斥。

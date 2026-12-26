@@ -3372,6 +3372,13 @@ class Runtime(RuntimeSupport):
         if self.browser is not None:
             with contextlib.suppress(Exception):
                 await self.browser.aclose()
+        # 语音服务：释放懒加载的 ASR/TTS 引擎（close 幂等；未装配/None 安全跳过）。
+        voice = getattr(self, "voice", None)
+        if voice is not None:
+            close_voice = getattr(voice, "close", None)
+            if callable(close_voice):
+                with contextlib.suppress(Exception):
+                    close_voice()
         if close_llm:
             with contextlib.suppress(Exception):
                 await self.llm.aclose()
