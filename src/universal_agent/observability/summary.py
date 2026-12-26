@@ -13,6 +13,7 @@ content 的措辞是写给模型看的，会随实现改动；value 是契约。
 
 from __future__ import annotations
 
+from universal_agent.kernel.text import clip_inline
 from universal_agent.model.types import JsonValue
 
 _ROOT_LABEL = "工作区根目录"
@@ -173,8 +174,7 @@ def _first_line(content: str) -> str:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_inline(text, limit)
 
 
 def _text(raw: JsonValue) -> str:

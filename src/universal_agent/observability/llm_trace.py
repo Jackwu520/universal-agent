@@ -32,6 +32,7 @@ from universal_agent.model.types import (
     UsageChunk,
     new_llm_request_id,
 )
+from universal_agent.security.redaction import redact_tree
 
 # 用户要求的分类集合。缺失类别仍返回 0，便于前端稳定展示。
 CATEGORIES: tuple[str, ...] = (
@@ -88,19 +89,6 @@ _PART_CATEGORY: dict[str, str] = {
     "strategy": "strategy_hint",
 }
 
-_SENSITIVE_KEYS = {
-    "authorization",
-    "api_key",
-    "apikey",
-    "cookie",
-    "set_cookie",
-    "token",
-    "access_token",
-    "refresh_token",
-    "secret",
-    "password",
-    "x-ua-control-token",
-}
 _STRATEGY_MARK = "执行策略提示（程序生成）"
 _SUMMARY_MARK = "【上下文已压缩】"
 
@@ -159,21 +147,15 @@ def _message_text(message: Any) -> str:
     return ""
 
 
-def _sanitize(value: Any, cfg: LlmTraceConfig, *, key: str = "", depth: int = 0) -> Any:
-    """脱敏 + 有界裁剪。只改诊断副本，绝不改真正发送的 payload。"""
-    if depth > 24:
-        return "[trimmed: depth]"
-    if isinstance(key, str) and key.lower() in _SENSITIVE_KEYS:
-        return "[REDACTED]"
+def _trace_leaf(value: Any, cfg: LlmTraceConfig) -> Any:
     if isinstance(value, str):
         if value.startswith("data:"):
             head = value.split(",", 1)[0]
-            raw_len = len(value)
             digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:16]
             return {
                 "kind": "image_data_ref",
                 "media": head,
-                "bytes": raw_len,
+                "bytes": len(value),
                 "sha256_16": digest,
             }
         if len(value) > cfg.max_chars_per_field:
@@ -183,16 +165,20 @@ def _sanitize(value: Any, cfg: LlmTraceConfig, *, key: str = "", depth: int = 0)
                 "preview": value[: cfg.max_chars_per_field],
             }
         return value
-    if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
-        for sub_key, sub_value in value.items():
-            result[str(sub_key)] = _sanitize(sub_value, cfg, key=str(sub_key), depth=depth + 1)
-        return result
-    if isinstance(value, (list, tuple)):
-        return [_sanitize(item, cfg, key=key, depth=depth + 1) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
+    if isinstance(value, (int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _sanitize(value: Any, cfg: LlmTraceConfig) -> Any:
+    """脱敏 + 有界裁剪。只改诊断副本，绝不改真正发送的 payload。"""
+    return redact_tree(
+        value,
+        placeholder="[REDACTED]",
+        max_depth=24,
+        depth_marker="[trimmed: depth]",
+        leaf_transform=lambda item: _trace_leaf(item, cfg),
+    )
 
 
 def _category_for_part(key: str, text: str) -> str:

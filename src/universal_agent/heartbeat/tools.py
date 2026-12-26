@@ -10,11 +10,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import (
     ToolContext,
@@ -71,18 +72,12 @@ class HeartbeatReportArgs(BaseModel):
 
 
 def _parse_time(value: str) -> datetime:
-    raw = (value or "").strip()
-    if not raw:
+    if not (value or "").strip():
         raise ValueError("next_at 不能为空")
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
-        parsed = datetime.fromisoformat(normalized)
+        return parse_iso_utc(value)
     except ValueError as exc:
         raise ValueError(f"时间格式不对（需要 {_ISO_HINT}）：{value!r}") from exc
-    if parsed.tzinfo is None:
-        local_tz = datetime.now().astimezone().tzinfo or UTC
-        parsed = parsed.replace(tzinfo=local_tz)
-    return parsed.astimezone(UTC)
 
 
 def _surface(ctx: ToolContext) -> HeartbeatToolSurface:

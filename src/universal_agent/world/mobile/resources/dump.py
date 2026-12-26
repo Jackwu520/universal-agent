@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 
+from universal_agent.kernel.text import clip_text
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import (
     MobileError,
@@ -195,10 +196,7 @@ def _int_or_none(raw: str | None) -> int | None:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = text.strip()
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
+    return clip_text(text, limit)
 
 
 __all__ = ["parse_ui_dump"]

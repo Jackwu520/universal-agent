@@ -15,11 +15,12 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
@@ -73,20 +74,16 @@ class ReminderUpdateArgs(BaseModel):
     due_at: str | None = Field(default=None, description=f"新的触发时间；{_ISO_HINT}")
 
 
-def _parse_time(value: str) -> datetime:
-    """解析 ISO 时间；不带时区时按本机时区，转成 UTC 存储。"""
-    raw = value.strip()
+def _parse_time(value: str, tz_name: str | None = None) -> datetime:
+    """解析 ISO 时间并转成 UTC；不带时区时按显式时区或本机时区。"""
+    raw = (value or "").strip()
     if not raw:
         raise ValueError("时间不能为空")
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    naive_tz = resolve_timezone(tz_name) if tz_name else None
     try:
-        parsed = datetime.fromisoformat(normalized)
+        return parse_iso_utc(raw, naive_timezone=naive_tz)
     except ValueError as exc:
         raise ValueError(f"时间格式不对（需要 {_ISO_HINT}）：{value!r}") from exc
-    if parsed.tzinfo is None:
-        local_tz = datetime.now().astimezone().tzinfo or UTC
-        parsed = parsed.replace(tzinfo=local_tz)
-    return parsed.astimezone(UTC)
 
 
 def _scheduler(ctx: ToolContext) -> ReminderScheduler:
@@ -273,23 +270,6 @@ def _scheduler_engine(ctx: ToolContext) -> UnifiedScheduler:
     return ctx.require("scheduler", UnifiedScheduler)
 
 
-def _parse_at(value: str, tz_name: str | None) -> datetime:
-    raw = value.strip()
-    if not raw:
-        raise ValueError("时间不能为空")
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise ValueError(f"时间格式不对（需要 {_ISO_HINT}）：{value!r}") from exc
-    if parsed.tzinfo is None:
-        if tz_name:
-            parsed = parsed.replace(tzinfo=resolve_timezone(tz_name))
-        else:
-            parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo or UTC)
-    return parsed.astimezone(UTC)
-
-
 def _fmt_timing(timing: ScheduleTiming) -> str:
     if timing.type is ScheduleType.ONE_SHOT:
         return f"at {timing.run_at.isoformat() if timing.run_at else '?'}"
@@ -348,7 +328,7 @@ def build_schedule_tools() -> list[ToolDefinition]:
                     run_at = now + timedelta(minutes=args.delay_minutes)
                 else:
                     assert args.at is not None
-                    run_at = _parse_at(args.at, tz_name)
+                    run_at = _parse_time(args.at, tz_name)
                 timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=run_at)
                 tz_name = tz_name or "UTC"
             elif raw_kind == "interval":

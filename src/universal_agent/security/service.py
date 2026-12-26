@@ -49,6 +49,7 @@ from universal_agent.security.permission import (
     PermissionMode,
     Policy,
 )
+from universal_agent.security.redaction import redact_tree
 
 _SENSITIVE = (
     "api_key",
@@ -89,14 +90,7 @@ _READ_TOOLS = frozenset(
 
 
 def _redact(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {
-            key: ("***" if str(key).lower() in _SENSITIVE else _redact(item))
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_redact(item) for item in value]
-    return value
+    return redact_tree(value, placeholder="***")
 
 
 def _text(arguments: Mapping[str, Any]) -> str:

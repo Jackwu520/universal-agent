@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from universal_agent.interfaces.api.common import is_loopback_host, require_loopback
+from universal_agent.security.redaction import redact_tree
 
 # 产品层事件名（经 Runtime.notice_bus 广播，由 /notices 转发给前端）。
 EVENT_APPROVAL_REQUESTED = "task/approval-requested"
@@ -167,77 +168,24 @@ def error_bad_request(code: str, message: str) -> HTTPException:
     return HTTPException(status_code=400, detail={"code": code, "message": message})
 
 
-# —— 敏感参数脱敏 ——
-
-_SENSITIVE_HINTS = (
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "authorization",
-    "credential",
-    "cookie",
-    "private_key",
-    "session_header",
-)
-_SENSITIVE_EXACT = frozenset(
-    {
-        "key",
-        "access_key",
-        "accesskey",
-        "secret_key",
-        "secretkey",
-        "auth",
-        "bearer",
-        "pass",
-        "pwd",
-    }
-)
-# 含 "token" 字样但并非凭据的计数参数：不脱敏（否则工具参数里的 max_tokens 不可读）
-_SENSITIVE_SAFE = frozenset(
-    {
-        "max_tokens",
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "cached_tokens",
-        "input_tokens",
-        "output_tokens",
-        "tokens",
-    }
-)
 _REDACTED = "[REDACTED]"
 
 
-def _is_sensitive_key(key: str) -> bool:
-    lowered = key.strip().lower()
-    if lowered in _SENSITIVE_SAFE:
-        return False
-    if lowered in _SENSITIVE_EXACT:
-        return True
-    return any(hint in lowered for hint in _SENSITIVE_HINTS)
-
-
-def redact_value(value: Any, *, _depth: int = 0) -> Any:
-    """递归脱敏：键命中敏感词时把值替换为固定占位符，保留结构供界面展示。"""
-    if _depth > 12:
-        return "…"
-    if isinstance(value, dict):
-        result: dict[str, Any] = {}
-        for key, item in value.items():
-            text_key = str(key)
-            if _is_sensitive_key(text_key):
-                result[text_key] = _REDACTED
-            else:
-                result[text_key] = redact_value(item, _depth=_depth + 1)
-        return result
-    if isinstance(value, (list, tuple)):
-        return [redact_value(item, _depth=_depth + 1) for item in value]
+def _display_leaf(value: Any) -> Any:
     if isinstance(value, str) and len(value) > 4_000:
         return value[:4_000] + "…"
     return value
+
+
+def redact_value(value: Any) -> Any:
+    """递归脱敏：键命中敏感词时把值替换为固定占位符，保留结构供界面展示。"""
+    return redact_tree(
+        value,
+        placeholder=_REDACTED,
+        max_depth=12,
+        depth_marker="…",
+        leaf_transform=_display_leaf,
+    )
 
 
 # —— 通用序列化 ——

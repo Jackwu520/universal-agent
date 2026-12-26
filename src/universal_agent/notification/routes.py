@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -16,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from universal_agent.interfaces.api.common import sse_frame
 from universal_agent.interfaces.api.product_support import ApiDeps
 from universal_agent.notification.adapters import EVENT_NOTIFICATION
 from universal_agent.notification.contracts import NoticeAction, NoticePriority
@@ -82,10 +82,7 @@ def register_notification_routes(api: Any, deps: ApiDeps, admin_dependencies: li
                     if isinstance(payload_, BaseModel)
                     else payload_
                 )
-                frame = json.dumps(
-                    {"type": EVENT_NOTIFICATION, "data": data}, ensure_ascii=False, default=str
-                )
-                await queue.put(f"data: {frame}\n\n")
+                await queue.put(sse_frame(EVENT_NOTIFICATION, data))
 
             unsubscribe = rt.notice_bus.on(EVENT_NOTIFICATION, forward)
             try:

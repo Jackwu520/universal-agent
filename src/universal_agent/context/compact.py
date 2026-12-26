@@ -38,6 +38,7 @@ from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
+from universal_agent.kernel.text import clip_text
 from universal_agent.model.fold import fold_chunks
 from universal_agent.model.meter import tokens_to_chars
 from universal_agent.model.registry import (
@@ -559,8 +560,7 @@ def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
 
 
 def _clip(text: str, limit: int) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_text(text, limit)
 
 
 def _tool_result_body(text: str, *, is_error: bool) -> str:

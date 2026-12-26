@@ -75,6 +75,7 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from universal_agent.kernel.cancel import CancelToken
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.news.model import (
     MIN_SUMMARY_CHARS,
@@ -194,7 +195,7 @@ def _parse_time(raw: str | None) -> datetime | None:
         dt = parsedate_to_datetime(text)
     except (TypeError, ValueError):
         try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return parse_iso_utc(text, naive_timezone=_BEIJING_TZ)
         except ValueError:
             return None
     if dt.tzinfo is None:

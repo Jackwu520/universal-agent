@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.text import clip_text
 from universal_agent.security.permission import DangerLevel
 from universal_agent.subagent.runs import SubagentRunRecord
 from universal_agent.tool.types import (
@@ -66,9 +67,7 @@ class TeamRunRegistryLike(Protocol):
 def _clip(text: str | None, limit: int) -> str | None:
     if text is None:
         return None
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
+    return clip_text(text, limit, strip=False)
 
 
 def _blocked_for_subagent(ctx: ToolContext) -> ToolOutcome | None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from universal_agent.kernel.goal import Goal
+from universal_agent.kernel.text import clip_text
 
 # 已知命令。加新命令只改 `_KNOWN` 与 `run`，`parse` 不用动。
 GOAL = "goal"
@@ -146,8 +147,7 @@ def describe(goal: Goal | None) -> str:
 
 
 def _clip(text: str, limit: int = 60) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_text(text, limit)
 
 
 __all__ = ["GOAL", "HELP", "Command", "CommandResult", "describe", "parse", "run"]

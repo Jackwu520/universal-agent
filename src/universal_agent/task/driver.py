@@ -51,6 +51,7 @@ from universal_agent.kernel.task import (
     UnifiedTask,
     UnifiedTaskStatus,
 )
+from universal_agent.kernel.text import clip_inline
 from universal_agent.model.types import (
     TextBlock,
     ToolResultMessage,
@@ -151,8 +152,7 @@ class RecoveryNote:
 
 
 def _clip(text: str, limit: int = _NOTICE_CLIP) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_inline(text, limit)
 
 
 def _turn_end_of(events: Sequence[SessionEvent], turn: int) -> SessionEvent | None:

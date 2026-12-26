@@ -21,12 +21,11 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, time
 from enum import StrEnum
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
 from universal_agent.model.types import StrictModel
-from universal_agent.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import resolve_timezone, to_utc
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
@@ -165,15 +164,15 @@ class HeartbeatConfig(StrictModel):
             _parse_hhmm(self.dnd_start)
             _parse_hhmm(self.dnd_end)
         try:
-            ZoneInfo(self.timezone)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
+            resolve_timezone(self.timezone)
+        except ValueError as exc:
             raise ValueError(f"unknown timezone: {self.timezone!r}") from exc
         return self
 
     # —— 复用 TASK-05 的时间口径 ——
 
     def local_datetime(self, now: datetime) -> datetime:
-        return to_utc(now).astimezone(ZoneInfo(self.timezone))
+        return to_utc(now).astimezone(resolve_timezone(self.timezone))
 
     def local_day_key(self, now: datetime) -> str:
         return self.local_datetime(now).date().isoformat()

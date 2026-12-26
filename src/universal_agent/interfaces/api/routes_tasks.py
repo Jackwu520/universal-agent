@@ -12,8 +12,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hmac
-import json
 import re
 from collections.abc import AsyncIterator
 from typing import Any, Literal
@@ -26,6 +24,7 @@ from universal_agent.attachment.store import (
     ChatAttachmentStore,
     StoredAttachment,
 )
+from universal_agent.interfaces.api.common import require_admin_token, sse_frame
 from universal_agent.interfaces.api.product_support import (
     ApiDeps,
     emit_product_event,
@@ -194,16 +193,8 @@ def _require_admin_write(request: Request, state: Any, *, what: str) -> None:
     """
     _require_trusted_origin(request)
     require_loopback(request, what=what)
-    presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
     expected = str(getattr(state, "admin_token", "") or "")
-    if not presented or not expected or not hmac.compare_digest(presented, expected):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "ADMIN_TOKEN_INVALID",
-                "message": "管理操作需要本机回环请求与有效管理凭据",
-            },
-        )
+    require_admin_token(request, expected)
 
 
 def register_task_routes(
@@ -756,12 +747,7 @@ def register_task_routes(
                         cursor = event.seq
                         continue
                     cursor = event.seq
-                    frame = json.dumps(
-                        {"type": view["type"], "data": view["data"]},
-                        ensure_ascii=False,
-                        default=str,
-                    )
-                    yield f"id: {event.seq}\ndata: {frame}\n\n".encode()
+                    yield sse_frame(view["type"], view["data"], event_id=event.seq).encode()
                     emitted += 1
                 if not follow:
                     break

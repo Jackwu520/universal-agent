@@ -15,9 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import hmac
 import inspect
-import json
 import logging
 import mimetypes
 import os
@@ -79,6 +77,13 @@ from universal_agent.heartbeat.contracts import (
     ScheduleOwner,
 )
 from universal_agent.heartbeat.service import HeartbeatError
+from universal_agent.interfaces.api.common import (
+    admin_token_error,
+    admin_token_matches,
+    presented_admin_token,
+    require_admin_token,
+    sse_frame,
+)
 
 # FE 产品接口层（补齐新后端尚未覆盖的产品 API）
 from universal_agent.interfaces.api.product_support import (
@@ -520,15 +525,7 @@ def create_app(
         静态导航与普通资源读取一律不再自动授予管理权（R07）。
         """
         _require_loopback_client(request)
-        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
-        if not presented or not hmac.compare_digest(presented, admin_token):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "ADMIN_TOKEN_INVALID",
-                    "message": "管理操作需要本机回环请求与有效管理凭据",
-                },
-            )
+        require_admin_token(request, admin_token)
 
     _ADMIN = [Depends(_require_admin)]
 
@@ -541,27 +538,15 @@ def create_app(
         （R07 的"保留来源校验但要求可信会话"）。错误凭据一律 403，不静默放行。
         """
         _require_loopback_client(request)
-        presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+        presented = presented_admin_token(request)
         if presented:
-            if not hmac.compare_digest(presented, admin_token):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "ADMIN_TOKEN_INVALID",
-                        "message": "管理操作需要本机回环请求与有效管理凭据",
-                    },
-                )
+            if not admin_token_matches(presented, admin_token):
+                raise admin_token_error()
             return
         if control_token is None:
             _require_trusted_origin(request)
             return
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "ADMIN_TOKEN_INVALID",
-                "message": "管理操作需要本机回环请求与有效管理凭据",
-            },
-        )
+        raise admin_token_error()
 
     # 状态修改类高权限端点：在 admin 会话之外再叠一层 Origin/Referer CSRF 防护。
     _ADMIN_SESSION = [Depends(_require_admin_session)]
@@ -1045,8 +1030,8 @@ def create_app(
         async def control_stop(request: Request) -> dict[str, str]:
             """显式停止独立后端：仅本机回环 + 控制令牌，由 uvicorn 走正常 lifespan 收尾。"""
             _require_loopback_client(request)
-            presented = request.headers.get("x-ua-control-token", "")
-            if not hmac.compare_digest(presented, control_token):
+            presented = presented_admin_token(request, allow_cookie=False)
+            if not admin_token_matches(presented, control_token):
                 raise HTTPException(
                     status_code=403,
                     detail={"code": "CONTROL_TOKEN_INVALID", "message": "控制令牌不匹配"},
@@ -1091,15 +1076,12 @@ def create_app(
             response: Response = RedirectResponse(target, status_code=302)
             _set_admin_cookie(response, admin_token, request)
             return response
-        presented = request.headers.get("x-ua-control-token", "")
-        if not presented or not hmac.compare_digest(presented, admin_token):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "ADMIN_TOKEN_INVALID",
-                    "message": "管理会话初始化需要本机回环请求与有效控制凭据",
-                },
-            )
+        require_admin_token(
+            request,
+            admin_token,
+            allow_cookie=False,
+            message="管理会话初始化需要本机回环请求与有效控制凭据",
+        )
         if pair:
             return JSONResponse(
                 {"status": "ok", "code": state.issue_admin_pair_code(), "expires_in": 60}
@@ -1128,10 +1110,7 @@ def create_app(
                         if isinstance(payload_, BaseModel)
                         else payload_
                     )
-                    frame = json.dumps(
-                        {"type": event_type, "data": data}, ensure_ascii=False, default=str
-                    )
-                    await queue.put(f"data: {frame}\n\n")
+                    await queue.put(sse_frame(event_type, data))
 
                 return forward
 
@@ -2393,15 +2372,7 @@ def create_app(
                     if name not in _SESSION_EVENT_FRAMES:
                         cursor = event.seq
                         continue
-                    frame = json.dumps(
-                        {
-                            "type": name,
-                            "data": sanitize_event_data(name, event.data),
-                        },
-                        ensure_ascii=False,
-                        default=str,
-                    )
-                    frames.append(f"data: {frame}\n\n".encode())
+                    frames.append(sse_frame(name, sanitize_event_data(name, event.data)).encode())
                     cursor = event.seq
                 return frames
 
@@ -2414,10 +2385,7 @@ def create_app(
                     )
                     # 帧里必须带事件名。这些 payload 之间没有共同判别字段，
                     # 前端只能靠形状猜类型——加一个字段就会静默错位。
-                    frame = json.dumps(
-                        {"type": event_name, "data": data}, ensure_ascii=False, default=str
-                    )
-                    await queue.put(f"data: {frame}\n\n")
+                    await queue.put(sse_frame(event_name, data))
 
                 return forward
 
@@ -2455,15 +2423,9 @@ def create_app(
                 # 任务抛异常时以前是静默的：帧队列空、状态码 200、用户看到一条空回复，
                 # 而屏幕上连"失败了"都不会出现。宁可多一条提示帧，也不要让人对着空白猜。
                 if not task.cancelled() and (exc := task.exception()) is not None:
-                    frame = json.dumps(
-                        {
-                            "type": "agent/notice",
-                            "data": {"text": f"这一轮没跑起来：{exc}", "source": "error"},
-                        },
-                        ensure_ascii=False,
-                        default=str,
-                    )
-                    yield f"data: {frame}\n\n".encode()
+                    yield sse_frame(
+                        "agent/notice", {"text": f"这一轮没跑起来：{exc}", "source": "error"}
+                    ).encode()
             finally:
                 for unsubscribe in unsubscribers:
                     unsubscribe()
@@ -3313,8 +3275,7 @@ def create_app(
                 if snapshot.revision != last_revision:
                     last_revision = snapshot.revision
                     data = home_snapshot_payload(store, snapshot)
-                    frame = json.dumps({"type": "snapshot", "data": data}, ensure_ascii=False)
-                    yield f"data: {frame}\n\n".encode()
+                    yield sse_frame("snapshot", data).encode()
                 else:
                     yield b": keepalive\n\n"
                 await asyncio.sleep(0.5)

@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,7 +23,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.fs import atomic_write_bytes
+from universal_agent.kernel.fs import store_content_addressed
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.local import LocalExecution
@@ -367,16 +366,15 @@ def _save_png(workspace_root: Path, data: bytes) -> tuple[str, str]:
             f"截图文件过大（{len(data)} 字节，上限 {MAX_SCREENSHOT_BYTES} 字节），未保存。",
             code=ErrorCode.TOOL_FAILED,
         )
-    digest = hashlib.sha256(data).hexdigest()
-    name = f"desktop-{digest[:16]}.png"
     directory = (workspace_root / SCREENSHOT_DIR_REL).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    target = (directory / name).resolve()
-    if target.parent != directory:
-        raise DesktopError(f"拒绝写入越界路径：{target}", code=ErrorCode.TOOL_FAILED)
-    if not (target.exists() and target.stat().st_size == len(data)):
-        atomic_write_bytes(target, data)
-    return f"{SCREENSHOT_DIR_REL}/{name}", str(target)
+
+    def _boundary(path: Path) -> DesktopError:
+        return DesktopError(f"拒绝写入越界路径：{path}", code=ErrorCode.TOOL_FAILED)
+
+    target, _ = store_content_addressed(
+        directory, data, prefix="desktop", suffix=".png", boundary_error=_boundary
+    )
+    return f"{SCREENSHOT_DIR_REL}/{target.name}", str(target)
 
 
 # —— app_control 动作处理器 ——

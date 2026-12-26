@@ -46,6 +46,7 @@ from universal_agent.kernel.clock import (
     SystemClock,
 )
 from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
+from universal_agent.kernel.fs import read_json_array
 from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.contracts import to_utc
 
@@ -187,7 +188,9 @@ class EventStore:
             if self._loaded:
                 return
             if self.rules_path.exists():
-                for index, item in enumerate(self._read_json_array(self.rules_path, label="rules")):
+                for index, item in enumerate(
+                    read_json_array(self.rules_path, label="rules", error=EventStateError)
+                ):
                     try:
                         rule = TriggerRule.model_validate(item)
                     except ValidationError as exc:
@@ -202,7 +205,7 @@ class EventStore:
                     self._rules[rule.id] = rule
             if self.events_path.exists():
                 for index, item in enumerate(
-                    self._read_json_array(self.events_path, label="events")
+                    read_json_array(self.events_path, label="events", error=EventStateError)
                 ):
                     try:
                         stored = StoredEvent.model_validate(item)
@@ -239,21 +242,6 @@ class EventStore:
     def _record_load_error(self, message: str) -> None:
         self._load_errors.append(message)
         _LOGGER.error("invalid persisted event state skipped: %s", message)
-
-    def _read_json_array(self, path: Path, *, label: str) -> list[Any]:
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise EventStateError(f"cannot read {label} file {path}: {exc}") from exc
-        if not text.strip():
-            return []
-        try:
-            raw = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise EventStateError(f"{label} file is not valid JSON: {path}") from exc
-        if not isinstance(raw, list):
-            raise EventStateError(f"{label} file must be a JSON array: {path}")
-        return raw
 
     def _read_json_object(self, path: Path, *, label: str) -> dict[str, Any]:
         try:

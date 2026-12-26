@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 
 from universal_agent.interfaces.api.product_support import ApiDeps
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.kernel.errors import ErrorCode, SessionError
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.session.events import SessionEventType
@@ -30,10 +31,9 @@ _GOVERNANCE_RE = re.compile(
 
 def _parse_ts(value: Any) -> datetime | None:
     try:
-        parsed = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
+        return parse_iso_utc(str(value), naive_timezone=UTC)
+    except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _governance_summary(data: dict[str, Any]) -> dict[str, Any] | None:

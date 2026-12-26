@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from universal_agent.kernel.text import clip_inline
 from universal_agent.memory.retrieval import tokenize
 from universal_agent.task.memory.render import (
     TaskRecord,
@@ -52,10 +53,7 @@ class RenderedTaskState:
 
 
 def _clip(text: str, limit: int = _LINE_MAX) -> str:
-    single = " ".join((text or "").split())
-    if len(single) <= limit:
-        return single
-    return single[: limit - 1] + "…"
+    return clip_inline(text, limit)
 
 
 def _normalized(text: str) -> str:
