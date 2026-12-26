@@ -46,7 +46,6 @@ DEFAULT_IGNORE = (
 _MAX_SCAN_FILES = 2000
 _MAX_ENTRIES = 50
 _SRC_RE = re.compile(r"^src=.+:\d+$")
-_LAYERS = ("F", "R", "A", "S")
 
 
 class CognitionStore:

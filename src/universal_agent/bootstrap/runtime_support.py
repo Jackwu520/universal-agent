@@ -1339,10 +1339,7 @@ class RuntimeSupport:
         ) -> tuple[bool, str]:
             if danger is DangerLevel.READ:
                 return True, ""
-            can_start = getattr(subagent_runs, "can_start_new_irreversible", None)
-            if not callable(can_start):
-                return True, ""
-            if can_start():
+            if subagent_runs.can_start_new_irreversible():
                 return True, ""
             return (
                 False,
@@ -1703,10 +1700,9 @@ class RuntimeSupport:
         async def spawn(request: SubagentRequest, cancel: CancelToken | None) -> SubagentResult:
             # 不可逆门禁：写型子代理会改工作区，属于不可逆动作。一旦登记处持久化
             # 降级（JSONL 追加失败），重启后无法判定其结果，故拒绝启动新写子代理。
-            # 只读子代理无副作用，不受约束，继续并行。getattr 兼容外部注入的旧 registry。
+            # 只读子代理无副作用，不受约束，继续并行。
             if not request.readonly:
-                can_start = getattr(self.subagent_runs, "can_start_new_irreversible", None)
-                if can_start is not None and not can_start():
+                if not self.subagent_runs.can_start_new_irreversible():
                     return SubagentResult(
                         session_id="",
                         text="",

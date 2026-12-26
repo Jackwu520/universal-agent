@@ -71,7 +71,6 @@ from universal_agent.task.verification import evaluate_acceptance
 DRIVER_INBOX_SOURCE = "driver"
 
 _NOTICE_CLIP = 160
-_GOAL_TOOL = "update_goal"
 _SUCCESS_CODES = frozenset({"OK"})
 
 

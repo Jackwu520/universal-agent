@@ -261,9 +261,9 @@ class PersistentTaskDriver:
                 mirror_task_notify_state,
             )
 
-            register = getattr(notifications, "register_notify_state_sink", None)
-            if register is not None:
-                register(mirror_task_notify_state(runtime.unified_tasks))
+            notifications.register_notify_state_sink(
+                mirror_task_notify_state(runtime.unified_tasks)
+            )
         # 扫描串行化：即使有人并发调用 `sweep_once()`，同一会话也只会被启动一次。
         self._scan_lock = asyncio.Lock()
 

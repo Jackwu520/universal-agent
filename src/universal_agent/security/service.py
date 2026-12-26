@@ -1705,18 +1705,6 @@ class AuthorizationService:
         )
         self._save()
 
-    async def clear_task_terminal(self, task_id: str, *, actor: str = "system") -> None:
-        """任务被显式重建/恢复时清除终态标记；不改额度。"""
-        async with self._lock:
-            if self._terminal_tasks.pop(task_id, None) is not None:
-                self._record_audit(
-                    AuditKind.TASK_TERMINAL,
-                    actor=actor,
-                    task_id=task_id,
-                    reason="terminal marker cleared",
-                )
-                self._save()
-
     def task_terminal_reason(
         self, task_id: str | None, *, session_id: str | None = None
     ) -> str | None:

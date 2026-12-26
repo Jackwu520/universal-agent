@@ -1896,11 +1896,6 @@ class UnifiedTaskService:
             self._save()
         return task
 
-    def notify_phase(self, task_id: str) -> TaskNotifyPhase:
-        """归一后的通知四态；旧值 sent/pending 按 submitted 处理，不抛错。"""
-        task = self.get(task_id)
-        return TaskNotifyPhase.normalize(task.notify_state if task is not None else None)
-
     # —— 主动任务 ——
 
     def propose_autonomy(

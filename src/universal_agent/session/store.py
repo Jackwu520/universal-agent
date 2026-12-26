@@ -45,7 +45,6 @@ from universal_agent.session.events import (
 FORMAT_VERSION = 1
 META_FILE = "meta.json"
 LOG_FILE = "session.jsonl"
-BLOB_DIR = "blobs"
 # 删除的会话移到这里而不是物理删除。`list_meta` 只遍历一层且要求 meta.json，
 # 所以 `_trash/<session>_<ts>/` 天然不会被当成会话列出来。
 TRASH_DIR = "_trash"
@@ -165,9 +164,6 @@ class JsonlStore:
 
     def log_path(self, session_id: SessionId) -> Path:
         return self.session_dir(session_id) / LOG_FILE
-
-    def blob_store(self, session_id: SessionId) -> BlobStore:
-        return BlobStore(self.session_dir(session_id) / BLOB_DIR)
 
     # —— 写 ——
 

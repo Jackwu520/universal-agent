@@ -1273,8 +1273,8 @@ def create_app(
     async def get_settings_effective() -> dict[str, Any]:
         """脱敏有效配置诊断（策略/档位，无完整路径/密钥/Cookie/原始环境）。
 
-        接线点：具体字段由 config.py 的 `Settings.diagnostic_view()` 提供；该函数
-        缺席时只回 `available=false`，不回退到会泄露信息的 `settings_with_budget`。
+        接线点：具体字段由 config.py 的 `Settings.diagnostic_view()` 提供；返回非
+        dict 时只回 `available=false`，不回退到会泄露信息的 `settings_with_budget`。
         """
         return settings_diagnostic_view(get_runtime())
 

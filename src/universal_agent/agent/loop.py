@@ -1058,8 +1058,6 @@ class Agent(AgentSupport):
     # task_recall 来源类型：区分"事件原文/外置快照/预览/当前文件"，让模型不把
     # 当前文件内容误读成历史观察、也不把历史观察当成当前文件真相。只新增字段，
     # 现有 seq/path/tool/version/status 一律不动。
-    _RECALL_SOURCE_KINDS = ("event_raw", "spill_snapshot", "preview", "current_file", "record")
-
     @classmethod
     def _recall_source_kind(
         cls,

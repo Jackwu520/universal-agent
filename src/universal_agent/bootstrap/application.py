@@ -3017,21 +3017,6 @@ class Runtime(RuntimeSupport):
         metas = await self.store.list_meta()
         return sorted(metas, key=lambda meta: meta.created, reverse=True)
 
-    def build_agent(
-        self,
-        log: SessionLog,
-        *,
-        profile: str = "default",
-        **kwargs: Any,
-    ) -> Agent:
-        """按 profile 名造一个 Agent 实例。
-
-        这是"同一个 Agent Core + 不同装配"的唯一入口。名字比 `agent(profile=...)`
-        更能表达意图：调用方说的是"给我一个 home_only 的 Agent"，而不是"我要构造一个
-        Agent 并且顺便传一个 profile 参数"。
-        """
-        return self.agent(log, profile=profile, **kwargs)
-
     def agent(
         self,
         log: SessionLog,
