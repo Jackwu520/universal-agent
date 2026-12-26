@@ -6,7 +6,6 @@
 runs/<session_id>/
     meta.json        # 标题 / created / cwd / parent / format_version
     session.jsonl    # 事件流，append-only，每行一个事件
-    blobs/<sha256>   # 超大工具结果 / 图片（D-011）
 ```
 
 崩溃语义（这是本模块存在的全部理由）：
@@ -20,7 +19,6 @@ runs/<session_id>/
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import threading
@@ -751,30 +749,6 @@ class JsonlStore:
             directory.rename(trash / f"{session_id}_{stamp}")
 
 
-class BlobStore:
-    """内容寻址存储。同一份内容只落一次盘，事件里只存 sha256 引用。"""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-
-    def put(self, data: bytes) -> str:
-        digest = hashlib.sha256(data).hexdigest()
-        path = self.root / digest
-        if not path.exists():
-            self.root.mkdir(parents=True, exist_ok=True)
-            _atomic_write(path, data)
-        return digest
-
-    def get(self, digest: str) -> bytes:
-        path = self.root / digest
-        if not path.exists():
-            raise SessionError(f"blob not found: {digest}", code=ErrorCode.SESSION_CORRUPT)
-        return path.read_bytes()
-
-    def path_for(self, digest: str) -> Path:
-        return self.root / digest
-
-
 def new_meta(
     session_id: SessionId,
     *,
@@ -788,7 +762,6 @@ def new_meta(
 
 __all__ = [
     "FORMAT_VERSION",
-    "BlobStore",
     "JsonlStore",
     "SessionMeta",
     "SessionStore",

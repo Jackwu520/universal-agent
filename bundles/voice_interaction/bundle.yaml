@@ -1,5 +1,8 @@
 # 语音交互：本机语音入口（第一批：按键讲话 + 流式识别 + 语音合成）。
 #
+# 声明性目录资产：运行时不会加载本文件（无运行时消费者），键值仅供核对与说明；
+# 实际配置见 Settings（环境变量 / profile / .env）。
+#
 # 只写已经落地的能力，不把规划中的功能写进来：
 #   1. 入口与路由：interfaces/voice/（GET /voice/status、WS /voice/stream、POST /voice/tts）
 #   2. 引擎：voice/ 域内的本地 sherpa-onnx 流式中文识别（16kHz 单声道 PCM）与

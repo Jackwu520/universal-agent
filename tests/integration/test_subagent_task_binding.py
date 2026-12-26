@@ -21,13 +21,14 @@ import pytest
 from fakes.product_kit import runtime_for
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.task import TaskActor, TaskSource
+from universal_agent.kernel.task import TaskActor, TaskSource, TaskVerification
 from universal_agent.security.permission import PermissionMode
 from universal_agent.subagent.runs import (
     SubagentRunRegistry,
     SubagentRunState,
 )
 from universal_agent.subagent.tools import SubagentResult, TaskArgs, build_task_tool
+from universal_agent.task.rounds import finalize_task_terminal
 from universal_agent.task.service import UnifiedTaskService
 from universal_agent.tool.types import ToolContext
 
@@ -141,6 +142,55 @@ async def test_parent_task_cancel_settlement_stops_background_subagent(tmp_path:
         subagents = settlement["subagents"]
         assert isinstance(subagents, dict)
         assert subagents["cancelled"] == [run_id]
+        results = await registry.wait([run_id], timeout_s=2)
+        assert results and results[0].state is SubagentRunState.CANCELLED
+    finally:
+        await runtime.close()
+
+
+async def test_terminal_settlement_cancels_child_task_and_background_subagent(
+    tmp_path: Path,
+) -> None:
+    """终态结算（父子任务）：父任务完成结算级联取消子任务，并停止父任务后台子代理。"""
+    runtime, _ = await runtime_for(tmp_path, [], permission=PermissionMode.ALLOW)
+    try:
+        svc = runtime.unified_tasks
+        log = await runtime.new_session(title="父会话")
+        session_id = str(log.session_id)
+        svc.create("t-parent", "父任务", "完成", actor=TaskActor.USER, session_id=session_id)
+        svc.activate_for_session("t-parent", session_id)
+        svc.create(
+            "t-child",
+            "子任务",
+            "子目标",
+            actor=TaskActor.SYSTEM,
+            source=TaskSource.SUBAGENT,
+            parent_id="t-parent",
+            session_id="child-session",
+        )
+        registry = runtime.subagent_runs
+        started = asyncio.Event()
+        spawner, _ = _spawner(started)
+        ctx = _ctx(
+            session_id,
+            {"subagent": spawner, "subagent_runs": registry, "unified_task": svc},
+        )
+
+        value = await _submit_background(ctx)
+        run_id = str(value["run_id"])
+        await asyncio.wait_for(started.wait(), 2.0)
+        record = registry.get(run_id)
+        assert record is not None and record.task_id == "t-parent"
+
+        report = await finalize_task_terminal(
+            runtime,
+            "t-parent",
+            TaskVerification(verified=True, reason="父任务核验通过", source=TaskActor.SYSTEM),
+            session_id=session_id,
+        )
+        assert report.ran
+        assert svc.get("t-parent").status.value == "completed"
+        assert svc.get("t-child").status.value == "cancelled"
         results = await registry.wait([run_id], timeout_s=2)
         assert results and results[0].state is SubagentRunState.CANCELLED
     finally:
@@ -396,3 +446,77 @@ async def test_unknown_record_settlement_preserves_error_and_is_idempotent(tmp_p
     assert second["cancelled"] == []
     assert second["preserved_unknown"] == []
     assert second["skipped_terminal"] == ["subrun_unknown"]
+
+
+# —— F-19：运行登记处常驻内存有上限，终态运行归档可查（归档而非删除） ——
+
+
+async def test_run_registry_bounds_records_and_keeps_archived_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """长序列运行后常驻表有上限；被移出的终态运行仍可按 ID/wait 查到（含 JSONL 回读）。"""
+    monkeypatch.setattr("universal_agent.subagent.runs.MAX_MEMORY_RECORDS", 3)
+    monkeypatch.setattr("universal_agent.subagent.runs.MAX_ARCHIVED_RECORDS", 2)
+    runs_path = tmp_path / "subagent_runs.jsonl"
+    registry = SubagentRunRegistry(path=runs_path)
+
+    async def body(token: CancelToken) -> tuple[str, str, str, int]:
+        return ("child", "ok", "done", 1)
+
+    run_ids = [
+        registry.submit(parent_session="s1", title=f"run-{index}", body=body).run_id
+        for index in range(8)
+    ]
+    results = await registry.wait(run_ids, timeout_s=5)
+    await asyncio.sleep(0)
+
+    assert [record.run_id for record in results] == run_ids
+    assert all(record.state is SubagentRunState.COMPLETED for record in results)
+    assert len(registry._records) <= 3
+    assert len(registry._archived) <= 2
+
+    # 归档而非删除：超出常驻/内存归档上限的运行仍能按 ID 与 wait 查询到终态。
+    for run_id in run_ids:
+        record = registry.get(run_id)
+        assert record is not None and record.state is SubagentRunState.COMPLETED
+    waited = await registry.wait([run_ids[0]], timeout_s=0.1)
+    assert waited and waited[0].run_id == run_ids[0]
+    assert waited[0].state is SubagentRunState.COMPLETED
+    # 最近完成的运行仍在列表里可见。
+    assert run_ids[-1] in {record.run_id for record in registry.list_runs(parent_session="s1")}
+
+
+async def test_run_registry_never_evicts_unknown_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B5：UNKNOWN 结果必须始终留在常驻表（拒绝自动重派的依据不能被上限遗忘）。"""
+    monkeypatch.setattr("universal_agent.subagent.runs.MAX_MEMORY_RECORDS", 2)
+    monkeypatch.setattr("universal_agent.subagent.runs.MAX_ARCHIVED_RECORDS", 2)
+    runs_path = tmp_path / "subagent_runs.jsonl"
+    unknown_ids = [f"subrun_unknown_{index}" for index in range(4)]
+    done_ids = [f"subrun_done_{index}" for index in range(4)]
+    lines = [
+        json.dumps(
+            {
+                "run_id": run_id,
+                "parent_session": "s1",
+                "task_id": f"t-{index}",
+                "state": "running",
+            }
+        )
+        for index, run_id in enumerate(unknown_ids)
+    ] + [
+        json.dumps({"run_id": run_id, "parent_session": "s1", "state": "completed"})
+        for run_id in done_ids
+    ]
+    runs_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    registry = SubagentRunRegistry(path=runs_path)
+
+    assert set(registry._records) == set(unknown_ids)
+    assert all(record.state is SubagentRunState.UNKNOWN for record in registry._records.values())
+    # 被移出的 completed 记录同样可查（来自 JSONL 回读），历史不丢。
+    for run_id in done_ids:
+        record = registry.get(run_id)
+        assert record is not None and record.state is SubagentRunState.COMPLETED
+    assert set(unknown_ids) <= {record.run_id for record in registry.list_runs()}

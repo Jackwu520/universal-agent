@@ -12,11 +12,7 @@
 
 from __future__ import annotations
 
-from universal_agent.tool.types import (
-    ActionStatus,
-    ToolDefinition,
-)
-from universal_agent.world.home.caps import build_home_tools
+from universal_agent.tool.types import ActionStatus
 from universal_agent.world.home.model import (
     Entity,
     EntityState,
@@ -200,14 +196,4 @@ class MockHomeStore:
         return entity
 
 
-def build_mock_home_tools() -> list[ToolDefinition]:
-    """装配入口：一组挂在内存设备上的 capability。
-
-    只返回 tools 而不是 (tools, store)：产品层只关心"装哪些工具"。
-    需要拿到 store 注入故障的调用方（测试、演示脚本）自己 `MockHomeStore()`
-    再 `build_home_tools(store)` 就行——那让"我操作的是哪一份状态"变成显式的。
-    """
-    return build_home_tools(MockHomeStore(), simulated=True)
-
-
-__all__ = ["MockHomeStore", "build_mock_home_tools"]
+__all__ = ["MockHomeStore"]

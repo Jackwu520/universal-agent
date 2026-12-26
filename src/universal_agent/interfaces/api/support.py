@@ -42,9 +42,11 @@ from universal_agent.kernel.errors import (
     SessionError,
 )
 from universal_agent.kernel.execution import ToolExecution
+from universal_agent.kernel.goal import GoalAction, GoalOrigin
 from universal_agent.session import commands
 from universal_agent.session.events import SessionEventType
 from universal_agent.session.goal import (
+    SessionGoalService,
     fold_goal,
 )
 from universal_agent.tool.execution.local import (
@@ -498,8 +500,17 @@ async def _run_command(log: Any, command: commands.Command, *, bus: Any = None) 
     current = fold_goal(log.events)
     result = commands.run(command, current)
     log.user_message(command.text)
-    if result.operation is not None:
-        log.goal_change(current, operation=result.operation, turn=log.last_turn(), step=0)
+    if result.operation is not None and current is not None:
+        # G-01 / F-03：Goal 写入只走 `SessionGoalService.apply`（状态机 + 修订号 CAS），
+        # 不再直接落 `goal/change`。用户亲手打的斜杠命令按可信入口 `author=USER` 落盘；
+        # clear 时服务写的是墓碑快照（被清掉的那一个），与既有事件载荷一致。
+        SessionGoalService(log).apply(
+            GoalAction(result.operation),
+            revision=current.revision,
+            author=GoalOrigin.USER,
+            turn=log.last_turn(),
+            step=0,
+        )
     await log.flush(durable=True)
     if bus is not None:
         await bus.emit(EVENT_NOTICE, NoticeRaised(text=result.text, source="command"))

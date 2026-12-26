@@ -105,10 +105,6 @@ class CheckOutcome(StrEnum):
     NO_ACTION = "no_action"
 
 
-class HeartbeatConfigError(ValueError):
-    """Heartbeat 配置非法（启动即失败，不带病运行）。"""
-
-
 def _parse_hhmm(value: str) -> time:
     match = _HHMM_RE.match(value.strip())
     if match is None:
@@ -433,7 +429,6 @@ __all__ = [
     "HeartbeatChange",
     "HeartbeatCheckRequest",
     "HeartbeatConfig",
-    "HeartbeatConfigError",
     "HeartbeatNotificationPref",
     "HeartbeatReportDraft",
     "HeartbeatRunResult",

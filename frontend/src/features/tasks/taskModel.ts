@@ -373,7 +373,3 @@ export function confirmConflictMessage(code: string | null): string {
       return '操作未通过后端校验，状态未修改，请刷新后重试。'
   }
 }
-
-export function isGoalPhase(value: unknown): value is Goal['phase'] {
-  return value === 'active' || value === 'paused' || value === 'blocked' || value === 'complete'
-}

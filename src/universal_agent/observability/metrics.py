@@ -9,10 +9,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 
 from universal_agent.model.types import (
-    AssistantMessage,
     StrictModel,
     Usage,
 )
@@ -74,15 +73,3 @@ class SessionMetrics(StrictModel):
                     metrics.retries += 1
         metrics.usage = usage
         return metrics
-
-
-def assistant_text(events: Sequence[SessionEvent]) -> str:
-    """按时间拼接所有 assistant 文本，用于导出会话记录。"""
-    parts: list[str] = []
-    for event in events:
-        if event.type is not SessionEventType.ASSISTANT_MESSAGE:
-            continue
-        message = event.message()
-        if isinstance(message, AssistantMessage):
-            parts.append(message.text)
-    return "\n".join(part for part in parts if part)

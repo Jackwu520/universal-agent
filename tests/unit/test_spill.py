@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from universal_agent.kernel.clock import SystemClock
@@ -158,3 +161,31 @@ def test_read_file_is_not_spillable(tmp_path: Path) -> None:
     # 没有这项声明的工具默认落盘——fail-open 而不是 fail-closed：
     # 漏声明的后果是多一次落盘，而不是上下文被 200 KB 撑爆。
     assert tools["grep"].spillable is True
+
+
+def test_spill_write_is_atomic_and_leaves_no_partial_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """spill 落盘改走原子写：替换中断不留半截文件与临时文件，失败仍回 None。"""
+    store = SpillStore(tmp_path / ".ua" / "spill", workspace_root=tmp_path, max_inline_chars=10)
+    content = "长文本" * 20
+    ref = asyncio.run(store.write(content, session_id="s1", call_id="c1", tool="grep"))
+    assert ref is not None
+    target = tmp_path / ref.path
+    assert target.read_text(encoding="utf-8") == content
+    folder = target.parent
+    assert [p.name for p in folder.iterdir() if ".tmp." in p.name] == []
+
+    real_replace = os.replace
+
+    def fail_replace(src: object, dst: object) -> None:
+        if ".tmp." in Path(str(src)).name:
+            raise PermissionError("simulated replace contention")
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    failed = asyncio.run(store.write(content, session_id="s1", call_id="c2", tool="grep"))
+    assert failed is None
+    assert not (folder / "c2__grep.txt").exists()
+    assert [p.name for p in folder.iterdir() if ".tmp." in p.name] == []
+    assert target.read_text(encoding="utf-8") == content

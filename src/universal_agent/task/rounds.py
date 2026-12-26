@@ -32,9 +32,11 @@ from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.clock import Clock
 from universal_agent.kernel.goal import (
+    Goal,
     GoalAction,
     GoalError,
     GoalPhase,
+    GoalStaleError,
     VerificationSource,
     VerificationState,
 )
@@ -207,7 +209,11 @@ async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task
     if approvals is not None:
         try:
             await approvals.cancel_for_task_settlement(
-                task_id, reason="unified task terminal settlement", actor="system"
+                task_id,
+                reason="unified task terminal settlement",
+                actor="system",
+                # F-18：终态结算必须级联子代理登记处，只撤审批不会停止后台子代理。
+                subagent_runs=getattr(runtime, "subagent_runs", None),
             )
         except Exception:
             _LOGGER.warning("terminal permission settlement failed for %s", task_id, exc_info=True)
@@ -581,6 +587,47 @@ async def execute_unified_task_round(
     )
 
 
+class _RoundGoalService(SessionGoalService):
+    """驱动轮的 Goal 写入入口（G-01 / F-03）：round_start 检查点也由服务落盘。
+
+    `round_start` 不是 `GoalAction`（`kernel/goal.py::transition` 的动作表里没有它，
+    也不该有：它只是"这一轮已计数"的检查点），因此不能调用 `apply`；但写入必须留在
+    `SessionGoalService` 这一族入口里，不能由调用方直接 `log.goal_change` 绕过：
+
+    - 校验与 `apply` 同口径：目标存在、ID 一致、修订号 CAS（过期报 `GoalStaleError`），
+      任何校验失败都不写日志；
+    - 轮次推进复用 `begin_round`（只许 active、不得超 max_rounds），不放松状态机；
+    - 事件形状与既有断言一致：`operation="round_start"`、`rounds_started+1`、
+      `revision+1`、`updated_at`/`turn`/`step` 取自服务时钟与调用方。
+    """
+
+    def record_round_start(
+        self,
+        *,
+        goal_id: str,
+        revision: int,
+        turn: int,
+        step: int = 0,
+    ) -> tuple[Goal, SessionEvent]:
+        current = self.get()
+        if current is None:
+            raise GoalError("当前没有目标，无法开始新一轮。")
+        if current.id != goal_id:
+            raise GoalError(
+                f"目标 ID 不匹配（请求的是 {goal_id}，当前是 {current.id}）。",
+                details={"goal_id": current.id, "revision": current.revision},
+            )
+        if revision != current.revision:
+            raise GoalStaleError(
+                f"修订号过期（你带的是 {revision}，当前是 {current.revision}）。"
+                "重新读取当前目标后再开始新一轮，别拿旧视图覆盖。",
+                details={"goal_id": current.id, "revision": current.revision},
+            )
+        next_goal = begin_round(current, now=self._now())
+        event = self._log.goal_change(next_goal, operation="round_start", turn=turn, step=step)
+        return next_goal, event
+
+
 async def execute_driven_round(
     *,
     runtime: RoundRuntime,
@@ -623,16 +670,16 @@ async def execute_driven_round(
     if agent.inbox.pending() > 0:
         return RoundReport(False, detail="inbox has pending items")
 
-    clock = runtime.clock
-    now = clock.now().isoformat(timespec="seconds")
     recovery = recovery_notes(log.events)
+    goal_service = _RoundGoalService(log, clock=runtime.clock)
     try:
-        next_goal = begin_round(goal, now=now)
+        next_goal, round_event = goal_service.record_round_start(
+            goal_id=goal.id, revision=goal.revision, turn=log.last_turn(), step=0
+        )
     except GoalError as exc:
         return RoundReport(False, detail=exc.message)
 
     # 1. 检查点先落盘：崩在轮中途，这一轮也已经计数。
-    round_event = log.goal_change(next_goal, operation="round_start", turn=log.last_turn(), step=0)
     await log.flush(durable=True)
     round_start_seq = round_event.seq
 

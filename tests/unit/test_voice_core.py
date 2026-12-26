@@ -20,7 +20,7 @@ from universal_agent.config.settings import Settings
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.voice import service as voice_service_module
 from universal_agent.voice.asr import AsrStream, StreamingAsr, pcm16_to_float32
-from universal_agent.voice.errors import VoiceStateError
+from universal_agent.voice.errors import VoiceStateError, VoiceUnavailableError
 from universal_agent.voice.models import (
     ASR_DECODER,
     ASR_ENCODER,
@@ -33,7 +33,7 @@ from universal_agent.voice.models import (
     VoiceModels,
     resolve_models,
 )
-from universal_agent.voice.service import VOICE_DISABLED_REASON, VoiceService
+from universal_agent.voice.service import VOICE_CLOSED_REASON, VOICE_DISABLED_REASON, VoiceService
 from universal_agent.voice.session import VoiceSession, VoiceState
 from universal_agent.voice.tts import to_wav_bytes
 
@@ -380,3 +380,51 @@ def test_voice_service_status_contracts(tmp_path: Path, monkeypatch: pytest.Monk
     assert ready["tts_sample_rate"] is None
     assert ready["missing"] == []
     assert service._asr is None and service._tts is None
+
+
+# g) close 生命周期：释放已加载引擎（单引擎失败不阻断其余）、幂等、关闭后拒收新请求
+
+
+def test_voice_service_close_releases_engines_and_rejects_new_requests(tmp_path: Path) -> None:
+    class _Engine:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.fail = fail
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.fail:
+                raise RuntimeError("engine close failed")
+
+    settings = _settings(tmp_path, voice_enabled=True)
+    service = VoiceService(settings)
+    asr_engine = _Engine()
+    tts_engine = _Engine(fail=True)
+    service._asr = asr_engine  # type: ignore[assignment]
+    service._tts = tts_engine  # type: ignore[assignment]
+
+    service.close()
+
+    assert service.closed is True
+    assert service._asr is None and service._tts is None
+    assert asr_engine.closed == 1 and tts_engine.closed == 1
+
+    # 幂等：重复 close 不再触碰已释放的引擎。
+    service.close()
+    assert asr_engine.closed == 1 and tts_engine.closed == 1
+
+    status = service.status()
+    assert status["available"] is False
+    assert status["reason"] == VOICE_CLOSED_REASON
+    with pytest.raises(VoiceUnavailableError) as asr_error:
+        service.open_asr_stream()
+    assert str(asr_error.value) == VOICE_CLOSED_REASON
+    with pytest.raises(VoiceUnavailableError) as tts_error:
+        service.synthesize("你好")
+    assert str(tts_error.value) == VOICE_CLOSED_REASON
+
+    # 没有 close 方法的引擎（当前 StreamingAsr/LocalTts）也不报错。
+    bare = VoiceService(settings)
+    bare._asr = object()  # type: ignore[assignment]
+    bare.close()
+    assert bare.closed is True and bare._asr is None

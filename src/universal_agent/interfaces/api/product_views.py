@@ -12,7 +12,6 @@ from typing import Any
 from universal_agent.agent.loop import AgentStatus
 from universal_agent.interfaces.api.common import session_workspace
 from universal_agent.interfaces.api.product_support import iso_ts, redact_value
-from universal_agent.kernel.goal import GoalPhase
 from universal_agent.memory.store import MemoryRecord
 from universal_agent.session.events import SessionEventType
 from universal_agent.task.driver import (
@@ -599,17 +598,6 @@ def reverify_goal(log: Any, runtime: Any, goal: Any) -> tuple[bool, str, list[st
     return check.verified, check.reason, list(check.evidence)
 
 
-def goal_actions_for(goal: Any) -> dict[str, bool]:
-    if goal is None:
-        return {"pause": False, "resume": False, "clear": False}
-    phase = str(goal.phase)
-    return {
-        "pause": phase == GoalPhase.ACTIVE.value,
-        "resume": phase in (GoalPhase.PAUSED.value, GoalPhase.BLOCKED.value),
-        "clear": True,
-    }
-
-
 # 产品可见的会话事件白名单（回放 / SSE 补帧）。刻意排除：
 # - `system/message`：系统提示词，绝不外发；
 # - `session/created` / `step/end`：无界面价值；
@@ -631,21 +619,6 @@ PRODUCT_EVENT_TYPES = frozenset(
         "goal/change",
         "compaction",
         "context/trimmed",
-        "developer/message",
-        "task/lifecycle",
-        "task/memory",
-        "context/diagnostic",
-    }
-)
-
-# 流内落盘补帧只补控制面事件：消息/工具数据已经通过 Runtime 广播事件（`agent/*`）送过，
-# 再补一遍会重复。
-STREAM_CONTROL_EVENTS = frozenset(
-    {
-        "goal/change",
-        "todo/update",
-        "approval/asked",
-        "approval/decided",
         "developer/message",
         "task/lifecycle",
         "task/memory",
@@ -690,10 +663,8 @@ def product_event_view(event: Any) -> dict[str, Any] | None:
 
 __all__ = [
     "PRODUCT_EVENT_TYPES",
-    "STREAM_CONTROL_EVENTS",
     "approval_payload",
     "count_tool_calls",
-    "goal_actions_for",
     "last_assistant_summary",
     "open_turn_no",
     "product_event_view",

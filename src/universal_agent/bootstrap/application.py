@@ -105,6 +105,7 @@ from universal_agent.kernel.errors import (
     ConfigError,
     SessionError,
 )
+from universal_agent.kernel.fs import atomic_write_text, norm_workspace
 from universal_agent.kernel.ids import (
     SessionId,
     new_session_id,
@@ -266,18 +267,8 @@ from universal_agent.world.web.tools import build_web_tools
 _LOGGER = logging.getLogger(__name__)
 
 
-def _norm_workspace(raw: str | None) -> str | None:
-    """规范化工作区路径（同工作区判定与 session/tools.py 同一口径）：空/无效 → None。"""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        resolved = Path(text).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return os.path.normcase(str(resolved))
+# R-04：工作区规范化唯一实现见 kernel/fs.py；保留私有别名兼容既有引用。
+_norm_workspace = norm_workspace
 
 
 def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
@@ -2365,9 +2356,9 @@ class Runtime(RuntimeSupport):
     def _persist_workspace_choice(self, candidate: Path) -> None:
         """把当前工作区写进 data_dir，供下次启动恢复。写失败只降级记日志。"""
         try:
-            self._workspace_state_path.write_text(
+            atomic_write_text(
+                self._workspace_state_path,
                 json.dumps({"workspace": str(candidate)}, ensure_ascii=False),
-                encoding="utf-8",
             )
         except OSError as exc:
             _LOGGER.warning("工作区选择持久化失败（本次切换不受影响）：%s", exc)
@@ -2619,9 +2610,7 @@ class Runtime(RuntimeSupport):
             # Skill 启停偏好与能力组同存一份：重启后按 `skill:<name>` 恢复（TASK-03）。
             for skill in self.skills.all():
                 payload[f"skill:{skill.name}"] = self.skills.is_enabled(skill.name)
-            self._world_state.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            atomic_write_text(self._world_state, json.dumps(payload, ensure_ascii=False, indent=2))
         except OSError as exc:  # pragma: no cover - 磁盘满/只读盘
             _LOGGER.warning("写 %s 失败，本次开关状态重启后会丢：%s", self._world_state, exc)
 
@@ -3373,6 +3362,13 @@ class Runtime(RuntimeSupport):
         if self.browser is not None:
             with contextlib.suppress(Exception):
                 await self.browser.aclose()
+        # 语音服务：释放懒加载的 ASR/TTS 引擎（close 幂等；未装配/None 安全跳过）。
+        voice = getattr(self, "voice", None)
+        if voice is not None:
+            close_voice = getattr(voice, "close", None)
+            if callable(close_voice):
+                with contextlib.suppress(Exception):
+                    close_voice()
         if close_llm:
             with contextlib.suppress(Exception):
                 await self.llm.aclose()

@@ -135,6 +135,9 @@ class HttpConnector:
             concurrency_safe=spec.method == "GET",
             parameters=spec.parameters,
             source=f"connector:{self._spec.id}",
+            # 外部 HTTP 服务的副作用与权限边界不在 UA 内，且请求会带配置里的凭据：
+            # 与 MCP 工具一样必须由管理员显式授权（UA_ALLOW_EXTERNAL_TOOLS）才能调用。
+            requires_external_authorization=True,
         )
 
     async def _call(self, spec: HttpToolSpec, arguments: dict[str, Any]) -> ToolOutcome:

@@ -611,15 +611,6 @@ def delete_approval_channel_rejection(ctx: Any) -> str | None:
     return None
 
 
-def format_size(size: int) -> str:
-    value = float(size)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} TB"  # pragma: no cover
-
-
 __all__ = [
     "PERMANENT_WORDING",
     "RECYCLE_WORDING",
@@ -631,5 +622,4 @@ __all__ = [
     "Impact",
     "channel_wording",
     "delete_approval_channel_rejection",
-    "format_size",
 ]

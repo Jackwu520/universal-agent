@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm
@@ -87,3 +88,56 @@ def test_three_lifespan_cycles_stop_lifecycle_and_do_not_stack_hooks(tmp_path: P
 
     asyncio.run(_close_twice())
     assert runtime.lifecycle.state is LifecycleState.STOPPED
+
+
+def test_lifespan_exit_closes_runtime_voice(tmp_path: Path) -> None:
+    """F-19：退出 lifespan 时语音引擎必须释放（close 幂等，重复关不报错）。"""
+    runtime = asyncio.run(_runtime(tmp_path))
+    voice = runtime.voice
+    assert voice is not None
+    app = create_app(_settings(tmp_path), runtime=runtime)
+    with TestClient(app) as client:
+        assert client.get("/healthz").json() == {"status": "ok"}
+        assert voice.closed is False
+    assert voice.closed is True
+
+
+def test_app_state_create_locks_are_bounded_and_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-19：create_locks 有上限；只回收空闲锁，持有/排队中的锁绝不回收，关闭可整体释放。"""
+    from universal_agent.interfaces.api.app import AppState
+
+    monkeypatch.setattr("universal_agent.interfaces.api.app.MAX_CREATE_LOCKS", 3)
+
+    async def scenario() -> None:
+        state = AppState(_settings(tmp_path))
+        busy: list[asyncio.Lock] = []
+        for index in range(3):
+            lock = state.create_lock(f"busy-{index}")
+            await lock.acquire()
+            busy.append(lock)
+
+        # 全部在用时再建新锁：新锁是本次调用的返回值，不能被裁剪掉（否则同会话双锁）。
+        fresh = state.create_lock("fresh")
+        assert state.create_locks["fresh"] is fresh
+
+        # 释放一把后可回收空闲旧锁；被持有/排队的锁仍在表中，长度回到上限以内。
+        busy[0].release()
+        state.create_lock("another")
+        assert "busy-0" not in state.create_locks
+        assert state.create_locks["busy-1"] is busy[1]
+        assert state.create_locks["busy-2"] is busy[2]
+        assert state.create_locks["another"] is not None
+        assert len(state.create_locks) <= 3
+
+        # 持有中的锁不能通过 release_create_lock 删掉（按会话删除/关闭时才尝试回收空闲锁）。
+        assert state.release_create_lock("busy-1") is False
+        assert state.create_locks["busy-1"] is busy[1]
+        for lock in busy[1:]:
+            lock.release()
+        assert state.release_create_lock("busy-1") is True
+        state.release_idle_create_locks()
+        assert state.create_locks == {}
+
+    asyncio.run(scenario())

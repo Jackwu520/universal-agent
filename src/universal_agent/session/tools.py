@@ -16,9 +16,7 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
@@ -27,6 +25,7 @@ from universal_agent.kernel.errors import (
     ErrorCode,
     SessionError,
 )
+from universal_agent.kernel.fs import norm_workspace
 from universal_agent.kernel.ids import SessionId
 from universal_agent.security.permission import DangerLevel
 from universal_agent.session.events import (
@@ -84,18 +83,8 @@ def _blocked_for_subagent(ctx: ToolContext) -> ToolOutcome | None:
     return None
 
 
-def _norm_workspace(raw: str | None) -> str | None:
-    """规范化工作区路径：空/无效 → None；resolve 后按平台统一大小写。"""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        resolved = Path(text).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return os.path.normcase(str(resolved))
+# R-04：工作区规范化唯一实现见 kernel/fs.py；保留私有别名兼容既有引用。
+_norm_workspace = norm_workspace
 
 
 def _store(ctx: ToolContext) -> tuple[SessionStoreLike | None, ToolOutcome | None]:

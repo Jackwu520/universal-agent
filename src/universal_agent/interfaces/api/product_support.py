@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -258,17 +257,6 @@ def iso_ts(value: Any) -> Any:
     return str(value)
 
 
-def dumps_safe(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def http_error_from_exception(exc: Exception) -> HTTPException:
-    """把服务层异常翻成 HTTP 错误（仅用于产品层新增路由）。"""
-    code = getattr(getattr(exc, "code", None), "value", None) or type(exc).__name__
-    message = str(exc) or type(exc).__name__
-    return error_bad_request(str(code), message)
-
-
 __all__ = [
     "EVENT_APPROVAL_DECIDED",
     "EVENT_APPROVAL_REQUESTED",
@@ -277,12 +265,10 @@ __all__ = [
     "NOTICE_STREAM_EVENTS",
     "ApiDeps",
     "NoticeHistory",
-    "dumps_safe",
     "emit_product_event",
     "error_bad_request",
     "error_conflict",
     "feature_unavailable",
-    "http_error_from_exception",
     "is_loopback_host",
     "iso_now",
     "iso_ts",

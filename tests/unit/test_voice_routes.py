@@ -236,6 +236,29 @@ def test_voice_stream_rejects_missing_or_wrong_credentials() -> None:
     assert service.opened == 0
 
 
+# i2) WS 非回环来源：即使带对管理凭据也拒（与 /terminal/stream 同一口径），且不得加载引擎
+
+
+def test_voice_stream_rejects_non_loopback_even_with_valid_token() -> None:
+    service = _StubService()
+    app = _build_app(service)
+    remote_client = ("203.0.113.9", 50000)
+    with TestClient(app, client=remote_client) as remote:
+        with pytest.raises(WebSocketDisconnect) as query_token:
+            with remote.websocket_connect(f"/voice/stream?token={ADMIN_TOKEN}"):
+                pass
+        assert query_token.value.code == 4403
+
+        with pytest.raises(WebSocketDisconnect) as header_token:
+            with remote.websocket_connect(
+                "/voice/stream", headers={"x-ua-control-token": ADMIN_TOKEN}
+            ):
+                pass
+        assert header_token.value.code == 4403
+    assert service.opened == 0
+    assert service.stream.closed is False
+
+
 # j) WS 有凭证：ready → PCM partial → commit final → reset；断开释放流
 
 

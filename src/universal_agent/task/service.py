@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -76,6 +77,17 @@ TERMINAL = frozenset(
         UnifiedTaskStatus.ARCHIVED,
     }
 )
+
+# 常驻内存的任务条数上限（活动 + 最近终态）。超出后最老的终态任务归档到
+# `<store>.archive.jsonl`（归档而非删除：`get`/`history` 仍可查历史），再从 `_tasks`
+# 移出。非终态任务永不逐出——执行、恢复与取消级联都依赖它们在内存里。
+MAX_RESIDENT_TASKS = 256
+# 内存里保留的归档任务缓存上限（最近的终态任务，供列表/回写使用）；更老的归档
+# 只在 `<store>.archive.jsonl` 里，按任务 ID 仍可回读查询，不常驻内存。
+MAX_ARCHIVED_TASKS = 1024
+# `_task_events` 是会话事件的内存投影（不落盘，源始终是会话日志，可重新喂入）。
+# 限制条目数，避免已结束任务的投影长期占据内存；被淘汰的投影下次喂入即恢复。
+MAX_TASK_EVENT_PROJECTIONS = 128
 
 
 class TaskNotifyPhase(StrEnum):
@@ -255,8 +267,11 @@ class UnifiedTaskService:
 
     def __init__(self, path: Path, *, clock: Clock | None = None) -> None:
         self.path = path
+        self._archive_path = path.with_name(path.name + ".archive.jsonl")
         self._clock = clock or SystemClock()
         self._tasks: dict[str, UnifiedTask] = {}
+        # 已移出常驻表的终态任务（最近 MAX_ARCHIVED_TASKS 条）；更老的由归档文件按需回读。
+        self._archived: OrderedDict[str, UnifiedTask] = OrderedDict()
         # 真实控制回调：由 bootstrap 注册，暂停/取消/撤权不只是改记录。
         self._cancel_callbacks: dict[str, Callable[[str, str], None]] = {}
         # 终态登记回调：由 bootstrap 接到授权服务，使排队中的旧调用在 handler 前被拒。
@@ -283,11 +298,125 @@ class UnifiedTaskService:
             raise TaskManagementError(
                 "TASK_STORE_CORRUPT", f"cannot load unified task store: {type(exc).__name__}"
             ) from exc
+        self._load_archive_cache()
+        if self._trim_tasks():
+            self._save()
 
     def _save(self) -> None:
+        self._trim_tasks()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "tasks": [t.model_dump(mode="json") for t in self._tasks.values()]}
         atomic_write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+    # —— 归档 / 上限 ——
+
+    def _trim_tasks(self) -> int:
+        """常驻任务超过上限时，把最老的终态任务归档后移出内存（返回移出条数）。"""
+        excess = len(self._tasks) - MAX_RESIDENT_TASKS
+        if excess <= 0:
+            return 0
+        ordered = sorted(
+            self._tasks.values(),
+            key=lambda task: (task.updated_at or task.created_at or "", task.created_at or ""),
+        )
+        evicted = 0
+        for task in ordered:
+            if evicted >= excess:
+                break
+            if task.status not in TERMINAL:
+                continue
+            if not self._archive_task(task):
+                continue  # 归档写失败不删内存：宁可暂超上限，也不丢历史记录
+            self._tasks.pop(task.id, None)
+            self._task_events.pop(task.id, None)
+            self._remember_archived(task)
+            evicted += 1
+        return evicted
+
+    def _archive_task(self, task: UnifiedTask) -> bool:
+        try:
+            self._archive_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._archive_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(task.model_dump(mode="json"), ensure_ascii=False) + "\n")
+            return True
+        except OSError as exc:
+            _LOGGER.warning(
+                "unified task %s: archive append failed (%s); kept resident", task.id, exc
+            )
+            return False
+
+    def _remember_archived(self, task: UnifiedTask) -> None:
+        """把归档任务放进有界内存缓存（LRU：最近访问/写入的放末尾，最老的淘汰）。"""
+        self._archived[task.id] = task
+        self._archived.move_to_end(task.id)
+        while len(self._archived) > MAX_ARCHIVED_TASKS:
+            self._archived.popitem(last=False)
+
+    def _load_archive_cache(self) -> None:
+        """启动时把归档文件里最近的记录装进有界缓存；同一 ID 靠后的行更新。"""
+        if not self._archive_path.exists():
+            return
+        try:
+            lines = self._archive_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    continue
+                task = UnifiedTask.model_validate(entry)
+            except (ValueError, TypeError):
+                continue
+            self._remember_archived(task)
+        # 常驻表已有同一任务（归档追加后、主表写入前崩溃的窗口）：以常驻表为准，避免重复列出。
+        for task_id in [tid for tid in self._archived if tid in self._tasks]:
+            self._archived.pop(task_id, None)
+
+    def _persist_archived(self, task: UnifiedTask) -> None:
+        """归档任务的状态变更：追加最新快照到归档（读侧取最新一条）；失败则放回常驻表。"""
+        if self._archive_task(task):
+            self._remember_archived(task)
+            return
+        # 追加失败不能静默丢状态：宁可重新放回常驻表（下次保存再尝试裁剪），
+        # 也不能让刚写入的通知态/运行态在后续读取里消失。
+        self._archived.pop(task.id, None)
+        self._tasks[task.id] = task
+        self._save()
+
+    def _archived_task(self, task_id: str) -> UnifiedTask | None:
+        """按任务 ID 查归档：先查有界内存缓存，未命中再从归档文件回读最新一条。"""
+        cached = self._archived.get(task_id)
+        if cached is not None:
+            self._archived.move_to_end(task_id)
+            return cached
+        if not self._archive_path.exists():
+            return None
+        try:
+            lines = self._archive_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return None
+        latest: UnifiedTask | None = None
+        for line in lines:
+            if task_id not in line:
+                continue
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict) or entry.get("id") != task_id:
+                    continue
+                latest = UnifiedTask.model_validate(entry)
+            except (ValueError, TypeError):
+                continue
+        if latest is not None:
+            self._remember_archived(latest)
+        return latest
+
+    def _locate(self, task_id: str) -> tuple[UnifiedTask | None, bool]:
+        """返回 (任务, 是否常驻)；常驻表未命中时回查归档层（只读查询语义）。"""
+        task = self._tasks.get(task_id)
+        if task is not None:
+            return task, True
+        return self._archived_task(task_id), False
 
     def _now(self) -> str:
         return self._clock.now().isoformat()
@@ -366,8 +495,16 @@ class UnifiedTaskService:
         return dict(baseline)
 
     def record_session_events(self, task_id: str, events: Sequence[SessionEvent]) -> None:
-        """装配层把该任务会话的事件投影进来；只留内存引用，不落盘。"""
+        """装配层把该任务会话的事件投影进来；只留内存引用，不落盘。
+
+        投影条目有上限（`MAX_TASK_EVENT_PROJECTIONS`）：超出时淘汰最久未喂入的任务
+        投影。会话日志才是事件源，被淘汰的投影在下一轮喂入时自然恢复。
+        """
+        self._task_events.pop(task_id, None)
         self._task_events[task_id] = tuple(events)
+        while len(self._task_events) > MAX_TASK_EVENT_PROJECTIONS:
+            oldest = next(iter(self._task_events))
+            self._task_events.pop(oldest, None)
 
     def _has_real_user_event(
         self, task_id: str, seq: object, *, proposal: Mapping[str, Any] | None = None
@@ -638,10 +775,25 @@ class UnifiedTaskService:
         if task.status is UnifiedTaskStatus.CANCELLED:
             raise TaskManagementError("TASK_CANCELLED", f"task {task.id!r} is cancelled")
 
+    @staticmethod
+    def _require_model_owner(
+        task: UnifiedTask, *, actor: TaskActor, session_id: str | None
+    ) -> None:
+        """MODEL 只能操作主会话为自己的任务；无会话上下文的受信任宿主入口不受限。"""
+        if actor is TaskActor.MODEL and session_id is not None:
+            if task.links.primary_session_id != session_id:
+                raise TaskManagementError(
+                    "TASK_FORBIDDEN", f"task {task.id!r} belongs to another session"
+                )
+
     # —— 读 ——
 
     def get(self, task_id: str) -> UnifiedTask | None:
-        return self._tasks.get(task_id)
+        """按 ID 查任务：常驻表未命中时回查归档层（内存归档缓存 → 归档文件）。"""
+        task = self._tasks.get(task_id)
+        if task is not None:
+            return task
+        return self._archived_task(task_id)
 
     def list_tasks(
         self,
@@ -651,9 +803,10 @@ class UnifiedTaskService:
         parent_id: str | None = None,
         workspace: str | None = None,
     ) -> list[UnifiedTask]:
+        """列出任务：常驻表 + 最近归档（更老的归档按 ID 经 `get`/`history` 查询）。"""
         return [
             task
-            for task in self._tasks.values()
+            for task in (*self._tasks.values(), *self._archived.values())
             if (status is None or task.status is status)
             and (category is None or task.category is category)
             and (parent_id is None or task.links.parent_id == parent_id)
@@ -661,7 +814,10 @@ class UnifiedTaskService:
         ]
 
     def history(self, task_id: str) -> tuple[TaskHistoryEntry, ...]:
-        return self._get(task_id).history
+        task = self.get(task_id)
+        if task is None:
+            raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
+        return task.history
 
     def find_by_heartbeat(self, heartbeat_task_id: str) -> UnifiedTask | None:
         return next(
@@ -883,8 +1039,10 @@ class UnifiedTaskService:
         `proactive_claim_id` 是主动认领归属（FINAL-01）：只由组合根的决策
         创建链（可信 SYSTEM 入口）传入并随任务持久化；心跳/用户入口不传。
         """
-        if task_id in self._tasks:
-            existing = self._tasks[task_id]
+        existing = self._tasks.get(task_id)
+        if existing is None:
+            existing = self._archived_task(task_id)
+        if existing is not None:
             if trigger_key is not None and existing.links.trigger_key == trigger_key:
                 return existing
             raise TaskManagementError("TASK_EXISTS", f"task {task_id!r} already exists")
@@ -996,6 +1154,7 @@ class UnifiedTaskService:
         source_event_seq: int,
         actor: TaskActor = TaskActor.MODEL,
         expected_revision: int | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """把自然语言变更请求登记为候选提案；只写提案，不改任务书、不提升版本。
 
@@ -1003,6 +1162,7 @@ class UnifiedTaskService:
         `amend_brief`（USER 路径）都不由本方法触发。
         """
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._check_revision(task, expected_revision)
         self._mutable(task)
         if actor is not TaskActor.MODEL:
@@ -1639,9 +1799,15 @@ class UnifiedTaskService:
     # —— 生命周期 ——
 
     def pause(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        session_id: str | None = None,
     ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status not in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
             raise TaskManagementError("TASK_CONFLICT", f"cannot pause {task.status.value} task")
         task.status = UnifiedTaskStatus.PAUSED
@@ -1660,8 +1826,15 @@ class UnifiedTaskService:
         self._save()
         return task
 
-    def resume(self, task_id: str, *, actor: TaskActor = TaskActor.USER) -> UnifiedTask:
+    def resume(
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        session_id: str | None = None,
+    ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status is not UnifiedTaskStatus.PAUSED:
             raise TaskManagementError("TASK_CONFLICT", "only paused tasks can resume")
         if (
@@ -1689,9 +1862,15 @@ class UnifiedTaskService:
         return task
 
     def cancel(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        session_id: str | None = None,
     ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status in TERMINAL:
             return task
         task.status = UnifiedTaskStatus.CANCELLED
@@ -1730,8 +1909,17 @@ class UnifiedTaskService:
                 callback(session_id, reason or "unified task cancelled")
         return task
 
-    def archive(self, task_id: str, *, actor: TaskActor = TaskActor.USER) -> UnifiedTask:
-        task = self._get(task_id)
+    def archive(
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        session_id: str | None = None,
+    ) -> UnifiedTask:
+        task, resident = self._locate(task_id)
+        if task is None:
+            raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status not in (
             UnifiedTaskStatus.COMPLETED,
             UnifiedTaskStatus.CANCELLED,
@@ -1741,7 +1929,10 @@ class UnifiedTaskService:
         task.autonomy.enabled = False
         self._touch(task, "archive", actor)
         self._notify_terminal(task)
-        self._save()
+        if resident:
+            self._save()
+        else:
+            self._persist_archived(task)
         return task
 
     def complete(
@@ -1750,9 +1941,11 @@ class UnifiedTaskService:
         verification: TaskVerification,
         *,
         actor: TaskActor = TaskActor.SYSTEM,
+        session_id: str | None = None,
     ) -> UnifiedTask:
         """模型只能声明完成；VERIFIED 必须由系统核验器或用户给出。"""
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._mutable(task)
         if actor is TaskActor.MODEL or verification.source is TaskActor.MODEL:
             verification = verification.model_copy(update={"verified": False})
@@ -1833,11 +2026,16 @@ class UnifiedTaskService:
 
     def set_run_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
         """只更新运行态，不改变业务 status / 核验 verification。"""
-        task = self._get(task_id)
+        task, resident = self._locate(task_id)
+        if task is None:
+            raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
         if task.run_state != state:
             task.run_state = state
             self._touch(task, "run_state", TaskActor.SYSTEM, reason, state)
-            self._save()
+            if resident:
+                self._save()
+            else:
+                self._persist_archived(task)
         return task
 
     # —— FIX-01：无计划任务的首次执行 / 受控重规划派发 ——
@@ -1888,21 +2086,32 @@ class UnifiedTaskService:
         return None
 
     def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask:
-        """只更新通知态；通知失败绝不改变业务状态。"""
-        task = self._get(task_id)
+        """只更新通知态；通知失败绝不改变业务状态。终态归档任务也可回写。"""
+        task, resident = self._locate(task_id)
+        if task is None:
+            raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
         if task.notify_state != state:
             task.notify_state = state
             self._touch(task, "notify_state", TaskActor.SYSTEM, reason, state)
-            self._save()
+            if resident:
+                self._save()
+            else:
+                self._persist_archived(task)
         return task
 
     # —— 主动任务 ——
 
     def propose_autonomy(
-        self, task_id: str, direction: str, *, actor: TaskActor = TaskActor.MODEL
+        self,
+        task_id: str,
+        direction: str,
+        *,
+        actor: TaskActor = TaskActor.MODEL,
+        session_id: str | None = None,
     ) -> UnifiedTask:
         """主动认知产生的候选意图只能登记方向，不能自行启用或执行。"""
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._mutable(task)
         task.autonomy = AutonomyConfig(
             enabled=False,

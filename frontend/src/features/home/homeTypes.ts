@@ -59,7 +59,3 @@ export interface HomeActionResponse {
   status: 'succeeded'
   entity: Entity
 }
-
-export interface HomeErrorBody {
-  detail?: string
-}

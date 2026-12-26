@@ -41,6 +41,7 @@ from universal_agent.experience.signals import (
     ForeignFailure,
     ToolAttempt,
     extract_attempts,
+    user_text,
 )
 from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.fingerprint import canonical_json
@@ -49,6 +50,9 @@ from universal_agent.session.events import (
     SessionEventType,
     int_field,
 )
+
+# 兼容别名：本模块内与旧调用方仍按私有名引用。
+_user_text = user_text
 
 # 单条工具输出的上限。工具结果本身已被 spill 机制压成"预览 + 去哪儿拿"，
 # 这里再兜一道：spill 的预览是 40 行，而 40 行代码可以很长。
@@ -540,22 +544,6 @@ def _result_text(event: SessionEvent) -> tuple[str, bool]:
         return "", False
     text = getattr(message, "text", "")
     return (text, True) if isinstance(text, str) else ("", False)
-
-
-def _user_text(event: SessionEvent) -> str | None:
-    raw = event.data.get("message")
-    if not isinstance(raw, dict):
-        return None
-    content = raw.get("content")
-    if not isinstance(content, list):
-        return None
-    parts = [
-        str(block.get("text", ""))
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    ]
-    text = "".join(parts).strip()
-    return text or None
 
 
 def _clip_text(text: str, limit: int) -> tuple[str, bool]:
