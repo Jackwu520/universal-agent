@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import threading
 from typing import Any
@@ -25,6 +26,7 @@ from universal_agent.voice.tts import LocalTts, to_wav_bytes
 VOICE_DISABLED_REASON = "语音未开启（UA_VOICE_ENABLED=0）"
 SHERPA_MISSING_REASON = "未安装 sherpa_onnx（pip install sherpa-onnx）"
 VOICE_READY_REASON = "语音引擎可用"
+VOICE_CLOSED_REASON = "语音服务已关闭"
 MAX_TTS_CHARS = 1000
 
 
@@ -45,10 +47,39 @@ class VoiceService:
         self._asr_error: str | None = None
         self._tts_error: str | None = None
         self._tts_sample_rate: int | None = None
+        self._closed = False
 
     @property
     def settings(self) -> Settings:
         return self._settings
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    # ------------------------------------------------------------ 生命周期
+
+    def close(self) -> None:
+        """释放已加载的识别/合成引擎引用（幂等；关闭后不再接受新请求）。
+
+        与 decode / generate 共用同一把锁，保证不会在引擎调用中途释放；引擎的
+        `close()` 在锁外调用，避免引擎回调反向等同一把锁时死锁，单个引擎关闭
+        失败也不阻断其余引擎释放。
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            engines = (self._asr, self._tts)
+            self._asr = None
+            self._tts = None
+        for engine in engines:
+            if engine is None:
+                continue
+            closer = getattr(engine, "close", None)
+            if callable(closer):
+                with contextlib.suppress(Exception):
+                    closer()
 
     # ------------------------------------------------------------ 状态探测
 
@@ -65,6 +96,11 @@ class VoiceService:
             "speakers": None,
             "missing": [],
         }
+        if self._closed:
+            # 已关闭的服务不再可用：不探测模型、不宣称就绪。
+            payload["enabled"] = bool(self._settings.voice_enabled)
+            payload["reason"] = VOICE_CLOSED_REASON
+            return payload
         if not self._settings.voice_enabled:
             return payload
 
@@ -99,6 +135,8 @@ class VoiceService:
         """为一条 WS 连接打开识别流；首次调用加载识别引擎。"""
         models = self._require_ready()
         with self._lock:
+            if self._closed:
+                raise VoiceUnavailableError(VOICE_CLOSED_REASON)
             engine = self._asr
             if engine is None or engine.models != models:
                 engine = StreamingAsr(models, lock=self._lock)
@@ -119,6 +157,8 @@ class VoiceService:
             raise ValueError(f"合成文本不能超过 {MAX_TTS_CHARS} 字")
         models = self._require_ready()
         with self._lock:
+            if self._closed:
+                raise VoiceUnavailableError(VOICE_CLOSED_REASON)
             engine = self._tts
             if engine is None or engine.models != models:
                 engine = LocalTts(models)
@@ -148,6 +188,8 @@ class VoiceService:
     # ------------------------------------------------------------ 内部
 
     def _require_ready(self) -> VoiceModels:
+        if self._closed:
+            raise VoiceUnavailableError(VOICE_CLOSED_REASON)
         if not self._settings.voice_enabled:
             raise VoiceUnavailableError(VOICE_DISABLED_REASON)
         if not _sherpa_available():
@@ -161,6 +203,7 @@ class VoiceService:
 __all__ = [
     "MAX_TTS_CHARS",
     "SHERPA_MISSING_REASON",
+    "VOICE_CLOSED_REASON",
     "VOICE_DISABLED_REASON",
     "VOICE_READY_REASON",
     "VoiceService",

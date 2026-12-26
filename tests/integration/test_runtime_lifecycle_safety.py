@@ -246,6 +246,34 @@ async def test_close_is_idempotent_and_releases_each_resource_once(tmp_path: Pat
     assert calls == {"store": 1, "llm": 1}
 
 
+async def test_close_releases_voice_engines_once_and_isolates_errors(tmp_path: Path) -> None:
+    """F-19：Runtime.close 调 voice.close()，释放懒加载引擎；单个引擎关闭失败不阻断其余。"""
+    runtime = await _runtime(tmp_path)
+    voice = runtime.voice
+    assert voice is not None
+    closed: list[str] = []
+
+    class _Engine:
+        def __init__(self, name: str, *, fail: bool = False) -> None:
+            self.name = name
+            self.fail = fail
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self.fail:
+                raise RuntimeError("engine close failed")
+
+    voice._asr = _Engine("asr")  # type: ignore[assignment]
+    voice._tts = _Engine("tts", fail=True)  # type: ignore[assignment]
+
+    await runtime.close()
+    await runtime.close()
+
+    assert voice.closed is True
+    assert voice._asr is None and voice._tts is None
+    assert closed == ["asr", "tts"]
+
+
 async def test_concurrent_close_waits_for_inflight_cleanup(tmp_path: Path) -> None:
     runtime = await _runtime(tmp_path)
     entered = asyncio.Event()

@@ -952,3 +952,77 @@ async def test_planless_task_first_execution_and_wait_input_cycle(tmp_path: Path
     reply_log.user_message("补充信息：……")
     assert _has_user_input_since(reply_log, watermark)
     assert _unified_run_state_ready(svc, task2, reply_log)
+
+
+# —— F-19：任务常驻表/事件投影有上限，终态任务归档而非删除 ——
+
+
+def test_task_service_bounds_resident_tasks_and_archives_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("universal_agent.task.service.MAX_RESIDENT_TASKS", 3)
+    monkeypatch.setattr("universal_agent.task.service.MAX_ARCHIVED_TASKS", 2)
+    svc = _svc(tmp_path)
+    task_ids = [f"t{index}" for index in range(5)]
+    for task_id in task_ids:
+        svc.create(task_id, task_id, f"完成 {task_id}")
+
+    # 非终态任务永不逐出：超上限也全部留在常驻表（执行、恢复、取消级联依赖内存对象）。
+    assert set(svc._tasks) == set(task_ids)
+
+    for task_id in task_ids:
+        svc.complete(task_id, TaskVerification(verified=True, reason="done"))
+
+    assert len(svc._tasks) == 3
+    archived_ids = [task_id for task_id in task_ids if task_id not in svc._tasks]
+    assert len(archived_ids) == 2
+    assert (tmp_path / "unified_tasks.json.archive.jsonl").exists()
+
+    # 归档而非删除：全部任务仍可查询，历史完整，列表覆盖常驻 + 内存归档。
+    for task_id in task_ids:
+        task = svc.get(task_id)
+        assert task is not None and task.status is UnifiedTaskStatus.COMPLETED
+        assert svc.history(task_id)
+    assert {task.id for task in svc.list_tasks()} == set(task_ids)
+
+    # 终态后的通知态/运行态回写不能因归档而 TASK_NOT_FOUND（终态结算链路依赖）。
+    target = archived_ids[0]
+    svc.set_notify_state(target, "delivered", reason="test")
+    svc.set_run_state(target, "done", reason="terminal")
+    updated = svc.get(target)
+    assert updated is not None
+    assert updated.notify_state == "delivered" and updated.run_state == "done"
+
+    # 重启：主表只留常驻任务，归档（含回写后的最新状态）从归档文件恢复，历史不丢。
+    reopened = _svc(tmp_path)
+    assert len(reopened._tasks) == 3
+    restored = reopened.get(target)
+    assert restored is not None
+    assert restored.status is UnifiedTaskStatus.COMPLETED
+    assert restored.notify_state == "delivered" and restored.run_state == "done"
+    assert reopened.history(target)
+    assert {task.id for task in reopened.list_tasks()} == set(task_ids)
+
+    # 已归档 ID 仍占用历史身份，不能被重新创建覆盖。
+    with pytest.raises(TaskManagementError) as exc_info:
+        reopened.create(target, target, "重复创建")
+    assert exc_info.value.code == "TASK_EXISTS"
+
+    # 归档任务仍支持显式归档操作（终态 → ARCHIVED），且持久化到归档最新行。
+    archived = reopened.archive(target, actor=TaskActor.USER)
+    assert archived.status is UnifiedTaskStatus.ARCHIVED
+    assert reopened.history(target)[-1].action == "archive"
+
+
+def test_task_event_projections_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("universal_agent.task.service.MAX_TASK_EVENT_PROJECTIONS", 2)
+    svc = _svc(tmp_path)
+    for task_id in ("a", "b", "c"):
+        svc.record_session_events(task_id, ())
+
+    assert list(svc._task_events) == ["b", "c"]
+    # 重新喂入会刷新位置（LRU）：热点任务投影不被误淘汰，会话日志可随时重喂恢复。
+    svc.record_session_events("b", ())
+    assert list(svc._task_events) == ["c", "b"]
