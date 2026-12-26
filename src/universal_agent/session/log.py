@@ -57,6 +57,7 @@ from universal_agent.session.events import (
     TurnEndData,
     TurnEndReason,
     TurnStartData,
+    event_message_text_parts,
     int_field,
     message_payload,
 )
@@ -192,17 +193,10 @@ class SessionLog:
         for event in reversed(self._events):
             if event.type is not SessionEventType.SYSTEM_MESSAGE:
                 continue
-            raw = event.data.get("message")
-            if not isinstance(raw, dict):
+            parts = event_message_text_parts(event)
+            if parts is None:
                 return None
-            content = raw.get("content")
-            if isinstance(content, list):
-                return "".join(
-                    str(block.get("text", ""))
-                    for block in content
-                    if isinstance(block, dict) and block.get("type") == "text"
-                )
-            return None
+            return "".join(parts)
         return None
 
     def user_message(

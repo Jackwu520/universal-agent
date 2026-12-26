@@ -31,6 +31,7 @@ import copy
 import json
 import logging
 import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -56,6 +57,7 @@ from universal_agent.scheduler.contracts import (
     TriggerRecord,
     TriggerStatus,
     initial_next_fire,
+    is_stale_schedule_trigger,
     resolve_timezone,
     to_utc,
 )
@@ -73,6 +75,10 @@ def _utc_checked(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return to_utc(value)
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 class _LegacyReminder(StrictModel):
@@ -269,19 +275,13 @@ class SchedulerStore:
 
     def _write_schedules_unlocked(self, *, project_legacy: bool = True) -> None:
         payload = [schedule.model_dump(mode="json") for schedule in self._schedules.values()]
-        _atomic_write_text(
-            self.schedules_path,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
+        _write_json(self.schedules_path, payload)
         if project_legacy:
             self._write_legacy_projection_unlocked()
 
     def _write_triggers_unlocked(self) -> None:
         payload = [trigger.model_dump(mode="json") for trigger in self._triggers.values()]
-        _atomic_write_text(
-            self.triggers_path,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
+        _write_json(self.triggers_path, payload)
 
     def _write_legacy_projection_unlocked(self) -> None:
         path = self.legacy_reminders_path
@@ -295,7 +295,7 @@ class SchedulerStore:
         ]
         if not items and not path.exists():
             return
-        _atomic_write_text(path, json.dumps(items, ensure_ascii=False, indent=2))
+        _write_json(path, items)
 
     # ------------------------------------------------------------ 调度定义 CRUD
 
@@ -658,11 +658,7 @@ class SchedulerStore:
                 if trigger.origin is not TriggerOrigin.SCHEDULE:
                     continue
                 schedule = self._schedules.get(trigger.schedule_id or "")
-                if (
-                    schedule is None
-                    or schedule.version != trigger.schedule_version
-                    or schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.PAUSED)
-                ):
+                if is_stale_schedule_trigger(schedule, trigger):
                     stale.append(trigger)
             stale.sort(key=lambda t: (t.scheduled_for, t.fired_at, t.id))
             return stale
@@ -675,21 +671,13 @@ class SchedulerStore:
         with self._lock:
             self.load()
             moment = to_utc(now)
-            changed = 0
-            for trigger in list(self._triggers.values()):
-                if trigger.origin is not TriggerOrigin.EVENT or trigger.rule_id != rule_id:
-                    continue
-                if trigger.status is not TriggerStatus.PENDING:
-                    continue
-                self._triggers[trigger.id] = trigger.model_copy(
-                    update={
-                        "status": TriggerStatus.CANCELLED,
-                        "detail": detail,
-                        "processed_at": moment,
-                        "updated_at": moment,
-                    }
-                )
-                changed += 1
+            changed = self._cancel_pending_unlocked(
+                lambda trigger: (
+                    trigger.origin is TriggerOrigin.EVENT and trigger.rule_id == rule_id
+                ),
+                moment,
+                detail,
+            )
             if changed:
                 self._write_triggers_unlocked()
             return changed
@@ -697,11 +685,19 @@ class SchedulerStore:
     def _cancel_pending_for_schedule_unlocked(
         self, schedule_id: str, now: datetime, detail: str
     ) -> int:
+        return self._cancel_pending_unlocked(
+            lambda trigger: trigger.schedule_id == schedule_id, now, detail
+        )
+
+    def _cancel_pending_unlocked(
+        self,
+        matches: Callable[[TriggerRecord], bool],
+        now: datetime,
+        detail: str,
+    ) -> int:
         changed = 0
         for trigger in list(self._triggers.values()):
-            if trigger.schedule_id != schedule_id:
-                continue
-            if trigger.status is not TriggerStatus.PENDING:
+            if trigger.status is not TriggerStatus.PENDING or not matches(trigger):
                 continue
             self._triggers[trigger.id] = trigger.model_copy(
                 update={

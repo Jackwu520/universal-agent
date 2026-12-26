@@ -15,6 +15,7 @@ import type {
   ToolInfo,
 } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 const FEATURE_LABEL: Record<string, string> = {
   tasks: '任务聚合',
@@ -125,16 +126,8 @@ export function RuntimePanel({
   const budget = info?.llm_budget ?? null
   return (
     <div className="ops__pane">
-      {error && (
-        <div className="err" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      )}
+      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="ops__toolbar">
         <span className="taskpill taskpill--info">
@@ -197,9 +190,9 @@ export function RuntimePanel({
           六栏只读后端 /tools 字段，缺字段显示 unknown（不按来源/风险推断）；线上搜索未验证（NOT_RUN）。
         </p>
         {toolsUnavailable ? (
-          <p className="ops__empty">工具清单接口不可用，状态未读取。</p>
+          <OpsEmpty>工具清单接口不可用，状态未读取。</OpsEmpty>
         ) : tools.length === 0 ? (
-          <p className="ops__empty">没有已注册工具。</p>
+          <OpsEmpty>没有已注册工具。</OpsEmpty>
         ) : (
           <ul className="ops__list">
             {tools.map((tool) => (
@@ -243,7 +236,7 @@ export function RuntimePanel({
             加载
           </button>
         </div>
-        {loading && <p className="ops__empty">正在读取会话上下文…</p>}
+        {loading && <OpsEmpty>正在读取会话上下文…</OpsEmpty>}
         {context && (
           <>
             <p className="ops__hint">{context.note}</p>
@@ -321,7 +314,7 @@ export function RuntimePanel({
                 ))}
               </ul>
             ) : (
-              <p className="ops__empty">这个会话没有活动的任务记忆记录。</p>
+              <OpsEmpty>这个会话没有活动的任务记忆记录。</OpsEmpty>
             )}
             {taskMemory.lifecycle.length > 0 && (
               <ul className="ops__list">

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import re
 
 from pydantic import BaseModel, Field
@@ -17,7 +16,12 @@ from universal_agent.kernel.fs import FileChangedDuringWrite
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.definitions.edit_guard import ReadObservation, check_observed
-from universal_agent.tool.execution.changes import ChangeJournal, unified_diff_text
+from universal_agent.tool.execution.changes import (
+    ChangeJournal,
+    plan_text_replacement,
+    sha256_hex,
+    unified_diff_text,
+)
 from universal_agent.tool.execution.local import (
     ExecError,
     LocalExecution,
@@ -102,10 +106,6 @@ def _numbered(text: str, start: int) -> str:
     return "\n".join(f"{start + i:>{width}}| {line}" for i, line in enumerate(lines))
 
 
-def _sha256(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
 def build_file_tools(
     execution: LocalExecution,
     *,
@@ -135,7 +135,7 @@ def build_file_tools(
         # "本会话读过"且"读后未变"。指纹按磁盘原始字节算，不受分页/解码影响。
         target = execution.workspace.resolve(args.path)
         raw = await asyncio.to_thread(target.read_bytes)
-        seen.record(ctx.session_id, execution.workspace.display(target), _sha256(raw))
+        seen.record(ctx.session_id, execution.workspace.display(target), sha256_hex(raw))
         body = _numbered("\n".join(window), args.offset)
         notes: list[str] = []
         if truncated:
@@ -154,7 +154,7 @@ def build_file_tools(
         sha_before: str | None = None
         if existed:
             before_raw = await asyncio.to_thread(target.read_bytes)
-            sha_before = _sha256(before_raw)
+            sha_before = sha256_hex(before_raw)
             # 覆盖已有文件必须先读过且读后未变；新建文件不拦。
             guard = check_observed(
                 seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before
@@ -163,7 +163,7 @@ def build_file_tools(
                 return guard
             before_text = before_raw.decode("utf-8", errors="replace")
         after_raw = args.content.encode("utf-8")
-        sha_after = _sha256(after_raw)
+        sha_after = sha256_hex(after_raw)
         can_record = changes is not None and not (target.exists() and not target.is_file())
         if can_record:
             assert changes is not None
@@ -234,33 +234,29 @@ def build_file_tools(
                 code=str(exc.code),
                 value={"path": args.path},
             )
-        count = text.count(args.old_string)
-        if count == 0:
-            return ToolOutcome(
-                content=f"old_string not found in {args.path}",
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
-            )
-        if count > 1 and not args.replace_all:
-            return ToolOutcome(
-                content=(
-                    f"old_string matches {count} times in {args.path}; "
-                    "add more context or set replace_all=true"
-                ),
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
-            )
         # 唯一匹配检查放在守卫之前：它不改文件，先把"匹配到几处"这个更具体的诊断
         # 告诉模型；守卫只负责拦截"没读过 / 读后文件变了"。既有调用语义保持不变。
+        plan = plan_text_replacement(
+            text,
+            old_string=args.old_string,
+            new_string=args.new_string,
+            replace_all=args.replace_all,
+            path=args.path,
+        )
+        if isinstance(plan, str):
+            return ToolOutcome(
+                content=plan,
+                is_error=True,
+                code=str(ErrorCode.TOOL_FAILED),
+            )
         target = execution.workspace.resolve(args.path)
         rel = execution.workspace.display(target)
-        sha_before = _sha256(before_raw)
+        sha_before = sha256_hex(before_raw)
         guard = check_observed(seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before)
         if guard is not None:
             return guard
-        updated = text.replace(args.old_string, args.new_string, -1 if args.replace_all else 1)
-        updated_bytes = updated.encode("utf-8")
-        sha_after = _sha256(updated_bytes)
+        updated, updated_bytes, replaced = plan
+        sha_after = sha256_hex(updated_bytes)
         if changes is not None:
             # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
             changes.ensure_root()
@@ -300,7 +296,6 @@ def build_file_tools(
             )
             record_id = record.id
         diff, diff_truncated = unified_diff_text(text, updated, path=rel)
-        replaced = count if args.replace_all else 1
         value: dict[str, JsonValue] = {
             "replacements": replaced,
             "diff": diff,

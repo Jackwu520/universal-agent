@@ -28,6 +28,7 @@ from universal_agent.interfaces.api.product_support import (
     ApiDeps,
     emit_product_event,
     error_bad_request,
+    error_conflict,
     feature_unavailable,
     iso_now,
     require_loopback,
@@ -96,6 +97,54 @@ def _dump(model: Any) -> dict[str, Any]:
     return {"value": str(model)}
 
 
+def _not_found(code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=404, detail={"code": code, "message": message})
+
+
+def _optional_enum(enum_cls: Any, raw: str | None, *, field: str) -> Any:
+    return _enum_value(enum_cls, raw, field=field) if raw else None
+
+
+def _sort_desc(items: list[dict[str, Any]], *fields: str) -> None:
+    items.sort(key=lambda item: tuple(str(item.get(field) or "") for field in fields), reverse=True)
+
+
+def _paged_response(
+    items: list[dict[str, Any]],
+    *,
+    limit: int,
+    cursor: str | None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    page, next_cursor = _page(items, limit=limit, cursor=cursor)
+    payload: dict[str, Any] = {
+        "items": page,
+        "total": len(items),
+        "limit": limit,
+        "next_cursor": next_cursor,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _contract_module(feature: str, module_name: str, message: str) -> Any:
+    module = _lazy_module(module_name)
+    if module is None:
+        raise feature_unavailable(feature, message)
+    return module
+
+
+def _emit_schedule_event(
+    state: Any, *, kind: str, schedule_id: str, status: str, message: str
+) -> None:
+    emit_product_event(
+        state,
+        EVENT_SCHEDULE_CHANGED,
+        {"kind": kind, "schedule_id": schedule_id, "status": status, "message": message},
+    )
+
+
 def _scalar_summary(data: dict[str, Any], *, keep_keys: tuple[str, ...] = ()) -> dict[str, Any]:
     """只保留标量与短字符串字段（用于诊断事件，绝不转发正文/提示词）。"""
     blocked = ("message", "content", "text", "prompt", "system", "arguments")
@@ -148,6 +197,12 @@ class ReminderPatch(BaseModel):
 def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     state = deps.state
     router = APIRouter()
+
+    def _require_feature(attr: str, feature: str, message: str) -> Any:
+        value = getattr(deps.get_runtime(), attr, None)
+        if value is None:
+            raise feature_unavailable(feature, message)
+        return value
 
     # ——— 运行时能力画像：前端据此决定哪些功能可用、哪些降级展示 ———
 
@@ -304,19 +359,13 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
             raise feature_unavailable("jobs", "当前装配没有执行注册表")
         ok = await registry.kill(job_id)
         if not ok:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "job_not_found", "message": f"没有找到作业 {job_id!r}"},
-            )
+            raise _not_found("job_not_found", f"没有找到作业 {job_id!r}")
         return {"cancelled": True, "job_id": job_id}
 
     # ——— 提醒（复用 ReminderStore / ReminderScheduler） ———
 
     def _reminder_store() -> Any:
-        rt = deps.get_runtime()
-        scheduler = getattr(rt, "reminders", None)
-        if scheduler is None:
-            raise feature_unavailable("reminders", "当前装配没有提醒服务")
+        scheduler = _require_feature("reminders", "reminders", "当前装配没有提醒服务")
         store = getattr(scheduler, "store", None)
         if store is None:
             raise feature_unavailable("reminders", "提醒服务缺少存储")
@@ -351,15 +400,12 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         except ValueError as exc:
             raise error_bad_request("REMINDER_INVALID", str(exc)) from exc
         data = reminder.to_json()
-        emit_product_event(
+        _emit_schedule_event(
             state,
-            EVENT_SCHEDULE_CHANGED,
-            {
-                "kind": "reminder",
-                "schedule_id": reminder.id,
-                "status": "created",
-                "message": f"已创建提醒：{reminder.text[:40]}",
-            },
+            kind="reminder",
+            schedule_id=reminder.id,
+            status="created",
+            message=f"已创建提醒：{reminder.text[:40]}",
         )
         return {"reminder": data}
 
@@ -381,21 +427,15 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
                 store.update, reminder_id, text=payload.text, due_at=due_at
             )
         except KeyError as exc:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "reminder_not_found", "message": f"未知提醒 {reminder_id!r}"},
-            ) from exc
+            raise _not_found("reminder_not_found", f"未知提醒 {reminder_id!r}") from exc
         except ValueError as exc:
             raise error_bad_request("REMINDER_INVALID", str(exc)) from exc
-        emit_product_event(
+        _emit_schedule_event(
             state,
-            EVENT_SCHEDULE_CHANGED,
-            {
-                "kind": "reminder",
-                "schedule_id": reminder.id,
-                "status": "updated",
-                "message": f"已更新提醒：{reminder.text[:40]}",
-            },
+            kind="reminder",
+            schedule_id=reminder.id,
+            status="updated",
+            message=f"已更新提醒：{reminder.text[:40]}",
         )
         return {"reminder": reminder.to_json()}
 
@@ -405,37 +445,27 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         store = _reminder_store()
         ok = await asyncio.to_thread(store.cancel, reminder_id)
         if not ok:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "reminder_not_found", "message": f"未知提醒 {reminder_id!r}"},
-            )
-        emit_product_event(
+            raise _not_found("reminder_not_found", f"未知提醒 {reminder_id!r}")
+        _emit_schedule_event(
             state,
-            EVENT_SCHEDULE_CHANGED,
-            {
-                "kind": "reminder",
-                "schedule_id": reminder_id,
-                "status": "cancelled",
-                "message": "提醒已取消",
-            },
+            kind="reminder",
+            schedule_id=reminder_id,
+            status="cancelled",
+            message="提醒已取消",
         )
         return {"cancelled": True, "reminder_id": reminder_id}
 
     # ——— UA-2：统一调度引擎（只读查询 + 暂停/恢复/取消） ———
 
     def _scheduler() -> Any:
-        rt = deps.get_runtime()
-        sched = getattr(rt, "scheduler", None)
-        if sched is None:
-            raise feature_unavailable(
-                "scheduler", "当前后端没有统一调度引擎（需 UA-2 候选后端提供）"
-            )
-        return sched
+        return _require_feature(
+            "scheduler", "scheduler", "当前后端没有统一调度引擎（需 UA-2 候选后端提供）"
+        )
 
     def _sched_enums(names: tuple[str, ...]) -> tuple[Any, ...]:
-        module = _lazy_module("universal_agent.scheduler.contracts")
-        if module is None:
-            raise feature_unavailable("scheduler", "调度契约模块不可用")
+        module = _contract_module(
+            "scheduler", "universal_agent.scheduler.contracts", "调度契约模块不可用"
+        )
         return tuple(getattr(module, name) for name in names)
 
     @router.get("/schedules")
@@ -448,8 +478,8 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     ) -> dict[str, Any]:
         sched = _scheduler()
         kind_enum, status_enum = _sched_enums(("ScheduleKind", "ScheduleStatus"))
-        kind_value = _enum_value(kind_enum, kind, field="kind") if kind else None
-        status_value = _enum_value(status_enum, status, field="status") if status else None
+        kind_value = _optional_enum(kind_enum, kind, field="kind")
+        status_value = _optional_enum(status_enum, status, field="status")
         schedules = sched.list_schedules(
             kind=kind_value, status=status_value, include_cancelled=include_cancelled
         )
@@ -460,24 +490,14 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
                 str(item.get("id")),
             )
         )
-        page, next_cursor = _page(items, limit=limit, cursor=cursor)
-        return {
-            "items": page,
-            "total": len(items),
-            "limit": limit,
-            "next_cursor": next_cursor,
-            "now": iso_now(),
-        }
+        return _paged_response(items, limit=limit, cursor=cursor, extra={"now": iso_now()})
 
     @router.get("/schedules/{schedule_id}")
     async def get_schedule(schedule_id: str) -> dict[str, Any]:
         sched = _scheduler()
         schedule = sched.get_schedule(schedule_id)
         if schedule is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "schedule_not_found", "message": f"未知调度 {schedule_id!r}"},
-            )
+            raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}")
         return {"schedule": _dump(schedule)}
 
     def _schedule_action(schedule_id: str, action: str) -> dict[str, Any]:
@@ -486,22 +506,13 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
             if action == "cancel":
                 cancelled = bool(sched.cancel_schedule(schedule_id))
                 if not cancelled:
-                    raise HTTPException(
-                        status_code=404,
-                        detail={
-                            "code": "schedule_not_found",
-                            "message": f"未知调度或已取消：{schedule_id!r}",
-                        },
-                    )
-                emit_product_event(
+                    raise _not_found("schedule_not_found", f"未知调度或已取消：{schedule_id!r}")
+                _emit_schedule_event(
                     state,
-                    EVENT_SCHEDULE_CHANGED,
-                    {
-                        "kind": "schedule",
-                        "schedule_id": schedule_id,
-                        "status": "cancelled",
-                        "message": "调度已取消",
-                    },
+                    kind="schedule",
+                    schedule_id=schedule_id,
+                    status="cancelled",
+                    message="调度已取消",
                 )
                 return {"cancelled": True, "schedule_id": schedule_id}
             schedule = (
@@ -510,25 +521,16 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
                 else sched.resume_schedule(schedule_id)
             )
         except KeyError as exc:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "schedule_not_found", "message": f"未知调度 {schedule_id!r}"},
-            ) from exc
+            raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}") from exc
         except ValueError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "SCHEDULE_STATE_CONFLICT", "message": str(exc)},
-            ) from exc
+            raise error_conflict("SCHEDULE_STATE_CONFLICT", str(exc)) from exc
         data = _dump(schedule)
-        emit_product_event(
+        _emit_schedule_event(
             state,
-            EVENT_SCHEDULE_CHANGED,
-            {
-                "kind": "schedule",
-                "schedule_id": schedule_id,
-                "status": str(data.get("status") or action),
-                "message": "调度已暂停" if action == "pause" else "调度已恢复",
-            },
+            kind="schedule",
+            schedule_id=schedule_id,
+            status=str(data.get("status") or action),
+            message="调度已暂停" if action == "pause" else "调度已恢复",
         )
         return {"schedule": data}
 
@@ -563,24 +565,14 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         )
         records = sched.list_triggers(
             schedule_id=schedule_id,
-            kind=_enum_value(kind_enum, kind, field="kind") if kind else None,
-            status=_enum_value(status_enum, status, field="status") if status else None,
-            origin=_enum_value(origin_enum, origin, field="origin") if origin else None,
+            kind=_optional_enum(kind_enum, kind, field="kind"),
+            status=_optional_enum(status_enum, status, field="status"),
+            origin=_optional_enum(origin_enum, origin, field="origin"),
             rule_id=rule_id,
         )
         items = [_dump(item) for item in records]
-        items.sort(
-            key=lambda item: (str(item.get("scheduled_for") or ""), str(item.get("id"))),
-            reverse=True,
-        )
-        page, next_cursor = _page(items, limit=limit, cursor=cursor)
-        return {
-            "items": page,
-            "total": len(items),
-            "limit": limit,
-            "next_cursor": next_cursor,
-            "now": iso_now(),
-        }
+        _sort_desc(items, "scheduled_for", "id")
+        return _paged_response(items, limit=limit, cursor=cursor, extra={"now": iso_now()})
 
     @router.get("/triggers")
     async def list_triggers(
@@ -610,10 +602,7 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     ) -> dict[str, Any]:
         sched = _scheduler()
         if sched.get_schedule(schedule_id) is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "schedule_not_found", "message": f"未知调度 {schedule_id!r}"},
-            )
+            raise _not_found("schedule_not_found", f"未知调度 {schedule_id!r}")
         return _trigger_list(
             schedule_id=schedule_id,
             kind=None,
@@ -627,17 +616,14 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     # ——— UA-2：事件触发规则（只读 + 暂停/恢复/取消） ———
 
     def _events_service() -> Any:
-        rt = deps.get_runtime()
-        events = getattr(rt, "events", None)
-        if events is None:
-            raise feature_unavailable("events", "当前后端没有事件触发服务（需 UA-2 候选后端提供）")
-        return events
+        return _require_feature(
+            "events", "events", "当前后端没有事件触发服务（需 UA-2 候选后端提供）"
+        )
 
     def _event_enums() -> Any:
-        module = _lazy_module("universal_agent.event.contracts")
-        if module is None:
-            raise feature_unavailable("events", "事件触发契约模块不可用")
-        return module
+        return _contract_module(
+            "events", "universal_agent.event.contracts", "事件触发契约模块不可用"
+        )
 
     @router.get("/events/rules")
     async def list_event_rules(
@@ -646,22 +632,16 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
         service = _events_service()
-        status_value = (
-            _enum_value(_event_enums().RuleStatus, status, field="status") if status else None
-        )
+        status_value = _optional_enum(_event_enums().RuleStatus, status, field="status")
         rules = service.list_rules(status=status_value)
         items = [_dump(rule) for rule in rules]
-        page, next_cursor = _page(items, limit=limit, cursor=cursor)
-        return {"items": page, "total": len(items), "limit": limit, "next_cursor": next_cursor}
+        return _paged_response(items, limit=limit, cursor=cursor)
 
     @router.get("/events/rules/{rule_id}")
     async def get_event_rule(rule_id: str) -> dict[str, Any]:
         rule = _events_service().get_rule(rule_id)
         if rule is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "rule_not_found", "message": f"未知事件规则 {rule_id!r}"},
-            )
+            raise _not_found("rule_not_found", f"未知事件规则 {rule_id!r}")
         return {"rule": _dump(rule)}
 
     def _rule_action(rule_id: str, action: str) -> dict[str, Any]:
@@ -669,22 +649,13 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         try:
             if action == "cancel":
                 if not service.cancel_rule(rule_id):
-                    raise HTTPException(
-                        status_code=404,
-                        detail={
-                            "code": "rule_not_found",
-                            "message": f"未知事件规则或已取消：{rule_id!r}",
-                        },
-                    )
-                emit_product_event(
+                    raise _not_found("rule_not_found", f"未知事件规则或已取消：{rule_id!r}")
+                _emit_schedule_event(
                     state,
-                    EVENT_SCHEDULE_CHANGED,
-                    {
-                        "kind": "event_rule",
-                        "schedule_id": rule_id,
-                        "status": "cancelled",
-                        "message": "事件触发规则已取消",
-                    },
+                    kind="event_rule",
+                    schedule_id=rule_id,
+                    status="cancelled",
+                    message="事件触发规则已取消",
                 )
                 return {"cancelled": True, "rule_id": rule_id}
             rule = (
@@ -693,25 +664,16 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
         except HTTPException:
             raise
         except KeyError as exc:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "rule_not_found", "message": f"未知事件规则 {rule_id!r}"},
-            ) from exc
+            raise _not_found("rule_not_found", f"未知事件规则 {rule_id!r}") from exc
         except ValueError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={"code": "RULE_STATE_CONFLICT", "message": str(exc)},
-            ) from exc
+            raise error_conflict("RULE_STATE_CONFLICT", str(exc)) from exc
         data = _dump(rule)
-        emit_product_event(
+        _emit_schedule_event(
             state,
-            EVENT_SCHEDULE_CHANGED,
-            {
-                "kind": "event_rule",
-                "schedule_id": rule_id,
-                "status": str(data.get("status") or action),
-                "message": "事件触发规则已暂停" if action == "pause" else "事件触发规则已恢复",
-            },
+            kind="event_rule",
+            schedule_id=rule_id,
+            status=str(data.get("status") or action),
+            message="事件触发规则已暂停" if action == "pause" else "事件触发规则已恢复",
         )
         return {"rule": data}
 
@@ -739,32 +701,23 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
     ) -> dict[str, Any]:
         service = _events_service()
         module = _event_enums()
-        status_value = _enum_value(module.TriggerStatus, status, field="status") if status else None
+        status_value = _optional_enum(module.TriggerStatus, status, field="status")
         records = service.list_triggers(rule_id=rule_id, status=status_value)
         items = [_dump(record) for record in records]
-        items.sort(
-            key=lambda item: (str(item.get("scheduled_for") or ""), str(item.get("id"))),
-            reverse=True,
-        )
-        page, next_cursor = _page(items, limit=limit, cursor=cursor)
-        return {"items": page, "total": len(items), "limit": limit, "next_cursor": next_cursor}
+        _sort_desc(items, "scheduled_for", "id")
+        return _paged_response(items, limit=limit, cursor=cursor)
 
     # ——— UA-2：主动服务决策（只读） ———
 
     def _proactive() -> Any:
-        rt = deps.get_runtime()
-        proactive = getattr(rt, "proactive", None)
-        if proactive is None:
-            raise feature_unavailable(
-                "proactive", "当前后端没有主动服务引擎（需 UA-2 候选后端提供）"
-            )
-        return proactive
+        return _require_feature(
+            "proactive", "proactive", "当前后端没有主动服务引擎（需 UA-2 候选后端提供）"
+        )
 
     def _proactive_enums() -> Any:
-        module = _lazy_module("universal_agent.proactive.contracts")
-        if module is None:
-            raise feature_unavailable("proactive", "主动服务契约模块不可用")
-        return module
+        return _contract_module(
+            "proactive", "universal_agent.proactive.contracts", "主动服务契约模块不可用"
+        )
 
     @router.get("/proactive/status")
     async def proactive_status() -> dict[str, Any]:
@@ -808,35 +761,20 @@ def register_ops_routes(api: Any, deps: ApiDeps) -> None:
                     "INVALID_QUERY",
                     f"decision_of 非法：{decision_of!r}；可选：{', '.join(sorted(allowed))}",
                 )
-        status_value = (
-            _enum_value(module.DecisionStatus, status, field="status") if status else None
-        )
+        status_value = _optional_enum(module.DecisionStatus, status, field="status")
         records = proactive.store.list_decisions(
             trigger_id=trigger_id, decision_of=decision_of, status=status_value
         )
         items = [_dump(record) for record in records]
-        items.sort(
-            key=lambda item: (str(item.get("created_at") or ""), str(item.get("decision_id"))),
-            reverse=True,
-        )
-        page, next_cursor = _page(items, limit=limit, cursor=cursor)
-        return {
-            "items": page,
-            "total": len(items),
-            "limit": limit,
-            "next_cursor": next_cursor,
-            "enabled": True,
-        }
+        _sort_desc(items, "created_at", "decision_id")
+        return _paged_response(items, limit=limit, cursor=cursor, extra={"enabled": True})
 
     @router.get("/proactive/decisions/{decision_id}")
     async def get_proactive_decision(decision_id: str) -> dict[str, Any]:
         proactive = _proactive()
         record = proactive.store.get_decision(decision_id)
         if record is None:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "decision_not_found", "message": f"未知决策 {decision_id!r}"},
-            )
+            raise _not_found("decision_not_found", f"未知决策 {decision_id!r}")
         return {"decision": _dump(record)}
 
     # ——— 会话任务记忆 / 上下文运行信息（Context 2.0 事件投影，只读） ———

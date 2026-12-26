@@ -28,10 +28,12 @@ from universal_agent.kernel.errors import (
 from universal_agent.kernel.fs import norm_workspace
 from universal_agent.kernel.ids import SessionId
 from universal_agent.kernel.text import clip_text
+from universal_agent.model.types import message_text
 from universal_agent.security.permission import DangerLevel
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
+    message_event_text,
 )
 from universal_agent.session.store import SessionMeta
 from universal_agent.session.surface import fold_surface_nodes
@@ -190,15 +192,6 @@ def _opt_int(value: object) -> int | None:
     return value
 
 
-def _event_text(event: SessionEvent) -> str:
-    try:
-        message = event.message()
-    except SessionError:
-        return ""
-    text = getattr(message, "text", "")
-    return text if isinstance(text, str) else ""
-
-
 def _event_summary(event: SessionEvent) -> str:
     """把控制面/消息事件压成一行短摘要（≤ 200 字），供 session_history 阅读。"""
     etype = event.type
@@ -227,15 +220,15 @@ def _event_summary(event: SessionEvent) -> str:
         summary = f"工具开始执行（{data.get('tool_call_id', '?')}）"
     elif etype is SessionEventType.TOOL_RESULT:
         mark = "✗" if event.tool_result_code() is not None else "✓"
-        summary = f"{mark} 工具结果：{_event_text(event) or '（无文本）'}"
+        summary = f"{mark} 工具结果：{message_event_text(event) or '（无文本）'}"
     elif etype is SessionEventType.USER_MESSAGE:
-        summary = f"用户：{_event_text(event)}"
+        summary = f"用户：{message_event_text(event)}"
     elif etype is SessionEventType.ASSISTANT_MESSAGE:
-        summary = f"助手：{_event_text(event)}"
+        summary = f"助手：{message_event_text(event)}"
     elif etype is SessionEventType.DEVELOPER_MESSAGE:
-        summary = f"内部指令：{_event_text(event)}"
+        summary = f"内部指令：{message_event_text(event)}"
     elif etype is SessionEventType.SYSTEM_MESSAGE:
-        summary = f"系统消息：{_event_text(event)}"
+        summary = f"系统消息：{message_event_text(event)}"
     elif etype is SessionEventType.COMPACTION:
         summary = (
             f"上下文压缩：seq {data.get('start_seq', '?')}..{data.get('end_seq', '?')}"
@@ -405,8 +398,7 @@ def build_session_read_tool() -> ToolDefinition:
         tail = nodes[-args.limit :]
         messages: list[dict[str, Any]] = []
         for seq, message in tail:
-            raw = getattr(message, "text", "")
-            text = raw if isinstance(raw, str) else ""
+            text = message_text(message)
             truncated = len(text) > args.max_chars
             if truncated:
                 text = _clip(text, args.max_chars)
@@ -506,8 +498,7 @@ def build_session_search_tool() -> ToolDefinition:
                 role = str(message.role)
                 if role not in ("user", "assistant"):
                     continue
-                raw = getattr(message, "text", "")
-                text = raw if isinstance(raw, str) else ""
+                text = message_text(message)
                 lowered = text.lower()
                 index = lowered.find(needle)
                 if index < 0:

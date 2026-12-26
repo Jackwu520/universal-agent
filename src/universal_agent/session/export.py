@@ -21,6 +21,7 @@ from universal_agent.observability.summary import (
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
+    last_assistant_model,
 )
 from universal_agent.session.log import SessionLog
 
@@ -32,7 +33,7 @@ def render_markdown(log: SessionLog) -> str:
 
     head = [f"# {log.meta.title or log.session_id}", "", f"- session: `{log.session_id}`"]
     head.append(f"- 创建: {log.meta.created:%Y-%m-%d %H:%M}")
-    if model := _last_model(events):
+    if model := last_assistant_model(events):
         head.append(f"- 模型: {model}")
     if metrics.usage.total():
         head.append(
@@ -111,16 +112,6 @@ def _calls_by_id(
         if call_id and isinstance(name, str):
             mapping[call_id] = (name, arguments if isinstance(arguments, dict) else {})
     return mapping
-
-
-def _last_model(events: Sequence[SessionEvent]) -> str | None:
-    model: str | None = None
-    for event in events:
-        if event.type is SessionEventType.ASSISTANT_MESSAGE:
-            raw = event.data.get("model")
-            if isinstance(raw, str):
-                model = raw
-    return model
 
 
 __all__ = ["render_json", "render_markdown"]

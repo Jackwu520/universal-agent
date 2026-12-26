@@ -33,6 +33,7 @@ from universal_agent.model.types import (
     new_llm_request_id,
 )
 from universal_agent.security.redaction import redact_tree
+from universal_agent.session.events import raw_message_text_parts
 
 # 用户要求的分类集合。缺失类别仍返回 0，便于前端稳定展示。
 CATEGORIES: tuple[str, ...] = (
@@ -138,13 +139,8 @@ def _message_text(message: Any) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content
-    if isinstance(content, Sequence) and not isinstance(content, (str, bytes)):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, Mapping) and item.get("type") == "text":
-                parts.append(str(item.get("text") or ""))
-        return "\n".join(parts)
-    return ""
+    parts = raw_message_text_parts(message)
+    return "" if parts is None else "\n".join(parts)
 
 
 def _trace_leaf(value: Any, cfg: LlmTraceConfig) -> Any:

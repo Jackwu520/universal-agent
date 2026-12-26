@@ -2799,12 +2799,6 @@ kbd {
   opacity: 0.45;
 }
 
-.btn--primary {
-  background: var(--moss);
-  border-color: var(--moss);
-  color: var(--on-moss);
-}
-
 .btn--primary:hover {
   background: var(--moss-deep);
   border-color: var(--moss-deep);
@@ -2820,12 +2814,6 @@ kbd {
   background: var(--hover);
   border-color: transparent;
   color: var(--ink);
-}
-
-.btn--tiny {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 12.5px;
 }
 
 .btn.small {
@@ -6131,10 +6119,6 @@ ul.kv li b {
   box-shadow: 0 4px 14px rgba(47, 91, 183, 0.14);
 }
 
-.empty__prompt:hover::before {
-  color: var(--seal);
-}
-
 /* —— 对话体：圆润的蕾丝边消息与头像 —— */
 .msg__avatar {
   overflow: hidden;
@@ -6199,16 +6183,8 @@ ul.kv li b {
   box-shadow: 0 0 0 4px rgba(63, 116, 207, 0.16), 0 8px 22px rgba(21, 44, 96, 0.09);
 }
 
-.composer--loose .composer__box {
-  border-left: 2px solid var(--seal);
-}
-
 .composer__input {
   color: var(--ink);
-}
-
-.composer__input::placeholder {
-  color: var(--ink-3);
 }
 
 .composer__send {

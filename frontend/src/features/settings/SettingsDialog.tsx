@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 
 import {
-  ApiError,
   api,
+  errorText,
   readToolState,
   TOOL_STATE_KEYS,
   TOOL_STATE_LABELS,
@@ -29,21 +29,20 @@ import {
   type ColorMode,
 } from '../../core/state/theme'
 import { Icon } from '../../shared/Icon'
+import { useNarrow } from '../../shared/useNarrow'
 import {
   FISH_MODE_OPTIONS,
   readFishMode,
   writeFishMode,
   type FishMode,
 } from '../../avatar/fishBrain'
+import { SETTINGS_TABS, type SettingsTab } from './settingsTabs'
 
-export type SettingsTab = 'model' | 'caps' | 'memory' | 'device' | 'look' | 'advanced'
+export type { SettingsTab } from './settingsTabs'
 
-const TABS: Array<{ key: SettingsTab; label: string }> = [
-  { key: 'model', label: '模型与额度' },
-  { key: 'caps', label: '能力与工具组' },
-  { key: 'look', label: '外观' },
-  { key: 'advanced', label: '高级' },
-]
+const DIALOG_TABS = SETTINGS_TABS.filter(
+  (item) => item.key !== 'memory' && item.key !== 'device',
+)
 
 const WINDOW_LABEL: Record<string, string> = {
   rolling: '短窗口',
@@ -62,18 +61,6 @@ interface SettingsDialogProps {
   sessionId?: string | null
   onWorkspaceSwitched: () => void
   onClose: () => void
-}
-
-/** ≤720px 时设置只保留「看」：模型只读 + 外观可切。 */
-function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 720px)').matches)
-  useEffect(() => {
-    const query = window.matchMedia('(max-width: 720px)')
-    const onChange = () => setNarrow(query.matches)
-    query.addEventListener('change', onChange)
-    return () => query.removeEventListener('change', onChange)
-  }, [])
-  return narrow
 }
 
 /**
@@ -95,7 +82,9 @@ export function SettingsDialog({
   onClose,
 }: SettingsDialogProps) {
   const narrow = useNarrow()
-  const tabs = narrow ? TABS.filter((item) => item.key === 'model' || item.key === 'look') : TABS
+  const tabs = narrow
+    ? DIALOG_TABS.filter((item) => item.key === 'model' || item.key === 'look')
+    : DIALOG_TABS
   const active = tabs.some((item) => item.key === tab) ? tab : 'model'
 
   useEffect(() => {
@@ -338,7 +327,7 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
         setSettings(nextSettings)
       })
       .catch((exc: unknown) => {
-        if (alive) setError(message(exc))
+        if (alive) setError(errorText(exc))
       })
     return () => {
       alive = false
@@ -357,7 +346,7 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
     try {
       setUsage(await api.usage())
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     }
   }
 
@@ -372,7 +361,7 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
       void refreshSettings()
       setNotice(patch.default_id ? '已切换默认模型，下一轮对话生效' : '已更新辅助任务模型，下一轮生效')
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(null)
     }
@@ -391,7 +380,7 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
       const res = await api.testModel(id)
       setResults((prev) => ({ ...prev, [id]: describeTest(res) }))
     } catch (exc: unknown) {
-      setResults((prev) => ({ ...prev, [id]: { ok: false, text: `测试失败：${message(exc)}` } }))
+      setResults((prev) => ({ ...prev, [id]: { ok: false, text: `测试失败：${errorText(exc)}` } }))
     } finally {
       setTesting(null)
     }
@@ -409,7 +398,7 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
       void refreshSettings()
       setNotice('已删除模型')
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(null)
     }
@@ -729,12 +718,12 @@ function ModelEditor({
       try {
         setResult(describeTest(await api.testModel(savedId)))
       } catch (exc: unknown) {
-        setResult({ ok: false, text: `测试失败：${message(exc)}` })
+        setResult({ ok: false, text: `测试失败：${errorText(exc)}` })
       } finally {
         setTesting(false)
       }
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(false)
     }
@@ -1128,7 +1117,7 @@ export function MediaLimitsSection() {
         if (alive) apply(view)
       })
       .catch((exc: unknown) => {
-        if (alive) setError(message(exc))
+        if (alive) setError(errorText(exc))
       })
       .finally(() => {
         if (alive) setLoading(false)
@@ -1167,7 +1156,7 @@ export function MediaLimitsSection() {
       apply(view)
       setNotice('已保存，下一轮对话生效')
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(false)
     }
@@ -1255,7 +1244,7 @@ export function CapsPane() {
         }
       })
       .catch((exc: unknown) => {
-        if (alive) setError(message(exc))
+        if (alive) setError(errorText(exc))
       })
     return () => {
       alive = false
@@ -1272,7 +1261,7 @@ export function CapsPane() {
         prev ? prev.map((item) => (item.name === updated.name ? updated : item)) : prev,
       )
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(null)
     }
@@ -1518,7 +1507,7 @@ function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
     api
       .workspaces()
       .then(setView)
-      .catch((exc: unknown) => setError(message(exc)))
+      .catch((exc: unknown) => setError(errorText(exc)))
   }, [])
 
   useEffect(load, [load])
@@ -1534,7 +1523,7 @@ function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
       load()
       onSwitched()
     } catch (exc: unknown) {
-      setError(message(exc))
+      setError(errorText(exc))
     } finally {
       setBusy(null)
     }
@@ -1593,7 +1582,7 @@ function ToolSection({ sessionId }: { sessionId?: string | null }) {
         if (alive) setTools(list)
       })
       .catch((exc: unknown) => {
-        if (alive) setError(message(exc))
+        if (alive) setError(errorText(exc))
       })
     return () => {
       alive = false
@@ -1660,7 +1649,7 @@ function SkillSection() {
         setSkillErrors(broken)
       })
       .catch((exc: unknown) => {
-        if (alive) setError(message(exc))
+        if (alive) setError(errorText(exc))
       })
     return () => {
       alive = false
@@ -1728,8 +1717,4 @@ function shortTime(iso: string | null): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   return `${date.getMonth() + 1}-${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-}
-
-function message(err: unknown): string {
-  return err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err)
 }

@@ -6,14 +6,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 
 from universal_agent.agent.loop import AgentStatus
 from universal_agent.interfaces.api.common import session_workspace
 from universal_agent.interfaces.api.product_support import iso_ts, redact_value
+from universal_agent.kernel.text import clip_text
 from universal_agent.memory.store import MemoryRecord
-from universal_agent.session.events import SessionEventType
+from universal_agent.session.events import SessionEventType, event_message_text_parts
 from universal_agent.task.driver import (
     TaskAssessment,
     TaskStatus,
@@ -421,47 +423,34 @@ def serialize_legacy_goal_view(runtime: Any, state: Any, log: Any) -> dict[str, 
     return record
 
 
-def last_assistant_summary(events: Any, limit: int = _CLIP) -> str:
-    for event in reversed(events):
-        if event.type is not SessionEventType.ASSISTANT_MESSAGE:
+def _message_text_at(
+    events: Any, event_type: SessionEventType, *, reverse: bool, limit: int
+) -> str:
+    """按方向找首/末条非空指定类型消息：raw content 的 text block 按空格拼接后截断。
+
+    与 `Message.text` 的差异是有意的：这里直接读未反序列化的 raw 载荷（坏载荷跳过而不抛），
+    多个 text block 之间保留空格分隔（面向界面展示的摘要）。
+    """
+    ordered = reversed(events) if reverse else events
+    for event in ordered:
+        if event.type is not event_type:
             continue
-        raw = event.data.get("message")
-        if not isinstance(raw, dict):
+        parts = event_message_text_parts(event)
+        if parts is None:
             continue
-        content = raw.get("content")
-        if not isinstance(content, list):
-            continue
-        parts = [
-            str(block.get("text") or "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
         text = " ".join(part.strip() for part in parts if part.strip())
         if text:
-            return text if len(text) <= limit else text[: limit - 1] + "…"
+            return clip_text(text, limit)
     return ""
+
+
+def last_assistant_summary(events: Any, limit: int = _CLIP) -> str:
+    return _message_text_at(events, SessionEventType.ASSISTANT_MESSAGE, reverse=True, limit=limit)
 
 
 def first_user_text(events: Any, limit: int = 240) -> str:
     """会话第一条用户消息：子代理里就是委派时写的任务描述（prompt）。"""
-    for event in events:
-        if event.type is not SessionEventType.USER_MESSAGE:
-            continue
-        raw = event.data.get("message")
-        if not isinstance(raw, dict):
-            continue
-        content = raw.get("content")
-        if not isinstance(content, list):
-            continue
-        parts = [
-            str(block.get("text") or "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        text = " ".join(part.strip() for part in parts if part.strip())
-        if text:
-            return text if len(text) <= limit else text[: limit - 1] + "…"
-    return ""
+    return _message_text_at(events, SessionEventType.USER_MESSAGE, reverse=False, limit=limit)
 
 
 def count_tool_calls(events: Any) -> int:
@@ -661,10 +650,24 @@ def product_event_view(event: Any) -> dict[str, Any] | None:
     }
 
 
+def iter_product_event_views(
+    events: Any, after_seq: int
+) -> Iterator[tuple[Any, dict[str, Any] | None]]:
+    """按事件流顺序产出 `after_seq` 之后的事件及其产品视图（白名单外为 None）。
+
+    回放与 SSE 共用同一份「seq 游标 + 白名单」过滤判定，避免两条链路各写一遍。
+    """
+    for event in events:
+        if event.seq <= after_seq:
+            continue
+        yield event, product_event_view(event)
+
+
 __all__ = [
     "PRODUCT_EVENT_TYPES",
     "approval_payload",
     "count_tool_calls",
+    "iter_product_event_views",
     "last_assistant_summary",
     "open_turn_no",
     "product_event_view",

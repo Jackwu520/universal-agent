@@ -91,11 +91,8 @@ export interface TaskView {
   canVerify: boolean
 }
 
-export interface TaskSignals {
-  goal: Goal | null
-  projection: TaskProjection | null
-  status: SessionStatus | null
-  approvals: ApprovalRequest[]
+/** 后端权威状态字段：TaskSignals 与 TaskExtra 共用同一组可选信号（避免两处重复声明）。 */
+export interface TaskStateFields {
   /** 聚合接口返回的在途待审批计数（不构造假的 ApprovalRequest）。 */
   pendingApprovals?: number
   /** 聚合接口返回的进程内运行标记（会话未驻留内存时 status 查询拿不到它）。 */
@@ -107,18 +104,19 @@ export interface TaskSignals {
   notifyState?: string
 }
 
-export interface TaskExtra {
+export interface TaskSignals extends TaskStateFields {
+  goal: Goal | null
+  projection: TaskProjection | null
+  status: SessionStatus | null
+  approvals: ApprovalRequest[]
+}
+
+export interface TaskExtra extends TaskStateFields {
   actions?: TaskActions
   recovery?: RecoveryView | null
-  pendingApprovals?: number
-  running?: boolean
   driverInflight?: boolean
   taskId?: string
   source?: 'unified' | 'legacy_goal'
-  taskStatus?: string
-  verificationState?: string
-  runState?: string
-  notifyState?: string
   requirementsVersion?: number | null
   primarySessionId?: string | null
   sessionIds?: string[]
@@ -158,10 +156,15 @@ export const TASK_STATUS_TONE: Record<TaskUiStatus, string> = {
   archived: 'mute',
 }
 
+/** 运行中口径：会话实时状态或聚合运行标记任一为真（状态推导与视图构建共用）。 */
+function isRunningSignal(status: SessionStatus | null, running?: boolean): boolean {
+  return status?.status === 'running' || running === true
+}
+
 /** 把后端信号映射成界面状态。正式任务先按 UnifiedTask 四态裁决，旧投影再回落会话相位。 */
 export function deriveTaskStatus(signals: TaskSignals): TaskUiStatus {
   const { goal, projection, status, approvals } = signals
-  const running = status?.status === 'running' || signals.running === true
+  const running = isRunningSignal(status, signals.running)
   const pending = approvals.length > 0 || (signals.pendingApprovals ?? 0) > 0
   const biz = signals.taskStatus && signals.taskStatus !== 'unknown' ? signals.taskStatus : null
   const vstate = signals.verificationState ?? 'unknown'
@@ -238,7 +241,7 @@ export function buildTaskView(
   approvals: ApprovalRequest[],
   extra: TaskExtra = {},
 ): TaskView {
-  const running = status?.status === 'running' || extra.running === true
+  const running = isRunningSignal(status, extra.running)
   const pendingApprovals = extra.pendingApprovals ?? approvals.length
   const state = deriveTaskStatus({
     goal,

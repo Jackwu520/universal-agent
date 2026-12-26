@@ -59,6 +59,23 @@ function findBoundary(buffer: string): { index: number; length: number } | null 
 }
 
 /**
+ * 打开 SSE 连接并统一网络错误口径：
+ * 用户自己取消（AbortError）不算故障、原样抛出；连不上映射成 OFFLINE_HINT；
+ * 非 2xx 转成 ApiError。三条流共用，避免各写一份 try/catch 走样。
+ */
+async function openStream(input: string, init: RequestInit = {}): Promise<Response> {
+  let response: Response
+  try {
+    response = await fetch(input, init)
+  } catch (exc) {
+    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
+    throw new ApiError(0, OFFLINE_HINT)
+  }
+  if (!response.ok) throw await toApiError(response)
+  return response
+}
+
+/**
  * 打开一轮对话的 SSE 流（POST `/sessions/{id}/stream`）。
  *
  * `permission` 跟着**这一轮**走，不改服务端配置：同一进程里两个会话可以
@@ -83,25 +100,17 @@ export async function streamTurn(
     attachments?: AttachmentRef[]
   },
 ): Promise<void> {
-  let response: Response
   const query = afterSeq !== undefined && afterSeq >= 0 ? `?after_seq=${afterSeq}` : ''
-  try {
-    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        permission: permission ?? null,
-        attachments: attachments ?? [],
-      }),
-      signal,
-    })
-  } catch (exc) {
-    // 用户自己按了停止 → AbortError，这条不算故障，原样往上抛。
-    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
-    throw new ApiError(0, OFFLINE_HINT)
-  }
-  if (!response.ok) throw await toApiError(response)
+  const response = await openStream(`/sessions/${encodeURIComponent(sessionId)}/stream${query}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      permission: permission ?? null,
+      attachments: attachments ?? [],
+    }),
+    signal,
+  })
   await readSSE(response, onFrame)
 }
 
@@ -125,21 +134,14 @@ export async function streamSessionEvents(
     signal?: AbortSignal
   },
 ): Promise<void> {
-  let response: Response
   const query = `?after_seq=${afterSeq}${follow ? '' : '&follow=false'}`
-  try {
-    response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/events/stream${query}`, {
-      headers: {
-        Accept: 'text/event-stream',
-        ...(afterSeq >= 0 ? { 'Last-Event-ID': String(afterSeq) } : {}),
-      },
-      signal,
-    })
-  } catch (exc) {
-    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
-    throw new ApiError(0, OFFLINE_HINT)
-  }
-  if (!response.ok) throw await toApiError(response)
+  const response = await openStream(`/sessions/${encodeURIComponent(sessionId)}/events/stream${query}`, {
+    headers: {
+      Accept: 'text/event-stream',
+      ...(afterSeq >= 0 ? { 'Last-Event-ID': String(afterSeq) } : {}),
+    },
+    signal,
+  })
   onOpen?.()
   await readSSE(response, onFrame)
 }
@@ -157,17 +159,10 @@ export async function streamNotices({
   onOpen?: () => void
   signal?: AbortSignal
 }): Promise<void> {
-  let response: Response
-  try {
-    response = await fetch('/notices', {
-      headers: { Accept: 'text/event-stream' },
-      signal,
-    })
-  } catch (exc) {
-    if ((exc as { name?: string } | null)?.name === 'AbortError') throw exc
-    throw new ApiError(0, OFFLINE_HINT)
-  }
-  if (!response.ok) throw await toApiError(response)
+  const response = await openStream('/notices', {
+    headers: { Accept: 'text/event-stream' },
+    signal,
+  })
   onOpen?.()
   await readSSE(response, onFrame)
 }
