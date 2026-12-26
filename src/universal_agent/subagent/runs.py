@@ -34,9 +34,6 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.model.types import StrictModel
 
-EVENT_SUBAGENT_SUBMITTED = "subagent/submitted"
-EVENT_SUBAGENT_FINISHED = "subagent/finished"
-
 _LOGGER = logging.getLogger(__name__)
 
 # 内存里保留的运行记录上限（活动 + 最近终态）。超出时把最老的终态记录移出常驻表，
@@ -509,8 +506,6 @@ class SubagentRunRegistry:
 
 
 __all__ = [
-    "EVENT_SUBAGENT_FINISHED",
-    "EVENT_SUBAGENT_SUBMITTED",
     "SubagentBody",
     "SubagentRunRecord",
     "SubagentRunRegistry",

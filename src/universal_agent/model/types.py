@@ -346,10 +346,6 @@ def user_text(text: str) -> UserMessage:
     return UserMessage(content=[TextBlock(text=text)])
 
 
-def assistant_text(text: str) -> AssistantMessage:
-    return AssistantMessage(content=[TextBlock(text=text)])
-
-
 def tool_result(tool_call_id: str, text: str, *, is_error: bool = False) -> ToolResultMessage:
     return ToolResultMessage(
         tool_call_id=tool_call_id, content=[TextBlock(text=text)], is_error=is_error

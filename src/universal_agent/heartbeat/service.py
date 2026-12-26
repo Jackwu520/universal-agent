@@ -115,11 +115,6 @@ _ACTIVE_CHECK: contextvars.ContextVar[ActiveCheckContext | None] = contextvars.C
 )
 
 
-def active_check_context() -> ActiveCheckContext | None:
-    """供工具层判断调用是否确实发生在一个心跳检查回合内。"""
-    return _ACTIVE_CHECK.get()
-
-
 def _json_safe(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.astimezone(UTC).isoformat()
@@ -2259,5 +2254,4 @@ __all__ = [
     "HeartbeatError",
     "HeartbeatService",
     "HeartbeatSessionRunner",
-    "active_check_context",
 ]

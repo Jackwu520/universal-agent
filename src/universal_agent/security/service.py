@@ -1647,36 +1647,6 @@ class AuthorizationService:
     def emergency(self) -> bool:
         return self._emergency
 
-    async def mark_task_terminal(
-        self,
-        task_id: str,
-        status: str,
-        *,
-        session_id: str | None = None,
-        actor: str = "system",
-    ) -> None:
-        """登记终态任务（CANCELLED / ARCHIVED），供执行前守卫按 ID 拦截。
-
-        幂等；不改授权额度、不消费审批。终态任务仍可按显式 task_id 命中——
-        这正是 `current_for_session` 只返回活动任务时缺失的可见性（F05）。
-        由宿主在任务转终态时调用；本服务不 import runtime 层。
-        """
-        normalized = str(status).lower()
-        if normalized not in TASK_TERMINAL_STATUSES:
-            raise ValueError(f"not a terminal task status: {status}")
-        async with self._lock:
-            if self._terminal_tasks.get(task_id) == normalized:
-                return
-            self._terminal_tasks[task_id] = normalized
-            self._record_audit(
-                AuditKind.TASK_TERMINAL,
-                actor=actor,
-                session_id=session_id,
-                task_id=task_id,
-                reason=f"task entered terminal state {normalized}",
-            )
-            self._save()
-
     def mark_task_terminal_sync(
         self,
         task_id: str,
@@ -1687,8 +1657,8 @@ class AuthorizationService:
     ) -> None:
         """同步版终态登记，供任务服务在同步状态迁移中调用。
 
-        与 `mark_task_terminal` 写入同一份 `_terminal_tasks`；不在事件循环内
-        抢占 `_lock`（字典赋值在 CPython 下是原子的，审计与落盘沿用同一实例）。
+        直接写 `_terminal_tasks`；不在事件循环内抢占 `_lock`（字典赋值在 CPython
+        下是原子的，审计与落盘沿用同一实例）。
         """
         normalized = str(status).lower()
         if normalized not in TASK_TERMINAL_STATUSES:

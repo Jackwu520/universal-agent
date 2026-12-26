@@ -74,11 +74,6 @@ _EXT_KIND: dict[str, tuple[str, str]] = {
     ".rar": ("archive", "RAR 压缩包"),
 }
 
-# `read_video` 用来初筛"这是不是可能为视频"的扩展名旁证（最终由 ffprobe 判定）。
-VIDEO_EXTENSIONS: frozenset[str] = frozenset(
-    ext for ext, (kind, _label) in _EXT_KIND.items() if kind == "video"
-)
-
 
 def video_container_label(head: bytes) -> str | None:
     """按文件头识别常见视频容器；看不懂返回 None（不替代 ffprobe 的解码判定）。
@@ -224,7 +219,6 @@ def sniff_bytes(head: bytes, *, ext: str = "") -> BinaryInfo:
 
 __all__ = [
     "PROBE_BYTES",
-    "VIDEO_EXTENSIONS",
     "BinaryInfo",
     "sniff_bytes",
     "video_container_label",

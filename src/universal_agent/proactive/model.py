@@ -33,7 +33,6 @@ from universal_agent.model.types import (
     FinishReason,
     LlmRequest,
     Message,
-    TextBlock,
     Usage,
     message_text,
 )
@@ -290,17 +289,10 @@ def parse_model_output(text: str) -> tuple[ModelDecisionDraft | None, str | None
     return draft, None
 
 
-def extract_text_content(message: Any) -> str:
-    """把 AssistantMessage 的文本块拼起来（模型候选 JSON 提取用）。"""
-    content = getattr(message, "content", ())
-    return "".join(block.text for block in content if isinstance(block, TextBlock))
-
-
 __all__ = [
     "ModelCallResult",
     "ProactiveModelClient",
     "estimate_messages_tokens",
-    "extract_text_content",
     "infer_local_provider",
     "parse_model_output",
 ]
