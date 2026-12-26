@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -49,6 +50,7 @@ from universal_agent.kernel.task import (
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
+    TurnEndReason,
 )
 from universal_agent.session.goal import (
     SessionGoalService,
@@ -314,6 +316,51 @@ async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task
             _LOGGER.warning("terminal child settlement failed for %s", child_id, exc_info=True)
 
 
+async def reconcile_terminal_settlements(runtime: Any) -> dict[str, int]:
+    """启动补偿：终态已落盘但异步结算未完成的任务只补幂等结算，不重跑业务。
+
+    与 `recover_task_notifications` 明确分工：本函数只负责终态副作用（权限/审批/
+    子代理/子任务级联），通知补发由通知恢复独立完成；完成（verified）时 `complete()`
+    会把 `notify_state` 落为 `pending`，若进程在权限结算或通知完成前中断，重启时
+    仍能看到该标记并补齐。重复执行依赖安全域 `cancel_for_task` 与
+    `service.cancel` 的幂等性，不引入额外恢复框架。
+    """
+    service = getattr(runtime, "unified_tasks", None)
+    stats = {"reconciled": 0, "skipped": 0}
+    if service is None:
+        return stats
+    try:
+        tasks = service.list_tasks()
+    except (AttributeError, TypeError):
+        return stats
+    notifications = getattr(runtime, "notifications", None)
+    for task in tasks:
+        status = str(getattr(getattr(task, "status", None), "value", getattr(task, "status", "")))
+        if status not in _TERMINAL_STATUSES:
+            continue
+        phase = str(getattr(task, "notify_state", "") or "").strip().lower()
+        if phase != TaskNotifyPhase.PENDING.value:
+            stats["skipped"] += 1
+            continue
+        try:
+            await _settle_terminal_permissions(runtime, task.id, task)
+            if notifications is None:
+                # 无通知服务时与 finalize 一致：结算完成后清掉等待标记，避免每次
+                # 重启重复进入补偿。
+                with contextlib.suppress(TaskManagementError):
+                    service.set_notify_state(
+                        task.id,
+                        TaskNotifyPhase.NONE.value,
+                        reason="terminal settlement reconciled without notification service",
+                    )
+            stats["reconciled"] += 1
+        except Exception:
+            _LOGGER.warning(
+                "terminal settlement reconciliation failed for %s", task.id, exc_info=True
+            )
+    return stats
+
+
 async def finalize_task_terminal(
     runtime: RoundRuntime,
     task_id: str,
@@ -377,7 +424,9 @@ async def finalize_task_terminal(
                 title=f"任务{notice_type.value}",
                 body=(followup.notice if followup is not None else None) or reason,
                 requirements_version=task.requirements_version,
-                event_seq=event_seq or task.revision,
+                # 去重键必须跨重复结算稳定：不能用会随 notify_state 等后续写入
+                # 增长的 task.revision，缺省用固定终态序号 0（版本段仍区分要求修订）。
+                event_seq=event_seq if event_seq is not None else 0,
             )
             if note is not None:
                 state = notify_phase_from_notification(note)
@@ -676,11 +725,24 @@ async def execute_unified_task_round(
             lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
         agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
     try:
-        await agent.run_turn()
+        turn_result = await agent.run_turn()
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # 与 Goal 路径一致：异常不空转
         return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
+    # R03：用户取消当前轮次（CancelCause.USER → aborted）只暂停正式任务，不推进
+    # 步骤也不进入终态结算；与 Goal 驱动"用户取消落成 paused、可恢复"语义一致。
+    if (
+        turn_result is not None
+        and str(getattr(turn_result, "reason", "")) == TurnEndReason.ABORTED.value
+        and str(getattr(turn_result, "cancel_cause", "") or "") == "user"
+    ):
+        try:
+            service.pause(task_id, actor=TaskActor.USER, reason="用户取消")
+            service.set_run_state(task_id, TaskRunState.IDLE.value, reason="user cancelled round")
+        except TaskManagementError:
+            pass
+        return RoundReport(True, RoundDisposition.PAUSE, detail="用户取消")
     finished, advanced = service.advance_from_evidence(task_id, workspace=workspace)
     final_report = await _finalize_unified_verification(
         service,
@@ -740,7 +802,7 @@ class _RoundGoalService(SessionGoalService):
         return next_goal, event
 
 
-def _bound_task_for_session(service: Any, session_id: str) -> Any | None:
+def bound_task_for_session(service: Any, session_id: str) -> Any | None:
     """会话绑定的正式任务（任意业务状态）；仅无绑定任务才是 Goal-only 会话。"""
     find = getattr(service, "find_for_session", None)
     if find is not None:
@@ -772,7 +834,7 @@ async def execute_driven_round(
     执行条件就退回旧 Goal 路径继续执行；只有真正未绑定正式任务的 Goal-only 会话
     才保持既有 Goal 驱动行为。不该被驱动时返回 `ran=False`——不做任何写入。
     """
-    unified = _bound_task_for_session(runtime.unified_tasks, session_id)
+    unified = bound_task_for_session(runtime.unified_tasks, session_id)
     if unified is not None:
         return await execute_unified_task_round(
             runtime=runtime,

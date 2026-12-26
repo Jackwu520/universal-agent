@@ -60,9 +60,11 @@ from universal_agent.task.rounds import (
     TaskHost,
     _unified_run_state_ready,
     _workspace_for,
+    bound_task_for_session,
     execute_driven_round,
     execute_unified_task_round,
     finalize_task_terminal,
+    reconcile_terminal_settlements,
 )
 from universal_agent.task.verification import shell_sandbox_of
 
@@ -355,12 +357,7 @@ class PersistentTaskDriver:
                         "task driver skipped unreadable session %s", session_id, exc_info=True
                     )
                     continue
-                find = getattr(self._runtime.unified_tasks, "find_for_session", None)
-                unified = (
-                    find(session_id)
-                    if find is not None
-                    else self._runtime.unified_tasks.current_for_session(session_id)
-                )
+                unified = bound_task_for_session(self._runtime.unified_tasks, session_id)
                 if unified is not None:
                     # 绑定正式任务的会话只走统一任务链（正式任务唯一权威）：
                     # PAUSED/BLOCKED(运行态未就绪)/PENDING/终态都不启动驱动，也不退回 Goal。
@@ -447,11 +444,20 @@ class PersistentTaskDriver:
 
         return await recover_task_notifications(notifications, self._runtime.unified_tasks)
 
+    async def _recover_terminal_settlements(self) -> dict[str, int]:
+        """R01 启动补偿：终态已落盘但权限/子任务结算未完成的只补幂等结算。
+
+        与 `_recover_task_notifications` 分开执行：通知恢复不覆盖完整终态结算，
+        结算失败也不阻止随后的通知补发（两者各自幂等、各自重试）。
+        """
+        return await reconcile_terminal_settlements(self._runtime)
+
     async def _loop(self) -> None:
         while not self._stopping:
             try:
                 if not self._notify_recovered:
                     self._notify_recovered = True
+                    await self._recover_terminal_settlements()
                     await self._recover_task_notifications()
                 self._reap()
                 await self.sweep_once()

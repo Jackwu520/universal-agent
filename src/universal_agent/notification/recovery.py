@@ -135,7 +135,9 @@ async def recover_task_notifications(
             title="任务完成" if completed else "任务状态更新",
             body=(task.verification.reason if task.verification else "任务通知恢复"),
             requirements_version=task.requirements_version,
-            event_seq=task.revision,
+            # 与 task/rounds.py::finalize_task_terminal 的稳定终态去重键对齐：
+            # 不能用会随 notify_state 等后续写入变化的 task.revision。
+            event_seq=0,
         )
         if note is None:
             stats["skipped"] += 1

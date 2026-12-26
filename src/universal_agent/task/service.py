@@ -1955,6 +1955,10 @@ class UnifiedTaskService:
         if verification.verified:
             task.status = UnifiedTaskStatus.COMPLETED
             task.run_state = TaskRunState.DONE.value
+            # R01：终态落盘与"待结算/待通知"标记同一次保存，进程若在后续异步
+            # 权限结算或通知完成前中断，重启可按 pending 标记补齐（幂等）。
+            if task.notify_state in (None, ""):
+                task.notify_state = TaskNotifyPhase.PENDING.value
             self._notify_terminal(task)
         task.verification = verification
         self._touch(

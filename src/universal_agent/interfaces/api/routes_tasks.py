@@ -59,7 +59,7 @@ from universal_agent.kernel.goal import (
     VerificationSource,
     VerificationState,
 )
-from universal_agent.kernel.task import UnifiedTaskStatus
+from universal_agent.kernel.task import TaskActor, UnifiedTaskStatus
 from universal_agent.session.events import SessionEventType
 from universal_agent.session.goal import (
     SessionGoalService,
@@ -69,6 +69,8 @@ from universal_agent.task.driver import (
     TaskStatus,
     assess_task,
 )
+from universal_agent.task.rounds import bound_task_for_session
+from universal_agent.task.service import TaskManagementError
 from universal_agent.task.verification import shell_sandbox_of
 
 # 不允许无界扫描：单次聚合最多打开这么多会话（按创建时间倒序取最新的）。
@@ -440,16 +442,33 @@ def register_task_routes(
                         )
                 elif current is not None:
                     goal_payload = current.model_dump(mode="json")
-        if goal_paused or cancelled or approvals_rejected:
+        task_paused = False
+        if scope in ("driver", "all") and not driver_inflight:
+            # R02/R03：正式任务为唯一权威——只暂停旧 Goal 会让绑定会话的
+            # UnifiedTask 继续被后台扫描调度；无在途轮次时同步暂停活动正式任务。
+            # 有在途轮次时交给驱动轮按用户取消规则落成 paused，这里不并发改状态。
+            unified = bound_task_for_session(rt.unified_tasks, session_id)
+            if unified is not None and str(unified.status.value) in ("active", "blocked"):
+                try:
+                    rt.unified_tasks.pause(unified.id, actor=TaskActor.USER, reason=reason)
+                    task_paused = True
+                except TaskManagementError:
+                    latest = rt.unified_tasks.get(unified.id)
+                    task_paused = latest is not None and latest.status.value == "paused"
+        if goal_paused or task_paused or cancelled or approvals_rejected:
             emit_product_event(
                 state,
                 "task/changed",
                 {
                     "session_id": session_id,
                     "reason": f"cancel_{scope}",
-                    "message": "任务已取消"
-                    if goal_paused
-                    else ("当前轮次已停止" if cancelled else "已拒绝待审批请求"),
+                    "message": "任务已暂停"
+                    if task_paused
+                    else (
+                        "任务已取消"
+                        if goal_paused
+                        else ("当前轮次已停止" if cancelled else "已拒绝待审批请求")
+                    ),
                 },
             )
         return {
@@ -459,6 +478,7 @@ def register_task_routes(
             "driver_stopped": bool(driver_inflight and cancelled),
             "goal_paused": goal_paused,
             "goal": goal_payload,
+            "task_paused": task_paused,
             "approvals_rejected": approvals_rejected,
         }
 
