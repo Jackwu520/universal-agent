@@ -105,7 +105,7 @@ from universal_agent.kernel.errors import (
     ConfigError,
     SessionError,
 )
-from universal_agent.kernel.fs import atomic_write_text
+from universal_agent.kernel.fs import atomic_write_text, norm_workspace
 from universal_agent.kernel.ids import (
     SessionId,
     new_session_id,
@@ -267,18 +267,8 @@ from universal_agent.world.web.tools import build_web_tools
 _LOGGER = logging.getLogger(__name__)
 
 
-def _norm_workspace(raw: str | None) -> str | None:
-    """规范化工作区路径（同工作区判定与 session/tools.py 同一口径）：空/无效 → None。"""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    try:
-        resolved = Path(text).expanduser().resolve()
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return os.path.normcase(str(resolved))
+# R-04：工作区规范化唯一实现见 kernel/fs.py；保留私有别名兼容既有引用。
+_norm_workspace = norm_workspace
 
 
 def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
