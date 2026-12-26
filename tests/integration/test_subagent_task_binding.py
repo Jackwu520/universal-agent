@@ -514,9 +514,7 @@ async def test_run_registry_never_evicts_unknown_records(
     registry = SubagentRunRegistry(path=runs_path)
 
     assert set(registry._records) == set(unknown_ids)
-    assert all(
-        record.state is SubagentRunState.UNKNOWN for record in registry._records.values()
-    )
+    assert all(record.state is SubagentRunState.UNKNOWN for record in registry._records.values())
     # 被移出的 completed 记录同样可查（来自 JSONL 回读），历史不丢。
     for run_id in done_ids:
         record = registry.get(run_id)
