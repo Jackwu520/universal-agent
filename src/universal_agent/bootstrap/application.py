@@ -854,6 +854,7 @@ class Runtime(RuntimeSupport):
         # 路由钩子（签名 `(session_id, path) -> None`）：API 宿主据此同步常驻会话内存里的
         # `log.meta.cwd`；无宿主时不调用（磁盘 meta 由 WorktreeManager 自己更新）。
         self.workspace_routed: Callable[[str, str], None] | None = None
+        self.workspace_route_blocker: Callable[[str], str | None] | None = None
         # 工作区选择持久化：UI 里切过的工作区重启后要还在。2026-12-22 真实故障：
         # switch_workspace 是纯内存操作，重启回落到配置默认，而会话绑着切走后的
         # 工作区——每条消息都被 WORKSPACE_MISMATCH 拒掉，用户看到"输入没反应"。
@@ -1858,12 +1859,19 @@ class Runtime(RuntimeSupport):
             store=session_store,
             current_root=lambda: runtime.execution.workspace.root,
             switch_workspace=runtime.switch_workspace,
+            route_blocker=lambda session_id: (
+                runtime.workspace_route_blocker(session_id)
+                if runtime.workspace_route_blocker is not None
+                else None
+            ),
             on_routed=lambda session_id, path: (
                 runtime.workspace_routed(session_id, path)
                 if runtime.workspace_routed is not None
                 else None
             ),
         )
+        # 第一次恢复时还没有隔离工作区注册表，受管路径须在装配完成后再恢复。
+        runtime._restore_workspace_choice()
         # TASK-06：心跳服务挂到统一调度器（有绑定任务的 HEARTBEAT 触发才接管；
         # 未绑定的继续委托既有 ProactiveEngine，保持 TASK-05 行为不变）。
         runtime.heartbeat = build_heartbeat_service(runtime)

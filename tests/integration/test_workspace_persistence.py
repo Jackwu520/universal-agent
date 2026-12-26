@@ -11,18 +11,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from fakes.fake_llm import FakeLlm
+from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
+from universal_agent.interfaces.api.app import create_app
 from universal_agent.model.registry import (
     LlmRegistry,
     ModelSelection,
 )
+from universal_agent.security.permission import ApprovalOutcome, ApprovalRequest, PermissionMode
+from universal_agent.session.events import TurnEndReason
+from universal_agent.subagent.runs import SubagentRunRecord, SubagentRunState
 
 
 @pytest.fixture
@@ -46,12 +53,157 @@ def _settings(a: Path, b: Path) -> Settings:
     )
 
 
-async def _runtime(a: Path, b: Path) -> Runtime:
+async def _runtime(a: Path, b: Path, *, model: FakeLlm | None = None) -> Runtime:
     registry = LlmRegistry()
     registry.register(
-        FakeLlm([]), name="fake", make_default=ModelSelection(provider="fake", model="m")
+        model or FakeLlm([]), name="fake", make_default=ModelSelection(provider="fake", model="m")
     )
     return await Runtime.create(_settings(a, b), llm=registry)
+
+
+class _WorktreeApprover:
+    def __init__(self) -> None:
+        self.requests: list[ApprovalRequest] = []
+
+    async def approve(self, request: ApprovalRequest) -> ApprovalOutcome:
+        self.requests.append(request)
+        return ApprovalOutcome(approved=True)
+
+
+def _init_repository(path: Path) -> None:
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+        cwd=path,
+        check=True,
+        capture_output=True,
+    )
+
+
+async def test_agent_edits_and_runs_git_in_worktree_after_restart(
+    _workspaces: tuple[Path, Path],
+) -> None:
+    a, b = _workspaces
+    await asyncio.to_thread(_init_repository, a)
+    approval = _WorktreeApprover()
+    first = await _runtime(
+        a,
+        b,
+        model=FakeLlm(
+            [
+                tool_stream([("c1", "worktree_manage", {"action": "create", "mode": "git"})]),
+                text_stream("Ready"),
+            ]
+        ),
+    )
+    try:
+        log = await first.new_session()
+        agent = first.agent(
+            log,
+            tools=first.tools.subset(["worktree_manage"]),
+            approver=approval,
+            permission=PermissionMode.ALLOW,
+        )
+        agent.send("用 Git 工作树隔离这次代码任务")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+        assert [request.tool for request in approval.requests] == ["worktree_manage"]
+        assert first.worktrees is not None
+        [worktree] = first.worktrees.list(session_id=str(log.session_id))["snapshots"]
+        target = Path(worktree["path"])
+        assert first.execution.workspace.root == target
+    finally:
+        await first.close()
+
+    second = await _runtime(
+        a,
+        b,
+        model=FakeLlm(
+            [
+                tool_stream([("c2", "write_file", {"path": "feature.txt", "content": "isolated"})]),
+                tool_stream([("c3", "exec_argv", {"argv": ["git", "branch", "--show-current"]})]),
+                text_stream("Done"),
+            ]
+        ),
+    )
+    try:
+        restored = await second.open_session(str(log.session_id))
+        assert Path(restored.meta.cwd or "") == target == second.execution.workspace.root
+        agent = second.agent(
+            restored,
+            tools=second.tools.subset(["write_file", "exec_argv"]),
+            permission=PermissionMode.ALLOW,
+        )
+        agent.send("在当前工作树写文件并检查分支")
+        result = await agent.run_turn()
+        assert result is not None and result.reason is TurnEndReason.COMPLETED
+        assert (target / "feature.txt").read_text(encoding="utf-8") == "isolated"
+        assert not (a / "feature.txt").exists()
+        assert any(worktree["branch"] in str(event.data) for event in restored.events)
+    finally:
+        await second.close()
+
+
+async def test_api_routes_git_session_back_without_exposing_it_to_other_sessions(
+    _workspaces: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a, b = _workspaces
+    await asyncio.to_thread(_init_repository, a)
+    runtime = await _runtime(a, b, model=FakeLlm([text_stream("Other"), text_stream("Owner")]))
+    try:
+        owner = await runtime.new_session(personal=True)
+        assert runtime.worktrees is not None
+        tree = await runtime.worktrees.create(
+            session_id=str(owner.session_id), label="", reason="", mode="git"
+        )
+        assert tree["ok"], tree
+        target = Path(tree["path"])
+        # 兼容已有数据：另一会话的 cwd 可能此前已被绑定到共享执行根。
+        other = await runtime.new_session(personal=True, cwd=target)
+        with TestClient(
+            create_app(_settings(a, b), runtime=runtime), client=("127.0.0.1", 50000)
+        ) as client:
+            rejected = client.post(
+                f"/sessions/{other.session_id}/messages", json={"text": "写文件"}
+            )
+            assert rejected.status_code == 409
+            assert runtime.execution.workspace.root == target
+
+            created = client.post("/sessions", json={"personal": True})
+            assert created.status_code == 200, created.text
+            assert Path(created.json()["cwd"]) == a
+            session_id = created.json()["session_id"]
+            active_run = SubagentRunRecord(
+                run_id="run-active",
+                parent_session=str(owner.session_id),
+                state=SubagentRunState.RUNNING,
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime.subagent_runs, "list_runs", lambda: [active_run])
+                busy = client.post(f"/sessions/{session_id}/messages", json={"text": "你好"})
+                assert busy.status_code == 409
+                assert busy.json()["detail"]["code"] == "WORKSPACE_BUSY"
+                assert runtime.execution.workspace.root == target
+            answer = client.post(f"/sessions/{session_id}/messages", json={"text": "你好"})
+            assert answer.status_code == 200, answer.text
+            assert runtime.execution.workspace.root == a
+
+            resumed = client.post(f"/sessions/{owner.session_id}/messages", json={"text": "继续"})
+            assert resumed.status_code == 200, resumed.text
+            assert runtime.execution.workspace.root == target
+    finally:
+        await runtime.close()
 
 
 async def test_switch_persists_and_restart_restores(

@@ -13,9 +13,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
+import subprocess
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -59,6 +62,113 @@ def _exists(value: str | Path) -> bool:
 
 def _child_names(directory: Path) -> list[str]:
     return sorted(entry.name for entry in directory.iterdir())
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.check_output(
+        ["git", "-c", "user.name=Worktree Test", "-c", "user.email=tests@example.invalid", *args],
+        cwd=cwd,
+        encoding="utf-8",
+    ).strip()
+
+
+def _commit_source(source: Path) -> str:
+    _git(source, "init", "-b", "main")
+    _git(source, "add", ".")
+    _git(source, "commit", "-m", "base")
+    return _git(source, "rev-parse", "HEAD")
+
+
+async def test_git_worktree_uses_fixed_commit_and_keeps_changes_after_archive(
+    tmp_path: Path,
+) -> None:
+    env = _Harness(tmp_path)
+    base = await asyncio.to_thread(_commit_source, env.source)
+    await env.add_session("s1")
+    original = env.source / "a.txt"
+    original.write_text("保留原工作区的改动\n", encoding="utf-8")
+    result = await env.manager.create(
+        session_id="s1", label="开发目录", reason="", mode="git", base_ref="main"
+    )
+    assert result["ok"], result
+    target = Path(result["path"])
+    assert result["base_commit"] == base
+    assert await env.cwd_of("s1") == str(target)
+    assert await asyncio.to_thread(_git, target, "branch", "--show-current") == result["branch"]
+    assert (target / "a.txt").read_text(encoding="utf-8").strip() == "hello"
+    (target / "a.txt").write_text("Git branch change\n", encoding="utf-8")
+    await asyncio.to_thread(_git, target, "commit", "-am", "change")
+    (target / "b.txt").unlink()
+    (target / "new.txt").write_text("untracked change\n", encoding="utf-8")
+    snapshot_id = result["snapshot_id"]
+    stat = await env.manager.stat(session_id="s1", snapshot_id=snapshot_id)
+    assert (stat["added"], stat["deleted"], stat["modified"]) == (["new.txt"], ["b.txt"], ["a.txt"])
+    preview = await env.manager.export(session_id="s1", snapshot_id=snapshot_id)
+    assert "-hello" in preview["patch"] and "+Git branch change" in preview["patch"]
+    assert "-remove me" in preview["patch"] and "+untracked change" in preview["patch"]
+    assert "保留原工作区" not in preview["patch"]
+    assert env.new_manager().list(session_id="s1")["snapshots"][0]["branch"] == result["branch"]
+    assert (await env.manager.stat(session_id="s2", snapshot_id=snapshot_id))["code"] == "denied"
+
+    archived = await env.manager.discard(session_id="s1", snapshot_id=snapshot_id, reason="")
+    assert archived["ok"], archived
+    destination = Path(archived["archived_to"])
+    assert destination.is_relative_to(env.worktrees_root / TRASH_DIR)
+    assert env.current == env.source
+    assert destination not in env.manager.managed_roots()
+    assert await env.cwd_of("s1") == str(env.source)
+    assert (
+        await asyncio.to_thread(_git, destination, "branch", "--show-current") == result["branch"]
+    )
+    assert (destination / "new.txt").read_text(encoding="utf-8").strip() == "untracked change"
+    assert original.read_text(encoding="utf-8").strip() == "保留原工作区的改动"
+
+
+async def test_invalid_git_ref_leaves_route_and_branches_intact(tmp_path: Path) -> None:
+    env = _Harness(tmp_path)
+    await asyncio.to_thread(_commit_source, env.source)
+    await env.add_session("s1")
+    result = await env.manager.create(
+        session_id="s1", label="", reason="", mode="git", base_ref="--not-a-ref"
+    )
+    assert result["ok"] is False
+    assert env.current == env.source
+    assert env.manager.list(session_id="s1")["snapshots"] == []
+    assert await asyncio.to_thread(_git, env.source, "branch", "--list", "ua/*") == ""
+
+
+async def test_cancelled_git_creation_archives_worktree_without_switching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _Harness(tmp_path)
+    await asyncio.to_thread(_commit_source, env.source)
+    await env.add_session("s1")
+    checkout = worktree_wiring.create_git_worktree
+    created, release = threading.Event(), threading.Event()
+
+    def delayed_checkout(source: Path, target: Path, branch: str, base_ref: str) -> str:
+        commit = checkout(source, target, branch, base_ref)
+        created.set()
+        assert release.wait(10)
+        return commit
+
+    monkeypatch.setattr(worktree_wiring, "create_git_worktree", delayed_checkout)
+    pending = asyncio.create_task(
+        env.manager.create(session_id="s1", label="cancel", reason="", mode="git")
+    )
+    try:
+        assert await asyncio.to_thread(created.wait, 10)
+    finally:
+        pending.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+    assert env.current == env.source
+    assert env.manager.list(session_id="s1")["snapshots"] == []
+    [archived] = env.trash_entries()
+    assert (
+        await asyncio.to_thread(_git, archived / "cancel", "branch", "--show-current")
+    ).startswith("ua/")
 
 
 class _Harness:

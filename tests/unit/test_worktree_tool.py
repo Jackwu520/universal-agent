@@ -49,8 +49,19 @@ class _FakeService:
             raise error
         return self.responses.get(name)
 
-    async def create(self, *, session_id: str, label: str, reason: str) -> Any:
-        return self._resolve("create", {"session_id": session_id, "label": label, "reason": reason})
+    async def create(
+        self,
+        *,
+        session_id: str,
+        label: str,
+        reason: str,
+        mode: str = "snapshot",
+        base_ref: str = "",
+    ) -> Any:
+        kwargs = {"session_id": session_id, "label": label, "reason": reason}
+        if mode == "git":
+            kwargs.update(mode=mode, base_ref=base_ref)
+        return self._resolve("create", kwargs)
 
     def list(self, *, session_id: str) -> Any:
         return self._resolve("list", {"session_id": session_id})
@@ -148,6 +159,30 @@ def test_real_manager_satisfies_service_protocol(tmp_path: Path) -> None:
     )
     assert isinstance(manager, WorktreeService)
     assert not isinstance(object(), WorktreeService)
+
+
+async def test_git_mode_passes_requested_baseline_and_reports_branch() -> None:
+    service = _FakeService(
+        {"create": {"ok": True, "mode": "git", "branch": "ua/wt_1234", "base_commit": "abc123"}}
+    )
+    outcome = await _call(
+        {"worktrees": service},
+        {"action": "create", "mode": "git", "base_ref": " origin/main "},
+    )
+    assert not outcome.is_error
+    assert "ua/wt_1234" in outcome.content
+    assert service.calls == [
+        (
+            "create",
+            {
+                "session_id": SESSION,
+                "label": "",
+                "reason": "",
+                "mode": "git",
+                "base_ref": "origin/main",
+            },
+        )
+    ]
 
 
 async def test_subagent_is_blocked_without_calling_service() -> None:

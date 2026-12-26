@@ -40,6 +40,7 @@ from universal_agent.kernel.cancel import (
 )
 from universal_agent.kernel.errors import (
     AgentError,
+    ConfigError,
     SessionError,
 )
 from universal_agent.kernel.task import (
@@ -1182,6 +1183,15 @@ class RuntimeSupport:
         而"怎么造"必须是同一处代码——两份实现迟早会在权限档位上分叉，
         分叉的表现是"日志里写着只读，工具却真的写了文件"。
         """
+
+        if self.worktrees is not None:
+            current = self.execution.workspace.root
+            route = self.worktrees.git_route(current)
+            expected = Path(log.meta.cwd).resolve() if log.meta.cwd else None
+            if route is not None and route[0] not in (str(log.session_id), log.meta.parent_session):
+                raise ConfigError("当前 Git 工作树由其他会话持有")
+            if expected is not None and expected != current and self.worktrees.git_route(expected):
+                raise ConfigError("请先恢复本会话的 Git 工作树再运行")
 
         async def on_ask(request: ApprovalRequest) -> None:
             log.approval_asked(
