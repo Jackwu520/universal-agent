@@ -13,7 +13,7 @@ UniversalAgent：统一个人智能体。电脑 / 手机 / 平板 / ESP32-S3 / �
 
 ## 2. 代码地图（改动落点，别放错）
 
-R1 重组后**顶层就是 25 个扁平功能域**（agent/extensions/platform 三分区制已废除；收口清理裁决删除 ServiceContainer 后 platform/ 移除）：
+R1 重组后**顶层就是 26 个扁平功能域**（agent/extensions/platform 三分区制已废除；收口清理裁决删除 ServiceContainer 后 platform/ 移除）：
 
 ```
 src/universal_agent/
@@ -27,7 +27,7 @@ src/universal_agent/
 ├── task/  subagent/  10  任务（执行轮 task/rounds.py）/ 子智能体
 ├── scheduler/ 11   event/  heartbeat/  notification/  12   调度 / 事件 / 心跳 / 通知
 ├── proactive/  world/  integration/  13   主动体系 / 外部世界 / 外部接入
-├── mcp/           14  MCP 协议接入
+├── mcp/  voice/   14  MCP 协议接入 / 语音交互（ASR/TTS 引擎适配与语音会话编排）
 ├── interfaces/    15  HTTP / CLI / 桌面入口（api 内含 app + requests + support）
 └── bootstrap/     16  组合根：Runtime 装配（application + runtime_support + default_tools）
 ```

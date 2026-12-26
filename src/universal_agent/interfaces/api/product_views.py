@@ -553,14 +553,10 @@ def settings_with_budget(runtime: Any) -> dict[str, Any]:
 def settings_diagnostic_view(runtime: Any) -> dict[str, Any]:
     """`GET /settings/effective`：脱敏有效配置，由 `Settings.diagnostic_view()` 提供。
 
-    函数本身由 config.py 提供；这里只做接线与兜底——即使旧版本 Settings 没有该方法，
-    也只回一个"不可用"标记，绝不回显完整路径/密钥/Cookie/原始环境变量。
+    函数本身由 config.py 提供；这里只做接线，绝不回显完整路径/密钥/Cookie/原始环境变量。
+    `runtime` 由 `get_runtime()` 保证非空且总带 `settings`（`Runtime.settings`）。
     """
-    settings = getattr(runtime, "settings", None)
-    provider = getattr(settings, "diagnostic_view", None)
-    if not callable(provider):
-        return {"available": False, "reason": "diagnostic_view unavailable"}
-    view = provider()
+    view = runtime.settings.diagnostic_view()
     return (
         {**view, "available": True}
         if isinstance(view, dict)

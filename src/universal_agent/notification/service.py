@@ -185,10 +185,6 @@ class NotificationService:
         self._store.put_channel(cfg.model_copy(update={"enabled": enabled}))
         return True
 
-    def remove_channel(self, name: str) -> bool:
-        self._channels.pop(name, None)
-        return self._store.remove_channel(name)
-
     def list_channels(self) -> list[ChannelConfig]:
         return self._store.list_channels()
 

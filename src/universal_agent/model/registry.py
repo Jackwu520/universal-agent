@@ -143,10 +143,6 @@ class LlmRegistry:
         """注册时标记的本地部署（回环 Base URL）。未登记的按非本地处理。"""
         return self._local_providers.get(provider, False)
 
-    def set_aux_selection(self, selection: ModelSelection | None) -> None:
-        """辅助任务模型（主动认知/后台提炼等）；None = 跟随默认模型。"""
-        self._aux = selection
-
     @property
     def aux_selection(self) -> ModelSelection:
         if self._aux is not None:
@@ -158,12 +154,6 @@ class LlmRegistry:
         for adapter in self._adapters.values():
             if hasattr(adapter, "_trace_store"):
                 adapter._trace_store = store
-
-    def set_default(self, selection: ModelSelection) -> None:
-        self._default = selection
-        self._selections.setdefault(selection.provider, selection)
-        if selection.capability is not None:
-            self._capabilities[selection.provider] = selection.capability
 
     @property
     def default_selection(self) -> ModelSelection:
@@ -187,10 +177,6 @@ class LlmRegistry:
         """复用已有的共享额度对象（reload 后主链与常驻主动链仍共用一把闸门）。"""
         self._concurrency = limiter
         self._limited_adapters.clear()
-
-    def concurrency_snapshot(self) -> dict[str, int | float]:
-        """排队/在途/耗时快照，供诊断；不改变任何公开返回类型。"""
-        return self._concurrency.snapshot()
 
     def adapter_for(self, provider: str) -> LlmAdapter:
         adapter = self._adapters.get(provider)

@@ -276,14 +276,6 @@ class NotificationStore:
             self._channels[cfg.name] = cfg
             self._save_channels()
 
-    def remove_channel(self, name: str) -> bool:
-        with self._lock:
-            if name not in self._channels:
-                return False
-            del self._channels[name]
-            self._save_channels()
-            return True
-
     def get_channel(self, name: str) -> ChannelConfig | None:
         with self._lock:
             return self._channels.get(name)

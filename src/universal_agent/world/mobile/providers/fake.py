@@ -306,18 +306,6 @@ class FakeMobileStore:
     def set_scroll_behavior(self, mode: Literal["advance", "none", "reverse"]) -> None:
         self._scroll_mode = mode
 
-    def set_scrollable(self, value: bool) -> None:
-        """关掉容器的 scrollable 标记：模拟自绘列表（能滚但不上报）。"""
-        self._scrollable = value
-        if self._current == _LIST_SCREEN:
-            self._apply_page()
-
-    def set_scroll_pages(self, pages: list[list[UiNode]]) -> None:
-        self._pages = pages
-        self._page = 0
-        if self._current == _LIST_SCREEN:
-            self._apply_page()
-
     def use_page(self, index: int) -> None:
         """直接跳到某一页（测试用：覆盖"已经滚过一段再反向"这类前置状态）。"""
         if not self._pages:

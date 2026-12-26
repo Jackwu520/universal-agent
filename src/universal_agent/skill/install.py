@@ -62,7 +62,6 @@ MAX_PACKAGE_FILES = 200
 _CHUNK = 64 * 1024
 
 FetchText = Callable[[str], Awaitable[str]]
-FetchBytes = Callable[[str], Awaitable[bytes]]
 PathGuard = Callable[[Path], "str | None"]
 
 # 与 `skill.py` 里的 `_NAME` 同一条规则；这里单独写一份是因为导入下划线开头的名字
