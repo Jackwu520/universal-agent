@@ -21,13 +21,14 @@ import pytest
 from fakes.product_kit import runtime_for
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.clock import FrozenClock
-from universal_agent.kernel.task import TaskActor, TaskSource
+from universal_agent.kernel.task import TaskActor, TaskSource, TaskVerification
 from universal_agent.security.permission import PermissionMode
 from universal_agent.subagent.runs import (
     SubagentRunRegistry,
     SubagentRunState,
 )
 from universal_agent.subagent.tools import SubagentResult, TaskArgs, build_task_tool
+from universal_agent.task.rounds import finalize_task_terminal
 from universal_agent.task.service import UnifiedTaskService
 from universal_agent.tool.types import ToolContext
 
@@ -141,6 +142,55 @@ async def test_parent_task_cancel_settlement_stops_background_subagent(tmp_path:
         subagents = settlement["subagents"]
         assert isinstance(subagents, dict)
         assert subagents["cancelled"] == [run_id]
+        results = await registry.wait([run_id], timeout_s=2)
+        assert results and results[0].state is SubagentRunState.CANCELLED
+    finally:
+        await runtime.close()
+
+
+async def test_terminal_settlement_cancels_child_task_and_background_subagent(
+    tmp_path: Path,
+) -> None:
+    """终态结算（父子任务）：父任务完成结算级联取消子任务，并停止父任务后台子代理。"""
+    runtime, _ = await runtime_for(tmp_path, [], permission=PermissionMode.ALLOW)
+    try:
+        svc = runtime.unified_tasks
+        log = await runtime.new_session(title="父会话")
+        session_id = str(log.session_id)
+        svc.create("t-parent", "父任务", "完成", actor=TaskActor.USER, session_id=session_id)
+        svc.activate_for_session("t-parent", session_id)
+        svc.create(
+            "t-child",
+            "子任务",
+            "子目标",
+            actor=TaskActor.SYSTEM,
+            source=TaskSource.SUBAGENT,
+            parent_id="t-parent",
+            session_id="child-session",
+        )
+        registry = runtime.subagent_runs
+        started = asyncio.Event()
+        spawner, _ = _spawner(started)
+        ctx = _ctx(
+            session_id,
+            {"subagent": spawner, "subagent_runs": registry, "unified_task": svc},
+        )
+
+        value = await _submit_background(ctx)
+        run_id = str(value["run_id"])
+        await asyncio.wait_for(started.wait(), 2.0)
+        record = registry.get(run_id)
+        assert record is not None and record.task_id == "t-parent"
+
+        report = await finalize_task_terminal(
+            runtime,
+            "t-parent",
+            TaskVerification(verified=True, reason="父任务核验通过", source=TaskActor.SYSTEM),
+            session_id=session_id,
+        )
+        assert report.ran
+        assert svc.get("t-parent").status.value == "completed"
+        assert svc.get("t-child").status.value == "cancelled"
         results = await registry.wait([run_id], timeout_s=2)
         assert results and results[0].state is SubagentRunState.CANCELLED
     finally:

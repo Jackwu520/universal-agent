@@ -207,7 +207,11 @@ async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task
     if approvals is not None:
         try:
             await approvals.cancel_for_task_settlement(
-                task_id, reason="unified task terminal settlement", actor="system"
+                task_id,
+                reason="unified task terminal settlement",
+                actor="system",
+                # F-18：终态结算必须级联子代理登记处，只撤审批不会停止后台子代理。
+                subagent_runs=getattr(runtime, "subagent_runs", None),
             )
         except Exception:
             _LOGGER.warning("terminal permission settlement failed for %s", task_id, exc_info=True)
