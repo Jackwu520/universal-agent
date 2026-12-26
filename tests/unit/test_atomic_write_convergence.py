@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -20,10 +21,10 @@ from universal_agent.attachment.store import ChatAttachmentStore
 from universal_agent.config.settings import update_env_file
 from universal_agent.interfaces.api.server import control_file, write_control
 from universal_agent.kernel.errors import ConfigError
-from universal_agent.kernel.fs import atomic_write_text
+from universal_agent.kernel.fs import atomic_write_bytes, atomic_write_text
 from universal_agent.model.catalog import ModelCatalog
 from universal_agent.security.env_store import ENV_STORE_FILE_NAME, EnvVarStore
-from universal_agent.session.store import BlobStore
+from universal_agent.session import store as session_store
 from universal_agent.tool.execution.changes import ChangeJournal
 from universal_agent.tool.execution.local import Workspace
 
@@ -149,15 +150,22 @@ def test_change_journal_meta_uses_private_tmp_and_cleans_on_failure(
     assert _leftovers(folder) == []
 
 
-def test_blob_store_put_uses_private_tmp_and_cleans_on_failure(
+def test_content_addressed_write_uses_private_tmp_and_cleans_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = BlobStore(tmp_path / "blobs")
-    digest = store.put(b"blob-bytes")
-    assert store.get(digest) == b"blob-bytes"
-    assert _leftovers(tmp_path / "blobs") == []
+    """D-12：BlobStore 已删除；其底层语义（sha256 内容寻址 + 原子写原语）继续固化。"""
+    assert "BlobStore" not in session_store.__all__
+    assert not hasattr(session_store, "BlobStore")
+
+    root = tmp_path / "blobs"
+    root.mkdir()
+    data = b"blob-bytes"
+    target = root / hashlib.sha256(data).hexdigest()
+    atomic_write_bytes(target, data)
+    assert target.read_bytes() == data
+    assert _leftovers(root) == []
     if _POSIX:
-        assert _mode(store.path_for(digest)) == 0o600
+        assert _mode(target) == 0o600
 
     real_write_bytes = Path.write_bytes
     tmp_modes: list[int] = []
@@ -170,11 +178,13 @@ def test_blob_store_put_uses_private_tmp_and_cleans_on_failure(
         return result
 
     monkeypatch.setattr(Path, "write_bytes", tracking_write_bytes)
+    other = root / hashlib.sha256(b"other-bytes").hexdigest()
     with pytest.raises(OSError, match="simulated tmp write failure"):
-        store.put(b"other-bytes")
+        atomic_write_bytes(other, b"other-bytes")
     monkeypatch.undo()
     assert tmp_modes == ([0o600] if _POSIX else tmp_modes)
-    assert _leftovers(tmp_path / "blobs") == []
+    assert not other.exists()
+    assert _leftovers(root) == []
 
 
 def test_attachment_writes_leave_no_tmp(tmp_path: Path) -> None:
