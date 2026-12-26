@@ -29,6 +29,7 @@ import logging
 import time
 from typing import Any
 
+from universal_agent.kernel.text import clip_text
 from universal_agent.tool.types import (
     ActionStatus,
     ToolDefinition,
@@ -137,7 +138,7 @@ def classify(outcome: ToolOutcome) -> FailureKind | None:
 
 
 def _clip(text: str) -> str:
-    return text if len(text) <= _ARG_TEXT_CLIP else text[: _ARG_TEXT_CLIP - 1] + "…"
+    return clip_text(text, _ARG_TEXT_CLIP, strip=False)
 
 
 def summarize_args(args: Any) -> dict[str, Any]:

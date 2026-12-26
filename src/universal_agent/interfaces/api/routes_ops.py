@@ -33,6 +33,7 @@ from universal_agent.interfaces.api.product_support import (
     require_loopback,
 )
 from universal_agent.interfaces.api.product_views import settings_with_budget
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.scheduler.reminders import ReminderKind
 
 # 通知历史 / ack 的进程内上限已在 NoticeHistory 里约束（200 条）。
@@ -46,14 +47,10 @@ def _parse_iso(raw: str, *, field: str, code: str) -> datetime:
     text = (raw or "").strip()
     if not text:
         raise error_bad_request(code, f"{field} 不能为空")
-    normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
     try:
-        parsed = datetime.fromisoformat(normalized)
+        return parse_iso_utc(text, naive_timezone=UTC)
     except ValueError as exc:
         raise error_bad_request(code, f"{field} 必须是 ISO 8601 时间：{raw!r}") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _lazy_module(name: str) -> Any | None:

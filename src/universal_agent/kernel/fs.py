@@ -31,12 +31,15 @@ UA-STABLE-01（07-02）：新增字节级 `atomic_write_bytes` 共享原语，�
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 
 class FileChangedDuringWrite(OSError):
@@ -223,6 +226,78 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def content_addressed_path(
+    directory: Path,
+    digest: str,
+    *,
+    prefix: str,
+    suffix: str,
+    boundary_error: Callable[[Path], Exception],
+) -> Path:
+    """内容哈希命名的目标路径（`<prefix>-<sha256[:16]><suffix>`），并校验父目录边界。
+
+    `directory` 应为已 resolve 的目录；目标必须落在它的直接子级，否则用调用方
+    提供的 `boundary_error` 构造业务异常（保留各层错误类型与文案）。
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    target = (directory / f"{prefix}-{digest[:16]}{suffix}").resolve()
+    if target.parent != directory:
+        raise boundary_error(target)
+    return target
+
+
+def store_content_addressed(
+    directory: Path,
+    data: bytes,
+    *,
+    prefix: str,
+    suffix: str,
+    boundary_error: Callable[[Path], Exception],
+    verify_size: bool = True,
+) -> tuple[Path, str]:
+    """内容哈希命名 + 原子落盘，返回 `(目标路径, 完整 sha256)`。
+
+    `verify_size=True` 时既有同名文件大小一致则跳过写入；否则仅按存在性跳过
+    （保持各调用方原有去重语义）。
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    target = content_addressed_path(
+        directory,
+        digest,
+        prefix=prefix,
+        suffix=suffix,
+        boundary_error=boundary_error,
+    )
+    if verify_size:
+        if not (target.exists() and target.stat().st_size == len(data)):
+            atomic_write_bytes(target, data)
+    elif not target.exists():
+        atomic_write_bytes(target, data)
+    return target, digest
+
+
+def read_json_array(
+    path: Path,
+    *,
+    label: str,
+    error: Callable[[str], Exception],
+) -> list[Any]:
+    """读取 UTF-8 JSON 数组文件；空白文件按空数组处理，失败用 `error` 构造业务异常。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise error(f"cannot read {label} file {path}: {exc}") from exc
+    if not text.strip():
+        return []
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise error(f"{label} file is not valid JSON: {path}") from exc
+    if not isinstance(raw, list):
+        raise error(f"{label} file must be a JSON array: {path}")
+    return raw
+
+
 def norm_workspace(raw: str | None) -> str | None:
     """规范化工作区路径（同工作区判定唯一口径）：空/无效 → None；resolve 后按平台统一大小写。
 
@@ -247,7 +322,10 @@ __all__ = [
     "atomic_write_bytes",
     "atomic_write_text",
     "commit_atomic_write",
+    "content_addressed_path",
     "discard_prepared_write",
     "norm_workspace",
     "prepare_atomic_write",
+    "read_json_array",
+    "store_content_addressed",
 ]

@@ -27,6 +27,7 @@ from universal_agent.kernel.errors import (
 )
 from universal_agent.kernel.fs import norm_workspace
 from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.text import clip_text
 from universal_agent.security.permission import DangerLevel
 from universal_agent.session.events import (
     SessionEvent,
@@ -61,9 +62,7 @@ class SessionStoreLike(Protocol):
 
 
 def _clip(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
+    return clip_text(text, limit, strip=False)
 
 
 def _clip_output(text: str) -> str:

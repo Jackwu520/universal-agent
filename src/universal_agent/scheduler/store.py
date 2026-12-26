@@ -42,6 +42,7 @@ from universal_agent.kernel.clock import (
     SystemClock,
 )
 from universal_agent.kernel.fs import atomic_write_text as _atomic_write_text
+from universal_agent.kernel.fs import read_json_array
 from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.contracts import (
     TERMINAL_TRIGGER_STATUSES,
@@ -175,7 +176,9 @@ class SchedulerStore:
             if self._loaded:
                 return
             if self.schedules_path.exists():
-                raw = self._read_json_array(self.schedules_path, label="schedules")
+                raw = read_json_array(
+                    self.schedules_path, label="schedules", error=SchedulerStateError
+                )
                 for index, item in enumerate(raw):
                     try:
                         schedule = ScheduleDefinition.model_validate(item)
@@ -192,7 +195,9 @@ class SchedulerStore:
             elif self.legacy_reminders_path is not None and self.legacy_reminders_path.exists():
                 self._migrate_legacy_unlocked()
             if self.triggers_path.exists():
-                raw = self._read_json_array(self.triggers_path, label="triggers")
+                raw = read_json_array(
+                    self.triggers_path, label="triggers", error=SchedulerStateError
+                )
                 for index, item in enumerate(raw):
                     try:
                         trigger = TriggerRecord.model_validate(item)
@@ -213,25 +218,10 @@ class SchedulerStore:
         self._load_errors.append(message)
         _LOGGER.error("invalid persisted scheduler record skipped: %s", message)
 
-    def _read_json_array(self, path: Path, *, label: str) -> list[Any]:
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise SchedulerStateError(f"cannot read {label} file {path}: {exc}") from exc
-        if not text.strip():
-            return []
-        try:
-            raw = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise SchedulerStateError(f"{label} file is not valid JSON: {path}") from exc
-        if not isinstance(raw, list):
-            raise SchedulerStateError(f"{label} file must be a JSON array: {path}")
-        return raw
-
     def _migrate_legacy_unlocked(self) -> None:
         legacy_path = self.legacy_reminders_path
         assert legacy_path is not None
-        raw = self._read_json_array(legacy_path, label="legacy reminders")
+        raw = read_json_array(legacy_path, label="legacy reminders", error=SchedulerStateError)
         migrated = 0
         for index, item in enumerate(raw):
             try:

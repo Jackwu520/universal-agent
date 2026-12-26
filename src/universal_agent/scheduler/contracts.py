@@ -27,10 +27,10 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Self
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
+from universal_agent.kernel.clock import parse_iso_utc, resolve_timezone, to_utc
 from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.cron import CronError, next_cron_after, parse_cron
 
@@ -162,23 +162,8 @@ class ReminderNotice(StrictModel):
 
 # ------------------------------------------------------------------ 基础校验
 
-
-def to_utc(value: datetime) -> datetime:
-    """统一转成带时区的 UTC。naive 时间直接拒绝，不猜本机时区。"""
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("datetime must be timezone-aware")
-    return value.astimezone(UTC)
-
-
-def resolve_timezone(name: str) -> ZoneInfo:
-    """解析 IANA 时区名；未知时区明确报错。"""
-    raw = (name or "").strip()
-    if not raw:
-        raise ValueError("timezone must not be empty")
-    try:
-        return ZoneInfo(raw)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError(f"unknown timezone: {name!r}") from exc
+# 时间基础函数（`to_utc` / `resolve_timezone` / `parse_iso_utc`）已统一到
+# `kernel.clock`，这里继续导出前两者以保持既有 import 路径兼容。
 
 
 def _utc_field(value: datetime | None) -> datetime | None:
@@ -850,6 +835,7 @@ __all__ = [
     "event_trigger_id_for",
     "initial_next_fire",
     "next_future_after",
+    "parse_iso_utc",
     "plan_due",
     "resolve_local_time",
     "resolve_timezone",

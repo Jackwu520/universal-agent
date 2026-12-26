@@ -21,7 +21,6 @@ import math
 from datetime import datetime, time
 from enum import StrEnum
 from typing import Self
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator, model_validator
 
@@ -29,7 +28,7 @@ from universal_agent.model.types import (
     JsonValue,
     StrictModel,
 )
-from universal_agent.scheduler.contracts import to_utc
+from universal_agent.scheduler.contracts import resolve_timezone, to_utc
 
 
 class DecisionKind(StrEnum):
@@ -308,8 +307,8 @@ class ProactiveConfig(StrictModel):
     @model_validator(mode="after")
     def _validate_shape(self) -> Self:
         try:
-            ZoneInfo(self.timezone)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
+            resolve_timezone(self.timezone)
+        except ValueError as exc:
             raise ValueError(f"unknown timezone: {self.timezone!r}") from exc
         if (self.dnd_start is None) != (self.dnd_end is None):
             raise ValueError("dnd_start and dnd_end must be configured together")
@@ -323,7 +322,7 @@ class ProactiveConfig(StrictModel):
         return self.dnd_start is not None and self.dnd_end is not None
 
     def local_datetime(self, now: datetime) -> datetime:
-        return to_utc(now).astimezone(ZoneInfo(self.timezone))
+        return to_utc(now).astimezone(resolve_timezone(self.timezone))
 
     def in_dnd(self, now: datetime) -> bool:
         """当前本地时间是否位于免打扰窗口（支持跨午夜，例如 22:00–07:00）。"""

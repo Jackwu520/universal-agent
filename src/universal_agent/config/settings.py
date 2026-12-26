@@ -1426,12 +1426,12 @@ def _optional_hhmm(raw: str | None, *, name: str) -> str | None:
 
 def _timezone_name(raw: str | None, *, name: str) -> str:
     """校验 IANA 时区名；未知时区启动即失败（否则免打扰窗口会按错误时间生效）。"""
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    from universal_agent.kernel.clock import resolve_timezone
 
     text = (raw or "").strip() or "UTC"
     try:
-        ZoneInfo(text)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+        resolve_timezone(text)
+    except ValueError as exc:
         raise ConfigError(f"invalid {name}={raw!r}; unknown timezone") from exc
     return text
 

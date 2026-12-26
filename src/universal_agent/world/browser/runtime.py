@@ -32,6 +32,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.text import clip_inline
 from universal_agent.model.types import JsonValue
 
 UNTRUSTED = "untrusted_observation"
@@ -206,8 +207,7 @@ def playwright_available() -> bool:
 
 
 def _clip(value: object, limit: int = 200) -> str:
-    text = " ".join(str(value).split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_inline(str(value), limit)
 
 
 def _looks_like_timeout(exc: BaseException) -> bool:

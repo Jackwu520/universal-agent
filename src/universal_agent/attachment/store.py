@@ -19,11 +19,14 @@
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 
-from universal_agent.kernel.fs import atomic_write_bytes
+from universal_agent.kernel.fs import (
+    atomic_write_bytes,
+    content_addressed_path,
+    store_content_addressed,
+)
 from universal_agent.tool.types import ActionStatus
 
 
@@ -34,6 +37,10 @@ class AttachmentError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def _path_error(path: Path) -> AttachmentError:
+    return AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{path}")
 
 
 # 扩展名 → 规范 mime。白名单之外一律拒绝——"不支持的格式明确提示"。
@@ -229,16 +236,10 @@ class ChatAttachmentStore:
                 f"{self._max_bytes / (1024 * 1024):.1f} MB",
             )
 
-        digest = hashlib.sha256(raw).hexdigest()
-        stem = f"att-{digest[:16]}"
-        self._root.mkdir(parents=True, exist_ok=True)
-
         # 主文件：哈希命名 + 白名单扩展名。父目录断言挡住穿越。
-        primary = (self._root / f"{stem}{kind.ext}").resolve()
-        if primary.parent != self._root:
-            raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{primary}")
-        if not (primary.exists() and primary.stat().st_size == len(raw)):
-            atomic_write_bytes(primary, raw)
+        primary, digest = store_content_addressed(
+            self._root, raw, prefix="att", suffix=kind.ext, boundary_error=_path_error
+        )
 
         # 文本旁路：文本类读自己，文档类抽一份 .txt，图片无旁路。
         text_path: str | None = None
@@ -251,9 +252,9 @@ class ChatAttachmentStore:
             text = _extract_text(primary, kind.ext)
             if len(text) > MAX_EXTRACTED_CHARS:
                 text = text[:MAX_EXTRACTED_CHARS] + "\n\n[文本已截断，原文更大]"
-            sidecar = (self._root / f"{stem}.txt").resolve()
-            if sidecar.parent != self._root:
-                raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{sidecar}")
+            sidecar = content_addressed_path(
+                self._root, digest, prefix="att", suffix=".txt", boundary_error=_path_error
+            )
             atomic_write_bytes(sidecar, text.encode("utf-8"))
             text_path = self._relative(sidecar)
             extracted = True

@@ -6,13 +6,61 @@
 
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import json
 from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, Request
 
 _LOOPBACK_HOSTS = frozenset({"localhost"})
+ADMIN_TOKEN_HEADER = "x-ua-control-token"
+ADMIN_COOKIE_NAME = "ua_admin"
+_ADMIN_TOKEN_INVALID_MESSAGE = "管理操作需要本机回环请求与有效管理凭据"
+
+
+def presented_admin_token(request: Request, *, allow_cookie: bool = True) -> str:
+    """管理凭据提取：header 优先；浏览器请求可回退 HttpOnly cookie，空串表示未提供。"""
+    presented = request.headers.get(ADMIN_TOKEN_HEADER, "")
+    if allow_cookie and not presented:
+        presented = request.cookies.get(ADMIN_COOKIE_NAME, "")
+    return presented or ""
+
+
+def admin_token_matches(presented: str, expected: str) -> bool:
+    """管理凭据比较：空凭据或未装配期望值一律拒绝，非空走常量时间比较。"""
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented, expected)
+
+
+def admin_token_error(message: str = _ADMIN_TOKEN_INVALID_MESSAGE) -> HTTPException:
+    """管理凭据失败的统一 403 响应构造。"""
+    return HTTPException(
+        status_code=403,
+        detail={"code": "ADMIN_TOKEN_INVALID", "message": message},
+    )
+
+
+def require_admin_token(
+    request: Request,
+    expected: str,
+    *,
+    allow_cookie: bool = True,
+    message: str = _ADMIN_TOKEN_INVALID_MESSAGE,
+) -> None:
+    """提取并校验管理凭据；失败抛与历史一致的 403 ADMIN_TOKEN_INVALID。"""
+    presented = presented_admin_token(request, allow_cookie=allow_cookie)
+    if not admin_token_matches(presented, expected):
+        raise admin_token_error(message)
+
+
+def sse_frame(event_type: str, data: Any, *, event_id: int | None = None) -> str:
+    """SSE 数据帧：统一 `{"type", "data"}` JSON 包装与 `data:` 行格式。"""
+    payload = json.dumps({"type": event_type, "data": data}, ensure_ascii=False, default=str)
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{prefix}data: {payload}\n\n"
 
 
 def is_loopback_host(host: str) -> bool:

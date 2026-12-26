@@ -42,6 +42,7 @@ from universal_agent.kernel.errors import (
     AgentError,
     ErrorCode,
 )
+from universal_agent.kernel.text import clip_text
 
 # 自动续跑的轮数上限。老日志里没有这个键，读出来就是默认值；
 # 后台驱动按 `rounds_started / max_rounds` 做轮次预算。
@@ -298,8 +299,7 @@ class GoalService(Protocol):
 
 
 def _clip(text: str, limit: int = 40) -> str:
-    text = text.strip()
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return clip_text(text, limit)
 
 
 def _normalize(text: str | None) -> str:

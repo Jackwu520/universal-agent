@@ -31,6 +31,7 @@ from universal_agent.heartbeat.contracts import (
 )
 from universal_agent.heartbeat.service import HeartbeatError
 from universal_agent.interfaces.api.common import (
+    ADMIN_COOKIE_NAME,
     is_loopback_host,
     require_loopback,
     session_workspace,
@@ -38,6 +39,7 @@ from universal_agent.interfaces.api.common import (
 from universal_agent.interfaces.api.requests import (
     HeartbeatModeParseError,
 )
+from universal_agent.kernel.clock import parse_iso_utc
 from universal_agent.kernel.errors import (
     SessionError,
 )
@@ -168,19 +170,14 @@ def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
 
 def _parse_api_time(value: str) -> datetime:
     """解析 ISO 8601 预约时间；无时区按 UTC 处理，非法格式抛 HeartbeatError。"""
-    raw = (value or "").strip()
-    if not raw:
+    if not (value or "").strip():
         raise HeartbeatError("invalid_next_check_at", "next_check_at must not be empty")
-    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
-        parsed = datetime.fromisoformat(normalized)
+        return parse_iso_utc(value, naive_timezone=UTC)
     except ValueError as exc:
         raise HeartbeatError(
             "invalid_next_check_at", f"next_check_at must be ISO 8601: {value!r}"
         ) from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
 
 
 def _parse_heartbeat_budget(raw: dict[str, Any] | None) -> HeartbeatBudget:
@@ -275,7 +272,7 @@ def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
     部署若加 Secure，浏览器不会存，前端管理请求会全部 403。
     """
     response.set_cookie(
-        "ua_admin",
+        ADMIN_COOKIE_NAME,
         token,
         httponly=True,
         samesite="strict",

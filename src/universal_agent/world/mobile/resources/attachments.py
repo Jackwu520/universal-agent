@@ -26,10 +26,9 @@
 
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 
-from universal_agent.kernel.fs import atomic_write_bytes
+from universal_agent.kernel.fs import store_content_addressed
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import (
     MobileError,
@@ -40,6 +39,10 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 # 8 MiB：1080p 的 PNG 截图通常 1-3 MB，超长截图也很少超过 8 MB。
 # 上限存在的意义是拦住"设备返回了一整块原始 framebuffer"这类异常。
 _DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _path_error(path: Path) -> MobileError:
+    return MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{path}")
 
 
 class AttachmentStore:
@@ -73,18 +76,11 @@ class AttachmentStore:
                 f"{self._max_bytes / (1024 * 1024):.1f} MB，未保存",
             )
 
-        digest = hashlib.sha256(data).hexdigest()
-        name = f"shot-{digest[:16]}.png"
-        self._root.mkdir(parents=True, exist_ok=True)
-        target = (self._root / name).resolve()
-
-        # 防御性断言：哈希命名的产物必须落在目标目录的**直接**子级。
-        # 这不是在怀疑上面的代码，而是在拦住将来某次"顺手支持自定义文件名"的改动。
-        if target.parent != self._root:
-            raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{target}")
-
-        if not (target.exists() and target.stat().st_size == len(data)):
-            atomic_write_bytes(target, data)
+        # 防御性断言：哈希命名的产物必须落在目标目录的**直接**子级（由共享落盘
+        # 原语统一校验，不再是本文件独有规则，但仍拦住将来放宽命名规则的改动）。
+        target, digest = store_content_addressed(
+            self._root, data, prefix="shot", suffix=".png", boundary_error=_path_error
+        )
 
         return ScreenshotRef(
             path=_display_path(target, self._workspace),
@@ -129,14 +125,14 @@ class AttachmentStore:
 
     def _store_jpeg(self, jpeg: bytes) -> ScreenshotRef:
         width, height = _jpeg_size(jpeg)
-        digest = hashlib.sha256(jpeg).hexdigest()
-        name = f"view-{digest[:16]}.jpg"
-        self._root.mkdir(parents=True, exist_ok=True)
-        target = (self._root / name).resolve()
-        if target.parent != self._root:
-            raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{target}")
-        if not target.exists():
-            atomic_write_bytes(target, jpeg)
+        target, digest = store_content_addressed(
+            self._root,
+            jpeg,
+            prefix="view",
+            suffix=".jpg",
+            boundary_error=_path_error,
+            verify_size=False,
+        )
         return ScreenshotRef(
             path=_display_path(target, self._workspace),
             width=width,
