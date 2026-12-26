@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.model.meter import chars_to_tokens
 from universal_agent.model.types import (
     FinishChunk,
@@ -622,7 +623,7 @@ class LlmTraceStore:
                 while kept and len(payload.encode("utf-8")) > self.config.max_bytes:
                     kept.pop(0)
                     payload = "\n".join(kept) + ("\n" if kept else "")
-            self.path.write_text(payload, encoding="utf-8")
+            atomic_write_text(self.path, payload)
         except OSError:
             return
 

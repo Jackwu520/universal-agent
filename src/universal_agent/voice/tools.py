@@ -21,6 +21,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, field_validator
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.local import LocalExecution
@@ -189,7 +190,7 @@ async def text_to_speech(ctx: ToolContext, args: TextToSpeechArgs) -> ToolOutcom
 
     def _write() -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(wav)
+        atomic_write_bytes(target, wav)
 
     try:
         await asyncio.to_thread(_write)

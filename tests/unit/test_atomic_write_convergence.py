@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -189,3 +191,174 @@ def test_atomic_write_text_is_the_single_text_sink(tmp_path: Path) -> None:
     atomic_write_text(target, '{"中文": 1}\n')
     assert target.read_text(encoding="utf-8") == '{"中文": 1}\n'
     assert _leftovers(tmp_path / "sub") == []
+
+
+# ——— S-04：剩余 7 处状态文件直写收敛（含写入中断/替换失败时旧文件不被破坏）
+
+
+def test_workspace_choice_persist_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """application._persist_workspace_choice：替换失败只降级，旧选择文件仍完整。"""
+    from types import SimpleNamespace
+
+    from universal_agent.bootstrap.application import Runtime
+
+    state = tmp_path / ".ua" / "workspace.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"workspace": "old"}', encoding="utf-8")
+    candidate = tmp_path / "next"
+    fake: Any = SimpleNamespace(_workspace_state_path=state)
+
+    _block_replace(monkeypatch)
+    Runtime._persist_workspace_choice(fake, candidate)  # 写失败只记日志，不抛
+    monkeypatch.undo()
+    assert json.loads(state.read_text(encoding="utf-8")) == {"workspace": "old"}
+    assert _leftovers(state.parent) == []
+
+    Runtime._persist_workspace_choice(fake, candidate)
+    assert json.loads(state.read_text(encoding="utf-8")) == {"workspace": str(candidate)}
+    assert _leftovers(state.parent) == []
+
+
+def test_world_state_save_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """application._save_world_state：替换失败只降级，旧 worlds.json 仍完整。"""
+    from types import SimpleNamespace
+
+    from universal_agent.bootstrap.application import Runtime
+
+    state = tmp_path / "data" / "worlds.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"keep": true}', encoding="utf-8")
+    fake: Any = SimpleNamespace(
+        _world_state=state,
+        worlds={},
+        skills=SimpleNamespace(all=lambda: []),
+        settings=SimpleNamespace(allow_external_tools=True),
+    )
+
+    _block_replace(monkeypatch)
+    Runtime._save_world_state(fake)  # 写失败只记日志，不抛
+    monkeypatch.undo()
+    assert json.loads(state.read_text(encoding="utf-8")) == {"keep": True}
+    assert _leftovers(state.parent) == []
+
+    Runtime._save_world_state(fake)
+    assert json.loads(state.read_text(encoding="utf-8")) == {}
+    assert _leftovers(state.parent) == []
+
+
+def test_cognition_store_save_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from universal_agent.memory.cognition import CognitionStore
+
+    store = CognitionStore(tmp_path)
+    index = {
+        "version": 1,
+        "entries": {"a": {"path": "a.py"}},
+        "ignore": [".ua/**"],
+        "baseline": None,
+    }
+    store.save(index)
+    assert json.loads(store.index_path.read_text(encoding="utf-8")) == index
+    assert _leftovers(store.index_path.parent) == []
+    if _POSIX:
+        assert _mode(store.index_path) == 0o600  # 新建状态文件为私有权限（已知非阻断项）
+
+    old_raw = store.index_path.read_text(encoding="utf-8")
+    _block_replace(monkeypatch)
+    with pytest.raises(PermissionError):
+        store.save({"version": 1, "entries": {}, "ignore": [], "baseline": None})
+    assert store.index_path.read_text(encoding="utf-8") == old_raw
+    assert _leftovers(store.index_path.parent) == []
+
+
+def test_llm_trace_trim_is_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from universal_agent.observability.llm_trace import LlmTraceConfig, LlmTraceStore
+
+    store = LlmTraceStore(
+        LlmTraceConfig(enabled=True, root=tmp_path / "trace", max_records=10, retention_days=1)
+    )
+    now = time.time()
+    old = {"request_id": "old", "started_ts": now - 2 * 86_400}
+    new = {"request_id": "new", "started_ts": now}
+    original = json.dumps(old) + "\n" + json.dumps(new) + "\n"
+    store.path.write_text(original, encoding="utf-8")
+
+    _block_replace(monkeypatch)
+    store._trim_locked()  # OSError 被吞掉：裁剪失败不破坏原文件
+    monkeypatch.undo()
+    assert store.path.read_text(encoding="utf-8") == original
+    assert _leftovers(store.path.parent) == []
+
+    store._trim_locked()
+    assert [row["request_id"] for row in store._records()] == ["new"]
+    assert _leftovers(store.path.parent) == []
+
+
+def test_change_journal_record_backup_is_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "ws").mkdir()
+    workspace = Workspace(tmp_path / "ws")
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+
+    record = journal.record(
+        path="a.txt",
+        existed=True,
+        before=b"before-bytes\x00\xff",
+        sha_before="b",
+        sha_after="a",
+        tool="write_file",
+        session_id="s1",
+        after_size=1,
+    )
+    folder = journal.ensure_root() / record.id
+    assert (folder / "before.bin").read_bytes() == b"before-bytes\x00\xff"
+    assert (folder / "meta.json").is_file()
+    assert _leftovers(folder) == []
+
+    _block_replace(monkeypatch)
+    with pytest.raises(PermissionError):
+        journal.record(
+            path="b.txt",
+            existed=True,
+            before=b"old",
+            sha_before="o",
+            sha_after="n",
+            tool="write_file",
+            session_id="s1",
+            after_size=3,
+        )
+    monkeypatch.undo()
+    for entry in journal.ensure_root().iterdir():
+        if entry.name == record.id:
+            continue
+        # 替换失败不得留下半截 before.bin，也不得残留临时文件。
+        assert not (entry / "before.bin").exists()
+        assert _leftovers(entry) == []
+
+
+def test_change_journal_pending_files_are_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "ws").mkdir()
+    workspace = Workspace(tmp_path / "ws")
+    journal = ChangeJournal(tmp_path / "changes", workspace=workspace)
+    record = journal.record_pending(
+        "note.txt", True, b"old", b"new\x00", "o", "n", "write_file", "s1"
+    )
+    folder = journal.ensure_root() / record.id
+    assert (folder / "before.bin").read_bytes() == b"old"
+    assert (folder / "after.bin").read_bytes() == b"new\x00"
+    assert _leftovers(folder) == []
+
+    _block_replace(monkeypatch)
+    with pytest.raises(PermissionError):
+        journal.record_pending("note.txt", True, b"old", b"new", "o", "n", "write_file", "s1")
+    monkeypatch.undo()
+    for entry in journal.ensure_root().iterdir():
+        if entry.name == record.id:
+            continue
+        assert not (entry / "before.bin").exists()
+        assert not (entry / "after.bin").exists()
+        assert _leftovers(entry) == []

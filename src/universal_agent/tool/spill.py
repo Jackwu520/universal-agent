@@ -21,6 +21,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from universal_agent.kernel.fs import atomic_write_text
+
 _LOGGER = logging.getLogger(__name__)
 
 # 文件名里的工具名只保留安全字符：MCP 工具名可能带 `:` 或空格，直接拼路径在
@@ -117,7 +119,7 @@ class SpillStore:
 
 def _write(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    atomic_write_text(target, content)
 
 
 def _display(target: Path, workspace: Path) -> str:

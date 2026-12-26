@@ -36,7 +36,11 @@ from typing import Protocol
 from uuid import uuid4
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.kernel.fs import FileChangedDuringWrite, atomic_write_text
+from universal_agent.kernel.fs import (
+    FileChangedDuringWrite,
+    atomic_write_bytes,
+    atomic_write_text,
+)
 from universal_agent.model.types import JsonValue
 from universal_agent.tool.execution.local import (
     ExecError,
@@ -180,7 +184,7 @@ class ChangeJournal:
         folder.mkdir(parents=True, exist_ok=False)
         backup = existed and before is not None and len(before) <= MAX_BACKUP_BYTES
         if backup and before is not None:
-            (folder / "before.bin").write_bytes(before)
+            atomic_write_bytes(folder / "before.bin", before)
         record = ChangeRecord(
             id=change_id,
             path=path,
@@ -216,8 +220,8 @@ class ChangeJournal:
         folder.mkdir(parents=True, exist_ok=False)
         backup = existed and before is not None and len(before) <= MAX_BACKUP_BYTES
         if backup and before is not None:
-            (folder / "before.bin").write_bytes(before)
-        (folder / "after.bin").write_bytes(after)
+            atomic_write_bytes(folder / "before.bin", before)
+        atomic_write_bytes(folder / "after.bin", after)
         record = ChangeRecord(
             id=change_id,
             path=path,
