@@ -1604,7 +1604,9 @@ def build_memory_tools(
         if args.tags is not None:
             tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
         try:
-            record = update_memory(args.id, args.text, tags, kind=args.kind, scopes=gateway.visible)
+            record = update_memory(
+                store, args.id, args.text, tags, kind=args.kind, scopes=gateway.visible
+            )
         except MemoryForbidden:
             return _forbidden(args.id)
         except MemoryInactive:

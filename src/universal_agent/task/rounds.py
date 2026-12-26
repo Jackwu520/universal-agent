@@ -203,6 +203,23 @@ def _terminal_notice_type(disposition: RoundDisposition | None) -> Any | None:
     return None
 
 
+def _settlement_incomplete(result: Any) -> bool:
+    """结算清单是否仍有失败项（FIX-02：兼容整体 ok=True 但子代理带错误的返回）。"""
+    if not isinstance(result, dict):
+        return False
+    if result.get("ok") is False or result.get("partial") is True:
+        return True
+    subagents = result.get("subagents")
+    if isinstance(subagents, dict):
+        if subagents.get("ok") is False or subagents.get("error"):
+            return True
+        for key in ("failed", "errors"):
+            value = subagents.get(key)
+            if isinstance(value, (list, tuple, dict, set)) and value:
+                return True
+    return False
+
+
 async def settle_task_cancellation(
     runtime: Any,
     task_id: str,
@@ -219,13 +236,15 @@ async def settle_task_cancellation(
 
     `raise_on_error=True` 供终态结算恢复判定"是否真的成功"：默认入口保持
     "业务已落盘，失败只记日志不打断响应"；需要保留待结算标记的调用方据此区分。
+    FIX-02：不仅看异常，也检查结算清单中的部分失败标记（如子代理取消失败），
+    避免"审批已撤但子代理未停"被当成全部完成而清除 settlement_pending。
     """
     approvals = getattr(runtime, "approvals", None)
     if approvals is None:
         return None
     actor_value = actor.value if isinstance(actor, TaskActor) else str(actor)
     try:
-        return await approvals.cancel_for_task_settlement(
+        result = await approvals.cancel_for_task_settlement(
             task_id,
             reason,
             actor=actor_value,
@@ -237,6 +256,11 @@ async def settle_task_cancellation(
         if raise_on_error:
             raise
         return None
+    if _settlement_incomplete(result):
+        _LOGGER.warning("task cancellation settlement incomplete for %s", task_id)
+        if raise_on_error:
+            raise RuntimeError("task cancellation settlement incomplete")
+    return result
 
 
 async def cancel_unified_task(

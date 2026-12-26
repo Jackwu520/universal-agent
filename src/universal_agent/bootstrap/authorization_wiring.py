@@ -243,7 +243,11 @@ class UnifiedApprovalBroker:
         actor: str = "user",
         subagent_runs: Any | None = None,
     ) -> dict[str, Any]:
-        """B5：完整取消结算（审批/grant/token/resume/子代理），不改旧方法签名。"""
+        """B5：完整取消结算（审批/grant/token/resume/子代理），不改旧方法签名。
+
+        FIX-02：原样透传底层的 `ok`/`partial`/`subagents` 失败信息（不吞成成功）；
+        审批取消已生效时仍唤醒本地等待者，避免请求悬挂。
+        """
         result = await self._service.cancel_for_task(
             task_id, reason, actor=actor, subagent_runs=subagent_runs
         )

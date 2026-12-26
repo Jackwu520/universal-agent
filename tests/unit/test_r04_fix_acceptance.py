@@ -84,6 +84,31 @@ def test_fix01_settlement_marker_independent_of_notify_and_reconciles_safely(
     assert fail_svc.get("t2").settlement_pending is True
     assert _svc(tmp_path / "fail" / "tasks.json").get("t2").settlement_pending is True
 
+    # FIX-02：底层整体 ok=True 但子代理带错误，也算部分失败，不得清除标记。
+    (tmp_path / "partial").mkdir()
+    partial_svc = _svc(tmp_path / "partial" / "tasks.json")
+    partial_svc.create("t3", "t3", "完成目标")
+    partial_svc.set_notify_state("t3", "read", reason="already read")
+    partial_svc.complete("t3", TaskVerification(verified=True, reason="file exists"))
+
+    class _PartialApprovals:
+        async def cancel_for_task_settlement(self, *args: object, **kwargs: object):
+            return {
+                "ok": True,
+                "approvals_cancelled": ["apr_1"],
+                "subagents": {"error": "RuntimeError: child cancel failed"},
+            }
+
+    partial_runtime = SimpleNamespace(
+        unified_tasks=partial_svc,
+        approvals=_PartialApprovals(),
+        notifications=None,
+        subagent_runs=None,
+    )
+    stats3 = asyncio.run(reconcile_terminal_settlements(partial_runtime))
+    assert stats3["skipped"] == 1
+    assert partial_svc.get("t3").settlement_pending is True
+
 
 def test_fix02_user_cancelled_round_does_not_pause_formal_task(tmp_path: Path) -> None:
     svc = UnifiedTaskService(tmp_path / "tasks.json", clock=SystemClock())

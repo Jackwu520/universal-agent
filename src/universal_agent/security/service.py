@@ -1524,6 +1524,7 @@ class AuthorizationService:
         tokens_revoked: list[str] = []
         resumes_invalidated: list[str] = []
         subagent_settlement: Any = None
+        settled_ok = True
         async with self._lock:
             now = self._clock.now()
             affected_approvals = [
@@ -1605,8 +1606,13 @@ class AuthorizationService:
                     if inspect.isawaitable(result):
                         result = await result
                     subagent_settlement = result
+                    if isinstance(result, dict) and (
+                        result.get("ok") is False or result.get("error")
+                    ):
+                        settled_ok = False
                 except Exception as exc:  # 子代理传播失败不影响授权结算，但必须留痕
-                    subagent_settlement = {"error": f"{type(exc).__name__}: {exc}"}
+                    settled_ok = False
+                    subagent_settlement = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                     async with self._lock:
                         self._record_audit(
                             AuditKind.RESUME_BLOCKED,
@@ -1616,7 +1622,10 @@ class AuthorizationService:
                         )
                         self._save()
         return {
-            "ok": True,
+            # FIX-02：部分结算（审批/授权已生效，子代理取消失败）不再冒充全部成功；
+            # 上层据此保留 settlement_pending，由既有启动补偿幂等重试，不重跑业务。
+            "ok": settled_ok,
+            "partial": not settled_ok,
             "task_id": task_id,
             "reason": reason,
             "actor": actor,
