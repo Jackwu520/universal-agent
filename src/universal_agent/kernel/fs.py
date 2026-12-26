@@ -223,11 +223,31 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def norm_workspace(raw: str | None) -> str | None:
+    """规范化工作区路径（同工作区判定唯一口径）：空/无效 → None；resolve 后按平台统一大小写。
+
+    R-04 收敛：bootstrap/application.py 与 session/tools.py 原先各持一份逐行相同的
+    `_norm_workspace`，现统一到 kernel 汇点。`None`/空白/解析失败（OSError、RuntimeError、
+    ValueError）→ None；成功返回 `os.path.normcase(str(resolved))`。
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return os.path.normcase(str(resolved))
+
+
 __all__ = [
     "FileChangedDuringWrite",
     "atomic_write_bytes",
     "atomic_write_text",
     "commit_atomic_write",
     "discard_prepared_write",
+    "norm_workspace",
     "prepare_atomic_write",
 ]
