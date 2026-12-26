@@ -115,11 +115,6 @@ export function stopAnnounce(): void {
   releaseAudio()
 }
 
-/** 清空播报去重记录（按需使用，例如切换会话后）。 */
-export function resetAnnounceHistory(): void {
-  spokenKeys.clear()
-}
-
 /**
  * 播报一轮助手回答。不抛异常：调用方 `void announceAnswer(...)` 即可。
  */
