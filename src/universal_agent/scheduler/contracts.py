@@ -438,6 +438,15 @@ class TriggerRecord(StrictModel):
         return self
 
 
+def is_stale_schedule_trigger(schedule: ScheduleDefinition | None, trigger: TriggerRecord) -> bool:
+    """时间调度来源的待处理触发是否已过期（定义缺失/版本变化/已取消或暂停）。"""
+    return (
+        schedule is None
+        or schedule.version != trigger.schedule_version
+        or schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.PAUSED)
+    )
+
+
 def build_trigger_record(
     schedule: ScheduleDefinition,
     *,
@@ -834,6 +843,7 @@ __all__ = [
     "event_dedupe_key_for",
     "event_trigger_id_for",
     "initial_next_fire",
+    "is_stale_schedule_trigger",
     "next_future_after",
     "parse_iso_utc",
     "plan_due",

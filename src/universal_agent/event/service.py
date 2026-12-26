@@ -70,6 +70,15 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_POLL_INTERVAL_S = 1.0
 DEFAULT_MAX_EVENTS_PER_TICK = 100
 
+
+def _valid_rule_state_keys(rules: list[TriggerRule]) -> set[str]:
+    return {
+        rule_state_key(rule.id, rule.version)
+        for rule in rules
+        if rule.status is not RuleStatus.CANCELLED
+    }
+
+
 _MODIFIABLE_RULE_FIELDS = frozenset(
     {
         "event_types",
@@ -323,12 +332,7 @@ class EventTriggerService:
     def _reconcile_sync(self, now: datetime) -> None:
         """同步恢复阶段：取消过期事件触发 + 清理失效规则运行状态。"""
         rules = self._store.list_rules()
-        valid_keys = {
-            rule_state_key(rule.id, rule.version)
-            for rule in rules
-            if rule.status is not RuleStatus.CANCELLED
-        }
-        self._store.prune_rule_states(valid_keys)
+        self._store.prune_rule_states(_valid_rule_state_keys(rules))
         pending = self._trigger_store.list_triggers(
             origin=TriggerOrigin.EVENT, status=TriggerStatus.PENDING
         )
@@ -349,13 +353,7 @@ class EventTriggerService:
                 _LOGGER.warning("cannot cancel stale event trigger %s: %s", trigger.id, exc)
 
     def _prune_rule_states(self) -> None:
-        rules = self._store.list_rules()
-        valid_keys = {
-            rule_state_key(rule.id, rule.version)
-            for rule in rules
-            if rule.status is not RuleStatus.CANCELLED
-        }
-        self._store.prune_rule_states(valid_keys)
+        self._store.prune_rule_states(_valid_rule_state_keys(self._store.list_rules()))
 
     async def _process_pending_events(self, now: datetime) -> int:
         created_total = 0

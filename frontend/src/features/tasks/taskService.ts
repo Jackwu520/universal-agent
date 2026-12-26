@@ -13,8 +13,10 @@ import type {
   SessionDetail,
   SessionMeta,
   SessionStatus,
+  TaskAggregateItem,
   TaskProjection,
   TaskViewRecord,
+  TasksPage,
 } from '../../core/contracts/types'
 import { buildTaskView, sortTasks, type TaskView } from './taskModel'
 
@@ -110,6 +112,11 @@ export function aggregateToView(
   })
 }
 
+/** 聚合分页 → 任务视图列表（列表首屏与分页追加共用同一映射）。 */
+function viewsFromPage(page: TasksPage): TaskView[] {
+  return page.items.map((item) => aggregateToView(item))
+}
+
 /** 任务列表：后端已按 task_id 去重并排除普通聊天，前端不再按会话裁决。 */
 export async function loadTaskOverview(
   _sessions: SessionMeta[],
@@ -118,7 +125,7 @@ export async function loadTaskOverview(
   const page = await api.tasks({ limit: Math.max(limit, 50) })
   if (signal?.aborted) throw new DOMException('aborted', 'AbortError')
   return {
-    tasks: sortTasks(page.items.map((item) => aggregateToView(item))),
+    tasks: sortTasks(viewsFromPage(page)),
     scanned: page.scanned,
     errors: page.errors,
     partial: page.errors > 0,
@@ -128,12 +135,30 @@ export async function loadTaskOverview(
   }
 }
 
-/** 按 task_id 读取单条任务完整视图（兼容 `goal:<session_id>` 只读投影）。 */
-export async function loadTaskView(
-  taskId: string,
+/** 按游标追加一页任务（「加载更多」用；请求/映射与首屏列表保持一致）。 */
+export async function loadTaskPage(
+  cursor: string,
+  limit: number,
+): Promise<{ tasks: TaskView[]; nextCursor: string | null; truncated: boolean }> {
+  const page = await api.tasks({ limit, cursor })
+  return {
+    tasks: viewsFromPage(page),
+    nextCursor: page.next_cursor,
+    truncated: page.truncated,
+  }
+}
+
+/** 把新一页任务按 taskId 去重追加到已有列表（分页期间轮询可能已带回同一任务）。 */
+export function mergeTaskViews(prev: TaskView[], extra: TaskView[]): TaskView[] {
+  const seen = new Set(prev.map((item) => item.taskId))
+  return [...prev, ...extra.filter((item) => !seen.has(item.taskId))]
+}
+
+/** 聚合记录 + 会话细节 → 完整任务视图（不含聚合项的二次请求）。 */
+async function hydrateTaskView(
+  aggregate: TaskViewRecord,
   signal?: AbortSignal,
 ): Promise<TaskView> {
-  const aggregate = await api.task(taskId)
   const sid = aggregate.primary_session_id ?? aggregate.session_id
   let detail: SessionDetail | null = null
   if (sid) {
@@ -150,4 +175,35 @@ export async function loadTaskView(
   view.todos = detail?.todos ?? []
   view.recovery = aggregate.recovery ?? detail?.recovery ?? null
   return view
+}
+
+/** 按 task_id 读取单条任务完整视图（兼容 `goal:<session_id>` 只读投影）。 */
+export async function loadTaskView(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskView> {
+  const aggregate = await api.task(taskId)
+  return hydrateTaskView(aggregate, signal)
+}
+
+export interface TaskDetailBundle {
+  view: TaskView
+  subagents: TaskAggregateItem[]
+}
+
+/**
+ * 任务详情 + 子代理一并读取（R19）：聚合记录只请求一次，子代理与会话细节并行拉取；
+ * 子代理读取失败不影响任务详情（与原先各自 `.catch` 的容错一致）。
+ */
+export async function loadTaskDetail(
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDetailBundle> {
+  const aggregate = await api.task(taskId)
+  const sid = aggregate.primary_session_id ?? aggregate.session_id ?? null
+  const [view, subagents] = await Promise.all([
+    hydrateTaskView(aggregate, signal),
+    sid ? api.subagents(sid, signal).catch(() => null) : Promise.resolve(null),
+  ])
+  return { view, subagents: subagents?.items ?? [] }
 }

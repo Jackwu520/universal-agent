@@ -732,12 +732,12 @@ def _pick_scroll_container(nodes: list[UiNode]) -> tuple[int, int, int, int] | N
     return best
 
 
-def _check_point(info: DeviceInfo, x: int, y: int, role: str) -> None:
-    """坐标必须落在**这台设备**的屏幕内（起点与终点各查一次）。"""
+def _check_point(info: DeviceInfo, x: int, y: int, role: str, *, verb: str = "滑动") -> None:
+    """坐标必须落在**这台设备**的屏幕内（点击与滑动共用同一道边界检查）。"""
     if info.width is None or info.height is None:
         raise MobileError(
             ActionStatus.FAILED,
-            "无法确定屏幕分辨率（wm size 没有返回），不敢滑动：坐标可能落在屏幕外",
+            f"无法确定屏幕分辨率（wm size 没有返回），不敢{verb}：坐标可能落在屏幕外",
         )
     if not (0 <= x < info.width and 0 <= y < info.height):
         raise MobileError(
@@ -1169,17 +1169,7 @@ def _check_bounds(info: DeviceInfo, x: int, y: int) -> None:
     参数层的 `le=20000` 只挡住离谱输入；真正的边界要拿 `wm size` 比。
     越界报 FAILED 而不是 UNREACHABLE：重试同样的坐标没有意义，模型该改参数。
     """
-    if info.width is None or info.height is None:
-        raise MobileError(
-            ActionStatus.FAILED,
-            "无法确定屏幕分辨率（wm size 没有返回），不敢点击：坐标可能落在屏幕外",
-        )
-    if not (0 <= x < info.width and 0 <= y < info.height):
-        raise MobileError(
-            ActionStatus.FAILED,
-            f"坐标 ({x}, {y}) 超出屏幕范围 {info.width}x{info.height}。"
-            "请先用 mobile_observe 确认分辨率与控件 bounds",
-        )
+    _check_point(info, x, y, "坐标", verb="点击")
 
 
 def _describe_frame(snapshot: MobileSnapshot) -> str:
@@ -1632,6 +1622,51 @@ def build_mobile_tools(
         )
         return ([image] if image is not None else []), extra
 
+    async def _observe_before(target: str, action: str) -> MobileSnapshot | ToolOutcome:
+        """写动作共用的动作前状态门：观察这一屏，看不见界面就拒绝（设备不被触碰）。
+
+        熄屏 / 锁屏时控件树里读到的不是应用界面，既不知道会操作哪里，事后也无法验证，
+        所以在动作发出之前拦下——与敏感拒绝同理。
+        """
+        try:
+            before = await _observed()
+        except MobileError as exc:
+            return _failure(target, exc)
+        if before.unseen is not None:
+            return _unseen_refusal(target, action, before)
+        return before
+
+    async def _typing_guard(target: str, action: str) -> MobileSnapshot | ToolOutcome:
+        """输入类动作共用的动作前检查：观察 → 屏幕可见 → 整屏敏感（交易入口/密码框）。
+
+        顺序不能反：熄屏时控件树为空，敏感特征无从匹配，必须先拦「看不见」。
+        """
+        snapshot = await _observe_before(target, action)
+        if isinstance(snapshot, ToolOutcome):
+            return snapshot
+        hit = assess_typing(snapshot)
+        if hit is not None:
+            return _sensitive_refusal(target, action, hit, snapshot)
+        return snapshot
+
+    async def _unicode_guard(target: str, text: str) -> ToolOutcome | None:
+        """字符域门：设备输入法打不了这段文字就拒绝，且不碰设备（input_text/set_text 共用）。"""
+        try:
+            unicode_ok = await store.unicode_text_supported()
+        except MobileError as exc:
+            return _failure(target, exc)
+        problem = input_text_problem(text, unicode_ok=unicode_ok)
+        if problem is None:
+            return None
+        return _failure(target, MobileError(ActionStatus.FAILED, problem))
+
+    async def _finish_action(
+        target: str, header: str, verdict: Verdict, after: MobileSnapshot
+    ) -> ToolOutcome:
+        """写动作共用的收尾：判定未确认时附图，再把判定统一变成 ToolOutcome。"""
+        images, extra = await _view_on_failure(target, verdict, after)
+        return _action_outcome(target, header, verdict, after, images=images, extra=extra)
+
     async def device_info(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
         try:
             info = await store.device_info()
@@ -1960,8 +1995,7 @@ def build_mobile_tools(
         except MobileError as exc:
             return _failure(target, exc)
         verdict = _after_unseen(after, "点击") or verify_tap(before, after, x, y)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(target, f"已点击 {what}", verdict, after, images=images, extra=extra)
+        return await _finish_action(target, f"已点击 {what}", verdict, after)
 
     async def press_key(ctx: ToolContext, args: KeyArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
@@ -1986,10 +2020,7 @@ def build_mobile_tools(
             # verify_key 内部已经处理了"动作之后看不见"这一支，不必再套 _after_unseen：
             # 那个返回的是 SwipeVerdict（带位移测量），对按键来说 movement 没有意义。
             verdict = verify_key(before, after, args.key)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
-            target, f"已按下系统键「{args.key}」", verdict, after, images=images, extra=extra
-        )
+        return await _finish_action(target, f"已按下系统键「{args.key}」", verdict, after)
 
     async def input_text(ctx: ToolContext, args: TextArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
@@ -1997,49 +2028,33 @@ def build_mobile_tools(
         # 先去观察两次屏幕没有意义。但"设备能不能打中文"必须问设备（用户随时可能换输入法），
         # 所以先花一次 adb 往返拿这个能力，再判字符域。store 里还会再判一次，
         # 那是给"不经过工具层"的调用方留的门。
+        rejected = await _unicode_guard(target, args.text)
+        if rejected is not None:
+            return rejected
+        before = await _typing_guard(target, f"输入「{args.text}」")
+        if isinstance(before, ToolOutcome):
+            return before
         try:
-            unicode_ok = await store.unicode_text_supported()
-        except MobileError as exc:
-            return _failure(target, exc)
-        problem = input_text_problem(args.text, unicode_ok=unicode_ok)
-        if problem is not None:
-            return _failure(target, MobileError(ActionStatus.FAILED, problem))
-        try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, f"输入「{args.text}」", before)
-            hit = assess_typing(before)
-            if hit is not None:
-                return _sensitive_refusal(target, f"输入「{args.text}」", hit, before)
             await store.input_text(args.text)
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
         verdict = _after_unseen(after, "输入") or verify_text(before, after, args.text)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
-            target, f"已输入「{args.text}」", verdict, after, images=images, extra=extra
-        )
+        return await _finish_action(target, f"已输入「{args.text}」", verdict, after)
 
     async def clear_text(ctx: ToolContext, args: NoArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
+        # 与 input_text 同一道门：清空也是往别人的输入框里写，支付页与密码框上不做。
+        before = await _typing_guard(target, "清空输入框")
+        if isinstance(before, ToolOutcome):
+            return before
         try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, "清空输入框", before)
-            # 与 input_text 同一道门：清空也是往别人的输入框里写，支付页与密码框上不做。
-            hit = assess_typing(before)
-            if hit is not None:
-                return _sensitive_refusal(target, "清空输入框", hit, before)
             await store.clear_text()
             after = await store.observe()
         except MobileError as exc:
             return _failure(target, exc)
         verdict = _after_unseen(after, "清空") or verify_cleared(before, after)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
-            target, "已请求清空输入框", verdict, after, images=images, extra=extra
-        )
+        return await _finish_action(target, "已请求清空输入框", verdict, after)
 
     async def set_text(ctx: ToolContext, args: SetTextArgs) -> ToolOutcome:
         """把输入框的内容替换成 `text`：点框拿焦点 → 清空 → 输入 → 判"框里是不是它"。
@@ -2053,20 +2068,13 @@ def build_mobile_tools(
         target = f"mobile:{store.serial}"
         # 字符域与 input_text 同一道门，且在碰设备之前判：设备不支持中文时
         # 连点那一指都不该点——点了会清掉用户框里的字，却填不进新内容。
+        rejected = await _unicode_guard(target, args.text)
+        if rejected is not None:
+            return rejected
+        before = await _typing_guard(target, f"在输入框里填「{args.text}」")
+        if isinstance(before, ToolOutcome):
+            return before
         try:
-            unicode_ok = await store.unicode_text_supported()
-        except MobileError as exc:
-            return _failure(target, exc)
-        problem = input_text_problem(args.text, unicode_ok=unicode_ok)
-        if problem is not None:
-            return _failure(target, MobileError(ActionStatus.FAILED, problem))
-        try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, f"在输入框里填「{args.text}」", before)
-            hit = assess_typing(before)
-            if hit is not None:
-                return _sensitive_refusal(target, f"在输入框里填「{args.text}」", hit, before)
             where = "输入框"
             center = _field_center(before, args)
             if center is not None:
@@ -2080,14 +2088,11 @@ def build_mobile_tools(
         except MobileError as exc:
             return _failure(target, exc)
         verdict = _after_unseen(after, "输入") or verify_set_text(before, after, args.text)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
+        return await _finish_action(
             target,
             f"已在{where}里填入「{args.text}」（先清空再填）",
             verdict,
             after,
-            images=images,
-            extra=extra,
         )
 
     async def list_apps(ctx: ToolContext, args: ListAppsArgs) -> ToolOutcome:
@@ -2154,15 +2159,7 @@ def build_mobile_tools(
             return _failure(target, exc)
         verdict = verify_launch(before, after, package)
         # header 只说"发出请求"，不说"已打开"：打开与否由 verdict 回答。
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
-            target,
-            f"已请求启动 {package}{resolution}",
-            verdict,
-            after,
-            images=images,
-            extra=extra,
-        )
+        return await _finish_action(target, f"已请求启动 {package}{resolution}", verdict, after)
 
     async def wait_for(ctx: ToolContext, args: WaitArgs) -> ToolOutcome:
         """等界面就绪。等到了给证据，等不到说"没等到"，不说"失败"。"""
@@ -2352,10 +2349,10 @@ def build_mobile_tools(
 
     async def swipe(ctx: ToolContext, args: SwipeArgs) -> ToolOutcome:
         target = f"mobile:{store.serial}"
+        before = await _observe_before(target, "滑动")
+        if isinstance(before, ToolOutcome):
+            return before
         try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, "滑动", before)
             # 几何校验放在动作**之前**：坐标不对就不该碰设备（越界/太短/落在手势带里，
             # 这三件事都在服务端就能判定，让设备去执行一次错的滑动没有任何收益）。
             _check_swipe(before.device, args)
@@ -2576,14 +2573,11 @@ def build_mobile_tools(
                     "② 滚轮被页面变化带走或它不接受拖动。先看附图或重新观察再决定"
                 ),
             )
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
+        return await _finish_action(
             target,
             f"已尝试把「{found.label()}」拨到「{args.value}」",
             verdict,
             after,
-            images=images,
-            extra=extra,
         )
 
     async def scroll_to(ctx: ToolContext, args: ScrollToArgs) -> ToolOutcome:
@@ -2594,12 +2588,9 @@ def build_mobile_tools(
         而在裸滑动里是要模型自己解释的失败。
         """
         target = f"mobile:{store.serial}"
-        try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, "滚动搜索", before)
-        except MobileError as exc:
-            return _failure(target, exc)
+        before = await _observe_before(target, "滚动搜索")
+        if isinstance(before, ToolOutcome):
+            return before
 
         def find_in(nodes: list[UiNode]) -> UiNode | None:
             if args.text is not None:
@@ -2734,21 +2725,12 @@ def build_mobile_tools(
                         f"要点它就调 mobile_tap(node={located.index})——编号来自这份最新快照"
                     ),
                 )
-                images, extra = await _view_on_failure(target, verdict, after)
-                return _action_outcome(
-                    target,
-                    f"已滚动 {swipes} 屏找到「{wanted}」",
-                    verdict,
-                    after,
-                    images=images,
-                    extra=extra,
+                return await _finish_action(
+                    target, f"已滚动 {swipes} 屏找到「{wanted}」", verdict, after
                 )
 
         if lost is not None:
-            images, extra = await _view_on_failure(target, lost, after)
-            return _action_outcome(
-                target, f"滚动搜索「{wanted}」中断", lost, after, images=images, extra=extra
-            )
+            return await _finish_action(target, f"滚动搜索「{wanted}」中断", lost, after)
         verdict = Verdict(
             status=ActionStatus.MISMATCH,
             verification="insufficient",
@@ -2768,12 +2750,9 @@ def build_mobile_tools(
     async def swipe_page(ctx: ToolContext, args: SwipePageArgs) -> ToolOutcome:
         """按页滑动：坐标由代码算，模型只说方向和页数。逐页判定，出事即停。"""
         target = f"mobile:{store.serial}"
-        try:
-            before = await _observed()
-            if before.unseen is not None:
-                return _unseen_refusal(target, "翻页", before)
-        except MobileError as exc:
-            return _failure(target, exc)
+        before = await _observe_before(target, "翻页")
+        if isinstance(before, ToolOutcome):
+            return before
 
         info = before.device
         assert info.width is not None and info.height is not None  # 翻页的前提：知道屏幕多大
@@ -2898,14 +2877,11 @@ def build_mobile_tools(
             else:  # value_changed：位移没到阈值但控件值变了（比如拨轮），也算翻过去了
                 moves.append(f"第 {page} 页：{verdict.detail}")
         if interrupted is not None:
-            images, extra = await _view_on_failure(target, interrupted, after)
-            return _action_outcome(
+            return await _finish_action(
                 target,
                 f"已尝试{'竖' if vertical else '横'}向翻页 {args.direction} ×{args.pages}",
                 interrupted,
                 after,
-                images=images,
-                extra=extra,
             )
         final = Verdict(
             status=ActionStatus.SUCCEEDED,
@@ -2933,14 +2909,11 @@ def build_mobile_tools(
         except MobileError as exc:
             return _failure(target, exc)
         verdict = verify_open_uri(before, after, package)
-        images, extra = await _view_on_failure(target, verdict, after)
-        return _action_outcome(
+        return await _finish_action(
             target,
             f"已请求打开 {args.uri}" + (f"（目标包 {package}）" if package else ""),
             verdict,
             after,
-            images=images,
-            extra=extra,
         )
 
     # 描述随开关变。开关关着时，什么时候看图要模型自己决定；开着时它每一步都看得见，

@@ -36,8 +36,8 @@ from universal_agent.interfaces.api.product_support import (
 from universal_agent.interfaces.api.product_views import (
     count_tool_calls,
     first_user_text,
+    iter_product_event_views,
     last_assistant_summary,
-    product_event_view,
     recovery_view,
     reverify_goal,
     serialize_legacy_goal_view,
@@ -693,9 +693,7 @@ def register_task_routes(
         all_events = log.events
         latest = all_events[-1].seq if all_events else -1
         selected = [
-            view
-            for event in all_events
-            if event.seq > after_seq and (view := product_event_view(event)) is not None
+            view for _, view in iter_product_event_views(all_events, after_seq) if view is not None
         ]
         has_more = len(selected) > limit
         selected = selected[:limit]
@@ -739,10 +737,7 @@ def register_task_routes(
             while True:
                 log = current_log() or fresh
                 emitted = 0
-                for event in list(log.events):
-                    if event.seq <= cursor:
-                        continue
-                    view = product_event_view(event)
+                for event, view in iter_product_event_views(list(log.events), cursor):
                     if view is None:
                         cursor = event.seq
                         continue

@@ -72,6 +72,16 @@ class EventQueueFullError(RuntimeError):
     """待处理事件积压超过 `max_pending_events`（有界背压，拒绝新事件）。"""
 
 
+def _write_json(path: Path, payload: Any) -> None:
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _rule_with_status(rule: TriggerRule, status: RuleStatus, now: datetime) -> TriggerRule:
+    return TriggerRule.model_validate(
+        {**rule.model_dump(), "status": status, "updated_at": to_utc(now)}
+    )
+
+
 class EventLifecycleStatus(StrEnum):
     PENDING = "pending"
     PROCESSED = "processed"
@@ -259,16 +269,18 @@ class EventStore:
         return raw
 
     def _write_rules_unlocked(self) -> None:
-        payload = [rule.model_dump(mode="json") for rule in self._rules.values()]
-        _atomic_write_text(self.rules_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        _write_json(
+            self.rules_path, [rule.model_dump(mode="json") for rule in self._rules.values()]
+        )
 
     def _write_events_unlocked(self) -> None:
-        payload = [stored.model_dump(mode="json") for stored in self._events.values()]
-        _atomic_write_text(self.events_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        _write_json(self.events_path, [s.model_dump(mode="json") for s in self._events.values()])
 
     def _write_state_unlocked(self) -> None:
-        payload = {key: state.model_dump(mode="json") for key, state in self._states.items()}
-        _atomic_write_text(self.state_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        _write_json(
+            self.state_path,
+            {key: state.model_dump(mode="json") for key, state in self._states.items()},
+        )
 
     # ------------------------------------------------------------ 规则 CRUD
 
@@ -314,13 +326,7 @@ class EventStore:
                 raise ValueError(f"cannot pause cancelled rule {rule_id!r}")
             if rule.status is RuleStatus.PAUSED:
                 return rule
-            updated = TriggerRule.model_validate(
-                {
-                    **rule.model_dump(),
-                    "status": RuleStatus.PAUSED,
-                    "updated_at": to_utc(now),
-                }
-            )
+            updated = _rule_with_status(rule, RuleStatus.PAUSED, now)
             self._rules[rule_id] = updated
             self._write_rules_unlocked()
             return updated
@@ -335,13 +341,7 @@ class EventStore:
                 raise ValueError(f"cannot resume cancelled rule {rule_id!r}")
             if rule.status is RuleStatus.ACTIVE:
                 return rule
-            updated = TriggerRule.model_validate(
-                {
-                    **rule.model_dump(),
-                    "status": RuleStatus.ACTIVE,
-                    "updated_at": to_utc(now),
-                }
-            )
+            updated = _rule_with_status(rule, RuleStatus.ACTIVE, now)
             self._rules[rule_id] = updated
             self._write_rules_unlocked()
             return updated
@@ -352,13 +352,7 @@ class EventStore:
             rule = self._rules.get(rule_id)
             if rule is None or rule.status is RuleStatus.CANCELLED:
                 return False
-            updated = TriggerRule.model_validate(
-                {
-                    **rule.model_dump(),
-                    "status": RuleStatus.CANCELLED,
-                    "updated_at": to_utc(now),
-                }
-            )
+            updated = _rule_with_status(rule, RuleStatus.CANCELLED, now)
             self._rules[rule_id] = updated
             self._write_rules_unlocked()
             return True

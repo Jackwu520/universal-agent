@@ -218,14 +218,20 @@ class ReminderStore:
         stored = self._scheduler.add_schedule(schedule)
         return _to_reminder(stored)
 
-    def get(self, reminder_id: str) -> Reminder | None:
-        self.load()
+    def _active_schedule(self, reminder_id: str) -> ScheduleDefinition | None:
         schedule = self._scheduler.get_schedule(reminder_id)
         if (
             schedule is None
             or schedule.kind is not ScheduleKind.REMINDER
             or schedule.status is ScheduleStatus.CANCELLED
         ):
+            return None
+        return schedule
+
+    def get(self, reminder_id: str) -> Reminder | None:
+        self.load()
+        schedule = self._active_schedule(reminder_id)
+        if schedule is None:
             return None
         return _to_reminder(schedule)
 
@@ -244,12 +250,7 @@ class ReminderStore:
     def cancel(self, reminder_id: str) -> bool:
         """取消提醒（对外语义仍是删除/不再出现）。返回是否真的取消了。"""
         self.load()
-        schedule = self._scheduler.get_schedule(reminder_id)
-        if (
-            schedule is None
-            or schedule.kind is not ScheduleKind.REMINDER
-            or schedule.status is ScheduleStatus.CANCELLED
-        ):
+        if self._active_schedule(reminder_id) is None:
             return False
         return self._scheduler.cancel_schedule(reminder_id, now=self._clock.now())
 
@@ -261,12 +262,8 @@ class ReminderStore:
         due_at: datetime | None = None,
     ) -> Reminder:
         self.load()
-        schedule = self._scheduler.get_schedule(reminder_id)
-        if (
-            schedule is None
-            or schedule.kind is not ScheduleKind.REMINDER
-            or schedule.status is ScheduleStatus.CANCELLED
-        ):
+        schedule = self._active_schedule(reminder_id)
+        if schedule is None:
             raise KeyError(reminder_id)
         changes: dict[str, Any] = {}
         if text is not None:

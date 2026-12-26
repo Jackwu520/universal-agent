@@ -12,15 +12,9 @@ import type {
   ScheduleView,
   TriggerView,
 } from '../../core/contracts/types'
+import { formatDateTime as formatTime } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
-
-function formatTime(iso: string | undefined | null): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
+import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 function Unavailable({ feature, what }: { feature: string; what: string }) {
   return (
@@ -31,6 +25,36 @@ function Unavailable({ feature, what }: { feature: string; what: string }) {
         不模拟、不伪造数据。
       </span>
     </div>
+  )
+}
+
+/** 调度定义与事件规则共用的「暂停 / 恢复 / 取消」操作组，禁用条件一致。 */
+function LifecycleActions({
+  status,
+  busy,
+  cancelDone = false,
+  onAction,
+}: {
+  status?: string
+  busy: boolean
+  cancelDone?: boolean
+  onAction: (action: 'pause' | 'resume' | 'cancel') => void
+}) {
+  return (
+    <>
+      <OpsActionButton onClick={() => onAction('pause')} disabled={busy || status !== 'active'}>
+        暂停
+      </OpsActionButton>
+      <OpsActionButton onClick={() => onAction('resume')} disabled={busy || status !== 'paused'}>
+        恢复
+      </OpsActionButton>
+      <OpsActionButton
+        onClick={() => onAction('cancel')}
+        disabled={busy || status === 'cancelled' || cancelDone}
+      >
+        取消
+      </OpsActionButton>
+    </>
   )
 }
 
@@ -189,16 +213,8 @@ export function SchedulePanel() {
   const features = info?.features
   return (
     <div className="ops__pane">
-      {error && (
-        <div className="err" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      )}
+      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <section className="ops__section">
         <h3 className="ops__h3">
@@ -264,7 +280,7 @@ export function SchedulePanel() {
               </div>
             </div>
             {reminders.length === 0 ? (
-              <p className="ops__empty">没有提醒。</p>
+              <OpsEmpty>没有提醒。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {reminders.map((item) => (
@@ -276,14 +292,12 @@ export function SchedulePanel() {
                       {item.done ? ' · 已完成' : ''}
                     </span>
                     <span className="ops__spacer" />
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
+                    <OpsActionButton
                       onClick={() => void act(() => api.deleteReminder(item.id), '已取消提醒')}
                       disabled={busy}
                     >
                       取消
-                    </button>
+                    </OpsActionButton>
                   </li>
                 ))}
               </ul>
@@ -308,7 +322,7 @@ export function SchedulePanel() {
         ) : (
           <>
             {schedules.length === 0 ? (
-              <p className="ops__empty">没有调度定义。</p>
+              <OpsEmpty>没有调度定义。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {schedules.map((item) => (
@@ -320,43 +334,28 @@ export function SchedulePanel() {
                       下次 {formatTime(item.next_fire_at)} · 已触发 {item.fire_count ?? 0} 次
                     </span>
                     <span className="ops__spacer" />
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
-                      onClick={() =>
-                        void act(() => api.scheduleAction(item.id, 'pause'), '调度已暂停')
+                    <LifecycleActions
+                      status={item.status}
+                      busy={busy}
+                      cancelDone={item.status === 'completed'}
+                      onAction={(action) =>
+                        void act(
+                          () => api.scheduleAction(item.id, action),
+                          action === 'pause'
+                            ? '调度已暂停'
+                            : action === 'resume'
+                              ? '调度已恢复'
+                              : '调度已取消',
+                        )
                       }
-                      disabled={busy || item.status !== 'active'}
-                    >
-                      暂停
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
-                      onClick={() =>
-                        void act(() => api.scheduleAction(item.id, 'resume'), '调度已恢复')
-                      }
-                      disabled={busy || item.status !== 'paused'}
-                    >
-                      恢复
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
-                      onClick={() =>
-                        void act(() => api.scheduleAction(item.id, 'cancel'), '调度已取消')
-                      }
-                      disabled={busy || item.status === 'cancelled' || item.status === 'completed'}
-                    >
-                      取消
-                    </button>
+                    />
                   </li>
                 ))}
               </ul>
             )}
             <h4 className="ops__h4">最近触发（{triggers.length}）</h4>
             {triggers.length === 0 ? (
-              <p className="ops__empty">还没有触发记录。</p>
+              <OpsEmpty>还没有触发记录。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {triggers.map((item) => (
@@ -385,7 +384,7 @@ export function SchedulePanel() {
         ) : unavailable.event_rules ? (
           <Unavailable feature={unavailable.event_rules} what="事件规则查询" />
         ) : rules.length === 0 ? (
-          <p className="ops__empty">没有事件触发规则。</p>
+          <OpsEmpty>没有事件触发规则。</OpsEmpty>
         ) : (
           <>
             <ul className="ops__list">
@@ -397,42 +396,26 @@ export function SchedulePanel() {
                     {item.intent ?? '—'} · 事件类型 {(item.event_types ?? []).join(', ')}
                   </span>
                   <span className="ops__spacer" />
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() =>
-                      void act(() => api.eventRuleAction(item.id, 'pause'), '规则已暂停')
+                  <LifecycleActions
+                    status={item.status}
+                    busy={busy}
+                    onAction={(action) =>
+                      void act(
+                        () => api.eventRuleAction(item.id, action),
+                        action === 'pause'
+                          ? '规则已暂停'
+                          : action === 'resume'
+                            ? '规则已恢复'
+                            : '规则已取消',
+                      )
                     }
-                    disabled={busy || item.status !== 'active'}
-                  >
-                    暂停
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() =>
-                      void act(() => api.eventRuleAction(item.id, 'resume'), '规则已恢复')
-                    }
-                    disabled={busy || item.status !== 'paused'}
-                  >
-                    恢复
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() =>
-                      void act(() => api.eventRuleAction(item.id, 'cancel'), '规则已取消')
-                    }
-                    disabled={busy || item.status === 'cancelled'}
-                  >
-                    取消
-                  </button>
+                  />
                 </li>
               ))}
             </ul>
             <h4 className="ops__h4">事件触发记录（{ruleTriggers.length}）</h4>
             {ruleTriggers.length === 0 ? (
-              <p className="ops__empty">还没有事件触发记录。</p>
+              <OpsEmpty>还没有事件触发记录。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {ruleTriggers.map((item) => (
@@ -468,7 +451,7 @@ export function SchedulePanel() {
               </p>
             )}
             {hbTasks.length === 0 ? (
-              <p className="ops__empty">没有心跳任务。</p>
+              <OpsEmpty>没有心跳任务。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {hbTasks.map((item) => {
@@ -481,46 +464,38 @@ export function SchedulePanel() {
                         <span className="ops__text ops__text--inline">{task.title}</span>
                         <code className="ops__id">{task.task_id}</code>
                         <span className="ops__spacer" />
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--tiny"
+                        <OpsActionButton
                           onClick={() =>
                             void act(() => api.heartbeatAction(task.task_id, 'run-now'), '已请求立即检查一次')
                           }
                           disabled={busy || status !== 'active'}
                         >
                           立即检查
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--tiny"
+                        </OpsActionButton>
+                        <OpsActionButton
                           onClick={() =>
                             void act(() => api.heartbeatAction(task.task_id, 'pause'), '心跳任务已暂停')
                           }
                           disabled={busy || status !== 'active'}
                         >
                           暂停
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--tiny"
+                        </OpsActionButton>
+                        <OpsActionButton
                           onClick={() =>
                             void act(() => api.heartbeatAction(task.task_id, 'resume'), '心跳任务已恢复')
                           }
                           disabled={busy || status !== 'paused'}
                         >
                           恢复
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn--ghost btn--tiny"
+                        </OpsActionButton>
+                        <OpsActionButton
                           onClick={() =>
                             void act(() => api.heartbeatAction(task.task_id, 'cancel'), '心跳任务已取消')
                           }
                           disabled={busy || status === 'cancelled'}
                         >
                           取消
-                        </button>
+                        </OpsActionButton>
                       </div>
                       <p className="ops__meta">
                         目标：{task.objective} · 下次检查 {formatTime(task.next_check_at)} · 上次{' '}
@@ -562,7 +537,7 @@ export function SchedulePanel() {
               </p>
             )}
             {decisions.length === 0 ? (
-              <p className="ops__empty">还没有主动决策记录。</p>
+              <OpsEmpty>还没有主动决策记录。</OpsEmpty>
             ) : (
               <ul className="ops__list">
                 {decisions.map((item) => (

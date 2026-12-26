@@ -14,7 +14,7 @@
 - 活动任务 / 最近变更摘要由 bootstrap 闭包注入（`context` 域不 import `task`/`tool`），
   闭包抛异常、返回空值或非字符串 → 省略对应行。
 
-本模块只依赖标准库与 `model.prompt`（`ContextSource` / `SourceBlock`）。
+本模块只依赖标准库、`kernel.text` 截断原语与 `model.prompt`（`ContextSource` / `SourceBlock`）。
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from universal_agent.kernel.text import clip_text
 from universal_agent.model.prompt import (
     ContextSource,
     SourceBlock,
@@ -133,11 +134,9 @@ def _fit_lines(lines: list[str], max_chars: int) -> str:
         used += cost
     if not kept:
         first = lines[0]
-        if len(first) <= max_chars:
-            return first
         if max_chars == 1:
             return first[:1]
-        return first[: max_chars - 1] + "…"
+        return clip_text(first, max_chars, strip=False)
     body = "\n".join(kept)
     if len(kept) < len(lines) and len(body) + 2 <= max_chars:
         body += "\n…"

@@ -107,8 +107,32 @@ def unified_diff_text(before: str | None, after: str, *, path: str) -> tuple[str
     return text[:DIFF_MAX_CHARS], truncated
 
 
-def _sha256(raw: bytes) -> str:
+def sha256_hex(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def plan_text_replacement(
+    text: str,
+    *,
+    old_string: str,
+    new_string: str,
+    replace_all: bool,
+    path: str,
+) -> tuple[str, bytes, int] | str:
+    """校验 old_string 的匹配次数并计算替换结果（`edit_file` 与 `propose_patch` 共用）。
+
+    匹配不合法时返回错误提示字符串；合法时返回
+    `(替换后文本, UTF-8 字节, 实际替换次数)`。
+    """
+    count = text.count(old_string)
+    if count == 0:
+        return f"old_string not found in {path}"
+    if count > 1 and not replace_all:
+        return (
+            f"old_string matches {count} times in {path}; add more context or set replace_all=true"
+        )
+    updated = text.replace(old_string, new_string, -1 if replace_all else 1)
+    return updated, updated.encode("utf-8"), count if replace_all else 1
 
 
 @dataclass(frozen=True)
@@ -388,7 +412,7 @@ async def apply_pending(
             f"proposed content for change {record.id} is missing or unreadable",
             value={"change_id": record.id},
         )
-    if _sha256(after) != record.sha_after:
+    if sha256_hex(after) != record.sha_after:
         raise ChangeError(
             str(ErrorCode.TOOL_FAILED),
             f"proposed content for change {record.id} does not match its recorded sha256",
@@ -397,7 +421,7 @@ async def apply_pending(
     target = workspace.resolve(record.path)
     rel = workspace.display(target)
     current_raw = await asyncio.to_thread(target.read_bytes) if target.is_file() else None
-    current_sha = _sha256(current_raw) if current_raw is not None else None
+    current_sha = sha256_hex(current_raw) if current_raw is not None else None
     if current_sha != record.sha_before:
         raise ChangeError(
             str(ErrorCode.FS_STALE_VERSION),
@@ -487,7 +511,7 @@ async def revert_record(
     target = workspace.resolve(record.path)
     rel = workspace.display(target)
     current_raw = await asyncio.to_thread(target.read_bytes) if target.is_file() else None
-    current_sha = _sha256(current_raw) if current_raw is not None else None
+    current_sha = sha256_hex(current_raw) if current_raw is not None else None
     if current_sha != record.sha_after and not force:
         raise ChangeError(
             str(ErrorCode.FS_STALE_VERSION),
@@ -504,7 +528,7 @@ async def revert_record(
                 # 删除前复核文件仍等于刚才校验的版本，缩小并发修改窗口（R2）；
                 # unlink 本身同步执行，与后续台账登记之间没有 await（取消安全）。
                 latest_raw = await asyncio.to_thread(target.read_bytes)
-                if _sha256(latest_raw) != current_sha:
+                if sha256_hex(latest_raw) != current_sha:
                     raise ChangeError(
                         str(ErrorCode.FS_STALE_VERSION),
                         (
@@ -568,7 +592,7 @@ async def revert_record(
         session_id=session_id,
         after_size=len(before),
     )
-    restored_sha = _sha256(before)
+    restored_sha = sha256_hex(before)
     if observation is not None:
         observation.record(session_id, rel, restored_sha)
     journal.set_status(record.id, REVERTED)
@@ -650,7 +674,9 @@ __all__ = [
     "ChangeRecord",
     "ObservationSink",
     "apply_pending",
+    "plan_text_replacement",
     "revert_record",
     "revert_session_changes",
+    "sha256_hex",
     "unified_diff_text",
 ]

@@ -7,7 +7,9 @@ import type {
   ExperienceStatus,
   ExperienceType,
 } from '../../core/contracts/types'
+import { formatDateTime as formatTime } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 const STATUS_LABEL: Record<string, string> = {
   candidate: '候选',
@@ -19,14 +21,6 @@ const TYPE_LABEL: Record<string, string> = {
   solution: '解决方案',
   procedure: '流程',
   pitfall: '踩坑',
-}
-
-function formatTime(iso: string | undefined | null): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 export function ExperiencePanel() {
@@ -192,16 +186,8 @@ export function ExperiencePanel() {
         </button>
       </div>
 
-      {error && (
-        <div className="err" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      )}
+      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
       <p className="ops__hint">
         共 {total} 条经验；新写入一律为「候选」，确认/否决由状态机裁决（否决后不可复活）。
         观察（逐字摘录）与推断（未验证）分开展示；来源追溯只回事件序号与类型，不返回事件正文。
@@ -269,8 +255,8 @@ export function ExperiencePanel() {
         </div>
       </div>
 
-      {loading && items.length === 0 && <p className="ops__empty">正在读取经验…</p>}
-      {!loading && items.length === 0 && !error && <p className="ops__empty">没有符合条件的经验。</p>}
+      {loading && items.length === 0 && <OpsEmpty>正在读取经验…</OpsEmpty>}
+      {!loading && items.length === 0 && !error && <OpsEmpty>没有符合条件的经验。</OpsEmpty>}
 
       <ul className="ops__list">
         {items.map((item) => {
@@ -286,42 +272,26 @@ export function ExperiencePanel() {
                 <span className="tag tag--soft">{item.scope}</span>
                 <span className="ops__meta">{formatTime(item.updated_at ?? item.created)}</span>
                 <span className="ops__spacer" />
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--tiny"
-                  onClick={() => void inspect(item.id)}
-                >
-                  来源 / 证据
-                </button>
+                <OpsActionButton onClick={() => void inspect(item.id)}>来源 / 证据</OpsActionButton>
                 {state === 'candidate' && (
                   <>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
+                    <OpsActionButton
                       onClick={() => void decide(item, true)}
                       disabled={busy}
                     >
                       确认
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--tiny"
+                    </OpsActionButton>
+                    <OpsActionButton
                       onClick={() => void decide(item, false)}
                       disabled={busy}
                     >
                       否决
-                    </button>
+                    </OpsActionButton>
                   </>
                 )}
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--tiny"
-                  onClick={() => void remove(item)}
-                  disabled={busy}
-                >
-                  <Icon name="trash" size={12} />
+                <OpsActionButton icon="trash" onClick={() => void remove(item)} disabled={busy}>
                   删除
-                </button>
+                </OpsActionButton>
               </div>
               <p className="ops__text">{item.text}</p>
               {meta && (meta.conditions?.length ?? 0) > 0 && (

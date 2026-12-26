@@ -29,7 +29,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from universal_agent.agent.runtime_events import (
     EVENT_NOTICE,
@@ -60,6 +60,7 @@ from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
+    to_utc,
 )
 from universal_agent.scheduler.contracts import (
     MissedPolicy,
@@ -77,6 +78,8 @@ _LOGGER = logging.getLogger(__name__)
 
 _EMPTY = object()
 """区分「未提供」与显式 `None`（用于可清空配置字段）。"""
+
+_Number = TypeVar("_Number", int, float)
 
 
 class HeartbeatError(ValueError):
@@ -191,21 +194,21 @@ class HeartbeatService:
         return frozenset(self._inflight)
 
     def _now(self) -> datetime:
-        return self._clock.now().astimezone(UTC)
+        return to_utc(self._clock.now())
+
+    @staticmethod
+    def _lock_for(locks: dict[str, asyncio.Lock], key: str) -> asyncio.Lock:
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
 
     def _task_lock(self, task_id: str) -> asyncio.Lock:
-        lock = self._task_locks.get(task_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._task_locks[task_id] = lock
-        return lock
+        return self._lock_for(self._task_locks, task_id)
 
     def _check_lock(self, task_id: str) -> asyncio.Lock:
-        lock = self._check_locks.get(task_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._check_locks[task_id] = lock
-        return lock
+        return self._lock_for(self._check_locks, task_id)
 
     # ------------------------------------------------------------ 装配
 
@@ -396,6 +399,10 @@ class HeartbeatService:
 
     # ------------------------------------------------------------ 预算与策略计算
 
+    @staticmethod
+    def _cap(global_limit: _Number, task_limit: _Number | None) -> _Number:
+        return global_limit if task_limit is None else min(global_limit, task_limit)
+
     def _effective_interval(self, task: HeartbeatTask) -> float:
         raw = task.interval_seconds or self._config.default_interval_s
         return max(
@@ -404,28 +411,16 @@ class HeartbeatService:
         )
 
     def _effective_max_checks(self, task: HeartbeatTask) -> int:
-        limit = self._config.max_checks_per_day
-        if task.budget.max_checks_per_day is not None:
-            limit = min(limit, task.budget.max_checks_per_day)
-        return limit
+        return self._cap(self._config.max_checks_per_day, task.budget.max_checks_per_day)
 
     def _effective_max_tokens_day(self, task: HeartbeatTask) -> int:
-        limit = self._config.max_tokens_per_day
-        if task.budget.max_tokens_per_day is not None:
-            limit = min(limit, task.budget.max_tokens_per_day)
-        return limit
+        return self._cap(self._config.max_tokens_per_day, task.budget.max_tokens_per_day)
 
     def _effective_max_tokens_check(self, task: HeartbeatTask) -> int:
-        limit = self._config.max_tokens_per_check
-        if task.budget.max_tokens_per_check is not None:
-            limit = min(limit, task.budget.max_tokens_per_check)
-        return limit
+        return self._cap(self._config.max_tokens_per_check, task.budget.max_tokens_per_check)
 
     def _effective_duration(self, task: HeartbeatTask) -> float:
-        limit = self._config.max_check_duration_s
-        if task.budget.max_duration_s is not None:
-            limit = min(limit, task.budget.max_duration_s)
-        return limit
+        return self._cap(self._config.max_check_duration_s, task.budget.max_duration_s)
 
     def _effective_policy(self, task: HeartbeatTask) -> ResourcePolicy:
         return task.resource_policy or self._config.resource_policy
@@ -728,6 +723,26 @@ class HeartbeatService:
             )
         )
 
+    def _record_status_change(
+        self,
+        task_id: str,
+        *,
+        old: HeartbeatTaskStatus,
+        new: HeartbeatTaskStatus,
+        source: str,
+        reason: str,
+        at: datetime,
+    ) -> None:
+        self._add_change(
+            task_id,
+            "status",
+            old=old.value,
+            new=new.value,
+            source=source,
+            reason=reason,
+            at=at,
+        )
+
     async def create_task(
         self,
         *,
@@ -837,6 +852,12 @@ class HeartbeatService:
         self._store.load()
         return self._store.get_task(task_id)
 
+    def _require_task(self, task_id: str) -> HeartbeatTask:
+        task = self._store.get_task(task_id)
+        if task is None:
+            raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+        return task
+
     def list_tasks(self) -> list[HeartbeatTask]:
         self._store.load()
         return self._store.list_tasks()
@@ -863,9 +884,7 @@ class HeartbeatService:
     ) -> HeartbeatTask:
         now = self._now()
         async with self._task_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if actor not in ("user", "system"):
                 raise HeartbeatError("invalid_actor", "update_task actor must be user or system")
             updates: dict[str, Any] = {}
@@ -1176,9 +1195,7 @@ class HeartbeatService:
     ) -> HeartbeatTask:
         now = self._now()
         async with self._task_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if task.status is HeartbeatTaskStatus.CANCELLED:
                 raise HeartbeatError("task_cancelled", "cancelled task cannot be paused")
             if task.status is HeartbeatTaskStatus.PAUSED:
@@ -1194,11 +1211,10 @@ class HeartbeatService:
                 }
             )
             self._store.put_task(updated)
-            self._add_change(
+            self._record_status_change(
                 task_id,
-                "status",
-                old=task.status.value,
-                new=updated.status.value,
+                old=task.status,
+                new=updated.status,
                 source=actor,
                 reason=reason,
                 at=now,
@@ -1216,9 +1232,7 @@ class HeartbeatService:
                 "only the user may resume a paused heartbeat task",
             )
         async with self._task_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if task.status is HeartbeatTaskStatus.CANCELLED:
                 raise HeartbeatError("task_cancelled", "cancelled task cannot be resumed")
             if task.status is HeartbeatTaskStatus.ACTIVE:
@@ -1253,11 +1267,10 @@ class HeartbeatService:
             else:
                 updated = updated.model_copy(update={"next_check_at": None})
             self._store.put_task(updated)
-            self._add_change(
+            self._record_status_change(
                 task_id,
-                "status",
-                old=task.status.value,
-                new=updated.status.value,
+                old=task.status,
+                new=updated.status,
                 source=actor,
                 reason=reason,
                 at=now,
@@ -1269,9 +1282,7 @@ class HeartbeatService:
     ) -> HeartbeatTask:
         now = self._now()
         async with self._task_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if task.status is HeartbeatTaskStatus.CANCELLED:
                 return task
             self._disarm_schedule(task.schedule_id, pause=False)
@@ -1286,11 +1297,10 @@ class HeartbeatService:
                 }
             )
             self._store.put_task(updated)
-            self._add_change(
+            self._record_status_change(
                 task_id,
-                "status",
-                old=task.status.value,
-                new=updated.status.value,
+                old=task.status,
+                new=updated.status,
                 source=actor,
                 reason=reason,
                 at=now,
@@ -1302,9 +1312,7 @@ class HeartbeatService:
         if actor != "user":
             raise HeartbeatError("user_only", "run_now is user-triggered only")
         async with self._check_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if task.status is not HeartbeatTaskStatus.ACTIVE:
                 raise HeartbeatError("task_not_active", f"task is {task.status.value}")
             if not self._config.enabled:
@@ -1439,9 +1447,7 @@ class HeartbeatService:
                 "task_context_mismatch", "a heartbeat check may only schedule its own task"
             )
         async with self._task_lock(task_id):
-            task = self._store.get_task(task_id)
-            if task is None:
-                raise HeartbeatError("task_not_found", f"unknown heartbeat task {task_id!r}")
+            task = self._require_task(task_id)
             if task.status is not HeartbeatTaskStatus.ACTIVE:
                 raise HeartbeatError(
                     "task_not_active",
@@ -1510,9 +1516,7 @@ class HeartbeatService:
                 "not_in_heartbeat_check",
                 "heartbeat_report is only available during an active heartbeat check",
             )
-        task = self._store.get_task(active.task_id)
-        if task is None:
-            raise HeartbeatError("task_not_found", f"unknown heartbeat task {active.task_id!r}")
+        task = self._require_task(active.task_id)
         if active.config_version != task.config_version:
             raise HeartbeatError(
                 "config_version_mismatch", "task configuration changed during the check"

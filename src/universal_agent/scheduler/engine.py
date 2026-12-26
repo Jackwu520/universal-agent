@@ -56,6 +56,7 @@ from universal_agent.scheduler.contracts import (
     TriggerStatus,
     build_trigger_record,
     initial_next_fire,
+    is_stale_schedule_trigger,
     next_future_after,
     plan_due,
     to_utc,
@@ -348,11 +349,7 @@ class UnifiedScheduler:
             if schedule_id is None:  # pragma: no cover - TriggerRecord 校验保证
                 continue
             schedule = await asyncio.to_thread(self._store.get_schedule, schedule_id)
-            if (
-                schedule is None
-                or schedule.version != trigger.schedule_version
-                or schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.PAUSED)
-            ):
+            if is_stale_schedule_trigger(schedule, trigger):
                 await self._resolve_async(
                     trigger.id,
                     TriggerStatus.CANCELLED,
@@ -480,11 +477,7 @@ class UnifiedScheduler:
                 if schedule_id is not None
                 else None
             )
-            if (
-                schedule is None
-                or schedule.version != fresh_trigger.schedule_version
-                or schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.PAUSED)
-            ):
+            if is_stale_schedule_trigger(schedule, fresh_trigger):
                 await self._resolve_async(
                     fresh_trigger.id,
                     TriggerStatus.CANCELLED,

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 
 from pydantic import BaseModel, Field
 
@@ -27,7 +26,9 @@ from universal_agent.tool.execution.changes import (
     ChangeError,
     ChangeJournal,
     apply_pending,
+    plan_text_replacement,
     revert_record,
+    sha256_hex,
     unified_diff_text,
 )
 from universal_agent.tool.execution.local import ExecError, LocalExecution
@@ -53,10 +54,6 @@ class RevertChangeArgs(BaseModel):
         default=False,
         description="当前文件在该次变更后又被修改过时，是否仍然强制回滚（会覆盖后续修改）",
     )
-
-
-def _sha256(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
 
 
 def _error_outcome(exc: ChangeError) -> ToolOutcome:
@@ -112,27 +109,23 @@ def build_change_tools(
                 code=str(ErrorCode.TOOL_FAILED),
                 value={"path": args.path},
             )
-        count = text.count(args.old_string)
-        if count == 0:
+        plan = plan_text_replacement(
+            text,
+            old_string=args.old_string,
+            new_string=args.new_string,
+            replace_all=args.replace_all,
+            path=args.path,
+        )
+        if isinstance(plan, str):
             return ToolOutcome(
-                content=f"old_string not found in {args.path}",
+                content=plan,
                 is_error=True,
                 code=str(ErrorCode.TOOL_FAILED),
             )
-        if count > 1 and not args.replace_all:
-            return ToolOutcome(
-                content=(
-                    f"old_string matches {count} times in {args.path}; "
-                    "add more context or set replace_all=true"
-                ),
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
-            )
+        updated, updated_bytes, replaced = plan
         rel = execution.workspace.display(target)
-        sha_before = _sha256(raw)
-        updated = text.replace(args.old_string, args.new_string, -1 if args.replace_all else 1)
-        updated_bytes = updated.encode("utf-8")
-        sha_after = _sha256(updated_bytes)
+        sha_before = sha256_hex(raw)
+        sha_after = sha256_hex(updated_bytes)
         # 只写台账（工作区之外），不写目标文件；审阅通过后由 apply_change 落盘。
         record = journal.record_pending(
             path=rel,
@@ -145,7 +138,6 @@ def build_change_tools(
             session_id=ctx.session_id,
         )
         diff, diff_truncated = unified_diff_text(text, updated, path=rel)
-        replaced = count if args.replace_all else 1
         return ToolOutcome(
             content=f"proposed patch for {args.path} (change {record.id}) (pending)",
             value={

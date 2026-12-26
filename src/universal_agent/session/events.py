@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -172,6 +173,54 @@ def int_field(data: dict[str, JsonValue], key: str, default: int = 0) -> int:
 
 def is_message_event(event: SessionEvent) -> bool:
     return event.type in MESSAGE_EVENT_TYPES
+
+
+def raw_message_text_parts(message: object) -> list[str] | None:
+    """枚举 raw 消息载荷（`{"role": ..., "content": [...]}`）里的 text block 文本。
+
+    只统一「哪些块算文本、按什么顺序」这一判定，**不做拼接与空白处理**：各消费方的
+    拼接语义不同（`Message.text` 直接相连、产品摘要按空格拼接、wire trace 按换行拼接）。
+    `message` 不是 Mapping，或 content 不是序列（str/bytes 除外）时返回 None，
+    以区分「载荷不是消息形状」与「合法消息但没有 text block」（返回空列表）。
+    """
+    if not isinstance(message, Mapping):
+        return None
+    content = message.get("content")
+    if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
+        return None
+    return [
+        str(block.get("text") or "")
+        for block in content
+        if isinstance(block, Mapping) and block.get("type") == "text"
+    ]
+
+
+def event_message_text_parts(event: SessionEvent) -> list[str] | None:
+    """`event.data["message"]` 的 text block 文本列表；载荷不是消息形状返回 None。"""
+    return raw_message_text_parts(event.data.get("message"))
+
+
+def message_event_text(event: SessionEvent) -> str:
+    """消息事件的可读文本；非消息事件或载荷损坏时返回空串（容错，不抛）。
+
+    与 `event.message().text` 的区别只在容错：供只读检索/摘要这类
+    「一条坏载荷不该让整次读取失败」的消费方使用。
+    """
+    try:
+        return event.message().text
+    except SessionError:
+        return ""
+
+
+def last_assistant_model(events: Sequence[SessionEvent]) -> str | None:
+    """最后一条 assistant/message 记录的模型名；旧日志没有该字段时返回 None。"""
+    model: str | None = None
+    for event in events:
+        if event.type is SessionEventType.ASSISTANT_MESSAGE:
+            value = event.data.get("model")
+            if isinstance(value, str):
+                model = value
+    return model
 
 
 class SessionCreatedData(StrictModel):

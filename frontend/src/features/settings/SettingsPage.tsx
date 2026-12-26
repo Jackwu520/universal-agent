@@ -1,27 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import type { Metrics, SessionMeta } from '../../core/contracts/types'
 import type { AppearanceConfig } from '../../core/state/theme'
+import { useNarrow } from '../../shared/useNarrow'
 import { CapabilitySections } from '../capability/CapabilitySections'
 import { HomeApp } from '../home/HomeApp'
 import { OpsPage } from '../ops/OpsCenter'
 import { VoiceSection } from '../voice/VoiceSection'
-import {
-  AdvancedPane,
-  CapsPane,
-  LookPane,
-  ModelPane,
-  type SettingsTab,
-} from './SettingsDialog'
-
-const TABS: Array<{ key: SettingsTab; label: string }> = [
-  { key: 'model', label: '模型与额度' },
-  { key: 'caps', label: '能力与工具组' },
-  { key: 'memory', label: '记忆与数据' },
-  { key: 'device', label: '设备与语音' },
-  { key: 'look', label: '外观' },
-  { key: 'advanced', label: '高级' },
-]
+import { AdvancedPane, CapsPane, LookPane, ModelPane } from './SettingsDialog'
+import { SETTINGS_TABS, type SettingsTab } from './settingsTabs'
 
 interface SettingsPageProps {
   tab: SettingsTab
@@ -32,17 +19,6 @@ interface SettingsPageProps {
   sessionId?: string | null
   sessions: SessionMeta[]
   onWorkspaceSwitched: () => void
-}
-
-function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 720px)').matches)
-  useEffect(() => {
-    const query = window.matchMedia('(max-width: 720px)')
-    const onChange = () => setNarrow(query.matches)
-    query.addEventListener('change', onChange)
-    return () => query.removeEventListener('change', onChange)
-  }, [])
-  return narrow
 }
 
 /** 设置 › 能力与工具组：工具组开关 + 已安装技能 + MCP 扩展（原「能力中心」）。 */
@@ -110,7 +86,7 @@ export function SettingsPage({
   onWorkspaceSwitched,
 }: SettingsPageProps) {
   const narrow = useNarrow()
-  const active = TABS.some((item) => item.key === tab) ? tab : 'model'
+  const active = SETTINGS_TABS.some((item) => item.key === tab) ? tab : 'model'
 
   return (
     <div className="page settingspage">
@@ -128,7 +104,7 @@ export function SettingsPage({
           aria-label="设置分类"
           aria-orientation={narrow ? 'horizontal' : 'vertical'}
         >
-          {TABS.map((item) => (
+          {SETTINGS_TABS.map((item) => (
             <button
               key={item.key}
               type="button"

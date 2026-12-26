@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, errorText } from '../../core/api/client'
 import type { JobsView } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 export function JobsPanel() {
   const [data, setData] = useState<JobsView | null>(null)
@@ -47,16 +48,8 @@ export function JobsPanel() {
 
   return (
     <div className="ops__pane">
-      {error && (
-        <div className="err" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      )}
+      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
       <p className="ops__hint">
         后台作业只读展示本进程的 shell 执行句柄（ExecRegistry）。
         {data && !data.managed_jobs_available
@@ -76,8 +69,8 @@ export function JobsPanel() {
         </button>
       </div>
 
-      {loading && !data && <p className="ops__empty">正在读取后台作业…</p>}
-      {data && data.items.length === 0 && <p className="ops__empty">当前没有后台作业。</p>}
+      {loading && !data && <OpsEmpty>正在读取后台作业…</OpsEmpty>}
+      {data && data.items.length === 0 && <OpsEmpty>当前没有后台作业。</OpsEmpty>}
       {data && data.items.length > 0 && (
         <ul className="ops__list">
           {data.items.map((job) => (
@@ -90,15 +83,14 @@ export function JobsPanel() {
                 <span className="ops__meta">PID {job.pid ?? '—'}</span>
                 <span className="ops__spacer" />
                 {job.running && (
-                  <button
-                    type="button"
-                    className="btn btn--danger btn--tiny"
+                  <OpsActionButton
+                    variant="danger"
+                    icon="stop"
                     onClick={() => void cancel(job.id)}
                     disabled={busy}
                   >
-                    <Icon name="stop" size={12} />
                     终止
-                  </button>
+                  </OpsActionButton>
                 )}
               </div>
               <pre className="ops__code">{job.command}</pre>

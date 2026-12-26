@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react'
 
 import { ApiError, api, errorText } from '../../core/api/client'
 import type { MemoryKind, MemoryRecordView } from '../../core/contracts/types'
+import { formatDateTime as formatTime } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 const KINDS: Array<{ value: '' | MemoryKind; label: string }> = [
   { value: '', label: '全部类型' },
@@ -16,14 +18,6 @@ const KIND_LABEL: Record<string, string> = {
   rule: '规则',
   preference: '偏好',
   experience: '经验',
-}
-
-function formatTime(iso: string | undefined | null): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 export function MemoryPanel() {
@@ -222,16 +216,8 @@ export function MemoryPanel() {
         </button>
       </div>
 
-      {error && (
-        <div className="err" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
-      {notice && (
-        <div className="tasks__banner tasks__banner--ok" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      )}
+      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
       <p className="ops__hint">
         共 {total} 条活动记忆（不含已删除/被替代的墓碑）；可见作用域：{scopes.join('、') || '—'}。
         写入/修改/删除仅接受本机回环请求。
@@ -291,8 +277,8 @@ export function MemoryPanel() {
         </div>
       </div>
 
-      {loading && items.length === 0 && <p className="ops__empty">正在读取记忆…</p>}
-      {!loading && items.length === 0 && !error && <p className="ops__empty">没有符合条件的记忆。</p>}
+      {loading && items.length === 0 && <OpsEmpty>正在读取记忆…</OpsEmpty>}
+      {!loading && items.length === 0 && !error && <OpsEmpty>没有符合条件的记忆。</OpsEmpty>}
 
       <ul className="ops__list">
         {items.map((item) => (
@@ -303,27 +289,13 @@ export function MemoryPanel() {
               <span className="ops__meta">来源 {item.source}</span>
               <span className="ops__meta">{formatTime(item.updated_at ?? item.created)}</span>
               <span className="ops__spacer" />
-              <button type="button" className="btn btn--ghost btn--tiny" onClick={() => void inspect(item)}>
-                详情
-              </button>
+              <OpsActionButton onClick={() => void inspect(item)}>详情</OpsActionButton>
               {item.kind !== 'experience' && (
                 <>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() => startEdit(item)}
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() => void remove(item)}
-                    disabled={busy}
-                  >
-                    <Icon name="trash" size={12} />
+                  <OpsActionButton onClick={() => startEdit(item)}>编辑</OpsActionButton>
+                  <OpsActionButton icon="trash" onClick={() => void remove(item)} disabled={busy}>
                     删除
-                  </button>
+                  </OpsActionButton>
                 </>
               )}
             </div>
@@ -354,21 +326,10 @@ export function MemoryPanel() {
                     <option value="rule">规则 rule</option>
                     <option value="preference">偏好 preference</option>
                   </select>
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--tiny"
-                    onClick={() => void saveEdit(item)}
-                    disabled={busy}
-                  >
+                  <OpsActionButton variant="primary" onClick={() => void saveEdit(item)} disabled={busy}>
                     保存
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--ghost btn--tiny"
-                    onClick={() => setEditingId(null)}
-                  >
-                    取消
-                  </button>
+                  </OpsActionButton>
+                  <OpsActionButton onClick={() => setEditingId(null)}>取消</OpsActionButton>
                 </div>
               </div>
             ) : (

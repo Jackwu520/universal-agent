@@ -37,6 +37,7 @@ from universal_agent.session.events import (
     ToolStartData,
     TurnEndData,
     TurnEndReason,
+    event_message_text_parts,
     int_field,
     message_payload,
 )
@@ -253,13 +254,11 @@ def _approval_wait_audit_action(events: Sequence[SessionEvent]) -> RepairAction 
         return None
     text = f"{_APPROVAL_WAIT_AUDIT} 待裁决调用：{', '.join(sorted(pending))}"
     for event in events:
-        raw = event.data.get("message")
-        if event.type is SessionEventType.SYSTEM_MESSAGE and isinstance(raw, dict):
-            content = raw.get("content")
-            if isinstance(content, list) and any(
-                isinstance(block, dict) and block.get("text") == text for block in content
-            ):
-                return None
+        if event.type is not SessionEventType.SYSTEM_MESSAGE:
+            continue
+        parts = event_message_text_parts(event)
+        if parts is not None and text in parts:
+            return None
     return RepairAction(
         type=SessionEventType.SYSTEM_MESSAGE,
         data={"message": message_payload(SystemMessage(content=[TextBlock(text=text)]))},

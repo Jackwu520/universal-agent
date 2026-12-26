@@ -440,7 +440,7 @@ def deterministic_summary(
             continue
         is_user = line.startswith(("[user]", "[developer]"))
         if is_user or any(marker in line for marker in markers):
-            clipped = line if len(line) <= 180 else line[:179] + "…"
+            clipped = clip_text(line, 180)
             if clipped in seen:
                 continue
             seen.add(clipped)

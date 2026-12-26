@@ -12,12 +12,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from universal_agent.model.types import Usage
+from universal_agent.model.types import Usage, message_text
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     TurnEndReason,
     int_field,
+    last_assistant_model,
 )
 from universal_agent.session.surface import fold_surface
 
@@ -125,13 +126,7 @@ def _usage(events: Sequence[SessionEvent]) -> dict[str, int]:
 
 
 def _model(events: Sequence[SessionEvent]) -> str | None:
-    model: str | None = None
-    for event in events:
-        if event.type is SessionEventType.ASSISTANT_MESSAGE:
-            value = event.data.get("model")
-            if isinstance(value, str):
-                model = value
-    return model
+    return last_assistant_model(events)
 
 
 def _preview(events: Sequence[SessionEvent]) -> str | None:
@@ -139,8 +134,7 @@ def _preview(events: Sequence[SessionEvent]) -> str | None:
     for event in events:
         if event.type is not SessionEventType.USER_MESSAGE:
             continue
-        message = event.message()
-        text = getattr(message, "text", "")
+        text = message_text(event.message())
         if text:
             preview = text[:80]
     return preview
