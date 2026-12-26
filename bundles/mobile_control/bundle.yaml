@@ -1,4 +1,7 @@
 # 手机控制：基础 + 真实安卓设备（adb）。
+#
+# 声明性目录资产：运行时不会加载本文件（无运行时消费者），键值仅供核对与说明；
+# 实际配置见 Settings（环境变量 / profile / .env），以 UA_MOBILE_WORLD / UA_MOBILE_SERIAL 等为准。
 name: mobile_control
 label: 手机控制
 detail: 通过 adb 操作一台真机；20 个手机工具、动作后验证、敏感页硬规则
