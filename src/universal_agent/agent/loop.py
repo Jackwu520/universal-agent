@@ -3145,10 +3145,6 @@ class Agent(AgentSupport):
         )
 
 
-def new_call_id() -> str:
-    return f"call_{secrets.token_hex(6)}"
-
-
 def _image_blocks(outcome: ToolOutcome) -> list[ImageBlock]:
     """把工具交上来的附图变成消息里的图片块。
 
@@ -3199,4 +3195,4 @@ def _is_user_end_signal(text: str) -> bool:
     return bool(_END_TASK_RE.search(stripped))
 
 
-__all__ = ["Agent", "AgentConfig", "TurnResult", "new_call_id"]
+__all__ = ["Agent", "AgentConfig", "TurnResult"]
