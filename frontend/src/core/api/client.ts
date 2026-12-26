@@ -11,7 +11,6 @@ import type {
   ExperienceCreateInput,
   ExperienceDetailView,
   ExperienceListPage,
-  ExperiencePatchInput,
   ExperienceRecordView,
   ExtensionsStatus,
   FilePreview,
@@ -238,8 +237,6 @@ export function readToolState(tool: ToolInfo, key: ToolStateKey): string {
 }
 
 export const api = {
-  health: () => request<{ status: string }>('/healthz'),
-
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
   /**
@@ -285,13 +282,6 @@ export const api = {
   /** 运行中插话：下一个 step 边界进上下文。空闲时后端返回 409。 */
   steer: (id: string, text: string) =>
     request<InboxReceipt>(`/sessions/${encodeURIComponent(id)}/steer`, {
-      method: 'POST',
-      body: JSON.stringify({ text }),
-    }),
-
-  /** 入队但不唤醒：等下一次 turn 启动后在 step 边界消费。 */
-  inject: (id: string, text: string) =>
-    request<InboxReceipt>(`/sessions/${encodeURIComponent(id)}/inject`, {
       method: 'POST',
       body: JSON.stringify({ text }),
     }),
@@ -489,12 +479,6 @@ export const api = {
   subagents: (sessionId: string, signal?: AbortSignal) =>
     request<SubagentsView>(`/sessions/${encodeURIComponent(sessionId)}/subagents`, { signal }),
 
-  recovery: (sessionId: string, signal?: AbortSignal) =>
-    request<{ session_id: string; task: unknown; recovery: RecoveryView }>(
-      `/sessions/${encodeURIComponent(sessionId)}/recovery`,
-      { signal },
-    ),
-
   /** 按 seq 增量回放白名单内的产品事件（断线/轮询补洞）。 */
   events: (
     sessionId: string,
@@ -564,12 +548,6 @@ export const api = {
     request<{ reminder: ReminderView }>('/reminders', {
       method: 'POST',
       body: JSON.stringify(input),
-    }),
-
-  patchReminder: (id: string, patch: { text?: string; due_at?: string }) =>
-    request<{ reminder: ReminderView }>(`/reminders/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
     }),
 
   deleteReminder: (id: string) =>
@@ -648,12 +626,6 @@ export const api = {
       { signal },
     ),
 
-  patchExperience: (id: string, patch: ExperiencePatchInput) =>
-    request<{ experience: ExperienceRecordView }>(`/experiences/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
-
   confirmExperience: (id: string) =>
     request<{ experience: ExperienceRecordView; status: string }>(
       `/experiences/${encodeURIComponent(id)}/confirm`,
@@ -721,21 +693,6 @@ export const api = {
       { signal },
     ),
 
-  createHeartbeatTask: (input: Record<string, unknown>) =>
-    request<Record<string, unknown>>('/heartbeat/tasks', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
-
-  heartbeatTask: (id: string) =>
-    request<HeartbeatTaskDetail>(`/heartbeat/tasks/${encodeURIComponent(id)}`),
-
-  patchHeartbeatTask: (id: string, patch: Record<string, unknown>) =>
-    request<Record<string, unknown>>(`/heartbeat/tasks/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    }),
-
   heartbeatAction: (id: string, action: 'pause' | 'resume' | 'cancel' | 'run-now', reason?: string) =>
     request<Record<string, unknown>>(
       `/heartbeat/tasks/${encodeURIComponent(id)}/${action}`,
@@ -774,9 +731,6 @@ export const api = {
       })}`,
       { signal },
     ),
-
-  schedule: (id: string) =>
-    request<{ schedule: ScheduleView }>(`/schedules/${encodeURIComponent(id)}`),
 
   scheduleAction: (id: string, action: 'pause' | 'resume' | 'cancel') =>
     request<Record<string, unknown>>(`/schedules/${encodeURIComponent(id)}/${action}`, {
@@ -894,11 +848,6 @@ export const api = {
         cursor: params.cursor,
       })}`,
       { signal },
-    ),
-
-  proactiveDecision: (decisionId: string) =>
-    request<{ decision: ProactiveDecisionView }>(
-      `/proactive/decisions/${encodeURIComponent(decisionId)}`,
     ),
 
   approvals: (id: string) =>
