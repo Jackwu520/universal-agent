@@ -6,6 +6,7 @@ import { langOf } from '../../shared/lang'
 import { CodeView } from './CodeView'
 import { FileBadge } from './FileBadge'
 import { Icon } from '../../shared/Icon'
+import { baseName } from '../../shared/path'
 
 interface FileDrawerProps {
   /** 当前预览的工作区相对路径；null 表示从「文件」入口打开，直接落在目录树里。 */
@@ -58,9 +59,7 @@ export function FileDrawer({
       .workspaces()
       .then((view) => {
         if (cancelled) return
-        const clean = view.current.replace(/[\\/]+$/, '')
-        const cut = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
-        setRootName(clean.slice(cut + 1) || clean)
+        setRootName(baseName(view.current))
       })
       .catch(() => undefined)
     return () => {
@@ -131,7 +130,7 @@ export function FileDrawer({
             </>
           ) : (
             <>
-              <FileBadge name={baseName(path ?? '')} />
+              <FileBadge name={previewBaseName(path ?? '')} />
               <span className="file-drawer__path" title={path ?? ''}>
                 {path}
               </span>
@@ -391,7 +390,12 @@ function kindLabel(data: FilePreview | null): string {
   return '文本'
 }
 
-function baseName(path: string): string {
+/**
+ * 预览标题旁的文件徽标名：保留旧规则（只按 `/` 切、不剥尾斜杠、不拆反斜杠）。
+ * 与 `shared/path` 的 `baseName` 在 `/`、`a/b/`、含反斜杠的输入上结果不同
+ * （如 `/` 旧为 `/`、新为 `''`；`a/b/` 旧为 `a/b/`、新为 `b`），为保持零行为变化暂不合并。
+ */
+function previewBaseName(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1) || path
 }
 

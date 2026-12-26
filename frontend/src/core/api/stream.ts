@@ -173,11 +173,10 @@ export async function sendMessage(
   text: string,
   permission?: PermissionMode,
 ): Promise<unknown> {
-  const response = await fetch(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
+  const response = await openStream(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, permission: permission ?? null }),
   })
-  if (!response.ok) throw await toApiError(response)
   return response.json()
 }

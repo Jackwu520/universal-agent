@@ -8,6 +8,7 @@
  */
 
 import type { JsonValue } from '../core/contracts/types'
+import { asNumber, asString } from './guards'
 
 const ROOT_LABEL = '工作区根目录'
 
@@ -20,77 +21,77 @@ export function toolSummary(
   const bag = (value && typeof value === 'object' && !Array.isArray(value)
     ? value
     : {}) as Record<string, JsonValue>
-  const path = str(args.path) || ROOT_LABEL
+  const path = asString(args.path) || ROOT_LABEL
 
   switch (name) {
     case 'read_file': {
-      const lines = num(bag.lines)
+      const lines = asNumber(bag.lines)
       return `读取 ${path}${lines === null ? '' : `（共 ${lines} 行）`}`
     }
     case 'write_file': {
-      const size = num(bag.bytes)
+      const size = asNumber(bag.bytes)
       return `写入 ${path}${size === null ? '' : `（${size} 字节）`}`
     }
     case 'edit_file': {
-      const replaced = num(bag.replacements)
+      const replaced = asNumber(bag.replacements)
       return `编辑 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
     }
     case 'propose_patch': {
-      const replaced = num(bag.replacements)
+      const replaced = asNumber(bag.replacements)
       return `提议修改 ${path}${replaced === null ? '' : `（替换 ${replaced} 处）`}`
     }
     case 'apply_change': {
-      const rel = str(bag.path) || path
+      const rel = asString(bag.path) || path
       return `应用变更 ${rel}`
     }
     case 'revert_change': {
-      const rel = str(bag.path) || path
+      const rel = asString(bag.path) || path
       return `回滚 ${rel}`
     }
     case 'delete_path': {
       const list = Array.isArray(args.paths) ? args.paths : args.path ? [args.path] : []
-      const label = list.length === 1 ? str(list[0]) || path : `共 ${list.length} 个条目`
+      const label = list.length === 1 ? asString(list[0]) || path : `共 ${list.length} 个条目`
       const verb = args.permanent === true ? '彻底删除' : '删除（进回收站）'
-      const done = num(bag.deleted)
+      const done = asNumber(bag.deleted)
       return `${verb} ${label}${done === null ? '' : `（成功 ${done} 条）`}`
     }
     case 'code_outline': {
       if (args.action === 'maintain') {
-        const inserted = num(bag.inserted)
+        const inserted = asNumber(bag.inserted)
         return `维护大纲 ${path}${inserted === null ? '' : `（插入 ${inserted} 处分节注释）`}`
       }
-      const sections = num(bag.sections_count)
-      const symbols = num(bag.symbols_count)
+      const sections = asNumber(bag.sections_count)
+      const symbols = asNumber(bag.symbols_count)
       const stats =
         sections === null || symbols === null ? '' : `（分节 ${sections} 个，符号 ${symbols} 个）`
       return `查看大纲 ${path}${stats}`
     }
     case 'list_dir': {
-      const count = num(bag.count)
+      const count = asNumber(bag.count)
       if (count === null) return `列出 ${path}`
       return `列出 ${path}（${count === 0 ? '空目录' : `${count} 项`}）`
     }
     case 'glob': {
-      const count = num(bag.count)
-      return `匹配 ${str(args.pattern)}${count === null ? '' : `（${count} 个文件）`}`
+      const count = asNumber(bag.count)
+      return `匹配 ${asString(args.pattern)}${count === null ? '' : `（${count} 个文件）`}`
     }
     case 'grep': {
-      const count = num(bag.count)
-      const include = str(args.include)
-      return `搜索 ${str(args.pattern)}${include ? ` in ${include}` : ''}${
+      const count = asNumber(bag.count)
+      const include = asString(args.include)
+      return `搜索 ${asString(args.pattern)}${include ? ` in ${include}` : ''}${
         count === null ? '' : `（${count} 处命中）`
       }`
     }
     case 'shell': {
-      const exit = num(bag.exit_code)
-      return `执行 ${clip(str(args.command).replace(/\s+/g, ' '), 60)}${
+      const exit = asNumber(bag.exit_code)
+      return `执行 ${clip(asString(args.command).replace(/\s+/g, ' '), 60)}${
         exit === null ? '' : `（exit=${exit}）`
       }`
     }
     case 'memory_write':
       return '写入一条长期记忆'
     case 'memory_search': {
-      const count = num(bag.count)
+      const count = asNumber(bag.count)
       return `检索长期记忆${count === null ? '' : `（${count} 条）`}`
     }
     case 'todo_write': {
@@ -107,11 +108,11 @@ export function toolSummary(
       return `更新计划（${done}/${items.length} 项完成）`
     }
     case 'task': {
-      const title = str(args.description)
+      const title = asString(args.description)
       const label = title ? `子代理「${clip(title, 24)}」` : '子代理'
-      const reason = str(bag.reason)
+      const reason = asString(bag.reason)
       if (reason && reason !== 'completed') return `${label} 未完成（${reason}）`
-      const steps = num(bag.steps)
+      const steps = asNumber(bag.steps)
       return label + (steps === null ? '' : `（${steps} 步）`)
     }
     default: {
@@ -129,14 +130,6 @@ export function toolSummary(
 export function failureReason(content: string): string {
   const line = content.split('\n').find((item) => item.trim())
   return line ? clip(line.trim(), 160) : '失败（工具未返回原因）'
-}
-
-function str(raw: JsonValue | undefined): string {
-  return typeof raw === 'string' ? raw : ''
-}
-
-function num(raw: JsonValue | undefined): number | null {
-  return typeof raw === 'number' ? raw : null
 }
 
 function clip(text: string, limit: number): string {
