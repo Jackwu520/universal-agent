@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import type { SessionMeta } from '../../core/contracts/types'
+import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 
 /**
  * 会话二级栏：只在对话工作区左侧常驻（主导航在它左边的 AppNav）。
@@ -90,29 +92,24 @@ export function Sidebar({
   const [menu, setMenu] = useState<{ x: number; y: number; label: string } | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
+  const closeMenu = useCallback(() => setMenu(null), [])
+  useClickOutside(menuRef, Boolean(menu), closeMenu, {
+    target: 'window',
+    event: 'pointerdown',
+    capture: true,
+  })
+  useEscape(Boolean(menu), closeMenu)
   useEffect(() => {
     if (!menu) return
-    const onDown = (event: PointerEvent) => {
-      if (menuRef.current?.contains(event.target as Node)) return
-      setMenu(null)
-    }
-    const close = () => setMenu(null)
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMenu(null)
-    }
-    window.addEventListener('pointerdown', onDown, true)
-    window.addEventListener('keydown', onKey)
-    window.addEventListener('blur', close)
-    window.addEventListener('resize', close)
-    window.addEventListener('scroll', close, true)
+    window.addEventListener('blur', closeMenu)
+    window.addEventListener('resize', closeMenu)
+    window.addEventListener('scroll', closeMenu, true)
     return () => {
-      window.removeEventListener('pointerdown', onDown, true)
-      window.removeEventListener('keydown', onKey)
-      window.removeEventListener('blur', close)
-      window.removeEventListener('resize', close)
-      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('blur', closeMenu)
+      window.removeEventListener('resize', closeMenu)
+      window.removeEventListener('scroll', closeMenu, true)
     }
-  }, [menu])
+  }, [menu, closeMenu])
 
   const openGroupMenu = (event: React.MouseEvent, group: SessionGroup) => {
     if (group.personal || !onViewFiles) return
@@ -342,13 +339,12 @@ export function Sidebar({
                             type="button"
                             onClick={(event) => {
                               event.stopPropagation()
-                              if (
-                                window.confirm(
-                                  `删除会话「${title}」？\n它会移入 _trash 目录，可手动恢复。`,
-                                )
-                              ) {
-                                onDelete(item.session_id)
-                              }
+                              confirmRemove(
+                                title,
+                                '它会移入 _trash 目录，可手动恢复。',
+                                () => onDelete(item.session_id),
+                                { kind: '会话' },
+                              )
                             }}
                           >
                             <Icon name="trash" size={13} />

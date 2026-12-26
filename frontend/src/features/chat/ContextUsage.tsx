@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api } from '../../core/api/client'
+import { latestTraceDetail } from '../../core/api/trace'
 import type { LlmTraceDetail, Usage } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 import { cacheHitRate, formatTokenCount } from '../../shared/usage'
 
 interface ContextUsageProps {
@@ -123,17 +125,7 @@ export function ContextUsage({
     setLoadingBreakdown(true)
     const load = async () => {
       try {
-        const list = await api.llmTraceRequests(
-          turn && turn > 0
-            ? { session_id: sessionId, turn_id: turn, limit: 1 }
-            : { session_id: sessionId, limit: 1 },
-        )
-        const latest = list.items[0]
-        if (!latest) {
-          if (!cancelled) setDetail(null)
-          return
-        }
-        const full = await api.llmTraceDetail(latest.request_id)
+        const full = await latestTraceDetail(sessionId, { turnId: turn && turn > 0 ? turn : null })
         if (!cancelled) setDetail(full)
       } catch {
         if (!cancelled) setDetail(null)
@@ -148,21 +140,9 @@ export function ContextUsage({
   }, [open, sessionId, turn, contextTokens])
 
   // 点外面或按 Esc 收起浮层。
-  useEffect(() => {
-    if (!open) return
-    const onDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false)
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [open])
+  const close = useCallback(() => setOpen(false), [])
+  useClickOutside(rootRef, open, close, { event: 'mousedown' })
+  useEscape(open, close, { target: 'document' })
 
   const toggle = useCallback(() => setOpen((prev) => !prev), [])
 

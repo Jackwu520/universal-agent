@@ -3,6 +3,7 @@ import { useState } from 'react'
 import type { AssistantItem, NoteItem, UserItem } from '../../core/state/chat'
 import { Icon } from '../../shared/Icon'
 import { Markdown } from '../../shared/Markdown'
+import { useCopy } from '../../shared/useCopy'
 
 export function UserMessage({ item }: { item: UserItem }) {
   return (
@@ -62,21 +63,12 @@ export function AssistantMessage({
 
 /** 复制回答。悬停才出现：常驻一排按钮会让每段回答都多一条尾巴。 */
 function CopyAction({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1500)
-    } catch {
-      // 非 HTTPS / 无权限时静默失败，不打断阅读。
-    }
-  }
+  // 非 HTTPS / 无权限时静默失败，不打断阅读。
+  const { copied, copy } = useCopy()
 
   return (
     <div className="msg__actions">
-      <button className="msg__action" type="button" onClick={() => void copy()}>
+      <button className="msg__action" type="button" onClick={() => void copy(text)}>
         <Icon name={copied ? 'check' : 'copy'} size={13} />
         {copied ? '已复制' : '复制'}
       </button>

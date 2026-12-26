@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 
-import { api } from '../../core/api/client'
+import { latestTraceDetail } from '../../core/api/trace'
 import type { LlmTraceDetail } from '../../core/contracts/types'
+import { formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { messageText } from '../../shared/messageText'
+import { copyText } from '../../shared/useCopy'
 import { formatTokenCount } from '../../shared/usage'
 
 export interface PromptTabProps {
@@ -53,37 +56,6 @@ const SOURCE_LABEL: Record<string, string> = {
 const LONG_TEXT = 4000
 /** 折叠时保留的开头字数。 */
 const CLAMP_CHARS = 600
-
-function formatBytes(value: number): string {
-  return value >= 1024 ? `${(value / 1024).toFixed(1)} KB` : `${value} B`
-}
-
-/** 文本部件原样取出；图片/未知部件只给占位说明，不猜测内容。 */
-function partText(part: unknown): string {
-  if (!part || typeof part !== 'object') return ''
-  const row = part as Record<string, unknown>
-  if (row.type === 'text') return typeof row.text === 'string' ? row.text : ''
-  if (row.type === 'image_url') {
-    const url = row.image_url
-    const bytes =
-      url && typeof url === 'object' && typeof (url as Record<string, unknown>).bytes === 'number'
-        ? `，${formatBytes((url as Record<string, unknown>).bytes as number)}`
-        : ''
-    return `[图片${bytes}，二进制内容不在此展示]`
-  }
-  return `[${typeof row.type === 'string' ? row.type : '未知内容'}]`
-}
-
-function messageText(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (Array.isArray(content)) {
-    return content
-      .map(partText)
-      .filter((text) => text.length > 0)
-      .join('\n')
-  }
-  return ''
-}
 
 export interface ToolCallView {
   name: string
@@ -283,11 +255,6 @@ function buildPromptText(messages: MessageView[], tools: ToolDefView[]): string 
   return lines.join('\n')
 }
 
-function clockLabel(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
 /**
  * 检视面板「模型输入」页签：只读展示本轮最后一次发给大模型的完整消息
  * （system、历史、用户输入、工具调用/结果），工具定义单独可折叠。
@@ -314,9 +281,7 @@ export function PromptTab({
       setRefreshing(true)
       setCopied(false)
       try {
-        const list = await api.llmTraceRequests({ session_id: sessionId, limit: 1 })
-        const latest = list?.items?.[0]
-        const detail = latest ? await api.llmTraceDetail(latest.request_id) : null
+        const detail = await latestTraceDetail(sessionId)
         if (cancelled) return
         setState({ kind: 'ready', detail })
         setUpdatedAt(new Date())
@@ -357,15 +322,12 @@ export function PromptTab({
   const handleCopy = async () => {
     if (!prompt) return
     const text = buildPromptText(prompt.messages, prompt.tools)
-    try {
-      await navigator.clipboard.writeText(text)
-      setCopied(true)
-    } catch {
-      setCopied(false)
-    }
+    setCopied(await copyText(text))
   }
 
-  const updatedLabel = updatedAt ? clockLabel(updatedAt) : null
+  const updatedLabel = updatedAt
+    ? formatClock(updatedAt, { unit: 'date', withSeconds: false })
+    : null
 
   return (
     <div className="pv-pane" aria-busy={refreshing}>

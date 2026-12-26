@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 
 import type { ApprovalRequest, JsonValue } from '../../core/contracts/types'
+import { formatBytes, formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
 
 interface ApprovalDialogProps {
   request: ApprovalRequest
@@ -74,8 +76,12 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
   }
 
   return (
-    <div className="backdrop">
-      <div className="dialog" role="dialog" aria-modal="true">
+    <Modal
+      onClose={() => decide(false, false)}
+      label={isDelete ? '需要确认删除操作' : '需要确认工具调用'}
+      backdropClosable={false}
+      escapeClosable={false}
+    >
         <div className="dialog__head">
           <div className="dialog__title">
             <Icon name={isDelete ? 'trash' : 'alert'} size={16} />
@@ -111,11 +117,11 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
                   </span>
                 )}
                 {request.requested_at && (
-                  <span>发起：{formatClock(request.requested_at)}</span>
+                  <span>发起：{formatClock(request.requested_at, { fallbackRaw: true })}</span>
                 )}
                 {hasTimeout && (
                   <span>
-                    超时：{formatClock(request.timeout_at)}
+                    超时：{formatClock(request.timeout_at, { fallbackRaw: true })}
                     {remaining !== null && !expired ? `（剩余 ${remaining}s）` : ''}
                   </span>
                 )}
@@ -301,8 +307,7 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
             允许
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   )
 }
 
@@ -370,23 +375,4 @@ function planProposal(args: Record<string, JsonValue>): PlanProposalView | null 
   if (steps.length === 0) return null
   const summary = typeof args.summary === 'string' ? args.summary : ''
   return { summary, steps }
-}
-
-function formatBytes(size: number): string {
-  let value = Number.isFinite(size) ? Math.max(0, size) : 0
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  return unit === 0 ? `${value.toFixed(0)} ${units[unit]}` : `${value.toFixed(1)} ${units[unit]}`
-}
-
-function formatClock(iso: string | null | undefined): string {
-  if (!iso) return '—'
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }

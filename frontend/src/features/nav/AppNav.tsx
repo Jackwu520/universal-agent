@@ -1,7 +1,6 @@
-import { useEffect } from 'react'
-
 import type { View } from '../../app/urlState'
 import { Icon, type IconName } from '../../shared/Icon'
+import { useEscape } from '../../shared/useDismiss'
 
 /** 左轨导航项：3 个工作台 + 2 个工具位（原 4 个领域中心已并入系统设置分区）。 */
 interface NavItem {
@@ -44,15 +43,8 @@ export function AppNav({
   running,
   pendingApprovals,
 }: AppNavProps) {
-  // 窄屏抽屉打开时锁住滚动（和旧侧栏一致的行为）。
-  useEffect(() => {
-    if (!open) return
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
+  // 窄屏抽屉打开时按 Esc 收起（和旧侧栏一致的行为）。
+  useEscape(open, onClose)
 
   const renderItem = (item: NavItem) => {
     const isActive = item.target === view

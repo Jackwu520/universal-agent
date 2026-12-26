@@ -13,8 +13,8 @@
 import type {
   ChunkPayload,
   CompactedPayload,
+  ContentBlock,
   DriftPayload,
-  ImageBlock,
   JsonValue,
   Message,
   NoticePayload,
@@ -31,6 +31,8 @@ import type {
 } from '../contracts/types'
 import { LLM_TRACE_EVENT } from '../../shared/bus'
 import { asNumber, asString } from '../../shared/guards'
+import { clip } from '../../shared/summary'
+import { promptTokens } from '../../shared/usage'
 
 export interface UserItem {
   key: string
@@ -178,11 +180,6 @@ export function addUsage(left: Usage, right: Usage): Usage {
   }
 }
 
-/** 一次请求的 prompt token：`input_tokens` 不含缓存命中，命中量单列在 cache_read。 */
-export function promptTokens(usage: Usage): number {
-  return usage.input_tokens + usage.cache_read_tokens
-}
-
 function makeTurn(id: number, status: TurnStatus, startedAt: number | null): TurnMeta {
   return {
     id,
@@ -212,6 +209,69 @@ function addStepUsage(
       usage: addUsage(prev.usage, usage),
       contextTokens: promptTokens(usage),
     },
+  }
+}
+
+/**
+ * 一轮结束时的状态归并骨架：历史 `turn/end` 与流式 `agent/turn-end` 共用。
+ * 差异（partialNote、reason 兜底、endedAt、步数来源、不处理流式 partial）由调用方传入。
+ */
+function finalizeTurn(
+  prev: TurnMeta,
+  opts: {
+    reason: string
+    errorRaw: JsonValue | undefined | null
+    errorNote?: string
+    endedAt: number | null
+    steps: number
+    rawUsage: unknown
+  },
+): TurnMeta {
+  const status = statusOfReason(opts.reason)
+  const finalUsage = parseUsage(opts.rawUsage)
+  return {
+    ...prev,
+    status,
+    reason: opts.reason,
+    error:
+      status === 'done' || status === 'stopped'
+        ? ''
+        : (opts.errorNote ?? '') +
+          describeTurnError(opts.errorRaw, errorFallback(opts.reason)),
+    endedAt: opts.endedAt,
+    steps: Math.max(prev.steps, opts.steps),
+    usage: finalUsage ?? prev.usage,
+  }
+}
+
+/** 工具项的统一构造：11 个字段的默认值只在此处维护，status 来源由调用方决定。 */
+function toolItem(opts: {
+  callId: string
+  name: string
+  args?: Record<string, JsonValue>
+  status: ToolItem['status']
+  content?: string
+  images?: ToolImage[]
+  widgets?: WidgetBlock[]
+  value?: JsonValue
+  durationMs?: number
+  decision?: string
+  turn: number
+}): ToolItem {
+  return {
+    key: uuid(),
+    kind: 'tool',
+    callId: opts.callId,
+    name: opts.name,
+    args: opts.args ?? {},
+    status: opts.status,
+    content: opts.content ?? '',
+    images: opts.images ?? [],
+    widgets: opts.widgets ?? [],
+    value: opts.value ?? null,
+    durationMs: opts.durationMs ?? 0,
+    decision: opts.decision ?? '',
+    turn: opts.turn,
   }
 }
 
@@ -337,21 +397,21 @@ export function rebuild(events: SessionEvent[]): {
         const callId = message?.tool_call_id ?? ''
         const meta = calls.get(callId)
         const code = asString(event.data.code)
-        push(event.seq, {
-          key: uuid(),
-          kind: 'tool',
-          callId,
-          name: meta?.name ?? 'tool',
-          args: meta?.args ?? {},
-          status: code ? 'error' : 'ok',
-          content: messageText(message),
-          images: messageImages(message, event.data.value),
-          widgets: messageWidgets(message),
-          value: (event.data.value ?? null) as JsonValue,
-          durationMs: asNumber(event.data.duration_ms) ?? 0,
-          decision: '',
-          turn: currentTurn,
-        })
+        push(
+          event.seq,
+          toolItem({
+            callId,
+            name: meta?.name ?? 'tool',
+            args: meta?.args,
+            status: code ? 'error' : 'ok',
+            content: messageText(message),
+            images: messageImages(message, event.data.value),
+            widgets: messageWidgets(message),
+            value: (event.data.value ?? null) as JsonValue,
+            durationMs: asNumber(event.data.duration_ms) ?? 0,
+            turn: currentTurn,
+          }),
+        )
         break
       }
       case 'compaction': {
@@ -446,7 +506,7 @@ export function rebuild(events: SessionEvent[]): {
             break
           }
           const firstLine = text.split('\n')[0].trim()
-          const short = firstLine.length > 48 ? `${firstLine.slice(0, 46)}…` : firstLine
+          const short = firstLine.length > 48 ? clip(firstLine, 47) : firstLine
           push(event.seq, {
             key: uuid(),
             kind: 'note',
@@ -466,18 +526,16 @@ export function rebuild(events: SessionEvent[]): {
         // 非 completed 且有半截文本时，明确标注"回答未完成"——避免把半成品当成品答案。
         const partialNote = partial && status !== 'done' ? '（回答未完成时中断，上方内容可能不完整）' : ''
         // 落盘的 turn/end 往往只带 reason（不带 usage）：有就以它为准，没有保留逐步累计。
-        const finalUsage = parseUsage(event.data.usage)
         turns = {
           ...turns,
-          [id]: {
-            ...prev,
-            status,
+          [id]: finalizeTurn(prev, {
             reason,
-            error: status === 'done' || status === 'stopped' ? '' : partialNote + describeTurnError(event.data.error, errorFallback(reason)),
+            errorRaw: event.data.error,
+            errorNote: partialNote,
             endedAt: parseTs(event.ts),
-            steps: Math.max(prev.steps, currentStep),
-            usage: finalUsage ?? prev.usage,
-          },
+            steps: currentStep,
+            rawUsage: event.data.usage,
+          }),
         }
         break
       }
@@ -574,7 +632,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       if (chunk.type === 'text-delta' && chunk.text) {
         return {
           ...state,
-          items: appendText(state.items, turn, chunk.text),
+          items: appendDelta(state.items, turn, 'text', chunk.text),
           turns: bumpTurn(state.turns, turn, payload.step ?? 0),
           finished: false,
         }
@@ -582,7 +640,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       if (chunk.type === 'reasoning-delta' && chunk.text) {
         return {
           ...state,
-          items: appendReasoning(state.items, turn, chunk.text),
+          items: appendDelta(state.items, turn, 'reasoning', chunk.text),
           turns: bumpTurn(state.turns, turn, payload.step ?? 0),
           finished: false,
         }
@@ -595,21 +653,13 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       return {
         items: [
           ...closeStreaming(state.items),
-          {
-            key: uuid(),
-            kind: 'tool',
+          toolItem({
             callId: payload.tool_call_id,
             name: payload.name,
-            args: payload.arguments ?? {},
+            args: payload.arguments,
             status: 'running',
-            content: '',
-            images: [],
-            widgets: [],
-            value: null,
-            durationMs: 0,
-            decision: '',
             turn: payload.turn,
-          },
+          }),
         ],
         turns: bumpTurn(state.turns, payload.turn, payload.step ?? 0),
         finished: false,
@@ -671,24 +721,13 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
     case 'agent/turn-end': {
       const payload = frame.data as TurnFinishedPayload
       const prev = state.turns[payload.turn] ?? makeTurn(payload.turn, 'incomplete', null)
-      const status = statusOfReason(payload.reason)
-      const error =
-        status === 'done' || status === 'stopped'
-          ? ''
-          : describeTurnError(
-              (payload.error ?? null) as JsonValue,
-              errorFallback(payload.reason || ''),
-            )
-      const finalUsage = parseUsage(payload.usage)
-      const meta: TurnMeta = {
-        ...prev,
-        status,
-        reason: payload.reason ?? '',
-        error,
+      const meta = finalizeTurn(prev, {
+        reason: payload.reason || '',
+        errorRaw: payload.error,
         endedAt: Date.now(),
-        steps: Math.max(prev.steps, typeof payload.steps === 'number' ? payload.steps : 0),
-        usage: finalUsage ?? prev.usage,
-      }
+        steps: typeof payload.steps === 'number' ? payload.steps : 0,
+        rawUsage: payload.usage,
+      })
       return {
         items: closeStreaming(state.items),
         turns: { ...state.turns, [payload.turn]: meta },
@@ -760,25 +799,30 @@ function settleOpenTurns(
   return changed ? next : turns
 }
 
-function appendText(items: ChatItem[], turn: number, delta: string): ChatItem[] {
+function appendDelta(
+  items: ChatItem[],
+  turn: number,
+  field: 'text' | 'reasoning',
+  delta: string,
+): ChatItem[] {
   const last = items[items.length - 1]
   if (last && last.kind === 'assistant' && last.streaming) {
-    return [...items.slice(0, -1), { ...last, text: last.text + delta }]
+    const next: AssistantItem =
+      field === 'text'
+        ? { ...last, text: last.text + delta }
+        : { ...last, reasoning: last.reasoning + delta }
+    return [...items.slice(0, -1), next]
   }
   return [
     ...items,
-    { key: uuid(), kind: 'assistant', text: delta, reasoning: '', streaming: true, turn },
-  ]
-}
-
-function appendReasoning(items: ChatItem[], turn: number, delta: string): ChatItem[] {
-  const last = items[items.length - 1]
-  if (last && last.kind === 'assistant' && last.streaming) {
-    return [...items.slice(0, -1), { ...last, reasoning: last.reasoning + delta }]
-  }
-  return [
-    ...items,
-    { key: uuid(), kind: 'assistant', text: '', reasoning: delta, streaming: true, turn },
+    {
+      key: uuid(),
+      kind: 'assistant',
+      text: field === 'text' ? delta : '',
+      reasoning: field === 'reasoning' ? delta : '',
+      streaming: true,
+      turn,
+    },
   ]
 }
 
@@ -889,7 +933,7 @@ export function describeTurnError(raw: JsonValue | undefined | null, fallback = 
   }
   text = text.trim() || fallback
   if (!text) return ''
-  return text.length > 72 ? `${text.slice(0, 70)}…` : text
+  return text.length > 72 ? clip(text, 71) : text
 }
 
 /** 耗时口语化：不到一分钟给一位小数的秒，超过给「Xm Ys」。 */
@@ -915,10 +959,18 @@ function asMessage(raw: JsonValue | undefined): Message | null {
   return Array.isArray(candidate.content) ? candidate : null
 }
 
+type BlockOf<T extends ContentBlock['type']> = Extract<ContentBlock, { type: T }>
+
+function blocksOf<T extends ContentBlock['type']>(
+  message: Message | null,
+  type: T,
+): BlockOf<T>[] {
+  if (!message) return []
+  return message.content.filter((block): block is BlockOf<T> => block.type === type)
+}
+
 function messageText(message: Message | null): string {
-  if (!message) return ''
-  return message.content
-    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+  return blocksOf(message, 'text')
     .map((block) => block.text)
     .join('')
 }
@@ -928,11 +980,9 @@ function messageText(message: Message | null): string {
  * 帧顺序与 `value.frames` 一一对应（抽帧工具按顺序 append），据此把时间戳补回 caption。
  */
 function messageImages(message: Message | null, rawValue: JsonValue | undefined): ToolImage[] {
-  if (!message) return []
   const value = asRecord(rawValue)
   const frames = Array.isArray(value.frames) ? value.frames : []
-  return message.content
-    .filter((block): block is ImageBlock => block.type === 'image')
+  return blocksOf(message, 'image')
     .map((block, index) => {
       const path =
         typeof block.url === 'string' && block.url.length > 0
@@ -952,9 +1002,7 @@ function messageImages(message: Message | null, rawValue: JsonValue | undefined)
 }
 
 function messageWidgets(message: Message | null): WidgetBlock[] {
-  if (!message) return []
-  return message.content
-    .filter((block): block is WidgetBlock => block.type === 'widget')
+  return blocksOf(message, 'widget')
     .map((block) => ({
       type: 'widget' as const,
       format: block.format === 'html' ? ('html' as const) : ('svg' as const),
@@ -965,9 +1013,7 @@ function messageWidgets(message: Message | null): WidgetBlock[] {
 }
 
 function messageReasoning(message: Message | null): string {
-  if (!message) return ''
-  return message.content
-    .filter((block): block is { type: 'reasoning'; text: string } => block.type === 'reasoning')
+  return blocksOf(message, 'reasoning')
     .map((block) => block.text)
     .join('')
 }

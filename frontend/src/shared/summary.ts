@@ -118,7 +118,7 @@ export function toolSummary(
     default: {
       // 与后端 `product/summary.py` 的兜底保持一致：用结果首行，而不是参数。
       // 参数只说明"调用了什么"，结果首行说明"发生了什么"——后者才是用户想看的。
-      const first = content.split('\n').find((line) => line.trim())
+      const first = firstLine(content)
       // 不带工具名：调用方左边已经写了名字。行尾冒号也去掉——首行常是
       // "共 6 个实体（revision=0）："，而摘要后面没有下文了。
       const head = first?.trim().replace(/[:：]\s*$/, '') ?? ''
@@ -128,10 +128,14 @@ export function toolSummary(
 }
 
 export function failureReason(content: string): string {
-  const line = content.split('\n').find((item) => item.trim())
+  const line = firstLine(content)
   return line ? clip(line.trim(), 160) : '失败（工具未返回原因）'
 }
 
-function clip(text: string, limit: number): string {
+function firstLine(content: string): string | undefined {
+  return content.split('\n').find((line) => line.trim())
+}
+
+export function clip(text: string, limit: number): string {
   return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`
 }

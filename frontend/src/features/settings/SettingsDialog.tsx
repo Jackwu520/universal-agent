@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 
-import {
-  api,
-  errorText,
-  readToolState,
-  TOOL_STATE_KEYS,
-  TOOL_STATE_LABELS,
-} from '../../core/api/client'
+import { api, errorText } from '../../core/api/client'
 import type {
   Metrics,
   ModelProfileInput,
@@ -14,8 +8,6 @@ import type {
   ModelsView,
   ModelTestResult,
   SettingsView,
-  SkillError,
-  SkillInfo,
   TokenGuardView,
   ToolInfo,
   UsageView,
@@ -28,7 +20,14 @@ import {
   type AppearanceConfig,
   type ColorMode,
 } from '../../core/state/theme'
+import { formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
+import { loadSkillsBundle, type SkillsBundle } from '../../shared/skills'
+import { SwitchRow } from '../../shared/SwitchRow'
+import { ToolStateTags } from '../../shared/ToolStateTags'
+import { useEscape } from '../../shared/useDismiss'
+import { useLazyFetch } from '../../shared/useLazyFetch'
 import { useNarrow } from '../../shared/useNarrow'
 import {
   FISH_MODE_OPTIONS,
@@ -87,83 +86,74 @@ export function SettingsDialog({
     : DIALOG_TABS
   const active = tabs.some((item) => item.key === tab) ? tab : 'model'
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  useEscape(true, onClose)
 
   return (
-    <div className="backdrop" onClick={onClose}>
-      <div
-        className={`dialog dialog--settings${narrow ? ' dialog--narrow' : ''}`}
-        role="dialog"
-        aria-modal="true"
-        aria-label="设置"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="dialog__head dialog__head--row">
-          <div className="dialog__title">
-            设置
-            <span className="faint small">{narrow ? '只读模型 · 外观' : '模型 · 能力 · 外观 · 高级'}</span>
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="关闭设置"
-            title="关闭（Esc）"
-          >
-            <Icon name="x" size={16} />
-          </button>
+    <Modal
+      onClose={onClose}
+      label="设置"
+      className={`dialog--settings${narrow ? ' dialog--narrow' : ''}`}
+      escapeClosable={false}
+    >
+      <div className="dialog__head dialog__head--row">
+        <div className="dialog__title">
+          设置
+          <span className="faint small">{narrow ? '只读模型 · 外观' : '模型 · 能力 · 外观 · 高级'}</span>
         </div>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          aria-label="关闭设置"
+          title="关闭（Esc）"
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
 
-        <div className="settings2">
-          <nav
-            className="settings2__tabs"
-            role="tablist"
-            aria-label="设置分类"
-            aria-orientation={narrow ? 'horizontal' : 'vertical'}
-          >
-            {tabs.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                role="tab"
-                id={`settings-tab-${item.key}`}
-                aria-selected={active === item.key}
-                aria-controls={`settings-pane-${item.key}`}
-                className={`settings2__tab${active === item.key ? ' is-on' : ''}`}
-                onClick={() => onTab(item.key)}
-              >
-                {item.label}
-              </button>
-            ))}
-            {!narrow && (
-              <p className="settings2__note">
-                一次性管理都收在这里：配置、能力开关、外观，以及原先散在顶栏的工作区与运行统计。
-              </p>
-            )}
-          </nav>
+      <div className="settings2">
+        <nav
+          className="settings2__tabs"
+          role="tablist"
+          aria-label="设置分类"
+          aria-orientation={narrow ? 'horizontal' : 'vertical'}
+        >
+          {tabs.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              id={`settings-tab-${item.key}`}
+              aria-selected={active === item.key}
+              aria-controls={`settings-pane-${item.key}`}
+              className={`settings2__tab${active === item.key ? ' is-on' : ''}`}
+              onClick={() => onTab(item.key)}
+            >
+              {item.label}
+            </button>
+          ))}
+          {!narrow && (
+            <p className="settings2__note">
+              一次性管理都收在这里：配置、能力开关、外观，以及原先散在顶栏的工作区与运行统计。
+            </p>
+          )}
+        </nav>
 
-          <div
-            className="settings2__pane"
-            role="tabpanel"
-            id={`settings-pane-${active}`}
-            aria-labelledby={`settings-tab-${active}`}
-          >
-            {active === 'model' && <ModelPane readOnly={narrow} />}
-            {active === 'caps' && <CapsPane />}
-            {active === 'look' && <LookPane appearance={appearance} onAppearance={onAppearance} />}
-            {active === 'advanced' && (
-              <AdvancedPane metrics={metrics} onWorkspaceSwitched={onWorkspaceSwitched} sessionId={sessionId} />
-            )}
-          </div>
+        <div
+          className="settings2__pane"
+          role="tabpanel"
+          id={`settings-pane-${active}`}
+          aria-labelledby={`settings-tab-${active}`}
+        >
+          {active === 'model' && <ModelPane readOnly={narrow} />}
+          {active === 'caps' && <CapsPane />}
+          {active === 'look' && <LookPane appearance={appearance} onAppearance={onAppearance} />}
+          {active === 'advanced' && (
+            <AdvancedPane metrics={metrics} onWorkspaceSwitched={onWorkspaceSwitched} sessionId={sessionId} />
+          )}
         </div>
       </div>
-    </div>
+    </Modal>
   )
 }
 
@@ -1045,7 +1035,9 @@ function UsageBlocks({
               </div>
               <span className="quota__value">
                 已用 {Math.round(window.used_percent)}%
-                {window.resets_at ? ` · ${shortTime(window.resets_at)} 重置` : ''}
+                {window.resets_at
+                  ? ` · ${formatClock(window.resets_at, { monthDay: true, withSeconds: false, empty: '' })} 重置`
+                  : ''}
                 {window.status !== 'ok' ? ` · ${window.status}` : ''}
               </span>
             </div>
@@ -1404,21 +1396,12 @@ export function LookPane({
       </p>
 
       <h3 className="pane__title pane__title--spaced">角色 · 案头鲸阿墨</h3>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={appearance.avatarEnabled}
-        className={`switchrow${appearance.avatarEnabled ? ' is-on' : ''}`}
-        onClick={() => patch({ avatarEnabled: !appearance.avatarEnabled })}
-      >
-        <span className="switchrow__text">
-          <b>显示角色</b>
-          <span className="small faint">关闭后输入台不再挂载阿墨，其余功能不受影响</span>
-        </span>
-        <span className="switchrow__track" aria-hidden="true">
-          <span className="switchrow__thumb" />
-        </span>
-      </button>
+      <SwitchRow
+        checked={appearance.avatarEnabled}
+        title="显示角色"
+        hint="关闭后输入台不再挂载阿墨，其余功能不受影响"
+        onChange={() => patch({ avatarEnabled: !appearance.avatarEnabled })}
+      />
       <div className="fishmode" role="radiogroup" aria-label="案头鲸互动频率">
         {FISH_MODE_OPTIONS.map((option) => (
           <button
@@ -1439,21 +1422,12 @@ export function LookPane({
       </p>
 
       <h3 className="pane__title pane__title--spaced">动效</h3>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={appearance.motionEnabled}
-        className={`switchrow${appearance.motionEnabled ? ' is-on' : ''}`}
-        onClick={() => patch({ motionEnabled: !appearance.motionEnabled })}
-      >
-        <span className="switchrow__text">
-          <b>界面动效与角色动作</b>
-          <span className="small faint">关闭后减少过渡与动画，适合长时间专注或低性能设备</span>
-        </span>
-        <span className="switchrow__track" aria-hidden="true">
-          <span className="switchrow__thumb" />
-        </span>
-      </button>
+      <SwitchRow
+        checked={appearance.motionEnabled}
+        title="界面动效与角色动作"
+        hint="关闭后减少过渡与动画，适合长时间专注或低性能设备"
+        onChange={() => patch({ motionEnabled: !appearance.motionEnabled })}
+      />
     </div>
   )
 }
@@ -1570,24 +1544,9 @@ function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
 
 function ToolSection({ sessionId }: { sessionId?: string | null }) {
   const [open, setOpen] = useState(false)
-  const [tools, setTools] = useState<ToolInfo[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!open || tools !== null) return
-    let alive = true
-    api
-      .tools(sessionId ?? undefined)
-      .then((list) => {
-        if (alive) setTools(list)
-      })
-      .catch((exc: unknown) => {
-        if (alive) setError(errorText(exc))
-      })
-    return () => {
-      alive = false
-    }
-  }, [open, tools, sessionId])
+  const { data: tools, error } = useLazyFetch<ToolInfo[]>(open, () =>
+    api.tools(sessionId ?? undefined),
+  )
 
   return (
     <details className="adv__fold" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -1616,15 +1575,7 @@ function ToolSection({ sessionId }: { sessionId?: string | null }) {
               </div>
             )}
             <div className="card__tags tool-state">
-              {TOOL_STATE_KEYS.map((key) => (
-                <span
-                  className="tag"
-                  key={key}
-                  title={`${TOOL_STATE_LABELS[key]}：后端字段，缺失显示 unknown`}
-                >
-                  {TOOL_STATE_LABELS[key]}：{readToolState(tool, key)}
-                </span>
-              ))}
+              <ToolStateTags tool={tool} />
             </div>
           </div>
         ))}
@@ -1635,26 +1586,11 @@ function ToolSection({ sessionId }: { sessionId?: string | null }) {
 
 function SkillSection() {
   const [open, setOpen] = useState(false)
-  const [skills, setSkills] = useState<SkillInfo[] | null>(null)
-  const [skillErrors, setSkillErrors] = useState<SkillError[]>([])
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!open || skills !== null) return
-    let alive = true
-    Promise.all([api.skills(), api.skillErrors().catch(() => [] as SkillError[])])
-      .then(([list, broken]) => {
-        if (!alive) return
-        setSkills(list)
-        setSkillErrors(broken)
-      })
-      .catch((exc: unknown) => {
-        if (alive) setError(errorText(exc))
-      })
-    return () => {
-      alive = false
-    }
-  }, [open, skills])
+  const { data: bundle, error: fetchError } = useLazyFetch<SkillsBundle>(open, loadSkillsBundle)
+  const skills = bundle?.skills ?? null
+  const skillErrors = bundle?.broken ?? []
+  // loadSkillsBundle 把失败收进 bundle.error，展示口径仍留在调用点。
+  const error = bundle?.error ?? fetchError
 
   return (
     <details className="adv__fold" onToggle={(event) => setOpen(event.currentTarget.open)}>
@@ -1712,9 +1648,3 @@ function SkillSection() {
   )
 }
 
-function shortTime(iso: string | null): string {
-  if (!iso) return ''
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return ''
-  return `${date.getMonth() + 1}-${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-}

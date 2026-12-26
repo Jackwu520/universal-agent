@@ -6,10 +6,12 @@
  * 不伪造持久化。已读状态由 `POST /notices/ack` 记录在后端（进程内）。
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 
 import type { NoticeHistoryItem } from '../../core/contracts/types'
+import { formatClock } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 
 export interface NoticeRecord {
   id: number
@@ -62,13 +64,6 @@ const SOURCE_LABEL: Record<string, string> = {
 function sourceLabel(source: string): string {
   if (!source) return '通知'
   return SOURCE_LABEL[source] ?? source
-}
-
-function clock(at: number): string {
-  const date = new Date(at)
-  if (Number.isNaN(date.getTime())) return '—'
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function toMillis(value: string | number | undefined | null): number {
@@ -129,21 +124,9 @@ export function NoticeCenter({
     (row) => sourceFilter === 'all' || (row.source || '') === sourceFilter,
   )
 
-  useEffect(() => {
-    if (!open) return
-    const onDocClick = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false)
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('mousedown', onDocClick)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDocClick)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [open])
+  const close = useCallback(() => setOpen(false), [])
+  useClickOutside(rootRef, open, close, { event: 'mousedown' })
+  useEscape(open, close, { target: 'document' })
 
   const toggle = () => {
     setOpen((prev) => {
@@ -231,7 +214,9 @@ export function NoticeCenter({
                 >
                   <div className="noticecenter__meta">
                     <span className="tag">{sourceLabel(row.source)}</span>
-                    <span className="noticecenter__time">{clock(row.at)}</span>
+                    <span className="noticecenter__time">
+                      {formatClock(row.at, { unit: 'millis' })}
+                    </span>
                   </div>
                   <div className="noticecenter__text">{row.text}</div>
                 </li>

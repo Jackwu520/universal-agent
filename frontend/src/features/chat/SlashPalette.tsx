@@ -1,5 +1,6 @@
 import type { SkillInfo } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { isSkillEnabled } from '../../shared/skills'
 
 /** 命令面板里的一条：内置命令或已安装技能。 */
 export interface PaletteItem {
@@ -48,7 +49,7 @@ export const BUILTIN_COMMANDS: PaletteItem[] = [
 /** 把 `GET /skills` 的技能转成面板条目；停用的技能不列出（选了也激活不了）。 */
 export function skillItems(skills: SkillInfo[]): PaletteItem[] {
   return skills
-    .filter((skill) => skill.enabled !== false)
+    .filter((skill) => isSkillEnabled(skill))
     .filter((skill) => typeof skill.name === 'string' && skill.name.trim().length > 0)
     .map((skill) => {
       const desc = skill.description?.trim() || skill.when?.[0]?.trim() || '已安装技能'

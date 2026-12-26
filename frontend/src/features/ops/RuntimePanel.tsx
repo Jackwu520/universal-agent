@@ -1,20 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-import {
-  api,
-  errorText,
-  readToolState,
-  TOOL_STATE_KEYS,
-  TOOL_STATE_LABELS,
-} from '../../core/api/client'
-import type {
-  RuntimeInfo,
-  SessionContextView,
-  SessionMeta,
-  TaskMemoryView,
-  ToolInfo,
-} from '../../core/contracts/types'
+import { api, errorText } from '../../core/api/client'
+import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { ToolStateTags } from '../../shared/ToolStateTags'
+import { useLoader } from '../../shared/useLoader'
 import { OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 const FEATURE_LABEL: Record<string, string> = {
@@ -58,75 +48,67 @@ export function RuntimePanel({
   sessions: SessionMeta[]
   currentId: string | null
 }) {
-  const [info, setInfo] = useState<RuntimeInfo | null>(null)
-  const [tools, setTools] = useState<ToolInfo[]>([])
-  const [toolsUnavailable, setToolsUnavailable] = useState(false)
-  const [context, setContext] = useState<SessionContextView | null>(null)
-  const [taskMemory, setTaskMemory] = useState<TaskMemoryView | null>(null)
   const [sessionId, setSessionId] = useState(currentId ?? sessions[0]?.session_id ?? '')
-  const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
 
-  const loadInfo = useCallback(async () => {
-    try {
-      // 旧后端/精简测试桩可能没有 /tools：按接口不可用处理，不打断运行信息展示。
-      const toolTask =
-        typeof api.tools === 'function' ? api.tools().catch(() => null) : Promise.resolve(null)
-      const [nextInfo, toolList] = await Promise.all([api.runtimeInfo(), toolTask])
-      setInfo(nextInfo)
-      setTools(toolList ?? [])
-      setToolsUnavailable(toolList === null)
-      setError(null)
-    } catch (err) {
-      setError(errorText(err))
-    }
-  }, [])
+  const infoLoader = useLoader(async () => {
+    // 旧后端/精简测试桩可能没有 /tools：按接口不可用处理，不打断运行信息展示。
+    const toolTask =
+      typeof api.tools === 'function' ? api.tools().catch(() => null) : Promise.resolve(null)
+    const [nextInfo, toolList] = await Promise.all([api.runtimeInfo(), toolTask])
+    return { info: nextInfo, tools: toolList ?? [], toolsUnavailable: toolList === null }
+  })
+  const info = infoLoader.data?.info ?? null
+  const tools = infoLoader.data?.tools ?? []
+  const toolsUnavailable = infoLoader.data?.toolsUnavailable ?? false
 
-  useEffect(() => {
-    void loadInfo()
-  }, [loadInfo])
-
-  const loadSession = useCallback(async (id: string) => {
-    if (!id) return
-    setLoading(true)
-    setNotice(null)
-    try {
-      const [ctx, mem] = await Promise.all([
-        api.sessionContext(id),
-        api.sessionTaskMemory(id).catch((err) => {
-          if ((err as { status?: number }).status === 404) return null
-          throw err
-        }),
-      ])
-      setContext(ctx)
-      setTaskMemory(mem)
-      setError(null)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+  const sessionLoader = useLoader(async () => {
+    if (!sessionId) return null
+    const [ctx, mem] = await Promise.all([
+      api.sessionContext(sessionId),
+      api.sessionTaskMemory(sessionId).catch((err) => {
+        if ((err as { status?: number }).status === 404) return null
+        throw err
+      }),
+    ])
+    return { context: ctx, taskMemory: mem }
+  })
+  const context = sessionLoader.data?.context ?? null
+  const taskMemory = sessionLoader.data?.taskMemory ?? null
+  const loading = sessionLoader.loading
 
   useEffect(() => {
     if (currentId && !sessionId) setSessionId(currentId)
   }, [currentId, sessionId])
 
+  // useLoader 挂载时已按初始 sessionId 取过一次，这里只在切换会话时重载。
+  const lastSessionId = useRef(sessionId)
   useEffect(() => {
-    if (sessionId) void loadSession(sessionId)
-  }, [sessionId, loadSession])
+    if (lastSessionId.current === sessionId) return
+    lastSessionId.current = sessionId
+    if (sessionId) {
+      setNotice(null)
+      void sessionLoader.reload()
+    }
+  }, [sessionId, sessionLoader.reload])
+
+  const error = infoLoader.error ?? sessionLoader.error
+  useEffect(() => setDismissed(false), [error])
 
   const refreshAll = async () => {
     setNotice(null)
-    await loadInfo()
-    if (sessionId) await loadSession(sessionId)
+    await infoLoader.reload()
+    if (sessionId) await sessionLoader.reload()
   }
 
   const budget = info?.llm_budget ?? null
   return (
     <div className="ops__pane">
-      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsError
+        error={!dismissed && error ? errorText(error) : null}
+        onDismiss={() => setDismissed(true)}
+      />
       <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <div className="ops__toolbar">
@@ -198,11 +180,7 @@ export function RuntimePanel({
             {tools.map((tool) => (
               <li key={tool.name} className="ops__card ops__card--row">
                 <span className="tag">{tool.name}</span>
-                {TOOL_STATE_KEYS.map((key) => (
-                  <span className="ops__meta" key={key} title={TOOL_STATE_LABELS[key]}>
-                    {TOOL_STATE_LABELS[key]}：{readToolState(tool, key)}
-                  </span>
-                ))}
+                <ToolStateTags tool={tool} className="ops__meta" titleSuffix="" />
               </li>
             ))}
           </ul>
@@ -230,7 +208,10 @@ export function RuntimePanel({
           <button
             type="button"
             className="btn btn--ghost"
-            onClick={() => sessionId && void loadSession(sessionId)}
+            onClick={() => {
+              setNotice(null)
+              if (sessionId) void sessionLoader.reload()
+            }}
             disabled={!sessionId || loading}
           >
             加载

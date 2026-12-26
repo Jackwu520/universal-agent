@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api, errorText } from '../../core/api/client'
 import type {
@@ -10,6 +10,10 @@ import type {
   LlmTraceSummary,
 } from '../../core/contracts/types'
 import { LLM_TRACE_EVENT } from '../../shared/bus'
+import { formatBytes } from '../../shared/format'
+import { partText } from '../../shared/messageText'
+import { copyText } from '../../shared/useCopy'
+import { useLoader } from '../../shared/useLoader'
 
 type DetailTab = 'context' | 'raw' | 'response' | 'diff'
 
@@ -30,10 +34,6 @@ function formatMs(value: number | null | undefined): string {
 
 function statusClass(status: string): string {
   return status === 'ok' ? 'is-ok' : status === 'error' ? 'is-error' : 'is-warn'
-}
-
-function formatBytes(value: number): string {
-  return value >= 1024 ? `${(value / 1024).toFixed(1)} KB` : `${value} B`
 }
 
 function ctxEventKindLabel(kind: LlmContextEvent['kind']): string {
@@ -66,15 +66,16 @@ function ctxEventDetail(event: LlmContextEvent): string {
  *  与后端 llm_trace.classify_context / session log 的识别口径逐字一致。 */
 const SUMMARY_MARK = '【上下文已压缩】'
 
-function messageText(content: unknown): string {
+/** 压缩摘要原文只取 text 部件，避免图片/未知部件的占位混入摘要展示。 */
+function summaryText(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
     return content
-      .map((part) =>
-        part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text'
-          ? String((part as Record<string, unknown>).text ?? '')
-          : '',
+      .filter(
+        (part) =>
+          part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text',
       )
+      .map(partText)
       .filter((text) => text.length > 0)
       .join('\n')
   }
@@ -91,7 +92,7 @@ function extractSummaries(request: Record<string, unknown>): string[] {
     if (!item || typeof item !== 'object') continue
     const message = item as { role?: unknown; content?: unknown }
     if (message.role !== 'user') continue
-    const text = messageText(message.content)
+    const text = summaryText(message.content)
     if (text.startsWith(SUMMARY_MARK)) found.push(text)
   }
   return found
@@ -102,9 +103,6 @@ function extractSummaries(request: Record<string, unknown>): string[] {
  * 列表与详情分开取，大上下文按选择加载；实时只订阅现有 SSE 转发出来的 window 事件。
  */
 export function TracePanel({ currentId }: { currentId: string | null }) {
-  const [status, setStatus] = useState<LlmTraceStatus | null>(null)
-  const [rows, setRows] = useState<LlmTraceSummary[]>([])
-  const [total, setTotal] = useState(0)
   const [role, setRole] = useState('')
   const [turn, setTurn] = useState('')
   const [step, setStep] = useState('')
@@ -115,39 +113,44 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
   const [showSummary, setShowSummary] = useState(false)
   const [ctxEvents, setCtxEvents] = useState<LlmContextEvents | null>(null)
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
   const [tick, setTick] = useState(0)
+  const loadedOnce = useRef(false)
 
   const limit = 20
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const [nextStatus, page] = await Promise.all([
-        api.llmTraceStatus(),
-        api.llmTraceRequests({
-          session_id: currentId ?? undefined,
-          role: role || undefined,
-          turn_id: turn ? Number(turn) : undefined,
-          step_id: step ? Number(step) : undefined,
-          limit,
-          offset,
-        }),
-      ])
-      setStatus(nextStatus)
-      setRows(page.items)
-      setTotal(page.total)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [currentId, role, turn, step, offset])
+  const {
+    data,
+    loading,
+    error: loadError,
+    reload: load,
+  } = useLoader(async () => {
+    const [nextStatus, page] = await Promise.all([
+      api.llmTraceStatus(),
+      api.llmTraceRequests({
+        session_id: currentId ?? undefined,
+        role: role || undefined,
+        turn_id: turn ? Number(turn) : undefined,
+        step_id: step ? Number(step) : undefined,
+        limit,
+        offset,
+      }),
+    ])
+    return { status: nextStatus, rows: page.items, total: page.total }
+  })
+  const status: LlmTraceStatus | null = data?.status ?? null
+  const rows: LlmTraceSummary[] = data?.rows ?? []
+  const total = data?.total ?? 0
 
+  // useLoader 已在挂载时取过一次，这里只在筛选、翻页或 SSE 触发时重载。
   useEffect(() => {
+    if (!loadedOnce.current) {
+      loadedOnce.current = true
+      return
+    }
     void load()
-  }, [load, tick])
+  }, [currentId, role, turn, step, offset, tick, load])
+
+  const shownError = error || (loadError ? errorText(loadError) : '')
 
   useEffect(() => {
     const refresh = () => setTick((value) => value + 1)
@@ -212,7 +215,8 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
         `/llm-trace/requests/${encodeURIComponent(selected.request_id)}/raw`,
       )
       const text = await response.text()
-      await navigator.clipboard.writeText(text)
+      const ok = await copyText(text)
+      if (!ok) setError('写入剪贴板失败')
     } catch (err) {
       setError(errorText(err))
     }
@@ -230,9 +234,9 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
           </>
         ) : status ? (
           <>追踪未开启：设置 <code>UA_LLM_TRACE=1</code> 后重启后端。当前 Agent 执行不受影响。</>
-        ) : error ? (
+        ) : shownError ? (
           <>
-            管理面未连通（{error}）——追踪数据可能仍在记录，只是这个窗口没有有效管理会话。
+            管理面未连通（{shownError}）——追踪数据可能仍在记录，只是这个窗口没有有效管理会话。
             关闭本窗口后重新运行 start.bat，新窗口会自动换发管理凭据。
           </>
         ) : (
@@ -260,7 +264,7 @@ export function TracePanel({ currentId }: { currentId: string | null }) {
         <button type="button" onClick={() => void load()} disabled={loading}>刷新</button>
         <button type="button" onClick={() => void exportTrace()}>导出脱敏 JSON</button>
       </div>
-      {error && <p className="ops__error">{error}</p>}
+      {shownError && <p className="ops__error">{shownError}</p>}
 
       <div className="trace__layout">
         <section className="trace__list" aria-label="请求列表">

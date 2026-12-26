@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { api, errorText, isEndpointUnavailable, isFeatureUnavailable } from '../../core/api/client'
 import type {
@@ -14,7 +14,23 @@ import type {
 } from '../../core/contracts/types'
 import { formatDateTime as formatTime } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { useLoader } from '../../shared/useLoader'
 import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
+
+interface ScheduleData {
+  info: RuntimeInfo | null
+  reminders: ReminderView[]
+  remFeatureError: string | null
+  schedules: ScheduleView[]
+  triggers: TriggerView[]
+  rules: EventRuleView[]
+  ruleTriggers: TriggerView[]
+  hbStatus: HeartbeatStatusView | null
+  hbTasks: HeartbeatTaskDetail[]
+  proStatus: ProactiveStatusView | null
+  decisions: ProactiveDecisionView[]
+  unavailable: Record<string, string>
+}
 
 function Unavailable({ feature, what }: { feature: string; what: string }) {
   return (
@@ -59,139 +75,159 @@ function LifecycleActions({
 }
 
 export function SchedulePanel() {
-  const [info, setInfo] = useState<RuntimeInfo | null>(null)
-  const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
+  const [localError, setLocalError] = useState<string | null>(null)
 
-  const [reminders, setReminders] = useState<ReminderView[]>([])
   const [includeDone, setIncludeDone] = useState(false)
   const [remText, setRemText] = useState('')
   const [remDue, setRemDue] = useState('')
   const [remKind, setRemKind] = useState<'once' | 'recurring'>('once')
   const [remInterval, setRemInterval] = useState('')
-  const [remFeatureError, setRemFeatureError] = useState<string | null>(null)
+  const loadedDone = useRef(false)
 
-  const [schedules, setSchedules] = useState<ScheduleView[]>([])
-  const [triggers, setTriggers] = useState<TriggerView[]>([])
-  const [rules, setRules] = useState<EventRuleView[]>([])
-  const [ruleTriggers, setRuleTriggers] = useState<TriggerView[]>([])
-
-  const [hbStatus, setHbStatus] = useState<HeartbeatStatusView | null>(null)
-  const [hbTasks, setHbTasks] = useState<HeartbeatTaskDetail[]>([])
-  const [proStatus, setProStatus] = useState<ProactiveStatusView | null>(null)
-  const [decisions, setDecisions] = useState<ProactiveDecisionView[]>([])
-  const [unavailable, setUnavailable] = useState<Record<string, string>>({})
-
-  const loadReminders = useCallback(async () => {
+  const { data, error, reload, run } = useLoader<ScheduleData>(async () => {
+    const result: ScheduleData = {
+      info: null,
+      reminders: [],
+      remFeatureError: null,
+      schedules: [],
+      triggers: [],
+      rules: [],
+      ruleTriggers: [],
+      hbStatus: null,
+      hbTasks: [],
+      proStatus: null,
+      decisions: [],
+      unavailable: {},
+    }
+    let loadError: unknown = null
+    // 提醒属于产品接口层（旧后端也有）；先加载它，单个失败不影响其它区块。
     try {
       const res = await api.reminders(includeDone)
-      setReminders(res.items)
-      setRemFeatureError(null)
+      result.reminders = res.items
     } catch (err) {
       // 旧后端没有提醒接口（404 或 SPA 回退页）：如实显示不可用，不渲染成「没有提醒」。
-      if (isFeatureUnavailable(err) || isEndpointUnavailable(err)) setRemFeatureError('reminders')
-      else setError(errorText(err))
+      if (isFeatureUnavailable(err) || isEndpointUnavailable(err)) result.remFeatureError = 'reminders'
+      else loadError = err
     }
-  }, [includeDone])
 
-  const loadUa2 = useCallback(async (runtime: RuntimeInfo) => {
-    const features = runtime.features
-    const missing: Record<string, string> = {}
-    if (features.scheduler) {
-      try {
-        const [schedRes, trigRes] = await Promise.all([
-          api.schedules({ limit: 50, includeCancelled: true }),
-          api.triggers({ limit: 30 }),
-        ])
-        setSchedules(schedRes.items)
-        setTriggers(trigRes.items)
-      } catch (err) {
-        missing.scheduler = errorText(err)
+    const loadUa2 = async (runtime: RuntimeInfo) => {
+      const features = runtime.features
+      const missing: Record<string, string> = {}
+      if (features.scheduler) {
+        try {
+          const [schedRes, trigRes] = await Promise.all([
+            api.schedules({ limit: 50, includeCancelled: true }),
+            api.triggers({ limit: 30 }),
+          ])
+          result.schedules = schedRes.items
+          result.triggers = trigRes.items
+        } catch (err) {
+          missing.scheduler = errorText(err)
+        }
+      } else {
+        missing.scheduler = 'scheduler'
       }
-    } else {
-      missing.scheduler = 'scheduler'
-    }
-    if (features.event_rules) {
-      try {
-        const [rulesRes, trigRes] = await Promise.all([
-          api.eventRules({ limit: 50 }),
-          api.eventTriggers({ limit: 30 }),
-        ])
-        setRules(rulesRes.items)
-        setRuleTriggers(trigRes.items)
-      } catch (err) {
-        missing.event_rules = errorText(err)
+      if (features.event_rules) {
+        try {
+          const [rulesRes, trigRes] = await Promise.all([
+            api.eventRules({ limit: 50 }),
+            api.eventTriggers({ limit: 30 }),
+          ])
+          result.rules = rulesRes.items
+          result.ruleTriggers = trigRes.items
+        } catch (err) {
+          missing.event_rules = errorText(err)
+        }
+      } else {
+        missing.event_rules = 'event_rules'
       }
-    } else {
-      missing.event_rules = 'event_rules'
-    }
-    if (features.heartbeat) {
-      try {
-        const [status, tasks] = await Promise.all([api.heartbeatStatus(), api.heartbeatTasks()])
-        setHbStatus(status)
-        setHbTasks(tasks)
-      } catch (err) {
-        missing.heartbeat = errorText(err)
+      if (features.heartbeat) {
+        try {
+          const [status, tasks] = await Promise.all([api.heartbeatStatus(), api.heartbeatTasks()])
+          result.hbStatus = status
+          result.hbTasks = tasks
+        } catch (err) {
+          missing.heartbeat = errorText(err)
+        }
+      } else {
+        missing.heartbeat = 'heartbeat'
       }
-    } else {
-      missing.heartbeat = 'heartbeat'
-    }
-    if (features.proactive) {
-      try {
-        const [status, page] = await Promise.all([
-          api.proactiveStatus(),
-          api.proactiveDecisions({ limit: 30 }),
-        ])
-        setProStatus(status)
-        setDecisions(page.items)
-      } catch (err) {
-        missing.proactive = errorText(err)
+      if (features.proactive) {
+        try {
+          const [status, page] = await Promise.all([
+            api.proactiveStatus(),
+            api.proactiveDecisions({ limit: 30 }),
+          ])
+          result.proStatus = status
+          result.decisions = page.items
+        } catch (err) {
+          missing.proactive = errorText(err)
+        }
+      } else {
+        missing.proactive = 'proactive'
       }
-    } else {
-      missing.proactive = 'proactive'
+      result.unavailable = missing
     }
-    setUnavailable(missing)
-  }, [])
 
-  const loadAll = useCallback(async () => {
-    // 提醒属于产品接口层（旧后端也有）；先加载它，单个失败不影响其它区块。
-    await loadReminders()
     try {
       const runtime = await api.runtimeInfo()
-      setInfo(runtime)
+      result.info = runtime
       await loadUa2(runtime)
     } catch (err) {
       // 旧后端没有 /runtime/info：按「能力未装配」如实降级，各区块显示不可用说明。
-      setInfo(null)
-      setError(errorText(err))
+      result.info = null
+      loadError = err
     }
-  }, [loadReminders, loadUa2])
+    if (loadError !== null) throw loadError
+    return result
+  })
 
+  const info = data?.info ?? null
+  const reminders = data?.reminders ?? []
+  const remFeatureError = data?.remFeatureError ?? null
+  const schedules = data?.schedules ?? []
+  const triggers = data?.triggers ?? []
+  const rules = data?.rules ?? []
+  const ruleTriggers = data?.ruleTriggers ?? []
+  const hbStatus = data?.hbStatus ?? null
+  const hbTasks = data?.hbTasks ?? []
+  const proStatus = data?.proStatus ?? null
+  const decisions = data?.decisions ?? []
+  const unavailable = data?.unavailable ?? {}
+
+  // useLoader 挂载时已取过一次，这里只在 includeDone 变化时重载。
   useEffect(() => {
-    void loadAll()
-  }, [loadAll])
+    if (!loadedDone.current) {
+      loadedDone.current = true
+      return
+    }
+    void reload()
+  }, [includeDone, reload])
+
+  useEffect(() => setDismissed(false), [error])
 
   const act = async (fn: () => Promise<unknown>, okText: string) => {
     setBusy(true)
     setNotice(null)
-    setError(null)
-    try {
+    setLocalError(null)
+    let ok = false
+    await run(async () => {
       await fn()
       setNotice(okText)
-      await loadAll()
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
-    }
+      ok = true
+    })
+    if (ok) await reload()
+    setBusy(false)
   }
 
   const createReminder = async () => {
     if (!remText.trim() || !remDue) return
     const due = new Date(remDue)
     if (Number.isNaN(due.getTime())) {
-      setError('到期时间格式无效')
+      setLocalError('到期时间格式无效')
       return
     }
     const interval = Number(remInterval)
@@ -211,9 +247,10 @@ export function SchedulePanel() {
   }
 
   const features = info?.features
+  const shownError = localError ?? (!dismissed && error ? errorText(error) : null)
   return (
     <div className="ops__pane">
-      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsError error={shownError} onDismiss={() => setDismissed(true)} />
       <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
 
       <section className="ops__section">

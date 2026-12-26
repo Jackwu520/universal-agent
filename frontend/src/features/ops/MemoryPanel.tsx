@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { ApiError, api, errorText } from '../../core/api/client'
 import type { MemoryKind, MemoryRecordView } from '../../core/contracts/types'
+import { removeConfirmText } from '../../shared/confirm'
 import { formatDateTime as formatTime } from '../../shared/format'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
+import { splitList } from '../../shared/splitList'
+import { useLoader } from '../../shared/useLoader'
 import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 const KINDS: Array<{ value: '' | MemoryKind; label: string }> = [
@@ -24,9 +28,8 @@ export function MemoryPanel() {
   const [items, setItems] = useState<MemoryRecordView[]>([])
   const [total, setTotal] = useState(0)
   const [scopes, setScopes] = useState<string[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [dismissed, setDismissed] = useState(false)
   const [query, setQuery] = useState('')
   const [kind, setKind] = useState<'' | MemoryKind>('')
   const [scope, setScope] = useState('')
@@ -43,76 +46,78 @@ export function MemoryPanel() {
   const [newScope, setNewScope] = useState('')
   const [busy, setBusy] = useState(false)
 
-  const load = useCallback(
-    async (offset: string | null = null) => {
-      setLoading(true)
-      try {
-        const page = await api.memories({
-          kind: kind || undefined,
-          scope: scope || undefined,
-          q: query.trim() || undefined,
-          limit: 100,
-          cursor: offset ?? undefined,
-        })
-        setItems((prev) => (offset ? [...prev, ...page.items] : page.items))
-        setTotal(page.total)
-        setScopes(page.scopes)
-        setNextCursor(page.next_cursor)
-        setCursor(offset)
-        setError(null)
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 403 && err.code === 'MEMORY_SCOPE_FORBIDDEN') {
-          const detail = err.detail as { visible_scopes?: string[] } | null
-          setError(
-            `作用域不在当前可见范围（可见：${(detail?.visible_scopes ?? scopes).join(', ') || '未知'}）`,
-          )
-        } else {
-          setError(errorText(err))
-        }
-      } finally {
-        setLoading(false)
-      }
-    },
-    [kind, query, scope, scopes],
-  )
+  /** 游标增量追加：以 ref 指定本次请求的 cursor，由 useLoader 承载 loading/error。 */
+  const cursorRef = useRef<string | null>(null)
+  const { data, loading, error, reload, run } = useLoader(async () => {
+    const offset = cursorRef.current
+    const page = await api.memories({
+      kind: kind || undefined,
+      scope: scope || undefined,
+      q: query.trim() || undefined,
+      limit: 100,
+      cursor: offset ?? undefined,
+    })
+    return { page, offset }
+  })
 
   useEffect(() => {
-    void load(null)
-    // 只在筛选变化时重载；query 通过「搜索」按钮/回车提交（见下方受控提交）。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, scope])
+    if (!data) return
+    setItems((prev) => (data.offset ? [...prev, ...data.page.items] : data.page.items))
+    setTotal(data.page.total)
+    setScopes(data.page.scopes)
+    setNextCursor(data.page.next_cursor)
+    setCursor(data.offset)
+  }, [data])
+
+  // 只在筛选变化时重载；query 通过「搜索」按钮/回车提交（见下方受控提交）。
+  const loadedFilters = useRef(false)
+  useEffect(() => {
+    if (!loadedFilters.current) {
+      loadedFilters.current = true
+      return
+    }
+    cursorRef.current = null
+    void reload()
+  }, [kind, scope, reload])
+
+  useEffect(() => setDismissed(false), [error])
+  const shownError = (() => {
+    if (dismissed || !error) return null
+    if (error instanceof ApiError && error.status === 403 && error.code === 'MEMORY_SCOPE_FORBIDDEN') {
+      const detail = error.detail as { visible_scopes?: string[] } | null
+      return `作用域不在当前可见范围（可见：${(detail?.visible_scopes ?? scopes).join(', ') || '未知'}）`
+    }
+    return errorText(error)
+  })()
 
   const submitSearch = () => {
-    void load(null)
+    cursorRef.current = null
+    void reload()
   }
-
-  const parseTags = (raw: string): string[] =>
-    raw
-      .split(/[,，]/)
-      .map((item) => item.trim())
-      .filter(Boolean)
 
   const create = async () => {
     const text = newText.trim()
     if (!text) return
     setBusy(true)
     setNotice(null)
-    try {
+    let ok = false
+    await run(async () => {
       const res = await api.createMemory({
         text,
-        tags: parseTags(newTags),
+        tags: splitList(newTags),
         kind: newKind,
         scope: newScope.trim() || undefined,
       })
       setNotice(`已写入记忆 ${res.memory.id}`)
       setNewText('')
       setNewTags('')
-      await load(null)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
+      ok = true
+    })
+    if (ok) {
+      cursorRef.current = null
+      await reload()
     }
+    setBusy(false)
   }
 
   const startEdit = (item: MemoryRecordView) => {
@@ -125,47 +130,53 @@ export function MemoryPanel() {
   const saveEdit = async (item: MemoryRecordView) => {
     setBusy(true)
     setNotice(null)
-    try {
+    let ok = false
+    await run(async () => {
       const res = await api.patchMemory(item.id, {
         text: draftText.trim() || undefined,
-        tags: parseTags(draftTags),
+        tags: splitList(draftTags),
         kind: draftKind,
       })
       setNotice(`已更新记忆 ${res.memory.id}`)
       setEditingId(null)
-      await load(cursor)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
+      ok = true
+    })
+    if (ok) {
+      cursorRef.current = cursor
+      await reload()
     }
+    setBusy(false)
   }
 
   const remove = async (item: MemoryRecordView) => {
-    if (!window.confirm(`删除记忆「${item.text.slice(0, 40)}」？\n后端会保留墓碑并使其退役（可审计）。`)) {
+    if (
+      !window.confirm(
+        removeConfirmText(item.text, '后端会保留墓碑并使其退役（可审计）。', { kind: '记忆' }),
+      )
+    ) {
       return
     }
     setBusy(true)
     setNotice(null)
-    try {
+    let ok = false
+    await run(async () => {
       await api.deleteMemory(item.id)
       setNotice(`已删除（退役）记忆 ${item.id}`)
       if (selected?.id === item.id) setSelected(null)
-      await load(null)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
+      ok = true
+    })
+    if (ok) {
+      cursorRef.current = null
+      await reload()
     }
+    setBusy(false)
   }
 
   const inspect = async (item: MemoryRecordView) => {
-    try {
+    await run(async () => {
       const res = await api.memory(item.id)
       setSelected(res.memory)
-    } catch (err) {
-      setError(errorText(err))
-    }
+    })
   }
 
   return (
@@ -210,13 +221,20 @@ export function MemoryPanel() {
             </option>
           ))}
         </select>
-        <button type="button" className="btn btn--ghost" onClick={() => void load(null)}>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          onClick={() => {
+            cursorRef.current = null
+            void reload()
+          }}
+        >
           <Icon name="refresh" size={14} />
           刷新
         </button>
       </div>
 
-      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsError error={shownError} onDismiss={() => setDismissed(true)} />
       <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
       <p className="ops__hint">
         共 {total} 条活动记忆（不含已删除/被替代的墓碑）；可见作用域：{scopes.join('、') || '—'}。
@@ -278,7 +296,7 @@ export function MemoryPanel() {
       </div>
 
       {loading && items.length === 0 && <OpsEmpty>正在读取记忆…</OpsEmpty>}
-      {!loading && items.length === 0 && !error && <OpsEmpty>没有符合条件的记忆。</OpsEmpty>}
+      {!loading && items.length === 0 && !shownError && <OpsEmpty>没有符合条件的记忆。</OpsEmpty>}
 
       <ul className="ops__list">
         {items.map((item) => (
@@ -352,7 +370,10 @@ export function MemoryPanel() {
         <button
           type="button"
           className="btn btn--ghost"
-          onClick={() => void load(nextCursor)}
+          onClick={() => {
+            cursorRef.current = nextCursor
+            void reload()
+          }}
           disabled={loading}
         >
           加载更多
@@ -360,30 +381,22 @@ export function MemoryPanel() {
       )}
 
       {selected && (
-        <div className="backdrop" onClick={() => setSelected(null)}>
-          <div
-            className="dialog ops__dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label="记忆详情"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="dialog__head">
-              <div className="dialog__title">
-                <Icon name="sliders" size={16} />
-                <span>记忆详情</span>
-              </div>
-            </div>
-            <div className="dialog__body">
-              <pre className="tool__code">{JSON.stringify(selected, null, 2)}</pre>
-            </div>
-            <div className="dialog__foot">
-              <button type="button" className="btn" onClick={() => setSelected(null)}>
-                关闭
-              </button>
+        <Modal onClose={() => setSelected(null)} label="记忆详情" className="ops__dialog" escapeClosable={false}>
+          <div className="dialog__head">
+            <div className="dialog__title">
+              <Icon name="sliders" size={16} />
+              <span>记忆详情</span>
             </div>
           </div>
-        </div>
+          <div className="dialog__body">
+            <pre className="tool__code">{JSON.stringify(selected, null, 2)}</pre>
+          </div>
+          <div className="dialog__foot">
+            <button type="button" className="btn" onClick={() => setSelected(null)}>
+              关闭
+            </button>
+          </div>
+        </Modal>
       )}
     </div>
   )

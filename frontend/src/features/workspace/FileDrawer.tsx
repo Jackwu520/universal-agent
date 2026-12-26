@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api } from '../../core/api/client'
 import type { FilePreview, TreeEntry } from '../../core/contracts/types'
+import { formatBytes } from '../../shared/format'
 import { langOf } from '../../shared/lang'
 import { CodeView } from './CodeView'
 import { FileBadge } from './FileBadge'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
+import { useEscape } from '../../shared/useDismiss'
 
 interface FileDrawerProps {
   /** 当前预览的工作区相对路径；null 表示从「文件」入口打开，直接落在目录树里。 */
@@ -95,16 +97,11 @@ export function FileDrawer({
   }, [path, mode])
 
   // Esc：先退出全屏，再按一次关闭。内嵌的代码工作区常驻，不参与 Esc 关闭。
-  useEffect(() => {
-    if (inline) return
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (maximized) onMaximize(false)
-      else onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [inline, maximized, onMaximize, onClose])
+  const onEscape = useCallback(() => {
+    if (maximized) onMaximize(false)
+    else onClose()
+  }, [maximized, onMaximize, onClose])
+  useEscape(!inline, onEscape)
 
   const pick = useCallback(
     (next: string) => {
@@ -218,7 +215,7 @@ export function FileDrawer({
               <span>{data && data.kind === 'text' ? `${data.lines} 行` : kindLabel(data)}</span>
               <span>{lang?.label ?? '—'}</span>
               <span className="grow" />
-              <span>{formatSize(data?.size ?? null)}</span>
+              <span>{formatBytes(data?.size ?? null, { empty: '—' })}</span>
               <span>只读</span>
             </>
           )}
@@ -275,14 +272,14 @@ function FileBody({ path, data }: { path: string; data: FilePreview }) {
     return (
       <div className="file-drawer__state">
         <Icon name="alert" size={18} />
-        图片过大（{formatSize(data.size)}），不在页面内预览
+        图片过大（{formatBytes(data.size, { empty: '—' })}），不在页面内预览
       </div>
     )
   }
   return (
     <div className="file-drawer__state">
       <Icon name="file" size={18} />
-      二进制文件（{formatSize(data.size)}），无法预览
+      二进制文件（{formatBytes(data.size, { empty: '—' })}），无法预览
     </div>
   )
 }
@@ -399,9 +396,3 @@ function previewBaseName(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1) || path
 }
 
-function formatSize(size: number | null | undefined): string {
-  if (size === null || size === undefined) return '—'
-  if (size < 1024) return `${size} B`
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`
-}

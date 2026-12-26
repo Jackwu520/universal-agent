@@ -13,6 +13,7 @@ import type { AvatarId } from '../../core/state/theme'
 import { stopAnnounce } from '../../core/voice/announcer'
 import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voice/voiceClient'
 import { Icon } from '../../shared/Icon'
+import { useClickOutside } from '../../shared/useDismiss'
 import { PermissionPicker } from './PermissionPicker'
 import {
   BUILTIN_COMMANDS,
@@ -151,16 +152,8 @@ export function Composer({
   }, [])
 
   // 点菜单外面收起模型下拉。
-  useEffect(() => {
-    if (!modelOpen) return
-    const onDocDown = (event: MouseEvent) => {
-      if (modelRef.current && !modelRef.current.contains(event.target as Node)) {
-        setModelOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', onDocDown)
-    return () => document.removeEventListener('mousedown', onDocDown)
-  }, [modelOpen])
+  const closeModel = useCallback(() => setModelOpen(false), [])
+  useClickOutside(modelRef, modelOpen, closeModel, { event: 'mousedown' })
   const voiceRef = useRef<VoiceSession | null>(null)
   const voiceGen = useRef(0)
   const finalTimer = useRef<number | null>(null)
