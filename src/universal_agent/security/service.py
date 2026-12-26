@@ -12,7 +12,7 @@ import hashlib
 import inspect
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
@@ -49,22 +49,8 @@ from universal_agent.security.permission import (
     PermissionMode,
     Policy,
 )
-from universal_agent.security.redaction import redact_tree
+from universal_agent.security.redaction import is_sensitive_key, redact_tree
 
-_SENSITIVE = (
-    "api_key",
-    "apikey",
-    "token",
-    "password",
-    "passwd",
-    "secret",
-    "credential",
-    "private_key",
-    "authorization",
-    "card_number",
-    "iban",
-    "payment",
-)
 _PAYMENT_HINTS = ("pay", "payment", "transfer", "checkout", "refund", "purchase")
 _EXTERNAL_HINTS = ("message", "send", "email", "sms", "webhook", "upload", "publish")
 _DESTRUCTIVE_HINTS = ("delete", "remove", "rm", "install", "uninstall", "format", "reset")
@@ -98,10 +84,26 @@ def _text(arguments: Mapping[str, Any]) -> str:
     return json.dumps(_redact(arguments), ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _has_sensitive_key(value: Any) -> bool:
+    """逐键判断参数键名是否敏感，与 `redaction.is_sensitive_key` 同源。
+
+    只检查映射的键（含嵌套映射/序列内的键），不对值文本做全串子串匹配，
+    避免正文里的普通词触发误报，也不漏掉被脱敏树覆盖的嵌套敏感键。
+    """
+    if isinstance(value, Mapping):
+        return any(
+            is_sensitive_key(str(key)) or _has_sensitive_key(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_has_sensitive_key(item) for item in value)
+    return False
+
+
 def _canonical_text(arguments: Mapping[str, Any]) -> str:
     """审批指纹专用的规范化文本：**不脱敏**。
 
-    脱敏会把命中 `_SENSITIVE` 的键名值统一替换为 ``***``，若用它计算指纹，
+    脱敏会把命中 `is_sensitive_key` 的键名值统一替换为 ``***``，若用它计算指纹，
     则"除敏感值外相同、敏感值不同"的两个调用会得到同一个指纹——一次批准
     就能放行不同 token/密钥/收款参数的操作。指纹是安全判定键，必须覆盖原始实参。
     """
@@ -476,15 +478,16 @@ class AuthorizationService:
     def classify(self, tool: str, danger: DangerLevel, arguments: Mapping[str, Any]) -> RiskLevel:
         name = tool.lower()
         text = f"{name} {_text(arguments)}".lower()
+        has_sensitive = _has_sensitive_key(arguments)
         if any(hint in text for hint in _PAYMENT_HINTS) or (
-            any(hint in name for hint in _EXTERNAL_HINTS) and any(k in text for k in _SENSITIVE)
+            any(hint in name for hint in _EXTERNAL_HINTS) and has_sensitive
         ):
             return RiskLevel.R4
         if destructive_reason(tool, arguments, danger) is not None:
             # 删除文件 / 破坏性命令 / 删除类工具：即使 ALLOW 全自动也要逐次确认。
             return RiskLevel.R4
         if danger is DangerLevel.READ:
-            if any(key in text for key in _SENSITIVE) or any(h in name for h in _EXTERNAL_HINTS):
+            if has_sensitive or any(h in name for h in _EXTERNAL_HINTS):
                 return RiskLevel.R3
             return RiskLevel.R0 if tool in _READ_TOOLS else RiskLevel.R1
         if danger is DangerLevel.WRITE:
@@ -704,6 +707,47 @@ class AuthorizationService:
             return False
         return True
 
+    def _consume_grants(
+        self,
+        granted: Sequence[AuthorizationGrant],
+        *,
+        tool: str,
+        session_id: str,
+        task_id: str | None,
+        risk: RiskLevel,
+        reason: str,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        """扣减全部适用授权额度 + 写 ALLOW 审计 + 落盘；调用方须持 `self._lock`。
+
+        仅合并"扣减+审计+落盘"线性段；调用方各自的锁边界、try/回滚与 fail-closed
+        路径保持原位，不合并事务。
+        """
+        now = self._clock.now()
+        for item in granted:
+            used = item.used + 1
+            status = (
+                GrantStatus.EXHAUSTED
+                if item.max_uses is not None and used >= item.max_uses
+                else GrantStatus.ACTIVE
+            )
+            self._grants[item.id] = item.model_copy(
+                update={"used": used, "status": status, "updated_at": now}
+            )
+        self._session_grants[session_id] = granted[0].id
+        self._record_audit(
+            AuditKind.TOOL_DECIDED,
+            tool=tool,
+            session_id=session_id,
+            task_id=task_id,
+            grant_id=granted[0].id,
+            risk=risk,
+            decision="allow",
+            reason=reason,
+            detail=detail,
+        )
+        self._save()
+
     def _evaluate(
         self,
         tool: str,
@@ -800,29 +844,14 @@ class AuthorizationService:
                 # 最后一次 _save 落盘：杜绝「只扣第一条」与并发下的超额放行。
                 # 拒绝/超时/取消根本走不到本分支 → 自然不消费额度；结果未知
                 # 也不在这里退还，避免不限次重试绕过限次（见 decide 文档）。
-                now = self._clock.now()
-                for item in granted:
-                    used = item.used + 1
-                    status = (
-                        GrantStatus.EXHAUSTED
-                        if item.max_uses is not None and used >= item.max_uses
-                        else GrantStatus.ACTIVE
-                    )
-                    self._grants[item.id] = item.model_copy(
-                        update={"used": used, "status": status, "updated_at": now}
-                    )
-                self._session_grants[session_id] = grant.id
-                self._record_audit(
-                    AuditKind.TOOL_DECIDED,
+                self._consume_grants(
+                    granted,
                     tool=tool,
                     session_id=session_id,
                     task_id=task_id,
-                    grant_id=grant.id,
                     risk=risk,
-                    decision="allow",
                     reason=f"matched {len(granted)} authorization grant(s)",
                 )
-                self._save()
             return AuthorizationDecision(
                 kind=DecisionKind.ALLOW,
                 reason=f"matched grant {grant.id}",
@@ -1004,34 +1033,19 @@ class AuthorizationService:
                     risk=fresh.risk,
                     grant_id=grant_id,
                 )
-            now = self._clock.now()
             originals = {item.id: item for item in grants}
             previous_session = self._session_grants.get(session_id)
             audit_index = len(self._audit)
             try:
-                for item in grants:
-                    used = item.used + 1
-                    status = (
-                        GrantStatus.EXHAUSTED
-                        if item.max_uses is not None and used >= item.max_uses
-                        else GrantStatus.ACTIVE
-                    )
-                    self._grants[item.id] = item.model_copy(
-                        update={"used": used, "status": status, "updated_at": now}
-                    )
-                self._session_grants[session_id] = grant_id
-                self._record_audit(
-                    AuditKind.TOOL_DECIDED,
+                self._consume_grants(
+                    grants,
                     tool=tool,
                     session_id=session_id,
                     task_id=task_id,
-                    grant_id=grant_id,
                     risk=fresh.risk,
-                    decision="allow",
                     reason=f"final admission consumed {len(grants)} authorization grant(s)",
                     detail={"rule": rule, "grant_ids": [item.id for item in grants]},
                 )
-                self._save()
             except Exception as exc:
                 # 写盘失败：内存态回滚并 fail-closed，绝不静默放行。
                 del self._audit[audit_index:]

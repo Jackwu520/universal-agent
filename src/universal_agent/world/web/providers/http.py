@@ -30,7 +30,9 @@ from universal_agent.world.web.seam import (
     WebError,
 )
 
-_LOCALHOSTS = frozenset({"localhost", "localhost.localdomain"})
+_LOCALHOSTS = frozenset(
+    {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
+)
 _MAX_REDIRECTS = 5
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie"})

@@ -24,6 +24,13 @@ from typing import Self
 
 from pydantic import Field, field_validator, model_validator
 
+from universal_agent.kernel.clock import (
+    in_dnd_window,
+    parse_hhmm,
+)
+from universal_agent.kernel.clock import (
+    local_datetime as clock_local_datetime,
+)
 from universal_agent.model.types import (
     JsonValue,
     StrictModel,
@@ -252,18 +259,7 @@ class QueryOutcome(StrictModel):
 
 
 def _parse_hhmm(raw: str, *, field_name: str) -> time:
-    text = raw.strip()
-    parts = text.split(":")
-    if len(parts) != 2:
-        raise ValueError(f"{field_name} must be HH:MM, got {raw!r}")
-    try:
-        hour = int(parts[0])
-        minute = int(parts[1])
-    except ValueError as exc:
-        raise ValueError(f"{field_name} must be HH:MM, got {raw!r}") from exc
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(f"{field_name} out of range: {raw!r}")
-    return time(hour=hour, minute=minute)
+    return parse_hhmm(raw, strict=False, field_name=field_name)
 
 
 class ProactiveConfig(StrictModel):
@@ -322,7 +318,7 @@ class ProactiveConfig(StrictModel):
         return self.dnd_start is not None and self.dnd_end is not None
 
     def local_datetime(self, now: datetime) -> datetime:
-        return to_utc(now).astimezone(resolve_timezone(self.timezone))
+        return clock_local_datetime(now, self.timezone)
 
     def in_dnd(self, now: datetime) -> bool:
         """当前本地时间是否位于免打扰窗口（支持跨午夜，例如 22:00–07:00）。"""
@@ -330,12 +326,7 @@ class ProactiveConfig(StrictModel):
             return False
         start = _parse_hhmm(self.dnd_start, field_name="dnd_start")
         end = _parse_hhmm(self.dnd_end, field_name="dnd_end")
-        if start == end:
-            return False
-        local = self.local_datetime(now).time()
-        if start < end:
-            return start <= local < end
-        return local >= start or local < end
+        return in_dnd_window(start, end, self.local_datetime(now).time())
 
     def local_day_key(self, now: datetime) -> str:
         """每日建议额度按配置时区的自然日计数。"""

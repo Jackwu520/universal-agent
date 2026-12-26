@@ -145,6 +145,49 @@ class SessionEvent(StrictModel):
                 cause=exc,
             ) from exc
 
+    def tool_call_id(
+        self,
+        *,
+        message: Literal["none", "fallback", "prefer", "only"] = "fallback",
+        coerce: bool = False,
+    ) -> str | None:
+        """取事件里的 `tool_call_id`；只返回 str，空串/空白原样保留。
+
+        `message` 仅决定 `TOOL_RESULT` 如何读 `data["message"]`（其它事件一律只读
+        `data["tool_call_id"]`），保留各历史消费方的字段优先级：
+        - `"none"`：只读顶层（调用方自行读校验后的 message）；
+        - `"fallback"`：先顶层，顶层缺失/None 时回读 raw message；
+        - `"prefer"`：先 raw message（需非空），否则回退顶层；
+        - `"only"`：只读 raw message。
+        `coerce=True` 按旧日志 `str(value or "")` 口径强转非字符串（假值→空串）。
+        """
+        top = self.data.get("tool_call_id", _MISSING)
+        if isinstance(top, str):
+            top_id: str | None = top
+        elif coerce and top is not _MISSING:
+            top_id = str(top or "")
+        else:
+            top_id = None
+        if self.type is not SessionEventType.TOOL_RESULT or message == "none":
+            return top_id
+        message_data = self.data.get("message")
+        mid = message_tool_call_id(message_data)
+        if mid is None and coerce:
+            candidate = (
+                message_data.get("tool_call_id", _MISSING)
+                if isinstance(message_data, Mapping)
+                else getattr(message_data, "tool_call_id", _MISSING)
+            )
+            if candidate is not _MISSING:
+                mid = str(candidate or "")
+        if message == "only":
+            return mid
+        if message == "prefer":
+            return mid if mid else top_id
+        if top is not _MISSING and top is not None:
+            return top_id
+        return mid
+
     def tool_result_code(self) -> str | None:
         """工具结果的三态里，失败/阻断会带 code；成功为 None。"""
         if self.type is not SessionEventType.TOOL_RESULT:
@@ -161,6 +204,25 @@ class SessionEvent(StrictModel):
 
 
 _MESSAGE_ADAPTER: TypeAdapter[Message] = TypeAdapter(Message)
+_MISSING = object()
+
+
+def message_tool_call_id(message: object, *, coerce: bool = False) -> str | None:
+    """从消息载荷（raw Mapping 或带 `tool_call_id` 属性的 Message）读取字符串 ID。
+
+    默认只接受 str；`coerce=True` 保留旧日志 `str(value)` 强转口径（显式 None →
+    `"None"`）。缺失返回 None，空串与空白原样保留，是否把空串视作"无 ID"由调用点决定。
+    """
+    raw = (
+        message.get("tool_call_id", _MISSING)
+        if isinstance(message, Mapping)
+        else getattr(message, "tool_call_id", _MISSING)
+    )
+    if raw is _MISSING:
+        return None
+    if isinstance(raw, str):
+        return raw
+    return str(raw) if coerce else None
 
 
 def int_field(data: dict[str, JsonValue], key: str, default: int = 0) -> int:
@@ -175,13 +237,15 @@ def is_message_event(event: SessionEvent) -> bool:
     return event.type in MESSAGE_EVENT_TYPES
 
 
-def raw_message_text_parts(message: object) -> list[str] | None:
+def raw_message_text_parts(message: object, *, strict_text: bool = False) -> list[str] | None:
     """枚举 raw 消息载荷（`{"role": ..., "content": [...]}`）里的 text block 文本。
 
     只统一「哪些块算文本、按什么顺序」这一判定，**不做拼接与空白处理**：各消费方的
     拼接语义不同（`Message.text` 直接相连、产品摘要按空格拼接、wire trace 按换行拼接）。
     `message` 不是 Mapping，或 content 不是序列（str/bytes 除外）时返回 None，
     以区分「载荷不是消息形状」与「合法消息但没有 text block」（返回空列表）。
+    `strict_text=True` 保留旧口径 `str(block.get("text", ""))`（显式 None/0/False
+    会强转成字符串，而不是按空串处理）。
     """
     if not isinstance(message, Mapping):
         return None
@@ -189,7 +253,7 @@ def raw_message_text_parts(message: object) -> list[str] | None:
     if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
         return None
     return [
-        str(block.get("text") or "")
+        str(block.get("text", "") if strict_text else (block.get("text") or ""))
         for block in content
         if isinstance(block, Mapping) and block.get("type") == "text"
     ]

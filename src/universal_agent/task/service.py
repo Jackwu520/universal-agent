@@ -63,10 +63,12 @@ from universal_agent.session.events import (
     SessionEventType,
     int_field,
 )
+from universal_agent.task.scope import normalize_rel
 from universal_agent.task.verification import (
     FRESHNESS_UNKNOWN,
     evaluate_acceptance,
     file_sha256_or_none,
+    resolve_within,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -427,10 +429,7 @@ class UnifiedTaskService:
     @staticmethod
     def _baseline_key(raw_path: str) -> str:
         """把任务书里的相对路径规范成基线键（与 acceptance._baseline_key 一致）。"""
-        key = raw_path.replace("\\", "/")
-        while key.startswith("./"):
-            key = key[2:]
-        return key
+        return normalize_rel(raw_path)
 
     def _capture_baseline(self, task: UnifiedTask, *, force: bool = False) -> bool:
         """只对 brief.deliverables 与验收条件明确声明的路径采集指纹，绝不扫描工作区。
@@ -462,10 +461,8 @@ class UnifiedTaskService:
             key = self._baseline_key(raw)
             if not key:
                 continue
-            try:
-                target = (root / key).resolve()
-                target.relative_to(root)  # 越界路径不采集，防跨任务/目录复用
-            except (OSError, ValueError):
+            target = resolve_within(root, key)
+            if target is None:  # 越界路径不采集，防跨任务/目录复用
                 baseline[key] = None
                 continue
             baseline[key] = file_sha256_or_none(target) if target.is_file() else None
@@ -549,19 +546,14 @@ class UnifiedTaskService:
                 if root is None:
                     # 无工作区链接（不可能采集基线的任务）：退化为规范化字符串
                     # 严格相等，不做任何子串/后缀匹配。
-                    candidate = item.replace("\\", "/")
-                    while candidate.startswith("./"):
-                        candidate = candidate[2:]
+                    candidate = normalize_rel(item)
                     if os.path.normcase(candidate) == os.path.normcase(key):
                         return True
                     continue
-                try:
-                    raw = Path(item)
-                    resolved = (raw if raw.is_absolute() else root / item).resolve()
-                    rel = resolved.relative_to(root)
-                except (OSError, ValueError):
+                target = resolve_within(root, item)
+                if target is None:
                     continue  # 越界/不可解析：不命中（工作区边界）
-                if os.path.normcase(rel.as_posix()) == os.path.normcase(key):
+                if os.path.normcase(target.relative_to(root).as_posix()) == os.path.normcase(key):
                     return True
         return False
 
@@ -652,7 +644,7 @@ class UnifiedTaskService:
             turn = int_field(event.data, "turn", -1)
             if bound_turns and turn not in task_turns:
                 continue
-            cid = event.data.get("tool_call_id")
+            cid = event.tool_call_id()
             name = event.data.get("name")
             args = event.data.get("arguments")
             if not isinstance(cid, str) or not cid:
@@ -686,12 +678,8 @@ class UnifiedTaskService:
                 # 跨轮次匹配修复：带轮次的结果必须落在本任务的轮次内；
                 # 缺轮次（-1）的不在这里踢掉，交给下面的唯一性回退保守配对。
                 continue
-            cid = event.data.get("tool_call_id")
-            if cid is None:
-                # ToolResultData 顶层没有 tool_call_id 字段，它嵌在 message 里。
-                message_data = event.data.get("message")
-                if isinstance(message_data, Mapping):
-                    cid = message_data.get("tool_call_id")
+            # ToolResultData 顶层没有 tool_call_id 字段，它嵌在 message 里。
+            cid = event.tool_call_id()
             if not isinstance(cid, str) or not cid:
                 continue
             pair = (turn, cid)

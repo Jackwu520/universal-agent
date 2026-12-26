@@ -166,6 +166,7 @@ from universal_agent.session.events import (
     SurfaceReplace,
     TurnEndReason,
     is_message_event,
+    raw_message_text_parts,
 )
 from universal_agent.session.goal import SessionGoalService
 from universal_agent.session.log import SessionLog
@@ -1004,16 +1005,11 @@ class Agent(AgentSupport):
             if event.type is SessionEventType.TOOL_CALL:
                 if data.get("turn") != turn:
                     continue
-                call_id = str(data.get("tool_call_id") or "")
+                call_id = event.tool_call_id(coerce=True) or ""
                 if call_id:
                     calls[call_id] = str(data.get("name") or "")
             elif event.type is SessionEventType.TOOL_RESULT:
-                message = data.get("message")
-                call_id = ""
-                if isinstance(message, dict):
-                    call_id = str(message.get("tool_call_id") or "")
-                if not call_id:
-                    call_id = str(data.get("tool_call_id") or "")
+                call_id = event.tool_call_id(message="prefer", coerce=True) or ""
                 if call_id:
                     results.add(call_id)
         pending: list[str] = []
@@ -1178,16 +1174,10 @@ class Agent(AgentSupport):
             if not self._compaction_is_current_task(event):
                 continue
             raw = event.data.get("message")
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or not isinstance(raw.get("content"), list):
                 return None
-            content = raw.get("content")
-            if not isinstance(content, list):
-                return None
-            text = "".join(
-                str(block.get("text", ""))
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-            )
+            parts = raw_message_text_parts(raw, strict_text=True)
+            text = "".join(parts or ())
             return summary_body(text)
         return None
 

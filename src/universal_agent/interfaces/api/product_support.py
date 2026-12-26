@@ -164,8 +164,36 @@ def error_conflict(
     return HTTPException(status_code=409, detail=detail)
 
 
+def error_status(status: int, code: str, message: str) -> HTTPException:
+    """构造 `{"code", "message"}` 错误信封（与 error_conflict/error_bad_request 同族）。"""
+    return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
 def error_bad_request(code: str, message: str) -> HTTPException:
-    return HTTPException(status_code=400, detail={"code": code, "message": message})
+    return error_status(400, code, message)
+
+
+def parse_offset_cursor(cursor: str | None) -> int:
+    """把整数偏移量游标解析为非负 int；空游标视为 0。"""
+    if cursor is None or cursor == "":
+        return 0
+    try:
+        value = int(cursor)
+    except ValueError as exc:
+        raise error_bad_request("INVALID_CURSOR", "cursor 必须是整数偏移量") from exc
+    if value < 0:
+        raise error_bad_request("INVALID_CURSOR", "cursor 不能为负")
+    return value
+
+
+def page_slice(
+    items: list[dict[str, Any]], *, limit: int, cursor: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """按游标切片并返回下一页游标（不足一页时为 None）。"""
+    offset = parse_offset_cursor(cursor)
+    page = items[offset : offset + limit]
+    next_cursor = str(offset + limit) if offset + limit < len(items) else None
+    return page, next_cursor
 
 
 _REDACTED = "[REDACTED]"
@@ -216,10 +244,13 @@ __all__ = [
     "emit_product_event",
     "error_bad_request",
     "error_conflict",
+    "error_status",
     "feature_unavailable",
     "is_loopback_host",
     "iso_now",
     "iso_ts",
+    "page_slice",
+    "parse_offset_cursor",
     "redact_value",
     "require_loopback",
 ]

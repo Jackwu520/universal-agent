@@ -36,6 +36,7 @@ from universal_agent.interfaces.api.common import (
     require_loopback,
     session_workspace,
 )
+from universal_agent.interfaces.api.product_support import error_status
 from universal_agent.interfaces.api.requests import (
     HeartbeatModeParseError,
 )
@@ -165,7 +166,7 @@ def _heartbeat_http_error(exc: HeartbeatError) -> HTTPException:
         status = 409
     else:
         status = 400
-    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+    return error_status(status, exc.code, exc.message)
 
 
 def _parse_api_time(value: str) -> datetime:

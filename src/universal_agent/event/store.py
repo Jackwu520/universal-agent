@@ -316,35 +316,49 @@ class EventStore:
             self._write_rules_unlocked()
             return rule
 
+    def _set_rule_status_unlocked(
+        self,
+        rule_id: str,
+        target: RuleStatus,
+        now: datetime,
+        *,
+        conflict_msg: str,
+    ) -> TriggerRule:
+        """调用方已持锁并 load：校验 CANCELLED 冲突、幂等返回或迁移并写盘。
+
+        事件规则不带 `version+1`（与调度定义的版本失效语义刻意不同）。
+        """
+        rule = self._rules.get(rule_id)
+        if rule is None:
+            raise KeyError(rule_id)
+        if rule.status is RuleStatus.CANCELLED:
+            raise ValueError(conflict_msg)
+        if rule.status is target:
+            return rule
+        updated = _rule_with_status(rule, target, now)
+        self._rules[rule_id] = updated
+        self._write_rules_unlocked()
+        return updated
+
     def pause_rule(self, rule_id: str, *, now: datetime) -> TriggerRule:
         with self._lock:
             self.load()
-            rule = self._rules.get(rule_id)
-            if rule is None:
-                raise KeyError(rule_id)
-            if rule.status is RuleStatus.CANCELLED:
-                raise ValueError(f"cannot pause cancelled rule {rule_id!r}")
-            if rule.status is RuleStatus.PAUSED:
-                return rule
-            updated = _rule_with_status(rule, RuleStatus.PAUSED, now)
-            self._rules[rule_id] = updated
-            self._write_rules_unlocked()
-            return updated
+            return self._set_rule_status_unlocked(
+                rule_id,
+                RuleStatus.PAUSED,
+                now,
+                conflict_msg=f"cannot pause cancelled rule {rule_id!r}",
+            )
 
     def resume_rule(self, rule_id: str, *, now: datetime) -> TriggerRule:
         with self._lock:
             self.load()
-            rule = self._rules.get(rule_id)
-            if rule is None:
-                raise KeyError(rule_id)
-            if rule.status is RuleStatus.CANCELLED:
-                raise ValueError(f"cannot resume cancelled rule {rule_id!r}")
-            if rule.status is RuleStatus.ACTIVE:
-                return rule
-            updated = _rule_with_status(rule, RuleStatus.ACTIVE, now)
-            self._rules[rule_id] = updated
-            self._write_rules_unlocked()
-            return updated
+            return self._set_rule_status_unlocked(
+                rule_id,
+                RuleStatus.ACTIVE,
+                now,
+                conflict_msg=f"cannot resume cancelled rule {rule_id!r}",
+            )
 
     def cancel_rule(self, rule_id: str, *, now: datetime) -> bool:
         with self._lock:
@@ -352,9 +366,12 @@ class EventStore:
             rule = self._rules.get(rule_id)
             if rule is None or rule.status is RuleStatus.CANCELLED:
                 return False
-            updated = _rule_with_status(rule, RuleStatus.CANCELLED, now)
-            self._rules[rule_id] = updated
-            self._write_rules_unlocked()
+            self._set_rule_status_unlocked(
+                rule_id,
+                RuleStatus.CANCELLED,
+                now,
+                conflict_msg=f"cannot cancel cancelled rule {rule_id!r}",
+            )
             return True
 
     # ------------------------------------------------------------ 事件台账

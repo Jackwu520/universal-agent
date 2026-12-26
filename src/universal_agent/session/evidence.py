@@ -27,6 +27,7 @@ from universal_agent.session.events import (
     SessionEventType,
     TurnEndReason,
     int_field,
+    message_tool_call_id,
 )
 
 # 载荷里带 `turn` 的事件类型。列成常量而不是逐个 `if`：新增一种带 turn 的事件时，
@@ -143,7 +144,8 @@ def _result_call_id(event: SessionEvent) -> str:
     raw = event.data.get("message")
     if not isinstance(raw, dict):
         return ""
-    return str(raw.get("tool_call_id", ""))
+    # 旧日志按 str(...) 强转（缺失→""，显式 None→"None"），保留该口径。
+    return message_tool_call_id(raw, coerce=True) or ""
 
 
 def _str_or_none(value: object) -> str | None:

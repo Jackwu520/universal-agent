@@ -32,6 +32,7 @@ from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
+    error_outcome,
 )
 
 WorktreeAction = Literal["create", "list", "stat", "export", "discard"]
@@ -126,21 +127,20 @@ def _worktree_danger(arguments: dict[str, JsonValue]) -> DangerLevel:
 
 
 def _blocked(content: str) -> ToolOutcome:
-    return ToolOutcome(content=content, is_error=True, code=str(ErrorCode.TOOL_BLOCKED))
+    return error_outcome(ErrorCode.TOOL_BLOCKED, content)
 
 
 def _invalid(content: str) -> ToolOutcome:
-    return ToolOutcome(content=content, is_error=True, code=str(ErrorCode.TOOL_INVALID_ARGUMENTS))
+    return error_outcome(ErrorCode.TOOL_INVALID_ARGUMENTS, content)
 
 
 def _failure_outcome(result: dict[str, Any]) -> ToolOutcome:
     raw_code = str(result.get("code") or "")
     code = _FAILURE_CODE_MAP.get(raw_code, ErrorCode.TOOL_FAILED)
     error = str(result.get("error") or "").strip() or "隔离工作区操作失败"
-    return ToolOutcome(
-        content=f"隔离工作区操作失败：{error}",
-        is_error=True,
-        code=str(code),
+    return error_outcome(
+        code,
+        f"隔离工作区操作失败：{error}",
         value={"ok": False, "code": str(code)},
     )
 
@@ -304,18 +304,13 @@ async def _worktree_manage(ctx: ToolContext, args: WorktreeArgs) -> ToolOutcome:
                     reason=args.reason,
                 )
     except Exception as exc:  # 服务异常收敛为工具失败，不向 loop 抛
-        return ToolOutcome(
-            content=f"隔离工作区操作失败：{type(exc).__name__}: {exc}",
-            is_error=True,
-            code=str(ErrorCode.TOOL_FAILED),
+        return error_outcome(
+            ErrorCode.TOOL_FAILED,
+            f"隔离工作区操作失败：{type(exc).__name__}: {exc}",
         )
     payload = _as_mapping(result)
     if payload is None:
-        return ToolOutcome(
-            content="隔离工作区服务返回了无法识别的结果",
-            is_error=True,
-            code=str(ErrorCode.TOOL_FAILED),
-        )
+        return error_outcome(ErrorCode.TOOL_FAILED, "隔离工作区服务返回了无法识别的结果")
     if payload.get("ok") is not True:
         return _failure_outcome(payload)
     return ToolOutcome(content=_success_content(action, payload), value=payload)

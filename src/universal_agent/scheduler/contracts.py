@@ -28,7 +28,7 @@ from enum import StrEnum
 from hashlib import sha256
 from typing import Any, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from universal_agent.kernel.clock import parse_iso_utc, resolve_timezone, to_utc
 from universal_agent.model.types import StrictModel
@@ -317,6 +317,121 @@ class ScheduleDefinition(StrictModel):
     @classmethod
     def _aware_datetimes(cls, value: datetime | None) -> datetime | None:
         return _utc_field(value)
+
+
+# ------------------------------------------------------------------ 旧提醒兼容纯投影
+
+_TIMEDELTA_ADAPTER: TypeAdapter[timedelta] = TypeAdapter(timedelta)
+
+
+def encode_legacy_interval(interval: timedelta | None) -> float | None:
+    """旧提醒 `interval` 编码为 JSON 秒数。"""
+    return None if interval is None else interval.total_seconds()
+
+
+def interval_from_seconds(seconds: float) -> timedelta:
+    """旧提醒秒数 → `timedelta`（不校验正数，由模型/调用方决定）。"""
+    return timedelta(seconds=seconds)
+
+
+def decode_legacy_interval(value: Any) -> timedelta | None:
+    """旧提醒 `interval` 宽松解析（空值 / 秒数 / ISO duration），保留历史兼容口径。"""
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        return value
+    if isinstance(value, bool):
+        raise ValueError("interval must be seconds or ISO duration, not bool")
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            raise ValueError("interval must be positive")
+        return interval_from_seconds(float(value))
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                return _TIMEDELTA_ADAPTER.validate_python(raw)
+            except ValidationError as exc:
+                raise ValueError(f"invalid interval: {value!r}") from exc
+        if seconds <= 0:
+            raise ValueError("interval must be positive")
+        return interval_from_seconds(seconds)
+    raise ValueError(f"invalid interval: {value!r}")
+
+
+def timing_for_legacy_reminder(
+    *, kind: str, due_at: datetime, interval_seconds: float | None = None
+) -> ScheduleTiming:
+    """旧提醒 once / recurring 字段 → 统一 `ScheduleTiming`（纯转换）。"""
+    moment = to_utc(due_at)
+    if kind == "once":
+        return ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=moment)
+    if interval_seconds is None or interval_seconds <= 0:
+        raise ValueError("recurring reminder requires a positive interval")
+    return ScheduleTiming(
+        type=ScheduleType.FIXED_INTERVAL,
+        first_fire_at=moment,
+        interval_seconds=interval_seconds,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyReminderView:
+    """`ScheduleDefinition` → 旧提醒字段的纯视图（刻意不含 `session_id`）。"""
+
+    id: str
+    text: str
+    kind: str
+    due_at: datetime
+    created_at: datetime
+    interval: float | None
+    done: bool
+    last_fired_at: datetime | None
+    fire_count: int
+
+
+def legacy_reminder_view(schedule: ScheduleDefinition) -> LegacyReminderView:
+    """把 REMINDER 调度定义投影成旧提醒视图（旧 API 与旧 JSON 共用）。"""
+    timing = schedule.timing
+    due_at = schedule.next_fire_at
+    if due_at is None:
+        due_at = timing.run_at or timing.first_fire_at or schedule.created_at
+    interval: float | None = None
+    if timing.type is ScheduleType.FIXED_INTERVAL:
+        interval = timing.interval_seconds
+    return LegacyReminderView(
+        id=schedule.id,
+        text=str(schedule.payload.get("text", "")),
+        kind="once" if timing.type is ScheduleType.ONE_SHOT else "recurring",
+        due_at=due_at,
+        created_at=schedule.created_at,
+        interval=interval,
+        done=schedule.status is ScheduleStatus.COMPLETED,
+        last_fired_at=schedule.last_fired_at,
+        fire_count=schedule.fire_count,
+    )
+
+
+def legacy_reminder_fields(schedule: ScheduleDefinition) -> dict[str, Any]:
+    """旧 `reminders.json` 单条记录的 JSON 形状（时间统一 ISO 字符串）。"""
+    view = legacy_reminder_view(schedule)
+    return {
+        "id": view.id,
+        "text": view.text,
+        "kind": view.kind,
+        "due_at": view.due_at.isoformat(),
+        "created_at": view.created_at.isoformat(),
+        "interval": view.interval,
+        "done": view.done,
+        "last_fired_at": (
+            view.last_fired_at.isoformat() if view.last_fired_at is not None else None
+        ),
+        "fire_count": view.fire_count,
+    }
 
 
 def dedupe_key_for(schedule_id: str, schedule_version: int, scheduled_for: datetime) -> str:
@@ -826,6 +941,7 @@ __all__ = [
     "EVENT_NOTICE",
     "TERMINAL_TRIGGER_STATUSES",
     "DuePlan",
+    "LegacyReminderView",
     "MissedPolicy",
     "Occurrence",
     "ReminderNotice",
@@ -839,16 +955,22 @@ __all__ = [
     "TriggerRecord",
     "TriggerStatus",
     "build_trigger_record",
+    "decode_legacy_interval",
     "dedupe_key_for",
+    "encode_legacy_interval",
     "event_dedupe_key_for",
     "event_trigger_id_for",
     "initial_next_fire",
+    "interval_from_seconds",
     "is_stale_schedule_trigger",
+    "legacy_reminder_fields",
+    "legacy_reminder_view",
     "next_future_after",
     "parse_iso_utc",
     "plan_due",
     "resolve_local_time",
     "resolve_timezone",
+    "timing_for_legacy_reminder",
     "to_utc",
     "trigger_id_for",
 ]

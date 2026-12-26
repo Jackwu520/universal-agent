@@ -48,6 +48,7 @@ from universal_agent.tool.types import (
     ToolContext,
     ToolDefinition,
     ToolOutcome,
+    error_outcome,
 )
 
 # 单次翻译文本上限：超过应让调用方分段，避免一次请求把上下文窗口吃满。
@@ -98,7 +99,7 @@ def _error(
     *,
     value: dict[str, JsonValue] | None = None,
 ) -> ToolOutcome:
-    return ToolOutcome(content=message, is_error=True, code=str(code), value=value)
+    return error_outcome(code, message, value=value)
 
 
 def _no_image_input(capability: ModelCapability | None) -> ToolOutcome | None:

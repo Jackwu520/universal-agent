@@ -39,6 +39,7 @@ from universal_agent.interfaces.api.server import (
 )
 from universal_agent.kernel.bus import TypedEventBus
 from universal_agent.kernel.cancel import CancelCause
+from universal_agent.kernel.text import collapse_ws
 from universal_agent.model.types import (
     ReasoningDelta,
     TextDelta,
@@ -155,8 +156,12 @@ class ConsoleApprover:
 
 
 def _title(prompt: str) -> str:
-    """会话标题。截断时补省略号——否则列表里看着像一句说完了的话。"""
-    text = " ".join(prompt.split())
+    """会话标题。截断时补省略号——否则列表里看着像一句说完了的话。
+
+    边界口径与 `clip_inline` 不同：`<=40` 原样、`>40` 取前 40 字符再补省略号
+    （`clip_inline` 会把上限让给省略号，结果少 1 字符），故这里只用 `collapse_ws`。
+    """
+    text = collapse_ws(prompt)
     return text if len(text) <= 40 else text[:40] + "…"
 
 

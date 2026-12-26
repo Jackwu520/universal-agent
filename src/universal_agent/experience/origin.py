@@ -79,6 +79,7 @@ from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     int_field,
+    message_tool_call_id,
 )
 from universal_agent.session.store import SessionMeta
 
@@ -301,7 +302,7 @@ def _walk_turns(events: Sequence[SessionEvent]) -> tuple[dict[int, int], frozens
                     unsure.add(event.seq)
         turns[event.seq] = turn
         if event.type is SessionEventType.TOOL_CALL:
-            raw_call_id = event.data.get("tool_call_id")
+            raw_call_id = event.tool_call_id()
             if isinstance(raw_call_id, str):
                 by_call[raw_call_id] = turn
     return turns, frozenset(unsure)
@@ -318,17 +319,16 @@ def _answering_call(event: SessionEvent) -> str | None:
     `None` 在这里只表示"这次问不出来"，**不表示可以退回位置推断**：要不要兜底由调用方
     按事件类型决定（`_walk_turns` 对 `tool/result` 的处理是"问不出来就标记为不确定"）。
     """
-    raw = event.data.get("tool_call_id")
-    if isinstance(raw, str):
-        return raw
+    call_id = event.tool_call_id(message="none")
+    if isinstance(call_id, str):
+        return call_id
     if event.type is not SessionEventType.TOOL_RESULT:
         return None
     try:
         message = event.message()
     except SessionError:
         return None
-    call_id = getattr(message, "tool_call_id", None)
-    return call_id if isinstance(call_id, str) else None
+    return message_tool_call_id(message)
 
 
 def verify_origin(

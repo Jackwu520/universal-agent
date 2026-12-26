@@ -24,6 +24,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from universal_agent.tool.types import ActionStatus
+from universal_agent.world.mobile.resources.geometry import smallest_covering
 from universal_agent.world.mobile.resources.model import (
     ContentMovement,
     MobileSnapshot,
@@ -124,18 +125,7 @@ def hit_test(nodes: list[UiNode], x: int, y: int) -> UiNode | None:
     取面积最小的那个：uiautomator 会把一个列表项和它内部的按钮都报成 clickable，
     取最外层会得到"点在了整个 RecyclerView 上"这种没用的结论。
     """
-    best: UiNode | None = None
-    best_area: int | None = None
-    for node in nodes:
-        if not node.clickable or not node.enabled or node.bounds is None:
-            continue
-        x1, y1, x2, y2 = node.bounds
-        if not (x1 <= x <= x2 and y1 <= y <= y2):
-            continue
-        area = max(0, x2 - x1) * max(0, y2 - y1)
-        if best_area is None or area < best_area:
-            best, best_area = node, area
-    return best
+    return smallest_covering(nodes, x, y, lambda node: node.clickable and node.enabled)
 
 
 def _changed(before: MobileSnapshot, after: MobileSnapshot) -> tuple[bool, bool]:
@@ -872,18 +862,7 @@ def scrollable_at(nodes: list[UiNode], x: int, y: int) -> UiNode | None:
     取面积最小的那个，理由与 `hit_test` 相同——列表项容器和被它包住的滚动区
     都会被报成 scrollable，取最外层得到的是"整屏都能滚"这种没用的结论。
     """
-    best: UiNode | None = None
-    best_area: int | None = None
-    for node in nodes:
-        if not node.scrollable or node.bounds is None:
-            continue
-        x1, y1, x2, y2 = node.bounds
-        if not (x1 <= x <= x2 and y1 <= y <= y2):
-            continue
-        area = max(0, x2 - x1) * max(0, y2 - y1)
-        if best_area is None or area < best_area:
-            best, best_area = node, area
-    return best
+    return smallest_covering(nodes, x, y, lambda node: node.scrollable)
 
 
 def _direction(axis: str, px: int) -> Literal["up", "down", "left", "right"]:

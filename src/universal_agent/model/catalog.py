@@ -33,21 +33,55 @@ def new_model_id() -> str:
     return f"m_{uuid.uuid4().hex[:8]}"
 
 
-def _env_size(raw: str | None) -> int:
-    """迁移用：把 `4k` / `0.5m` / `32768` 解析成整数；空值 = 0（未声明）。"""
+_SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def _parse_size(raw: str | None, *, name: str | None = None) -> int:
+    """把 `4k` / `0.5m` / `32768` 解析成整数（迁移与严格校验共用的唯一实现）。
+
+    `name=None`：宽松迁移口径——空值/非法/非正一律返回 0（未声明），不抛出；
+    `name=<配置名>`：严格口径——非法值抛
+    `ConfigError("invalid <name>=<raw>; expected e.g. 4k / 0.5m / 32768")`，
+    非正值抛 `ConfigError("invalid <name>=<raw>; must be positive")`。
+    """
     text = (raw or "").strip().lower().replace("_", "").replace(",", "")
-    if not text:
+    if name is None and not text:
         return 0
     scale = 1
-    if text[-1] == "k":
-        scale, text = 1_000, text[:-1]
-    elif text[-1] == "m":
-        scale, text = 1_000_000, text[:-1]
+    if text and text[-1] in _SIZE_UNIT:
+        scale = _SIZE_UNIT[text[-1]]
+        text = text[:-1]
     try:
         value = float(text)
-    except ValueError:
-        return 0
-    return max(0, int(value * scale))
+    except ValueError as exc:
+        if name is None:
+            return 0
+        raise ConfigError(
+            f"invalid {name}={raw!r}; expected e.g. 4k / 0.5m / 32768"
+        ) from exc
+    if name is not None and value <= 0:
+        raise ConfigError(f"invalid {name}={raw!r}; must be positive")
+    size = int(value * scale)
+    return max(0, size) if name is None else size
+
+
+def _env_size(raw: str | None) -> int:
+    """迁移用：把 `4k` / `0.5m` / `32768` 解析成整数；空值/非法 = 0（未声明）。"""
+    return _parse_size(raw)
+
+
+def _env_bool(raw: str | None, *, strict: bool, name: str = "value") -> bool | None:
+    """解析环境变量布尔值：宽松迁移返回 None，严格校验非法值抛 ConfigError。"""
+    text = (raw or "").strip().lower()
+    if text in _TRUE_VALUES:
+        return True
+    if text in _FALSE_VALUES:
+        return False
+    if strict:
+        raise ConfigError(f"invalid {name}={raw!r}; expected true/false")
+    return None
 
 
 class ModelProfile(StrictModel):
@@ -148,12 +182,7 @@ class ModelProfile(StrictModel):
         model = (env.get("UA_LLM_MODEL") or "").strip()
         if not (base_url and api_key and model):
             return None
-        reasoning_raw = (env.get("UA_LLM_REASONING_IN_OUTPUT") or "").strip().lower()
-        reasoning: bool | None = None
-        if reasoning_raw in {"1", "true", "yes", "on"}:
-            reasoning = True
-        elif reasoning_raw in {"0", "false", "no", "off"}:
-            reasoning = False
+        reasoning = _env_bool(env.get("UA_LLM_REASONING_IN_OUTPUT"), strict=False)
         temp_raw = (env.get("UA_LLM_TEMPERATURE") or "").strip()
         try:
             timeout = float(env.get("UA_LLM_TIMEOUT") or 120)
@@ -174,7 +203,7 @@ class ModelProfile(StrictModel):
             usage_schema="anthropic" if env.get("UA_LLM_USAGE_SCHEMA") == "anthropic" else "openai",
             timeout=timeout if timeout > 0 else 120.0,
             max_tokens=max_tokens if max_tokens >= 1 else 2048,
-            images=env.get("UA_LLM_IMAGES", "0").lower() in {"1", "true", "yes"},
+            images=bool(_env_bool(env.get("UA_LLM_IMAGES", "0"), strict=False)),
             context_window=_env_size(env.get("UA_LLM_CONTEXT_WINDOW")),
             max_output_tokens=_env_size(env.get("UA_LLM_MAX_OUTPUT_TOKENS")),
             safety_margin_tokens=_env_size(env.get("UA_LLM_SAFETY_MARGIN_TOKENS")),

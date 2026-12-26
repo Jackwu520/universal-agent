@@ -22,6 +22,7 @@ from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     last_assistant_model,
+    message_tool_call_id,
 )
 from universal_agent.session.log import SessionLog
 
@@ -90,12 +91,11 @@ def _tool_line(event: SessionEvent, calls: dict[str, tuple[str, dict[str, JsonVa
 
 
 def _call_id(event: SessionEvent) -> str:
-    # tool/result 的关联 ID 在消息体内（它本就是 LLM 协议的一部分），其余事件在 data 顶层。
+    # tool/result 的关联 ID 只在校验后的消息体内（不读顶层），其余事件在 data 顶层。
     if event.type is SessionEventType.TOOL_RESULT:
         message = event.message()
-        return message.tool_call_id if isinstance(message, ToolResultMessage) else ""
-    raw = event.data.get("tool_call_id")
-    return raw if isinstance(raw, str) else ""
+        return message_tool_call_id(message) if isinstance(message, ToolResultMessage) else ""
+    return event.tool_call_id(message="none") or ""
 
 
 def _calls_by_id(

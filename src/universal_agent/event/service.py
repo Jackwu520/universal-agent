@@ -55,7 +55,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.kernel.clock import sleep as clock_sleep
+from universal_agent.kernel.poll import poll_loop, start_poll, stop_poll
 from universal_agent.scheduler.contracts import (
     TriggerOrigin,
     TriggerRecord,
@@ -171,7 +171,7 @@ class EventTriggerService:
         self._unsubscribe = self._bus.on(EVENT_EXTERNAL, self._on_external_event)
         self._running = True
         self._reconcile_sync(to_utc(self._clock.now()))
-        self._task = asyncio.create_task(self._loop(), name="event-trigger-service")
+        self._task = start_poll(self._loop, task_name="event-trigger-service")
 
     async def stop(self) -> None:
         """停止循环并解除总线订阅；可重复调用，不遗留订阅或后台任务。"""
@@ -183,19 +183,17 @@ class EventTriggerService:
                 unsubscribe()
         task = self._task
         self._task = None
-        if task is None:
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await stop_poll(task)
 
     async def _loop(self) -> None:
-        while self._running:
-            try:
-                await self.tick()
-            except Exception:
-                _LOGGER.exception("event trigger tick failed")
-            await clock_sleep(self._clock, self._interval_s)
+        await poll_loop(
+            running=lambda: self._running,
+            tick=self.tick,
+            clock=self._clock,
+            interval_s=self._interval_s,
+            task_name="event-trigger-service",
+            error_message="event trigger tick failed",
+        )
 
     async def _on_external_event(self, payload: Any) -> None:
         """事件总线订阅者：只做进程内观测，不承担持久化权威（权威在 EventStore）。"""

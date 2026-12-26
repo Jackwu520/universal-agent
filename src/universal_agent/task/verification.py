@@ -41,6 +41,7 @@ from universal_agent.kernel.goal import (
     AcceptanceKind,
     GoalAcceptance,
 )
+from universal_agent.task.scope import normalize_rel
 from universal_agent.tool.execution import sandbox as _sandbox
 
 _REASON_MAX = 480
@@ -99,7 +100,7 @@ def _label(condition: AcceptanceCondition) -> str:
     return f"acceptance:{condition.kind.value}:{condition.path}"[:_EVIDENCE_ITEM_MAX]
 
 
-def _resolve_within(root: Path, raw_path: str) -> Path | None:
+def resolve_within(root: Path, raw_path: str) -> Path | None:
     """把验收条件里的路径解析到工作区内；越界（含绝对路径逃逸）返回 None。"""
     try:
         candidate = (root / raw_path).resolve()
@@ -107,6 +108,10 @@ def _resolve_within(root: Path, raw_path: str) -> Path | None:
     except (OSError, ValueError):
         return None
     return candidate
+
+
+# 兼容别名：旧调用方 / 测试可能仍按私有名引用。
+_resolve_within = resolve_within
 
 
 def _read_tail(handle: IO[bytes]) -> bytes:
@@ -203,7 +208,7 @@ def _check_command(
     `shell_sandbox == "always"` 时改经受限令牌 runner 执行（fail-closed：非 Windows /
     打包运行时 / 不安全工作区在启动前拒绝，命令不执行）；默认不沙箱。
     """
-    cwd = _resolve_within(root, condition.path or ".")
+    cwd = resolve_within(root, condition.path or ".")
     if cwd is None:
         return f"验收条件工作目录超出工作区：{condition.path}", label
     if not cwd.is_dir():
@@ -271,7 +276,7 @@ def _check_one(
                 "或模型经审批写入的 command_exit_zero），当前入口禁止执行"
             ), label
         return _check_command(root, condition, label, shell_sandbox=shell_sandbox)
-    target = _resolve_within(root, condition.path)
+    target = resolve_within(root, condition.path)
     if target is None:
         return f"验收条件路径超出工作区：{condition.path}", label
     if condition.kind is AcceptanceKind.FILE_EXISTS:
@@ -297,11 +302,8 @@ def _check_one(
 
 
 def _baseline_key(raw_path: str) -> str:
-    """把条件里的相对路径规范成基线键（Windows 分隔符与 ./ 前缀）。"""
-    key = raw_path.replace("\\", "/")
-    while key.startswith("./"):
-        key = key[2:]
-    return key
+    """把条件里的相对路径规范成基线键（统一走 `task.scope.normalize_rel`）。"""
+    return normalize_rel(raw_path)
 
 
 def file_sha256_or_none(target: Path) -> str | None:
@@ -331,7 +333,7 @@ def _freshness_one(
     key = _baseline_key(condition.path)
     if key not in baseline:
         return FRESHNESS_UNKNOWN
-    target = _resolve_within(root, condition.path)
+    target = resolve_within(root, condition.path)
     if target is None or not target.is_file():
         return FRESHNESS_UNKNOWN
     base = baseline[key]
@@ -450,5 +452,6 @@ __all__ = [
     "AcceptanceOutcome",
     "evaluate_acceptance",
     "file_sha256_or_none",
+    "resolve_within",
     "shell_sandbox_of",
 ]

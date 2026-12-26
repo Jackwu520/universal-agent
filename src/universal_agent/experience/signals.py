@@ -54,6 +54,7 @@ from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
     int_field,
+    raw_message_text_parts,
 )
 
 # 往回看几轮。失败与成功的配对允许跨轮（第 3 轮踩坑、第 4 轮改好），但太远的
@@ -228,7 +229,7 @@ def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
 
     for event in events:
         if event.type is SessionEventType.TOOL_CALL:
-            call_id = event.data.get("tool_call_id")
+            call_id = event.tool_call_id()
             name = event.data.get("name")
             if not isinstance(call_id, str) or not isinstance(name, str):
                 continue
@@ -362,17 +363,10 @@ def user_text(event: SessionEvent) -> str | None:
     必须一致，否则同一事件在检测阶段与整理阶段会得到不同的结论。
     """
     raw = event.data.get("message")
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or not isinstance(raw.get("content"), list):
         return None
-    content = raw.get("content")
-    if not isinstance(content, list):
-        return None
-    parts = [
-        str(block.get("text", ""))
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text"
-    ]
-    text = "".join(parts).strip()
+    parts = raw_message_text_parts(raw, strict_text=True)
+    text = "".join(parts or ()).strip()
     return text or None
 
 
@@ -496,7 +490,7 @@ def _rejected_with_reason(
 
     for event in events:
         if event.type is SessionEventType.APPROVAL_ASKED:
-            call_id = event.data.get("tool_call_id")
+            call_id = event.tool_call_id()
             if isinstance(call_id, str):
                 asked[call_id] = event.seq
             continue
@@ -507,7 +501,7 @@ def _rejected_with_reason(
         note = event.data.get("note")
         if not isinstance(note, str) or not note.strip():
             continue
-        call_id = event.data.get("tool_call_id")
+        call_id = event.tool_call_id()
         if not isinstance(call_id, str):
             continue
         rejected = by_call.get(call_id)

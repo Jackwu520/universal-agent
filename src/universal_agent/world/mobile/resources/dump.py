@@ -79,7 +79,7 @@ def parse_ui_dump(
             f"UI dump 不是合法 XML（{exc}）。常见原因：dump 被截断、界面正在动画",
         ) from exc
 
-    rotation = _int_or_none(root.get("rotation"))
+    rotation = parse_int_or_none(root.get("rotation"))
     width: int | None = None
     height: int | None = None
 
@@ -186,12 +186,16 @@ def _bool(raw: str | None, *, default: bool = False) -> bool:
     return raw.strip().lower() == "true"
 
 
-def _int_or_none(raw: str | None) -> int | None:
+def parse_int_or_none(raw: str | None, *, strip: bool = False) -> int | None:
+    """把字符串解析为整数；`None`、空白与非法值一律返回 `None`。
+
+    `strip=True` 兼容 adb 的 `int(raw.strip())` 口径；默认保留 dump 原口径。
+    """
     if raw is None:
         return None
     try:
-        return int(raw)
-    except ValueError:
+        return int(raw.strip() if strip else raw)
+    except (ValueError, AttributeError):
         return None
 
 
@@ -199,4 +203,4 @@ def _clip(text: str, limit: int) -> str:
     return clip_text(text, limit)
 
 
-__all__ = ["parse_ui_dump"]
+__all__ = ["parse_int_or_none", "parse_ui_dump"]

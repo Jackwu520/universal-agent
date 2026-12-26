@@ -13,9 +13,7 @@
 
 from __future__ import annotations
 
-import struct
 import time
-import zlib
 from typing import Literal
 
 from universal_agent.tool.types import (
@@ -43,6 +41,7 @@ from universal_agent.world.mobile.resources.model import (
 from universal_agent.world.mobile.resources.vision import VisionLocator
 from universal_agent.world.mobile.services.device_caps import build_mobile_tools
 from universal_agent.world.mobile.services.verify import hit_test
+from universal_agent.world.png import encode_png_rgb
 
 _LAUNCHER_FG = ForegroundApp(package="com.fake.launcher", activity=".Home")
 _SETTINGS_FG = ForegroundApp(package="com.android.settings", activity=".Settings")
@@ -613,23 +612,7 @@ def _solid_png(width: int, height: int) -> bytes:
     真截图的像素内容不参与 M0 的任何判据。
     """
     row = b"\x00" + bytes((32, 48, 64)) * width
-    raw = row * height
-
-    def chunk(kind: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + kind
-            + payload
-            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
-        )
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw, 6))
-        + chunk(b"IEND", b"")
-    )
+    return encode_png_rgb(width, height, row * height)
 
 
 def build_fake_mobile_tools(

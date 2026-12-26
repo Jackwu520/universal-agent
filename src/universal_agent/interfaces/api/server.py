@@ -36,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -773,25 +773,59 @@ def wait_for_backend(
 
 # —— 后端进程入口：`python -m universal_agent.interfaces.api.server` ——
 
+# 独立后端与桌面启动器共用的 8 个参数；默认值/action/help 唯一定义于此。
+# 顺序即独立后端 help 的参数顺序；桌面入口通过 order/help_overrides/after 保留自身
+# 历史顺序与措辞，确保两个入口的 argparse help 输出逐字不变。
+_SHARED_ARG_SPECS: dict[str, dict[str, Any]] = {
+    "--home": {"default": None, "help": "覆盖 UA_HOME（桌面形态数据目录根）"},
+    "--host": {"default": "127.0.0.1"},
+    "--port": {"type": int, "default": 0, "help": "0 = 复用/内核分配"},
+    "--log-level": {"default": "INFO"},
+    "--debug": {"action": "store_true"},
+    "--status": {"action": "store_true", "help": "查询当前数据目录的后端是否在运行"},
+    "--stop": {"action": "store_true", "help": "请求当前数据目录的后端正常停止"},
+    "--force-new": {
+        "action": "store_true",
+        "help": (
+            "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
+            "排障请在隔离数据目录进行"
+        ),
+    },
+}
+_SHARED_ARG_ORDER = tuple(_SHARED_ARG_SPECS)
+
+
+def add_shared_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    order: Sequence[str] | None = None,
+    help_overrides: Mapping[str, str | None] | None = None,
+    after: Mapping[str, Callable[[argparse.ArgumentParser], None]] | None = None,
+) -> None:
+    """向解析器添加后端/桌面共用的参数定义。
+
+    `order` 指定共享参数顺序（默认独立后端顺序），`help_overrides` 覆盖个别 help 文案，
+    `after` 在指定共享参数之后插入调用方自有参数（`""` 表示全部共享参数之后）。
+    """
+    overrides = help_overrides or {}
+    hooks = after or {}
+    for option in order or _SHARED_ARG_ORDER:
+        kwargs = dict(_SHARED_ARG_SPECS[option])
+        if option in overrides:
+            kwargs["help"] = overrides[option]
+        parser.add_argument(option, **kwargs)
+        hook = hooks.get(option)
+        if hook is not None:
+            hook(parser)
+    tail = hooks.get("")
+    if tail is not None:
+        tail(parser)
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="universal-agent-backend")
     parser.add_argument("--desktop", action="store_true", help="使用桌面/安装形态的路径与 .env")
-    parser.add_argument("--home", default=None, help="覆盖 UA_HOME（桌面形态数据目录根）")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0, help="0 = 复用/内核分配")
-    parser.add_argument("--log-level", default="INFO")
-    parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--status", action="store_true", help="查询当前数据目录的后端是否在运行")
-    parser.add_argument("--stop", action="store_true", help="请求当前数据目录的后端正常停止")
-    parser.add_argument(
-        "--force-new",
-        action="store_true",
-        help=(
-            "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
-            "排障请在隔离数据目录进行"
-        ),
-    )
+    add_shared_arguments(parser)
     return parser
 
 

@@ -186,14 +186,7 @@ class UncertainCallTracker:
 
 def _raw_result_call_id(event: SessionEvent) -> str | None:
     """从损坏的 TOOL_RESULT 载荷里尽力读出 `tool_call_id`（读不到返回 None）。"""
-    raw = event.data if isinstance(event.data, Mapping) else {}
-    message = raw.get("message")
-    if isinstance(message, Mapping):
-        call_id = message.get("tool_call_id")
-        if isinstance(call_id, str) and call_id:
-            return call_id
-    call_id = raw.get("tool_call_id")
-    return call_id if isinstance(call_id, str) and call_id else None
+    return event.tool_call_id(message="prefer") or None
 
 
 def uncertain_tool_calls(events: Sequence[SessionEvent]) -> dict[str, str]:
@@ -236,7 +229,7 @@ def _pending_approval_calls(events: Sequence[SessionEvent]) -> list[str]:
     asked: list[str] = []
     decided: set[str] = set()
     for event in events:
-        call_id = event.data.get("tool_call_id")
+        call_id = event.tool_call_id()
         if not isinstance(call_id, str) or not call_id:
             continue
         if event.type is SessionEventType.APPROVAL_ASKED:
@@ -293,8 +286,7 @@ def plan_repair(events: Sequence[SessionEvent]) -> list[RepairAction]:
             try:
                 started.add(ToolStartData.model_validate(event.data).tool_call_id)
             except ValidationError as exc:
-                raw = event.data if isinstance(event.data, Mapping) else {}
-                raw_id = raw.get("tool_call_id")
+                raw_id = event.tool_call_id()
                 if isinstance(raw_id, str) and raw_id:
                     _LOGGER.warning(
                         "corrupt TOOL_START payload at seq %s (%s); "
@@ -401,7 +393,7 @@ def _call_identity(event: SessionEvent) -> tuple[str, int, int] | None:
         return call.tool_call_id, call.turn, call.step
     except ValidationError as exc:
         raw = event.data if isinstance(event.data, Mapping) else {}
-        call_id = raw.get("tool_call_id")
+        call_id = event.tool_call_id()
         turn = raw.get("turn")
         step = raw.get("step")
         if (

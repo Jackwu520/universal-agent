@@ -20,7 +20,6 @@ import asyncio
 import contextlib
 import importlib
 import importlib.util
-import ipaddress
 import json
 import re
 import time
@@ -34,6 +33,7 @@ from urllib.parse import urlsplit
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.text import clip_inline
 from universal_agent.model.types import JsonValue
+from universal_agent.world.web.providers.http import is_private_url
 
 UNTRUSTED = "untrusted_observation"
 
@@ -71,7 +71,6 @@ _LONG_TOKEN_RE = re.compile(r"[\w-]{22,}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\u202a-\u202e\u2066-\u2069]")
 
 _ALLOWED_SCHEMES = frozenset({"http", "https", "data", "about"})
-_LOCAL_HOSTS = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
 _KEY_MODIFIERS: dict[str, str] = {
     "ctrl": "Control",
     "control": "Control",
@@ -241,22 +240,7 @@ def check_url(url: str) -> str:
         raise BrowserError(
             "网址缺少主机名（例如 https://example.com）。", code=ErrorCode.TOOL_INVALID_ARGUMENTS
         )
-    if host in _LOCAL_HOSTS or host.endswith((".localhost", ".internal", ".local")):
-        raise BrowserError(
-            f"出于安全考虑，不能访问本机或内网地址：{host}。", code=ErrorCode.TOOL_INVALID_ARGUMENTS
-        )
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if address is not None and (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_reserved
-        or address.is_multicast
-        or address.is_unspecified
-    ):
+    if is_private_url(raw):
         raise BrowserError(
             f"出于安全考虑，不能访问本机或内网地址：{host}。", code=ErrorCode.TOOL_INVALID_ARGUMENTS
         )

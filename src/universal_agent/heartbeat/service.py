@@ -54,6 +54,7 @@ from universal_agent.heartbeat.contracts import (
     TaskUsageState,
     new_change_id,
     new_check_id,
+    normalize_directions,
 )
 from universal_agent.heartbeat.store import HeartbeatStore
 from universal_agent.kernel.bus import TypedEventBus
@@ -467,15 +468,54 @@ class HeartbeatService:
 
     # ------------------------------------------------------------ 调度同步（UnifiedScheduler）
 
-    def _arm_schedule(self, task: HeartbeatTask, next_at: datetime, reason: str) -> str:
-        """把下一次检查时间落到 UnifiedScheduler 的 HEARTBEAT 一次性定义上。"""
-        timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=next_at)
-        payload = {
+    @staticmethod
+    def _schedule_payload(task: HeartbeatTask, reason: str) -> dict[str, Any]:
+        """构造 HEARTBEAT 调度载荷（纯函数）。"""
+        return {
             "heartbeat_task_id": task.task_id,
             "task_id": task.task_id,
             "config_version": task.config_version,
             "reason": (reason or "")[:200],
         }
+
+    def _next_schedule_fields(
+        self,
+        task: HeartbeatTask,
+        now: datetime,
+        *,
+        reason: str,
+        owner: ScheduleOwner = ScheduleOwner.SYSTEM,
+        next_at: datetime | None = None,
+    ) -> tuple[datetime, dict[str, Any], dict[str, Any]]:
+        """纯构造下一次预约的时刻、任务更新字段与调度载荷。
+
+        不写盘、不调调度器、不加锁；省略 `next_at` 时按有效间隔计算。
+        """
+        target = (
+            now + timedelta(seconds=self._effective_interval(task)) if next_at is None else next_at
+        ).astimezone(UTC)
+        clean_reason = (reason or "")[:500]
+        fields: dict[str, Any] = {
+            "next_check_at": target,
+            "schedule_owner": owner,
+            "last_schedule_reason": clean_reason,
+            "updated_at": now,
+        }
+        payload = self._schedule_payload(task, clean_reason)
+        return target, fields, payload
+
+    def _arm_schedule(
+        self,
+        task: HeartbeatTask,
+        next_at: datetime,
+        reason: str,
+        *,
+        payload: dict[str, Any] | None = None,
+    ) -> str:
+        """把下一次检查时间落到 UnifiedScheduler 的 HEARTBEAT 一次性定义上。"""
+        timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=next_at)
+        if payload is None:
+            payload = self._schedule_payload(task, reason)
         existing = self._scheduler.get_schedule(task.schedule_id) if task.schedule_id else None
         if existing is not None and existing.status is ScheduleStatus.ACTIVE:
             updated = self._scheduler.modify_schedule(
@@ -510,17 +550,13 @@ class HeartbeatService:
         record_change: bool,
         now: datetime,
     ) -> HeartbeatTask:
-        next_at = next_at.astimezone(UTC)
-        clean_reason = (reason or "")[:500]
-        updates: dict[str, Any] = {
-            "next_check_at": next_at,
-            "schedule_owner": owner,
-            "last_schedule_reason": clean_reason,
-            "updated_at": now,
-        }
+        next_at, updates, payload = self._next_schedule_fields(
+            task, next_at=next_at, now=now, owner=owner, reason=reason
+        )
+        clean_reason = updates["last_schedule_reason"]
         prospective = task.model_copy(update=updates)
         if prospective.schedule_mode.has_timed_schedule:
-            schedule_id = self._arm_schedule(prospective, next_at, clean_reason)
+            schedule_id = self._arm_schedule(prospective, next_at, clean_reason, payload=payload)
             updates["schedule_id"] = schedule_id
         updated = task.model_copy(update=updates)
         self._store.put_task(updated)
@@ -620,22 +656,14 @@ class HeartbeatService:
             return ()
         if isinstance(directions, str) or not isinstance(directions, (list, tuple)):
             raise HeartbeatError("invalid_exploration_directions", "must be a list of strings")
-        cleaned: list[str] = []
-        seen: set[str] = set()
+        # 先逐项做类型校验，保持「单项非 str」优先于「at most 20 directions」的既有顺序。
         for item in directions:
             if not isinstance(item, str):
                 raise HeartbeatError("invalid_exploration_directions", "direction must be text")
-            text_value = item.strip()
-            if not text_value:
-                continue
-            key = text_value.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(text_value[:200])
-        if len(cleaned) > 20:
-            raise HeartbeatError("invalid_exploration_directions", "at most 20 directions")
-        return tuple(cleaned)
+        try:
+            return normalize_directions(directions, max_chars=200)
+        except ValueError as exc:
+            raise HeartbeatError("invalid_exploration_directions", "at most 20 directions") from exc
 
     def _validate_interval(self, interval_seconds: float | None) -> float | None:
         if interval_seconds is None:
@@ -677,6 +705,34 @@ class HeartbeatService:
             raise HeartbeatError("budget_exceeds_global", "max_duration_s exceeds global limit")
         return budget
 
+    def _check_next_at_window(
+        self,
+        moment: datetime,
+        now: datetime,
+        *,
+        prefix: str,
+        past_code: str | None = None,
+    ) -> None:
+        """共享的下次检查时间窗口校验；调用方负责缺时区口径与 `moment` 规范化。
+
+        `prefix` 保留用户路径（`next_check_at`）与 Agent 路径（`next check`）的既有文案；
+        `past_code` 非空时对 `delta <= 0` 单独报错（用户路径），为空时负值落到
+        `next_check_too_soon`（Agent 路径）。
+        """
+        delta = (moment - now).total_seconds()
+        if delta <= 0 and past_code is not None:
+            raise HeartbeatError(past_code, f"{prefix} must be in the future")
+        if delta < self._config.min_interval_s:
+            raise HeartbeatError(
+                "next_check_too_soon",
+                f"{prefix} must be at least {self._config.min_interval_s}s from now",
+            )
+        if delta > self._config.max_interval_s:
+            raise HeartbeatError(
+                "next_check_too_far",
+                f"{prefix} must be at most {self._config.max_interval_s}s from now",
+            )
+
     def _validate_user_next_at(self, next_at: datetime, now: datetime) -> datetime:
         try:
             moment = next_at.astimezone(UTC) if next_at.tzinfo else None
@@ -684,19 +740,9 @@ class HeartbeatService:
             moment = None
         if moment is None:
             raise HeartbeatError("invalid_next_check_at", "next_check_at must be timezone-aware")
-        delta = (moment - now).total_seconds()
-        if delta <= 0:
-            raise HeartbeatError("next_check_in_past", "next_check_at must be in the future")
-        if delta < self._config.min_interval_s:
-            raise HeartbeatError(
-                "next_check_too_soon",
-                f"next_check_at must be at least {self._config.min_interval_s}s from now",
-            )
-        if delta > self._config.max_interval_s:
-            raise HeartbeatError(
-                "next_check_too_far",
-                f"next_check_at must be at most {self._config.max_interval_s}s from now",
-            )
+        self._check_next_at_window(
+            moment, now, prefix="next_check_at", past_code="next_check_in_past"
+        )
         return moment
 
     def _add_change(
@@ -1426,17 +1472,7 @@ class HeartbeatService:
         if not isinstance(next_at, datetime) or next_at.tzinfo is None:
             raise HeartbeatError("invalid_next_check_at", "next_at must be timezone-aware")
         next_utc = next_at.astimezone(UTC)
-        delta = (next_utc - now).total_seconds()
-        if delta < self._config.min_interval_s:
-            raise HeartbeatError(
-                "next_check_too_soon",
-                f"next check must be at least {self._config.min_interval_s}s from now",
-            )
-        if delta > self._config.max_interval_s:
-            raise HeartbeatError(
-                "next_check_too_far",
-                f"next check must be at most {self._config.max_interval_s}s from now",
-            )
+        self._check_next_at_window(next_utc, now, prefix="next check")
         clean_reason = (reason or "").strip() if isinstance(reason, str) else ""
         if not clean_reason:
             raise HeartbeatError("reason_required", "a scheduling reason is required")
@@ -1618,6 +1654,19 @@ class HeartbeatService:
         ]
         return "\n".join(lines)
 
+    @staticmethod
+    def _check_observation(latest: HeartbeatTask, check_id: str, now: datetime) -> dict[str, Any]:
+        """返回要合并到最新持久化任务上的检查观测字段。
+
+        `latest` 由调用方重读持久化任务传入（防旧对象覆盖并发修改）；本函数只产出
+        观测字段字典，调用方在原有锁与写盘边界内一次性合并落盘。
+        """
+        return {
+            "last_check_id": check_id,
+            "last_check_at": now,
+            "updated_at": now,
+        }
+
     def _record_skip(
         self,
         task: HeartbeatTask,
@@ -1645,13 +1694,7 @@ class HeartbeatService:
         self._store.add_check(record)
         # 以最新持久化任务为准，只合并检查观测投影，避免旧对象覆盖用户并发修改。
         latest = self._store.get_task(task.task_id) or task
-        updated = latest.model_copy(
-            update={
-                "last_check_id": record.check_id,
-                "last_check_at": now,
-                "updated_at": now,
-            }
-        )
+        updated = latest.model_copy(update=self._check_observation(latest, record.check_id, now))
         self._store.put_task(updated)
         return record
 
@@ -1813,13 +1856,7 @@ class HeartbeatService:
         )
         self._store.put_usage(usage)
         latest = self._store.get_task(task.task_id) or task
-        working_task = latest.model_copy(
-            update={
-                "last_check_id": check_id,
-                "last_check_at": now,
-                "updated_at": now,
-            }
-        )
+        working_task = latest.model_copy(update=self._check_observation(latest, check_id, now))
         self._store.put_task(working_task)
 
         active = ActiveCheckContext(
@@ -2039,11 +2076,7 @@ class HeartbeatService:
                 if failure is not None:
                     notes.append("session_created")
 
-            updates: dict[str, Any] = {
-                "last_check_id": record.check_id,
-                "last_check_at": now,
-                "updated_at": now,
-            }
+            updates: dict[str, Any] = self._check_observation(latest, record.check_id, now)
             if bound_session is not None and latest.session_id is None:
                 updates["session_id"] = bound_session
             if not stale_now:
@@ -2067,16 +2100,13 @@ class HeartbeatService:
                         f"auto_interval_after:"
                         f"{outcome.value if outcome else (failure[0].value if failure else 'done')}"
                     )
-                    fallback_at = now + timedelta(seconds=self._effective_interval(projected))
-                    projected = projected.model_copy(
-                        update={
-                            "next_check_at": fallback_at,
-                            "schedule_owner": ScheduleOwner.SYSTEM,
-                            "last_schedule_reason": fallback_reason[:500],
-                            "updated_at": now,
-                        }
+                    fallback_at, next_fields, next_payload = self._next_schedule_fields(
+                        projected, now, reason=fallback_reason
                     )
-                    schedule_id = self._arm_schedule(projected, fallback_at, fallback_reason)
+                    projected = projected.model_copy(update=next_fields)
+                    schedule_id = self._arm_schedule(
+                        projected, fallback_at, fallback_reason, payload=next_payload
+                    )
                     projected = projected.model_copy(update={"schedule_id": schedule_id})
             self._store.put_task(projected)
             final_next_check_at = projected.next_check_at

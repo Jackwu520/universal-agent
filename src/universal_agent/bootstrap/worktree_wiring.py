@@ -36,7 +36,7 @@ import os
 import re
 import secrets
 import shutil
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -661,61 +661,18 @@ class WorktreeManager:
                 continue
         return roots
 
-    def _copy_snapshot(self, source: Path, target: Path) -> dict[str, int]:
-        target.mkdir(parents=True, exist_ok=True)
-        skip_roots = self._excluded_roots()
-        files = 0
-        total_bytes = 0
-        skipped = 0
-        stack: list[tuple[Path, Path]] = [(source, target)]
-        while stack:
-            src_dir, dst_dir = stack.pop()
-            with os.scandir(src_dir) as iterator:
-                entries = sorted(iterator, key=lambda entry: entry.name)
-            for entry in entries:
-                entry_path = Path(entry.path)
-                if entry.name in IGNORED_NAMES:
-                    skipped += 1
-                    continue
-                try:
-                    if entry.is_symlink():
-                        skipped += 1
-                        continue
-                    resolved = entry_path.resolve()
-                except OSError:
-                    skipped += 1
-                    continue
-                if any(resolved == root or resolved.is_relative_to(root) for root in skip_roots):
-                    skipped += 1
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    next_dst = dst_dir / entry.name
-                    next_dst.mkdir(parents=True, exist_ok=True)
-                    stack.append((entry_path, next_dst))
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    skipped += 1
-                    continue
-                try:
-                    size = entry.stat(follow_symlinks=False).st_size
-                except OSError:
-                    skipped += 1
-                    continue
-                files += 1
-                total_bytes += size
-                if files > MAX_FILES or total_bytes > MAX_TOTAL_BYTES:
-                    raise _SnapshotLimitError(
-                        "工作区超过快照规模上限（文件 ≤ "
-                        f"{MAX_FILES}、总大小 ≤ {MAX_TOTAL_BYTES // (1024 * 1024)} MiB）："
-                        f"已扫描 {files} 个文件 / {total_bytes} 字节，已中止创建并归档半成品"
-                    )
-                dst_file = dst_dir / entry.name
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(entry_path, dst_file, follow_symlinks=False)
-        return {"files": files, "bytes": total_bytes, "skipped": skipped}
+    @staticmethod
+    def _iter_tree(
+        root: Path,
+        skip_roots: Sequence[Path],
+        *,
+        tolerate_scandir_error: bool = False,
+    ) -> Iterator[tuple[Path, Path, int | None, str]]:
+        """共享目录遍历：产出 `(entry_path, rel, size, skip_reason)`。
 
-    def _collect_files(self, root: Path, *, skip_roots: Sequence[Path] = ()) -> dict[str, int]:
-        files: dict[str, int] = {}
+        `skip_reason` 非空表示应跳过，`size is None` 且无原因表示目录；仅普通文件带字节数。
+        目录按 name 排序后入栈（LIFO），与既有拷贝/对比的深度优先顺序一致。
+        """
         stack: list[Path] = [root]
         while stack:
             current = stack.pop()
@@ -723,29 +680,73 @@ class WorktreeManager:
                 with os.scandir(current) as iterator:
                     entries = sorted(iterator, key=lambda entry: entry.name)
             except OSError:
-                continue
-            for entry in entries:
-                if entry.name in IGNORED_NAMES:
+                if tolerate_scandir_error:
                     continue
+                raise
+            for entry in entries:
                 entry_path = Path(entry.path)
+                rel = entry_path.relative_to(root)
+                if entry.name in IGNORED_NAMES:
+                    yield entry_path, rel, None, "ignored"
+                    continue
                 try:
                     if entry.is_symlink():
+                        yield entry_path, rel, None, "symlink"
                         continue
                     resolved = entry_path.resolve()
                 except OSError:
+                    yield entry_path, rel, None, "resolve_error"
                     continue
                 if any(resolved == skip or resolved.is_relative_to(skip) for skip in skip_roots):
+                    yield entry_path, rel, None, "excluded"
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     stack.append(entry_path)
+                    yield entry_path, rel, None, ""
                     continue
                 if not entry.is_file(follow_symlinks=False):
+                    yield entry_path, rel, None, "not_file"
                     continue
                 try:
                     size = entry.stat(follow_symlinks=False).st_size
                 except OSError:
+                    yield entry_path, rel, None, "stat_error"
                     continue
-                files[entry_path.relative_to(root).as_posix()] = size
+                yield entry_path, rel, size, ""
+
+    def _copy_snapshot(self, source: Path, target: Path) -> dict[str, int]:
+        target.mkdir(parents=True, exist_ok=True)
+        files = 0
+        total_bytes = 0
+        skipped = 0
+        for entry_path, rel, size, skip_reason in self._iter_tree(source, self._excluded_roots()):
+            if skip_reason:
+                skipped += 1
+                continue
+            dst = target / rel
+            if size is None:  # 目录：先建目标目录，再继续遍历其子项
+                dst.mkdir(parents=True, exist_ok=True)
+                continue
+            files += 1
+            total_bytes += size
+            if files > MAX_FILES or total_bytes > MAX_TOTAL_BYTES:
+                raise _SnapshotLimitError(
+                    "工作区超过快照规模上限（文件 ≤ "
+                    f"{MAX_FILES}、总大小 ≤ {MAX_TOTAL_BYTES // (1024 * 1024)} MiB）："
+                    f"已扫描 {files} 个文件 / {total_bytes} 字节，已中止创建并归档半成品"
+                )
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry_path, dst, follow_symlinks=False)
+        return {"files": files, "bytes": total_bytes, "skipped": skipped}
+
+    def _collect_files(self, root: Path, *, skip_roots: Sequence[Path] = ()) -> dict[str, int]:
+        files: dict[str, int] = {}
+        for _entry_path, rel, size, skip_reason in self._iter_tree(
+            root, skip_roots, tolerate_scandir_error=True
+        ):
+            if skip_reason or size is None:
+                continue
+            files[rel.as_posix()] = size
         return files
 
     def _compare(self, source: Path, snapshot: Path) -> dict[str, StrList]:
