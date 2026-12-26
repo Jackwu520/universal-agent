@@ -171,6 +171,57 @@ async def test_env_api_create_list_set_delete_never_echoes_value(tmp_path: Path)
         await runtime.close()
 
 
+async def test_env_api_write_routes_require_trusted_origin(tmp_path: Path) -> None:
+    """W1 S-06：/env 写路由叠加可信来源（跨源 403）；无 token 403；本机无 Origin 带 token 照常通过。"""
+    runtime, _fake = await _runtime(tmp_path)
+    app = create_app(_settings(tmp_path), runtime=runtime)
+    token = app.state.admin_token  # type: ignore[attr-defined]
+    headers = {"x-ua-control-token": token}
+    try:
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            writes: list[tuple[str, str, dict[str, str] | None]] = [
+                ("POST", "/env", {"name": "TRUSTED_VAR", "description": "可信来源测试"}),
+                ("PUT", "/env/TRUSTED_VAR", {"value": "v1"}),
+                ("DELETE", "/env/TRUSTED_VAR", None),
+            ]
+
+            # 无 token：全部 403 ADMIN_TOKEN_INVALID。
+            for method, path, payload in writes:
+                resp = client.request(method, path, json=payload)
+                assert resp.status_code == 403, (method, path, resp.text)
+                assert resp.json()["detail"]["code"] == "ADMIN_TOKEN_INVALID"
+
+            # 跨源（恶意 Origin / Referer）：即使带对管理凭据也 403 UNTRUSTED_ORIGIN。
+            for bad_source in (
+                {"Origin": "https://evil.example"},
+                {"Referer": "https://evil.example/page"},
+            ):
+                for method, path, payload in writes:
+                    blocked = client.request(
+                        method, path, headers={**headers, **bad_source}, json=payload
+                    )
+                    assert blocked.status_code == 403, (method, path, blocked.text)
+                    assert blocked.json()["detail"]["code"] == "UNTRUSTED_ORIGIN"
+
+            # 本机回环 + token + 无 Origin（本地 CLI / 桌面路径）照常通过。
+            created = client.post("/env", headers=headers, json=writes[0][2])
+            assert created.status_code == 201, created.text
+            written = client.put("/env/TRUSTED_VAR", headers=headers, json={"value": "v1"})
+            assert written.status_code == 200, written.text
+            deleted = client.delete("/env/TRUSTED_VAR", headers=headers)
+            assert deleted.status_code == 200, deleted.text
+
+            # 本机回环来源（浏览器同源页面）也通过；列表读取保持原管理面守卫。
+            origin_headers = {**headers, "Origin": "http://127.0.0.1:5173"}
+            created = client.post("/env", headers=origin_headers, json=writes[0][2])
+            assert created.status_code == 201, created.text
+            listed = client.get("/env", headers=headers)
+            assert listed.status_code == 200
+            assert listed.json()["count"] == 1
+    finally:
+        await runtime.close()
+
+
 async def test_env_api_requires_admin_token_and_loopback(tmp_path: Path) -> None:
     runtime, _fake = await _runtime(tmp_path)
     app = create_app(_settings(tmp_path), runtime=runtime)
