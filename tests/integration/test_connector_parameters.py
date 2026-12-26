@@ -152,11 +152,20 @@ def executor_for(
     mode: PermissionMode = PermissionMode.ALLOW,
     approver: ScriptedApprover | None = None,
     bus: TypedEventBus | None = None,
+    allow_external_tools: bool = True,
 ) -> ToolExecutor:
     registry = ToolRegistry()
     registry.extend([tool])
     return ToolExecutor(
-        registry, Policy(mode=mode), approver=approver, bus=bus, remember_approvals=False
+        registry,
+        Policy(mode=mode),
+        approver=approver,
+        bus=bus,
+        remember_approvals=False,
+        # Connector 工具是外部工具（`requires_external_authorization`）：本文件的大多数
+        # 用例专测参数契约、危险等级与审批，显式打开管理员总开关，否则调用在准入层
+        # 就被 `TOOL_DENIED`，根本到不了被测的那一层。开关关闭时的拒绝见第 9 节。
+        allow_external_tools=allow_external_tools,
     )
 
 
@@ -820,4 +829,58 @@ async def test_invalid_arguments_are_rejected_before_danger_or_approval() -> Non
     assert run.outcome.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
     assert approver.requests == []
     assert recorder.requests == []
+    await connector.aclose()
+
+
+# —————————————————————— 9. 外部工具授权（F-15） ——————————————————————
+
+
+def test_connector_tools_declare_external_authorization() -> None:
+    """Connector 请求发往 UA 之外并携带配置里的凭据，必须与 MCP 工具一样打上外部标记。"""
+    tool, _, _ = build_tool(USER_SCHEMA)
+    assert tool.requires_external_authorization is True
+
+    loaded = load_connector(
+        {
+            "id": "gh",
+            "base_url": BASE_URL,
+            "tools": [
+                {
+                    "name": "get_user",
+                    "description": "取用户",
+                    "path": "/users/{user_id}",
+                    "parameters": USER_SCHEMA,
+                }
+            ],
+        }
+    )
+    assert loaded.tools()[0].requires_external_authorization is True
+
+
+async def test_connector_call_is_denied_while_external_tools_are_not_authorized() -> None:
+    """外部工具授权关闭（默认）时调用被拒：ALLOW 档也不能放行，且一个请求都不发。"""
+    recorder = Recorder()
+    tool, connector, recorder = build_tool(USER_SCHEMA, recorder=recorder)
+    executor = executor_for(tool, allow_external_tools=False)
+
+    run = await executor.run(call(tool.name, user_id="42"), ctx())
+
+    assert run.outcome.code == str(ErrorCode.TOOL_DENIED)
+    assert run.outcome.is_error is True
+    assert run.decision.rule == "external-authorization"
+    assert recorder.requests == []
+    await connector.aclose()
+
+
+async def test_connector_call_runs_after_external_tools_are_authorized() -> None:
+    """显式授权后，同一个 connector 工具的调用照常到达网络。"""
+    recorder = Recorder(payload={"id": 42})
+    tool, connector, recorder = build_tool(USER_SCHEMA, recorder=recorder)
+    executor = executor_for(tool, allow_external_tools=True)
+
+    run = await executor.run(call(tool.name, user_id="42"), ctx())
+
+    assert run.outcome.is_error is False, run.outcome.content
+    assert len(recorder.requests) == 1
+    assert recorder.requests[0].url.path == "/users/42"
     await connector.aclose()
