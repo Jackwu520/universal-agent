@@ -347,7 +347,7 @@ def _correction_seqs(events: Sequence[SessionEvent], turn: int) -> tuple[int, ..
             continue
         if seq_turn.get(event.seq) != turn:
             continue
-        message = _user_text(event)
+        message = user_text(event)
         if message is None:
             continue
         if any(marker in message for marker in _CORRECTION_MARKERS):
@@ -355,7 +355,12 @@ def _correction_seqs(events: Sequence[SessionEvent], turn: int) -> tuple[int, ..
     return tuple(found)
 
 
-def _user_text(event: SessionEvent) -> str | None:
+def user_text(event: SessionEvent) -> str | None:
+    """用户消息里的纯文本；载荷不可解析或没有文本时返回 None。
+
+    `digest.py` 与本模块共用这一份实现：两处对"这条用户消息说了什么"的判定
+    必须一致，否则同一事件在检测阶段与整理阶段会得到不同的结论。
+    """
     raw = event.data.get("message")
     if not isinstance(raw, dict):
         return None
@@ -369,6 +374,10 @@ def _user_text(event: SessionEvent) -> str | None:
     ]
     text = "".join(parts).strip()
     return text or None
+
+
+# 兼容别名：旧调用方 / 测试可能仍按私有名引用。
+_user_text = user_text
 
 
 # ------------------------------------------------------------------ 检测
@@ -659,4 +668,5 @@ __all__ = [
     "detect_signals",
     "extract_attempts",
     "plan_snapshots",
+    "user_text",
 ]
