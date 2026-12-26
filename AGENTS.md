@@ -1,9 +1,10 @@
-# AGENTS.md — 本仓库的强制约定（v2 · 阶段制统一规范）
+# AGENTS.md — 本仓库的强制约定（v2.1 · 阶段制统一规范）
 
 > 每个在本仓库动手的 Agent（人或模型）开工前必须读完这一页。违反下列任一条，改动一律打回。
-> 配套协议：`E:/ua-extras/docs/development/AGENT_HANDOFF_PROTOCOL.md`（v2.0，双 Agent 阶段制）。
+> 配套协议：`E:/ua-extras/docs/development/AGENT_HANDOFF_PROTOCOL.md`（v2.1，双 Agent 阶段制）。
 > 文档与状态根目录在仓库外：`E:/ua-extras/`（DEC-005）。仓库内只放代码、配置与这一份规则。
 > 本文件自 2026-12-15 起取代旧四专项模式：旧「每任务六份交付物」「16 项任务书」「每提交必跑全量」条款已归档，见 §4、§6。
+> 自 2026-12-26 起增加 §10 两项长期开发原则（单一实现收敛 + 增量验证）；开发期验证口径以 §10 为准，正式发布门禁能力保留（§6）。
 
 ## 1. 项目是什么
 
@@ -66,23 +67,25 @@ src/universal_agent/
 - 不得 `--no-verify` 跳过钩子；不得用覆盖文件的方式解决冲突。
 - 不得把未实现说成已实现，不得把预留模块说成已完成模块。
 
-## 6. 三级测试门 + 合并后回归（减少重复全量，不删任何断言）
+## 6. 测试门：开发期增量验证 + 正式发布门禁（不删测试、不弱化断言）
+
+**开发期默认只做 §10 的增量验证（定向测试 3–10 实例；复杂修改累计 ≤20 实例，含失败复跑），未经负责人明确授权不执行全量 pytest / L2 / L3 / merged。** 下表的 `gate.py` 能力全部保留为**正式发布/合并门禁**（也用于 CI），仅在负责人明确授权的发布/合并窗口执行一次并留证；旧「每阶段必须 L2/L3/merged」的要求即行废止，冲突处以 §10 为准。
 
 统一入口：`python E:/ua-extras/scripts/eng/gate.py <l1|l2|l3|merged|status>`；判绿只认 junit XML；每次执行写入 `E:/ua-extras/state/metrics.jsonl`。
 
-| 级别 | 何时 | 命令 | 内容 |
+| 级别 | 何时（授权口径） | 命令 | 内容 |
 |---|---|---|---|
-| **L1 定向** | 每次改动后 | `gate.py l1 <受影响的测试文件...>` | 只跑受影响测试（`-m "not live"`）+ junit，输出一行结论表 |
-| **L2 阶段门（默认快速）** | 阶段提交前一次 | `gate.py l2` | 全量 pytest 明确记 `NOT_RUN`（不跑、不伪装 PASS），执行 ruff check / ruff format --check / mypy + 架构测试单列 + 统一验收；`complete=false`，不作 L3/merged 证据 |
-| **L2 完整门（按需）** | 需要完整证据或 L3 前 | `gate.py l2 --full`（或 `UA_GATE_FULL_SUITE=1`） | **完整质量门**：ruff check / ruff format --check / mypy（三项单列）+ 全量 `pytest -q -m "not live"` + 架构测试单列 + 统一验收（13 + 16 + 17 + 真实模型切换），缺一不可；**同一 cache_key 证据自动复用，不重跑** |
-| **L3 合并门** | 合并 `main` 前一次 | `gate.py l3 [--full]` | 要求工作区干净；复用同 cache_key 的 L2 完整 PASS 证据并冻结，不重复执行；无可用 L2 证据时补跑完整 L2（需 `--full`） |
-| **merged** | 合并后在 `main` 上 | `gate.py merged [--full]` | 在新 main HEAD 上执行质量门并留证（默认快速，加 `--full` 出完整证据；不跨 commit/工作区复用） |
+| **L1 定向** | 每次改动后（开发期默认，无需额外授权） | `gate.py l1 <受影响的测试文件...>` | 只跑受影响测试（`-m "not live"`）+ junit，输出一行结论表；计入定向测试预算 |
+| **L2 阶段/发布门（快速）** | 仅负责人明确授权的阶段/发布窗口 | `gate.py l2` | 全量 pytest 明确记 `NOT_RUN`（不跑、不伪装 PASS），执行 ruff check / ruff format --check / mypy + 架构测试单列 + 统一验收；`complete=false`，不作 L3/merged 证据 |
+| **L2 完整发布门** | 仅负责人明确授权的发布/合并窗口 | `gate.py l2 --full`（或 `UA_GATE_FULL_SUITE=1`） | **完整质量门**：ruff check / ruff format --check / mypy（三项单列）+ 全量 `pytest -q -m "not live"` + 架构测试单列 + 统一验收（13 + 16 + 17 + 真实模型切换），缺一不可；**同一 cache_key 证据自动复用，不重跑** |
+| **L3 合并门** | 授权合并 `main` 前一次 | `gate.py l3 [--full]` | 要求工作区干净；复用同 cache_key 的 L2 完整 PASS 证据并冻结，不重复执行；无可用 L2 证据时补跑完整 L2（需 `--full`） |
+| **merged** | 授权合并后在 `main` 上 | `gate.py merged [--full]` | 在新 main HEAD 上执行质量门并留证（默认快速，加 `--full` 出完整证据；不跨 commit/工作区复用） |
 
 - **证据绑定**：`cache_key = <short_commit>-<tools_fingerprint12>[-dirty-<status_hash>]`；指纹覆盖
   `scripts/eng/*.py`、6 个验收脚本、仓库关键配置（`pyproject.toml` / `.github/workflows/ci.yml` /
   `tests/conftest.py`）与 worktree 路径；dirty 时叠加 `git status` + `git diff HEAD` 哈希。
   提交、工作区、脚本或配置任一变化都使旧证据失效。`verify.py` 的 `tree_key` 与 gate 共用同一绑定。
-- 诊断选项 `--skip-quality / --skip-arch / --no-acceptance` 只用于开发期，生成 `complete=false` 的 `_diag` 证据，**不得用于 L3/merged**；默认快速门（不跑全量 pytest）生成 `complete=false` 的 `_quick` 证据，同样**不得用于 L3/merged**（2026-12-22 负责人决策：测试源码不删，全量按需 `--full` 触发）。
+- 诊断选项 `--skip-quality / --skip-arch / --no-acceptance` 只用于开发期，生成 `complete=false` 的 `_diag` 证据，**不得用于 L3/merged**；默认快速门（不跑全量 pytest）生成 `complete=false` 的 `_quick` 证据，同样**不得用于 L3/merged**（2026-12-22 负责人决策：测试源码不删，全量按需 `--full` 触发；2026-12-26 起开发期不再默认触发 §6 任何 L2+ 门）。
 - **部分验收隔离**：`verify.py --only` 经 `UA_ACCEPTANCE_RESULTS` 把结果写进 partial 输出目录，不覆盖
   `acceptance/results.json`，不更新 `LATEST.json`。
 - **版本记录与可复现**：`scripts/eng/versions.py record/check`（`E:/ua-extras/state/tool_versions.json`）；
@@ -108,7 +111,7 @@ src/universal_agent/
 - **实现与复核分离**：实施 Agent 只写；复核 Agent 只读只验、不改代码。未复核不得设 `ACCEPTED`。
 - **子 Agent 默认后台运行**（除下一步立即依赖其结论外），主 Agent 等待期做只读准备或下一阶段设计；子 Agent 只回传「结论表 ≤ 2 KB + 证据路径」，原始日志落盘不回传。
 - **自主委派判据**（面向模型的 `task` 工具，与上一条的"阶段制双 Agent 协作"是两回事）：跨多文件/模块的调查梳理、独立资料分析、需要读很多文件再归纳的任务，**主动**用 `task(readonly=true)` 委派——只读子代理可并行（上限 `UA_SUBAGENT_MAX_PARALLEL`，默认 3），不碰工作区；要改文件的实现任务用 `readonly=false`，串行。需要和用户来回确认、或一两次工具调用就能完成的琐事**直接做，不要委派**。委派 prompt 必须自包含（子代理看不到当前对话）。**一旦判断要委派，第一条动作就发 task，不要先自己 list_dir/shell 探索**——探索交给子代理，否则中间结果留在主对话里，违背委派初衷。这条是引导不是强制：不要求每个复杂任务都分工，判断权在主 Agent。
-- **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 同 cache_key（commit + 工作区 + 脚本/配置指纹绑定）的 L2 完整证据；只独立重跑受影响子集与新增断言，不重复跑全量。合并后复核以 `gate.py merged` 在 main 上的证据为准。
+- **复核复用证据**：复核者看 `git diff main...HEAD` + 断言清单 + 定向重跑受影响子集与新增断言（计入 §10 预算）；如阶段曾获负责人明确授权并跑过 L2/L3/merged，则引用同 cache_key（commit + 工作区 + 脚本/配置指纹绑定）的证据；开发期不得为复核自行触发全量门移。
 - **机械操作脚本化**：junit 汇总、Git 快照、状态渲染、证据清单与密钥扫描、报告路径检查、会话耗时统计，一律用 `E:/ua-extras/scripts/eng/` 下的确定性脚本，不手工拼临时解析命令。
 
 ## 9. 需要先问的 7 类决策
@@ -116,3 +119,19 @@ src/universal_agent/
 顶层架构调整 · 核心模块职责变化 · 公共接口与重要数据结构 · Security 安全底线与审批规则 · 大规模重构 · 重要功能或数据删除 · 明显增加复杂度的设计。
 
 其余实现细节可自行决定，但重要取舍要记录。已批准的任务书条目视为已授权，不得在执行中二次扩权。
+
+## 10. 长期开发原则（2026-12-26 负责人设定，适用于本项目后续所有开发）
+
+**原则一 · 单一实现收敛**
+- 同一职责、相同业务语义必须收敛到统一实现。
+- 允许存在多个调用入口（CLI / HTTP / 工具 / 前端 / 脚本等），但不得无必要地维护多套执行逻辑、状态和持久化实现。
+- 确有语义差异的独立路径可以保留，但须在代码注释或交付说明中写明差异理由。
+- 动手前先查 `MAP.md` / `MAP_INDEX.md` 与既有实现，优先扩展现有统一实现；发现同语义重复实现时，在本任务 write-set 内一并收敛（新增重复实现视为不合格）；跨范围收敛先向负责人申请。
+
+**原则二 · 增量验证**
+- 开发期间「修改什么就验证什么」，同时检查受影响的直接调用方（调用点检索 / MAP_INDEX / 定向测试覆盖其行为）。
+- 普通修改：控制在 **3～10 个定向测试实例**；复杂修改：累计原则上**不超过 20 个**，含失败复跑。测试实例 = 一次独立的测试执行进程（如一次定向 pytest 指定文件/用例、一次 `gate.py l1` 调用）；失败重跑计入预算。
+- **未经负责人明确授权，不执行全量 pytest、`gate.py l2`（快速或 `--full`）、`gate.py l3`、`gate.py merged` 或任何重复全量回归。**
+- 正式发布/合并门禁能力完整保留在 `gate.py` 与 CI（§6 全部级别），仅在发布/合并窗口经负责人明确授权触发并留证；门禁脚本不因本原则削弱。
+- 不删除测试、不弱化断言、不加 skip；没跑的测试写 `NOT_RUN`，不得写成 PASS。预算不足以覆盖影响面时，先说明影响范围与追加测试条数，获负责人授权后再跑。
+- 本原则与旧文档（含历史任务书、历史计划、`DEC` 中「每阶段必跑 L2/L3」的表述）冲突时，以本节为准；正式门禁的执法口径不变。
