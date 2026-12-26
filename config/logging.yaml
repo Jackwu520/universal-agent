@@ -1,7 +1,9 @@
-# 日志格式参考
+# 日志格式参考（声明性说明资产：运行时不会被加载）
 #
-# **这个文件不参与加载。** 实际的日志配置是 `setup_logging()`，由
-# `UA_LOG_LEVEL` / `UA_JSON_LOGS` 两个环境变量驱动（见 config/default.yaml）。
+# **这个文件不参与加载。** 它是字段契约与格式说明，没有任何运行时消费者；
+# 实际的日志配置是 `src/universal_agent/observability/logging.py` 的
+# `setup_logging()`，由 `Settings`（环境变量 / profile / `.env`）读取
+# `UA_LOG_LEVEL` / `UA_JSON_LOGS` 两个开关后驱动。
 #
 # 保留它的理由是"字段契约"：下游要按 `session_id` / `turn` / `tool` 过滤日志，
 # 这几个字段名一旦改动，抓日志的脚本就静默失效。写在这里，比散在代码里好查。
@@ -10,7 +12,7 @@ version: 1
 
 # 生效方式（当前实现）：环境变量，不是 logging.config.dictConfig。
 #   UA_LOG_LEVEL=INFO
-#   UA_JSON_LOGS=1     # 1 = JSON 行（默认），0 = 人读格式
+#   UA_JSON_LOGS=1     # 1 = JSON 行，0（默认）= 人读格式
 # 默认输出到 stderr，CLI 的 stdout 留给模型回复。
 
 format:
