@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hmac
 import json
 import re
 from collections.abc import AsyncIterator
@@ -46,6 +47,7 @@ from universal_agent.interfaces.api.product_views import (
     session_workspace,
     task_projection,
 )
+from universal_agent.interfaces.api.support import _require_trusted_origin
 from universal_agent.kernel.cancel import CancelCause
 from universal_agent.kernel.goal import (
     Goal,
@@ -177,6 +179,29 @@ def _require_goal_cas(current: Goal | None, goal_id: str, revision: int) -> Goal
             current_revision=current.revision,
         )
     return current
+
+
+def _require_admin_write(request: Request, state: Any, *, what: str) -> None:
+    """管理写入口的统一守卫：可信来源 + 本机回环 + 管理凭据（Q-01 / `_ADMIN_WITH_ORIGIN` 语义）。
+
+    - 可信来源：带 `Origin`/`Referer` 时主机必须是本机回环，跨源一律 403；
+    - 回环：与 `_require_admin` 同一口径（`require_loopback`），非回环直接 403；
+    - 凭据：header `x-ua-control-token` 或 admin cookie `ua_admin`，常量时间比较，
+      空凭据或未装配 `admin_token` 一律拒绝。
+    不带 `Origin`/`Referer` 且持有效凭据的本地 CLI / 桌面调用照常放行，不打断既有路径。
+    """
+    _require_trusted_origin(request)
+    require_loopback(request, what=what)
+    presented = request.headers.get("x-ua-control-token") or request.cookies.get("ua_admin", "")
+    expected = str(getattr(state, "admin_token", "") or "")
+    if not presented or not expected or not hmac.compare_digest(presented, expected):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "ADMIN_TOKEN_INVALID",
+                "message": "管理操作需要本机回环请求与有效管理凭据",
+            },
+        )
 
 
 def register_task_routes(
@@ -333,8 +358,13 @@ def register_task_routes(
         }
 
     @router.post("/sessions/{session_id}/cancel")
-    async def cancel(session_id: str, payload: CancelRequest | None = None) -> dict[str, Any]:
+    async def cancel(
+        session_id: str, request: Request, payload: CancelRequest | None = None
+    ) -> dict[str, Any]:
         """取消当前轮次 / 停止后台驱动。
+
+        管理写入：要求可信来源 + 回环 + 管理凭据（无 Origin 的本地 CLI/桌面调用带
+        有效凭据照常放行，跨源一律 403）；在鉴权之后才读取运行时并取消。
 
         不带请求体时保持旧行为与旧响应形状（`{"cancelled": bool}`）：只取消当前在跑的
         轮次（`CancelCause.USER`），后台轮次停掉后由驱动按既有规则落成 paused。
@@ -344,6 +374,7 @@ def register_task_routes(
         - `driver`：只停后台驱动（在途轮次取消，或把 active 目标暂停）；
         - `all`：取消轮次 + 拒绝该会话待审批 + 暂停 active 目标。
         """
+        _require_admin_write(request, state, what="取消会话")
         rt = deps.get_runtime()
         if payload is None:
             agent = state.runners.get(session_id)

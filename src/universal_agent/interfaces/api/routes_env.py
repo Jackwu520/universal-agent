@@ -2,7 +2,9 @@
 
 - 列表 / 创建只返回名称、描述、是否已填值与时间字段，响应里永远没有 value；
 - `PUT /env/{name}` 只写值（值可以被覆盖，但不会出现在响应、日志或错误信息里）；
-- 写操作沿用管理面守卫（本机回环 + 管理凭据），与终端 / 通知 / 语音路由同一口径；
+- 写操作沿用管理面守卫（本机回环 + 管理凭据）+ 可信来源校验（`_require_trusted_origin`，
+  `_ADMIN_WITH_ORIGIN` 语义）：跨源一律 403；无 Origin/Referer 且带有效凭据的本地
+  CLI / 桌面调用照常放行（Q-01）；读列表保持原管理面守卫不变；
 - 全部逻辑复用 `security/env_store.py::EnvVarStore`，这里只做 HTTP 映射与错误码。
 """
 
@@ -10,10 +12,11 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Path
+from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, Field
 
 from universal_agent.interfaces.api.product_support import ApiDeps, feature_unavailable
+from universal_agent.interfaces.api.support import _require_trusted_origin
 from universal_agent.security.env_store import (
     MAX_DESCRIPTION_CHARS,
     MAX_NAME_CHARS,
@@ -62,6 +65,8 @@ def _env_error(exc: EnvVarError) -> HTTPException:
 def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) -> None:
     """把环境变量管理路由挂到 FastAPI 应用（管理面守卫由 app.py 注入）。"""
     router = APIRouter()
+    # 写路由：可信来源（跨源 403，无 Origin/Referer 放行）+ 既有管理面守卫（回环 + 凭据）。
+    write_dependencies = [Depends(_require_trusted_origin), *admin_dependencies]
 
     def _store() -> EnvVarStore:
         store = getattr(deps.get_runtime(), "env_store", None)
@@ -78,7 +83,7 @@ def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) 
             raise _env_error(exc) from exc
         return {"count": len(variables), "variables": variables}
 
-    @router.post("/env", status_code=201, dependencies=admin_dependencies)
+    @router.post("/env", status_code=201, dependencies=write_dependencies)
     async def create_env(payload: EnvCreateRequest) -> dict[str, Any]:
         """登记一个环境变量（只收名称 + 描述，初始未填值）。"""
         try:
@@ -87,7 +92,7 @@ def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) 
             raise _env_error(exc) from exc
         return {"variable": variable}
 
-    @router.put("/env/{name}", dependencies=admin_dependencies)
+    @router.put("/env/{name}", dependencies=write_dependencies)
     async def set_env_value(name: _NamePath, payload: EnvValueRequest) -> dict[str, Any]:
         """写入或覆盖环境变量的值；响应只回公开视图，永不回显值。"""
         try:
@@ -96,7 +101,7 @@ def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) 
             raise _env_error(exc) from exc
         return {"variable": variable, "value_written": True}
 
-    @router.delete("/env/{name}", dependencies=admin_dependencies)
+    @router.delete("/env/{name}", dependencies=write_dependencies)
     async def delete_env(name: _NamePath) -> dict[str, Any]:
         """删除环境变量登记（连同已填的值）。"""
         try:

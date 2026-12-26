@@ -8,7 +8,8 @@
 - `GET /voice/status`（admin）：`enabled/available/reason/asr/tts/sample_rate/
   tts_sample_rate/speakers/missing`；不加载模型。
 - `WS /voice/stream`：鉴权复用 admin 会话 cookie、query `token=` 或 header
-  `x-ua-control-token`，无效时在 accept 之前 `close(4403)` 且不加载引擎；
+  `x-ua-control-token`，并且与 `/terminal/stream` 同一口径只接受本机回环来源
+  （非回环即使带对凭据也拒）；不满足时在 accept 之前 `close(4403)` 且不加载引擎；
   真实 uvicorn 会把它表现为握手阶段 HTTP 403（只有 TestClient 能看到 4403
   关闭码），安全语义一致：一律拒绝且不加载引擎。
   客户端 binary 帧 = 16kHz 单声道 PCM s16le（任意分片）；text 帧 JSON
@@ -34,6 +35,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from universal_agent.interfaces.api.common import is_loopback_host
 from universal_agent.interfaces.api.product_support import ApiDeps
 from universal_agent.interfaces.api.ws_auth import ws_authorized
 from universal_agent.voice.errors import (
@@ -172,6 +174,11 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
         if state is None or not ws_authorized(websocket, state):
             # 未鉴权：不 accept 业务帧、不加载引擎。在 accept 前 close(4403) 在真实
             # uvicorn 下表现为握手 HTTP 403（TestClient 才看到 4403），语义不变。
+            await websocket.close(code=WS_BAD_AUTH_CODE)
+            return
+        client = websocket.client
+        if not is_loopback_host(client.host if client is not None else ""):
+            # 与 /terminal/stream 一致：语音流只给本机用，非回环来源即使凭据正确也拒绝。
             await websocket.close(code=WS_BAD_AUTH_CODE)
             return
         await websocket.accept()
