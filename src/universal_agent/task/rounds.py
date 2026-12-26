@@ -209,12 +209,16 @@ async def settle_task_cancellation(
     *,
     reason: str,
     actor: TaskActor | str = TaskActor.USER,
+    raise_on_error: bool = False,
 ) -> dict[str, Any] | None:
     """任务取消/终态的统一异步结算：审批、授权、resume 与子代理登记（幂等）。
 
     所有控制入口（HTTP/心跳/模型工具/编排/终态级联）共用本实现；安全域
     `cancel_for_task` 自身幂等，重复调用不会二次撤权/重复取消。runtime 未装配
     approvals 的轻量上下文返回 None（不伪造结算结果）。
+
+    `raise_on_error=True` 供终态结算恢复判定"是否真的成功"：默认入口保持
+    "业务已落盘，失败只记日志不打断响应"；需要保留待结算标记的调用方据此区分。
     """
     approvals = getattr(runtime, "approvals", None)
     if approvals is None:
@@ -230,6 +234,8 @@ async def settle_task_cancellation(
     except Exception:
         # 业务取消/终态已落盘：结算失败只记日志，不回滚业务状态、不打断入口响应。
         _LOGGER.warning("task cancellation settlement failed for %s", task_id, exc_info=True)
+        if raise_on_error:
+            raise
         return None
 
 
@@ -292,19 +298,28 @@ async def control_heartbeat_unified_task(
     raise ValueError(f"unsupported heartbeat task control action {action!r}")
 
 
-async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task: Any) -> None:
-    """结算剩余执行权限/审批/子任务；任何失败都只记日志，不回滚业务终态。
+async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task: Any) -> bool:
+    """结算剩余执行权限/审批/子任务；返回是否全部成功（失败只记日志，不回滚终态）。
 
     调用方限制：统一结算入口（内部复用 authorization.cancel_for_task，幂等）；
     `mark_task_terminal` 只接受 cancelled/archived，completed 由 complete() 内的
     A-2 terminal callback（同步版）登记，这里不重复调用，避免越界改授权服务。
+
+    FIX-01：返回值供调用方决定是否清除 `settlement_pending` 标记；任何一步失败
+    都保留标记，让下次启动补偿幂等重试，而不是把未完成的结算当成已清账。
     """
-    await settle_task_cancellation(
-        runtime,
-        task_id,
-        reason="unified task terminal settlement",
-        actor=TaskActor.SYSTEM,
-    )
+    ok = True
+    try:
+        await settle_task_cancellation(
+            runtime,
+            task_id,
+            reason="unified task terminal settlement",
+            actor=TaskActor.SYSTEM,
+            raise_on_error=True,
+        )
+    except Exception:
+        ok = False
+        _LOGGER.warning("terminal permission settlement failed for %s", task_id, exc_info=True)
     service = runtime.unified_tasks
     for child_id in task.links.child_ids:
         child = service.get(child_id)
@@ -313,17 +328,31 @@ async def _settle_terminal_permissions(runtime: RoundRuntime, task_id: str, task
         try:
             service.cancel(child_id, actor=TaskActor.SYSTEM, reason="parent reached terminal")
         except Exception:
+            ok = False
             _LOGGER.warning("terminal child settlement failed for %s", child_id, exc_info=True)
+    return ok
+
+
+def _clear_settlement_pending(service: Any, task_id: str, *, reason: str) -> None:
+    """结算成功后清除待结算标记（旧 service 桩无此方法时安全跳过）。"""
+    setter = getattr(service, "set_settlement_pending", None)
+    if not callable(setter):
+        return
+    try:
+        setter(task_id, False, reason=reason)
+    except Exception:
+        _LOGGER.warning("could not clear settlement marker for %s", task_id, exc_info=True)
 
 
 async def reconcile_terminal_settlements(runtime: Any) -> dict[str, int]:
     """启动补偿：终态已落盘但异步结算未完成的任务只补幂等结算，不重跑业务。
 
     与 `recover_task_notifications` 明确分工：本函数只负责终态副作用（权限/审批/
-    子代理/子任务级联），通知补发由通知恢复独立完成；完成（verified）时 `complete()`
-    会把 `notify_state` 落为 `pending`，若进程在权限结算或通知完成前中断，重启时
-    仍能看到该标记并补齐。重复执行依赖安全域 `cancel_for_task` 与
-    `service.cancel` 的幂等性，不引入额外恢复框架。
+    子代理/子任务级联），通知补发由通知恢复独立完成。FIX-01：完成（verified）时
+    `complete()` 持久化 `settlement_pending=True`（与 notify_state 解耦，通知已读
+    也能登记）；旧数据兼容保留 `notify_state == pending` 判据。结算全部成功才清
+    标记；结算失败保留标记，下次启动重试（重复执行依赖安全域 `cancel_for_task`
+    与 `service.cancel` 的幂等性，不引入额外恢复框架）。
     """
     service = getattr(runtime, "unified_tasks", None)
     stats = {"reconciled": 0, "skipped": 0}
@@ -339,13 +368,21 @@ async def reconcile_terminal_settlements(runtime: Any) -> dict[str, int]:
         if status not in _TERMINAL_STATUSES:
             continue
         phase = str(getattr(task, "notify_state", "") or "").strip().lower()
-        if phase != TaskNotifyPhase.PENDING.value:
+        legacy_pending = phase == TaskNotifyPhase.PENDING.value
+        marker = bool(getattr(task, "settlement_pending", False))
+        if not marker and not legacy_pending:
             stats["skipped"] += 1
             continue
         try:
-            await _settle_terminal_permissions(runtime, task.id, task)
-            if notifications is None:
-                # 无通知服务时与 finalize 一致：结算完成后清掉等待标记，避免每次
+            settled = await _settle_terminal_permissions(runtime, task.id, task)
+            if not settled:
+                # 结算未成功：保留待结算标记（marker 或旧 pending 都不清），下次再补。
+                stats["skipped"] += 1
+                continue
+            if marker:
+                _clear_settlement_pending(service, task.id, reason="terminal settlement reconciled")
+            if notifications is None and legacy_pending:
+                # 无通知服务时与 finalize 一致：结算完成后清掉旧等待标记，避免每次
                 # 重启重复进入补偿。
                 with contextlib.suppress(TaskManagementError):
                     service.set_notify_state(
@@ -403,7 +440,10 @@ async def finalize_task_terminal(
         # ①② 业务状态 + 核验结果（complete() 内同步终态授权登记，保留）。
         task = service.complete(task_id, verification, actor=actor)
     service.set_run_state(task_id, TaskRunState.DONE.value, reason="terminal")  # ③
-    await _settle_terminal_permissions(runtime, task_id, task)  # ④
+    settled = await _settle_terminal_permissions(runtime, task_id, task)  # ④
+    if settled:
+        # FIX-01：结算成功才清除待结算标记；失败保留，由启动补偿幂等重试。
+        _clear_settlement_pending(service, task_id, reason="terminal settlement completed")
 
     state = TaskNotifyPhase.NONE.value
     notifications = getattr(runtime, "notifications", None)
@@ -613,6 +653,27 @@ def _unified_run_state_ready(service: Any, unified: Any, log: SessionLog) -> boo
     return _has_user_input_since(log, watermark)
 
 
+def _ready_dispatch_message(task: Any, ready: Sequence[Any]) -> str:
+    """R04：后台派发只说明本次唤醒原因与执行对象。
+
+    目标、步骤详情、并行批次与近期结果已由系统任务状态块（UnifiedTask 权威投影）
+    给出，不在派发消息里重复；阻塞原因只在仍有可执行步骤时由本消息保留（任务状态块
+    的阻塞原因只在无就绪步骤时展示）。
+    """
+    reasons = ["可执行步骤已就绪"]
+    failures = tuple(getattr(task, "failures", ()) or ())
+    if failures:
+        last = " ".join(str(failures[-1]).split())
+        if len(last) > 120:
+            last = last[:119] + "…"
+        reasons.append(f"上一轮阻塞：{last}")
+    target = "、".join(str(getattr(step, "id", "")) for step in ready)
+    return (
+        f"统一任务 {getattr(task, 'id', '')} 本轮唤醒：{'；'.join(reasons)}。"
+        f"执行对象：{target}。目标与步骤详情见系统任务状态块（权威来源）。"
+    )
+
+
 async def execute_unified_task_round(
     *,
     runtime: RoundRuntime,
@@ -717,28 +778,25 @@ async def execute_unified_task_round(
         agent.send(dispatch, source=DRIVER_INBOX_SOURCE, task_id=task_id)
     else:
         service.set_run_state(task_id, TaskRunState.RUNNING.value, reason=f"ready={len(ready)}")
-        lines = [f"统一任务 {task_id}：{current.brief.objective}"]
-        lines.append("可执行步骤：" + "、".join(f"{step.id} {step.title}" for step in ready))
-        if current.failures:
-            lines.append(f"上一轮阻塞：{current.failures[-1]}")
-        if current.stage_results:
-            lines.append("近期步骤结果：" + "；".join(current.stage_results[-3:]))
-        agent.send("\n".join(lines), source=DRIVER_INBOX_SOURCE, task_id=task_id)
+        agent.send(
+            _ready_dispatch_message(current, ready), source=DRIVER_INBOX_SOURCE, task_id=task_id
+        )
     try:
         turn_result = await agent.run_turn()
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # 与 Goal 路径一致：异常不空转
         return RoundReport(True, detail=f"unified round crashed: {type(exc).__name__}")
-    # R03：用户取消当前轮次（CancelCause.USER → aborted）只暂停正式任务，不推进
-    # 步骤也不进入终态结算；与 Goal 驱动"用户取消落成 paused、可恢复"语义一致。
+    # R03/FIX-02：用户取消当前轮次只停止本轮，不在此改写正式任务业务状态。
+    # 是否把正式任务落为可恢复的 paused 由 /sessions/{id}/cancel 按显式 scope
+    # （driver/all）决定，不能仅凭 cancel_cause=user 就暂停整个任务（scope=turn
+    # 只停当前轮次）。轮次结束把运行态归 IDLE，任务保持原业务状态等待下一次驱动。
     if (
         turn_result is not None
         and str(getattr(turn_result, "reason", "")) == TurnEndReason.ABORTED.value
         and str(getattr(turn_result, "cancel_cause", "") or "") == "user"
     ):
         try:
-            service.pause(task_id, actor=TaskActor.USER, reason="用户取消")
             service.set_run_state(task_id, TaskRunState.IDLE.value, reason="user cancelled round")
         except TaskManagementError:
             pass

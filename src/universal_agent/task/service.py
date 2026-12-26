@@ -1955,10 +1955,13 @@ class UnifiedTaskService:
         if verification.verified:
             task.status = UnifiedTaskStatus.COMPLETED
             task.run_state = TaskRunState.DONE.value
-            # R01：终态落盘与"待结算/待通知"标记同一次保存，进程若在后续异步
-            # 权限结算或通知完成前中断，重启可按 pending 标记补齐（幂等）。
+            # R01：终态落盘与"待通知"标记同一次保存，进程若在后续异步通知完成
+            # 前中断，重启可按 pending 标记补齐（幂等）。
             if task.notify_state in (None, ""):
                 task.notify_state = TaskNotifyPhase.PENDING.value
+            # FIX-01：待结算标记与通知相位解耦。无论 notify_state 已是 read /
+            # delivered 还是空，verified 终态都要落盘登记待结算，重启补偿据此补齐。
+            task.settlement_pending = True
             self._notify_terminal(task)
         task.verification = verification
         self._touch(
@@ -2097,6 +2100,28 @@ class UnifiedTaskService:
         if task.notify_state != state:
             task.notify_state = state
             self._touch(task, "notify_state", TaskActor.SYSTEM, reason, state)
+            if resident:
+                self._save()
+            else:
+                self._persist_archived(task)
+        return task
+
+    def set_settlement_pending(
+        self, task_id: str, pending: bool, *, reason: str = ""
+    ) -> UnifiedTask:
+        """只更新终态待结算标记（FIX-01）；不改变业务/核验/通知任何状态。"""
+        task, resident = self._locate(task_id)
+        if task is None:
+            raise TaskManagementError("TASK_NOT_FOUND", f"no task named {task_id!r}")
+        if task.settlement_pending != pending:
+            task.settlement_pending = pending
+            self._touch(
+                task,
+                "settlement",
+                TaskActor.SYSTEM,
+                reason,
+                "pending" if pending else "settled",
+            )
             if resident:
                 self._save()
             else:

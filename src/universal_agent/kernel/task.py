@@ -160,6 +160,11 @@ class ExecutionPlan(BaseModel):
     invalidated: bool = False
     invalidated_reason: str = ""
 
+    @property
+    def is_dag(self) -> bool:
+        """正式 DAG 计划判定：上下文归一时据此避免 Todo 重复呈现同一份计划。"""
+        return self.mode is PlanMode.DAG and bool(self.steps)
+
     @model_validator(mode="after")
     def _check_steps(self) -> ExecutionPlan:
         ids = [step.id for step in self.steps]
@@ -277,6 +282,10 @@ class UnifiedTask(BaseModel):
     # 四态分离：status=业务、verification=核验、run_state=运行、notify_state=通知。
     run_state: str | None = None
     notify_state: str | None = None
+    # 终态结算标记（FIX-01）：与通知相位 notify_state 解耦，旧 JSON 缺键取 False。
+    # complete(verified=True) 落盘时置 True，权限/审批/子任务结算成功后才清 False；
+    # 中断窗口由启动补偿 reconcile_terminal_settlements 按此标记幂等补齐。
+    settlement_pending: bool = False
     # 子任务因父任务暂停而被连带暂停（resume 时只恢复这些，不误恢复用户单独暂停的）。
     pause_from_parent: bool = False
     created_at: str = ""
@@ -389,6 +398,10 @@ class UnifiedTaskService(Protocol):
     ) -> UnifiedTask: ...
 
     def set_notify_state(self, task_id: str, state: str, *, reason: str = "") -> UnifiedTask: ...
+
+    def set_settlement_pending(
+        self, task_id: str, pending: bool, *, reason: str = ""
+    ) -> UnifiedTask: ...
 
     def propose_autonomy(self, task_id: str, direction: str, **kwargs: Any) -> UnifiedTask: ...
 

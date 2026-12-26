@@ -272,15 +272,15 @@ _norm_workspace = norm_workspace
 
 
 def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
-    """工作台感知的「活动任务」摘要（一行）；无活动任务/读取异常 → None（该行省略）。"""
+    """工作台感知的「活动任务」摘要（一行）；无活动任务/读取异常 → None（该行省略）。
+
+    R04：状态/步骤进度由 UnifiedTask 权威上下文块呈现，这里只标识活动任务，不重复事实。
+    """
     try:
         task = unified_tasks.current_for_session(session_id)
         if task is None:
             return None
-        steps = task.plan.steps
-        total = len(steps)
-        done = sum(1 for step in steps if step.status.value == "done")
-        return f"{task.id} · {task.name[:60]} · {done}/{total} 步完成 · {task.status.value}"
+        return f"{task.id} · {task.name[:60]}"
     except Exception:
         return None
 

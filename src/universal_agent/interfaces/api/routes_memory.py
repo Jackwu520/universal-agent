@@ -34,7 +34,10 @@ from universal_agent.memory.store import (
     MemoryRecord,
     MemoryScopeMismatch,
     MemoryStore,
+    forget_memory,
     norm_list,
+    remember_memory,
+    update_memory,
 )
 
 _MEMORY_KINDS = ("fact", "rule", "preference")
@@ -313,7 +316,8 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
             else None
         )
         try:
-            record = store.remember(
+            record = remember_memory(
+                store,
                 payload.text,
                 tuple(payload.tags),
                 kind=payload.kind,
@@ -354,7 +358,8 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
                     "MEMORY_KIND_CONFLICT",
                     "经历记录请通过 /experiences 接口修改",
                 )
-            record = store.update(
+            record = update_memory(
+                store,
                 memory_id,
                 text=payload.text,
                 tags=tuple(payload.tags) if payload.tags is not None else None,
@@ -380,7 +385,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
                     "MEMORY_KIND_CONFLICT",
                     "经历记录请通过 /experiences 接口删除",
                 )
-            store.forget(memory_id, scopes=visible)
+            forget_memory(store, memory_id, scopes=visible)
         except HTTPException:
             raise
         except Exception as exc:
@@ -464,7 +469,8 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
             inference=payload.inference,
         )
         try:
-            record = store.remember(
+            record = remember_memory(
+                store,
                 payload.text,
                 tuple(payload.tags),
                 kind="experience",
@@ -564,7 +570,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
             record = store.get(memory_id, scopes=visible)
             if record.kind != "experience":
                 raise error_bad_request("NOT_AN_EXPERIENCE", f"{memory_id} 不是经历记录")
-            store.forget(memory_id, scopes=visible)
+            forget_memory(store, memory_id, scopes=visible)
         except HTTPException:
             raise
         except Exception as exc:

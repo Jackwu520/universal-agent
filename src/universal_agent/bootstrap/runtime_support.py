@@ -171,24 +171,15 @@ class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
 
     `UnifiedAuthorizationPolicy.check_async` 调用 `service.decide()`（默认消费），
     而 `Policy` 不允许改文件；这里在装配层覆盖一个方法即可，不改任何公开签名，
-    也不影响直接调用 `service.decide()` 的既有调用方。
+    也不影响直接调用 `service.decide()` 的既有调用方。预判直接复用基类 `peek`
+    的唯一实现（同一个只读 `peek_decide` 参数拼装与 `to_decision` 转换），不再
+    重复一份参数拼装/决策转换逻辑。
     """
 
     async def check_async(
         self, tool: str, arguments: dict[str, Any], danger: DangerLevel
     ) -> Decision:
-        return to_decision(
-            self._service.peek_decide(
-                tool,
-                arguments,
-                danger,
-                session_id=self._session_id,
-                task_id=self._task_id,
-                subject=self._subject,
-                mode=self._base_mode,
-            ),
-            task_id=self._task_id,
-        )
+        return self.peek(tool, arguments, danger)
 
 
 def _replay_guard_for(

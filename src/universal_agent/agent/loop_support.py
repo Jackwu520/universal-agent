@@ -34,6 +34,7 @@ from universal_agent.context.task_state import (
     TaskStateBudgetError,
     build_strategy_hint,
     render_task_state,
+    todos_mirror_plan,
 )
 from universal_agent.kernel.cancel import (
     Cancelled,
@@ -563,6 +564,16 @@ class AgentSupport:
             )
             return False
 
+    def _unified_task_for_session(self) -> Any | None:
+        """当前会话绑定的活动统一任务；无服务/无任务/异常 → None（供权威上下文去重）。"""
+        service = self._services.get("unified_task")
+        if service is None:
+            return None
+        try:
+            return service.current_for_session(self.session_id)  # type: ignore[attr-defined]
+        except Exception:
+            return None
+
     def _render_task_state_notes(self) -> tuple[str | None, str | None]:
         """渲染核心任务状态块与动态信息块；信息不变时复用缓存。
 
@@ -594,13 +605,7 @@ class AgentSupport:
             )
             # 统一任务的要求版本进投影与缓存键：用户 PATCH 变更后下一请求立即看到新版本，
             # 旧摘要/缓存不会把已作废的旧要求继续当成现行指令。
-            utask: Any | None = None
-            unified = self._services.get("unified_task")
-            if unified is not None:
-                try:
-                    utask = unified.current_for_session(self.session_id)  # type: ignore[attr-defined]
-                except Exception:
-                    utask = None
+            utask = self._unified_task_for_session()
             req_version = (
                 getattr(utask, "requirements_version", None) if utask is not None else None
             )
@@ -1176,6 +1181,10 @@ class AgentSupport:
         "计划有 200 项"和"计划有 30 项"变成同一件事。
         """
         items = [item for item in latest_todos(self._log.events) if isinstance(item, dict)]
+        if todos_mirror_plan(items, self._unified_task_for_session()):
+            # R04：Todo 与正式 DAG 计划精确对应（同一份计划）时由 UnifiedTask 权威块呈现，
+            # 不再重复；不对应 DAG 的会话内规划与轻量任务仍保留 Todo 计划。
+            return None
         rows: list[tuple[str, str]] = []
         for item in items:
             content = str(item.get("content", "")).strip()

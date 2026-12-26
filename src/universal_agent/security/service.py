@@ -939,7 +939,8 @@ class AuthorizationService:
         """R06：最终执行准入——handler 前一步才消费额度。
 
         `decide()` 保留原有 consume 语义供既有调用方使用；装配层把执行器的
-        `check_async` 换成只读预判（见 runtime_support._PrecheckAuthorizationPolicy），
+        `check_async` 换成只读预判（见 runtime_support._PrecheckAuthorizationPolicy，
+        其 check_async 直接复用 `UnifiedAuthorizationPolicy.peek` 的只读唯一实现），
         因此预检查/拒绝/审批超时/取消都不会走到这里，也就不会扣额度。
 
         返回 None 表示准入通过（无 grant 绑定时无需消费）；返回 DENY 决策表示
