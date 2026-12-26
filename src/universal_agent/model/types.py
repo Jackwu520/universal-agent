@@ -15,6 +15,7 @@ OpenAI 的 `prompt_tokens` 含缓存，换算在 `openai_compat` 里做减法（
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -86,6 +87,11 @@ type ContentBlock = Annotated[
 # —————————————————————————— 消息 ——————————————————————————
 
 
+def _join_text(blocks: Iterable[ContentBlock]) -> str:
+    """拼接内容块里的文本（非 `TextBlock` 忽略）。"""
+    return "".join(block.text for block in blocks if isinstance(block, TextBlock))
+
+
 class FinishReason(StrEnum):
     STOP = "stop"
     TOOL_CALLS = "tool_calls"
@@ -127,7 +133,7 @@ class SystemMessage(StrictModel):
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content)
+        return _join_text(self.content)
 
 
 class DeveloperMessage(StrictModel):
@@ -136,7 +142,7 @@ class DeveloperMessage(StrictModel):
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content)
+        return _join_text(self.content)
 
 
 class UserMessage(StrictModel):
@@ -150,7 +156,7 @@ class UserMessage(StrictModel):
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content if isinstance(block, TextBlock))
+        return _join_text(self.content)
 
 
 class AssistantMessage(StrictModel):
@@ -162,7 +168,7 @@ class AssistantMessage(StrictModel):
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content if isinstance(block, TextBlock))
+        return _join_text(self.content)
 
     @property
     def tool_calls(self) -> list[ToolCallBlock]:
@@ -187,7 +193,7 @@ class ToolResultMessage(StrictModel):
 
     @property
     def text(self) -> str:
-        return "".join(block.text for block in self.content if isinstance(block, TextBlock))
+        return _join_text(self.content)
 
     @property
     def images(self) -> list[ImageBlock]:

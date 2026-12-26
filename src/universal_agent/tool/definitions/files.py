@@ -23,6 +23,7 @@ from universal_agent.tool.execution.changes import (
     unified_diff_text,
 )
 from universal_agent.tool.execution.local import (
+    SKIP_DIR_NAMES,
     ExecError,
     LocalExecution,
     UneditableTextError,
@@ -38,18 +39,8 @@ MAX_READ_LINES = 2000
 # edit_file 的整文件读取上限：编辑要写回整份文本，超过上限必须拒绝而不是
 # 把截断后的中间省略内容写回磁盘（07-01，D5 复用 TOOL_FAILED 明确告知原因）。
 MAX_EDIT_BYTES = 4_000_000
-# `.ua` 是运行数据（会话、记忆、落盘的大输出）。它不是项目内容，被 grep 扫到只会
-# 让"搜一下这个符号"返回一堆工具自己的日志。
-_SKIP_DIRS = {
-    ".git",
-    "node_modules",
-    ".venv",
-    "__pycache__",
-    ".mypy_cache",
-    ".ruff_cache",
-    "dist",
-    ".ua",
-}
+# grep 扫描跳过目录集合 `SKIP_DIR_NAMES` 定义在 `tool/execution/local.py`，
+# 与 `delete_path` 的目录影响面枚举共用同一份口径。
 
 
 class ReadFileArgs(BaseModel):
@@ -439,7 +430,7 @@ def _grep_sync(
             break
         if not path.is_file():
             continue
-        if _SKIP_DIRS.intersection(path.parts):
+        if SKIP_DIR_NAMES.intersection(path.parts):
             continue
         try:
             if path.stat().st_size > 2_000_000:

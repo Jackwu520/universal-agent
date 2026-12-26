@@ -45,6 +45,23 @@ from universal_agent.tool.execution.sniff import (
     sniff_bytes,
 )
 
+# 扫描/统计类工具共同跳过的目录名：版本控制、依赖、缓存与运行数据。
+# `.ua` 是运行数据（会话、记忆、落盘的大输出），不是项目内容——`grep` 扫到只会
+# 返回工具自己的日志；删除影响面枚举同样跳过这些目录，避免把 `node_modules`
+# 的几万个条目算进去。两个工具共用此集合，口径不会漂移。
+SKIP_DIR_NAMES = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        ".ua",
+    }
+)
+
 
 class ExecError(AgentError):
     code = ErrorCode.EXEC_FAILED
@@ -100,6 +117,20 @@ async def atomic_write_bytes_async(
         raise
 
 
+def display_path(path: Path, root: Path, *, resolve: bool = False) -> str:
+    """把路径显示为相对工作区、统一 `/` 分隔的形式。
+
+    Windows 的 `\\` 会原样进模型上下文，模型再拼回路径时就多一次转义；
+    跨平台一致比"符合本地习惯"重要。`resolve=True` 时先解析符号链接再求相对
+    路径（调用方传入可能未规范化的路径）；无法求相对路径时退回原路径的 POSIX 形式。
+    """
+    try:
+        candidate = path.resolve() if resolve else path
+        return candidate.relative_to(root).as_posix() or "."
+    except ValueError:  # pragma: no cover - 调用方通常已保证在根内
+        return path.as_posix()
+
+
 class Workspace:
     """一个根目录 + 越界检查。所有文件类工具都必须经过它，不允许自己拼 path。"""
 
@@ -146,10 +177,7 @@ class Workspace:
         Windows 的 `\\` 会原样进模型上下文，模型再拼回路径时就多一次转义；
         跨平台一致比"符合本地习惯"重要。
         """
-        try:
-            return path.relative_to(self._root).as_posix() or "."
-        except ValueError:  # pragma: no cover - resolve() 已保证在根内
-            return path.as_posix()
+        return display_path(path, self._root)
 
 
 class LocalExecution:
@@ -414,10 +442,12 @@ class LocalExecution:
 
 
 __all__ = [
+    "SKIP_DIR_NAMES",
     "ExecError",
     "LocalExecution",
     "UneditableTextError",
     "Workspace",
     "atomic_write_bytes_async",
+    "display_path",
     "truncate_middle",
 ]

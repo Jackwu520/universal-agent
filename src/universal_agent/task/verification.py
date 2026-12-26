@@ -304,7 +304,7 @@ def _baseline_key(raw_path: str) -> str:
     return key
 
 
-def _current_sha256(target: Path) -> str | None:
+def file_sha256_or_none(target: Path) -> str | None:
     """读取当前内容指纹；不可读返回 None（不伪造"已变化"的证据）。"""
     try:
         return hashlib.sha256(target.read_bytes()).hexdigest()
@@ -335,7 +335,7 @@ def _freshness_one(
     if target is None or not target.is_file():
         return FRESHNESS_UNKNOWN
     base = baseline[key]
-    current = _current_sha256(target)
+    current = file_sha256_or_none(target)
     if current is None:
         return FRESHNESS_UNKNOWN
     if base is None:
@@ -449,5 +449,6 @@ __all__ = [
     "FRESHNESS_UPDATED_THIS_ROUND",
     "AcceptanceOutcome",
     "evaluate_acceptance",
+    "file_sha256_or_none",
     "shell_sandbox_of",
 ]

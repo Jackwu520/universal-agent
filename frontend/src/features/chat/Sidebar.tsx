@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 
 import type { SessionMeta } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { baseName } from '../../shared/path'
 
 /**
  * 会话二级栏：只在对话工作区左侧常驻（主导航在它左边的 AppNav）。
@@ -54,7 +55,9 @@ function readCollapsed(): Record<string, boolean> {
 
 function folderLabel(cwd: string): { key: string; label: string } {
   const normalized = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
-  const label = normalized.split('/').filter(Boolean).pop() || normalized || '项目'
+  // baseName 与旧写法（normalized 按 `/` 切后取末段、回退 normalized）等价；
+  // 空值/纯分隔符归一后没有末段，仍落到「项目」。
+  const label = baseName(cwd) || '项目'
   return { key: normalized || label, label }
 }
 

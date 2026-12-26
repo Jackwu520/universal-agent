@@ -30,6 +30,7 @@ import type {
   WidgetBlock,
 } from '../contracts/types'
 import { LLM_TRACE_EVENT } from '../../shared/bus'
+import { asNumber, asString } from '../../shared/guards'
 
 export interface UserItem {
   key: string
@@ -135,6 +136,14 @@ const uuid = (): string =>
   typeof crypto !== 'undefined' && 'randomUUID' in crypto
     ? crypto.randomUUID()
     : `k${Math.random().toString(36).slice(2)}`
+
+/**
+ * 注记归属的轮次：不属于任何一轮（`turn <= 0`）时记为 -1，
+ * 让它作为独立分隔条留在时间线里，不参与过程折叠。
+ */
+function noteTurn(turn: number): number {
+  return turn > 0 ? turn : -1
+}
 
 export function emptyUsage(): Usage {
   return { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }
@@ -260,7 +269,7 @@ export function rebuild(events: SessionEvent[]): {
   for (const event of events) {
     switch (event.type) {
       case 'user/message': {
-        const text = messageText(event)
+        const text = messageText(asMessage(event.data.message))
         if (text) push(event.seq, { key: uuid(), kind: 'user', text })
         break
       }
@@ -294,8 +303,9 @@ export function rebuild(events: SessionEvent[]): {
         break
       }
       case 'assistant/message': {
-        const text = messageText(event)
-        const reasoning = messageReasoning(event)
+        const message = asMessage(event.data.message)
+        const text = messageText(message)
+        const reasoning = messageReasoning(message)
         if (text || reasoning) {
           push(event.seq, {
             key: uuid(),
@@ -334,9 +344,9 @@ export function rebuild(events: SessionEvent[]): {
           name: meta?.name ?? 'tool',
           args: meta?.args ?? {},
           status: code ? 'error' : 'ok',
-          content: messageText(event),
-          images: messageImages(event),
-          widgets: messageWidgets(event),
+          content: messageText(message),
+          images: messageImages(message, event.data.value),
+          widgets: messageWidgets(message),
           value: (event.data.value ?? null) as JsonValue,
           durationMs: asNumber(event.data.duration_ms) ?? 0,
           decision: '',
@@ -362,7 +372,7 @@ export function rebuild(events: SessionEvent[]): {
             units !== null ? `，${units} 项` : ''
           }）`,
           hint: '更早或超预算的内容不再发给模型；这里的聊天记录仍然完整保留。',
-          turn: currentTurn > 0 ? currentTurn : -1,
+          turn: noteTurn(currentTurn),
         })
         break
       }
@@ -379,7 +389,7 @@ export function rebuild(events: SessionEvent[]): {
             delay !== null
               ? `等待 ${Math.round(delay * 100) / 100}s 后重试；这是运行时自动重试，不需要你操作。`
               : '运行时自动重试。',
-          turn: currentTurn > 0 ? currentTurn : -1,
+          turn: noteTurn(currentTurn),
         })
         break
       }
@@ -393,7 +403,7 @@ export function rebuild(events: SessionEvent[]): {
           kind: 'note',
           text: `等待审批：${tool}${reason ? `（${reason}）` : danger ? `（${danger}）` : ''}`,
           hint: '审批由后端权限裁决产生；在审批弹窗里处理后这条会更新为结果。',
-          turn: currentTurn > 0 ? currentTurn : -1,
+          turn: noteTurn(currentTurn),
         }
         if (callId) approvalNotes.set(callId, note.key)
         push(event.seq, note)
@@ -413,7 +423,7 @@ export function rebuild(events: SessionEvent[]): {
             key: uuid(),
             kind: 'note',
             text: `审批结果：${approved ? '已允许' : '已拒绝'}${noteText ? `（${noteText}）` : ''}`,
-            turn: currentTurn > 0 ? currentTurn : -1,
+            turn: noteTurn(currentTurn),
           })
         }
         break
@@ -421,7 +431,7 @@ export function rebuild(events: SessionEvent[]): {
       case 'developer/message': {
         // 后台任务驱动器的续跑指令（source=driver）。它是内部指令，但回看历史时必须
         // 能解释"这一轮为什么自己开始了"，所以折成有正文提示的注记而不是普通用户消息。
-        const text = messageText(event)
+        const text = messageText(asMessage(event.data.message))
         if (text) {
           if (asString(event.data.source) === 'reminder') {
             // 提醒到点后写回发起会话的触发注记（source=reminder）：既让用户回看时
@@ -442,7 +452,7 @@ export function rebuild(events: SessionEvent[]): {
             kind: 'note',
             text: `后台任务续跑指令：${short}`,
             hint: text,
-            turn: currentTurn > 0 ? currentTurn : -1,
+            turn: noteTurn(currentTurn),
           })
         }
         break
@@ -620,7 +630,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
       return {
         items: [
           ...closeStreaming(state.items),
-          compactionNote(payload.before_chars, payload.after_chars, payload.turn > 0 ? payload.turn : -1),
+          compactionNote(payload.before_chars, payload.after_chars, noteTurn(payload.turn)),
         ],
         turns: state.turns,
         finished: false,
@@ -638,7 +648,7 @@ function applyFrame(state: ChatState, frame: StreamFrame): ChatState {
             kind: 'note',
             text: payload.text,
             hint: '这是运行时检测到的「原地打转」，已经同时提醒模型调整做法；不影响下面的记录。',
-            turn: payload.turn > 0 ? payload.turn : -1,
+            turn: noteTurn(payload.turn),
           },
         ],
         turns: state.turns,
@@ -905,8 +915,7 @@ function asMessage(raw: JsonValue | undefined): Message | null {
   return Array.isArray(candidate.content) ? candidate : null
 }
 
-function messageText(event: SessionEvent): string {
-  const message = asMessage(event.data.message)
+function messageText(message: Message | null): string {
   if (!message) return ''
   return message.content
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
@@ -918,10 +927,9 @@ function messageText(event: SessionEvent): string {
  * 历史 `tool/result` 里的附图：`message.content` 的 `image` 块只带 `file://` URL，
  * 帧顺序与 `value.frames` 一一对应（抽帧工具按顺序 append），据此把时间戳补回 caption。
  */
-function messageImages(event: SessionEvent): ToolImage[] {
-  const message = asMessage(event.data.message)
+function messageImages(message: Message | null, rawValue: JsonValue | undefined): ToolImage[] {
   if (!message) return []
-  const value = asRecord(event.data.value)
+  const value = asRecord(rawValue)
   const frames = Array.isArray(value.frames) ? value.frames : []
   return message.content
     .filter((block): block is ImageBlock => block.type === 'image')
@@ -943,8 +951,7 @@ function messageImages(event: SessionEvent): ToolImage[] {
     .filter((image) => image.path.length > 0)
 }
 
-function messageWidgets(event: SessionEvent): WidgetBlock[] {
-  const message = asMessage(event.data.message)
+function messageWidgets(message: Message | null): WidgetBlock[] {
   if (!message) return []
   return message.content
     .filter((block): block is WidgetBlock => block.type === 'widget')
@@ -957,21 +964,12 @@ function messageWidgets(event: SessionEvent): WidgetBlock[] {
     .filter((block) => block.markup.length > 0)
 }
 
-function messageReasoning(event: SessionEvent): string {
-  const message = asMessage(event.data.message)
+function messageReasoning(message: Message | null): string {
   if (!message) return ''
   return message.content
     .filter((block): block is { type: 'reasoning'; text: string } => block.type === 'reasoning')
     .map((block) => block.text)
     .join('')
-}
-
-function asString(raw: JsonValue | undefined): string {
-  return typeof raw === 'string' ? raw : ''
-}
-
-function asNumber(raw: JsonValue | undefined): number | null {
-  return typeof raw === 'number' ? raw : null
 }
 
 function asRecord(raw: JsonValue | undefined): Record<string, JsonValue> {

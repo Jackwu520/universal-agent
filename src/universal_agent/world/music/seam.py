@@ -32,19 +32,15 @@ from universal_agent.world.music.model import (
     PlayTarget,
     Track,
 )
+from universal_agent.world.seam_base import SeamError
 
 NOW_PLAYING = "now_playing"
 SEARCH = "search"
 PLAY = "play"
 
 
-class MusicError(Exception):
+class MusicError(SeamError):
     """播放器层可归因的失败。`status` 直接决定工具回执里的 `ActionStatus`。"""
-
-    def __init__(self, message: str, *, status: ActionStatus) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status = status
 
 
 @runtime_checkable

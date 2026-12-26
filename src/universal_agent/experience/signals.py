@@ -197,7 +197,7 @@ class ExperienceSignal:
 # ------------------------------------------------------------------ 解析
 
 
-def _arguments_dict(raw: object) -> dict[str, object]:
+def arguments_dict(raw: object) -> dict[str, object]:
     """把事件里的参数对象收成 `dict[str, object]`。
 
     事件 `data` 的值是 `JsonValue` 联合类型，直接 `dict(raw)` 推断出来的是
@@ -233,7 +233,7 @@ def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
             if not isinstance(call_id, str) or not isinstance(name, str):
                 continue
             raw = event.data.get("arguments")
-            arguments = _arguments_dict(raw)
+            arguments = arguments_dict(raw)
             pending[call_id] = (
                 event.seq,
                 name,
@@ -256,7 +256,7 @@ def extract_attempts(events: Sequence[SessionEvent]) -> tuple[ToolAttempt, ...]:
             continue
         call_seq, name, call_args, turn, step = call
         rewritten = event.data.get("arguments")
-        arguments = _arguments_dict(rewritten) if isinstance(rewritten, dict) else call_args
+        arguments = arguments_dict(rewritten) if isinstance(rewritten, dict) else call_args
         code = event.tool_result_code()
         head = error_head(message.text) if message.is_error else ""
         out.append(
@@ -665,6 +665,7 @@ __all__ = [
     "PlanSnapshot",
     "SignalKind",
     "ToolAttempt",
+    "arguments_dict",
     "detect_signals",
     "extract_attempts",
     "plan_snapshots",

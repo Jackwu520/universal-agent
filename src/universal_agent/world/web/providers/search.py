@@ -35,7 +35,7 @@ from universal_agent.world.web.model import (
     clip_snippet,
     normalize_hit_url,
 )
-from universal_agent.world.web.providers.http import is_private_url
+from universal_agent.world.web.providers.http import REDIRECT_STATUSES, is_private_url
 from universal_agent.world.web.seam import (
     SEARCH,
     WebError,
@@ -253,7 +253,7 @@ class WebSearchProvider:
                         final_url=current,
                     ) from exc
 
-                if response.status_code in {301, 302, 303, 307, 308}:
+                if response.status_code in REDIRECT_STATUSES:
                     redirects += 1
                     if redirects > _MAX_REDIRECTS:
                         raise _fail(

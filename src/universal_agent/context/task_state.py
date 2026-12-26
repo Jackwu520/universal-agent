@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from universal_agent.kernel.text import clip_inline
+from universal_agent.kernel.text import clip_inline, remove_whitespace
 from universal_agent.memory.retrieval import tokenize
 from universal_agent.task.memory.render import (
     TaskRecord,
@@ -54,10 +54,6 @@ class RenderedTaskState:
 
 def _clip(text: str, limit: int = _LINE_MAX) -> str:
     return clip_inline(text, limit)
-
-
-def _normalized(text: str) -> str:
-    return "".join((text or "").split())
 
 
 def _origin_label(record: TaskRecord) -> str:
@@ -171,15 +167,15 @@ def _duplicates_request(
     user_request: str, objective_raw: str | None, records: Sequence[TaskRecord]
 ) -> bool:
     """当前请求与目标原文/同文用户约束重复时不再重复展示同一事实。"""
-    request_norm = _normalized(user_request)
+    request_norm = remove_whitespace(user_request)
     if not request_norm:
         return True
-    if objective_raw and _normalized(objective_raw) == request_norm:
+    if objective_raw and remove_whitespace(objective_raw) == request_norm:
         return True
     for record in records:
         if record.author != "user" or record.kind != "constraint":
             continue
-        if _normalized(record.text) == request_norm:
+        if remove_whitespace(record.text) == request_norm:
             return True
     return False
 
@@ -197,13 +193,13 @@ def todos_mirror_plan(todos: Sequence[Any] | None, unified_task: Any | None) -> 
     todo_texts: list[str] = []
     for item in todos or ():
         raw = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
-        norm = _normalized(str(raw or ""))
+        norm = remove_whitespace(str(raw or ""))
         if norm:
             todo_texts.append(norm)
     if not todo_texts:
         return False
-    step_keys = {_normalized(str(getattr(step, "title", "") or "")) for step in steps} | {
-        _normalized(str(getattr(step, "id", "") or "")) for step in steps
+    step_keys = {remove_whitespace(str(getattr(step, "title", "") or "")) for step in steps} | {
+        remove_whitespace(str(getattr(step, "id", "") or "")) for step in steps
     }
     seen: set[str] = set()
     for text in todo_texts:

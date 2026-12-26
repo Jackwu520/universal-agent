@@ -636,11 +636,6 @@ def build_replan_instruction(task: UnifiedTask) -> str:
     return "\n".join(lines)
 
 
-def _tool_result_code(event: SessionEvent) -> str | None:
-    code = event.data.get("code")
-    return code if isinstance(code, str) else None
-
-
 def _tool_result_text(event: SessionEvent) -> str:
     try:
         message = event.message()
@@ -800,7 +795,7 @@ def decide_after_round(
     # completed / max_tokens / interrupted / forked：看本轮的实际产出与预算
     denied: SessionEvent | None = None
     for event in turn_events:
-        if event.type is SessionEventType.TOOL_RESULT and _tool_result_code(event) == "TOOL_DENIED":
+        if event.type is SessionEventType.TOOL_RESULT and event.tool_result_code() == "TOOL_DENIED":
             denied = event
             break
     if denied is not None:

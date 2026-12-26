@@ -66,6 +66,7 @@ from universal_agent.session.events import (
 from universal_agent.task.verification import (
     FRESHNESS_UNKNOWN,
     evaluate_acceptance,
+    file_sha256_or_none,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -431,13 +432,6 @@ class UnifiedTaskService:
             key = key[2:]
         return key
 
-    @staticmethod
-    def _sha256_of(target: Path) -> str | None:
-        try:
-            return hashlib.sha256(target.read_bytes()).hexdigest()
-        except (OSError, ValueError):
-            return None
-
     def _capture_baseline(self, task: UnifiedTask, *, force: bool = False) -> bool:
         """只对 brief.deliverables 与验收条件明确声明的路径采集指纹，绝不扫描工作区。
 
@@ -474,7 +468,7 @@ class UnifiedTaskService:
             except (OSError, ValueError):
                 baseline[key] = None
                 continue
-            baseline[key] = self._sha256_of(target) if target.is_file() else None
+            baseline[key] = file_sha256_or_none(target) if target.is_file() else None
         task.task_baseline = baseline
         task.baseline_version = (task.baseline_version or 0) + 1
         task.baseline_requirements_version = task.requirements_version

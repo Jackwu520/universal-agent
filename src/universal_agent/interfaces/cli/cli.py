@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import json
 import sys
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Annotated, Any
 
 import typer
@@ -226,23 +226,46 @@ def _writer_lock_guard(settings: Settings, command: str) -> Iterator[None]:
         release_writer_lock(lock)
 
 
+@contextlib.asynccontextmanager
+async def _runtime(settings: Settings) -> AsyncIterator[Runtime]:
+    """创建 Runtime 并在退出时关闭（正常返回与异常路径都保证 close）。"""
+    runtime = await Runtime.create(settings)
+    try:
+        yield runtime
+    finally:
+        await runtime.close()
+
+
+async def _open_session_for_write(runtime: Runtime, session_id: str | None, *, title: str) -> Any:
+    """打开会话并接管写入权：恢复指定会话，否则新建。
+
+    单轮/交互模式都要接管写入权：上一次可能是被 kill 的，日志里留着半开的 turn。
+    不修的话，这一轮的 `turn = last_turn() + 1` 会算在一个没有 turn/end 的
+    半轮之后，而模型会看到"上一个工具调用没有结果"却没人解释。
+    只读的 `_show` / `_export` 走的仍是 `open_session`。
+    """
+    if session_id:
+        return await runtime.resume_session(session_id)
+    return await runtime.new_session(title=title)
+
+
+def _console_agent(
+    runtime: Runtime, log: Any, approver: Any, bus: TypedEventBus
+) -> tuple[ConsoleRenderer, Any]:
+    """装配终端渲染器（订阅 bus）与会话 Agent，返回 (renderer, agent)。"""
+    renderer = ConsoleRenderer()
+    renderer.attach(bus)
+    agent = runtime.agent(log, approver=approver, bus=bus)
+    return renderer, agent
+
+
 async def _single_turn(
     settings: Settings, prompt: str, *, session_id: str | None, approver: Any
 ) -> int:
-    runtime = await Runtime.create(settings)
-    try:
-        log = (
-            # 单轮模式也要接管写入权：上一次可能是被 kill 的，日志里留着半开的 turn。
-            # 不修的话，这一轮的 `turn = last_turn() + 1` 会算在一个没有 turn/end 的
-            # 半轮之后，而模型会看到"上一个工具调用没有结果"却没人解释。
-            await runtime.resume_session(session_id)
-            if session_id
-            else await runtime.new_session(title=_title(prompt))
-        )
+    async with _runtime(settings) as runtime:
+        log = await _open_session_for_write(runtime, session_id, title=_title(prompt))
         bus = _new_bus()
-        renderer = ConsoleRenderer()
-        renderer.attach(bus)
-        agent = runtime.agent(log, approver=approver, bus=bus)
+        renderer, agent = _console_agent(runtime, log, approver, bus)
         agent.send(prompt)
         result = await agent.run_turn()
         renderer.newline()
@@ -259,71 +282,60 @@ async def _single_turn(
             print(f"\033[31merror: {result.error.get('code')} {result.error.get('message')}\033[0m")
             return 1
         return 0
-    finally:
-        await runtime.close()
 
 
 async def _chat(settings: Settings, *, session_id: str | None) -> None:
-    runtime = await Runtime.create(settings)
-    approver = ConsoleApprover()
-    bus = _new_bus()
-    renderer = ConsoleRenderer()
-    renderer.attach(bus)
+    async with _runtime(settings) as runtime:
+        approver = ConsoleApprover()
+        bus = _new_bus()
 
-    # 主动提醒发在 Runtime 级常驻总线上（会话总线在用户不发消息时不存在）。
-    # 到点后即使没有新输入，这里也会把提醒打到终端——这就是"不用再发消息也收到通知"。
-    async def _on_notice(payload: Any) -> None:
-        # duck typing：提醒发的是 ReminderNotice（platform 层，避免逆流依赖），
-        # 命令结果发的是 NoticeRaised（runtime 层）。两者形状相同，都按 text/source 读。
-        text = getattr(payload, "text", None)
-        source = getattr(payload, "source", "")
-        if isinstance(text, str):
-            tag = "⏰ 提醒" if source == "reminder" else "通知"
-            print(f"\n\033[35m{tag}\033[0m: {text}", flush=True)
+        # 主动提醒发在 Runtime 级常驻总线上（会话总线在用户不发消息时不存在）。
+        # 到点后即使没有新输入，这里也会把提醒打到终端——这就是"不用再发消息也收到通知"。
+        async def _on_notice(payload: Any) -> None:
+            # duck typing：提醒发的是 ReminderNotice（platform 层，避免逆流依赖），
+            # 命令结果发的是 NoticeRaised（runtime 层）。两者形状相同，都按 text/source 读。
+            text = getattr(payload, "text", None)
+            source = getattr(payload, "source", "")
+            if isinstance(text, str):
+                tag = "⏰ 提醒" if source == "reminder" else "通知"
+                print(f"\n\033[35m{tag}\033[0m: {text}", flush=True)
 
-    unsub_notice = runtime.notice_bus.on(EVENT_NOTICE, _on_notice)
-    # 交互模式走统一生命周期启动常驻组件（提醒调度）。同一数据目录已有健康后端时
-    # 命令入口已在 `_guard_direct_write` 拒绝执行，不会走到这里。
-    await runtime.lifecycle.start()
+        unsub_notice = runtime.notice_bus.on(EVENT_NOTICE, _on_notice)
+        # 交互模式走统一生命周期启动常驻组件（提醒调度）。同一数据目录已有健康后端时
+        # 命令入口已在 `_guard_direct_write` 拒绝执行，不会走到这里。
+        await runtime.lifecycle.start()
 
-    log = (
-        # 交互模式从头到尾独占这个会话，所以这里也接管写入权（详见 `resume_session`）。
-        # 只读的 `_show` / `_export` 走的仍是 `open_session`。
-        await runtime.resume_session(session_id)
-        if session_id
-        else await runtime.new_session(title="interactive")
-    )
-    agent = runtime.agent(log, approver=approver, bus=bus)
-    print(f"Universal Agent ｜ session={log.session_id} ｜ permission={settings.permission}")
-    print("输入 /exit 退出，/metrics 看统计，Ctrl+C 中断当前轮\n")
-    try:
-        while True:
-            try:
-                line = (await asyncio.to_thread(input, "\033[1m你 ›\033[0m ")).strip()
-            except EOFError:
-                break
-            if not line:
-                continue
-            if line in {"/exit", "/quit"}:
-                break
-            if line == "/metrics":
-                metrics = SessionMetrics.from_events(log.events)
-                print(metrics.model_dump_json(indent=2))
-                continue
-            if line == "/tools":
-                print("\n".join(runtime.tools.names))
-                continue
-            agent.send(line)
-            try:
-                await agent.run_turn()
-            except KeyboardInterrupt:
-                agent.cancel(CancelCause.USER, reason="ctrl-c")
-                print("\n[已取消]")
-            renderer.newline()
-            print()
-    finally:
-        unsub_notice()
-        await runtime.close()
+        log = await _open_session_for_write(runtime, session_id, title="interactive")
+        renderer, agent = _console_agent(runtime, log, approver, bus)
+        print(f"Universal Agent ｜ session={log.session_id} ｜ permission={settings.permission}")
+        print("输入 /exit 退出，/metrics 看统计，Ctrl+C 中断当前轮\n")
+        try:
+            while True:
+                try:
+                    line = (await asyncio.to_thread(input, "\033[1m你 ›\033[0m ")).strip()
+                except EOFError:
+                    break
+                if not line:
+                    continue
+                if line in {"/exit", "/quit"}:
+                    break
+                if line == "/metrics":
+                    metrics = SessionMetrics.from_events(log.events)
+                    print(metrics.model_dump_json(indent=2))
+                    continue
+                if line == "/tools":
+                    print("\n".join(runtime.tools.names))
+                    continue
+                agent.send(line)
+                try:
+                    await agent.run_turn()
+                except KeyboardInterrupt:
+                    agent.cancel(CancelCause.USER, reason="ctrl-c")
+                    print("\n[已取消]")
+                renderer.newline()
+                print()
+        finally:
+            unsub_notice()
 
 
 def _new_bus() -> TypedEventBus:
@@ -387,11 +399,8 @@ def list_sessions() -> None:
 
 
 async def _print_sessions(settings: Settings) -> None:
-    runtime = await Runtime.create(settings)
-    try:
+    async with _runtime(settings) as runtime:
         metas = await runtime.list_sessions()
-    finally:
-        await runtime.close()
     if not metas:
         print("（还没有会话）")
         return
@@ -408,11 +417,8 @@ def show(session: Annotated[str, typer.Argument(help="会话 ID")]) -> None:
 
 
 async def _show(settings: Settings, session_id: str) -> None:
-    runtime = await Runtime.create(settings)
-    try:
+    async with _runtime(settings) as runtime:
         log = await runtime.open_session(session_id)
-    finally:
-        await runtime.close()
     for event in log.events:
         if event.type is SessionEventType.USER_MESSAGE:
             print(f"\n\033[1m用户\033[0m: {event.message().text}")
@@ -443,11 +449,8 @@ def export(
 async def _export(settings: Settings, session_id: str, output: str | None, fmt: str) -> None:
     from pathlib import Path
 
-    runtime = await Runtime.create(settings)
-    try:
+    async with _runtime(settings) as runtime:
         log = await runtime.open_session(session_id)
-    finally:
-        await runtime.close()
 
     body = render_json(log) if fmt == "json" else render_markdown(log)
 
@@ -467,13 +470,10 @@ def list_tools() -> None:
 
 
 async def _list_tools(settings: Settings) -> None:
-    runtime = await Runtime.create(settings)
-    try:
+    async with _runtime(settings) as runtime:
         for name in runtime.tools.names:
             tool = runtime.tools.require(name)
             print(f"{name:24} {tool.danger:12} {tool.description[:70]}")
-    finally:
-        await runtime.close()
 
 
 @app.command()

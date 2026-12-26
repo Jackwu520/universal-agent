@@ -108,6 +108,12 @@ def _registry(ctx: ToolContext) -> tuple[TeamRunRegistryLike | None, ToolOutcome
 # —— 参数模型 ——
 
 
+def _require_target_provided(run_id: str, child_session: str, message: str) -> None:
+    """`run_id` 与 `child_session` 均为必填二选一；两个都空时抛调用方给定的文案。"""
+    if not run_id.strip() and not child_session.strip():
+        raise ValueError(message)
+
+
 class AgentTreeArgs(BaseModel):
     depth: int = Field(default=3, ge=1, le=5, description="展开层数（1=只看直接子会话）")
     max_nodes: int = Field(default=100, ge=1, le=200, description="节点上限")
@@ -120,8 +126,9 @@ class AgentStopArgs(BaseModel):
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentStopArgs:
-        if not self.run_id.strip() and not self.child_session.strip():
-            raise ValueError("run_id 与 child_session 至少提供一个")
+        _require_target_provided(
+            self.run_id, self.child_session, "run_id 与 child_session 至少提供一个"
+        )
         return self
 
 
@@ -132,8 +139,9 @@ class AgentSendArgs(BaseModel):
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentSendArgs:
-        if not self.child_session.strip() and not self.run_id.strip():
-            raise ValueError("child_session 与 run_id 至少提供一个")
+        _require_target_provided(
+            self.child_session, self.run_id, "child_session 与 run_id 至少提供一个"
+        )
         return self
 
 
@@ -143,8 +151,9 @@ class AgentCompactArgs(BaseModel):
 
     @model_validator(mode="after")
     def _require_target(self) -> AgentCompactArgs:
-        if not self.child_session.strip() and not self.run_id.strip():
-            raise ValueError("run_id 与 child_session 至少提供一个")
+        _require_target_provided(
+            self.child_session, self.run_id, "run_id 与 child_session 至少提供一个"
+        )
         return self
 
 

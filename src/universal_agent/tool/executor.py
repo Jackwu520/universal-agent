@@ -197,6 +197,11 @@ def _failed(code: ErrorCode, message: str) -> ToolOutcome:
     return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
 
 
+def _deny(reason: str, rule: str | None = None) -> Decision:
+    """构造 DENY 决策；`rule` 缺省与显式 `None` 等价（`Decision.rule` 默认即 None）。"""
+    return Decision(kind=DecisionKind.DENY, reason=reason, rule=rule)
+
+
 class _StageFailure(Exception):
     """拦截链拒绝了这次调用。携带的是"最终该返回什么"，不是异常本身。"""
 
@@ -422,7 +427,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_NOT_FOUND, f"no tool named {call.name!r}"),
-                Decision(kind=DecisionKind.DENY, reason="unknown tool"),
+                _deny("unknown tool"),
                 started,
             )
 
@@ -433,7 +438,7 @@ class ToolExecutor:
                     ErrorCode.TOOL_INVALID_ARGUMENTS,
                     f"arguments are not valid JSON: {call.arguments_error}",
                 ),
-                Decision(kind=DecisionKind.DENY, reason="invalid arguments"),
+                _deny("invalid arguments"),
                 started,
             )
 
@@ -443,7 +448,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_INVALID_ARGUMENTS, _format_validation(exc)),
-                Decision(kind=DecisionKind.DENY, reason="invalid arguments"),
+                _deny("invalid arguments"),
                 started,
             )
 
@@ -452,7 +457,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, blocked),
-                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                _deny(blocked, "execution-validity-guard"),
                 started,
             )
 
@@ -461,7 +466,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, reason),
-                Decision(kind=DecisionKind.DENY, reason=reason, rule="external-authorization"),
+                _deny(reason, "external-authorization"),
                 started,
             )
 
@@ -480,7 +485,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, blocked),
-                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                _deny(blocked, "execution-validity-guard"),
                 started,
             )
 
@@ -614,7 +619,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, terminal),
-                Decision(kind=DecisionKind.DENY, reason=terminal, rule="task-terminal-guard"),
+                _deny(terminal, "task-terminal-guard"),
                 started,
             )
 
@@ -625,7 +630,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, blocked),
-                Decision(kind=DecisionKind.DENY, reason=blocked, rule="execution-validity-guard"),
+                _deny(blocked, "execution-validity-guard"),
                 started,
             )
 
@@ -637,11 +642,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, irreversible),
-                Decision(
-                    kind=DecisionKind.DENY,
-                    reason=irreversible,
-                    rule="irreversible-guard",
-                ),
+                _deny(irreversible, "irreversible-guard"),
                 started,
             )
 
@@ -659,11 +660,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, exc.reason),
-                Decision(
-                    kind=DecisionKind.DENY,
-                    reason=exc.reason,
-                    rule="execution-validity-guard",
-                ),
+                _deny(exc.reason, "execution-validity-guard"),
                 started,
             )
         except _IrreversibleBlocked as exc:
@@ -671,11 +668,7 @@ class ToolExecutor:
             return self._finish(
                 call,
                 _failed(ErrorCode.TOOL_DENIED, exc.reason),
-                Decision(
-                    kind=DecisionKind.DENY,
-                    reason=exc.reason,
-                    rule="irreversible-guard",
-                ),
+                _deny(exc.reason, "irreversible-guard"),
                 started,
             )
         except _AdmissionBlocked as exc:
@@ -721,19 +714,19 @@ class ToolExecutor:
         except ToolError as exc:
             raise _StageFailure(
                 _failed(exc.code, exc.message),
-                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+                _deny(f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
             ) from exc
         except AgentError as exc:
             raise _StageFailure(
                 _failed(exc.code, exc.message),
-                Decision(kind=DecisionKind.DENY, reason=f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
+                _deny(f"rejected by {EVENT_TOOL_PRE_EXECUTE}"),
             ) from exc
         except Exception as exc:
             reason = f"{type(exc).__name__}: {exc}"
             _LOGGER.warning("%s hook failed for %s: %s", EVENT_TOOL_PRE_EXECUTE, call.name, reason)
             raise _StageFailure(
                 _failed(ErrorCode.TOOL_FAILED, f"{EVENT_TOOL_PRE_EXECUTE} hook failed: {reason}"),
-                Decision(kind=DecisionKind.DENY, reason=reason),
+                _deny(reason),
             ) from exc
 
         if not isinstance(staged, ToolCallStage):
@@ -745,7 +738,7 @@ class ToolExecutor:
                     ErrorCode.TOOL_FAILED,
                     f"{EVENT_TOOL_PRE_EXECUTE} must return ToolCallStage or None, got {kind}",
                 ),
-                Decision(kind=DecisionKind.DENY, reason="pre-execute hook returned wrong type"),
+                _deny("pre-execute hook returned wrong type"),
             )
 
         if staged.arguments == call.arguments:
@@ -759,7 +752,7 @@ class ToolExecutor:
                     f"arguments rewritten by {EVENT_TOOL_PRE_EXECUTE} are invalid: "
                     + _format_validation(exc),
                 ),
-                Decision(kind=DecisionKind.DENY, reason="invalid arguments after rewrite"),
+                _deny("invalid arguments after rewrite"),
             ) from exc
         return staged.arguments, rewritten
 
@@ -1021,9 +1014,7 @@ class ToolExecutor:
                     ErrorCode.TOOL_DENIED,
                     f"{definition.name} requires approval but no approver is configured",
                 ),
-                Decision(
-                    kind=DecisionKind.DENY, reason="no approver available", rule=decision.rule
-                ),
+                _deny("no approver available", decision.rule),
             )
         request = ApprovalRequest(
             session_id=ctx.session_id,
@@ -1055,7 +1046,7 @@ class ToolExecutor:
                     ErrorCode.TOOL_DENIED,
                     f"approval for {definition.name} {timeout_note}",
                 ),
-                Decision(kind=DecisionKind.DENY, reason="approval timed out", rule=decision.rule),
+                _deny("approval timed out", decision.rule),
             )
         except Cancelled:
             raise
@@ -1065,7 +1056,7 @@ class ToolExecutor:
             )
             return (
                 _failed(ErrorCode.TOOL_DENIED, f"approver failed: {type(exc).__name__}: {exc}"),
-                Decision(kind=DecisionKind.DENY, reason="approver failed", rule=decision.rule),
+                _deny("approver failed", decision.rule),
             )
         await self._notify_decided(request, result)
         if result.approved:
@@ -1075,11 +1066,7 @@ class ToolExecutor:
                 ErrorCode.TOOL_DENIED,
                 f"user denied {definition.name}" + (f": {result.note}" if result.note else ""),
             ),
-            Decision(
-                kind=DecisionKind.DENY,
-                reason=result.note or "denied by approver",
-                rule=decision.rule,
-            ),
+            _deny(result.note or "denied by approver", decision.rule),
         )
 
     async def _govern_result(

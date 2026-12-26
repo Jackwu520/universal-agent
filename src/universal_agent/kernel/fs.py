@@ -214,13 +214,7 @@ def atomic_write_text(path: Path, text: str) -> None:
     tmp = _create_private_tmp(path)
     try:
         tmp.write_text(text, encoding="utf-8")
-        try:
-            existing_mode: int | None = stat.S_IMODE(path.stat().st_mode)
-        except OSError:
-            existing_mode = None
-        if existing_mode is not None:
-            os.chmod(tmp, existing_mode)
-        _replace_with_retry(tmp, path)
+        commit_atomic_write(tmp, path)
     except BaseException:
         discard_prepared_write(tmp)
         raise

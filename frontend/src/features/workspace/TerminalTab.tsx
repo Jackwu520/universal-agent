@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 
 import { Icon } from '../../shared/Icon'
+import { baseName } from '../../shared/path'
 
 type ConnState = 'connecting' | 'ready' | 'closed' | 'error'
 
@@ -51,11 +52,6 @@ const TERMINAL_THEME = {
   brightMagenta: '#b98bdc',
   brightCyan: '#56b6c2',
   brightWhite: '#ffffff',
-}
-
-function basename(path: string): string {
-  const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/)
-  return parts[parts.length - 1] || path
 }
 
 function errorMessage(code: string, message: string): string {
@@ -268,7 +264,8 @@ export function TerminalTab({ active, workspace, onClose }: TerminalTabProps) {
           ? '不可用'
           : '已断开'
 
-  const shellName = shell ? basename(shell).toLowerCase() : null
+  // 全是分隔符（如 `/`）时 baseName 为空串：沿用旧口径回退成原始路径再取小写。
+  const shellName = shell ? (baseName(shell) || shell).toLowerCase() : null
 
   return (
     <div className="term">

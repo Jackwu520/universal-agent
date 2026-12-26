@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from universal_agent.model.types import JsonValue
-from universal_agent.tool.execution.local import ExecError, Workspace
+from universal_agent.tool.execution.local import SKIP_DIR_NAMES, ExecError, Workspace
 
 _GLOB_CHARS = ("*", "?")
 # 风险路径：与竞品 isAutoWriteRisky 的语义等价（版本控制/运行数据/仓库守则/配置）。
@@ -33,21 +33,10 @@ _GLOB_CHARS = ("*", "?")
 _RISKY_NAMES = frozenset(
     {".git", ".ua", ".cadt", "AGENTS.md", "pyproject.toml", "config", "profiles"}
 )
-# 影响面枚举跳过版本控制 / 依赖 / 运行数据目录：与 `files.py::_SKIP_DIRS` 同口径，
-# 避免把 node_modules 的几万个条目算进目录影响面而虚增 AI_DELETE_BULK_WARN 判定面。
-_SKIP_TREE_NAMES = frozenset(
-    {
-        ".git",
-        "node_modules",
-        ".venv",
-        "__pycache__",
-        ".mypy_cache",
-        ".ruff_cache",
-        "dist",
-        ".ua",
-        ".cadt",
-    }
-)
+# 影响面枚举跳过版本控制 / 依赖 / 运行数据目录：与 `files.py` 搜索跳过列表共用
+# `SKIP_DIR_NAMES`，避免把 node_modules 的几万个条目算进目录影响面而虚增
+# AI_DELETE_BULK_WARN 判定面；删除场景另跳过 `.cadt`。
+_SKIP_TREE_NAMES = SKIP_DIR_NAMES | {".cadt"}
 _SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
 _SUBAGENT_REJECTION = (
     "删除被拒绝：子代理没有审批通道，不能删除文件。"

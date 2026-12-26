@@ -41,7 +41,6 @@ from universal_agent.kernel.cancel import (
 from universal_agent.kernel.errors import (
     AgentError,
     ConfigError,
-    SessionError,
 )
 from universal_agent.kernel.task import (
     PlanMode,
@@ -129,7 +128,7 @@ if TYPE_CHECKING:
         PermissionMode,
     )
     from universal_agent.security.service import AuthorizationService
-    from universal_agent.session.store import JsonlStore, SessionMeta
+    from universal_agent.session.store import JsonlStore
     from universal_agent.skill.skill import SkillRegistry
     from universal_agent.subagent.runs import SubagentRunRegistry
     from universal_agent.task.service import UnifiedTaskService
@@ -1479,24 +1478,15 @@ class RuntimeSupport:
         if is_subagent:
             services["is_subagent"] = True
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
-        if self.reminders is not None:
-            services["reminders"] = self.reminders
         # P2-1：调度引擎 / 进程内计时器 / 统一通知服务（由 Runtime.create 装配，
         # 直接构造 Runtime 的测试可能为 None → 对应工具返回明确不可用）。
-        scheduler = getattr(self, "scheduler", None)
-        if scheduler is not None:
-            services["scheduler"] = scheduler
-        timers = getattr(self, "timers", None)
-        if timers is not None:
-            services["timers"] = timers
-        notifications = getattr(self, "notifications", None)
-        if notifications is not None:
-            services["notifications"] = notifications
         # 统一任务取消结算链：task_manage 取消工具与其它入口共用
         # `task/rounds.py::cancel_unified_task`（缺 approvals 时自动跳过结算）。
-        approvals = getattr(self, "approvals", None)
-        if approvals is not None:
-            services["approvals"] = approvals
+        # 键序固定在 services["llm"] 之前，与逐个 if 注入时的插入顺序一致。
+        for key in ("reminders", "scheduler", "timers", "notifications", "approvals"):
+            value = getattr(self, key, None)
+            if value is not None:
+                services[key] = value
         # P2-3：翻译 / OCR 复用当前会话模型（注册表是 Runtime 属性，reload_llm 后自动
         # 取到新对象；llm_selection 是当前会话绑定的模型档案，缺省时回落默认模型）。
         services["llm"] = self.llm
@@ -1504,28 +1494,23 @@ class RuntimeSupport:
         if selection is not None:
             services["llm_selection"] = selection
         # P2-3：语音与外部生成服务（由 Runtime.create 装配；直接构造 Runtime 的测试为 None）。
-        voice = getattr(self, "voice", None)
-        if voice is not None:
-            services["voice"] = voice
-        generation = getattr(self, "generation", None)
-        if generation is not None:
-            services["generation"] = generation
         # P2-4：内置浏览器运行时（无 Playwright 或直接构造 Runtime 时为 None）。
-        browser = getattr(self, "browser", None)
-        if browser is not None:
-            services["browser"] = browser
         # P2-5：Windows 桌面控制服务（控制模式状态 + 控制器）。
-        desktop_control = getattr(self, "desktop_control", None)
-        if desktop_control is not None:
-            services["desktop_control"] = desktop_control
         # env：环境变量登记存储（模型只能经 env_list/env_create 看名称与描述）。
-        env_store = getattr(self, "env_store", None)
-        if env_store is not None:
-            services["env_store"] = env_store
         # 心跳工具（heartbeat_schedule / heartbeat_report）：只在心跳检查回合内被
         # 服务层认可，普通对话里调用会被服务拒绝，不扩大模型权限。
-        if self.heartbeat is not None:
-            services["heartbeat"] = self.heartbeat
+        # 键序固定在 llm_selection 之后，与原逐个注入顺序一致。
+        for key in (
+            "voice",
+            "generation",
+            "browser",
+            "desktop_control",
+            "env_store",
+            "heartbeat",
+        ):
+            value = getattr(self, key, None)
+            if value is not None:
+                services[key] = value
         # 刻意**不**把 `exec_jobs` 放进服务袋：三件 shell 工具在 `build_default_tools` 里
         # 已经共享同一个注册表，再开一条 services 通路就有两个真相，而分歧的表现是
         # "模型拿到的 job_id 读不到输出"——离装配点很远。将来浏览器/桌面通道需要它时，
@@ -1609,14 +1594,6 @@ class RuntimeSupport:
             cfg = replace(cfg, max_chars=max_chars_override)
         return executor, services, cfg
 
-    async def _subagent_meta(self, target_session: str) -> SessionMeta | None:
-        """按会话 id 精确匹配 meta（先 `list_meta()`，不把外部输入拼进路径）。"""
-        try:
-            metas = await self.store.list_meta()
-        except (SessionError, OSError, ValueError):
-            return None
-        return next((meta for meta in metas if meta.session_id == target_session), None)
-
     async def steer_subagent(
         self, target_session: str, message: str, *, requester_session: str
     ) -> dict[str, Any]:
@@ -1631,7 +1608,7 @@ class RuntimeSupport:
             "delivered": False,
             "session_id": target_session,
         }
-        meta = await self._subagent_meta(target_session)
+        meta = await self._session_meta_exact(target_session)
         if meta is None:
             return {**base, "error": "not_found"}
         if meta.parent_session != requester_session:
@@ -1655,7 +1632,7 @@ class RuntimeSupport:
             "compacted": False,
             "session_id": target_session,
         }
-        meta = await self._subagent_meta(target_session)
+        meta = await self._session_meta_exact(target_session)
         if meta is None:
             return {**base, "error": "not_found"}
         if meta.parent_session != requester_session:

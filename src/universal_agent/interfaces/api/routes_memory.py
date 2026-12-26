@@ -242,6 +242,13 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
         data = serialize_memory(record, retired=store.retired())
         return _with_updated(data)
 
+    def _context() -> tuple[Any, MemoryStore, frozenset[str]]:
+        """取当前运行时、记忆存储与可见作用域（顺序与异常语义与逐端点展开一致）。"""
+        rt = deps.get_runtime()
+        store = _store_or_503(rt)
+        visible = _visible_scopes(rt)
+        return rt, store, visible
+
     # —— 记忆（fact / rule / preference） ——
 
     @router.get("/memories")
@@ -253,9 +260,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
         limit: int = Query(default=100, ge=1, le=500),
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         wanted_scope: str | None = None
         if scope is not None and scope != "":
             wanted_scope = _require_scope_visible(visible, scope)
@@ -307,9 +312,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.post("/memories", status_code=201)
     async def create_memory(payload: MemoryCreate, request: Request) -> dict[str, Any]:
         require_loopback(request, what="写入记忆")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         target_scope = (
             _require_scope_visible(visible, payload.scope)
             if payload.scope is not None and payload.scope != ""
@@ -332,9 +335,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
 
     @router.get("/memories/{memory_id}")
     async def get_memory(memory_id: str) -> dict[str, Any]:
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
         except Exception as exc:
@@ -348,9 +349,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
         memory_id: str, payload: MemoryPatch, request: Request
     ) -> dict[str, Any]:
         require_loopback(request, what="修改记忆")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
             if record.kind == "experience":
@@ -375,9 +374,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.delete("/memories/{memory_id}")
     async def delete_memory(memory_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="删除记忆")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
             if record.kind == "experience":
@@ -406,9 +403,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
         limit: int = Query(default=100, ge=1, le=500),
         cursor: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         wanted_scope: str | None = None
         if scope is not None and scope != "":
             wanted_scope = _require_scope_visible(visible, scope)
@@ -449,9 +444,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.post("/experiences", status_code=201)
     async def create_experience(payload: ExperienceCreate, request: Request) -> dict[str, Any]:
         require_loopback(request, what="写入经历")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         target_scope = (
             _require_scope_visible(visible, payload.scope)
             if payload.scope is not None and payload.scope != ""
@@ -485,9 +478,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
 
     @router.get("/experiences/{memory_id}")
     async def get_experience(memory_id: str, trace: bool = Query(default=True)) -> dict[str, Any]:
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
         except Exception as exc:
@@ -509,9 +500,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
         memory_id: str, payload: ExperiencePatch, request: Request
     ) -> dict[str, Any]:
         require_loopback(request, what="修改经历")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         applies = _apply_applies_to(payload.applies_to) if payload.applies_to is not None else None
         try:
             record = store.update_experience(
@@ -529,9 +518,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.post("/experiences/{memory_id}/confirm")
     async def confirm_experience(memory_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="确认经历")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
             if record.kind != "experience":
@@ -546,9 +533,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.post("/experiences/{memory_id}/reject")
     async def reject_experience(memory_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="否决经历")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
             if record.kind != "experience":
@@ -563,9 +548,7 @@ def register_memory_routes(api: Any, deps: ApiDeps) -> None:
     @router.delete("/experiences/{memory_id}")
     async def delete_experience(memory_id: str, request: Request) -> dict[str, Any]:
         require_loopback(request, what="删除经历")
-        rt = deps.get_runtime()
-        store = _store_or_503(rt)
-        visible = _visible_scopes(rt)
+        _rt, store, visible = _context()
         try:
             record = store.get(memory_id, scopes=visible)
             if record.kind != "experience":

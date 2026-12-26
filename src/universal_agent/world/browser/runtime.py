@@ -360,7 +360,21 @@ def validate_batch_steps(steps: Sequence[Mapping[str, Any]]) -> None:
             raise fail(index, f"text 最多 {MAX_BATCH_TEXT_CHARS} 个字符")
 
 
-_JS_SNAPSHOT = r"""
+_JS_CLEAN_HELPER = r"""  const clean = (value) => String(value || '')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();"""
+
+_JS_VISIBLE_EXPR = (
+    "el.getClientRects().length > 0 &&\n"
+    "      getComputedStyle(el).visibility !== 'hidden' "
+    "&& getComputedStyle(el).display !== 'none'"
+)
+
+_JS_SNAPSHOT = (
+    r"""
 (rootSelector) => {
   let root = document.body || document.documentElement;
   if (rootSelector) {
@@ -374,12 +388,9 @@ _JS_SNAPSHOT = r"""
     if (matches.length > 1) return {error: 'root_not_unique', count: matches.length};
     root = matches[0];
   }
-  const clean = (value) => String(value || '')
-    .replace(/\u00a0/g, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+"""
+    + _JS_CLEAN_HELPER
+    + r"""
   const cssPath = (el) => {
     if (!el || el.nodeType !== 1) return '';
     if (el.id) {
@@ -415,9 +426,10 @@ _JS_SNAPSHOT = r"""
   };
   const isVisible = (el) => {
     try {
-      if (!el || el.getClientRects().length === 0) return false;
-      const style = getComputedStyle(el);
-      return style.visibility !== 'hidden' && style.display !== 'none';
+      if (!el) return false;
+      return """
+    + _JS_VISIBLE_EXPR
+    + r""";
     } catch (e) {
       return false;
     }
@@ -469,15 +481,14 @@ _JS_SNAPSHOT = r"""
   };
 }
 """
+)
 
-_HIDDEN_READ_JS = r"""
+_HIDDEN_READ_JS = (
+    r"""
 () => {
-  const clean = (value) => String(value || '')
-    .replace(/\u00a0/g, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+"""
+    + _JS_CLEAN_HELPER
+    + r"""
   const text = clean(document.body ? document.body.innerText : '');
   const links = [];
   for (const anchor of document.querySelectorAll('a[href]')) {
@@ -488,8 +499,10 @@ _HIDDEN_READ_JS = r"""
   return {title: document.title || '', url: location.href, text: text, links: links};
 }
 """
+)
 
-_JS_WAIT_PROBE = r"""
+_JS_WAIT_PROBE = (
+    r"""
 (args) => {
   const selector = args.selector || '';
   const state = args.state || 'present';
@@ -503,8 +516,9 @@ _JS_WAIT_PROBE = r"""
     } catch (e) {
       return false;
     }
-    const visible = !!el && el.getClientRects().length > 0 &&
-      getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+    const visible = !!el && """
+    + _JS_VISIBLE_EXPR
+    + r""";
     if (state === 'present') ok = ok && !!el;
     else if (state === 'visible') ok = ok && visible;
     else if (state === 'hidden') ok = ok && !visible;
@@ -517,19 +531,23 @@ _JS_WAIT_PROBE = r"""
   return ok;
 }
 """
+)
 
-_JS_VISIBLE_PROBE = r"""
+_JS_VISIBLE_PROBE = (
+    r"""
 (selector) => {
   try {
     const el = document.querySelector(selector);
     if (!el) return false;
-    return el.getClientRects().length > 0 &&
-      getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+    return """
+    + _JS_VISIBLE_EXPR
+    + r""";
   } catch (e) {
     return false;
   }
 }
 """
+)
 
 _JS_SCROLL = r"""
 (args) => {

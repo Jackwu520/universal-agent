@@ -18,11 +18,9 @@ from typing import Protocol, runtime_checkable
 
 from universal_agent.kernel.cancel import CancelToken
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import (
-    ActionStatus,
-    ToolError,
-)
+from universal_agent.tool.types import ToolError
 from universal_agent.world.news.model import NewsDigest
+from universal_agent.world.seam_base import SeamError
 
 WEEKLY = "weekly"
 
@@ -32,13 +30,8 @@ MAX_DAYS = 30
 MAX_LIMIT = 30
 
 
-class NewsError(Exception):
+class NewsError(SeamError):
     """聚合层可归因的失败。`status` 决定工具回执里的 `ActionStatus`。"""
-
-    def __init__(self, message: str, *, status: ActionStatus) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status = status
 
 
 @runtime_checkable
