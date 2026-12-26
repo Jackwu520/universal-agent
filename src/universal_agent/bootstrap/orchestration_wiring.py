@@ -459,6 +459,47 @@ class OrchestrationService:
         task = self._drivers.get(orch_id)
         return task is not None and not task.done()
 
+    def _resolve_or_fail(
+        self, session_id: str, orchestration_id: str
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """解析编排记录；缺失时返回与原调用点一致的 not_found 失败字典。"""
+        record = self._resolve(session_id, orchestration_id)
+        if record is None:
+            if orchestration_id.strip():
+                return None, _fail(
+                    "not_found", f"未找到编排 {orchestration_id.strip()}（或不属于当前会话）"
+                )
+            return None, _fail("not_found", "当前会话没有编排记录")
+        return record, None
+
+    def _ensure_startable_task(
+        self, record: Mapping[str, Any], action_label: str
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """取编排关联任务并校验存在且非终态；失败时返回对应失败字典。"""
+        task = self._tasks.get(str(record["task_id"]))
+        if task is None:
+            return None, _fail("not_found", f"编排任务 {record['task_id']} 不存在")
+        if task.status.value in ("cancelled", "archived", "completed"):
+            return None, _fail(
+                "conflict",
+                f"编排任务 {record['task_id']} 已处于 {task.status.value}，不能 {action_label}",
+            )
+        return task, None
+
+    def _start_or_already_running(
+        self, record: dict[str, Any], spawner: SubagentSpawner | None
+    ) -> dict[str, Any] | None:
+        """清空 last_error 并启动驱动；驱动已在运行时返回原“已在运行中”提示。"""
+        record["last_error"] = ""
+        if self._start_driver(record, spawner):
+            return None
+        orch_id = str(record["orchestration_id"])
+        return {
+            **_ok(orch_id, str(record["status"])),
+            "changed": False,
+            "message": "编排驱动已在运行中",
+        }
+
     # —— plan ——
 
     async def plan(
@@ -593,13 +634,9 @@ class OrchestrationService:
     # —— status ——
 
     def status(self, *, session_id: str, orchestration_id: str = "") -> dict[str, Any]:
-        record = self._resolve(session_id, orchestration_id)
-        if record is None:
-            if orchestration_id.strip():
-                return _fail(
-                    "not_found", f"未找到编排 {orchestration_id.strip()}（或不属于当前会话）"
-                )
-            return _fail("not_found", "当前会话没有编排记录")
+        record, failed = self._resolve_or_fail(session_id, orchestration_id)
+        if failed is not None:
+            return failed
         task = self._tasks.get(str(record["task_id"]))
         steps_by_id = {step.id: step for step in task.plan.steps} if task is not None else {}
         attempts: Mapping[str, Any] = (
@@ -657,13 +694,9 @@ class OrchestrationService:
                 "unsupported",
                 f"orchestration_control 暂不支持 action={action}（MVP 仅支持 start/pause/resume/stop/retry）",
             )
-        record = self._resolve(session_id, orchestration_id)
-        if record is None:
-            if orchestration_id.strip():
-                return _fail(
-                    "not_found", f"未找到编排 {orchestration_id.strip()}（或不属于当前会话）"
-                )
-            return _fail("not_found", "当前会话没有编排记录")
+        record, failed = self._resolve_or_fail(session_id, orchestration_id)
+        if failed is not None:
+            return failed
         if action == "start":
             return self._control_start(record, spawner)
         if action == "pause":
@@ -698,13 +731,9 @@ class OrchestrationService:
             )
         if not callable(spawner):
             return _fail("blocked", "当前上下文没有可用的子代理派发通道，无法启动编排驱动")
-        task = self._tasks.get(str(record["task_id"]))
-        if task is None:
-            return _fail("not_found", f"编排任务 {record['task_id']} 不存在")
-        if task.status.value in ("cancelled", "archived", "completed"):
-            return _fail(
-                "conflict", f"编排任务 {record['task_id']} 已处于 {task.status.value}，不能启动"
-            )
+        task, failed = self._ensure_startable_task(record, "启动")
+        if failed is not None:
+            return failed
         stale_running = any(step.status is PlanStepStatus.RUNNING for step in task.plan.steps)
         if status == "interrupted" or stale_running:
             # 重启/中断后残留的 RUNNING 步骤没有活着的子会话：重置为 PENDING 再驱动。
@@ -712,13 +741,9 @@ class OrchestrationService:
                 self._reset_pending(record)
             except TaskManagementError as exc:
                 return _fail("conflict", f"重置中断批次失败：{exc.message}")
-        record["last_error"] = ""
-        if not self._start_driver(record, spawner):
-            return {
-                **_ok(orch_id, str(record["status"])),
-                "changed": False,
-                "message": "编排驱动已在运行中",
-            }
+        already_running = self._start_or_already_running(record, spawner)
+        if already_running is not None:
+            return already_running
         return {
             **_ok(orch_id, str(record["status"])),
             "changed": True,
@@ -780,13 +805,9 @@ class OrchestrationService:
                 "blocked",
                 "编排驱动不在运行且当前上下文没有可用的子代理派发通道，无法恢复；请在主会话执行 resume",
             )
-        task = self._tasks.get(str(record["task_id"]))
-        if task is None:
-            return _fail("not_found", f"编排任务 {record['task_id']} 不存在")
-        if task.status.value in ("cancelled", "archived", "completed"):
-            return _fail(
-                "conflict", f"编排任务 {record['task_id']} 已处于 {task.status.value}，不能恢复"
-            )
+        _, failed = self._ensure_startable_task(record, "恢复")
+        if failed is not None:
+            return failed
         try:
             self._reset_pending(record)
         except TaskManagementError as exc:
@@ -794,13 +815,9 @@ class OrchestrationService:
         if control is not None:
             control.paused = False
             control.stopped = False
-        record["last_error"] = ""
-        if not self._start_driver(record, spawner):
-            return {
-                **_ok(orch_id, str(record["status"])),
-                "changed": False,
-                "message": "编排驱动已在运行中",
-            }
+        already_running = self._start_or_already_running(record, spawner)
+        if already_running is not None:
+            return already_running
         return {**_ok(orch_id, "running"), "changed": True, "message": "编排驱动已重新启动"}
 
     async def _control_stop(self, record: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -860,11 +877,9 @@ class OrchestrationService:
                 "conflict", f"编排 {orch_id} 的驱动仍在运行，请先 pause 或 stop 再 retry 指定批次"
             )
         task_id = str(record["task_id"])
-        task = self._tasks.get(task_id)
-        if task is None:
-            return _fail("not_found", f"编排任务 {task_id} 不存在")
-        if task.status.value in ("cancelled", "archived", "completed"):
-            return _fail("conflict", f"编排任务 {task_id} 已处于 {task.status.value}，不能 retry")
+        task, failed = self._ensure_startable_task(record, "retry")
+        if failed is not None:
+            return failed
         step = next((item for item in task.plan.steps if item.id == target), None)
         if step is None:
             return _fail("invalid", f"任务 {task_id} 的计划里没有批次 {target!r}")
@@ -883,13 +898,9 @@ class OrchestrationService:
             self._reset_pending(record, clean_ids={target})
         except TaskManagementError as exc:
             return _fail("conflict", f"重试重规划失败：{exc.message}")
-        record["last_error"] = ""
-        if not self._start_driver(record, spawner):
-            return {
-                **_ok(orch_id, str(record["status"])),
-                "changed": False,
-                "message": "编排驱动已在运行中",
-            }
+        already_running = self._start_or_already_running(record, spawner)
+        if already_running is not None:
+            return already_running
         attempts = record["attempts"] if isinstance(record.get("attempts"), Mapping) else {}
         return {
             **_ok(orch_id, "running"),

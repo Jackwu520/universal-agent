@@ -115,6 +115,19 @@ def notify_phase_from_notification(note: Notification) -> str:
     return "submitted"
 
 
+def _with_attempt(
+    note: Notification,
+    attempt: DeliveryAttempt,
+    *,
+    delivery: DeliveryState | None = None,
+) -> Notification:
+    """不可变地追加一条投递尝试；给出 `delivery` 时同时推进投递状态。"""
+    attempts = [*note.attempts, attempt]
+    if delivery is None:
+        return note.model_copy(update={"attempts": attempts})
+    return note.model_copy(update={"delivery": delivery, "attempts": attempts})
+
+
 class NotificationService:
     """统一通知服务。
 
@@ -322,18 +335,14 @@ class NotificationService:
                 _LOGGER.warning("notification channel %s failed: %s", channel_name, last_error)
                 all_confirmed = False
                 # 失败也如实记录 attempt，便于可观测与手动重发。
-                note = note.model_copy(
-                    update={
-                        "attempts": [
-                            *note.attempts,
-                            DeliveryAttempt(
-                                channel=channel_name,
-                                at=self._clock(),
-                                state=DeliveryState.FAILED,
-                                error=last_error,
-                            ),
-                        ]
-                    }
+                note = _with_attempt(
+                    note,
+                    DeliveryAttempt(
+                        channel=channel_name,
+                        at=self._clock(),
+                        state=DeliveryState.FAILED,
+                        error=last_error,
+                    ),
                 )
                 continue
             if outcome.accepted:
@@ -348,20 +357,16 @@ class NotificationService:
                 state = DeliveryState.DELIVERED
             elif not outcome.accepted:
                 state = DeliveryState.FAILED
-            note = note.model_copy(
-                update={
-                    "delivery": state,
-                    "attempts": [
-                        *note.attempts,
-                        DeliveryAttempt(
-                            channel=channel_name,
-                            at=self._clock(),
-                            state=state,
-                            detail=outcome.detail,
-                            error=outcome.error,
-                        ),
-                    ],
-                }
+            note = _with_attempt(
+                note,
+                DeliveryAttempt(
+                    channel=channel_name,
+                    at=self._clock(),
+                    state=state,
+                    detail=outcome.detail,
+                    error=outcome.error,
+                ),
+                delivery=state,
             )
         if not any_accepted and last_error:
             retries = note.retry_count + 1
@@ -407,19 +412,15 @@ class NotificationService:
         ):
             return False
         state = DeliveryState.DELIVERED if confirmed else DeliveryState.DELIVERY_UNKNOWN
-        updated = note.model_copy(
-            update={
-                "delivery": state,
-                "attempts": [
-                    *note.attempts,
-                    DeliveryAttempt(
-                        channel=channel,
-                        at=self._clock(),
-                        state=state,
-                        detail="channel callback",
-                    ),
-                ],
-            }
+        updated = _with_attempt(
+            note,
+            DeliveryAttempt(
+                channel=channel,
+                at=self._clock(),
+                state=state,
+                detail="channel callback",
+            ),
+            delivery=state,
         )
         self._store.update(updated)
         self._emit_notify_state(updated, "delivery confirmed")

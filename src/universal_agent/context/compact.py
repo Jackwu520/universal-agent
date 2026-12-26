@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from universal_agent.context.builder import (
-    estimate_chars,
+    _unit_chars,
     group_node_units,
 )
 from universal_agent.kernel.cancel import (
@@ -553,10 +553,6 @@ class CompactionResult:
     degraded: bool = False
     # 降级原因：max_tokens / timeout / empty / invalid / error；未降级为 None。
     degraded_reason: str | None = None
-
-
-def _unit_chars(unit: Sequence[tuple[int, Message]]) -> int:
-    return sum(estimate_chars([message]) for _, message in unit)
 
 
 def _clip(text: str, limit: int) -> str:

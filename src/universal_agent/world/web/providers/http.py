@@ -32,7 +32,7 @@ from universal_agent.world.web.seam import (
 
 _LOCALHOSTS = frozenset({"localhost", "localhost.localdomain"})
 _MAX_REDIRECTS = 5
-_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _SENSITIVE_HEADERS = frozenset({"authorization", "cookie"})
 
 
@@ -187,7 +187,7 @@ class HttpFetchProvider:
                 if cancel is not None:
                     cancel.raise_if_cancelled()
 
-                if response.status_code in _REDIRECT_STATUSES:
+                if response.status_code in REDIRECT_STATUSES:
                     redirects += 1
                     if redirects > _MAX_REDIRECTS:
                         error = WebError(

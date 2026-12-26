@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from universal_agent.kernel.fs import atomic_write_text
+from universal_agent.tool.execution.local import display_path
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ class SpillStore:
             _LOGGER.warning("spill failed for %s: %s", target, exc)
             return None
         return SpillRef(
-            path=_display(target, self._workspace),
+            path=display_path(target, self._workspace, resolve=True),
             chars=len(content),
             bytes=len(content.encode("utf-8")),
         )
@@ -120,14 +121,6 @@ class SpillStore:
 def _write(target: Path, content: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(target, content)
-
-
-def _display(target: Path, workspace: Path) -> str:
-    """统一用 `/`：Windows 的反斜杠进模型上下文后，它拼回路径时会多一次转义。"""
-    try:
-        return target.resolve().relative_to(workspace).as_posix()
-    except ValueError:
-        return target.as_posix()
 
 
 __all__ = ["SpillRef", "SpillStore"]

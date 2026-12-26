@@ -278,14 +278,14 @@ class ProactiveEngine:
             return "schedule_inactive"
         if schedule.scope != fresh.scope:
             return "schedule_scope_mismatch"
-        auth_ref = self._schedule_authorization_ref(schedule)
+        auth_ref = self._authorization_ref(schedule.payload)
         if auth_ref is not None and not self._authorizer.is_authorized(auth_ref):
             return "authorization_invalid"
         return None
 
     @staticmethod
-    def _schedule_authorization_ref(schedule: ScheduleDefinition) -> str | None:
-        raw = schedule.payload.get("authorization_ref")
+    def _authorization_ref(payload: dict[str, Any]) -> str | None:
+        raw = payload.get("authorization_ref")
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
         return None
@@ -315,15 +315,8 @@ class ProactiveEngine:
                 for key, value in payload.items()
                 if key not in ("intent", "authorization_ref")
             }
-        auth_ref = self._schedule_authorization_ref_from_payload(payload)
+        auth_ref = self._authorization_ref(payload)
         return intent, intent_payload, auth_ref
-
-    @staticmethod
-    def _schedule_authorization_ref_from_payload(payload: dict[str, Any]) -> str | None:
-        raw = payload.get("authorization_ref")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-        return None
 
     @staticmethod
     def _classify_intent(intent: str) -> tuple[str, DecisionKind | None, str]:
@@ -1070,7 +1063,7 @@ class ProactiveEngine:
             return "schedule_scope_mismatch"
         if (
             record.authorization_ref is not None
-            and self._schedule_authorization_ref(schedule) != record.authorization_ref
+            and self._authorization_ref(schedule.payload) != record.authorization_ref
         ):
             return "authorization_changed"
         return None

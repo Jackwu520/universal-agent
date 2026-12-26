@@ -77,6 +77,11 @@ _SM_CXSCREEN = 0
 _SM_CYSCREEN = 1
 
 
+def clip_target(target: str, limit: int = 120) -> str:
+    """把打开目标裁到提示/回执可读长度：超长保留前 `limit - 3` 字符并加 `...`。"""
+    return target if len(target) <= limit else target[: limit - 3] + "..."
+
+
 class DesktopError(Exception):
     """桌面操作失败（含可归因错误码）；工具层把它映射成 ToolOutcome。"""
 
@@ -983,7 +988,7 @@ class _Win32Backend:
         result = self._shell32.ShellExecuteW(None, "open", target, None, None, 1)
         code = int(result) if isinstance(result, int) else 0
         if code <= 32:
-            clipped = target if len(target) <= 120 else target[:117] + "..."
+            clipped = clip_target(target)
             raise DesktopError(f"打开目标失败：ShellExecuteW 返回 {code}（目标：{clipped}）。")
 
     # —— 鼠标 / 键盘 ——
@@ -1121,6 +1126,7 @@ __all__ = [
     "DesktopUnavailableError",
     "FocusResult",
     "WindowInfo",
+    "clip_target",
     "encode_png",
     "normalize_key_combo",
     "resolve_key",

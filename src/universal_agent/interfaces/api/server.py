@@ -522,6 +522,20 @@ def stop_backend(data_dir: Path, host: str = "127.0.0.1") -> int:
 
 # —— 独立后端启动 ——
 
+# `--force-new` 在共享数据目录上遇到健康后端时的拒绝启动文案：三处入口正文相同，
+# 只有"排障请在隔离的数据目录进行（…）"括注里的写法按入口区分（桌面启动器支持
+# --home 参数，独立后端只提 UA_DATA_DIR / --home 选项写法）。
+FORCE_NEW_REMEDIATION_DESKTOP = "--home 或 UA_DATA_DIR"
+FORCE_NEW_REMEDIATION_SERVER = "设置 UA_DATA_DIR 或使用不同 --home"
+
+
+def force_new_shared_dir_message(url: str, *, remediation: str) -> str:
+    return (
+        f"拒绝启动：同一数据目录已有健康后端在运行（{url}）；"
+        "--force-new 不允许在共享数据目录再启动第二个写入后端。"
+        f"排障请在隔离的数据目录进行（{remediation}）。"
+    )
+
 
 def run_backend(
     settings: Settings,
@@ -553,10 +567,8 @@ def run_backend(
         probe = probe_backend(data_dir, host)
         if probe.state == "running" and probe.url is not None:
             if force_new:
-                msg = (
-                    f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
-                    "--force-new 不允许在共享数据目录再启动第二个写入后端。"
-                    "排障请在隔离的数据目录进行（设置 UA_DATA_DIR 或使用不同 --home）。"
+                msg = force_new_shared_dir_message(
+                    probe.url, remediation=FORCE_NEW_REMEDIATION_SERVER
                 )
                 _log.error(msg)
                 print(msg, file=sys.stderr, flush=True)
@@ -588,11 +600,7 @@ def _run_backend_locked(
     probe = probe_backend(data_dir, host)
     if probe.state == "running" and probe.url is not None:
         if force_new:
-            msg = (
-                f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
-                "--force-new 不允许在共享数据目录再启动第二个写入后端。"
-                "排障请在隔离的数据目录进行（设置 UA_DATA_DIR 或使用不同 --home）。"
-            )
+            msg = force_new_shared_dir_message(probe.url, remediation=FORCE_NEW_REMEDIATION_SERVER)
             _log.error(msg)
             print(msg, file=sys.stderr, flush=True)
             return 1

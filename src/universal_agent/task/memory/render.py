@@ -29,6 +29,7 @@ from typing import Any
 from pydantic import Field
 
 from universal_agent.kernel.clock import Clock
+from universal_agent.kernel.text import remove_whitespace
 from universal_agent.model.types import (
     JsonValue,
     StrictModel,
@@ -1545,7 +1546,7 @@ class TaskMemoryService:
                 message_text = event.message().text or ""
             except Exception:
                 continue
-            if proposal not in message_text and _normalized(proposal) not in _normalized(
+            if proposal not in message_text and remove_whitespace(proposal) not in remove_whitespace(
                 message_text
             ):
                 continue
@@ -1771,10 +1772,6 @@ def _is_new_task_signal(user_text: str) -> bool:
     return bool(_NEW_TASK_RE.search(head)) or head.startswith(("新任务", "换个任务", "另一个任务"))
 
 
-def _normalized(text: str) -> str:
-    return "".join((text or "").split())
-
-
 def _object_tokens(text: str) -> set[str]:
     """需求对象词：ASCII 标识符/路径片段 + 去掉变更虚词后的中文二元组。
 
@@ -1801,7 +1798,7 @@ def _related_score(left: str, right: str) -> int:
     单个泛中文二元组（如"数据"）不足以让程序自动替代旧约束；至少要有具体标识符
     或两个以上共享二元组，才视为"明确指向同一对象"。
     """
-    if _normalized(left) == _normalized(right):
+    if remove_whitespace(left) == remove_whitespace(right):
         return 0
     shared = _object_tokens(left) & _object_tokens(right)
     return sum(2 if token.isascii() else 1 for token in shared)

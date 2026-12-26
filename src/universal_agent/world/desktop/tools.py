@@ -48,6 +48,7 @@ from universal_agent.world.desktop.controller import (
     DesktopControl,
     DesktopError,
     WindowInfo,
+    clip_target,
 )
 
 SCREENSHOT_DIR_REL = ".ua/screenshots"
@@ -511,7 +512,7 @@ async def _action_open_file(
     del ctx
     target = _require_str(params, "target", max_len=MAX_OPEN_TARGET_CHARS)
     await asyncio.to_thread(control.controller.open_file, target)
-    clipped = target if len(target) <= 120 else target[:117] + "..."
+    clipped = clip_target(target)
     return ToolOutcome(
         content=f"已请求系统打开：{clipped}。",
         action=ActionResult(status=ActionStatus.SUCCEEDED, target=clipped),

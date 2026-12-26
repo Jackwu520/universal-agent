@@ -43,6 +43,7 @@ from pathlib import Path
 
 from universal_agent.interfaces.api.server import (
     APP_NAME,
+    FORCE_NEW_REMEDIATION_DESKTOP,
     PORT_FILE,
     _alive,
     app_home,
@@ -50,6 +51,7 @@ from universal_agent.interfaces.api.server import (
     bootstrap_env,
     configure_logging,
     desktop_settings,
+    force_new_shared_dir_message,
     forget_port,
     port_file,
     preferred_port,
@@ -515,10 +517,8 @@ def main(argv: list[str] | None = None) -> int:
     probe = probe_backend(data_dir, args.host)
     if probe.state == "running" and probe.url is not None:
         if args.force_new:
-            msg = (
-                f"拒绝启动：同一数据目录已有健康后端在运行（{probe.url}）；"
-                "--force-new 不允许在共享数据目录再启动第二个写入后端。"
-                "排障请在隔离的数据目录进行（--home 或 UA_DATA_DIR）。"
+            msg = force_new_shared_dir_message(
+                probe.url, remediation=FORCE_NEW_REMEDIATION_DESKTOP
             )
             _log.error(msg)
             print(msg, file=sys.stderr, flush=True)

@@ -11,6 +11,7 @@ from __future__ import annotations
 from enum import StrEnum
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from universal_agent.kernel.text import clip_inline
 from universal_agent.model.types import StrictModel
 
 # 搜索结果条数：工具默认 5，硬上限 10（与 seam 的 20 取小）。
@@ -69,8 +70,7 @@ def normalize_hit_url(url: str) -> str:
 
 def clip_snippet(text: str, limit: int = SEARCH_SNIPPET_CHARS) -> str:
     """把摘要裁到约 200 字符；不截断在代理不知道的地方，超长加省略号。"""
-    value = " ".join((text or "").split())
-    return value if len(value) <= limit else value[: limit - 1] + "…"
+    return clip_inline(text or "", limit)
 
 
 class WebPage(StrictModel):

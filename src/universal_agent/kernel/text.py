@@ -23,4 +23,9 @@ def clip_inline(text: str, limit: int) -> str:
     return clip_text(" ".join(text.split()), limit)
 
 
-__all__ = ["clip_inline", "clip_text"]
+def remove_whitespace(text: str) -> str:
+    """去掉全部空白字符（含内部空白），用于规范化后的逐字比较。"""
+    return "".join((text or "").split())
+
+
+__all__ = ["clip_inline", "clip_text", "remove_whitespace"]

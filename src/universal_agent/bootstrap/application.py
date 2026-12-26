@@ -511,12 +511,8 @@ class Runtime(RuntimeSupport):
         self._workspace_allowlist: frozenset[Path] = frozenset(
             path.resolve() for path in (settings.workspace, *settings.workspaces)
         )
-        self.llm = llm
         # LLM 请求追踪：默认关闭；开启时只旁路写本地 JSONL，不进模型上下文。
-        self.llm_trace_store = LlmTraceStore.from_settings(settings)
-        self.llm.set_trace_store(
-            self.llm_trace_store if self.llm_trace_store.config.enabled else None
-        )
+        self._bind_llm(settings, llm)
         self.store = store
         self.tools = tools
         self.skills = skills
@@ -745,47 +741,64 @@ class Runtime(RuntimeSupport):
 
             # 没有既有消费者时保持调度器原有语义：TASK/EVENT 触发继续 PENDING，
             # 统一任务只在已有消费者（Proactive/Heartbeat）链路上叠加，不抢占未认领触发。
-            if previous_task_consumer is not None:
+            def _wrap_legacy_consumer(
+                previous: Callable[[TriggerRecord], Awaitable[Any]],
+                *,
+                prefix: str,
+                ref: Callable[[TriggerRecord], str],
+                name: Callable[[TriggerRecord], str],
+                objective: Callable[[TriggerRecord], str],
+            ) -> Callable[[TriggerRecord], Awaitable[Any]]:
+                """包一层既有消费者：先跑旧链路，未阻断且带 unified_task 时再认领建任务。"""
 
-                async def _consume_task_trigger(trigger: TriggerRecord) -> Any:
-                    outcome = await previous_task_consumer(trigger)
+                async def _consume(trigger: TriggerRecord) -> Any:
+                    outcome = await previous(trigger)
                     if _blocks(outcome):
                         return outcome
                     if trigger.payload.get("unified_task"):
                         await _claim_and_ensure(
                             trigger,
-                            task_id=_trigger_task_id("sch", trigger),
+                            task_id=_trigger_task_id(prefix, trigger),
                             source=TaskSource.SCHEDULE,
-                            external_ref=trigger.dedupe_key,
-                            name=str(trigger.subject or trigger.schedule_id or trigger.id),
-                            objective=str(
-                                trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"
-                            ),
+                            external_ref=ref(trigger),
+                            name=name(trigger),
+                            objective=objective(trigger),
                         )
                     return outcome
 
-                scheduler.register_consumer(ScheduleKind.TASK, _consume_task_trigger)
+                return _consume
+
+            if previous_task_consumer is not None:
+                scheduler.register_consumer(
+                    ScheduleKind.TASK,
+                    _wrap_legacy_consumer(
+                        previous_task_consumer,
+                        prefix="sch",
+                        ref=lambda trigger: trigger.dedupe_key,
+                        name=lambda trigger: str(
+                            trigger.subject or trigger.schedule_id or trigger.id
+                        ),
+                        objective=lambda trigger: str(
+                            trigger.payload.get("objective") or f"执行调度触发 {trigger.id}"
+                        ),
+                    ),
+                )
 
             if previous_event_consumer is not None:
-
-                async def _consume_event_trigger(trigger: TriggerRecord) -> Any:
-                    outcome = await previous_event_consumer(trigger)
-                    if _blocks(outcome):
-                        return outcome
-                    if trigger.payload.get("unified_task"):
-                        await _claim_and_ensure(
-                            trigger,
-                            task_id=_trigger_task_id("evt", trigger),
-                            source=TaskSource.SCHEDULE,
-                            external_ref=f"event:{trigger.dedupe_key}",
-                            name=str(trigger.subject or trigger.event_type or trigger.id),
-                            objective=str(
-                                trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"
-                            ),
-                        )
-                    return outcome
-
-                scheduler.register_event_consumer(_consume_event_trigger, accepts=previous_accepts)
+                scheduler.register_event_consumer(
+                    _wrap_legacy_consumer(
+                        previous_event_consumer,
+                        prefix="evt",
+                        ref=lambda trigger: f"event:{trigger.dedupe_key}",
+                        name=lambda trigger: str(
+                            trigger.subject or trigger.event_type or trigger.id
+                        ),
+                        objective=lambda trigger: str(
+                            trigger.payload.get("objective") or f"执行事件触发 {trigger.id}"
+                        ),
+                    ),
+                    accepts=previous_accepts,
+                )
         # 外部事件触发服务（TASK-04）：权威状态在 data_dir/events/，触发记录复用
         # TASK-03 的 SchedulerStore；启停同样由统一生命周期管理。
         self.events = events
@@ -869,13 +882,7 @@ class Runtime(RuntimeSupport):
         当前没有运行中的事件循环时安全跳过（例如同步清理路径）；任务调度失败不影响
         问答本身（等待表已经独立工作）。
         """
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        task = loop.create_task(self.notice_bus.emit(event_type, data))
-        self._notice_tasks.add(task)
-        task.add_done_callback(self._notice_tasks.discard)
+        self._spawn_notice_task(self.notice_bus.emit(event_type, data))
 
     def _spawn_notice_task(self, coro: Any) -> None:
         """在运行中的事件循环里起一个旁路任务并持有引用（没有循环时安全跳过）。"""
@@ -2005,6 +2012,22 @@ class Runtime(RuntimeSupport):
             migrated.save(self.models_file)
         return migrated
 
+    def _inherit_llm_concurrency(self, llm: LlmRegistry, settings: Settings) -> None:
+        """C5（D11）：替换前继承旧 registry 的 Runtime 级并发闸门并按新设置更新上限。"""
+        shared = getattr(self.llm, "concurrency", None)
+        if shared is not None:
+            llm.attach_concurrency(shared)
+        llm.concurrency.set_max_parallel(settings.llm_max_parallel)
+
+    def _bind_llm(self, settings: Settings, llm: LlmRegistry) -> None:
+        """热替换后的统一赋值尾块：registry / settings / 请求追踪存储（顺序固定）。"""
+        self.llm = llm
+        self.settings = settings
+        self.llm_trace_store = LlmTraceStore.from_settings(settings)
+        self.llm.set_trace_store(
+            self.llm_trace_store if self.llm_trace_store.config.enabled else None
+        )
+
     def apply_model_catalog(self, catalog: ModelCatalog) -> ModelCatalog:
         """校验 → 重算预算 → 落盘 → 热替换 registry；任一步失败都不改动现有运行时。"""
         if not catalog.models:
@@ -2014,17 +2037,9 @@ class Runtime(RuntimeSupport):
         if default is None:  # pragma: no cover - 上面已挡空表
             raise ConfigError("model catalog needs a default model")
         settings = refresh_model_budget(self.settings, {**self._llm_env(), **default.to_env()})
-        shared = getattr(self.llm, "concurrency", None)
-        if shared is not None:
-            llm.attach_concurrency(shared)
-        llm.concurrency.set_max_parallel(settings.llm_max_parallel)
+        self._inherit_llm_concurrency(llm, settings)
         catalog.save(self.models_file)
-        self.llm = llm
-        self.settings = settings
-        self.llm_trace_store = LlmTraceStore.from_settings(settings)
-        self.llm.set_trace_store(
-            self.llm_trace_store if self.llm_trace_store.config.enabled else None
-        )
+        self._bind_llm(settings, llm)
         return catalog
 
     def selection_for_meta(self, meta: Any) -> ModelSelection | None:
@@ -2135,16 +2150,8 @@ class Runtime(RuntimeSupport):
         llm = LlmRegistry.from_env(source)
         settings = refresh_model_budget(self.settings, source)
         # C5（D11）：reload 后复用同一个 Runtime 级额度，避免主链与常驻主动链各持一把闸门。
-        shared = getattr(self.llm, "concurrency", None)
-        if shared is not None:
-            llm.attach_concurrency(shared)
-        llm.concurrency.set_max_parallel(settings.llm_max_parallel)
-        self.llm = llm
-        self.settings = settings
-        self.llm_trace_store = LlmTraceStore.from_settings(settings)
-        self.llm.set_trace_store(
-            self.llm_trace_store if self.llm_trace_store.config.enabled else None
-        )
+        self._inherit_llm_concurrency(llm, settings)
+        self._bind_llm(settings, llm)
 
     def apply_media_limits(
         self,

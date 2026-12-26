@@ -40,6 +40,7 @@ from universal_agent.experience.signals import (
     ExperienceSignal,
     ForeignFailure,
     ToolAttempt,
+    arguments_dict,
     extract_attempts,
     user_text,
 )
@@ -366,10 +367,7 @@ def _tool_evidence(
         arguments = attempt.arguments
     else:
         # 事件 `data` 的值是 `JsonValue` 联合类型，摆放时需要显式收成 `dict[str, object]`。
-        arguments = {}
-        if isinstance(raw_arguments, dict):
-            for key, value in raw_arguments.items():
-                arguments[str(key)] = value
+        arguments = arguments_dict(raw_arguments)
     arguments_json, arguments_truncated = _clip_json(arguments, argument_chars)
 
     if attempt is None:

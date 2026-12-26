@@ -1134,8 +1134,7 @@ async def augment_with_vision(
     screen_h = snapshot.device.height or height
     candidates: list[UiNode] = []
     for i, (label, rx, ry) in enumerate(items):
-        x = max(0, min(round(rx / 1000 * screen_w), screen_w - 1))
-        y = max(0, min(round(ry / 1000 * screen_h), screen_h - 1))
+        x, y = to_screen_px((rx, ry), (screen_w, screen_h))
         candidates.append(
             UiNode(
                 index=offset + i,
