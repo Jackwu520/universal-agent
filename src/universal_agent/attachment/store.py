@@ -20,10 +20,10 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.tool.types import ActionStatus
 
 
@@ -200,13 +200,6 @@ def _extract_text(path: Path, ext: str) -> str:
     raise AttachmentError(ActionStatus.FAILED, f"不支持抽取文本的格式：{ext}")
 
 
-def _write_atomic(target: Path, data: bytes) -> None:
-    # 调用方已断言 parent == root；这里再挡一次，防止本函数日后被单独复用时越界。
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, target)
-
-
 class ChatAttachmentStore:
     """把聊天附件安全地落进工作区，并返回可被 agent 读取的引用。"""
 
@@ -245,7 +238,7 @@ class ChatAttachmentStore:
         if primary.parent != self._root:
             raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{primary}")
         if not (primary.exists() and primary.stat().st_size == len(raw)):
-            _write_atomic(primary, raw)
+            atomic_write_bytes(primary, raw)
 
         # 文本旁路：文本类读自己，文档类抽一份 .txt，图片无旁路。
         text_path: str | None = None
@@ -261,7 +254,7 @@ class ChatAttachmentStore:
             sidecar = (self._root / f"{stem}.txt").resolve()
             if sidecar.parent != self._root:
                 raise AttachmentError(ActionStatus.FAILED, f"拒绝写入越界路径：{sidecar}")
-            _write_atomic(sidecar, text.encode("utf-8"))
+            atomic_write_bytes(sidecar, text.encode("utf-8"))
             text_path = self._relative(sidecar)
             extracted = True
             preview = text[:400]

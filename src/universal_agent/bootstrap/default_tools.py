@@ -1,6 +1,10 @@
 """内置工具集合。
 
-`build_default_tools` 是唯一装配点：新增内置工具只改这里，Agent 与 CLI 都不需要知道。
+`build_default_tools` 装配的是**基础**内置工具集合（文件、媒体、删除、shell、目标、
+编排、团队/会话等），不是唯一装配点：产品运行时的完整工具表还会在
+`bootstrap/application.py` 中按已装配服务追加 connector / skill / 提醒调度 / 语音 /
+心跳 / 连接器等领域工具。新增工具按归属选择：不依赖运行时服务的基础工具放这里，
+依赖产品服务与配置的放产品装配段。
 """
 
 from pathlib import Path
@@ -103,7 +107,8 @@ def build_default_tools(
         build_task_tool(),
         build_task_status_tool(),
         # 团队语义（子代理树/停止/注入/压缩）与会话互访（同工作区 session_*）：
-        # 全量绑定在唯一装配点，权限/边界由各工具静态声明与执行器把守。
+        # 在此基础工具集合内一并绑定；权限/边界由各工具静态声明与执行器把守，
+        # 产品运行时还会继续追加其余领域工具。
         *build_agent_team_tools(),
         *build_session_tools(),
         # 变更回滚与文件工具同源：共享观察守卫与同一份工作区路径监狱。

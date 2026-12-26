@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,11 @@ from universal_agent.heartbeat.contracts import (
     HeartbeatNotificationPref,
 )
 from universal_agent.heartbeat.service import HeartbeatError
+from universal_agent.interfaces.api.common import (
+    is_loopback_host,
+    require_loopback,
+    session_workspace,
+)
 from universal_agent.interfaces.api.requests import (
     HeartbeatModeParseError,
 )
@@ -62,9 +66,6 @@ _HEARTBEAT_CONFLICT_CODES = frozenset(
         "agent_cannot_resume_user_paused_task",
     }
 )
-
-
-_LOOPBACK_HOSTS = frozenset({"localhost"})
 
 
 def resume_execution_evidence(
@@ -256,33 +257,13 @@ def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _is_loopback_host(host: str) -> bool:
-    if host in _LOOPBACK_HOSTS:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _require_loopback_client(request: Request) -> None:
     """可信目标/确认接口只接受本机回环请求。
 
     明确边界：这只是降低"服务意外暴露到外部网络"的风险，**不等于身份鉴权**——
     本机上的任何程序/用户只要能访问该端口，仍可调用这些接口。
     """
-    client = request.client
-    host = client.host if client is not None else ""
-    if not _is_loopback_host(host):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "LOCAL_LOOPBACK_ONLY",
-                "message": (
-                    "该接口只接受来自本机回环地址的请求；本部署没有身份鉴权，不能直接开放到外部网络"
-                ),
-            },
-        )
+    require_loopback(request, what="该接口")
 
 
 def _set_admin_cookie(response: Response, token: str, request: Request) -> None:
@@ -316,7 +297,7 @@ def _require_trusted_origin(request: Request) -> None:
         host = urlparse(raw).hostname or ""
     except ValueError:
         host = ""
-    if not _is_loopback_host(host):
+    if not is_loopback_host(host):
         raise HTTPException(
             status_code=403,
             detail={
@@ -371,13 +352,8 @@ def _workspace_occupants(state: Any) -> list[dict[str, str]]:
     return occupants
 
 
-def _session_workspace(log: Any, runtime: Runtime) -> Path | None:
-    meta = getattr(log, "meta", None)
-    cwd = getattr(meta, "cwd", None)
-    if cwd:
-        return Path(cwd)
-    workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
-    return Path(workspace) if workspace else None
+# create_app 从本模块导入该别名；实现已统一到 common.py。
+_session_workspace = session_workspace
 
 
 async def _tool_state_view(rt: Runtime, session_id: str | None) -> list[dict[str, Any]]:

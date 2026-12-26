@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import importlib
 import json
 import logging
@@ -37,7 +36,9 @@ from typing import Any, Protocol
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from universal_agent.interfaces.api.product_support import ApiDeps, is_loopback_host
+from universal_agent.interfaces.api.common import is_loopback_host
+from universal_agent.interfaces.api.product_support import ApiDeps
+from universal_agent.interfaces.api.ws_auth import ws_authorized
 
 # 未授权时在 accept 前以该码关闭；真实 uvicorn 下表现为握手 HTTP 403。
 WS_BAD_AUTH_CODE = 4403
@@ -96,27 +97,6 @@ def active_terminal_sessions() -> int:
     """当前进程内活跃的终端会话数（观测/测试用）。"""
     with _ACTIVE_LOCK:
         return _active_sessions
-
-
-def _presented_ws_token(websocket: WebSocket) -> str:
-    """WS 凭据三个来源：query `token=`、header `x-ua-control-token`、admin cookie。"""
-    for candidate in (
-        websocket.query_params.get("token"),
-        websocket.headers.get("x-ua-control-token"),
-        websocket.cookies.get("ua_admin"),
-    ):
-        if candidate:
-            return str(candidate)
-    return ""
-
-
-def _ws_authorized(websocket: WebSocket, state: Any) -> bool:
-    """与 `_require_admin` 同一管理凭据的常量时间比较；空凭据一律拒绝。"""
-    expected = str(getattr(state, "admin_token", "") or "")
-    presented = _presented_ws_token(websocket)
-    if not expected or not presented:
-        return False
-    return hmac.compare_digest(presented, expected)
 
 
 def _clamp_int(raw: Any, default: int, low: int, high: int) -> int:
@@ -372,7 +352,7 @@ def register_terminal_routes(
     @router.websocket("/terminal/stream")
     async def terminal_stream(websocket: WebSocket) -> None:
         state = deps.state
-        if state is None or not _ws_authorized(websocket, state):
+        if state is None or not ws_authorized(websocket, state):
             await websocket.close(code=WS_BAD_AUTH_CODE)
             return
         client = websocket.client

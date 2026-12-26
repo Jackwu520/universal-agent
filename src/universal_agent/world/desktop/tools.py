@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -25,6 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.local import LocalExecution
@@ -375,9 +375,7 @@ def _save_png(workspace_root: Path, data: bytes) -> tuple[str, str]:
     if target.parent != directory:
         raise DesktopError(f"拒绝写入越界路径：{target}", code=ErrorCode.TOOL_FAILED)
     if not (target.exists() and target.stat().st_size == len(data)):
-        tmp = target.with_name(f".{name}.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, target)
+        atomic_write_bytes(target, data)
     return f"{SCREENSHOT_DIR_REL}/{name}", str(target)
 
 

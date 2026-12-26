@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import inspect
 import json
-import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -25,6 +24,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.security.contracts import (
     RISK_RANK,
     TASK_TERMINAL_STATUSES,
@@ -436,9 +436,7 @@ class AuthorizationService:
             "resume_intents": [r.model_dump(mode="json") for r in self._resume_intents.values()],
             "terminal_tasks": dict(self._terminal_tasks),
         }
-        temp = self._path.with_suffix(self._path.suffix + ".tmp")
-        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temp, self._path)
+        atomic_write_text(self._path, json.dumps(payload, ensure_ascii=False, indent=2))
 
     def _new_id(self, prefix: str) -> str:
         return f"{prefix}_{uuid4().hex[:12]}"
@@ -1439,13 +1437,6 @@ class AuthorizationService:
     def get_resume(self, resume_id: str) -> ResumeIntent | None:
         return self._resume_intents.get(resume_id)
 
-    def pending_resumes_for_approval(self, approval_id: str) -> list[ResumeIntent]:
-        return [
-            item
-            for item in self._resume_intents.values()
-            if item.approval_id == approval_id and item.status is ResumeStatus.PENDING
-        ]
-
     def pending_approvals(self, session_id: str | None = None) -> list[ApprovalRecord]:
         return [
             item
@@ -1466,13 +1457,6 @@ class AuthorizationService:
             ),
             None,
         )
-
-    def cancelled_approvals_for_task(self, task_id: str) -> list[ApprovalRecord]:
-        return [
-            item
-            for item in self._approvals.values()
-            if item.task_id == task_id and item.status is ApprovalStatus.CANCELLED
-        ]
 
     async def cancel_approvals_for_task(self, task_id: str, *, actor: str) -> int:
         count = 0

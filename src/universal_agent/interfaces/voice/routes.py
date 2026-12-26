@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import json
 import logging
 import threading
@@ -36,6 +35,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from universal_agent.interfaces.api.product_support import ApiDeps
+from universal_agent.interfaces.api.ws_auth import ws_authorized
 from universal_agent.voice.errors import (
     VoiceBadAudioError,
     VoiceEngineError,
@@ -100,27 +100,6 @@ def _reject_out_of_range_speaker(service: Any) -> None:
             "message": f"合成说话人编号越界：{speaker_id}（有效范围 0..{speakers - 1}）",
         },
     )
-
-
-def _presented_ws_token(websocket: WebSocket) -> str:
-    """WS 凭据三个来源：query `token=`、header `x-ua-control-token`、admin cookie。"""
-    for candidate in (
-        websocket.query_params.get("token"),
-        websocket.headers.get("x-ua-control-token"),
-        websocket.cookies.get("ua_admin"),
-    ):
-        if candidate:
-            return str(candidate)
-    return ""
-
-
-def _ws_authorized(websocket: WebSocket, state: Any) -> bool:
-    """与 `_require_admin` 同一管理凭据的常量时间比较；空凭据一律拒绝。"""
-    expected = str(getattr(state, "admin_token", "") or "")
-    presented = _presented_ws_token(websocket)
-    if not expected or not presented:
-        return False
-    return hmac.compare_digest(presented, expected)
 
 
 def _parse_command(raw: str) -> dict[str, Any] | None:
@@ -190,7 +169,7 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
     @router.websocket("/voice/stream")
     async def voice_stream(websocket: WebSocket) -> None:
         state = deps.state
-        if state is None or not _ws_authorized(websocket, state):
+        if state is None or not ws_authorized(websocket, state):
             # 未鉴权：不 accept 业务帧、不加载引擎。在 accept 前 close(4403) 在真实
             # uvicorn 下表现为握手 HTTP 403（TestClient 才看到 4403），语义不变。
             await websocket.close(code=WS_BAD_AUTH_CODE)

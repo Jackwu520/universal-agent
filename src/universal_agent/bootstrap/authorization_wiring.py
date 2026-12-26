@@ -207,13 +207,6 @@ class UnifiedApprovalBroker:
             )
         return result
 
-    def all_pending_payloads(self) -> list[dict[str, Any]]:
-        sessions = {record.session_id for record in self.pending()}
-        result: list[dict[str, Any]] = []
-        for session_id in sorted(sessions):
-            result.extend(self.pending_payloads(session_id))
-        return result
-
     async def reject_for_session(
         self, session_id: str, call_id: str | None, *, note: str = ""
     ) -> bool:

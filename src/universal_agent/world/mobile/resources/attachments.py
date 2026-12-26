@@ -27,9 +27,9 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
+from universal_agent.kernel.fs import atomic_write_bytes
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.model import (
     MobileError,
@@ -84,9 +84,7 @@ class AttachmentStore:
             raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{target}")
 
         if not (target.exists() and target.stat().st_size == len(data)):
-            tmp = target.with_name(f".{name}.tmp")
-            tmp.write_bytes(data)
-            os.replace(tmp, target)
+            atomic_write_bytes(target, data)
 
         return ScreenshotRef(
             path=_display_path(target, self._workspace),
@@ -138,9 +136,7 @@ class AttachmentStore:
         if target.parent != self._root:
             raise MobileError(ActionStatus.FAILED, f"拒绝写入越界路径：{target}")
         if not target.exists():
-            tmp = target.with_name(f".{name}.tmp")
-            tmp.write_bytes(jpeg)
-            os.replace(tmp, target)
+            atomic_write_bytes(target, jpeg)
         return ScreenshotRef(
             path=_display_path(target, self._workspace),
             width=width,

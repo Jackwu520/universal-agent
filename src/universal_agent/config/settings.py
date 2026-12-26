@@ -21,6 +21,7 @@ from pathlib import Path
 from pydantic import Field
 
 from universal_agent.kernel.errors import ConfigError
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.model.meter import (
     effective_input_budget,
     tokens_to_chars,
@@ -78,9 +79,7 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
         if key not in seen:
             lines.append(f"{key}={value}")
 
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, "\n".join(lines) + "\n")
 
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})

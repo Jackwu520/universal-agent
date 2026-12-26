@@ -54,6 +54,7 @@ from universal_agent.config.settings import (
     Settings,
     load_dotenv,
 )
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.notification.channels.windows_toast import desktop_notify_enabled
 
 APP_NAME = "UniversalAgent"
@@ -354,16 +355,16 @@ def read_control(data_dir: Path) -> dict[str, Any] | None:
 
 def write_control(data_dir: Path, *, port: int, token: str, pid: int) -> None:
     path = control_file(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {"port": port, "token": token, "pid": pid, "started_at": time.time()},
         ensure_ascii=False,
     )
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(payload, encoding="utf-8")
-    with contextlib.suppress(OSError):
-        tmp.chmod(0o600)
-    tmp.replace(path)
+    # 含令牌的控制文件强制 0600：先收紧既有目标权限，再走共享原子写
+    # （atomic_write_text 会保留目标既有权限位，且私有 tmp 本身以 0600 创建）。
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
+    atomic_write_text(path, payload)
 
 
 def clear_control(data_dir: Path, *, port: int, token: str) -> None:
