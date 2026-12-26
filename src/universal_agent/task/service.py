@@ -638,6 +638,17 @@ class UnifiedTaskService:
         if task.status is UnifiedTaskStatus.CANCELLED:
             raise TaskManagementError("TASK_CANCELLED", f"task {task.id!r} is cancelled")
 
+    @staticmethod
+    def _require_model_owner(
+        task: UnifiedTask, *, actor: TaskActor, session_id: str | None
+    ) -> None:
+        """MODEL 只能操作主会话为自己的任务；无会话上下文的受信任宿主入口不受限。"""
+        if actor is TaskActor.MODEL and session_id is not None:
+            if task.links.primary_session_id != session_id:
+                raise TaskManagementError(
+                    "TASK_FORBIDDEN", f"task {task.id!r} belongs to another session"
+                )
+
     # —— 读 ——
 
     def get(self, task_id: str) -> UnifiedTask | None:
@@ -996,6 +1007,7 @@ class UnifiedTaskService:
         source_event_seq: int,
         actor: TaskActor = TaskActor.MODEL,
         expected_revision: int | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         """把自然语言变更请求登记为候选提案；只写提案，不改任务书、不提升版本。
 
@@ -1003,6 +1015,7 @@ class UnifiedTaskService:
         `amend_brief`（USER 路径）都不由本方法触发。
         """
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._check_revision(task, expected_revision)
         self._mutable(task)
         if actor is not TaskActor.MODEL:
@@ -1639,9 +1652,15 @@ class UnifiedTaskService:
     # —— 生命周期 ——
 
     def pause(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        session_id: str | None = None,
     ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status not in (UnifiedTaskStatus.ACTIVE, UnifiedTaskStatus.BLOCKED):
             raise TaskManagementError("TASK_CONFLICT", f"cannot pause {task.status.value} task")
         task.status = UnifiedTaskStatus.PAUSED
@@ -1660,8 +1679,15 @@ class UnifiedTaskService:
         self._save()
         return task
 
-    def resume(self, task_id: str, *, actor: TaskActor = TaskActor.USER) -> UnifiedTask:
+    def resume(
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        session_id: str | None = None,
+    ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status is not UnifiedTaskStatus.PAUSED:
             raise TaskManagementError("TASK_CONFLICT", "only paused tasks can resume")
         if (
@@ -1689,9 +1715,15 @@ class UnifiedTaskService:
         return task
 
     def cancel(
-        self, task_id: str, *, actor: TaskActor = TaskActor.USER, reason: str = ""
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        reason: str = "",
+        session_id: str | None = None,
     ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status in TERMINAL:
             return task
         task.status = UnifiedTaskStatus.CANCELLED
@@ -1730,8 +1762,15 @@ class UnifiedTaskService:
                 callback(session_id, reason or "unified task cancelled")
         return task
 
-    def archive(self, task_id: str, *, actor: TaskActor = TaskActor.USER) -> UnifiedTask:
+    def archive(
+        self,
+        task_id: str,
+        *,
+        actor: TaskActor = TaskActor.USER,
+        session_id: str | None = None,
+    ) -> UnifiedTask:
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         if task.status not in (
             UnifiedTaskStatus.COMPLETED,
             UnifiedTaskStatus.CANCELLED,
@@ -1750,9 +1789,11 @@ class UnifiedTaskService:
         verification: TaskVerification,
         *,
         actor: TaskActor = TaskActor.SYSTEM,
+        session_id: str | None = None,
     ) -> UnifiedTask:
         """模型只能声明完成；VERIFIED 必须由系统核验器或用户给出。"""
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._mutable(task)
         if actor is TaskActor.MODEL or verification.source is TaskActor.MODEL:
             verification = verification.model_copy(update={"verified": False})
@@ -1899,10 +1940,16 @@ class UnifiedTaskService:
     # —— 主动任务 ——
 
     def propose_autonomy(
-        self, task_id: str, direction: str, *, actor: TaskActor = TaskActor.MODEL
+        self,
+        task_id: str,
+        direction: str,
+        *,
+        actor: TaskActor = TaskActor.MODEL,
+        session_id: str | None = None,
     ) -> UnifiedTask:
         """主动认知产生的候选意图只能登记方向，不能自行启用或执行。"""
         task = self._get(task_id)
+        self._require_model_owner(task, actor=actor, session_id=session_id)
         self._mutable(task)
         task.autonomy = AutonomyConfig(
             enabled=False,

@@ -310,7 +310,7 @@ def test_task_plan_evidence_rejects_command_exit_zero(tmp_path: Path) -> None:
     svc = UnifiedTaskService(
         tmp_path / "tasks.json", clock=FrozenClock(datetime(2026, 12, 1, tzinfo=UTC))
     )
-    svc.create("t1", "t1", "任务", acceptance=[], actor=TaskActor.USER)
+    svc.create("t1", "t1", "任务", acceptance=[], actor=TaskActor.USER, session_id="s1")
     tools = {d.name: d for d in build_unified_task_tools()}
     ctx = ToolContext(session_id="s1", turn=1, step=1, services={"unified_task": svc})
 
