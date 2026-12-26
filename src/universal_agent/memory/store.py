@@ -137,6 +137,18 @@ class MemoryScopeMismatch(ValueError):
     """要替代的记录与新记录不在同一个 scope。第一版只允许同 scope 替代。"""
 
 
+class MemoryBudgetError(ValueError):
+    """写入或更新会超出注入预算。
+
+    `reason` 区分"规则总预算已满"（`"rule"`）与"偏好单条太长"（`"preference"`）；
+    所有入口共用同一套判定，只需把 `str(exc)` 交给调用方即可。
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 # ————————————————————————— 经历（experience） —————————————————————————
 #
 # 为什么这些字段挂在 `MemoryRecord.experience` 上而不是另开一张表：一条经历首先
@@ -1265,6 +1277,113 @@ def rule_usage_chars(store: MemoryStore, scopes: Collection[str]) -> int:
     return sum(len(memory_line(record)) + 1 for record in store.rules(scopes=scopes))
 
 
+def ensure_memory_budget(
+    store: MemoryStore,
+    *,
+    kind: MemoryKind | str,
+    text: str,
+    scopes: Collection[str] | None,
+    supersedes: str | None = None,
+    exclude_id: str | None = None,
+) -> None:
+    """写入/更新前的统一预算校验（不落盘；所有入口必须共用这一处）。
+
+    - `rule`：按可见范围内规则的注入总量算。`supersedes` / `exclude_id` 指向的旧规则
+      会在成功后退役，先扣掉它占的额度，否则预算满时"以旧换新"也会被误拒。
+    - `preference`：只校验**单条**注入行长度。偏好不做总量拒写——条数满了的正确做法
+      是顶掉旧的那条（见 `build_memory_tools.write` 的注释）。
+    - `fact` / `experience`：不受注入预算约束（经历另有出处与证据校验）。
+
+    超出时抛 `MemoryBudgetError`（`ValueError` 子类）：调用方按既有 `ValueError`
+    出口转成 `is_error` 或 400，不必各自再实现一遍算法。
+    """
+    cleaned = text.strip()
+    if kind == "rule":
+        probe = MemoryRecord(id="probe", text=cleaned, created=datetime.now(UTC))
+        released = 0
+        replaced = {item for item in (supersedes, exclude_id) if item}
+        if replaced:
+            released = sum(
+                len(memory_line(record)) + 1
+                for record in store.rules(scopes=scopes)
+                if record.id in replaced
+            )
+        if (
+            rule_usage_chars(store, scopes) - released + len(memory_line(probe)) + 1
+            > RULE_BUDGET_CHARS
+        ):
+            raise MemoryBudgetError(
+                "rule",
+                f"规则预算已满（上限 {RULE_BUDGET_CHARS} 字）。"
+                "请先用 memory_search 查到 id，再 memory_update 合并或 memory_forget 删除。",
+            )
+    elif kind == "preference":
+        probe = MemoryRecord(id="m_00000000", text=cleaned, created=datetime.now(UTC))
+        if len(preference_line(probe)) + 1 > PREFERENCE_BUDGET_CHARS:
+            raise MemoryBudgetError(
+                "preference",
+                f"这条偏好太长（单条上限 {PREFERENCE_BUDGET_CHARS} 字，含 id 前缀）。"
+                "偏好要短：它每一轮都占 system 预算，写成长句会把别的偏好挤出去。",
+            )
+
+
+def remember_memory(
+    store: MemoryStore,
+    text: str,
+    tags: tuple[str, ...] = (),
+    *,
+    kind: MemoryKind = "fact",
+    scope: str | None = None,
+    source: str = "agent",
+    supersedes: str | None = None,
+    scopes: Collection[str] | None = None,
+    experience: ExperienceMeta | None = None,
+) -> MemoryRecord:
+    """记忆写入的唯一公共入口：预算校验后委托 `MemoryStore.remember`。"""
+    ensure_memory_budget(store, kind=kind, text=text, scopes=scopes, supersedes=supersedes)
+    return store.remember(
+        text,
+        tags,
+        kind=kind,
+        scope=scope,
+        source=source,
+        supersedes=supersedes,
+        scopes=scopes,
+        experience=experience,
+    )
+
+
+def update_memory(
+    store: MemoryStore,
+    memory_id: str,
+    text: str | None = None,
+    tags: tuple[str, ...] | None = None,
+    *,
+    kind: MemoryKind | None = None,
+    scopes: Collection[str] | None = None,
+) -> MemoryRecord:
+    """记忆更新的唯一公共入口：按生效后的内容做预算校验，再委托 `MemoryStore.update`。"""
+    if text is None and tags is None and kind is None:
+        raise ValueError("nothing to update")
+    current = store.get(memory_id, scopes=scopes)
+    if current.kind != "experience":
+        ensure_memory_budget(
+            store,
+            kind=current.kind if kind is None else kind,
+            text=current.text if text is None else text,
+            scopes=scopes,
+            exclude_id=memory_id,
+        )
+    return store.update(memory_id, text, tags, kind=kind, scopes=scopes)
+
+
+def forget_memory(
+    store: MemoryStore, memory_id: str, *, scopes: Collection[str] | None = None
+) -> None:
+    """记忆删除的唯一公共入口：委托 `MemoryStore.forget`（墓碑 + 退役）。"""
+    store.forget(memory_id, scopes=scopes)
+
+
 def build_memory_tools(
     store: MemoryStore,
     *,
@@ -1437,35 +1556,10 @@ def build_memory_tools(
         tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
         target = args.supersedes.strip()
         visible = gateway.visible
-        if args.kind == "rule":
-            # 规则一旦写进来就必然被注入，所以进来之前先确认放得下。
-            # 写成功却注入不了，等于让用户以为规矩立住了——这是最不能撒谎的一类记忆。
-            probe = MemoryRecord(id="probe", text=args.text.strip(), created=datetime.now(UTC))
-            if rule_usage_chars(store, visible) + len(memory_line(probe)) + 1 > RULE_BUDGET_CHARS:
-                return ToolOutcome(
-                    content=(
-                        f"规则预算已满（上限 {RULE_BUDGET_CHARS} 字）。"
-                        "请先用 memory_search 查到 id，再 memory_update 合并或 memory_forget 删除。"
-                    ),
-                    is_error=True,
-                    value={"ok": False},
-                )
-        elif args.kind == "preference":
-            # 偏好**不**做"预算已满"的拒写：满了的正确做法是顶掉旧的，而模型能自己
-            # 决定顶哪一条（这正是注入时带 id 的用处）。只有单条大到永远装不下时才拒——
-            # 那种情况写进去也是 0 收益，还会让 "另有 N 条偏好未展开" 每轮都出现。
-            probe = MemoryRecord(id="m_00000000", text=args.text.strip(), created=datetime.now(UTC))
-            if len(preference_line(probe)) + 1 > PREFERENCE_BUDGET_CHARS:
-                return ToolOutcome(
-                    content=(
-                        f"这条偏好太长（单条上限 {PREFERENCE_BUDGET_CHARS} 字，含 id 前缀）。"
-                        "偏好要短：它每一轮都占 system 预算，写成长句会把别的偏好挤出去。"
-                    ),
-                    is_error=True,
-                    value={"ok": False},
-                )
         try:
-            record = store.remember(
+            # 预算校验与落盘都在 `remember_memory` 里；这里只把异常翻成工具结果。
+            record = remember_memory(
+                store,
                 args.text,
                 tags,
                 kind=args.kind,
@@ -1479,8 +1573,8 @@ def build_memory_tools(
         except MemoryForbidden:
             return _forbidden(target)
         except ValueError as exc:
-            # 跨 scope 替代、空文本、未知 scope/source 都从这里出去：都是"这次调用
-            # 不成立"，不是"系统坏了"。
+            # 跨 scope 替代、空文本、未知 scope/source、预算超限都从这里出去：
+            # 都是"这次调用不成立"，不是"系统坏了"。
             return ToolOutcome(content=str(exc), is_error=True, value={"ok": False})
         except OSError:
             return _write_failed()
@@ -1510,7 +1604,9 @@ def build_memory_tools(
         if args.tags is not None:
             tags = tuple(t.strip() for t in args.tags.split(",") if t.strip())
         try:
-            record = store.update(args.id, args.text, tags, kind=args.kind, scopes=gateway.visible)
+            record = update_memory(
+                store, args.id, args.text, tags, kind=args.kind, scopes=gateway.visible
+            )
         except MemoryForbidden:
             return _forbidden(args.id)
         except MemoryInactive:
@@ -1525,9 +1621,10 @@ def build_memory_tools(
             return _write_failed()
         return ToolOutcome(content=f"updated {record.id}", value={"id": record.id})
 
-    async def forget(ctx: ToolContext, args: ForgetArgs) -> ToolOutcome:
+    async def forget(ctx: ToolContext, args: ForgetArgs | ExperienceIdArgs) -> ToolOutcome:
+        """memory_forget 与 experience_forget 的唯一实现（参数模型各自保留）。"""
         try:
-            store.forget(args.id, scopes=gateway.visible)
+            forget_memory(store, args.id, scopes=gateway.visible)
         except MemoryForbidden:
             return _forbidden(args.id)
         except MemoryInactive:
@@ -1634,7 +1731,8 @@ def build_memory_tools(
             # 顺序固定：先核出处（seq 在不在、类型对不对），再核引用（原文在不在）。
             # 反过来的话，一个编出来的 seq 会得到"原文找不到"——查错方向完全错了。
             await verify_evidence(session_id=ctx.session_id, seqs=seqs, quote=args.observed)
-            record = store.remember(
+            record = remember_memory(
+                store,
                 args.text,
                 (f"experience:{args.type}",),
                 kind="experience",
@@ -1792,19 +1890,6 @@ def build_memory_tools(
             return _write_failed()
         return ToolOutcome(content=f"updated {record.id}", value={"id": record.id})
 
-    async def experience_forget(ctx: ToolContext, args: ExperienceIdArgs) -> ToolOutcome:
-        try:
-            store.forget(args.id, scopes=gateway.visible)
-        except MemoryForbidden:
-            return _forbidden(args.id)
-        except MemoryInactive:
-            return _inactive(args.id)
-        except KeyError:
-            return _not_found(args.id)
-        except OSError:
-            return _write_failed()
-        return ToolOutcome(content=f"forgot {args.id}", value={"id": args.id})
-
     return [
         ToolDefinition(
             name="memory_write",
@@ -1951,7 +2036,7 @@ def build_memory_tools(
                 "原文仍留在记忆文件中可人工恢复。"
             ),
             args_model=ExperienceIdArgs,
-            handler=experience_forget,
+            handler=forget,
             danger=DangerLevel.WRITE,
             category="experience",
         ),

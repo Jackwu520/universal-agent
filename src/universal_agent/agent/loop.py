@@ -889,10 +889,8 @@ class Agent(AgentSupport):
             # 让服务能核验提案的 source_event_seq 指向真实用户消息（重启后补偿同样有效）。
             service.record_session_events(task.id, self._log.events)  # type: ignore[attr-defined]
             self._project_requirements_change(task, turn=turn)
-            version = getattr(task, "requirements_version", None)
-            vtext = f"v{version}" if version is not None else "未标版本"
             self._brief_change_hint = (
-                f"[{task.id} 为已关联正式任务，要求版本 {vtext}] 规则：纯查询/继续/讨论/假设不改版本；"
+                f"[{task.id} 为已关联正式任务] 规则：纯查询/继续/讨论/假设不改版本；"
                 "只有用户明确要求'正式改成/输出改为/旧方案作废'等正式变更时，才可调用 "
                 "task_propose_brief_change 提交候选提案（MODEL 身份、不直接生效，须用户 PATCH 确认）。"
                 "是否提案由你判断，本提示不规定首动作。"
@@ -3106,6 +3104,10 @@ class Agent(AgentSupport):
         """
         goal = self._goal.get()
         if goal is None or goal.finished:
+            return None
+        # R04：Goal 保留旧会话与轻量目标能力；Context 2.0 下已绑定正式统一任务时，
+        # 任务状态核心块已由 UnifiedTask 呈现权威目标/相位，不再重复描述目标。
+        if self._config.context_2_0 and self._unified_task_for_session() is not None:
             return None
         return (
             f"有一个未完成的目标（{goal.phase}，修订 {goal.revision}，"

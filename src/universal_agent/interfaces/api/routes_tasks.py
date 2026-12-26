@@ -372,9 +372,10 @@ def register_task_routes(
         轮次（`CancelCause.USER`），后台轮次停掉后由驱动按既有规则落成 paused。
         带请求体时按 `scope` 执行并返回完整结果：
 
-        - `turn`：只取消当前在跑的轮次；
-        - `driver`：只停后台驱动（在途轮次取消，或把 active 目标暂停）；
-        - `all`：取消轮次 + 拒绝该会话待审批 + 暂停 active 目标。
+        - `turn`：只取消当前在跑的轮次（不暂停正式任务）；
+        - `driver`：只停后台驱动，并把绑定的正式任务落为可恢复的 paused；
+        - `all`：取消轮次 + 拒绝该会话待审批 + 暂停 active 目标与正式任务
+          （均不是终态取消，不把任务置为 CANCELLED）。
         """
         _require_admin_write(request, state, what="取消会话")
         rt = deps.get_runtime()
@@ -443,10 +444,11 @@ def register_task_routes(
                 elif current is not None:
                     goal_payload = current.model_dump(mode="json")
         task_paused = False
-        if scope in ("driver", "all") and not driver_inflight:
-            # R02/R03：正式任务为唯一权威——只暂停旧 Goal 会让绑定会话的
-            # UnifiedTask 继续被后台扫描调度；无在途轮次时同步暂停活动正式任务。
-            # 有在途轮次时交给驱动轮按用户取消规则落成 paused，这里不并发改状态。
+        if scope in ("driver", "all"):
+            # FIX-02：正式任务为唯一权威。是否暂停正式任务只由取消入口的显式
+            # scope（driver/all）决定，不能交给轮次按 cancel_cause=user 猜——
+            # scope=turn 只停当前轮次，不得把正式任务改为 PAUSED。
+            # 有在途轮次时同样在此落 paused（轮次被取消后不再改写业务状态）。
             unified = bound_task_for_session(rt.unified_tasks, session_id)
             if unified is not None and str(unified.status.value) in ("active", "blocked"):
                 try:

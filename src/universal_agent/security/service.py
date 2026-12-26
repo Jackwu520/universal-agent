@@ -939,7 +939,8 @@ class AuthorizationService:
         """R06：最终执行准入——handler 前一步才消费额度。
 
         `decide()` 保留原有 consume 语义供既有调用方使用；装配层把执行器的
-        `check_async` 换成只读预判（见 runtime_support._PrecheckAuthorizationPolicy），
+        `check_async` 换成只读预判（见 runtime_support._PrecheckAuthorizationPolicy，
+        其 check_async 直接复用 `UnifiedAuthorizationPolicy.peek` 的只读唯一实现），
         因此预检查/拒绝/审批超时/取消都不会走到这里，也就不会扣额度。
 
         返回 None 表示准入通过（无 grant 绑定时无需消费）；返回 DENY 决策表示
@@ -1523,6 +1524,7 @@ class AuthorizationService:
         tokens_revoked: list[str] = []
         resumes_invalidated: list[str] = []
         subagent_settlement: Any = None
+        settled_ok = True
         async with self._lock:
             now = self._clock.now()
             affected_approvals = [
@@ -1604,8 +1606,13 @@ class AuthorizationService:
                     if inspect.isawaitable(result):
                         result = await result
                     subagent_settlement = result
+                    if isinstance(result, dict) and (
+                        result.get("ok") is False or result.get("error")
+                    ):
+                        settled_ok = False
                 except Exception as exc:  # 子代理传播失败不影响授权结算，但必须留痕
-                    subagent_settlement = {"error": f"{type(exc).__name__}: {exc}"}
+                    settled_ok = False
+                    subagent_settlement = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                     async with self._lock:
                         self._record_audit(
                             AuditKind.RESUME_BLOCKED,
@@ -1615,7 +1622,10 @@ class AuthorizationService:
                         )
                         self._save()
         return {
-            "ok": True,
+            # FIX-02：部分结算（审批/授权已生效，子代理取消失败）不再冒充全部成功；
+            # 上层据此保留 settlement_pending，由既有启动补偿幂等重试，不重跑业务。
+            "ok": settled_ok,
+            "partial": not settled_ok,
             "task_id": task_id,
             "reason": reason,
             "actor": actor,

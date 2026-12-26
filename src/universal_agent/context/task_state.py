@@ -26,6 +26,7 @@ from universal_agent.memory.retrieval import tokenize
 from universal_agent.task.memory.render import (
     TaskRecord,
     TaskSnapshot,
+    render_condition,
 )
 
 # 单行上限：防止一条超长记录吃光整个任务状态预算。
@@ -185,6 +186,35 @@ def _duplicates_request(
     return False
 
 
+def todos_mirror_plan(todos: Sequence[Any] | None, unified_task: Any | None) -> bool:
+    """Todo 条目与正式 DAG 计划步骤一一精确对应时才算同一份计划（可安全去重）。
+
+    只做规范化后的逐字匹配（步骤 title 或 id）：任一条目对不上、重复映射同一计划步骤、
+    或计划不是 DAG 都返回 False，此时保留 Todo 展示，绝不凭“有 DAG”就吞掉会话规划。
+    """
+    plan = getattr(unified_task, "plan", None)
+    if plan is None or not getattr(plan, "is_dag", False):
+        return False
+    steps = list(getattr(plan, "steps", ()) or ())
+    todo_texts: list[str] = []
+    for item in todos or ():
+        raw = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+        norm = _normalized(str(raw or ""))
+        if norm:
+            todo_texts.append(norm)
+    if not todo_texts:
+        return False
+    step_keys = {_normalized(str(getattr(step, "title", "") or "")) for step in steps} | {
+        _normalized(str(getattr(step, "id", "") or "")) for step in steps
+    }
+    seen: set[str] = set()
+    for text in todo_texts:
+        if text not in step_keys or text in seen:
+            return False
+        seen.add(text)
+    return True
+
+
 def render_task_state(
     snapshot: TaskSnapshot,
     *,
@@ -214,6 +244,16 @@ def render_task_state(
     active_ids = {record.id for record in records}
     conflict_map = _conflict_map(records, active_ids)
     origin_label = "正式 Goal" if (origin or snapshot.current_origin) == "goal" else "轻量任务"
+    brief = getattr(unified_task, "brief", None)
+    unified_objective = str(getattr(brief, "objective", "") or "").strip()
+    unified_acceptance = list(getattr(brief, "acceptance", None) or [])
+    todo_mirrors_plan = todos_mirror_plan(todos, unified_task)
+
+    def _authority_copy(record: TaskRecord) -> bool:
+        """TaskMemory 里复制正式任务权威字段的记录（goal/acceptance），有统一任务时不再重复。"""
+        return record.kind == "goal" or (
+            record.kind == "constraint" and record.source.type in ("acceptance", "goal")
+        )
 
     # —— 核心块 ——
     core_lines: list[tuple[int, str]] = []
@@ -264,11 +304,14 @@ def render_task_state(
         if state_bits:
             core_lines.append((2, "四态：" + " · ".join(state_bits)))
 
-    # 目标原文：优先 Goal.objective，其次程序登记的 goal 记录，再退回原始任务消息。
-    # 原文过长时缩略并保留出处/回查入口（seq / R 记录号），避免目标原文占满整个核心块。
+    # 目标原文：正式任务以 UnifiedTask.brief.objective 为权威（由 UnifiedTaskSource 块
+    # 呈现），核心块不重复，只用于判断本轮用户输入是否与权威目标相同；没有统一任务时
+    # 沿用 Goal.objective → 程序登记的 goal 记录 → 原始任务消息的旧会话兼容顺序。
     objective_raw: str | None = None
     objective_text: str | None = None
-    if goal is not None:
+    if unified_task is not None:
+        objective_raw = unified_objective or None
+    elif goal is not None:
         objective = str(getattr(goal, "objective", "") or "").strip()
         if objective:
             objective_raw = objective
@@ -279,7 +322,7 @@ def render_task_state(
                 else ""
             )
             objective_text = f"目标：{clipped}{locator}"
-    if objective_text is None:
+    if unified_task is None and objective_text is None:
         goal_records = [record for record in records if record.kind == "goal"]
         if goal_records:
             objective_raw = goal_records[-1].text
@@ -296,10 +339,13 @@ def render_task_state(
         core_lines.append((1, objective_text))
 
     # 当前子任务：进行中的 Todo；没有则提示看本轮请求（与目标重复时不重复声明）。
+    # Todo 与正式 DAG 计划被证明一一对应时，计划由 UnifiedTask 权威呈现，不再重复；
+    # 轻量任务、非 DAG 会话与不对应 DAG 的会话内规划仍保留 Todo 展示。
+    state_todos = () if todo_mirrors_plan else (todos or ())
     current_subtask = next(
         (
             todo
-            for todo in (todos or [])
+            for todo in state_todos
             if str(getattr(todo, "status", "")).upper().endswith("IN_PROGRESS")
         ),
         None,
@@ -323,6 +369,8 @@ def render_task_state(
         {record.id: record for record in records if record.kind == "constraint"}.values(),
         key=_record_order,
     )
+    if unified_task is not None:
+        constraints = [record for record in constraints if not _authority_copy(record)]
     current_user_constraints = [record for record in constraints if record.author == "user"]
     if constraints:
         core_lines.append((2, "关键约束（权威原文，不得被模型笔记改写）："))
@@ -336,10 +384,17 @@ def render_task_state(
                 )
             )
 
+    # 权威验收条件：有统一任务时以 UnifiedTask.brief.acceptance 为准，不让旧 Goal 副本重复出现。
+    if unified_task is not None and unified_acceptance:
+        rendered_acceptance = "；".join(
+            render_condition(condition) for condition in unified_acceptance
+        )
+        core_lines.append((4, f"验收条件（统一任务权威）：{_clip(rendered_acceptance, 400)}"))
+
     # 真实进度：已完成的 Todo 与程序核验的完成证据分开列，绝不把打勾当验收。
     done_todos = [
         _clip(str(getattr(todo, "content", "")), 100)
-        for todo in (todos or [])
+        for todo in state_todos
         if str(getattr(todo, "status", "")).upper().endswith("COMPLETED")
     ]
     if done_todos:
@@ -457,4 +512,5 @@ __all__ = [
     "TaskStateBudgetError",
     "build_strategy_hint",
     "render_task_state",
+    "todos_mirror_plan",
 ]

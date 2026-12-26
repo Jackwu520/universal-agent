@@ -1241,7 +1241,7 @@ class TaskMemoryService:
         conditions = list(getattr(acceptance, "conditions", []) or []) if acceptance else []
         if conditions:
             rendered = "验收条件：" + "；".join(
-                _render_condition(condition) for condition in conditions
+                render_condition(condition) for condition in conditions
             )
             version = int(getattr(acceptance, "version", 1) or 1)
             existing_acc = [
@@ -1836,7 +1836,8 @@ def _unrelated_composite_clauses(old_text: str, new_sentence: str) -> list[str]:
     return clauses
 
 
-def _render_condition(condition: Any) -> str:
+def render_condition(condition: Any) -> str:
+    """渲染一条权威验收条件；task_state 统一任务投影复用同一实现。"""
     kind = str(getattr(condition, "kind", "") or "")
     path = str(getattr(condition, "path", "") or "")
     if kind.upper().endswith("FILE_EXISTS"):
@@ -1860,4 +1861,5 @@ __all__ = [
     "TaskRecord",
     "TaskSnapshot",
     "fold_task_state",
+    "render_condition",
 ]

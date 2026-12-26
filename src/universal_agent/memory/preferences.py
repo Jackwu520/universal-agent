@@ -1,24 +1,25 @@
 """偏好工具（P2-2）：preference_list / preference_write / preference_remove。
 
-薄封装，复用 `MemoryStore` 的 preference 记录（kind="preference"）与既有的
-作用域可见性、预算与落盘语义。与 `memory_*` 共用同一份数据，互不分裂。
+薄封装：复用 `MemoryStore` 中 kind="preference" 的记录，写入/更新/删除统一走
+`memory.store` 的 `remember_memory` / `update_memory` / `forget_memory` 公共操作，
+共享同一套预算校验、作用域可见性与落盘语义。与 `memory_*` 共用同一份数据。
 """
 
 from __future__ import annotations
-
-from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
 from universal_agent.memory.scope import MemoryScope
 from universal_agent.memory.store import (
-    PREFERENCE_BUDGET_CHARS,
     MemoryForbidden,
     MemoryInactive,
     MemoryNotFound,
     MemoryRecord,
     MemoryStore,
+    forget_memory,
     preference_line,
+    remember_memory,
+    update_memory,
 )
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.types import ToolContext, ToolDefinition, ToolOutcome
@@ -58,7 +59,7 @@ def build_preference_tools(
         items = store.preferences(scopes=gateway.visible)
         if not items:
             return ToolOutcome(content="（没有偏好记录）", value={"count": 0, "ids": []})
-        body = "\n".join(f"- [{item.id}] {item.text}" for item in items)
+        body = "\n".join(preference_line(item) for item in items)
         return ToolOutcome(
             content=body,
             value={"count": len(items), "ids": [item.id for item in items]},
@@ -68,31 +69,23 @@ def build_preference_tools(
         text = args.text.strip()
         if not text:
             return ToolOutcome(content="偏好内容不能为空", is_error=True)
-        probe = MemoryRecord(id="m_00000000", text=text, created=datetime.now(UTC))
-        if len(preference_line(probe)) + 1 > PREFERENCE_BUDGET_CHARS:
-            return ToolOutcome(
-                content=(
-                    f"这条偏好太长（单条上限 {PREFERENCE_BUDGET_CHARS} 字，含 id 前缀）。"
-                    "偏好要短，每轮都会占 system 预算。"
-                ),
-                is_error=True,
-            )
         visible = gateway.visible
         target = args.id.strip()
         try:
             if target:
+                # 只能改偏好：其它 kind 的 id 一律按"找不到偏好"处理。
                 existing = next(
                     (item for item in store.preferences(scopes=visible) if item.id == target),
                     None,
                 )
                 if existing is None:
                     return _not_found(target)
-                record = store.update(target, text, None, scopes=visible)
+                record = update_memory(store, target, text, None, scopes=visible)
                 return ToolOutcome(
                     content=f"updated preference {record.id}",
                     value={"id": record.id, "updated": True},
                 )
-            record = store.remember(text, (), kind="preference", scopes=visible)
+            record = remember_memory(store, text, (), kind="preference", scopes=visible)
         except MemoryForbidden:
             return ToolOutcome(
                 content=f"preference not accessible from the current scope: {target}",
@@ -105,6 +98,7 @@ def build_preference_tools(
         except MemoryNotFound:
             return _not_found(target)
         except ValueError as exc:
+            # 预算超限（MemoryBudgetError 是其子类）与空文本走同一个出口。
             return ToolOutcome(content=str(exc), is_error=True)
         except OSError:
             return ToolOutcome(
@@ -137,7 +131,7 @@ def build_preference_tools(
                 )
             record = matches[0]
         try:
-            store.forget(record.id, scopes=visible)
+            forget_memory(store, record.id, scopes=visible)
         except MemoryForbidden:
             return ToolOutcome(
                 content=f"preference not accessible from the current scope: {record.id}",
