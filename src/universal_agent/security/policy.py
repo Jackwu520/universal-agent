@@ -19,7 +19,8 @@ from universal_agent.security.permission import (
 from universal_agent.security.service import AuthorizationService
 
 
-def _to_decision(result: AuthorizationDecision, *, task_id: str | None = None) -> Decision:
+def to_decision(result: AuthorizationDecision, *, task_id: str | None = None) -> Decision:
+    """把授权服务判定逐字段映射为执行器认识的 `Decision`（唯一实现）。"""
     return Decision(
         kind=result.kind,
         reason=result.reason,
@@ -31,6 +32,10 @@ def _to_decision(result: AuthorizationDecision, *, task_id: str | None = None) -
         task_id=task_id,
         must_confirm=result.must_confirm,
     )
+
+
+# 兼容别名：保持原有模块私有名可被引用，行为与 `to_decision` 完全一致。
+_to_decision = to_decision
 
 
 class UnifiedAuthorizationPolicy(Policy):
@@ -62,7 +67,7 @@ class UnifiedAuthorizationPolicy(Policy):
     async def check_async(
         self, tool: str, arguments: dict[str, Any], danger: DangerLevel
     ) -> Decision:
-        return _to_decision(
+        return to_decision(
             await self._service.decide(
                 tool,
                 arguments,
@@ -76,7 +81,7 @@ class UnifiedAuthorizationPolicy(Policy):
         )
 
     def peek(self, tool: str, arguments: dict[str, Any], danger: DangerLevel) -> Decision:
-        return _to_decision(
+        return to_decision(
             self._service.peek_decide(
                 tool,
                 arguments,
