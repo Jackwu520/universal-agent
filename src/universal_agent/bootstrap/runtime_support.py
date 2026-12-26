@@ -67,7 +67,6 @@ from universal_agent.proactive.contracts import (
     DecisionClaim,
     DecisionClaimStatus,
 )
-from universal_agent.security.contracts import AuthorizationDecision
 from universal_agent.security.permission import (
     ApprovalOutcome,
     ApprovalRequest,
@@ -79,7 +78,7 @@ from universal_agent.security.permission import (
     Policy,
     narrow_permission,
 )
-from universal_agent.security.policy import UnifiedAuthorizationPolicy
+from universal_agent.security.policy import UnifiedAuthorizationPolicy, to_decision
 from universal_agent.session.log import SessionLog
 from universal_agent.session.projection import plan_mode_of
 from universal_agent.session.repair import (
@@ -167,21 +166,6 @@ _OWNED_ALLOWED_WRITE_TOOLS: frozenset[str] = frozenset(
 MCP_DRAIN_TIMEOUT_S = 5.0
 
 
-def _authz_decision(result: AuthorizationDecision, task_id: str | None) -> Decision:
-    """把服务判定转成执行器认识的 Decision（与 policy._to_decision 同口径）。"""
-    return Decision(
-        kind=result.kind,
-        reason=result.reason,
-        rule=result.rule,
-        remember=result.remember,
-        risk=result.risk.value,
-        grant_id=result.grant_id,
-        approval_id=result.approval_id,
-        task_id=task_id,
-        must_confirm=result.must_confirm,
-    )
-
-
 class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
     """R06：check_async 只做只读预判，额度留到 handler 前的 finalize_admission。
 
@@ -193,7 +177,7 @@ class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
     async def check_async(
         self, tool: str, arguments: dict[str, Any], danger: DangerLevel
     ) -> Decision:
-        return _authz_decision(
+        return to_decision(
             self._service.peek_decide(
                 tool,
                 arguments,
@@ -203,7 +187,7 @@ class _PrecheckAuthorizationPolicy(UnifiedAuthorizationPolicy):
                 subject=self._subject,
                 mode=self._base_mode,
             ),
-            self._task_id,
+            task_id=self._task_id,
         )
 
 
@@ -1397,7 +1381,7 @@ class RuntimeSupport:
             )
             if result is None:
                 return None
-            final = _authz_decision(result, decision.task_id)
+            final = to_decision(result, task_id=decision.task_id)
             # 保留执行器在预判之后附加的审批/任务绑定，避免拒绝结果丢失上下文。
             return final.model_copy(
                 update={
