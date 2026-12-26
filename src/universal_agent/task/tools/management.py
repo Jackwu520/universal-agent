@@ -3,6 +3,7 @@
 工具层只通过 `ToolContext.services["unified_task"]` 拿到服务，不 import runtime 实现。
 所有写操作默认以 MODEL 身份执行：可以创建轻量任务、写/改执行计划、推进自己的步骤、
 提议自主方向；不能改用户任务书、验收条件、启用自主执行或声明核验通过。
+MODEL 写操作只能作用于主会话为当前会话的任务（F-17）；只读 list/get/ready 保留全局可见。
 R08 起 `task_propose_brief_change` 只能把自然语言变更登记为 MODEL 候选提案，
 正式生效只走可信用户的 PATCH /tasks/{id}/brief，模型工具没有该入口。
 """
@@ -152,6 +153,23 @@ def _state_hint(service: UnifiedTaskService, session_id: str) -> str:
     )
 
 
+def _other_session(
+    service: UnifiedTaskService, task_id: str, session_id: str
+) -> ToolOutcome | None:
+    """模型写操作只能作用于主会话为当前会话的任务（F-17）。
+
+    任务不存在时返回 None，交由后续服务调用给出既有 TASK_NOT_FOUND 语义。
+    只读查询（list/get/ready）不走此检查，保留全局可见。
+    """
+    task = service.get(task_id)
+    if task is None or task.links.primary_session_id == session_id:
+        return None
+    return _fail(
+        f"task {task_id!r} belongs to another session；{_state_hint(service, session_id)}",
+        forbidden=True,
+    )
+
+
 def _evidence(raw: object) -> tuple[AcceptanceCondition, ...]:
     """解析模型提议的步骤证据：只允许文件型条件。
 
@@ -208,30 +226,60 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                     args.name or args.task_id or "model-task",
                     args.objective,
                     actor=TaskActor.MODEL,
+                    session_id=ctx.session_id,
                 )
                 return ToolOutcome(content=f"created {task.id}", value=_render(task))
+            denied = _other_session(service, task_id, ctx.session_id)
+            if denied is not None:
+                return denied
             if action == "bind_session":
+                if args.session_id != ctx.session_id:
+                    return _fail(
+                        f"model cannot bind task {task_id!r} to another session；"
+                        f"{_state_hint(service, ctx.session_id)}",
+                        forbidden=True,
+                    )
                 task = service.bind_session(task_id, args.session_id)
                 return ToolOutcome(content=f"bound {task.id}", value=_render(task))
             if action == "pause":
-                task = service.pause(task_id, actor=TaskActor.MODEL, reason=args.reason)
+                task = service.pause(
+                    task_id,
+                    actor=TaskActor.MODEL,
+                    reason=args.reason,
+                    session_id=ctx.session_id,
+                )
                 return ToolOutcome(content=f"paused {task.id}", value=_render(task))
             if action == "resume":
-                task = service.resume(task_id, actor=TaskActor.MODEL)
+                task = service.resume(task_id, actor=TaskActor.MODEL, session_id=ctx.session_id)
                 return ToolOutcome(content=f"resumed {task.id}", value=_render(task))
             if action == "cancel":
-                task = service.cancel(task_id, actor=TaskActor.MODEL, reason=args.reason)
+                task = service.cancel(
+                    task_id,
+                    actor=TaskActor.MODEL,
+                    reason=args.reason,
+                    session_id=ctx.session_id,
+                )
                 return ToolOutcome(content=f"cancelled {task.id}", value=_render(task))
             if action == "archive":
-                task = service.archive(task_id, actor=TaskActor.MODEL)
+                task = service.archive(task_id, actor=TaskActor.MODEL, session_id=ctx.session_id)
                 return ToolOutcome(content=f"archived {task.id}", value=_render(task))
             if action == "declare_complete":
                 # 模型只能声明；verified 由核验器/用户决定，工具不暴露这个开关。
                 verification = TaskVerification(verified=False, reason=args.reason)
-                task = service.complete(task_id, verification, actor=TaskActor.MODEL)
+                task = service.complete(
+                    task_id,
+                    verification,
+                    actor=TaskActor.MODEL,
+                    session_id=ctx.session_id,
+                )
                 return ToolOutcome(content=f"declared {task.id}", value=_render(task))
             if action == "propose_autonomy":
-                task = service.propose_autonomy(task_id, args.direction)
+                task = service.propose_autonomy(
+                    task_id,
+                    args.direction,
+                    actor=TaskActor.MODEL,
+                    session_id=ctx.session_id,
+                )
                 return ToolOutcome(content=f"proposed {task.id}", value=_render(task))
         except ValueError as exc:
             forbidden = getattr(exc, "code", "") in {
@@ -249,6 +297,10 @@ def build_unified_task_tools() -> list[ToolDefinition]:
         action = str(args.action)
         current = service.current_for_session(ctx.session_id)
         task_id = args.task_id or (current.id if current is not None else "")
+        if action != "ready":
+            denied = _other_session(service, task_id, ctx.session_id)
+            if denied is not None:
+                return denied
         try:
             if action == "ready":
                 ready = service.ready_steps(task_id)
@@ -307,6 +359,9 @@ def build_unified_task_tools() -> list[ToolDefinition]:
             return _fail("unified task service is not available in this context")
         current = service.current_for_session(ctx.session_id)
         task_id = args.task_id or (current.id if current is not None else "")
+        denied = _other_session(service, task_id, ctx.session_id)
+        if denied is not None:
+            return denied
         patch: dict[str, Any] = {}
         for key in ("objective", "requirements", "constraints", "deliverables", "acceptance"):
             value = getattr(args, key)
@@ -319,6 +374,7 @@ def build_unified_task_tools() -> list[ToolDefinition]:
                 reason=args.reason,
                 source_event_seq=args.source_event_seq,
                 expected_revision=args.expected_revision,
+                session_id=ctx.session_id,
             )
         except ValueError as exc:
             forbidden = getattr(exc, "code", "") in {

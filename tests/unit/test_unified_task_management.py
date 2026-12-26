@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from universal_agent.kernel.clock import FrozenClock
+from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
     AcceptanceKind,
@@ -414,6 +415,7 @@ async def test_task_manage_get_exposes_stage_results_on_demand(tmp_path: Path) -
 async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:
     svc = _svc(tmp_path)
     _user_task(svc)
+    svc.bind_session("t1", "session-1")
     tools = {definition.name: definition for definition in build_unified_task_tools()}
     ctx = ToolContext(
         session_id="session-1",
@@ -451,6 +453,224 @@ async def test_tool_surface_enforces_model_boundaries(tmp_path: Path) -> None:
     )
     assert forbidden.is_error is False  # 模型可以建轻量任务，但不能设定用户验收条件
     assert svc.get("t2").brief.acceptance == []
+
+
+# —— F-17：模型不得越权操作其他会话任务 ——
+
+
+def _tool_ctx(session_id: str, svc: UnifiedTaskService) -> ToolContext:
+    return ToolContext(
+        session_id=session_id,
+        turn=1,
+        step=1,
+        services={"unified_task": svc},
+    )
+
+
+async def test_model_task_manage_rejects_cross_session_tasks(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc, "other-active")
+    svc.bind_session("other-active", "session-other")
+    _user_task(svc, "other-paused")
+    svc.bind_session("other-paused", "session-other")
+    svc.pause("other-paused", actor=TaskActor.USER)
+    _user_task(svc, "other-done")
+    svc.bind_session("other-done", "session-other")
+    svc.complete("other-done", TaskVerification(verified=True, reason="核验通过"))
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = _tool_ctx("session-1", svc)
+    manage = tools["task_manage"]
+
+    denied = [
+        await manage.handler(ctx, manage.args_model(action="pause", task_id="other-active")),
+        await manage.handler(
+            ctx,
+            manage.args_model(action="resume", task_id="other-paused"),
+        ),
+        await manage.handler(ctx, manage.args_model(action="cancel", task_id="other-active")),
+        await manage.handler(
+            ctx,
+            manage.args_model(action="archive", task_id="other-done"),
+        ),
+        await manage.handler(
+            ctx,
+            manage.args_model(action="declare_complete", task_id="other-active"),
+        ),
+        await manage.handler(
+            ctx,
+            manage.args_model(
+                action="propose_autonomy", task_id="other-active", direction="越权方向"
+            ),
+        ),
+        await manage.handler(
+            ctx,
+            manage.args_model(
+                action="bind_session", task_id="other-active", session_id="session-1"
+            ),
+        ),
+    ]
+    for outcome in denied:
+        assert outcome.is_error is True
+        assert outcome.code == str(ErrorCode.TOOL_DENIED)
+
+    active = svc.get("other-active")
+    assert active is not None
+    assert active.status is UnifiedTaskStatus.ACTIVE
+    assert active.verification is None
+    assert active.autonomy.direction == ""
+    assert active.autonomy.enabled is False
+    assert active.links.primary_session_id == "session-other"
+    paused = svc.get("other-paused")
+    assert paused is not None and paused.status is UnifiedTaskStatus.PAUSED
+    done = svc.get("other-done")
+    assert done is not None and done.status is UnifiedTaskStatus.COMPLETED
+
+    # 错误码与既有 TASK_FORBIDDEN 拒绝路径一致（同一 tools 错误码体系）。
+    _user_task(svc, "own-archived")
+    svc.bind_session("own-archived", "session-1")
+    svc.complete("own-archived", TaskVerification(verified=True, reason="核验通过"))
+    svc.archive("own-archived", actor=TaskActor.USER)
+    existing_forbidden = await manage.handler(
+        ctx, manage.args_model(action="declare_complete", task_id="own-archived")
+    )
+    assert existing_forbidden.is_error is True
+    assert existing_forbidden.code == str(ErrorCode.TOOL_DENIED)
+    assert all(outcome.code == existing_forbidden.code for outcome in denied)
+
+    # 只读路径保留全局可见：list/get 不受归属限制，区分于写操作。
+    listed = await manage.handler(ctx, manage.args_model(action="list"))
+    assert listed.is_error is False
+    assert {"other-active", "other-paused", "other-done"} <= {
+        item["id"] for item in listed.value["tasks"]
+    }
+    fetched = await manage.handler(ctx, manage.args_model(action="get", task_id="other-active"))
+    assert fetched.is_error is False
+    assert fetched.value["id"] == "other-active"
+
+
+async def test_model_ownership_guard_only_restricts_model_actor(tmp_path: Path) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc, "other")
+    svc.bind_session("other", "session-other")
+    _user_task(svc, "unbound")
+
+    # 用户/API 与 SYSTEM 入口不受归属校验限制；无会话上下文的受信任调用保持可用。
+    assert svc.pause("other", actor=TaskActor.USER, session_id="session-1").status is (
+        UnifiedTaskStatus.PAUSED
+    )
+    assert svc.resume("other", actor=TaskActor.SYSTEM).status is UnifiedTaskStatus.ACTIVE
+    assert svc.pause("other", actor=TaskActor.SYSTEM).status is UnifiedTaskStatus.PAUSED
+
+    # MODEL 带会话上下文时：跨会话任务与无归属任务均拒绝。
+    with pytest.raises(TaskManagementError) as other_exc:
+        svc.resume("other", actor=TaskActor.MODEL, session_id="session-1")
+    assert other_exc.value.code == "TASK_FORBIDDEN"
+    with pytest.raises(TaskManagementError) as unbound_exc:
+        svc.pause("unbound", actor=TaskActor.MODEL, session_id="session-1")
+    assert unbound_exc.value.code == "TASK_FORBIDDEN"
+    assert svc.get("unbound").status is UnifiedTaskStatus.ACTIVE
+
+
+async def test_model_owns_current_session_task_and_preserves_cancel_cascade(
+    tmp_path: Path,
+) -> None:
+    svc = _svc(tmp_path)
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = _tool_ctx("session-1", svc)
+    manage = tools["task_manage"]
+
+    created = await manage.handler(
+        ctx,
+        manage.args_model(
+            action="create", task_id="model-created", name="模型任务", objective="本会话任务"
+        ),
+    )
+    assert created.is_error is False
+    # 模型创建的轻量任务归属当前会话，不能再被其他会话的模型操作。
+    assert svc.get("model-created").links.primary_session_id == "session-1"
+
+    _user_task(svc, "mine")
+    svc.bind_session("mine", "session-1")
+    paused = await manage.handler(ctx, manage.args_model(action="pause", task_id="mine"))
+    assert paused.is_error is False and svc.get("mine").status is UnifiedTaskStatus.PAUSED
+    resumed = await manage.handler(ctx, manage.args_model(action="resume", task_id="mine"))
+    assert resumed.is_error is False and svc.get("mine").status is UnifiedTaskStatus.ACTIVE
+    declared = await manage.handler(
+        ctx, manage.args_model(action="declare_complete", task_id="mine", reason="自报完成")
+    )
+    assert declared.is_error is False
+    assert svc.get("mine").verification is not None
+    assert svc.get("mine").verification.verified is False
+
+    # 子任务绑定另一个会话：模型取消自己的父任务仍应级联取消子任务。
+    svc.create(
+        "child",
+        "子任务",
+        "子代理执行",
+        source=TaskSource.SUBAGENT,
+        parent_id="mine",
+        session_id="child-session",
+    )
+    cancelled = await manage.handler(ctx, manage.args_model(action="cancel", task_id="mine"))
+    assert cancelled.is_error is False
+    assert svc.get("mine").status is UnifiedTaskStatus.CANCELLED
+    assert svc.get("child").status is UnifiedTaskStatus.CANCELLED
+
+    archived = await manage.handler(ctx, manage.args_model(action="archive", task_id="mine"))
+    assert archived.is_error is False
+    assert svc.get("mine").status is UnifiedTaskStatus.ARCHIVED
+
+
+async def test_model_plan_and_brief_writes_reject_other_session_but_reads_stay_global(
+    tmp_path: Path,
+) -> None:
+    svc = _svc(tmp_path)
+    _user_task(svc, "other")
+    svc.bind_session("other", "session-other")
+    svc.set_plan("other", [_step("a")], mode=PlanMode.LIGHTWEIGHT)
+    tools = {definition.name: definition for definition in build_unified_task_tools()}
+    ctx = _tool_ctx("session-1", svc)
+
+    ready = await tools["task_plan"].handler(
+        ctx, tools["task_plan"].args_model(task_id="other", action="ready")
+    )
+    assert ready.is_error is False
+    assert [step["id"] for step in ready.value["steps"]] == ["a"]
+
+    rejected = await tools["task_plan"].handler(
+        ctx,
+        tools["task_plan"].args_model(
+            task_id="other",
+            action="set",
+            mode="lightweight",
+            steps=[{"id": "b"}],
+        ),
+    )
+    assert rejected.is_error is True
+    assert rejected.code == str(ErrorCode.TOOL_DENIED)
+    started = await tools["task_plan"].handler(
+        ctx, tools["task_plan"].args_model(task_id="other", action="start", step_id="a")
+    )
+    assert started.is_error is True
+    assert started.code == str(ErrorCode.TOOL_DENIED)
+    task = svc.get("other")
+    assert task is not None
+    assert [step.id for step in task.plan.steps] == ["a"]
+    assert task.plan.steps[0].status is PlanStepStatus.PENDING
+
+    proposal = await tools["task_propose_brief_change"].handler(
+        ctx,
+        tools["task_propose_brief_change"].args_model(
+            task_id="other",
+            objective="越权改写",
+            reason="越权",
+            source_event_seq=0,
+        ),
+    )
+    assert proposal.is_error is True
+    assert proposal.code == str(ErrorCode.TOOL_DENIED)
+    assert svc.get("other").brief.objective == "完成 other"
+    assert svc.get("other").brief_change_proposal is None
 
 
 def test_model_advance_only_declares_step_completion(tmp_path: Path) -> None:
