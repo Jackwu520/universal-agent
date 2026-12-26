@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import io
+import os
 import wave
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,35 @@ async def test_text_to_speech_auto_filename(tmp_path: Path) -> None:
     assert rel.startswith(f"{AUDIO_DIR_REL}/tts-")
     assert rel.endswith(".wav")
     assert (root / rel).read_bytes() == WAV_BYTES
+
+
+@pytest.mark.asyncio
+async def test_text_to_speech_write_failure_leaves_no_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """落盘走原子写：替换中断时原有 WAV 保持完整，不留半截文件与临时文件。"""
+    root, ctx, _voice, tools = _env(tmp_path)
+    audio_dir = root / AUDIO_DIR_REL
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    old = b"old-wav-bytes"
+    (audio_dir / "greeting.wav").write_bytes(old)
+
+    real_replace = os.replace
+
+    def fail_replace(src: object, dst: object) -> None:
+        if ".tmp." in Path(str(src)).name:
+            raise PermissionError("simulated replace contention")
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    tool = tools["text_to_speech"]
+    outcome = await tool.handler(ctx, tool.args_model(text="你好世界", filename="greeting"))
+
+    assert outcome.is_error is True
+    assert outcome.code == str(ErrorCode.EXEC_FAILED)
+    assert "写入语音文件失败" in outcome.content
+    assert (audio_dir / "greeting.wav").read_bytes() == old
+    assert [p.name for p in audio_dir.iterdir() if ".tmp." in p.name] == []
 
 
 @pytest.mark.asyncio

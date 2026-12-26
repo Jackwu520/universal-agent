@@ -26,6 +26,7 @@ from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field, field_validator
 
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.local import LocalExecution
@@ -85,7 +86,7 @@ class CognitionStore:
     def save(self, index: dict[str, Any]) -> None:
         path = self.index_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(path, json.dumps(index, ensure_ascii=False, indent=2))
 
     # ---------------------------------------------------------- 忽略与扫描
 

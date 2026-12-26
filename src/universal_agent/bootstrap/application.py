@@ -105,6 +105,7 @@ from universal_agent.kernel.errors import (
     ConfigError,
     SessionError,
 )
+from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.kernel.ids import (
     SessionId,
     new_session_id,
@@ -2365,9 +2366,9 @@ class Runtime(RuntimeSupport):
     def _persist_workspace_choice(self, candidate: Path) -> None:
         """把当前工作区写进 data_dir，供下次启动恢复。写失败只降级记日志。"""
         try:
-            self._workspace_state_path.write_text(
+            atomic_write_text(
+                self._workspace_state_path,
                 json.dumps({"workspace": str(candidate)}, ensure_ascii=False),
-                encoding="utf-8",
             )
         except OSError as exc:
             _LOGGER.warning("工作区选择持久化失败（本次切换不受影响）：%s", exc)
@@ -2619,9 +2620,7 @@ class Runtime(RuntimeSupport):
             # Skill 启停偏好与能力组同存一份：重启后按 `skill:<name>` 恢复（TASK-03）。
             for skill in self.skills.all():
                 payload[f"skill:{skill.name}"] = self.skills.is_enabled(skill.name)
-            self._world_state.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            atomic_write_text(self._world_state, json.dumps(payload, ensure_ascii=False, indent=2))
         except OSError as exc:  # pragma: no cover - 磁盘满/只读盘
             _LOGGER.warning("写 %s 失败，本次开关状态重启后会丢：%s", self._world_state, exc)
 
