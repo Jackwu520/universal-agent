@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api } from '../../core/api/client'
 import type { WorkspaceOption } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
+import { useEscape } from '../../shared/useDismiss'
 
 export interface NewSessionInput {
   title: string
@@ -27,7 +29,6 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
   const [selected, setSelected] = useState<string>('personal')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const boxRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -45,13 +46,7 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
     }
   }, [])
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [busy, onClose])
+  useEscape(!busy, onClose)
 
   const submit = async () => {
     if (busy) return
@@ -77,20 +72,13 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
   }
 
   return (
-    <div
-      className="newsession"
-      onClick={() => {
-        if (!busy) onClose()
-      }}
+    <Modal
+      onClose={onClose}
+      label="新建会话"
+      className="newsession__box"
+      backdropClosable={!busy}
+      escapeClosable={false}
     >
-      <div
-        className="newsession__box"
-        ref={boxRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label="新建会话"
-        onClick={(event) => event.stopPropagation()}
-      >
         <div className="newsession__head">
           <h2 className="newsession__title">新建会话</h2>
           <button
@@ -165,7 +153,6 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
             {busy ? '创建中…' : '创建会话'}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   )
 }

@@ -24,11 +24,17 @@ from universal_agent.model.adapter import (
     LlmAdapter,
     LlmConcurrency,
 )
-from universal_agent.model.catalog import ModelCatalog, ModelProfile
+from universal_agent.model.catalog import (
+    ModelCatalog,
+    ModelProfile,
+    _env_bool,
+    _parse_size,
+)
 from universal_agent.model.fold import fold_chunks
 from universal_agent.model.openai_compat import (
     OpenAiCompatAdapter,
     OpenAiCompatConfig,
+    is_loopback_url,
 )
 from universal_agent.model.types import (
     LlmRequest,
@@ -274,29 +280,59 @@ class LlmRegistry:
             raise ConfigError(f"missing llm env: {', '.join(missing)}")
 
         provider = env.get("UA_LLM_PROVIDER") or "openai_compat"
-        reasoning_effort = (env.get("UA_LLM_REASONING_EFFORT") or "").strip()
-        config = OpenAiCompatConfig(
-            base_url=env["UA_LLM_BASE_URL"],
-            api_key=SecretStr(env["UA_LLM_API_KEY"]),
-            usage_schema="anthropic" if env.get("UA_LLM_USAGE_SCHEMA") == "anthropic" else "openai",
-            timeout=float(env.get("UA_LLM_TIMEOUT") or 120),
-            session_header=env.get("UA_LLM_SESSION_HEADER") or None,
-            # 默认不发这个字段：云端网关会 400 拒绝不认识的字段。本地 Ollama 的 /v1 只认
-            # `reasoning_effort`（`think: false` 与 `/no_think` 都被忽略），不关思考的话
-            # qwen3.5:9b 会把 max_tokens 全花在思维链上、正文为空。
-            extra_body={"reasoning_effort": reasoning_effort} if reasoning_effort else {},
+        # ModelProfile.from_env 面向迁移、非法值宽容回退；from_env 保留原 ValueError/ConfigError 口径。
+        timeout = float(env.get("UA_LLM_TIMEOUT") or 120)
+        max_tokens_raw = env.get("UA_LLM_MAX_TOKENS")
+        max_tokens = int(max_tokens_raw) if max_tokens_raw else None
+        for name in ("UA_LLM_CONTEXT_WINDOW", "UA_LLM_MAX_OUTPUT_TOKENS"):
+            raw = (env.get(name) or "").strip()
+            if raw:
+                _positive_size(raw, name=name)
+        for name in ("UA_LLM_REASONING_IN_OUTPUT", "UA_LLM_IMAGES"):
+            raw = (env.get(name) or "").strip().lower()
+            if raw:
+                _env_bool(raw, strict=True, name=name)
+
+        profile = ModelProfile.from_env(env)
+        if profile is None:  # pragma: no cover - 上面 missing 已挡
+            raise ConfigError(f"missing llm env: {', '.join(missing)}")
+        profile = profile.model_copy(
+            update={
+                "provider": provider,
+                "timeout": timeout,
+                "max_tokens": max_tokens if max_tokens is not None else 2048,
+            }
         )
+        capability = _capability_from_profile(profile)
+        cap_updates: dict[str, Any] = {}
+        if not (env.get("UA_LLM_IMAGES") or "").strip():
+            # env 未声明图片开关时保持 unknown（None），而不是迁移档案的 False。
+            cap_updates["image_input"] = None
+        declared = any(
+            (env.get(k) or "").strip()
+            for k in (
+                "UA_LLM_CONTEXT_WINDOW",
+                "UA_LLM_MAX_OUTPUT_TOKENS",
+                "UA_LLM_REASONING_IN_OUTPUT",
+                "UA_LLM_IMAGES",
+            )
+        )
+        cap_updates["source"] = "explicit" if declared else "unknown"
+        cap_updates["note"] = "from UA_LLM_* env" if declared else "no explicit capability env"
+        capability = capability.model_copy(update=cap_updates)
+        selection = _selection_from_profile(profile).model_copy(
+            update={"provider": provider, "capability": capability}
+        )
+        # 负责人决策：UA_LLM_MAX_TOKENS 缺省保持 None（不引入迁移档案的 2048）。
+        if max_tokens is None:
+            selection.params.pop("max_tokens", None)
+
         registry = cls()
         registry.register(
-            OpenAiCompatAdapter(config, transport=transport),
+            OpenAiCompatAdapter(_config_from_profile(profile), transport=transport),
             name=provider,
-            make_default=ModelSelection(
-                provider=provider,
-                model=env["UA_LLM_MODEL"],
-                params=_params_from_env(env),
-                capability=_capability_from_env(env),
-            ),
-            local=_url_is_local(env["UA_LLM_BASE_URL"]),
+            make_default=selection,
+            local=is_loopback_url(env["UA_LLM_BASE_URL"]),
         )
         return registry
 
@@ -325,7 +361,7 @@ class LlmRegistry:
                 OpenAiCompatAdapter(_config_from_profile(profile), transport=transport),
                 name=profile.id,
                 make_default=selection if profile.id == default.id else None,
-                local=_url_is_local(profile.base_url),
+                local=is_loopback_url(profile.base_url),
             )
             registry._selections[profile.id] = selection
         registry._default = registry._selections[default.id]
@@ -333,13 +369,6 @@ class LlmRegistry:
         if aux is not None:
             registry._aux = registry._selections[aux.id]
         return registry
-
-
-def _url_is_local(base_url: str) -> bool:
-    host = (base_url or "").strip().lower()
-    return host.startswith(
-        ("http://127.0.0.1", "http://localhost", "http://[::1]", "https://127.0.0.1")
-    )
 
 
 def _config_from_profile(profile: ModelProfile) -> OpenAiCompatConfig:
@@ -386,72 +415,9 @@ def _selection_from_profile(profile: ModelProfile) -> ModelSelection:
     )
 
 
-_SIZE_UNIT = {"k": 1_000, "m": 1_000_000}
-
-
 def _positive_size(raw: str, *, name: str) -> int:
     """`4k` / `0.5m` / `32768` → 正整数；写坏了直接 `ConfigError`，不猜。"""
-    text = raw.strip().lower().replace("_", "").replace(",", "")
-    scale = 1
-    if text and text[-1] in _SIZE_UNIT:
-        scale = _SIZE_UNIT[text[-1]]
-        text = text[:-1]
-    try:
-        value = float(text)
-    except ValueError as exc:
-        raise ConfigError(f"invalid {name}={raw!r}; expected e.g. 4k / 0.5m / 32768") from exc
-    if value <= 0:
-        raise ConfigError(f"invalid {name}={raw!r}; must be positive")
-    return int(value * scale)
-
-
-def _capability_from_env(env: Mapping[str, str]) -> ModelCapability:
-    """从 `UA_LLM_*` 读显式能力声明。缺省即 `unknown`，不静默给默认窗口。"""
-    window_raw = (env.get("UA_LLM_CONTEXT_WINDOW") or "").strip()
-    output_raw = (env.get("UA_LLM_MAX_OUTPUT_TOKENS") or "").strip()
-    reasoning_raw = (env.get("UA_LLM_REASONING_IN_OUTPUT") or "").strip().lower()
-    images_raw = (env.get("UA_LLM_IMAGES") or "").strip().lower()
-
-    window = _positive_size(window_raw, name="UA_LLM_CONTEXT_WINDOW") if window_raw else None
-    max_output = _positive_size(output_raw, name="UA_LLM_MAX_OUTPUT_TOKENS") if output_raw else None
-    reasoning: bool | None = None
-    if reasoning_raw:
-        if reasoning_raw in {"1", "true", "yes", "on"}:
-            reasoning = True
-        elif reasoning_raw in {"0", "false", "no", "off"}:
-            reasoning = False
-        else:
-            raise ConfigError(
-                f"invalid UA_LLM_REASONING_IN_OUTPUT={reasoning_raw!r}; expected true/false"
-            )
-    image_input: bool | None = None
-    if images_raw:
-        if images_raw in {"1", "true", "yes", "on"}:
-            image_input = True
-        elif images_raw in {"0", "false", "no", "off"}:
-            image_input = False
-        else:
-            raise ConfigError(f"invalid UA_LLM_IMAGES={images_raw!r}; expected true/false")
-
-    if window is None and max_output is None and reasoning is None and image_input is None:
-        return ModelCapability(note="no explicit capability env")
-    return ModelCapability(
-        context_window=window,
-        max_output_tokens=max_output,
-        reasoning_in_output=reasoning,
-        image_input=image_input,
-        source="explicit",
-        note="from UA_LLM_* env",
-    )
-
-
-def _params_from_env(env: Mapping[str, str]) -> dict[str, Any]:
-    params: dict[str, Any] = {}
-    if env.get("UA_LLM_MAX_TOKENS"):
-        params["max_tokens"] = int(env["UA_LLM_MAX_TOKENS"])
-    if env.get("UA_LLM_TEMPERATURE"):
-        params["temperature"] = float(env["UA_LLM_TEMPERATURE"])
-    return params
+    return _parse_size(raw, name=name)
 
 
 async def probe_profile(
@@ -482,7 +448,7 @@ async def probe_profile(
             adapter,
             name=profile.id,
             make_default=_selection_from_profile(profile),
-            local=_url_is_local(profile.base_url),
+            local=is_loopback_url(profile.base_url),
         )
         spec = registry.prepare()
         request = registry.build_request(spec, [user_text("ping")]).model_copy(

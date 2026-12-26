@@ -308,7 +308,7 @@ def _evidence_check(
     turn_results: dict[str, tuple[bool, str | None]] = {}
     for event in turn_events:
         if event.type is SessionEventType.TOOL_CALL:
-            cid = event.data.get("tool_call_id")
+            cid = event.tool_call_id()
             name = event.data.get("name")
             if isinstance(cid, str) and isinstance(name, str):
                 turn_calls[cid] = name
@@ -492,7 +492,7 @@ def recovery_notes(events: Sequence[SessionEvent]) -> tuple[RecoveryNote, ...]:
     for event in events:
         if event.type is not SessionEventType.TOOL_CALL:
             continue
-        cid = event.data.get("tool_call_id")
+        cid = event.tool_call_id()
         name = event.data.get("name")
         raw_args = event.data.get("arguments")
         if isinstance(cid, str) and isinstance(name, str) and isinstance(raw_args, dict):

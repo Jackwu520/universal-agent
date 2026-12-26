@@ -15,7 +15,11 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, Field
 
-from universal_agent.interfaces.api.product_support import ApiDeps, feature_unavailable
+from universal_agent.interfaces.api.product_support import (
+    ApiDeps,
+    error_status,
+    feature_unavailable,
+)
 from universal_agent.interfaces.api.support import _require_trusted_origin
 from universal_agent.security.env_store import (
     MAX_DESCRIPTION_CHARS,
@@ -42,24 +46,12 @@ class EnvValueRequest(BaseModel):
 
 def _env_error(exc: EnvVarError) -> HTTPException:
     if isinstance(exc, EnvVarExists):
-        return HTTPException(
-            status_code=409,
-            detail={"code": "ENV_VAR_EXISTS", "message": exc.message},
-        )
+        return error_status(409, "ENV_VAR_EXISTS", exc.message)
     if isinstance(exc, EnvVarNotFound):
-        return HTTPException(
-            status_code=404,
-            detail={"code": "ENV_VAR_NOT_FOUND", "message": exc.message},
-        )
+        return error_status(404, "ENV_VAR_NOT_FOUND", exc.message)
     if isinstance(exc, EnvVarInvalid):
-        return HTTPException(
-            status_code=400,
-            detail={"code": "INVALID_ENV_VAR", "message": exc.message},
-        )
-    return HTTPException(
-        status_code=500,
-        detail={"code": "ENV_VAR_ERROR", "message": exc.message},
-    )
+        return error_status(400, "INVALID_ENV_VAR", exc.message)
+    return error_status(500, "ENV_VAR_ERROR", exc.message)
 
 
 def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) -> None:

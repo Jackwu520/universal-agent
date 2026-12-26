@@ -6,6 +6,7 @@ import type { ToolImage, ToolItem } from '../../core/state/chat'
 import { notifyChangesChanged, onChangesChanged, requestOpenFile } from '../../shared/bus'
 import { failureReason, toolSummary } from '../../shared/summary'
 import { Icon, type IconName } from '../../shared/Icon'
+import { useEscape } from '../../shared/useDismiss'
 import { WidgetView } from '../../shared/WidgetView'
 
 const ICON: Record<ToolItem['status'], IconName> = {
@@ -129,13 +130,7 @@ function ImageLightbox({
   src: string
   onClose: () => void
 }) {
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
+  useEscape(true, onClose)
 
   return (
     <div

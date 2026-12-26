@@ -2,6 +2,7 @@ import { useState } from 'react'
 
 import type { Metrics, SessionMeta } from '../../core/contracts/types'
 import type { AppearanceConfig } from '../../core/state/theme'
+import { TabBar } from '../../shared/TabBar'
 import { useNarrow } from '../../shared/useNarrow'
 import { CapabilitySections } from '../capability/CapabilitySections'
 import { HomeApp } from '../home/HomeApp'
@@ -37,6 +38,11 @@ function CapsSettingsPane() {
   )
 }
 
+const DEVICE_VOICE_TABS = [
+  { key: 'device', label: '设备' },
+  { key: 'voice', label: '语音' },
+] as const
+
 /** 设置 › 设备与语音：设备（原「设备中心」）+ 语音（原「语音交互」）。 */
 function DeviceVoicePane() {
   const [sub, setSub] = useState<'device' | 'voice'>('device')
@@ -46,26 +52,7 @@ function DeviceVoicePane() {
         <h3 className="pane__title">设备与语音</h3>
         <p className="pane__hint">设备接入与家居设备状态；语音输入、回答播报与使用方式。</p>
       </div>
-      <div className="ops__tabs" role="tablist" aria-label="设备与语音分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sub === 'device'}
-          className={`tasks__chip${sub === 'device' ? ' is-on' : ''}`}
-          onClick={() => setSub('device')}
-        >
-          设备
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={sub === 'voice'}
-          className={`tasks__chip${sub === 'voice' ? ' is-on' : ''}`}
-          onClick={() => setSub('voice')}
-        >
-          语音
-        </button>
-      </div>
+      <TabBar items={DEVICE_VOICE_TABS} value={sub} onChange={setSub} label="设备与语音分类" />
       {sub === 'device' ? <HomeApp embedded /> : <VoiceSection />}
     </div>
   )

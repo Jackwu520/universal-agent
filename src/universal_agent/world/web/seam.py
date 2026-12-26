@@ -14,13 +14,15 @@ provider 具体怎么抓是 `world/web/providers/` 的事，本文件不 import 
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from universal_agent.kernel.cancel import CancelToken
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import ToolError
-from universal_agent.world.seam_base import SeamError
+from universal_agent.world.seam_base import (
+    ProviderRegistry,
+    SeamError,
+    clamp_float,
+    clamp_int,
+)
 from universal_agent.world.web.model import (
     WebHit,
     WebPage,
@@ -54,12 +56,14 @@ class WebProvider(Protocol):
     ) -> list[WebHit]: ...
 
 
-class WebSeam:
+class WebSeam(ProviderRegistry[WebProvider]):
     """provider 注册表 + 统一调用入口。
 
     上限在接缝处裁，而不是每个 provider 自己裁：换 provider 时"结果多大"
     这条行为不能跟着变。
     """
+
+    _domain = "web"
 
     def __init__(
         self,
@@ -71,46 +75,17 @@ class WebSeam:
         min_chars: int = 1,
         hard_max_chars: int = 50_000,
     ) -> None:
-        self._providers: dict[str, WebProvider] = {}
+        super().__init__()
         self.default_timeout_s = default_timeout_s
         self.max_chars = max_chars
         self.min_chars = min_chars
         self.hard_max_chars = hard_max_chars
 
-    def register(self, provider: WebProvider, *, replace: bool = False) -> WebProvider:
-        if provider.name in self._providers and not replace:
-            raise ValueError(f"web provider already registered: {provider.name}")
-        self._providers[provider.name] = provider
-        return provider
-
-    def extend(self, providers: Sequence[WebProvider]) -> list[str]:
-        return [self.register(p).name for p in providers]
-
-    def has(self, capability: str) -> bool:
-        return any(capability in p.capabilities for p in self._providers.values())
-
-    def names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._providers))
-
-    def _pick(self, capability: str) -> WebProvider:
-        for provider in self._providers.values():
-            if capability in provider.capabilities:
-                return provider
-        raise ToolError(
-            f"web {capability} 不可用：没有注册支持它的 provider。已注册的："
-            f"{', '.join(self.names()) or '(无)'}",
-            code=ErrorCode.TOOL_FAILED,
-        )
-
     def clamp_chars(self, value: int | None) -> int:
-        if value is None:
-            return self.max_chars
-        return max(self.min_chars, min(int(value), self.hard_max_chars))
+        return clamp_int(value, default=self.max_chars, lo=self.min_chars, hi=self.hard_max_chars)
 
     def clamp_timeout(self, value: float | None) -> float:
-        if value is None:
-            return self.default_timeout_s
-        return max(1.0, min(float(value), 30.0))
+        return clamp_float(value, default=self.default_timeout_s, lo=1.0, hi=30.0)
 
     async def fetch(
         self,

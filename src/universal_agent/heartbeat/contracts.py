@@ -16,18 +16,49 @@
 from __future__ import annotations
 
 import math
-import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, time
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from universal_agent.kernel.clock import (
+    in_dnd_window,
+    parse_hhmm,
+)
+from universal_agent.kernel.clock import (
+    local_datetime as clock_local_datetime,
+)
 from universal_agent.model.types import StrictModel
 from universal_agent.scheduler.contracts import resolve_timezone, to_utc
 
-_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+MAX_EXPLORATION_DIRECTIONS = 20
+
+
+def normalize_directions(
+    directions: Iterable[str], *, max_chars: int | None = None
+) -> tuple[str, ...]:
+    """归一化探索方向：strip、空项跳过、casefold 去重、上限 20。
+
+    `max_chars` 按服务层原顺序在去重之后对单项截断（先以未截断文本判定重复）。
+    """
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in directions:
+        item = raw.strip()
+        if not item:
+            continue
+        key = item.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        if max_chars is not None:
+            item = item[:max_chars]
+        cleaned.append(item)
+        if len(cleaned) > MAX_EXPLORATION_DIRECTIONS:
+            raise ValueError(f"at most {MAX_EXPLORATION_DIRECTIONS} exploration directions")
+    return tuple(cleaned)
 
 
 class HeartbeatTaskStatus(StrEnum):
@@ -105,10 +136,7 @@ class CheckOutcome(StrEnum):
 
 
 def _parse_hhmm(value: str) -> time:
-    match = _HHMM_RE.match(value.strip())
-    if match is None:
-        raise ValueError(f"time must be HH:MM, got {value!r}")
-    return time(int(match.group(1)), int(match.group(2)))
+    return parse_hhmm(value, strict=True)
 
 
 class HeartbeatConfig(StrictModel):
@@ -172,7 +200,7 @@ class HeartbeatConfig(StrictModel):
     # —— 复用 TASK-05 的时间口径 ——
 
     def local_datetime(self, now: datetime) -> datetime:
-        return to_utc(now).astimezone(resolve_timezone(self.timezone))
+        return clock_local_datetime(now, self.timezone)
 
     def local_day_key(self, now: datetime) -> str:
         return self.local_datetime(now).date().isoformat()
@@ -182,12 +210,7 @@ class HeartbeatConfig(StrictModel):
             return False
         start = _parse_hhmm(self.dnd_start)
         end = _parse_hhmm(self.dnd_end)
-        if start == end:
-            return False
-        local = self.local_datetime(now).time()
-        if start < end:
-            return start <= local < end
-        return local >= start or local < end
+        return in_dnd_window(start, end, self.local_datetime(now).time())
 
 
 class HeartbeatBudget(StrictModel):
@@ -262,20 +285,7 @@ class HeartbeatTask(StrictModel):
     @field_validator("exploration_directions", mode="after")
     @classmethod
     def _clean_directions(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        cleaned: list[str] = []
-        seen: set[str] = set()
-        for raw in value:
-            item = raw.strip()
-            if not item:
-                continue
-            key = item.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            cleaned.append(item)
-        if len(cleaned) > 20:
-            raise ValueError("at most 20 exploration directions")
-        return tuple(cleaned)
+        return normalize_directions(value)
 
     @field_validator("authorization_ref", mode="after")
     @classmethod
@@ -441,5 +451,6 @@ __all__ = [
     "new_change_id",
     "new_check_id",
     "new_task_id",
+    "normalize_directions",
     "utc_now",
 ]

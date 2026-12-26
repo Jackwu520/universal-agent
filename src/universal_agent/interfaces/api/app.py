@@ -23,7 +23,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -92,6 +92,7 @@ from universal_agent.interfaces.api.product_support import (
     NOTICE_STREAM_EVENTS,
     ApiDeps,
     NoticeHistory,
+    error_status,
 )
 from universal_agent.interfaces.api.product_views import (
     recovery_view,
@@ -337,6 +338,61 @@ def _media_ref_path(raw: str, *, base: Path | None = None) -> Path:
         return candidate.resolve()
     except OSError as exc:
         raise HTTPException(status_code=400, detail=f"invalid path: {exc}") from exc
+
+
+def _bus_forwarder(
+    queue: asyncio.Queue[str], event_name: str
+) -> Callable[[Any], Awaitable[None]]:
+    """把总线事件序列化为带事件名的 SSE 帧并入队（`/notices` 与 `/stream` 共用）。
+
+    帧里必须带事件名：这些 payload 之间没有共同判别字段，前端只能靠事件名识别形状。
+    """
+
+    async def forward(payload_: Any) -> None:
+        data = (
+            payload_.model_dump(mode="json")
+            if isinstance(payload_, BaseModel)
+            else payload_
+        )
+        await queue.put(sse_frame(event_name, data))
+
+    return forward
+
+
+async def sse_queue_stream(
+    request: Request,
+    queue: asyncio.Queue[str],
+    *,
+    timeout_s: float,
+    on_tick: Callable[[], tuple[list[bytes], bool]] | None = None,
+) -> AsyncIterator[bytes]:
+    """薄 SSE 队列消费器：等待队列帧，超时发 keepalive，客户端断开即结束。
+
+    `on_tick` 供 `/stream` 冲刷控制帧：每轮等待前、超时后及收尾各调用一次，返回
+    `(待发控制帧, 是否结束)`；结束标志只在超时分支生效，以保持控制帧 flush 顺序。
+    """
+
+    def tick() -> tuple[list[bytes], bool]:
+        return on_tick() if on_tick is not None else ([], False)
+
+    while True:
+        frames, _ = tick()
+        for frame in frames:
+            yield frame
+        try:
+            chunk = await asyncio.wait_for(queue.get(), timeout=timeout_s)
+        except TimeoutError:
+            frames, stop = tick()
+            for frame in frames:
+                yield frame
+            if stop or (queue.empty() and await request.is_disconnected()):
+                break
+            yield b": keepalive\n\n"
+            continue
+        yield chunk.encode("utf-8")
+    frames, _ = tick()
+    for frame in frames:
+        yield frame
 
 
 # 常驻 Agent 的个数上限。每个都持有一份事件流与一个工具注册表；超过就淘汰最久没用的
@@ -1110,31 +1166,12 @@ def create_app(
 
         async def generator() -> AsyncIterator[bytes]:
             queue: asyncio.Queue[str] = asyncio.Queue()
-
-            def forward_for(event_type: str) -> Any:
-                async def forward(payload_: Any) -> None:
-                    data = (
-                        payload_.model_dump(mode="json")
-                        if isinstance(payload_, BaseModel)
-                        else payload_
-                    )
-                    await queue.put(sse_frame(event_type, data))
-
-                return forward
-
             unsubscribers = [
-                rt.notice_bus.on(name, forward_for(name)) for name in NOTICE_STREAM_EVENTS
+                rt.notice_bus.on(name, _bus_forwarder(queue, name)) for name in NOTICE_STREAM_EVENTS
             ]
             try:
-                while True:
-                    try:
-                        chunk = await asyncio.wait_for(queue.get(), timeout=5.0)
-                    except TimeoutError:
-                        if await request.is_disconnected():
-                            break
-                        yield b": keepalive\n\n"
-                        continue
-                    yield chunk.encode("utf-8")
+                async for chunk in sse_queue_stream(request, queue, timeout_s=5.0):
+                    yield chunk
             finally:
                 for unsubscribe in unsubscribers:
                     unsubscribe()
@@ -1811,7 +1848,7 @@ def create_app(
             status = 409
         else:
             status = 400
-        return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+        return error_status(status, exc.code, exc.message)
 
     def _change_lock(session_id: str) -> asyncio.Lock:
         lock = state.lock(session_id)
@@ -2416,48 +2453,25 @@ def create_app(
                     cursor = event.seq
                 return frames
 
-            def forward_for(event_name: str) -> Any:
-                async def forward(payload_: Any) -> None:
-                    data = (
-                        payload_.model_dump(mode="json")
-                        if isinstance(payload_, BaseModel)
-                        else payload_
-                    )
-                    # 帧里必须带事件名。这些 payload 之间没有共同判别字段，
-                    # 前端只能靠形状猜类型——加一个字段就会静默错位。
-                    await queue.put(sse_frame(event_name, data))
-
-                return forward
-
-            unsubscribers = [bus.on(name, forward_for(name)) for name in _STREAM_EVENTS]
+            unsubscribers = [bus.on(name, _bus_forwarder(queue, name)) for name in _STREAM_EVENTS]
             task = asyncio.create_task(run_turn())
             try:
-                while True:
-                    for control_frame in flush_control_frames():
-                        yield control_frame
-                    try:
-                        chunk = await asyncio.wait_for(queue.get(), timeout=0.2)
-                    except TimeoutError:
-                        # 先看"还有没有东西要发"，再看"对面还在不在"。
-                        # 顺序反过来的话，一个**很快**的请求（斜杠命令、命中缓存的回答）
-                        # 会在第一条帧入队之前就被断开检查判死：任务取消、队列作废、
-                        # 用户看到一个 200 的空响应，而他明明发了话。
-                        for control_frame in flush_control_frames():
-                            yield control_frame
-                        if queue.empty() and task.done():
-                            break
-                        if queue.empty() and await request.is_disconnected():
-                            # P1-11：连接断开 ≠ 用户取消。turn 生命周期与 SSE 连接解耦：
-                            # 这里只停止向这条已断的连接推帧，让 run_turn 在后台继续跑完，
-                            # 事件照常落盘。用户刷新/切网后可用 after_seq 补洞续收；
-                            # 真正的"停止生成"走显式取消 API（agent.cancel），不走断线。
-                            break
-                        yield b": keepalive\n\n"
-                        continue
-                    yield chunk.encode("utf-8")
+                # 先看"还有没有东西要发"，再看"对面还在不在"。
+                # 顺序反过来的话，一个**很快**的请求（斜杠命令、命中缓存的回答）
+                # 会在第一条帧入队之前就被断开检查判死：任务取消、队列作废、
+                # 用户看到一个 200 的空响应，而他明明发了话。
+                # P1-11：连接断开 ≠ 用户取消。turn 生命周期与 SSE 连接解耦：
+                # 这里只停止向这条已断的连接推帧，让 run_turn 在后台继续跑完，
+                # 事件照常落盘。用户刷新/切网后可用 after_seq 补洞续收；
+                # 真正的"停止生成"走显式取消 API（agent.cancel），不走断线。
+                async for chunk in sse_queue_stream(
+                    request,
+                    queue,
+                    timeout_s=0.2,
+                    on_tick=lambda: (flush_control_frames(), queue.empty() and task.done()),
+                ):
+                    yield chunk
                 # 收尾：把本轮末尾刚写入的控制事件补完（例如 turn-end 前的 goal/change）。
-                for control_frame in flush_control_frames():
-                    yield control_frame
                 with contextlib.suppress(BaseException):
                     await task
                 # 任务抛异常时以前是静默的：帧队列空、状态码 200、用户看到一条空回复，
@@ -3338,10 +3352,7 @@ def create_app(
             "TASK_PROPOSAL_SUPERSEDED",
             "TASK_NO_PROPOSAL",
         }
-        return HTTPException(
-            status_code=409 if exc.code in conflict else 400,
-            detail={"code": exc.code, "message": exc.message},
-        )
+        return error_status(409 if exc.code in conflict else 400, exc.code, exc.message)
 
     @api.get("/tasks")
     async def list_unified_tasks(

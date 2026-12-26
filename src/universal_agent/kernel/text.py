@@ -18,9 +18,14 @@ def clip_text(text: str, limit: int, *, strip: bool = True) -> str:
     return text[: limit - 1] + _ELLIPSIS
 
 
+def collapse_ws(text: str) -> str:
+    """把连续空白折叠为单空格并去掉首尾空白。"""
+    return " ".join(text.split())
+
+
 def clip_inline(text: str, limit: int) -> str:
     """把空白折叠为单空格后按字符上限截断（用于单行提示/通知文案）。"""
-    return clip_text(" ".join(text.split()), limit)
+    return clip_text(collapse_ws(text), limit)
 
 
 def remove_whitespace(text: str) -> str:
@@ -28,4 +33,4 @@ def remove_whitespace(text: str) -> str:
     return "".join((text or "").split())
 
 
-__all__ = ["clip_inline", "clip_text", "remove_whitespace"]
+__all__ = ["clip_inline", "clip_text", "collapse_ws", "remove_whitespace"]

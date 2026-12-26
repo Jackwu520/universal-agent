@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar
@@ -36,6 +36,7 @@ from universal_agent.proactive.contracts import (
 from universal_agent.scheduler.contracts import to_utc
 
 T = TypeVar("T")
+ModelT = TypeVar("ModelT", bound=StrictModel)
 
 
 class ProactiveStateError(RuntimeError):
@@ -112,35 +113,45 @@ class ProactiveStore:
         if not self._loaded:
             self._load_unlocked()
 
+    def _load_model_list(self, path: Path, model: type[ModelT]) -> list[ModelT]:
+        """读 JSON 数组并逐条校验：单条损坏跳过累加 load_errors，顶层损坏 fail-closed。"""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ProactiveStateError(f"invalid proactive {path.stem} file: {exc}") from exc
+        if not isinstance(raw, list):
+            raise ProactiveStateError(f"proactive {path.stem} file must contain a JSON array")
+        items: list[ModelT] = []
+        for item in raw:
+            try:
+                items.append(model.model_validate(item))
+            except Exception:
+                # 单条损坏记录跳过并计数，不连带丢弃其余合法历史。
+                self.load_errors += 1
+        return items
+
+    @staticmethod
+    def _save_json_list(path: Path, items: Sequence[StrictModel]) -> None:
+        payload = [item.model_dump(mode="json") for item in items]
+        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+    @staticmethod
+    def _save_json_object(path: Path, obj: StrictModel) -> None:
+        _atomic_write_text(
+            path, json.dumps(obj.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        )
+
     def _load_unlocked(self) -> None:
-        decisions: list[DecisionRecord] = []
-        if self._decisions_path.exists():
-            try:
-                raw = json.loads(self._decisions_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise ProactiveStateError(f"invalid proactive decisions file: {exc}") from exc
-            if not isinstance(raw, list):
-                raise ProactiveStateError("proactive decisions file must contain a JSON array")
-            for item in raw:
-                try:
-                    decisions.append(DecisionRecord.model_validate(item))
-                except Exception:
-                    # 单条损坏记录跳过并计数，不连带丢弃其余合法历史。
-                    self.load_errors += 1
-        claims: list[DecisionClaim] = []
-        if self._claims_path.exists():
-            try:
-                raw_claims = json.loads(self._claims_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-                raise ProactiveStateError(f"invalid proactive claims file: {exc}") from exc
-            if not isinstance(raw_claims, list):
-                raise ProactiveStateError("proactive claims file must contain a JSON array")
-            for item in raw_claims:
-                try:
-                    claims.append(DecisionClaim.model_validate(item))
-                except Exception:
-                    # 单条损坏的认领记录跳过并计数，不连带丢弃其余历史。
-                    self.load_errors += 1
+        decisions = (
+            self._load_model_list(self._decisions_path, DecisionRecord)
+            if self._decisions_path.exists()
+            else []
+        )
+        claims = (
+            self._load_model_list(self._claims_path, DecisionClaim)
+            if self._claims_path.exists()
+            else []
+        )
         state = ProactiveAttentionState()
         if self._state_path.exists():
             try:
@@ -154,24 +165,13 @@ class ProactiveStore:
         self._loaded = True
 
     def _save_decisions_unlocked(self) -> None:
-        payload = [record.model_dump(mode="json") for record in self._decisions]
-        _atomic_write_text(
-            self._decisions_path,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
+        self._save_json_list(self._decisions_path, self._decisions)
 
     def _save_state_unlocked(self) -> None:
-        _atomic_write_text(
-            self._state_path,
-            json.dumps(self._state.model_dump(mode="json"), ensure_ascii=False, indent=2),
-        )
+        self._save_json_object(self._state_path, self._state)
 
     def _save_claims_unlocked(self) -> None:
-        payload = [claim.model_dump(mode="json") for claim in self._claims]
-        _atomic_write_text(
-            self._claims_path,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
+        self._save_json_list(self._claims_path, self._claims)
 
     def _prune_claims_unlocked(self) -> None:
         """有界清理认领记录（FINAL-01：两级淘汰，不丢未完成任务的授权约束）。

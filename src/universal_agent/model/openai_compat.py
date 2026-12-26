@@ -68,8 +68,8 @@ _TEXT_INDEX = 1
 _TOOL_BASE_INDEX = 2
 
 
-def _is_loopback(base_url: str) -> bool:
-    """这个 base_url 是不是指向本机——环回地址不该交给代理转发。"""
+def is_loopback_url(base_url: str) -> bool:
+    """这个 base_url 是不是指向本机——环回地址不该交给代理转发，也是隐私审计的权威判定。"""
     try:
         host = (urlparse(base_url).hostname or "").lower()
     except ValueError:
@@ -80,6 +80,10 @@ def _is_loopback(base_url: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+# 兼容旧内部引用/测试导入。
+_is_loopback = is_loopback_url
 
 
 class OpenAiCompatConfig(StrictModel):
@@ -114,7 +118,7 @@ class OpenAiCompatAdapter:
         self._client = client or httpx.AsyncClient(
             transport=transport,
             timeout=config.timeout,
-            trust_env=not _is_loopback(config.base_url),
+            trust_env=not is_loopback_url(config.base_url),
         )
 
     async def aclose(self) -> None:

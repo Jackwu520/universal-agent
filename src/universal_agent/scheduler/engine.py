@@ -28,7 +28,6 @@ TASK/HEARTBEAT 是否调模型、建目标、执行外部操作由未来授权�
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import secrets
 import uuid
@@ -41,7 +40,7 @@ from universal_agent.kernel.clock import (
     Clock,
     SystemClock,
 )
-from universal_agent.kernel.clock import sleep as clock_sleep
+from universal_agent.kernel.poll import poll_loop, start_poll, stop_poll
 from universal_agent.scheduler.contracts import (
     EVENT_NOTICE,
     MissedPolicy,
@@ -177,30 +176,30 @@ class UnifiedScheduler:
         # 启动时加载持久化调度状态；损坏文件 fail-closed，由生命周期启动失败路径收尾。
         self._store.load()
         self._running = True
-        self._task = asyncio.create_task(self._loop(), name="reminder-scheduler")
+        self._task = start_poll(self._loop, task_name="reminder-scheduler")
 
     async def stop(self) -> None:
         self._running = False
         task = self._task
         self._task = None
-        if task is None:
-            return
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await stop_poll(task)
+
+    async def _maintenance_tick(self) -> None:
+        """每轮 tick 后读取最新维护钩子（start 之后仍可 register_maintenance）。"""
+        if self._maintenance is not None:
+            await self._maintenance()
 
     async def _loop(self) -> None:
-        while self._running:
-            try:
-                await self.tick()
-            except Exception:
-                _LOGGER.exception("scheduler tick failed")
-            if self._maintenance is not None:
-                try:
-                    await self._maintenance()
-                except Exception:
-                    _LOGGER.exception("scheduler maintenance tick failed")
-            await clock_sleep(self._clock, self._interval_s)
+        await poll_loop(
+            running=lambda: self._running,
+            tick=self.tick,
+            clock=self._clock,
+            interval_s=self._interval_s,
+            task_name="reminder-scheduler",
+            error_message="scheduler tick failed",
+            maintenance=self._maintenance_tick,
+            maintenance_error_message="scheduler maintenance tick failed",
+        )
 
     # ------------------------------------------------------------ 调度定义操作
 

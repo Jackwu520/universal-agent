@@ -13,14 +13,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from universal_agent.kernel.cancel import CancelToken
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import ToolError
 from universal_agent.world.news.model import NewsDigest
-from universal_agent.world.seam_base import SeamError
+from universal_agent.world.seam_base import (
+    ProviderRegistry,
+    SeamError,
+    clamp_int,
+)
 
 WEEKLY = "weekly"
 
@@ -49,52 +50,23 @@ class NewsProvider(Protocol):
     ) -> NewsDigest: ...
 
 
-class NewsSeam:
+class NewsSeam(ProviderRegistry[NewsProvider]):
+    _domain = "news"
+
     def __init__(self, *, default_days: int = 7, default_limit: int = 10) -> None:
-        self._providers: dict[str, NewsProvider] = {}
+        super().__init__()
         self.default_days = default_days
         self.default_limit = default_limit
 
-    def register(self, provider: NewsProvider, *, replace: bool = False) -> NewsProvider:
-        if provider.name in self._providers and not replace:
-            raise ValueError(f"news provider already registered: {provider.name}")
-        self._providers[provider.name] = provider
-        return provider
-
-    def extend(self, providers: Sequence[NewsProvider]) -> list[str]:
-        return [self.register(p).name for p in providers]
-
-    def has(self, capability: str) -> bool:
-        return any(capability in p.capabilities for p in self._providers.values())
-
-    def names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._providers))
-
-    def _pick(self, capability: str) -> NewsProvider:
-        for provider in self._providers.values():
-            if capability in provider.capabilities:
-                return provider
-        raise ToolError(
-            f"news {capability} 不可用：没有注册支持它的 provider。已注册的："
-            f"{', '.join(self.names()) or '(无)'}",
-            code=ErrorCode.TOOL_FAILED,
-        )
-
     def clamp_days(self, value: int | None) -> int:
-        if value is None:
-            return self.default_days
-        return max(1, min(int(value), MAX_DAYS))
+        return clamp_int(value, default=self.default_days, lo=1, hi=MAX_DAYS)
 
     def clamp_limit(self, value: int | None) -> int:
-        if value is None:
-            return self.default_limit
-        return max(1, min(int(value), MAX_LIMIT))
+        return clamp_int(value, default=self.default_limit, lo=1, hi=MAX_LIMIT)
 
     @staticmethod
     def clamp_coverage(value: int | None) -> int:
-        if value is None:
-            return 1
-        return max(1, min(int(value), 5))
+        return clamp_int(value, default=1, lo=1, hi=5)
 
     async def weekly(
         self,

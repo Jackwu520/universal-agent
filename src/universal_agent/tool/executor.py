@@ -78,6 +78,7 @@ from universal_agent.tool.types import (
     ToolDefinition,
     ToolError,
     ToolOutcome,
+    error_outcome,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -194,7 +195,7 @@ def _resolve_conflict_path(value: str) -> str | None:
 
 
 def _failed(code: ErrorCode, message: str) -> ToolOutcome:
-    return ToolOutcome(content=f"{code}: {message}", is_error=True, code=str(code))
+    return error_outcome(code, f"{code}: {message}")
 
 
 def _deny(reason: str, rule: str | None = None) -> Decision:

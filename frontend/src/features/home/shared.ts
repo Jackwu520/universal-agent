@@ -1,3 +1,4 @@
+import { formatClock } from '../../shared/format'
 import { ApiError } from './homeApi'
 import type { Entity } from './homeTypes'
 
@@ -43,8 +44,7 @@ export function describe(entity: Entity): string {
 }
 
 export function formatTime(unixSeconds?: number | null): string {
-  if (unixSeconds == null || unixSeconds <= 0) return '时间未知'
-  return new Date(unixSeconds * 1000).toLocaleTimeString('zh-CN', { hour12: false })
+  return formatClock(unixSeconds, { unit: 'seconds', withSeconds: true, empty: '时间未知' })
 }
 
 /** HTTP 状态 → 人话。分类来自世界层，前端只翻译不猜测。 */

@@ -130,6 +130,13 @@ class ToolOutcome(StrictModel):
     widgets: list[WidgetBlock] = Field(default_factory=list)
 
 
+def error_outcome(
+    code: ErrorCode, message: str, *, value: JsonValue | None = None
+) -> ToolOutcome:
+    """构造失败/阻断结果：`message` 逐字作 content，`code` 转字符串，不附加其余字段。"""
+    return ToolOutcome(content=message, is_error=True, code=str(code), value=value)
+
+
 @dataclass(slots=True)
 class ToolContext:
     """工具执行时能看到的运行时上下文。

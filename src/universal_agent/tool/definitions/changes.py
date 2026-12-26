@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import cast
 
 from pydantic import BaseModel, Field
 
@@ -32,7 +33,7 @@ from universal_agent.tool.execution.changes import (
     unified_diff_text,
 )
 from universal_agent.tool.execution.local import ExecError, LocalExecution
-from universal_agent.tool.types import ToolContext, ToolDefinition, ToolOutcome
+from universal_agent.tool.types import ToolContext, ToolDefinition, ToolOutcome, error_outcome
 
 
 class ProposePatchArgs(BaseModel):
@@ -57,12 +58,7 @@ class RevertChangeArgs(BaseModel):
 
 
 def _error_outcome(exc: ChangeError) -> ToolOutcome:
-    return ToolOutcome(
-        content=exc.message,
-        is_error=True,
-        code=exc.code,
-        value=exc.value,
-    )
+    return error_outcome(cast(ErrorCode, exc.code), exc.message, value=exc.value)
 
 
 def _revert_content(result: dict[str, JsonValue]) -> str:
@@ -88,10 +84,9 @@ def build_change_tools(
 
     async def propose_patch(ctx: ToolContext, args: ProposePatchArgs) -> ToolOutcome:
         if journal is None:
-            return ToolOutcome(
-                content="change journal is not configured; propose_patch is unavailable",
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
+            return error_outcome(
+                ErrorCode.TOOL_FAILED,
+                "change journal is not configured; propose_patch is unavailable",
             )
         target = execution.workspace.resolve(args.path)
         if not target.exists():
@@ -103,10 +98,9 @@ def build_change_tools(
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return ToolOutcome(
-                content=f"{args.path} is not valid UTF-8 text; cannot propose a patch for it",
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
+            return error_outcome(
+                ErrorCode.TOOL_FAILED,
+                f"{args.path} is not valid UTF-8 text; cannot propose a patch for it",
                 value={"path": args.path},
             )
         plan = plan_text_replacement(
@@ -117,11 +111,7 @@ def build_change_tools(
             path=args.path,
         )
         if isinstance(plan, str):
-            return ToolOutcome(
-                content=plan,
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
-            )
+            return error_outcome(ErrorCode.TOOL_FAILED, plan)
         updated, updated_bytes, replaced = plan
         rel = execution.workspace.display(target)
         sha_before = sha256_hex(raw)
@@ -152,17 +142,14 @@ def build_change_tools(
 
     async def apply_change(ctx: ToolContext, args: ApplyChangeArgs) -> ToolOutcome:
         if journal is None:
-            return ToolOutcome(
-                content="change journal is not configured; apply_change is unavailable",
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
+            return error_outcome(
+                ErrorCode.TOOL_FAILED,
+                "change journal is not configured; apply_change is unavailable",
             )
         record = journal.get(args.change_id)
         if record is None:
-            return ToolOutcome(
-                content=f"change not found: {args.change_id}",
-                is_error=True,
-                code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
+            return error_outcome(
+                ErrorCode.TOOL_INVALID_ARGUMENTS, f"change not found: {args.change_id}"
             )
         try:
             result = await apply_pending(
@@ -182,17 +169,14 @@ def build_change_tools(
 
     async def revert_change(ctx: ToolContext, args: RevertChangeArgs) -> ToolOutcome:
         if journal is None:
-            return ToolOutcome(
-                content="change journal is not configured; revert_change is unavailable",
-                is_error=True,
-                code=str(ErrorCode.TOOL_FAILED),
+            return error_outcome(
+                ErrorCode.TOOL_FAILED,
+                "change journal is not configured; revert_change is unavailable",
             )
         record = journal.get(args.change_id)
         if record is None:
-            return ToolOutcome(
-                content=f"change not found: {args.change_id}",
-                is_error=True,
-                code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
+            return error_outcome(
+                ErrorCode.TOOL_INVALID_ARGUMENTS, f"change not found: {args.change_id}"
             )
         try:
             result = await revert_record(

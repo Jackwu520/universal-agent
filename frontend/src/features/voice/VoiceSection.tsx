@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { isVoiceAutoplayEnabled, VOICE_AUTOPLAY_KEY } from '../../core/voice/announcer'
 import { fetchVoiceStatus, type VoiceStatus } from '../../core/voice/voiceClient'
 import { Icon } from '../../shared/Icon'
+import { SwitchRow } from '../../shared/SwitchRow'
 
 /**
  * 设置 › 设备与语音 › 语音：只展示后端 `/voice/status` 的真实状态与真实可用的本地开关，
@@ -145,21 +146,12 @@ export function VoiceSection() {
             <b>回答播报：</b>每轮回答结束后自动播报，受下面的本地开关与后端语音服务双重门控。
           </li>
         </ol>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoplay}
-          className={`switchrow${autoplay ? ' is-on' : ''}`}
-          onClick={toggleAutoplay}
-        >
-          <span className="switchrow__text">
-            <b>回答结束后自动播报</b>
-            <span className="small faint">保存在本机浏览器（ua.voice.autoplay）；关闭后不再自动朗读回答</span>
-          </span>
-          <span className="switchrow__track" aria-hidden="true">
-            <span className="switchrow__thumb" />
-          </span>
-        </button>
+        <SwitchRow
+          checked={autoplay}
+          title="回答结束后自动播报"
+          hint="保存在本机浏览器（ua.voice.autoplay）；关闭后不再自动朗读回答"
+          onChange={toggleAutoplay}
+        />
       </section>
     </div>
   )

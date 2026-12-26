@@ -15,9 +15,7 @@
 from __future__ import annotations
 
 import ctypes
-import struct
 import sys
-import zlib
 from collections.abc import Sequence
 from ctypes import (
     POINTER,
@@ -39,6 +37,7 @@ from typing import Any, Protocol
 from universal_agent.kernel.clock import Clock, SystemClock
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.model.types import JsonValue
+from universal_agent.world.png import encode_png_rgb
 
 # —— 参数边界（工具层与控制器共用同一口径）——
 MAX_WINDOW_LIMIT = 50
@@ -322,17 +321,7 @@ def encode_png(width: int, height: int, bgra: bytes) -> bytes:
         rgb[2::3] = row[0::4]
         raw.extend(rgb)
 
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-        + chunk(b"IEND", b"")
-    )
+    return encode_png_rgb(width, height, bytes(raw))
 
 
 def _validate_coords(x: int, y: int) -> None:

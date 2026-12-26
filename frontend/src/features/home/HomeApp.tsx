@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { useInterval } from '../../shared/interval'
 import { homeApi, subscribeHome } from './homeApi'
 import type { ConnectionState } from './homeApi'
 import type { HomeSnapshot, HomeStatus } from './homeTypes'
@@ -22,6 +23,8 @@ export function HomeApp({ embedded = false }: { embedded?: boolean }) {
   const [status, setStatus] = useState<HomeStatus | null>(null)
   const [statusError, setStatusError] = useState<string | null>(null)
   const [connection, setConnection] = useState<ConnectionState>('polling')
+  const [pollEnabled, setPollEnabled] = useState(false)
+  const pollCancelled = useRef(false)
   const [fatal, setFatal] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
   const enabled = status?.home_world?.enabled
@@ -48,36 +51,35 @@ export function HomeApp({ embedded = false }: { embedded?: boolean }) {
     }
   }, [applySnapshot, enabled])
 
-  // SSE 主通道；断开时启动轮询兜底，恢复时停掉。
+  // SSE 主通道；断开时启动轮询兜底，恢复时停掉（pollEnabled 控制 useInterval 的启停）。
   useEffect(() => {
-    if (!enabled) return
-    let cancelled = false
-    let pollId: number | null = null
+    if (!enabled) {
+      setPollEnabled(false)
+      return
+    }
+    pollCancelled.current = false
     const stop = subscribeHome(applySnapshot, (state) => {
       setConnection(state)
-      if (state === 'live' && pollId !== null) {
-        window.clearInterval(pollId)
-        pollId = null
-      }
-      if (state === 'polling' && pollId === null) {
-        pollId = window.setInterval(() => {
-          homeApi
-            .entities()
-            .then((data) => {
-              if (!cancelled) applySnapshot(data)
-            })
-            .catch(() => {
-              if (!cancelled) setFatal('后端连接失败：无法获取设备状态')
-            })
-        }, 2000)
-      }
+      setPollEnabled(state === 'polling')
     })
     return () => {
-      cancelled = true
+      pollCancelled.current = true
       stop()
-      if (pollId !== null) window.clearInterval(pollId)
     }
   }, [applySnapshot, enabled])
+
+  const pollEntities = useCallback(() => {
+    homeApi
+      .entities()
+      .then((data) => {
+        if (!pollCancelled.current) applySnapshot(data)
+      })
+      .catch(() => {
+        if (!pollCancelled.current) setFatal('后端连接失败：无法获取设备状态')
+      })
+  }, [applySnapshot])
+
+  useInterval(pollEntities, enabled && pollEnabled ? 2000 : null)
 
   // 系统状态由这里统一探测：首页底部的折叠区用它，不各拉各的。
   const probeStatus = useCallback(() => {
@@ -94,9 +96,8 @@ export function HomeApp({ embedded = false }: { embedded?: boolean }) {
 
   useEffect(() => {
     probeStatus()
-    const timer = window.setInterval(probeStatus, 5000)
-    return () => window.clearInterval(timer)
   }, [probeStatus])
+  useInterval(probeStatus, 5000)
 
   // 开关灯成功后立刻重拉一次快照，不必等 SSE / 轮询的下一帧。
   const refresh = useCallback(() => {

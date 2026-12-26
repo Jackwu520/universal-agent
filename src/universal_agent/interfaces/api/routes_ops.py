@@ -31,6 +31,8 @@ from universal_agent.interfaces.api.product_support import (
     error_conflict,
     feature_unavailable,
     iso_now,
+    page_slice,
+    parse_offset_cursor,
     require_loopback,
 )
 from universal_agent.interfaces.api.product_views import settings_with_budget
@@ -69,25 +71,9 @@ def _enum_value(enum_cls: Any, raw: str, *, field: str) -> Any:
         raise error_bad_request("INVALID_QUERY", f"{field} 非法：{raw!r}；可选：{allowed}") from exc
 
 
-def _offset(raw: str | None) -> int:
-    if raw is None or raw == "":
-        return 0
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise error_bad_request("INVALID_CURSOR", "cursor 必须是整数偏移量") from exc
-    if value < 0:
-        raise error_bad_request("INVALID_CURSOR", "cursor 不能为负")
-    return value
-
-
-def _page(
-    items: list[dict[str, Any]], *, limit: int, cursor: str | None
-) -> tuple[list[dict[str, Any]], str | None]:
-    offset = _offset(cursor)
-    page = items[offset : offset + limit]
-    next_cursor = str(offset + limit) if offset + limit < len(items) else None
-    return page, next_cursor
+# 模块内旧名保留为共享实现的别名。
+_offset = parse_offset_cursor
+_page = page_slice
 
 
 def _dump(model: Any) -> dict[str, Any]:

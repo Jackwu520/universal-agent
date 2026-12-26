@@ -6,6 +6,7 @@
  * 不静默吞掉。
  */
 
+import { parseApiErrorBody, type ParsedApiErrorBody } from '../api/client'
 import { VOICE_SAMPLE_RATE, float32ToPcm16k } from './pcm'
 
 export interface VoiceStatus {
@@ -28,35 +29,40 @@ type ServerMessage =
 
 /** 从非 2xx 响应里抽出给人看的一句话（兼容 `{"detail": "..."}` 与 `{"detail": {code, message}}`）。 */
 async function errorFromResponse(response: Response): Promise<string> {
-  let code = ''
-  let message = ''
+  let text = ''
+  let parsed: ParsedApiErrorBody | null = null
   try {
-    const text = typeof response.text === 'function' ? await response.text() : ''
-    if (text) {
-      try {
-        const parsed = JSON.parse(text) as { detail?: unknown; code?: unknown; message?: unknown }
-        if (typeof parsed.detail === 'string') {
-          message = parsed.detail
-        } else if (parsed.detail && typeof parsed.detail === 'object') {
-          const detail = parsed.detail as { code?: unknown; message?: unknown }
-          if (typeof detail.code === 'string') code = detail.code
-          if (typeof detail.message === 'string') message = detail.message
-        }
-        if (!code && typeof parsed.code === 'string') code = parsed.code
-        if (!message && typeof parsed.message === 'string') message = parsed.message
-      } catch {
-        message = text
-      }
-    }
+    text = typeof response.text === 'function' ? await response.text() : ''
+    if (text) parsed = parseApiErrorBody(text, { allowEnvelopeFields: true })
   } catch {
     // 读不出响应体就按状态码兜底。
   }
+  const message = parsed ? parsed.message ?? '' : text
   if (message) return message
-  if (response.status === 503 || code === 'VOICE_UNAVAILABLE') {
+  if (response.status === 503 || parsed?.code === 'VOICE_UNAVAILABLE') {
     return '语音服务不可用：语音引擎尚未就绪'
   }
   if (response.status === 400) return '语音请求无效：文本为空或过长'
   return `语音请求失败（HTTP ${response.status}）`
+}
+
+/**
+ * 语音层专用 fetch：只抛带中文语音提示的普通 Error，刻意不抛 ApiError / OFFLINE_HINT。
+ * 二进制与 JSON 响应由各调用方自行处理，不强制走 response.json()。
+ */
+async function voiceFetch(
+  path: string,
+  init: RequestInit,
+  offlineMsg: string,
+): Promise<Response> {
+  let response: Response
+  try {
+    response = await fetch(path, init)
+  } catch {
+    throw new Error(offlineMsg)
+  }
+  if (!response.ok) throw new Error(await errorFromResponse(response))
+  return response
 }
 
 function streamErrorMessage(code: string, message: string): string {
@@ -75,13 +81,11 @@ function streamErrorMessage(code: string, message: string): string {
 
 /** `GET /voice/status`（同源、沿用现有 api client 的 cookie 鉴权方式）。 */
 export async function fetchVoiceStatus(): Promise<VoiceStatus> {
-  let response: Response
-  try {
-    response = await fetch('/voice/status', { headers: { Accept: 'application/json' } })
-  } catch {
-    throw new Error('连不上语音服务：后端可能已退出，请稍后重试')
-  }
-  if (!response.ok) throw new Error(await errorFromResponse(response))
+  const response = await voiceFetch(
+    '/voice/status',
+    { headers: { Accept: 'application/json' } },
+    '连不上语音服务：后端可能已退出，请稍后重试',
+  )
   let data: Partial<VoiceStatus>
   try {
     data = (await response.json()) as Partial<VoiceStatus>
@@ -279,17 +283,15 @@ export class VoiceStream {
 export async function fetchVoiceWav(text: string): Promise<Blob> {
   const content = text.trim()
   if (!content) throw new Error('播报文本为空')
-  let response: Response
-  try {
-    response = await fetch('/voice/tts', {
+  const response = await voiceFetch(
+    '/voice/tts',
+    {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: content }),
-    })
-  } catch {
-    throw new Error('连不上语音服务：无法获取语音播报')
-  }
-  if (!response.ok) throw new Error(await errorFromResponse(response))
+    },
+    '连不上语音服务：无法获取语音播报',
+  )
   const contentType = response.headers?.get?.('content-type') ?? ''
   if (contentType.includes('application/json')) {
     throw new Error(await errorFromResponse(response))

@@ -31,6 +31,8 @@ from universal_agent.interfaces.api.product_support import (
     error_bad_request,
     error_conflict,
     feature_unavailable,
+    page_slice,
+    parse_offset_cursor,
     require_loopback,
 )
 from universal_agent.interfaces.api.product_views import (
@@ -525,14 +527,7 @@ def register_task_routes(
         打开 `_MAX_TASK_SCAN` 个会话，超出时 `truncated=true`。结果按 `updated_at` 倒序。
         """
         rt = deps.get_runtime()
-        offset = 0
-        if cursor is not None and cursor != "":
-            try:
-                offset = int(cursor)
-            except ValueError as exc:
-                raise error_bad_request("INVALID_CURSOR", "cursor 必须是整数偏移量") from exc
-            if offset < 0:
-                raise error_bad_request("INVALID_CURSOR", "cursor 不能为负")
+        offset = parse_offset_cursor(cursor)
         unified_values = {str(item) for item in UnifiedTaskStatus}
         driver_values = {str(item) for item in TaskStatus}
         if status is not None and status not in unified_values | driver_values:
@@ -594,7 +589,8 @@ def register_task_routes(
             key=lambda item: (str(item.get("updated_at") or ""), item["task_id"]), reverse=True
         )
         total = len(items)
-        page = items[offset : offset + limit]
+        # 切片复用共享函数；total / next_cursor 仍按本端点既有口径自算。
+        page, _ = page_slice(items, limit=limit, cursor=cursor)
         next_cursor = str(offset + limit) if offset + limit < total else None
         return {
             "items": page,

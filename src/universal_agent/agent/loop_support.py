@@ -419,7 +419,7 @@ class AgentSupport:
             calls: dict[str, str] = {}
             for event in events:
                 if event.type is SessionEventType.TOOL_CALL and event.data.get("turn") == turn:
-                    call_id = event.data.get("tool_call_id")
+                    call_id = event.tool_call_id()
                     if isinstance(call_id, str) and call_id:
                         calls[call_id] = str(event.data.get("name") or "")
             effects: list[str] = []
@@ -428,8 +428,7 @@ class AgentSupport:
                     continue
                 if str(event.data.get("code") or "") != TOOL_OUTCOME_UNKNOWN:
                     continue
-                message = event.data.get("message")
-                call_id = message.get("tool_call_id") if isinstance(message, Mapping) else None
+                call_id = event.tool_call_id(message="only")
                 if not isinstance(call_id, str) or call_id not in calls:
                     continue
                 name = calls[call_id]

@@ -20,6 +20,7 @@ import type {
   StreamFrame,
   TaskProjection,
 } from '../contracts/types'
+import { toolFinishValue } from './toolFinish'
 
 const PHASES: readonly GoalPhase[] = ['active', 'paused', 'blocked', 'complete']
 const GOAL_TOOLS = new Set(['get_goal', 'update_goal'])
@@ -32,19 +33,13 @@ export const PHASE_LABEL: Record<GoalPhase, string> = {
   complete: '已完成',
 }
 
-/** 工具执行完 → 新目标。不是 goal 工具、失败了、或值不合法时返回 null（保持原状）。 */
+/** 工具执行完 → 新目标。不是 goal 工具、失败了、或值不合法时返回 undefined（保持原状）。 */
 export function goalFromFrame(frame: StreamFrame): Goal | null | undefined {
-  if (frame.type !== 'agent/tool-finish') return undefined
-  const payload = frame.data as {
-    name?: unknown
-    outcome?: { is_error?: unknown; value?: JsonValue }
-  }
-  if (typeof payload.name !== 'string' || !GOAL_TOOLS.has(payload.name)) return undefined
+  const { matched, value } = toolFinishValue(frame, GOAL_TOOLS)
   // 失败不动界面：失败时 value 里只有 error，没有 goal。把它当"清空"会让一次
   // 修订号冲突把徽章抹掉，用户看到的反而是"目标消失了"。
-  const outcome = payload.outcome
-  if (!outcome || outcome.is_error) return undefined
-  return parseGoal((outcome.value as { goal?: JsonValue } | undefined)?.goal)
+  if (!matched) return undefined
+  return parseGoal((value as { goal?: JsonValue } | undefined)?.goal)
 }
 
 export function parseGoal(value: JsonValue | undefined): Goal | null | undefined {

@@ -314,6 +314,32 @@ def classify_context(
     return rows
 
 
+# 实时句柄摘要与列表摘要共有的 16 个字段；差异字段由各自调用方补齐，
+# 保持两处输出 shape 逐字不变（前端 trace 页依赖）。
+_SUMMARY_CORE_KEYS = (
+    "request_id",
+    "session_id",
+    "turn_id",
+    "step_id",
+    "task_id",
+    "agent_role",
+    "parent_session_id",
+    "model",
+    "provider",
+    "status",
+    "attempt",
+    "retry_group",
+    "duration_ms",
+    "first_token_ms",
+    "error",
+    "started_at",
+)
+
+
+def _summary_core(record: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: record.get(key) for key in _SUMMARY_CORE_KEYS}
+
+
 @dataclass(slots=True)
 class LlmTraceHandle:
     store: LlmTraceStore
@@ -411,25 +437,9 @@ class LlmTraceHandle:
             return
 
     def summary(self) -> dict[str, Any]:
-        return {
-            "request_id": self.record.get("request_id"),
-            "session_id": self.record.get("session_id"),
-            "turn_id": self.record.get("turn_id"),
-            "step_id": self.record.get("step_id"),
-            "task_id": self.record.get("task_id"),
-            "agent_role": self.record.get("agent_role"),
-            "parent_session_id": self.record.get("parent_session_id"),
-            "model": self.record.get("model"),
-            "provider": self.record.get("provider"),
-            "status": self.record.get("status"),
-            "attempt": self.record.get("attempt"),
-            "retry_group": self.record.get("retry_group"),
-            "duration_ms": self.record.get("duration_ms"),
-            "first_token_ms": self.record.get("first_token_ms"),
+        return _summary_core(self.record) | {
             "tokens": self.record.get("tokens"),
             "tool_calls": len(self.record.get("response", {}).get("tool_calls", [])),
-            "error": self.record.get("error"),
-            "started_at": self.record.get("started_at"),
         }
 
 
@@ -641,30 +651,10 @@ class LlmTraceStore:
         # 列表直接展示本轮实际调用的工具名，省得逐条点开详情看。
         # 名字可能因流式丢失去空，过滤掉空串，只留真实名字。
         tool_names = [str(c.get("name")) for c in calls if isinstance(c, Mapping) and c.get("name")]
-        return {
-            key: record.get(key)
-            for key in (
-                "request_id",
-                "session_id",
-                "turn_id",
-                "step_id",
-                "task_id",
-                "agent_role",
-                "parent_session_id",
-                "model",
-                "provider",
-                "status",
-                "attempt",
-                "retry_group",
-                "discovery_queries",
-                "duration_ms",
-                "first_token_ms",
-                "error",
-                "started_at",
-                # TASK-06：并发派生指标需要原始时间戳（list_requests._concurrency_summary 用）。
-                "started_ts",
-            )
-        } | {
+        return _summary_core(record) | {
+            "discovery_queries": record.get("discovery_queries"),
+            # TASK-06：并发派生指标需要原始时间戳（list_requests._concurrency_summary 用）。
+            "started_ts": record.get("started_ts"),
             "estimated_input_tokens": tokens.get("estimated_input", 0),
             "input_tokens": provider.get("input_tokens", 0),
             "output_tokens": provider.get("output_tokens", 0),

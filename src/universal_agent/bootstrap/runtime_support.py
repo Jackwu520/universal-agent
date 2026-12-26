@@ -318,6 +318,43 @@ class WorldGroup:
         return tuple(sanitize_tool_name(d.name) for d in self.definitions)
 
 
+def _dependency_detail(deps: Sequence[str]) -> str:
+    """MCP 依赖缺失文案：启动与热切换共用。"""
+    return "缺少依赖：" + "；".join(deps)
+
+
+def _mcp_started_detail(count: int) -> str:
+    """MCP 启动成功文案：启动与热切换共用。"""
+    return f"{count} 个外部工具（进程 + JSON-RPC，已启动）"
+
+
+def _mcp_group(name: str, detail: str, *, available: bool = False) -> WorldGroup:
+    """MCP server 组的默认（未启动）形态：无工具、开关关闭、默认不可用。"""
+    return WorldGroup(
+        name=name,
+        label=f"MCP · {name.removeprefix('mcp:')}",
+        detail=detail,
+        definitions=(),
+        enabled=False,
+        available=available,
+    )
+
+
+def _set_group_state(
+    group: WorldGroup,
+    *,
+    detail: str,
+    enabled: bool,
+    available: bool,
+    definitions: tuple[ToolDefinition, ...] = (),
+) -> None:
+    """统一改写 MCP 组状态：启动与热切换共用，避免字段遗漏与文案漂移。"""
+    group.detail = detail
+    group.definitions = definitions
+    group.enabled = enabled
+    group.available = available
+
+
 def _require_shell_family(profile: str, selected: Sequence[str]) -> None:
     """`shell` 进了裁剪结果，就必须带上 `shell_output` / `shell_kill`。
 
@@ -682,6 +719,11 @@ class RuntimeSupport:
     ) -> None:
         raise NotImplementedError
 
+    def _commit_binding_or_suspend(
+        self, task_id: str, trigger_id: str, session_id: str
+    ) -> bool:
+        raise NotImplementedError
+
     def _resolve_mcp_record(self, name: str) -> _McpServerRecord:
         raise NotImplementedError
 
@@ -721,6 +763,16 @@ class RuntimeSupport:
         if engine is None:
             return []
         now = self.clock.now()
+
+        def _commit_for_reconcile(task_id: str, trigger_id: str, session_id: str) -> bool:
+            """恢复路径吞掉提交异常视同失败；_claim_and_ensure 不吞，故留在本方法内。"""
+            try:
+                return self._commit_binding_or_suspend(task_id, trigger_id, session_id)
+            except Exception as exc:
+                _LOGGER.warning("reconcile: commit claim for %s failed: %s", trigger_id, exc)
+                self._suspend_uncommitted_claim_task(task_id, trigger_id)
+                return False
+
         # 历史 PROCESSED 记录（分流门禁上线前建的任务）没有认领关系：按 trigger
         # 的去重键找回至多一个任务，补一条只读认领用于标记/对账，不删除任何数据。
         known = {claim.trigger_id for claim in engine.store.list_claims()}
@@ -823,13 +875,9 @@ class RuntimeSupport:
                 # FIX-04：与正常创建路径同序——先提交认领绑定（证明认领有效），
                 # 成功后才激活任务；提交抛出异常视同提交失败（统一裁决暂停），
                 # 绝不留下「已 ACTIVE 且绑定会话、但认领未证明」的可接管任务。
-                try:
-                    committed = self.commit_decision_claim_binding(claim.trigger_id, session_id)
-                except Exception as exc:
-                    _LOGGER.warning(
-                        "reconcile: commit claim for %s failed: %s", claim.trigger_id, exc
-                    )
-                    committed = False
+                committed = _commit_for_reconcile(
+                    claim.task_id, claim.trigger_id, session_id
+                )
                 if committed:
                     self.unified_tasks.activate_for_session(claim.task_id, session_id)
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
@@ -837,26 +885,20 @@ class RuntimeSupport:
                 else:
                     # CLOSE-02：与正常启动路径同规则——提交失败（含 trigger 缺失、
                     # 决策失效）时任务必须暂停，不留可执行 ACTIVE。
-                    self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
                     row["checkpoint"] = "recovery_blocked"
                 rows.append(row)
                 continue
             if claim.status is not DecisionClaimStatus.BOUND:
                 # session_created_binding_uncommitted：会话已在任务上，只提交绑定。
                 row["checkpoint"] = "session_created_binding_uncommitted"
-                try:
-                    committed = self.commit_decision_claim_binding(claim.trigger_id, session_id)
-                except Exception as exc:  # 单个坏认领不阻断启动；下次启动重试
-                    _LOGGER.warning(
-                        "reconcile: commit claim for %s failed: %s", claim.trigger_id, exc
-                    )
-                    committed = False
+                committed = _commit_for_reconcile(
+                    claim.task_id, claim.trigger_id, session_id
+                )
                 if committed:
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
                     row["checkpoint"] = "recovered_bound"
                 else:
                     # CLOSE-02：同上——提交失败（含抛出异常）不得留下可执行 ACTIVE 任务。
-                    self._suspend_uncommitted_claim_task(claim.task_id, claim.trigger_id)
                     row["checkpoint"] = "recovery_blocked"
                 rows.append(row)
                 continue
@@ -986,36 +1028,27 @@ class RuntimeSupport:
         """
         record = self._resolve_mcp_record(name)
         before = self.mcp_server_status(record.name)
+
+        def _refuse(reason: str) -> dict[str, Any]:
+            return {**before, "ok": False, "changed": False, "reason": reason}
+
+        def _deactivate_group(group: WorldGroup | None, detail: str, *, available: bool) -> None:
+            if group is None:
+                return
+            _set_group_state(
+                group, detail=detail, enabled=False, available=available, definitions=()
+            )
+
         if enabled and self._runtime_closed:
-            return {**before, "ok": False, "changed": False, "reason": "Runtime 已关闭"}
+            return _refuse("Runtime 已关闭")
         if enabled and not self.settings.allow_external_tools:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "管理员总开关 UA_ALLOW_EXTERNAL_TOOLS 关闭，不能启用",
-            }
+            return _refuse("管理员总开关 UA_ALLOW_EXTERNAL_TOOLS 关闭，不能启用")
         if enabled and not self._external_tools_enabled:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "运行期外部工具总开关关闭，不能启用",
-            }
+            return _refuse("运行期外部工具总开关关闭，不能启用")
         if enabled and record.spec is None:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": record.config_error or "配置错误：无法启用",
-            }
+            return _refuse(record.config_error or "配置错误：无法启用")
         if enabled and record.spec is not None and not record.spec.enabled:
-            return {
-                **before,
-                "ok": False,
-                "changed": False,
-                "reason": "server.enabled=false，不能启用",
-            }
+            return _refuse("server.enabled=false，不能启用")
 
         async with record.lock:
             group = self.worlds.get(record.world_name)
@@ -1023,11 +1056,11 @@ class RuntimeSupport:
                 # 1) 先停止准入（handler 里的门 + 注册表）；2) 有界排空；3) 最后收进程。
                 record.enabled = False
                 self._unregister_mcp_tools(record)
-                if group is not None:
-                    group.definitions = ()
-                    group.enabled = False
-                    group.available = self._mcp_status_unlocked(record)["startup_allowed"]
-                    group.detail = "已禁用（工具与会话可见性已撤销，子进程已停止）"
+                _deactivate_group(
+                    group,
+                    "已禁用（工具与会话可见性已撤销，子进程已停止）",
+                    available=self._mcp_status_unlocked(record)["startup_allowed"],
+                )
                 client = record.client
                 record.client = None
                 record.definitions = ()
@@ -1061,24 +1094,15 @@ class RuntimeSupport:
                 return {**before, "ok": True, "changed": False, "drained": True}
             spec = record.spec
             if spec is None:
-                return {
-                    **before,
-                    "ok": False,
-                    "changed": False,
-                    "reason": record.config_error or "配置错误：无法启用",
-                }
+                return _refuse(record.config_error or "配置错误：无法启用")
             # TASK-03：启用前检查外部程序/脚本/工作目录/必需环境变量。
             deps = tuple(check_mcp_dependencies(spec))
             record.dependency_issues = deps
             if deps:
-                detail = "缺少依赖：" + "；".join(deps)
+                detail = _dependency_detail(deps)
                 record.enabled = False
                 record.last_error = detail
-                if group is not None:
-                    group.detail = detail
-                    group.definitions = ()
-                    group.enabled = False
-                    group.available = True
+                _deactivate_group(group, detail, available=True)
                 self._save_world_state()
                 return {
                     **self.mcp_server_status(record.name),
@@ -1116,11 +1140,8 @@ class RuntimeSupport:
             except (AgentError, OSError, ValueError) as exc:
                 detail = f"启动失败：{exc}"
                 record.last_error = detail
-                if group is not None:
-                    group.detail = detail
-                    group.definitions = ()
-                    group.enabled = False
-                    group.available = True  # 允许重试，不把一次失败写成永久不可用
+                # available=True：允许重试，不把一次失败写成永久不可用
+                _deactivate_group(group, detail, available=True)
                 self._save_world_state()
                 if spec.required:
                     # 与启动语义一致：required server 起不来是配置错误，不能静默降级。
@@ -1137,17 +1158,15 @@ class RuntimeSupport:
             record.last_error = None
             self._mcp_clients.append(client)
             if group is None:
-                group = WorldGroup(
-                    name=record.world_name,
-                    label=f"MCP · {record.name}",
-                    detail="",
-                    definitions=tuple(definitions),
-                )
+                group = _mcp_group(record.world_name, "", available=True)
                 self.worlds[record.world_name] = group
-            group.definitions = tuple(definitions)
-            group.enabled = True
-            group.available = True
-            group.detail = f"{len(definitions)} 个外部工具（进程 + JSON-RPC，已启动）"
+            _set_group_state(
+                group,
+                detail=_mcp_started_detail(len(definitions)),
+                enabled=True,
+                available=True,
+                definitions=tuple(definitions),
+            )
             for definition in definitions:
                 self.tools.register(definition, replace=True)
             self._save_world_state()

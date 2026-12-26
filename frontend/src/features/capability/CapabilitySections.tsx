@@ -8,6 +8,7 @@ import type {
   SkillInfo,
 } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { isSkillEnabled, loadSkillsBundle } from '../../shared/skills'
 
 /**
  * 设置 › 能力与工具组 里的「已安装技能 / MCP 扩展」两块：
@@ -24,17 +25,11 @@ export function CapabilitySections() {
   useEffect(() => {
     let alive = true
     const load = async () => {
-      try {
-        const list = await api.skills()
-        if (alive) setSkills(Array.isArray(list) ? list : [])
-      } catch (err) {
-        if (alive) setSkillError(errorText(err))
-      }
-      try {
-        const broken = await api.skillErrors()
-        if (alive && Array.isArray(broken)) setSkillErrors(broken)
-      } catch {
-        // 加载失败清单缺失不影响技能主列表。
+      const bundle = await loadSkillsBundle()
+      if (alive) {
+        setSkills(bundle.error ? null : bundle.skills)
+        setSkillErrors(bundle.broken)
+        setSkillError(bundle.error ?? null)
       }
       try {
         const loader = (api as { extensions?: () => Promise<ExtensionsStatus> }).extensions
@@ -89,7 +84,7 @@ export function CapabilitySections() {
         <div className="capcards">
           {skills?.map((skill) => {
             const entry = extensionSkills.get(skill.name)
-            const enabled = skill.enabled !== false && entry?.enabled !== false
+            const enabled = isSkillEnabled(skill, entry)
             return (
               <div className="card" key={skill.name}>
                 <div className="card__title">

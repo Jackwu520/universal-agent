@@ -129,25 +129,58 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 }
 
-/** 把非 2xx 响应转成 ApiError；`/stream` 与 `/notices` 也复用它，保证错误文案一致。 */
-export async function toApiError(response: Response): Promise<ApiError> {
-  const body = await response.text()
+export interface ParsedApiErrorBody {
+  /** 错误体里的结构化 detail 或原始 body 文本，供 `ApiError.detail` 使用。 */
+  detail: unknown
+  /** 从错误体字段取出的可读文案；未匹配到字段时为 undefined（语音层据此按状态码兜底）。 */
+  message: string | undefined
+  /** 错误体里的 code：detail.code；语音层额外识别顶层 code。 */
+  code: string | null
+}
+
+/**
+ * 纯解析错误响应体：`{"detail": "..."}` 或 `{"detail": {"code": "...", "message": "..."}}`。
+ * `allowEnvelopeFields` 只给语音层开启顶层 `code/message` 识别，避免改变其它接口
+ * 对非标准错误体的文案。
+ */
+export function parseApiErrorBody(
+  body: string,
+  options: { allowEnvelopeFields?: boolean } = {},
+): ParsedApiErrorBody {
   let detail: unknown = body
-  let text = body
+  let message: string | undefined
+  let code: string | null = null
   try {
-    const parsed = JSON.parse(body) as { detail?: unknown }
+    const parsed = JSON.parse(body) as {
+      detail?: unknown
+      code?: unknown
+      message?: unknown
+    }
     if (typeof parsed.detail === 'string') {
       detail = parsed.detail
-      text = parsed.detail
+      message = parsed.detail
     } else if (parsed.detail && typeof parsed.detail === 'object') {
       detail = parsed.detail
-      const message = (parsed.detail as { message?: unknown }).message
-      if (typeof message === 'string') text = message
+      const fields = parsed.detail as { code?: unknown; message?: unknown }
+      if (typeof fields.code === 'string') code = fields.code
+      if (typeof fields.message === 'string') message = fields.message
+    }
+    if (options.allowEnvelopeFields) {
+      if (!code && typeof parsed.code === 'string') code = parsed.code
+      if (message === undefined && typeof parsed.message === 'string') message = parsed.message
     }
   } catch {
     // 非 JSON 错误体（代理返回的 HTML）就用原文。
+    message = body
   }
-  return new ApiError(response.status, text || response.statusText, detail)
+  return { detail, message, code }
+}
+
+/** 把非 2xx 响应转成 ApiError；`/stream` 与 `/notices` 也复用它，保证错误文案一致。 */
+export async function toApiError(response: Response): Promise<ApiError> {
+  const body = await response.text()
+  const parsed = parseApiErrorBody(body)
+  return new ApiError(response.status, (parsed.message ?? body) || response.statusText, parsed.detail)
 }
 
 /** 拼查询串：跳过 undefined / null / 空串，避免把 "undefined" 发给后端。 */

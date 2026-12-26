@@ -18,21 +18,20 @@ provider 具体怎么做是 `world/music/providers/` 的事，本文件不 impor
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from universal_agent.kernel.cancel import CancelToken
-from universal_agent.kernel.errors import ErrorCode
-from universal_agent.tool.types import (
-    ActionStatus,
-    ToolError,
-)
+from universal_agent.tool.types import ActionStatus
 from universal_agent.world.music.model import (
     NowPlaying,
     PlayTarget,
     Track,
 )
-from universal_agent.world.seam_base import SeamError
+from universal_agent.world.seam_base import (
+    ProviderRegistry,
+    SeamError,
+    clamp_int,
+)
 
 NOW_PLAYING = "now_playing"
 SEARCH = "search"
@@ -69,47 +68,22 @@ class MusicProvider(Protocol):
     ) -> PlayTarget: ...
 
 
-class MusicSeam:
+class MusicSeam(ProviderRegistry[MusicProvider]):
     """provider 注册表 + 统一调用入口。
 
     结果条数在接缝处裁，而不是每个 provider 自己裁：换 provider 时"返回几条"
     这条行为不能跟着变。
     """
 
+    _domain = "music"
+
     def __init__(self, *, default_limit: int = 5, hard_max_limit: int = 20) -> None:
-        self._providers: dict[str, MusicProvider] = {}
+        super().__init__()
         self.default_limit = default_limit
         self.hard_max_limit = hard_max_limit
 
-    def register(self, provider: MusicProvider, *, replace: bool = False) -> MusicProvider:
-        if provider.name in self._providers and not replace:
-            raise ValueError(f"music provider already registered: {provider.name}")
-        self._providers[provider.name] = provider
-        return provider
-
-    def extend(self, providers: Sequence[MusicProvider]) -> list[str]:
-        return [self.register(p).name for p in providers]
-
-    def has(self, capability: str) -> bool:
-        return any(capability in p.capabilities for p in self._providers.values())
-
-    def names(self) -> tuple[str, ...]:
-        return tuple(sorted(self._providers))
-
-    def _pick(self, capability: str) -> MusicProvider:
-        for provider in self._providers.values():
-            if capability in provider.capabilities:
-                return provider
-        raise ToolError(
-            f"music {capability} 不可用：没有注册支持它的 provider。已注册的："
-            f"{', '.join(self.names()) or '(无)'}",
-            code=ErrorCode.TOOL_FAILED,
-        )
-
     def clamp_limit(self, value: int | None) -> int:
-        if value is None:
-            return self.default_limit
-        return max(1, min(int(value), self.hard_max_limit))
+        return clamp_int(value, default=self.default_limit, lo=1, hi=self.hard_max_limit)
 
     async def now_playing(self, *, cancel: CancelToken | None = None) -> NowPlaying:
         return await self._pick(NOW_PLAYING).now_playing(cancel=cancel)

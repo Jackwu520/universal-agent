@@ -1,7 +1,8 @@
 import { useState } from 'react'
 
 import type { SessionMeta } from '../../core/contracts/types'
-import { Icon, type IconName } from '../../shared/Icon'
+import type { IconName } from '../../shared/Icon'
+import { TabBar } from '../../shared/TabBar'
 import { ExperiencePanel } from './ExperiencePanel'
 import { JobsPanel } from './JobsPanel'
 import { MemoryPanel } from './MemoryPanel'
@@ -61,23 +62,7 @@ export function OpsPage({
           </div>
         </header>
       )}
-      {items.length > 1 && (
-        <div className="ops__tabs" role="tablist" aria-label={`${title}分类`}>
-          {items.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              role="tab"
-              aria-selected={tab === item.key}
-              className={`tasks__chip${tab === item.key ? ' is-on' : ''}`}
-              onClick={() => setTab(item.key)}
-            >
-              <Icon name={item.icon} size={13} />
-              {item.label}
-            </button>
-          ))}
-        </div>
-      )}
+      <TabBar items={items} value={tab} onChange={setTab} label={`${title}分类`} />
       <div className="ops__body">
         {tab === 'memory' && <MemoryPanel />}
         {tab === 'experience' && <ExperiencePanel />}

@@ -36,12 +36,13 @@ from typing import Any, Protocol
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from universal_agent.interfaces.api.common import is_loopback_host
 from universal_agent.interfaces.api.product_support import ApiDeps
-from universal_agent.interfaces.api.ws_auth import ws_authorized
+from universal_agent.interfaces.api.ws_auth import (
+    WS_BAD_AUTH_CODE,
+    authorize_websocket,
+    send_ws_error,
+)
 
-# 未授权时在 accept 前以该码关闭；真实 uvicorn 下表现为握手 HTTP 403。
-WS_BAD_AUTH_CODE = 4403
 # 单帧输入上限（字符）：粘贴一大段命令足够用，又不至于把 JSON 帧撑爆。
 MAX_INPUT_CHARS = 65_536
 # 同一后端同时打开的终端会话上限：防误开/循环重连把进程数打满。
@@ -278,8 +279,8 @@ def _safe_close(session: TerminalSession) -> None:
 
 
 async def _send_error(websocket: WebSocket, code: str, message: str) -> None:
-    with contextlib.suppress(Exception):
-        await websocket.send_json({"type": "error", "code": code, "message": message})
+    # 终端路由保持原有的发送异常吞掉语义（连接断开等不打断会话清理）。
+    await send_ws_error(websocket, code, message, suppress_exceptions=True)
 
 
 async def _pump_output(websocket: WebSocket, session: TerminalSession) -> None:
@@ -351,13 +352,7 @@ def register_terminal_routes(
 
     @router.websocket("/terminal/stream")
     async def terminal_stream(websocket: WebSocket) -> None:
-        state = deps.state
-        if state is None or not ws_authorized(websocket, state):
-            await websocket.close(code=WS_BAD_AUTH_CODE)
-            return
-        client = websocket.client
-        if not is_loopback_host(client.host if client is not None else ""):
-            await websocket.close(code=WS_BAD_AUTH_CODE)
+        if not await authorize_websocket(websocket, deps.state):
             return
         await websocket.accept()
 

@@ -1,54 +1,40 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api, errorText } from '../../core/api/client'
 import type { JobsView } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { useInterval } from '../../shared/interval'
+import { useLoader } from '../../shared/useLoader'
 import { OpsActionButton, OpsEmpty, OpsError, OpsNotice } from './OpsState'
 
 export function JobsPanel() {
-  const [data, setData] = useState<JobsView | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const { data, loading, error, reload, run } = useLoader<JobsView>(() => api.jobs())
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [dismissed, setDismissed] = useState(false)
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      setData(await api.jobs())
-      setError(null)
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load()
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [load])
+  useEffect(() => setDismissed(false), [error])
+  useInterval(() => void reload(), 5000, { visibleOnly: true })
 
   const cancel = async (id: string) => {
     setBusy(true)
     setNotice(null)
-    try {
+    let ok = false
+    await run(async () => {
       await api.cancelJob(id)
       setNotice(`已请求终止作业 ${id}`)
-      await load()
-    } catch (err) {
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
-    }
+      ok = true
+    })
+    if (ok) await reload()
+    setBusy(false)
   }
 
   return (
     <div className="ops__pane">
-      <OpsError error={error} onDismiss={() => setError(null)} />
+      <OpsError
+        error={!dismissed && error ? errorText(error) : null}
+        onDismiss={() => setDismissed(true)}
+      />
       <OpsNotice notice={notice} onDismiss={() => setNotice(null)} />
       <p className="ops__hint">
         后台作业只读展示本进程的 shell 执行句柄（ExecRegistry）。
@@ -63,7 +49,7 @@ export function JobsPanel() {
           共 {data?.count ?? 0} 个作业{data && !data.available ? '（执行注册表不可用）' : ''}
         </span>
         <span className="ops__spacer" />
-        <button type="button" className="btn btn--ghost" onClick={() => void load()} disabled={loading}>
+        <button type="button" className="btn btn--ghost" onClick={() => void reload()} disabled={loading}>
           <Icon name="refresh" size={14} />
           刷新
         </button>

@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from universal_agent.kernel.clock import (
     Clock,
@@ -52,19 +52,19 @@ from universal_agent.scheduler.contracts import (
     ScheduleKind,
     ScheduleStatus,
     ScheduleTiming,
-    ScheduleType,
     TriggerOrigin,
     TriggerRecord,
     TriggerStatus,
+    decode_legacy_interval,
     initial_next_fire,
     is_stale_schedule_trigger,
+    legacy_reminder_fields,
     resolve_timezone,
+    timing_for_legacy_reminder,
     to_utc,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-_TIMEDELTA_ADAPTER: TypeAdapter[timedelta] = TypeAdapter(timedelta)
 
 
 class SchedulerStateError(ValueError):
@@ -102,31 +102,7 @@ class _LegacyReminder(StrictModel):
     @field_validator("interval", mode="before")
     @classmethod
     def _parse_interval(cls, value: Any) -> Any:
-        if value is None:
-            return None
-        if isinstance(value, timedelta):
-            return value
-        if isinstance(value, bool):
-            raise ValueError("interval must be seconds or ISO duration, not bool")
-        if isinstance(value, (int, float)):
-            if value <= 0:
-                raise ValueError("interval must be positive")
-            return timedelta(seconds=float(value))
-        if isinstance(value, str):
-            raw = value.strip()
-            if not raw:
-                return None
-            try:
-                seconds = float(raw)
-            except ValueError:
-                try:
-                    return _TIMEDELTA_ADAPTER.validate_python(raw)
-                except ValidationError as exc:
-                    raise ValueError(f"invalid interval: {value!r}") from exc
-            if seconds <= 0:
-                raise ValueError("interval must be positive")
-            return timedelta(seconds=seconds)
-        raise ValueError(f"invalid interval: {value!r}")
+        return decode_legacy_interval(value)
 
     @model_validator(mode="after")
     def _validate_recurring(self) -> _LegacyReminder:
@@ -240,15 +216,11 @@ class SchedulerStore:
                     f"{legacy_path.name}[{index}]: duplicate schedule id {old.id!r} ignored"
                 )
                 continue
-            if old.kind == "once":
-                timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=old.due_at)
-            else:
-                assert old.interval is not None
-                timing = ScheduleTiming(
-                    type=ScheduleType.FIXED_INTERVAL,
-                    first_fire_at=old.due_at,
-                    interval_seconds=old.interval.total_seconds(),
-                )
+            timing = timing_for_legacy_reminder(
+                kind=old.kind,
+                due_at=old.due_at,
+                interval_seconds=(None if old.interval is None else old.interval.total_seconds()),
+            )
             # 已完成的历史提醒只转成 COMPLETED 定义：不产生触发记录，不会重发。
             status = ScheduleStatus.COMPLETED if old.done else ScheduleStatus.ACTIVE
             migrated_schedule = ScheduleDefinition(
@@ -390,29 +362,56 @@ class SchedulerStore:
             self._write_schedules_unlocked()
             return updated
 
+    def _set_schedule_status_unlocked(
+        self,
+        schedule: ScheduleDefinition,
+        target: ScheduleStatus,
+        now: datetime,
+        *,
+        forbidden: tuple[ScheduleStatus, ...] = (),
+        conflict_msg: str = "",
+        cancel_pending_detail: str | None = None,
+    ) -> ScheduleDefinition | None:
+        """调用方已持锁并 load：校验终态、version+1 迁移，先写 schedules 再写 triggers。
+
+        已是目标态时返回 `None`（幂等，不写盘）；取消时额外清 `next_fire_at`。
+        """
+        if schedule.status in forbidden:
+            raise ValueError(conflict_msg)
+        if schedule.status is target:
+            return None
+        moment = to_utc(now)
+        changes: dict[str, Any] = {
+            "status": target,
+            "version": schedule.version + 1,
+            "updated_at": moment,
+        }
+        if target is ScheduleStatus.CANCELLED:
+            changes["next_fire_at"] = None
+        updated = schedule.model_copy(update=changes)
+        self._schedules[schedule.id] = updated
+        self._write_schedules_unlocked()
+        if cancel_pending_detail is not None and self._cancel_pending_for_schedule_unlocked(
+            schedule.id, moment, cancel_pending_detail
+        ):
+            self._write_triggers_unlocked()
+        return updated
+
     def pause_schedule(self, schedule_id: str, *, now: datetime) -> ScheduleDefinition:
         with self._lock:
             self.load()
             schedule = self._schedules.get(schedule_id)
             if schedule is None:
                 raise KeyError(schedule_id)
-            if schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.COMPLETED):
-                raise ValueError(f"cannot pause schedule in status {schedule.status}")
-            if schedule.status is ScheduleStatus.PAUSED:
-                return schedule
-            moment = to_utc(now)
-            updated = schedule.model_copy(
-                update={
-                    "status": ScheduleStatus.PAUSED,
-                    "version": schedule.version + 1,
-                    "updated_at": moment,
-                }
+            updated = self._set_schedule_status_unlocked(
+                schedule,
+                ScheduleStatus.PAUSED,
+                now,
+                forbidden=(ScheduleStatus.CANCELLED, ScheduleStatus.COMPLETED),
+                conflict_msg=f"cannot pause schedule in status {schedule.status}",
+                cancel_pending_detail="schedule_paused",
             )
-            self._schedules[schedule_id] = updated
-            self._write_schedules_unlocked()
-            if self._cancel_pending_for_schedule_unlocked(schedule_id, moment, "schedule_paused"):
-                self._write_triggers_unlocked()
-            return updated
+            return updated if updated is not None else schedule
 
     def resume_schedule(self, schedule_id: str, *, now: datetime) -> ScheduleDefinition:
         with self._lock:
@@ -420,21 +419,14 @@ class SchedulerStore:
             schedule = self._schedules.get(schedule_id)
             if schedule is None:
                 raise KeyError(schedule_id)
-            if schedule.status in (ScheduleStatus.CANCELLED, ScheduleStatus.COMPLETED):
-                raise ValueError(f"cannot resume schedule in status {schedule.status}")
-            if schedule.status is ScheduleStatus.ACTIVE:
-                return schedule
-            moment = to_utc(now)
-            updated = schedule.model_copy(
-                update={
-                    "status": ScheduleStatus.ACTIVE,
-                    "version": schedule.version + 1,
-                    "updated_at": moment,
-                }
+            updated = self._set_schedule_status_unlocked(
+                schedule,
+                ScheduleStatus.ACTIVE,
+                now,
+                forbidden=(ScheduleStatus.CANCELLED, ScheduleStatus.COMPLETED),
+                conflict_msg=f"cannot resume schedule in status {schedule.status}",
             )
-            self._schedules[schedule_id] = updated
-            self._write_schedules_unlocked()
-            return updated
+            return updated if updated is not None else schedule
 
     def cancel_schedule(self, schedule_id: str, *, now: datetime) -> bool:
         with self._lock:
@@ -442,22 +434,15 @@ class SchedulerStore:
             schedule = self._schedules.get(schedule_id)
             if schedule is None or schedule.status is ScheduleStatus.CANCELLED:
                 return False
-            moment = to_utc(now)
-            updated = schedule.model_copy(
-                update={
-                    "status": ScheduleStatus.CANCELLED,
-                    "next_fire_at": None,
-                    "version": schedule.version + 1,
-                    "updated_at": moment,
-                }
+            return (
+                self._set_schedule_status_unlocked(
+                    schedule,
+                    ScheduleStatus.CANCELLED,
+                    now,
+                    cancel_pending_detail="schedule_cancelled",
+                )
+                is not None
             )
-            self._schedules[schedule_id] = updated
-            self._write_schedules_unlocked()
-            if self._cancel_pending_for_schedule_unlocked(
-                schedule_id, moment, "schedule_cancelled"
-            ):
-                self._write_triggers_unlocked()
-            return True
 
     def modify_schedule(
         self,
@@ -747,30 +732,6 @@ class SchedulerStore:
                     self._dedupe.pop(old.dedupe_key, None)
 
     # ------------------------------------------------------------ 兼容辅助
-
-
-def legacy_reminder_fields(schedule: ScheduleDefinition) -> dict[str, Any]:
-    """把一条 REMINDER 调度定义投影成旧提醒字段（兼容视图/测试辅助）。"""
-    timing = schedule.timing
-    due_at = schedule.next_fire_at
-    if due_at is None:
-        due_at = timing.run_at or timing.first_fire_at or schedule.created_at
-    interval: float | None = None
-    if timing.type is ScheduleType.FIXED_INTERVAL:
-        interval = timing.interval_seconds
-    return {
-        "id": schedule.id,
-        "text": str(schedule.payload.get("text", "")),
-        "kind": "once" if timing.type is ScheduleType.ONE_SHOT else "recurring",
-        "due_at": due_at.isoformat(),
-        "created_at": schedule.created_at.isoformat(),
-        "interval": interval,
-        "done": schedule.status is ScheduleStatus.COMPLETED,
-        "last_fired_at": (
-            schedule.last_fired_at.isoformat() if schedule.last_fired_at is not None else None
-        ),
-        "fire_count": schedule.fire_count,
-    }
 
 
 __all__ = [

@@ -46,6 +46,7 @@ from universal_agent.interfaces.api.server import (
     FORCE_NEW_REMEDIATION_DESKTOP,
     PORT_FILE,
     _alive,
+    add_shared_arguments,
     app_home,
     bind_local,
     bootstrap_env,
@@ -424,9 +425,7 @@ def _probe_through_server(workspace: object) -> None:
     _log.info("selftest | [server-loop] %s", status)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="universal-agent-desktop")
-    parser.add_argument("--debug", action="store_true", help="控制台日志 + devtools")
+def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-window", action="store_true", help="前台只起后端并保持运行（冒烟/排障用）"
     )
@@ -435,20 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=argparse.SUPPRESS,  # 内部参数：桌面客户端拉起独立后端时使用
     )
-    parser.add_argument("--status", action="store_true", help="查询当前数据目录的后端是否在运行")
-    parser.add_argument("--stop", action="store_true", help="请求当前数据目录的后端正常停止")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=0, help="0 = 复用上次端口，没有就由内核分配")
-    parser.add_argument(
-        "--force-new",
-        action="store_true",
-        help=(
-            "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
-            "排障请在隔离数据目录（--home / UA_DATA_DIR）进行"
-        ),
-    )
-    parser.add_argument("--log-level", default="INFO")
-    parser.add_argument("--home", default=None, help="覆盖 UA_HOME（数据目录）")
+
+
+def _add_desktop_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--shell",
         choices=("edge", "webview"),
@@ -462,6 +450,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--selftest", action="store_true", help="跑几条命令并把结果写进日志（排障用）"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="universal-agent-desktop")
+    add_shared_arguments(
+        parser,
+        order=(
+            "--debug",
+            "--status",
+            "--stop",
+            "--host",
+            "--port",
+            "--force-new",
+            "--log-level",
+            "--home",
+        ),
+        help_overrides={
+            "--debug": "控制台日志 + devtools",
+            "--port": "0 = 复用上次端口，没有就由内核分配",
+            "--force-new": (
+                "忽略失效/残留的端口与控制文件重新启动；同一数据目录已有健康后端时仍会拒绝。"
+                "排障请在隔离数据目录（--home / UA_DATA_DIR）进行"
+            ),
+            "--home": "覆盖 UA_HOME（数据目录）",
+        },
+        after={"--debug": _add_window_arguments, "": _add_desktop_arguments},
     )
     return parser
 

@@ -11,11 +11,11 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Sequence
 from typing import Literal, overload
 
+from universal_agent.kernel.fingerprint import canonical_json
 from universal_agent.model.registry import (
     BudgetDecision,
     ModelCapability,
@@ -338,8 +338,5 @@ def _is_summary(message: Message) -> bool:
 
 def _json_len(value: object) -> str:
     """把参数对象渲染成与请求里等价的字符串，只用来数字符。`sort_keys` 让结果稳定。"""
-    try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        # 参数里塞了不可序列化的东西时不许抛：估算失败不能反过来弄坏调用方。
-        return str(value)
+    # canonical_json 内部兜底 repr（异常时不许抛）：不可序列化参数的估算字符数可能略有差异。
+    return canonical_json(value)

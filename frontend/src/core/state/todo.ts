@@ -11,17 +11,16 @@
  */
 
 import type { JsonValue, StreamFrame, Todo, TodoStatus } from '../contracts/types'
+import { toolFinishValue } from './toolFinish'
 
 const STATUSES: readonly TodoStatus[] = ['pending', 'in_progress', 'completed']
+const TODO_TOOLS = new Set(['todo_write'])
 
 /** 工具执行完 → 新计划。不是 todo_write、失败了、或值不合法时返回 null（保持原状）。 */
 export function todosFromFrame(frame: StreamFrame): Todo[] | null {
-  if (frame.type !== 'agent/tool-finish') return null
-  const payload = frame.data as { name?: unknown; outcome?: { is_error?: unknown; value?: JsonValue } }
-  if (payload.name !== 'todo_write') return null
-  const outcome = payload.outcome
-  if (!outcome || outcome.is_error) return null
-  return parseTodos(outcome.value)
+  const { matched, value } = toolFinishValue(frame, TODO_TOOLS)
+  if (!matched) return null
+  return parseTodos(value)
 }
 
 export function parseTodos(value: JsonValue | undefined): Todo[] | null {

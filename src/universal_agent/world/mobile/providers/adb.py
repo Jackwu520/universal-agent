@@ -35,7 +35,7 @@ from collections.abc import Sequence
 from universal_agent.kernel.errors import ConfigError
 from universal_agent.tool.types import ActionStatus
 from universal_agent.world.mobile.resources.attachments import AttachmentStore
-from universal_agent.world.mobile.resources.dump import parse_ui_dump
+from universal_agent.world.mobile.resources.dump import parse_int_or_none, parse_ui_dump
 from universal_agent.world.mobile.resources.model import (
     ConnectedDevice,
     ConnectionKind,
@@ -268,7 +268,7 @@ class AdbMobileStore:
             serial=self.serial,
             model=model,
             android_version=version or None,
-            sdk=_int_or_none(sdk_raw),
+            sdk=parse_int_or_none(sdk_raw, strip=True),
             width=width,
             height=height,
             panel_width=panel[0],
@@ -1201,13 +1201,6 @@ def _parse_keyguard(policy_dump: str) -> bool | None:
     if match is None:
         return None
     return match.group(1) == "true"
-
-
-def _int_or_none(raw: str) -> int | None:
-    try:
-        return int(raw.strip())
-    except (ValueError, AttributeError):
-        return None
 
 
 __all__ = ["AdbMobileStore"]

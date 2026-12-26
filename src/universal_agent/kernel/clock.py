@@ -7,10 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import time as dt_time
 from typing import Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 def to_utc(value: datetime) -> datetime:
@@ -18,6 +22,46 @@ def to_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("datetime must be timezone-aware")
     return value.astimezone(UTC)
+
+
+def local_datetime(now: datetime, timezone_name: str) -> datetime:
+    """按 IANA 时区将 UTC 时刻换算为本地时间（配置类委托入口）。"""
+    return to_utc(now).astimezone(resolve_timezone(timezone_name))
+
+
+def parse_hhmm(value: str, *, strict: bool = True, field_name: str = "time") -> dt_time:
+    """解析本地 `HH:MM` 时间，按调用方口径保留严格度与错误文案。
+
+    - `strict=True`（heartbeat / settings）：正则强制两位 `HH:MM`，错误文案
+      `time must be HH:MM, got {value!r}`；
+    - `strict=False`（proactive）：`split(':')` + `int()` 宽松解析，接受 `9:5`
+      与空白，错误文案带 `{field_name}` 前缀，越界报 `{field_name} out of range`。
+    """
+    if strict:
+        match = _HHMM_RE.match(value.strip())
+        if match is None:
+            raise ValueError(f"time must be HH:MM, got {value!r}")
+        return dt_time(int(match.group(1)), int(match.group(2)))
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"{field_name} must be HH:MM, got {value!r}")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be HH:MM, got {value!r}") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"{field_name} out of range: {value!r}")
+    return dt_time(hour=hour, minute=minute)
+
+
+def in_dnd_window(start: dt_time, end: dt_time, local: dt_time) -> bool:
+    """免打扰时间窗判定：支持跨午夜，起止相同视为未启用。"""
+    if start == end:
+        return False
+    if start < end:
+        return start <= local < end
+    return local >= start or local < end
 
 
 def resolve_timezone(name: str) -> ZoneInfo:

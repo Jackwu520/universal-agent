@@ -35,9 +35,12 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from universal_agent.interfaces.api.common import is_loopback_host
 from universal_agent.interfaces.api.product_support import ApiDeps
-from universal_agent.interfaces.api.ws_auth import ws_authorized
+from universal_agent.interfaces.api.ws_auth import (
+    WS_BAD_AUTH_CODE,
+    authorize_websocket,
+    send_ws_error,
+)
 from universal_agent.voice.errors import (
     VoiceBadAudioError,
     VoiceEngineError,
@@ -51,9 +54,6 @@ from universal_agent.voice.session import VoiceSession, VoiceState
 MAX_AUDIO_FRAME_BYTES = 1_048_576
 # 单连接累计音频上限：5 分钟 16kHz 单声道 s16le PCM（32KB/s × 300s ≈ 9.2 MiB）。
 MAX_SESSION_AUDIO_BYTES = 5 * 60 * ASR_SAMPLE_RATE * 2
-# 未授权时在 accept 前以该码关闭；Starlette/uvicorn 实际表现为握手 HTTP 403，
-# TestClient 才能看到 4403 关闭码。
-WS_BAD_AUTH_CODE = 4403
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,8 @@ def _parse_command(raw: str) -> dict[str, Any] | None:
 
 
 async def _send_error(websocket: WebSocket, code: str, message: str) -> None:
-    await websocket.send_json({"type": "error", "code": code, "message": message})
+    # 语音路由保持原有语义：发送异常照常抛出（不吞掉）。
+    await send_ws_error(websocket, code, message)
 
 
 def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) -> None:
@@ -171,15 +172,9 @@ def register_voice_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
     @router.websocket("/voice/stream")
     async def voice_stream(websocket: WebSocket) -> None:
         state = deps.state
-        if state is None or not ws_authorized(websocket, state):
-            # 未鉴权：不 accept 业务帧、不加载引擎。在 accept 前 close(4403) 在真实
-            # uvicorn 下表现为握手 HTTP 403（TestClient 才看到 4403），语义不变。
-            await websocket.close(code=WS_BAD_AUTH_CODE)
-            return
-        client = websocket.client
-        if not is_loopback_host(client.host if client is not None else ""):
-            # 与 /terminal/stream 一致：语音流只给本机用，非回环来源即使凭据正确也拒绝。
-            await websocket.close(code=WS_BAD_AUTH_CODE)
+        if not await authorize_websocket(websocket, state):
+            # 未鉴权/非回环：不 accept 业务帧、不加载引擎。在 accept 前 close(4403)
+            # 在真实 uvicorn 下表现为握手 HTTP 403（TestClient 才看到 4403），语义不变。
             return
         await websocket.accept()
         service = getattr(state, "voice", None)

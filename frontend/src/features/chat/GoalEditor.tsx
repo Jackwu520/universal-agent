@@ -13,6 +13,7 @@ import { useState } from 'react'
 import { ApiError, api, errorText } from '../../core/api/client'
 import type { AcceptanceCondition, Goal, GoalAmendInput } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
 
 export interface ConditionDraft {
   kind: AcceptanceCondition['kind']
@@ -293,8 +294,13 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
   }
 
   return (
-    <div className="backdrop">
-      <div className="dialog dialog--wide" role="dialog" aria-modal="true" aria-label="目标设置">
+    <Modal
+      onClose={onClose}
+      label="目标设置"
+      className="dialog--wide"
+      backdropClosable={false}
+      escapeClosable={false}
+    >
         <div className="dialog__head">
           <div className="dialog__title">
             <Icon name="zap" size={16} />
@@ -472,7 +478,6 @@ export function GoalEditor({ sessionId, mode, goal, onSaved, onClose, onStale }:
             {mode === 'create' ? '创建目标' : '保存修改'}
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   )
 }

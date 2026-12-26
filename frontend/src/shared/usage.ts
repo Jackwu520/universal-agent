@@ -11,9 +11,14 @@ export function formatTokenCount(count: number): string {
   return String(Math.round(count))
 }
 
+/** 一次请求的 prompt token：`input_tokens` 不含缓存命中，命中量单列在 cache_read。 */
+export function promptTokens(usage: Usage): number {
+  return usage.input_tokens + usage.cache_read_tokens
+}
+
 /** 缓存命中率：命中 token /（命中 + 未命中输入）。口径见后端 `model/meter.py`。 */
 export function cacheHitRate(usage: Usage): number | null {
-  const prompt = usage.input_tokens + usage.cache_read_tokens
+  const prompt = promptTokens(usage)
   if (prompt <= 0) return null
   return (usage.cache_read_tokens / prompt) * 100
 }

@@ -9,6 +9,7 @@ import type {
 } from '../../core/contracts/types'
 import type { AppearanceConfig } from '../../core/state/theme'
 import { Icon, type IconName } from '../../shared/Icon'
+import { isSkillEnabled, loadSkillsBundle } from '../../shared/skills'
 import { Composer } from '../chat/Composer'
 
 /** 首页底部的三条起手式。 */
@@ -96,14 +97,11 @@ export function HomeLanding({
       } catch {
         if (alive) setWorlds([])
       }
-      try {
-        const skills = await api.skills()
-        if (alive && Array.isArray(skills)) {
-          setSkillCount(skills.filter((item) => item.enabled !== false).length)
-        }
-      } catch {
-        // 技能接口不可用：文档卡片仍以附件能力为准。
+      const bundle = await loadSkillsBundle()
+      if (alive && !bundle.error) {
+        setSkillCount(bundle.skills.filter((item) => isSkillEnabled(item)).length)
       }
+      // 技能接口不可用：文档卡片仍以附件能力为准。
     }
     void load()
     return () => {

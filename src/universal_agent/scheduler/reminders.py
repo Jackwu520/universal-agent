@@ -46,9 +46,12 @@ from universal_agent.scheduler.contracts import (
     ScheduleDefinition,
     ScheduleKind,
     ScheduleStatus,
-    ScheduleTiming,
     ScheduleType,
     TriggerRecord,
+    encode_legacy_interval,
+    interval_from_seconds,
+    legacy_reminder_view,
+    timing_for_legacy_reminder,
     to_utc,
 )
 from universal_agent.scheduler.engine import (
@@ -87,8 +90,7 @@ class Reminder(StrictModel):
     def to_json(self) -> dict[str, Any]:
         data = self.model_dump(mode="json")
         # timedelta 在 JSON 里存成秒数，读回时还原。
-        if self.interval is not None:
-            data["interval"] = self.interval.total_seconds()
+        data["interval"] = encode_legacy_interval(self.interval)
         return data
 
     @classmethod
@@ -96,33 +98,25 @@ class Reminder(StrictModel):
         raw = dict(data)
         interval = raw.get("interval")
         if isinstance(interval, (int, float)):
-            raw["interval"] = timedelta(seconds=float(interval))
+            raw["interval"] = interval_from_seconds(float(interval))
         return cls.model_validate(raw)
 
 
 def _to_reminder(schedule: ScheduleDefinition) -> Reminder:
     """把一条 REMINDER 调度定义投影回旧 `Reminder` 模型（兼容视图）。"""
-    timing = schedule.timing
-    due_at = schedule.next_fire_at
-    if due_at is None:
-        due_at = timing.run_at or timing.first_fire_at or schedule.created_at
-    interval: timedelta | None = None
-    if timing.type is ScheduleType.FIXED_INTERVAL and timing.interval_seconds is not None:
-        interval = timedelta(seconds=timing.interval_seconds)
+    view = legacy_reminder_view(schedule)
     raw_session = schedule.payload.get("session_id")
     session_id = raw_session if isinstance(raw_session, str) and raw_session else None
     return Reminder(
-        id=schedule.id,
-        text=str(schedule.payload.get("text", "")),
-        kind=(
-            ReminderKind.ONCE if timing.type is ScheduleType.ONE_SHOT else ReminderKind.RECURRING
-        ),
-        due_at=due_at,
-        created_at=schedule.created_at,
-        interval=interval,
-        done=schedule.status is ScheduleStatus.COMPLETED,
-        last_fired_at=schedule.last_fired_at,
-        fire_count=schedule.fire_count,
+        id=view.id,
+        text=view.text,
+        kind=ReminderKind(view.kind),
+        due_at=view.due_at,
+        created_at=view.created_at,
+        interval=(None if view.interval is None else interval_from_seconds(view.interval)),
+        done=view.done,
+        last_fired_at=view.last_fired_at,
+        fire_count=view.fire_count,
         session_id=session_id,
     )
 
@@ -187,15 +181,11 @@ class ReminderStore:
             raise ValueError("recurring reminder requires a positive interval")
         due_utc = to_utc(due_at)
         owner = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
-        if kind is ReminderKind.ONCE:
-            timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_utc)
-        else:
-            assert interval is not None
-            timing = ScheduleTiming(
-                type=ScheduleType.FIXED_INTERVAL,
-                first_fire_at=due_utc,
-                interval_seconds=interval.total_seconds(),
-            )
+        timing = timing_for_legacy_reminder(
+            kind=kind.value,
+            due_at=due_utc,
+            interval_seconds=encode_legacy_interval(interval),
+        )
         now = to_utc(self._clock.now())
         payload: dict[str, Any] = {"text": text.strip()}
         if owner is not None:
@@ -274,16 +264,15 @@ class ReminderStore:
             changes["payload"] = payload
         if due_at is not None:
             due_utc = to_utc(due_at)
-            if schedule.timing.type is ScheduleType.ONE_SHOT:
-                new_timing = ScheduleTiming(type=ScheduleType.ONE_SHOT, run_at=due_utc)
-            else:
-                assert schedule.timing.interval_seconds is not None
-                new_timing = ScheduleTiming(
-                    type=ScheduleType.FIXED_INTERVAL,
-                    first_fire_at=due_utc,
-                    interval_seconds=schedule.timing.interval_seconds,
-                )
-            changes["timing"] = new_timing
+            changes["timing"] = timing_for_legacy_reminder(
+                kind="once" if schedule.timing.type is ScheduleType.ONE_SHOT else "recurring",
+                due_at=due_utc,
+                interval_seconds=(
+                    None
+                    if schedule.timing.type is ScheduleType.ONE_SHOT
+                    else schedule.timing.interval_seconds
+                ),
+            )
             changes["next_fire_at"] = due_utc
             # 改时间后视为重新排程：清掉完成标记与触发计数，允许它再次触发。
             changes["status"] = ScheduleStatus.ACTIVE

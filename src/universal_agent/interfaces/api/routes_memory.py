@@ -19,7 +19,9 @@ from pydantic import BaseModel, Field
 from universal_agent.interfaces.api.product_support import (
     ApiDeps,
     error_bad_request,
+    error_status,
     feature_unavailable,
+    page_slice,
     require_loopback,
 )
 from universal_agent.interfaces.api.product_views import serialize_experience, serialize_memory
@@ -95,33 +97,18 @@ def _apply_applies_to(raw: AppliesToInput) -> AppliesTo:
 
 def _memory_error(exc: Exception) -> HTTPException:
     if isinstance(exc, MemoryInactive):
-        return HTTPException(
-            status_code=409,
-            detail={"code": "MEMORY_INACTIVE", "message": f"记录已退役或已被替代：{exc}"},
-        )
+        return error_status(409, "MEMORY_INACTIVE", f"记录已退役或已被替代：{exc}")
     if isinstance(exc, MemoryForbidden):
-        return HTTPException(
-            status_code=403,
-            detail={"code": "MEMORY_FORBIDDEN", "message": "记录不在当前可见作用域内"},
-        )
+        return error_status(403, "MEMORY_FORBIDDEN", "记录不在当前可见作用域内")
     if isinstance(exc, MemoryNotFound):
-        return HTTPException(
-            status_code=404,
-            detail={"code": "MEMORY_NOT_FOUND", "message": f"记录不存在：{exc}"},
-        )
+        return error_status(404, "MEMORY_NOT_FOUND", f"记录不存在：{exc}")
     if isinstance(exc, MemoryScopeMismatch):
-        return HTTPException(
-            status_code=409,
-            detail={"code": "MEMORY_SCOPE_MISMATCH", "message": str(exc)},
-        )
+        return error_status(409, "MEMORY_SCOPE_MISMATCH", str(exc))
     if isinstance(exc, ValueError):
-        return error_bad_request("MEMORY_INVALID", str(exc))
+        return error_status(400, "MEMORY_INVALID", str(exc))
     if isinstance(exc, OSError):
-        return HTTPException(
-            status_code=500,
-            detail={"code": "MEMORY_WRITE_FAILED", "message": f"记忆存储写入失败：{exc}"},
-        )
-    return error_bad_request("MEMORY_INVALID", str(exc))
+        return error_status(500, "MEMORY_WRITE_FAILED", f"记忆存储写入失败：{exc}")
+    return error_status(400, "MEMORY_INVALID", str(exc))
 
 
 def _visible_scopes(rt: Any) -> frozenset[str]:
@@ -163,17 +150,7 @@ def _with_updated(data: dict[str, Any]) -> dict[str, Any]:
 def _paginate(
     items: list[dict[str, Any]], *, limit: int, cursor: str | None
 ) -> tuple[list[dict[str, Any]], str | None]:
-    offset = 0
-    if cursor is not None and cursor != "":
-        try:
-            offset = int(cursor)
-        except ValueError as exc:
-            raise error_bad_request("INVALID_CURSOR", "cursor 必须是整数偏移量") from exc
-        if offset < 0:
-            raise error_bad_request("INVALID_CURSOR", "cursor 不能为负")
-    page = items[offset : offset + limit]
-    next_cursor = str(offset + limit) if offset + limit < len(items) else None
-    return page, next_cursor
+    return page_slice(items, limit=limit, cursor=cursor)
 
 
 async def _async_trace(rt: Any, record: MemoryRecord) -> list[dict[str, Any]]:

@@ -2,6 +2,7 @@ import { useState } from 'react'
 
 import type { PendingQuestion, PendingQuestionItem } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
 
 interface AskUserDialogProps {
   question: PendingQuestion
@@ -64,13 +65,13 @@ export function AskUserDialog({ question, onSubmit, onDismiss }: AskUserDialogPr
   }
 
   return (
-    <div className="backdrop">
-      <div
-        className="dialog ask-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="需要你的回答"
-      >
+    <Modal
+      onClose={onDismiss ?? (() => undefined)}
+      label="需要你的回答"
+      className="ask-dialog"
+      backdropClosable={false}
+      escapeClosable={false}
+    >
         <div className="dialog__head">
           <div className="dialog__title">
             <Icon name="alert" size={16} />
@@ -158,7 +159,6 @@ export function AskUserDialog({ question, onSubmit, onDismiss }: AskUserDialogPr
             提交
           </button>
         </div>
-      </div>
-    </div>
+    </Modal>
   )
 }

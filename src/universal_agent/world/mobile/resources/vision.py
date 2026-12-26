@@ -65,6 +65,7 @@ from universal_agent.model.types import (
     UserMessage,
 )
 from universal_agent.tool.types import ActionStatus
+from universal_agent.world.mobile.resources.geometry import smallest_covering
 from universal_agent.world.mobile.resources.model import (
     MobileError,
     UiNode,
@@ -366,25 +367,11 @@ def label_at_point(nodes: list[UiNode], x: int, y: int) -> str | None:
     所以只认**盖住这个点的最小节点**自己的文字。它没有文字就是读不出来——那是"核对不了"，
     不是"对不上"，该由调用方报 unverified 而不是 mismatch。
     """
-    covering = [
-        node
-        for node in nodes
-        if node.bounds is not None
-        and node.bounds[0] <= x <= node.bounds[2]
-        and node.bounds[1] <= y <= node.bounds[3]
-    ]
-    if not covering:
-        return None
     # 面积小的优先：点在「蓝牙」这行文字上时，要读文字本身，而不是读包着它的整行。
-    smallest = min(covering, key=lambda node: _area(node.bounds))
+    smallest = smallest_covering(nodes, x, y, lambda _node: True)
+    if smallest is None:
+        return None
     return (smallest.text or smallest.desc).strip() or None
-
-
-def _area(bounds: tuple[int, int, int, int] | None) -> int:
-    """节点面积；`bounds` 缺失按 0 算（`covering` 里的节点都有 bounds，只为类型收敛）。"""
-    if bounds is None:
-        return 0
-    return (bounds[2] - bounds[0]) * (bounds[3] - bounds[1])
 
 
 # —————————————————————————— 模型调用 ——————————————————————————
