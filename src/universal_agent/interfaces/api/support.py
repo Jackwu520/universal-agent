@@ -337,6 +337,11 @@ def _workspace_occupants(state: Any) -> list[dict[str, str]]:
     lock_maps = [getattr(state, "locks", {}) or {}]
     if runtime is not None:
         lock_maps.append(getattr(runtime, "session_locks", {}) or {})
+        subagent_runs = getattr(runtime, "subagent_runs", None)
+        if subagent_runs is not None:
+            for run in subagent_runs.list_runs():
+                if not run.state.terminal:
+                    add(run.child_session or run.run_id, "subagent-run")
     for lock_map in lock_maps:
         for sid, lock in lock_map.items():
             try:

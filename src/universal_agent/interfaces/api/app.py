@@ -504,6 +504,12 @@ def create_app(
     调用保持默认关闭，避免测试跑出真实弹窗。
     """
     state = AppState(settings or Settings.load())
+
+    def _workspace_route_blocker(session_id: str) -> str | None:
+        if any(item["session_id"] != session_id for item in _workspace_occupants(state)):
+            return "其他会话或后台任务正在运行，不能切换共享工作区"
+        return None
+
     state.desktop_notify = desktop_notify
     # 语音交互服务：只用 Settings 构造，引擎在首次 WS / TTS 时懒加载（status 不加载模型）。
     state.voice = VoiceService(state.settings)
@@ -838,6 +844,8 @@ def create_app(
             log.meta.cwd = path
 
         rt.workspace_routed = _workspace_routed
+
+        rt.workspace_route_blocker = _workspace_route_blocker
 
         # FE 产品接口层：把 Runtime 通知总线上的事件记进有界进程内历史（不落盘），
         # 供 /notices/history 回看；统一通知服务的持久化存储仍是唯一事实源。
@@ -1486,6 +1494,9 @@ def create_app(
                 detail="个人会话不能绑定项目工作区；请创建项目会话并显式选择工作区",
             )
         candidate: Path | None = None
+        current_root = rt.execution.workspace.root
+        current_route = rt.worktrees.git_route(current_root) if rt.worktrees is not None else None
+        default_root = current_route[1] if current_route is not None else current_root
         if payload.workspace_root:
             allowed = {
                 Path(option["path"]).resolve(): option  # noqa: ASYNC240
@@ -1504,7 +1515,7 @@ def create_app(
                 )
         elif not payload.personal:
             # 向后兼容：旧调用方 personal=false 时不传 workspace_root，沿用当前工作区。
-            candidate = rt.execution.workspace.root
+            candidate = default_root
         if candidate is not None and candidate != rt.execution.workspace.root:
             # 不同工作区不能安全并行：忙时明确拒绝，空闲才执行与 /workspace/switch
             # 同一条白名单切换链路，不让新会话的文件/Shell 指向旧根目录。
@@ -1526,7 +1537,7 @@ def create_app(
         log = await rt.new_session(
             title=payload.title,
             personal=payload.personal,
-            cwd=candidate or rt.execution.workspace.root,
+            cwd=candidate or default_root,
             model_id=payload.model_id or None,
         )
         return log.meta.model_dump(mode="json")
@@ -1911,29 +1922,56 @@ def create_app(
         """
 
         def _assert_workspace(log: Any) -> None:
-            """项目会话的工作区必须等于当前执行根，避免静默串写另一个项目。"""
+            """受管 Git 工作树按会话恢复，工作区忙时拒绝切换共享执行根。"""
             meta = getattr(log, "meta", None)
-            if getattr(meta, "personal", False):
-                return
             raw = getattr(meta, "cwd", None)
-            if not raw:
-                return
-            expected = Path(raw).expanduser().resolve()
+            expected = Path(raw).expanduser().resolve() if raw else None
             current = rt.execution.workspace.root
-            if expected != current:
+            worktrees = rt.worktrees
+            current_route = worktrees.git_route(current) if worktrees is not None else None
+            expected_route = (
+                worktrees.git_route(expected) if worktrees is not None and expected else None
+            )
+            if expected_route is not None and expected_route[0] != session_id:
                 raise HTTPException(
                     status_code=409,
                     detail={
                         "code": "WORKSPACE_MISMATCH",
-                        "message": "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
-                        "session_workspace": str(expected),
-                        "current_workspace": str(current),
+                        "message": "该 Git 工作树属于其他会话，请使用原会话继续开发",
                     },
                 )
+            if expected == current:
+                return
+            if rebind and expected is not None and (expected_route or current_route):
+                if blocked := _workspace_route_blocker(session_id):
+                    raise HTTPException(
+                        status_code=409, detail={"code": "WORKSPACE_BUSY", "message": blocked}
+                    )
+                try:
+                    rt.switch_workspace(expected)
+                except ConfigError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "WORKSPACE_MISMATCH", "message": str(exc)},
+                    ) from exc
+                _drop_idle_residents()
+                return
+            if current_route is None and (getattr(meta, "personal", False) or expected is None):
+                return
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WORKSPACE_MISMATCH",
+                    "message": "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
+                    "session_workspace": str(expected or ""),
+                    "current_workspace": str(current),
+                },
+            )
 
         cached = state.residents.get(session_id)
         if cached is not None:
             _assert_workspace(cached[0])
+            cached = state.residents.get(session_id)
         if (
             cached is not None
             and session_id in state.stale
@@ -1965,8 +2003,10 @@ def create_app(
             # 等到锁之后再查一次：前一个请求可能刚刚建好。
             again = state.residents.get(session_id)
             if again is not None:
+                _assert_workspace(again[0])
+                again = state.residents.get(session_id)
+            if again is not None:
                 log, agent = again
-                _assert_workspace(log)
                 state.residents.move_to_end(session_id)
                 if rebind:
                     rt.rebind_agent(
@@ -3517,7 +3557,7 @@ def create_app(
                 raise HTTPException(status_code=404, detail="unknown task control action")
         except TaskManagementError as exc:
             raise _task_error(exc) from exc
-        response = {"task": task.model_dump(mode="json")}
+        response: dict[str, Any] = {"task": task.model_dump(mode="json")}
         if action == "cancel":
             response["cancellation"] = settlement
         return response

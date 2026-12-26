@@ -1,6 +1,7 @@
-"""隔离工作区接线：目录快照 + 路由（P1-C1）。
+"""隔离工作区接线：目录快照、原生 Git 工作树与会话路由。
 
-不依赖 git，也不引入第二套路径解析：
+两种模式共用注册表和路径路由。Git 模式从固定的提交创建独立分支，
+对比不受源目录的未提交改动影响，归档由 Git 移动工作树并保留分支。
 
 - `create` 按共享忽略规则把当前工作区拷贝到 `data_dir/worktrees/<snapshot_id>/<label>`，
   经注入的 `switch_workspace`（即 `Runtime.switch_workspace`）把共享 `Workspace` 根切到快照，
@@ -35,11 +36,18 @@ import os
 import re
 import secrets
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from universal_agent.bootstrap.worktree_git import (
+    GitWorktreeError,
+    create_git_worktree,
+    git_worktree_changes,
+    move_git_worktree,
+    read_git_baseline,
+)
 from universal_agent.kernel.errors import SessionError
 from universal_agent.kernel.fs import atomic_write_text
 from universal_agent.kernel.ids import SessionId
@@ -92,6 +100,8 @@ _UNSAFE_LABEL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 STAT_LIST_LIMIT = 50
 # export 补丁文本总长上限（字符）；超出截断并标 truncated=True。
 PATCH_MAX_CHARS = 20_000
+# Git 基线需要逐文件读对象，避免大量二进制/空文件绕过补丁字符上限。
+MAX_GIT_PREVIEW_FILES = 100
 # 单个文件超过此大小不做补丁预览（记入 skipped），避免把超大文本读进内存。
 MAX_DIFF_FILE_BYTES = 1_000_000
 _HASH_CHUNK = 1024 * 1024
@@ -146,15 +156,18 @@ class WorktreeManager:
         current_root: Callable[[], Path],
         switch_workspace: Callable[[Path], dict[str, Any]],
         on_routed: Callable[[str, str], None] | None = None,
+        route_blocker: Callable[[str], str | None] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._data_dir = Path(data_dir).expanduser()
+        self._data_dir = Path(data_dir).expanduser().resolve()
         self._worktrees_root = self._data_dir / WORKTREES_DIRNAME
         self._registry_path = self._worktrees_root / REGISTRY_FILENAME
         self._store = store
         self._current_root = current_root
         self._switch_workspace = switch_workspace
         self._on_routed = on_routed
+        self._route_blocker = route_blocker
+        self._mutation_lock = asyncio.Lock()
         self._clock = clock or (lambda: datetime.now(UTC))
         self._records: dict[str, dict[str, Any]] = self._load_registry()
 
@@ -205,6 +218,17 @@ class WorktreeManager:
             return False
         return resolved == root or resolved.is_relative_to(root)
 
+    def git_route(self, root: Path) -> tuple[str, Path] | None:
+        """返回活动 Git 工作树的会话所有者和源目录。"""
+        for record in self._records.values():
+            if (
+                record.get("mode") == "git"
+                and record.get("status") == ACTIVE
+                and Path(str(record["path"])) == root
+            ):
+                return str(record["session_id"]), Path(str(record["source_workspace"]))
+        return None
+
     def list(self, *, session_id: str) -> dict[str, Any]:
         """列出本会话的快照记录（含已归档），标出当前工作区对应的那条。"""
         current = self._safe_current_root()
@@ -233,6 +257,7 @@ class WorktreeManager:
                     "status": str(record.get("status") or ""),
                     "created_at": str(record.get("created_at") or ""),
                     "current": bool(current is not None and resolved == current),
+                    **self._git_metadata(record),
                 }
             )
         return {
@@ -282,7 +307,35 @@ class WorktreeManager:
 
     # —— 创建 ——
 
-    async def create(self, *, session_id: str, label: str, reason: str) -> dict[str, Any]:
+    @staticmethod
+    async def _settle_mutation(
+        action: Coroutine[Any, Any, dict[str, Any]],
+    ) -> dict[str, Any]:
+        operation = asyncio.create_task(action)
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            # 目录或会话路由变更可能已开始，先等登记收尾再释放写锁。
+            await operation
+            raise
+
+    async def create(
+        self,
+        *,
+        session_id: str,
+        label: str,
+        reason: str,
+        mode: str = "snapshot",
+        base_ref: str = "",
+    ) -> dict[str, Any]:
+        async with self._mutation_lock:
+            return await self._create(
+                session_id=session_id, label=label, reason=reason, mode=mode, base_ref=base_ref
+            )
+
+    async def _create(
+        self, *, session_id: str, label: str, reason: str, mode: str, base_ref: str
+    ) -> dict[str, Any]:
         if not session_id:
             return _fail("invalid", "缺少会话标识，无法创建快照")
         existing = self._active_record_for(session_id)
@@ -301,18 +354,45 @@ class WorktreeManager:
         source, failure = self._resolve_source_root()
         if source is None:
             return failure if failure is not None else _fail("failed", "无法解析当前工作区")
+        if mode not in {"git", "snapshot"} or (base_ref and mode != "git"):
+            return _fail("invalid", "无效的工作区模式或 Git 起点")
+        if mode == "git" and self.is_internal_path(source):
+            return _fail("blocked", "请回到原项目工作区再创建 Git 工作树")
+        if self._route_blocker is not None and (blocked := self._route_blocker(session_id)):
+            return _fail("blocked", blocked)
 
         safe_label = _sanitize_label(label)
         snapshot_id = self._new_snapshot_id()
         wrapper = self._worktrees_root / snapshot_id
         target = wrapper / safe_label
+        stats: dict[str, int] = {}
+        git: dict[str, str] = {}
         try:
-            stats = await asyncio.to_thread(self._copy_snapshot, source, target)
+            if mode == "git":
+                branch = f"ua/{snapshot_id}"
+                operation = asyncio.create_task(
+                    asyncio.to_thread(create_git_worktree, source, target, branch, base_ref)
+                )
+                try:
+                    commit = await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    # 线程里的 Git 不能由 asyncio 中止。等它落定再移走半成品，
+                    # 不在取消路径切工作区，也不放开注册表的写锁。
+                    with contextlib.suppress(OSError, GitWorktreeError):
+                        await operation
+                    await asyncio.to_thread(self._archive_created, source, target, git_mode=True)
+                    raise
+                git = {"mode": "git", "branch": branch, "base_commit": commit}
+            else:
+                stats = await asyncio.to_thread(self._copy_snapshot, source, target)
+        except GitWorktreeError as exc:
+            await asyncio.to_thread(self._archive_created, source, target, git_mode=True)
+            return _fail("failed", f"无法创建 Git 工作树：{exc}")
         except _SnapshotLimitError as exc:
             await asyncio.to_thread(self._archive_path, wrapper, partial=True)
             return _fail("failed", str(exc))
         except (OSError, shutil.Error) as exc:
-            await asyncio.to_thread(self._archive_path, wrapper, partial=True)
+            await asyncio.to_thread(self._archive_created, source, target, git_mode=mode == "git")
             return _fail("failed", f"快照拷贝失败：{exc}")
 
         created_at = self._now().isoformat(timespec="seconds")
@@ -325,49 +405,63 @@ class WorktreeManager:
             "created_at": created_at,
             "status": ACTIVE,
             "reason": reason[:200],
+            **git,
         }
+        return await self._settle_mutation(self._register_and_route(record, stats))
+
+    async def _register_and_route(
+        self, record: dict[str, Any], stats: dict[str, int]
+    ) -> dict[str, Any]:
+        snapshot_id = str(record["snapshot_id"])
+        session_id = str(record["session_id"])
+        target, source = self._record_paths(record)
+        git = self._git_metadata(record)
         self._records[snapshot_id] = record
         try:
             await asyncio.to_thread(self._persist_registry)
         except OSError as exc:
             self._records.pop(snapshot_id, None)
-            await asyncio.to_thread(self._archive_path, wrapper, partial=True)
+            await asyncio.to_thread(self._archive_created, source, target, git_mode=bool(git))
             return _fail("failed", f"写入快照注册表失败：{exc}")
 
         try:
+            if self._safe_current_root() != source:
+                raise RuntimeError("创建期间当前工作区已变化")
+            if self._route_blocker is not None and (blocked := self._route_blocker(session_id)):
+                raise RuntimeError(blocked)
             self._switch_workspace(target)
         except Exception as exc:
             # 路由失败：撤回登记并归档半成品，绝不留下指向未切过去目录的 active 记录。
             self._records.pop(snapshot_id, None)
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(self._persist_registry)
-            await asyncio.to_thread(self._archive_path, wrapper, partial=True)
+            await asyncio.to_thread(self._archive_created, source, target, git_mode=bool(git))
             return _fail("failed", f"切换到快照工作区失败：{exc}")
 
         try:
             await self._write_session_cwd(session_id, str(target))
         except Exception as exc:
             # meta 写失败：尽量切回源目录、撤回登记并归档，避免会话 cwd 与执行根错位。
-            with contextlib.suppress(Exception):
-                self._switch_workspace(source)
+            if self._is_current(target):
+                with contextlib.suppress(Exception):
+                    self._switch_workspace(source)
             self._records.pop(snapshot_id, None)
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(self._persist_registry)
-            await asyncio.to_thread(self._archive_path, wrapper, partial=True)
+            await asyncio.to_thread(self._archive_created, source, target, git_mode=bool(git))
             return _fail("failed", f"同步会话工作目录失败：{exc}")
 
         self._notify_routed(session_id, str(target))
         return {
             "ok": True,
             "snapshot_id": snapshot_id,
-            "label": safe_label,
+            "label": record["label"],
             "path": str(target),
             "source_workspace": str(source),
-            "created_at": created_at,
-            "files": stats["files"],
-            "bytes": stats["bytes"],
-            "skipped": stats["skipped"],
-            "reason": reason[:200],
+            "created_at": record["created_at"],
+            "reason": record["reason"],
+            **stats,
+            **git,
         }
 
     # —— 对比 / 导出 ——
@@ -381,8 +475,8 @@ class WorktreeManager:
             return failure if failure is not None else _fail("failed", "快照路径不可用")
         snapshot, source = paths
         try:
-            diff = await asyncio.to_thread(self._compare, source, snapshot)
-        except OSError as exc:
+            diff = await asyncio.to_thread(self._changes, record, source, snapshot)
+        except (OSError, GitWorktreeError) as exc:
             return _fail("failed", f"对比快照失败：{exc}")
         added = diff["added"]
         deleted = diff["deleted"]
@@ -403,6 +497,7 @@ class WorktreeManager:
             "deleted_total": len(deleted),
             "modified_total": len(modified),
             "truncated": truncated,
+            **self._git_metadata(record),
         }
 
     async def export(self, *, session_id: str, snapshot_id: str) -> dict[str, Any]:
@@ -414,8 +509,8 @@ class WorktreeManager:
             return failure if failure is not None else _fail("failed", "快照路径不可用")
         snapshot, source = paths
         try:
-            result = await asyncio.to_thread(self._build_export, source, snapshot)
-        except OSError as exc:
+            result = await asyncio.to_thread(self._build_export, source, snapshot, record=record)
+        except (OSError, GitWorktreeError) as exc:
             return _fail("failed", f"生成补丁预览失败：{exc}")
         return {
             "ok": True,
@@ -425,18 +520,28 @@ class WorktreeManager:
             "source_workspace": str(source),
             "path": str(snapshot),
             "status": str(record.get("status") or ""),
+            **self._git_metadata(record),
             **result,
         }
 
     # —— 丢弃（归档） ——
 
     async def discard(self, *, session_id: str, snapshot_id: str, reason: str) -> dict[str, Any]:
+        async with self._mutation_lock:
+            return await self._settle_mutation(
+                self._discard(session_id=session_id, snapshot_id=snapshot_id, reason=reason)
+            )
+
+    async def _discard(self, *, session_id: str, snapshot_id: str, reason: str) -> dict[str, Any]:
         record, error = self._resolve_owned(session_id, snapshot_id)
         if record is None:
             return error if error is not None else _fail("not_found", f"快照不存在：{snapshot_id}")
         if record.get("status") != ACTIVE:
             return _fail("failed", f"快照已归档或不再活动：{snapshot_id}")
-        snapshot, _source = self._record_paths(record)
+        if self._route_blocker is not None and (blocked := self._route_blocker(session_id)):
+            return _fail("blocked", blocked)
+        snapshot, source_root = self._record_paths(record)
+        git = self._git_metadata(record)
         wrapper = self._worktrees_root / snapshot_id
         restored: str | None = None
         if self._is_current(snapshot):
@@ -461,8 +566,21 @@ class WorktreeManager:
             restored = str(source)
 
         try:
-            archived = await asyncio.to_thread(self._archive_path, wrapper)
-        except OSError as exc:
+            archived = (
+                await asyncio.to_thread(self._archive_git, source_root, snapshot)
+                if git
+                else await asyncio.to_thread(self._archive_path, wrapper)
+            )
+        except (OSError, GitWorktreeError) as exc:
+            if (
+                restored is not None
+                and self._safe_current_root() == Path(restored)
+                and (self._route_blocker is None or not self._route_blocker(session_id))
+            ):
+                with contextlib.suppress(Exception):
+                    self._switch_workspace(snapshot)
+                    await self._write_session_cwd(session_id, str(snapshot))
+                    self._notify_routed(session_id, str(snapshot))
             return _fail("failed", f"归档快照目录失败：{exc}")
         record["status"] = DISCARDED
         record["discarded_at"] = self._now().isoformat(timespec="seconds")
@@ -480,6 +598,7 @@ class WorktreeManager:
             "archived_to": str(archived) if archived is not None else "",
             "restored_workspace": restored or "",
             "current_workspace": str(current) if current is not None else "",
+            **git,
             "status": DISCARDED,
         }
 
@@ -644,6 +763,22 @@ class WorktreeManager:
         return {"added": added, "deleted": deleted, "modified": modified}
 
     @staticmethod
+    def _git_metadata(record: dict[str, Any]) -> dict[str, str]:
+        if record.get("mode") != "git":
+            return {}
+        return {
+            "mode": "git",
+            "branch": str(record["branch"]),
+            "base_commit": str(record["base_commit"]),
+        }
+
+    def _changes(self, record: dict[str, Any], source: Path, snapshot: Path) -> dict[str, StrList]:
+        git = self._git_metadata(record)
+        if git:
+            return git_worktree_changes(snapshot, git["base_commit"])
+        return self._compare(source, snapshot)
+
+    @staticmethod
     def _read_text_for_diff(path: Path) -> tuple[str | None, str]:
         try:
             size = path.stat().st_size
@@ -662,24 +797,44 @@ class WorktreeManager:
         except UnicodeDecodeError:
             return None, "non_text"
 
-    def _build_export(self, source: Path, snapshot: Path) -> dict[str, Any]:
-        diff = self._compare(source, snapshot)
+    def _build_export(
+        self, source: Path, snapshot: Path, *, record: dict[str, Any]
+    ) -> dict[str, Any]:
+        diff = self._changes(record, source, snapshot)
+        git = self._git_metadata(record)
         added = diff["added"]
         deleted = diff["deleted"]
         modified = diff["modified"]
-        modified_set = set(modified)
+        has_before = set(modified + (deleted if git else []))
+        has_after = set(added + modified)
         patch_parts: list[str] = []
         used = 0
-        truncated = False
         skipped: list[dict[str, str]] = []
-        for rel in [*added, *modified]:
-            after, reason = self._read_text_for_diff(snapshot / rel)
-            if after is None:
-                skipped.append({"path": rel, "reason": reason})
-                continue
+        paths = [*added, *modified, *(deleted if git else [])]
+        truncated = bool(git and len(paths) > MAX_GIT_PREVIEW_FILES)
+        if truncated:
+            paths = paths[:MAX_GIT_PREVIEW_FILES]
+        for rel in paths:
+            after = ""
+            if rel in has_after:
+                path = snapshot / rel
+                if git and (
+                    path.is_symlink() or not path.resolve().is_relative_to(snapshot.resolve())
+                ):
+                    skipped.append({"path": rel, "reason": "link"})
+                    continue
+                after_text, reason = self._read_text_for_diff(path)
+                if after_text is None:
+                    skipped.append({"path": rel, "reason": reason})
+                    continue
+                after = after_text
             before = ""
-            if rel in modified_set:
-                before_text, source_reason = self._read_text_for_diff(source / rel)
+            if rel in has_before:
+                before_text, source_reason = (
+                    read_git_baseline(snapshot, git["base_commit"], rel, MAX_DIFF_FILE_BYTES)
+                    if git
+                    else self._read_text_for_diff(source / rel)
+                )
                 if before_text is None:
                     skipped.append({"path": rel, "reason": f"source_{source_reason}"})
                     continue
@@ -688,8 +843,8 @@ class WorktreeManager:
                 difflib.unified_diff(
                     before.splitlines(),
                     after.splitlines(),
-                    fromfile=f"a/{rel}",
-                    tofile=f"b/{rel}",
+                    fromfile="/dev/null" if git and rel not in has_before else f"a/{rel}",
+                    tofile=f"b/{rel}" if rel in has_after else "/dev/null",
                     lineterm="",
                 )
             )
@@ -724,17 +879,46 @@ class WorktreeManager:
         """把目录 `rename` 进 `_trash/`（不物理删除）；源不存在返回 None。"""
         if not path.exists():
             return None
+        candidate = self._archive_destination(path, partial=partial)
+        path.rename(candidate)
+        return candidate
+
+    def _archive_destination(self, wrapper: Path, *, partial: bool = False) -> Path:
         trash = self._worktrees_root / TRASH_DIR
         trash.mkdir(parents=True, exist_ok=True)
         stamp = self._now().strftime("%Y%m%dT%H%M%S")
         suffix = "_partial" if partial else ""
-        candidate = trash / f"{path.name}_{stamp}{suffix}"
+        candidate = trash / f"{wrapper.name}_{stamp}{suffix}"
         counter = 1
         while candidate.exists():
-            candidate = trash / f"{path.name}_{stamp}{suffix}_{counter}"
+            candidate = trash / f"{wrapper.name}_{stamp}{suffix}_{counter}"
             counter += 1
-        path.rename(candidate)
         return candidate
+
+    def _archive_git(self, source: Path, target: Path, *, partial: bool = False) -> Path | None:
+        if not target.exists():
+            return None
+        wrapper = self._archive_destination(target.parent, partial=partial)
+        wrapper.mkdir()
+        destination = wrapper / target.name
+        try:
+            move_git_worktree(source, target, destination)
+        except GitWorktreeError:
+            with contextlib.suppress(OSError):
+                wrapper.rmdir()
+            raise
+        with contextlib.suppress(OSError):
+            target.parent.rmdir()
+        return destination
+
+    def _archive_created(self, source: Path, target: Path, *, git_mode: bool) -> None:
+        try:
+            if git_mode and (target / ".git").is_file():
+                self._archive_git(source, target, partial=True)
+            else:
+                self._archive_path(target.parent, partial=True)
+        except (OSError, GitWorktreeError) as exc:
+            _LOGGER.warning("无法归档创建失败的隔离目录 %s：%s", target, exc)
 
     async def _write_session_cwd(self, session_id: str, path: str) -> None:
         meta = await self._store.read_meta(SessionId(session_id))
