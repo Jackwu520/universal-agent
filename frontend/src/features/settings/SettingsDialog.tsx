@@ -35,6 +35,7 @@ import {
   writeFishMode,
   type FishMode,
 } from '../../avatar/fishBrain'
+import { EnvVarsSection } from './EnvVarsSection'
 import { SETTINGS_TABS, type SettingsTab } from './settingsTabs'
 
 export type { SettingsTab } from './settingsTabs'
@@ -634,6 +635,8 @@ export function ModelPane({ readOnly }: { readOnly: boolean }) {
       {settings?.token_guard && <TokenGuardCard guard={settings.token_guard} />}
 
       <UsageBlocks usage={usage} remote={remote} />
+
+      <EnvVarsSection readOnly={readOnly} />
 
       {editing ? (
         <ModelEditor
