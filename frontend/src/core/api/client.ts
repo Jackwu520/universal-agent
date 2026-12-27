@@ -269,6 +269,15 @@ export function readToolState(tool: ToolInfo, key: ToolStateKey): string {
   return 'unknown'
 }
 
+/** 受限环境变量的公开视图：后端永不返回 value。 */
+export interface EnvVarView {
+  name: string
+  description: string
+  has_value: boolean
+  created_at: string
+  updated_at: string
+}
+
 export const api = {
   listSessions: () => request<SessionMeta[]>('/sessions'),
 
@@ -987,4 +996,24 @@ export const api = {
   /** 工具附图（read_image / read_video 抽帧）只读预览：只回工作区与抽帧目录内的图片。 */
   mediaFile: (path: string) =>
     request<FilePreview>(`/media/file?path=${encodeURIComponent(path)}`),
+
+  /** 受限环境变量：列表/创建只含名称、描述与是否已填值，永不返回值。 */
+  envList: () => request<{ count: number; variables: EnvVarView[] }>('/env'),
+
+  envCreate: (name: string, description: string) =>
+    request<{ variable: EnvVarView }>('/env', {
+      method: 'POST',
+      body: JSON.stringify({ name, description }),
+    }),
+
+  envSetValue: (name: string, value: string) =>
+    request<{ variable: EnvVarView; value_written: boolean }>(
+      `/env/${encodeURIComponent(name)}`,
+      { method: 'PUT', body: JSON.stringify({ value }) },
+    ),
+
+  envDelete: (name: string) =>
+    request<{ deleted: boolean; name: string }>(`/env/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
 }

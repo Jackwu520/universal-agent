@@ -44,6 +44,18 @@ class EnvValueRequest(BaseModel):
     value: str = Field(min_length=1, max_length=MAX_VALUE_CHARS)
 
 
+def _reload_llm_quietly(deps: ApiDeps) -> None:
+    """密钥写/删后让宿主重建 provider；失败不覆盖已成功的写结果，且不回显异常。"""
+    try:
+        runtime = deps.get_runtime()
+        reload_llm = getattr(runtime, "reload_llm", None)
+        if callable(reload_llm):
+            reload_llm()
+    except Exception:
+        # 值已落盘；重建失败可能带密钥片段，不记录、不回显，下次启动会按新值生效。
+        pass
+
+
 def _env_error(exc: EnvVarError) -> HTTPException:
     if isinstance(exc, EnvVarExists):
         return error_status(409, "ENV_VAR_EXISTS", exc.message)
@@ -91,6 +103,7 @@ def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) 
             variable = _store().set_value(name, payload.value)
         except EnvVarError as exc:
             raise _env_error(exc) from exc
+        _reload_llm_quietly(deps)
         return {"variable": variable, "value_written": True}
 
     @router.delete("/env/{name}", dependencies=write_dependencies)
@@ -105,6 +118,7 @@ def register_env_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]) 
                 status_code=404,
                 detail={"code": "ENV_VAR_NOT_FOUND", "message": f"环境变量 {name} 不存在。"},
             )
+        _reload_llm_quietly(deps)
         return {"deleted": True, "name": name}
 
     api.include_router(router)

@@ -1954,10 +1954,26 @@ class Runtime(RuntimeSupport):
 
     # ——— 运行时配置（前端设置页） ———
 
-    def _llm_env(self) -> dict[str, str]:
-        """文件里的配置 + 进程环境里显式覆盖的 UA_LLM_*。
+    def _env_store_llm_key(self) -> str | None:
+        """从受限环境变量存储读取模型密钥（仅宿主内部使用，永不进模型上下文/日志）。
 
-        顺序与 `Settings.load()` 一致：`.env` 先铺，真实环境变量盖上去。
+        只认白名单键：`UA_LLM_API_KEY` 优先于 `OPENAI_API_KEY` 别名；
+        其余已登记变量不会注入这里，避免把用户私密值扩散到环境映射。
+        """
+        store = getattr(self, "env_store", None)
+        if store is None:
+            return None
+        for name in ("UA_LLM_API_KEY", "OPENAI_API_KEY"):
+            value = store.get_value(name)
+            if value:
+                return value
+        return None
+
+    def _llm_env(self) -> dict[str, str]:
+        """文件里的配置 + 进程环境里显式覆盖的 UA_LLM_* + 受限存储里用户填的密钥。
+
+        顺序与 `Settings.load()` 一致：`.env` 先铺，真实环境变量盖上去；
+        用户在设置/API 里填进 `env_store` 的值最后覆盖，确保填完即可生效。
         """
         path = self.settings.env_file
         from_file = load_dotenv(path) if path is not None else {}
@@ -1968,7 +1984,11 @@ class Runtime(RuntimeSupport):
             for k, v in os.environ.items()
             if k.startswith("UA_LLM_") or k == "UA_MAX_PROMPT_CHARS"
         }
-        return {**from_file, **overridden}
+        env = {**from_file, **overridden}
+        key = self._env_store_llm_key()
+        if key is not None:
+            env["UA_LLM_API_KEY"] = key
+        return env
 
     # ——— 多模型档案（models.json） ———
 
