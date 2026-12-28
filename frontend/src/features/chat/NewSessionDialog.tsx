@@ -182,20 +182,24 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
           <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
         </div>
 
-        {selected !== 'personal' && (
-          <label className="newsession__worktree">
-            <input
-              type="checkbox"
-              checked={worktree}
-              disabled={busy}
-              onChange={(event) => setWorktree(event.target.checked)}
-            />
-            <span>
-              <strong>为此会话创建独立 Git Worktree</strong>
-              <small>从项目仓库 HEAD 拉独立分支与工作树，该会话的改动与其他会话互不干扰</small>
-            </span>
-          </label>
-        )}
+        <label
+          className={`newsession__worktree${selected === 'personal' ? ' is-disabled' : ''}`}
+        >
+          <input
+            type="checkbox"
+            checked={worktree}
+            disabled={busy || selected === 'personal'}
+            onChange={(event) => setWorktree(event.target.checked)}
+          />
+          <span>
+            <strong>为此会话创建独立 Git Worktree</strong>
+            <small>
+              {selected === 'personal'
+                ? '请先在上方选择一个项目工作区（或点「从电脑选择项目文件夹…」），即可为会话拉独立分支'
+                : '从项目仓库 HEAD 拉独立分支与工作树，该会话的改动与其他会话互不干扰'}
+            </small>
+          </span>
+        </label>
 
         {error && (
           <p className="newsession__error" role="alert">
