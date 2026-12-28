@@ -66,6 +66,7 @@ import type {
   UsageView,
   WorldInfo,
   WorkspaceOption,
+  UpdateStatusView,
   WorkspacesView,
 } from '../contracts/types'
 
@@ -989,6 +990,15 @@ export const api = {
     request<WorkspaceOption>('/workspaces', {
       method: 'POST',
       body: JSON.stringify({ path }),
+    }),
+
+  updateStatus: () => request<UpdateStatusView>('/update/status'),
+
+  updateCheck: () => request<UpdateStatusView>('/update/check', { method: 'POST' }),
+
+  updateApply: () =>
+    request<{ ok: boolean; version?: string; message: string }>('/update/apply', {
+      method: 'POST',
     }),
 
   switchWorkspace: (path: string) =>

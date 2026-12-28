@@ -169,6 +169,8 @@ def _free_port() -> int:
 def write_readme() -> None:
     """便携包里放一页使用说明（.env 与数据目录这些事不写出来，换台机器就踩坑）。"""
     (DIST / "README.txt").write_text(_README, encoding="utf-8")
+    # 安装目录里的版本标记：客户端据此判断是否落后于 GitHub Releases 的 latest.json
+    (DIST / "version.txt").write_text(project_version(), encoding="utf-8")
 
 
 def _healthy(url: str, timeout_s: float) -> bool:

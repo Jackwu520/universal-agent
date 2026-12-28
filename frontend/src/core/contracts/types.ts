@@ -683,6 +683,18 @@ export interface WorkspacesView {
   options: WorkspaceOption[]
 }
 
+/** 桌面版自动更新状态（GitHub Releases 的 latest.json）。 */
+export interface UpdateStatusView {
+  current: string
+  latest: string | null
+  available: boolean
+  notes: string
+  size: number | null
+  checked_at: number
+  error: string | null
+  source: string
+}
+
 /**
  * token 保护的全局判定 + 最近一个顶层 Agent 的观测快照（后端 `token_guard_view`）。
  *

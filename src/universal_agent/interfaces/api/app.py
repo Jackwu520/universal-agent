@@ -3085,6 +3085,51 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
 
+    @api.get("/update/status")
+    async def update_status() -> dict[str, Any]:
+        """自动更新状态：当前版本、远端最新版本、是否有新版本。"""
+        from universal_agent.interfaces.api.server import app_home
+        from universal_agent.interfaces.desktop import updater
+
+        return updater.status(app_home())
+
+    @api.post("/update/check", dependencies=_ADMIN_WITH_ORIGIN)
+    async def update_check() -> dict[str, Any]:
+        """强制向更新源检查一次新版本。"""
+        from universal_agent.interfaces.api.server import app_home
+        from universal_agent.interfaces.desktop import updater
+
+        return updater.status(app_home(), force=True)
+
+    @api.post("/update/apply", dependencies=_ADMIN_WITH_ORIGIN)
+    async def update_apply() -> dict[str, Any]:
+        """下载新版安装包、校验 SHA-256，并拉起独立更新进程覆盖当前安装；本进程随后退出。"""
+        import threading
+
+        from universal_agent.interfaces.api.server import app_home
+        from universal_agent.interfaces.desktop import updater
+
+        home = app_home()
+        target = updater.install_dir()
+        if target is None:
+            raise HTTPException(status_code=400, detail="仅打包后的桌面版支持自更新")
+        st = updater.status(home, force=True)
+        if not st.get("available"):
+            return {"ok": False, "message": "当前已是最新版本", "status": st}
+        manifest = updater.fetch_manifest()
+        cache = home / "data" / "updates"
+        for old in cache.glob("UniversalAgent-*-Setup.exe"):
+            old.unlink(missing_ok=True)
+        setup = await asyncio.to_thread(updater.download_setup, manifest, cache)
+        updater.spawn_applier(setup, target, os.getpid())
+        # 给 HTTP 响应留时间发出，再退出本后端；独立进程等这个 PID 消失后覆盖安装。
+        threading.Timer(1.0, lambda: os._exit(0)).start()
+        return {
+            "ok": True,
+            "version": manifest.get("version"),
+            "message": "新版已下载，正在自动更新并重启，请稍候…",
+        }
+
     @api.post("/workspace/switch", dependencies=_ADMIN_WITH_ORIGIN)
     async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
         """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。

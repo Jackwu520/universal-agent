@@ -652,6 +652,11 @@ def _probe_through_server(workspace: object) -> None:
 
 def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--apply-update", metavar="SETUP_EXE", help=argparse.SUPPRESS
+    )
+    parser.add_argument("--apply-dir", help=argparse.SUPPRESS)
+    parser.add_argument("--apply-pid", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument(
         "--no-window", action="store_true", help="前台只起后端并保持运行（冒烟/排障用）"
     )
     parser.add_argument(
@@ -732,6 +737,13 @@ def _serve_backend(args: argparse.Namespace, paths: dict[str, Path]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.apply_update:
+        # 独立更新执行器：不初始化日志/数据目录/后端，直接等旧进程退出并覆盖安装
+        from universal_agent.interfaces.desktop.updater import apply_update
+
+        setup = Path(args.apply_update)
+        target = Path(args.apply_dir) if args.apply_dir else setup.parent
+        return apply_update(setup, target, wait_pid=args.apply_pid)
     if args.home:
         os.environ["UA_HOME"] = args.home
 
