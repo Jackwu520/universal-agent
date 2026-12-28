@@ -338,6 +338,17 @@ a {
   font-size: 14px;
 }
 
+.session-item__wt {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
 .session-item__time {
   flex: none;
   font-family: var(--mono);

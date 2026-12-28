@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
-import type { SessionMeta } from '../../core/contracts/types'
+import { api } from '../../core/api/client'
+import type { SessionMeta, WorktreeInfo } from '../../core/contracts/types'
 import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
@@ -63,12 +64,16 @@ function folderLabel(cwd: string): { key: string; label: string } {
   return { key: normalized || label, label }
 }
 
-/** 会话归属的项目分组：个人会话单列，其余按工作区目录（cwd）聚合。 */
-function groupOf(item: SessionMeta): { key: string; label: string; personal: boolean } {
+/** 会话归属的项目分组：个人会话单列，其余按工作区目录（worktree 归回源仓库）聚合。 */
+function groupOf(
+  item: SessionMeta,
+  worktrees: Record<string, WorktreeInfo>,
+): { key: string; label: string; personal: boolean } {
   if (item.personal === true || !item.cwd) {
     return { key: '__personal__', label: '个人会话', personal: true }
   }
-  return { ...folderLabel(item.cwd), personal: false }
+  const root = worktrees[item.session_id]?.source_workspace || item.cwd
+  return { ...folderLabel(root), personal: false }
 }
 
 export function Sidebar({
@@ -91,6 +96,25 @@ export function Sidebar({
   // 工作区分组右键菜单：只在右键工作区（非个人会话）分组时出现。
   const [menu, setMenu] = useState<{ x: number; y: number; label: string } | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const [worktrees, setWorktrees] = useState<Record<string, WorktreeInfo>>({})
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .worktrees?.()
+      .then((view) => {
+        if (cancelled) return
+        setWorktrees(
+          Object.fromEntries((view.items ?? []).map((item) => [item.session_id, item])),
+        )
+      })
+      .catch(() => {
+        if (!cancelled) setWorktrees({})
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [sessions])
 
   const closeMenu = useCallback(() => setMenu(null), [])
   useClickOutside(menuRef, Boolean(menu), closeMenu, {
@@ -138,16 +162,16 @@ export function Sidebar({
     const sorted = [...sessions].sort((a, b) => timeOf(b.created) - timeOf(a.created))
     if (!keyword) return sorted
     return sorted.filter((item) => {
-      const group = groupOf(item)
+      const group = groupOf(item, worktrees)
       return `${item.title ?? ''} ${item.session_id} ${group.label}`.toLowerCase().includes(keyword)
     })
-  }, [sessions, query])
+  }, [sessions, query, worktrees])
 
   // 按项目文件夹分组：项目在前（最近活跃的靠前），个人会话殿后。
   const groups = useMemo<SessionGroup[]>(() => {
     const buckets = new Map<string, SessionGroup>()
     for (const item of visible) {
-      const info = groupOf(item)
+      const info = groupOf(item, worktrees)
       const existing = buckets.get(info.key)
       if (existing) {
         existing.items.push(item)
@@ -164,7 +188,7 @@ export function Sidebar({
       if (a.personal !== b.personal) return a.personal ? 1 : -1
       return b.latest - a.latest
     })
-  }, [visible])
+  }, [visible, worktrees])
 
   const commit = () => {
     if (editing) {
@@ -299,6 +323,14 @@ export function Sidebar({
                         }}
                       >
                         <span className="session-item__title">{title}</span>
+                        {worktrees[item.session_id] && (
+                          <span
+                            className="session-item__wt"
+                            title={`Git Worktree ${worktrees[item.session_id].branch ?? ''}：${worktrees[item.session_id].path}`}
+                          >
+                            worktree
+                          </span>
+                        )}
                         {(running || waiting) && (
                           <span className="session-item__state">
                             {running ? (

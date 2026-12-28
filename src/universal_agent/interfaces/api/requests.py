@@ -106,6 +106,9 @@ class NewSession(BaseModel):
     workspace_root: str | None = Field(default=None, max_length=1_000)
     # 可选模型档案 id（models.json）；缺省/null = 跟随默认模型。
     model_id: str | None = Field(default=None, max_length=64)
+    # 会话级 Git Worktree：建会话时从项目仓库 HEAD 拉独立分支与工作树，
+    # 该会话的文件/Shell 都在自己的隔离目录里执行。仅项目会话可用。
+    worktree: bool = False
 
 
 class ExternalToolsToggle(BaseModel):

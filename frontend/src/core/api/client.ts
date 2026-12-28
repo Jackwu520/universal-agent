@@ -68,6 +68,7 @@ import type {
   WorkspaceOption,
   UpdateStatusView,
   WorkspacesView,
+  WorktreeInfo,
 } from '../contracts/types'
 
 /**
@@ -295,6 +296,7 @@ export const api = {
           personal?: boolean
           workspaceRoot?: string
           modelId?: string | null
+          worktree?: boolean
         },
   ) => {
     const options: {
@@ -302,6 +304,7 @@ export const api = {
       personal?: boolean
       workspaceRoot?: string
       modelId?: string | null
+      worktree?: boolean
     } =
       typeof input === 'string' || input === undefined
         ? { title: input, personal: true }
@@ -313,6 +316,7 @@ export const api = {
         personal: options.personal ?? true,
         ...(options.workspaceRoot ? { workspace_root: options.workspaceRoot } : {}),
         ...(options.modelId ? { model_id: options.modelId } : {}),
+        ...(options.worktree ? { worktree: true } : {}),
       }),
     })
   },
@@ -983,6 +987,9 @@ export const api = {
   extensions: () => request<ExtensionsStatus>('/extensions'),
 
   workspaces: () => request<WorkspacesView>('/workspaces'),
+
+  /** 各会话当前绑定的 Git Worktree。 */
+  worktrees: () => request<{ items: WorktreeInfo[] }>('/worktrees'),
 
   pickWorkspaceFolder: () => request<{ path: string | null }>('/workspaces/pick', { method: 'POST' }),
 

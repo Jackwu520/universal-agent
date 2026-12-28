@@ -268,14 +268,16 @@ class WorktreeManager:
 
     # —— 同步路径解析辅助（async 方法不直接做阻塞的 Path 操作）——
 
-    def _resolve_source_root(self) -> tuple[Path | None, dict[str, Any] | None]:
-        """解析当前工作区根：必须是存在的目录，否则返回错误结果。"""
+    def _resolve_source_root(
+        self, override: str | Path | None = None
+    ) -> tuple[Path | None, dict[str, Any] | None]:
+        """解析源工作区根：默认当前根，也可由新建会话显式指定 Git 仓库。"""
         try:
-            source = Path(self._current_root()).expanduser().resolve()
+            source = Path(override if override is not None else self._current_root()).expanduser().resolve()
         except (OSError, RuntimeError, ValueError) as exc:
-            return None, _fail("failed", f"无法解析当前工作区：{exc}")
+            return None, _fail("failed", f"无法解析工作区：{exc}")
         if not source.is_dir():
-            return None, _fail("failed", f"当前工作区不存在：{source}")
+            return None, _fail("failed", f"工作区不存在：{source}")
         return source, None
 
     @staticmethod
@@ -319,6 +321,33 @@ class WorktreeManager:
             await operation
             raise
 
+    def active_for_session(self, session_id: str) -> dict[str, Any] | None:
+        """返回某会话当前活动工作树的摘要（无则 None），供 UI 显示会话级 worktree。"""
+        found = self._active_record_for(session_id)
+        if found is None:
+            return None
+        snapshot_id, record = found
+        return {
+            "session_id": session_id,
+            "snapshot_id": snapshot_id,
+            "label": str(record.get("label") or ""),
+            "path": str(record.get("path") or ""),
+            "source_workspace": str(record.get("source_workspace") or ""),
+            "status": str(record.get("status") or ""),
+            "created_at": str(record.get("created_at") or ""),
+            "current": self._is_current(Path(str(record.get("path") or ""))),
+            **self._git_metadata(record),
+        }
+
+    def list_active(self) -> list[dict[str, Any]]:
+        """列出所有会话的活动工作树，便于侧栏一次性标注。"""
+        items = [
+            self.active_for_session(str(record.get("session_id") or ""))
+            for record in self._records.values()
+            if record.get("status") == ACTIVE
+        ]
+        return [item for item in items if item is not None]
+
     async def create(
         self,
         *,
@@ -327,14 +356,27 @@ class WorktreeManager:
         reason: str,
         mode: str = "snapshot",
         base_ref: str = "",
+        source_root: str | Path | None = None,
     ) -> dict[str, Any]:
         async with self._mutation_lock:
             return await self._create(
-                session_id=session_id, label=label, reason=reason, mode=mode, base_ref=base_ref
+                session_id=session_id,
+                label=label,
+                reason=reason,
+                mode=mode,
+                base_ref=base_ref,
+                source_root=source_root,
             )
 
     async def _create(
-        self, *, session_id: str, label: str, reason: str, mode: str, base_ref: str
+        self,
+        *,
+        session_id: str,
+        label: str,
+        reason: str,
+        mode: str,
+        base_ref: str,
+        source_root: str | Path | None = None,
     ) -> dict[str, Any]:
         if not session_id:
             return _fail("invalid", "缺少会话标识，无法创建快照")
@@ -351,9 +393,9 @@ class WorktreeManager:
             return _fail("not_found", f"会话不存在：{session_id}")
         except (OSError, ValueError) as exc:
             return _fail("failed", f"读取会话失败：{exc}")
-        source, failure = self._resolve_source_root()
+        source, failure = self._resolve_source_root(source_root)
         if source is None:
-            return failure if failure is not None else _fail("failed", "无法解析当前工作区")
+            return failure if failure is not None else _fail("failed", "无法解析工作区")
         if mode not in {"git", "snapshot"} or (base_ref and mode != "git"):
             return _fail("invalid", "无效的工作区模式或 Git 起点")
         if mode == "git" and self.is_internal_path(source):
@@ -407,10 +449,12 @@ class WorktreeManager:
             "reason": reason[:200],
             **git,
         }
-        return await self._settle_mutation(self._register_and_route(record, stats))
+        return await self._settle_mutation(
+            self._register_and_route(record, stats, expect_source=source_root is None)
+        )
 
     async def _register_and_route(
-        self, record: dict[str, Any], stats: dict[str, int]
+        self, record: dict[str, Any], stats: dict[str, int], *, expect_source: bool = True
     ) -> dict[str, Any]:
         snapshot_id = str(record["snapshot_id"])
         session_id = str(record["session_id"])
@@ -425,7 +469,7 @@ class WorktreeManager:
             return _fail("failed", f"写入快照注册表失败：{exc}")
 
         try:
-            if self._safe_current_root() != source:
+            if expect_source and self._safe_current_root() != source:
                 raise RuntimeError("创建期间当前工作区已变化")
             if self._route_blocker is not None and (blocked := self._route_blocker(session_id)):
                 raise RuntimeError(blocked)
