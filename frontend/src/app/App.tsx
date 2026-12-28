@@ -49,6 +49,7 @@ import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
 import { ProcessBlock } from '../features/chat/ProcessBlock'
 import { RevertAllChanges } from '../features/chat/RevertAllChanges'
+import { SessionWorkspaceDialog, type SessionWorkspaceInput } from '../features/chat/SessionWorkspaceDialog'
 import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
@@ -264,8 +265,9 @@ export default function App() {
   const [goalEditor, setGoalEditor] = useState<
     null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
   >(null)
-  // 新建会话弹层：选个人会话或某个项目工作区（替代 window.prompt）。
+  // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
   const [newSessionOpen, setNewSessionOpen] = useState(false)
+  const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState(false)
   // 还没有会话时在输入框选的模型：首次发送自动建会话时随请求带上，建完清空。
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
 
@@ -705,8 +707,7 @@ export default function App() {
   const createSession = useCallback(
     async (choice: NewSessionInput) => {
       try {
-        // R09：显式选择会话类型。个人会话不绑定项目；项目会话必须从后端返回的
-        // UA_WORKSPACES 候选里选一个，避免把新会话写到默认/错误的工作区。
+        // 新建会话一律是空白会话；工作区在会话顶部随时挂载。
         const meta = await api.createSession({
           title: choice.title,
           personal: choice.personal,
@@ -727,6 +728,30 @@ export default function App() {
       }
     },
     [openSession, refreshSessions, pendingModelId],
+  )
+
+  const applySessionWorkspace = useCallback(
+    async (sessionId: string, input: SessionWorkspaceInput) => {
+      try {
+        const meta = await api.setSessionWorkspace(sessionId, input)
+        await refreshSessions()
+        setWorkspacePath(meta.cwd)
+        setWorkspaceKey((prev) => prev + 1)
+        setWorkspaceDialogOpen(false)
+        showFlash(
+          input.detach || !input.path
+            ? '已取消挂载，会话回到个人模式'
+            : input.worktree
+              ? '已为该会话创建独立 Git Worktree 并挂载'
+              : '已把会话挂载到所选工作区',
+        )
+      } catch (err) {
+        const message = errorText(err)
+        setError(message)
+        throw new Error(message)
+      }
+    },
+    [refreshSessions, showFlash],
   )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
@@ -1577,10 +1602,20 @@ export default function App() {
               <div className="chathead">
                 {currentId ? (
                   <>
-                    {currentProject && (
-                      <span className="chathead__project" title={currentMeta?.cwd ?? undefined}>
-                        {currentProject} /
-                      </span>
+                    {currentId && (
+                      <button
+                        type="button"
+                        className="chathead__project"
+                        onClick={() => setWorkspaceDialogOpen(true)}
+                        title={
+                          currentMeta?.cwd
+                            ? `工作区：${currentMeta.cwd}（点击更换或取消挂载）`
+                            : '点击选择项目工作区'
+                        }
+                      >
+                        <Icon name="folderOpen" size={13} />
+                        {currentProject ?? '选择工作区'}
+                      </button>
                     )}
                     <h2 className="chathead__title">{title}</h2>
                     {active && (
@@ -1762,6 +1797,14 @@ export default function App() {
         <NewSessionDialog
           onClose={() => setNewSessionOpen(false)}
           onCreate={createSession}
+        />
+      )}
+
+      {workspaceDialogOpen && currentId && (
+        <SessionWorkspaceDialog
+          currentPath={currentMeta?.personal === true ? null : (currentMeta?.cwd ?? null)}
+          onClose={() => setWorkspaceDialogOpen(false)}
+          onApply={(input) => applySessionWorkspace(currentId, input)}
         />
       )}
 

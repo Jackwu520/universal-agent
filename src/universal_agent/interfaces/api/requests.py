@@ -119,6 +119,14 @@ class RenameSession(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class SessionWorkspacePatch(BaseModel):
+    """会话创建后挂载/切换工作区；`path=None` 或 `detach=True` 表示取消挂载。"""
+
+    path: str | None = Field(default=None, max_length=1_000)
+    worktree: bool = False
+    detach: bool = False
+
+
 class AttachmentRef(BaseModel):
     """一条已上传附件的引用（前端从 `/attachments` 的响应原样带回）。
 
