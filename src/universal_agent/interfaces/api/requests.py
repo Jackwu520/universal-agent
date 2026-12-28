@@ -279,6 +279,13 @@ class WorkspaceSwitchRequest(BaseModel):
     path: str = Field(min_length=1)
 
 
+class WorkspaceCreateRequest(BaseModel):
+    """新建本机文件夹并登记为会话工作区；`parent` 为空时落在用户主目录。"""
+
+    name: str = Field(min_length=1, max_length=80)
+    parent: str | None = Field(default=None, max_length=1_000)
+
+
 class SettingsPatch(BaseModel):
     """前端设置页可改的字段。`api_key` 留空表示不改——掩码回显不能当新值写回去。"""
 

@@ -346,6 +346,40 @@
   color: var(--ink-3);
 }
 
+.newsession__create {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+
+.newsession__create .newsession__titlefield {
+  margin: 0;
+}
+
+.newsession__createpos {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 9px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.newsession__createpos span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.newsession__createfoot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 9px;
+}
+
 .newsession__worktree {
   display: flex;
   align-items: flex-start;

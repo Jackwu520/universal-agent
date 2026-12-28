@@ -32,6 +32,10 @@ export function SessionWorkspaceDialog({
   const [worktree, setWorktree] = useState(false)
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
+  const [creating, setCreating] = useState(false)
+  const [creatingBusy, setCreatingBusy] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [parentPath, setParentPath] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -52,7 +56,44 @@ export function SessionWorkspaceDialog({
     }
   }, [currentPath])
 
-  useEscape(!busy && !picking, onClose)
+  useEscape(!busy && !picking && !creatingBusy, !creating ? onClose : () => setCreating(false))
+
+  const pickParent = async () => {
+    if (busy || picking || creatingBusy) return
+    setPicking(true)
+    setError(null)
+    try {
+      const { path } = await api.pickWorkspaceFolder()
+      if (path) setParentPath(path)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPicking(false)
+    }
+  }
+
+  const createFolder = async () => {
+    if (busy || creatingBusy) return
+    const name = newName.trim()
+    if (!name) {
+      setError('请输入新工作区名称')
+      return
+    }
+    setCreatingBusy(true)
+    setError(null)
+    try {
+      const option = await api.createWorkspace(name, parentPath)
+      setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
+      setSelected(option.path)
+      setWorktree(false)
+      setCreating(false)
+      setNewName('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setCreatingBusy(false)
+    }
+  }
 
   const pickFolder = async () => {
     if (busy || picking) return
@@ -146,13 +187,67 @@ export function SessionWorkspaceDialog({
           type="button"
           className="btn"
           onClick={() => void pickFolder()}
-          disabled={busy || picking}
+          disabled={busy || picking || creatingBusy}
         >
           <Icon name="folderOpen" size={14} />
           {picking ? '等待选择…' : '从电脑选择项目文件夹…'}
         </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            setCreating((prev) => !prev)
+            setError(null)
+          }}
+          disabled={busy || picking || creatingBusy}
+        >
+          <Icon name="plus" size={14} />
+          {creating ? '收起新建' : '新建工作区…'}
+        </button>
         <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
       </div>
+
+      {creating && (
+        <div className="newsession__create">
+          <label className="newsession__titlefield">
+            新工作区名称
+            <input
+              type="text"
+              value={newName}
+              maxLength={80}
+              placeholder="例如：my-project"
+              autoFocus
+              onChange={(event) => setNewName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void createFolder()
+              }}
+            />
+          </label>
+          <div className="newsession__createpos">
+            <span title={parentPath ?? undefined}>
+              创建位置：{parentPath ?? '用户主目录（默认）'}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void pickParent()}
+              disabled={busy || picking || creatingBusy}
+            >
+              {picking ? '等待选择…' : '选择位置…'}
+            </button>
+          </div>
+          <div className="newsession__createfoot">
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={() => void createFolder()}
+              disabled={creatingBusy || !newName.trim()}
+            >
+              {creatingBusy ? '创建中…' : '创建并选用'}
+            </button>
+          </div>
+        </div>
+      )}
 
       <label className={`newsession__worktree${selected ? '' : ' is-disabled'}`}>
         <input
@@ -195,7 +290,7 @@ export function SessionWorkspaceDialog({
         <button
           type="button"
           className="btn btn--primary"
-          disabled={busy || !selected || selected === currentPath}
+          disabled={busy || !selected || (!worktree && selected === currentPath)}
           onClick={() => void apply({ path: selected, worktree })}
         >
           {busy ? '切换中…' : '挂载到会话'}

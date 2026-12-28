@@ -20,19 +20,24 @@ from universal_agent.tool.types import ToolOutcome
 
 
 class ReadObservation:
-    """按 `(session_id, 工作区相对路径)` 记录最近一次观察到（读取或写入）的文件指纹。"""
+    """按 `(session_id, workspace_root, 工作区相对路径)` 记录最近一次观察到（读取或写入）的文件指纹。
+
+    带上 `workspace_root`：同一会话在两个项目读同名相对路径时，观察记录不能互相串用。
+    """
 
     def __init__(self) -> None:
-        self._seen: dict[tuple[str, str], str] = {}
+        self._seen: dict[tuple[str, str, str], str] = {}
 
-    def record(self, session_id: str, path: str, sha256: str) -> None:
-        self._seen[(session_id, path)] = sha256
+    def record(
+        self, session_id: str, path: str, sha256: str, *, workspace_root: str = ""
+    ) -> None:
+        self._seen[(session_id, workspace_root, path)] = sha256
 
-    def get(self, session_id: str, path: str) -> str | None:
-        return self._seen.get((session_id, path))
+    def get(self, session_id: str, path: str, *, workspace_root: str = "") -> str | None:
+        return self._seen.get((session_id, workspace_root, path))
 
-    def forget(self, session_id: str, path: str) -> None:
-        self._seen.pop((session_id, path), None)
+    def forget(self, session_id: str, path: str, *, workspace_root: str = "") -> None:
+        self._seen.pop((session_id, workspace_root, path), None)
 
     def clear(self, session_id: str | None = None) -> None:
         if session_id is None:
@@ -47,9 +52,10 @@ def check_observed(
     session_id: str,
     path: str,
     current_sha256: str,
+    workspace_root: str = "",
 ) -> ToolOutcome | None:
-    """校验 `path` 在本会话已观察且读后未变；通过返回 None，否则返回失败结果。"""
-    seen = observation.get(session_id, path)
+    """校验 `path` 在本会话、本工作区已观察且读后未变；通过返回 None，否则返回失败结果。"""
+    seen = observation.get(session_id, path, workspace_root=workspace_root)
     if seen is None:
         return ToolOutcome(
             content=(

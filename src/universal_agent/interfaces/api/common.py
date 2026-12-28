@@ -87,9 +87,17 @@ def require_loopback(request: Request, *, what: str = "该操作") -> None:
 
 
 def session_workspace(log: Any, runtime: Any) -> Path | None:
+    """会话的工作区根：绑定目录优先，个人会话固定到个人目录，其余兼容默认工作区。
+
+    个人会话绝不回退到全局执行根，否则取消挂载后其他会话切到 B，个人会话的
+    核验/产物/评估会指向 B，出现「界面是个人会话、实际写进别的项目」。
+    """
     meta = getattr(log, "meta", None)
     cwd = getattr(meta, "cwd", None)
     if cwd:
         return Path(cwd)
+    if getattr(meta, "personal", False):
+        personal = getattr(runtime, "personal_workspace", None)
+        return Path(personal) if personal else None
     workspace = getattr(getattr(runtime, "settings", None), "workspace", None)
     return Path(workspace) if workspace else None

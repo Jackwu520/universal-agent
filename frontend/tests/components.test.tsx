@@ -642,6 +642,27 @@ describe('SessionWorkspaceDialog（会话内挂载工作区）', () => {
     await user.click(await screen.findByRole('button', { name: '取消挂载' }))
     expect(onApply).toHaveBeenCalledWith({ path: null, detach: true })
   })
+
+  it('已挂载 A 时勾选 Worktree 仍可创建独立工作树，未勾选则禁止重复挂载', async () => {
+    const user = userEvent.setup()
+    apiMocks.workspaces.mockResolvedValue({
+      current: '/repo',
+      options: [{ path: '/repo', name: 'repo', current: true, exists: true }],
+    })
+    const onApply = vi.fn().mockResolvedValue(undefined)
+    render(
+      <SessionWorkspaceDialog
+        currentPath="/repo"
+        onClose={() => undefined}
+        onApply={onApply}
+      />,
+    )
+    await user.click(await screen.findByRole('radio', { name: /repo/ }))
+    expect(screen.getByRole('button', { name: '挂载到会话' })).toBeDisabled()
+    await user.click(screen.getByLabelText(/为此会话创建独立 Git Worktree/))
+    await user.click(screen.getByRole('button', { name: '挂载到会话' }))
+    expect(onApply).toHaveBeenCalledWith({ path: '/repo', worktree: true })
+  })
 })
 
 describe('InspectorPanel（右侧检视面板）', () => {

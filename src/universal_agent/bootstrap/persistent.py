@@ -196,6 +196,16 @@ class RuntimeTaskHost:
             return False
         async with lock:
             log = await self._runtime.resume_session(session_id)
+            # 后台恢复必须与会话绑定同一执行根；否则写入/验收会落到当前全局项目。
+            from universal_agent.bootstrap.application import WorkspaceBindingError
+
+            try:
+                self._runtime.ensure_session_workspace(
+                    session_id, getattr(log, "meta", None), rebind=True
+                )
+            except WorkspaceBindingError:
+                _LOGGER.warning("后台会话工作区绑定冲突，拒绝执行（session=%s）", session_id)
+                raise
             bus = TypedEventBus()
             agent = self._runtime.agent(
                 log,

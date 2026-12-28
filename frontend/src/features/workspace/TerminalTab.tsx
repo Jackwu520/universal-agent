@@ -279,7 +279,7 @@ export function TerminalTab({ active, workspace, onClose }: TerminalTabProps) {
           title={cwd ?? workspace ?? '本地终端'}
           onClick={() => termRef.current?.focus()}
         >
-          <span className="term__tabname">本地</span>
+          <span className="term__tabname">{baseName(cwd ?? workspace ?? '') || '本地'}</span>
           {onClose && (
             <button
               type="button"

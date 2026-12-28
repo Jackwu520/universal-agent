@@ -161,7 +161,9 @@ def build_change_tools(
         sha_after = result.get("sha_after")
         if isinstance(rel, str) and isinstance(sha_after, str):
             # 应用后文件已是最新内容：登记观察指纹，后续 edit_file 不必重新读。
-            seen.record(ctx.session_id, rel, sha_after)
+            seen.record(
+                ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root)
+            )
         return ToolOutcome(
             content=f"applied change {result.get('change_id')}: wrote {rel}",
             value=result,

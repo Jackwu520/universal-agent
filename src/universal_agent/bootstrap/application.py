@@ -214,7 +214,7 @@ from universal_agent.tool.charts import build_visual_tools
 from universal_agent.tool.definitions.env import build_env_tools
 from universal_agent.tool.definitions.llm_media import build_llm_media_tools
 from universal_agent.tool.definitions.media import build_media_tools
-from universal_agent.tool.execution.changes import ChangeJournal
+from universal_agent.tool.execution.changes import ChangeJournal, reconcile_intents
 from universal_agent.tool.execution.handles import ExecRegistry
 from universal_agent.tool.execution.local import (
     LocalExecution,
@@ -272,6 +272,13 @@ _LOGGER = logging.getLogger(__name__)
 
 # R-04：工作区规范化唯一实现见 kernel/fs.py；保留私有别名兼容既有引用。
 _norm_workspace = norm_workspace
+
+
+class WorkspaceBindingError(ConfigError):
+    """会话工作区绑定冲突或忙：携带 `details["code"]` 供 HTTP/后台宿主统一映射。"""
+
+    def __init__(self, code: str, message: str, **details: Any) -> None:
+        super().__init__(message, details={"code": code, **details})
 
 
 def _workspace_task_summary(unified_tasks: UnifiedTaskService, session_id: str) -> str | None:
@@ -518,6 +525,14 @@ class Runtime(RuntimeSupport):
         # 不改写 .env / UA_WORKSPACES，重启后仍可作为会话工作区复用。
         self._user_workspaces_path = settings.data_dir / "user_workspaces.json"
         self._user_workspaces = self._load_user_workspaces()
+        # 个人会话（meta.personal=True / cwd=None）的专属目录：与项目工作区严格隔离，
+        # 绝不跟随全局执行根，避免取消挂载后隐式写入其他项目。
+        self.personal_workspace = (settings.data_dir / "personal").resolve()
+        # 每个工作区对应的记忆文件：个人目录等"中转"切换不能让原项目的记忆断链，
+        # 切回原项目时必须恢复它自己的记忆文件。
+        self._memory_file_by_workspace: dict[Path, Path] = {
+            self.settings.workspace.resolve(): self.settings.memory_file
+        }
         # LLM 请求追踪：默认关闭；开启时只旁路写本地 JSONL，不进模型上下文。
         self._bind_llm(settings, llm)
         self.store = store
@@ -1168,6 +1183,8 @@ class Runtime(RuntimeSupport):
                 / hashlib.sha256(str(workspace.root).encode("utf-8")).hexdigest()[:12]
             )
         change_journal = ChangeJournal(changes_root, workspace=workspace)
+        # 启动时核实上次进程中断时未确认的写入 intent，保证已落盘变更都可撤销。
+        reconcile_intents(change_journal)
         tools.extend(
             build_default_tools(
                 execution,
@@ -2342,6 +2359,36 @@ class Runtime(RuntimeSupport):
             "exists": True,
         }
 
+    def create_workspace(self, name: str, parent: str | Path | None = None) -> dict[str, Any]:
+        """在指定父目录下新建项目文件夹并登记为工作区，供会话直接挂载。
+
+        `parent` 为空时落在用户主目录；名称校验拒绝路径分隔符与 Windows 保留字符，
+        避免借"新建"越出父目录或生成系统不允许的目录名。已存在的同名目录直接复用，
+        不改动其中的内容。
+        """
+        label = str(name).strip()
+        if not label or label in (".", "..") or len(label) > 80:
+            raise ConfigError(f"工作区名称不合法：{label!r}")
+        forbidden = set('/\\<>:"|?*')
+        if any(ch in forbidden or ord(ch) < 32 for ch in label) or label.endswith((" ", ".")):
+            raise ConfigError(f"工作区名称不能包含路径分隔符或特殊字符：{label!r}")
+        base_text = str(parent).strip() if parent is not None else ""
+        base = Path(base_text).expanduser().resolve() if base_text else Path.home().resolve()
+        if not base.is_dir():
+            raise ConfigError(f"父目录不存在或不是文件夹：{base}")
+        if self.worktrees is not None and self.worktrees.is_internal_path(base):
+            raise ConfigError(f"不能把内部目录作为工作区位置：{base}")
+        candidate = base / label
+        if candidate.exists():
+            if not candidate.is_dir():
+                raise ConfigError(f"该位置已存在同名文件：{candidate}")
+        else:
+            try:
+                candidate.mkdir(parents=False)
+            except OSError as exc:
+                raise ConfigError(f"创建工作区目录失败：{exc}") from exc
+        return self.add_workspace(candidate)
+
     def workspace_options(self) -> list[dict[str, Any]]:
         """UI 的工作区候选：当前工作区 + 配置白名单 + 用户本机选过的目录。
 
@@ -2384,11 +2431,7 @@ class Runtime(RuntimeSupport):
         from universal_agent.tool.execution.local import ExecError
 
         candidate = Path(raw).expanduser().resolve()
-        if (
-            candidate not in self._workspace_allowlist
-            and candidate not in self._user_workspaces
-            and not self._is_managed_root(candidate)
-        ):
+        if candidate != self.personal_workspace and not self._workspace_allowed(candidate):
             raise ConfigError(
                 f"workspace not in allowlist: {candidate}",
                 details={
@@ -2411,7 +2454,14 @@ class Runtime(RuntimeSupport):
         except ExecError as exc:
             raise ConfigError(str(exc)) from exc
 
-        self.settings.rebind_workspace(candidate)
+        self._memory_file_by_workspace[old] = self.settings.memory_file
+        remembered = self._memory_file_by_workspace.get(candidate)
+        if remembered is not None:
+            self.settings.workspace = candidate
+            self.settings.memory_file = remembered
+        else:
+            self.settings.rebind_workspace(candidate)
+            self._memory_file_by_workspace[candidate] = self.settings.memory_file
         # 路径换了还不够：`MemoryStore` 的实例被三处同时持有（工具闭包、`MemorySource`、
         # `services["memory"]`）。只改配置不换实例，工具会继续往旧文件里写。
         self._rebind_memory()
@@ -2423,8 +2473,89 @@ class Runtime(RuntimeSupport):
         if attachments is not None:
             attachments._workspace = candidate
         _LOGGER.info("workspace switched: %s -> %s", old, candidate)
-        self._persist_workspace_choice(candidate)
+        if candidate != self.personal_workspace:
+            self._persist_workspace_choice(candidate)
         return {"path": str(candidate), "name": candidate.name or str(candidate)}
+
+    def _workspace_allowed(self, candidate: Path) -> bool:
+        """目录是否属于用户或配置授权的工作区集合（受管 worktree 单独判定）。"""
+        return (
+            candidate in self._workspace_allowlist
+            or candidate in self._user_workspaces
+            or self._is_managed_root(candidate)
+        )
+
+    def ensure_session_workspace(
+        self,
+        session_id: str,
+        meta: Any,
+        *,
+        rebind: bool = True,
+        blocker: Callable[[], str | None] | None = None,
+    ) -> bool:
+        """让执行根满足本次会话的工作区绑定；HTTP 与非 HTTP 宿主共用此唯一实现。
+
+        返回是否实际发生了切换（调用方据此丢弃旧工作区的常驻 Agent）。
+        - 个人会话固定到 `personal_workspace`，绝不跟随全局执行根；
+        - 普通目录与受管 Git worktree 在空闲时自动恢复到绑定目录；
+        - 忙、目录失效、越权或 worktree 归属他人时抛 `WorkspaceBindingError`，
+          保留原执行根，不猜测写入位置。
+        """
+        raw = getattr(meta, "cwd", None)
+        # cwd 非空时一律以绑定目录为准；仅 cwd 为空且显式 personal=True（取消挂载后的
+        # 个人会话）才固定到个人目录，绝不跟随全局执行根。历史 cwd=None 且未标 personal
+        # 的会话沿用默认工作区，避免破坏既有 CLI/测试语义。
+        personal = not raw and bool(getattr(meta, "personal", False))
+        expected = (
+            self.personal_workspace if personal else Path(str(raw)).expanduser().resolve()
+        )
+        current = self.execution.workspace.root
+        worktrees = self.worktrees
+        expected_route = worktrees.git_route(expected) if worktrees is not None else None
+        if expected_route is not None and expected_route[0] != session_id:
+            raise WorkspaceBindingError(
+                "WORKSPACE_MISMATCH",
+                "该 Git 工作树属于其他会话，请使用原会话继续开发",
+            )
+        if expected == current:
+            return False
+        if not rebind:
+            raise WorkspaceBindingError(
+                "WORKSPACE_MISMATCH",
+                "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
+                session_workspace=str(expected),
+                current_workspace=str(current),
+            )
+        if blocker is not None and (blocked := blocker()):
+            raise WorkspaceBindingError("WORKSPACE_BUSY", blocked)
+        if personal:
+            # 个人目录不得落在任何项目工作区内，否则会污染项目与变更台账的越界约束。
+            if any(
+                expected.is_relative_to(root)
+                for root in (self._workspace_allowlist | self._user_workspaces)
+            ):
+                raise WorkspaceBindingError(
+                    "WORKSPACE_MISMATCH",
+                    "个人目录与项目工作区重叠，请配置独立的 UA_DATA_DIR",
+                )
+            expected.mkdir(parents=True, exist_ok=True)
+        elif not self._workspace_allowed(expected) or not expected.is_dir():
+            raise WorkspaceBindingError(
+                "WORKSPACE_MISMATCH",
+                "会话绑定的工作区已失效或不在允许列表中，请先重新挂载工作区",
+                session_workspace=str(expected),
+                current_workspace=str(current),
+            )
+        try:
+            self.switch_workspace(expected)
+        except ConfigError as exc:
+            raise WorkspaceBindingError(
+                "WORKSPACE_MISMATCH",
+                str(exc),
+                session_workspace=str(expected),
+                current_workspace=str(current),
+            ) from exc
+        return True
 
     def _is_managed_root(self, candidate: Path) -> bool:
         """受管快照根（P1-C1）：只认 `WorktreeManager.managed_roots()`。
@@ -2455,7 +2586,13 @@ class Runtime(RuntimeSupport):
         """
         try:
             raw = json.loads(self._workspace_state_path.read_text(encoding="utf-8"))
-            candidate = Path(str(raw.get("workspace", ""))).expanduser().resolve()
+            # 合法 JSON 但顶层非对象 / workspace 非非空字符串时安全回退，不让启动崩溃。
+            if not isinstance(raw, dict):
+                return
+            value = raw.get("workspace")
+            if not isinstance(value, str) or not value.strip():
+                return
+            candidate = Path(value).expanduser().resolve()
         except (OSError, ValueError, TypeError):
             return
         allowed = (

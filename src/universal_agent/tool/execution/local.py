@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import shlex
 from pathlib import Path
 
@@ -195,7 +196,14 @@ class LocalExecution:
 
     # —— 文件 ——
 
-    async def read_text(self, path: str, *, limit: int = 200_000) -> tuple[str, bool]:
+    async def read_text_with_sha(
+        self, path: str, *, limit: int = 200_000
+    ) -> tuple[str, bool, str]:
+        """读取展示文本并附带同一次读取的原始字节指纹（单次读盘）。
+
+        展示文本与观察指纹必须同源：分开读两次时，外部编辑器在两次之间保存会让模型
+        看到旧内容却登记新版本指纹，随后基于旧内容的覆盖就无法被守卫拦住。
+        """
         target = self._workspace.resolve(path)
         if not target.exists():
             raise ExecError(f"file not found: {path}", details={"path": path})
@@ -213,12 +221,20 @@ class LocalExecution:
         if info.kind != "text":
             note = info.describe(self._workspace.display(target))
             # 说明文本本身不受 limit 影响（很短）；truncated=False 表示"没有原文被截"。
-            return note, False
+            return note, False, hashlib.sha256(note.encode("utf-8")).hexdigest()
 
         raw = await asyncio.to_thread(target.read_bytes)
         text = raw.decode("utf-8", errors="replace")
         text, truncated = truncate_middle(text, limit)
-        return text, truncated or len(raw) > len(text.encode("utf-8", errors="replace"))
+        return (
+            text,
+            truncated or len(raw) > len(text.encode("utf-8", errors="replace")),
+            hashlib.sha256(raw).hexdigest(),
+        )
+
+    async def read_text(self, path: str, *, limit: int = 200_000) -> tuple[str, bool]:
+        text, truncated, _sha = await self.read_text_with_sha(path, limit=limit)
+        return text, truncated
 
     async def read_text_for_edit(self, path: str, *, limit: int) -> tuple[str, bytes]:
         """严格读取用于写回的文本，返回 `(text, 原始字节)`。

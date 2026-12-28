@@ -1013,6 +1013,12 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
 
+  createWorkspace: (name: string, parent: string | null = null) =>
+    request<WorkspaceOption>('/workspaces/create', {
+      method: 'POST',
+      body: JSON.stringify({ name, parent }),
+    }),
+
   updateStatus: () => request<UpdateStatusView>('/update/status'),
 
   updateCheck: () => request<UpdateStatusView>('/update/check', { method: 'POST' }),
@@ -1028,10 +1034,15 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
 
-  tree: (path = '.') => request<TreeResponse>(`/workspace/tree?path=${encodeURIComponent(path)}`),
+  tree: (path = '.', root?: string | null) =>
+    request<TreeResponse>(
+      `/workspace/tree?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ''}`,
+    ),
 
-  file: (path: string) =>
-    request<FilePreview>(`/workspace/file?path=${encodeURIComponent(path)}`),
+  file: (path: string, root?: string | null) =>
+    request<FilePreview>(
+      `/workspace/file?path=${encodeURIComponent(path)}${root ? `&root=${encodeURIComponent(root)}` : ''}`,
+    ),
 
   /** 工具附图（read_image / read_video 抽帧）只读预览：只回工作区与抽帧目录内的图片。 */
   mediaFile: (path: string) =>

@@ -527,7 +527,8 @@ def test_cancel_during_write_file_keeps_disk_and_ledger_consistent(
     real_write_bytes = Path.write_bytes
 
     def blocking_write_bytes(self: Path, data: bytes) -> int:
-        if ".tmp." in self.name:
+        # 只阻塞工作区内目标文件替换的临时文件；台账的写前备份先行落盘不受影响。
+        if ".tmp." in self.name and self.parent == target.parent:
             started.set()
             assert release.wait(5)
         return real_write_bytes(self, data)
@@ -603,7 +604,8 @@ def test_cancel_during_apply_pending_keeps_disk_and_status_consistent(
     real_write_bytes = Path.write_bytes
 
     def blocking_write_bytes(self: Path, data: bytes) -> int:
-        if ".tmp." in self.name:
+        # 只阻塞工作区内目标文件替换的临时文件；台账的写前备份先行落盘不受影响。
+        if ".tmp." in self.name and self.parent == target.parent:
             started.set()
             assert release.wait(5)
         return real_write_bytes(self, data)
@@ -670,7 +672,8 @@ def test_cancel_during_revert_restore_keeps_disk_status_and_records_consistent(
     real_write_bytes = Path.write_bytes
 
     def blocking_write_bytes(self: Path, data: bytes) -> int:
-        if ".tmp." in self.name:
+        # 只阻塞工作区内目标文件替换的临时文件；台账的写前备份先行落盘不受影响。
+        if ".tmp." in self.name and self.parent == target.parent:
             started.set()
             assert release.wait(5)
         return real_write_bytes(self, data)

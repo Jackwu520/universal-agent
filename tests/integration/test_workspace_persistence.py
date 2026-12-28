@@ -417,3 +417,67 @@ async def test_blank_session_can_attach_switch_and_detach_workspace(
             assert again.json()["cwd"] == str(b)
     finally:
         await runtime.close()
+
+
+async def test_create_workspace_and_attach_to_session(
+    _workspaces: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """新建工作区：创建本机目录、登记白名单，并可直接挂载到会话。"""
+    a, b = _workspaces
+    parent = tmp_path / "projects"
+    parent.mkdir()
+    runtime = await _runtime(a, b)
+    try:
+        app = create_app(_settings(a, b), runtime=runtime)
+        headers = {"x-ua-control-token": app.state.admin_token}
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            created = client.post(
+                "/workspaces/create",
+                headers=headers,
+                json={"name": "新项目", "parent": str(parent)},
+            )
+            assert created.status_code == 200, created.text
+            path = Path(created.json()["path"])
+            assert path == parent / "新项目"
+            assert await asyncio.to_thread(path.is_dir)
+            assert created.json()["name"] == "新项目"
+            options = client.get("/workspaces").json()["options"]
+            assert any(item["path"] == str(path) for item in options)
+
+            # 同名目录幂等复用，不覆盖内容
+            marker = path / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+            again = client.post(
+                "/workspaces/create",
+                headers=headers,
+                json={"name": "新项目", "parent": str(parent)},
+            )
+            assert again.status_code == 200
+            assert marker.read_text(encoding="utf-8") == "keep"
+
+            for bad_name in ("../escape", "a/b", "..", "bad:name"):
+                bad = client.post(
+                    "/workspaces/create",
+                    headers=headers,
+                    json={"name": bad_name, "parent": str(parent)},
+                )
+                assert bad.status_code == 400, bad_name
+            internal_root = a / ".ua" / "worktrees"
+            internal_root.mkdir(parents=True, exist_ok=True)
+            internal = client.post(
+                "/workspaces/create",
+                headers=headers,
+                json={"name": "inside", "parent": str(internal_root)},
+            )
+            assert internal.status_code == 400
+
+            blank = client.post("/sessions", json={"title": "空白会话", "personal": True})
+            sid = blank.json()["session_id"]
+            attached = client.post(
+                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(path)}
+            )
+            assert attached.status_code == 200, attached.text
+            assert attached.json()["cwd"] == str(path)
+            assert attached.json()["personal"] is False
+    finally:
+        await runtime.close()

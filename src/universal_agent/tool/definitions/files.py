@@ -17,6 +17,9 @@ from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.definitions.edit_guard import ReadObservation, check_observed
 from universal_agent.tool.execution.changes import (
+    APPLIED,
+    FAILED,
+    ChangeError,
     ChangeJournal,
     plan_text_replacement,
     sha256_hex,
@@ -113,7 +116,9 @@ def build_file_tools(
     seen = observation if observation is not None else ReadObservation()
 
     async def read_file(ctx: ToolContext, args: ReadFileArgs) -> ToolOutcome:
-        text, truncated = await execution.read_text(args.path, limit=400_000)
+        # 展示文本与登记指纹来自同一次读盘：两次读之间若有外部保存，模型会看到旧内容
+        # 却拿到新版本指纹，之后基于旧内容的覆盖就绕过了 read-before-edit 守卫。
+        text, truncated, sha = await execution.read_text_with_sha(args.path, limit=400_000)
         lines = text.splitlines()
         window = lines[args.offset - 1 : args.offset - 1 + args.limit]
         if not window:
@@ -123,10 +128,14 @@ def build_file_tools(
                 code=str(ErrorCode.TOOL_INVALID_ARGUMENTS),
             )
         # 成功读到内容后登记观察指纹：之后覆盖/编辑这个文件时，守卫据此判断
-        # "本会话读过"且"读后未变"。指纹按磁盘原始字节算，不受分页/解码影响。
+        # "本会话、本工作区读过"且"读后未变"。指纹不受分页/解码影响。
         target = execution.workspace.resolve(args.path)
-        raw = await asyncio.to_thread(target.read_bytes)
-        seen.record(ctx.session_id, execution.workspace.display(target), sha256_hex(raw))
+        seen.record(
+            ctx.session_id,
+            execution.workspace.display(target),
+            sha,
+            workspace_root=str(execution.workspace.root),
+        )
         body = _numbered("\n".join(window), args.offset)
         notes: list[str] = []
         if truncated:
@@ -148,7 +157,11 @@ def build_file_tools(
             sha_before = sha256_hex(before_raw)
             # 覆盖已有文件必须先读过且读后未变；新建文件不拦。
             guard = check_observed(
-                seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before
+                seen,
+                session_id=ctx.session_id,
+                path=rel,
+                current_sha256=sha_before,
+                workspace_root=str(execution.workspace.root),
             )
             if guard is not None:
                 return guard
@@ -156,10 +169,30 @@ def build_file_tools(
         after_raw = args.content.encode("utf-8")
         sha_after = sha256_hex(after_raw)
         can_record = changes is not None and not (target.exists() and not target.is_file())
+        intent = None
         if can_record:
             assert changes is not None
-            # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
-            changes.ensure_root()
+            # 先原子落盘写前备份与待确认记录，再替换目标；备份失败则绝不触碰目标文件。
+            try:
+                intent = changes.record_intent(
+                    path=rel,
+                    existed=existed,
+                    before=before_raw,
+                    sha_before=sha_before,
+                    sha_after=sha_after,
+                    tool="write_file",
+                    session_id=ctx.session_id,
+                    after_size=len(after_raw),
+                )
+            except (OSError, ChangeError) as exc:
+                return ToolOutcome(
+                    content=(
+                        f"failed to prepare backup for {rel}: {exc}; original file left unchanged"
+                    ),
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_FAILED),
+                    value={"path": rel},
+                )
         try:
             # 提交替换前复核目标仍等于刚读到的版本（新建文件则要求仍不存在），关闭
             # "读取/观察判断 → 实际替换"之间的并发修改窗口（R2）。
@@ -170,6 +203,9 @@ def build_file_tools(
                 expect_absent=not existed,
             )
         except FileChangedDuringWrite as exc:
+            if intent is not None:
+                assert changes is not None
+                changes.set_status(intent.id, FAILED)
             return ToolOutcome(
                 content=(
                     f"{rel} changed after it was inspected ({exc}); refusing to overwrite it; "
@@ -180,28 +216,24 @@ def build_file_tools(
                 value={"path": rel},
             )
         except OSError as exc:
-            # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
+            if intent is not None:
+                assert changes is not None
+                changes.set_status(intent.id, FAILED)
+            # 原子写失败已保证原文件完整；intent 已标记 failed，不产生可撤销的虚假变更。
             return ToolOutcome(
                 content=f"failed to write {rel}: {exc}; original file left unchanged",
                 is_error=True,
                 code=str(ErrorCode.TOOL_FAILED),
                 value={"path": rel},
             )
-        seen.record(ctx.session_id, rel, sha_after)
+        seen.record(
+            ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root)
+        )
         record_id: str | None = None
-        if can_record:
+        if intent is not None:
             assert changes is not None
-            record = changes.record(
-                path=rel,
-                existed=existed,
-                before=before_raw,
-                sha_before=sha_before,
-                sha_after=sha_after,
-                tool="write_file",
-                session_id=ctx.session_id,
-                after_size=len(after_raw),
-            )
-            record_id = record.id
+            changes.set_status(intent.id, APPLIED)
+            record_id = intent.id
         diff, diff_truncated = unified_diff_text(before_text, args.content, path=rel)
         value: dict[str, JsonValue] = {
             "bytes": size,
@@ -243,18 +275,47 @@ def build_file_tools(
         target = execution.workspace.resolve(args.path)
         rel = execution.workspace.display(target)
         sha_before = sha256_hex(before_raw)
-        guard = check_observed(seen, session_id=ctx.session_id, path=rel, current_sha256=sha_before)
+        guard = check_observed(
+            seen,
+            session_id=ctx.session_id,
+            path=rel,
+            current_sha256=sha_before,
+            workspace_root=str(execution.workspace.root),
+        )
         if guard is not None:
             return guard
         updated, updated_bytes, replaced = plan
         sha_after = sha256_hex(updated_bytes)
+        intent = None
         if changes is not None:
-            # 写盘前预检台账根目录（越界/不可用时先失败，不触碰目标文件）。
-            changes.ensure_root()
+            # 先落写前备份与待确认记录，再替换目标；备份失败则绝不触碰目标文件。
+            try:
+                intent = changes.record_intent(
+                    path=rel,
+                    existed=True,
+                    before=before_raw,
+                    sha_before=sha_before,
+                    sha_after=sha_after,
+                    tool="edit_file",
+                    session_id=ctx.session_id,
+                    after_size=len(updated_bytes),
+                )
+            except (OSError, ChangeError) as exc:
+                return ToolOutcome(
+                    content=(
+                        f"failed to prepare backup for {rel}: {exc}; original file left unchanged"
+                    ),
+                    is_error=True,
+                    code=str(ErrorCode.TOOL_FAILED),
+                    value={"path": rel},
+                )
         try:
             # 提交替换前复核目标仍等于编辑读取时的版本，关闭并发修改窗口（R2）。
             await execution.write_text(args.path, updated, expected_sha256=sha_before)
         except FileChangedDuringWrite as exc:
+            if intent is not None:
+                assert changes is not None
+                changes.set_status(intent.id, FAILED)
             return ToolOutcome(
                 content=(
                     f"{rel} changed after it was read ({exc}); refusing to overwrite it; "
@@ -265,27 +326,24 @@ def build_file_tools(
                 value={"path": rel},
             )
         except OSError as exc:
-            # 原子写失败已保证原文件完整；写入成功前不登记台账，避免虚假变更记录。
+            if intent is not None:
+                assert changes is not None
+                changes.set_status(intent.id, FAILED)
+            # 原子写失败已保证原文件完整；intent 已标记 failed。
             return ToolOutcome(
                 content=f"failed to write {rel}: {exc}; original file left unchanged",
                 is_error=True,
                 code=str(ErrorCode.TOOL_FAILED),
                 value={"path": rel},
             )
-        seen.record(ctx.session_id, rel, sha_after)
+        seen.record(
+            ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root)
+        )
         record_id = None
-        if changes is not None:
-            record = changes.record(
-                path=rel,
-                existed=True,
-                before=before_raw,
-                sha_before=sha_before,
-                sha_after=sha_after,
-                tool="edit_file",
-                session_id=ctx.session_id,
-                after_size=len(updated_bytes),
-            )
-            record_id = record.id
+        if intent is not None:
+            assert changes is not None
+            changes.set_status(intent.id, APPLIED)
+            record_id = intent.id
         diff, diff_truncated = unified_diff_text(text, updated, path=rel)
         value: dict[str, JsonValue] = {
             "replacements": replaced,

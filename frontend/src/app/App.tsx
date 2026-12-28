@@ -241,6 +241,8 @@ export default function App() {
   )
   // 工作区切换时自增：文件抽屉里的目录树与文件缓存按工作区失效，换 key 强制重挂载。
   const [workspaceKey, setWorkspaceKey] = useState(0)
+  // 右键侧栏工作区分组「查看文件」时锁定目标根目录，避免显示全局当前工作区。
+  const [browseRoot, setBrowseRoot] = useState<string | null>(null)
   const [workspacePath, setWorkspacePath] = useState<string | null>(null)
   const [settingsView, setSettingsView] = useState<SettingsView | null>(null)
   // 模型档案（models.json）：页眉上下文窗口按「当前会话绑定的模型」取值，而不是一律读默认模型。
@@ -370,6 +372,7 @@ export default function App() {
 
   const openFile = useCallback(
     (path: string) => {
+      setBrowseRoot(null)
       setView('chat')
       setCodeOpen(true)
       setFilePath(path === '.' ? null : path)
@@ -378,7 +381,8 @@ export default function App() {
     [],
   )
 
-  const openBrowse = useCallback(() => {
+  const openBrowse = useCallback((root?: string | null) => {
+    setBrowseRoot(root ?? null)
     setView('chat')
     setCodeOpen(true)
     setFilePath(null)
@@ -735,6 +739,7 @@ export default function App() {
       try {
         const meta = await api.setSessionWorkspace(sessionId, input)
         await refreshSessions()
+        setBrowseRoot(null)
         setWorkspacePath(meta.cwd)
         setWorkspaceKey((prev) => prev + 1)
         setWorkspaceDialogOpen(false)
@@ -1572,8 +1577,9 @@ export default function App() {
               {codeOpen && (
                 <>
                   <FileDrawer
-                    key={workspaceKey}
+                    key={`${workspaceKey}:${browseRoot ?? ''}`}
                     path={filePath}
+                    root={browseRoot}
                     maximized={false}
                     inline
                     onPick={openFile}
@@ -1658,7 +1664,7 @@ export default function App() {
                 </button>
                 <button
                   className="icon-btn chathead__action"
-                  onClick={openBrowse}
+                  onClick={() => openBrowse()}
                   type="button"
                   aria-label="浏览工作区文件"
                   title="文件：浏览工作区目录"

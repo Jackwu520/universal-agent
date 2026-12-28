@@ -22,6 +22,8 @@ interface FileDrawerProps {
    * 不画遮罩、不响应 Esc 关闭、不提供放大/关闭按钮；宽度由外层分隔条拖拽。
    */
   inline?: boolean
+  /** 只读浏览的目标工作区根；不传时跟随全局当前工作区。 */
+  root?: string | null
 }
 
 /**
@@ -38,6 +40,7 @@ export function FileDrawer({
   onMaximize,
   onClose,
   inline = false,
+  root = null,
 }: FileDrawerProps) {
   const [mode, setMode] = useState<'preview' | 'browse'>(path ? 'preview' : 'browse')
   const [data, setData] = useState<FilePreview | null>(null)
@@ -54,9 +57,18 @@ export function FileDrawer({
     setMode(path ? 'preview' : 'browse')
   }, [path])
 
+  // 切换目标工作区时清掉按相对路径缓存的预览，避免 A 的同名文件串到 B。
+  useEffect(() => {
+    cache.current.clear()
+  }, [root])
+
   // 工作区根目录名：浏览模式的页眉显示它，比一条绝对路径好读。
   useEffect(() => {
     let cancelled = false
+    if (root) {
+      setRootName(baseName(root) || root)
+      return
+    }
     api
       .workspaces()
       .then((view) => {
@@ -67,7 +79,7 @@ export function FileDrawer({
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [root])
 
   useEffect(() => {
     if (mode !== 'preview' || !path) return
@@ -82,7 +94,7 @@ export function FileDrawer({
     setData(null)
     setLoading(true)
     api
-      .file(path)
+      .file(path, ...rootArg)
       .then((preview) => {
         if (token !== req.current) return
         cache.current.set(path, preview)
@@ -94,7 +106,7 @@ export function FileDrawer({
       .finally(() => {
         if (token === req.current) setLoading(false)
       })
-  }, [path, mode])
+  }, [path, mode, root])
 
   // Esc：先退出全屏，再按一次关闭。内嵌的代码工作区常驻，不参与 Esc 关闭。
   const onEscape = useCallback(() => {
@@ -113,6 +125,7 @@ export function FileDrawer({
 
   const browsing = mode === 'browse'
   const lang = path ? langOf(path) : null
+  const rootArg = root ? ([root] as const) : ([] as const)
 
   const pane = (
     <>
@@ -185,7 +198,7 @@ export function FileDrawer({
           {browsing ? (
             <div className="file-browse">
               <div className="file-browse__hint">点文件夹展开，点文件只读预览</div>
-              <Dir path="." depth={0} onOpen={pick} activePath={path} defaultOpen />
+              <Dir path="." depth={0} onOpen={pick} activePath={path} defaultOpen root={root} />
             </div>
           ) : loading ? (
             <div className="file-drawer__state">
@@ -297,22 +310,26 @@ function Dir({
   onOpen,
   activePath = null,
   defaultOpen = false,
+  root = null,
 }: {
   path: string
   depth: number
   onOpen: (path: string) => void
   activePath?: string | null
   defaultOpen?: boolean
+  root?: string | null
 }) {
   const [entries, setEntries] = useState<TreeEntry[] | null>(null)
   const [expanded, setExpanded] = useState(defaultOpen)
   const [failed, setFailed] = useState<string | null>(null)
 
+  const rootArg = root ? ([root] as const) : ([] as const)
+
   useEffect(() => {
     if (!expanded || entries !== null) return
     let cancelled = false
     api
-      .tree(path)
+      .tree(path, ...rootArg)
       .then((response) => {
         if (!cancelled) setEntries(response.entries)
       })
@@ -322,7 +339,7 @@ function Dir({
     return () => {
       cancelled = true
     }
-  }, [expanded, entries, path])
+  }, [expanded, entries, path, root])
 
   return (
     <div className="tree">
@@ -358,6 +375,7 @@ function Dir({
                 onOpen={onOpen}
                 activePath={activePath}
                 defaultOpen={isAncestor(entry.path, activePath)}
+                root={root}
               />
             ) : (
               <button

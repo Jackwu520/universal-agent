@@ -27,7 +27,7 @@ interface SidebarProps {
   /** 当前有会话在等待审批：行尾显示红点。 */
   approvalId?: string | null
   /** 工作区分组右键菜单「查看文件」：打开中间代码工作区（浏览当前工作区目录）。 */
-  onViewFiles?: () => void
+  onViewFiles?: (root?: string | null) => void
 }
 
 interface SessionGroup {
@@ -94,7 +94,12 @@ export function Sidebar({
   const [draft, setDraft] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readCollapsed)
   // 工作区分组右键菜单：只在右键工作区（非个人会话）分组时出现。
-  const [menu, setMenu] = useState<{ x: number; y: number; label: string } | null>(null)
+  const [menu, setMenu] = useState<{
+    x: number
+    y: number
+    label: string
+    cwd: string | null
+  } | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [worktrees, setWorktrees] = useState<Record<string, WorktreeInfo>>({})
 
@@ -141,7 +146,7 @@ export function Sidebar({
     // 估算菜单尺寸，贴边时往里收，避免溢出视口。
     const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 176))
     const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 48))
-    setMenu({ x, y, label: group.label })
+    setMenu({ x, y, label: group.label, cwd: group.items[0]?.cwd ?? null })
   }
 
   const toggleGroup = (key: string) => {
@@ -414,7 +419,7 @@ export function Sidebar({
               autoFocus
               onClick={() => {
                 setMenu(null)
-                onViewFiles()
+                onViewFiles(menu.cwd)
               }}
             >
               <Icon name="folderOpen" size={14} />

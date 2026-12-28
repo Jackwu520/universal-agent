@@ -183,6 +183,9 @@ def _workspace_for(log: SessionLog, runtime: RoundRuntime) -> Path | None:
     cwd = log.meta.cwd
     if cwd:
         return Path(cwd)
+    if getattr(log.meta, "personal", False):
+        personal = getattr(runtime, "personal_workspace", None)
+        return Path(personal) if personal else None
     workspace = getattr(runtime.settings, "workspace", None)
     return Path(workspace) if workspace else None
 

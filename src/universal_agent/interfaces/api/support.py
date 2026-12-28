@@ -257,6 +257,23 @@ def _resolve_in_workspace(workspace: Workspace, path: str) -> Path:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _view_workspace(runtime: Runtime, root: str | None) -> Workspace:
+    """只读视图的工作区根：传 root 时必须在允许列表内，绝不借查看文件读越权目录。"""
+    if not root:
+        return runtime.execution.workspace
+    candidate = Path(root).expanduser().resolve()
+    allowed = {Path(item["path"]).resolve() for item in runtime.workspace_options()}
+    personal = getattr(runtime, "personal_workspace", None)
+    if personal is not None:
+        allowed.add(Path(personal).resolve())
+    worktrees = getattr(runtime, "worktrees", None)
+    if worktrees is not None:
+        allowed |= worktrees.managed_roots()
+    if candidate not in allowed or not candidate.is_dir():
+        raise HTTPException(status_code=400, detail="workspace root not allowed")
+    return Workspace(candidate)
+
+
 def _require_loopback_client(request: Request) -> None:
     """可信目标/确认接口只接受本机回环请求。
 

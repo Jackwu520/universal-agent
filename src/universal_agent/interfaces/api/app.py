@@ -56,7 +56,7 @@ from universal_agent.agent.runtime_events import (
     EVENT_TURN_END,
     EVENT_TURN_START,
 )
-from universal_agent.bootstrap.application import Runtime
+from universal_agent.bootstrap.application import Runtime, WorkspaceBindingError
 from universal_agent.bootstrap.lifecycle import (
     LifecycleState,
     ServicePhase,
@@ -138,6 +138,7 @@ from universal_agent.interfaces.api.requests import (
     UnifiedTaskPlanRequest,
     UnifiedTaskReverifyRequest,
     UnifiedTaskVerifyRequest,
+    WorkspaceCreateRequest,
     WorkspaceSwitchRequest,
     WorldToggle,
 )
@@ -163,6 +164,7 @@ from universal_agent.interfaces.api.support import (
     _session_workspace,
     _set_admin_cookie,
     _tool_state_view,
+    _view_workspace,
     _workspace_occupants,
     resume_dispatch_state,
     resume_execution_evidence,
@@ -231,6 +233,8 @@ from universal_agent.task.service import TaskManagementError
 from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
 from universal_agent.tool.execution.changes import (
+    WORKSPACE_OWNERSHIP_MISMATCH,
+    WORKSPACE_OWNERSHIP_UNKNOWN,
     ChangeError,
     ChangeJournal,
     ChangeRecord,
@@ -238,6 +242,7 @@ from universal_agent.tool.execution.changes import (
     revert_record,
     revert_session_changes,
 )
+from universal_agent.tool.execution.local import LocalExecution
 from universal_agent.tool.types import ActionStatus
 from universal_agent.voice.service import VoiceService
 from universal_agent.world.home.model import (
@@ -1899,7 +1904,12 @@ def create_app(
         return record
 
     def _change_http_error(exc: ChangeError) -> HTTPException:
-        if exc.code in (str(ErrorCode.FS_STALE_VERSION), str(ErrorCode.TOOL_FAILED)):
+        if exc.code in (
+            str(ErrorCode.FS_STALE_VERSION),
+            str(ErrorCode.TOOL_FAILED),
+            WORKSPACE_OWNERSHIP_MISMATCH,
+            WORKSPACE_OWNERSHIP_UNKNOWN,
+        ):
             status = 409
         else:
             status = 400
@@ -2014,51 +2024,20 @@ def create_app(
         """
 
         def _assert_workspace(log: Any) -> None:
-            """受管 Git 工作树按会话恢复，工作区忙时拒绝切换共享执行根。"""
-            meta = getattr(log, "meta", None)
-            raw = getattr(meta, "cwd", None)
-            expected = Path(raw).expanduser().resolve() if raw else None
-            current = rt.execution.workspace.root
-            worktrees = rt.worktrees
-            current_route = worktrees.git_route(current) if worktrees is not None else None
-            expected_route = (
-                worktrees.git_route(expected) if worktrees is not None and expected else None
-            )
-            if expected_route is not None and expected_route[0] != session_id:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "WORKSPACE_MISMATCH",
-                        "message": "该 Git 工作树属于其他会话，请使用原会话继续开发",
-                    },
+            """委托 Runtime 统一守卫：会话身份、忙占用、个人目录隔离与普通目录自动恢复。"""
+            try:
+                switched = rt.ensure_session_workspace(
+                    session_id,
+                    getattr(log, "meta", None),
+                    rebind=rebind,
+                    blocker=lambda: _workspace_route_blocker(session_id),
                 )
-            if expected == current:
-                return
-            if rebind and expected is not None and (expected_route or current_route):
-                if blocked := _workspace_route_blocker(session_id):
-                    raise HTTPException(
-                        status_code=409, detail={"code": "WORKSPACE_BUSY", "message": blocked}
-                    )
-                try:
-                    rt.switch_workspace(expected)
-                except ConfigError as exc:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={"code": "WORKSPACE_MISMATCH", "message": str(exc)},
-                    ) from exc
+            except WorkspaceBindingError as exc:
+                detail = dict(exc.details or {})
+                code = detail.pop("code", "WORKSPACE_MISMATCH")
+                raise HTTPException(status_code=409, detail={"code": code, **detail}) from exc
+            if switched:
                 _drop_idle_residents()
-                return
-            if current_route is None and (getattr(meta, "personal", False) or expected is None):
-                return
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "WORKSPACE_MISMATCH",
-                    "message": "会话绑定的工作区与当前工作区不一致，请先切回原工作区",
-                    "session_workspace": str(expected or ""),
-                    "current_workspace": str(current),
-                },
-            )
 
         cached = state.residents.get(session_id)
         if cached is not None:
@@ -2812,15 +2791,20 @@ def create_app(
             )
 
         if payload.detach or not payload.path:
-            route = (
-                rt.worktrees.git_route(rt.execution.workspace.root)
-                if rt.worktrees is not None
-                else None
-            )
-            if route is not None and route[0] == session_id:
-                rt.switch_workspace(route[1])
             updated = meta.model_copy(update={"personal": True, "cwd": None})
-            await rt.store.update_meta(updated)
+            try:
+                await rt.store.update_meta(updated)
+                # 立即切到个人目录，避免界面已是个人会话而文件/终端仍指向旧项目；
+                # 若部署把 data_dir 放在项目内导致目录重叠，安全降级为后续发消息时拦截写入。
+                try:
+                    rt.ensure_session_workspace(
+                        session_id, updated, rebind=True, blocker=lambda: None
+                    )
+                except WorkspaceBindingError as exc:
+                    _LOGGER.warning("取消挂载后个人目录不可用：%s", exc)
+            except Exception:
+                await rt.store.update_meta(meta)
+                raise
             _drop_idle_residents()
             return cast(dict[str, Any], updated.model_dump(mode="json"))
 
@@ -2874,9 +2858,17 @@ def create_app(
             _drop_idle_residents()
             return cast(dict[str, Any], updated.model_dump(mode="json"))
 
-        rt.switch_workspace(candidate)
+        old_root = rt.execution.workspace.root
         updated = meta.model_copy(update={"personal": False, "cwd": str(candidate)})
-        await rt.store.update_meta(updated)
+        try:
+            await rt.store.update_meta(updated)
+            rt.switch_workspace(candidate)
+        except Exception:
+            if rt.execution.workspace.root != old_root:
+                rt.switch_workspace(old_root)
+                rt._persist_workspace_choice(old_root)
+            await rt.store.update_meta(meta)
+            raise
         _drop_idle_residents()
         return cast(dict[str, Any], updated.model_dump(mode="json"))
 
@@ -3240,6 +3232,14 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
 
+    @api.post("/workspaces/create", dependencies=_ADMIN_WITH_ORIGIN)
+    async def workspace_create(payload: WorkspaceCreateRequest) -> dict[str, Any]:
+        """新建一个本机项目文件夹并登记为工作区，供当前会话直接挂载。"""
+        try:
+            return get_runtime().create_workspace(payload.name, payload.parent)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @api.get("/update/status")
     async def update_status() -> dict[str, Any]:
         """自动更新状态：当前版本、远端最新版本、是否有新版本。"""
@@ -3316,9 +3316,9 @@ def create_app(
         return result
 
     @api.get("/workspace/tree")
-    async def workspace_tree(path: str = ".") -> dict[str, Any]:
+    async def workspace_tree(path: str = ".", root: str | None = None) -> dict[str, Any]:
         rt = get_runtime()
-        workspace = rt.execution.workspace
+        workspace = _view_workspace(rt, root)
         target = _resolve_in_workspace(workspace, path)
         if not target.is_dir():
             raise HTTPException(status_code=400, detail="not a directory")
@@ -3337,9 +3337,9 @@ def create_app(
         return {"path": workspace.display(target), "entries": entries}
 
     @api.get("/workspace/file")
-    async def workspace_file(path: str) -> dict[str, Any]:
+    async def workspace_file(path: str, root: str | None = None) -> dict[str, Any]:
         rt = get_runtime()
-        workspace = rt.execution.workspace
+        workspace = _view_workspace(rt, root)
         target = _resolve_in_workspace(workspace, path)
         if not target.is_file():
             raise HTTPException(status_code=404, detail="file not found")
@@ -3359,7 +3359,12 @@ def create_app(
             }
 
         if target.suffix.lower() in _TEXT_SUFFIXES or (mime and mime.startswith("text/")):
-            text, truncated = await rt.execution.read_text(path, limit=200_000)
+            execution = (
+                rt.execution
+                if workspace is rt.execution.workspace
+                else LocalExecution(workspace)
+            )
+            text, truncated = await execution.read_text(path, limit=200_000)
             # 用 splitlines() 而不是 count("\n")+1：后者对"以换行结尾"的文件会多算一行。
             return {
                 "kind": "text",

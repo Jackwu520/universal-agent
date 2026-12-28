@@ -27,6 +27,7 @@ import asyncio
 import difflib
 import hashlib
 import json
+import logging
 import re
 import tempfile
 from dataclasses import asdict, dataclass, replace
@@ -58,10 +59,15 @@ _CHANGE_ID = re.compile(r"^chg_[0-9a-f]{12}$")
 
 # 变更记录状态闭集：待审阅 / 已应用 / 已丢弃（未落盘的提议被放弃）/ 已撤销（落盘后被回滚）。
 PENDING = "pending"
+INTENT = "intent"  # 写前备份已落盘，目标替换待确认（进程中断后由 reconcile_intents 核实）
 APPLIED = "applied"
 DISCARDED = "discarded"
 REVERTED = "reverted"
-CHANGE_STATUSES = frozenset({PENDING, APPLIED, DISCARDED, REVERTED})
+FAILED = "failed"  # 替换失败或中断核实后确认未落盘，不可撤销
+CHANGE_STATUSES = frozenset({PENDING, INTENT, APPLIED, DISCARDED, REVERTED, FAILED})
+# 变更归属校验失败的错误码（API 层映射 409，不触碰目标文件）。
+WORKSPACE_OWNERSHIP_MISMATCH = "WORKSPACE_OWNERSHIP_MISMATCH"
+WORKSPACE_OWNERSHIP_UNKNOWN = "WORKSPACE_OWNERSHIP_UNKNOWN"
 
 
 class ChangeError(Exception):
@@ -79,9 +85,11 @@ class ChangeError(Exception):
 class ObservationSink(Protocol):
     """观察守卫需要的最小接口（回滚成功后恢复版本指纹，供后续编辑继续通过守卫）。"""
 
-    def record(self, session_id: str, path: str, sha256: str) -> None: ...
+    def record(
+        self, session_id: str, path: str, sha256: str, *, workspace_root: str = ""
+    ) -> None: ...
 
-    def forget(self, session_id: str, path: str) -> None: ...
+    def forget(self, session_id: str, path: str, *, workspace_root: str = "") -> None: ...
 
 
 def unified_diff_text(before: str | None, after: str, *, path: str) -> tuple[str, bool]:
@@ -150,6 +158,9 @@ class ChangeRecord:
     created_at: str
     bytes_before: int
     bytes_after: int
+    # 变更发生时的执行根（规范化绝对路径）。旧版 meta.json 无此键，默认为 None，
+    # 此时应用/撤销一律拒绝自动执行，绝不按当前工作区猜测归属。
+    workspace_root: str | None = None
     # 旧版 meta.json 没有该键：默认按已应用处理，保持向后兼容。
     status: str = APPLIED
 
@@ -189,7 +200,7 @@ class ChangeJournal:
         payload = json.dumps(record.to_json(), ensure_ascii=False, indent=2)
         atomic_write_text(folder / "meta.json", payload)
 
-    def record(
+    def _create(
         self,
         *,
         path: str,
@@ -200,8 +211,9 @@ class ChangeJournal:
         tool: str,
         session_id: str,
         after_size: int = 0,
+        status: str,
     ) -> ChangeRecord:
-        """登记一次已应用变更：备份旧内容（若可备份）并写 meta。失败向上抛，由调用方决定是否继续。"""
+        """先原子落盘写前备份与 meta，再返回记录；失败向上抛，调用方不得继续替换目标。"""
         root = self._ensure_root()
         change_id = f"chg_{uuid4().hex[:12]}"
         folder = root / change_id
@@ -221,10 +233,65 @@ class ChangeJournal:
             created_at=datetime.now(UTC).isoformat(),
             bytes_before=len(before) if before is not None else 0,
             bytes_after=after_size,
-            status=APPLIED,
+            workspace_root=str(self._workspace.root),
+            status=status,
         )
         self._write_meta(folder, record)
         return record
+
+    def record(
+        self,
+        *,
+        path: str,
+        existed: bool,
+        before: bytes | None,
+        sha_before: str | None,
+        sha_after: str | None,
+        tool: str,
+        session_id: str,
+        after_size: int = 0,
+    ) -> ChangeRecord:
+        """登记一次已应用变更（兼容既有调用方；工具写入流程改用 record_intent）。"""
+        return self._create(
+            path=path,
+            existed=existed,
+            before=before,
+            sha_before=sha_before,
+            sha_after=sha_after,
+            tool=tool,
+            session_id=session_id,
+            after_size=after_size,
+            status=APPLIED,
+        )
+
+    def record_intent(
+        self,
+        *,
+        path: str,
+        existed: bool,
+        before: bytes | None,
+        sha_before: str | None,
+        sha_after: str | None,
+        tool: str,
+        session_id: str,
+        after_size: int = 0,
+    ) -> ChangeRecord:
+        """在替换目标文件**之前**落盘写前备份与待确认记录（P0-05）。
+
+        调用方随后替换目标并 `set_status(id, APPLIED)`；替换失败或进程中断时由
+        `reconcile_intents` 按磁盘真实状态核实，确保任何落盘变更都有可恢复备份。
+        """
+        return self._create(
+            path=path,
+            existed=existed,
+            before=before,
+            sha_before=sha_before,
+            sha_after=sha_after,
+            tool=tool,
+            session_id=session_id,
+            after_size=after_size,
+            status=INTENT,
+        )
 
     def record_pending(
         self,
@@ -258,6 +325,7 @@ class ChangeJournal:
             created_at=datetime.now(UTC).isoformat(),
             bytes_before=len(before) if before is not None else 0,
             bytes_after=len(after),
+            workspace_root=str(self._workspace.root),
             status=PENDING,
         )
         self._write_meta(folder, record)
@@ -314,8 +382,10 @@ class ChangeJournal:
             ) from exc
         return updated
 
-    def list_records(self, session_id: str | None = None) -> list[ChangeRecord]:
-        """扫描合法 `chg_` 目录，按 `created_at` 降序返回（可按 session 过滤）。"""
+    def list_records(
+        self, session_id: str | None = None, *, include_internal: bool = False
+    ) -> list[ChangeRecord]:
+        """扫描合法 `chg_` 目录，按 `created_at` 降序返回（默认隐藏 intent/failed 内部记录）。"""
         root = self._root
         if root is None or not root.is_dir():
             return []
@@ -332,6 +402,8 @@ class ChangeJournal:
                 continue
             if session_id is not None and record.session_id != session_id:
                 continue
+            if not include_internal and record.status in (INTENT, FAILED):
+                continue
             records.append(record)
         records.sort(key=lambda item: (item.created_at, item.id), reverse=True)
         return records
@@ -344,6 +416,32 @@ def _not_in_session(record: ChangeRecord) -> ChangeError:
         f"change not found: {record.id}",
         value={"change_id": record.id},
     )
+
+
+def _assert_ownership(workspace: Workspace, record: ChangeRecord) -> None:
+    """应用/撤销前确认变更归属；归属不明或不属于当前执行根时拒绝自动执行。
+
+    先于 `workspace.resolve()` 与任何读盘/写盘调用，确保跨项目撤销绝不触碰 B 的文件。
+    """
+    current = workspace.root.resolve()
+    if record.workspace_root is None:
+        raise ChangeError(
+            WORKSPACE_OWNERSHIP_UNKNOWN,
+            f"change {record.id} has no recorded workspace; refusing automatic apply/revert",
+            value={"change_id": record.id, "current_workspace": str(current)},
+        )
+    origin = Path(record.workspace_root).expanduser().resolve()
+    if origin != current:
+        raise ChangeError(
+            WORKSPACE_OWNERSHIP_MISMATCH,
+            f"change {record.id} belongs to workspace {origin}, not {current}; "
+            "switch back to the original workspace before reverting",
+            value={
+                "change_id": record.id,
+                "workspace_root": str(origin),
+                "current_workspace": str(current),
+            },
+        )
 
 
 async def _atomic_write_target(
@@ -399,6 +497,7 @@ async def apply_pending(
     """
     if record.session_id != session_id:
         raise _not_in_session(record)
+    _assert_ownership(workspace, record)
     if record.status != PENDING:
         raise ChangeError(
             str(ErrorCode.TOOL_FAILED),
@@ -472,6 +571,7 @@ async def revert_record(
     """
     if record.session_id != session_id:
         raise _not_in_session(record)
+    _assert_ownership(workspace, record)
     if record.status == PENDING:
         target = workspace.resolve(record.path)
         rel = workspace.display(target)
@@ -489,6 +589,12 @@ async def revert_record(
         raise ChangeError(
             str(ErrorCode.TOOL_FAILED),
             f"change {record.id} has already been {record.status}; refusing to revert it again",
+            value={"change_id": record.id, "status": record.status},
+        )
+    if record.status not in (PENDING, APPLIED):
+        raise ChangeError(
+            str(ErrorCode.TOOL_FAILED),
+            f"change {record.id} is {record.status}; refusing to revert it",
             value={"change_id": record.id, "status": record.status},
         )
     # 原本存在的文件必须有写前备份才能恢复；新建文件的回滚是删除，不需要备份。
@@ -561,7 +667,7 @@ async def revert_record(
         else:
             removed = False
         if observation is not None:
-            observation.forget(session_id, rel)
+            observation.forget(session_id, rel, workspace_root=str(workspace.root))
         journal.set_status(record.id, REVERTED)
         return {
             "change_id": record.id,
@@ -594,7 +700,7 @@ async def revert_record(
     )
     restored_sha = sha256_hex(before)
     if observation is not None:
-        observation.record(session_id, rel, restored_sha)
+        observation.record(session_id, rel, restored_sha, workspace_root=str(workspace.root))
     journal.set_status(record.id, REVERTED)
     return {
         "change_id": record.id,
@@ -660,21 +766,62 @@ async def revert_session_changes(
     return {"reverted": reverted, "failed": failed, "remaining": remaining}
 
 
+def reconcile_intents(journal: ChangeJournal) -> dict[str, int]:
+    """启动时核实未确认的 intent 记录：按目标文件真实字节判定替换是否成功。
+
+    替换成功（内容等于 sha_after）→ 标记 applied，恢复可撤销；未落盘（仍等于
+    sha_before 或仍不存在）→ 标记 failed；任何对不上的情况保留 intent（撤销拒绝）
+    并记警告，绝不擅自覆盖或删除用户文件。
+    """
+    logger = logging.getLogger(__name__)
+    stats = {"applied": 0, "failed": 0, "unresolved": 0}
+    for record in journal.list_records(include_internal=True):
+        if record.status != INTENT:
+            continue
+        if record.workspace_root is None:
+            stats["unresolved"] += 1
+            logger.warning("变更 %s 缺少工作区归属，保留未确认状态", record.id)
+            continue
+        try:
+            target = Workspace(record.workspace_root).resolve(record.path)
+            current = target.read_bytes() if target.is_file() else None
+            current_sha = sha256_hex(current) if current is not None else None
+        except (ExecError, OSError) as exc:
+            stats["unresolved"] += 1
+            logger.warning("变更 %s 目标不可核实：%s", record.id, exc)
+            continue
+        if current_sha == record.sha_after:
+            journal.set_status(record.id, APPLIED)
+            stats["applied"] += 1
+        elif current_sha == record.sha_before or (not record.existed and current_sha is None):
+            journal.set_status(record.id, FAILED)
+            stats["failed"] += 1
+        else:
+            stats["unresolved"] += 1
+            logger.warning("变更 %s 目标内容与前后指纹均不符，保留未确认状态", record.id)
+    return stats
+
+
 __all__ = [
     "APPLIED",
     "CHANGE_STATUSES",
     "DIFF_CONTEXT",
     "DIFF_MAX_CHARS",
     "DISCARDED",
+    "FAILED",
+    "INTENT",
     "MAX_BACKUP_BYTES",
     "PENDING",
     "REVERTED",
+    "WORKSPACE_OWNERSHIP_MISMATCH",
+    "WORKSPACE_OWNERSHIP_UNKNOWN",
     "ChangeError",
     "ChangeJournal",
     "ChangeRecord",
     "ObservationSink",
     "apply_pending",
     "plan_text_replacement",
+    "reconcile_intents",
     "revert_record",
     "revert_session_changes",
     "sha256_hex",
