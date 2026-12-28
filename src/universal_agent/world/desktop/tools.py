@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.fs import store_content_addressed
+from universal_agent.kernel.trajectory import publish_trajectory
 from universal_agent.model.types import JsonValue
 from universal_agent.security.permission import DangerLevel
 from universal_agent.tool.execution.local import LocalExecution
@@ -378,6 +380,30 @@ def _save_png(workspace_root: Path, data: bytes) -> tuple[str, str]:
     return f"{SCREENSHOT_DIR_REL}/{target.name}", str(target)
 
 
+# —— 轨迹发射（桌宠可视化）——
+
+
+def _trace(ctx: ToolContext, kind: str, **payload: JsonValue) -> None:
+    """把一次**已经执行**的真实桌面动作送到轨迹总线。
+
+    只是旁路广播：失败（总线异常/无监听方）不能影响工具本身的结果。
+    文本类内容由调用方裁剪后传入（`type_text` 的明文上限见 `_TRACE_TEXT_LIMIT`）。
+    """
+    with contextlib.suppress(Exception):
+        publish_trajectory(
+            kind,
+            dict(payload),
+            session_id=ctx.session_id,
+            turn=ctx.turn,
+            step=ctx.step,
+            source="desktop",
+        )
+
+
+# 轨迹里展示的输入文本上限：够桌宠"逐字写"一遍，又不至于把长文塞进 SSE。
+_TRACE_TEXT_LIMIT = 120
+
+
 # —— app_control 动作处理器 ——
 
 
@@ -441,12 +467,22 @@ async def _action_get_state(
 async def _action_focus_window(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     window_id, title = _window_selector(params)
     result = await asyncio.to_thread(
         control.controller.focus_window, window_id=window_id, title=title
     )
     info = result.window
+    if result.focused:
+        _trace(
+            ctx,
+            "focus_window",
+            window_id=info.window_id,
+            title=info.title,
+            x=info.x,
+            y=info.y,
+            width=info.width,
+            height=info.height,
+        )
     if not result.focused:
         return ToolOutcome(
             content=(
@@ -509,10 +545,10 @@ async def _action_move_window(
 async def _action_open_file(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     target = _require_str(params, "target", max_len=MAX_OPEN_TARGET_CHARS)
     await asyncio.to_thread(control.controller.open_file, target)
     clipped = clip_target(target)
+    _trace(ctx, "open_file", target=clipped)
     return ToolOutcome(
         content=f"已请求系统打开：{clipped}。",
         action=ActionResult(status=ActionStatus.SUCCEEDED, target=clipped),
@@ -523,7 +559,6 @@ async def _action_open_file(
 async def _action_click(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     x = _require_int(params, "x", minimum=-MAX_COORD, maximum=MAX_COORD)
     y = _require_int(params, "y", minimum=-MAX_COORD, maximum=MAX_COORD)
     button = _optional_str(params, "button", max_len=10).lower() or "left"
@@ -531,6 +566,7 @@ async def _action_click(
     cursor_x, cursor_y = await asyncio.to_thread(
         control.controller.click, x, y, button=button, double=double
     )
+    _trace(ctx, "click", x=x, y=y, button=button, double=double)
     verb = "双击" if double else "点击"
     label = {"left": "左键", "right": "右键", "middle": "中键"}.get(button, button)
     return ToolOutcome(
@@ -556,13 +592,13 @@ async def _action_click(
 async def _action_scroll(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     clicks = _require_int(params, "clicks", minimum=-MAX_SCROLL_CLICKS, maximum=MAX_SCROLL_CLICKS)
     if clicks == 0:
         raise ToolError("参数 clicks 不能为 0。", code=ErrorCode.TOOL_INVALID_ARGUMENTS)
     x = _optional_int(params, "x", minimum=-MAX_COORD, maximum=MAX_COORD)
     y = _optional_int(params, "y", minimum=-MAX_COORD, maximum=MAX_COORD)
     await asyncio.to_thread(control.controller.scroll, clicks, x=x, y=y)
+    _trace(ctx, "scroll", clicks=clicks, x=x, y=y)
     direction = "向上" if clicks > 0 else "向下"
     where = f"位置 ({x}, {y})" if x is not None and y is not None else "当前位置"
     return ToolOutcome(
@@ -577,9 +613,11 @@ async def _action_scroll(
 async def _action_type_text(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     text = _require_text(params, "text", max_len=MAX_TYPE_CHARS)
     chars = await asyncio.to_thread(control.controller.type_text, text)
+    # 工具回执仍不回显内容（防密码/验证码进模型上下文）；轨迹是给本机用户的
+    # 可视化旁路，只带裁剪后的前 120 字符。
+    _trace(ctx, "type", text=text[:_TRACE_TEXT_LIMIT], chars=chars)
     return ToolOutcome(
         content=f"已向当前焦点窗口输入 {chars} 个字符（内容不回显）。",
         action=ActionResult(
@@ -594,11 +632,11 @@ async def _action_type_text(
 async def _action_press_key(
     ctx: ToolContext, control: DesktopControl, params: dict[str, JsonValue]
 ) -> ToolOutcome:
-    del ctx
     key = _require_str(params, "key", max_len=MAX_KEY_CHARS)
     modifiers = _optional_modifiers(params)
     key_name, mod_names = await asyncio.to_thread(control.controller.press_key, key, modifiers)
     combo = "+".join([*mod_names, key_name])
+    _trace(ctx, "press_key", key=key_name, modifiers=list(mod_names), combo=combo)
     return ToolOutcome(
         content=f"已发送按键：{combo}。",
         action=ActionResult(status=ActionStatus.SUCCEEDED, target=combo),

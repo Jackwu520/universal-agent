@@ -144,6 +144,7 @@ from universal_agent.interfaces.api.routes_env import register_env_routes
 from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
 from universal_agent.interfaces.api.routes_ops import register_ops_routes
+from universal_agent.interfaces.api.routes_pet import register_pet_routes
 from universal_agent.interfaces.api.routes_tasks import register_task_routes
 from universal_agent.interfaces.api.routes_terminal import register_terminal_routes
 from universal_agent.interfaces.api.support import (
@@ -3787,6 +3788,8 @@ def create_app(
     register_terminal_routes(api, deps, _ADMIN)
     # env 环境变量管理：值只写不读（PUT 只落存储，响应永不回显）；沿用管理面守卫。
     register_env_routes(api, deps, _ADMIN)
+    # 桌宠可视化：只读轨迹总线（SSE），鉴权沿用管理面守卫。
+    register_pet_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api

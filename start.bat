@@ -37,6 +37,7 @@ if /i "%MODE%"=="headless" goto :headless
 if /i "%MODE%"=="build" goto :build
 if /i "%MODE%"=="stop" goto :stop
 if /i "%MODE%"=="status" goto :status
+if /i "%MODE%"=="pet" goto :pet
 
 echo [错误] 未知模式: %MODE%
 echo.
@@ -136,6 +137,23 @@ call npm --prefix "%ROOT%\frontend" run build
 exit /b %errorlevel%
 
 rem ------------------------------------------------------------
+:pet
+rem 桌面宠物：独立透明覆盖层（无窗口边框），后端没在跑时会自动拉起
+echo [启动] 桌面宠物 Universal Agent ...
+if not "%~2"=="" goto :pet_console
+if exist "%PYW%" (
+    start "" "%PYW%" -m universal_agent.interfaces.desktop.pet
+) else (
+    start "" "%PY%" -m universal_agent.interfaces.desktop.pet
+)
+echo [完成] 桌宠已启动：Alt+空格 让它做事，双击打开工作台，Esc 叫停。
+exit /b 0
+
+:pet_console
+"%PY%" -m universal_agent.interfaces.desktop.pet %REST%
+exit /b %errorlevel%
+
+rem ------------------------------------------------------------
 :stop
 rem 显式停止当前数据目录的后端进程
 "%PY%" -m universal_agent.interfaces.desktop.desktop --stop %REST%
@@ -161,14 +179,17 @@ echo   start.bat headless "任务" 无头一次性任务（默认只读）
 echo   start.bat build           构建前端 frontend\dist
 echo   start.bat status          查看后端运行状态
 echo   start.bat stop            停止后端
+echo   start.bat pet             桌面宠物（透明覆盖层桌宠）
 echo.
 echo 示例：
 echo   start.bat desktop --debug
 echo   start.bat api --port 9000
 echo   start.bat headless "把 docs 下的 markdown 汇总成一份摘要"
 echo   start.bat chat --help
+echo   start.bat pet --no-spawn
+echo.
 exit /b 0
 
 :help_err
-echo 可用模式: desktop ^| web ^| api ^| chat ^| personal ^| local ^| headless ^| build ^| status ^| stop ^| help
+echo 可用模式: desktop ^| web ^| api ^| chat ^| personal ^| local ^| headless ^| build ^| status ^| stop ^| pet ^| help
 exit /b 1

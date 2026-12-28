@@ -1136,3 +1136,77 @@ async def test_hidden_read_validates_before_launching_browser() -> None:
 
 def test_playwright_available_returns_bool() -> None:
     assert isinstance(playwright_available(), bool)
+
+
+async def test_browser_trace_publishes_viewport_box_and_preview() -> None:
+    """真实动作前发轨迹：视口尺寸、元素视口矩形、输入预览（裁剪到 80 字符），无头无原点。"""
+    from types import SimpleNamespace
+
+    from universal_agent.kernel.trajectory import default_bus
+
+    class _Locator:
+        async def bounding_box(self) -> dict[str, float]:
+            return {"x": 420.0, "y": 180.0, "width": 520.0, "height": 44.0}
+
+    class _BadLocator:
+        async def bounding_box(self) -> None:
+            return None
+
+    runtime = BrowserRuntime()
+    state = SimpleNamespace(session_id="s-browser", page=None)
+    since = default_bus.last_seq
+    await runtime._trace(
+        state,  # type: ignore[arg-type]
+        "type",
+        target="input[name=q]",
+        locator=_Locator(),
+        preview="今天天气" * 40,
+        extra_flag=True,
+    )
+    rows = default_bus.recent(since, session_id="s-browser")
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["kind"] == "browser_type" and row["source"] == "browser"
+    payload = row["payload"]
+    assert payload["target"] == "input[name=q]"
+    assert payload["viewport"] == {"w": 1280, "h": 800}
+    assert payload["box"] == {"x": 420.0, "y": 180.0, "w": 520.0, "h": 44.0}
+    assert payload["origin"] is None
+    assert len(payload["preview"]) == 80
+    assert payload["extra_flag"] is True
+
+    # 取不到矩形时 box 为 None，但事件仍发出（可视化不能因缺坐标而丢动作）
+    since = default_bus.last_seq
+    await runtime._trace(
+        state,  # type: ignore[arg-type]
+        "click",
+        target="text=搜索",
+        locator=_BadLocator(),
+    )
+    rows = default_bus.recent(since, session_id="s-browser")
+    assert len(rows) == 1 and rows[0]["payload"]["box"] is None
+    await runtime.aclose()
+
+
+async def test_browser_trace_includes_headed_origin() -> None:
+    from types import SimpleNamespace
+
+    from universal_agent.kernel.trajectory import default_bus
+
+    class _Page:
+        async def evaluate(self, script: str) -> dict[str, float]:
+            assert "screenX" in script
+            return {"sx": 120.0, "sy": 60.0, "ow": 1300.0, "oh": 880.0, "iw": 1280.0, "ih": 800.0}
+
+    runtime = BrowserRuntime(headless=False)
+    state = SimpleNamespace(session_id="s-headed", page=_Page())
+    since = default_bus.last_seq
+    await runtime._trace(state, "navigate", target="https://example.com/")  # type: ignore[arg-type]
+    rows = default_bus.recent(since, session_id="s-headed")
+    assert len(rows) == 1
+    payload = rows[0]["payload"]
+    assert payload["box"] is None
+    assert payload["origin"] is not None
+    assert payload["origin"]["x"] >= 120.0 and payload["origin"]["y"] >= 60.0
+    assert rows[0]["kind"] == "browser_navigate"
+    await runtime.aclose()
