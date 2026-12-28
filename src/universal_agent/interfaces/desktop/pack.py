@@ -49,6 +49,7 @@ ICON = Path(__file__).with_name("assets") / "app.ico"
 SENSITIVE_JSON = (
     SRC / "universal_agent" / "world" / "mobile" / "services" / "sensitive_features.json"
 )
+PET_SPRITE = Path(__file__).with_name("assets") / "whale-girl.png"
 DIST = ROOT / "dist" / APP_NAME
 BUILD = ROOT / "build"
 EXE = DIST / f"{APP_NAME}.exe"
@@ -128,6 +129,9 @@ def pyinstaller_args() -> list[str]:
         f"{FRONTEND_DIST}{os.pathsep}frontend/dist",
         "--add-data",
         f"{SENSITIVE_JSON}{os.pathsep}universal_agent/world/mobile/services",
+        # 桌宠精灵图：pet/app.py 按 __file__ 的上一级 assets/ 定位
+        "--add-data",
+        f"{PET_SPRITE}{os.pathsep}universal_agent/interfaces/desktop/assets",
     ]
     for name in UVICORN_HIDDEN:
         args.extend(["--hidden-import", name])
@@ -140,6 +144,8 @@ def build() -> None:
         raise SystemExit(f"缺少应用图标：{ICON}")
     if not SENSITIVE_JSON.is_file():
         raise SystemExit(f"缺少运行时资源：{SENSITIVE_JSON}")
+    if not PET_SPRITE.is_file():
+        raise SystemExit(f"缺少桌宠素材：{PET_SPRITE}")
     # 让 PyInstaller --noconfirm 原地覆盖，不再整目录 rmtree：
     # 大目录删除慢且容易撞环境保护/文件锁。只清掉文件名带哈希的前端资源，
     # 避免旧 JS/CSS 混进新 zip。

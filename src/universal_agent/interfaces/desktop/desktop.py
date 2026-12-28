@@ -650,6 +650,58 @@ def _probe_through_server(workspace: object) -> None:
     _log.info("selftest | [server-loop] %s", status)
 
 
+def pet_enabled(no_pet: bool = False) -> bool:
+    """默认随桌面端拉起桌宠；`--no-pet` 或 `UA_DESKTOP_PET=0/false/no/off` 关闭。"""
+    if no_pet:
+        return False
+    return os.environ.get("UA_DESKTOP_PET", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
+    """拉起独立桌宠进程：主窗口关闭后它继续常驻，只有桌宠右键「退出桌宠」才结束。
+
+    桌宠窗口用 `WS_EX_TOOLWINDOW`，不进任务栏；后端与主窗口的生命周期都与它解耦。
+    用 `--pet` 复用当前可执行体，源码与 PyInstaller 打包产物行为一致。
+    """
+    if sys.platform != "win32":
+        return
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--pet", "--home", str(home), "--host", host]
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "universal_agent.interfaces.desktop.desktop",
+            "--pet",
+            "--home",
+            str(home),
+            "--host",
+            host,
+        ]
+    log_path = home / "logs" / "pet-spawn.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    )
+    with log_path.open("ab") as out:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            close_fds=True,
+            creationflags=flags,
+        )
+    _log.info("桌宠已拉起 pid=%s（关主窗口不退出，右键退出桌宠才关闭）", proc.pid)
+
+
 def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--apply-update", metavar="SETUP_EXE", help=argparse.SUPPRESS
@@ -678,6 +730,12 @@ def _add_desktop_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="启动时不直接进角色模式（人物舞台），保持普通对话界面（也可设 UA_DESKTOP_COMPANION=0）",
     )
+    parser.add_argument(
+        "--no-pet",
+        action="store_true",
+        help="不随桌面端拉起桌面桌宠（也可设 UA_DESKTOP_PET=0）",
+    )
+    parser.add_argument("--pet", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--selftest", action="store_true", help="跑几条命令并把结果写进日志（排障用）"
     )
@@ -744,6 +802,13 @@ def main(argv: list[str] | None = None) -> int:
         setup = Path(args.apply_update)
         target = Path(args.apply_dir) if args.apply_dir else setup.parent
         return apply_update(setup, target, wait_pid=args.apply_pid)
+    if args.pet:
+        # 桌宠独立进程入口：复用当前 exe，避免打包后找不到 pythonw。
+        if args.home:
+            os.environ["UA_HOME"] = args.home
+        from universal_agent.interfaces.desktop.pet import app as pet_app
+
+        return pet_app.main(["--home", args.home, "--host", args.host])
     if args.home:
         os.environ["UA_HOME"] = args.home
 
@@ -858,6 +923,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 return 1
             _log.info("后端就绪 %s", url)
+
+    if pet_enabled(args.no_pet):
+        try:
+            spawn_pet(home, args.host)
+        except Exception as exc:
+            # 桌宠是常驻增强，起不来不该挡住主界面。
+            _log.warning("桌宠拉起失败（不影响主界面）：%s", exc)
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
     # 日志只记不含配对码的原始 URL，避免任何凭据进入日志文件。
