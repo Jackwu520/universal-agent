@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
 import type { AvatarMood } from '../../avatar/AvatarStage'
-import type { SessionMeta, WorktreeInfo } from '../../core/contracts/types'
+import type { AgentCard, SessionMeta, WorktreeInfo } from '../../core/contracts/types'
 import { STATUS_TEXT } from '../companion/CompanionView'
 import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
@@ -36,6 +36,10 @@ interface SidebarProps {
   companionMood?: AvatarMood
   /** 点置顶的「阿墨」：进入 / 回到阿墨会话。不传则不显示置顶项。 */
   onOpenCompanion?: () => void
+  /** 本机探索到且已启用的智能体（侧栏「智能体」分组展示）。 */
+  agents?: AgentCard[]
+  /** 打开智能体发现页（点「发现更多」或某个智能体）。不传则不显示该分组。 */
+  onOpenAgents?: () => void
 }
 
 interface SessionGroup {
@@ -99,6 +103,8 @@ export function Sidebar({
   companionActive = false,
   companionMood = 'idle',
   onOpenCompanion,
+  agents = [],
+  onOpenAgents,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -238,6 +244,53 @@ export function Sidebar({
             </span>
           </span>
         </button>
+      )}
+      {onOpenAgents && (
+        <div className="sidebar__agents" aria-label="智能体">
+          <div className="sidebar__agents-head">
+            <span className="sidebar__eyebrow">智能体</span>
+            <button
+              type="button"
+              className="sidebar__agents-more"
+              onClick={onOpenAgents}
+              title="查看全部可发现的智能体"
+            >
+              发现更多
+            </button>
+          </div>
+          {agents.length > 0 ? (
+            <div className="sidebar__agents-list">
+              {agents.slice(0, 5).map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className="agentchip"
+                  onClick={onOpenAgents}
+                  title={`${agent.name}${agent.version ? ` ${agent.version}` : ''} · ${agent.description}`}
+                >
+                  <span className="agentchip__badge" aria-hidden="true">
+                    {(agent.name || '?').slice(0, 1).toUpperCase()}
+                  </span>
+                  <span className="agentchip__name">{agent.name}</span>
+                  <span className="agentchip__dot" aria-hidden="true" />
+                </button>
+              ))}
+              {agents.length > 5 && (
+                <button
+                  type="button"
+                  className="sidebar__agents-rest"
+                  onClick={onOpenAgents}
+                >
+                  还有 {agents.length - 5} 个…
+                </button>
+              )}
+            </div>
+          ) : (
+            <button type="button" className="sidebar__agents-empty" onClick={onOpenAgents}>
+              探索本机可用的智能体…
+            </button>
+          )}
+        </div>
       )}
       <div className="sidebar__top">
         <div className="sidebar__toprow">

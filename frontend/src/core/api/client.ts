@@ -1,6 +1,8 @@
 import type {
+  AgentHubView,
   ApprovalRequest,
   AttachmentUploadResult,
+  CustomAgentInput,
   CancelResult,
   ChangeApplyResult,
   ChangeListResponse,
@@ -1062,6 +1064,28 @@ export const api = {
       `/env/${encodeURIComponent(name)}`,
       { method: 'PUT', body: JSON.stringify({ value }) },
     ),
+
+  /** 智能体发现：本机探测到的编码 CLI 列表（只读探测，不读取凭据）。 */
+  agentHub: () => request<AgentHubView>('/agenthub/agents'),
+
+  scanAgentHub: () => request<AgentHubView>('/agenthub/scan', { method: 'POST' }),
+
+  setAgentEnabled: (agentId: string, enabled: boolean) =>
+    request<AgentHubView>(`/agenthub/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  addCustomAgent: (input: CustomAgentInput) =>
+    request<AgentHubView>('/agenthub/agents/custom', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+
+  removeCustomAgent: (agentId: string) =>
+    request<AgentHubView>(`/agenthub/agents/${encodeURIComponent(agentId)}`, {
+      method: 'DELETE',
+    }),
 
   envDelete: (name: string) =>
     request<{ deleted: boolean; name: string }>(`/env/${encodeURIComponent(name)}`, {

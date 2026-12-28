@@ -1521,3 +1521,38 @@ export interface SessionContextView {
   diagnostics: Array<Record<string, unknown>>
   note?: string
 }
+
+// —— 智能体发现（Agent Hub M0） ——
+
+export interface AgentCard {
+  id: string
+  name: string
+  vendor: string
+  description: string
+  kind: 'builtin' | 'custom'
+  capabilities: string[]
+  protocol: string
+  available: boolean
+  configured: boolean
+  enabled: boolean
+  version: string | null
+  executable: string | null
+  command?: string | null
+}
+
+export interface AgentHubView {
+  items: AgentCard[]
+  scanned_at: string | null
+  counts: {
+    total: number
+    available: number
+    enabled: number
+  }
+}
+
+export interface CustomAgentInput {
+  name: string
+  command: string
+  description?: string
+  protocol?: 'pty' | 'stream-json' | 'json'
+}

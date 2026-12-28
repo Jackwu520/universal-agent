@@ -5,6 +5,7 @@ import type { AvatarMood } from '../avatar/AvatarStage'
 import { ApiError, api, errorText } from '../core/api/client'
 import { streamTurn } from '../core/api/stream'
 import type {
+  AgentHubView,
   ApprovalRequest,
   AttachmentRef,
   Goal,
@@ -38,6 +39,7 @@ import {
   type AppearanceConfig,
 } from '../core/state/theme'
 import { announceAnswer, stopAnnounce } from '../core/voice/announcer'
+import { AgentHubDialog } from '../features/agents/AgentHubDialog'
 import { ApprovalDialog } from '../features/chat/ApprovalDialog'
 import { AskUserDialog } from '../features/chat/AskUserDialog'
 import { Composer } from '../features/chat/Composer'
@@ -270,6 +272,8 @@ export default function App() {
   // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
   const [newSessionOpen, setNewSessionOpen] = useState(false)
   const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState(false)
+  const [agentHub, setAgentHub] = useState<AgentHubView | null>(null)
+  const [agentsOpen, setAgentsOpen] = useState(false)
   // 还没有会话时在输入框选的模型：首次发送自动建会话时随请求带上，建完清空。
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
 
@@ -629,6 +633,23 @@ export default function App() {
     void loadRuntimeInfo()
     void refetchNoticeHistory()
   }, [loadRuntimeInfo, refetchNoticeHistory])
+
+  // 智能体发现（Agent Hub M0）：启动时拉一次本机探测结果；旧后端/测试 mock 没有该接口时静默跳过。
+  useEffect(() => {
+    if (typeof api.agentHub !== 'function') return
+    let cancelled = false
+    api
+      .agentHub()
+      .then((view) => {
+        if (!cancelled) setAgentHub(view)
+      })
+      .catch(() => {
+        // 探测失败不影响聊天主流程，侧栏显示空分组即可。
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const ackNotices = useCallback(async (lastId?: number) => {
     try {
@@ -1592,6 +1613,12 @@ export default function App() {
             companionActive={companion}
             companionMood={fishMood}
             onOpenCompanion={enterCompanion}
+            agents={
+              agentHub
+                ? agentHub.items.filter((item) => item.available && item.enabled)
+                : []
+            }
+            onOpenAgents={() => setAgentsOpen(true)}
           />
         )}
         {navOpen && (
@@ -1834,6 +1861,14 @@ export default function App() {
           currentPath={currentMeta?.personal === true ? null : (currentMeta?.cwd ?? null)}
           onClose={() => setWorkspaceDialogOpen(false)}
           onApply={(input) => applySessionWorkspace(currentId, input)}
+        />
+      )}
+
+      {agentsOpen && (
+        <AgentHubDialog
+          view={agentHub}
+          onClose={() => setAgentsOpen(false)}
+          onViewChange={setAgentHub}
         />
       )}
 

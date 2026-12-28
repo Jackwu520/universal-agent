@@ -142,6 +142,7 @@ from universal_agent.interfaces.api.requests import (
     WorkspaceSwitchRequest,
     WorldToggle,
 )
+from universal_agent.interfaces.api.routes_agents import register_agent_routes
 from universal_agent.interfaces.api.routes_env import register_env_routes
 from universal_agent.interfaces.api.routes_llm_trace import register_llm_trace_routes
 from universal_agent.interfaces.api.routes_memory import register_memory_routes
@@ -3949,6 +3950,8 @@ def create_app(
     register_env_routes(api, deps, _ADMIN)
     # 桌宠可视化：只读轨迹总线（SSE），鉴权沿用管理面守卫。
     register_pet_routes(api, deps, _ADMIN)
+    # 智能体发现（Agent Hub M0）：只读探测本机 CLI + 启用/自定义登记，不启动外部智能体。
+    register_agent_routes(api, deps, _ADMIN)
     _mount_ui(api, state.settings.ui_dir, admin_token)
 
     return api
