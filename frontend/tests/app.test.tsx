@@ -402,23 +402,25 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
   })
 
-  it('带 ?companion=1 直接进角色模式（桌面双击入口）；点「完整对话」退出并回到普通对话', () => {
+  it('侧栏置顶「阿墨」进入阿墨会话（?companion=1 直达）；点「完整对话」回到普通对话', () => {
     window.history.replaceState({}, '', '/?companion=1')
     render(<App />)
-    // 人物舞台 + 输入台；会话目录侧栏隐藏
+    // 阿墨会话：左侧立绘 + 右侧消息流；会话侧栏常驻（不再整页替换）
     expect(screen.getByRole('button', { name: /完整对话/ })).toBeInTheDocument()
-    expect(screen.queryByRole('complementary', { name: '会话' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: '阿墨' })).toBeInTheDocument()
     expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
     expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
 
     fireEvent.click(screen.getByRole('button', { name: /完整对话/ }))
     expect(new URLSearchParams(window.location.search).get('companion')).toBeNull()
+    expect(screen.queryByRole('region', { name: '阿墨' })).toBeNull()
     expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
 
-    // 普通对话里点顶栏的星星按钮也能进角色模式，地址同步 ?companion=1
-    fireEvent.click(screen.getByRole('button', { name: '进入角色模式' }))
-    expect(screen.getByRole('button', { name: /完整对话/ })).toBeInTheDocument()
+    // 普通对话里点侧栏置顶的阿墨：进入阿墨会话，地址同步 ?companion=1
+    fireEvent.click(screen.getByRole('button', { name: '阿墨会话' }))
+    expect(screen.getByRole('region', { name: '阿墨' })).toBeInTheDocument()
     expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
   })
 
@@ -589,7 +591,7 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     const pane = await screen.findByRole('region', { name: '代码工作区' })
     expect(pane).toHaveClass('file-drawer--inline')
     expect(await within(pane).findByText('README.md')).toBeInTheDocument()
-    expect(apiMocks.tree).toHaveBeenCalledWith('.')
+    expect(apiMocks.tree).toHaveBeenCalledWith('.', '/repo')
 
     // 智能体列在代码区右侧，中间分隔条可聚焦调宽
     const agent = screen.getByRole('region', { name: '智能体' })
@@ -604,10 +606,12 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
 
     // 点目录里的文件 → 中间显示代码预览；页眉文件按钮回到目录浏览
     fireEvent.click(within(pane).getByText('README.md'))
-    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md'))
+    await waitFor(() => expect(apiMocks.file).toHaveBeenCalledWith('README.md', '/repo'))
     await waitFor(() => expect(pane.querySelector('.codeview')).not.toBeNull())
     fireEvent.click(screen.getByRole('button', { name: '浏览工作区文件' }))
-    expect(await within(pane).findByText('README.md')).toBeInTheDocument()
+    // 顶部「浏览工作区文件」回到当前工作区根（browseRoot 清空），代码区按新根重建
+    const paneAgain = await screen.findByRole('region', { name: '代码工作区' })
+    expect(await within(paneAgain).findByText('README.md')).toBeInTheDocument()
 
     // 关闭代码工作区 → 回到单列智能体
     fireEvent.click(screen.getByRole('button', { name: '关闭代码工作区' }))

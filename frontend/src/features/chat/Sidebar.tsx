@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
+import type { AvatarMood } from '../../avatar/AvatarStage'
 import type { SessionMeta, WorktreeInfo } from '../../core/contracts/types'
+import { STATUS_TEXT } from '../companion/CompanionView'
 import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
@@ -28,6 +30,12 @@ interface SidebarProps {
   approvalId?: string | null
   /** 工作区分组右键菜单「查看文件」：打开中间代码工作区（浏览当前工作区目录）。 */
   onViewFiles?: (root?: string | null) => void
+  /** 是否正处在「阿墨」会话形态（侧栏置顶项高亮）。 */
+  companionActive?: boolean
+  /** 阿墨此刻的状态（置顶项上的状态文字）。 */
+  companionMood?: AvatarMood
+  /** 点置顶的「阿墨」：进入 / 回到阿墨会话。不传则不显示置顶项。 */
+  onOpenCompanion?: () => void
 }
 
 interface SessionGroup {
@@ -88,6 +96,9 @@ export function Sidebar({
   runningId = null,
   approvalId = null,
   onViewFiles,
+  companionActive = false,
+  companionMood = 'idle',
+  onOpenCompanion,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -207,6 +218,27 @@ export function Sidebar({
 
   return (
     <aside className={`sidebar${open ? ' is-open' : ''}`} aria-label="会话">
+      {onOpenCompanion && (
+        <button
+          type="button"
+          className={`pinchat${companionActive ? ' is-active' : ''}`}
+          onClick={onOpenCompanion}
+          aria-label="阿墨会话"
+          aria-current={companionActive ? 'page' : undefined}
+          title="阿墨：和人物一起做事"
+        >
+          <span className="pinchat__ava" aria-hidden="true">
+            <img src="/whale-head.png" alt="" draggable={false} />
+          </span>
+          <span className="pinchat__txt">
+            <b>阿墨</b>
+            <span className={`pinchat__state is-${companionMood}`}>
+              <i aria-hidden="true" />
+              {STATUS_TEXT[companionMood]}
+            </span>
+          </span>
+        </button>
+      )}
       <div className="sidebar__top">
         <div className="sidebar__toprow">
           <span className="sidebar__eyebrow">会话</span>
@@ -289,7 +321,7 @@ export function Sidebar({
               {!isCollapsed && (
                 <div className="sgroup__items">
                   {group.items.map((item) => {
-                    const active = item.session_id === currentId
+                    const active = item.session_id === currentId && !companionActive
                     const title = item.title || '未命名会话'
                     const running = runningId === item.session_id
                     const waiting = !running && approvalId === item.session_id

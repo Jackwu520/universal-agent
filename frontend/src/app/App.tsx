@@ -53,7 +53,7 @@ import { SessionWorkspaceDialog, type SessionWorkspaceInput } from '../features/
 import { Sidebar } from '../features/chat/Sidebar'
 import { TodoBar } from '../features/chat/TodoBar'
 import { ToolCard } from '../features/chat/ToolCard'
-import { CompanionView } from '../features/companion/CompanionView'
+import { COMPANION_GREETING, CompanionView } from '../features/companion/CompanionView'
 import { AppNav } from '../features/nav/AppNav'
 import { ObservabilityPage } from '../features/ops/ObservabilityPage'
 import { ProactivePage } from '../features/ops/ProactivePage'
@@ -372,7 +372,6 @@ export default function App() {
 
   const openFile = useCallback(
     (path: string) => {
-      setBrowseRoot(null)
       setView('chat')
       setCodeOpen(true)
       setFilePath(path === '.' ? null : path)
@@ -1358,20 +1357,9 @@ export default function App() {
   else if (active) fishMood = 'streaming'
   else if (doneUntil > Date.now()) fishMood = 'done'
 
-  // 角色模式的气泡：最近一条助手输出（流式中持续增长）；没有正文时退回思考摘要。
-  const lastAssistant = useMemo(() => {
-    for (let index = chat.items.length - 1; index >= 0; index -= 1) {
-      const item = chat.items[index]
-      if (item.kind === 'assistant') return item
-    }
-    return null
-  }, [chat.items])
-  const companionReply = lastAssistant?.text ?? ''
-  const companionThinking =
-    lastAssistant && !lastAssistant.text ? lastAssistant.reasoning : ''
-
+  // 阿墨会话的消息由右侧时间线直接呈现，不再单独派生「气泡」摘要。
   const pageTitle =
-    view === 'chat' ? (companion ? '角色模式' : currentId ? title : '新对话') : VIEW_TITLES[view]
+    view === 'chat' ? (companion ? '阿墨' : currentId ? title : '新对话') : VIEW_TITLES[view]
   const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
 
   // 对话页的输入台：普通对话与角色模式共用（角色模式下关掉输入框上沿的小号立绘）。
@@ -1393,6 +1381,91 @@ export default function App() {
       onSteer={steer}
       onStop={stop}
     />
+  )
+
+  // 消息流：普通对话与「阿墨」会话共用同一套时间线，只有空会话引导不同。
+  const chatInner = (
+    <div className="chat__inner">
+      {chat.items.length === 0 ? (
+        companion ? (
+          <div className="companion__hello">
+            <span className="companion__hello-name">阿墨</span>
+            <p className="companion__hello-text">{COMPANION_GREETING}</p>
+            <div className="companion__quick">
+              {PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  className="companion__prompt"
+                  onClick={() => void send(prompt)}
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="empty">
+            <span className="empty__mark" aria-hidden="true" />
+            <h2 className="empty__title">
+              {currentId ? '这个会话还没有消息' : '要做什么？'}
+            </h2>
+            <p className="empty__desc">
+              {currentId
+                ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
+                : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
+            </p>
+            <div className="empty__prompts">
+              {PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  className="empty__prompt"
+                  type="button"
+                  onClick={() => void send(prompt)}
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        )
+      ) : (
+        timeline.map((segment) => {
+          if (segment.kind === 'user') {
+            return <UserMessage key={segment.key} item={segment.item} />
+          }
+          if (segment.kind === 'turn') {
+            // 重同步会重建消息条目。手动选择跟着同一个会话和轮次走。
+            const turnKey = `${currentId}:${segment.turn}`
+            const running = segment.meta.status === 'running'
+            const choice = processChoices[turnKey]
+            const expanded = choice?.running === running ? choice.expanded : running
+            return (
+              <ProcessBlock
+                key={`${currentId}:${segment.key}`}
+                meta={segment.meta}
+                items={segment.items}
+                contextWindow={contextWindow}
+                sessionId={currentId}
+                expanded={expanded}
+                onToggle={() =>
+                  setProcessChoices((prev) => ({
+                    ...prev,
+                    [turnKey]: { running, expanded: !expanded },
+                  }))
+                }
+              />
+            )
+          }
+          const item = segment.item
+          if (item.kind === 'tool') {
+            return <ToolCard key={segment.key} item={item} sessionId={currentId} />
+          }
+          if (item.kind === 'note') return <NoteMessage key={segment.key} item={item} />
+          return <AssistantMessage key={segment.key} item={item} />
+        })
+      )}
+    </div>
   )
 
   return (
@@ -1494,7 +1567,7 @@ export default function App() {
           running={active}
           pendingApprovals={approvalCount}
         />
-        {view === 'chat' && !companion && (
+        {view === 'chat' && (
           <Sidebar
             sessions={sessions}
             currentId={currentId}
@@ -1502,11 +1575,13 @@ export default function App() {
             onClose={() => setNavOpen(false)}
             onSelect={(id) => {
               setNavOpen(false)
+              if (companion) exitCompanion()
               if (view !== 'chat') switchView('chat')
               void openSession(id)
             }}
             onCreate={() => {
               setNavOpen(false)
+              if (companion) exitCompanion()
               setNewSessionOpen(true)
             }}
             runningId={active ? currentId : null}
@@ -1514,6 +1589,9 @@ export default function App() {
             onRename={rename}
             onDelete={remove}
             onViewFiles={openBrowse}
+            companionActive={companion}
+            companionMood={fishMood}
+            onOpenCompanion={enterCompanion}
           />
         )}
         {navOpen && (
@@ -1557,16 +1635,31 @@ export default function App() {
             <CompanionView
               title={currentId ? title : '新对话'}
               mood={fishMood}
-              reply={companionReply}
-              thinking={companionThinking}
               active={active}
-              prompts={PROMPTS}
-              onPrompt={(text) => {
-                void send(text)
-              }}
               onExit={exitCompanion}
             >
-              {composer}
+              {error && (
+                <div className="err" onClick={() => setError(null)} role="alert">
+                  {error}
+                </div>
+              )}
+              {resync && (
+                <div className="resync" role="status" onClick={() => setResync('')}>
+                  {resync}
+                </div>
+              )}
+              <GoalBar
+                goal={goal}
+                task={taskProjection}
+                busy={streaming}
+                onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
+                onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
+              />
+              <TodoBar todos={todos} />
+              <div className="chat" ref={chatRef} onScroll={onScroll}>
+                {chatInner}
+              </div>
+              <div className="companion__dock">{composer}</div>
             </CompanionView>
           ) : (
             <div
@@ -1645,15 +1738,6 @@ export default function App() {
                 <RevertAllChanges sessionId={currentId} />
                 <button
                   className="icon-btn chathead__action"
-                  onClick={enterCompanion}
-                  type="button"
-                  aria-label="进入角色模式"
-                  title="角色模式：和人物直接对话"
-                >
-                  <Icon name="sparkles" size={17} />
-                </button>
-                <button
-                  className="icon-btn chathead__action"
                   onClick={toggleInspector}
                   type="button"
                   aria-label={inspectorOpen ? '收起检视面板' : '展开检视面板'}
@@ -1694,68 +1778,7 @@ export default function App() {
               <TodoBar todos={todos} />
 
               <div className="chat" ref={chatRef} onScroll={onScroll}>
-                <div className="chat__inner">
-                  {chat.items.length === 0 ? (
-                    <div className="empty">
-                      <span className="empty__mark" aria-hidden="true" />
-                      <h2 className="empty__title">
-                        {currentId ? '这个会话还没有消息' : '要做什么？'}
-                      </h2>
-                      <p className="empty__desc">
-                        {currentId
-                          ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
-                          : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
-                      </p>
-                      <div className="empty__prompts">
-                        {PROMPTS.map((prompt) => (
-                          <button
-                            key={prompt}
-                            className="empty__prompt"
-                            type="button"
-                            onClick={() => void send(prompt)}
-                          >
-                            {prompt}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ) : (
-                    timeline.map((segment) => {
-                      if (segment.kind === 'user') {
-                        return <UserMessage key={segment.key} item={segment.item} />
-                      }
-                      if (segment.kind === 'turn') {
-                        // 重同步会重建消息条目。手动选择跟着同一个会话和轮次走。
-                        const turnKey = `${currentId}:${segment.turn}`
-                        const running = segment.meta.status === 'running'
-                        const choice = processChoices[turnKey]
-                        const expanded = choice?.running === running ? choice.expanded : running
-                        return (
-                          <ProcessBlock
-                            key={`${currentId}:${segment.key}`}
-                            meta={segment.meta}
-                            items={segment.items}
-                            contextWindow={contextWindow}
-                            sessionId={currentId}
-                            expanded={expanded}
-                            onToggle={() =>
-                              setProcessChoices((prev) => ({
-                                ...prev,
-                                [turnKey]: { running, expanded: !expanded },
-                              }))
-                            }
-                          />
-                        )
-                      }
-                      const item = segment.item
-                      if (item.kind === 'tool') {
-                        return <ToolCard key={segment.key} item={item} sessionId={currentId} />
-                      }
-                      if (item.kind === 'note') return <NoteMessage key={segment.key} item={item} />
-                      return <AssistantMessage key={segment.key} item={item} />
-                    })
-                  )}
-                </div>
+                {chatInner}
               </div>
 
               {composer}

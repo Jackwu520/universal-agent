@@ -2436,44 +2436,147 @@
   white-space: nowrap;
 }
 
-/* —— 角色模式：人物舞台 + 说话气泡 + 输入台 ——
-   立绘用设定图原图（透明底 PNG），动作全部由「此刻姿势」的类名驱动（mood 来自 App）。 */
-.companion {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.companion__bar {
-  flex: none;
+/* —— 侧栏置顶：阿墨会话入口（角色是会话，不是整页舞台） —— */
+.pinchat {
   display: flex;
   align-items: center;
-  gap: 10px;
-  width: 100%;
-  max-width: 1040px;
-  margin: 0 auto;
-  padding: 14px 24px 4px;
+  gap: 9px;
+  margin: 12px 12px 0;
+  padding: 8px 9px;
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  background: var(--surface);
+  text-align: left;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease;
 }
 
-.companion__eyebrow {
-  font-family: var(--mono);
+.pinchat:hover {
+  border-color: var(--moss);
+}
+
+.pinchat.is-active {
+  border-color: var(--moss);
+  background: var(--moss-soft);
+}
+
+.pinchat__ava {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--moss-soft);
+  border: 1px solid var(--rule);
+}
+
+.pinchat__ava img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pinchat__txt {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pinchat__txt b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.pinchat__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
-  letter-spacing: 0.08em;
+  line-height: 1.3;
   color: var(--ink-3);
   white-space: nowrap;
 }
 
-.companion__title {
-  margin: 0;
+.pinchat__state i {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.pinchat__state.is-streaming,
+.pinchat__state.is-tool {
+  color: var(--moss);
+}
+
+.pinchat__state.is-approval {
+  color: var(--seal);
+}
+
+.pinchat__state.is-error {
+  color: var(--danger);
+}
+
+.pinchat__state.is-done {
+  color: var(--ok);
+}
+
+/* —— 阿墨会话：左侧常驻立绘 + 右侧普通消息流与输入台 ——
+   立绘用设定图原图（透明底 PNG），动作全部由「此刻姿势」的类名驱动（mood 来自 App）。
+   角色不再独占一整页：点侧栏置顶的「阿墨」即进入，内容都留在右侧消息流里。 */
+.companion {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+}
+
+.companion__stage {
+  position: relative;
+  flex: none;
+  width: clamp(220px, 25vw, 320px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 12px 24px 20px;
+}
+
+.companion__session {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--rule);
+}
+
+.companion__head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.companion__head-title {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--sans);
-  font-size: var(--fs-ui);
-  font-weight: 500;
-  color: var(--ink-2);
+  font-size: var(--fs-sm);
+  color: var(--ink-3);
 }
 
 .companion__spacer {
@@ -2487,23 +2590,11 @@
   flex: none;
 }
 
-.companion__main {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  max-width: 1040px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: clamp(12px, 3vw, 44px);
-  padding: 4px 24px 10px;
-}
-
 .companion__figure {
   position: relative;
   flex: none;
-  width: clamp(210px, 26vw, 330px);
+  width: 100%;
+  max-width: 290px;
   aspect-ratio: 542 / 620;
   display: grid;
   place-items: center;
@@ -2618,47 +2709,6 @@
   pointer-events: none;
 }
 
-.companion__bubble {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: min(440px, 100%);
-  min-height: 132px;
-  max-height: min(50vh, 380px);
-  padding: 16px 20px 18px;
-  background: var(--surface);
-  border: 1px solid var(--rule);
-  border-radius: 18px;
-  box-shadow: 0 18px 40px -28px color-mix(in srgb, var(--ink) 55%, transparent);
-}
-
-.companion__bubble::before {
-  content: '';
-  position: absolute;
-  left: -7px;
-  top: 38px;
-  width: 12px;
-  height: 12px;
-  background: var(--surface);
-  border-left: 1px solid var(--rule);
-  border-bottom: 1px solid var(--rule);
-  transform: rotate(45deg);
-}
-
-.companion__bubble.is-error {
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--rule));
-}
-
-.companion__bubble-head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 24px;
-}
-
 .companion__name {
   font-family: var(--serif);
   font-size: var(--fs-h4);
@@ -2748,72 +2798,34 @@
   animation-delay: 360ms;
 }
 
-.companion__text {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: var(--fs-read);
-  line-height: var(--lh-read);
-  color: var(--ink);
-  padding-right: 2px;
-  scrollbar-width: thin;
+/* 空会话里阿墨先说一句 + 三条起手式（与普通首页空态同一种白卡，不再用虚线）。 */
+.companion__hello {
+  align-self: center;
+  width: 100%;
+  max-width: 560px;
+  margin: auto 0;
+  padding: 18px 20px;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.companion__text.is-thinking {
-  font-size: var(--fs-ui);
-  color: var(--ink-2);
-}
-
-/* 气泡里的 Markdown：收住正文层级，标题只比正文大一档，别把气泡撑成文档页。 */
-.companion__text .md {
-  font-size: var(--fs-read);
-  line-height: var(--lh-read);
-  color: inherit;
-}
-
-.companion__text .md > :first-child {
-  margin-top: 0;
-}
-
-.companion__text .md > :last-child {
-  margin-bottom: 0;
-}
-
-.companion__text .md h1,
-.companion__text .md h2 {
-  margin: 12px 0 6px;
-  font-size: 16px;
-  line-height: 1.45;
-}
-
-.companion__text .md h3,
-.companion__text .md h4 {
-  margin: 10px 0 4px;
+.companion__hello-name {
+  font-family: var(--serif);
   font-size: var(--fs-h4);
-  line-height: 1.5;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink);
 }
 
-.companion__text .md p {
-  margin: 0 0 8px;
-}
-
-.companion__text .md ul,
-.companion__text .md ol {
-  margin: 0 0 8px;
-  padding-left: 20px;
-}
-
-.companion__caret {
-  display: inline-block;
-  width: 7px;
-  height: 1.05em;
-  margin-left: 3px;
-  vertical-align: -0.15em;
-  border-radius: 1px;
-  background: var(--moss);
-  animation: cm-caret 1s steps(2) infinite;
+.companion__hello-text {
+  margin: 0;
+  font-size: var(--fs-read);
+  line-height: var(--lh-read);
+  color: var(--ink-2);
 }
 
 .companion__quick {
@@ -2821,13 +2833,14 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  margin-top: 2px;
 }
 
 .companion__prompt {
-  padding: 8px 10px;
-  border: 1px dashed var(--rule-2);
+  padding: 8px 11px;
+  border: 1px solid var(--rule);
   border-radius: 10px;
-  background: transparent;
+  background: var(--paper);
   color: var(--ink-2);
   font-size: var(--fs-sm);
   text-align: left;
@@ -2839,8 +2852,7 @@
 
 .companion__prompt:hover,
 .companion__prompt:focus-visible {
-  background: var(--hover);
-  border-style: solid;
+  background: var(--surface);
   border-color: var(--moss);
   color: var(--ink);
   outline: none;
@@ -2991,36 +3003,14 @@
   }
 }
 
-@media (max-width: 860px) {
-  .companion__bar {
-    padding: 10px 16px 4px;
+@media (max-width: 900px) {
+  .companion__stage {
+    width: clamp(150px, 30vw, 210px);
+    padding: 16px 8px 16px 12px;
   }
 
-  .companion__main {
-    flex-direction: column;
-    justify-content: center;
-    gap: 14px;
-    padding: 4px 16px 8px;
-  }
-
-  .companion__figure {
-    width: clamp(160px, 44vw, 230px);
-  }
-
-  .companion__bubble {
-    width: min(560px, 100%);
-    min-height: 0;
-    max-height: min(32vh, 250px);
-    padding: 12px 16px 14px;
-    border-radius: 14px;
-  }
-
-  .companion__bubble::before {
-    left: 42px;
-    top: -7px;
-    border-left: 1px solid var(--rule);
-    border-top: 1px solid var(--rule);
-    border-bottom: 0;
+  .companion__head {
+    padding: 0 16px;
   }
 
   .companion__pat {
@@ -3028,11 +3018,20 @@
   }
 }
 
+@media (max-width: 680px) {
+  .companion__stage {
+    display: none;
+  }
+
+  .companion__session {
+    border-left: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .companion__sprite,
   .companion__voice i,
-  .companion__status .companion__dot,
-  .companion__caret {
+  .companion__status .companion__dot {
     animation: none !important;
   }
 }
