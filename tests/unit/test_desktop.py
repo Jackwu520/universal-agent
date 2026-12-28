@@ -7,15 +7,44 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from universal_agent.config.settings import load_dotenv
 from universal_agent.interfaces.desktop import desktop
+
+_BOOTSTRAPPED_ENV = (
+    "UA_HOME",
+    "UA_DATA_DIR",
+    "UA_SKILLS_DIR",
+    "UA_MEMORY_FILE",
+    "UA_MCP_SERVERS_FILE",
+    "UA_UI_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_bootstrapped_env() -> Iterator[None]:
+    """`desktop.main()` 里的 `bootstrap_env()` 用 `os.environ.setdefault` 铺路径。
+
+    这些写入不在 monkeypatch 的还原范围内，会漏给后续测试（例如 updater 的
+    缓存路径被 `UA_DATA_DIR` 改写）。这里逐用例快照并还原，避免测试间串环境。
+    """
+    saved = {name: os.environ.get(name) for name in _BOOTSTRAPPED_ENV}
+    yield
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def test_app_home_honours_override(tmp_path: Path, monkeypatch) -> None:
