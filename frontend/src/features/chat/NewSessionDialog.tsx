@@ -28,6 +28,7 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
   const [options, setOptions] = useState<WorkspaceOption[] | null>(null)
   const [selected, setSelected] = useState<string>('personal')
   const [busy, setBusy] = useState(false)
+  const [picking, setPicking] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -46,7 +47,25 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
     }
   }, [])
 
-  useEscape(!busy, onClose)
+  useEscape(!busy && !picking, onClose)
+
+  /** 调起本机原生目录选择框，把选中的项目目录登记进工作区候选并选中。 */
+  const pickFolder = async () => {
+    if (busy || picking) return
+    setPicking(true)
+    setError(null)
+    try {
+      const { path } = await api.pickWorkspaceFolder()
+      if (!path) return
+      const option = await api.addWorkspace(path)
+      setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
+      setSelected(option.path)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPicking(false)
+    }
+  }
 
   const submit = async () => {
     if (busy) return
@@ -93,6 +112,7 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
         </div>
         <p className="newsession__hint">
           个人会话不加载项目规范；项目会话会绑定到所选工作区，文件与 Shell 都在该目录里工作。
+          可以从电脑直接选择任意项目文件夹。
         </p>
 
         <div className="newsession__list" role="radiogroup" aria-label="会话类型">
@@ -135,8 +155,21 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
             </button>
           ))}
           {options !== null && options.length === 0 && (
-            <p className="railfoot">后端没有返回可用工作区，只能创建个人会话。</p>
+            <p className="railfoot">还没有工作区，可以从电脑选择一个项目目录。</p>
           )}
+        </div>
+
+        <div className="newsession__pick">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void pickFolder()}
+            disabled={busy || picking}
+          >
+            <Icon name="folderOpen" size={14} />
+            {picking ? '等待选择…' : '从电脑选择项目文件夹…'}
+          </button>
+          <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
         </div>
 
         {error && (

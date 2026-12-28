@@ -294,6 +294,25 @@
   padding: 12px 16px;
 }
 
+.newsession__pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 0 16px 10px;
+}
+
+.newsession__pick .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.newsession__pickhint {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
 .newsession__opt {
   display: flex;
   align-items: center;

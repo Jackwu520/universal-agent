@@ -65,6 +65,7 @@ import type {
   TriggerView,
   UsageView,
   WorldInfo,
+  WorkspaceOption,
   WorkspacesView,
 } from '../contracts/types'
 
@@ -981,6 +982,14 @@ export const api = {
   extensions: () => request<ExtensionsStatus>('/extensions'),
 
   workspaces: () => request<WorkspacesView>('/workspaces'),
+
+  pickWorkspaceFolder: () => request<{ path: string | null }>('/workspaces/pick', { method: 'POST' }),
+
+  addWorkspace: (path: string) =>
+    request<WorkspaceOption>('/workspaces', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
 
   switchWorkspace: (path: string) =>
     request<{ path: string; name: string }>('/workspace/switch', {

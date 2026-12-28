@@ -509,11 +509,15 @@ class Runtime(RuntimeSupport):
         subagent_runs: SubagentRunRegistry | None = None,
     ) -> None:
         self.settings = settings
-        # 工作区白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
+        # 配置白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
         # 那样切走之后原来的工作区就永远回不去了。
         self._workspace_allowlist: frozenset[Path] = frozenset(
             path.resolve() for path in (settings.workspace, *settings.workspaces)
         )
+        # 用户在新建会话弹层里从本机挑的项目目录：与配置白名单分开持久化，
+        # 不改写 .env / UA_WORKSPACES，重启后仍可作为会话工作区复用。
+        self._user_workspaces_path = settings.data_dir / "user_workspaces.json"
+        self._user_workspaces = self._load_user_workspaces()
         # LLM 请求追踪：默认关闭；开启时只旁路写本地 JSONL，不进模型上下文。
         self._bind_llm(settings, llm)
         self.store = store
@@ -2290,13 +2294,64 @@ class Runtime(RuntimeSupport):
                 "windows": [],
             }
 
+    def _load_user_workspaces(self) -> set[Path]:
+        try:
+            raw = json.loads(self._user_workspaces_path.read_text(encoding="utf-8"))
+            paths = raw.get("paths", []) if isinstance(raw, dict) else []
+            return {
+                Path(str(item)).expanduser().resolve()
+                for item in paths
+                if isinstance(item, str) and item.strip()
+            }
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _save_user_workspaces(self) -> None:
+        try:
+            atomic_write_text(
+                self._user_workspaces_path,
+                json.dumps(
+                    {"paths": [str(p) for p in sorted(self._user_workspaces)]},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+            )
+        except OSError as exc:
+            _LOGGER.warning("用户工作区列表持久化失败（本次添加不受影响）：%s", exc)
+
+    def add_workspace(self, raw: str | Path) -> dict[str, Any]:
+        """登记用户从本机选中的项目文件夹，供后续会话/切换使用。
+
+        仍要校验目录真实存在并排除内部目录：文件夹选择框可能选中数据目录本身，
+        把内部存储当项目工作区会让工具读到会话日志与索引，故明确拒绝。
+        """
+        text = str(raw).strip()
+        if not text:
+            raise ConfigError("工作区路径不能为空")
+        candidate = Path(text).expanduser().resolve()
+        if not candidate.is_dir():
+            raise ConfigError(f"目录不存在或不是文件夹：{candidate}")
+        if self.worktrees is not None and self.worktrees.is_internal_path(candidate):
+            raise ConfigError(f"不能把内部目录作为工作区：{candidate}")
+        self._user_workspaces.add(candidate)
+        self._save_user_workspaces()
+        return {
+            "path": str(candidate),
+            "name": candidate.name or str(candidate),
+            "current": candidate == self.settings.workspace.resolve(),
+            "exists": True,
+        }
+
     def workspace_options(self) -> list[dict[str, Any]]:
-        """UI 的工作区候选：当前工作区 + 配置白名单，去重并标注可用性。
+        """UI 的工作区候选：当前工作区 + 配置白名单 + 用户本机选过的目录。
 
         `exists` 单独给前端而不是直接过滤：`E:` 盘暂时没插上也应该看见这一项，
         否则用户会以为配置丢了。点切换时再明确报错。
         """
-        candidates = [self.settings.workspace, *sorted(self._workspace_allowlist)]
+        candidates = [
+            self.settings.workspace,
+            *sorted(self._workspace_allowlist | self._user_workspaces),
+        ]
         seen: set[Path] = set()
         options: list[dict[str, Any]] = []
         for path in candidates:
@@ -2329,7 +2384,11 @@ class Runtime(RuntimeSupport):
         from universal_agent.tool.execution.local import ExecError
 
         candidate = Path(raw).expanduser().resolve()
-        if candidate not in self._workspace_allowlist and not self._is_managed_root(candidate):
+        if (
+            candidate not in self._workspace_allowlist
+            and candidate not in self._user_workspaces
+            and not self._is_managed_root(candidate)
+        ):
             raise ConfigError(
                 f"workspace not in allowlist: {candidate}",
                 details={
@@ -2337,6 +2396,7 @@ class Runtime(RuntimeSupport):
                         str(p)
                         for p in sorted(
                             self._workspace_allowlist
+                            | self._user_workspaces
                             | (
                                 self.worktrees.managed_roots()
                                 if self.worktrees is not None
@@ -2398,7 +2458,11 @@ class Runtime(RuntimeSupport):
             candidate = Path(str(raw.get("workspace", ""))).expanduser().resolve()
         except (OSError, ValueError, TypeError):
             return
-        allowed = candidate in self._workspace_allowlist or self._is_managed_root(candidate)
+        allowed = (
+            candidate in self._workspace_allowlist
+            or candidate in self._user_workspaces
+            or self._is_managed_root(candidate)
+        )
         if not allowed or not candidate.is_dir():
             return
         if candidate == self.settings.workspace.resolve():

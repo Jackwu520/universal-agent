@@ -3067,6 +3067,24 @@ def create_app(
         options = rt.workspace_options()
         return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
 
+    @api.post("/workspaces", dependencies=_ADMIN_WITH_ORIGIN)
+    async def workspace_add(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
+        """登记用户从本机挑的项目目录：加入候选白名单，可绑定到新会话。"""
+        try:
+            return get_runtime().add_workspace(payload.path)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/workspaces/pick", dependencies=_ADMIN_WITH_ORIGIN)
+    async def workspace_pick() -> dict[str, Any]:
+        """调起本机系统文件夹选择框；用户取消时 path 为 None。"""
+        from universal_agent.interfaces.api.workspace_picker import pick_folder
+
+        try:
+            return {"path": await asyncio.to_thread(pick_folder)}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=501, detail=str(exc)) from exc
+
     @api.post("/workspace/switch", dependencies=_ADMIN_WITH_ORIGIN)
     async def workspace_switch(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
         """切换工作区。只允许白名单里的路径，越界返回 400 而不是静默失败。
