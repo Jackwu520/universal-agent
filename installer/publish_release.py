@@ -76,6 +76,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="发布 Universal Agent 到 GitHub Releases")
     parser.add_argument("--version", help="版本号（默认读 pyproject.toml）")
     parser.add_argument("--notes", default="", help="本次更新说明")
+    parser.add_argument(
+        "--mirror",
+        action="append",
+        default=[],
+        help="附加国内/内网下载镜像（可重复传；GitHub CDN 不通时客户端自动回退）",
+    )
     parser.add_argument("--no-build", action="store_true", help="跳过打包，直接发布现有 dist")
     parser.add_argument("--dry-run", action="store_true", help="只生成 latest.json，不上传")
     args = parser.parse_args(argv)
@@ -96,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         "sha256": sha256_file(setup),
         "size": setup.stat().st_size,
         "download_url": f"https://github.com/{REPO}/releases/download/{tag}/{setup.name}",
+        "mirrors": args.mirror,
         "notes": args.notes or f"Universal Agent {version}",
         "published_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
     }

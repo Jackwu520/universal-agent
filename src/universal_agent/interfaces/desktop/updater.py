@@ -28,6 +28,7 @@ from typing import Any
 DEFAULT_MANIFEST_URL = (
     "https://github.com/Jackwu520/universal-agent/releases/latest/download/latest.json"
 )
+REPO_API = "https://api.github.com/repos/Jackwu520/universal-agent"
 CACHE_TTL_S = 6 * 3600
 _UA = "UniversalAgent-Updater/1.0"
 
@@ -73,11 +74,46 @@ def manifest_url() -> str:
     return os.environ.get("UA_UPDATE_MANIFEST_URL", "").strip() or DEFAULT_MANIFEST_URL
 
 
+def _manifest_via_api(timeout: float) -> dict[str, Any]:
+    """用 api.github.com 读取 latest.json 资产（部分网络只放行 API 域名）。"""
+    headers = {"User-Agent": _UA, "Accept": "application/vnd.github+json"}
+    with urllib.request.urlopen(
+        urllib.request.Request(f"{REPO_API}/releases/latest", headers=headers), timeout=timeout
+    ) as resp:
+        release = json.loads(resp.read(256 * 1024).decode("utf-8"))
+    asset = next((a for a in release.get("assets", []) if a.get("name") == "latest.json"), None)
+    if asset is None:
+        raise ValueError("最新 Release 没有 latest.json")
+    with urllib.request.urlopen(
+        urllib.request.Request(
+            f"{REPO_API}/releases/assets/{asset['id']}",
+            headers={"User-Agent": _UA, "Accept": "application/octet-stream"},
+        ),
+        timeout=timeout,
+    ) as resp:
+        return json.loads(resp.read(64 * 1024).decode("utf-8"))
+
+
 def fetch_manifest(url: str | None = None, timeout: float = 6.0) -> dict[str, Any]:
-    target = url or manifest_url()
-    req = urllib.request.Request(target, headers={"User-Agent": _UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read(64 * 1024).decode("utf-8"))
+    explicit = bool(url) or bool(os.environ.get("UA_UPDATE_MANIFEST_URL", "").strip())
+    data: dict[str, Any] | None = None
+    errors: list[str] = []
+    if not explicit:
+        try:
+            data = _manifest_via_api(timeout)
+        except Exception as exc:
+            errors.append(f"API: {exc}")
+    if data is None:
+        target = url or manifest_url()
+        req = urllib.request.Request(
+            target, headers={"User-Agent": _UA, "Accept": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read(64 * 1024).decode("utf-8"))
+        except Exception as exc:
+            errors.append(f"清单: {exc}")
+            raise OSError("；".join(errors)) from exc
     if not isinstance(data, dict) or not data.get("version") or not data.get("setup"):
         raise ValueError("更新清单缺少 version 或 setup 字段")
     return data
@@ -95,31 +131,44 @@ def setup_download_url(manifest: dict[str, Any], from_url: str | None = None) ->
 def download_setup(
     manifest: dict[str, Any], dest_dir: Path, from_url: str | None = None
 ) -> Path:
-    """下载安装包并做 SHA-256 校验；失败时删除残缺文件。"""
+    """按主地址 -> mirrors -> 推导地址依次下载，首个 SHA-256 校验通过即返回。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = str(manifest["setup"])
     if Path(name).name != name or not name.lower().endswith(".exe"):
         raise ValueError(f"非法的安装包文件名：{name!r}")
     dest = dest_dir / name
-    url = setup_download_url(manifest, from_url)
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
     expected = str(manifest.get("sha256") or "").strip().lower()
-    digest = hashlib.sha256()
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                out.write(chunk)
-        actual = digest.hexdigest()
-        if expected and actual != expected:
-            raise ValueError(f"安装包校验失败（SHA-256 不匹配）：期望 {expected[:12]}…，实际 {actual[:12]}…")
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
-    return dest
+    candidates = [
+        str(manifest.get("download_url") or "").strip(),
+        *(str(item).strip() for item in manifest.get("mirrors") or []),
+        setup_download_url(manifest, from_url),
+    ]
+    seen: set[str] = set()
+    errors: list[str] = []
+    for url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        digest = hashlib.sha256()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    out.write(chunk)
+            actual = digest.hexdigest()
+            if expected and actual != expected:
+                raise ValueError(
+                    f"SHA-256 不匹配（期望 {expected[:12]}…，实际 {actual[:12]}…）"
+                )
+            return dest
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            errors.append(f"{url.split('/')[2]}: {exc}")
+    raise OSError("所有更新地址都不可用：" + "；".join(errors))
 
 
 def cache_file(home: Path) -> Path:
