@@ -19,6 +19,7 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 import winreg
 from pathlib import Path
 
@@ -136,6 +137,19 @@ def stop_running(target: Path) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    # 等进程真正消失再覆盖/重启：Windows 上 taskkill /F 是异步的，
+    # 立刻启动新实例会撞上未释放的单写者锁，弹「后端提前退出(退出码 5)」。
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        alive = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {EXE_NAME}", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        if EXE_NAME.lower() not in alive.lower():
+            return
+        time.sleep(0.2)
 
 
 def build_package() -> Path:
