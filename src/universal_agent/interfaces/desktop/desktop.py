@@ -34,14 +34,17 @@ import html
 import json
 import logging
 import os
+import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from universal_agent.config.settings import load_dotenv
+from universal_agent.config.settings import load_dotenv, update_env_file
 from universal_agent.interfaces.api.server import (
     APP_NAME,
     FORCE_NEW_REMEDIATION_DESKTOP,
@@ -113,6 +116,7 @@ __all__ = [
     "resource_root",
     "run_backend",
     "run_edge_app",
+    "run_first_run_setup",
     "run_window",
     "running_instance",
     "selftest",
@@ -375,6 +379,177 @@ def render_error_page(
 </body></html>"""
 
 
+_FIRST_RUN_HTML = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>首次使用配置</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+         margin: 0; padding: 36px 44px; max-width: 660px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; }
+  .sub { opacity: .7; margin: 0 0 24px; }
+  label { display: block; font-weight: 600; margin: 16px 0 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px 12px; font: inherit;
+          border-radius: 6px; border: 1px solid rgba(127,127,127,.4);
+          background: rgba(127,127,127,.08); color: inherit; }
+  input:focus { outline: 2px solid #4c8bf5; outline-offset: 1px; }
+  .hint { font-size: 12px; opacity: .62; margin: 5px 0 0; }
+  button { margin-top: 26px; padding: 10px 22px; font: inherit; font-weight: 600;
+           border: 0; border-radius: 6px; color: #fff; background: #2f6feb; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  #msg { margin-top: 14px; min-height: 20px; color: #d9534f; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; }
+  .foot { margin-top: 22px; padding-top: 14px; border-top: 1px solid rgba(127,127,127,.2);
+          font-size: 12px; opacity: .62; }
+</style></head><body>
+<h1>欢迎使用 Universal Agent</h1>
+<p class="sub">第一次使用需要连接你的模型服务。填写后会自动启动，以后双击图标直接进主界面。</p>
+<form id="f">
+  <label for="base_url">模型网关地址（OpenAI 兼容）</label>
+  <input id="base_url" name="base_url" type="url" required
+         placeholder="https://api.example.com/v1" value="__BASE_URL__">
+  <label for="api_key">API 密钥</label>
+  <input id="api_key" name="api_key" type="password" required autocomplete="off"
+         placeholder="sk-...">
+  <label for="model">模型名称</label>
+  <input id="model" name="model" type="text" required
+         placeholder="gpt-4o-mini" value="__MODEL__">
+  <button id="go" type="submit">保存并启动</button>
+  <div id="msg"></div>
+</form>
+<p class="foot">配置只保存在本机 <code>__HOME__</code>，不会上传到第三方；
+密钥仅用于向上面填写的模型网关发请求。关闭本窗口可稍后再配置。</p>
+<script>
+const token = "__TOKEN__";
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById("msg");
+  const go = document.getElementById("go");
+  msg.textContent = "";
+  go.disabled = true;
+  try {
+    const r = await fetch("/save?t=" + encodeURIComponent(token), {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        base_url: document.getElementById("base_url").value.trim(),
+        api_key: document.getElementById("api_key").value.trim(),
+        model: document.getElementById("model").value.trim()
+      })
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) { msg.textContent = data.error || "保存失败，请检查输入"; go.disabled = false; return; }
+    msg.style.color = "#2e9e5b";
+    msg.textContent = "配置已保存，正在启动…";
+    setTimeout(() => window.close(), 600);
+  } catch (err) {
+    msg.textContent = "保存失败：" + err;
+    go.disabled = false;
+  }
+});
+</script>
+</body></html>"""
+
+
+class _SetupState:
+    """首次配置页的进程内状态（仅本机 127.0.0.1 可访问，带一次性 token）。"""
+
+    def __init__(self, home: Path, token: str) -> None:
+        self.home = home
+        self.token = token
+        self.saved = False
+
+
+class _SetupHandler(BaseHTTPRequestHandler):
+    state: _SetupState
+
+    def _send(self, code: int, body: bytes, content_type: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        parsed = urllib.parse.urlparse(self.path)
+        return urllib.parse.parse_qs(parsed.query).get("t") == [self.state.token]
+
+    def do_GET(self) -> None:
+        if not self._authorized() or urllib.parse.urlparse(self.path).path != "/":
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+            return
+        existing = load_dotenv(self.state.home / ".env")
+        body = (
+            _FIRST_RUN_HTML.replace("__TOKEN__", self.state.token)
+            .replace("__HOME__", html.escape(str(self.state.home)))
+            .replace("__BASE_URL__", html.escape(existing.get("UA_LLM_BASE_URL", ""), quote=True))
+            .replace("__MODEL__", html.escape(existing.get("UA_LLM_MODEL", ""), quote=True))
+            .encode("utf-8")
+        )
+        self._send(200, body, "text/html; charset=utf-8")
+
+    def do_POST(self) -> None:
+        if not self._authorized() or urllib.parse.urlparse(self.path).path != "/save":
+            self._send(404, b"not found", "text/plain; charset=utf-8")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 8192:
+                raise ValueError("请求体过大")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            values = {k: str(payload.get(k, "")).strip() for k in ("base_url", "api_key", "model")}
+            for key, value in values.items():
+                if not value or len(value) > 4096 or any(c in value for c in "\r\n"):
+                    raise ValueError(f"{key} 不能为空且不能包含换行")
+            if not values["base_url"].startswith(("http://", "https://")):
+                raise ValueError("模型网关地址需以 http:// 或 https:// 开头")
+            update_env_file(
+                self.state.home / ".env",
+                {
+                    "UA_LLM_BASE_URL": values["base_url"],
+                    "UA_LLM_API_KEY": values["api_key"],
+                    "UA_LLM_MODEL": values["model"],
+                },
+            )
+            if os.name == "posix":
+                (self.state.home / ".env").chmod(0o600)
+            self.state.saved = True
+            _log.info("首次使用配置已写入 %s（模型 %s）", self.state.home / ".env", values["model"])
+            body = b'{"ok": true}'
+            self._send(200, body, "application/json; charset=utf-8")
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            body = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False).encode("utf-8")
+            self._send(400, body, "application/json; charset=utf-8")
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return  # 本机配置页不需要 HTTP 访问日志
+
+
+def run_first_run_setup(
+    home: Path, *, shell: str = "edge", debug: bool = False
+) -> bool:
+    """缺模型配置时展示首次使用引导页；返回 True 表示用户已保存配置，可重试启动。"""
+    token = secrets.token_urlsafe(16)
+    state = _SetupState(home, token)
+    handler = type("_BoundSetupHandler", (_SetupHandler,), {"state": state})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}/?t={token}"
+    try:
+        if shell == "webview":
+            run_window(url, debug=debug)
+        else:
+            run_edge_app(url, home=home)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+    return state.saved
+
+
 async def _probe_commands(execution: object, label: str) -> None:
     """跑一组固定命令并记录结果。标签用来区分"在哪个 loop 上跑的"。"""
 
@@ -610,29 +785,44 @@ def main(argv: list[str] | None = None) -> int:
             if probe.state in ("stale", "unreachable"):
                 _log.info("短等后仍不可达，判定为残留文件，自动清理后重启后端")
                 force_new = True
-            _log.info("拉起独立后端进程（home=%s，force_new=%s）", home, force_new)
-            try:
-                proc = spawn_backend(
-                    home=home,
-                    host=args.host,
-                    port=args.port,
-                    log_level=args.log_level.upper(),
-                    debug=args.debug,
-                    force_new=force_new,
-                )
-                url = wait_for_backend(data_dir, args.host, proc=proc)
-            except Exception as exc:
-                _log.error("后端启动失败：%s", exc)
-                # 快速连点会拉起多个客户端输掉单写者锁：失败的那一进程先退出，
-                # 胜出的后端常晚 1~2s 才就绪。短等重探，能连上就别弹错误页。
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    url = running_instance(data_dir, args.host)
-                    if url is not None:
-                        _log.info("后端已由另一实例就绪，直接连接 %s", url)
+            setup_shown = False
+            for _attempt in range(2):
+                _log.info("拉起独立后端进程（home=%s，force_new=%s）", home, force_new)
+                try:
+                    proc = spawn_backend(
+                        home=home,
+                        host=args.host,
+                        port=args.port,
+                        log_level=args.log_level.upper(),
+                        debug=args.debug,
+                        force_new=force_new,
+                    )
+                    url = wait_for_backend(data_dir, args.host, proc=proc)
+                    break
+                except Exception as exc:
+                    _log.error("后端启动失败：%s", exc)
+                    # 快速连点会拉起多个客户端输掉单写者锁：失败的那一进程先退出，
+                    # 胜出的后端常晚 1~2s 才就绪。短等重探，能连上就别弹错误页。
+                    ready: str | None = None
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        ready = running_instance(data_dir, args.host)
+                        if ready is not None:
+                            break
+                        time.sleep(0.15)
+                    if ready is not None:
+                        _log.info("后端已由另一实例就绪，直接连接 %s", ready)
+                        url = ready
                         break
-                    time.sleep(0.15)
-                else:
+                    # 首次使用：缺模型配置不是"故障"，给干净的引导页而非"启动失败"。
+                    missing = _missing_model_keys(home)
+                    if missing and not setup_shown:
+                        setup_shown = True
+                        _log.info("缺少模型配置 %s，打开首次使用引导页", ", ".join(missing))
+                        if run_first_run_setup(home, shell=args.shell, debug=args.debug):
+                            force_new = True  # 清掉上一轮失败留下的控制文件后重试
+                            continue
+                        return 0  # 用户主动关闭引导页，不弹错误页
                     # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
                     # 进程静默退出的表现就是"双击图标，什么也没发生"。
                     spawn_log = home / "logs" / "backend-spawn.log"
@@ -653,6 +843,8 @@ def main(argv: list[str] | None = None) -> int:
                         page_file.write_text(page, encoding="utf-8")
                         run_edge_app(page_file.as_uri(), home=home)
                     return 1
+            else:
+                return 1
             _log.info("后端就绪 %s", url)
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
