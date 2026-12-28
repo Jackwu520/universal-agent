@@ -10,6 +10,7 @@ import type {
   SettingsView,
   TokenGuardView,
   ToolInfo,
+  UpdateStatusView,
   UsageView,
   WorldInfo,
   WorkspacesView,
@@ -1467,10 +1468,93 @@ export function AdvancedPane({
         <p className="pane__hint">还没有运行记录；发起一轮对话后，这里显示步数、工具调用与 token。</p>
       )}
 
+      <UpdateSection />
+
       <h3 className="pane__title pane__title--spaced">工具与技能清单</h3>
       <ToolSection key={sessionId ?? 'none'} sessionId={sessionId} />
       <SkillSection />
     </div>
+  )
+}
+
+/** 自动更新：读取 GitHub Releases 的 latest.json，有新版一键原地升级，无需重装。 */
+function UpdateSection() {
+  const [status, setStatus] = useState<UpdateStatusView | null>(null)
+  const [busy, setBusy] = useState<'check' | 'apply' | null>(null)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState<string | null>(null)
+
+  const check = useCallback((force = false) => {
+    setBusy('check')
+    setError(null)
+    const call = force ? api.updateCheck() : api.updateStatus()
+    call
+      .then((view) => {
+        setStatus(view)
+        if (view.error) setError(`暂时无法连接更新源：${view.error}`)
+      })
+      .catch((exc: unknown) => setError(errorText(exc)))
+      .finally(() => setBusy(null))
+  }, [])
+
+  useEffect(() => {
+    const id = window.setTimeout(() => check(false), 0)
+    return () => window.clearTimeout(id)
+  }, [check])
+
+  async function apply() {
+    setBusy('apply')
+    setError(null)
+    try {
+      const res = await api.updateApply()
+      setMessage(res.message)
+    } catch (exc: unknown) {
+      setError(errorText(exc))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <>
+      <div className="pane__head">
+        <h3 className="pane__title pane__title--spaced">检查更新</h3>
+        <span className="small faint mono">v{status?.current ?? '—'}</span>
+        <div className="grow" />
+        <button
+          type="button"
+          className="btn btn--ghost btn--tiny"
+          disabled={busy !== null}
+          onClick={() => check(true)}
+        >
+          {busy === 'check' ? '检查中…' : '检查更新'}
+        </button>
+        {status?.available && (
+          <button
+            type="button"
+            className="btn btn--primary btn--tiny"
+            disabled={busy !== null}
+            onClick={() => void apply()}
+          >
+            {busy === 'apply' ? '准备中…' : `更新到 v${status.latest}`}
+          </button>
+        )}
+      </div>
+      {status?.available ? (
+        <p className="pane__hint">
+          发现新版本 <b>v{status.latest}</b>
+          {status.size ? `（${Math.round(status.size / 1024 / 1024)} MB）` : ''}
+          {status.notes ? ` · ${status.notes}` : ''}
+          。点击更新会自动下载、校验并覆盖安装，然后重启，会话与模型配置不受影响。
+        </p>
+      ) : !status && !error ? (
+        <p className="pane__hint">读取中…</p>
+      ) : !error && status ? (
+        <p className="pane__hint">当前已是最新版本。</p>
+      ) : null}
+      {message ? <div className="small settings__notice">{message}</div> : null}
+      {error ? <div className="small cap__error">{error}</div> : null}
+    </>
   )
 }
 

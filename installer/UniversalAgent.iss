@@ -8,7 +8,7 @@
 
 #define AppName "Universal Agent"
 #ifndef AppVersion
-  #define AppVersion "0.1.0.dev1"
+  #define AppVersion "0.1.0.dev2"
 #endif
 #define AppExeName "UniversalAgent.exe"
 #define SourceDir "..\dist\UniversalAgent"
