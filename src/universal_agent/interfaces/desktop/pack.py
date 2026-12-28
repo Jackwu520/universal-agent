@@ -69,9 +69,8 @@ FRESH_FRONTEND_MARKER = "companion"
 _README = """Universal Agent 桌面版
 
 1. 双击 UniversalAgent.exe 打开窗口（没有地址栏的独立窗口）。
-2. 首次使用：在 %LOCALAPPDATA%\\UniversalAgent\\.env 里配置模型
-   （UA_LLM_BASE_URL / UA_LLM_API_KEY / UA_LLM_MODEL），保存后重新打开即可；
-   未配置时窗口会显示启动失败页并给出写法。
+2. 首次使用：窗口会显示「首次使用配置」页，填写模型网关、API 密钥与模型名
+   即自动写入 %LOCALAPPDATA%\\UniversalAgent\\.env 并启动，之后无需再配置。
 3. 数据目录：%LOCALAPPDATA%\\UniversalAgent（会话、记忆、技能、日志 logs\\app.log）。
 4. 关闭窗口不会停止后台后端（提醒与主动任务继续跑）；
    要停止后端：UniversalAgent.exe --stop
