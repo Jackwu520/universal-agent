@@ -264,3 +264,49 @@ async def test_stale_state_file_never_blocks_startup(
         assert broken.settings.workspace == a
     finally:
         await broken.close()
+
+
+async def test_user_picked_workspace_persists_and_binds_session(
+    _workspaces: tuple[Path, Path], tmp_path: Path, monkeypatch
+) -> None:
+    """用户从本机挑的项目目录不在 UA_WORKSPACES 里，也应能登记、切换、建会话并跨重启恢复。"""
+    from universal_agent.interfaces.api import workspace_picker
+    from universal_agent.kernel.errors import ConfigError
+
+    a, b = _workspaces
+    project = tmp_path / "my-project"
+    project.mkdir()
+    runtime = await _runtime(a, b)
+    try:
+        option = runtime.add_workspace(project)
+        assert option["path"] == str(project)
+        assert any(item["path"] == str(project) for item in runtime.workspace_options())
+        runtime.switch_workspace(project)
+        assert runtime.settings.workspace == project
+        session = await runtime.new_session(title="项目会话", personal=False, cwd=project)
+        assert session.meta.cwd == str(project)
+
+        bad = tmp_path / "missing"
+        with pytest.raises(ConfigError):
+            runtime.add_workspace(bad)
+
+        app = create_app(_settings(a, b), runtime=runtime)
+        headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+        monkeypatch.setattr(workspace_picker, "pick_folder", lambda: str(project))
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            assert client.post("/workspaces/pick", headers=headers).json() == {"path": str(project)}
+            added = client.post("/workspaces", headers=headers, json={"path": str(project)})
+            assert added.status_code == 200
+            assert added.json()["name"] == "my-project"
+            rejected = client.post("/workspaces", headers=headers, json={"path": str(bad)})
+            assert rejected.status_code == 400
+    finally:
+        await runtime.close()
+
+    # 模拟重启：从 user_workspaces.json 恢复登记目录与上次选中的工作区。
+    restarted = await _runtime(a, b)
+    try:
+        assert restarted.settings.workspace == project
+        assert any(item["path"] == str(project) for item in restarted.workspace_options())
+    finally:
+        await restarted.close()
