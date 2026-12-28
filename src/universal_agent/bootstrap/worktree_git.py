@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 
 class GitWorktreeError(Exception):
@@ -24,6 +25,9 @@ def _git(root: Path, *args: str) -> bytes:
         "submodule.recurse=false",
         *args,
     ]
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         result = subprocess.run(
             command,
@@ -33,6 +37,7 @@ def _git(root: Path, *args: str) -> bytes:
             capture_output=True,
             timeout=30,
             check=False,
+            **kwargs,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitWorktreeError(str(exc)) from exc

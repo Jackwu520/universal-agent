@@ -31,6 +31,7 @@ DEFAULT_MANIFEST_URL = (
 REPO_API = "https://api.github.com/repos/Jackwu520/universal-agent"
 CACHE_TTL_S = 6 * 3600
 _UA = "UniversalAgent-Updater/1.0"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def install_dir() -> Path | None:
@@ -255,23 +256,28 @@ def apply_update(
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=_NO_WINDOW,
         )
     subprocess.run(
         ["taskkill", "/IM", "UniversalAgent.exe", "/F"],
         check=False,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        creationflags=_NO_WINDOW,
     )
     result = subprocess.run(
         [str(setup), "/SILENT", f'"/DIR={target}"'],
         cwd=target,
         check=False,
+        creationflags=_NO_WINDOW,
     )
     if result.returncode != 0:
         return result.returncode
     if launch:
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | _NO_WINDOW
         )
         subprocess.Popen(
             [str(target / "UniversalAgent.exe")],
@@ -284,8 +290,10 @@ def apply_update(
 
 def spawn_applier(setup: Path, target: Path, wait_pid: int) -> None:
     """从后端进程拉起独立的更新执行器，随后后端即可安全退出。"""
-    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-        subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        | _NO_WINDOW
     )
     subprocess.Popen(
         [

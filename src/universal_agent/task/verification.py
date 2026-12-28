@@ -154,6 +154,7 @@ def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=_TERMINATE_WAIT_S,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
     else:
         killpg = getattr(os, "killpg", None)
@@ -187,7 +188,10 @@ def _spawn_command(
             stdin=subprocess.DEVNULL,
             stdout=out_file,
             stderr=err_file,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            creationflags=(
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ),
         )
     return subprocess.Popen(
         command,

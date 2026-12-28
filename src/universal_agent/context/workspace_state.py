@@ -19,9 +19,11 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from universal_agent.kernel.text import clip_text
 from universal_agent.model.prompt import (
@@ -102,6 +104,9 @@ def probe_git(root: str | Path) -> tuple[str, int | None] | None:
     if git_dir is not None:
         branch = _read_git_head(git_dir)
     dirty: int | None = None
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         completed = subprocess.run(
             ["git", "-C", str(root_path), "status", "--porcelain", "-uno"],
@@ -109,6 +114,7 @@ def probe_git(root: str | Path) -> tuple[str, int | None] | None:
             text=True,
             timeout=GIT_PROBE_TIMEOUT_S,
             check=False,
+            **kwargs,
         )
     except (OSError, subprocess.SubprocessError):
         completed = None

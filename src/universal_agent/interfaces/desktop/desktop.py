@@ -30,6 +30,7 @@ python -m universal_agent.interfaces.desktop.desktop --stop   # 显式正常停�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import logging
@@ -43,6 +44,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 from universal_agent.config.settings import load_dotenv, update_env_file
 from universal_agent.interfaces.api.server import (
@@ -80,6 +82,9 @@ from universal_agent.interfaces.api.server import (
 )
 
 WINDOW_TITLE = "Universal Agent"
+_CLIENT_MUTEX_PREFIX = "Local\\UniversalAgent-Desktop-Client-"
+_CLIENT_LOCK_HANDLE: Any = None
+_CLIENT_LOCK_HOME: Path | None = None
 
 _log = logging.getLogger("universal_agent.desktop")
 
@@ -94,6 +99,7 @@ __all__ = [
     "WINDOW_TITLE",
     "_alive",
     "_probe_through_server",
+    "acquire_client_lock",
     "app_home",
     "bind_local",
     "bootstrap_env",
@@ -102,6 +108,7 @@ __all__ = [
     "configure_logging",
     "desktop_settings",
     "find_browser",
+    "focus_existing_window",
     "forget_port",
     "main",
     "pair_admin_url",
@@ -245,7 +252,11 @@ def run_edge_app(url: str, *, home: Path) -> bool:
         "--disable-features=msEdgeSidebarV2,msEdgeIdentityPromo,msEdgeSyncPromo,msEdgePromotions",
     ]
     _log.info("窗口进程 %s", browser)
-    proc = subprocess.Popen(args, close_fds=True)
+    proc = subprocess.Popen(
+        args,
+        close_fds=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     try:
         proc.wait(timeout=HANDOFF_GRACE_S)
     except subprocess.TimeoutExpired:
@@ -255,6 +266,79 @@ def run_edge_app(url: str, *, home: Path) -> bool:
         proc.terminate()
         return False
     _log.warning("窗口被已有实例接管（msedge 退出码 %s），后端保持运行", proc.returncode)
+    return True
+
+
+def acquire_client_lock(home: Path) -> bool | None:
+    """窗口客户端单实例锁：True=本次获得，False=已有客户端，None=非 Windows 跳过。
+
+    第一个客户端在 `run_edge_app` 等待窗口关闭期间一直持有命名互斥体，
+    因此重复双击能被识别，不会生成第二个配对码、拉起第二个窗口。
+    句柄保存在模块全局，进程退出时由系统释放；不同数据目录用不同的锁名。
+    """
+    global _CLIENT_LOCK_HANDLE, _CLIENT_LOCK_HOME
+    resolved = home.resolve()
+    # 单实例守卫针对跨进程重复启动；同进程内再次调用属于重入，不自我拒绝。
+    if _CLIENT_LOCK_HANDLE is not None and _CLIENT_LOCK_HOME == resolved:
+        return True
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+    name = f"{_CLIENT_MUTEX_PREFIX}{digest}"
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _CLIENT_LOCK_HANDLE = handle
+    _CLIENT_LOCK_HOME = resolved
+    return True
+
+
+def focus_existing_window() -> bool:
+    """把已运行的 Universal Agent 窗口恢复到前台；找不到返回 False。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+
+    found: list[int] = []
+
+    def _visit(hwnd: int, _lparam: int) -> bool:
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if buf.value == WINDOW_TITLE:
+                    found.append(hwnd)
+                    return False
+        return True
+
+    user32.EnumWindows(enum_proc(_visit), 0)
+    if not found:
+        return False
+    user32.ShowWindow(found[0], 9)  # SW_RESTORE
+    user32.SetForegroundWindow(found[0])
     return True
 
 
@@ -828,6 +912,12 @@ def main(argv: list[str] | None = None) -> int:
     # 独立后端模式：前台运行，直到收到停止请求 / Ctrl+C。
     if args.no_window or args.serve_backend:
         return _serve_backend(args, paths)
+
+    # 窗口客户端单实例：已在运行就只把旧窗口置前，不再重复开窗/拉桌宠/换配对码。
+    if acquire_client_lock(home) is False:
+        _log.info("已有 Universal Agent 窗口在运行，切换到已有窗口")
+        focus_existing_window()
+        return 0
 
     # 窗口客户端：优先复用已有后端；没有才拉起独立后端进程（父进程退出后仍运行）。
     # `--force-new` 不能再绕过健康后端：同一数据目录只允许一个写入后端。

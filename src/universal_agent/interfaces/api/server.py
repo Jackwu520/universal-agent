@@ -751,8 +751,12 @@ def spawn_backend(
             "close_fds": True,
         }
         if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            # DETACHED_PROCESS 在 Windows 上会为新进程分配独立控制台，
+            # 必须同时给 CREATE_NO_WINDOW，否则每次拉起后端都弹一个常驻黑框。
+            kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
         else:
             kwargs["start_new_session"] = True

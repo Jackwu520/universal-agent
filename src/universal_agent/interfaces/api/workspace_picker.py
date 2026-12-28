@@ -45,6 +45,7 @@ def pick_folder() -> str | None:
             errors="replace",
             timeout=300,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"无法打开文件夹选择框：{exc}") from exc

@@ -21,6 +21,10 @@ from universal_agent.tool.execution import sandbox
 
 # Windows: CREATE_NEW_PROCESS_GROUP。取消时能整组杀掉，而不是留下孙进程。
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
+# Windows: CREATE_NO_WINDOW。非交互式命令不弹黑色控制台（沙箱分支另走 sandbox.py，
+# 低完整性进程加这个标志会 0xC0000142，故不共用）。
+_CREATE_NO_WINDOW = 0x08000000
+_CREATE_FLAGS = _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
 
 
 async def spawn(
@@ -49,7 +53,7 @@ async def spawn(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=_CREATE_NEW_PROCESS_GROUP,
+            creationflags=_CREATE_FLAGS,
         )
     return await asyncio.create_subprocess_shell(
         command,
@@ -87,7 +91,7 @@ async def spawn_argv(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=_CREATE_NEW_PROCESS_GROUP,
+            creationflags=_CREATE_FLAGS,
         )
     return await asyncio.create_subprocess_exec(
         *argv,
