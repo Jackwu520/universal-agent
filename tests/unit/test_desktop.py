@@ -6,9 +6,15 @@
 
 from __future__ import annotations
 
+import json
 import socket
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from universal_agent.config.settings import load_dotenv
 from universal_agent.interfaces.desktop import desktop
 
 
@@ -397,3 +403,71 @@ def test_main_passes_companion_flag_to_pair_url(tmp_path: Path, monkeypatch) -> 
     assert desktop.main(["--home", str(tmp_path)]) == 0
     assert desktop.main(["--home", str(tmp_path), "--no-companion"]) == 0
     assert captured == [True, False]
+
+
+def test_first_run_setup_writes_env_only_with_token(tmp_path: Path) -> None:
+    state = desktop._SetupState(tmp_path, "tok-123")
+    handler = type("_H", (desktop._SetupHandler,), {"state": state})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    with urllib.request.urlopen(f"{base}/?t=tok-123", timeout=3) as resp:
+        assert "欢迎使用 Universal Agent" in resp.read().decode("utf-8")
+    try:
+        urllib.request.urlopen(f"{base}/?t=wrong", timeout=3)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
+    else:
+        raise AssertionError("错误 token 必须被拒绝")
+    payload = json.dumps(
+        {
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-test",
+            "model": "demo-model",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/save?t=tok-123", data=payload, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        assert json.loads(resp.read()) == {"ok": True}
+    saved = load_dotenv(tmp_path / ".env")
+    assert saved["UA_LLM_BASE_URL"] == "https://api.example.com/v1"
+    assert saved["UA_LLM_API_KEY"] == "sk-test"
+    assert saved["UA_LLM_MODEL"] == "demo-model"
+    assert state.saved is True
+    bad = urllib.request.Request(
+        f"{base}/save?t=tok-123",
+        data=json.dumps({**json.loads(payload), "api_key": "a\nb"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        urllib.request.urlopen(bad, timeout=3)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400
+    else:
+        raise AssertionError("包含换行的密钥必须被拒绝")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def test_main_uses_first_run_setup_instead_of_error_page(tmp_path: Path, monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(desktop, "time", _FakeTime())
+    monkeypatch.setattr(desktop, "probe_backend", lambda *a, **k: _Probe("unreachable"))
+    monkeypatch.setattr(desktop, "running_instance", lambda *a, **k: None)
+    monkeypatch.setattr(
+        desktop, "spawn_backend", lambda **k: (_ for _ in ()).throw(RuntimeError("missing llm env"))
+    )
+    monkeypatch.setattr(
+        desktop, "run_first_run_setup", lambda *a, **k: calls.append("setup") or False
+    )
+    monkeypatch.setattr(
+        desktop, "render_error_page", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该弹错误页"))
+    )
+    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert calls == ["setup"]
+
