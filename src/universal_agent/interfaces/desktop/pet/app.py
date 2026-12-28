@@ -531,6 +531,36 @@ class PetApp:
 # ———————————————————————————— 入口 ————————————————————————————
 
 
+_PET_MUTEX_HANDLE: object = None
+
+
+def _acquire_single_instance(home: Path) -> bool:
+    """同一数据目录只允许一个桌宠进程，避免多次双击桌面端叠出多只桌宠。
+
+    命名互斥体由桌宠进程持有至退出；主窗口关闭不影响它，右键「退出桌宠」才释放。
+    """
+    global _PET_MUTEX_HANDLE
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import hashlib
+    from ctypes import wintypes
+
+    digest = hashlib.sha1(str(home.resolve()).encode("utf-8")).hexdigest()[:16]
+    name = f"Local\\UniversalAgentPet_{digest}"
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return False
+    _PET_MUTEX_HANDLE = handle
+    return True
+
+
 def _resolve_backend(
     home_arg: str | None, host: str, *, allow_spawn: bool
 ) -> tuple[str, Path, Path] | None:
@@ -658,6 +688,8 @@ def main(argv: list[str] | None = None) -> int:
     if resolved is None:
         return 1
     base_url, home, data_dir = resolved
+    if not _acquire_single_instance(home):
+        return 0
     win32.dpi_aware()
     from universal_agent.interfaces.api.server import read_control
 

@@ -471,3 +471,31 @@ def test_main_uses_first_run_setup_instead_of_error_page(tmp_path: Path, monkeyp
     assert desktop.main(["--home", str(tmp_path)]) == 0
     assert calls == ["setup"]
 
+
+
+def test_pet_switch_and_spawn_detached(tmp_path: Path, monkeypatch) -> None:
+    """桌宠默认随桌面端拉起，关主窗口后独立常驻；开关可显式关闭。"""
+    monkeypatch.delenv("UA_DESKTOP_PET", raising=False)
+    assert desktop.pet_enabled() is True
+    assert desktop.pet_enabled(True) is False
+    monkeypatch.setenv("UA_DESKTOP_PET", "0")
+    assert desktop.pet_enabled() is False
+    monkeypatch.delenv("UA_DESKTOP_PET")
+
+    monkeypatch.setattr(desktop.sys, "platform", "win32")
+    calls: list[tuple[list[str], dict]] = []
+
+    class _Proc:
+        pid = 4242
+
+    def _fake_popen(cmd: list[str], **kwargs: object) -> _Proc:
+        calls.append((cmd, kwargs))
+        return _Proc()
+
+    monkeypatch.setattr(desktop.subprocess, "Popen", _fake_popen)
+    desktop.spawn_pet(tmp_path, "127.0.0.1")
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert "--pet" in cmd and str(tmp_path) in cmd
+    assert kwargs["creationflags"] & desktop.subprocess.DETACHED_PROCESS  # type: ignore[operator]
+    assert (tmp_path / "logs" / "pet-spawn.log").parent.is_dir()
