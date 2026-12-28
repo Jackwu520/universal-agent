@@ -683,6 +683,21 @@ export interface WorkspacesView {
   options: WorkspaceOption[]
 }
 
+/** 会话级 Git Worktree 摘要（GET /worktrees）。 */
+export interface WorktreeInfo {
+  session_id: string
+  snapshot_id: string
+  label: string
+  path: string
+  source_workspace: string
+  status: string
+  created_at: string
+  current: boolean
+  mode?: string
+  branch?: string
+  base_commit?: string
+}
+
 /** 桌面版自动更新状态（GitHub Releases 的 latest.json）。 */
 export interface UpdateStatusView {
   current: string

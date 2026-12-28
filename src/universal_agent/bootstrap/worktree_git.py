@@ -42,6 +42,24 @@ def _git(root: Path, *args: str) -> bytes:
     return result.stdout
 
 
+def git_root(path: Path) -> Path | None:
+    """返回 `path` 所属 Git 仓库根目录；不是仓库时返回 None。"""
+    try:
+        return Path(os.fsdecode(_git(path, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve()
+    except GitWorktreeError:
+        return None
+
+
+def git_head_commit(path: Path) -> str | None:
+    """返回 HEAD 指向的提交；空仓库或无有效提交时返回 None。"""
+    try:
+        return _git(path, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}").decode(
+            "ascii"
+        ).strip()
+    except GitWorktreeError:
+        return None
+
+
 def create_git_worktree(source: Path, target: Path, branch: str, base_ref: str) -> str:
     root = Path(os.fsdecode(_git(source, "rev-parse", "--show-toplevel").rstrip(b"\r\n")))
     if root.resolve() != source.resolve():

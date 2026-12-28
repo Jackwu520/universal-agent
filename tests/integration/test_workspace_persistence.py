@@ -310,3 +310,52 @@ async def test_user_picked_workspace_persists_and_binds_session(
         assert any(item["path"] == str(project) for item in restarted.workspace_options())
     finally:
         await restarted.close()
+
+
+async def test_each_session_gets_own_git_worktree(
+    _workspaces: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """新建会话可各自从项目仓库拉独立 Git Worktree，侧栏通过 /worktrees 逐会话标注。"""
+    a, b = _workspaces
+    await asyncio.to_thread(_init_repository, a)
+    await asyncio.to_thread(_init_repository, b)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    runtime = await _runtime(a, b)
+    try:
+        app = create_app(_settings(a, b), runtime=runtime)
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            first = client.post(
+                "/sessions",
+                json={"title": "任务 A", "personal": False, "workspace_root": str(a), "worktree": True},
+            )
+            assert first.status_code == 200, first.text
+            second = client.post(
+                "/sessions",
+                json={"title": "任务 B", "personal": False, "workspace_root": str(a), "worktree": True},
+            )
+            assert second.status_code == 200, second.text
+            p1, p2 = first.json()["cwd"], second.json()["cwd"]
+            assert p1 != p2
+            assert runtime.worktrees is not None
+            assert runtime.worktrees.git_route(Path(p1))[0] == first.json()["session_id"]
+            assert runtime.worktrees.git_route(Path(p2))[0] == second.json()["session_id"]
+
+            view = client.get("/worktrees").json()["items"]
+            by_session = {item["session_id"]: item for item in view}
+            assert by_session[first.json()["session_id"]]["source_workspace"] == str(a)
+            assert by_session[second.json()["session_id"]]["branch"].startswith("ua/")
+            assert by_session[first.json()["session_id"]]["branch"] != by_session[
+                second.json()["session_id"]
+            ]["branch"]
+
+            assert client.post(
+                "/sessions",
+                json={"title": "非仓库", "personal": False, "workspace_root": str(plain), "worktree": True},
+            ).status_code == 400
+            assert client.post(
+                "/sessions",
+                json={"title": "个人", "personal": True, "worktree": True},
+            ).status_code == 400
+    finally:
+        await runtime.close()

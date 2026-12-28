@@ -10,6 +10,7 @@ export interface NewSessionInput {
   title: string
   personal: boolean
   workspaceRoot?: string
+  worktree?: boolean
 }
 
 interface NewSessionDialogProps {
@@ -29,6 +30,7 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
   const [selected, setSelected] = useState<string>('personal')
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
+  const [worktree, setWorktree] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -78,7 +80,12 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
         setError('请选择一个有效的工作区')
         return
       }
-      input = { title: `项目会话 · ${picked.name}`, personal: false, workspaceRoot: picked.path }
+      input = {
+        title: `项目会话 · ${picked.name}`,
+        personal: false,
+        workspaceRoot: picked.path,
+        ...(worktree ? { worktree: true } : {}),
+      }
     }
     setBusy(true)
     setError(null)
@@ -121,7 +128,10 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
             role="radio"
             aria-checked={selected === 'personal'}
             className={`newsession__opt${selected === 'personal' ? ' is-on' : ''}`}
-            onClick={() => setSelected('personal')}
+            onClick={() => {
+              setSelected('personal')
+              setWorktree(false)
+            }}
           >
             <span className="newsession__radio" aria-hidden="true" />
             <span className="newsession__text">
@@ -171,6 +181,21 @@ export function NewSessionDialog({ onClose, onCreate }: NewSessionDialogProps) {
           </button>
           <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
         </div>
+
+        {selected !== 'personal' && (
+          <label className="newsession__worktree">
+            <input
+              type="checkbox"
+              checked={worktree}
+              disabled={busy}
+              onChange={(event) => setWorktree(event.target.checked)}
+            />
+            <span>
+              <strong>为此会话创建独立 Git Worktree</strong>
+              <small>从项目仓库 HEAD 拉独立分支与工作树，该会话的改动与其他会话互不干扰</small>
+            </span>
+          </label>
+        )}
 
         {error && (
           <p className="newsession__error" role="alert">

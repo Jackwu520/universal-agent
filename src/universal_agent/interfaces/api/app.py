@@ -1531,6 +1531,11 @@ def create_app(
                 status_code=400,
                 detail="个人会话不能绑定项目工作区；请创建项目会话并显式选择工作区",
             )
+        if payload.worktree and (payload.personal or not payload.workspace_root):
+            raise HTTPException(
+                status_code=400,
+                detail="Git Worktree 需要绑定项目仓库：请先选择本机 Git 项目文件夹",
+            )
         candidate: Path | None = None
         current_root = rt.execution.workspace.root
         current_route = rt.worktrees.git_route(current_root) if rt.worktrees is not None else None
@@ -1554,7 +1559,36 @@ def create_app(
         elif not payload.personal:
             # 向后兼容：旧调用方 personal=false 时不传 workspace_root，沿用当前工作区。
             candidate = default_root
-        if candidate is not None and candidate != rt.execution.workspace.root:
+        if payload.worktree:
+            # 会话级 Git Worktree：先做全部前置校验，再建会话，避免失败留下半成品。
+            from universal_agent.bootstrap.worktree_git import git_head_commit, git_root
+
+            if rt.worktrees is None:
+                raise HTTPException(status_code=400, detail="当前运行模式不支持 Git Worktree")
+            assert candidate is not None
+            if git_root(candidate) != candidate:
+                raise HTTPException(
+                    status_code=400, detail="所选目录必须是 Git 仓库根目录，才能创建工作树"
+                )
+            if git_head_commit(candidate) is None:
+                raise HTTPException(
+                    status_code=400, detail="Git 仓库还没有有效提交，无法创建工作树"
+                )
+            occupants = _workspace_occupants(state)
+            if occupants:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKSPACE_BUSY",
+                        "message": "工作区忙：无法为项目会话创建 Git Worktree",
+                        "occupants": occupants,
+                    },
+                )
+        if (
+            candidate is not None
+            and candidate != rt.execution.workspace.root
+            and not payload.worktree
+        ):
             # 不同工作区不能安全并行：忙时明确拒绝，空闲才执行与 /workspace/switch
             # 同一条白名单切换链路，不让新会话的文件/Shell 指向旧根目录。
             occupants = _workspace_occupants(state)
@@ -1578,6 +1612,25 @@ def create_app(
             cwd=candidate or default_root,
             model_id=payload.model_id or None,
         )
+        if payload.worktree:
+            assert rt.worktrees is not None and candidate is not None
+            result = await rt.worktrees.create(
+                session_id=log.meta.session_id,
+                label=candidate.name or "worktree",
+                reason=payload.title or "会话级 Git 工作树",
+                mode="git",
+                source_root=candidate,
+            )
+            if result.get("ok") is not True:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKTREE_CREATE_FAILED",
+                        "message": result.get("error") or "创建 Git 工作树失败",
+                        "session_id": log.meta.session_id,
+                    },
+                )
+            return log.meta.model_copy(update={"cwd": result["path"]}).model_dump(mode="json")
         return log.meta.model_dump(mode="json")
 
     @api.get("/sessions/{session_id}")
@@ -3067,6 +3120,12 @@ def create_app(
         rt = get_runtime()
         options = rt.workspace_options()
         return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
+
+    @api.get("/worktrees")
+    async def worktrees() -> dict[str, Any]:
+        """各会话当前绑定的 Git 工作树摘要，供侧栏逐会话标注。"""
+        rt = get_runtime()
+        return {"items": rt.worktrees.list_active() if rt.worktrees is not None else []}
 
     @api.post("/workspaces", dependencies=_ADMIN_WITH_ORIGIN)
     async def workspace_add(payload: WorkspaceSwitchRequest) -> dict[str, Any]:
