@@ -116,6 +116,10 @@ class Renderer:
         self.sprite_flip = self.sprite.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         self.sprite_w = float(self.sprite.width)
         self.sprite_h = float(self.sprite.height)
+        # 当前帧生效的桌宠盒尺寸（Live2D 模式由外部帧决定，默认回退静态立绘）
+        self._pet_w = self.sprite_w
+        self._pet_h = self.sprite_h
+        self._live2d = False
         self._fonts: dict[tuple[int, bool], Any] = {}
         self._font_files = {False: _font_file(False), True: _font_file(True)}
 
@@ -140,13 +144,25 @@ class Renderer:
 
     # —— 入口 ——
 
-    def render(self, scene: Scene, now: float) -> Image.Image:
+    def render(
+        self,
+        scene: Scene,
+        now: float,
+        *,
+        pet_image: Image.Image | None = None,
+    ) -> Image.Image:
+        """把场景画成一帧。`pet_image` 给定时用它（Live2D 帧）顶替静态立绘层。"""
         view = scene.view
         ox, oy = view.x, view.y
         width, height = max(1, round(view.w)), max(1, round(view.h))
         img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         regions: list[Region] = []
+        self._live2d = pet_image is not None
+        if pet_image is not None:
+            self._pet_w, self._pet_h = float(pet_image.width), float(pet_image.height)
+        else:
+            self._pet_w, self._pet_h = self.sprite_w, self.sprite_h
 
         if scene.working and scene.stage is not None and scene.stage.kind == "headless":
             self._draw_stage(draw, scene, ox, oy)
@@ -157,7 +173,7 @@ class Renderer:
                 self._draw_box_focus(draw, scene, now, ox, oy)
         self._draw_trail(draw, scene, ox, oy)
 
-        pet_box = self._draw_pet(img, draw, scene, now, ox, oy)
+        pet_box = self._draw_pet(img, draw, scene, now, ox, oy, pet_image)
         regions.append(Region("pet", *pet_box))
         if scene.paper is not None:
             self._draw_paper(draw, scene, now, ox, oy)
@@ -167,8 +183,6 @@ class Renderer:
             regions.extend(self._draw_menu(draw, scene, ox, oy))
         if scene.working:
             self._draw_progress(draw, scene, now)
-        elif scene.mode == "idle" and scene.bubble is None and scene.menu is None:
-            self._draw_hint(draw, scene, ox, oy)
         scene.set_regions(regions)
         return img
 
@@ -237,7 +251,9 @@ class Renderer:
             radius=8,
             fill=(15, 23, 42, min(225, alpha + 30)),
         )
-        draw.text((chip_x + 10, chip_y + 4), label, font=font, fill=(253, 230, 138, min(255, alpha + 40)))
+        draw.text(
+            (chip_x + 10, chip_y + 4), label, font=font, fill=(253, 230, 138, min(255, alpha + 40))
+        )
 
     def _draw_box_focus(
         self, draw: ImageDraw.ImageDraw, scene: Scene, now: float, ox: float, oy: float
@@ -251,7 +267,9 @@ class Renderer:
             return
         x0, y0 = rect.x - ox, rect.y - oy
         x1, y1 = x0 + max(rect.w, 10.0), y0 + max(rect.h, 10.0)
-        draw.rounded_rectangle((x0 - 2, y0 - 2, x1 + 2, y1 + 2), radius=6, outline=(56, 189, 248, alpha), width=2)
+        draw.rounded_rectangle(
+            (x0 - 2, y0 - 2, x1 + 2, y1 + 2), radius=6, outline=(56, 189, 248, alpha), width=2
+        )
 
     def _draw_trail(self, draw: ImageDraw.ImageDraw, scene: Scene, ox: float, oy: float) -> None:
         target = scene.walk_target
@@ -274,6 +292,19 @@ class Renderer:
             )
             pos += 22.0
 
+    @staticmethod
+    def _composite_clipped(img: Image.Image, src: Image.Image, left: float, top: float) -> None:
+        """把 `src` 叠到 `img` 的 `(left, top)`，超出画布的部分裁掉（`alpha_composite` 不允许越界）。"""
+        x0, y0 = round(left), round(top)
+        dx0, dy0 = max(0, x0), max(0, y0)
+        dx1, dy1 = min(img.width, x0 + src.width), min(img.height, y0 + src.height)
+        if dx1 <= dx0 or dy1 <= dy0:
+            return
+        crop = src
+        if (dx0, dy0, dx1, dy1) != (x0, y0, x0 + src.width, y0 + src.height):
+            crop = src.crop((dx0 - x0, dy0 - y0, dx1 - x0, dy1 - y0))
+        img.alpha_composite(crop, (dx0, dy0))
+
     def _draw_pet(
         self,
         img: Image.Image,
@@ -282,6 +313,7 @@ class Renderer:
         now: float,
         ox: float,
         oy: float,
+        pet_image: Image.Image | None = None,
     ) -> tuple[float, float, float, float]:
         hop = 0.0
         if scene.walk_target is not None:
@@ -291,18 +323,22 @@ class Renderer:
             bob = math.sin(now * 2.6) * 1.6
         else:
             bob = math.sin(now * 1.7) * 2.6
-        w, h = self.sprite_w, self.sprite_h
+        w, h = self._pet_w, self._pet_h
         feet_x = scene.pet_x - ox
         feet_y = scene.pet_y - oy
         left = feet_x - w / 2.0
         top = feet_y - h - hop + bob
-        shadow_w = w * 0.6 * (1.0 - min(hop, 8.0) / 36.0)
-        draw.ellipse(
-            (feet_x - shadow_w / 2.0, feet_y - 9.0, feet_x + shadow_w / 2.0, feet_y + 9.0),
-            fill=(15, 23, 42, 44),
-        )
-        sprite = self.sprite_flip if scene.facing > 0 else self.sprite
-        img.alpha_composite(sprite, (round(left), round(top)))
+        if pet_image is not None:
+            # Live2D 帧自带纸笔/桌面投影，脚下不再额外画椭圆
+            self._composite_clipped(img, pet_image, left, top)
+        else:
+            shadow_w = w * 0.6 * (1.0 - min(hop, 8.0) / 36.0)
+            draw.ellipse(
+                (feet_x - shadow_w / 2.0, feet_y - 9.0, feet_x + shadow_w / 2.0, feet_y + 9.0),
+                fill=(15, 23, 42, 44),
+            )
+            sprite = self.sprite_flip if scene.facing > 0 else self.sprite
+            self._composite_clipped(img, sprite, left, top)
         return (
             scene.pet_x - w / 2.0,
             scene.pet_y - h - 6.0,
@@ -317,15 +353,24 @@ class Renderer:
         if paper is None:
             return
         pw, ph = 178.0, 120.0
-        left = scene.pet_x + 54.0
-        if left + pw > scene.view.x + scene.view.w - 12.0:
-            left = scene.pet_x - 54.0 - pw
+        if self._live2d:
+            # Live2D 立绘自带桌面纸笔：输入纸改放到她左侧（左边放不下才换右侧），
+            # 不再叠在模型自带的纸上。
+            left = scene.pet_x - self._pet_w / 2.0 - pw - 10.0
+            if left < scene.view.x + 12.0:
+                left = scene.pet_x + self._pet_w / 2.0 + 10.0
+            top = scene.pet_y - self._pet_h + 132.0
+        else:
+            left = scene.pet_x + 54.0
+            if left + pw > scene.view.x + scene.view.w - 12.0:
+                left = scene.pet_x - 54.0 - pw
+            top = scene.pet_y - 244.0
         left = min(
             max(left, scene.view.x + 12.0),
             scene.view.x + scene.view.w - pw - 12.0,
         )
         top = min(
-            max(scene.pet_y - 244.0, scene.view.y + 88.0),
+            max(top, scene.view.y + 88.0),
             scene.view.y + scene.view.h - ph - 60.0,
         )
         x0, y0 = left - ox, top - oy
@@ -406,7 +451,7 @@ class Renderer:
         buttons_h = button_h + 12.0 if bubble.buttons else 0.0
         height = pad + 22.0 + len(lines) * line_h + buttons_h + pad - 4.0
         bx = scene.pet_x - width / 2.0
-        by = scene.pet_y - self.sprite_h - 54.0 - height
+        by = scene.pet_y - self._pet_h - 54.0 - height
         margin = 14.0
         bx = min(max(bx, scene.view.x + margin), scene.view.x + scene.view.w - width - margin)
         by = max(by, scene.view.y + 86.0)
@@ -418,7 +463,7 @@ class Renderer:
         )
         # 指向桌宠的小尾巴（只有气泡在桌宠头顶时画）
         tail_cx = min(max(scene.pet_x - ox, x0 + 22), x1 - 22)
-        if scene.pet_y - self.sprite_h - 40.0 > y1:
+        if scene.pet_y - self._pet_h - 40.0 > y1:
             draw.polygon(
                 [(tail_cx - 9, y1 - 1), (tail_cx + 9, y1 - 1), (tail_cx, y1 + 11)],
                 fill=style["bg"],
@@ -434,7 +479,9 @@ class Renderer:
         cursor_y = y0 + pad + 20.0
         text_color = (30, 41, 59, 255) if bubble.kind != "error" else (127, 29, 29, 255)
         for index, line in enumerate(lines):
-            color = _SLATE if (bubble.kind == "question" and index == len(lines) - 1) else text_color
+            color = (
+                _SLATE if (bubble.kind == "question" and index == len(lines) - 1) else text_color
+            )
             draw.text((title_x, cursor_y + index * line_h), line, font=text_font, fill=color)
         # 气泡底板在下层、按钮在上层：`Scene.hit` 反向扫描，后追加的优先命中。
         regions: list[Region] = [Region("bubble", bx, by, width, height, {})]
@@ -491,7 +538,9 @@ class Renderer:
         x = max(x, scene.view.x + 8.0)
         y = max(y, scene.view.y + 8.0)
         x0, y0 = x - ox, y - oy
-        draw.rounded_rectangle((x0 + 4, y0 + 6, x0 + width + 4, y0 + height + 6), radius=12, fill=(15, 23, 42, 50))
+        draw.rounded_rectangle(
+            (x0 + 4, y0 + 6, x0 + width + 4, y0 + height + 6), radius=12, fill=(15, 23, 42, 50)
+        )
         draw.rounded_rectangle(
             (x0, y0, x0 + width, y0 + height),
             radius=12,
@@ -521,16 +570,16 @@ class Renderer:
             )
         return regions
 
-    def _draw_progress(
-        self, draw: ImageDraw.ImageDraw, scene: Scene, now: float
-    ) -> None:
+    def _draw_progress(self, draw: ImageDraw.ImageDraw, scene: Scene, now: float) -> None:
         anchor = scene.anchor
         ox, oy = scene.view.x, scene.view.y
         w = min(540.0, max(320.0, anchor.w * 0.42))
         h = 54.0
         x = anchor.x - ox + (anchor.w - w) / 2.0
         y = anchor.y - oy + 18.0
-        draw.rounded_rectangle((x + 4, y + 6, x + w + 4, y + h + 6), radius=18, fill=(15, 23, 42, 60))
+        draw.rounded_rectangle(
+            (x + 4, y + 6, x + w + 4, y + h + 6), radius=18, fill=(15, 23, 42, 60)
+        )
         draw.rounded_rectangle(
             (x, y, x + w, y + h),
             radius=18,
@@ -540,7 +589,10 @@ class Renderer:
         )
         pulse = 1.6 * (1.0 + math.sin(now * 6.0))
         cx, cy = x + 24.0, y + 19.0
-        draw.ellipse((cx - pulse - 2, cy - pulse - 2, cx + pulse + 2, cy + pulse + 2), fill=(45, 212, 191, 70))
+        draw.ellipse(
+            (cx - pulse - 2, cy - pulse - 2, cx + pulse + 2, cy + pulse + 2),
+            fill=(45, 212, 191, 70),
+        )
         draw.ellipse((cx - pulse, cy - pulse, cx + pulse, cy + pulse), fill=_ACCENT_BRIGHT)
         font = self._font(14, True)
         step = max(1, scene.step)
@@ -573,28 +625,10 @@ class Renderer:
             fill=_ACCENT_BRIGHT,
         )
 
-    def _draw_hint(
-        self, draw: ImageDraw.ImageDraw, scene: Scene, ox: float, oy: float
-    ) -> None:
-        hint_font = self._font(12, False)
-        text = "Alt+空格 让我做事 · 双击我打开工作台"
-        w = hint_font.getlength(text) + 24.0
-        h = 26.0
-        x = scene.pet_x - w / 2.0
-        y = scene.pet_y - self.sprite_h - 40.0
-        x = min(max(x, scene.view.x + 10.0), scene.view.x + scene.view.w - w - 10.0)
-        x0, y0 = x - ox, y - oy
-        draw.rounded_rectangle(
-            (x0, y0, x0 + w, y0 + h),
-            radius=13,
-            fill=(15, 23, 42, 180),
-            outline=(148, 163, 184, 90),
-            width=1,
-        )
-        draw.text((x0 + 12.0, y0 + 5.0), text, font=hint_font, fill=(226, 232, 240, 232))
 
-
-def _button_style(action: str) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]:
+def _button_style(
+    action: str,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int], tuple[int, int, int, int]]:
     if action == "approve":
         return (_ACCENT, _ACCENT, _WHITE)
     if action == "deny":

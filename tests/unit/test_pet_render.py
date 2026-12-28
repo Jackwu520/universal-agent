@@ -154,7 +154,9 @@ def test_result_bubble_and_menu_regions_are_reported(renderer: Renderer) -> None
     scene.handle_agent_event(
         "agent/turn-end", {"reason": "completed", "text": "搜到了：今天多云转晴。"}, now=1010.0
     )
-    scene.open_menu(300, 300, [MenuItem("workbench", "打开工作台"), MenuItem("quit", "退出桌宠")], 1010.0)
+    scene.open_menu(
+        300, 300, [MenuItem("workbench", "打开工作台"), MenuItem("quit", "退出桌宠")], 1010.0
+    )
     renderer.render(scene, 1010.0)
     menu_regions = [region for region in scene.regions if region.name == "menu"]
     assert [region.payload.get("action") for region in menu_regions] == ["workbench", "quit"]
@@ -195,3 +197,18 @@ def test_progress_bar_centers_on_primary_monitor_in_multi_monitor_layout() -> No
     assert img.getpixel((1920 + 960, 40))[3] > 0
     # 虚拟桌面中心（两块屏的接缝）不再是进度条的位置
     assert img.getpixel((1920, 40))[3] == 0
+
+
+def test_live2d_frame_uses_its_own_box_for_pet_region(renderer: Renderer) -> None:
+    from PIL import Image
+
+    scene = Scene(VIEW, now=1000.0)
+    pet = Image.new("RGBA", (420, 460), (30, 120, 200, 255))
+    img = renderer.render(scene, 1000.0, pet_image=pet)
+    region = next(r for r in scene.regions if r.name == "pet")
+    assert (region.w, region.h) == (420.0, 466.0)
+    assert img.getpixel((int(scene.pet_x), int(scene.pet_y - 230)))[:3] == (30, 120, 200)
+    # 下一帧不传 pet_image：尺寸与区域回到静态立绘
+    renderer.render(scene, 1000.0)
+    region2 = next(r for r in scene.regions if r.name == "pet")
+    assert region2.w == renderer.sprite_w

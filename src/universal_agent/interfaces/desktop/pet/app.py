@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from universal_agent.interfaces.desktop.pet.client import BackendClient, BackendError
+from universal_agent.interfaces.desktop.pet.live2d_catalog import FACES, MOTIONS, PROPS
+from universal_agent.interfaces.desktop.pet.live2d_stage import GazeAnchors, Live2dStage
 from universal_agent.interfaces.desktop.pet.scene import MenuItem, Rect, Region, Scene
 
 EventQueue = queue.Queue[dict[str, Any]]
@@ -86,9 +88,7 @@ class PetController:
             self._active = True
             self._approval_sig = None
             self._question_sig = None
-        threading.Thread(
-            target=self._run_task, args=(text,), name="pet-task", daemon=True
-        ).start()
+        threading.Thread(target=self._run_task, args=(text,), name="pet-task", daemon=True).start()
         return True
 
     def _run_task(self, text: str) -> None:
@@ -219,8 +219,16 @@ class PetController:
     def open_workbench(self) -> None:
         def run() -> None:
             try:
-                from universal_agent.interfaces.desktop.desktop import pair_admin_url, run_edge_app
+                from universal_agent.interfaces.desktop.desktop import (
+                    focus_existing_window,
+                    pair_admin_url,
+                    run_edge_app,
+                )
 
+                # 工作台已经开着（登录后只启动桌宠的场景里，用户可能已点开过）：
+                # 直接把它提到前台，别再起第二个窗口。
+                if focus_existing_window():
+                    return
                 probe = self._client.base_url
                 url = pair_admin_url(probe, self._data_dir, self._host, companion=False)
                 run_edge_app(url, home=self._home)
@@ -246,6 +254,7 @@ class PetApp:
         input_bar: Any,
         controller: PetController,
         bounds: tuple[int, int, int, int],
+        stage: Live2dStage | None = None,
     ) -> None:
         self.scene = scene
         self.renderer = renderer
@@ -253,6 +262,7 @@ class PetApp:
         self.overlay = overlay
         self.input_bar = input_bar
         self.controller = controller
+        self.stage = stage
         self.view = scene.view
         self.bounds = bounds
         self.events: EventQueue = controller._events  # 与控制器共用同一队列
@@ -270,6 +280,14 @@ class PetApp:
         self._esc_was_down = False
         self._input_closed_at = 0.0
         self._home_pos = (scene.pet_x, scene.pet_y)
+        self._menu_at: tuple[int, int] = (0, 0)
+        self._next_stage_tick = 0.0
+        self._last_mouse: tuple[int, int] | None = None
+        self._workbench_at = 0.0
+
+    @property
+    def _live2d(self) -> bool:
+        return self.stage is not None and self.stage.ready
 
     # —— 命中测试与鼠标 ——
 
@@ -292,6 +310,10 @@ class PetApp:
 
     def on_mouse(self, kind: str, x: int, y: int) -> None:
         now = time.time()
+        self._last_mouse = (x, y)
+        if self._live2d:
+            assert self.stage is not None
+            self.stage.on_activity(now)
         if kind == "rclick":
             self._open_menu(x, y, now)
             return
@@ -311,6 +333,9 @@ class PetApp:
         if kind == "move":
             if self._dragging and self._press_pos is not None:
                 if abs(x - self._press_pos[0]) + abs(y - self._press_pos[1]) > 6:
+                    if not self._press_moved and self._live2d:
+                        assert self.stage is not None
+                        self.stage.on_poke(now, drag=True)
                     self._press_moved = True
                 self.scene.move_pet(x + self._drag_off[0], y + self._drag_off[1])
                 self.next_frame = 0.0
@@ -327,9 +352,16 @@ class PetApp:
             self._press_moved = False
             if was_dragging and (moved or (region is not None and region.name == "pet")):
                 if not moved:
-                    # 在桌宠身上单击：收起气泡/菜单
+                    # 在桌宠身上单击：Live2D 顺手演一个被戳反应；有气泡/菜单先收起来，
+                    # 没有可收的就当作「要看操作台」——打开工作台（双击同样保留）。
+                    if self._live2d:
+                        assert self.stage is not None
+                        self.stage.on_poke(now)
+                    had_popup = self.scene.menu is not None or self.scene.bubble is not None
                     if not self.scene.close_menu():
                         self.scene.dismiss_bubble()
+                    if not had_popup:
+                        self._open_workbench(now)
                     self.next_frame = 0.0
                 return
             if region is None:
@@ -346,10 +378,20 @@ class PetApp:
         if kind == "dblclick":
             region = self.scene.hit(x, y)
             if region is not None and region.name == "pet":
-                self.controller.open_workbench()
+                self._open_workbench(time.time())
             return
 
+    def _open_workbench(self, now: float) -> None:
+        """打开工作台；单击紧跟双击（几百毫秒内）只触发一次，避免连开两个窗口。"""
+        if now - self._workbench_at < 1.5:
+            return
+        self._workbench_at = now
+        self.controller.open_workbench()
+
     def on_hotkey(self) -> None:
+        if self._live2d:
+            assert self.stage is not None
+            self.stage.on_activity(time.time())
         if self.input_bar.visible:
             self.input_bar.hide()
             self._input_closed_at = time.time()
@@ -359,34 +401,99 @@ class PetApp:
         self.next_frame = 0.0
 
     def _open_menu(self, x: int, y: int, now: float) -> None:
-        self.scene.open_menu(
-            x,
-            y,
-            [
-                MenuItem("workbench", "打开工作台"),
-                MenuItem("recenter", "让桌宠站回来"),
-                MenuItem("quit", "退出桌宠"),
-            ],
-            now,
-        )
+        self._menu_at = (x, y)
+        self.scene.open_menu(x, y, self._menu_items("main"), now)
+        self.next_frame = 0.0
+
+    def _menu_items(self, page: str) -> list[MenuItem]:
+        """右键菜单各页：主页 → 动作/表情/装扮（长列表分页，每页 8 项）。"""
+        if page == "main":
+            items = [MenuItem("workbench", "打开工作台")]
+            if self._live2d:
+                items += [
+                    MenuItem("page:motions", "动作 ▸"),
+                    MenuItem("page:faces", "表情 ▸"),
+                    MenuItem("page:props", "装扮 ▸"),
+                ]
+            items += [MenuItem("recenter", "让桌宠站回来"), MenuItem("quit", "退出桌宠")]
+            return items
+        parts = page.split(":")
+        name = parts[0]
+        index = 0
+        with contextlib.suppress(ValueError, IndexError):
+            index = max(0, int(parts[1])) if len(parts) > 1 else 0
+        if name == "motions":
+            items = [MenuItem("page:main", "← 返回")]
+            for group, motion in MOTIONS.items():
+                items.append(MenuItem(f"perform:motion:{group}", motion.label))
+            return items
+        if name not in {"faces", "props"}:
+            return self._menu_items("main")
+        names = list(FACES) if name == "faces" else list(PROPS)
+        kind = "face" if name == "faces" else "prop"
+        per_page = 8
+        pages = max(1, (len(names) + per_page - 1) // per_page)
+        index = min(index, pages - 1)
+        chunk = names[index * per_page : (index + 1) * per_page]
+        items = []
+        if index > 0:
+            items.append(MenuItem(f"page:{name}:{index - 1}", "◀ 上一页"))
+        if index < pages - 1:
+            items.append(MenuItem(f"page:{name}:{index + 1}", f"下一页 ({index + 2}/{pages}) ▶"))
+        items += [MenuItem(f"perform:{kind}:{label}", label) for label in chunk]
+        items.append(MenuItem("page:main", "← 返回"))
+        return items
+
+    def _open_menu_page(self, page: str, now: float) -> None:
+        x, y = self._menu_at
+        x = min(x, int(self.scene.view.x + self.scene.view.w - 220.0))
+        y = min(y, int(self.scene.view.y + self.scene.view.h - 380.0))
+        self._menu_at = (x, y)
+        self.scene.open_menu(x, y, self._menu_items(page), now)
         self.next_frame = 0.0
 
     def _execute(self, cmd: dict[str, Any]) -> None:
         name = cmd.get("cmd")
+        now = time.time()
         if name == "decide":
-            self.controller.decide(str(cmd.get("call_id") or ""), bool(cmd.get("approved")))
+            approved = bool(cmd.get("approved"))
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_approval_decided(approved, now)
+            self.controller.decide(str(cmd.get("call_id") or ""), approved)
         elif name == "answer":
             answers = [str(item) for item in cmd.get("answers") or []]
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_question_answered(now)
             self.controller.answer(str(cmd.get("question_id") or ""), answers)
         elif name == "menu":
             action = str(cmd.get("action") or "")
+            if action.startswith("page:"):
+                self._open_menu_page(action[5:], now)
+                return
             self.scene.close_menu()
             if action == "workbench":
-                self.controller.open_workbench()
+                self._open_workbench(now)
             elif action == "recenter":
                 self.scene.walk_target = self._home_pos
             elif action == "quit":
                 self.quit_flag = True
+            elif action.startswith("perform:") and self._live2d:
+                assert self.stage is not None
+                parts = action.split(":", 2)
+                if len(parts) == 3:
+                    kind_raw = parts[1]
+                    if kind_raw == "face":
+                        ok = self.stage.perform("face", parts[2], now)
+                    elif kind_raw == "prop":
+                        ok = self.stage.perform("prop", parts[2], now)
+                    elif kind_raw == "motion":
+                        ok = self.stage.perform("motion", parts[2], now)
+                    else:
+                        ok = False
+                    if not ok:
+                        self.scene.show_notice("这个表演暂时演不了。", now)
         self.next_frame = 0.0
 
     # —— 输入条回调 ——
@@ -408,6 +515,9 @@ class PetApp:
                 return
             self.scene.bubble = None
             self.scene.tool_label = "已提交回答"
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_question_answered(now)
             self.controller.answer(str(pending.get("question_id") or ""), answers)
             self.next_frame = 0.0
             return
@@ -419,6 +529,9 @@ class PetApp:
             self.scene.show_notice("我还在做上一件事，等它结束或按 Esc 叫停。", now)
         else:
             self.scene.start_task(cleaned, now)
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_submit(now)
         self.next_frame = 0.0
 
     def input_cancelled(self) -> None:
@@ -442,21 +555,40 @@ class PetApp:
     def _apply_event(self, event: dict[str, Any], now: float) -> None:
         kind = str(event.get("type") or "")
         if kind == "agent_event":
-            self.scene.handle_agent_event(str(event.get("name") or ""), event.get("data"), now)
+            name = str(event.get("name") or "")
+            data = event.get("data")
+            self.scene.handle_agent_event(name, data, now)
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_agent_event(name, data, now)
         elif kind == "trajectory":
             data = event.get("data")
             if isinstance(data, dict):
                 self.scene.handle_trajectory(data, now)
+                if self._live2d:
+                    assert self.stage is not None
+                    self.stage.on_trajectory(data, now)
         elif kind == "approvals":
-            self.scene.set_approvals(event.get("items"), now)
+            items = event.get("items")
+            self.scene.set_approvals(items, now)
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_approvals(items, now)
         elif kind == "questions":
-            self.scene.set_questions(event.get("items"), now)
+            items = event.get("items")
+            self.scene.set_questions(items, now)
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_questions(items, now)
         elif kind == "error":
             message = str(event.get("message") or "未知错误")
             if self.scene.working or self.scene.mode in {"idle", "done"}:
                 self.scene.fail(message, now)
             else:
                 self.scene.show_notice(message, now)
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_error(now)
         elif kind == "notice":
             self.scene.show_notice(str(event.get("message") or ""), now)
         elif kind == "session":
@@ -479,6 +611,9 @@ class PetApp:
         if self.scene.working:
             self.controller.cancel()
             self.scene.tool_label = "正在叫停"
+            if self._live2d:
+                assert self.stage is not None
+                self.stage.on_escape(now)
             self.next_frame = 0.0
             return
         if self.scene.close_menu() or self.scene.dismiss_bubble():
@@ -501,6 +636,50 @@ class PetApp:
             self.overlay.show()
             self.next_frame = 0.0
 
+    # —— Live2D 舞台（视线锚点 + 每帧推进） ——
+
+    def _gaze_anchors(self) -> GazeAnchors:
+        """把场景里的可见落点换算成屏幕坐标：鼠标 / 工具目标 / 气泡 / 输入条 / 用户。"""
+        scene = self.scene
+        mouse: tuple[float, float] | None = None
+        try:
+            mx, my = self.win32.cursor_pos()
+            mouse = (float(mx), float(my))
+        except Exception:
+            if self._last_mouse is not None:
+                mouse = (float(self._last_mouse[0]), float(self._last_mouse[1]))
+        target: tuple[float, float] | None = None
+        if scene.rings:
+            ring = scene.rings[-1]
+            target = (ring.x, ring.y)
+        elif scene.box_focus is not None:
+            rect, _ = scene.box_focus
+            target = rect.center
+        elif scene.focus is not None:
+            target = scene.focus.rect.center
+        pet_h = float(self.stage.pet_height) if self.stage is not None else self.renderer.sprite_h
+        bubble = (scene.pet_x, scene.pet_y - pet_h - 70.0)
+        anchor = scene.anchor
+        input_point = (anchor.x + anchor.w / 2.0, anchor.y + 120.0)
+        user_point = (anchor.x + anchor.w / 2.0, anchor.y + anchor.h * 0.52)
+        return GazeAnchors(
+            mouse=mouse,
+            target=target,
+            bubble=bubble,
+            input=input_point,
+            user=user_point,
+        )
+
+    def _tick_stage(self, now: float) -> None:
+        stage = self.stage
+        if stage is None or not stage.ready:
+            return
+        if now < self._next_stage_tick:
+            return
+        self._next_stage_tick = now + 1.0 / 60.0
+        face = (self.scene.pet_x, self.scene.pet_y - float(stage.pet_height) * 0.66)
+        stage.tick(now, face=face, anchors=self._gaze_anchors())
+
     # —— 帧循环 ——
 
     def run(self) -> int:
@@ -513,14 +692,25 @@ class PetApp:
                 now = time.time()
                 self.check_escape(now)
                 self.scene.tick(now)
+                self._tick_stage(now)
                 if self.overlay.visible and now >= self.next_frame:
-                    image = self.renderer.render(self.scene, now)
+                    live = self._live2d
+                    pet_image = self.stage.image if live and self.stage is not None else None
+                    image = self.renderer.render(self.scene, now, pet_image=pet_image)
                     self.last_image = image
                     self.overlay.push_frame(image)
-                    self.next_frame = now + self.scene.frame_interval()
+                    interval = (
+                        self.stage.frame_interval
+                        if live and self.stage is not None
+                        else self.scene.frame_interval()
+                    )
+                    self.next_frame = now + interval
                 self.win32.sleep(0.008)
         finally:
             self.controller.stop()
+            if self.stage is not None:
+                with contextlib.suppress(Exception):
+                    self.stage.stop()
             with contextlib.suppress(Exception):
                 self.input_bar.destroy()
             with contextlib.suppress(Exception):
@@ -583,7 +773,10 @@ def _resolve_backend(
     url: str | None = probe.url if probe.state == "running" else None
     if url is None:
         if not allow_spawn:
-            print(f"后端未运行（状态：{probe.state}）。先启动桌面应用，或去掉 --no-spawn。", file=sys.stderr)
+            print(
+                f"后端未运行（状态：{probe.state}）。先启动桌面应用，或去掉 --no-spawn。",
+                file=sys.stderr,
+            )
             return None
         force_new = probe.state in {"stale", "unreachable"}
         try:
@@ -665,13 +858,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-spawn", action="store_true", help="后端未运行时不自动拉起，直接报错退出"
     )
     parser.add_argument(
+        "--no-live2d", action="store_true", help="不启用 Live2D 动效，退回静态立绘（排障/低配机用）"
+    )
+    parser.add_argument(
         "--snapshot", metavar="PNG", help="只渲染一张演示帧保存为 PNG 后退出（不连后端）"
     )
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="登记登录自启：开机只启动桌宠（不弹工作台），点桌宠再开工作台",
+    )
+    parser.add_argument("--uninstall-autostart", action="store_true", help="取消桌宠开机自启")
+    parser.add_argument("--autostart-status", action="store_true", help="查看桌宠开机自启状态")
     return parser
+
+
+def _handle_autostart(args: argparse.Namespace) -> int:
+    """处理登录自启开关：不需要窗口/后端，只动当前用户的 Run 注册表项。"""
+    from universal_agent.interfaces.api.server import app_home
+    from universal_agent.interfaces.desktop.pet import autostart
+
+    if args.home:
+        os.environ["UA_HOME"] = args.home
+    if args.install_autostart:
+        ok, detail = autostart.install(app_home())
+    elif args.uninstall_autostart:
+        ok, detail = autostart.uninstall()
+    else:
+        ok, detail = autostart.status()
+    print(detail, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.install_autostart or args.uninstall_autostart or args.autostart_status:
+        return _handle_autostart(args)
     if args.snapshot:
         return _snapshot(Path(args.snapshot))
     if sys.platform != "win32":
@@ -709,11 +931,26 @@ def main(argv: list[str] | None = None) -> int:
     events: EventQueue = queue.Queue()
     controller = PetController(client, events, home=home, data_dir=data_dir, host=args.host)
 
+    stage: Live2dStage | None = None
+    if not args.no_live2d:
+        candidate = Live2dStage(now=time.time())
+        try:
+            if candidate.start():
+                stage = candidate
+            else:
+                print(f"Live2D 没起来，先用静态立绘：{candidate.error}", file=sys.stderr)
+        except Exception as exc:
+            print(f"Live2D 初始化失败，先用静态立绘：{exc}", file=sys.stderr)
+            with contextlib.suppress(Exception):
+                candidate.stop()
+
     app_ref: dict[str, PetApp] = {}
     overlay = win32.PetOverlayWindow(
         bounds=bounds,
         on_hit_test=lambda x, y: app_ref["app"].on_hit_test(x, y) if "app" in app_ref else False,
-        on_mouse=lambda kind, x, y: app_ref["app"].on_mouse(kind, x, y) if "app" in app_ref else None,
+        on_mouse=lambda kind, x, y: (
+            app_ref["app"].on_mouse(kind, x, y) if "app" in app_ref else None
+        ),
         on_hotkey=lambda: app_ref["app"].on_hotkey() if "app" in app_ref else None,
     )
 
@@ -734,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
         input_bar=input_bar,
         controller=controller,
         bounds=bounds,
+        stage=stage,
     )
     app_ref["app"] = app
     return app.run()

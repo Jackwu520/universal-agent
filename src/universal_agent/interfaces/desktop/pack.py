@@ -49,7 +49,11 @@ ICON = Path(__file__).with_name("assets") / "app.ico"
 SENSITIVE_JSON = (
     SRC / "universal_agent" / "world" / "mobile" / "services" / "sensitive_features.json"
 )
-PET_SPRITE = Path(__file__).with_name("assets") / "whale-girl.png"
+PET_ASSETS = Path(__file__).with_name("assets")
+PET_SPRITE = PET_ASSETS / "whale-girl.png"
+# Live2D 离屏渲染助手（C++/Cubism SDK 编译产物）：exe + 着色器。模型资产在
+# `assets/live2d/`，随 `PET_ASSETS` 整目录打包；没有它桌宠会自动退回静态立绘。
+PET_BIN = Path(__file__).with_name("pet") / "bin"
 DIST = ROOT / "dist" / APP_NAME
 BUILD = ROOT / "build"
 EXE = DIST / f"{APP_NAME}.exe"
@@ -129,9 +133,13 @@ def pyinstaller_args() -> list[str]:
         f"{FRONTEND_DIST}{os.pathsep}frontend/dist",
         "--add-data",
         f"{SENSITIVE_JSON}{os.pathsep}universal_agent/world/mobile/services",
-        # 桌宠精灵图：pet/app.py 按 __file__ 的上一级 assets/ 定位
+        # 桌宠素材：静态立绘 + Live2D 模型（assets/live2d）。pet 各模块按
+        # `__file__` 的上一级 assets/ 定位，整目录放进同一位置。
         "--add-data",
-        f"{PET_SPRITE}{os.pathsep}universal_agent/interfaces/desktop/assets",
+        f"{PET_ASSETS}{os.pathsep}universal_agent/interfaces/desktop/assets",
+        # Live2D helper 可执行文件与 FrameworkShaders：live2d_ipc.py 按模块同级的 bin/ 定位
+        "--add-data",
+        f"{PET_BIN}{os.pathsep}universal_agent/interfaces/desktop/pet/bin",
     ]
     for name in UVICORN_HIDDEN:
         args.extend(["--hidden-import", name])
@@ -146,6 +154,12 @@ def build() -> None:
         raise SystemExit(f"缺少运行时资源：{SENSITIVE_JSON}")
     if not PET_SPRITE.is_file():
         raise SystemExit(f"缺少桌宠素材：{PET_SPRITE}")
+    if not (PET_ASSETS / "live2d" / "c_0120" / "c_0120.model3.json").is_file():
+        raise SystemExit(f"缺少 Live2D 模型资产：{PET_ASSETS / 'live2d'}")
+    if not (PET_BIN / "live2d_helper.exe").is_file():
+        raise SystemExit(
+            f"缺少 live2d_helper.exe：{PET_BIN}（先运行 pet/live2d_helper/build.bat，桌宠会回退静态立绘）"
+        )
     # 让 PyInstaller --noconfirm 原地覆盖，不再整目录 rmtree：
     # 大目录删除慢且容易撞环境保护/文件锁。只清掉文件名带哈希的前端资源，
     # 避免旧 JS/CSS 混进新 zip。

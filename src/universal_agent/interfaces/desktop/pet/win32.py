@@ -602,9 +602,7 @@ class PetOverlayWindow:
             raise OSError("创建覆盖层位图失败")
         self._hbmp = hbmp
         w.gdi32.SelectObject(ctypes.c_void_p(self._hdc_mem), ctypes.c_void_p(hbmp))
-        self._hotkey_ok = bool(
-            w.user32.RegisterHotKey(ctypes.c_void_p(hwnd), 1, MOD_ALT, VK_SPACE)
-        )
+        self._hotkey_ok = bool(w.user32.RegisterHotKey(ctypes.c_void_p(hwnd), 1, MOD_ALT, VK_SPACE))
         self.visible = True
         self._push_point_dst = _POINT(left, top)
         self._push_point_src = _POINT(0, 0)
@@ -864,9 +862,7 @@ class InputBar:
             raise OSError("创建输入框失败")
         self.edit = edit
         if self._font:
-            w.user32.SendMessageW(
-                ctypes.c_void_p(edit), WM_SETFONT, ctypes.c_size_t(self._font), 1
-            )
+            w.user32.SendMessageW(ctypes.c_void_p(edit), WM_SETFONT, ctypes.c_size_t(self._font), 1)
         cue = ctypes.create_unicode_buffer("让桌宠去做点什么…  Enter 发送 · Esc 取消")
         with contextlib.suppress(Exception):
             w.user32.SendMessageW(
@@ -877,7 +873,9 @@ class InputBar:
             )
         prev = int(
             w.set_window_long(
-                ctypes.c_void_p(edit), GWLP_WNDPROC, ctypes.cast(_edit_proc_ref, ctypes.c_void_p).value or 0
+                ctypes.c_void_p(edit),
+                GWLP_WNDPROC,
+                ctypes.cast(_edit_proc_ref, ctypes.c_void_p).value or 0,
             )
         )
         _edit_prev[edit] = prev

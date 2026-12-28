@@ -197,9 +197,7 @@ def test_drain_events_applies_trajectory_agent_and_session_events() -> None:
     app, controller, *_ = _make_app()
     app.scene.start_task("打开必应搜天气", now=time.time())
     controller._events.put({"type": "session", "session_id": "s-9"})
-    controller._events.put(
-        {"type": "agent_event", "name": "agent/step-start", "data": {"step": 1}}
-    )
+    controller._events.put({"type": "agent_event", "name": "agent/step-start", "data": {"step": 1}})
     controller._events.put(
         {
             "type": "agent_event",
@@ -230,7 +228,11 @@ def test_drain_events_applies_trajectory_agent_and_session_events() -> None:
         }
     )
     controller._events.put(
-        {"type": "agent_event", "name": "agent/turn-end", "data": {"reason": "completed", "text": "好了"}}
+        {
+            "type": "agent_event",
+            "name": "agent/turn-end",
+            "data": {"reason": "completed", "text": "好了"},
+        }
     )
     app.drain_events()
 
@@ -248,7 +250,9 @@ def test_drain_events_maps_approvals_questions_error_and_notice() -> None:
     controller._events.put(
         {
             "type": "approvals",
-            "items": [{"tool_call_id": "c1", "tool": "run_command", "arguments": {}, "reason": "危险"}],
+            "items": [
+                {"tool_call_id": "c1", "tool": "run_command", "arguments": {}, "reason": "危险"}
+            ],
         }
     )
     controller._events.put(
@@ -287,7 +291,9 @@ def test_clicking_bubble_button_calls_controller() -> None:
         [
             Region("pet", 1500, 800, 100, 200),
             Region("bubble", 560, 360, 300, 140),
-            Region("button", 600, 400, 90, 34, {"action": "approve", "call_id": "c1", "label": "允许"}),
+            Region(
+                "button", 600, 400, 90, 34, {"action": "approve", "call_id": "c1", "label": "允许"}
+            ),
         ]
     )
     app.on_mouse("down", 620, 410)
@@ -312,15 +318,23 @@ def test_clicking_bubble_button_calls_controller() -> None:
     assert controller.answers == [("q1", ["A"])]
 
 
-def test_right_click_menu_quit_sets_flag_and_double_click_opens_workbench() -> None:
+def test_single_click_pet_opens_workbench_and_right_click_menu_quit() -> None:
     app, controller, *_ = _make_app()
     app.scene.set_regions([Region("pet", 1500, 800, 120, 220)])
     app.on_mouse("down", 1550, 900)
-    app.on_mouse("up", 1550, 900)  # 单击桌宠：无气泡可关，什么也不做
+    app.on_mouse("up", 1550, 900)  # 单击桌宠：没有气泡可关 → 打开工作台
+    assert controller.workbench == 1
     assert not app.quit_flag
 
+    # 紧跟着的双击落在冷却期里，不重复打开第二个窗口
     app.on_mouse("dblclick", 1550, 900)
     assert controller.workbench == 1
+
+    # 有气泡时单击先收气泡，不抢着打开工作台
+    app.scene.show_notice("提示内容", now=time.time())
+    app.on_mouse("down", 1550, 900)
+    app.on_mouse("up", 1550, 900)
+    assert app.scene.bubble is None and controller.workbench == 1
 
     app.on_mouse("rclick", 300, 300)
     assert app.scene.menu is not None

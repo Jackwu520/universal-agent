@@ -155,7 +155,11 @@ class BackendClient:
 
     def pending_approvals(self, session_id: str) -> list[dict[str, Any]]:
         payload = self._request("GET", f"/sessions/{session_id}/approvals")
-        return [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
+        return (
+            [item for item in payload if isinstance(item, dict)]
+            if isinstance(payload, list)
+            else []
+        )
 
     def decide(self, session_id: str, call_id: str, *, approved: bool) -> bool:
         payload = self._request(
@@ -167,7 +171,11 @@ class BackendClient:
 
     def pending_questions(self, session_id: str) -> list[dict[str, Any]]:
         payload = self._request("GET", f"/sessions/{session_id}/questions")
-        return [item for item in payload if isinstance(item, dict)] if isinstance(payload, list) else []
+        return (
+            [item for item in payload if isinstance(item, dict)]
+            if isinstance(payload, list)
+            else []
+        )
 
     def answer(self, session_id: str, question_id: str, answers: list[str]) -> bool:
         payload = self._request(

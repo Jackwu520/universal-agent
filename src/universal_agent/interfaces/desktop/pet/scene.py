@@ -213,9 +213,7 @@ def tool_label(name: str, arguments: Any) -> str:
 class Scene:
     """桌宠的全部可见状态。线程约定：只在 UI 线程（主循环）里读写。"""
 
-    def __init__(
-        self, view: Rect, *, now: float | None = None, anchor: Rect | None = None
-    ) -> None:
+    def __init__(self, view: Rect, *, now: float | None = None, anchor: Rect | None = None) -> None:
         now = time.time() if now is None else now
         self.view = view
         # 主屏锚点（`view` 是所有显示器拼成的虚拟桌面；多屏时初始站位、浏览器舞台、
