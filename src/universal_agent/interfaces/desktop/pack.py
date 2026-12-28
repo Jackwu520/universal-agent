@@ -140,9 +140,14 @@ def build() -> None:
         raise SystemExit(f"缺少应用图标：{ICON}")
     if not SENSITIVE_JSON.is_file():
         raise SystemExit(f"缺少运行时资源：{SENSITIVE_JSON}")
-    # 旧产物整个删掉：残留文件会被一起打进 zip，也容易看不出这次换没换成新的。
-    if DIST.exists():
-        shutil.rmtree(DIST)
+    # 让 PyInstaller --noconfirm 原地覆盖，不再整目录 rmtree：
+    # 大目录删除慢且容易撞环境保护/文件锁。只清掉文件名带哈希的前端资源，
+    # 避免旧 JS/CSS 混进新 zip。
+    old_assets = DIST / "_internal" / "frontend" / "dist" / "assets"
+    if old_assets.is_dir():
+        for item in old_assets.iterdir():
+            if item.is_file():
+                item.unlink()
     BUILD.mkdir(parents=True, exist_ok=True)
     print("打包中（约 30-90 秒）…", flush=True)
     proc = subprocess.run(

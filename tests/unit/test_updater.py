@@ -94,5 +94,42 @@ def test_download_setup_checks_sha256(tmp_path: Path, monkeypatch) -> None:
     assert dest.read_bytes() == payload
 
     manifest["sha256"] = "0" * 64
-    with pytest.raises(ValueError, match="SHA-256"):
+    with pytest.raises(OSError, match="SHA-256"):
         updater.download_setup(manifest, tmp_path)
+    assert not dest.exists()
+
+
+def test_download_setup_falls_back_to_mirror(tmp_path: Path, monkeypatch) -> None:
+    payload = b"mirror-binary"
+
+    class _Resp:
+        def __init__(self) -> None:
+            self.done = False
+
+        def read(self, _size: int = -1) -> bytes:
+            if self.done:
+                return b""
+            self.done = True
+            return payload
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def fake_urlopen(req, *_a, **_k):
+        if "primary.invalid" in req.full_url:
+            raise OSError("primary down")
+        return _Resp()
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    manifest = {
+        "version": "0.1.0.dev2",
+        "setup": "UniversalAgent-0.1.0.dev2-win64-Setup.exe",
+        "sha256": hashlib.sha256(payload).hexdigest(),
+        "download_url": "https://primary.invalid/setup.exe",
+        "mirrors": ["https://mirror.example.cn/setup.exe"],
+    }
+    dest = updater.download_setup(manifest, tmp_path)
+    assert dest.read_bytes() == payload
