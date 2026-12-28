@@ -41,6 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from universal_agent.config.settings import load_dotenv
 from universal_agent.interfaces.api.server import (
     APP_NAME,
     FORCE_NEW_REMEDIATION_DESKTOP,
@@ -283,19 +284,74 @@ def _log_tail(log_file: Path, lines: int = 26) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
-def render_error_page(home: Path, log_file: Path, detail: str) -> str:
-    """启动失败时给用户看的页面——而不是"双击没反应"。
+_MODEL_CONFIG_KEYS = ("UA_LLM_BASE_URL", "UA_LLM_MODEL", "UA_LLM_API_KEY")
 
-    首次启动必然走到这一步：新装的机器上没有 key，`Runtime.create()` 按设计
-    直接 `ConfigError`（不静默用默认网关）。此时**不能**让进程默默退出：
-    用户看到的必须是一句人话 + 该往哪个文件写什么。
+
+def _missing_model_keys(home: Path) -> list[str]:
+    """返回缺失的模型配置项，与 `LlmRegistry.from_env()` 的三项口径一致。
+
+    配置可能来自 `.env`、进程环境变量，也可能是设置面板写进受限存储的密钥
+    （`UA_LLM_API_KEY` 兼容 `OPENAI_API_KEY` 别名）。三项齐全就返回空列表，
+    此时启动失败不该再误报"还没有配置模型"。
     """
     env_file = home / ".env"
-    example = (
-        "UA_LLM_BASE_URL=https://api.example.com/v1\n"
-        "UA_LLM_API_KEY=sk-...\n"
-        "UA_LLM_MODEL=gpt-4o-mini"
-    )
+    from_file = load_dotenv(env_file) if env_file.is_file() else {}
+
+    def has(key: str) -> bool:
+        return bool(os.environ.get(key) or from_file.get(key))
+
+    stored_key = False
+    store_file = home / "data" / "env_vars.json"
+    if store_file.is_file():
+        try:
+            variables = json.loads(store_file.read_text(encoding="utf-8")).get("variables")
+        except (OSError, ValueError):
+            variables = None
+        if isinstance(variables, dict):
+            stored_key = any(
+                isinstance(variables.get(key), dict) and bool(variables[key].get("value"))
+                for key in ("UA_LLM_API_KEY", "OPENAI_API_KEY")
+            )
+    present = {
+        "UA_LLM_BASE_URL": has("UA_LLM_BASE_URL"),
+        "UA_LLM_MODEL": has("UA_LLM_MODEL"),
+        "UA_LLM_API_KEY": has("UA_LLM_API_KEY") or has("OPENAI_API_KEY") or stored_key,
+    }
+    return [key for key in _MODEL_CONFIG_KEYS if not present[key]]
+
+
+def render_error_page(
+    home: Path, log_file: Path, detail: str, spawn_log: Path | None = None
+) -> str:
+    """启动失败时给用户看的页面——而不是"双击没反应"。
+
+    只有真的缺模型配置时才给配置指引；已配置齐全却启动失败时如实展示
+    后端输出与日志位置，避免把端口/依赖/运行时错误误报成"没配模型"。
+    """
+    env_file = home / ".env"
+    missing = _missing_model_keys(home)
+    if missing:
+        intro = (
+            f"<p>最可能的原因：还缺少模型配置（<code>{', '.join(missing)}</code>）。"
+            "桌面版不会替你猜一个网关，缺配置时启动即失败——连错地址比启动失败难查得多。</p>"
+            "<ol>"
+            f"  <li>新建或编辑文件 <code>{html.escape(str(env_file))}</code></li>"
+            "  <li>补齐下面三行（把值换成你自己的）：</li>"
+            "</ol>"
+            "<pre>UA_LLM_BASE_URL=https://api.example.com/v1\n"
+            "UA_LLM_API_KEY=sk-...\n"
+            "UA_LLM_MODEL=gpt-4o-mini</pre>"
+        )
+    else:
+        intro = (
+            "<p>后端进程启动时出错。检测到模型三项配置已齐全，"
+            "因此这不是「缺少模型配置」导致的；请按下方后端输出与日志定位具体原因"
+            "（例如网关地址不可达、端口/控制文件异常或依赖缺失）。</p>"
+        )
+
+    extra = ""
+    if spawn_log is not None:
+        extra = f"；后端输出：<code>{html.escape(str(spawn_log))}</code>"
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>启动失败</title>
 <style>
@@ -312,15 +368,9 @@ def render_error_page(home: Path, log_file: Path, detail: str) -> str:
   li {{ margin-bottom: 6px; }}
 </style></head><body>
 <h1>后端没能启动</h1>
-<p>最可能的原因：还没有配置模型。桌面版不会替你猜一个网关，
-   缺配置时启动即失败——连错地址比启动失败难查得多。</p>
-<ol>
-  <li>新建文件 <code>{env_file}</code></li>
-  <li>写入下面三行（把值换成你自己的）：</li>
-</ol>
-<pre>{example}</pre>
-<p class="k">保存后重新打开本程序。数据目录：<code>{html.escape(str(home))}</code><br>
-完整日志：<code>{html.escape(str(log_file))}</code></p>
+{intro}
+<p class="k">数据目录：<code>{html.escape(str(home))}</code><br>
+完整日志：<code>{html.escape(str(log_file))}</code>{extra}</p>
 <pre>{html.escape(detail)}</pre>
 </body></html>"""
 
@@ -573,16 +623,36 @@ def main(argv: list[str] | None = None) -> int:
                 url = wait_for_backend(data_dir, args.host, proc=proc)
             except Exception as exc:
                 _log.error("后端启动失败：%s", exc)
-                # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
-                # 进程静默退出的表现就是"双击图标，什么也没发生"。
-                page = render_error_page(home, log_file, _log_tail(log_file))
-                if args.shell == "webview":
-                    run_window(html=page, debug=args.debug)
+                # 快速连点会拉起多个客户端输掉单写者锁：失败的那一进程先退出，
+                # 胜出的后端常晚 1~2s 才就绪。短等重探，能连上就别弹错误页。
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    url = running_instance(data_dir, args.host)
+                    if url is not None:
+                        _log.info("后端已由另一实例就绪，直接连接 %s", url)
+                        break
+                    time.sleep(0.15)
                 else:
-                    page_file = paths["logs"] / "startup-error.html"
-                    page_file.write_text(page, encoding="utf-8")
-                    run_edge_app(page_file.as_uri(), home=home)
-                return 1
+                    # 开窗是这里**唯一**能把话说清楚的地方：打包后没有控制台，
+                    # 进程静默退出的表现就是"双击图标，什么也没发生"。
+                    spawn_log = home / "logs" / "backend-spawn.log"
+                    detail = "\n".join(
+                        part
+                        for part in (
+                            str(exc),
+                            _log_tail(spawn_log, 16),
+                            _log_tail(log_file, 16),
+                        )
+                        if part
+                    )
+                    page = render_error_page(home, log_file, detail, spawn_log=spawn_log)
+                    if args.shell == "webview":
+                        run_window(html=page, debug=args.debug)
+                    else:
+                        page_file = paths["logs"] / "startup-error.html"
+                        page_file.write_text(page, encoding="utf-8")
+                        run_edge_app(page_file.as_uri(), home=home)
+                    return 1
             _log.info("后端就绪 %s", url)
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。

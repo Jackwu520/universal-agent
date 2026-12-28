@@ -733,20 +733,30 @@ def spawn_backend(
     if src.is_dir():
         previous = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = str(src) + (os.pathsep + previous if previous else "")
-    kwargs: dict[str, Any] = {
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+    # 打包后没有控制台：后端在配置加载/导入阶段崩在 stderr 上，DEVNULL 会让
+    # 退出码 5 变成无头悬案。落一份独立 spawn 日志，和 app.log 分开看。
+    log_dir = home / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    spawn_log = log_dir / "backend-spawn.log"
+    with spawn_log.open("ab") as log_handle:
+        log_handle.write(
+            f"\n=== spawn backend {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode()
         )
-    else:
-        kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+        log_handle.flush()
+        kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_handle,
+            "stderr": subprocess.STDOUT,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            kwargs["start_new_session"] = True
+        return subprocess.Popen(cmd, **kwargs)
 
 
 def wait_for_backend(
@@ -766,7 +776,18 @@ def wait_for_backend(
             url = running_instance(data_dir, host)
             if url is not None:
                 return url
-            raise RuntimeError(f"后端进程提前退出（退出码 {proc.returncode}）")
+            spawn_log = data_dir.parent / "logs" / "backend-spawn.log"
+            tail = ""
+            try:
+                tail = "\n".join(
+                    spawn_log.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+                )
+            except OSError:
+                pass
+            hint = f"；最近输出见 {spawn_log}"
+            if tail:
+                hint += f"\n{tail}"
+            raise RuntimeError(f"后端进程提前退出（退出码 {proc.returncode}）{hint}")
         time.sleep(0.05)
     raise RuntimeError(f"后端 {timeout_s:.0f}s 内没有就绪，看日志 app.log")
 
