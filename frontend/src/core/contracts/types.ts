@@ -76,6 +76,8 @@ export interface SessionMeta {
   format_version: number
   /** 会话绑定的模型档案 id（models.json）；null/缺省 = 跟随默认模型。 */
   model_id?: string | null
+  /** 会话绑定的外部智能体 id（Agent Hub）；null/缺省 = 内置阿墨。 */
+  agent_id?: string | null
 }
 
 /** 落盘事件的信封：seq 连续、type 是闭集、data 是载荷。 */
@@ -1538,6 +1540,8 @@ export interface AgentCard {
   version: string | null
   executable: string | null
   command?: string | null
+  /** 是否已适配会话内单聊（M1：Claude Code / Codex）。 */
+  chat_supported?: boolean
 }
 
 export interface AgentHubView {

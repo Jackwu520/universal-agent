@@ -4,6 +4,7 @@ import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
 import { QuotaCard } from '../../avatar/QuotaCard'
 import { api } from '../../core/api/client'
 import type {
+  AgentCard,
   AttachmentRef,
   AttachmentUploadResult,
   ModelsView,
@@ -46,6 +47,12 @@ interface ComposerProps {
   modelId?: string | null
   /** 切换当前会话使用的模型（下一轮生效）；不传则不显示模型切换。 */
   onModelChange?: (modelId: string | null) => void | Promise<void>
+  /** 可选的外部智能体（已安装、已启用且已适配单聊；空数组则只显示内置阿墨）。 */
+  agents?: AgentCard[]
+  /** 当前会话绑定的外部智能体 id；null/缺省 = 内置阿墨。 */
+  agentId?: string | null
+  /** 切换当前会话绑定的智能体（下一轮生效）；不传则不显示智能体选择器。 */
+  onAgentChange?: (agentId: string | null) => void | Promise<void>
 }
 
 /** 一次语音输入会话（录音采集 + 识别 WS）；`gen` 用于丢弃被取消后的迟到回调。 */
@@ -117,6 +124,9 @@ export function Composer({
   sessionId,
   modelId,
   onModelChange,
+  agents,
+  agentId,
+  onAgentChange,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [quotaOpen, setQuotaOpen] = useState(false)
@@ -124,6 +134,9 @@ export function Composer({
   const [modelOpen, setModelOpen] = useState(false)
   const [modelBusy, setModelBusy] = useState(false)
   const modelRef = useRef<HTMLDivElement>(null)
+  const [agentOpen, setAgentOpen] = useState(false)
+  const [agentBusy, setAgentBusy] = useState(false)
+  const agentRef = useRef<HTMLDivElement>(null)
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [dragOver, setDragOver] = useState(false)
   const [notice, setNotice] = useState('')
@@ -151,9 +164,11 @@ export function Composer({
     }
   }, [])
 
-  // 点菜单外面收起模型下拉。
+  // 点菜单外面收起模型下拉 / 智能体下拉。
   const closeModel = useCallback(() => setModelOpen(false), [])
   useClickOutside(modelRef, modelOpen, closeModel, { event: 'mousedown' })
+  const closeAgent = useCallback(() => setAgentOpen(false), [])
+  useClickOutside(agentRef, agentOpen, closeAgent, { event: 'mousedown' })
   const voiceRef = useRef<VoiceSession | null>(null)
   const voiceGen = useRef(0)
   const finalTimer = useRef<number | null>(null)
@@ -472,6 +487,38 @@ export function Composer({
   const showModelPicker =
     catalog !== null && modelOptions.length > 0 && typeof onModelChange === 'function'
 
+  // 智能体选择器：外部智能体（如 Claude Code / Codex）由该 CLI 自己管理凭据与权限，
+  // 选中后隐藏模型、权限等只对内置阿墨生效的控件。
+  const agentOptions = agents ?? []
+  const showAgentPicker =
+    typeof onAgentChange === 'function' && (agentOptions.length > 0 || Boolean(agentId))
+  const activeAgent = agentId ? (agentOptions.find((item) => item.id === agentId) ?? null) : null
+  const agentLabel = agentId ? (activeAgent?.name ?? agentId) : '阿墨'
+  const external = Boolean(agentId)
+
+  async function chooseAgent(nextId: string | null) {
+    if (agentBusy) return
+    if (nextId === (agentId ?? null)) {
+      setAgentOpen(false)
+      return
+    }
+    if (!onAgentChange) return
+    setAgentBusy(true)
+    setNotice('')
+    try {
+      await onAgentChange(nextId)
+      setAgentOpen(false)
+      const label = nextId
+        ? (agentOptions.find((item) => item.id === nextId)?.name ?? nextId)
+        : '阿墨'
+      setNotice(`已切换到 ${label}，下一轮生效`)
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err))
+    } finally {
+      setAgentBusy(false)
+    }
+  }
+
   async function chooseModel(nextId: string | null) {
     if (modelBusy) return
     // 点已选中的那项只是收起菜单，不发请求。
@@ -498,6 +545,8 @@ export function Composer({
     if ((!value && !readyRefs.length) || disabled || uploading) return
     stopAnnounce()
     if (streaming) {
+      // 外部智能体运行中不支持插话：等本轮结束或先点停止。
+      if (external) return
       onSteer(value || '（附件）')
       setText('')
       return
@@ -594,9 +643,13 @@ export function Composer({
             placeholder={
               disabled
                 ? '先选择一个会话'
-                : streaming
-                  ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
-                  : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
+                : external && streaming
+                  ? `${agentLabel} 运行中：本轮结束后再发下一条，或点停止`
+                  : external
+                    ? `给 ${agentLabel} 发消息（Enter 发送；凭据与权限由它自己管理）`
+                    : streaming
+                      ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
+                      : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
             }
             disabled={disabled}
             aria-expanded={paletteOpen}
@@ -706,7 +759,7 @@ export function Composer({
           )}
           {voicePhase !== 'idle' ? (
             <div className="composer__running">
-              {streaming && text.trim() ? (
+              {streaming && text.trim() && !external ? (
                 <button
                   className="composer__steer"
                   onClick={submit}
@@ -742,7 +795,7 @@ export function Composer({
             </div>
           ) : streaming ? (
             <div className="composer__running">
-              {text.trim() ? (
+              {text.trim() && !external ? (
                 <button
                   className="composer__steer"
                   onClick={submit}
@@ -784,8 +837,66 @@ export function Composer({
             <Icon name="paperclip" size={13} />
             <span>附件</span>
           </button>
-          <PermissionPicker value={permission} onChange={onPermissionChange} />
-          {showModelPicker && (
+          {showAgentPicker && (
+            <div className="composer__model composer__agent" ref={agentRef}>
+              <button
+                type="button"
+                className={`composer__model-btn${agentOpen ? ' is-on' : ''}`}
+                aria-haspopup="listbox"
+                aria-expanded={agentOpen}
+                disabled={agentBusy || streaming}
+                onClick={() => setAgentOpen((prev) => !prev)}
+                title="切换当前会话由谁回答（下一轮生效）"
+              >
+                <Icon name={external ? 'zap' : 'sparkles'} size={12} />
+                <span className="composer__model-name">{agentLabel}</span>
+                {external && <span className="composer__model-tag">外部</span>}
+                <Icon name="chevronDown" size={12} />
+              </button>
+              {agentOpen && (
+                <div className="modelmenu" role="listbox" aria-label="选择当前会话使用的智能体">
+                  <div className="modelmenu__head">
+                    <span>本会话由谁回答</span>
+                    <span className="faint small">切换后下一轮生效</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!agentId}
+                    className={`modelmenu__item${!agentId ? ' is-on' : ''}`}
+                    onClick={() => void chooseAgent(null)}
+                  >
+                    <span className="modelmenu__text">
+                      <b>阿墨（内置）</b>
+                      <span className="small faint">使用本应用的模型与工具权限</span>
+                    </span>
+                    {!agentId && <Icon name="check" size={14} />}
+                  </button>
+                  {agentOptions.map((agent) => (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      role="option"
+                      aria-selected={agentId === agent.id}
+                      className={`modelmenu__item${agentId === agent.id ? ' is-on' : ''}`}
+                      onClick={() => void chooseAgent(agent.id)}
+                    >
+                      <span className="modelmenu__text">
+                        <b>{agent.name}</b>
+                        <span className="small faint">
+                          {agent.vendor}
+                          {agent.version ? ` · ${agent.version}` : ''} · 凭据与权限由它自己管理
+                        </span>
+                      </span>
+                      {agentId === agent.id && <Icon name="check" size={14} />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {!external && <PermissionPicker value={permission} onChange={onPermissionChange} />}
+          {showModelPicker && !external && (
             <div className="composer__model" ref={modelRef}>
               <button
                 type="button"
@@ -857,8 +968,14 @@ export function Composer({
             <span className="composer__quota-text">阿墨账本</span>
           </button>
           <span className="composer__meta">
+            {external && (
+              <span className="composer__agent-hint faint small">
+                凭据与权限由 {agentLabel} 自己管理
+              </span>
+            )}
             <span className="composer__kbd">
-              <kbd>Enter</kbd> {streaming ? '插话' : '发送'} · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
+              <kbd>Enter</kbd> {streaming && !external ? '插话' : '发送'} · <kbd>Shift</kbd> +{' '}
+              <kbd>Enter</kbd> 换行
             </span>
             {text.length > 0 && <span className="composer__count">{text.length} 字</span>}
           </span>

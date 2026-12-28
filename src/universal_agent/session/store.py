@@ -116,6 +116,11 @@ class SessionMeta(StrictModel):
     personal: bool = False
     # 会话级模型选择（`models.json` 档案 id）。None = 跟随默认模型；子代理会话继承父会话。
     model_id: str | None = None
+    # 外部智能体单聊绑定（Agent Hub M1）：agent_id 为 agenthub 卡片 id（如 `claude-code`），
+    # None = 使用内置阿墨运行时。绑定后该会话的轮次由对应外部 CLI 适配器执行。
+    agent_id: str | None = None
+    # 外部 CLI 自己的会话/线程 id（续聊用）；由适配器从 CLI 输出中提取并回写。
+    agent_thread: str | None = None
     format_version: int = FORMAT_VERSION
 
 

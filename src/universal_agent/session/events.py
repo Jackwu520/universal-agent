@@ -325,6 +325,8 @@ class TurnEndData(StrictModel):
     reason: TurnEndReason
     error: dict[str, JsonValue] | None = None
     cancel_cause: str | None = None
+    # 本轮累计用量（外部智能体适配器没有逐步 assistant/message usage 时在此汇总）。
+    usage: dict[str, JsonValue] | None = None
 
 
 class StepStartData(StrictModel):

@@ -100,6 +100,7 @@ class SessionLog:
         readonly: bool = False,
         personal: bool = False,
         model_id: str | None = None,
+        agent_id: str | None = None,
     ) -> SessionLog:
         meta = new_meta(session_id, created=clock.now(), title=title, cwd=cwd)
         update: dict[str, object] = {}
@@ -111,6 +112,8 @@ class SessionLog:
             update["personal"] = True
         if model_id:
             update["model_id"] = model_id
+        if agent_id:
+            update["agent_id"] = agent_id
         if update:
             meta = meta.model_copy(update=update)
         await store.create(meta)
@@ -139,6 +142,10 @@ class SessionLog:
     @property
     def meta(self) -> SessionMeta:
         return self._meta
+
+    def set_meta(self, meta: SessionMeta) -> None:
+        """替换内存里的会话元数据（调用方负责已写盘），让同一份 log 立即看到新值。"""
+        self._meta = meta
 
     @property
     def events(self) -> Sequence[SessionEvent]:
@@ -318,9 +325,14 @@ class SessionLog:
         *,
         error: dict[str, JsonValue] | None = None,
         cancel_cause: str | None = None,
+        usage: Usage | None = None,
     ) -> SessionEvent:
         payload = TurnEndData(
-            turn=turn, reason=reason, error=error, cancel_cause=cancel_cause
+            turn=turn,
+            reason=reason,
+            error=error,
+            cancel_cause=cancel_cause,
+            usage=usage.model_dump(mode="json") if usage is not None else None,
         ).model_dump(mode="json", exclude_none=True)
         return self.append(SessionEventType.TURN_END, payload)
 

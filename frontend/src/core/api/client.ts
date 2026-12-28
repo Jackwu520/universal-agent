@@ -299,6 +299,7 @@ export const api = {
           workspaceRoot?: string
           modelId?: string | null
           worktree?: boolean
+          agentId?: string | null
         },
   ) => {
     const options: {
@@ -307,6 +308,7 @@ export const api = {
       workspaceRoot?: string
       modelId?: string | null
       worktree?: boolean
+      agentId?: string | null
     } =
       typeof input === 'string' || input === undefined
         ? { title: input, personal: true }
@@ -319,6 +321,7 @@ export const api = {
         ...(options.workspaceRoot ? { workspace_root: options.workspaceRoot } : {}),
         ...(options.modelId ? { model_id: options.modelId } : {}),
         ...(options.worktree ? { worktree: true } : {}),
+        ...(options.agentId ? { agent_id: options.agentId } : {}),
       }),
     })
   },
@@ -986,6 +989,13 @@ export const api = {
     request<SessionMeta>(`/sessions/${encodeURIComponent(sessionId)}/model`, {
       method: 'PATCH',
       body: JSON.stringify({ model_id: modelId }),
+    }),
+
+  /** 切换会话绑定的智能体：agentId=null 回到内置阿墨（下一轮生效）。 */
+  setSessionAgent: (sessionId: string, agentId: string | null) =>
+    request<SessionMeta>(`/sessions/${encodeURIComponent(sessionId)}/agent`, {
+      method: 'PATCH',
+      body: JSON.stringify({ agent_id: agentId }),
     }),
 
   setWorld: (name: string, enabled: boolean) =>

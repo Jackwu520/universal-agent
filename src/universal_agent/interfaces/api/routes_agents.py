@@ -11,6 +11,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from universal_agent.agenthub.adapters import SUPPORTED_CHAT_AGENTS
 from universal_agent.agenthub.store import (
     AgentHubError,
     AgentHubStore,
@@ -63,35 +64,43 @@ def register_agent_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
             raise feature_unavailable("agenthub", "智能体发现不可用（当前运行时未提供数据目录）。")
         return AgentHubStore(data_dir)
 
+    def _chat_ready(view: dict[str, Any]) -> dict[str, Any]:
+        # 只有已适配的智能体才能作为会话单聊对象（M1：Claude Code / Codex）。
+        for item in view.get("items", []):
+            item["chat_supported"] = item.get("id") in SUPPORTED_CHAT_AGENTS
+        return view
+
     @router.get("/agenthub/agents", dependencies=admin_dependencies)
     def list_agents() -> dict[str, Any]:
         try:
-            return _store().view()
+            return _chat_ready(_store().view())
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
 
     @router.post("/agenthub/scan", dependencies=write_dependencies)
     def scan_agents() -> dict[str, Any]:
         try:
-            return _store().view(rescan=True)
+            return _chat_ready(_store().view(rescan=True))
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
 
     @router.patch("/agenthub/agents/{agent_id}", dependencies=write_dependencies)
     def toggle_agent(agent_id: str, payload: AgentToggleRequest) -> dict[str, Any]:
         try:
-            return _store().set_enabled(agent_id, payload.enabled)
+            return _chat_ready(_store().set_enabled(agent_id, payload.enabled))
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
 
     @router.post("/agenthub/agents/custom", status_code=201, dependencies=write_dependencies)
     def create_custom_agent(payload: CustomAgentRequest) -> dict[str, Any]:
         try:
-            return _store().add_custom(
-                payload.name,
-                payload.command,
-                payload.description,
-                payload.protocol,
+            return _chat_ready(
+                _store().add_custom(
+                    payload.name,
+                    payload.command,
+                    payload.description,
+                    payload.protocol,
+                )
             )
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
@@ -99,7 +108,7 @@ def register_agent_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
     @router.delete("/agenthub/agents/{agent_id}", dependencies=write_dependencies)
     def delete_custom_agent(agent_id: str) -> dict[str, Any]:
         try:
-            return _store().remove_custom(agent_id)
+            return _chat_ready(_store().remove_custom(agent_id))
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
 

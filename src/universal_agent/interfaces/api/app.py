@@ -56,6 +56,9 @@ from universal_agent.agent.runtime_events import (
     EVENT_TURN_END,
     EVENT_TURN_START,
 )
+from universal_agent.agenthub import adapters as agent_adapters
+from universal_agent.agenthub.runner import ExternalRunHandle, run_external_turn
+from universal_agent.agenthub.store import AgentHubStore
 from universal_agent.bootstrap.application import Runtime, WorkspaceBindingError
 from universal_agent.bootstrap.lifecycle import (
     LifecycleState,
@@ -129,6 +132,7 @@ from universal_agent.interfaces.api.requests import (
     QuestionAnswerRequest,
     RenameSession,
     SendMessage,
+    SessionAgentPatch,
     SessionModelPatch,
     SessionWorkspacePatch,
     SettingsPatch,
@@ -458,7 +462,9 @@ class AppState:
         # 自己（asyncio.Lock 不可重入）。而 `/inject` 根本不持 turn 锁，它同样会建
         # 常驻 Agent——两条路要在"建"这一步串起来，才能保证只有一个写入者。
         self.create_locks: dict[str, asyncio.Lock] = {}
-        self.runners: dict[str, Agent] = {}
+        # 正在跑的轮次句柄：内置 Agent 或外部智能体适配器的 ExternalRunHandle。
+        # `/cancel` 只依赖 `.cancel(cause, reason=...)` 这一个约定。
+        self.runners: dict[str, Any] = {}
         # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
         # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
         self.interactive_sessions: set[str] = set()
@@ -1543,6 +1549,8 @@ def create_app(
                 status_code=400,
                 detail="Git Worktree 需要绑定项目仓库：请先选择本机 Git 项目文件夹",
             )
+        if payload.agent_id:
+            _external_card(payload.agent_id)
         candidate: Path | None = None
         current_root = rt.execution.workspace.root
         current_route = rt.worktrees.git_route(current_root) if rt.worktrees is not None else None
@@ -1618,6 +1626,7 @@ def create_app(
             personal=payload.personal,
             cwd=candidate or default_root,
             model_id=payload.model_id or None,
+            agent_id=payload.agent_id or None,
         )
         if payload.worktree:
             assert rt.worktrees is not None and candidate is not None
@@ -1998,6 +2007,95 @@ def create_app(
                 raise _change_http_error(exc) from exc
             return dict(result)
 
+    def _external_card(agent_id: str) -> tuple[dict[str, Any], str]:
+        """校验外部智能体可用于单聊，返回 `(卡片刻表, 可执行文件路径)`。
+
+        凭据与权限由外部 CLI 自己管理：这里只确认它已安装、已启用且适配器已支持。
+        """
+        if not agent_adapters.is_chat_supported(agent_id):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "AGENT_NOT_CHAT_SUPPORTED",
+                    "message": "该智能体暂不支持会话内单聊（当前支持：Claude Code、Codex）",
+                },
+            )
+        try:
+            view = AgentHubStore(state.settings.data_dir).view()
+        except Exception as exc:  # pragma: no cover - 存储损坏/权限异常降级为不可用
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "AGENT_UNAVAILABLE", "message": f"读取智能体列表失败：{exc}"},
+            ) from exc
+        card = next(
+            (item for item in view.get("items", []) if item.get("id") == agent_id),
+            None,
+        )
+        if card is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "AGENT_NOT_FOUND", "message": f"未找到智能体：{agent_id}"},
+            )
+        if not card.get("available"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "AGENT_UNAVAILABLE",
+                    "message": f"智能体未安装或不可用：{card.get('name') or agent_id}",
+                },
+            )
+        if not card.get("enabled"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "AGENT_DISABLED",
+                    "message": f"智能体已停用：{card.get('name') or agent_id}",
+                },
+            )
+        executable = str(card.get("executable") or "")
+        if not executable:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "AGENT_UNAVAILABLE",
+                    "message": f"未找到可执行文件：{card.get('name') or agent_id}",
+                },
+            )
+        return card, executable
+
+    async def _run_external_session(
+        rt: Runtime,
+        session_id: str,
+        log: SessionLog,
+        text: str,
+        *,
+        emit: Callable[[str, Any], Awaitable[None]],
+    ) -> Any:
+        """跑一轮外部智能体单聊（调用方已持有会话 turn 锁）。"""
+        agent_id = log.meta.agent_id
+        if not agent_id:  # pragma: no cover - 调用方只在已绑定时进入
+            raise HTTPException(status_code=409, detail="会话未绑定外部智能体")
+        _card, executable = _external_card(agent_id)
+        handle = ExternalRunHandle(agent_id)
+        state.runners[session_id] = handle
+        try:
+            return await run_external_turn(
+                runtime=rt,
+                log=log,
+                agent_id=agent_id,
+                executable=executable,
+                prompt=text,
+                emit=emit,
+                handle=handle,
+                workdir=_session_workspace(log, rt),
+            )
+        finally:
+            if state.runners.get(session_id) is handle:
+                state.runners.pop(session_id, None)
+
+    async def _noop_emit(_name: str, _payload: Any) -> None:
+        return None
+
     async def _resident(
         rt: Runtime,
         session_id: str,
@@ -2094,6 +2192,15 @@ def create_app(
             # 走到这里才叫"确认没有活动写入者"：本进程此刻既不持有这个会话的 Agent，
             # 也没有正在建的（创建被 create-lock 串起来）。只有此刻才允许修日志——
             # 修复是**追加事件**，在有活动写入者时做，等于给事件流塞重复 seq。
+            pre = await _open(rt, session_id)
+            if pre.meta.agent_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "EXTERNAL_AGENT_SESSION",
+                        "message": "该会话已绑定外部智能体，请通过对话接口（/stream）发消息",
+                    },
+                )
             log = await _open(rt, session_id, recover=True)
             _assert_workspace(log)
             agent = rt.agent(
@@ -2389,6 +2496,12 @@ def create_app(
             # 用户实时请求在场：心跳交互探针据此让位（结束即移除，不把后台自己算进来）。
             state.interactive_sessions.add(session_id)
             try:
+                probe_log = await _open(rt, session_id)
+                if probe_log.meta.agent_id:
+                    result = await _run_external_session(
+                        rt, session_id, probe_log, payload.text, emit=_noop_emit
+                    )
+                    return result.model_dump(mode="json")
                 log, agent = await _resident(
                     rt, session_id, permission=payload.permission, max_steps=payload.max_steps
                 )
@@ -2430,13 +2543,27 @@ def create_app(
         lock = state.lock(session_id)
         if lock.locked():
             raise HTTPException(status_code=409, detail="session is already running a turn")
+        # 只读预检：外部智能体不可用时直接 4xx，不让 200 的 SSE 里才冒出错误提示。
+        peek = await _open(rt, session_id)
+        if peek.meta.agent_id:
+            _external_card(peek.meta.agent_id)
 
         bus = TypedEventBus()
+        active_log: dict[str, Any] = {}
 
         async def run_turn() -> Any:
             async with lock:
                 state.interactive_sessions.add(session_id)
                 try:
+                    # 外部智能体会话：不建常驻内置 Agent，直接拉起外部 CLI 跑一轮。
+                    # 日志只在锁内取（单写入者约束与内置路径一致）。
+                    if session_id not in state.residents:
+                        probe = await _open(rt, session_id)
+                        if probe.meta.agent_id:
+                            active_log["log"] = probe
+                            return await _run_external_session(
+                                rt, session_id, probe, payload.text, emit=bus.emit
+                            )
                     # 必须在锁内取常驻 Agent。若在锁外取，两个并发请求会各自拿到同一份旧快照；
                     # 前一个 turn 写完后，后一个仍从旧 seq 继续追加，事件流出现重复 seq，
                     # 整个会话再也无法读取。
@@ -2473,9 +2600,10 @@ def create_app(
             def flush_control_frames() -> list[bytes]:
                 nonlocal cursor
                 cached = state.residents.get(session_id)
-                if cached is None:
+                log_obj = cached[0] if cached is not None else active_log.get("log")
+                if log_obj is None:
                     return []
-                events = cached[0].events
+                events = log_obj.events
                 frames: list[bytes] = []
                 for event in list(events):
                     if event.seq <= cursor:
@@ -2535,6 +2663,15 @@ def create_app(
         那不是查询，是探测。`resident: false` 表示这个会话还没有常驻 Agent（从没跑过 turn），
         此时它必然空闲，但 inbox 也是空的。
         """
+        runner = state.runners.get(session_id)
+        if isinstance(runner, ExternalRunHandle):
+            return {
+                "resident": False,
+                "external_agent": runner.agent_id,
+                "status": str(AgentStatus.RUNNING),
+                "pending_next_turn": 0,
+                "pending_next_step": 0,
+            }
         cached = state.residents.get(session_id)
         if cached is None:
             return {
@@ -2558,6 +2695,10 @@ def create_app(
         空闲时返回 409 而不是替它启动一个 turn——"插话"不该凭空花一次模型调用。
         想在空闲时说话，用 `/messages`。
         """
+        if isinstance(state.runners.get(session_id), ExternalRunHandle):
+            raise HTTPException(
+                status_code=409, detail="外部智能体运行时不支持插话；请等待本轮结束或先取消"
+            )
         cached = state.residents.get(session_id)
         if cached is None or cached[1].status is not AgentStatus.RUNNING:
             raise HTTPException(
@@ -2893,6 +3034,36 @@ def create_app(
             state.stale.discard(session_id)
         elif cached is not None:
             state.stale.add(session_id)
+        return cast(dict[str, Any], meta.model_dump(mode="json"))
+
+    @api.patch("/sessions/{session_id}/agent", dependencies=_ADMIN_WITH_ORIGIN)
+    async def set_session_agent(session_id: str, payload: SessionAgentPatch) -> dict[str, Any]:
+        """切换会话绑定的智能体（下一轮生效）：`agent_id=null` 回到内置阿墨。"""
+        rt = get_runtime()
+        if state.lock(session_id).locked() or session_id in state.runners:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "SESSION_BUSY", "message": "会话正在运行，无法切换智能体"},
+            )
+        log = await _open(rt, session_id)
+        agent_id = (payload.agent_id or "").strip() or None
+        if agent_id is not None:
+            _external_card(agent_id)
+        updates: dict[str, Any] = {"agent_id": agent_id}
+        if agent_id != log.meta.agent_id:
+            # 换了智能体：旧的外部 CLI 线程 id 不再有效，必须清掉重新续聊。
+            updates["agent_thread"] = None
+        meta = log.meta.model_copy(update=updates)
+        await rt.store.update_meta(meta)
+        # 常驻 Agent 记着旧身份：空闲的直接丢掉，下一轮按新绑定重建；
+        # 忙的请求上面已经 409 拒绝，这里只做兜底标记。
+        cached = state.residents.get(session_id)
+        if cached is not None:
+            if cached[1].status is AgentStatus.IDLE:
+                state.residents.pop(session_id, None)
+                state.stale.discard(session_id)
+            else:
+                state.stale.add(session_id)
         return cast(dict[str, Any], meta.model_dump(mode="json"))
 
     @api.delete("/sessions/{session_id}")

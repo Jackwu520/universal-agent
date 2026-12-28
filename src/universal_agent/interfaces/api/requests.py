@@ -109,6 +109,8 @@ class NewSession(BaseModel):
     # 会话级 Git Worktree：建会话时从项目仓库 HEAD 拉独立分支与工作树，
     # 该会话的文件/Shell 都在自己的隔离目录里执行。仅项目会话可用。
     worktree: bool = False
+    # 绑定外部智能体（Agent Hub M1，如 `claude-code`/`codex`）；缺省/null = 内置阿墨。
+    agent_id: str | None = Field(default=None, max_length=120)
 
 
 class ExternalToolsToggle(BaseModel):
@@ -362,6 +364,12 @@ class SessionModelPatch(BaseModel):
     """会话级模型切换：`model_id=null` 回到跟随默认模型。"""
 
     model_id: str | None = None
+
+
+class SessionAgentPatch(BaseModel):
+    """会话级外部智能体绑定（Agent Hub M1）：`agent_id=null` 回到内置阿墨。"""
+
+    agent_id: str | None = Field(default=None, max_length=120)
 
 
 class HeartbeatTaskCreate(BaseModel):

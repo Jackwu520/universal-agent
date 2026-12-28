@@ -3088,6 +3088,7 @@ class Runtime(RuntimeSupport):
         readonly: bool = False,
         personal: bool = False,
         model_id: str | None = None,
+        agent_id: str | None = None,
     ) -> SessionLog:
         return await SessionLog.create(
             self.store,
@@ -3099,6 +3100,7 @@ class Runtime(RuntimeSupport):
             readonly=readonly,
             personal=personal,
             model_id=model_id,
+            agent_id=agent_id,
         )
 
     async def open_session(self, session_id: str) -> SessionLog:

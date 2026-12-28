@@ -276,6 +276,8 @@ export default function App() {
   const [agentsOpen, setAgentsOpen] = useState(false)
   // 还没有会话时在输入框选的模型：首次发送自动建会话时随请求带上，建完清空。
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
+  // 还没有会话时在输入框选的智能体（null=内置阿墨）：首次建会话时随请求带上。
+  const [pendingAgentId, setPendingAgentId] = useState<string | null>(null)
 
   // sticky：到点提醒不能 5 秒就蒸发——用户没盯着屏幕时可能刚好错过；改为常驻直到
   // 用户点击关闭。普通轻提示（插话回执/目标已更新等）仍 5 秒自动消失。
@@ -737,8 +739,10 @@ export default function App() {
           personal: choice.personal,
           ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
           ...(pendingModelId ? { modelId: pendingModelId } : {}),
+          ...(pendingAgentId ? { agentId: pendingAgentId } : {}),
         })
         setPendingModelId(null)
+        setPendingAgentId(null)
         await refreshSessions()
         setView('chat')
         setUrlParams({ view: null })
@@ -751,7 +755,7 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [openSession, refreshSessions, pendingModelId],
+    [openSession, refreshSessions, pendingAgentId, pendingModelId],
   )
 
   const applySessionWorkspace = useCallback(
@@ -796,12 +800,14 @@ export default function App() {
       let id = fresh ? null : currentId
       if (!id) {
         try {
-          const meta = await api.createSession(
-            pendingModelId
-              ? { title: '新会话', personal: true, modelId: pendingModelId }
-              : '新会话',
-          )
+          const meta = await api.createSession({
+            title: '新会话',
+            personal: true,
+            ...(pendingModelId ? { modelId: pendingModelId } : {}),
+            ...(pendingAgentId ? { agentId: pendingAgentId } : {}),
+          })
           setPendingModelId(null)
+          setPendingAgentId(null)
           id = meta.session_id
           setView('chat')
           setUrlParams({ view: null, file: null, browse: null, settings: null })
@@ -907,12 +913,36 @@ export default function App() {
           .catch(() => undefined)
       }
     },
-    [applyDetail, currentId, openSession, pendingModelId, permission, pushNotice, refreshSessions],
+    [
+      applyDetail,
+      currentId,
+      openSession,
+      pendingAgentId,
+      pendingModelId,
+      permission,
+      pushNotice,
+      refreshSessions,
+    ],
   )
 
   // 在 send 的闭包里读取最新 currentId（避免闭包捕获旧值导致误判）。
   const currentIdRef = useRef<string | null>(null)
   currentIdRef.current = currentId
+
+  // 切换当前会话绑定的智能体（下一轮生效）；还没有会话时先记下来，首次建会话时带上。
+  const changeAgent = useCallback(async (nextAgentId: string | null) => {
+    const id = currentIdRef.current
+    if (!id) {
+      setPendingAgentId(nextAgentId)
+      return
+    }
+    const meta = await api.setSessionAgent(id, nextAgentId)
+    setSessions((prev) =>
+      prev.map((item) =>
+        item.session_id === id ? { ...item, agent_id: meta.agent_id ?? null } : item,
+      ),
+    )
+  }, [])
 
   // 切换当前会话使用的模型（下一轮生效）；还没有会话时先记下来，首次建会话时带上。
   const changeModel = useCallback(async (nextModelId: string | null) => {
@@ -1363,6 +1393,14 @@ export default function App() {
       settingsView?.llm_budget?.context_window ?? settingsView?.token_guard?.context_window ?? null
     return typeof raw === 'number' && raw > 0 ? raw : null
   }, [boundModel, settingsView])
+  // 可绑定的外部智能体：已安装、已启用且已适配单聊（M1：Claude Code / Codex）。
+  const chatAgents = useMemo(
+    () =>
+      (agentHub?.items ?? []).filter(
+        (item) => item.chat_supported === true && item.available && item.enabled,
+      ),
+    [agentHub],
+  )
   const currentProject = useMemo(() => {
     if (!currentMeta || currentMeta.personal === true || !currentMeta.cwd) return null
     const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
@@ -1392,6 +1430,9 @@ export default function App() {
       sessionId={currentId}
       modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
       onModelChange={changeModel}
+      agents={chatAgents}
+      agentId={currentId ? (currentMeta?.agent_id ?? null) : pendingAgentId}
+      onAgentChange={changeAgent}
       permission={permission}
       fishMood={fishMood}
       avatarId={appearance.avatarId}
