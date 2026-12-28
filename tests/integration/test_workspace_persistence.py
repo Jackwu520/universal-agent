@@ -359,3 +359,61 @@ async def test_each_session_gets_own_git_worktree(
             ).status_code == 400
     finally:
         await runtime.close()
+
+
+async def test_blank_session_can_attach_switch_and_detach_workspace(
+    _workspaces: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """新建空白会话后可随时挂载任意工作区、创建 worktree 与取消挂载。"""
+    a, b = _workspaces
+    await asyncio.to_thread(_init_repository, a)
+    runtime = await _runtime(a, b)
+    try:
+        app = create_app(_settings(a, b), runtime=runtime)
+        headers = {"x-ua-control-token": app.state.admin_token}
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            blank = client.post("/sessions", json={"title": "空白会话", "personal": True})
+            assert blank.status_code == 200, blank.text
+            sid = blank.json()["session_id"]
+            assert blank.json()["personal"] is True
+
+            bad = client.post(
+                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(tmp_path / "nope")}
+            )
+            assert bad.status_code == 400
+
+            attached = client.post(
+                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(a)}
+            )
+            assert attached.status_code == 200, attached.text
+            assert attached.json()["personal"] is False
+            assert attached.json()["cwd"] == str(a)
+
+            wt = client.post(
+                f"/sessions/{sid}/workspace",
+                headers=headers,
+                json={"path": str(a), "worktree": True},
+            )
+            assert wt.status_code == 200, wt.text
+            assert wt.json()["cwd"] != str(a)
+            assert await asyncio.to_thread(Path(wt.json()["cwd"]).is_dir)
+            view = client.get("/worktrees").json()["items"]
+            assert any(
+                item["session_id"] == sid and item["source_workspace"] == str(a) for item in view
+            )
+
+            detached = client.post(
+                f"/sessions/{sid}/workspace", headers=headers, json={"detach": True}
+            )
+            assert detached.status_code == 200, detached.text
+            assert detached.json()["personal"] is True
+            assert detached.json()["cwd"] is None
+
+            # 取消挂载后仍可再次挂到另一个项目
+            again = client.post(
+                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(b)}
+            )
+            assert again.status_code == 200, again.text
+            assert again.json()["cwd"] == str(b)
+    finally:
+        await runtime.close()

@@ -321,6 +321,20 @@ export const api = {
     })
   },
 
+  /** 会话创建后挂载/切换/取消工作区；path 为 null 或 detach=true 表示取消挂载。 */
+  setSessionWorkspace: (
+    sessionId: string,
+    input: { path: string | null; worktree?: boolean; detach?: boolean },
+  ) =>
+    request<SessionMeta>(`/sessions/${encodeURIComponent(sessionId)}/workspace`, {
+      method: 'POST',
+      body: JSON.stringify({
+        path: input.path,
+        ...(input.worktree ? { worktree: true } : {}),
+        ...(input.detach ? { detach: true } : {}),
+      }),
+    }),
+
   getSession: (id: string, signal?: AbortSignal) =>
     request<SessionDetail>(`/sessions/${encodeURIComponent(id)}`, { signal }),
 

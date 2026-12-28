@@ -1,0 +1,206 @@
+import { useEffect, useState } from 'react'
+
+import { api } from '../../core/api/client'
+import type { WorkspaceOption } from '../../core/contracts/types'
+import { Icon } from '../../shared/Icon'
+import { Modal } from '../../shared/Modal'
+import { useEscape } from '../../shared/useDismiss'
+
+export interface SessionWorkspaceInput {
+  path: string | null
+  worktree?: boolean
+  detach?: boolean
+}
+
+interface SessionWorkspaceDialogProps {
+  currentPath: string | null
+  onClose: () => void
+  onApply: (input: SessionWorkspaceInput) => Promise<void>
+}
+
+/**
+ * 会话内挂载/切换工作区：会话创建后随时把当前会话放到任意本机项目，
+ * 也可为这个会话单独创建 Git Worktree，或取消挂载回到个人会话。
+ */
+export function SessionWorkspaceDialog({
+  currentPath,
+  onClose,
+  onApply,
+}: SessionWorkspaceDialogProps) {
+  const [options, setOptions] = useState<WorkspaceOption[] | null>(null)
+  const [selected, setSelected] = useState<string | null>(currentPath)
+  const [worktree, setWorktree] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [picking, setPicking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    api
+      .workspaces()
+      .then((view) => {
+        if (cancelled) return
+        setOptions(
+          view.options.filter((item) => item.exists || item.path === currentPath),
+        )
+      })
+      .catch(() => {
+        if (!cancelled) setOptions([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [currentPath])
+
+  useEscape(!busy && !picking, onClose)
+
+  const pickFolder = async () => {
+    if (busy || picking) return
+    setPicking(true)
+    setError(null)
+    try {
+      const { path } = await api.pickWorkspaceFolder()
+      if (!path) return
+      const option = await api.addWorkspace(path)
+      setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
+      setSelected(option.path)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPicking(false)
+    }
+  }
+
+  const apply = async (input: SessionWorkspaceInput) => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await onApply(input)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      onClose={onClose}
+      label="选择会话工作区"
+      className="newsession__box"
+      backdropClosable={!busy}
+      escapeClosable={false}
+    >
+      <div className="newsession__head">
+        <h2 className="newsession__title">选择会话工作区</h2>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          aria-label="关闭工作区选择"
+          title="关闭（Esc）"
+        >
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <p className="newsession__hint">
+        把这个会话放到任意项目目录：文件工具、Shell 与项目规范都在该目录工作；
+        也可以随时换到别的项目或取消挂载。
+      </p>
+
+      <div className="newsession__list" role="radiogroup" aria-label="工作区">
+        {options === null && <p className="railfoot">正在读取工作区列表…</p>}
+        {options?.map((item) => (
+          <button
+            key={item.path}
+            type="button"
+            role="radio"
+            aria-checked={selected === item.path}
+            className={`newsession__opt${selected === item.path ? ' is-on' : ''}`}
+            disabled={!item.exists}
+            onClick={() => {
+              setSelected(item.path)
+              setWorktree(false)
+            }}
+          >
+            <span className="newsession__radio" aria-hidden="true" />
+            <span className="newsession__text">
+              <span className="newsession__name">
+                {item.name}
+                {item.path === currentPath && <span className="newsession__tag">当前</span>}
+                {!item.exists && <span className="newsession__tag">目录不存在</span>}
+              </span>
+              <span className="newsession__path" title={item.path}>
+                {item.path}
+              </span>
+            </span>
+          </button>
+        ))}
+        {options !== null && options.length === 0 && (
+          <p className="railfoot">还没有登记的工作区，可以从电脑直接选一个项目目录。</p>
+        )}
+      </div>
+
+      <div className="newsession__pick">
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void pickFolder()}
+          disabled={busy || picking}
+        >
+          <Icon name="folderOpen" size={14} />
+          {picking ? '等待选择…' : '从电脑选择项目文件夹…'}
+        </button>
+        <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
+      </div>
+
+      <label className={`newsession__worktree${selected ? '' : ' is-disabled'}`}>
+        <input
+          type="checkbox"
+          checked={worktree}
+          disabled={busy || !selected}
+          onChange={(event) => setWorktree(event.target.checked)}
+        />
+        <span>
+          <strong>为此会话创建独立 Git Worktree</strong>
+          <small>
+            {selected
+              ? '从该 Git 仓库 HEAD 拉独立分支与工作树，该会话的改动与其他会话互不干扰'
+              : '请先选择一个项目工作区（或从电脑选择项目文件夹）'}
+          </small>
+        </span>
+      </label>
+
+      {error && (
+        <p className="newsession__error" role="alert">
+          {error}
+        </p>
+      )}
+
+      <div className="newsession__foot">
+        {currentPath && (
+          <button
+            type="button"
+            className="btn btn--danger"
+            onClick={() => void apply({ path: null, detach: true })}
+            disabled={busy}
+          >
+            取消挂载
+          </button>
+        )}
+        <span className="chathead__spacer" />
+        <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="btn btn--primary"
+          disabled={busy || !selected || selected === currentPath}
+          onClick={() => void apply({ path: selected, worktree })}
+        >
+          {busy ? '切换中…' : '挂载到会话'}
+        </button>
+      </div>
+    </Modal>
+  )
+}

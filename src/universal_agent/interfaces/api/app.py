@@ -130,6 +130,7 @@ from universal_agent.interfaces.api.requests import (
     RenameSession,
     SendMessage,
     SessionModelPatch,
+    SessionWorkspacePatch,
     SettingsPatch,
     SkillInstallRequest,
     UnifiedTaskAutonomyRequest,
@@ -2784,6 +2785,100 @@ def create_app(
         meta = log.meta.model_copy(update={"title": payload.title})
         await rt.store.update_meta(meta)
         return cast(dict[str, Any], meta.model_dump(mode="json"))
+
+    @api.post("/sessions/{session_id}/workspace", dependencies=_ADMIN_WITH_ORIGIN)
+    async def bind_session_workspace(
+        session_id: str, payload: SessionWorkspacePatch
+    ) -> dict[str, Any]:
+        """会话创建后随时挂载/切换/取消工作区（可选 Git Worktree 隔离）。
+
+        与 /workspace/switch 共用忙守卫和白名单校验：运行中或他人占用时明确拒绝，
+        不让在途任务的文件/Shell 指向新旧两个根目录。
+        """
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        meta = log.meta
+        occupants = [
+            item for item in _workspace_occupants(state) if item["session_id"] != session_id
+        ]
+        if state.lock(session_id).locked() or session_id in state.runners or occupants:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WORKSPACE_BUSY",
+                    "message": "工作区忙：当前会话或其他会话仍有在途任务，请稍后再切换",
+                    "occupants": occupants,
+                },
+            )
+
+        if payload.detach or not payload.path:
+            route = (
+                rt.worktrees.git_route(rt.execution.workspace.root)
+                if rt.worktrees is not None
+                else None
+            )
+            if route is not None and route[0] == session_id:
+                rt.switch_workspace(route[1])
+            updated = meta.model_copy(update={"personal": True, "cwd": None})
+            await rt.store.update_meta(updated)
+            _drop_idle_residents()
+            return cast(dict[str, Any], updated.model_dump(mode="json"))
+
+        allowed = {
+            Path(option["path"]).resolve(): option  # noqa: ASYNC240
+            for option in rt.workspace_options()
+        }
+        candidate = Path(payload.path).expanduser().resolve()  # noqa: ASYNC240
+        option = allowed.get(candidate)
+        if option is None or not option.get("exists"):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "WORKSPACE_NOT_ALLOWED",
+                    "message": "工作区不在允许列表中或目录不存在",
+                    "allowed": [str(path) for path in sorted(allowed)],
+                },
+            )
+        if payload.worktree:
+            from universal_agent.bootstrap.worktree_git import git_head_commit, git_root
+
+            if rt.worktrees is None:
+                raise HTTPException(status_code=400, detail="当前运行模式不支持 Git Worktree")
+            if git_root(candidate) != candidate:
+                raise HTTPException(
+                    status_code=400, detail="所选目录必须是 Git 仓库根目录，才能创建工作树"
+                )
+            if git_head_commit(candidate) is None:
+                raise HTTPException(
+                    status_code=400, detail="Git 仓库还没有有效提交，无法创建工作树"
+                )
+            result = await rt.worktrees.create(
+                session_id=session_id,
+                label=candidate.name or "worktree",
+                reason=meta.title or "会话级 Git 工作树",
+                mode="git",
+                source_root=candidate,
+            )
+            if result.get("ok") is not True:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "WORKTREE_CREATE_FAILED",
+                        "message": result.get("error") or "创建 Git 工作树失败",
+                    },
+                )
+            updated = meta.model_copy(
+                update={"personal": False, "cwd": result["path"]}
+            )
+            await rt.store.update_meta(updated)
+            _drop_idle_residents()
+            return cast(dict[str, Any], updated.model_dump(mode="json"))
+
+        rt.switch_workspace(candidate)
+        updated = meta.model_copy(update={"personal": False, "cwd": str(candidate)})
+        await rt.store.update_meta(updated)
+        _drop_idle_residents()
+        return cast(dict[str, Any], updated.model_dump(mode="json"))
 
     @api.patch("/sessions/{session_id}/model")
     async def set_session_model(session_id: str, payload: SessionModelPatch) -> dict[str, Any]:

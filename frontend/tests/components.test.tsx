@@ -18,6 +18,8 @@ import { DEFAULT_APPEARANCE, type AppearanceConfig } from '../src/core/state/the
 const apiMocks = vi.hoisted(() => ({
   workspaces: vi.fn(),
   switchWorkspace: vi.fn(),
+  pickWorkspaceFolder: vi.fn(),
+  addWorkspace: vi.fn(),
   file: vi.fn(),
   tree: vi.fn(),
   settings: vi.fn(),
@@ -77,6 +79,7 @@ import { ApprovalDialog } from '../src/features/chat/ApprovalDialog'
 import { Composer } from '../src/features/chat/Composer'
 import { filterPalette, skillItems, slashQuery } from '../src/features/chat/SlashPalette'
 import { NewSessionDialog } from '../src/features/chat/NewSessionDialog'
+import { SessionWorkspaceDialog } from '../src/features/chat/SessionWorkspaceDialog'
 import { Sidebar } from '../src/features/chat/Sidebar'
 import { HomeLanding } from '../src/features/home/HomeLanding'
 import { AppNav } from '../src/features/nav/AppNav'
@@ -567,7 +570,29 @@ describe('Sidebar（左侧导航）', () => {
 })
 
 describe('NewSessionDialog（新建会话弹层）', () => {
-  it('列出个人会话与可用工作区，选项目会话后回传绑定工作区的创建参数', async () => {
+  it('只创建空白会话，不要求选工作区；可填会话名', async () => {
+    const user = userEvent.setup()
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
+    expect(await screen.findByRole('dialog', { name: '新建会话' })).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
+    await user.type(screen.getByPlaceholderText(/留空则命名为/), '调研任务')
+    await user.click(screen.getByRole('button', { name: '创建会话' }))
+    expect(onCreate).toHaveBeenCalledWith({ title: '调研任务', personal: true })
+  })
+
+  it('默认命名为个人会话；创建失败时显示错误', async () => {
+    const user = userEvent.setup()
+    const onCreate = vi.fn().mockRejectedValue(new Error('后端拒绝创建'))
+    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
+    await user.click(await screen.findByRole('button', { name: '创建会话' }))
+    expect(onCreate).toHaveBeenCalledWith({ title: '个人会话', personal: true })
+    expect(await screen.findByRole('alert')).toHaveTextContent('后端拒绝创建')
+  })
+})
+
+describe('SessionWorkspaceDialog（会话内挂载工作区）', () => {
+  it('列出可用工作区、支持从电脑选目录并回传挂载参数', async () => {
     const user = userEvent.setup()
     apiMocks.workspaces.mockResolvedValue({
       current: '/repo',
@@ -576,28 +601,46 @@ describe('NewSessionDialog（新建会话弹层）', () => {
         { path: '/gone', name: 'gone', current: false, exists: false },
       ],
     })
-    const onCreate = vi.fn().mockResolvedValue(undefined)
-    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
-    expect(await screen.findByRole('dialog', { name: '新建会话' })).toBeInTheDocument()
-    const project = await screen.findByRole('radio', { name: /repo/ })
-    expect(screen.queryByRole('radio', { name: /gone/ })).not.toBeInTheDocument()
-    await user.click(project)
-    await user.click(screen.getByRole('button', { name: '创建会话' }))
-    expect(onCreate).toHaveBeenCalledWith({
-      title: '项目会话 · repo',
-      personal: false,
-      workspaceRoot: '/repo',
+    apiMocks.pickWorkspaceFolder.mockResolvedValue({ path: '/picked' })
+    apiMocks.addWorkspace.mockResolvedValue({
+      path: '/picked',
+      name: 'picked',
+      current: false,
+      exists: true,
     })
+    const onApply = vi.fn().mockResolvedValue(undefined)
+    render(
+      <SessionWorkspaceDialog
+        currentPath={null}
+        onClose={() => undefined}
+        onApply={onApply}
+      />,
+    )
+    expect(await screen.findByRole('radio', { name: /repo/ })).toBeInTheDocument()
+    expect(screen.queryByRole('radio', { name: /gone/ })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /从电脑选择项目文件夹/ }))
+    await user.click(await screen.findByRole('radio', { name: /picked/ }))
+    await user.click(screen.getByLabelText(/为此会话创建独立 Git Worktree/))
+    await user.click(screen.getByRole('button', { name: '挂载到会话' }))
+    expect(onApply).toHaveBeenCalledWith({ path: '/picked', worktree: true })
   })
 
-  it('默认选个人会话；创建失败时显示错误', async () => {
+  it('已挂载会话可取消挂载', async () => {
     const user = userEvent.setup()
-    apiMocks.workspaces.mockResolvedValue({ current: '/repo', options: [] })
-    const onCreate = vi.fn().mockRejectedValue(new Error('后端拒绝创建'))
-    render(<NewSessionDialog onClose={() => undefined} onCreate={onCreate} />)
-    await user.click(await screen.findByRole('button', { name: '创建会话' }))
-    expect(onCreate).toHaveBeenCalledWith({ title: '个人会话', personal: true })
-    expect(await screen.findByRole('alert')).toHaveTextContent('后端拒绝创建')
+    apiMocks.workspaces.mockResolvedValue({
+      current: '/repo',
+      options: [{ path: '/repo', name: 'repo', current: true, exists: true }],
+    })
+    const onApply = vi.fn().mockResolvedValue(undefined)
+    render(
+      <SessionWorkspaceDialog
+        currentPath="/repo"
+        onClose={() => undefined}
+        onApply={onApply}
+      />,
+    )
+    await user.click(await screen.findByRole('button', { name: '取消挂载' }))
+    expect(onApply).toHaveBeenCalledWith({ path: null, detach: true })
   })
 })
 
