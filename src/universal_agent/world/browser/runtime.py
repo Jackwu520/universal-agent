@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.kernel.text import clip_inline
+from universal_agent.kernel.trajectory import publish_trajectory
 from universal_agent.model.types import JsonValue
 from universal_agent.world.web.providers.http import is_private_url
 
@@ -198,6 +199,7 @@ class _SessionBrowser:
     mode: str = "tab"
     last_used: float = 0.0
     snapshots: deque[tuple[str, dict[str, Any]]] = field(default_factory=_new_snapshot_history)
+    session_id: str = ""
 
 
 def playwright_available() -> bool:
@@ -567,6 +569,56 @@ _JS_SELECT_OPTIONS = """
   : null
 """
 
+# 有头模式下读窗口位置：桌宠要用真实屏幕坐标走过去，而不是把视口坐标硬套到桌面上。
+# 坐标单位是 CSS px；100% 缩放下与物理像素一致，缩放显示时会按比例偏移（近似即可）。
+_JS_PAGE_ORIGIN = """
+() => ({
+  sx: window.screenX || 0,
+  sy: window.screenY || 0,
+  ow: window.outerWidth || 0,
+  oh: window.outerHeight || 0,
+  iw: window.innerWidth || 0,
+  ih: window.innerHeight || 0,
+})
+"""
+
+# 轨迹里展示的输入文本上限（工具回执仍只回字数；轨迹是给本机用户看的旁路）。
+_TRACE_TEXT_LIMIT = 80
+
+
+def _rect_payload(box: Any) -> dict[str, float] | None:
+    """Playwright `bounding_box()` 结果 → 可 JSON 化的视口矩形；形状不符返回 None。"""
+    if not isinstance(box, Mapping):
+        return None
+    try:
+        x = float(box["x"])
+        y = float(box["y"])
+        width = float(box["width"])
+        height = float(box["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return {"x": round(x, 1), "y": round(y, 1), "w": round(width, 1), "h": round(height, 1)}
+
+
+def _page_origin(raw: Any) -> dict[str, float] | None:
+    """`_JS_PAGE_ORIGIN` 的返回值 → 视口左上角的屏幕坐标（去掉窗口外框/工具栏偏移）。"""
+    if not isinstance(raw, Mapping):
+        return None
+    try:
+        sx = float(raw["sx"])
+        sy = float(raw["sy"])
+        ow = float(raw["ow"])
+        oh = float(raw["oh"])
+        iw = float(raw["iw"])
+        ih = float(raw["ih"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if iw <= 0 or ih <= 0:
+        return None
+    left = max(0.0, (ow - iw) / 2.0)
+    top = max(0.0, oh - ih)
+    return {"x": round(sx + left, 1), "y": round(sy + top, 1)}
+
 
 class BrowserRuntime:
     """会话级无头浏览器服务。
@@ -684,7 +736,13 @@ class BrowserRuntime:
             with contextlib.suppress(Exception):
                 await context.close()
             raise BrowserError(f"创建浏览器页面失败：{_clip(exc, 200)}") from exc
-        state = _SessionBrowser(context=context, page=page, mode=mode, last_used=time.monotonic())
+        state = _SessionBrowser(
+            context=context,
+            page=page,
+            mode=mode,
+            last_used=time.monotonic(),
+            session_id=session_id,
+        )
         self._sessions[session_id] = state
         return state
 
@@ -756,6 +814,46 @@ class BrowserRuntime:
             url = str(page.url or "")
         return PageInfo(url=url, title=title, status=status, mode=mode, note=note)
 
+    async def _trace(
+        self,
+        state: _SessionBrowser,
+        kind: str,
+        *,
+        target: str = "",
+        locator: Any | None = None,
+        preview: str = "",
+        **extra: Any,
+    ) -> None:
+        """把一次真实浏览器动作送到轨迹总线（桌宠可视化用）。
+
+        纯旁路：定位/调用失败一律吞掉，绝不影响浏览器动作本身。payload 带三样东西
+        让消费方能"走到真实位置"：视口尺寸、目标元素的视口矩形（`box`）、有头模式
+        下视口原点的屏幕坐标（`origin`，无头时为 None，由消费方映射到虚拟舞台）。
+        """
+        with contextlib.suppress(Exception):
+            box: dict[str, float] | None = None
+            if locator is not None:
+                with contextlib.suppress(Exception):
+                    box = _rect_payload(await locator.bounding_box())
+            origin: dict[str, float] | None = None
+            if not self._headless:
+                with contextlib.suppress(Exception):
+                    origin = _page_origin(await state.page.evaluate(_JS_PAGE_ORIGIN))
+            payload: dict[str, Any] = {
+                "target": _clip(target, 120),
+                "viewport": {
+                    "w": DEFAULT_VIEWPORT_WIDTH,
+                    "h": DEFAULT_VIEWPORT_HEIGHT,
+                },
+                "box": box,
+                "origin": origin,
+                "preview": _clip(preview, _TRACE_TEXT_LIMIT),
+            }
+            payload.update(extra)
+            publish_trajectory(
+                f"browser_{kind}", payload, session_id=state.session_id, source="browser"
+            )
+
     async def navigate(self, session_id: str, url: str, *, mode: str = "tab") -> PageInfo:
         if mode not in {"tab", "background"}:
             raise BrowserError(
@@ -763,6 +861,7 @@ class BrowserRuntime:
             )
         target = check_url(url)
         state = await self._ensure_session(session_id, mode)
+        await self._trace(state, "navigate", target=target)
         response = await self._goto(state.page, target)
         state.last_used = time.monotonic()
         return await self._page_info(state.page, response, mode=state.mode)
@@ -1069,6 +1168,7 @@ class BrowserRuntime:
             target = selector
         else:
             locator, target = await self._locator_by_text(state.page, text)
+        await self._trace(state, "click", target=target, locator=locator)
         try:
             await locator.click(timeout=self._action_timeout_ms)
         except Exception as exc:
@@ -1085,6 +1185,7 @@ class BrowserRuntime:
         if not selector:
             raise BrowserError("selector 不能为空。", code=ErrorCode.TOOL_INVALID_ARGUMENTS)
         locator = await self._unique_locator(state.page, selector)
+        await self._trace(state, "type", target=selector, locator=locator, preview=text)
         try:
             await locator.fill(text, timeout=self._action_timeout_ms)
             await locator.evaluate("el => el.dispatchEvent(new Event('change', {bubbles: true}))")
@@ -1111,6 +1212,7 @@ class BrowserRuntime:
                 parts.append(mapped)
         parts.append(key)
         combo = "+".join(parts)
+        await self._trace(state, "key", target=combo)
         try:
             await state.page.keyboard.press(combo)
         except Exception as exc:
@@ -1229,6 +1331,7 @@ class BrowserRuntime:
             target = f"{by_px:+d}px"
         else:
             target = position
+        await self._trace(state, "scroll", target=target, by_px=by_px, position=position)
         return ScrollInfo(
             scroll_y=int(result.get("scrollY") or 0),
             scroll_height=int(result.get("scrollHeight") or 0),
@@ -1251,6 +1354,7 @@ class BrowserRuntime:
         if not selector:
             raise BrowserError("selector 不能为空。", code=ErrorCode.TOOL_INVALID_ARGUMENTS)
         locator = await self._unique_locator(state.page, selector)
+        await self._trace(state, "hover", target=selector, locator=locator)
         try:
             await locator.hover(timeout=self._action_timeout_ms)
         except Exception as exc:
@@ -1271,6 +1375,7 @@ class BrowserRuntime:
         if not value and not label:
             raise BrowserError("value 与 label 至少给一个。", code=ErrorCode.TOOL_INVALID_ARGUMENTS)
         locator = await self._unique_locator(state.page, selector)
+        await self._trace(state, "select", target=selector, locator=locator, preview=label or value)
         try:
             infos: Any = await locator.evaluate(_JS_SELECT_OPTIONS)
         except Exception as exc:

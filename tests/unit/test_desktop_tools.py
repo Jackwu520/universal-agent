@@ -719,3 +719,87 @@ def test_control_mode_state_snapshot() -> None:
         "platform": "win32",
         "available": True,
     }
+
+
+async def test_actions_publish_trajectory_events_for_pet_visualization() -> None:
+    """执行成功后往轨迹总线发事件：真实坐标/窗口矩形/输入预览（工具回执仍不回显文本）。"""
+    from universal_agent.kernel.trajectory import default_bus
+
+    control, _fake = _control()
+    control.enter(session_id="s-trace")
+    ctx = ToolContext(
+        session_id="s-trace", turn=2, step=5, services={"desktop_control": control}
+    )
+    since = default_bus.last_seq
+
+    click = await app_control(ctx, AppControlArgs(action="click", params={"x": 120, "y": 240}))
+    assert click.is_error is False
+    scroll = await app_control(
+        ctx, AppControlArgs(action="scroll", params={"clicks": 3, "x": 5, "y": 6})
+    )
+    assert scroll.is_error is False
+    secret = "很长的输入" * 40
+    typed = await app_control(ctx, AppControlArgs(action="type_text", params={"text": secret}))
+    assert typed.is_error is False and secret not in typed.content
+    keyed = await app_control(
+        ctx, AppControlArgs(action="press_key", params={"key": "ctrl+s"})
+    )
+    assert keyed.is_error is False
+    focused = await app_control(
+        ctx, AppControlArgs(action="focus_window", params={"window_id": 101})
+    )
+    assert focused.is_error is False
+    opened = await app_control(
+        ctx, AppControlArgs(action="open_file", params={"target": "C:/tmp/report.txt"})
+    )
+    assert opened.is_error is False
+
+    rows = default_bus.recent(since, session_id="s-trace", limit=20)
+    by_kind = {row["kind"]: row for row in rows}
+    assert set(by_kind) == {"click", "scroll", "type", "press_key", "focus_window", "open_file"}
+    assert all(row["session_id"] == "s-trace" for row in rows)
+    assert all((row["turn"], row["step"], row["source"]) == (2, 5, "desktop") for row in rows)
+
+    assert by_kind["click"]["payload"] == {"x": 120, "y": 240, "button": "left", "double": False}
+    assert by_kind["scroll"]["payload"] == {"clicks": 3, "x": 5, "y": 6}
+    typed_payload = by_kind["type"]["payload"]
+    assert typed_payload["chars"] == len(secret)
+    assert len(typed_payload["text"]) == 120 and secret.startswith(typed_payload["text"])
+    assert set(by_kind["press_key"]["payload"]) == {"key", "modifiers", "combo"}
+    assert by_kind["focus_window"]["payload"] == {
+        "window_id": 101,
+        "title": "记事本 - 草稿.txt",
+        "x": 100,
+        "y": 80,
+        "width": 400,
+        "height": 300,
+    }
+    assert by_kind["open_file"]["payload"] == {"target": "C:/tmp/report.txt"}
+
+
+async def test_actions_do_not_publish_trajectory_when_denied() -> None:
+    from universal_agent.kernel.trajectory import default_bus
+
+    control, _fake = _control()
+    ctx = ToolContext(session_id="s-denied", turn=1, step=1, services={"desktop_control": control})
+    since = default_bus.last_seq
+    denied = await app_control(ctx, AppControlArgs(action="click", params={"x": 1, "y": 2}))
+    assert denied.is_error is True
+    assert default_bus.recent(since, session_id="s-denied") == []
+
+
+async def test_focus_window_that_did_not_focus_publishes_nothing() -> None:
+    from universal_agent.kernel.trajectory import default_bus
+
+    control, fake = _control()
+    control.enter(session_id="s-nofocus")
+    fake.focus_ok = False
+    ctx = ToolContext(
+        session_id="s-nofocus", turn=1, step=1, services={"desktop_control": control}
+    )
+    since = default_bus.last_seq
+    mismatch = await app_control(
+        ctx, AppControlArgs(action="focus_window", params={"window_id": 202})
+    )
+    assert mismatch.is_error is True
+    assert default_bus.recent(since, session_id="s-nofocus") == []
