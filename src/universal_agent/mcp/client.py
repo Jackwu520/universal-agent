@@ -55,6 +55,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -261,6 +262,14 @@ class McpStdioClient:
             self._closed = False
             self._state = "starting"
             try:
+                # Windows 下 node.exe / cmd.exe 子进程默认弹黑色控制台窗口，
+                # 桌面版双击启动时会闪一堆黑框；CREATE_NO_WINDOW 只隐藏窗口，
+                # stdio 管道照常工作（stderr 仍由 _drain_stderr 收集）。
+                popen_kwargs: dict[str, object] = {}
+                if os.name == "nt":
+                    popen_kwargs["creationflags"] = getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0
+                    )
                 self._proc = await asyncio.create_subprocess_exec(
                     *self._command,
                     stdin=asyncio.subprocess.PIPE,
@@ -269,6 +278,7 @@ class McpStdioClient:
                     limit=_STDIO_LINE_LIMIT,
                     env=self._env,
                     cwd=self._cwd,
+                    **popen_kwargs,
                 )
             except OSError as exc:
                 self._state = "failed"
