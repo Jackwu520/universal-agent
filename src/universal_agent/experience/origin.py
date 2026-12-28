@@ -136,6 +136,17 @@ ORIGIN_EXCLUDED_TYPES: dict[SessionEventType, str] = {
         "规划模式开关控制面事件，只记录模式切换；切换本身已有 tool/call 与 tool/result 可引"
     ),
     SessionEventType.CONTEXT_DIAGNOSTIC: "上下文装配与预算诊断记录，纯观测信息，不能当证据",
+    SessionEventType.GROUP_PAUSED: "群聊暂停/恢复控制面事件，只记录暂停状态与操作者，不承载执行结果",
+    SessionEventType.GROUP_DISPATCH: (
+        "群聊派发记录，只说明向哪些参与者发起了调用，不含调用结果；证据应指向实际执行事件"
+    ),
+    SessionEventType.GROUP_TURN: (
+        "群聊参与者轮次汇总（状态与输出子会话），是聚合视图而非原始执行事实；"
+        "原始证据在参与者输出子会话的工具结果与用户消息里"
+    ),
+    SessionEventType.GROUP_TASK: (
+        "写任务流转记录（领取/提交/合并/拒绝），是控制面状态；diff 与变更台账才是可复核事实"
+    ),
 }
 
 # 哪种信号允许证据跨轮、跨几轮。**必须逐条给，不能统一放宽**：

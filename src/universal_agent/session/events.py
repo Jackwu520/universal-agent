@@ -65,6 +65,12 @@ class SessionEventType(StrEnum):
     PLAN_MODE = "plan/mode"
     COMPACTION = "compaction"
     CONTEXT_TRIMMED = "context/trimmed"
+    # 群聊控制面（Agent Hub M2/M3）：暂停状态、一次用户派发、每位参与者的一轮执行记录、
+    # 写任务的领取/提交/合并/拒绝。它们都是控制面事实，不进入模型 surface。
+    GROUP_PAUSED = "group/paused"
+    GROUP_DISPATCH = "group/dispatch"
+    GROUP_TURN = "group/turn"
+    GROUP_TASK = "group/task"
     # 任务工作记忆（Context 2.0）：程序/模型登记的任务记录、跨任务边界的生命周期
     # 与不含敏感正文的上下文诊断。三者都是控制面事件，不直接成为 surface 消息。
     TASK_MEMORY = "task/memory"

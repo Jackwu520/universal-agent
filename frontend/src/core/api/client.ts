@@ -20,6 +20,10 @@ import type {
   GoalControlResult,
   GoalCreateInput,
   GoalMutationResult,
+  GroupDispatchResult,
+  GroupRouting,
+  GroupState,
+  GroupTaskMutationResult,
   HeartbeatStatusView,
   HeartbeatTaskDetail,
   InboxReceipt,
@@ -300,6 +304,15 @@ export const api = {
           modelId?: string | null
           worktree?: boolean
           agentId?: string | null
+          /** 群聊（M2）：kind=group 时带参与者与路由，不能同时带 agentId。 */
+          kind?: 'chat' | 'group'
+          participants?: Array<{
+            agent_id: string
+            name?: string | null
+            role?: 'host' | 'member'
+          }>
+          routing?: GroupRouting
+          turnBudget?: number
         },
   ) => {
     const options: {
@@ -309,6 +322,14 @@ export const api = {
       modelId?: string | null
       worktree?: boolean
       agentId?: string | null
+      kind?: 'chat' | 'group'
+      participants?: Array<{
+        agent_id: string
+        name?: string | null
+        role?: 'host' | 'member'
+      }>
+      routing?: GroupRouting
+      turnBudget?: number
     } =
       typeof input === 'string' || input === undefined
         ? { title: input, personal: true }
@@ -322,6 +343,10 @@ export const api = {
         ...(options.modelId ? { model_id: options.modelId } : {}),
         ...(options.worktree ? { worktree: true } : {}),
         ...(options.agentId ? { agent_id: options.agentId } : {}),
+        ...(options.kind === 'group' ? { kind: 'group' } : {}),
+        ...(options.participants ? { participants: options.participants } : {}),
+        ...(options.routing ? { routing: options.routing } : {}),
+        ...(typeof options.turnBudget === 'number' ? { turn_budget: options.turnBudget } : {}),
       }),
     })
   },
@@ -1077,6 +1102,83 @@ export const api = {
 
   /** 智能体发现：本机探测到的编码 CLI 列表（只读探测，不读取凭据）。 */
   agentHub: () => request<AgentHubView>('/agenthub/agents'),
+
+  // —— 多智能体群聊（Agent Hub M2/M3） ——
+
+  /** 按路由把一句话派发给选中的参与者；整批跑完才返回（默认只读）。 */
+  groupDispatch: (
+    sessionId: string,
+    input: {
+      prompt: string
+      targets?: string[]
+      mode?: 'readonly' | 'write'
+      routing?: GroupRouting
+    },
+  ) =>
+    request<GroupDispatchResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/dispatch`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: input.prompt,
+          ...(input.targets && input.targets.length > 0 ? { targets: input.targets } : {}),
+          ...(input.mode ? { mode: input.mode } : {}),
+          ...(input.routing ? { routing: input.routing } : {}),
+        }),
+      },
+    ),
+
+  /** 全体暂停 / 恢复：暂停时中断在途参与者，之后不再发起新调用。 */
+  groupPauseAll: (sessionId: string, paused: boolean) =>
+    request<{ paused: boolean; interrupted: string[]; group: GroupState }>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/pause-all`,
+      { method: 'POST', body: JSON.stringify({ paused }) },
+    ),
+
+  /** 中断某位参与者当前在途调用（不影响其他参与者）。 */
+  groupInterrupt: (sessionId: string, participantId: string) =>
+    request<{ interrupted: boolean; participant: string }>(
+      `/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantId)}/interrupt`,
+      { method: 'POST' },
+    ),
+
+  /** 领取写任务：分配独立 Git worktree 与写令牌。 */
+  groupClaimTask: (
+    sessionId: string,
+    taskId: string,
+    input: { participant: string; title?: string },
+  ) =>
+    request<GroupTaskMutationResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/tasks/${encodeURIComponent(taskId)}/claim`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          participant: input.participant,
+          title: input.title ?? '',
+        }),
+      },
+    ),
+
+  /** 提交写任务：冻结 worktree 改动，生成待审 diff。 */
+  groupSubmitTask: (sessionId: string, taskId: string, input: { summary?: string } = {}) =>
+    request<GroupTaskMutationResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/tasks/${encodeURIComponent(taskId)}/submit`,
+      { method: 'POST', body: JSON.stringify({ summary: input.summary ?? '' }) },
+    ),
+
+  /** 合并写任务：逐文件经变更台账落入群聊工作区（可用既有撤销接口回滚）。 */
+  groupMergeTask: (sessionId: string, taskId: string, input: { note?: string } = {}) =>
+    request<GroupTaskMutationResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/tasks/${encodeURIComponent(taskId)}/merge`,
+      { method: 'POST', body: JSON.stringify({ note: input.note ?? null }) },
+    ),
+
+  /** 拒绝写任务：不落盘，回收该参与者的写令牌。 */
+  groupRejectTask: (sessionId: string, taskId: string, input: { note?: string } = {}) =>
+    request<GroupTaskMutationResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/group/tasks/${encodeURIComponent(taskId)}/reject`,
+      { method: 'POST', body: JSON.stringify({ note: input.note ?? null }) },
+    ),
 
   scanAgentHub: () => request<AgentHubView>('/agenthub/scan', { method: 'POST' }),
 

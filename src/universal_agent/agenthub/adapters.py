@@ -106,7 +106,12 @@ class CliAdapter(Protocol):
     agent_id: str
 
     def build_command(
-        self, executable: str, prompt: str, *, thread_id: str | None = None
+        self,
+        executable: str,
+        prompt: str,
+        *,
+        thread_id: str | None = None,
+        write: bool = False,
     ) -> tuple[list[str], str | None]: ...
 
     def new_parser(self) -> CliParser: ...
@@ -114,6 +119,20 @@ class CliAdapter(Protocol):
 
 # 超过这个长度就不把 prompt 放进 argv（Windows 整条命令行上限 32k），改走 stdin。
 _PROMPT_ARGV_LIMIT = 6000
+
+
+def _prompt_via_stdin(prompt: str) -> bool:
+    """提示词是否改走 stdin：过长，或含换行（Windows `.cmd` 垫片经 cmd.exe 解析时
+    引号内的换行会被截断/注入命令，多行群聊上下文必须走 stdin 才可靠）。
+    """
+    return len(prompt) > _PROMPT_ARGV_LIMIT or "\n" in prompt or "\r" in prompt
+
+
+def _prompt_via_stdin(prompt: str) -> bool:
+    """提示词是否改走 stdin：过长，或含换行（Windows `.cmd` 垫片经 cmd.exe 解析时
+    引号内的换行会被截断/注入命令，多行群聊上下文必须走 stdin 才可靠）。
+    """
+    return len(prompt) > _PROMPT_ARGV_LIMIT or "\n" in prompt or "\r" in prompt
 
 
 # —— 公共解析助手 ——
@@ -344,13 +363,22 @@ class ClaudeAdapter:
     agent_id = "claude-code"
 
     def build_command(
-        self, executable: str, prompt: str, *, thread_id: str | None = None
+        self,
+        executable: str,
+        prompt: str,
+        *,
+        thread_id: str | None = None,
+        write: bool = False,
     ) -> tuple[list[str], str | None]:
         flags = ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        if write:
+            # 写任务（M3）：只在用户已授予写令牌、且工作目录是独立 worktree 时启用。
+            # 只放行文件编辑（acceptEdits），不跳过权限询问，也不授予任意命令执行。
+            flags.extend(["--permission-mode", "acceptEdits"])
         if thread_id:
             flags.extend(["--resume", thread_id])
-        if len(prompt) > _PROMPT_ARGV_LIMIT:
-            # `-p` 不带提示词时从 stdin 读取；避免超长命令行在 Windows 上被截断。
+        if _prompt_via_stdin(prompt):
+            # `-p` 不带提示词时从 stdin 读取；避免超长/多行命令行在 Windows 上被截断。
             return [executable, "-p", *flags], prompt
         return [executable, "-p", prompt, *flags], None
 
@@ -509,17 +537,25 @@ class CodexAdapter:
     agent_id = "codex"
 
     def build_command(
-        self, executable: str, prompt: str, *, thread_id: str | None = None
+        self,
+        executable: str,
+        prompt: str,
+        *,
+        thread_id: str | None = None,
+        write: bool = False,
     ) -> tuple[list[str], str | None]:
-        long_prompt = len(prompt) > _PROMPT_ARGV_LIMIT
+        long_prompt = _prompt_via_stdin(prompt)
+        # 写任务（M3）只在已授予写令牌、工作目录是独立 worktree 时使用 workspace-write；
+        # 其余情况一律只读沙箱。不传 dangerously-bypass 一类参数。
+        sandbox = "workspace-write" if write else "read-only"
         if thread_id:
             # 续聊：`codex exec resume <SESSION_ID> <PROMPT>`（`-` 表示从 stdin 读）。
             argv = [executable, "exec", "resume", "--json", thread_id]
             if long_prompt:
                 return [*argv, "-"], prompt
             return [*argv, prompt], None
-        # 首轮：只读沙箱 + JSON 事件；权限仍由 Codex 自身配置管理。
-        argv = [executable, "exec", "--json", "--sandbox", "read-only"]
+        # 首轮：JSON 事件 + 沙箱档位；权限仍由 Codex 自身配置管理。
+        argv = [executable, "exec", "--json", "--sandbox", sandbox]
         if long_prompt:
             return [*argv, "-"], prompt
         return [*argv, prompt], None

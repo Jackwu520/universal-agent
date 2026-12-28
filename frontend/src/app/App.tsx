@@ -9,6 +9,8 @@ import type {
   ApprovalRequest,
   AttachmentRef,
   Goal,
+  GroupRouting,
+  GroupState,
   Metrics,
   ModelsView,
   NoticeHistoryView,
@@ -46,6 +48,7 @@ import { Composer } from '../features/chat/Composer'
 import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
+import { GroupBar } from '../features/chat/GroupBar'
 import { NewSessionDialog, type NewSessionInput } from '../features/chat/NewSessionDialog'
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
@@ -278,6 +281,9 @@ export default function App() {
   const [pendingModelId, setPendingModelId] = useState<string | null>(null)
   // 还没有会话时在输入框选的智能体（null=内置阿墨）：首次建会话时随请求带上。
   const [pendingAgentId, setPendingAgentId] = useState<string | null>(null)
+  // 多智能体群聊（M2/M3）：群聊状态投影（参与者/预算/暂停/写任务）与本次选的路由。
+  const [group, setGroup] = useState<GroupState | null>(null)
+  const [groupRouting, setGroupRouting] = useState<GroupRouting | null>(null)
 
   // sticky：到点提醒不能 5 秒就蒸发——用户没盯着屏幕时可能刚好错过；改为常驻直到
   // 用户点击关闭。普通轻提示（插话回执/目标已更新等）仍 5 秒自动消失。
@@ -678,7 +684,10 @@ export default function App() {
     setTodos(detail.todos ?? [])
     setGoal(detail.goal ?? null)
     setTaskProjection(detail.task ?? null)
-    setPendingApprovals(detail.pending_approvals ?? 0)
+    setGroup(detail.group ?? null)
+    // 后端把 pending_approvals 直接给成条目数组（群聊会聚合子会话）；旧 mock 是数字计数。
+    const pendingList = detail.pending_approvals
+    setPendingApprovals(Array.isArray(pendingList) ? pendingList.length : (pendingList ?? 0))
     setQuestions(detail.pending_questions ?? [])
     for (const [callId, mustConfirm] of approvalMetaFromEvents(detail.events)) {
       approvalMetaRef.current.set(callId, mustConfirm)
@@ -710,6 +719,8 @@ export default function App() {
       setQuestions([])
       setDismissedQuestionId(null)
       setPendingApprovals(0)
+      setGroup(null)
+      setGroupRouting(null)
       approvalMetaRef.current = new Map()
       setError(null)
       setResync('')
@@ -733,13 +744,24 @@ export default function App() {
   const createSession = useCallback(
     async (choice: NewSessionInput) => {
       try {
-        // 新建会话一律是空白会话；工作区在会话顶部随时挂载。
+        // 新建会话默认是空白会话；群聊（M2）带参与者/路由/轮次预算，且不能绑定单个 agent。
+        const isGroup = choice.kind === 'group'
         const meta = await api.createSession({
           title: choice.title,
           personal: choice.personal,
           ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
           ...(pendingModelId ? { modelId: pendingModelId } : {}),
-          ...(pendingAgentId ? { agentId: pendingAgentId } : {}),
+          ...(!isGroup && pendingAgentId ? { agentId: pendingAgentId } : {}),
+          ...(isGroup
+            ? {
+                kind: 'group' as const,
+                participants: choice.participants ?? [],
+                ...(choice.routing ? { routing: choice.routing } : {}),
+                ...(typeof choice.turnBudget === 'number'
+                  ? { turnBudget: choice.turnBudget }
+                  : {}),
+              }
+            : {}),
         })
         setPendingModelId(null)
         setPendingAgentId(null)
@@ -817,6 +839,84 @@ export default function App() {
           setError(errorText(err))
           return
         }
+      }
+
+      // 群聊会话（M2）：走一次性派发接口（整批参与者完成才返回），期间定时刷新详情补水。
+      const isGroup = Boolean(
+        id &&
+          ((group && currentId === id) ||
+            sessions.some((item) => item.session_id === id && item.kind === 'group')),
+      )
+      if (isGroup && id) {
+        if (attachments.length > 0) {
+          setError('群聊暂不支持附件：请直接输入文字，用 @成员 指定参与者')
+          return
+        }
+        dispatch({ type: 'local-user', text })
+        setStreaming(true)
+        remoteRunningRef.current = true
+        setRemoteRunning(true)
+        setError(null)
+        setResync('')
+        stickToBottom.current = true
+        const refreshTimer = window.setInterval(() => {
+          void api
+            .getSession(id)
+            .then((detail) => {
+              if (currentIdRef.current === id) applyDetail(detail)
+            })
+            .catch(() => undefined)
+        }, 1500)
+        try {
+          const result = await api.groupDispatch(id, {
+            prompt: text,
+            ...(groupRouting ? { routing: groupRouting } : {}),
+          })
+          if (result.group) setGroup(result.group)
+          const replied = result.results?.length ?? 0
+          const failed = (result.results ?? []).filter(
+            (item) => item.status === 'error' || item.status === 'blocked',
+          )
+          const skipped = result.skipped ?? []
+          if (failed.length > 0) {
+            setError(
+              failed
+                .map(
+                  (item) =>
+                    `${item.sender_name || item.participant}：${item.error || item.status}`,
+                )
+                .join('；'),
+            )
+          } else if (replied === 0 && skipped.length > 0) {
+            setResync(
+              `本次未调用任何参与者：${skipped
+                .map((item) => item.message || item.reason)
+                .join('；')}`,
+            )
+          } else {
+            showFlash(replied > 0 ? `${replied} 位参与者已回复` : '群聊已处理本次消息')
+          }
+        } catch (err) {
+          const message = errorText(err)
+          setError(message)
+          setResync(`群聊派发未完成：${message}`)
+        } finally {
+          window.clearInterval(refreshTimer)
+          setStreaming(false)
+          remoteRunningRef.current = false
+          setRemoteRunning(false)
+          setDoneUntil(Date.now() + 4200)
+          void refreshSessions()
+          broadcastSessionsChanged()
+          void api
+            .getSession(id)
+            .then((detail) => {
+              if (currentIdRef.current === id || !currentIdRef.current) applyDetail(detail)
+              setRefreshToken((prev) => prev + 1)
+            })
+            .catch(() => undefined)
+        }
+        return
       }
 
       dispatch({ type: 'local-user', text })
@@ -916,12 +1016,16 @@ export default function App() {
     [
       applyDetail,
       currentId,
+      group,
+      groupRouting,
       openSession,
       pendingAgentId,
       pendingModelId,
       permission,
       pushNotice,
       refreshSessions,
+      sessions,
+      showFlash,
     ],
   )
 
@@ -1258,7 +1362,9 @@ export default function App() {
           setTodos([])
           setGoal(null)
           setTaskProjection(null)
-              setPendingApprovals(0)
+          setPendingApprovals(0)
+          setGroup(null)
+          setGroupRouting(null)
         }
         await refreshSessions()
         broadcastSessionsChanged()
@@ -1406,6 +1512,8 @@ export default function App() {
     const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
     return clean.split('/').filter(Boolean).pop() || clean
   }, [currentMeta])
+  // 当前会话是否为多智能体群聊（参与者条/群聊输入提示/禁用单 agent 绑定都据此分流）。
+  const isGroupSession = group !== null || currentMeta?.kind === 'group'
 
   // 角色此刻的姿势：等你盖章 > 出错 > 跑工具 > 流式输出 > 刚干完 > 待机。
   const toolRunning = chat.items.some((item) => item.kind === 'tool' && item.status === 'running')
@@ -1430,9 +1538,10 @@ export default function App() {
       sessionId={currentId}
       modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
       onModelChange={changeModel}
-      agents={chatAgents}
-      agentId={currentId ? (currentMeta?.agent_id ?? null) : pendingAgentId}
-      onAgentChange={changeAgent}
+      agents={isGroupSession ? [] : chatAgents}
+      agentId={isGroupSession ? null : currentId ? (currentMeta?.agent_id ?? null) : pendingAgentId}
+      onAgentChange={isGroupSession ? undefined : changeAgent}
+      group={isGroupSession}
       permission={permission}
       fishMood={fishMood}
       avatarId={appearance.avatarId}
@@ -1470,12 +1579,14 @@ export default function App() {
           <div className="empty">
             <span className="empty__mark" aria-hidden="true" />
             <h2 className="empty__title">
-              {currentId ? '这个会话还没有消息' : '要做什么？'}
+              {isGroupSession ? '群聊已就绪' : currentId ? '这个会话还没有消息' : '要做什么？'}
             </h2>
             <p className="empty__desc">
-              {currentId
-                ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
-                : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
+              {isGroupSession
+                ? '在下方输入消息：默认 @点名 派发给指定参与者（也可在群聊栏切换路由）；默认只读，需要改文件先在群聊栏领取写任务。'
+                : currentId
+                  ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
+                  : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
             </p>
             <div className="empty__prompts">
               {PROMPTS.map((prompt) => (
@@ -1845,6 +1956,27 @@ export default function App() {
               />
               <TodoBar todos={todos} />
 
+              {group && currentId && (
+                <GroupBar
+                  sessionId={currentId}
+                  group={group}
+                  busy={active}
+                  routing={groupRouting ?? (group.routing as GroupRouting)}
+                  onRoutingChange={setGroupRouting}
+                  onChanged={(next, message) => {
+                    setGroup(next)
+                    if (message) showFlash(message)
+                    setRefreshToken((prev) => prev + 1)
+                    void refreshSessions()
+                  }}
+                  onError={(message) => setError(message)}
+                  onRefresh={() => {
+                    setRefreshToken((prev) => prev + 1)
+                    void refreshCurrentDetail(currentId)
+                  }}
+                />
+              )}
+
               <div className="chat" ref={chatRef} onScroll={onScroll}>
                 {chatInner}
               </div>
@@ -1894,6 +2026,8 @@ export default function App() {
         <NewSessionDialog
           onClose={() => setNewSessionOpen(false)}
           onCreate={createSession}
+          agents={chatAgents}
+          workspacePath={workspacePath}
         />
       )}
 

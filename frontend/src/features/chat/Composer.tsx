@@ -53,6 +53,8 @@ interface ComposerProps {
   agentId?: string | null
   /** 切换当前会话绑定的智能体（下一轮生效）；不传则不显示智能体选择器。 */
   onAgentChange?: (agentId: string | null) => void | Promise<void>
+  /** 多智能体群聊（M2）：运行中不可插话（每次派发整批完成才返回），提示文案也不同。 */
+  group?: boolean
 }
 
 /** 一次语音输入会话（录音采集 + 识别 WS）；`gen` 用于丢弃被取消后的迟到回调。 */
@@ -127,6 +129,7 @@ export function Composer({
   agents,
   agentId,
   onAgentChange,
+  group = false,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [quotaOpen, setQuotaOpen] = useState(false)
@@ -333,8 +336,9 @@ export function Composer({
     }
     setNotice('')
     const live = liveRef.current
-    if (live.streaming) live.onSteer(value)
-    else live.onSend(value, [])
+    if (live.streaming) {
+      if (!group) live.onSteer(value)
+    } else live.onSend(value, [])
   }
 
   const startVoice = async () => {
@@ -545,8 +549,8 @@ export function Composer({
     if ((!value && !readyRefs.length) || disabled || uploading) return
     stopAnnounce()
     if (streaming) {
-      // 外部智能体运行中不支持插话：等本轮结束或先点停止。
-      if (external) return
+      // 外部智能体与群聊运行中不支持插话：等本轮结束或先点停止/暂停。
+      if (external || group) return
       onSteer(value || '（附件）')
       setText('')
       return
@@ -643,13 +647,17 @@ export function Composer({
             placeholder={
               disabled
                 ? '先选择一个会话'
-                : external && streaming
-                  ? `${agentLabel} 运行中：本轮结束后再发下一条，或点停止`
-                  : external
-                    ? `给 ${agentLabel} 发消息（Enter 发送；凭据与权限由它自己管理）`
-                    : streaming
-                      ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
-                      : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
+                : group && streaming
+                  ? '群聊回复中：本轮结束后再发下一条，或点停止/全体暂停'
+                  : group
+                    ? '在群聊里发消息：@点名 指定参与者，Enter 发送（默认只读）'
+                    : external && streaming
+                      ? `${agentLabel} 运行中：本轮结束后再发下一条，或点停止`
+                      : external
+                        ? `给 ${agentLabel} 发消息（Enter 发送；凭据与权限由它自己管理）`
+                        : streaming
+                          ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
+                          : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
             }
             disabled={disabled}
             aria-expanded={paletteOpen}
@@ -759,7 +767,7 @@ export function Composer({
           )}
           {voicePhase !== 'idle' ? (
             <div className="composer__running">
-              {streaming && text.trim() && !external ? (
+              {streaming && text.trim() && !external && !group ? (
                 <button
                   className="composer__steer"
                   onClick={submit}
@@ -795,7 +803,7 @@ export function Composer({
             </div>
           ) : streaming ? (
             <div className="composer__running">
-              {text.trim() && !external ? (
+              {text.trim() && !external && !group ? (
                 <button
                   className="composer__steer"
                   onClick={submit}
@@ -895,7 +903,9 @@ export function Composer({
               )}
             </div>
           )}
-          {!external && <PermissionPicker value={permission} onChange={onPermissionChange} />}
+          {!external && !group && (
+            <PermissionPicker value={permission} onChange={onPermissionChange} />
+          )}
           {showModelPicker && !external && (
             <div className="composer__model" ref={modelRef}>
               <button
@@ -973,8 +983,13 @@ export function Composer({
                 凭据与权限由 {agentLabel} 自己管理
               </span>
             )}
+            {group && (
+              <span className="composer__agent-hint faint small">
+                群聊默认只读；需要改文件先在群聊面板领取写任务
+              </span>
+            )}
             <span className="composer__kbd">
-              <kbd>Enter</kbd> {streaming && !external ? '插话' : '发送'} · <kbd>Shift</kbd> +{' '}
+              <kbd>Enter</kbd> {streaming && !external && !group ? '插话' : '发送'} · <kbd>Shift</kbd> +{' '}
               <kbd>Enter</kbd> 换行
             </span>
             {text.length > 0 && <span className="composer__count">{text.length} 字</span>}

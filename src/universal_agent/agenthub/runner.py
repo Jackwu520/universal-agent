@@ -175,6 +175,7 @@ async def run_external_turn(
     emit: Emit,
     handle: ExternalRunHandle,
     workdir: Path | None = None,
+    write: bool = False,
     timeout_s: float = MAX_TURN_SECONDS,
 ) -> TurnResult:
     """执行一次外部智能体单聊轮次（调用方需持有会话 turn 锁）。"""
@@ -196,7 +197,9 @@ async def run_external_turn(
     segment_text: list[str] = []
     segment_reasoning: list[str] = []
     final_text: list[str] = []
-    thread_id = log.meta.agent_thread
+    # 写任务（M3）在独立 worktree 里用全新调用与写沙箱执行，不复用只读轮的线程参数，
+    # 也不覆盖只读轮的线程 id（避免只读上下文与写沙箱状态混用）。
+    thread_id = None if write else log.meta.agent_thread
 
     # —— 轮次开始：落盘 + 广播（与内置 Agent 的帧形一致） ——
     log.user_message(prompt)
@@ -228,7 +231,7 @@ async def run_external_turn(
 
     async def persist_thread(value: str) -> None:
         nonlocal thread_id
-        if not value or value == thread_id:
+        if write or not value or value == thread_id:
             return
         thread_id = value
         try:
@@ -349,7 +352,9 @@ async def run_external_turn(
                 finished = event
 
     # —— 启动进程 ——
-    argv, stdin_text = adapter.build_command(executable, prompt, thread_id=thread_id)
+    argv, stdin_text = adapter.build_command(
+        executable, prompt, thread_id=thread_id, write=write
+    )
     parser = adapter.new_parser()
     stderr_parts: list[str] = []
     stderr_task: asyncio.Task[None] | None = None

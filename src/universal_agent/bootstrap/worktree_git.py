@@ -127,3 +127,29 @@ def read_git_baseline(
         return raw.decode("utf-8"), ""
     except UnicodeDecodeError:
         return None, "non_text"
+
+
+def git_stage_all(worktree: Path) -> None:
+    """把 worktree 里全部改动（含新增/删除/未跟踪）暂存，便于生成完整待审 diff。"""
+    _git(worktree, "add", "-A", "--", ".")
+
+
+def git_staged_diff(worktree: Path, base: str, *, max_chars: int = 200_000) -> tuple[str, bool]:
+    """返回 worktree 相对基线提交的暂存 diff 文本（超长截断并标记）。
+
+    只用于给用户审阅的展示；合并落盘按文件逐个走变更台账，不直接应用这段文本。
+    """
+    raw = _git(
+        worktree,
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        base,
+        "--",
+    )
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n…（diff 过长，已截断）", True
+    return text, False

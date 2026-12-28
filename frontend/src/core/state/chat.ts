@@ -38,6 +38,9 @@ export interface UserItem {
   key: string
   kind: 'user'
   text: string
+  /** 群聊（M2）：消息在群里的发送者（user = 用户本人）。 */
+  sender?: string | null
+  senderName?: string | null
 }
 
 export interface AssistantItem {
@@ -47,6 +50,9 @@ export interface AssistantItem {
   reasoning: string
   streaming: boolean
   turn: number
+  /** 群聊（M2）：这条答复由哪位参与者给出（子会话里的名字/标识）。 */
+  sender?: string | null
+  senderName?: string | null
 }
 
 /** 工具附图（read_image / read_video 抽帧）：只存引用，展示时才按需拉 data URL。 */
@@ -330,7 +336,17 @@ export function rebuild(events: SessionEvent[]): {
     switch (event.type) {
       case 'user/message': {
         const text = messageText(asMessage(event.data.message))
-        if (text) push(event.seq, { key: uuid(), kind: 'user', text })
+        if (text) {
+          const sender = asString(event.data.sender)
+          const senderName = asString(event.data.sender_name)
+          push(event.seq, {
+            key: uuid(),
+            kind: 'user',
+            text,
+            ...(sender ? { sender } : {}),
+            ...(senderName ? { senderName } : {}),
+          })
+        }
         break
       }
       case 'turn/start': {
@@ -367,6 +383,8 @@ export function rebuild(events: SessionEvent[]): {
         const text = messageText(message)
         const reasoning = messageReasoning(message)
         if (text || reasoning) {
+          const sender = asString(event.data.sender)
+          const senderName = asString(event.data.sender_name)
           push(event.seq, {
             key: uuid(),
             kind: 'assistant',
@@ -374,6 +392,8 @@ export function rebuild(events: SessionEvent[]): {
             reasoning,
             streaming: false,
             turn: currentTurn,
+            ...(sender ? { sender } : {}),
+            ...(senderName ? { senderName } : {}),
           })
         }
         // 历史重放也要有每轮用量：落盘时 usage 挂在每条 assistant/message 上。

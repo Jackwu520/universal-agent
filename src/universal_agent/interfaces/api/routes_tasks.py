@@ -199,6 +199,14 @@ def _require_admin_write(request: Request, state: Any, *, what: str) -> None:
     require_admin_token(request, expected)
 
 
+def _group_run_handles(state: Any, session_id: str) -> list[Any]:
+    """群聊派发中在途参与者句柄（ExternalRunHandle/Agent 均支持 cancel）。"""
+    run_state = (getattr(state, "group_runs", None) or {}).get(session_id)
+    if not run_state:
+        return []
+    return list((run_state.get("runners") or {}).values())
+
+
 def register_task_routes(
     api: Any, deps: ApiDeps, *, exclude_prefixes: tuple[str, ...] = ()
 ) -> None:
@@ -374,9 +382,13 @@ def register_task_routes(
         rt = deps.get_runtime()
         if payload is None:
             agent = state.runners.get(session_id)
-            if agent is None:
+            group_handles = _group_run_handles(state, session_id)
+            if agent is None and not group_handles:
                 return {"cancelled": False}
-            agent.cancel(CancelCause.USER, reason="http cancel")
+            if agent is not None:
+                agent.cancel(CancelCause.USER, reason="http cancel")
+            for handle in group_handles:
+                handle.cancel(CancelCause.USER, reason="http cancel")
             return {"cancelled": True}
 
         scope = payload.scope
@@ -393,6 +405,13 @@ def register_task_routes(
         ):
             agent.cancel(CancelCause.USER, reason=reason)
             cancelled = True
+        if (scope in ("turn", "all") or (scope == "driver" and driver_inflight)) and not cancelled:
+            # 群聊派发中：取消当前在途的参与者调用（全部）。
+            group_handles = _group_run_handles(state, session_id)
+            if group_handles:
+                for handle in group_handles:
+                    handle.cancel(CancelCause.USER, reason=reason)
+                cancelled = True
 
         approvals_rejected = 0
         if scope in ("driver", "all"):

@@ -78,6 +78,14 @@ export interface SessionMeta {
   model_id?: string | null
   /** 会话绑定的外部智能体 id（Agent Hub）；null/缺省 = 内置阿墨。 */
   agent_id?: string | null
+  /** 会话类型：chat = 普通会话（含外部单聊）；group = 多智能体群聊（M2）。 */
+  kind?: 'chat' | 'group' | string
+  /** 群聊参与者（kind=group 时有）。 */
+  participants?: GroupParticipant[]
+  /** 群聊路由方式（kind=group 时有）。 */
+  routing?: GroupRouting | string
+  /** 群聊轮次预算（kind=group 时有）。 */
+  turn_budget?: number | null
 }
 
 /** 落盘事件的信封：seq 连续、type 是闭集、data 是载荷。 */
@@ -166,8 +174,13 @@ export interface SessionDetail {
   task?: TaskProjection
   /** FE-04：任务恢复诊断（中断原因、未定论工具调用、可恢复动作）。 */
   recovery?: RecoveryView | null
-  /** FE-04：后端当前挂起的待审批数量（只计数，不带参数）。 */
-  pending_approvals?: number
+  /**
+   * FE-04：待审批请求。旧声明/旧 mock 是计数（number）；当前后端直接给出完整条目
+   * 数组（群聊会话会聚合各参与者输出子会话的请求，条目带 `output_session`）。
+   */
+  pending_approvals?: number | ApprovalRequest[]
+  /** 群聊状态投影（仅 kind=group 的会话有）。 */
+  group?: GroupState | null
   /** P1-B：`ask_user` 当前待答的结构化问题（与 `pending_approvals` 分表）。 */
   pending_questions?: PendingQuestion[]
 }
@@ -405,6 +418,12 @@ export interface ApprovalRequest {
   delete_wording?: string | null
   /** 命中 shell 删除命令时的守则提示：改用 delete_path。 */
   delete_hint?: string | null
+  /** 后端授权管理与审计字段（`GET /sessions/{id}/approvals` 附带）。 */
+  id?: string
+  risk?: string | null
+  task_id?: string | null
+  /** 群聊聚合审批：这条待审批出自哪位参与者的输出子会话（统一审批卡据此标注来源）。 */
+  output_session?: string | null
 }
 
 /** `ask_user` 问题的一个可选项（label 必填；description 为补充说明）。 */
@@ -1522,6 +1541,85 @@ export interface SessionContextView {
   trims: Array<Record<string, unknown>>
   diagnostics: Array<Record<string, unknown>>
   note?: string
+}
+
+// —— 多智能体群聊（Agent Hub M2/M3） ——
+
+/** 群聊路由：@点名（默认）/ 主持人 / 并行全体。 */
+export type GroupRouting = 'mention' | 'host' | 'parallel'
+
+/** 群聊参与者（`builtin:amo` 内置阿墨，或 `cli:<卡片id>` 外部智能体）。 */
+export interface GroupParticipant {
+  agent_id: string
+  name?: string | null
+  role?: 'host' | 'member' | string
+  /** 写令牌：readonly 默认；只有领取了写任务（独立 worktree）才是 write。 */
+  mode?: 'readonly' | 'write' | string
+  worktree?: string | null
+  ext_ref?: string | null
+  /** 完整过程落盘的输出子会话（群聊日志只留最终答复）。 */
+  output_session?: string | null
+  /** 当前有在途调用（来自 GET /sessions/{id} 的 group.active）。 */
+  active?: boolean
+}
+
+/** 群聊写任务（M3）：领取 → 写 → 提交 → 审阅 diff → 合并/拒绝。 */
+export interface GroupTask {
+  task_id: string
+  participant: string
+  participant_name?: string
+  title: string
+  status: 'claimed' | 'submitted' | 'merged' | 'rejected' | string
+  worktree: string
+  branch?: string
+  base_commit?: string
+  source_workspace?: string
+  claimed_at?: string
+  summary?: string
+  files?: string[]
+  diff?: string
+  diff_truncated?: boolean
+  change_ids?: string[]
+  note?: string | null
+  submitted_at?: string
+  merged_at?: string
+  rejected_at?: string
+}
+
+/** `GET /sessions/{id}` 的 group 投影。 */
+export interface GroupState {
+  paused: boolean
+  budget: number
+  used: number
+  remaining: number
+  routing: GroupRouting | string
+  participants: GroupParticipant[]
+  active?: Record<string, boolean>
+  tasks: GroupTask[]
+}
+
+export interface GroupDispatchResult {
+  dispatch_id: string
+  routing: string
+  targets: string[]
+  results: Array<{
+    participant: string
+    sender_name: string
+    mode: string
+    status: 'completed' | 'error' | 'aborted' | 'blocked' | string
+    text: string
+    output_session?: string | null
+    error?: string | null
+  }>
+  skipped: Array<{ participant: string; reason: string; message?: string }>
+  group?: GroupState
+}
+
+export interface GroupTaskMutationResult {
+  ok: boolean
+  task: GroupTask
+  group: GroupState
+  changes?: Array<{ change_id: string; path: string; action: string; status: string }>
 }
 
 // —— 智能体发现（Agent Hub M0） ——

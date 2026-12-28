@@ -3089,6 +3089,10 @@ class Runtime(RuntimeSupport):
         personal: bool = False,
         model_id: str | None = None,
         agent_id: str | None = None,
+        kind: str = "chat",
+        participants: Sequence[Any] | None = None,
+        routing: str = "mention",
+        turn_budget: int | None = None,
     ) -> SessionLog:
         return await SessionLog.create(
             self.store,
@@ -3101,6 +3105,10 @@ class Runtime(RuntimeSupport):
             personal=personal,
             model_id=model_id,
             agent_id=agent_id,
+            kind=kind,
+            participants=participants,
+            routing=routing,
+            turn_budget=turn_budget,
         )
 
     async def open_session(self, session_id: str) -> SessionLog:

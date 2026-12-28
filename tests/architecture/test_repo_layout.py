@@ -7,7 +7,7 @@
 config 是配置项的参考模板。声明最容易出的问题是漂移——写的时候是真的，
 半年后代码改了而 YAML 没人动，于是它变成一份好看的谎。所以这里逐项钉住：
 
-1. 顶层必须正好是 27 个功能域 + 5 个运行区（R1 重组后的 27 域结构）；
+1. 顶层必须正好是 28 个功能域 + 5 个运行区（R1 重组后的 27 域 + agenthub）；
 2. profile / config 里出现的每个 `UA_*` 键，必须在 `config/settings.py`
    里真的被读到（不是靠记忆写的键名）；
 3. bundle 里写的世界名必须真的存在于 `world/`；
@@ -27,9 +27,10 @@ SRC = ROOT / "src" / "universal_agent"
 CONFIG = SRC / "config" / "settings.py"
 
 # R1 重组 + 收口清理后的 27 个功能域（ServiceContainer 裁决删除后 platform/ 移除；
-# 见 AGENTS.md code map / MAP_INDEX）。
+# 见 AGENTS.md code map / MAP_INDEX），以及外部编码智能体接入域 agenthub（第 28 个）。
 PARTITIONS = {
     "agent",
+    "agenthub",
     "attachment",
     "bootstrap",
     "config",
@@ -72,7 +73,7 @@ def known_env_keys() -> set[str]:
 
 
 def test_top_level_areas_are_exactly_as_documented() -> None:
-    """27 个功能域在 `src/` 下，5 个运行区在仓库根。
+    """28 个功能域在 `src/` 下，5 个运行区在仓库根。
 
     两组不要混：功能域在 `src/universal_agent/` 里，不在仓库根——
     仓库根是"怎么跑"，`src/` 下才是"是什么"。

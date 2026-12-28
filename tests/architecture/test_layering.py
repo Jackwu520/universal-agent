@@ -1,4 +1,4 @@
-"""分层守门：27 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
+"""分层守门：28 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
 
 R1 重组后不再有"分区"——顶层就是 27 个功能域，每个域一个依赖坐标。
 真正的依赖方向编码在 `RANK` 里：数字小的在下，只能被上面依赖。
@@ -70,6 +70,7 @@ DOMAINS: dict[str, str] = {
     "integration": "外部服务接入",
     "mcp": "MCP 协议接入",
     "voice": "语音交互：语音识别/合成引擎适配与语音会话编排",
+    "agenthub": "外部编码智能体接入：本机 Agent CLI 的发现、外部单聊与多智能体群聊编排",
     "interfaces": "人和设备从哪里进来：HTTP / CLI / 桌面",
     "bootstrap": "组合根：唯一知道「这是一个产品」的地方",
 }
@@ -88,6 +89,7 @@ RANK: dict[str, int] = {
     "agent": 9,
     "skill": 9,
     "attachment": 9,
+    "agenthub": 10,
     "task": 10,
     "subagent": 10,
     "scheduler": 11,
@@ -155,6 +157,15 @@ STORE_ACCESS: dict[tuple[str, str], str] = {
     ),
     ("experience", "session"): (
         "经验溯源读取会话记录：origin/hint 要回看会话原文才能定位经验出处。"
+    ),
+    ("agenthub", "session"): (
+        "群聊编排直接读写会话元数据里的参与者与写令牌（SessionMeta.participants / "
+        "Participant）：写令牌必须和 participant 同字段原子落盘，拆成公共读接口再写"
+        "会出现『已有令牌但任务未建』的中间态。"
+    ),
+    ("interfaces", "agenthub"): (
+        "Agent Hub 管理路由（发现/启用/自定义 CLI）直接读写 agents.json 的 AgentHubStore："
+        "store 本身就是对外的管理面，再包一层只会复制它的全部方法。"
     ),
     ("interfaces", "attachment"): (
         "HTTP 适配层直接流式转发附件存储：附件字节不走 JSON 化的公共接口，"

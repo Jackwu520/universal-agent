@@ -413,6 +413,11 @@ export function Sidebar({
                         }}
                       >
                         <span className="session-item__title">{title}</span>
+                        {item.kind === 'group' && (
+                          <span className="session-item__group" title="多智能体群聊">
+                            群聊
+                          </span>
+                        )}
                         {worktrees[item.session_id] && (
                           <span
                             className="session-item__wt"

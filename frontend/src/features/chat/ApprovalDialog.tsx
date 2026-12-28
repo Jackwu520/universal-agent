@@ -35,6 +35,8 @@ const DANGER_CLASS: Record<string, string> = {
  */
 export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProps) {
   const badge = DANGER_CLASS[request.danger] ?? 'badge--neutral'
+  const fromGroupParticipant =
+    typeof request.output_session === 'string' && request.output_session.length > 0
   const isDelete = request.tool === 'delete_path'
   const deleteEntries = request.delete_entries ?? []
   const deleteImpact = request.delete_impact
@@ -125,6 +127,16 @@ export function ApprovalDialog({ request, queued, onDecide }: ApprovalDialogProp
                     {remaining !== null && !expired ? `（剩余 ${remaining}s）` : ''}
                   </span>
                 )}
+              </div>
+            </div>
+          )}
+
+          {fromGroupParticipant && (
+            <div className="kv approval-must-confirm" role="note">
+              <div className="kv__key">来自群聊参与者</div>
+              <div>
+                这条审批由群聊里的参与者子会话发起（{request.output_session}
+                ）；在这里允许或拒绝会对该参与者的调用生效。
               </div>
             </div>
           )}

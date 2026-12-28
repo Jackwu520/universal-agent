@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import inspect
 import logging
 import mimetypes
@@ -23,7 +24,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -57,6 +58,8 @@ from universal_agent.agent.runtime_events import (
     EVENT_TURN_START,
 )
 from universal_agent.agenthub import adapters as agent_adapters
+from universal_agent.agenthub import group as agent_group
+from universal_agent.agenthub.group import GroupError
 from universal_agent.agenthub.runner import ExternalRunHandle, run_external_turn
 from universal_agent.agenthub.store import AgentHubStore
 from universal_agent.bootstrap.application import Runtime, WorkspaceBindingError
@@ -66,6 +69,15 @@ from universal_agent.bootstrap.lifecycle import (
 )
 from universal_agent.bootstrap.persistent import (
     PersistentTaskDriver,
+)
+from universal_agent.bootstrap.worktree_git import (
+    GitWorktreeError,
+    create_git_worktree,
+    git_head_commit,
+    git_root,
+    git_stage_all,
+    git_staged_diff,
+    git_worktree_changes,
 )
 from universal_agent.config.settings import (
     Settings,
@@ -118,6 +130,12 @@ from universal_agent.interfaces.api.requests import (
     ExternalToolsToggle,
     GrantCreate,
     GrantUpdate,
+    GroupDispatchRequest,
+    GroupParticipantInput,
+    GroupPauseRequest,
+    GroupTaskClaimRequest,
+    GroupTaskDecisionRequest,
+    GroupTaskSubmitRequest,
     HeartbeatAction,
     HeartbeatAutonomy,
     HeartbeatTaskCreate,
@@ -202,7 +220,7 @@ from universal_agent.kernel.task import (
 )
 from universal_agent.model.catalog import ModelCatalog, ModelProfile, new_model_id
 from universal_agent.model.registry import LlmRegistry
-from universal_agent.model.types import ImageBlock
+from universal_agent.model.types import AssistantMessage, ImageBlock, TextBlock
 from universal_agent.notification.adapters import emit_security_notice
 from universal_agent.notification.routes import register_notification_routes
 from universal_agent.observability.metrics import SessionMetrics
@@ -214,11 +232,15 @@ from universal_agent.security.permission import (
     PermissionMode,
 )
 from universal_agent.session import commands
+from universal_agent.session.events import (
+    SessionEventType,
+    TurnEndReason,
+)
 from universal_agent.session.goal import (
     SessionGoalService,
     fold_goal,
 )
-from universal_agent.session.log import SessionLog
+from universal_agent.session.log import Participant, SessionLog
 from universal_agent.session.projection import (
     goal_of,
     latest_todos,
@@ -238,6 +260,8 @@ from universal_agent.task.service import TaskManagementError
 from universal_agent.task.verification import shell_sandbox_of
 from universal_agent.tool.definitions.media import MAX_VIDEO_FRAMES
 from universal_agent.tool.execution.changes import (
+    APPLIED,
+    FAILED,
     WORKSPACE_OWNERSHIP_MISMATCH,
     WORKSPACE_OWNERSHIP_UNKNOWN,
     ChangeError,
@@ -269,6 +293,10 @@ _SESSION_EVENT_FRAMES = frozenset(
         "task/lifecycle",
         "task/memory",
         "context/diagnostic",
+        "group/paused",
+        "group/dispatch",
+        "group/turn",
+        "group/task",
     }
 )
 
@@ -465,6 +493,9 @@ class AppState:
         # 正在跑的轮次句柄：内置 Agent 或外部智能体适配器的 ExternalRunHandle。
         # `/cancel` 只依赖 `.cancel(cause, reason=...)` 这一个约定。
         self.runners: dict[str, Any] = {}
+        # 群聊派发进行中的会话：session_id → {"dispatch_id", "targets", "runners": {pid: handle}}。
+        # 每个群聊同一时刻只允许一次派发（由该会话的 turn 锁串行化）。
+        self.group_runs: dict[str, dict[str, Any]] = {}
         # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
         # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
         self.interactive_sessions: set[str] = set()
@@ -1551,6 +1582,42 @@ def create_app(
             )
         if payload.agent_id:
             _external_card(payload.agent_id)
+        group_participants: list[Participant] = []
+        if payload.kind == "group":
+            if payload.agent_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "GROUP_AGENT_CONFLICT",
+                        "message": "群聊会话不能同时绑定单个外部智能体；请把智能体加入参与者",
+                    },
+                )
+            group_participants = _group_participants_from_inputs(payload.participants)
+            if not group_participants:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "NO_PARTICIPANT", "message": "群聊至少需要一个参与者"},
+                )
+            if not any(item.role == "host" for item in group_participants):
+                host_index = next(
+                    (
+                        index
+                        for index, item in enumerate(group_participants)
+                        if item.agent_id == agent_group.BUILTIN_PARTICIPANT_ID
+                    ),
+                    0,
+                )
+                group_participants[host_index] = group_participants[host_index].model_copy(
+                    update={"role": "host"}
+                )
+        elif payload.participants:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "GROUP_FIELDS_ON_CHAT",
+                    "message": "只有群聊会话（kind=group）才能设置参与者",
+                },
+            )
         candidate: Path | None = None
         current_root = rt.execution.workspace.root
         current_route = rt.worktrees.git_route(current_root) if rt.worktrees is not None else None
@@ -1627,6 +1694,10 @@ def create_app(
             cwd=candidate or default_root,
             model_id=payload.model_id or None,
             agent_id=payload.agent_id or None,
+            kind=payload.kind,
+            participants=group_participants if payload.kind == "group" else None,
+            routing=payload.routing if payload.kind == "group" else "mention",
+            turn_budget=payload.turn_budget if payload.kind == "group" else None,
         )
         if payload.worktree:
             assert rt.worktrees is not None and candidate is not None
@@ -1659,7 +1730,7 @@ def create_app(
             workspace=_session_workspace(log, rt),
             shell_sandbox=shell_sandbox_of(rt),
         )
-        return {
+        response: dict[str, Any] = {
             "meta": log.meta.model_dump(mode="json"),
             "events": [e.model_dump(mode="json", exclude_none=True) for e in log.events],
             "metrics": metrics.model_dump(mode="json"),
@@ -1681,6 +1752,18 @@ def create_app(
             # P1-B：该会话当前待答的结构化问题（`ask_user` 进程内等待表；与审批分表）。
             "pending_questions": rt.questions.pending(session_id),
         }
+        if log.meta.kind == "group":
+            run_state = state.group_runs.get(session_id)
+            active = {pid: True for pid in ((run_state or {}).get("runners") or {})}
+            response["group"] = agent_group.group_state(log.meta, log.events, active=active)
+            # 群聊审批聚合：本会话 + 各参与者输出子会话的待审批请求（统一审批卡）。
+            payloads = _approval_payloads(session_id)
+            for sub_id in _group_output_sessions(log):
+                for payload in _approval_payloads(sub_id):
+                    payload["output_session"] = sub_id
+                    payloads.append(payload)
+            response["pending_approvals"] = payloads
+        return response
 
     @api.post("/sessions/{session_id}/goal")
     async def create_goal(
@@ -2007,6 +2090,420 @@ def create_app(
                 raise _change_http_error(exc) from exc
             return dict(result)
 
+    # —— 群聊（Agent Hub M2/M3）：参与者校验、派发执行器与写任务 ——
+
+    def _group_http_error(exc: GroupError) -> HTTPException:
+        return HTTPException(status_code=exc.status, detail=exc.detail())
+
+    def _require_group_log(log_obj: Any) -> None:
+        if getattr(log_obj.meta, "kind", "chat") != "group":
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "NOT_GROUP_SESSION", "message": "该会话不是群聊会话"},
+            )
+
+    def _group_participants_from_inputs(
+        inputs: Sequence[GroupParticipantInput],
+    ) -> list[Participant]:
+        if len(inputs) > agent_group.MAX_GROUP_PARTICIPANTS:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "TOO_MANY_PARTICIPANTS",
+                    "message": f"群聊最多 {agent_group.MAX_GROUP_PARTICIPANTS} 个参与者",
+                },
+            )
+        participants: list[Participant] = []
+        seen: set[str] = set()
+        for item in inputs:
+            raw = (item.agent_id or "").strip()
+            try:
+                kind, value = agent_group.participant_agent(raw)
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+            if raw == agent_group.BUILTIN_PARTICIPANT_ID:
+                name = (item.name or "").strip() or agent_group.BUILTIN_PARTICIPANT_NAME
+            elif kind == "cli" and raw == agent_group.cli_participant_id(value):
+                card, _executable = _external_card(value)
+                name = (item.name or "").strip() or str(card.get("name") or value)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "INVALID_PARTICIPANT",
+                        "message": (
+                            "群聊参与者只能是 builtin:amo 或 cli:<智能体 id>：" f"{item.agent_id}"
+                        ),
+                    },
+                )
+            if raw in seen:
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "DUPLICATE_PARTICIPANT", "message": f"参与者重复：{raw}"},
+                )
+            seen.add(raw)
+            participants.append(Participant(agent_id=raw, name=name, role=item.role))
+        return participants
+
+    def _group_output_sessions(log_obj: Any) -> list[str]:
+        """群聊各参与者输出子会话 id（去重保序，审批聚合与展示用）。"""
+        sessions: list[str] = []
+        for event in log_obj.events:
+            if event.type is not SessionEventType.GROUP_TURN:
+                continue
+            sub = event.data.get("output_session")
+            if isinstance(sub, str) and sub and sub not in sessions:
+                sessions.append(sub)
+        return sessions
+
+    def _group_plan(
+        meta: Any,
+        events: Sequence[Any],
+        prompt: str,
+        *,
+        targets: Sequence[str] | None,
+        routing: str | None,
+    ) -> tuple[str, list[str]]:
+        if agent_group.group_paused(events):
+            raise GroupError("GROUP_PAUSED", "群聊已全体暂停，请先恢复后再派发", status=409)
+        if agent_group.remaining_budget(meta, events) <= 0:
+            raise GroupError("GROUP_BUDGET_EXHAUSTED", "群聊轮次预算已耗尽", status=409)
+        effective_routing = routing or meta.routing or "mention"
+        resolved = agent_group.select_targets(
+            prompt,
+            meta.participants,
+            routing=effective_routing,
+            explicit_targets=targets or None,
+        )
+        return effective_routing, resolved
+
+    def _group_participant_mode(
+        participant: Participant,
+        tasks: Sequence[dict[str, Any]],
+        requested: str | None,
+    ) -> str:
+        """本次调用的权限模式：显式 mode 优先；否则只有持有效写任务时才写。"""
+        if requested == "readonly":
+            return "readonly"
+        if requested == "write":
+            return "write"
+        if participant.mode == "write":
+            claimed = agent_group.active_task_for_participant(
+                tasks, participant.agent_id, statuses=frozenset({"claimed"})
+            )
+            if claimed is not None:
+                return "write"
+        return "readonly"
+
+    def _group_repo_root(rt: Runtime, log_obj: Any) -> Path:
+        """写任务/合并的仓库根校验：必须是当前执行根，且会话工作区一致。"""
+        repo = Path(rt.execution.workspace.root).resolve()
+        session_root = _session_workspace(log_obj, rt)
+        if session_root is None or Path(session_root).resolve() != repo:
+            raise GroupError(
+                "WORKSPACE_MISMATCH",
+                "群聊会话工作区与当前执行根不一致：写任务与合并必须在同一仓库根目录内进行",
+                status=409,
+                details={
+                    "session_workspace": str(session_root) if session_root else "",
+                    "current_workspace": str(repo),
+                },
+            )
+        if git_root(repo) != repo:
+            raise GroupError("NOT_GIT_REPO", "写任务需要工作区是一个 Git 仓库根目录", status=400)
+        if git_head_commit(repo) is None:
+            raise GroupError(
+                "NO_BASE_COMMIT", "Git 仓库还没有有效提交，无法创建写任务 worktree", status=400
+            )
+        return repo
+
+    async def _run_group_participant(
+        rt: Runtime,
+        session_id: str,
+        log: Any,
+        *,
+        participant: Participant,
+        prompt: str,
+        dispatch_id: str,
+        routing: str,
+        mode: str,
+        emit: Callable[[str, Any], Awaitable[None]],
+        run_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """执行一位参与者的群聊轮次：完整过程落输出子会话，只把答复写回群聊日志。"""
+        pid = participant.agent_id
+        pname = participant.name or agent_group.default_participant_name(pid)
+        card_id = agent_group.cli_agent_of(pid)
+        builtin = agent_group.is_builtin_participant(pid)
+        if not builtin and card_id is None:
+            raise GroupError("INVALID_PARTICIPANT", f"无法识别的参与者：{pid}", status=400)
+        active_task: dict[str, Any] | None = None
+        if mode == "write":
+            if card_id is None:
+                raise GroupError(
+                    "WRITE_NOT_SUPPORTED", "只有外部 CLI 参与者可以领取写任务", status=400
+                )
+            tasks = agent_group.tasks_from_events(log.events)
+            active_task = agent_group.active_task_for_participant(
+                tasks, pid, statuses=frozenset({"claimed"})
+            )
+            if active_task is None:
+                raise GroupError(
+                    "WRITE_TOKEN_REQUIRED", "该参与者没有写令牌：请先领取写任务", status=409
+                )
+            workdir: Path | None = Path(str(active_task.get("worktree") or ""))
+            if not workdir.is_dir():  # noqa: ASYNC240
+                raise GroupError("WORKTREE_MISSING", "写任务的 worktree 不存在或已归档", status=409)
+        else:
+            workdir = _session_workspace(log, rt)
+            if card_id is None:
+                current_root = Path(rt.execution.workspace.root).resolve()  # noqa: ASYNC240
+                if workdir is None or Path(workdir).resolve() != current_root:  # noqa: ASYNC240
+                    raise GroupError(
+                        "WORKSPACE_MISMATCH",
+                        "群聊会话工作区与当前执行根不一致，无法安全读取项目文件",
+                        status=409,
+                        details={
+                            "session_workspace": str(workdir) if workdir else "",
+                            "current_workspace": str(current_root),
+                        },
+                    )
+        rendered = agent_group.render_group_prompt(
+            prompt,
+            participants=log.meta.participants,
+            events=log.events,
+            sender=pid,
+            routing=routing,
+            mode=mode,
+        )
+        sub_title = f"{(log.meta.title or '群聊')[:60]} · {pname}"
+        sub = await rt.new_session(
+            title=sub_title,
+            cwd=workdir,
+            parent_session=session_id,
+            readonly=True,
+            model_id=log.meta.model_id,
+            agent_id=card_id,
+        )
+        started_at = rt.clock.now().isoformat()
+        handle: Any = None
+        result: Any = None
+        error_message: str | None = None
+        try:
+            if card_id is not None:
+                _card, executable = _external_card(card_id)
+                handle = ExternalRunHandle(card_id)
+                run_state["runners"][pid] = handle
+                state.runners[str(sub.session_id)] = handle
+                result = await run_external_turn(
+                    runtime=rt,
+                    log=sub,
+                    agent_id=card_id,
+                    executable=executable,
+                    prompt=rendered,
+                    emit=emit,
+                    handle=handle,
+                    workdir=workdir,
+                    write=mode == "write",
+                )
+            else:
+                agent = rt.agent(
+                    sub,
+                    approver=state.broker,
+                    permission=PermissionMode.READONLY,
+                )
+                handle = agent
+                run_state["runners"][pid] = handle
+                state.runners[str(sub.session_id)] = handle
+                agent.send(rendered)
+                result = await agent.run_turn()
+        except HTTPException as exc:
+            error_message = str(exc.detail)
+        except Exception as exc:  # 单个参与者失败不影响同批其他参与者
+            _LOGGER.exception("group participant failed: %s", pid)
+            error_message = f"{type(exc).__name__}: {exc}"
+        finally:
+            if run_state["runners"].get(pid) is handle:
+                run_state["runners"].pop(pid, None)
+            if state.runners.get(str(sub.session_id)) is handle:
+                state.runners.pop(str(sub.session_id), None)
+        text = str(getattr(result, "text", "") or "")
+        status = "error"
+        if result is None:
+            error_message = error_message or "参与者没有返回结果"
+        else:
+            interrupted = bool(getattr(result, "interrupted", False))
+            cancel_cause = getattr(result, "cancel_cause", None)
+            result_error = getattr(result, "error", None)
+            reason = getattr(result, "reason", None)
+            if interrupted or cancel_cause:
+                status = "aborted"
+            elif result_error is not None:
+                status = "error"
+                if isinstance(result_error, dict):
+                    error_message = str(
+                        result_error.get("message") or result_error.get("code") or result_error
+                    )
+                else:
+                    error_message = str(result_error)
+            elif reason is TurnEndReason.BLOCKED:
+                status = "blocked"
+            elif reason is TurnEndReason.COMPLETED:
+                status = "completed"
+            else:
+                status = "error"
+                error_message = error_message or f"turn ended: {reason}"
+        if error_message:
+            error_message = error_message[:500]
+        if text.strip():
+            usage = getattr(result, "usage", None)
+            usage_ok = usage is not None and getattr(usage, "total", lambda: 0)() > 0
+            log.assistant_message(
+                AssistantMessage(content=[TextBlock(text=text)]),
+                usage=usage if usage_ok else None,
+                extra={"sender": pid, "sender_name": pname, "kind": "chat"},
+            )
+        turn_data: dict[str, Any] = {
+            "dispatch_id": dispatch_id,
+            "participant": pid,
+            "participant_name": pname,
+            "mode": mode,
+            "status": status,
+            "output_session": str(sub.session_id),
+            "error": error_message,
+            "created_at": started_at,
+            "finished_at": rt.clock.now().isoformat(),
+        }
+        if active_task is not None:
+            turn_data["task_id"] = active_task["task_id"]
+        log.group_turn(turn_data)
+        await log.flush(durable=True)
+        return {
+            "participant": pid,
+            "sender_name": pname,
+            "mode": mode,
+            "status": status,
+            "text": text,
+            "output_session": str(sub.session_id),
+            "error": error_message,
+        }
+
+    async def _group_dispatch(
+        rt: Runtime,
+        session_id: str,
+        log: Any,
+        *,
+        prompt: str,
+        targets: Sequence[str] | None,
+        routing: str | None,
+        mode: str | None,
+        emit: Callable[[str, Any], Awaitable[None]],
+    ) -> dict[str, Any]:
+        """一次群聊派发（调用方已持有会话 turn 锁且拥有 log 唯一写入权）。"""
+        _require_group_log(log)
+        effective_routing, resolved_targets = _group_plan(
+            log.meta, log.events, prompt, targets=targets, routing=routing
+        )
+        tasks = agent_group.tasks_from_events(log.events)
+        modes: dict[str, str] = {}
+        for pid in resolved_targets:
+            participant = agent_group.find_participant(log.meta.participants, pid)
+            if participant is None:
+                raise GroupError("UNKNOWN_PARTICIPANT", f"未知参与者：{pid}", status=400)
+            effective_mode = _group_participant_mode(participant, tasks, mode)
+            if effective_mode == "write":
+                if agent_group.cli_agent_of(pid) is None:
+                    raise GroupError(
+                        "WRITE_NOT_SUPPORTED", "只有外部 CLI 参与者可以领取写任务", status=400
+                    )
+                claimed = agent_group.active_task_for_participant(
+                    tasks, pid, statuses=frozenset({"claimed"})
+                )
+                if claimed is None:
+                    raise GroupError(
+                        "WRITE_TOKEN_REQUIRED", "该参与者没有写令牌：请先领取写任务", status=409
+                    )
+            modes[pid] = effective_mode
+        dispatch_id = f"gd_{secrets.token_hex(6)}"
+        log.user_message(prompt, extra={"sender": "user", "kind": "chat"})
+        log.group_dispatch(
+            {
+                "dispatch_id": dispatch_id,
+                "prompt": prompt[:2000],
+                "targets": list(resolved_targets),
+                "routing": effective_routing,
+                "mode": mode or "auto",
+                "created_at": rt.clock.now().isoformat(),
+            }
+        )
+        await log.flush(durable=True)
+        run_state: dict[str, Any] = {
+            "dispatch_id": dispatch_id,
+            "targets": list(resolved_targets),
+            "runners": {},
+            "log": log,
+        }
+        state.group_runs[session_id] = run_state
+        results: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        try:
+            for pid in resolved_targets:
+                participant = agent_group.find_participant(log.meta.participants, pid)
+                if participant is None:
+                    continue
+                pname = participant.name or agent_group.default_participant_name(pid)
+                skip_reason: str | None = None
+                if agent_group.group_paused(log.events):
+                    skip_reason = "paused"
+                elif agent_group.remaining_budget(log.meta, log.events) <= 0:
+                    skip_reason = "budget"
+                if skip_reason is not None:
+                    skipped.append({"participant": pid, "reason": skip_reason})
+                    log.group_turn(
+                        {
+                            "dispatch_id": dispatch_id,
+                            "participant": pid,
+                            "participant_name": pname,
+                            "mode": modes.get(pid, "readonly"),
+                            "status": "skipped",
+                            "reason": skip_reason,
+                            "output_session": None,
+                            "created_at": rt.clock.now().isoformat(),
+                        }
+                    )
+                    await log.flush()
+                    continue
+                try:
+                    entry = await _run_group_participant(
+                        rt,
+                        session_id,
+                        log,
+                        participant=participant,
+                        prompt=prompt,
+                        dispatch_id=dispatch_id,
+                        routing=effective_routing,
+                        mode=modes.get(pid, "readonly"),
+                        emit=emit,
+                        run_state=run_state,
+                    )
+                except GroupError as exc:
+                    skipped.append(
+                        {"participant": pid, "reason": exc.code, "message": exc.message}
+                    )
+                    continue
+                results.append(entry)
+        finally:
+            if state.group_runs.get(session_id) is run_state:
+                state.group_runs.pop(session_id, None)
+        await log.flush(durable=True)
+        return {
+            "dispatch_id": dispatch_id,
+            "routing": effective_routing,
+            "targets": list(resolved_targets),
+            "results": results,
+            "skipped": skipped,
+        }
+
     def _external_card(agent_id: str) -> tuple[dict[str, Any], str]:
         """校验外部智能体可用于单聊，返回 `(卡片刻表, 可执行文件路径)`。
 
@@ -2193,6 +2690,14 @@ def create_app(
             # 也没有正在建的（创建被 create-lock 串起来）。只有此刻才允许修日志——
             # 修复是**追加事件**，在有活动写入者时做，等于给事件流塞重复 seq。
             pre = await _open(rt, session_id)
+            if pre.meta.kind == "group":
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "GROUP_SESSION",
+                        "message": "群聊会话不支持该操作，请通过群聊派发接口（/group/dispatch）发言",
+                    },
+                )
             if pre.meta.agent_id:
                 raise HTTPException(
                     status_code=409,
@@ -2497,6 +3002,20 @@ def create_app(
             state.interactive_sessions.add(session_id)
             try:
                 probe_log = await _open(rt, session_id)
+                if probe_log.meta.kind == "group":
+                    try:
+                        return await _group_dispatch(
+                            rt,
+                            session_id,
+                            probe_log,
+                            prompt=payload.text,
+                            targets=None,
+                            routing=None,
+                            mode=None,
+                            emit=_noop_emit,
+                        )
+                    except GroupError as exc:
+                        raise _group_http_error(exc) from exc
                 if probe_log.meta.agent_id:
                     result = await _run_external_session(
                         rt, session_id, probe_log, payload.text, emit=_noop_emit
@@ -2545,6 +3064,11 @@ def create_app(
             raise HTTPException(status_code=409, detail="session is already running a turn")
         # 只读预检：外部智能体不可用时直接 4xx，不让 200 的 SSE 里才冒出错误提示。
         peek = await _open(rt, session_id)
+        if peek.meta.kind == "group":
+            try:
+                _group_plan(peek.meta, peek.events, payload.text, targets=None, routing=None)
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
         if peek.meta.agent_id:
             _external_card(peek.meta.agent_id)
 
@@ -2559,6 +3083,18 @@ def create_app(
                     # 日志只在锁内取（单写入者约束与内置路径一致）。
                     if session_id not in state.residents:
                         probe = await _open(rt, session_id)
+                        if probe.meta.kind == "group":
+                            active_log["log"] = probe
+                            return await _group_dispatch(
+                                rt,
+                                session_id,
+                                probe,
+                                prompt=payload.text,
+                                targets=None,
+                                routing=None,
+                                mode=None,
+                                emit=bus.emit,
+                            )
                         if probe.meta.agent_id:
                             active_log["log"] = probe
                             return await _run_external_session(
@@ -2663,6 +3199,19 @@ def create_app(
         那不是查询，是探测。`resident: false` 表示这个会话还没有常驻 Agent（从没跑过 turn），
         此时它必然空闲，但 inbox 也是空的。
         """
+        group_run = state.group_runs.get(session_id)
+        if group_run is not None:
+            return {
+                "resident": False,
+                "status": str(AgentStatus.RUNNING),
+                "pending_next_turn": 0,
+                "pending_next_step": 0,
+                "group": {
+                    "dispatch_id": group_run.get("dispatch_id"),
+                    "targets": list(group_run.get("targets") or []),
+                    "active": sorted((group_run.get("runners") or {}).keys()),
+                },
+            }
         runner = state.runners.get(session_id)
         if isinstance(runner, ExternalRunHandle):
             return {
@@ -2729,8 +3278,7 @@ def create_app(
             "pending_next_step": agent.inbox.pending(InboxKind.NEXT_STEP),
         }
 
-    @api.get("/sessions/{session_id}/approvals", dependencies=_ADMIN)
-    async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+    def _approval_payloads(session_id: str) -> list[dict[str, Any]]:
         # 兼容产品接口层：返回完整元信息（arguments 脱敏 / rememberable / 时间戳），
         # 同时保留后端 id/risk/task_id 供授权管理与审计使用。
         payloads: list[dict[str, Any]] = list(state.broker.pending_payloads(session_id))
@@ -2741,12 +3289,38 @@ def create_app(
             payload["task_id"] = item.task_id
         return payloads
 
+    @api.get("/sessions/{session_id}/approvals", dependencies=_ADMIN)
+    async def pending_approvals(session_id: str) -> list[dict[str, Any]]:
+        payloads = _approval_payloads(session_id)
+        rt = get_runtime()
+        try:
+            log = await _open(rt, session_id)
+        except HTTPException:
+            return payloads
+        if log.meta.kind != "group":
+            return payloads
+        for sub_id in _group_output_sessions(log):
+            for payload in _approval_payloads(sub_id):
+                payload["output_session"] = sub_id
+                payloads.append(payload)
+        return payloads
+
     @api.post("/sessions/{session_id}/approvals/{call_id}", dependencies=_ADMIN)
     async def decide(session_id: str, call_id: str, payload: ApprovalDecision) -> JSONResponse:
+        rt = get_runtime()
         record = state.broker.get(call_id)
         if record is None:
             record = state.broker.service.find_pending_by_call(call_id)
-        if record is None or record.session_id != session_id:
+        allowed = record is not None and record.session_id == session_id
+        if record is not None and not allowed:
+            # 群聊审批聚合：参与者子会话产生的审批可在群聊会话下统一答复。
+            with contextlib.suppress(HTTPException):
+                group_log = await _open(rt, session_id)
+                if group_log.meta.kind == "group" and record.session_id in _group_output_sessions(
+                    group_log
+                ):
+                    allowed = True
+        if not allowed or record is None:
             raise HTTPException(status_code=404, detail="no pending approval with that id")
         resolved = await state.broker.resolve(
             record.id,
@@ -2759,6 +3333,469 @@ def create_app(
         if not resolved:
             raise HTTPException(409, detail="approval is no longer valid")
         return JSONResponse({"resolved": True, "approval_id": record.id})
+
+    # —— 群聊（Agent Hub M2/M3）：派发、暂停、中断与写任务 ——
+
+    @api.post("/sessions/{session_id}/group/dispatch", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_dispatch_route(
+        session_id: str, payload: GroupDispatchRequest
+    ) -> dict[str, Any]:
+        """把一句话按路由派发给一个或多个参与者（默认只读）。"""
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在派发或执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            try:
+                result = await _group_dispatch(
+                    rt,
+                    session_id,
+                    log,
+                    prompt=payload.prompt,
+                    targets=payload.targets or None,
+                    routing=payload.routing,
+                    mode=payload.mode,
+                    emit=_noop_emit,
+                )
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+            result["group"] = agent_group.group_state(log.meta, log.events)
+            return result
+
+    @api.post("/sessions/{session_id}/group/pause-all", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_pause_all(session_id: str, payload: GroupPauseRequest) -> dict[str, Any]:
+        """全体暂停/恢复：暂停时中断全部在途参与者，之后不再发起新调用。"""
+        rt = get_runtime()
+        run_state = state.group_runs.get(session_id)
+        if run_state is not None:
+            # 派发进行中：必须写同一份内存 log，避免两个对象各写各的 seq。
+            log = run_state["log"]
+            interrupted = sorted((run_state.get("runners") or {}).keys())
+            if payload.paused:
+                for handle in list((run_state.get("runners") or {}).values()):
+                    with contextlib.suppress(Exception):
+                        handle.cancel(CancelCause.USER, reason="group paused")
+            log.group_paused(paused=payload.paused, by="user")
+            await log.flush(durable=True)
+            return {
+                "paused": payload.paused,
+                "interrupted": interrupted,
+                "group": agent_group.group_state(log.meta, log.events),
+            }
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            log.group_paused(paused=payload.paused, by="user")
+            await log.flush(durable=True)
+            return {
+                "paused": payload.paused,
+                "interrupted": [],
+                "group": agent_group.group_state(log.meta, log.events),
+            }
+
+    @api.post(
+        "/sessions/{session_id}/participants/{participant_id}/interrupt",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def group_interrupt_participant(
+        session_id: str, participant_id: str
+    ) -> dict[str, Any]:
+        """中断某位参与者当前在途的调用；不影响其他参与者。"""
+        rt = get_runtime()
+        await _open(rt, session_id)
+        run_state = state.group_runs.get(session_id)
+        handle = (run_state.get("runners") or {}).get(participant_id) if run_state else None
+        if handle is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PARTICIPANT_IDLE",
+                    "message": "该参与者当前没有在途调用",
+                    "participant": participant_id,
+                },
+            )
+        handle.cancel(CancelCause.USER, reason="user interrupt")
+        return {"interrupted": True, "participant": participant_id}
+
+    def _update_participant_write(
+        log_obj: Any, participant_id: str, *, mode: str, worktree: str | None
+    ) -> Any:
+        updated = [
+            item.model_copy(update={"mode": mode, "worktree": worktree})
+            if item.agent_id == participant_id
+            else item
+            for item in log_obj.meta.participants
+        ]
+        return log_obj.meta.model_copy(update={"participants": updated})
+
+    def _group_target_path(repo: Path, rel: str) -> Path:
+        candidate = (repo / rel).resolve()
+        if candidate == repo or not candidate.is_relative_to(repo):
+            raise GroupError("INVALID_PATH", f"任务改动路径越界：{rel}", status=400)
+        return candidate
+
+    @api.post("/sessions/{session_id}/group/tasks/{task_id}/claim", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_claim_task(
+        session_id: str, task_id: str, payload: GroupTaskClaimRequest
+    ) -> dict[str, Any]:
+        """领取写任务：分配独立 Git worktree 与写令牌（仅外部 CLI 参与者）。"""
+        rt = get_runtime()
+        if not agent_group.TASK_ID_RE.match(task_id):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "INVALID_TASK_ID",
+                    "message": "任务标识只能包含字母、数字、下划线与连字符（最长 48）",
+                },
+            )
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                pid = agent_group.resolve_participant_ref(
+                    log.meta.participants, payload.participant
+                )
+                participant = agent_group.find_participant(log.meta.participants, pid)
+                assert participant is not None
+                if agent_group.cli_agent_of(pid) is None:
+                    raise GroupError(
+                        "WRITE_NOT_SUPPORTED",
+                        "只有外部 CLI 参与者可以领取写任务（阿墨内置只读）",
+                        status=400,
+                    )
+                tasks = agent_group.tasks_from_events(log.events)
+                if agent_group.find_task(tasks, task_id) is not None:
+                    raise GroupError("TASK_EXISTS", f"写任务已存在：{task_id}", status=409)
+                if agent_group.active_task_for_participant(tasks, pid) is not None:
+                    raise GroupError(
+                        "TASK_ALREADY_ACTIVE",
+                        "该参与者已有进行中的写任务，请先提交或拒绝",
+                        status=409,
+                    )
+                repo = _group_repo_root(rt, log)
+                wrapper = (
+                    rt.settings.data_dir / "worktrees" / "group-tasks" / f"{session_id}-{task_id}"
+                )
+                if wrapper.exists():
+                    wrapper = wrapper.with_name(f"{wrapper.name}-{secrets.token_hex(3)}")
+                target = wrapper / (repo.name or "repo")
+                branch = f"ua-group/{task_id}-{secrets.token_hex(3)}"
+                try:
+                    base_commit = await asyncio.to_thread(
+                        create_git_worktree, repo, target, branch, ""
+                    )
+                except GitWorktreeError as exc:
+                    raise GroupError(
+                        "WORKTREE_CREATE_FAILED", f"创建 Git worktree 失败：{exc}", status=409
+                    ) from exc
+                pname = participant.name or agent_group.default_participant_name(pid)
+                now = rt.clock.now().isoformat()
+                new_meta = _update_participant_write(
+                    log, pid, mode="write", worktree=str(target)
+                )
+                await rt.store.update_meta(new_meta)
+                log.set_meta(new_meta)
+                log.group_task(
+                    {
+                        "operation": "claim",
+                        "task_id": task_id,
+                        "participant": pid,
+                        "participant_name": pname,
+                        "title": (payload.title or "").strip() or task_id,
+                        "worktree": str(target),
+                        "branch": branch,
+                        "base_commit": base_commit,
+                        "source_workspace": str(repo),
+                        "created_at": now,
+                    }
+                )
+                await log.flush(durable=True)
+                tasks = agent_group.tasks_from_events(log.events)
+                return {
+                    "ok": True,
+                    "task": agent_group.find_task(tasks, task_id),
+                    "group": agent_group.group_state(new_meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+
+    @api.post("/sessions/{session_id}/group/tasks/{task_id}/submit", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_submit_task(
+        session_id: str, task_id: str, payload: GroupTaskSubmitRequest
+    ) -> dict[str, Any]:
+        """提交写任务：冻结 worktree 改动并生成待审 diff。"""
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                task = agent_group.find_task(agent_group.tasks_from_events(log.events), task_id)
+                if task is None:
+                    raise GroupError("TASK_NOT_FOUND", f"未知写任务：{task_id}", status=404)
+                if task.get("status") != "claimed":
+                    raise GroupError(
+                        "TASK_NOT_CLAIMED", "只有已领取（未提交）的任务可以提交", status=409
+                    )
+                worktree = Path(str(task.get("worktree") or ""))
+                if not worktree.is_dir():  # noqa: ASYNC240
+                    raise GroupError(
+                        "WORKTREE_MISSING", "写任务的 worktree 不存在或已归档", status=409
+                    )
+                base = str(task.get("base_commit") or "")
+                try:
+                    await asyncio.to_thread(git_stage_all, worktree)
+                    diff, truncated = await asyncio.to_thread(git_staged_diff, worktree, base)
+                    changes = await asyncio.to_thread(git_worktree_changes, worktree, base)
+                except GitWorktreeError as exc:
+                    raise GroupError(
+                        "GIT_FAILED", f"读取 worktree 改动失败：{exc}", status=409
+                    ) from exc
+                files = sorted(
+                    set(changes["added"]) | set(changes["modified"]) | set(changes["deleted"])
+                )
+                log.group_task(
+                    {
+                        "operation": "submit",
+                        "task_id": task_id,
+                        "summary": payload.summary.strip(),
+                        "files": files,
+                        "diff": diff,
+                        "diff_truncated": truncated,
+                        "created_at": rt.clock.now().isoformat(),
+                    }
+                )
+                await log.flush(durable=True)
+                tasks = agent_group.tasks_from_events(log.events)
+                return {
+                    "ok": True,
+                    "task": agent_group.find_task(tasks, task_id),
+                    "group": agent_group.group_state(log.meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+
+    @api.post("/sessions/{session_id}/group/tasks/{task_id}/merge", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_merge_task(
+        session_id: str,
+        task_id: str,
+        request: Request,
+        payload: GroupTaskDecisionRequest | None = None,
+    ) -> dict[str, Any]:
+        """合并写任务：按文件逐个经变更台账落入群聊工作区（可用既有撤销接口回滚）。"""
+        _require_loopback_client(request)
+        rt = get_runtime()
+        journal = _require_change_journal()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        note = (payload.note.strip() if payload is not None and payload.note else None)
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                task = agent_group.find_task(agent_group.tasks_from_events(log.events), task_id)
+                if task is None:
+                    raise GroupError("TASK_NOT_FOUND", f"未知写任务：{task_id}", status=404)
+                if task.get("status") != "submitted":
+                    raise GroupError(
+                        "TASK_NOT_SUBMITTED", "只有已提交待审的任务可以合并", status=409
+                    )
+                repo = _group_repo_root(rt, log)
+                source_ws = Path(str(task.get("source_workspace") or "")).resolve()  # noqa: ASYNC240
+                if source_ws != repo:
+                    raise GroupError(
+                        "WORKSPACE_MISMATCH",
+                        "写任务属于其他工作区，拒绝合并到当前工作区",
+                        status=409,
+                        details={
+                            "task_workspace": str(source_ws),
+                            "current_workspace": str(repo),
+                        },
+                    )
+                worktree = Path(str(task.get("worktree") or ""))
+                if not worktree.is_dir():  # noqa: ASYNC240
+                    raise GroupError(
+                        "WORKTREE_MISSING", "写任务的 worktree 不存在或已归档", status=409
+                    )
+                base = str(task.get("base_commit") or "")
+                try:
+                    changes = await asyncio.to_thread(git_worktree_changes, worktree, base)
+                except GitWorktreeError as exc:
+                    raise GroupError(
+                        "GIT_FAILED", f"读取 worktree 改动失败：{exc}", status=409
+                    ) from exc
+                applied_changes: list[dict[str, Any]] = []
+                change_ids: list[str] = []
+                try:
+                    for kind in ("added", "modified"):
+                        for rel in changes[kind]:
+                            source_file = worktree / rel
+                            if not source_file.is_file():
+                                continue
+                            target_file = _group_target_path(repo, rel)
+                            after = await asyncio.to_thread(source_file.read_bytes)
+                            existed = target_file.is_file()
+                            before = (
+                                await asyncio.to_thread(target_file.read_bytes)
+                                if existed
+                                else None
+                            )
+                            record = journal.record_pending(
+                                path=rel,
+                                existed=existed,
+                                before=before,
+                                after=after,
+                                sha_before=(
+                                    hashlib.sha256(before).hexdigest()
+                                    if before is not None
+                                    else None
+                                ),
+                                sha_after=hashlib.sha256(after).hexdigest(),
+                                tool="group_merge",
+                                session_id=session_id,
+                            )
+                            applied = await apply_pending(
+                                rt.execution.workspace, journal, record, session_id=session_id
+                            )
+                            change_ids.append(record.id)
+                            applied_changes.append(
+                                {
+                                    "change_id": record.id,
+                                    "path": rel,
+                                    "action": kind,
+                                    "status": applied.get("status"),
+                                }
+                            )
+                    for rel in changes["deleted"]:
+                        target_file = _group_target_path(repo, rel)
+                        if not target_file.is_file():
+                            continue
+                        before = await asyncio.to_thread(target_file.read_bytes)
+                        record = journal.record_intent(
+                            path=rel,
+                            existed=True,
+                            before=before,
+                            sha_before=hashlib.sha256(before).hexdigest(),
+                            sha_after=None,
+                            tool="group_merge",
+                            session_id=session_id,
+                            after_size=0,
+                        )
+                        try:
+                            await asyncio.to_thread(target_file.unlink)
+                        except OSError as exc:
+                            journal.set_status(record.id, FAILED)
+                            raise GroupError(
+                                "MERGE_FAILED", f"删除 {rel} 失败：{exc}", status=409
+                            ) from exc
+                        journal.set_status(record.id, APPLIED)
+                        change_ids.append(record.id)
+                        applied_changes.append(
+                            {
+                                "change_id": record.id,
+                                "path": rel,
+                                "action": "deleted",
+                                "status": APPLIED,
+                            }
+                        )
+                except ChangeError as exc:
+                    raise _change_http_error(exc) from exc
+                new_meta = _update_participant_write(
+                    log, str(task.get("participant") or ""), mode="readonly", worktree=None
+                )
+                await rt.store.update_meta(new_meta)
+                log.set_meta(new_meta)
+                log.group_task(
+                    {
+                        "operation": "merge",
+                        "task_id": task_id,
+                        "change_ids": change_ids,
+                        "note": note,
+                        "created_at": rt.clock.now().isoformat(),
+                    }
+                )
+                await log.flush(durable=True)
+                tasks = agent_group.tasks_from_events(log.events)
+                return {
+                    "ok": True,
+                    "task": agent_group.find_task(tasks, task_id),
+                    "changes": applied_changes,
+                    "group": agent_group.group_state(new_meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+
+    @api.post("/sessions/{session_id}/group/tasks/{task_id}/reject", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_reject_task(
+        session_id: str,
+        task_id: str,
+        payload: GroupTaskDecisionRequest | None = None,
+    ) -> dict[str, Any]:
+        """拒绝写任务：不落盘、回收该参与者的写令牌（worktree 目录保留供审计）。"""
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        note = (payload.note.strip() if payload is not None and payload.note else None)
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                task = agent_group.find_task(agent_group.tasks_from_events(log.events), task_id)
+                if task is None:
+                    raise GroupError("TASK_NOT_FOUND", f"未知写任务：{task_id}", status=404)
+                if task.get("status") not in agent_group.TASK_OPEN_STATUSES:
+                    raise GroupError("TASK_CLOSED", "该写任务已结束，无法拒绝", status=409)
+                new_meta = _update_participant_write(
+                    log, str(task.get("participant") or ""), mode="readonly", worktree=None
+                )
+                await rt.store.update_meta(new_meta)
+                log.set_meta(new_meta)
+                log.group_task(
+                    {
+                        "operation": "reject",
+                        "task_id": task_id,
+                        "note": note,
+                        "created_at": rt.clock.now().isoformat(),
+                    }
+                )
+                await log.flush(durable=True)
+                tasks = agent_group.tasks_from_events(log.events)
+                return {
+                    "ok": True,
+                    "task": agent_group.find_task(tasks, task_id),
+                    "group": agent_group.group_state(new_meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
 
     # —— P1-B 结构化提问（`ask_user`）：与审批分表，语义是"用户回答内容"而非"是否允许" ——
 
@@ -3076,6 +4113,7 @@ def create_app(
         # 常驻 Agent 持有这个会话的 log。删了会话却留着它，下一次投递会往一个
         # 已经被移进 _trash 的路径里写，得到"删了但又冒出来"的幽灵会话。
         state.residents.pop(session_id, None)
+        state.group_runs.pop(session_id, None)
         # 过期标记一起清掉：留着它只会让这个 set 随"切工作区期间删掉的会话"无限长。
         state.stale.discard(session_id)
         try:

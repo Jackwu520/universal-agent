@@ -24,9 +24,9 @@ import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from universal_agent.kernel.errors import (
     ErrorCode,
@@ -102,6 +102,24 @@ _PENDING_APPENDS: dict[str, _PendingAppend] = {}
 _UNRESOLVED_TAILS: dict[str, tuple[bytes, int]] = {}
 
 
+class Participant(StrictModel):
+    """群聊会话的一位参与者（Agent Hub M2/M3）。
+
+    `agent_id` 是稳定标识：`builtin:amo` 表示内置阿墨，`cli:<card-id>` 表示某个外部
+    智能体（如 `cli:claude-code`）。`output_session` 指向保存该参与者原始输出的子会话
+    （群聊可见消息落在群聊日志，完整过程留在子会话供审计）。`mode` 由写令牌控制：
+    默认 `readonly`，只有领取了写任务（分配独立 worktree）的参与者才是 `write`。
+    """
+
+    agent_id: str
+    name: str | None = None
+    role: Literal["host", "member"] = "member"
+    mode: Literal["readonly", "write"] = "readonly"
+    worktree: str | None = None
+    ext_ref: str | None = None
+    output_session: str | None = None
+
+
 class SessionMeta(StrictModel):
     session_id: str
     title: str | None = None
@@ -121,6 +139,13 @@ class SessionMeta(StrictModel):
     agent_id: str | None = None
     # 外部 CLI 自己的会话/线程 id（续聊用）；由适配器从 CLI 输出中提取并回写。
     agent_thread: str | None = None
+    # 群聊会话（Agent Hub M2）：普通单聊/单聊外部智能体为 `chat`；`group` 带参与者与路由策略。
+    kind: Literal["chat", "group"] = "chat"
+    participants: list[Participant] = Field(default_factory=list)
+    # 群聊默认路由：`mention`（@点名，默认）/ `host`（阿墨主持）/ `parallel`（并行任务）。
+    routing: Literal["mention", "host", "parallel"] = "mention"
+    # 群聊轮次预算：本会话累计可发起的参与者调用次数上限；用尽后拒绝新调用。
+    turn_budget: int = 24
     format_version: int = FORMAT_VERSION
 
 
@@ -768,6 +793,7 @@ def new_meta(
 __all__ = [
     "FORMAT_VERSION",
     "JsonlStore",
+    "Participant",
     "SessionMeta",
     "SessionStore",
     "new_meta",

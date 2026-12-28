@@ -95,6 +95,14 @@ class UnifiedTaskPlanRequest(BaseModel):
     mode: PlanMode | None = None
 
 
+class GroupParticipantInput(BaseModel):
+    """群聊参与者输入：`builtin:amo` 或 `cli:<card-id>`。"""
+
+    agent_id: str = Field(min_length=1, max_length=120)
+    name: str | None = Field(default=None, max_length=80)
+    role: Literal["host", "member"] = "member"
+
+
 class NewSession(BaseModel):
     title: str | None = None
     # 个人会话：不加载项目 AGENTS.md。聊天 UI 新建的会话默认置 True，
@@ -111,6 +119,12 @@ class NewSession(BaseModel):
     worktree: bool = False
     # 绑定外部智能体（Agent Hub M1，如 `claude-code`/`codex`）；缺省/null = 内置阿墨。
     agent_id: str | None = Field(default=None, max_length=120)
+    # 群聊会话（Agent Hub M2）：kind="group" 时携带参与者与默认路由；普通会话保持默认值。
+    kind: Literal["chat", "group"] = "chat"
+    participants: list[GroupParticipantInput] = Field(default_factory=list, max_length=8)
+    routing: Literal["mention", "host", "parallel"] = "mention"
+    # 轮次预算：群聊累计可发起的参与者调用次数上限（普通会话忽略）。
+    turn_budget: int | None = Field(default=None, ge=1, le=200)
 
 
 class ExternalToolsToggle(BaseModel):
@@ -370,6 +384,40 @@ class SessionAgentPatch(BaseModel):
     """会话级外部智能体绑定（Agent Hub M1）：`agent_id=null` 回到内置阿墨。"""
 
     agent_id: str | None = Field(default=None, max_length=120)
+
+
+class GroupDispatchRequest(BaseModel):
+    """群聊派发：把一句话按路由发给一个或多个参与者（默认只读）。"""
+
+    prompt: str = Field(min_length=1, max_length=20_000)
+    targets: list[str] = Field(default_factory=list, max_length=16)
+    mode: Literal["readonly", "write"] | None = None
+    routing: Literal["mention", "host", "parallel"] | None = None
+
+
+class GroupPauseRequest(BaseModel):
+    """全体暂停/恢复群聊：暂停后不再发起新调用，在途调用被中断。"""
+
+    paused: bool = True
+
+
+class GroupTaskClaimRequest(BaseModel):
+    """领取写任务：分配独立 Git worktree 与写令牌。"""
+
+    participant: str = Field(min_length=1, max_length=120)
+    title: str = Field(default="", max_length=200)
+
+
+class GroupTaskSubmitRequest(BaseModel):
+    """提交写任务：冻结 worktree 改动并生成待审 diff。"""
+
+    summary: str = Field(default="", max_length=2_000)
+
+
+class GroupTaskDecisionRequest(BaseModel):
+    """合并/拒绝写任务时的用户备注。"""
+
+    note: str | None = Field(default=None, max_length=500)
 
 
 class HeartbeatTaskCreate(BaseModel):

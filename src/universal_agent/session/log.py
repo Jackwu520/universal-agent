@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -62,6 +62,7 @@ from universal_agent.session.events import (
     message_payload,
 )
 from universal_agent.session.store import (
+    Participant,
     SessionMeta,
     SessionStore,
     new_meta,
@@ -101,6 +102,10 @@ class SessionLog:
         personal: bool = False,
         model_id: str | None = None,
         agent_id: str | None = None,
+        kind: str = "chat",
+        participants: Sequence[Participant] | None = None,
+        routing: str = "mention",
+        turn_budget: int | None = None,
     ) -> SessionLog:
         meta = new_meta(session_id, created=clock.now(), title=title, cwd=cwd)
         update: dict[str, object] = {}
@@ -114,6 +119,14 @@ class SessionLog:
             update["model_id"] = model_id
         if agent_id:
             update["agent_id"] = agent_id
+        if kind != "chat":
+            update["kind"] = kind
+        if participants:
+            update["participants"] = list(participants)
+        if routing != "mention":
+            update["routing"] = routing
+        if turn_budget is not None:
+            update["turn_budget"] = turn_budget
         if update:
             meta = meta.model_copy(update=update)
         await store.create(meta)
@@ -212,6 +225,7 @@ class SessionLog:
         images: Sequence[ImageBlock] = (),
         *,
         program_note: str = "",
+        extra: Mapping[str, JsonValue] | None = None,
     ) -> SessionEvent:
         """落一条用户消息。`images` 默认空，纯文本输入与从前逐字一致。
 
@@ -221,13 +235,25 @@ class SessionLog:
         `program_note`（A01）：随附件自动生成的程序说明，**独立字段保存**，不进
         content——`message().text` 与约束抽取因此只看到用户原话。出口渲染时才
         注入发给模型的载荷（`openai_compat._user_content`），旧日志无此字段。
+
+        `extra`（群聊 M2）：附加在事件载荷顶层的展示/归属字段（sender、kind、
+        sender_name 等），不进入消息协议，`event.message()` 仍只读 `message`。
         """
         blocks: list[TextBlock | ImageBlock] = [TextBlock(text=text)]
         blocks.extend(images)
         message = UserMessage(content=blocks, program_note=program_note)
-        return self.append(SessionEventType.USER_MESSAGE, {"message": message_payload(message)})
+        data = {"message": message_payload(message)}
+        if extra:
+            data.update(dict(extra))
+        return self.append(SessionEventType.USER_MESSAGE, data)
 
-    def developer_message(self, text: str, *, source: str | None = None) -> SessionEvent:
+    def developer_message(
+        self,
+        text: str,
+        *,
+        source: str | None = None,
+        extra: Mapping[str, JsonValue] | None = None,
+    ) -> SessionEvent:
         """写一条**内部控制指令**（运行时自己说的话）。
 
         和 `user_message` 的区别不是措辞，而是身份。写成 user 有两个具体后果：
@@ -239,9 +265,11 @@ class SessionLog:
         标识（谁发的这条指令），模型看到的仍然只是一条 developer 消息。
         """
         message = DeveloperMessage(content=[TextBlock(text=text)])
-        data: dict[str, Any] = {"message": message_payload(message)}
+        data: dict[str, JsonValue] = {"message": message_payload(message)}
         if source:
             data["source"] = source
+        if extra:
+            data.update(dict(extra))
         return self.append(SessionEventType.DEVELOPER_MESSAGE, data)
 
     def assistant_message(
@@ -251,6 +279,7 @@ class SessionLog:
         usage: Usage | None = None,
         model: str | None = None,
         provider: str | None = None,
+        extra: Mapping[str, JsonValue] | None = None,
     ) -> SessionEvent:
         data: dict[str, JsonValue] = {"message": message_payload(message)}
         # usage 跟着消息一起落盘：成本归因必须能按 step 回溯，不能只留一个总数。
@@ -261,6 +290,8 @@ class SessionLog:
         # 请求级实际模型信息：model 可能同名但路由到不同网关，provider 一起记才可回溯。
         if provider is not None:
             data["provider"] = provider
+        if extra:
+            data.update(dict(extra))
         return self.append(SessionEventType.ASSISTANT_MESSAGE, data)
 
     def tool_result(
@@ -532,6 +563,27 @@ class SessionLog:
             payload,
             surface=SurfaceReplace(start_seq=start_seq, end_seq=end_seq),
         )
+
+    # —— 群聊控制面（Agent Hub M2/M3） ——
+
+    def group_paused(self, *, paused: bool, by: str = "user") -> SessionEvent:
+        """全体暂停/恢复：落完整状态，折叠时取最后一条（与 plan/mode 同一约定）。"""
+        return self.append(
+            SessionEventType.GROUP_PAUSED,
+            {"paused": bool(paused), "by": by, "ts": self._clock.now().isoformat()},
+        )
+
+    def group_dispatch(self, payload: dict[str, Any]) -> SessionEvent:
+        """一次群聊派发：目标参与者、路由、模式与用户原话。"""
+        return self.append(SessionEventType.GROUP_DISPATCH, dict(payload))
+
+    def group_turn(self, payload: dict[str, Any]) -> SessionEvent:
+        """一位参与者的一次执行记录（预算计数与审计依据）。"""
+        return self.append(SessionEventType.GROUP_TURN, dict(payload))
+
+    def group_task(self, payload: dict[str, Any]) -> SessionEvent:
+        """写任务流转：claim / submit / merge / reject。"""
+        return self.append(SessionEventType.GROUP_TASK, dict(payload))
 
     # —— 任务工作记忆（Context 2.0） ——
 
