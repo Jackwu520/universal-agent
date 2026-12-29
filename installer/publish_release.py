@@ -121,17 +121,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     if check.returncode == 0:
         cmd = [
-            "gh", "release", "upload", tag,
-            str(setup), str(manifest_path),
-            "--repo", REPO, "--clobber",
+            "gh",
+            "release",
+            "upload",
+            tag,
+            str(setup),
+            str(manifest_path),
+            "--repo",
+            REPO,
+            "--clobber",
         ]
     else:
         cmd = [
-            "gh", "release", "create", tag,
-            str(setup), str(manifest_path),
-            "--repo", REPO,
-            "--title", f"Universal Agent {version}",
-            "--notes", manifest["notes"],
+            "gh",
+            "release",
+            "create",
+            tag,
+            str(setup),
+            str(manifest_path),
+            "--repo",
+            REPO,
+            "--title",
+            f"Universal Agent {version}",
+            "--notes",
+            manifest["notes"],
         ]
     subprocess.run(cmd, cwd=ROOT, check=True)
     print(f"[完成] 已发布 {tag}：客户端启动时会自动检测到 {version}")

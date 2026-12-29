@@ -35,7 +35,8 @@ def test_tool_label_maps_desktop_and_browser_tools_to_plain_language() -> None:
     assert tool_label("app_control", {"action": "click", "params": {"double": True}}) == "双击桌面"
     assert tool_label("app_control", {"action": "type_text", "params": {"text": "x"}}) == "输入文字"
     assert (
-        tool_label("app_control", {"action": "press_key", "params": {"key": "enter"}}) == "按键 enter"
+        tool_label("app_control", {"action": "press_key", "params": {"key": "enter"}})
+        == "按键 enter"
     )
     assert tool_label("app_control", {"action": "focus_window", "params": {}}) == "切换窗口"
     assert tool_label("app_control", {"action": "open_file", "params": {}}) == "打开文件"
@@ -394,7 +395,9 @@ def test_finish_turn_builds_result_or_error_bubble_and_clears_visuals() -> None:
     )
     scene.set_regions([Region("button", 0, 0, 10, 10, {"action": "approve", "call_id": "c1"})])
 
-    scene.handle_agent_event("agent/turn-end", {"reason": "completed", "text": "查到了"}, now=1010.0)
+    scene.handle_agent_event(
+        "agent/turn-end", {"reason": "completed", "text": "查到了"}, now=1010.0
+    )
     assert scene.mode == "done" and not scene.working
     assert scene.bubble is not None and scene.bubble.kind == "result"
     assert scene.bubble.title == "完成了 · 1 项操作"
@@ -419,7 +422,10 @@ def test_finish_turn_aborted_blocked_and_error_reasons() -> None:
     scene = _working_scene()
     scene.handle_agent_event("agent/turn-end", {"reason": "aborted", "text": ""}, now=1005.0)
     assert scene.mode == "error"
-    assert scene.bubble is not None and (scene.bubble.kind, scene.bubble.title) == ("error", "已叫停")
+    assert scene.bubble is not None and (scene.bubble.kind, scene.bubble.title) == (
+        "error",
+        "已叫停",
+    )
     assert scene.bubble.text == "已按你的要求停止本轮执行。"
 
     scene = _working_scene()
@@ -470,16 +476,12 @@ def test_tick_walks_to_target_expires_overlays_and_advances_paper() -> None:
     scene.tick(now=1003.0 + 1.0)
     assert scene.rings == []  # 圆环过了 RING_SEC
 
-    scene.handle_agent_event(
-        "agent/notice", {"text": "提示"}, now=2000.0
-    )
+    scene.handle_agent_event("agent/notice", {"text": "提示"}, now=2000.0)
     assert scene.bubble is not None
     scene.tick(now=2000.0 + 5.0)
     assert scene.bubble is None
 
-    scene.handle_trajectory(
-        {"kind": "type", "payload": {"text": "abc", "chars": 3}}, now=3000.0
-    )
+    scene.handle_trajectory({"kind": "type", "payload": {"text": "abc", "chars": 3}}, now=3000.0)
     for step in range(1, 20):
         scene.tick(now=3000.0 + step * 0.25)
     assert scene.paper is None  # 打完后 2.2s 清掉
@@ -497,7 +499,10 @@ def test_tick_walks_to_target_expires_overlays_and_advances_paper() -> None:
     scene.handle_trajectory(
         {
             "kind": "browser_click",
-            "payload": {"box": {"x": 1, "y": 1, "w": 10, "h": 10}, "viewport": {"w": 100, "h": 100}},
+            "payload": {
+                "box": {"x": 1, "y": 1, "w": 10, "h": 10},
+                "viewport": {"w": 100, "h": 100},
+            },
         },
         now=5000.0,
     )
@@ -511,9 +516,7 @@ def test_frame_interval_reflects_activity() -> None:
     scene = _working_scene()
     assert scene.frame_interval() == 0.12
     scene.handle_trajectory({"kind": "type", "payload": {"text": "abc", "chars": 3}}, now=1001.0)
-    scene.handle_trajectory(
-        {"kind": "click", "payload": {"x": 900, "y": 500}}, now=1001.0
-    )
+    scene.handle_trajectory({"kind": "click", "payload": {"x": 900, "y": 500}}, now=1001.0)
     # 圆环/行走优先
     assert scene.frame_interval() == 0.045
     scene.rings = []
@@ -538,7 +541,9 @@ def test_regions_hit_testing_menu_and_dismiss_click() -> None:
     assert scene.bubble is None
     assert scene.dismiss_bubble() is False
 
-    scene.open_menu(500, 500, [MenuItem("workbench", "打开工作台"), MenuItem("quit", "退出桌宠")], 1001.0)
+    scene.open_menu(
+        500, 500, [MenuItem("workbench", "打开工作台"), MenuItem("quit", "退出桌宠")], 1001.0
+    )
     assert scene.menu is not None
     scene.set_regions([Region("menu", 500, 500, 180, 80, {"action": "quit", "index": 1})])
     assert scene.update_hover(520, 560) is True

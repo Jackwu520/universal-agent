@@ -8,6 +8,7 @@ import zlib
 
 def encode_png_rgb(width: int, height: int, raw_rows: bytes | bytearray) -> bytes:
     """把带每行过滤器字节的 RGB 扫描行编码成标准 RGB PNG（压缩级别 6）。"""
+
     def chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)

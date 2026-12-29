@@ -380,20 +380,14 @@ def _media_ref_path(raw: str, *, base: Path | None = None) -> Path:
         raise HTTPException(status_code=400, detail=f"invalid path: {exc}") from exc
 
 
-def _bus_forwarder(
-    queue: asyncio.Queue[str], event_name: str
-) -> Callable[[Any], Awaitable[None]]:
+def _bus_forwarder(queue: asyncio.Queue[str], event_name: str) -> Callable[[Any], Awaitable[None]]:
     """把总线事件序列化为带事件名的 SSE 帧并入队（`/notices` 与 `/stream` 共用）。
 
     帧里必须带事件名：这些 payload 之间没有共同判别字段，前端只能靠事件名识别形状。
     """
 
     async def forward(payload_: Any) -> None:
-        data = (
-            payload_.model_dump(mode="json")
-            if isinstance(payload_, BaseModel)
-            else payload_
-        )
+        data = payload_.model_dump(mode="json") if isinstance(payload_, BaseModel) else payload_
         await queue.put(sse_frame(event_name, data))
 
     return forward
@@ -2132,7 +2126,7 @@ def create_app(
                     detail={
                         "code": "INVALID_PARTICIPANT",
                         "message": (
-                            "群聊参与者只能是 builtin:amo 或 cli:<智能体 id>：" f"{item.agent_id}"
+                            f"群聊参与者只能是 builtin:amo 或 cli:<智能体 id>：{item.agent_id}"
                         ),
                     },
                 )
@@ -2487,9 +2481,7 @@ def create_app(
                         run_state=run_state,
                     )
                 except GroupError as exc:
-                    skipped.append(
-                        {"participant": pid, "reason": exc.code, "message": exc.message}
-                    )
+                    skipped.append({"participant": pid, "reason": exc.code, "message": exc.message})
                     continue
                 results.append(entry)
         finally:
@@ -3407,9 +3399,7 @@ def create_app(
         "/sessions/{session_id}/participants/{participant_id}/interrupt",
         dependencies=_ADMIN_WITH_ORIGIN,
     )
-    async def group_interrupt_participant(
-        session_id: str, participant_id: str
-    ) -> dict[str, Any]:
+    async def group_interrupt_participant(session_id: str, participant_id: str) -> dict[str, Any]:
         """中断某位参与者当前在途的调用；不影响其他参与者。"""
         rt = get_runtime()
         await _open(rt, session_id)
@@ -3506,9 +3496,7 @@ def create_app(
                     ) from exc
                 pname = participant.name or agent_group.default_participant_name(pid)
                 now = rt.clock.now().isoformat()
-                new_meta = _update_participant_write(
-                    log, pid, mode="write", worktree=str(target)
-                )
+                new_meta = _update_participant_write(log, pid, mode="write", worktree=str(target))
                 await rt.store.update_meta(new_meta)
                 log.set_meta(new_meta)
                 log.group_task(
@@ -3535,7 +3523,9 @@ def create_app(
             except GroupError as exc:
                 raise _group_http_error(exc) from exc
 
-    @api.post("/sessions/{session_id}/group/tasks/{task_id}/submit", dependencies=_ADMIN_WITH_ORIGIN)
+    @api.post(
+        "/sessions/{session_id}/group/tasks/{task_id}/submit", dependencies=_ADMIN_WITH_ORIGIN
+    )
     async def group_submit_task(
         session_id: str, task_id: str, payload: GroupTaskSubmitRequest
     ) -> dict[str, Any]:
@@ -3613,7 +3603,7 @@ def create_app(
                 status_code=409,
                 detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
             )
-        note = (payload.note.strip() if payload is not None and payload.note else None)
+        note = payload.note.strip() if payload is not None and payload.note else None
         async with lock:
             log = await _open(rt, session_id)
             _require_group_log(log)
@@ -3661,9 +3651,7 @@ def create_app(
                             after = await asyncio.to_thread(source_file.read_bytes)
                             existed = target_file.is_file()
                             before = (
-                                await asyncio.to_thread(target_file.read_bytes)
-                                if existed
-                                else None
+                                await asyncio.to_thread(target_file.read_bytes) if existed else None
                             )
                             record = journal.record_pending(
                                 path=rel,
@@ -3750,7 +3738,9 @@ def create_app(
             except GroupError as exc:
                 raise _group_http_error(exc) from exc
 
-    @api.post("/sessions/{session_id}/group/tasks/{task_id}/reject", dependencies=_ADMIN_WITH_ORIGIN)
+    @api.post(
+        "/sessions/{session_id}/group/tasks/{task_id}/reject", dependencies=_ADMIN_WITH_ORIGIN
+    )
     async def group_reject_task(
         session_id: str,
         task_id: str,
@@ -3764,7 +3754,7 @@ def create_app(
                 status_code=409,
                 detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
             )
-        note = (payload.note.strip() if payload is not None and payload.note else None)
+        note = payload.note.strip() if payload is not None and payload.note else None
         async with lock:
             log = await _open(rt, session_id)
             _require_group_log(log)
@@ -4030,9 +4020,7 @@ def create_app(
                         "message": result.get("error") or "创建 Git 工作树失败",
                     },
                 )
-            updated = meta.model_copy(
-                update={"personal": False, "cwd": result["path"]}
-            )
+            updated = meta.model_copy(update={"personal": False, "cwd": result["path"]})
             await rt.store.update_meta(updated)
             _drop_idle_residents()
             return cast(dict[str, Any], updated.model_dump(mode="json"))
@@ -4570,9 +4558,7 @@ def create_app(
 
         if target.suffix.lower() in _TEXT_SUFFIXES or (mime and mime.startswith("text/")):
             execution = (
-                rt.execution
-                if workspace is rt.execution.workspace
-                else LocalExecution(workspace)
+                rt.execution if workspace is rt.execution.workspace else LocalExecution(workspace)
             )
             text, truncated = await execution.read_text(path, limit=200_000)
             # 用 splitlines() 而不是 count("\n")+1：后者对"以换行结尾"的文件会多算一行。

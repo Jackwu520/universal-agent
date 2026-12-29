@@ -129,9 +129,7 @@ def setup_download_url(manifest: dict[str, Any], from_url: str | None = None) ->
     return urllib.parse.urljoin(base.geturl(), str(manifest["setup"]))
 
 
-def download_setup(
-    manifest: dict[str, Any], dest_dir: Path, from_url: str | None = None
-) -> Path:
+def download_setup(manifest: dict[str, Any], dest_dir: Path, from_url: str | None = None) -> Path:
     """按主地址 -> mirrors -> 推导地址依次下载，首个 SHA-256 校验通过即返回。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = str(manifest["setup"])
@@ -162,9 +160,7 @@ def download_setup(
                     out.write(chunk)
             actual = digest.hexdigest()
             if expected and actual != expected:
-                raise ValueError(
-                    f"SHA-256 不匹配（期望 {expected[:12]}…，实际 {actual[:12]}…）"
-                )
+                raise ValueError(f"SHA-256 不匹配（期望 {expected[:12]}…，实际 {actual[:12]}…）")
             return dest
         except Exception as exc:
             dest.unlink(missing_ok=True)
@@ -242,9 +238,7 @@ def _wait_pid(pid: int, timeout_s: float = 45.0) -> None:
         kernel.CloseHandle(handle)
 
 
-def apply_update(
-    setup: Path, target: Path, *, wait_pid: int = 0, launch: bool = True
-) -> int:
+def apply_update(setup: Path, target: Path, *, wait_pid: int = 0, launch: bool = True) -> int:
     """独立进程执行：等旧进程退出 -> 停后端 -> 静默覆盖 -> 重新启动。"""
     _wait_pid(wait_pid)
     exe = target / "UniversalAgent.exe"

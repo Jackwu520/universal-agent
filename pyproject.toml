@@ -65,10 +65,15 @@ web = ["trafilatura>=1.12"]
 # 附件零成本可用；装了这一组才抽取文档正文，缺依赖时附件层会明确报补救方法。
 documents = ["pypdf>=4.2", "python-docx>=1.1", "openpyxl>=3.1"]
 dev = [
-    "pytest>=8.2",
-    "pytest-asyncio>=0.23",
-    "ruff>=0.5",
-    "mypy>=1.10",
+    # 质量门工具必须钉死版本：它们直接决定 CI 判绿。
+    # 曾因 `ruff>=0.5` 不设上限，CI 装到 0.17.8 而本地是 0.17.6，新版的换行策略
+    # 把 31 个已格式化文件判成“未格式化”，`ruff format --check .` 步 25 秒即红，
+    # mypy / pytest 根本没跑到——每次 push 都以同一方式失败。
+    # 升级时同步改这里、本地重排并提交，CI 与本地才看的是同一把尺子。
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "ruff==0.17.8",
+    "mypy==2.4.1",
 ]
 
 [project.scripts]

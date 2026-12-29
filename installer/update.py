@@ -92,7 +92,10 @@ def find_install_dir(explicit: str | None = None) -> Path:
                                     raw = winreg.QueryValueEx(item, value)[0]
                                 except OSError:
                                     continue
-                                if value == "UninstallString" and "unins000.exe" in str(raw).lower():
+                                if (
+                                    value == "UninstallString"
+                                    and "unins000.exe" in str(raw).lower()
+                                ):
                                     raw = str(raw).strip().strip('"')
                                     raw = str(Path(raw).parent)
                                 found = _valid_dir(raw)
@@ -114,8 +117,8 @@ def find_install_dir(explicit: str | None = None) -> Path:
 
     raise SystemExit(
         "[错误] 找不到已安装的 Universal Agent。\n"
-        "       请用 --dir=\"<安装目录>\" 指定，例如：\n"
-        "       installer\\update.bat \"D:\\Universal Agent\""
+        '       请用 --dir="<安装目录>" 指定，例如：\n'
+        '       installer\\update.bat "D:\\Universal Agent"'
     )
 
 

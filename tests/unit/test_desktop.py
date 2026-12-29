@@ -495,11 +495,12 @@ def test_main_uses_first_run_setup_instead_of_error_page(tmp_path: Path, monkeyp
         desktop, "run_first_run_setup", lambda *a, **k: calls.append("setup") or False
     )
     monkeypatch.setattr(
-        desktop, "render_error_page", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该弹错误页"))
+        desktop,
+        "render_error_page",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该弹错误页")),
     )
     assert desktop.main(["--home", str(tmp_path)]) == 0
     assert calls == ["setup"]
-
 
 
 def test_pet_switch_and_spawn_detached(tmp_path: Path, monkeypatch) -> None:

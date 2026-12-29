@@ -190,9 +190,7 @@ async def _build_app(
     workspaces: tuple[Path, ...] = (),
     scripts: list[Any] | None = None,
 ) -> Any:
-    settings = _settings(
-        tmp_path, workspace=workspace, data_dir=data_dir, workspaces=workspaces
-    )
+    settings = _settings(tmp_path, workspace=workspace, data_dir=data_dir, workspaces=workspaces)
     _write_agents(settings.data_dir, items)
     registry = LlmRegistry()
     registry.register(
@@ -274,6 +272,7 @@ async def test_group_create_validation_and_defaults(tmp_path: Path, monkeypatch:
     headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
 
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
+
         def post(body: dict[str, Any]) -> Any:
             return client.post("/sessions", json=body, headers=headers)
 
@@ -530,9 +529,7 @@ async def test_group_dispatch_mention_stream_and_sub_session(
         assert final["group"]["remaining"] == 21
 
 
-async def test_group_parallel_host_routing_and_budget(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+async def test_group_parallel_host_routing_and_budget(tmp_path: Path, monkeypatch: Any) -> None:
     executable = _fake_cli(tmp_path)
     app = await _build_app(
         tmp_path,
@@ -657,9 +654,7 @@ async def test_group_parallel_host_routing_and_budget(
         assert explicit.json()["results"][0]["status"] == "completed"
 
 
-async def test_group_pause_resume_and_interrupt(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+async def test_group_pause_resume_and_interrupt(tmp_path: Path, monkeypatch: Any) -> None:
     executable = _fake_cli(tmp_path)
     app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
     headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
@@ -942,9 +937,7 @@ async def test_group_write_task_claim_merge_revert_and_reject(
         assert second_active.json()["detail"]["code"] == "TASK_ALREADY_ACTIVE"
 
         # 未提交不能合并；不存在的任务提交 404。
-        too_early = client.post(
-            f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers
-        )
+        too_early = client.post(f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers)
         assert too_early.status_code == 409
         assert too_early.json()["detail"]["code"] == "TASK_NOT_SUBMITTED"
         missing_task = client.post(
@@ -997,9 +990,7 @@ async def test_group_write_task_claim_merge_revert_and_reject(
         assert "updated by claude" in task["diff"]
         assert "note.txt" in task["diff"]
         assert task["diff_truncated"] is False
-        resubmit = client.post(
-            f"/sessions/{sid}/group/tasks/t1/submit", json={}, headers=headers
-        )
+        resubmit = client.post(f"/sessions/{sid}/group/tasks/t1/submit", json={}, headers=headers)
         assert resubmit.status_code == 409
         assert resubmit.json()["detail"]["code"] == "TASK_NOT_CLAIMED"
 
@@ -1153,13 +1144,9 @@ async def test_group_merge_rejects_other_workspace(tmp_path: Path, monkeypatch: 
         assert submitted.status_code == 200, submitted.text
 
         # 切到另一个仓库后：群聊会话工作区与当前执行根不一致，拒绝合并（不串工作区）。
-        switched = client.post(
-            "/workspace/switch", json={"path": str(repo_b)}, headers=headers
-        )
+        switched = client.post("/workspace/switch", json={"path": str(repo_b)}, headers=headers)
         assert switched.status_code == 200, switched.text
-        blocked = client.post(
-            f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers
-        )
+        blocked = client.post(f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers)
         assert blocked.status_code == 409, blocked.text
         blocked_detail = blocked.json()["detail"]
         assert blocked_detail["code"] == "WORKSPACE_MISMATCH"
@@ -1172,9 +1159,7 @@ async def test_group_merge_rejects_other_workspace(tmp_path: Path, monkeypatch: 
         # 切回原仓库后可以正常合并。
         back = client.post("/workspace/switch", json={"path": str(repo_a)}, headers=headers)
         assert back.status_code == 200, back.text
-        merged = client.post(
-            f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers
-        )
+        merged = client.post(f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers)
         assert merged.status_code == 200, merged.text
         assert (repo_a / "README.md").read_text(encoding="utf-8") == "updated by claude\n"
         assert (repo_a / "note.txt").is_file()

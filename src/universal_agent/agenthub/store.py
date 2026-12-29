@@ -130,7 +130,9 @@ class AgentHubStore:
             identifier = item.get("id")
             name = item.get("name")
             command = item.get("command")
-            if not (isinstance(identifier, str) and isinstance(name, str) and isinstance(command, str)):
+            if not (
+                isinstance(identifier, str) and isinstance(name, str) and isinstance(command, str)
+            ):
                 continue
             entry = {
                 "id": identifier,

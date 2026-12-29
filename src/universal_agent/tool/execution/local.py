@@ -196,9 +196,7 @@ class LocalExecution:
 
     # —— 文件 ——
 
-    async def read_text_with_sha(
-        self, path: str, *, limit: int = 200_000
-    ) -> tuple[str, bool, str]:
+    async def read_text_with_sha(self, path: str, *, limit: int = 200_000) -> tuple[str, bool, str]:
         """读取展示文本并附带同一次读取的原始字节指纹（单次读盘）。
 
         展示文本与观察指纹必须同源：分开读两次时，外部编辑器在两次之间保存会让模型

@@ -125,9 +125,7 @@ async def test_route_requires_admin_token(pet_app: FastAPI) -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/pet/trajectory")
         assert response.status_code == 403
-        denied = await client.get(
-            "/pet/trajectory", headers={"x-ua-control-token": "wrong"}
-        )
+        denied = await client.get("/pet/trajectory", headers={"x-ua-control-token": "wrong"})
         assert denied.status_code == 403
 
 

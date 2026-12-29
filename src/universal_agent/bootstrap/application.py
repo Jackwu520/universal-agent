@@ -1046,9 +1046,7 @@ class Runtime(RuntimeSupport):
                 exc_info=True,
             )
 
-    def _commit_binding_or_suspend(
-        self, task_id: str, trigger_id: str, session_id: str
-    ) -> bool:
+    def _commit_binding_or_suspend(self, task_id: str, trigger_id: str, session_id: str) -> bool:
         """提交认领绑定；未提交时暂停未提交认领任务。
 
         仅合并三处等价的「commit → False 则 suspend」核心；activate/BOUND 记法、
@@ -2506,9 +2504,7 @@ class Runtime(RuntimeSupport):
         # 个人会话）才固定到个人目录，绝不跟随全局执行根。历史 cwd=None 且未标 personal
         # 的会话沿用默认工作区，避免破坏既有 CLI/测试语义。
         personal = not raw and bool(getattr(meta, "personal", False))
-        expected = (
-            self.personal_workspace if personal else Path(str(raw)).expanduser().resolve()
-        )
+        expected = self.personal_workspace if personal else Path(str(raw)).expanduser().resolve()
         current = self.execution.workspace.root
         worktrees = self.worktrees
         expected_route = worktrees.git_route(expected) if worktrees is not None else None

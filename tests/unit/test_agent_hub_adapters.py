@@ -468,9 +468,7 @@ async def _new_log(tmp_path: Path) -> tuple[SessionLog, JsonlStore]:
     return log, store
 
 
-async def test_claude_adapter_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_claude_adapter_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     executable = _fake_cli(tmp_path)
     log, store = await _new_log(tmp_path)
     runtime = SimpleNamespace(store=store)

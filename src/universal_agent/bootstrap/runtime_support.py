@@ -719,9 +719,7 @@ class RuntimeSupport:
     ) -> None:
         raise NotImplementedError
 
-    def _commit_binding_or_suspend(
-        self, task_id: str, trigger_id: str, session_id: str
-    ) -> bool:
+    def _commit_binding_or_suspend(self, task_id: str, trigger_id: str, session_id: str) -> bool:
         raise NotImplementedError
 
     def _resolve_mcp_record(self, name: str) -> _McpServerRecord:
@@ -875,9 +873,7 @@ class RuntimeSupport:
                 # FIX-04：与正常创建路径同序——先提交认领绑定（证明认领有效），
                 # 成功后才激活任务；提交抛出异常视同提交失败（统一裁决暂停），
                 # 绝不留下「已 ACTIVE 且绑定会话、但认领未证明」的可接管任务。
-                committed = _commit_for_reconcile(
-                    claim.task_id, claim.trigger_id, session_id
-                )
+                committed = _commit_for_reconcile(claim.task_id, claim.trigger_id, session_id)
                 if committed:
                     self.unified_tasks.activate_for_session(claim.task_id, session_id)
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
@@ -891,9 +887,7 @@ class RuntimeSupport:
             if claim.status is not DecisionClaimStatus.BOUND:
                 # session_created_binding_uncommitted：会话已在任务上，只提交绑定。
                 row["checkpoint"] = "session_created_binding_uncommitted"
-                committed = _commit_for_reconcile(
-                    claim.task_id, claim.trigger_id, session_id
-                )
+                committed = _commit_for_reconcile(claim.task_id, claim.trigger_id, session_id)
                 if committed:
                     row["claim_status"] = DecisionClaimStatus.BOUND.value
                     row["checkpoint"] = "recovered_bound"

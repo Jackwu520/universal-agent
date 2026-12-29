@@ -739,9 +739,7 @@ def spawn_backend(
     log_dir.mkdir(parents=True, exist_ok=True)
     spawn_log = log_dir / "backend-spawn.log"
     with spawn_log.open("ab") as log_handle:
-        log_handle.write(
-            f"\n=== spawn backend {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode()
-        )
+        log_handle.write(f"\n=== spawn backend {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n".encode())
         log_handle.flush()
         kwargs: dict[str, Any] = {
             "env": env,

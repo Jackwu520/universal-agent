@@ -70,7 +70,9 @@ def test_probe_version_tolerates_failure() -> None:
     assert discovery.probe_version("C:/fake/x", runner=broken) is None
     assert discovery.probe_version("C:/fake/x", runner=_runner("  \n")) is None
     assert (
-        discovery.probe_version("C:/fake/copilot.EXE", runner=_runner("GitHub Copilot CLI was not found.\n"))
+        discovery.probe_version(
+            "C:/fake/copilot.EXE", runner=_runner("GitHub Copilot CLI was not found.\n")
+        )
         is None
     )
 

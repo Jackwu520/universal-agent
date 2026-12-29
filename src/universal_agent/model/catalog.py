@@ -58,9 +58,7 @@ def _parse_size(raw: str | None, *, name: str | None = None) -> int:
     except ValueError as exc:
         if name is None:
             return 0
-        raise ConfigError(
-            f"invalid {name}={raw!r}; expected e.g. 4k / 0.5m / 32768"
-        ) from exc
+        raise ConfigError(f"invalid {name}={raw!r}; expected e.g. 4k / 0.5m / 32768") from exc
     if name is not None and value <= 0:
         raise ConfigError(f"invalid {name}={raw!r}; must be positive")
     size = int(value * scale)

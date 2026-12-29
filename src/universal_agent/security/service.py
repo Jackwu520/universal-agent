@@ -92,8 +92,7 @@ def _has_sensitive_key(value: Any) -> bool:
     """
     if isinstance(value, Mapping):
         return any(
-            is_sensitive_key(str(key)) or _has_sensitive_key(item)
-            for key, item in value.items()
+            is_sensitive_key(str(key)) or _has_sensitive_key(item) for key, item in value.items()
         )
     if isinstance(value, (list, tuple)):
         return any(_has_sensitive_key(item) for item in value)

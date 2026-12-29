@@ -105,21 +105,33 @@ async def test_personal_session_does_not_follow_global_workspace(tmp_path: Path)
     a.mkdir()
     b.mkdir()
     settings = _settings(a, b, tmp_path)
-    model = FakeLlm([tool_stream([("c1", "write_file", {"path": "probe.txt", "content": "x"})]), text_stream("done")])
+    model = FakeLlm(
+        [
+            tool_stream([("c1", "write_file", {"path": "probe.txt", "content": "x"})]),
+            text_stream("done"),
+        ]
+    )
     runtime = await _runtime(settings, model=model)
     try:
         client, headers = _client(settings, runtime)
         with client:
             sid = client.post("/sessions", json={"personal": True}).json()["session_id"]
-            assert client.post(
-                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(a)}
-            ).status_code == 200
-            assert client.post(
-                f"/sessions/{sid}/workspace", headers=headers, json={"detach": True}
-            ).status_code == 200
-            assert client.post(
-                "/workspace/switch", headers=headers, json={"path": str(b)}
-            ).status_code == 200
+            assert (
+                client.post(
+                    f"/sessions/{sid}/workspace", headers=headers, json={"path": str(a)}
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/sessions/{sid}/workspace", headers=headers, json={"detach": True}
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post("/workspace/switch", headers=headers, json={"path": str(b)}).status_code
+                == 200
+            )
             answer = client.post(f"/sessions/{sid}/messages", json={"text": "写文件"})
             assert answer.status_code == 200, answer.text
             assert not (b / "probe.txt").exists()
@@ -179,12 +191,16 @@ async def test_plain_directory_rebinds_on_idle(tmp_path: Path) -> None:
         client, headers = _client(settings, runtime)
         with client:
             sid = client.post("/sessions", json={"personal": True}).json()["session_id"]
-            assert client.post(
-                f"/sessions/{sid}/workspace", headers=headers, json={"path": str(a)}
-            ).status_code == 200
-            assert client.post(
-                "/workspace/switch", headers=headers, json={"path": str(b)}
-            ).status_code == 200
+            assert (
+                client.post(
+                    f"/sessions/{sid}/workspace", headers=headers, json={"path": str(a)}
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post("/workspace/switch", headers=headers, json={"path": str(b)}).status_code
+                == 200
+            )
             answer = client.post(f"/sessions/{sid}/messages", json={"text": "你好"})
             assert answer.status_code == 200, answer.text
             assert runtime.execution.workspace.root == a

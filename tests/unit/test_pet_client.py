@@ -35,14 +35,11 @@ def _client(handler: Any) -> BackendClient:
 
 
 def test_parse_sse_unwraps_type_data_frames_and_ignores_comments() -> None:
-    body = (
-        ": ping\n\n"
-        + "".join(
-            f"data: {json.dumps({'type': name, 'data': data}, ensure_ascii=False)}\n\n"
-            for name, data in (
-                ("agent/step-start", {"step": 1}),
-                ("agent/turn-end", {"reason": "completed", "text": "好了"}),
-            )
+    body = ": ping\n\n" + "".join(
+        f"data: {json.dumps({'type': name, 'data': data}, ensure_ascii=False)}\n\n"
+        for name, data in (
+            ("agent/step-start", {"step": 1}),
+            ("agent/turn-end", {"reason": "completed", "text": "好了"}),
         )
     )
     frames = list(parse_sse(_response(body.encode("utf-8"))))
@@ -75,7 +72,10 @@ def test_create_session_cancel_and_stream_events() -> None:
         if request.url.path == "/sessions/s-1/stream":
             return httpx.Response(
                 200,
-                content=_sse(("agent/tool-start", {"name": "app_control"}), ("agent/turn-end", {"reason": "completed"})),
+                content=_sse(
+                    ("agent/tool-start", {"name": "app_control"}),
+                    ("agent/turn-end", {"reason": "completed"}),
+                ),
                 headers={"content-type": "text/event-stream"},
             )
         return httpx.Response(404, json={"detail": "not found"})
@@ -86,7 +86,9 @@ def test_create_session_cancel_and_stream_events() -> None:
     assert seen[-1][3] == {"title": "查天气", "personal": True}
 
     events: list[tuple[str, Any]] = []
-    client.stream_events("s-1", "帮我看下天气", on_event=lambda name, data: events.append((name, data)))
+    client.stream_events(
+        "s-1", "帮我看下天气", on_event=lambda name, data: events.append((name, data))
+    )
     assert seen[-1][0:2] == ("POST", "/sessions/s-1/stream")
     assert seen[-1][3] == {"text": "帮我看下天气"}
     assert [name for name, _ in events] == ["agent/tool-start", "agent/turn-end"]

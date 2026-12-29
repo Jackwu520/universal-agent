@@ -99,7 +99,9 @@ def default_participant_name(participant_id: str) -> str:
     return value if kind == "cli" else participant_id
 
 
-def find_participant(participants: Sequence[Participant], participant_id: str) -> Participant | None:
+def find_participant(
+    participants: Sequence[Participant], participant_id: str
+) -> Participant | None:
     return next((p for p in participants if p.agent_id == participant_id), None)
 
 
@@ -261,7 +263,10 @@ def transcript_lines(events: Sequence[SessionEvent], *, limit: int = 12) -> list
         text = message_event_text(event).strip()
         if not text:
             continue
-        sender = str(event.data.get("sender") or ("user" if event.type is SessionEventType.USER_MESSAGE else "assistant"))
+        sender = str(
+            event.data.get("sender")
+            or ("user" if event.type is SessionEventType.USER_MESSAGE else "assistant")
+        )
         sender_name = str(event.data.get("sender_name") or sender)
         body = text if len(text) <= 800 else text[:800] + "…"
         lines.append(f"[{sender_name}] {body}")
@@ -279,9 +284,9 @@ def render_group_prompt(
 ) -> str:
     """把用户请求包装成群聊上下文提示词（共享只读 + 当前发送者身份/权限声明）。"""
     participant = find_participant(participants, sender)
-    sender_name = (participant.name if participant is not None else None) or default_participant_name(
-        sender
-    )
+    sender_name = (
+        participant.name if participant is not None else None
+    ) or default_participant_name(sender)
     roster: list[str] = []
     for item in participants:
         name = item.name or default_participant_name(item.agent_id)
@@ -336,7 +341,9 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
             tasks[task_id] = {
                 "task_id": task_id,
                 "participant": str(data.get("participant") or ""),
-                "participant_name": str(data.get("participant_name") or data.get("participant") or ""),
+                "participant_name": str(
+                    data.get("participant_name") or data.get("participant") or ""
+                ),
                 "title": str(data.get("title") or task_id),
                 "status": "claimed",
                 "worktree": str(data.get("worktree") or ""),
@@ -376,14 +383,15 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
     return [tasks[task_id] for task_id in order]
 
 
-def find_task(
-    tasks: Sequence[dict[str, Any]], task_id: str
-) -> dict[str, Any] | None:
+def find_task(tasks: Sequence[dict[str, Any]], task_id: str) -> dict[str, Any] | None:
     return next((item for item in tasks if item.get("task_id") == task_id), None)
 
 
 def active_task_for_participant(
-    tasks: Sequence[dict[str, Any]], participant: str, *, statuses: frozenset[str] = TASK_OPEN_STATUSES
+    tasks: Sequence[dict[str, Any]],
+    participant: str,
+    *,
+    statuses: frozenset[str] = TASK_OPEN_STATUSES,
 ) -> dict[str, Any] | None:
     for item in reversed(list(tasks)):
         if item.get("participant") == participant and item.get("status") in statuses:

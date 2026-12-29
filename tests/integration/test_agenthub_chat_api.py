@@ -328,9 +328,7 @@ async def test_external_agent_create_validation_and_sync_messages(
         assert denied.status_code == 409
         assert denied.json()["detail"]["code"] == "AGENT_UNAVAILABLE"
 
-        created = client.post(
-            "/sessions", json={"title": "x", "personal": True}, headers=headers
-        )
+        created = client.post("/sessions", json={"title": "x", "personal": True}, headers=headers)
         sid = created.json()["session_id"]
         denied_bind = client.patch(
             f"/sessions/{sid}/agent", json={"agent_id": "codex"}, headers=headers

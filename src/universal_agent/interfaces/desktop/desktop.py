@@ -609,9 +609,7 @@ class _SetupHandler(BaseHTTPRequestHandler):
         return  # 本机配置页不需要 HTTP 访问日志
 
 
-def run_first_run_setup(
-    home: Path, *, shell: str = "edge", debug: bool = False
-) -> bool:
+def run_first_run_setup(home: Path, *, shell: str = "edge", debug: bool = False) -> bool:
     """缺模型配置时展示首次使用引导页；返回 True 表示用户已保存配置，可重试启动。"""
     token = secrets.token_urlsafe(16)
     state = _SetupState(home, token)
@@ -787,9 +785,7 @@ def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
 
 
 def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--apply-update", metavar="SETUP_EXE", help=argparse.SUPPRESS
-    )
+    parser.add_argument("--apply-update", metavar="SETUP_EXE", help=argparse.SUPPRESS)
     parser.add_argument("--apply-dir", help=argparse.SUPPRESS)
     parser.add_argument("--apply-pid", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument(
@@ -924,9 +920,7 @@ def main(argv: list[str] | None = None) -> int:
     probe = probe_backend(data_dir, args.host)
     if probe.state == "running" and probe.url is not None:
         if args.force_new:
-            msg = force_new_shared_dir_message(
-                probe.url, remediation=FORCE_NEW_REMEDIATION_DESKTOP
-            )
+            msg = force_new_shared_dir_message(probe.url, remediation=FORCE_NEW_REMEDIATION_DESKTOP)
             _log.error(msg)
             print(msg, file=sys.stderr, flush=True)
             return 1

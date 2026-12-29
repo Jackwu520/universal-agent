@@ -1546,9 +1546,9 @@ class TaskMemoryService:
                 message_text = event.message().text or ""
             except Exception:
                 continue
-            if proposal not in message_text and remove_whitespace(proposal) not in remove_whitespace(
-                message_text
-            ):
+            if proposal not in message_text and remove_whitespace(
+                proposal
+            ) not in remove_whitespace(message_text):
                 continue
             evidence_texts.append(message_text)
             if newer_seq is None or seq > newer_seq:

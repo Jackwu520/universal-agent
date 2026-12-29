@@ -28,9 +28,7 @@ class ReadObservation:
     def __init__(self) -> None:
         self._seen: dict[tuple[str, str, str], str] = {}
 
-    def record(
-        self, session_id: str, path: str, sha256: str, *, workspace_root: str = ""
-    ) -> None:
+    def record(self, session_id: str, path: str, sha256: str, *, workspace_root: str = "") -> None:
         self._seen[(session_id, workspace_root, path)] = sha256
 
     def get(self, session_id: str, path: str, *, workspace_root: str = "") -> str | None:

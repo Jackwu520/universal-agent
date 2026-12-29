@@ -11,7 +11,9 @@ def test_publish_assigns_increasing_seq_and_recent_returns_dicts() -> None:
     bus = TrajectoryBus()
     assert bus.last_seq == 0 and bus.recent() == []
 
-    first = bus.publish("click", {"x": 10, "y": 20}, session_id="s1", turn=2, step=3, source="desktop")
+    first = bus.publish(
+        "click", {"x": 10, "y": 20}, session_id="s1", turn=2, step=3, source="desktop"
+    )
     second = bus.publish("type", {"text": "hi"}, session_id="s1", source="desktop")
 
     assert (first.seq, second.seq) == (1, 2)

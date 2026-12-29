@@ -56,7 +56,9 @@ def test_status_uses_cache_and_survives_network_failure(tmp_path: Path, monkeypa
         encoding="utf-8",
     )
     monkeypatch.setattr(updater, "local_version", lambda *_: "0.1.0.dev1")
-    monkeypatch.setattr(updater, "fetch_manifest", lambda **_: (_ for _ in ()).throw(OSError("offline")))
+    monkeypatch.setattr(
+        updater, "fetch_manifest", lambda **_: (_ for _ in ()).throw(OSError("offline"))
+    )
     view = updater.status(home)
     assert view["available"] is True
     assert view["latest"] == "0.1.0.dev2"

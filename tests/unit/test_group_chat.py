@@ -243,14 +243,16 @@ def test_render_group_prompt_modes_and_truncation() -> None:
     participants = _meta().participants
     events = [
         _user_ev(0, "先写个方案", sender="user", kind="chat"),
-        _ev(1, SessionEventType.ASSISTANT_MESSAGE, {
-            "message": message_payload(
-                AssistantMessage(content=[TextBlock(text="方案如下")])
-            ),
-            "sender": "cli:codex",
-            "sender_name": "Codex",
-            "kind": "chat",
-        }),
+        _ev(
+            1,
+            SessionEventType.ASSISTANT_MESSAGE,
+            {
+                "message": message_payload(AssistantMessage(content=[TextBlock(text="方案如下")])),
+                "sender": "cli:codex",
+                "sender_name": "Codex",
+                "kind": "chat",
+            },
+        ),
     ]
     rendered = group.render_group_prompt(
         "@claude-code 请补充",

@@ -308,9 +308,7 @@ class ClaudeStreamParser:
                     ):
                         self._tool_ids.add(call_id)
                         arguments = _as_dict(block.get("input")) or {}
-                        events.append(
-                            CliToolStart(call_id=call_id, name=name, arguments=arguments)
-                        )
+                        events.append(CliToolStart(call_id=call_id, name=name, arguments=arguments))
         events.append(CliMessageDone())
         self._streamed_text = False
         self._streamed_thinking = False
@@ -392,7 +390,9 @@ class ClaudeAdapter:
 def _codex_tool_spec(kind: Any, item: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
     if kind == "command_execution":
         command = item.get("command")
-        return "shell", {"command": command if isinstance(command, str) else _flatten_content(command)}
+        return "shell", {
+            "command": command if isinstance(command, str) else _flatten_content(command)
+        }
     if kind == "mcp_tool_call":
         server = item.get("server")
         tool = item.get("tool")

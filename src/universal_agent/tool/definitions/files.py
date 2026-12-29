@@ -226,9 +226,7 @@ def build_file_tools(
                 code=str(ErrorCode.TOOL_FAILED),
                 value={"path": rel},
             )
-        seen.record(
-            ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root)
-        )
+        seen.record(ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root))
         record_id: str | None = None
         if intent is not None:
             assert changes is not None
@@ -336,9 +334,7 @@ def build_file_tools(
                 code=str(ErrorCode.TOOL_FAILED),
                 value={"path": rel},
             )
-        seen.record(
-            ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root)
-        )
+        seen.record(ctx.session_id, rel, sha_after, workspace_root=str(execution.workspace.root))
         record_id = None
         if intent is not None:
             assert changes is not None

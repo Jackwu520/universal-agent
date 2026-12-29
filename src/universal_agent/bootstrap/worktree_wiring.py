@@ -273,7 +273,11 @@ class WorktreeManager:
     ) -> tuple[Path | None, dict[str, Any] | None]:
         """解析源工作区根：默认当前根，也可由新建会话显式指定 Git 仓库。"""
         try:
-            source = Path(override if override is not None else self._current_root()).expanduser().resolve()
+            source = (
+                Path(override if override is not None else self._current_root())
+                .expanduser()
+                .resolve()
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             return None, _fail("failed", f"无法解析工作区：{exc}")
         if not source.is_dir():

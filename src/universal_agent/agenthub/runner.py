@@ -352,9 +352,7 @@ async def run_external_turn(
                 finished = event
 
     # —— 启动进程 ——
-    argv, stdin_text = adapter.build_command(
-        executable, prompt, thread_id=thread_id, write=write
-    )
+    argv, stdin_text = adapter.build_command(executable, prompt, thread_id=thread_id, write=write)
     parser = adapter.new_parser()
     stderr_parts: list[str] = []
     stderr_task: asyncio.Task[None] | None = None

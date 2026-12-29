@@ -727,9 +727,7 @@ async def test_actions_publish_trajectory_events_for_pet_visualization() -> None
 
     control, _fake = _control()
     control.enter(session_id="s-trace")
-    ctx = ToolContext(
-        session_id="s-trace", turn=2, step=5, services={"desktop_control": control}
-    )
+    ctx = ToolContext(session_id="s-trace", turn=2, step=5, services={"desktop_control": control})
     since = default_bus.last_seq
 
     click = await app_control(ctx, AppControlArgs(action="click", params={"x": 120, "y": 240}))
@@ -741,9 +739,7 @@ async def test_actions_publish_trajectory_events_for_pet_visualization() -> None
     secret = "很长的输入" * 40
     typed = await app_control(ctx, AppControlArgs(action="type_text", params={"text": secret}))
     assert typed.is_error is False and secret not in typed.content
-    keyed = await app_control(
-        ctx, AppControlArgs(action="press_key", params={"key": "ctrl+s"})
-    )
+    keyed = await app_control(ctx, AppControlArgs(action="press_key", params={"key": "ctrl+s"}))
     assert keyed.is_error is False
     focused = await app_control(
         ctx, AppControlArgs(action="focus_window", params={"window_id": 101})
@@ -794,9 +790,7 @@ async def test_focus_window_that_did_not_focus_publishes_nothing() -> None:
     control, fake = _control()
     control.enter(session_id="s-nofocus")
     fake.focus_ok = False
-    ctx = ToolContext(
-        session_id="s-nofocus", turn=1, step=1, services={"desktop_control": control}
-    )
+    ctx = ToolContext(session_id="s-nofocus", turn=1, step=1, services={"desktop_control": control})
     since = default_bus.last_seq
     mismatch = await app_control(
         ctx, AppControlArgs(action="focus_window", params={"window_id": 202})

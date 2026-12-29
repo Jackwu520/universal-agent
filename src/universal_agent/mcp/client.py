@@ -267,9 +267,7 @@ class McpStdioClient:
                 # stdio 管道照常工作（stderr 仍由 _drain_stderr 收集）。
                 popen_kwargs: dict[str, object] = {}
                 if os.name == "nt":
-                    popen_kwargs["creationflags"] = getattr(
-                        subprocess, "CREATE_NO_WINDOW", 0
-                    )
+                    popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._proc = await asyncio.create_subprocess_exec(
                     *self._command,
                     stdin=asyncio.subprocess.PIPE,
