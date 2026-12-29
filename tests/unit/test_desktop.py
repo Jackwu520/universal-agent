@@ -334,7 +334,7 @@ def test_main_auto_heals_stale_backend_without_force_new(tmp_path: Path, monkeyp
     monkeypatch.setattr(desktop, "pair_admin_url", lambda url, *a, **k: url)
     monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
 
-    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-pet", "--no-tray"]) == 0
     assert seen["force_new"] is True
 
 
@@ -352,7 +352,7 @@ def test_main_reuses_backend_once_it_becomes_ready(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr(desktop, "pair_admin_url", lambda url, *a, **k: url)
     monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
 
-    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-pet", "--no-tray"]) == 0
 
 
 def test_main_force_new_still_refuses_healthy_backend(tmp_path: Path, monkeypatch) -> None:
@@ -429,8 +429,8 @@ def test_main_passes_companion_flag_to_pair_url(tmp_path: Path, monkeypatch) -> 
     )
     monkeypatch.setattr(desktop, "run_edge_app", lambda *a, **k: True)
 
-    assert desktop.main(["--home", str(tmp_path)]) == 0
-    assert desktop.main(["--home", str(tmp_path), "--no-companion"]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-pet", "--no-tray"]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-companion", "--no-pet", "--no-tray"]) == 0
     assert captured == [True, False]
 
 
@@ -499,7 +499,7 @@ def test_main_uses_first_run_setup_instead_of_error_page(tmp_path: Path, monkeyp
         "render_error_page",
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("不该弹错误页")),
     )
-    assert desktop.main(["--home", str(tmp_path)]) == 0
+    assert desktop.main(["--home", str(tmp_path), "--no-pet", "--no-tray"]) == 0
     assert calls == ["setup"]
 
 
@@ -527,5 +527,20 @@ def test_pet_switch_and_spawn_detached(tmp_path: Path, monkeypatch) -> None:
     assert len(calls) == 1
     cmd, kwargs = calls[0]
     assert "--pet" in cmd and str(tmp_path) in cmd
-    assert kwargs["creationflags"] & desktop.subprocess.DETACHED_PROCESS  # type: ignore[operator]
+    assert kwargs["creationflags"] & 0x00000008  # DETACHED_PROCESS
     assert (tmp_path / "logs" / "pet-spawn.log").parent.is_dir()
+
+
+def test_detached_executable_prefers_pythonw(tmp_path: Path, monkeypatch) -> None:
+    """源码模式下独立桌宠/托盘优先用 pythonw.exe，避免 Windows 弹控制台黑框。"""
+    py = tmp_path / "python.exe"
+    pyw = tmp_path / "pythonw.exe"
+    py.touch()
+    pyw.touch()
+    monkeypatch.delattr(desktop.sys, "frozen", raising=False)
+    monkeypatch.setattr(desktop.sys, "executable", str(py))
+    assert desktop._detached_executable() == str(pyw)
+    pyw.unlink()
+    assert desktop._detached_executable() == str(py)
+    monkeypatch.setattr(desktop.sys, "frozen", True, raising=False)
+    assert desktop._detached_executable() == str(py)

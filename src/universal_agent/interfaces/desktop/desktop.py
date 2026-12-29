@@ -91,6 +91,12 @@ _WINFUNCTYPE: Any = getattr(ctypes, "WINFUNCTYPE", None)
 _get_last_error: Any = getattr(ctypes, "get_last_error", None)
 _set_last_error: Any = getattr(ctypes, "set_last_error", None)
 
+# Win32 进程创建标志（与 subprocess 同名常量等值；非 Windows 解释器没有这些属性，
+# 而测试会用 monkeypatch 把 platform 改成 win32 后断言这些标志位）。
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_CREATE_NO_WINDOW = 0x08000000
+
 WINDOW_TITLE = "Universal Agent"
 _CLIENT_MUTEX_PREFIX = "Local\\UniversalAgent-Desktop-Client-"
 _CLIENT_LOCK_HANDLE: Any = None
@@ -767,6 +773,21 @@ def pet_enabled(no_pet: bool = False) -> bool:
     )
 
 
+def _detached_executable() -> str:
+    """源码模式下优先选同目录的 `pythonw.exe`，避免误拉带控制台的 `python.exe`。
+
+    打包后直接复用当前可执行文件；pytest 等以 python.exe 运行的场景也能防住黑框。
+    """
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    exe = Path(sys.executable)
+    if exe.name.lower() == "python.exe":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return sys.executable
+
+
 def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
     """拉起独立桌宠进程：主窗口关闭后它继续常驻，只有桌宠右键「退出桌宠」才结束。
 
@@ -778,7 +799,7 @@ def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
             cmd = [sys.executable, "--pet", "--home", str(home), "--host", host]
         else:
             cmd = [
-                sys.executable,
+                _detached_executable(),
                 "-m",
                 "universal_agent.interfaces.desktop.desktop",
                 "--pet",
@@ -789,11 +810,7 @@ def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
             ]
         log_path = home / "logs" / "pet-spawn.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
+        flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
         with log_path.open("ab") as out:
             proc = subprocess.Popen(
                 cmd,
@@ -832,7 +849,7 @@ def spawn_tray(home: Path, host: str = "127.0.0.1") -> None:
             cmd = [sys.executable, "--tray", "--home", str(home), "--host", host]
         else:
             cmd = [
-                sys.executable,
+                _detached_executable(),
                 "-m",
                 "universal_agent.interfaces.desktop.desktop",
                 "--tray",
@@ -843,11 +860,7 @@ def spawn_tray(home: Path, host: str = "127.0.0.1") -> None:
             ]
         log_path = home / "logs" / "tray-spawn.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        )
+        flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
         with log_path.open("ab") as out:
             proc = subprocess.Popen(
                 cmd,
