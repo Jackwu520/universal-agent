@@ -45,7 +45,7 @@ from universal_agent.agent.runtime_events import (
     TurnFinished,
     TurnStarted,
 )
-from universal_agent.agenthub import adapters
+from universal_agent.agenthub import adapters, appserver
 from universal_agent.agenthub.adapters import (
     CliEvent,
     CliFinished,
@@ -82,6 +82,30 @@ MAX_TURN_SECONDS = 1800.0
 _READ_LIMIT = 8 * 1024 * 1024
 _MAX_TOOL_OUTPUT_CHARS = 200_000
 _STDERR_LIMIT = 4000
+# 取消后等 app-server 收尾（turn/interrupt → turn/completed）的宽限秒数。
+_CANCEL_GRACE_SECONDS = 5.0
+# 轮询取消标志的间隔：/cancel 不必等下一个通知才生效。
+_CANCEL_POLL_SECONDS = 0.5
+
+
+def appserver_enabled() -> bool:
+    """Codex 是否优先走常驻 app-server；`UA_CODEX_APPSERVER=0/false/off` 可关掉回退 exec。"""
+    raw = os.environ.get("UA_CODEX_APPSERVER", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def codex_sandbox_policy(workdir: Path | None, *, write: bool) -> dict[str, Any]:
+    """只读沙箱；写任务只在已授予的 worktree 内可写（与 codex exec 的档位一一对应）。"""
+    if not write:
+        return {"type": "readOnly"}
+    return {
+        "type": "workspaceWrite",
+        "writableRoots": [str(workdir)] if workdir is not None else [],
+        "networkAccess": False,
+        "excludeTmpdirEnvVar": False,
+        "excludeSlashTmp": False,
+    }
+
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "***"),
@@ -352,15 +376,115 @@ async def run_external_turn(
             elif isinstance(event, CliFinished):
                 finished = event
 
-    # —— 启动进程 ——
-    argv, stdin_text = adapter.build_command(executable, prompt, thread_id=thread_id, write=write)
-    parser = adapter.new_parser()
+    # —— 执行路径一：Codex 常驻 app-server（线程复用；失败且尚未起回合时回退 exec）——
     stderr_parts: list[str] = []
     stderr_task: asyncio.Task[None] | None = None
     process: asyncio.subprocess.Process | None = None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    appserver_handled = False
 
-    if not handle.cancelled:
+    def is_cancelled() -> bool:
+        # 独立函数读取取消标志：避免 mypy 把 `handle.cancelled` 当成检查后恒为 False
+        # （取消由 /cancel、群聊暂停在别的任务里改）。
+        return handle.cancelled
+
+    async def drive_appserver() -> bool:
+        """用常驻 app-server 跑完本轮；返回 False 表示尚未产生任何回合结果、可回退 exec。"""
+        nonlocal finished, usage, timed_out
+        pool = appserver.get_codex_pool()
+        target_cwd = str(workdir) if workdir is not None else None
+        try:
+            client = await pool.acquire(executable, cwd=target_cwd)
+        except Exception as exc:
+            _LOGGER.warning("codex app-server 不可用，回退 codex exec：%s", exc)
+            return False
+        sandbox = codex_sandbox_policy(workdir, write=write)
+        thread: str | None = None
+        try:
+            if thread_id:
+                try:
+                    thread = await client.thread_resume(thread_id, cwd=target_cwd, sandbox=sandbox)
+                except appserver.CodexAppServerError as exc:
+                    if not client.alive():
+                        raise
+                    # 线程不可恢复（归档/被删/换了工作区等）：新建线程继续，不让整轮失败。
+                    _LOGGER.warning("codex 线程恢复失败，改建新线程：%s", exc)
+                    thread = None
+            if thread is None:
+                thread = await client.thread_start(cwd=target_cwd, sandbox=sandbox)
+                if not write:
+                    await apply([CliThread(thread)])
+        except Exception as exc:
+            if not client.alive():
+                finished = CliFinished(ok=False, error=f"Codex app-server 不可用：{exc}")
+                return True
+            _LOGGER.warning("codex app-server 线程准备失败，回退 codex exec：%s", exc)
+            return False
+        if is_cancelled():
+            return True
+
+        queue = client.register_thread(thread)
+        try:
+            try:
+                turn_id = await client.turn_start(
+                    thread, prompt, sandbox=sandbox, approval_policy="never"
+                )
+            except Exception as exc:
+                finished = CliFinished(ok=False, error=f"Codex 启动回合失败：{exc}")
+                return True
+            translator = adapters.CodexAppServerTranslator(turn_id=turn_id, thread_id=thread)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_s
+            interrupt_sent = False
+            cancel_deadline: float | None = None
+            while True:
+                now = loop.time()
+                if handle.cancelled:
+                    if not interrupt_sent:
+                        interrupt_sent = True
+                        await client.interrupt(thread, turn_id)
+                        cancel_deadline = now + _CANCEL_GRACE_SECONDS
+                    if cancel_deadline is not None and now >= cancel_deadline:
+                        break
+                if now >= deadline:
+                    timed_out = True
+                    await client.interrupt(thread, turn_id)
+                    break
+                wait_until = deadline if cancel_deadline is None else min(deadline, cancel_deadline)
+                wait_s = min(_CANCEL_POLL_SECONDS, max(0.01, wait_until - now))
+                try:
+                    message = await asyncio.wait_for(queue.get(), timeout=wait_s)
+                except TimeoutError:
+                    continue
+                if message is None:
+                    detail = client.stderr_tail()
+                    suffix = f"：{detail}" if detail else ""
+                    finished = CliFinished(ok=False, error=f"Codex app-server 意外退出{suffix}")
+                    break
+                events = translator.handle(message)
+                if events:
+                    await apply(events)
+                if translator.terminal:
+                    finished = translator.finished
+                    break
+            return True
+        finally:
+            client.unregister_thread(thread, queue)
+
+    if not handle.cancelled and agent_id == "codex" and appserver_enabled():
+        try:
+            appserver_handled = await drive_appserver()
+        except Exception as exc:  # pragma: no cover - 驱动层异常按本轮失败收尾
+            _LOGGER.exception("codex app-server 回合异常")
+            finished = CliFinished(ok=False, error=f"Codex app-server 异常：{exc}")
+            appserver_handled = True
+
+    # —— 执行路径二：一次性外部 CLI 进程（claude-code，以及 codex app-server 不可用时的兜底）——
+    if not appserver_handled and not handle.cancelled:
+        argv, stdin_text = adapter.build_command(
+            executable, prompt, thread_id=thread_id, write=write
+        )
+        parser = adapter.new_parser()
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -372,6 +496,7 @@ async def run_external_turn(
                 ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=appserver.codex_subprocess_env() if agent_id == "codex" else None,
                 creationflags=creationflags,
                 limit=_READ_LIMIT,
             )

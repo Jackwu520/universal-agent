@@ -115,6 +115,21 @@ def _fake_cli(tmp_path: Path) -> str:
     return str(launcher)
 
 
+def _fake_app_server(tmp_path: Path) -> str:
+    """假 `codex app-server` 启动器（复用 tests/fakes/codex_fake_app_server.py）。"""
+    script = Path(__file__).resolve().parent.parent / "fakes" / "codex_fake_app_server.py"
+    if os.name == "nt":
+        launcher = tmp_path / "fake_codex.cmd"
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        launcher = tmp_path / "fake_codex"
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+    return str(launcher)
+
+
 def _card(agent_id: str, name: str, executable: str, *, available: bool = True) -> dict[str, Any]:
     return {
         "id": agent_id,
@@ -353,3 +368,59 @@ async def test_external_agent_create_validation_and_sync_messages(
         assert payload["reason"] == "completed"
         assert payload["text"] == "你好完成了"
         assert payload["usage"]["input_tokens"] == 12
+
+
+async def test_codex_chat_runs_via_appserver_and_resumes_thread(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    executable = _fake_app_server(tmp_path)
+    app = await _build_app(tmp_path, [_card("codex", "Codex", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    as_log = tmp_path / "as.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    monkeypatch.setenv("UA_CODEX_APPSERVER", "1")
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json={"title": "Codex", "personal": True, "agent_id": "codex"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 首轮流式：增量、用量、收尾帧与 thread id 落盘。
+        frames = _read_sse(
+            client, f"/sessions/{sid}/stream", {"text": "hi", "attachments": []}, headers
+        )
+        types = [frame["type"] for frame in frames]
+        assert types[0] == "agent/turn-start" and types[-1] == "agent/turn-end"
+        chunks = [f["data"]["chunk"]["text"] for f in frames if f["type"] == "agent/chunk"]
+        assert chunks == ["你", "好"]
+        finish = frames[-1]["data"]
+        assert finish["reason"] == "completed"
+        assert finish["usage"]["input_tokens"] == 7
+        assert finish["usage"]["output_tokens"] == 3
+        detail = client.get(f"/sessions/{sid}", headers=headers).json()
+        assert detail["meta"]["agent_id"] == "codex"
+        assert detail["meta"]["agent_thread"] == "th-1"
+
+        # 第二轮：复用同一常驻 app-server 进程，thread/resume 回原线程。
+        second = _read_sse(
+            client, f"/sessions/{sid}/stream", {"text": "继续", "attachments": []}, headers
+        )
+        assert second[-1]["type"] == "agent/turn-end"
+        assert second[-1]["data"]["reason"] == "completed"
+        entries = [
+            json.loads(line)
+            for line in as_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len([e for e in entries if e.get("boot")]) == 1
+        methods = [e["method"] for e in entries if e.get("method") and e["method"] != "initialized"]
+        assert methods.count("initialize") == 1
+        assert methods.count("thread/start") == 1
+        assert methods.count("thread/resume") == 1
+        assert methods.count("turn/start") == 2
+        resume = next(e for e in entries if e.get("method") == "thread/resume")
+        assert resume["params"]["threadId"] == "th-1"

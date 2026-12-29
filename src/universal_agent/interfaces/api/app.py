@@ -24,7 +24,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -60,6 +60,7 @@ from universal_agent.agent.runtime_events import (
 )
 from universal_agent.agenthub import adapters as agent_adapters
 from universal_agent.agenthub import group as agent_group
+from universal_agent.agenthub.appserver import close_codex_pool
 from universal_agent.agenthub.group import GroupError
 from universal_agent.agenthub.runner import ExternalRunHandle, run_external_turn
 from universal_agent.agenthub.store import AgentHubStore
@@ -1095,6 +1096,9 @@ def create_app(
                     state.runtime = None
                     _close_voice()
                     state.release_idle_create_locks()
+                    # 常驻 Codex app-server 子进程随应用退出一起收掉，不留孤儿进程。
+                    with contextlib.suppress(Exception):
+                        await close_codex_pool()
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
     api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
@@ -2152,6 +2156,55 @@ def create_app(
                 sessions.append(sub)
         return sessions
 
+    async def _group_participant_session(
+        rt: Runtime,
+        session_id: str,
+        log_obj: Any,
+        *,
+        participant_id: str,
+        card_id: str | None,
+        title: str,
+        workdir: Path | None,
+    ) -> Any:
+        """取该参与者在群聊里的固定输出子会话；没有或不可用则新建。
+
+        固定子会话让外部 CLI 的线程 id（`meta.agent_thread`）能续聊：Codex
+        app-server 按参与者复用同一线程，Claude Code 走 `--resume`，不再每轮
+        新建子会话、每轮冷启动。子会话必须属于本群、同一外部智能体，否则新建。
+        """
+        previous: str | None = None
+        for event in reversed(log_obj.events):
+            if event.type is not SessionEventType.GROUP_TURN:
+                continue
+            data = event.data if isinstance(event.data, Mapping) else {}
+            if data.get("participant") != participant_id:
+                continue
+            output = data.get("output_session")
+            if isinstance(output, str) and output and output != session_id:
+                previous = output
+                break
+        existing: Any | None = None
+        if previous is not None:
+            try:
+                existing = await rt.resume_session(previous)
+            except Exception:
+                existing = None
+        if (
+            existing is not None
+            and getattr(existing.meta, "kind", "chat") != "group"
+            and (getattr(existing.meta, "agent_id", None) or None) == card_id
+            and getattr(existing.meta, "parent_session", None) == session_id
+        ):
+            return existing
+        return await rt.new_session(
+            title=title,
+            cwd=workdir,
+            parent_session=session_id,
+            readonly=True,
+            model_id=log_obj.meta.model_id,
+            agent_id=card_id,
+        )
+
     def _group_plan(
         meta: Any,
         events: Sequence[Any],
@@ -2225,6 +2278,7 @@ def create_app(
         mode: str,
         emit: Callable[[str, Any], Awaitable[None]],
         run_state: dict[str, Any],
+        write_lock: asyncio.Lock | None = None,
     ) -> dict[str, Any]:
         """执行一位参与者的群聊轮次：完整过程落输出子会话，只把答复写回群聊日志。"""
         pid = participant.agent_id
@@ -2274,13 +2328,14 @@ def create_app(
             mode=mode,
         )
         sub_title = f"{(log.meta.title or '群聊')[:60]} · {pname}"
-        sub = await rt.new_session(
+        sub = await _group_participant_session(
+            rt,
+            session_id,
+            log,
+            participant_id=pid,
+            card_id=card_id,
             title=sub_title,
-            cwd=workdir,
-            parent_session=session_id,
-            readonly=True,
-            model_id=log.meta.model_id,
-            agent_id=card_id,
+            workdir=workdir,
         )
         started_at = rt.clock.now().isoformat()
         handle: Any = None
@@ -2352,29 +2407,32 @@ def create_app(
                 error_message = error_message or f"turn ended: {reason}"
         if error_message:
             error_message = error_message[:500]
-        if text.strip():
-            usage = getattr(result, "usage", None)
-            usage_ok = usage is not None and getattr(usage, "total", lambda: 0)() > 0
-            log.assistant_message(
-                AssistantMessage(content=[TextBlock(text=text)]),
-                usage=usage if usage_ok else None,
-                extra={"sender": pid, "sender_name": pname, "kind": "chat"},
-            )
-        turn_data: dict[str, Any] = {
-            "dispatch_id": dispatch_id,
-            "participant": pid,
-            "participant_name": pname,
-            "mode": mode,
-            "status": status,
-            "output_session": str(sub.session_id),
-            "error": error_message,
-            "created_at": started_at,
-            "finished_at": rt.clock.now().isoformat(),
-        }
-        if active_task is not None:
-            turn_data["task_id"] = active_task["task_id"]
-        log.group_turn(turn_data)
-        await log.flush(durable=True)
+        # 并行派发时多个参与者会同时收尾：群聊日志只有一份，追加 + 落盘须串行。
+        group_write_lock = write_lock if write_lock is not None else asyncio.Lock()
+        async with group_write_lock:
+            if text.strip():
+                usage = getattr(result, "usage", None)
+                usage_ok = usage is not None and getattr(usage, "total", lambda: 0)() > 0
+                log.assistant_message(
+                    AssistantMessage(content=[TextBlock(text=text)]),
+                    usage=usage if usage_ok else None,
+                    extra={"sender": pid, "sender_name": pname, "kind": "chat"},
+                )
+            turn_data: dict[str, Any] = {
+                "dispatch_id": dispatch_id,
+                "participant": pid,
+                "participant_name": pname,
+                "mode": mode,
+                "status": status,
+                "output_session": str(sub.session_id),
+                "error": error_message,
+                "created_at": started_at,
+                "finished_at": rt.clock.now().isoformat(),
+            }
+            if active_task is not None:
+                turn_data["task_id"] = active_task["task_id"]
+            log.group_turn(turn_data)
+            await log.flush(durable=True)
         return {
             "participant": pid,
             "sender_name": pname,
@@ -2434,26 +2492,34 @@ def create_app(
             }
         )
         await log.flush(durable=True)
+        write_lock = asyncio.Lock()
         run_state: dict[str, Any] = {
             "dispatch_id": dispatch_id,
             "targets": list(resolved_targets),
             "runners": {},
             "log": log,
+            "write_lock": write_lock,
         }
         state.group_runs[session_id] = run_state
         results: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
         try:
+            # 预算名额按 targets 顺序预留：并行派发不能等别人跑完再数，否则会超支。
+            paused = agent_group.group_paused(log.events)
+            slots = agent_group.remaining_budget(log.meta, log.events)
+            runnable: list[tuple[str, Participant]] = []
             for pid in resolved_targets:
                 participant = agent_group.find_participant(log.meta.participants, pid)
                 if participant is None:
                     continue
                 pname = participant.name or agent_group.default_participant_name(pid)
                 skip_reason: str | None = None
-                if agent_group.group_paused(log.events):
+                if paused:
                     skip_reason = "paused"
-                elif agent_group.remaining_budget(log.meta, log.events) <= 0:
+                elif slots <= 0:
                     skip_reason = "budget"
+                else:
+                    slots -= 1
                 if skip_reason is not None:
                     skipped.append({"participant": pid, "reason": skip_reason})
                     log.group_turn(
@@ -2468,10 +2534,14 @@ def create_app(
                             "created_at": rt.clock.now().isoformat(),
                         }
                     )
-                    await log.flush()
                     continue
-                try:
-                    entry = await _run_group_participant(
+                runnable.append((pid, participant))
+            if skipped:
+                await log.flush()
+            # 真并行：所有可跑参与者同时下发（Codex 走常驻 app-server，其余走各自子进程）。
+            parallel_tasks: list[asyncio.Task[dict[str, Any]]] = [
+                asyncio.create_task(
+                    _run_group_participant(
                         rt,
                         session_id,
                         log,
@@ -2482,11 +2552,23 @@ def create_app(
                         mode=modes.get(pid, "readonly"),
                         emit=emit,
                         run_state=run_state,
+                        write_lock=write_lock,
                     )
-                except GroupError as exc:
-                    skipped.append({"participant": pid, "reason": exc.code, "message": exc.message})
+                )
+                for pid, participant in runnable
+            ]
+            outcomes: list[Any] = []
+            if parallel_tasks:
+                outcomes = list(await asyncio.gather(*parallel_tasks, return_exceptions=True))
+            for (pid, _participant), outcome in zip(runnable, outcomes, strict=True):
+                if isinstance(outcome, GroupError):
+                    skipped.append(
+                        {"participant": pid, "reason": outcome.code, "message": outcome.message}
+                    )
                     continue
-                results.append(entry)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                results.append(outcome)
         finally:
             if state.group_runs.get(session_id) is run_state:
                 state.group_runs.pop(session_id, None)

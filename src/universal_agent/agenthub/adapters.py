@@ -19,6 +19,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from universal_agent.agenthub.appserver import SERVER_REQUEST_DENIED
+
 # —— 归一化事件 ——
 
 
@@ -557,6 +559,310 @@ class CodexAdapter:
         return CodexExecParser()
 
 
+# —— Codex app-server（常驻 JSON-RPC）：通知 → CliEvent ——
+
+_APPSERVER_TOOL_KINDS = frozenset({"commandExecution", "fileChange", "mcpToolCall", "webSearch"})
+
+
+def _appserver_tool_spec(item: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    kind = item.get("type")
+    if kind == "commandExecution":
+        command = item.get("command")
+        return "shell", {
+            "command": command if isinstance(command, str) else _flatten_content(command)
+        }
+    if kind == "mcpToolCall":
+        server = item.get("server")
+        tool = item.get("tool")
+        if isinstance(server, str) and server and isinstance(tool, str) and tool:
+            name = f"{server}.{tool}"
+        else:
+            name = str(tool or server or "mcp_tool")
+        return name, _as_dict(item.get("arguments")) or {}
+    if kind == "fileChange":
+        changes = item.get("changes")
+        return "apply_patch", {"changes": changes if isinstance(changes, list) else []}
+    if kind == "webSearch":
+        query = item.get("query")
+        return "web_search", {"query": query if isinstance(query, str) else ""}
+    return None
+
+
+def _appserver_tool_outcome(item: Mapping[str, Any]) -> tuple[bool, str]:
+    kind = item.get("type")
+    status = item.get("status")
+    ok = status in ("completed", None)
+    if kind == "commandExecution":
+        exit_code = item.get("exitCode")
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+            ok = ok and exit_code == 0
+        return ok, _flatten_content(item.get("aggregatedOutput"))
+    if kind == "fileChange":
+        lines: list[str] = []
+        changes = item.get("changes")
+        if isinstance(changes, list):
+            for change in changes:
+                if isinstance(change, Mapping):
+                    action = change.get("kind") or change.get("type") or "update"
+                    path = change.get("path") or change.get("file") or ""
+                    lines.append(f"{action} {path}".strip())
+        return ok, "\n".join(lines)
+    if kind == "mcpToolCall":
+        error = item.get("error")
+        if error is not None:
+            return False, _flatten_content(error)
+        return ok, _flatten_content(item.get("result"))
+    if kind == "webSearch":
+        return ok, _flatten_content(item.get("query") or item.get("results") or "")
+    return ok, ""
+
+
+def _appserver_usage(raw: Any) -> CliUsage | None:
+    if not isinstance(raw, Mapping):
+        return None
+
+    def _pick(*keys: str) -> int:
+        for key in keys:
+            if key in raw:
+                return _as_int(raw.get(key))
+        return 0
+
+    input_tokens = _pick("inputTokens", "input_tokens")
+    output_tokens = _pick("outputTokens", "output_tokens")
+    cache_read = _pick("cachedInputTokens", "cache_read_input_tokens", "cache_read_tokens")
+    cache_write = _pick("cache_write_input_tokens", "cache_write_tokens")
+    if not any((input_tokens, output_tokens, cache_read, cache_write)):
+        return None
+    return CliUsage(
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
+
+
+def _dig_mapping(obj: Any, *keys: str) -> Any:
+    current: Any = obj
+    for key in keys:
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _appserver_usage_from_params(params: Mapping[str, Any]) -> CliUsage | None:
+    token_usage = params.get("tokenUsage")
+    if isinstance(token_usage, Mapping):
+        # `last` 是本回合用量，`total` 是累计；优先 `last`。
+        for key in ("last", "total"):
+            usage = _appserver_usage(token_usage.get(key))
+            if usage is not None:
+                return usage
+    for raw in (params.get("usage"), _dig_mapping(params, "turn", "usage")):
+        usage = _appserver_usage(raw)
+        if usage is not None:
+            return usage
+    return None
+
+
+class CodexAppServerTranslator:
+    """把一个 app-server 回合的通知序列翻译成 `CliEvent` 流。
+
+    - 文本/思考只取增量通知；`item/completed` 仅在没有任何增量时回退整段文本；
+    - `phase == "commentary"` 的中间播报（“正在执行…”）丢弃：群聊只该拿到最终答复；
+    - `turn/completed` 是终局：`completed` → `CliFinished(ok=True)`，`failed` /
+      `interrupted` → `CliFinished(ok=False, error=...)`；重复/越界回合的通知忽略。
+    """
+
+    def __init__(self, *, turn_id: str, thread_id: str | None = None) -> None:
+        self.turn_id = turn_id
+        self.thread_id = thread_id
+        self.finished: CliFinished | None = None
+        self._done = False
+        self._seq = 0
+        self._commentary: set[str] = set()
+        self._delta_items: set[str] = set()
+        self._started_tools: set[str] = set()
+        self._completed_items: set[str] = set()
+
+    @property
+    def terminal(self) -> bool:
+        return self.finished is not None
+
+    def handle(self, msg: Mapping[str, Any]) -> list[CliEvent]:
+        method = msg.get("method")
+        params = msg.get("params")
+        if not isinstance(method, str) or not isinstance(params, Mapping):
+            return []
+        if not self._belongs(params):
+            return []
+        if method == "item/started":
+            return self._item_started(params)
+        if method == "item/completed":
+            return self._item_completed(params)
+        if method == "item/agentMessage/delta":
+            return self._agent_delta(params)
+        if method in ("item/reasoning/textDelta", "item/reasoning/summaryTextDelta"):
+            return self._reasoning_delta(params)
+        if method == "thread/tokenUsage/updated":
+            usage = _appserver_usage_from_params(params)
+            return [usage] if usage is not None else []
+        if method == "turn/completed":
+            return self._turn_completed(params)
+        if method == "turn/failed":
+            return self._turn_failed(params)
+        if method == SERVER_REQUEST_DENIED:
+            request = params.get("request")
+            label = request if isinstance(request, str) else "交互请求"
+            return [
+                CliNotice(
+                    f"外部智能体发起的 {label} 需要审批或输入，Universal Agent 不代为批准，已拒绝"
+                )
+            ]
+        if method == "error":
+            message = _flatten_content(params.get("error") or params.get("message"))
+            return [CliNotice(message)] if message else []
+        return []
+
+    def _belongs(self, params: Mapping[str, Any]) -> bool:
+        if self._done:
+            return False
+        turn_id = params.get("turnId")
+        if not isinstance(turn_id, str):
+            turn = params.get("turn")
+            if isinstance(turn, Mapping):
+                maybe = turn.get("id")
+                turn_id = maybe if isinstance(maybe, str) else None
+        if isinstance(turn_id, str) and turn_id and turn_id != self.turn_id:
+            return False
+        thread_id = params.get("threadId")
+        if (
+            self.thread_id
+            and isinstance(thread_id, str)
+            and thread_id
+            and thread_id != self.thread_id
+        ):
+            return False
+        return True
+
+    def _item_id(self, item: Mapping[str, Any]) -> str:
+        raw = item.get("id")
+        if isinstance(raw, str) and raw:
+            return raw
+        self._seq += 1
+        return f"appserver-item-{self._seq}"
+
+    def _tool_start(self, item: Mapping[str, Any], item_id: str) -> list[CliEvent]:
+        if item_id in self._started_tools:
+            return []
+        spec = _appserver_tool_spec(item)
+        if spec is None:
+            return []
+        self._started_tools.add(item_id)
+        name, arguments = spec
+        return [CliToolStart(call_id=item_id, name=name, arguments=arguments)]
+
+    def _item_started(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        item = params.get("item")
+        if not isinstance(item, Mapping):
+            return []
+        kind = item.get("type")
+        item_id = self._item_id(item)
+        if kind == "agentMessage":
+            if item.get("phase") == "commentary":
+                self._commentary.add(item_id)
+            return []
+        if kind in _APPSERVER_TOOL_KINDS:
+            return self._tool_start(item, item_id)
+        return []
+
+    def _item_completed(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        item = params.get("item")
+        if not isinstance(item, Mapping):
+            return []
+        kind = item.get("type")
+        item_id = self._item_id(item)
+        if item_id in self._completed_items:
+            return []
+        events: list[CliEvent] = []
+        if kind == "agentMessage":
+            if item.get("phase") == "commentary" or item_id in self._commentary:
+                self._completed_items.add(item_id)
+                return []
+            if item_id not in self._delta_items:
+                text = item.get("text")
+                if isinstance(text, str) and text:
+                    events.append(CliText(text))
+            events.append(CliMessageDone())
+            self._completed_items.add(item_id)
+            return events
+        if kind == "reasoning":
+            if item_id not in self._delta_items:
+                text = item.get("text")
+                if not isinstance(text, str) or not text:
+                    text = _flatten_content(item.get("summary"))
+                if text:
+                    events.append(CliReasoning(text))
+            self._completed_items.add(item_id)
+            return events
+        if kind in _APPSERVER_TOOL_KINDS:
+            events.extend(self._tool_start(item, item_id))
+            ok, output = _appserver_tool_outcome(item)
+            events.append(CliToolEnd(call_id=item_id, ok=ok, output=output))
+            self._completed_items.add(item_id)
+            return events
+        return []
+
+    def _agent_delta(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        delta = params.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return []
+        item_id = params.get("itemId")
+        key = item_id if isinstance(item_id, str) and item_id else ""
+        if key in self._commentary:
+            return []
+        if key:
+            self._delta_items.add(key)
+        return [CliText(delta)]
+
+    def _reasoning_delta(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        delta = params.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return []
+        item_id = params.get("itemId")
+        if isinstance(item_id, str) and item_id:
+            self._delta_items.add(item_id)
+        return [CliReasoning(delta)]
+
+    def _turn_completed(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        turn = params.get("turn")
+        status = turn.get("status") if isinstance(turn, Mapping) else None
+        events: list[CliEvent] = []
+        usage = _appserver_usage_from_params(params)
+        if usage is not None:
+            events.append(usage)
+        self._done = True
+        if status == "interrupted":
+            self.finished = CliFinished(ok=False, error="外部智能体回合被中断")
+        elif status == "failed":
+            raw_error = turn.get("error") if isinstance(turn, Mapping) else None
+            message = _flatten_content(raw_error) if raw_error is not None else ""
+            self.finished = CliFinished(ok=False, error=message or "Codex 执行失败")
+        elif status in ("completed", None):
+            self.finished = CliFinished(ok=True)
+        else:
+            self.finished = CliFinished(ok=False, error=f"Codex 回合结束状态：{status}")
+        events.append(self.finished)
+        return events
+
+    def _turn_failed(self, params: Mapping[str, Any]) -> list[CliEvent]:
+        raw_error = params.get("error")
+        message = _flatten_content(raw_error) if raw_error is not None else ""
+        self._done = True
+        self.finished = CliFinished(ok=False, error=message or "Codex 执行失败")
+        return [self.finished]
+
+
 _ADAPTERS: dict[str, CliAdapter] = {
     "claude-code": ClaudeAdapter(),
     "codex": CodexAdapter(),
@@ -592,6 +898,7 @@ __all__ = [
     "CliToolStart",
     "CliUsage",
     "CodexAdapter",
+    "CodexAppServerTranslator",
     "CodexExecParser",
     "is_chat_supported",
     "resolve_adapter",

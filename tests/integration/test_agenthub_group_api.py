@@ -7,10 +7,12 @@ merge（经变更台账可撤销）/ reject 与跨工作区归属校验。
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ _FAKE_CLI = r"""
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -42,12 +45,31 @@ def read_prompt():
 
 
 prompt = read_prompt()
+barrier_dir = os.environ.get("UA_FAKE_BARRIER_DIR")
+barrier_seen = None
+if barrier_dir and "barrier" in prompt:
+    os.makedirs(barrier_dir, exist_ok=True)
+    with open(os.path.join(barrier_dir, "claude.started"), "w", encoding="utf-8") as fh:
+        fh.write("1")
+    barrier_seen = False
+    peer = os.path.join(barrier_dir, "codex.started")
+    for _ in range(100):
+        if os.path.exists(peer):
+            barrier_seen = True
+            break
+        time.sleep(0.05)
 log_path = os.environ.get("UA_FAKE_CLI_LOG")
 if log_path:
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write(
             json.dumps(
-                {"cwd": os.getcwd(), "args": args, "prompt": prompt}, ensure_ascii=False
+                {
+                    "cwd": os.getcwd(),
+                    "args": args,
+                    "prompt": prompt,
+                    "barrier_peer_seen": barrier_seen,
+                },
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -145,6 +167,29 @@ def _fake_cli(tmp_path: Path) -> str:
         )
         launcher.chmod(0o755)
     return str(launcher)
+
+
+def _fake_app_server(tmp_path: Path) -> str:
+    """假 `codex app-server` 启动器（复用 tests/fakes/codex_fake_app_server.py）。"""
+    script = Path(__file__).resolve().parent.parent / "fakes" / "codex_fake_app_server.py"
+    if os.name == "nt":
+        launcher = tmp_path / "fake_codex.cmd"
+        launcher.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    else:
+        launcher = tmp_path / "fake_codex"
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o755)
+    return str(launcher)
+
+
+def _jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
 
 
 def _card(agent_id: str, name: str, executable: str, *, available: bool = True) -> dict[str, Any]:
@@ -1163,3 +1208,171 @@ async def test_group_merge_rejects_other_workspace(tmp_path: Path, monkeypatch: 
         assert merged.status_code == 200, merged.text
         assert (repo_a / "README.md").read_text(encoding="utf-8") == "updated by claude\n"
         assert (repo_a / "note.txt").is_file()
+
+
+async def test_group_codex_appserver_parallel_and_fixed_sub_session(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    codex = _fake_app_server(tmp_path)
+    claude = _fake_cli(tmp_path)
+    app = await _build_app(
+        tmp_path,
+        [_card("codex", "Codex", codex), _card("claude-code", "Claude Code", claude)],
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    as_log = tmp_path / "as.jsonl"
+    cli_log = tmp_path / "cli.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(cli_log))
+    monkeypatch.setenv("UA_FAKE_BARRIER_DIR", str(tmp_path / "barrier"))
+    monkeypatch.setenv("UA_CODEX_APPSERVER", "1")
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body(
+                [{"agent_id": "cli:codex"}, {"agent_id": "cli:claude-code"}],
+                title="并行群",
+                routing="parallel",
+                turn_budget=10,
+            ),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        dispatched = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "barrier 一起想个方案"},
+            headers=headers,
+        )
+        assert dispatched.status_code == 200, dispatched.text
+        body = dispatched.json()
+        # 结果顺序仍按 targets 顺序（确定性），内容分别是各自答复。
+        assert [(item["participant"], item["status"]) for item in body["results"]] == [
+            ("cli:codex", "completed"),
+            ("cli:claude-code", "completed"),
+        ]
+        assert body["results"][0]["text"] == "你好"
+        assert body["results"][1]["text"] == "你好完成了"
+
+        # 并行证明：两个假 CLI 在同一屏障上互等到了对方；串行执行必然有一方超时。
+        codex_entries = _jsonl(as_log)
+        claude_entries = _jsonl(cli_log)
+        assert any(
+            e.get("barrier") == "codex" and e.get("peer_seen") is True for e in codex_entries
+        )
+        assert claude_entries and claude_entries[0]["barrier_peer_seen"] is True
+        assert len([e for e in codex_entries if e.get("boot")]) == 1
+
+        output_session = body["results"][0]["output_session"]
+        sub = client.get(f"/sessions/{output_session}", headers=headers).json()
+        assert sub["meta"]["agent_id"] == "codex"
+        assert sub["meta"]["parent_session"] == sid
+        assert sub["meta"]["readonly"] is True
+        assert sub["meta"]["agent_thread"] == "th-1"
+
+        # 第二轮只点 codex：复用固定子会话与 app-server 线程（thread/resume），
+        # 不新建子会话，也不重新起进程。
+        subs_before = [
+            m
+            for m in client.get("/sessions", headers=headers).json()
+            if m.get("parent_session") == sid
+        ]
+        second = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "第二问", "targets": ["codex"]},
+            headers=headers,
+        )
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert len(second_body["results"]) == 1
+        entry = second_body["results"][0]
+        assert entry["participant"] == "cli:codex" and entry["status"] == "completed"
+        assert entry["output_session"] == output_session
+        subs_after = [
+            m
+            for m in client.get("/sessions", headers=headers).json()
+            if m.get("parent_session") == sid
+        ]
+        assert [m["session_id"] for m in subs_after] == [m["session_id"] for m in subs_before]
+
+        codex_entries = _jsonl(as_log)
+        assert len([e for e in codex_entries if e.get("boot")]) == 1
+        methods = [
+            e["method"] for e in codex_entries if e.get("method") and e["method"] != "initialized"
+        ]
+        assert methods.count("thread/start") == 1
+        assert methods.count("thread/resume") == 1
+        assert methods.count("turn/start") == 2
+        resume = next(e for e in codex_entries if e.get("method") == "thread/resume")
+        assert resume["params"]["threadId"] == "th-1"
+
+        # 群聊日志里两条 codex 回合都指向同一个固定输出子会话；子会话内累积两轮。
+        detail = client.get(f"/sessions/{sid}", headers=headers).json()
+        codex_turns = [
+            e["data"]
+            for e in detail["events"]
+            if e["type"] == "group/turn" and e["data"]["participant"] == "cli:codex"
+        ]
+        assert len(codex_turns) == 2
+        assert {t["output_session"] for t in codex_turns} == {output_session}
+        sub_detail = client.get(f"/sessions/{output_session}", headers=headers).json()
+        assert len([e for e in sub_detail["events"] if e["type"] == "turn/end"]) == 2
+        assert sub_detail["meta"]["agent_thread"] == "th-1"
+
+
+async def test_group_interrupt_cancels_codex_appserver_turn(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    codex = _fake_app_server(tmp_path)
+    app = await _build_app(tmp_path, [_card("codex", "Codex", codex)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    as_log = tmp_path / "as.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    monkeypatch.setenv("UA_CODEX_APPSERVER", "1")
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:codex"}], title="中断群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+        outcome: dict[str, Any] = {}
+
+        def dispatch() -> None:
+            outcome["response"] = client.post(
+                f"/sessions/{sid}/group/dispatch",
+                json={"prompt": "@codex slow 慢慢想"},
+                headers=headers,
+            )
+
+        worker = threading.Thread(target=dispatch, daemon=True)
+        worker.start()
+        started = False
+        for _ in range(500):
+            if any(e.get("method") == "turn/start" for e in _jsonl(as_log)):
+                started = True
+                break
+            await asyncio.sleep(0.02)
+        assert started, "app-server 回合未启动"
+        interrupted = client.post(
+            f"/sessions/{sid}/participants/cli:codex/interrupt", headers=headers
+        )
+        assert interrupted.status_code == 200, interrupted.text
+        assert interrupted.json() == {"interrupted": True, "participant": "cli:codex"}
+        worker.join(timeout=15)
+        assert not worker.is_alive()
+
+        response = outcome["response"]
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["results"][0]["participant"] == "cli:codex"
+        assert body["results"][0]["status"] == "aborted"
+        assert body["results"][0]["text"] == "慢"
+        assert any(e.get("method") == "turn/interrupt" for e in _jsonl(as_log))
+        detail = client.get(f"/sessions/{sid}", headers=headers).json()
+        turns = [e["data"] for e in detail["events"] if e["type"] == "group/turn"]
+        assert len(turns) == 1 and turns[0]["status"] == "aborted"
