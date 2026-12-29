@@ -12,7 +12,10 @@
    再把窗口指过去；
 4. **关窗只退出客户端，不停止后端**：常驻组件（提醒调度、持续任务驱动等）在独立
    后端进程里继续工作；后端通过 `--stop` / 控制端点显式停止；
-5. `--no-window` / `--serve-backend` 在前台直接跑后端（冒烟/排障用，直到被显式停止）。
+5. `--no-window` / `--serve-backend` 在前台直接跑后端（冒烟/排障用，直到被显式停止）；
+6. 随桌面端拉起独立托盘进程（`--tray`，默认开启，`--no-tray` / `UA_DESKTOP_TRAY=0`
+   关闭）：关主窗口后继续常驻，左键打开主窗口、右键菜单可打开窗口或退出应用
+   （停后端）。纯 ctypes 实现见 `tray.py`，不引入第三方依赖。
 
 用法：
 
@@ -30,6 +33,7 @@ python -m universal_agent.interfaces.desktop.desktop --stop   # 显式正常停�
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import html
 import json
@@ -81,6 +85,12 @@ from universal_agent.interfaces.api.server import (
     write_control,
 )
 
+# Windows 专属 ctypes 成员：非 Windows 的类型库没有这些名字，getattr 兜底为 Any。
+_WinDLL: Any = getattr(ctypes, "WinDLL", None)
+_WINFUNCTYPE: Any = getattr(ctypes, "WINFUNCTYPE", None)
+_get_last_error: Any = getattr(ctypes, "get_last_error", None)
+_set_last_error: Any = getattr(ctypes, "set_last_error", None)
+
 WINDOW_TITLE = "Universal Agent"
 _CLIENT_MUTEX_PREFIX = "Local\\UniversalAgent-Desktop-Client-"
 _CLIENT_LOCK_HANDLE: Any = None
@@ -108,6 +118,7 @@ __all__ = [
     "configure_logging",
     "desktop_settings",
     "find_browser",
+    "find_windows_by_title",
     "focus_existing_window",
     "forget_port",
     "main",
@@ -128,10 +139,12 @@ __all__ = [
     "running_instance",
     "selftest",
     "spawn_backend",
+    "spawn_tray",
     "start_server",
     "status_backend",
     "stop_backend",
     "stop_server",
+    "tray_enabled",
     "wait_backend_stopped",
     "wait_for_backend",
     "wait_until_ready",
@@ -283,20 +296,19 @@ def acquire_client_lock(home: Path) -> bool | None:
         return True
     if os.name != "nt":
         return None
-    import ctypes
     from ctypes import wintypes
 
     digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
     name = f"{_CLIENT_MUTEX_PREFIX}{digest}"
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = _WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    ctypes.set_last_error(0)
+    _set_last_error(0)
     handle = kernel32.CreateMutexW(None, False, name)
     if not handle:
         return None
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+    if _get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         kernel32.CloseHandle(handle)
         return False
     _CLIENT_LOCK_HANDLE = handle
@@ -304,22 +316,20 @@ def acquire_client_lock(home: Path) -> bool | None:
     return True
 
 
-def focus_existing_window() -> bool:
-    """把已运行的 Universal Agent 窗口恢复到前台；找不到返回 False。"""
+def find_windows_by_title(title: str) -> list[int]:
+    """返回所有可见且标题等于 `title` 的顶层窗口句柄（按 Z 序，最前的在最前）。"""
     if os.name != "nt":
-        return False
+        return []
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32 = _WinDLL("user32", use_last_error=True)
+    enum_proc = _WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 
     found: list[int] = []
 
@@ -329,14 +339,27 @@ def focus_existing_window() -> bool:
             if length:
                 buf = ctypes.create_unicode_buffer(length + 1)
                 user32.GetWindowTextW(hwnd, buf, length + 1)
-                if buf.value == WINDOW_TITLE:
+                if buf.value == title:
                     found.append(hwnd)
-                    return False
         return True
 
     user32.EnumWindows(enum_proc(_visit), 0)
+    return found
+
+
+def focus_existing_window() -> bool:
+    """把已运行的 Universal Agent 窗口恢复到前台；找不到返回 False。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    found = find_windows_by_title(WINDOW_TITLE)
     if not found:
         return False
+    user32 = _WinDLL("user32", use_last_error=True)
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.ShowWindow(found[0], 9)  # SW_RESTORE
     user32.SetForegroundWindow(found[0])
     return True
@@ -750,38 +773,93 @@ def spawn_pet(home: Path, host: str = "127.0.0.1") -> None:
     桌宠窗口用 `WS_EX_TOOLWINDOW`，不进任务栏；后端与主窗口的生命周期都与它解耦。
     用 `--pet` 复用当前可执行体，源码与 PyInstaller 打包产物行为一致。
     """
-    if sys.platform != "win32":
-        return
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--pet", "--home", str(home), "--host", host]
-    else:
-        cmd = [
-            sys.executable,
-            "-m",
-            "universal_agent.interfaces.desktop.desktop",
-            "--pet",
-            "--home",
-            str(home),
-            "--host",
-            host,
-        ]
-    log_path = home / "logs" / "pet-spawn.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    )
-    with log_path.open("ab") as out:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            close_fds=True,
-            creationflags=flags,
+    if sys.platform == "win32":
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--pet", "--home", str(home), "--host", host]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "universal_agent.interfaces.desktop.desktop",
+                "--pet",
+                "--home",
+                str(home),
+                "--host",
+                host,
+            ]
+        log_path = home / "logs" / "pet-spawn.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
-    _log.info("桌宠已拉起 pid=%s（关主窗口不退出，右键退出桌宠才关闭）", proc.pid)
+        with log_path.open("ab") as out:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                creationflags=flags,
+            )
+        _log.info("桌宠已拉起 pid=%s（关主窗口不退出，右键退出桌宠才关闭）", proc.pid)
+    else:
+        return
+
+
+def tray_enabled(no_tray: bool = False) -> bool:
+    """默认随桌面端拉起系统托盘图标；`--no-tray` 或 `UA_DESKTOP_TRAY=0/false/no/off` 关闭。"""
+    if no_tray:
+        return False
+    return os.environ.get("UA_DESKTOP_TRAY", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def spawn_tray(home: Path, host: str = "127.0.0.1") -> None:
+    """拉起独立托盘进程：关主窗口后它继续常驻，左键开窗、右键可退出应用。
+
+    与桌宠同一套路：`--tray` 复用当前可执行体；DETACHED_PROCESS + CREATE_NO_WINDOW
+    不弹控制台；输出落到 `logs/tray-spawn.log` 供排障；同一数据目录单实例（托盘进程
+    自己用命名互斥体保证，重复拉起会静默退出）。
+    """
+    if sys.platform == "win32":
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--tray", "--home", str(home), "--host", host]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "universal_agent.interfaces.desktop.desktop",
+                "--tray",
+                "--home",
+                str(home),
+                "--host",
+                host,
+            ]
+        log_path = home / "logs" / "tray-spawn.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        with log_path.open("ab") as out:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                creationflags=flags,
+            )
+        _log.info("托盘已拉起 pid=%s（关主窗口不退出；右键托盘可打开/退出）", proc.pid)
+    else:
+        return
 
 
 def _add_window_arguments(parser: argparse.ArgumentParser) -> None:
@@ -815,7 +893,13 @@ def _add_desktop_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="不随桌面端拉起桌面桌宠（也可设 UA_DESKTOP_PET=0）",
     )
+    parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="不随桌面端拉起系统托盘图标（也可设 UA_DESKTOP_TRAY=0）",
+    )
     parser.add_argument("--pet", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--tray", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--selftest", action="store_true", help="跑几条命令并把结果写进日志（排障用）"
     )
@@ -889,6 +973,14 @@ def main(argv: list[str] | None = None) -> int:
         from universal_agent.interfaces.desktop.pet import app as pet_app
 
         return pet_app.main(["--home", args.home, "--host", args.host])
+    if args.tray:
+        # 托盘独立进程入口：复用当前 exe，避免打包后找不到 pythonw。
+        from universal_agent.interfaces.desktop import tray
+
+        tray_argv = ["--host", args.host]
+        if args.home:
+            tray_argv = ["--home", args.home, *tray_argv]
+        return tray.main(tray_argv)
     if args.home:
         os.environ["UA_HOME"] = args.home
 
@@ -1014,6 +1106,13 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             # 桌宠是常驻增强，起不来不该挡住主界面。
             _log.warning("桌宠拉起失败（不影响主界面）：%s", exc)
+
+    if tray_enabled(args.no_tray):
+        try:
+            spawn_tray(home, args.host)
+        except Exception as exc:
+            # 托盘同样是常驻增强，失败只降级为"没有托盘图标"，不挡主界面。
+            _log.warning("托盘拉起失败（不影响主界面）：%s", exc)
 
     # R07：先换一次性配对码再开窗；浏览器首跳领取 HttpOnly 管理 cookie。
     # 日志只记不含配对码的原始 URL，避免任何凭据进入日志文件。
