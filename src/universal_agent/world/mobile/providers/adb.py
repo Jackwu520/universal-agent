@@ -29,6 +29,7 @@ import base64
 import contextlib
 import logging
 import re
+import subprocess
 import time
 from collections.abc import Sequence
 
@@ -57,6 +58,11 @@ from universal_agent.world.mobile.resources.model import (
 # 设备端固定的中转文件。固定路径（而不是随机名）是为了让 argv 完全静态，
 # 并发由进程内的锁保证——见 `_lock`。
 _DUMP_PATH = "/data/local/tmp/ua_mobile_dump.xml"
+
+# Windows 上每次 adb 调用都是一个控制台程序：不隐藏就会闪一个黑框
+# （桌面端是 pythonw 无控制台进程，CREATE_NO_WINDOW 是唯一办法）。
+# 非 Windows 上这个属性不存在，getattr 取 0 即不加标志。
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 _SIZE_RE = re.compile(r"(?P<kind>Physical|Override) size:\s*(?P<w>\d+)x(?P<h>\d+)")
 _DENSITY_RE = re.compile(r"(?P<kind>Physical|Override) density:\s*(?P<dpi>\d+)")
@@ -993,6 +999,7 @@ class AdbMobileStore:
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                creationflags=_CREATE_NO_WINDOW,
             )
         except FileNotFoundError as exc:
             raise MobileError(
