@@ -90,6 +90,7 @@ LABEL_SECURITY_INFORMATION = 0x0010
 
 CREATE_SUSPENDED = 0x00000004
 CREATE_DETACHED = 0x00000008  # 不建控制台窗口；CREATE_NO_WINDOW 会让 Low 子进程 0xC0000142
+CREATE_NO_WINDOW = 0x08000000  # 仅给父侧启动 runner 用；不要加给 Low 子进程（会 0xC0000142）
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 STARTF_USESTDHANDLES = 0x0100
 DUPLICATE_SAME_ACCESS = 0x00000002
@@ -254,12 +255,17 @@ async def spawn_sandboxed(
     非 Windows / 打包运行时 / 工作区保护命中时在创建任何进程之前抛
     `SandboxSetupError`（fail-closed）。
     """
+    # _runner_argv 只在 Windows 上返回 argv（其它平台先抛 SandboxSetupError），
+    # 所以这里给 runner 加 CREATE_NO_WINDOW 隐藏它自己的控制台窗口是安全的：
+    # 它只是普通完整性的 Python 引导进程；Low 子进程由 runner 内部用
+    # CREATE_DETACHED 创建（见 run_in_sandbox），两者互不影响。
     return await asyncio.create_subprocess_exec(
         *_runner_argv(cmdline, workspace),
         cwd=str(workdir),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -284,6 +290,7 @@ def popen_sandboxed(
         stdin=subprocess.DEVNULL,
         stdout=stdout,
         stderr=stderr,
+        creationflags=CREATE_NO_WINDOW,  # 同 spawn_sandboxed：只隐藏 runner 自己的窗口
     )
 
 

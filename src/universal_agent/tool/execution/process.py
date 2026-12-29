@@ -119,6 +119,8 @@ async def terminate(proc: asyncio.subprocess.Process) -> None:
             str(proc.pid),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            # taskkill 是控制台程序：窗口化的桌面进程（pythonw）起它不隐藏就会闪一下黑框。
+            creationflags=_CREATE_NO_WINDOW,
         )
         await killer.wait()
     else:
