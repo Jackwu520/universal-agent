@@ -114,6 +114,8 @@ def _patch_sandbox_popen(
 
     monkeypatch.setattr(sandbox, "shell_cmdline", _stub_cmdline)
     monkeypatch.setattr(sandbox, "popen_sandboxed", _stub_popen)
+    # 沙箱启动层整体换成桩：平台/打包/工作区 preflight 由真实入口用例单独覆盖。
+    monkeypatch.setattr(sandbox, "preflight_sandbox", lambda _workspace: None)
     return captured, proc
 
 

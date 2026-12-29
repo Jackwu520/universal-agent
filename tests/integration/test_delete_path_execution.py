@@ -296,10 +296,10 @@ async def test_single_failure_does_not_abort_remaining_entries(tmp_path: Path) -
     (tmp_path / "b.txt").write_text("y", encoding="utf-8")
     worker = DeleteExecutor(Workspace(tmp_path))
     # 用永久删除通道：单条失败汇总与通道无关，且该通道跨平台（回收站仅 Windows）。
-    assessment = worker.assess({"paths": ["a.txt", "b.txt"], "permanent": True})
+    assessment = worker.assess({"paths": ["a.txt", "b.txt"]}, permanent=True)
     # 人为让第一条在真正执行前消失，制造「单条失败」而不是整单失败。
     (tmp_path / "a.txt").unlink()
-    result = worker.execute(assessment.entries)
+    result = worker.execute(assessment.entries, permanent=True)
     assert result.ok_count == 1
     assert len(result.failures) == 1
     assert "失败 1 条" in result.message()
