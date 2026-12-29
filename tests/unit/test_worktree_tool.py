@@ -63,7 +63,7 @@ class _FakeService:
             kwargs.update(mode=mode, base_ref=base_ref)
         return self._resolve("create", kwargs)
 
-    def list(self, *, session_id: str) -> Any:
+    def list_snapshots(self, *, session_id: str) -> Any:
         return self._resolve("list", {"session_id": session_id})
 
     async def stat(self, *, session_id: str, snapshot_id: str) -> Any:

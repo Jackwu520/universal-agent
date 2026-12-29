@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -79,6 +80,10 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
         if key not in seen:
             lines.append(f"{key}={value}")
 
+    if os.name == "posix" and path.exists():
+        # `.env` 可能含密钥：POSIX 上强制 0600（原子写会沿用目标既有权限位）。
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
     atomic_write_text(path, "\n".join(lines) + "\n")
 
 

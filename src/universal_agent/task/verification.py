@@ -231,6 +231,7 @@ def _check_command(
         ):
             if use_sandbox:
                 try:
+                    _sandbox.preflight_sandbox(root)
                     sandbox_cmdline = _sandbox.shell_cmdline(command)
                     proc = _sandbox.popen_sandboxed(
                         sandbox_cmdline, cwd, root, stdout=out_file, stderr=err_file

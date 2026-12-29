@@ -2,10 +2,36 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from universal_agent.interfaces.desktop import desktop, tray
+
+_BOOTSTRAPPED_ENV = (
+    "UA_HOME",
+    "UA_DATA_DIR",
+    "UA_SKILLS_DIR",
+    "UA_MEMORY_FILE",
+    "UA_MCP_SERVERS_FILE",
+    "UA_UI_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_bootstrapped_env() -> Iterator[None]:
+    """`desktop.main()` 的 `bootstrap_env()` 用 `os.environ.setdefault` 写 UA_* 路径，
+    不受 monkeypatch 还原；不隔离会污染后续测试（如 updater 的缓存路径）。"""
+    saved = {name: os.environ.get(name) for name in _BOOTSTRAPPED_ENV}
+    yield
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def test_parser_tray_flags() -> None:

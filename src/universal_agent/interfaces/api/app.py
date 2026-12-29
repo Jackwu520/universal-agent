@@ -241,12 +241,11 @@ from universal_agent.session.goal import (
     SessionGoalService,
     fold_goal,
 )
-from universal_agent.session.log import SessionLog
+from universal_agent.session.log import Participant, SessionLog
 from universal_agent.session.projection import (
     goal_of,
     latest_todos,
 )
-from universal_agent.session.store import Participant
 from universal_agent.skill.skill import SkillError
 from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,

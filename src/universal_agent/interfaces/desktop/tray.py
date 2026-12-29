@@ -34,6 +34,9 @@ _WINFUNCTYPE: Any = getattr(ctypes, "WINFUNCTYPE", None)
 _get_last_error: Any = getattr(ctypes, "get_last_error", None)
 _set_last_error: Any = getattr(ctypes, "set_last_error", None)
 
+# 与 subprocess.CREATE_NO_WINDOW 等值；非 Windows 解释器没有该属性。
+_CREATE_NO_WINDOW = 0x08000000
+
 ASSETS = Path(__file__).with_name("assets")
 ICON_FILE = ASSETS / "app.ico"
 MUTEX_PREFIX = "Local\\UniversalAgent-Tray-"
@@ -165,7 +168,7 @@ def open_main_window(home: Path, host: str = "127.0.0.1") -> int:
             stdout=out,
             stderr=subprocess.STDOUT,
             close_fds=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=_CREATE_NO_WINDOW,
         )
     _log.info("托盘：已拉起桌面客户端 pid=%s", proc.pid)
     return proc.pid

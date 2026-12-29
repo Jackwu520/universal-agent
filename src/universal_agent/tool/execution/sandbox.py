@@ -223,8 +223,13 @@ def _abs_path(path: str | Path) -> str:
     return os.path.abspath(str(path))
 
 
-def _runner_argv(cmdline: str, workspace: Path) -> list[str]:
-    """启动前置校验 + runner 命令行（异步/同步入口共用，失败抛 `SandboxSetupError`）。"""
+def preflight_sandbox(workspace: str | Path) -> None:
+    """沙箱启动前 fail-closed 校验（平台 / 打包运行时 / 工作区保护）。
+
+    调用方必须在构造命令行（`shell_cmdline` 依赖 `%ComSpec%` / `%SystemRoot%`，
+    非 Windows 通常不存在）**之前**调用：否则非 Windows 上会先报 `shell_cmdline`
+    而不是 `unsupported_platform`。
+    """
     if not is_supported():
         raise SandboxSetupError(
             "unsupported_platform",
@@ -240,6 +245,11 @@ def _runner_argv(cmdline: str, workspace: Path) -> list[str]:
     root_error = workspace_root_error(workspace)
     if root_error is not None:
         raise SandboxSetupError("unsafe_workspace", root_error)
+
+
+def _runner_argv(cmdline: str, workspace: Path) -> list[str]:
+    """启动前置校验 + runner 命令行（异步/同步入口共用，失败抛 `SandboxSetupError`）。"""
+    preflight_sandbox(workspace)
     # `-I`（隔离模式）启动 runner：忽略 `PYTHON*` 环境变量与用户 site-packages，
     # 避免外部环境往这个可信引导进程里注入代码。
     return [

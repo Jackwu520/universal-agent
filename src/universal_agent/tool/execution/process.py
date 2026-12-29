@@ -40,6 +40,7 @@ async def spawn(
     而不是裸跑（fail-closed）；为 None 时是原来的普通进程行为。
     """
     if sandbox_workspace is not None:
+        sandbox.preflight_sandbox(sandbox_workspace)
         return await sandbox.spawn_sandboxed(
             sandbox.shell_cmdline(command), workdir, sandbox_workspace
         )
@@ -83,6 +84,7 @@ async def spawn_argv(
     if not argv:
         raise ValueError("argv must contain at least the program name")
     if sandbox_workspace is not None:
+        sandbox.preflight_sandbox(sandbox_workspace)
         return await sandbox.spawn_sandboxed(sandbox.argv_cmdline(argv), workdir, sandbox_workspace)
     if os.name == "nt":
         return await asyncio.create_subprocess_exec(

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -59,9 +60,21 @@ def _isolated_env(tmp_path: Path) -> dict[str, str]:
             "UA_LLM_MODEL": "cli-smoke-test-only",
             "UA_LOG_LEVEL": "ERROR",
             "PYTHONDONTWRITEBYTECODE": "1",
+            # 固定 rich/typer 帮助的渲染宽度与样式：否则不同 CI runner 的终端宽度
+            # 会把选项名截断成 `--permi…`，断言结果随环境漂移。
+            "COLUMNS": "200",
+            "LINES": "50",
+            "NO_COLOR": "1",
         }
     )
     return env
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def _cli_env_override(tmp_path: Path) -> dict[str, str | None]:
@@ -133,8 +146,9 @@ def test_module_entrypoint_help_and_readonly(tmp_path: Path) -> None:
 
     mcp_help = _run_cli(["-m", "universal_agent", "mcp-serve", "--help"], tmp_path)
     assert mcp_help.returncode == 0, mcp_help.stderr
-    assert "--permission" in mcp_help.stdout
-    assert "stdio" in mcp_help.stdout
+    mcp_help_text = _plain(mcp_help.stdout)
+    assert "--permission" in mcp_help_text
+    assert "stdio" in mcp_help_text
 
     tools_run = _run_cli(["-m", "universal_agent", "tools"], tmp_path)
     assert tools_run.returncode == 0, tools_run.stderr

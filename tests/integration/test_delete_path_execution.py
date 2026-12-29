@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,9 @@ from universal_agent.tool.execution.local import (
 from universal_agent.tool.executor import ToolExecutor
 from universal_agent.tool.registry import ToolRegistry
 from universal_agent.tool.types import ToolContext
+
+# 回收站通道（Shell 的 SHFileOperationW）只有 Windows 实现；Linux CI 跳过相关用例。
+_needs_recycle = pytest.mark.skipif(sys.platform != "win32", reason="回收站通道仅 Windows 实现")
 
 
 class ScriptedApprover:
@@ -78,6 +82,7 @@ def _card(request: ApprovalRequest) -> dict[str, object]:
 # ————————————————————————— 审批闭环 —————————————————————————
 
 
+@_needs_recycle
 async def test_recycle_approval_closure_has_card_and_no_remember(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
     approver = ScriptedApprover(ApprovalOutcome(approved=True))
@@ -152,7 +157,12 @@ async def test_permanent_approval_card_flags_irreversible(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize(
     ("raw", "expected"),
-    [("true", True), (1, True), ("yes", True), (False, False)],
+    [
+        ("true", True),
+        (1, True),
+        ("yes", True),
+        pytest.param(False, False, marks=_needs_recycle),
+    ],
 )
 async def test_loose_permanent_card_wording_matches_execution_channel(
     tmp_path: Path, raw: object, expected: bool
@@ -285,7 +295,8 @@ async def test_single_failure_does_not_abort_remaining_entries(tmp_path: Path) -
     (tmp_path / "a.txt").write_text("x", encoding="utf-8")
     (tmp_path / "b.txt").write_text("y", encoding="utf-8")
     worker = DeleteExecutor(Workspace(tmp_path))
-    assessment = worker.assess({"paths": ["a.txt", "b.txt"]})
+    # 用永久删除通道：单条失败汇总与通道无关，且该通道跨平台（回收站仅 Windows）。
+    assessment = worker.assess({"paths": ["a.txt", "b.txt"], "permanent": True})
     # 人为让第一条在真正执行前消失，制造「单条失败」而不是整单失败。
     (tmp_path / "a.txt").unlink()
     result = worker.execute(assessment.entries)
@@ -295,6 +306,7 @@ async def test_single_failure_does_not_abort_remaining_entries(tmp_path: Path) -
     assert not (tmp_path / "b.txt").exists()
 
 
+@_needs_recycle
 async def test_paths_array_moves_every_entry_to_recycle_bin(tmp_path: Path) -> None:
     for name in ("a.txt", "b.txt", "c.txt"):
         (tmp_path / name).write_text(name, encoding="utf-8")

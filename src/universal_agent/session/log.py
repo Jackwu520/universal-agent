@@ -62,7 +62,9 @@ from universal_agent.session.events import (
     message_payload,
 )
 from universal_agent.session.store import (
-    Participant,
+    Participant as Participant,  # 显式再导出：interfaces 只能经 session.log 访问 session 模型
+)
+from universal_agent.session.store import (
     SessionMeta,
     SessionStore,
     new_meta,
