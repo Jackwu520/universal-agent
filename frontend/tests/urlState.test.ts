@@ -36,5 +36,9 @@ describe('urlState：主导航收拢后的视图与设置分区', () => {
     window.history.replaceState({}, '', '/?settings=1')
     expect(readView()).toBe('settings')
     expect(readSettingsTab()).toBe('model')
+
+    window.history.replaceState({}, '', '/?settings=diag')
+    expect(readView()).toBe('settings')
+    expect(readSettingsTab()).toBe('diag')
   })
 })

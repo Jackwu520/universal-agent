@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import logging
@@ -141,24 +142,36 @@ def tray_mutex_name(home: Path) -> str:
     return f"{MUTEX_PREFIX}{digest}"
 
 
-def client_command(home: Path, host: str = "127.0.0.1") -> list[str]:
-    """托盘「打开」时拉起的桌面客户端命令；打包后复用当前可执行体。"""
+def client_command(
+    home: Path, host: str = "127.0.0.1", *, companion: bool | None = None
+) -> list[str]:
+    """托盘/桌宠「打开」时拉起的桌面客户端命令；打包后复用当前可执行体。
+
+    `companion=False` 显式带 `--no-companion`（开普通对话界面，不进人物舞台）；
+    `None` 沿用桌面客户端默认。
+    """
     if getattr(sys, "frozen", False):
-        return [sys.executable, "--home", str(home), "--host", host]
-    return [
-        sys.executable,
-        "-m",
-        "universal_agent.interfaces.desktop.desktop",
-        "--home",
-        str(home),
-        "--host",
-        host,
-    ]
+        cmd = [sys.executable, "--home", str(home), "--host", host]
+    else:
+        cmd = [
+            sys.executable,
+            "-m",
+            "universal_agent.interfaces.desktop.desktop",
+            "--home",
+            str(home),
+            "--host",
+            host,
+        ]
+    if companion is False:
+        cmd.append("--no-companion")
+    return cmd
 
 
-def open_main_window(home: Path, host: str = "127.0.0.1") -> int:
+def open_main_window(
+    home: Path, host: str = "127.0.0.1", *, companion: bool | None = None
+) -> int:
     """拉起桌面客户端进程（已有窗口时客户端自己聚焦旧窗口）。返回 pid。"""
-    cmd = client_command(home, host)
+    cmd = client_command(home, host, companion=companion)
     log_path = Path(home) / "logs" / "tray-open.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as out:
@@ -222,11 +235,39 @@ def close_main_windows() -> int:
         return 0
 
 
+def stop_pet(home: Path) -> bool:
+    """结束随应用拉起的桌宠进程（含它拉起的 Live2D 辅助进程）。没在运行返回 False。"""
+    pid_file = Path(home) / "pet.pid"
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        _log.exception("托盘：结束桌宠失败")
+        return False
+    with contextlib.suppress(OSError):
+        pid_file.unlink()
+    return True
+
+
 def quit_application(home: Path, host: str = "127.0.0.1") -> None:
-    """托盘「退出」：先关主窗口（客户端随之退出），再停后端。"""
+    """托盘「退出」：先关主窗口（客户端随之退出），再退桌宠，最后停后端。"""
     closed = close_main_windows()
+    pet = stop_pet(Path(home))
     stopped = stop_backend_for(Path(home), host)
-    _log.info("托盘：退出应用 closed=%s stopped=%s", closed, stopped)
+    _log.info("托盘：退出应用 closed=%s pet=%s stopped=%s", closed, pet, stopped)
 
 
 def _acquire_single_instance(home: Path) -> bool:

@@ -7,6 +7,7 @@ const apiMocks = vi.hoisted(() => ({
   agentHub: vi.fn(),
   scanAgentHub: vi.fn(),
   setAgentEnabled: vi.fn(),
+  setAgentCommand: vi.fn(),
   addCustomAgent: vi.fn(),
   removeCustomAgent: vi.fn(),
   worktrees: vi.fn(),
@@ -82,6 +83,54 @@ describe('智能体发现（Agent Hub M0）', () => {
     // 未安装的启用按钮禁用。
     const toggleButtons = screen.getAllByRole('button', { name: /启用|已启用/ })
     expect(toggleButtons[1]).toBeDisabled()
+  })
+
+  it('内置智能体可覆盖启动命令，留空保存则恢复自动探测', async () => {
+    const onViewChange = vi.fn()
+    const updated: AgentHubView = {
+      ...VIEW,
+      items: [
+        CLAUDE,
+        {
+          ...CODEX,
+          available: true,
+          configured: true,
+          version: '0.178.0',
+          executable: 'C:/Tools/codex.exe',
+          command: 'C:/Tools/codex.exe --profile work',
+        },
+      ],
+      counts: { total: 2, available: 2, enabled: 1 },
+    }
+    apiMocks.setAgentCommand.mockResolvedValue(updated)
+    const { rerender } = render(
+      <AgentHubDialog view={VIEW} onClose={vi.fn()} onViewChange={onViewChange} />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '覆盖 Codex 的启动命令' }))
+    const input = screen.getByLabelText('Codex 启动命令')
+    expect(input).toHaveValue('')
+    fireEvent.change(input, { target: { value: 'C:/Tools/codex.exe --profile work' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() =>
+      expect(apiMocks.setAgentCommand).toHaveBeenCalledWith(
+        'codex',
+        'C:/Tools/codex.exe --profile work',
+      ),
+    )
+    expect(onViewChange).toHaveBeenCalledWith(updated)
+
+    // 已覆盖的卡片带标记，再次编辑时回填当前覆盖命令；留空保存即清除覆盖。
+    rerender(<AgentHubDialog view={updated} onClose={vi.fn()} onViewChange={onViewChange} />)
+    expect(screen.getByText('命令已覆盖')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '覆盖 Codex 的启动命令' }))
+    const filled = screen.getByLabelText('Codex 启动命令')
+    expect(filled).toHaveValue('C:/Tools/codex.exe --profile work')
+    fireEvent.change(filled, { target: { value: '   ' } })
+    apiMocks.setAgentCommand.mockResolvedValue(VIEW)
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(apiMocks.setAgentCommand).toHaveBeenCalledWith('codex', null))
   })
 
   it('侧栏展示已启用智能体并可打开智能体页', () => {

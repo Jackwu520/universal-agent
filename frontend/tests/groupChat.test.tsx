@@ -37,6 +37,8 @@ const apiMocks = vi.hoisted(() => ({
   extensions: vi.fn(),
   workspaces: vi.fn(),
   switchWorkspace: vi.fn(),
+  pickWorkspaceFolder: vi.fn(),
+  addWorkspace: vi.fn(),
   tree: vi.fn(),
   file: vi.fn(),
   runtimeInfo: vi.fn(),
@@ -119,6 +121,23 @@ const CLAUDE: AgentCard = {
   executable: 'C:/fake/claude.cmd',
   command: null,
   chat_supported: true,
+}
+
+const CODEBUDDY: AgentCard = {
+  id: 'codebuddy',
+  name: 'CodeBuddy（WorkBuddy）',
+  vendor: 'Tencent',
+  description: '尚未适配群聊的已安装 CLI',
+  kind: 'builtin',
+  capabilities: ['pty'],
+  protocol: 'pty',
+  available: true,
+  configured: true,
+  enabled: true,
+  version: '1.0.0',
+  executable: 'C:/fake/codebuddy.cmd',
+  command: null,
+  chat_supported: false,
 }
 
 const GROUP: GroupState = {
@@ -474,6 +493,99 @@ describe('NewSessionDialog 群聊模式（Agent Hub M2）', () => {
     fireEvent.click(screen.getByRole('button', { name: '创建群聊' }))
     expect(screen.getByRole('alert')).toHaveTextContent('轮次预算需为 1–200 的整数')
     expect(onCreate).not.toHaveBeenCalled()
+  })
+
+  it('群聊工作区可从已登记列表切换，并按所选目录创建', async () => {
+    apiMocks.workspaces.mockResolvedValue({
+      current: 'C:/current',
+      options: [
+        { path: 'C:\\current', name: 'current', current: true, exists: true },
+        { path: 'E:\\repo', name: 'repo', current: false, exists: true },
+      ],
+    })
+    const onCreate = vi.fn(async () => undefined)
+    render(
+      <NewSessionDialog
+        onClose={vi.fn()}
+        onCreate={onCreate}
+        agents={[CLAUDE]}
+        workspacePath="C:/current"
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '多智能体群聊' }))
+    const select = screen.getByLabelText('群聊工作区') as HTMLSelectElement
+    await waitFor(() => expect(select.options).toHaveLength(2))
+    // 正反斜杠不同的同一目录不会重复出现，且当前选中项匹配选项值。
+    expect(select.value).toBe('C:\\current')
+
+    fireEvent.change(select, { target: { value: 'E:\\repo' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建群聊' }))
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1))
+    expect(onCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'group', workspaceRoot: 'E:\\repo' }),
+    )
+  })
+
+  it('从电脑选择文件夹后登记并作为群聊工作区', async () => {
+    apiMocks.workspaces.mockResolvedValue({
+      current: 'C:/current',
+      options: [{ path: 'C:\\current', name: 'current', current: true, exists: true }],
+    })
+    apiMocks.pickWorkspaceFolder.mockResolvedValue({ path: 'D:\\proj' })
+    apiMocks.addWorkspace.mockResolvedValue({
+      path: 'D:\\proj',
+      name: 'proj',
+      current: false,
+      exists: true,
+    })
+    const onCreate = vi.fn(async () => undefined)
+    render(
+      <NewSessionDialog
+        onClose={vi.fn()}
+        onCreate={onCreate}
+        agents={[CLAUDE]}
+        workspacePath="C:/current"
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '多智能体群聊' }))
+    const select = screen.getByLabelText('群聊工作区') as HTMLSelectElement
+    await waitFor(() => expect(select.options).toHaveLength(1))
+
+    fireEvent.click(screen.getByRole('button', { name: '选择文件夹…' }))
+    await waitFor(() => expect(select.value).toBe('D:\\proj'))
+    expect(apiMocks.pickWorkspaceFolder).toHaveBeenCalledWith('C:/current')
+    expect(apiMocks.addWorkspace).toHaveBeenCalledWith('D:\\proj')
+
+    fireEvent.click(screen.getByRole('button', { name: '创建群聊' }))
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1))
+    expect(onCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'group', workspaceRoot: 'D:\\proj' }),
+    )
+  })
+
+  it('已安装但未适配群聊的智能体给出原因，并提供重新探测与面板入口', async () => {
+    const onOpenAgents = vi.fn()
+    const onRefreshAgents = vi.fn(async () => undefined)
+    render(
+      <NewSessionDialog
+        onClose={vi.fn()}
+        onCreate={vi.fn(async () => undefined)}
+        agents={[CLAUDE]}
+        allAgents={[CLAUDE, CODEBUDDY]}
+        workspacePath="E:/repo"
+        onOpenAgents={onOpenAgents}
+        onRefreshAgents={onRefreshAgents}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '多智能体群聊' }))
+    expect(screen.getByText(/已安装但暂不能加入群聊/)).toBeInTheDocument()
+    expect(screen.getByText(/CodeBuddy（WorkBuddy）（暂未适配群聊）/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '智能体面板…' }))
+    expect(onOpenAgents).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '重新探测' }))
+    await waitFor(() => expect(onRefreshAgents).toHaveBeenCalledTimes(1))
   })
 
   it('普通会话保持旧行为（不传标题默认「个人会话」）', async () => {

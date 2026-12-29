@@ -42,7 +42,7 @@ import { SETTINGS_TABS, type SettingsTab } from './settingsTabs'
 export type { SettingsTab } from './settingsTabs'
 
 const DIALOG_TABS = SETTINGS_TABS.filter(
-  (item) => item.key !== 'memory' && item.key !== 'device',
+  (item) => item.key !== 'memory' && item.key !== 'device' && item.key !== 'diag',
 )
 
 const WINDOW_LABEL: Record<string, string> = {

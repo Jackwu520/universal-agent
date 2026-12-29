@@ -292,7 +292,9 @@ async def test_user_picked_workspace_persists_and_binds_session(
 
         app = create_app(_settings(a, b), runtime=runtime)
         headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
-        monkeypatch.setattr(workspace_picker, "pick_folder", lambda: str(project))
+        monkeypatch.setattr(
+            workspace_picker, "pick_folder", lambda initial=None: str(project)
+        )
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
             assert client.post("/workspaces/pick", headers=headers).json() == {"path": str(project)}
             added = client.post("/workspaces", headers=headers, json={"path": str(project)})

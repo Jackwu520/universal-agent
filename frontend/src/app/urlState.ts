@@ -1,7 +1,7 @@
 /**
  * 地址栏状态（URL 即「我现在在哪」）：
  * 一级视图只剩 5 个：?view=chat(默认)|tasks|proactive|observability|settings
- * ?session= · ?file= · ?browse=1 · ?settings=model|caps|memory|device|look|advanced
+ * ?session= · ?file= · ?browse=1 · ?settings=model|caps|memory|device|look|advanced|diag
  * ?theme=light|dark · ?skin=whale|professional · ?avatar=off · ?permission= · ?reset=1
  *
  * 旧链接兼容（原一级入口已并入系统设置）：
@@ -35,6 +35,7 @@ const SETTINGS_TABS: readonly SettingsTab[] = [
   'device',
   'look',
   'advanced',
+  'diag',
 ]
 
 function isView(value: string | null): value is View {
@@ -72,7 +73,7 @@ export function readBrowseFromUrl(): boolean {
   return new URLSearchParams(window.location.search).get('browse') === '1'
 }
 
-/** `?settings=model|caps|memory|device|look|advanced` 直接打开设置到对应分区（`settings=1` 等同 model）。 */
+/** `?settings=model|caps|memory|device|look|advanced|diag` 直接打开设置到对应分区（`settings=1` 等同 model）。 */
 export function readSettingsTab(): SettingsTab | null {
   const params = new URLSearchParams(window.location.search)
   const raw = params.get('settings')

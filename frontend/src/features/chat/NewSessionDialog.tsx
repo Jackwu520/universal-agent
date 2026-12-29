@@ -1,9 +1,16 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
-import type { AgentCard, GroupRouting } from '../../core/contracts/types'
+import { api } from '../../core/api/client'
+import type { AgentCard, GroupRouting, WorkspaceOption } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import { Modal } from '../../shared/Modal'
 import { useEscape } from '../../shared/useDismiss'
+
+/** 比较两个本机路径是否指向同一目录（容忍 Windows 分隔符差异与结尾斜杠）。 */
+function samePath(a: string, b: string): boolean {
+  const norm = (value: string) => value.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return norm(a) === norm(b)
+}
 
 export interface NewSessionParticipantInput {
   agent_id: string
@@ -29,6 +36,12 @@ interface NewSessionDialogProps {
   onCreate: (input: NewSessionInput) => Promise<void>
   /** 已安装、已启用且已适配单聊的外部智能体（群聊可选参与者）。 */
   agents?: AgentCard[]
+  /** 本机探测到的全部智能体（含未启用/未适配/未安装），用于解释哪些已安装但不能进群聊。 */
+  allAgents?: AgentCard[]
+  /** 重新探测本机智能体并刷新列表（可选）。 */
+  onRefreshAgents?: () => Promise<void>
+  /** 打开智能体面板：发现、启用或登记自定义智能体（可选）。 */
+  onOpenAgents?: () => void
   /** 当前工作区（群聊会话必须建在 Git 工作区上使用）。 */
   workspacePath?: string | null
 }
@@ -57,6 +70,9 @@ export function NewSessionDialog({
   onClose,
   onCreate,
   agents = [],
+  allAgents = [],
+  onRefreshAgents,
+  onOpenAgents,
   workspacePath = null,
 }: NewSessionDialogProps) {
   const [kind, setKind] = useState<'chat' | 'group'>('chat')
@@ -69,8 +85,99 @@ export function NewSessionDialog({
   const [hostId, setHostId] = useState('')
   const [routing, setRouting] = useState<GroupRouting>('mention')
   const [budgetText, setBudgetText] = useState('24')
+  // —— 群聊工作区：创建时即可从已有工作区/本机任意文件夹里选 ——
+  const [workspace, setWorkspace] = useState<string | null>(workspacePath)
+  const [wsOptions, setWsOptions] = useState<WorkspaceOption[]>([])
+  const [picking, setPicking] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
 
   useEscape(!busy, onClose)
+
+  // 当前工作区通常由父层异步加载；未手动改过时跟随它，改过之后以用户选择为准。
+  useEffect(() => {
+    setWorkspace((prev) => prev ?? workspacePath ?? null)
+  }, [workspacePath])
+
+  // 进入群聊模式时读取已登记的工作区列表；旧后端没有 /workspaces 时退回传入的当前工作区。
+  useEffect(() => {
+    if (kind !== 'group') return
+    if (typeof api.workspaces !== 'function') return
+    let cancelled = false
+    Promise.resolve()
+      .then(() => api.workspaces())
+      .then((view) => {
+        if (cancelled || !view) return
+        setWsOptions((view.options ?? []).filter((item) => item.exists))
+        setWorkspace((prev) => prev ?? (view.current || null))
+      })
+      .catch(() => {
+        // 读取失败不影响用当前工作区创建群聊。
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [kind])
+
+  const selectableWorkspaces = useMemo<WorkspaceOption[]>(() => {
+    const list = [...wsOptions]
+    if (workspace && !list.some((item) => samePath(item.path, workspace))) {
+      const clean = workspace.replace(/\\/g, '/').replace(/\/+$/, '')
+      list.unshift({
+        path: workspace,
+        name: clean.split('/').filter(Boolean).pop() || clean,
+        current: false,
+        exists: true,
+      })
+    }
+    return list
+  }, [wsOptions, workspace])
+
+  const workspaceValue = useMemo(() => {
+    if (!workspace) return ''
+    const matched = selectableWorkspaces.find((item) => samePath(item.path, workspace))
+    return matched ? matched.path : workspace
+  }, [selectableWorkspaces, workspace])
+
+  const pickFolder = async () => {
+    if (busy || picking) return
+    setPicking(true)
+    setError(null)
+    try {
+      const picked = await api.pickWorkspaceFolder(workspace)
+      if (!picked?.path) return
+      const option = await api.addWorkspace(picked.path)
+      setWsOptions((prev) => [...prev.filter((item) => !samePath(item.path, option.path)), option])
+      setWorkspace(option.path)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPicking(false)
+    }
+  }
+
+  const refreshAgents = async () => {
+    if (!onRefreshAgents || refreshing) return
+    setRefreshing(true)
+    setError(null)
+    try {
+      await onRefreshAgents()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const otherInstalled = useMemo(() => {
+    const listed = new Set(agents.map((agent) => agent.id))
+    return allAgents
+      .filter((agent) => agent.available && !listed.has(agent.id))
+      .map((agent) => ({
+        id: agent.id,
+        name: agent.name,
+        reason: agent.enabled ? '暂未适配群聊' : '已停用',
+      }))
+  }, [agents, allAgents])
 
   const options = useMemo<Option[]>(
     () => [
@@ -102,7 +209,7 @@ export function NewSessionDialog({
       }
       return
     }
-    if (!workspacePath) {
+    if (!workspace) {
       setError('群聊需要先确认当前工作区：当前没有可用工作区（群聊会话建在当前 Git 仓库上）')
       return
     }
@@ -122,7 +229,7 @@ export function NewSessionDialog({
       await onCreate({
         title: title.trim() || '群聊',
         personal: false,
-        workspaceRoot: workspacePath,
+        workspaceRoot: workspace,
         kind: 'group',
         participants: chosen.map((option) => ({
           agent_id: option.agent_id,
@@ -205,13 +312,62 @@ export function NewSessionDialog({
         <div className="newsession__group">
           <div className="newsession__field">
             <span>工作区</span>
-            <div className="newsession__workspace">
-              {workspacePath || '当前没有工作区'}
+            <div className="newsession__wsrow">
+              <select
+                aria-label="群聊工作区"
+                value={workspaceValue}
+                disabled={busy || picking}
+                onChange={(event) => setWorkspace(event.target.value || null)}
+              >
+                {!workspace && <option value="">当前没有工作区</option>}
+                {selectableWorkspaces.map((item) => (
+                  <option key={item.path} value={item.path}>
+                    {item.path}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn--sm"
+                onClick={() => void pickFolder()}
+                disabled={busy || picking}
+                title="从电脑任意盘符选择项目文件夹"
+              >
+                <Icon name="folderOpen" size={13} />
+                {picking ? '等待选择…' : '选择文件夹…'}
+              </button>
             </div>
+            <span className="newsession__wshint">
+              群聊只读共享这个目录；领取写任务要求它是 Git 仓库根目录。创建后也能在会话顶部随时更换。
+            </span>
           </div>
 
           <div className="newsession__field">
-            <span>参与者（{chosen.length}/8）</span>
+            <div className="newsession__fieldhead">
+              <span className="newsession__fieldlabel">参与者（{chosen.length}/8）</span>
+              <span className="newsession__links">
+                {onRefreshAgents && (
+                  <button
+                    type="button"
+                    className="newsession__link"
+                    onClick={() => void refreshAgents()}
+                    disabled={busy || refreshing}
+                  >
+                    {refreshing ? '探测中…' : '重新探测'}
+                  </button>
+                )}
+                {onOpenAgents && (
+                  <button
+                    type="button"
+                    className="newsession__link"
+                    onClick={onOpenAgents}
+                    disabled={busy}
+                  >
+                    智能体面板…
+                  </button>
+                )}
+              </span>
+            </div>
             <div className="newsession__participants">
               {options.map((option) => (
                 <label key={option.agent_id} className="newsession__participant">
@@ -227,7 +383,14 @@ export function NewSessionDialog({
               ))}
               {agents.length === 0 && (
                 <p className="newsession__note">
-                  没有探测到已启用的外部智能体（Claude Code / Codex）：可在左侧「智能体」面板里发现并启用。
+                  没有探测到已启用的外部智能体（Claude Code / Codex）：可在左侧「智能体」面板里发现并启用，或点上方「重新探测」。
+                </p>
+              )}
+              {otherInstalled.length > 0 && (
+                <p className="newsession__note">
+                  已安装但暂不能加入群聊：
+                  {otherInstalled.map((item) => `${item.name}（${item.reason}）`).join('、')}。
+                  群聊目前仅适配 Claude Code / Codex（需本机已安装并启用）。
                 </p>
               )}
             </div>

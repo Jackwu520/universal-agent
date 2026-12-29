@@ -137,12 +137,39 @@
   color: var(--ink);
 }
 
-/* —— 顶栏：纯色平直，去掉蕾丝扇边与彩虹线、换成方角标识 —— */
+/* —— 顶栏：纯色平直，去掉蕾丝扇边与彩虹线；去重瘦身版 ——
+   窗口名交给系统标题栏，应用顶栏只留「当前页面 / 会话」+ 状态与动作：
+   不重复渲染品牌标识，高度压到 38px，和系统栏一起只占一行。 */
 :root[data-skin='professional'] .topbar {
-  height: 48px;
+  height: 38px;
+  gap: 8px;
+  padding: 0 12px 0 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--rule);
   box-shadow: none;
+}
+
+:root[data-skin='professional'] .topbar__brand {
+  display: none;
+}
+
+:root[data-skin='professional'] .topbar__title {
+  display: block;
+  flex: 0 1 auto;
+  max-width: min(52%, 520px);
+  min-width: 0;
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--ink);
+}
+
+@media (max-width: 720px) {
+  :root[data-skin='professional'] .topbar__title {
+    flex: 1 1 auto;
+    max-width: none;
+  }
 }
 
 :root[data-skin='professional'] .topbar::before,

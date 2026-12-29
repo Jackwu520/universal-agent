@@ -1629,7 +1629,7 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
     }
   })
 
-  it('系统设置整页：六个页签（含收拢的领域中心）切换回调，外观面板按当前外观渲染', async () => {
+  it('系统设置整页：七个页签（含收拢的领域中心与诊断）切换回调，外观面板按当前外观渲染', async () => {
     const user = userEvent.setup()
     const onTab = vi.fn()
     render(
@@ -1654,8 +1654,11 @@ describe('新外壳：主导航 / 首页落地页 / 领域整页', () => {
       '设备与语音',
       '外观',
       '高级',
+      '诊断',
     ])
     await user.click(screen.getByRole('tab', { name: '模型与额度' }))
     expect(onTab).toHaveBeenCalledWith('model')
+    await user.click(screen.getByRole('tab', { name: '诊断' }))
+    expect(onTab).toHaveBeenCalledWith('diag')
   })
 })

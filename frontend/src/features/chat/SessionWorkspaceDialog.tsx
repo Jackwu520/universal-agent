@@ -36,6 +36,8 @@ export function SessionWorkspaceDialog({
   const [creatingBusy, setCreatingBusy] = useState(false)
   const [newName, setNewName] = useState('')
   const [parentPath, setParentPath] = useState<string | null>(null)
+  const [manualPath, setManualPath] = useState('')
+  const [adding, setAdding] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -63,7 +65,7 @@ export function SessionWorkspaceDialog({
     setPicking(true)
     setError(null)
     try {
-      const { path } = await api.pickWorkspaceFolder()
+      const { path } = await api.pickWorkspaceFolder(parentPath || null)
       if (path) setParentPath(path)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -82,7 +84,8 @@ export function SessionWorkspaceDialog({
     setCreatingBusy(true)
     setError(null)
     try {
-      const option = await api.createWorkspace(name, parentPath)
+      const parent = parentPath?.trim() ? parentPath.trim() : null
+      const option = await api.createWorkspace(name, parent)
       setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
       setSelected(option.path)
       setWorktree(false)
@@ -100,7 +103,7 @@ export function SessionWorkspaceDialog({
     setPicking(true)
     setError(null)
     try {
-      const { path } = await api.pickWorkspaceFolder()
+      const { path } = await api.pickWorkspaceFolder(selected ?? currentPath ?? null)
       if (!path) return
       const option = await api.addWorkspace(path)
       setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
@@ -109,6 +112,28 @@ export function SessionWorkspaceDialog({
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setPicking(false)
+    }
+  }
+
+  const addManualPath = async () => {
+    if (busy || picking || adding || creatingBusy) return
+    const raw = manualPath.trim().replace(/^"(.*)"$/, '$1')
+    if (!raw) {
+      setError('请输入文件夹的完整路径，例如 D:\\projects\\my-app')
+      return
+    }
+    setAdding(true)
+    setError(null)
+    try {
+      const option = await api.addWorkspace(raw)
+      setOptions((prev) => [...(prev ?? []).filter((item) => item.path !== option.path), option])
+      setSelected(option.path)
+      setWorktree(false)
+      setManualPath('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setAdding(false)
     }
   }
 
@@ -205,6 +230,32 @@ export function SessionWorkspaceDialog({
           {creating ? '收起新建' : '新建工作区…'}
         </button>
         <span className="newsession__pickhint">选中的目录会记住，下次可直接选用</span>
+      </div>
+
+      <div className="newsession__manual">
+        <input
+          type="text"
+          value={manualPath}
+          maxLength={1000}
+          placeholder="也可以直接粘贴路径，例如 D:\\projects\\my-app"
+          aria-label="手动输入工作区路径"
+          spellCheck={false}
+          onChange={(event) => setManualPath(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              void addManualPath()
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn"
+          onClick={() => void addManualPath()}
+          disabled={busy || picking || adding || creatingBusy || !manualPath.trim()}
+        >
+          {adding ? '添加中…' : '添加路径'}
+        </button>
       </div>
 
       {creating && (

@@ -93,6 +93,9 @@ def test_client_command_source_and_frozen(tmp_path: Path, monkeypatch) -> None:
     cmd = tray.client_command(tmp_path, "127.0.0.1")
     assert cmd[1:3] == ["-m", "universal_agent.interfaces.desktop.desktop"]
     assert "--home" in cmd and str(tmp_path) in cmd
+    assert "--no-companion" not in cmd
+    quiet = tray.client_command(tmp_path, "127.0.0.1", companion=False)
+    assert quiet[-1] == "--no-companion"
     monkeypatch.setattr(tray.sys, "frozen", True, raising=False)
     frozen_cmd = tray.client_command(tmp_path, "127.0.0.1")
     assert frozen_cmd[0] == tray.sys.executable
@@ -206,3 +209,49 @@ def test_main_spawns_tray_by_default(tmp_path: Path, monkeypatch) -> None:
     )
     assert desktop.main(["--home", str(tmp_path)]) == 0
     assert len(spawned) == 1
+
+
+def test_stop_pet_kills_pid_tree_and_clears_pid_file(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> object:
+        calls.append(cmd)
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(tray.subprocess, "run", _fake_run)
+    pid_file = tmp_path / "pet.pid"
+    pid_file.write_text("4321", encoding="utf-8")
+    assert tray.stop_pet(tmp_path) is True
+    assert calls and calls[0][:5] == ["taskkill", "/F", "/T", "/PID", "4321"]
+    assert not pid_file.exists()
+
+
+def test_stop_pet_missing_pid_file(tmp_path: Path) -> None:
+    assert tray.stop_pet(tmp_path) is False
+
+
+def test_stop_pet_kills_pid_tree_and_clears_pid_file(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> object:
+        calls.append(cmd)
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(tray.subprocess, "run", _fake_run)
+    pid_file = tmp_path / "pet.pid"
+    pid_file.write_text("4321", encoding="utf-8")
+    assert tray.stop_pet(tmp_path) is True
+    assert calls and calls[0][:5] == ["taskkill", "/F", "/T", "/PID", "4321"]
+    assert not pid_file.exists()
+
+
+def test_stop_pet_missing_pid_file(tmp_path: Path) -> None:
+    assert tray.stop_pet(tmp_path) is False

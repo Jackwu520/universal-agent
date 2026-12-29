@@ -1507,6 +1507,15 @@ export default function App() {
       ),
     [agentHub],
   )
+  // 新建群聊弹层里的「重新探测」：本机 CLI 装好/升级后无需重开应用即可刷新参与者列表。
+  const refreshAgents = useCallback(async () => {
+    if (typeof api.scanAgentHub !== 'function') return
+    try {
+      setAgentHub(await api.scanAgentHub())
+    } catch {
+      // 探测失败保留旧列表，不打断新建会话流程。
+    }
+  }, [])
   const currentProject = useMemo(() => {
     if (!currentMeta || currentMeta.personal === true || !currentMeta.cwd) return null
     const clean = currentMeta.cwd.replace(/\\/g, '/').replace(/\/+$/, '')
@@ -1664,7 +1673,9 @@ export default function App() {
           <span className="topbar__brandname">Universal Agent</span>
         </button>
 
-        <span className="topbar__title">{pageTitle}</span>
+        <span className="topbar__title" title={pageTitle}>
+          {pageTitle}
+        </span>
         <span className="topbar__spacer" />
 
         <div className="topbar__actions">
@@ -1798,7 +1809,11 @@ export default function App() {
           ) : view === 'proactive' ? (
             <ProactivePage sessions={sessions} currentId={currentId} />
           ) : view === 'observability' ? (
-            <ObservabilityPage sessions={sessions} currentId={currentId} />
+            <ObservabilityPage
+              sessions={sessions}
+              currentId={currentId}
+              onOpenDiagnostics={() => openSettings('diag')}
+            />
           ) : view === 'settings' ? (
             <SettingsPage
               tab={settingsTab}
@@ -2027,6 +2042,12 @@ export default function App() {
           onClose={() => setNewSessionOpen(false)}
           onCreate={createSession}
           agents={chatAgents}
+          allAgents={agentHub?.items ?? []}
+          onRefreshAgents={refreshAgents}
+          onOpenAgents={() => {
+            setNewSessionOpen(false)
+            setAgentsOpen(true)
+          }}
           workspacePath={workspacePath}
         />
       )}

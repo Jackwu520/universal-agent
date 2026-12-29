@@ -302,6 +302,12 @@ class WorkspaceCreateRequest(BaseModel):
     parent: str | None = Field(default=None, max_length=1_000)
 
 
+class WorkspacePickRequest(BaseModel):
+    """调起系统文件夹选择框；`initial` 为初始定位目录（可空，默认系统位置）。"""
+
+    initial: str | None = Field(default=None, max_length=1_000)
+
+
 class SettingsPatch(BaseModel):
     """前端设置页可改的字段。`api_key` 留空表示不改——掩码回显不能当新值写回去。"""
 

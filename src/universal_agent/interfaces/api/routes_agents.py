@@ -39,6 +39,12 @@ class CustomAgentRequest(BaseModel):
     protocol: Literal["pty", "stream-json", "json"] = "pty"
 
 
+class AgentCommandRequest(BaseModel):
+    """内置智能体的启动命令覆盖；`command` 为空/`null` 表示恢复自动探测。"""
+
+    command: str | None = Field(default=None, max_length=300)
+
+
 def _agent_error(exc: AgentHubError) -> HTTPException:
     if isinstance(exc, AgentNotFound):
         return error_status(404, "AGENT_NOT_FOUND", exc.message)
@@ -91,6 +97,13 @@ def register_agent_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
         except AgentHubError as exc:
             raise _agent_error(exc) from exc
 
+    @router.put("/agenthub/agents/{agent_id}/command", dependencies=write_dependencies)
+    def set_agent_command(agent_id: str, payload: AgentCommandRequest) -> dict[str, Any]:
+        try:
+            return _chat_ready(_store().set_command_override(agent_id, payload.command))
+        except AgentHubError as exc:
+            raise _agent_error(exc) from exc
+
     @router.post("/agenthub/agents/custom", status_code=201, dependencies=write_dependencies)
     def create_custom_agent(payload: CustomAgentRequest) -> dict[str, Any]:
         try:
@@ -115,4 +128,9 @@ def register_agent_routes(api: Any, deps: ApiDeps, admin_dependencies: list[Any]
     api.include_router(router)
 
 
-__all__ = ["AgentToggleRequest", "CustomAgentRequest", "register_agent_routes"]
+__all__ = [
+    "AgentCommandRequest",
+    "AgentToggleRequest",
+    "CustomAgentRequest",
+    "register_agent_routes",
+]

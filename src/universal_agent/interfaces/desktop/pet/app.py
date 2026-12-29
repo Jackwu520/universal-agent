@@ -219,19 +219,19 @@ class PetController:
     def open_workbench(self) -> None:
         def run() -> None:
             try:
-                from universal_agent.interfaces.desktop.desktop import (
-                    focus_existing_window,
-                    pair_admin_url,
-                    run_edge_app,
-                )
+                from universal_agent.interfaces.desktop.desktop import focus_existing_window
+                from universal_agent.interfaces.desktop.tray import open_main_window
 
                 # 工作台已经开着（登录后只启动桌宠的场景里，用户可能已点开过）：
                 # 直接把它提到前台，别再起第二个窗口。
                 if focus_existing_window():
                     return
-                probe = self._client.base_url
-                url = pair_admin_url(probe, self._data_dir, self._host, companion=False)
-                run_edge_app(url, home=self._home)
+                # 不要直接拿桌宠启动时缓存的地址开窗：后端可能已经退出（例如托盘点了
+                # 「退出应用」只停后端，桌宠还活着），那样开出来的是「127.0.0.1 拒绝
+                # 连接」。交给桌面客户端统一开窗——它会探测/清理残留并重新拉起后端、
+                # 换一次性配对码，再从后端拿到新端口。
+                # 与旧行为一致：桌宠点开的是普通对话界面，不自动进人物舞台（companion）。
+                open_main_window(self._home, self._host, companion=False)
             except Exception:
                 pass
 
@@ -975,7 +975,17 @@ def main(argv: list[str] | None = None) -> int:
             stage=stage,
         )
         app_ref["app"] = app
-        return app.run()
+        pid_file = Path(home) / "pet.pid"
+        with contextlib.suppress(OSError):
+            pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        try:
+            return app.run()
+        finally:
+            with contextlib.suppress(OSError):
+                if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(
+                    os.getpid()
+                ):
+                    pid_file.unlink()
     else:
         print("桌宠（透明覆盖层）目前只在 Windows 上可用。", file=sys.stderr)
         return 2

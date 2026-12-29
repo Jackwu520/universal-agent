@@ -128,6 +128,16 @@ BUILTIN_AGENTS: tuple[AgentSpec, ...] = (
         capabilities=("headless",),
         protocol="json",
     ),
+    AgentSpec(
+        id="codebuddy",
+        name="CodeBuddy（WorkBuddy）",
+        vendor="Tencent",
+        description="腾讯 CodeBuddy / WorkBuddy 的终端智能体 CLI（命令 codebuddy，别名 cbc）。",
+        executables=("codebuddy", "cbc"),
+        config_paths=(".codebuddy", ".workbuddy"),
+        capabilities=("pty",),
+        protocol="pty",
+    ),
 )
 
 __all__ = ["BUILTIN_AGENTS", "AgentSpec"]

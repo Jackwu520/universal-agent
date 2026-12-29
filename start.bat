@@ -65,9 +65,9 @@ echo [启动] 桌面端 Universal Agent ...
 if not "%~2"=="" goto :desktop_console
 rem 无额外参数：后台拉起，不残留控制台窗口；排障请用 start.bat desktop --debug
 if exist "%PYW%" (
-    start "" "%PYW%" -m universal_agent.interfaces.desktop.desktop
+    start "" "%PYW%" -m universal_agent.interfaces.desktop.desktop --no-companion
 ) else (
-    start "" "%PY%" -m universal_agent.interfaces.desktop.desktop
+    start "" "%PY%" -m universal_agent.interfaces.desktop.desktop --no-companion
 )
 echo [完成] 已拉起桌面端。停止后端：start.bat stop
 exit /b 0
@@ -139,14 +139,14 @@ exit /b %errorlevel%
 rem ------------------------------------------------------------
 :pet
 rem 桌面宠物：独立透明覆盖层（无窗口边框），后端没在跑时会自动拉起
-echo [启动] 桌面宠物 Universal Agent ...
 if not "%~2"=="" goto :pet_console
+echo [启动] 桌面宠物 Universal Agent ...
 if exist "%PYW%" (
     start "" "%PYW%" -m universal_agent.interfaces.desktop.pet
 ) else (
     start "" "%PY%" -m universal_agent.interfaces.desktop.pet
 )
-echo [完成] 桌宠已启动：Alt+空格 让它做事，双击打开工作台，Esc 叫停。
+echo [完成] 桌宠已启动：Alt+空格 让它做事，点一下打开工作台，Esc 叫停。
 exit /b 0
 
 :pet_console
@@ -180,6 +180,9 @@ echo   start.bat build           构建前端 frontend\dist
 echo   start.bat status          查看后端运行状态
 echo   start.bat stop            停止后端
 echo   start.bat pet             桌面宠物（透明覆盖层桌宠）
+echo   start.bat pet --install-autostart   开机只启动桌宠（不弹工作台，点桌宠再开）
+echo   start.bat pet --uninstall-autostart 取消开机自启
+echo   start.bat pet --autostart-status    查看开机自启状态
 echo.
 echo 示例：
 echo   start.bat desktop --debug

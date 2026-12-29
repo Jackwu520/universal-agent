@@ -137,7 +137,7 @@ def _write_agents(data_dir: Path, items: list[dict[str, Any]]) -> None:
     (data_dir / "agents.json").write_text(
         json.dumps(
             {
-                "format_version": 1,
+                "format_version": 2,
                 "scanned_at": "2026-12-28T00:00:00+00:00",
                 "overrides": {},
                 "custom": [],

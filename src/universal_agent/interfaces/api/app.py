@@ -162,6 +162,7 @@ from universal_agent.interfaces.api.requests import (
     UnifiedTaskReverifyRequest,
     UnifiedTaskVerifyRequest,
     WorkspaceCreateRequest,
+    WorkspacePickRequest,
     WorkspaceSwitchRequest,
     WorldToggle,
 )
@@ -4423,12 +4424,13 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.post("/workspaces/pick", dependencies=_ADMIN_WITH_ORIGIN)
-    async def workspace_pick() -> dict[str, Any]:
+    async def workspace_pick(payload: WorkspacePickRequest | None = None) -> dict[str, Any]:
         """调起本机系统文件夹选择框；用户取消时 path 为 None。"""
         from universal_agent.interfaces.api.workspace_picker import pick_folder
 
+        initial = payload.initial if payload is not None else None
         try:
-            return {"path": await asyncio.to_thread(pick_folder)}
+            return {"path": await asyncio.to_thread(pick_folder, initial)}
         except RuntimeError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
 

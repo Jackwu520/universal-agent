@@ -1637,6 +1637,7 @@ export interface AgentCard {
   enabled: boolean
   version: string | null
   executable: string | null
+  /** 自定义智能体为登记的启动命令；内置智能体为用户的启动命令覆盖（未覆盖为 null）。 */
   command?: string | null
   /** 是否已适配会话内单聊（M1：Claude Code / Codex）。 */
   chat_supported?: boolean

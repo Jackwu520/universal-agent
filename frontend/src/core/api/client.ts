@@ -1042,7 +1042,11 @@ export const api = {
   /** 各会话当前绑定的 Git Worktree。 */
   worktrees: () => request<{ items: WorktreeInfo[] }>('/worktrees'),
 
-  pickWorkspaceFolder: () => request<{ path: string | null }>('/workspaces/pick', { method: 'POST' }),
+  pickWorkspaceFolder: (initial?: string | null) =>
+    request<{ path: string | null }>('/workspaces/pick', {
+      method: 'POST',
+      body: JSON.stringify({ initial: initial ?? null }),
+    }),
 
   addWorkspace: (path: string) =>
     request<WorkspaceOption>('/workspaces', {
@@ -1186,6 +1190,12 @@ export const api = {
     request<AgentHubView>(`/agenthub/agents/${encodeURIComponent(agentId)}`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
+    }),
+
+  setAgentCommand: (agentId: string, command: string | null) =>
+    request<AgentHubView>(`/agenthub/agents/${encodeURIComponent(agentId)}/command`, {
+      method: 'PUT',
+      body: JSON.stringify({ command }),
     }),
 
   addCustomAgent: (input: CustomAgentInput) =>

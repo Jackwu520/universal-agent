@@ -49,6 +49,8 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
   const [command, setCommand] = useState('')
   const [description, setDescription] = useState('')
   const [protocol, setProtocol] = useState<'pty' | 'stream-json' | 'json'>('pty')
+  const [editing, setEditing] = useState<string | null>(null)
+  const [overrideDraft, setOverrideDraft] = useState('')
   const [loading, setLoading] = useState(view === null)
 
   useEffect(() => {
@@ -83,6 +85,22 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
     setError(null)
     try {
       onViewChange(await action())
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const submitOverride = async (agentId: string) => {
+    if (busy) return
+    const clean = overrideDraft.trim()
+    setBusy(`command:${agentId}`)
+    setError(null)
+    try {
+      const next = await api.setAgentCommand(agentId, clean ? clean : null)
+      onViewChange(next)
+      setEditing(null)
     } catch (err) {
       setError(errorMessage(err))
     } finally {
@@ -189,6 +207,7 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
           const status = statusOf(agent)
           const toggling = busy === `toggle:${agent.id}`
           const removing = busy === `remove:${agent.id}`
+          const savingCommand = busy === `command:${agent.id}`
           return (
             <div className="agentcard" role="listitem" key={agent.id}>
               <span className="agentcard__badge" aria-hidden="true">
@@ -199,6 +218,9 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
                   <strong className="agentcard__name">{agent.name}</strong>
                   <span className="agentcard__vendor">{agent.vendor}</span>
                   {agent.kind === 'custom' && <span className="agentcard__tag">自定义</span>}
+                  {agent.kind === 'builtin' && agent.command && (
+                    <span className="agentcard__tag">命令已覆盖</span>
+                  )}
                   {agent.version && <span className="agentcard__version">{agent.version}</span>}
                 </div>
                 {agent.description && <p className="agentcard__desc">{agent.description}</p>}
@@ -219,6 +241,41 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
                   <code className="agentcard__path" title={agent.executable ?? agent.command ?? ''}>
                     {agent.executable ?? agent.command}
                   </code>
+                )}
+                {editing === agent.id && (
+                  <div className="agentcard__editor">
+                    <input
+                      type="text"
+                      className="agentcard__input"
+                      value={overrideDraft}
+                      maxLength={300}
+                      placeholder="留空恢复自动探测，例如 C:\Tools\codex.exe --profile work"
+                      aria-label={`${agent.name} 启动命令`}
+                      autoFocus
+                      disabled={busy !== null}
+                      onChange={(event) => setOverrideDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void submitOverride(agent.id)
+                        if (event.key === 'Escape') setEditing(null)
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      disabled={busy !== null}
+                      onClick={() => void submitOverride(agent.id)}
+                    >
+                      {savingCommand ? '保存中…' : '保存'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busy !== null}
+                      onClick={() => setEditing(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
                 )}
               </div>
               <div className="agentcard__ops">
@@ -242,12 +299,29 @@ export function AgentHubDialog({ view, onClose, onViewChange }: AgentHubDialogPr
                 >
                   {toggling ? '处理中…' : agent.enabled ? '已启用' : '启用'}
                 </button>
+                {agent.kind === 'builtin' && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="覆盖启动命令（自动探测不到或想指定路径时使用）"
+                    aria-label={`覆盖 ${agent.name} 的启动命令`}
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setEditing(agent.id)
+                      setOverrideDraft(agent.command ?? '')
+                      setError(null)
+                    }}
+                  >
+                    <Icon name="pencil" size={13} />
+                  </button>
+                )}
                 {agent.kind === 'custom' && (
                   <button
                     type="button"
                     className="icon-btn icon-btn--danger"
                     title="移除自定义智能体"
                     aria-label={`移除 ${agent.name}`}
+                    aria-busy={removing}
                     disabled={busy !== null}
                     onClick={() =>
                       void run(`remove:${agent.id}`, () => api.removeCustomAgent(agent.id))

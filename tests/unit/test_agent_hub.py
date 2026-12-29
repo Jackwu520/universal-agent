@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -60,6 +61,219 @@ def test_probe_spec_detects_executable_version_and_config(
     assert missing["available"] is False
     assert missing["configured"] is False
     assert missing["version"] is None
+
+
+def test_probe_spec_command_override_uses_full_argv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    calls: list[list[str]] = []
+
+    def fake_find(names: Any, *, env: Any = None) -> str | None:
+        del env
+        return "C:/fake/my-claude.cmd" if list(names) == ["my-claude"] else None
+
+    def runner(argv: Any, **kwargs: Any) -> Any:
+        del kwargs
+        calls.append(list(argv))
+        return SimpleNamespace(stdout="9.9.9\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(discovery, "find_executable", fake_find)
+    spec = next(spec for spec in BUILTIN_AGENTS if spec.id == "claude-code")
+    card = discovery.probe_spec(
+        spec,
+        env=_fake_env(home),
+        runner=runner,
+        command_override="my-claude --profile work",
+    )
+    assert card["available"] is True
+    assert card["version"] == "9.9.9"
+    assert card["executable"] == "C:/fake/my-claude.cmd"
+    assert card["command"] == "my-claude --profile work"
+    assert calls == [["C:/fake/my-claude.cmd", "--profile", "work", "--version"]]
+
+    missing = discovery.probe_spec(
+        spec, env=_fake_env(home), runner=runner, command_override="nope-cli --x"
+    )
+    assert missing["available"] is False
+    assert missing["executable"] is None
+    assert missing["version"] is None
+    assert missing["command"] == "nope-cli --x"
+    assert len(calls) == 1
+
+
+def test_probe_custom_supports_command_with_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    calls: list[list[str]] = []
+
+    def fake_find(names: Any, *, env: Any = None) -> str | None:
+        del env
+        return "C:/fake/node.exe" if list(names) == ["node"] else None
+
+    def runner(argv: Any, **kwargs: Any) -> Any:
+        del kwargs
+        calls.append(list(argv))
+        return SimpleNamespace(stdout="agent 1.4.0\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(discovery, "find_executable", fake_find)
+    card = discovery.probe_custom(
+        {
+            "id": "custom:demo-1",
+            "name": "Demo",
+            "command": "node C:/fake/agent.js --stdio",
+            "protocol": "json",
+        },
+        env=_fake_env(home),
+        runner=runner,
+    )
+    assert card["available"] is True
+    assert card["version"] == "agent 1.4.0"
+    assert card["executable"] == "C:/fake/node.exe"
+    assert calls == [["C:/fake/node.exe", "C:/fake/agent.js", "--stdio", "--version"]]
+
+
+def test_windows_app_bin_dirs_include_codex_installed_copy(tmp_path: Path) -> None:
+    local = tmp_path / "Local"
+    bin_root = local / "OpenAI" / "Codex" / "bin"
+    good = bin_root / "45e19b"
+    good.mkdir(parents=True)
+    (good / "codex.exe").write_bytes(b"")
+    only_rg = bin_root / "329a9f"
+    only_rg.mkdir(parents=True)
+    (only_rg / "rg.exe").write_bytes(b"")
+
+    dirs = discovery._windows_app_bin_dirs(local)
+    assert good in dirs
+    assert only_rg not in dirs
+    assert local / "Programs" / "OpenAI" / "Codex" / "bin" in dirs
+    assert local / "agy" / "bin" in dirs
+    assert local / "qwen-code" / "bin" in dirs
+
+
+def test_workbuddy_embedded_cli_shim_generated_and_cleaned(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    old_node = home / ".workbuddy" / "binaries" / "node" / "versions" / "9.0.0" / "node.exe"
+    new_node = home / ".workbuddy" / "binaries" / "node" / "versions" / "22.23.4-6" / "node.exe"
+    for node in (old_node, new_node):
+        node.parent.mkdir(parents=True)
+        node.write_bytes(b"")
+    root = tmp_path / "WorkBuddy"
+    script = (
+        root
+        / "versions"
+        / "5.13.2"
+        / "resources"
+        / "app.asar.unpacked"
+        / "cli"
+        / "bin"
+        / "codebuddy"
+    )
+    script.parent.mkdir(parents=True)
+    script.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+    env = {**_fake_env(home), "WORKBUDDY_RESOURCES_PATH": str(root)}
+    plain_env = _fake_env(home)
+
+    assert discovery.find_workbuddy_embedded_cli(env) == (str(new_node), str(script))
+    assert discovery.find_workbuddy_embedded_cli(env, platform="linux") is None
+
+    bin_dir = tmp_path / "bin"
+    shim = discovery.ensure_embedded_cli_shims(bin_dir, env=env)
+    assert shim == bin_dir / "codebuddy.cmd"
+    content = shim.read_text(encoding="utf-8")
+    assert "rem generated-by-universal-agent-workbuddy" in content
+    assert str(new_node) in content and str(script) in content and "%*" in content
+
+    before = shim.read_bytes()
+    assert discovery.ensure_embedded_cli_shims(bin_dir, env=env) == shim
+    assert shim.read_bytes() == before
+
+    # 找不到 WorkBuddy 时清理带标记的垫片，但不碰用户手写的同名文件。
+    assert discovery.ensure_embedded_cli_shims(bin_dir, env=plain_env) is None
+    assert not shim.exists()
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    manual = bin_dir / "codebuddy.cmd"
+    manual.write_text("@echo off\r\necho manual\r\n", encoding="utf-8")
+    assert discovery.ensure_embedded_cli_shims(bin_dir, env=plain_env) is None
+    assert manual.read_text(encoding="utf-8").startswith("@echo off")
+
+
+def test_store_prepends_embedded_bin_dir_to_scan_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "data" / "agenthub-bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "codebuddy.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    seen: list[dict[str, str]] = []
+
+    def fake_find(names: Any, *, env: Any = None) -> str | None:
+        del names
+        seen.append(dict(env or {}))
+        return None
+
+    monkeypatch.setattr(discovery, "find_executable", fake_find)
+    store = AgentHubStore(tmp_path / "data", env=_fake_env(home), runner=_runner(""))
+    store.view()
+    assert seen
+    assert seen[0]["PATH"].split(os.pathsep)[0] == str(bin_dir)
+
+
+def test_store_command_override_persists_refreshes_and_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    calls: list[list[str]] = []
+
+    def fake_find(names: Any, *, env: Any = None) -> str | None:
+        del env
+        return "C:/fake/my-claude.cmd" if list(names) == ["my-claude"] else None
+
+    def runner(argv: Any, **kwargs: Any) -> Any:
+        del kwargs
+        calls.append(list(argv))
+        return SimpleNamespace(stdout="5.0.0\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(discovery, "find_executable", fake_find)
+    store = AgentHubStore(tmp_path / "data", env=_fake_env(home), runner=runner)
+    initial = store.view()
+    claude = next(item for item in initial["items"] if item["id"] == "claude-code")
+    assert claude["available"] is False
+
+    view = store.set_command_override("claude-code", "my-claude --profile work")
+    claude = next(item for item in view["items"] if item["id"] == "claude-code")
+    assert claude["available"] is True and claude["version"] == "5.0.0"
+    assert claude["executable"] == "C:/fake/my-claude.cmd"
+    assert claude["command"] == "my-claude --profile work"
+    # 只重探被覆盖的条目，其它内置条目不会被再次执行 `--version`。
+    assert calls == [["C:/fake/my-claude.cmd", "--profile", "work", "--version"]]
+
+    reloaded = AgentHubStore(tmp_path / "data", env=_fake_env(home), runner=runner)
+    cached = next(item for item in reloaded.view()["items"] if item["id"] == "claude-code")
+    assert cached["command"] == "my-claude --profile work"
+    assert cached["available"] is True
+
+    with pytest.raises(AgentInvalid):
+        store.set_command_override("claude-code", "x" * 301)
+    with pytest.raises(AgentInvalid):
+        store.set_command_override("claude-code", "bad\ncommand")
+    with pytest.raises(AgentNotFound):
+        store.set_command_override("no-such-agent", "my-claude")
+    created = store.add_custom("My Agent", "my-claude")
+    custom = next(item for item in created["items"] if item["kind"] == "custom")
+    with pytest.raises(AgentInvalid):
+        store.set_command_override(custom["id"], "my-claude --fast")
+
+    cleared = store.clear_command_override("claude-code")
+    claude = next(item for item in cleared["items"] if item["id"] == "claude-code")
+    assert claude["available"] is False and claude["command"] is None
+    saved = json.loads((tmp_path / "data" / AGENT_HUB_FILE_NAME).read_text(encoding="utf-8"))
+    assert saved["agent_cmd_overrides"] == {}
 
 
 def test_probe_version_tolerates_failure() -> None:
@@ -120,6 +334,28 @@ def test_store_view_persists_override_and_survives_corrupt_cache(
     assert recovered["counts"]["available"] == 1
 
 
+def test_store_rescans_when_cached_builtin_list_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(discovery, "find_executable", lambda names, *, env=None: None)
+    data = tmp_path / "data"
+    data.mkdir()
+    stale = {
+        "format_version": 1,  # 旧版本（无 agent_cmd_overrides、白名单 10 条）写下的缓存
+        "scanned_at": "2026-01-01T00:00:00+00:00",
+        "builtin_cache": [{"id": "claude-code"}],
+        "overrides": {},
+        "custom": [],
+    }
+    (data / AGENT_HUB_FILE_NAME).write_text(json.dumps(stale), encoding="utf-8")
+    store = AgentHubStore(data, env=_fake_env(home), runner=_runner(""))
+    view = store.view()
+    assert len(view["items"]) == len(BUILTIN_AGENTS)
+    assert view["scanned_at"] != "2026-01-01T00:00:00+00:00"
+
+
 def test_custom_agent_lifecycle_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -161,5 +397,5 @@ def test_custom_agent_lifecycle_and_validation(
 
     # 落盘内容不包含任何凭据字段。
     saved = json.loads((tmp_path / "data" / AGENT_HUB_FILE_NAME).read_text(encoding="utf-8"))
-    assert saved["format_version"] == 1
+    assert saved["format_version"] == 2
     assert "claude-code" not in json.dumps(saved.get("overrides", {}))

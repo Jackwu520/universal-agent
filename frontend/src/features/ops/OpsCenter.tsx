@@ -31,6 +31,8 @@ interface OpsPageProps {
   currentId: string | null
   /** 嵌在系统设置的标签面板里：不再画整页页头与外边距。 */
   embedded?: boolean
+  /** 运行与上下文里的「诊断明细」入口：跳到 系统设置 › 诊断。 */
+  onOpenDiagnostics?: () => void
 }
 
 /**
@@ -46,6 +48,7 @@ export function OpsPage({
   sessions,
   currentId,
   embedded = false,
+  onOpenDiagnostics,
 }: OpsPageProps) {
   const items = OPS_TABS.filter((item) => tabs.includes(item.key))
   const [tab, setTab] = useState<OpsTab>(initialTab && tabs.includes(initialTab) ? initialTab : (tabs[0] ?? 'memory'))
@@ -68,7 +71,13 @@ export function OpsPage({
         {tab === 'experience' && <ExperiencePanel />}
         {tab === 'schedule' && <SchedulePanel />}
         {tab === 'jobs' && <JobsPanel />}
-        {tab === 'runtime' && <RuntimePanel sessions={sessions} currentId={currentId} />}
+        {tab === 'runtime' && (
+          <RuntimePanel
+            sessions={sessions}
+            currentId={currentId}
+            onOpenDiagnostics={onOpenDiagnostics}
+          />
+        )}
         {tab === 'trace' && <TracePanel currentId={currentId} />}
       </div>
     </div>

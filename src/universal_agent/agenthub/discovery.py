@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -42,6 +43,36 @@ def _home(env: Mapping[str, str]) -> Path:
     return Path.home()
 
 
+def _windows_app_bin_dirs(local_app_data: Path) -> list[Path]:
+    """Windows 桌面端自带 CLI 的常见落点（参考 Orca 的安装目录白名单）。
+
+    包括桌面 App 内嵌的 CLI 目录，以及 OpenAI Codex 桌面端在
+    ``%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\<hash>\\codex.exe`` 下的实际可运行副本。
+    """
+    dirs = [
+        local_app_data / "Programs" / "OpenAI" / "Codex" / "bin",
+        local_app_data / "agy" / "bin",
+        local_app_data / "qwen-code" / "bin",
+    ]
+    codex_bin = local_app_data / "OpenAI" / "Codex" / "bin"
+    dirs.append(codex_bin)
+
+    def _codex_mtime(child: Path) -> float:
+        try:
+            return child.stat().st_mtime if (child / "codex.exe").is_file() else 0.0
+        except OSError:
+            return 0.0
+
+    try:
+        if codex_bin.is_dir():
+            children = [child for child in codex_bin.iterdir() if child.is_dir()]
+            children.sort(key=_codex_mtime, reverse=True)
+            dirs.extend(child for child in children if _codex_mtime(child) > 0.0)
+    except OSError:
+        pass
+    return dirs
+
+
 def extra_bin_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
     """常见「不在系统 PATH 里」的 CLI 安装目录（桌面进程常常拿不到用户 shell 的 PATH）。"""
     source = _env_or_default(env)
@@ -59,6 +90,8 @@ def extra_bin_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
         if base:
             root = Path(base)
             dirs.extend([root / "npm", root / "pnpm", root / "Programs"])
+            if key == "LOCALAPPDATA" and os.name == "nt":
+                dirs.extend(_windows_app_bin_dirs(root))
     return dirs
 
 
@@ -117,16 +150,15 @@ def _clean_version(raw: str) -> str | None:
     return None
 
 
-def _read_version(
-    executable: str,
+def _run_version_command(
+    argv: Sequence[str],
     *,
-    args: Sequence[str] = ("--version",),
     runner: Callable[..., Any] = subprocess.run,
 ) -> tuple[str | None, bool]:
-    """返回 `(版本文本, 是否只是未安装占位垫片)`。"""
+    """运行给定的完整 argv，返回 `(版本文本, 是否只是未安装占位垫片)`。"""
     try:
         proc = runner(
-            [executable, *args],
+            list(argv),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -144,6 +176,31 @@ def _read_version(
     if any(hint in lowered for hint in _MISSING_HINTS):
         return None, True
     return _clean_version(raw), False
+
+
+def _read_version(
+    executable: str,
+    *,
+    args: Sequence[str] = ("--version",),
+    runner: Callable[..., Any] = subprocess.run,
+) -> tuple[str | None, bool]:
+    """返回 `(版本文本, 是否只是未安装占位垫片)`。"""
+    return _run_version_command([executable, *args], runner=runner)
+
+
+def _resolve_command_argv(
+    command: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[str] | None:
+    """把一条启动命令解析成可直接运行的 argv：`argv[0]` 走与内置条目相同的查找。"""
+    parts = parse_command(command)
+    if not parts:
+        return None
+    executable = find_executable([parts[0]], env=env)
+    if not executable:
+        return None
+    return [executable, *parts[1:]]
 
 
 def probe_version(
@@ -176,14 +233,22 @@ def probe_spec(
     *,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
+    command_override: str | None = None,
 ) -> dict[str, Any]:
-    """探测一个内置白名单条目。"""
-    executable = find_executable(spec.executables, env=env)
+    """探测一个内置白名单条目；`command_override` 非空时优先按用户覆盖的命令解析。"""
+    override = (command_override or "").strip() or None
+    argv: list[str] | None = None
+    if override is not None:
+        argv = _resolve_command_argv(override, env=env)
+    else:
+        executable = find_executable(spec.executables, env=env)
+        if executable:
+            argv = [executable]
     version: str | None = None
     missing_shim = False
-    if executable:
-        version, missing_shim = _read_version(executable, runner=runner)
-    available = executable is not None and not missing_shim
+    if argv:
+        version, missing_shim = _run_version_command([*argv, "--version"], runner=runner)
+    available = bool(argv) and not missing_shim
     return {
         "id": spec.id,
         "name": spec.name,
@@ -195,8 +260,8 @@ def probe_spec(
         "available": available,
         "configured": has_config(spec.config_paths, env=env) if available else False,
         "version": version if available else None,
-        "executable": executable if available else None,
-        "command": None,
+        "executable": argv[0] if (available and argv) else None,
+        "command": override,
     }
 
 
@@ -208,13 +273,12 @@ def probe_custom(
 ) -> dict[str, Any]:
     """探测一个用户登记的自定义智能体（命令字符串的首段作为可执行文件）。"""
     command = str(entry.get("command") or "")
-    argv = parse_command(command)
-    executable = find_executable([argv[0]], env=env) if argv else None
+    argv = _resolve_command_argv(command, env=env) if command.strip() else None
     version: str | None = None
     missing_shim = False
-    if executable:
-        version, missing_shim = _read_version(executable, runner=runner)
-    available = executable is not None and not missing_shim
+    if argv:
+        version, missing_shim = _run_version_command([*argv, "--version"], runner=runner)
+    available = bool(argv) and not missing_shim
     return {
         "id": str(entry.get("id") or ""),
         "name": str(entry.get("name") or ""),
@@ -226,15 +290,196 @@ def probe_custom(
         "available": available,
         "configured": available,
         "version": version if available else None,
-        "executable": executable if available else None,
+        "executable": argv[0] if (available and argv) else None,
         "command": command or None,
     }
 
 
+# —— WorkBuddy（CodeBuddy CLI）内嵌入口 ——
+# WorkBuddy 桌面端把 `codebuddy` CLI 放在 `<安装根>/versions/<版本>/resources/
+# app.asar.unpacked/cli/bin/codebuddy`（Node 脚本，无 .cmd 外壳、也不在 PATH 里）。
+# Windows 上无法直接 CreateProcess 一个无扩展名脚本，因此探测到后在数据目录的
+# `agenthub-bin/` 下生成一个 `.cmd` 垫片，再把该目录并入探测 PATH。
+
+EMBEDDED_BIN_DIR_NAME = "agenthub-bin"
+_WORKBUDDY_SCRIPT_REL = ("app.asar.unpacked", "cli", "bin", "codebuddy")
+_SHIM_MARKER = "rem generated-by-universal-agent-workbuddy"
+_SHIM_NAME = "codebuddy.cmd"
+_VERSION_DIR_RE = re.compile(r"^\d+(?:\.\d+)+$")
+
+
+def _version_key(text: str) -> tuple[int, ...]:
+    parts = []
+    for piece in text.split("."):
+        try:
+            parts.append(int(piece))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
+
+
+def _workbuddy_script_under(root: Path) -> Path | None:
+    """在候选目录下找内嵌 `codebuddy` 脚本；`root` 可以是安装根、版本目录或 resources。"""
+    for base in (root, root / "resources"):
+        candidate = base.joinpath(*_WORKBUDDY_SCRIPT_REL)
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    try:
+        versions_dir = root / "versions"
+        if not versions_dir.is_dir():
+            return None
+        version_dirs = sorted(
+            (
+                child
+                for child in versions_dir.iterdir()
+                if child.is_dir() and _VERSION_DIR_RE.match(child.name)
+            ),
+            key=lambda child: _version_key(child.name),
+            reverse=True,
+        )
+    except OSError:
+        return None
+    for child in version_dirs:
+        candidate = child.joinpath("resources", *_WORKBUDDY_SCRIPT_REL)
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _workbuddy_root_from_registry() -> Path | None:
+    """读 `HKCR\\workbuddy\\shell\\open\\command` 推出 WorkBuddy 安装根目录。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"workbuddy\shell\open\command") as key:
+            raw, _kind = winreg.QueryValueEx(key, "")
+    except OSError:
+        return None
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith('"'):
+        end = text.find('"', 1)
+        exe = text[1:end] if end > 0 else ""
+    else:
+        exe = text.split(" ", 1)[0]
+    if not exe.lower().endswith(".exe"):
+        return None
+    try:
+        return Path(exe).parent
+    except (OSError, ValueError):
+        return None
+
+
+def _find_workbuddy_node(source: Mapping[str, str]) -> str | None:
+    versions_dir = _home(source) / ".workbuddy" / "binaries" / "node" / "versions"
+    try:
+        if versions_dir.is_dir():
+            version_dirs = sorted(
+                (child for child in versions_dir.iterdir() if child.is_dir()),
+                key=lambda child: _version_key(child.name),
+                reverse=True,
+            )
+            for child in version_dirs:
+                node_exe = child / "node.exe"
+                if node_exe.is_file():
+                    return str(node_exe)
+    except OSError:
+        pass
+    return find_executable(["node"], env=source)
+
+
+def find_workbuddy_embedded_cli(
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> tuple[str, str] | None:
+    """定位 WorkBuddy 桌面端内嵌的 codebuddy CLI，返回 `(node.exe, codebuddy 脚本)`。"""
+    plat = os.name if platform is None else platform
+    if plat != "nt":
+        return None
+    explicit = env is not None
+    source = _env_or_default(env)
+    roots: list[Path] = []
+    resources = str(source.get("WORKBUDDY_RESOURCES_PATH") or "").strip()
+    if resources:
+        roots.append(Path(resources))
+    if not explicit:
+        registry_root = _workbuddy_root_from_registry()
+        if registry_root is not None:
+            roots.append(registry_root)
+    local_app_data = str(source.get("LOCALAPPDATA") or "").strip()
+    if local_app_data:
+        roots.append(Path(local_app_data) / "Programs" / "WorkBuddy")
+        roots.append(Path(local_app_data) / "WorkBuddy")
+    program_files = str(source.get("ProgramFiles") or source.get("PROGRAMFILES") or "").strip()
+    if program_files:
+        roots.append(Path(program_files) / "WorkBuddy")
+    script: Path | None = None
+    for root in roots:
+        try:
+            if root.is_dir():
+                script = _workbuddy_script_under(root)
+        except OSError:
+            script = None
+        if script is not None:
+            break
+    if script is None:
+        return None
+    node = _find_workbuddy_node(source)
+    if not node:
+        return None
+    return (node, str(script))
+
+
+def ensure_embedded_cli_shims(
+    bin_dir: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> Path | None:
+    """生成（或清理）WorkBuddy 内嵌 CLI 的 `.cmd` 垫片，返回垫片路径或 None。"""
+    target = bin_dir / _SHIM_NAME
+    found = find_workbuddy_embedded_cli(env, platform=platform)
+    if found is None:
+        try:
+            if target.is_file():
+                head = target.read_text(encoding="utf-8", errors="replace")[:400]
+                if _SHIM_MARKER in head:
+                    target.unlink()
+        except OSError:
+            pass
+        return None
+    node, script = found
+    content = f'@echo off\r\n{_SHIM_MARKER}\r\n"{node}" "{script}" %*\r\n'
+    payload = content.encode("utf-8")
+    try:
+        if target.is_file() and target.read_bytes() == payload:
+            return target
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(target.name + ".tmp")
+        temp.write_bytes(payload)
+        os.replace(temp, target)
+        return target
+    except OSError:
+        return None
+
+
 __all__ = [
+    "EMBEDDED_BIN_DIR_NAME",
     "PROBE_TIMEOUT_S",
+    "ensure_embedded_cli_shims",
     "extra_bin_dirs",
     "find_executable",
+    "find_workbuddy_embedded_cli",
     "has_config",
     "parse_command",
     "probe_custom",

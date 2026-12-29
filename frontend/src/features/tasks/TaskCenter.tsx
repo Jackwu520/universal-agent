@@ -32,6 +32,15 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 
 const PAGE_SIZE = 50
 
+type TaskBucket = 'attention' | 'active' | 'done'
+
+/** 收件箱分组标题（与状态胶囊文案区分，避免同一状态词在列表里重复出现）。 */
+const TASK_BUCKET_TITLE: Record<TaskBucket, string> = {
+  attention: '需要你决定',
+  active: '正在运行',
+  done: '已结束',
+}
+
 type GoalAction =
   | 'pause'
   | 'resume'
@@ -201,6 +210,26 @@ export function TaskCenter({
     for (const task of tasks) map[task.status] = (map[task.status] ?? 0) + 1
     return map
   }, [tasks])
+
+  // 收件箱式分组：需要你决定 / 正在运行 / 已结束。分组口径与筛选 chip 完全一致。
+  const bucketCounts = useMemo(
+    () => ({
+      attention: tasks.filter((task) => matchesFilter(task, 'attention')).length,
+      active: tasks.filter((task) => matchesFilter(task, 'active')).length,
+      done: tasks.filter((task) => matchesFilter(task, 'done')).length,
+    }),
+    [tasks],
+  )
+  const pendingTotal = useMemo(
+    () => tasks.reduce((sum, task) => sum + task.pendingApprovals, 0),
+    [tasks],
+  )
+  const groups = useMemo(() => {
+    const order: TaskBucket[] = filter === 'all' ? ['attention', 'active', 'done'] : [filter]
+    return order
+      .map((key) => ({ key, items: visible.filter((task) => matchesFilter(task, key)) }))
+      .filter((group) => group.items.length > 0)
+  }, [filter, visible])
 
   /**
    * 任务控制统一执行器（R19）：统一忙碌态、操作前反馈清理、成功提示、409 版本/提案冲突
@@ -396,13 +425,44 @@ export function TaskCenter({
     setDetailError(null)
   }, [])
 
+  /**
+   * 收件箱行动卡的主按钮：只放后端真实支持的一步动作。
+   * 审批仍去对话页的审批弹窗处理（任务中心没有审批接口）；待核验可直接人工确认；中断/阻塞/暂停可恢复。
+   */
+  const quickActionFor = useCallback(
+    (task: TaskView): { label: string; hint: string; run: () => void } | null => {
+      if (task.status === 'waiting_approval' || task.pendingApprovals > 0) {
+        return {
+          label: '去批准',
+          hint: '审批在对话页的审批弹窗里处理',
+          run: () => onOpenSession(task.sessionId),
+        }
+      }
+      if (task.status === 'unverified' && task.canConfirm) {
+        return {
+          label: '确认已完成',
+          hint: '按当前核验结论人工确认（不等同于系统重新核验）',
+          run: () => void confirm(task),
+        }
+      }
+      if (
+        (task.status === 'interrupted' || task.status === 'blocked' || task.status === 'paused') &&
+        task.canResume
+      ) {
+        return { label: '恢复', hint: '让后端继续推进', run: () => void control(task, 'resume') }
+      }
+      return null
+    },
+    [confirm, control, onOpenSession],
+  )
+
   return (
     <div className="tasks">
       <header className="tasks__head">
         <div>
           <h2 className="tasks__title">任务中心</h2>
           <p className="tasks__sub">
-            状态全部来自后端任务相位投影；<b>完成声明不等于已完成</b>，待核验的任务需要人工确认。
+            先看需要你决定的事；点开任意一条，在右侧查看目标、验收条件、计划与产出。状态全部来自后端任务投影，完成声明不等于已完成。
           </p>
         </div>
         <button type="button" className="btn btn--ghost" onClick={() => void reload()} disabled={loading}>
@@ -457,7 +517,7 @@ export function TaskCenter({
       )}
 
       <div className="tasks__body">
-        <div className="tasks__list" aria-label="任务列表">
+        <div className="tasks__list tasks__list--inbox" aria-label="任务列表">
           {loading && tasks.length === 0 && <div className="tasks__empty">正在读取任务…</div>}
           {!loading && visible.length === 0 && (
             <div className="tasks__empty">
@@ -468,40 +528,131 @@ export function TaskCenter({
               </span>
             </div>
           )}
-          {visible.map((task) => (
-            <button
-              key={task.taskId}
-              type="button"
-              className={`taskcard${selectedId === task.taskId ? ' is-on' : ''}`}
-              onClick={() => selectTask(task)}
-            >
-              <span className="taskcard__top">
-                <span className="taskcard__title">{taskTitle(task)}</span>
-                <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>
-                  {task.label}
-                </span>
-              </span>
-              <span className="taskcard__meta">
-                <span>{task.taskId}</span>
-                {task.goal && (
-                  <span>
-                    第 {task.goal.rounds_started}/{task.goal.max_rounds} 轮
-                  </span>
-                )}
-                {task.pendingApprovals > 0 && <span>{task.pendingApprovals} 个待审批</span>}
-              </span>
-              {task.reason && <span className="taskcard__reason">{task.reason}</span>}
-            </button>
-          ))}
-          {nextCursor && source === 'api' && (
-            <button
-              type="button"
-              className="btn btn--ghost"
-              onClick={() => void loadMore()}
-              disabled={loadingMore}
-            >
-              {loadingMore ? '加载中…' : '加载更多任务'}
-            </button>
+          {!loading && visible.length > 0 && (
+            <div className="tinbox">
+              <div className="tstats" aria-label="任务概览">
+                <div className="tstat">
+                  <b className={bucketCounts.attention ? 'is-warn' : ''}>{bucketCounts.attention}</b>
+                  <span>待我处理</span>
+                </div>
+                <div className="tstat">
+                  <b className={bucketCounts.active ? 'is-run' : ''}>{bucketCounts.active}</b>
+                  <span>进行中</span>
+                </div>
+                <div className="tstat">
+                  <b>{pendingTotal}</b>
+                  <span>待审批</span>
+                </div>
+                <div className="tstat">
+                  <b>{bucketCounts.done}</b>
+                  <span>已结束</span>
+                </div>
+              </div>
+
+              {groups.map((group) => (
+                <section
+                  key={group.key}
+                  className={`tgroup tgroup--${group.key}`}
+                  aria-label={TASK_BUCKET_TITLE[group.key]}
+                >
+                  <div className="tgroup__head">
+                    <h3 className="tgroup__title">{TASK_BUCKET_TITLE[group.key]}</h3>
+                    <span className="tgroup__num">{group.items.length}</span>
+                  </div>
+                  {group.key === 'attention'
+                    ? group.items.map((task) => {
+                        const action = quickActionFor(task)
+                        const picked = selectedId === task.taskId
+                        return (
+                          <article
+                            key={task.taskId}
+                            className={`taskcard taskcard--action card--${TASK_STATUS_TONE[task.status]}${picked ? ' is-on' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className="taskcard__pick"
+                              onClick={() => selectTask(task)}
+                              aria-pressed={picked}
+                            >
+                              <span className="taskcard__top">
+                                <span className="taskcard__title">{taskTitle(task)}</span>
+                                <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>
+                                  {task.label}
+                                </span>
+                              </span>
+                              <span className="taskcard__meta">
+                                <span>{task.source === 'unified' ? '统一任务' : '旧会话'}</span>
+                                {task.goal && (
+                                  <span>
+                                    第 {task.goal.rounds_started}/{task.goal.max_rounds} 轮
+                                  </span>
+                                )}
+                                {task.pendingApprovals > 0 && (
+                                  <span>{task.pendingApprovals} 个待审批</span>
+                                )}
+                                <span>{formatTime(task.goal?.updated_at ?? task.meta.created)}</span>
+                              </span>
+                              {task.reason && (
+                                <span className="taskcard__reason">{task.reason}</span>
+                              )}
+                            </button>
+                            {action && (
+                              <div className="taskcard__side">
+                                <button
+                                  type="button"
+                                  className="btn btn--primary btn--tiny"
+                                  title={action.hint}
+                                  disabled={busy}
+                                  onClick={action.run}
+                                >
+                                  {action.label}
+                                </button>
+                              </div>
+                            )}
+                          </article>
+                        )
+                      })
+                    : group.items.map((task) => (
+                        <button
+                          key={task.taskId}
+                          type="button"
+                          className={`taskcard taskcard--compact${selectedId === task.taskId ? ' is-on' : ''}`}
+                          onClick={() => selectTask(task)}
+                        >
+                          <span className="taskcard__top">
+                            <span className="taskcard__title">{taskTitle(task)}</span>
+                            <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>
+                              {task.label}
+                            </span>
+                          </span>
+                          <span className="taskcard__meta">
+                            {task.goal && (
+                              <span>
+                                第 {task.goal.rounds_started}/{task.goal.max_rounds} 轮
+                              </span>
+                            )}
+                            {task.pendingApprovals > 0 && (
+                              <span>{task.pendingApprovals} 个待审批</span>
+                            )}
+                            <span>{formatTime(task.goal?.updated_at ?? task.meta.created)}</span>
+                          </span>
+                          {task.reason && <span className="taskcard__reason">{task.reason}</span>}
+                        </button>
+                      ))}
+                </section>
+              ))}
+
+              {nextCursor && source === 'api' && (
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  onClick={() => void loadMore()}
+                  disabled={loadingMore}
+                >
+                  {loadingMore ? '加载中…' : '加载更多任务'}
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -622,8 +773,9 @@ function TaskDetail({
         <div>
           <h3 className="taskdetail__title">{taskTitle(task)}</h3>
           <div className="taskdetail__sub">
-            任务 ID：<code>{task.taskId}</code> · {task.source === 'unified' ? '统一任务' : '旧会话兼容投影'}
-            {task.sessionId && <> · 主会话：<code>{task.sessionId}</code></>}
+            {task.source === 'unified' ? '统一任务' : '旧会话兼容投影'}
+            {task.goal ? ` · 第 ${task.goal.rounds_started}/${task.goal.max_rounds} 轮` : ''}
+            {task.revision !== null && ` · 修订 r${task.revision}`}
           </div>
         </div>
         <span className={`taskpill taskpill--${TASK_STATUS_TONE[task.status]}`}>{task.label}</span>
@@ -719,14 +871,6 @@ function TaskDetail({
 
       <dl className="taskfact">
         <div>
-          <dt>四态（权威）</dt>
-          <dd>
-            status=<b>{task.taskStatus}</b> · verification=<b>{task.verificationState}</b> · run_state=
-            <b>{task.runState}</b> · notify_state=<b>{task.notifyState}</b>
-            {task.requirementsVersion !== null && <> · 要求版本 r{task.requirementsVersion}</>}
-          </dd>
-        </div>
-        <div>
           <dt>任务目标</dt>
           <dd>{goal ? goal.objective : '这个会话没有登记目标（只有对话轮次）。'}</dd>
         </div>
@@ -798,6 +942,32 @@ function TaskDetail({
         )}
       </dl>
 
+      <details className="taskdetail__tech">
+        <summary>技术字段：四态 · 任务 ID · 修订号（排障时看）</summary>
+        <dl className="taskfact">
+          <div>
+            <dt>四态（权威）</dt>
+            <dd>
+              status=<b>{task.taskStatus}</b> · verification=<b>{task.verificationState}</b> · run_state=
+              <b>{task.runState}</b> · notify_state=<b>{task.notifyState}</b>
+              {task.requirementsVersion !== null && <> · 要求版本 r{task.requirementsVersion}</>}
+            </dd>
+          </div>
+          <div>
+            <dt>标识</dt>
+            <dd>
+              任务 ID：<code>{task.taskId}</code>
+              {task.sessionId && (
+                <>
+                  <br />
+                  主会话：<code>{task.sessionId}</code>
+                </>
+              )}
+            </dd>
+          </div>
+        </dl>
+      </details>
+
       {recoveryWorthShowing && recovery && (
         <div className="taskdetail__section taskdetail__recovery">
           <h4 className="taskdetail__h4">
@@ -847,6 +1017,13 @@ function TaskDetail({
             ))}
           </ul>
         )}
+      </div>
+
+      <div className="taskdetail__section taskdetail__deliver">
+        <h4 className="taskdetail__h4">产出与交付</h4>
+        <p className="taskdetail__faint">
+          当前后端未提供产物字段；任务产出的文件、报告或变更请到会话里查看。
+        </p>
       </div>
 
       {pendingCount > 0 && (

@@ -6,6 +6,7 @@ import { TabBar } from '../../shared/TabBar'
 import { useNarrow } from '../../shared/useNarrow'
 import { CapabilitySections } from '../capability/CapabilitySections'
 import { HomeApp } from '../home/HomeApp'
+import { DiagnosticsPanel } from '../ops/DiagnosticsPanel'
 import { OpsPage } from '../ops/OpsCenter'
 import { VoiceSection } from '../voice/VoiceSection'
 import { AdvancedPane, CapsPane, LookPane, ModelPane } from './SettingsDialog'
@@ -80,7 +81,7 @@ export function SettingsPage({
       <header className="page__head">
         <h2 className="tasks__title">系统设置</h2>
         <p className="tasks__sub">
-          模型与额度、能力与工具组、记忆与数据、设备与语音、外观、高级。一次性管理都收在这里。
+          模型与额度、能力与工具组、记忆与数据、设备与语音、外观、高级、诊断。一次性管理都收在这里。
         </p>
       </header>
 
@@ -133,6 +134,17 @@ export function SettingsPage({
               onWorkspaceSwitched={onWorkspaceSwitched}
               sessionId={sessionId}
             />
+          )}
+          {active === 'diag' && (
+            <div className="pane">
+              <div className="pane__head">
+                <h3 className="pane__title">诊断</h3>
+                <p className="pane__hint">
+                  从运行观测搬来的排障明细：工具态六栏、LLM 预算原始字段、会话上下文与任务记忆台账。平时不用看。
+                </p>
+              </div>
+              <DiagnosticsPanel sessions={sessions} currentId={sessionId ?? null} />
+            </div>
           )}
         </div>
       </div>

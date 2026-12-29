@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
     rejectExperience: vi.fn(),
     deleteExperience: vi.fn(),
     runtimeInfo: vi.fn(),
+    tools: vi.fn(),
     reminders: vi.fn(),
     createReminder: vi.fn(),
     patchReminder: vi.fn(),
@@ -70,8 +71,34 @@ vi.mock('../src/core/api/client', () => ({
   errorText: (err: unknown) => (err instanceof Error ? err.message : String(err)),
   isFeatureUnavailable: (err: unknown) =>
     err instanceof mocks.ApiError && err.status === 503 && err.code === 'FEATURE_UNAVAILABLE',
+  // 诊断面板用到的工具态只读辅助（与真实模块同一口径：缺字段显示 unknown）
+  TOOL_STATE_KEYS: ['installed', 'allowed', 'started', 'discoverable', 'declared', 'invoked'],
+  TOOL_STATE_LABELS: {
+    installed: '已安装',
+    allowed: '已允许',
+    started: '已启动',
+    discoverable: '可发现',
+    declared: '本请求已声明',
+    invoked: '实际调用',
+  },
+  readToolState: (tool: Record<string, unknown>, key: string) => {
+    const fields: Record<string, string[]> = {
+      installed: ['installed'],
+      allowed: ['allowed'],
+      started: ['started'],
+      discoverable: ['discoverable'],
+      declared: ['declared_in_request', 'declared'],
+      invoked: ['invoked', 'called'],
+    }
+    const value = (fields[key] ?? [])
+      .map((field) => tool[field])
+      .find((item) => item !== undefined && item !== null)
+    if (typeof value === 'boolean') return value ? 'yes' : 'no'
+    return value === undefined || value === null ? 'unknown' : String(value)
+  },
 }))
 
+import { DiagnosticsPanel } from '../src/features/ops/DiagnosticsPanel'
 import { OpsCenter } from '../src/features/ops/OpsCenter'
 
 const MAIN_RUNTIME: RuntimeInfo = {
@@ -257,7 +284,7 @@ describe('OpsCenter（统一操作台）', () => {
     expect(screen.getByText(/作业句柄不持久化/)).toBeInTheDocument()
   })
 
-  it('运行与上下文：展示后端能力矩阵、LLM 预算与会话上下文', async () => {
+  it('运行与上下文：只留两张卡——运行状态（能力计数与缺项）与当前会话上下文（预算条）', async () => {
     const user = userEvent.setup()
     render(<OpsCenter sessions={[]} currentId="s1" />)
     await screen.findByText('用户偏好中文回答')
@@ -267,9 +294,49 @@ describe('OpsCenter（统一操作台）', () => {
         (_content, node) => node?.tagName === 'SPAN' && node.textContent === '后端 main',
       ),
     ).toBeInTheDocument()
-    expect((await screen.findAllByText(/120000/)).length).toBeGreaterThan(0)
+    // 能力计数：MAIN_RUNTIME 20 项里 14 项可用，缺项只列不可用的
+    expect(
+      await screen.findByText(
+        (_content, node) =>
+          node?.tagName === 'SPAN' && /14\s*\/\s*20 项能力可用/.test(node.textContent ?? ''),
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByText('托管作业队列')).toBeInTheDocument()
+    expect(screen.queryByText(/工具态/)).not.toBeInTheDocument()
     await waitFor(() => expect(mocks.api.sessionContext).toHaveBeenCalledWith('s1'))
-    expect((await screen.findAllByText(/会话上下文/)).length).toBeGreaterThan(0)
-    expect(mocks.api.sessionTaskMemory).toHaveBeenCalledWith('s1')
+    // 预算细节与会话上下文卡都在
+    expect((await screen.findAllByText(/120000/)).length).toBeGreaterThan(0)
+    expect(screen.getByRole('region', { name: '当前会话上下文' })).toBeInTheDocument()
+    expect(screen.getByText(/有效输入 120k/)).toBeInTheDocument()
+    // 工具态六栏 / 任务记忆台账已搬去诊断，运行观测不再请求任务记忆
+    expect(mocks.api.tools).not.toHaveBeenCalled()
+    expect(mocks.api.sessionTaskMemory).not.toHaveBeenCalled()
+  })
+
+  it('诊断：工具态六栏、LLM 预算原始与会话任务记忆明细在诊断面板里', async () => {
+    mocks.api.tools.mockResolvedValue([
+      {
+        name: 'mobile_observe',
+        danger: 'low',
+        description: '看手机屏幕',
+        source: 'mobile',
+        installed: true,
+        allowed: true,
+        started: true,
+        discoverable: true,
+        declared_in_request: true,
+        invoked: true,
+      },
+    ])
+    render(<DiagnosticsPanel sessions={[]} currentId="s1" />)
+    expect(await screen.findByText('mobile_observe')).toBeInTheDocument()
+    expect(screen.getByText('已安装：yes')).toBeInTheDocument()
+    expect(screen.getByText('实际调用：yes')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /LLM 预算（原始）/ })).toBeInTheDocument()
+    expect((await screen.findAllByText(/上下文窗口 128000/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(/任务记忆/)).length).toBeGreaterThan(0)
+    await waitFor(() => expect(mocks.api.tools).toHaveBeenCalledWith('s1'))
+    await waitFor(() => expect(mocks.api.sessionTaskMemory).toHaveBeenCalledWith('s1'))
+    expect(mocks.api.sessionContext).toHaveBeenCalledWith('s1')
   })
 })

@@ -269,12 +269,14 @@
 
 .newsession__box {
   width: min(460px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-x: hidden;
+  overflow-y: auto;
   border: 1px solid var(--rule);
   border-radius: 12px;
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 22px 60px rgba(20, 22, 18, 0.28);
-  overflow: hidden;
 }
 
 .newsession__head {
@@ -344,6 +346,36 @@
 .newsession__pickhint {
   font-size: 12px;
   color: var(--ink-3);
+}
+
+.newsession__manual {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px 10px;
+}
+
+.newsession__manual input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.newsession__manual input:focus {
+  outline: none;
+  border-color: var(--moss);
+}
+
+.newsession__manual .btn {
+  flex: none;
+  white-space: nowrap;
 }
 
 .newsession__create {
@@ -3335,6 +3367,32 @@
   color: var(--ink-3);
 }
 
+.agentcard__editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.agentcard__input {
+  flex: 1;
+  min-width: 180px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--rule-2);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.agentcard__input:focus {
+  outline: none;
+  border-color: var(--moss);
+}
+
 .agentcard__ops {
   flex: none;
   display: flex;
@@ -3785,14 +3843,66 @@
   flex: 1 1 120px;
 }
 
-.newsession__workspace {
-  padding: 6px 9px;
-  border: 1px dashed var(--rule-2);
-  border-radius: 7px;
+.newsession__wsrow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.newsession__wsrow select {
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: var(--mono);
   font-size: 11.5px;
-  color: var(--ink-2);
-  word-break: break-all;
+}
+
+.newsession__wsrow .btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.newsession__wshint {
+  line-height: 1.45;
+}
+
+.newsession__fieldhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.newsession__fieldlabel {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.newsession__links {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.newsession__link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--moss);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.newsession__link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.newsession__link:disabled {
+  color: var(--ink-3);
+  cursor: default;
 }
 
 .newsession__participants {
