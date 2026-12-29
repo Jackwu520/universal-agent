@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 
 import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
 import { QuotaCard } from '../../avatar/QuotaCard'
@@ -7,6 +7,7 @@ import type {
   AgentCard,
   AttachmentRef,
   AttachmentUploadResult,
+  GroupRouting,
   ModelsView,
   PermissionMode,
 } from '../../core/contracts/types'
@@ -26,6 +27,11 @@ import {
 } from './SlashPalette'
 
 interface ComposerProps {
+  mentionRef?: Ref<(name: string) => void>
+  groupRouting?: GroupRouting
+  workbench?: boolean
+  onToggleGroup?: () => void
+  groupExpanded?: boolean
   streaming: boolean
   disabled: boolean
   permission: PermissionMode
@@ -112,6 +118,8 @@ function nextKey(): string {
  * 可单独移除；发送时把已就绪的引用随消息一起交给后端。
  */
 export function Composer({
+  mentionRef,
+  groupRouting,
   streaming,
   disabled,
   permission,
@@ -130,6 +138,9 @@ export function Composer({
   agentId,
   onAgentChange,
   group = false,
+  workbench = false,
+  onToggleGroup,
+  groupExpanded,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [quotaOpen, setQuotaOpen] = useState(false)
@@ -147,6 +158,15 @@ export function Composer({
   const [voicePhase, setVoicePhase] = useState<VoicePhase>('idle')
   const [partial, setPartial] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
+  useImperativeHandle(mentionRef, () => (name: string) => {
+    setText((draft) => `@${name} ${draft}`)
+    requestAnimationFrame(() => {
+      const input = ref.current
+      if (!input) return
+      input.focus()
+      input.setSelectionRange(input.value.length, input.value.length)
+    })
+  }, [])
   const fileInput = useRef<HTMLInputElement>(null)
   const closeQuota = useCallback(() => setQuotaOpen(false), [])
   const toggleQuota = useCallback(() => setQuotaOpen((prev) => !prev), [])
@@ -561,6 +581,113 @@ export function Composer({
     setNotice('')
   }
 
+  const sendActions = (
+    <>
+      {voiceReady && (
+        <button
+          type="button"
+          className={`composer__voice-btn${voicePhase !== 'idle' ? ' is-active' : ''}`}
+          onClick={() => {
+            if (voicePhase === 'idle') void startVoice()
+            else if (voicePhase === 'recording') finishVoice()
+          }}
+          disabled={disabled || voicePhase === 'finishing'}
+          aria-label={
+            voicePhase === 'recording'
+              ? '结束语音输入'
+              : voicePhase === 'finishing'
+                ? '正在识别语音'
+                : '语音输入'
+          }
+          aria-pressed={voicePhase === 'recording'}
+          title={
+            voicePhase === 'recording'
+              ? '正在听… 再点一次结束并发送'
+              : voicePhase === 'finishing'
+                ? '正在识别语音…'
+                : '语音输入：点一下开始说话，再点一下结束'
+          }
+        >
+          {voicePhase === 'recording' ? (
+            <>
+              <span className="composer__voice-dot is-live" aria-hidden="true" />
+              <span>正在听…</span>
+            </>
+          ) : (
+            <Icon name="mic" size={16} />
+          )}
+        </button>
+      )}
+      {voicePhase !== 'idle' ? (
+        <div className="composer__running">
+          {streaming && text.trim() && !external && !group ? (
+            <button
+              className="composer__steer"
+              onClick={submit}
+              type="button"
+              aria-label="发送插话"
+              title="插话：下一个 step 边界进入上下文"
+            >
+              <Icon name="arrowUp" size={14} />
+              插话
+            </button>
+          ) : null}
+          <button
+            className="composer__voice-done"
+            onClick={finishVoice}
+            disabled={voicePhase === 'finishing'}
+            type="button"
+            aria-label={voicePhase === 'finishing' ? '正在识别语音' : '完成语音输入'}
+            title={voicePhase === 'finishing' ? '正在识别语音…' : '结束录音，识别后作为消息发送'}
+          >
+            {voicePhase === 'finishing' ? '识别中…' : '完成'}
+          </button>
+          {streaming && (
+            <button
+              className="composer__stop"
+              onClick={handleStop}
+              type="button"
+              aria-label="停止生成"
+            >
+              <Icon name="stop" size={13} />
+              停止
+            </button>
+          )}
+        </div>
+      ) : streaming ? (
+        <div className="composer__running">
+          {text.trim() && !external && !group ? (
+            <button
+              className="composer__steer"
+              onClick={submit}
+              type="button"
+              aria-label="发送插话"
+              title="插话：下一个 step 边界进入上下文"
+            >
+              <Icon name="arrowUp" size={14} />
+              插话
+            </button>
+          ) : null}
+          <button className="composer__stop" onClick={handleStop} type="button" aria-label="停止生成">
+            <Icon name="stop" size={13} />
+            停止
+          </button>
+        </div>
+      ) : (
+        <button
+          className="composer__send"
+          onClick={submit}
+          disabled={(!text.trim() && !readyRefs.length) || disabled || uploading}
+          type="button"
+          aria-label="发送"
+          title="发送（Enter）"
+        >
+          <Icon name="arrowUp" size={18} />
+        </button>
+      )}
+    </>
+  )
+
   return (
     <div className={`composer${permission === 'allow' ? ' composer--loose' : ''}`}>
       <div className="composer__inner">
@@ -650,14 +777,18 @@ export function Composer({
                 : group && streaming
                   ? '群聊回复中：本轮结束后再发下一条，或点停止/全体暂停'
                   : group
-                    ? '在群聊里发消息：@点名 指定参与者，Enter 发送（默认只读）'
+                    ? groupRouting === 'host'
+                      ? '给群聊主持人发消息'
+                      : groupRouting === 'parallel'
+                        ? '给全体成员发消息'
+                        : '给协作组发消息，@ 点名成员，/ 选择指令'
                     : external && streaming
                       ? `${agentLabel} 运行中：本轮结束后再发下一条，或点停止`
                       : external
                         ? `给 ${agentLabel} 发消息（Enter 发送；凭据与权限由它自己管理）`
                         : streaming
                           ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
-                          : '输入消息，Enter 发送；打 / 调用技能与命令；可粘贴 / 拖入文件'
+                          : '输入消息，/ 调用技能与命令，或拖入文件'
             }
             disabled={disabled}
             aria-expanded={paletteOpen}
@@ -730,108 +861,7 @@ export function Composer({
               event.target.value = ''
             }}
           />
-          {voiceReady && (
-            <button
-              type="button"
-              className={`composer__voice-btn${voicePhase !== 'idle' ? ' is-active' : ''}`}
-              onClick={() => {
-                if (voicePhase === 'idle') void startVoice()
-                else if (voicePhase === 'recording') finishVoice()
-              }}
-              disabled={disabled || voicePhase === 'finishing'}
-              aria-label={
-                voicePhase === 'recording'
-                  ? '结束语音输入'
-                  : voicePhase === 'finishing'
-                    ? '正在识别语音'
-                    : '语音输入'
-              }
-              aria-pressed={voicePhase === 'recording'}
-              title={
-                voicePhase === 'recording'
-                  ? '正在听… 再点一次结束并发送'
-                  : voicePhase === 'finishing'
-                    ? '正在识别语音…'
-                    : '语音输入：点一下开始说话，再点一下结束'
-              }
-            >
-              {voicePhase === 'recording' ? (
-                <>
-                  <span className="composer__voice-dot is-live" aria-hidden="true" />
-                  <span>正在听…</span>
-                </>
-              ) : (
-                <Icon name="mic" size={16} />
-              )}
-            </button>
-          )}
-          {voicePhase !== 'idle' ? (
-            <div className="composer__running">
-              {streaming && text.trim() && !external && !group ? (
-                <button
-                  className="composer__steer"
-                  onClick={submit}
-                  type="button"
-                  aria-label="发送插话"
-                  title="插话：下一个 step 边界进入上下文"
-                >
-                  <Icon name="arrowUp" size={14} />
-                  插话
-                </button>
-              ) : null}
-              <button
-                className="composer__voice-done"
-                onClick={finishVoice}
-                disabled={voicePhase === 'finishing'}
-                type="button"
-                aria-label={voicePhase === 'finishing' ? '正在识别语音' : '完成语音输入'}
-                title={voicePhase === 'finishing' ? '正在识别语音…' : '结束录音，识别后作为消息发送'}
-              >
-                {voicePhase === 'finishing' ? '识别中…' : '完成'}
-              </button>
-              {streaming && (
-                <button
-                  className="composer__stop"
-                  onClick={handleStop}
-                  type="button"
-                  aria-label="停止生成"
-                >
-                  <Icon name="stop" size={13} />
-                  停止
-                </button>
-              )}
-            </div>
-          ) : streaming ? (
-            <div className="composer__running">
-              {text.trim() && !external && !group ? (
-                <button
-                  className="composer__steer"
-                  onClick={submit}
-                  type="button"
-                  aria-label="发送插话"
-                  title="插话：下一个 step 边界进入上下文"
-                >
-                  <Icon name="arrowUp" size={14} />
-                  插话
-                </button>
-              ) : null}
-              <button className="composer__stop" onClick={handleStop} type="button" aria-label="停止生成">
-                <Icon name="stop" size={13} />
-                停止
-              </button>
-            </div>
-          ) : (
-            <button
-              className="composer__send"
-              onClick={submit}
-              disabled={(!text.trim() && !readyRefs.length) || disabled || uploading}
-              type="button"
-              aria-label="发送"
-              title="发送（Enter）"
-            >
-              <Icon name="arrowUp" size={18} />
-            </button>
-          )}
+          {!workbench && sendActions}
         </div>
         {notice && <div className="composer__notice">{notice}</div>}
         <div className="composer__footer">
@@ -840,11 +870,25 @@ export function Composer({
             className="composer__attach"
             onClick={() => fileInput.current?.click()}
             disabled={!sessionId}
+            aria-label="附件"
             title="上传附件（TXT/MD/PDF/Word/Excel/CSV/JSON/源码/图片），也可 Ctrl+V 粘贴或拖入"
           >
-            <Icon name="paperclip" size={13} />
+            <Icon name={workbench ? 'plus' : 'paperclip'} size={workbench ? 18 : 13} />
             <span>附件</span>
           </button>
+          {group && onToggleGroup && (
+            <button
+              type="button"
+              className="composer__group"
+              onClick={onToggleGroup}
+              aria-expanded={groupExpanded}
+              aria-controls="group-controls"
+              title="成员、路由与写任务"
+            >
+              <Icon name="users" size={15} />协作组<Icon name="chevronDown" size={12} />
+              <span className="composer__group-mode">默认只读</span>
+            </button>
+          )}
           {showAgentPicker && (
             <div className="composer__model composer__agent" ref={agentRef}>
               <button
@@ -969,7 +1013,8 @@ export function Composer({
           )}
           <button
             type="button"
-            className={`composer__quota${quotaOpen ? ' is-on' : ''}`}
+            aria-label="阿墨账本"
+            className={`composer__quota${workbench && !avatarEnabled ? ' composer__sprout' : ''}${quotaOpen ? ' is-on' : ''}`}
             onClick={toggleQuota}
             aria-expanded={quotaOpen}
             title="阿墨的账本：看看当前模型的额度与用量（双击阿墨也行）"
@@ -983,7 +1028,7 @@ export function Composer({
                 凭据与权限由 {agentLabel} 自己管理
               </span>
             )}
-            {group && (
+            {group && !onToggleGroup && (
               <span className="composer__agent-hint faint small">
                 群聊默认只读；需要改文件先在群聊面板领取写任务
               </span>
@@ -994,6 +1039,7 @@ export function Composer({
             </span>
             {text.length > 0 && <span className="composer__count">{text.length} 字</span>}
           </span>
+          {workbench && sendActions}
         </div>
       </div>
     </div>

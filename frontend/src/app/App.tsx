@@ -48,7 +48,7 @@ import { Composer } from '../features/chat/Composer'
 import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
-import { GroupBar } from '../features/chat/GroupBar'
+import { GroupBar, GroupMentions } from '../features/chat/GroupBar'
 import { NewSessionDialog, type NewSessionInput } from '../features/chat/NewSessionDialog'
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
@@ -254,6 +254,8 @@ export default function App() {
   const [modelsView, setModelsView] = useState<ModelsView | null>(null)
   // 窄屏下侧边栏是抽屉：默认收起，选中会话或点遮罩后自动关闭。
   const [navOpen, setNavOpen] = useState(false)
+  const [sidebarHidden, setSidebarHidden] = useState(false)
+  const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null)
   // 轻提示（通知 / 插话回执 / 重同步）与跨标签刷新计数。
   const [flash, setFlash] = useState<{ text: string; sticky: boolean } | null>(null)
   const [refreshToken, setRefreshToken] = useState(0)
@@ -273,7 +275,7 @@ export default function App() {
     null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
   >(null)
   // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
-  const [newSessionOpen, setNewSessionOpen] = useState(false)
+  const [newSessionKind, setNewSessionKind] = useState<'chat' | 'group' | null>(null)
   const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState(false)
   const [agentHub, setAgentHub] = useState<AgentHubView | null>(null)
   const [agentsOpen, setAgentsOpen] = useState(false)
@@ -284,6 +286,7 @@ export default function App() {
   // 多智能体群聊（M2/M3）：群聊状态投影（参与者/预算/暂停/写任务）与本次选的路由。
   const [group, setGroup] = useState<GroupState | null>(null)
   const [groupRouting, setGroupRouting] = useState<GroupRouting | null>(null)
+  const mentionRef = useRef<((name: string) => void) | null>(null)
 
   // sticky：到点提醒不能 5 秒就蒸发——用户没盯着屏幕时可能刚好错过；改为常驻直到
   // 用户点击关闭。普通轻提示（插话回执/目标已更新等）仍 5 秒自动消失。
@@ -383,7 +386,9 @@ export default function App() {
   }, [])
 
   const openFile = useCallback(
-    (path: string) => {
+    (path: string, root: string | null = null) => {
+      setNavOpen(false)
+      setBrowseRoot(root)
       setView('chat')
       setCodeOpen(true)
       setFilePath(path === '.' ? null : path)
@@ -393,15 +398,12 @@ export default function App() {
   )
 
   const openBrowse = useCallback((root?: string | null) => {
-    setBrowseRoot(root ?? null)
-    setView('chat')
-    setCodeOpen(true)
-    setFilePath(null)
-    setUrlParams({ view: null, file: null, browse: '1' })
-  }, [])
+    openFile('.', root)
+  }, [openFile])
 
   const closeFile = useCallback(() => {
     setCodeOpen(false)
+    setBrowseRoot(null)
     setFilePath(null)
     setUrlParams({ file: null, browse: null })
   }, [])
@@ -508,11 +510,16 @@ export default function App() {
       const key = event.key.toLowerCase()
       if (key === 'k') {
         event.preventDefault()
+        setSidebarHidden(false)
         setNavOpen(true)
         const focus = () =>
           document.querySelector<HTMLInputElement>('[data-sidebar-search]')?.focus()
         focus()
         window.setTimeout(focus, 0)
+      } else if (key === 'i' && view === 'chat' && !companion && !document.querySelector('[role="dialog"]')) {
+        event.preventDefault()
+        setNavOpen(false)
+        setNewSessionKind('chat')
       } else if (key === '\\' && view === 'chat') {
         event.preventDefault()
         toggleInspector()
@@ -523,15 +530,13 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [view, toggleInspector, toggleTerminal])
+  }, [view, companion, toggleInspector, toggleTerminal])
 
-  // 对话里的工具卡片靠这个事件把文件"送到"右侧抽屉；手机上不提供文件预览。
+  // 对话里的路径始终从会话工作区打开，不能沿用右键浏览其他项目时的 root。
   useEffect(() => {
     const onOpenFile = (event: Event) => {
       const path = (event as CustomEvent<string>).detail
       if (!path) return
-      if (window.matchMedia('(max-width: 720px)').matches) return
-      setNavOpen(false)
       openFile(path)
     }
     window.addEventListener(OPEN_FILE_EVENT, onOpenFile)
@@ -706,7 +711,10 @@ export default function App() {
   }, [applyDetail])
 
   const openSession = useCallback(
-    async (id: string) => {
+    async (id: string, restoreFromUrl = false) => {
+      // 只在首次恢复深链时保留文件，切换会话不能继续展示上一个项目的预览。
+      if (!restoreFromUrl) closeFile()
+      setExpandedGroupId(null)
       abortRef.current?.abort()
       detailAbortRef.current?.abort()
       const controller = new AbortController()
@@ -738,7 +746,7 @@ export default function App() {
         setError(errorText(err))
       }
     },
-    [applyDetail],
+    [applyDetail, closeFile],
   )
 
   const createSession = useCallback(
@@ -770,7 +778,7 @@ export default function App() {
         setUrlParams({ view: null })
         await openSession(meta.session_id)
         broadcastSessionsChanged()
-        setNewSessionOpen(false)
+        setNewSessionKind(null)
       } catch (err) {
         const message = errorText(err)
         setError(message)
@@ -785,7 +793,7 @@ export default function App() {
       try {
         const meta = await api.setSessionWorkspace(sessionId, input)
         await refreshSessions()
-        setBrowseRoot(null)
+        closeFile()
         setWorkspacePath(meta.cwd)
         setWorkspaceKey((prev) => prev + 1)
         setWorkspaceDialogOpen(false)
@@ -802,7 +810,7 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [refreshSessions, showFlash],
+    [closeFile, refreshSessions, showFlash],
   )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
@@ -810,7 +818,7 @@ export default function App() {
     if (currentId || sessions.length === 0) return
     const fromUrl = new URLSearchParams(window.location.search).get('session')
     const target = sessions.find((item) => item.session_id === fromUrl)
-    if (target) void openSession(target.session_id)
+    if (target) void openSession(target.session_id, true)
   }, [sessions, currentId, openSession])
 
   const send = useCallback(
@@ -1355,6 +1363,7 @@ export default function App() {
       try {
         await api.deleteSession(id)
         if (id === currentId) {
+          closeFile()
           setCurrentId(null)
           setGoalEditor(null)
           dispatch({ type: 'reset' })
@@ -1372,7 +1381,7 @@ export default function App() {
         setError(errorText(err))
       }
     },
-    [currentId, refreshSessions],
+    [closeFile, currentId, refreshSessions],
   )
 
   // —— 常驻通知（/notices）：主动提醒 / 后台任务事件 / 审批推送；断线自动重连并重同步 ——
@@ -1537,10 +1546,19 @@ export default function App() {
   const pageTitle =
     view === 'chat' ? (companion ? '阿墨' : currentId ? title : '新对话') : VIEW_TITLES[view]
   const approvalCount = approvals.length > 0 ? approvals.length : pendingApprovals
+  const routing = groupRouting ?? (group?.routing as GroupRouting | undefined) ?? 'mention'
+  const mention = (name: string) => mentionRef.current?.(name)
+  const groupExpanded = expandedGroupId === currentId
+  const toggleGroup = () => setExpandedGroupId(groupExpanded ? null : currentId)
 
   // 对话页的输入台：普通对话与角色模式共用（角色模式下关掉输入框上沿的小号立绘）。
   const composer = (
     <Composer
+      workbench={!companion}
+      mentionRef={isGroupSession ? mentionRef : undefined}
+      groupRouting={routing}
+      onToggleGroup={group && !companion ? toggleGroup : undefined}
+      groupExpanded={groupExpanded}
       streaming={active}
       // 空屏也要能打字：发送时会自动建会话（见 `send`）。
       disabled={false}
@@ -1592,23 +1610,31 @@ export default function App() {
             </h2>
             <p className="empty__desc">
               {isGroupSession
-                ? '在下方输入消息：默认 @点名 派发给指定参与者（也可在群聊栏切换路由）；默认只读，需要改文件先在群聊栏领取写任务。'
+                ? routing === 'mention'
+                  ? '点选要发言的成员，再输入任务。'
+                  : routing === 'host'
+                    ? '主持人将负责回复。点击上方成员可切换路由。'
+                    : '全体成员将分别回复。点击上方成员可切换路由。'
                 : currentId
-                  ? '描述你要完成的事，它会规划步骤、调用工具，并把过程留在对话里。'
-                  : '直接说就行：会新建一个会话，把步骤、工具调用和结果都留在对话里。左侧可以翻回以前的会话。'}
+                  ? '说说你的目标，执行过程和结果会保留在这里。'
+                  : '直接输入任务，或从下面选一个开始。'}
             </p>
-            <div className="empty__prompts">
-              {PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  className="empty__prompt"
-                  type="button"
-                  onClick={() => void send(prompt)}
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
+            {isGroupSession ? (
+              group && routing === 'mention' && <GroupMentions group={group} onMention={mention} />
+            ) : (
+              <div className="empty__prompts">
+                {PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    className="empty__prompt"
+                    type="button"
+                    onClick={() => void send(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )
       ) : (
@@ -1650,85 +1676,112 @@ export default function App() {
     </div>
   )
 
-  return (
-    <div className={`app${splitDragging ? ' app--resizing' : ''}`}>
-      <header className="topbar">
+  const consoleMode = view === 'chat' && !companion
+  const goalBar = (
+    <GoalBar
+      goal={goal}
+      task={taskProjection}
+      busy={streaming}
+      onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
+      onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
+    />
+  )
+  const navigation = (section?: 'work' | 'tools') => (
+    <AppNav
+      view={view}
+      section={section}
+      open={navOpen}
+      onClose={() => setNavOpen(false)}
+      onNavigate={navigateTo}
+      running={active}
+      pendingApprovals={approvalCount}
+    />
+  )
+  const topbarActions = (
+    <div className="topbar__actions">
+      {approvalCount > 0 && (
         <button
-          className="icon-btn topbar__menu"
-          onClick={() => setNavOpen(true)}
-          aria-label="打开导航"
-          title="导航"
           type="button"
-        >
-          <Icon name="menu" size={18} />
-        </button>
-
-        <button
-          type="button"
-          className="topbar__brand topbar__brand--btn"
+          className="topbar__signal"
           onClick={openChatEntry}
-          title="回到对话"
+          title="有待审批的工具调用"
         >
-          <span className="topbar__seal" aria-hidden="true" />
-          <span className="topbar__brandname">Universal Agent</span>
+          <span className="topbar__sigdot" aria-hidden="true" />
+          <span>{approvalCount} 个待审批</span>
         </button>
+      )}
+      {active && view !== 'chat' && (
+        <button
+          type="button"
+          className="topbar__signal topbar__signal--run"
+          onClick={openChatEntry}
+          title="当前会话正在执行"
+        >
+          <span className="session-spin" aria-hidden="true" />
+          <span>正在执行</span>
+        </button>
+      )}
+      <NoticeCenter
+        items={noticeLog}
+        history={noticeHistory?.items ?? []}
+        historyAvailable={noticeHistory !== null}
+        ackId={noticeHistory?.ack_id ?? 0}
+        unread={noticeHistory?.unread}
+        persistent={noticeHistory?.persistent ?? false}
+        historyNote={noticeHistory?.note}
+        onAck={(lastId) => {
+          void ackNotices(lastId)
+        }}
+        onClear={() => setNoticeLog([])}
+        onOpenSession={(id) => {
+          switchView('chat')
+          void openSession(id)
+        }}
+      />
+      <button
+        className="icon-btn topbar__theme"
+        onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
+        type="button"
+        title={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
+        aria-label={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
+      >
+        <Icon name={resolvedTheme === 'light' ? 'moon' : 'sun'} size={17} />
+      </button>
+    </div>
+  )
 
-        <span className="topbar__title" title={pageTitle}>
-          {pageTitle}
-        </span>
-        <span className="topbar__spacer" />
-
-        <div className="topbar__actions">
-          {approvalCount > 0 && (
-            <button
-              type="button"
-              className="topbar__signal"
-              onClick={openChatEntry}
-              title="有待审批的工具调用"
-            >
-              <span className="topbar__sigdot" aria-hidden="true" />
-              <span>{approvalCount} 个待审批</span>
-            </button>
-          )}
-          {active && view !== 'chat' && (
-            <button
-              type="button"
-              className="topbar__signal topbar__signal--run"
-              onClick={openChatEntry}
-              title="当前会话正在执行"
-            >
-              <span className="session-spin" aria-hidden="true" />
-              <span>正在执行</span>
-            </button>
-          )}
-          <NoticeCenter
-            items={noticeLog}
-            history={noticeHistory?.items ?? []}
-            historyAvailable={noticeHistory !== null}
-            ackId={noticeHistory?.ack_id ?? 0}
-            unread={noticeHistory?.unread}
-            persistent={noticeHistory?.persistent ?? false}
-            historyNote={noticeHistory?.note}
-            onAck={(lastId) => {
-              void ackNotices(lastId)
-            }}
-            onClear={() => setNoticeLog([])}
-            onOpenSession={(id) => {
-              switchView('chat')
-              void openSession(id)
-            }}
-          />
+  return (
+    <div className={`app${consoleMode ? ' app--console' : ''}${sidebarHidden ? ' app--folded' : ''}${splitDragging ? ' app--resizing' : ''}`}>
+      {!consoleMode && (
+        <header className="topbar">
           <button
-            className="icon-btn topbar__theme"
-            onClick={() => updateAppearance({ ...appearance, colorMode: resolvedTheme === 'light' ? 'dark' : 'light' })}
+            className="icon-btn topbar__menu"
+            onClick={() => setNavOpen(true)}
+            aria-label="打开导航"
+            title="导航"
             type="button"
-            title={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
-            aria-label={resolvedTheme === 'light' ? '切换到深色' : '切换到浅色'}
           >
-            <Icon name={resolvedTheme === 'light' ? 'moon' : 'sun'} size={17} />
+            <Icon name="menu" size={18} />
           </button>
-        </div>
-      </header>
+
+          <button
+            type="button"
+            className="topbar__brand topbar__brand--btn"
+            onClick={openChatEntry}
+            title="回到对话"
+          >
+            <span className="topbar__seal" aria-hidden="true" />
+            <span className="topbar__brandname">Universal Agent</span>
+          </button>
+
+          <span className="topbar__title" title={pageTitle}>
+            {pageTitle}
+          </span>
+          <span className="topbar__spacer" />
+
+          {topbarActions}
+        </header>
+      )}
 
       {flash && (
         <div
@@ -1743,16 +1796,19 @@ export default function App() {
       )}
 
       <div className="app__body">
-        <AppNav
-          view={view}
-          open={navOpen}
-          onClose={() => setNavOpen(false)}
-          onNavigate={navigateTo}
-          running={active}
-          pendingApprovals={approvalCount}
-        />
+        {!consoleMode && navigation()}
         {view === 'chat' && (
           <Sidebar
+            navigation={consoleMode && navigation('work')}
+            tools={consoleMode && navigation('tools')}
+            onCollapse={consoleMode ? () => {
+              setNavOpen(false)
+              setSidebarHidden(true)
+            } : undefined}
+            onCreateGroup={() => {
+              setNavOpen(false)
+              setNewSessionKind('group')
+            }}
             sessions={sessions}
             currentId={currentId}
             open={navOpen}
@@ -1766,7 +1822,7 @@ export default function App() {
             onCreate={() => {
               setNavOpen(false)
               if (companion) exitCompanion()
-              setNewSessionOpen(true)
+              setNewSessionKind('chat')
             }}
             runningId={active ? currentId : null}
             approvalId={approvals.length > 0 ? currentId : null}
@@ -1781,7 +1837,10 @@ export default function App() {
                 ? agentHub.items.filter((item) => item.available && item.enabled)
                 : []
             }
-            onOpenAgents={() => setAgentsOpen(true)}
+            onOpenAgents={() => {
+              setNavOpen(false)
+              setAgentsOpen(true)
+            }}
           />
         )}
         {navOpen && (
@@ -1842,13 +1901,7 @@ export default function App() {
                   {resync}
                 </div>
               )}
-              <GoalBar
-                goal={goal}
-                task={taskProjection}
-                busy={streaming}
-                onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
-                onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
-              />
+              {goalBar}
               <TodoBar todos={todos} />
               <div className="chat" ref={chatRef} onScroll={onScroll}>
                 {chatInner}
@@ -1869,7 +1922,7 @@ export default function App() {
                     root={browseRoot}
                     maximized={false}
                     inline
-                    onPick={openFile}
+                    onPick={(path) => openFile(path, browseRoot)}
                     onMaximize={() => undefined}
                     onClose={closeFile}
                   />
@@ -1893,24 +1946,36 @@ export default function App() {
               )}
               <section className="split__agent" aria-label="智能体">
               <div className="chathead">
+                <button
+                  type="button"
+                  className="icon-btn console-expand"
+                  aria-label="展开侧边栏"
+                  title="展开侧边栏"
+                  onClick={() => {
+                    setSidebarHidden(false)
+                    setNavOpen(true)
+                  }}
+                >
+                  <Icon name="panel" size={17} />
+                </button>
                 {currentId ? (
                   <>
-                    {currentId && (
-                      <button
-                        type="button"
-                        className="chathead__project"
-                        onClick={() => setWorkspaceDialogOpen(true)}
-                        title={
-                          currentMeta?.cwd
-                            ? `工作区：${currentMeta.cwd}（点击更换或取消挂载）`
-                            : '点击选择项目工作区'
-                        }
-                      >
-                        <Icon name="folderOpen" size={13} />
-                        {currentProject ?? '选择工作区'}
-                      </button>
-                    )}
-                    <h2 className="chathead__title">{title}</h2>
+                    <button
+                      type="button"
+                      className="chathead__project"
+                      aria-label={currentProject ?? '选择工作区'}
+                      onClick={() => setWorkspaceDialogOpen(true)}
+                      title={
+                        currentMeta?.cwd
+                          ? `工作区：${currentMeta.cwd}（点击更换或取消挂载）`
+                          : '点击选择项目工作区'
+                      }
+                    >
+                      <Icon name="folderOpen" size={16} />
+                      <span>{currentProject ?? '选择工作区'}</span>
+                      <Icon name="chevronRight" size={13} />
+                    </button>
+                    <h2 className="chathead__title" title={title}>{title}</h2>
                     {active && (
                       <span className="chathead__live" role="status">
                         正在执行…
@@ -1929,7 +1994,29 @@ export default function App() {
                   <h2 className="chathead__title">新对话</h2>
                 )}
                 <span className="chathead__spacer" />
+                {!goal && goalBar}
+                {group && currentId && (
+                  <button
+                    className="console-members"
+                    type="button"
+                    aria-expanded={groupExpanded}
+                    aria-controls="group-controls"
+                    title="成员、路由与写任务"
+                    onClick={toggleGroup}
+                  >
+                    {group.participants.slice(0, 3).map((member) => (
+                      <span key={member.agent_id} aria-hidden="true" title={member.name || member.agent_id}
+                        className={member.agent_id === 'builtin:amo' ? 'amo-mark' : ''}>
+                        {member.agent_id !== 'builtin:amo' && (member.name || member.agent_id)[0]}
+                      </span>
+                    ))}
+                    <b>{group.participants.length} 位成员</b>
+                    {group.paused ? '已暂停' : group.tasks.length > 0 && ` · ${group.tasks.length} 项任务`}
+                    <Icon name="chevronDown" size={13} />
+                  </button>
+                )}
                 <RevertAllChanges sessionId={currentId} />
+                {topbarActions}
                 <button
                   className="icon-btn chathead__action"
                   onClick={toggleInspector}
@@ -1961,35 +2048,31 @@ export default function App() {
                 </div>
               )}
 
-              {/* 目标与计划只在有内容时出现，没内容就不占行；有会话时提供用户侧建/改目标入口。 */}
-              <GoalBar
-                goal={goal}
-                task={taskProjection}
-                busy={streaming}
-                onCreate={currentId ? () => setGoalEditor({ mode: 'create' }) : undefined}
-                onEdit={(target) => setGoalEditor({ mode: 'amend', goal: target })}
-              />
+              {goal && goalBar}
               <TodoBar todos={todos} />
 
               {group && currentId && (
-                <GroupBar
-                  sessionId={currentId}
-                  group={group}
-                  busy={active}
-                  routing={groupRouting ?? (group.routing as GroupRouting)}
-                  onRoutingChange={setGroupRouting}
-                  onChanged={(next, message) => {
-                    setGroup(next)
-                    if (message) showFlash(message)
-                    setRefreshToken((prev) => prev + 1)
-                    void refreshSessions()
-                  }}
-                  onError={(message) => setError(message)}
-                  onRefresh={() => {
-                    setRefreshToken((prev) => prev + 1)
-                    void refreshCurrentDetail(currentId)
-                  }}
-                />
+                <div id="group-controls" hidden={!groupExpanded}>
+                  <GroupBar
+                    sessionId={currentId}
+                    group={group}
+                    busy={active}
+                    routing={routing}
+                    onMention={mention}
+                    onRoutingChange={setGroupRouting}
+                    onChanged={(next, message) => {
+                      setGroup(next)
+                      if (message) showFlash(message)
+                      setRefreshToken((prev) => prev + 1)
+                      void refreshSessions()
+                    }}
+                    onError={(message) => setError(message)}
+                    onRefresh={() => {
+                      setRefreshToken((prev) => prev + 1)
+                      void refreshCurrentDetail(currentId)
+                    }}
+                  />
+                </div>
               )}
 
               <div className="chat" ref={chatRef} onScroll={onScroll}>
@@ -2037,15 +2120,16 @@ export default function App() {
         )
       )}
 
-      {newSessionOpen && (
+      {newSessionKind && (
         <NewSessionDialog
-          onClose={() => setNewSessionOpen(false)}
+          initialKind={newSessionKind}
+          onClose={() => setNewSessionKind(null)}
           onCreate={createSession}
           agents={chatAgents}
           allAgents={agentHub?.items ?? []}
           onRefreshAgents={refreshAgents}
           onOpenAgents={() => {
-            setNewSessionOpen(false)
+            setNewSessionKind(null)
             setAgentsOpen(true)
           }}
           workspacePath={workspacePath}

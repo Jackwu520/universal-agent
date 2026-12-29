@@ -5,6 +5,7 @@ import type { GroupRouting, GroupState, GroupTask } from '../../core/contracts/t
 import { Icon } from '../../shared/Icon'
 
 interface GroupBarProps {
+  onMention?: (name: string) => void
   sessionId: string
   group: GroupState
   /** 群聊正在派发/执行：暂停、领取、合并等操作交给后端返回 409，这里只做按钮禁用提示。 */
@@ -37,6 +38,21 @@ function mentionOf(agentId: string, name: string): string {
   return agentId.startsWith('cli:') ? agentId.slice(4) : name
 }
 
+export function GroupMentions({ group, onMention }: Required<Pick<GroupBarProps, 'group' | 'onMention'>>) {
+  return (
+    <div className="group-mentions" aria-label="点名成员">
+      {group.participants.map(({ agent_id, name }) => {
+        const handle = mentionOf(agent_id, name || agent_id)
+        return (
+          <button type="button" key={agent_id} onClick={() => onMention(handle)}>
+            @{handle}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 function taskTitle(task: GroupTask): string {
   return task.title || task.task_id
 }
@@ -48,6 +64,7 @@ function taskTitle(task: GroupTask): string {
  * 消息正文仍在普通时间线里，审批仍走统一审批卡（聚合了各参与者输出子会话的请求）。
  */
 export function GroupBar({
+  onMention,
   sessionId,
   group,
   busy,
@@ -199,7 +216,18 @@ export function GroupBar({
               }`}
             >
               {active && <span className="session-spin" aria-label={`${name} 正在执行`} />}
-              <span className="group-chip__name">{name}</span>
+              {onMention && routing === 'mention' ? (
+                <button
+                  type="button"
+                  className="group-chip__name"
+                  aria-label={`点名 ${name}`}
+                  onClick={() => onMention(mentionOf(participant.agent_id, name))}
+                >
+                  {name}
+                </button>
+              ) : (
+                <span className="group-chip__name">{name}</span>
+              )}
               <span className="group-chip__role">{isHost ? '主持' : '成员'}</span>
               <span className={`group-chip__mode${isWrite ? ' is-write' : ''}`}>
                 {isWrite ? '可写' : '只读'}

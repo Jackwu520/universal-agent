@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
@@ -11,10 +11,14 @@ import { baseName } from '../../shared/path'
 import { useClickOutside, useEscape } from '../../shared/useDismiss'
 
 /**
- * 会话二级栏：只在对话工作区左侧常驻（主导航在它左边的 AppNav）。
+ * 对话工作区侧栏。普通对话内嵌主导航，角色模式沿用独立导航。
  * 按项目文件夹分组、可折叠，搜索、重命名、删除、运行中/待审批状态点保持不变。
  */
 interface SidebarProps {
+  navigation?: ReactNode
+  tools?: ReactNode
+  onCollapse?: () => void
+  onCreateGroup?: () => void
   sessions: SessionMeta[]
   currentId: string | null
   /** 窄屏抽屉展开态（桌面端常驻）。 */
@@ -89,6 +93,10 @@ function groupOf(
 }
 
 export function Sidebar({
+  navigation,
+  tools,
+  onCollapse,
+  onCreateGroup,
   sessions,
   currentId,
   open,
@@ -145,6 +153,7 @@ export function Sidebar({
     capture: true,
   })
   useEscape(Boolean(menu), closeMenu)
+  useEscape(Boolean(navigation && open && !menu), onClose)
   useEffect(() => {
     if (!menu) return
     window.addEventListener('blur', closeMenu)
@@ -222,30 +231,32 @@ export function Sidebar({
 
   const searching = query.trim().length > 0
 
+  const companionButton = onOpenCompanion && (
+    <button
+      type="button"
+      className={`pinchat${companionActive ? ' is-active' : ''}`}
+      onClick={onOpenCompanion}
+      aria-label="阿墨会话"
+      aria-current={companionActive ? 'page' : undefined}
+      title="阿墨：和人物一起做事"
+    >
+      <span className="pinchat__ava" aria-hidden="true">
+        <img src="/whale-head.png" alt="" draggable={false} />
+      </span>
+      <span className="pinchat__txt">
+        <b>阿墨</b>
+        <span className={`pinchat__state is-${companionMood}`}>
+          <i aria-hidden="true" />
+          {STATUS_TEXT[companionMood]}
+        </span>
+      </span>
+    </button>
+  )
+
   return (
     <aside className={`sidebar${open ? ' is-open' : ''}`} aria-label="会话">
-      {onOpenCompanion && (
-        <button
-          type="button"
-          className={`pinchat${companionActive ? ' is-active' : ''}`}
-          onClick={onOpenCompanion}
-          aria-label="阿墨会话"
-          aria-current={companionActive ? 'page' : undefined}
-          title="阿墨：和人物一起做事"
-        >
-          <span className="pinchat__ava" aria-hidden="true">
-            <img src="/whale-head.png" alt="" draggable={false} />
-          </span>
-          <span className="pinchat__txt">
-            <b>阿墨</b>
-            <span className={`pinchat__state is-${companionMood}`}>
-              <i aria-hidden="true" />
-              {STATUS_TEXT[companionMood]}
-            </span>
-          </span>
-        </button>
-      )}
-      {onOpenAgents && (
+      {!navigation && companionButton}
+      {!navigation && onOpenAgents && (
         <div className="sidebar__agents" aria-label="智能体">
           <div className="sidebar__agents-head">
             <span className="sidebar__eyebrow">智能体</span>
@@ -294,21 +305,26 @@ export function Sidebar({
       )}
       <div className="sidebar__top">
         <div className="sidebar__toprow">
-          <span className="sidebar__eyebrow">会话</span>
+          {navigation ? (
+            <strong className="console-brand"><span className="amo-mark" />Universal Agent</strong>
+          ) : (
+            <span className="sidebar__eyebrow">会话</span>
+          )}
           <button
             className="icon-btn sidebar__close"
-            onClick={onClose}
+            onClick={onCollapse ?? onClose}
             title="收起会话栏"
             aria-label="收起侧边栏"
             type="button"
           >
-            <Icon name="x" size={16} />
+            <Icon name={navigation ? 'panel' : 'x'} size={16} />
           </button>
         </div>
 
         <button className="newchat" onClick={onCreate} type="button">
           <Icon name="plus" size={16} />
           新建会话
+          {navigation && <kbd aria-hidden="true">Ctrl I</kbd>}
         </button>
 
         <label className="searchbox">
@@ -316,7 +332,7 @@ export function Sidebar({
           <input
             className="searchbox__input"
             data-sidebar-search
-            placeholder="搜索会话、项目"
+            placeholder={navigation ? '搜索会话' : '搜索会话、项目'}
             aria-label="搜索会话"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -339,8 +355,25 @@ export function Sidebar({
         </label>
       </div>
 
+      {navigation && (
+        <div className="console-links">
+          <div className="console-collaboration">
+            <button type="button" onClick={onCreateGroup} title="新建多智能体群聊">
+              <Icon name="users" size={17} />智能体协作
+            </button>
+            <button type="button" className="icon-btn" onClick={onOpenAgents}
+              aria-label="发现更多" title="发现和管理本机智能体">
+              <Icon name="sliders" size={15} />
+            </button>
+          </div>
+          {navigation}
+          <button type="button" onClick={() => onViewFiles?.()} title="浏览工作区文件">
+            <Icon name="book" size={17} />工作区文件
+          </button>
+        </div>
+      )}
       <nav className="session-list" aria-label="会话列表">
-        <div className="session-list__label">历史会话</div>
+        <div className="session-list__label">{navigation ? '会话与项目' : '历史会话'}</div>
         {visible.length === 0 && (
           <div className="session-empty">
             <Icon name="message" size={18} />
@@ -488,7 +521,11 @@ export function Sidebar({
       </nav>
 
       <div className="sidebar__footer">
-        <span className="sidebar__count">{sessions.length} 个会话</span>
+        {navigation ? (
+          <>{companionButton}{tools}</>
+        ) : (
+          <span className="sidebar__count">{sessions.length} 个会话</span>
+        )}
       </div>
 
       {menu &&

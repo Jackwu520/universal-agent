@@ -49,6 +49,7 @@ export function GoalBar({ goal, task, onCreate, onEdit, busy = false }: GoalBarP
           <button
             type="button"
             className="goal__action"
+            aria-label="设定目标"
             onClick={onCreate}
             disabled={busy}
             title={busy ? '会话正在运行一轮，结束后才能设定目标' : '设定目标与权威验收条件'}

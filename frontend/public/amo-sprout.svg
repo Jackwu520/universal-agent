@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 76 63" fill="none" aria-hidden="true">
+    <defs>
+     <linearGradient id="shell" x1="25%" x2="75%" y1="0%" y2="100%"><stop stop-color="#f8fff8"/><stop offset=".62" stop-color="#c5e7db"/><stop offset="1" stop-color="#6eac9d"/></linearGradient>
+     <linearGradient id="face" x2="0" y2="1"><stop stop-color="#143e39"/><stop offset="1" stop-color="#0b2427"/></linearGradient>
+    </defs>
+    <g stroke="#297364" stroke-width="1.4" stroke-linejoin="round">
+     <path d="M37 18q-2-9 5-12" stroke-width="2.5"/><path d="M39 10Q41 0 54 3Q51 13 39 10Z" fill="#70c69a"/>
+     <path d="M36 13Q25 16 24 6Q35 5 36 13Z" fill="#359971"/>
+     <rect x="4" y="29" width="68" height="17" rx="8" fill="#368476"/>
+     <rect x="9" y="14" width="58" height="43" rx="20" fill="url(#shell)"/>
+     <rect x="15" y="21" width="46" height="29" rx="14" fill="url(#face)"/>
+     <path d="M16 25Q24 14 43 18" stroke="white" opacity=".8" stroke-width="2" stroke-linecap="round"/>
+     <rect x="13" y="50" width="15" height="11" rx="5.5" fill="url(#shell)"/>
+     <rect x="48" y="50" width="15" height="11" rx="5.5" fill="url(#shell)"/>
+    </g>
+    <g class="eyes" stroke="#77f6cd" stroke-width="3" stroke-linecap="round"><path d="M25 35q3-7 7 0M44 35q3-7 7 0"/></g>
+    <path d="M35 39q3 4 6 0" stroke="#bcffe5" stroke-width="1.7" stroke-linecap="round"/>
+    <path d="M23 39h4m22 0h4" stroke="#fdad91" stroke-width="2.6" stroke-linecap="round"/>
+   </svg>

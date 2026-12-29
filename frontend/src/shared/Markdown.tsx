@@ -1,5 +1,5 @@
 import { cloneElement, isValidElement, useRef, useState, type ReactElement, type ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
 import remarkGfm from 'remark-gfm'
 
@@ -16,7 +16,7 @@ export function Markdown({ text }: { text: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-        components={{ pre: CodeBlock, table: TableBlock, code: InlineCode }}
+        components={{ pre: CodeBlock, table: TableBlock, code: InlineCode, p: Paragraph }}
       >
         {normalizeOrderedLists(text)}
       </ReactMarkdown>
@@ -66,7 +66,7 @@ export function normalizeOrderedLists(text: string): string {
  * 比少一个链接糟糕得多，所以字符集用白名单、扩展名用白名单，两条都要过。
  * 裸文本路径（没反引号）不处理：正则拆自由文本的误伤没法兜住。
  */
-const FILE_REF_CHARS = /^[\w.\-~:/\\]+$/
+const FILE_REF_CHARS = /^[\w.\-~:/\\\p{Script=Han}]+$/u
 
 const FILE_REF_EXTENSIONS = new Set([
   // 代码
@@ -97,6 +97,17 @@ function looksLikeFilePath(raw: string): boolean {
   return FILE_REF_EXTENSIONS.has(last.slice(dot + 1).toLowerCase())
 }
 
+// 仅当整段由行内文件路径组成时使用卡片排版，句子中的文件仍是行内引用。
+const Paragraph: Components['p'] = ({ node, children }) => {
+  const filesOnly = node?.children.every((child) => {
+    if (child.type === 'text') return !child.value.trim()
+    if (child.type !== 'element' || child.tagName !== 'code') return false
+    const [text] = child.children
+    return text?.type === 'text' && looksLikeFilePath(text.value)
+  })
+  return <p className={filesOnly ? 'md__files' : undefined}>{children}</p>
+}
+
 /**
  * 行内 code。react-markdown v10 没有 inline prop：块级 code 是 `pre > code`，
  * 块级标记由 CodeBlock 注入 `data-md-block`（highlight 检测不出语言时块级没有
@@ -123,7 +134,8 @@ function InlineCode({
     <button
       type="button"
       className="md__fileref"
-      title={`在右侧文件抽屉预览 ${path}`}
+      title={`在工作区预览 ${path}`}
+      data-format={path.split('.').pop()?.toUpperCase()}
       aria-label={`预览文件 ${path}`}
       onClick={() => requestOpenFile(path)}
     >

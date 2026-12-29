@@ -40,8 +40,10 @@ export function AssistantMessage({
     <div className={`msg${embedded ? ' msg--embedded' : ''}`}>
       {!embedded && <div className="msg__avatar" aria-hidden="true" />}
       <div className="msg__body">
-        {(item.senderName || item.sender) && (
+        {item.senderName || item.sender ? (
           <div className="msg__sender">{item.senderName || item.sender}</div>
+        ) : !embedded && (
+          <div className="msg__sender msg__sender--default">Universal Agent</div>
         )}
         {/* 思维链默认折叠：它是过程，不是结论。但保留入口，出问题时要能回看。 */}
         {showToggle && (

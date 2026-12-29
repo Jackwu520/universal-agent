@@ -31,6 +31,7 @@ export interface NewSessionInput {
 }
 
 interface NewSessionDialogProps {
+  initialKind?: 'chat' | 'group'
   onClose: () => void
   /** 创建成功后由调用方关闭弹层；失败时抛错，这里显示原因。 */
   onCreate: (input: NewSessionInput) => Promise<void>
@@ -67,6 +68,7 @@ const ROUTINGS: Array<{ value: GroupRouting; label: string; hint: string }> = [
  * 创建时选择参与者、路由方式与轮次预算；默认只读，需要改文件在群聊里领取写任务。
  */
 export function NewSessionDialog({
+  initialKind = 'chat',
   onClose,
   onCreate,
   agents = [],
@@ -75,7 +77,7 @@ export function NewSessionDialog({
   onOpenAgents,
   workspacePath = null,
 }: NewSessionDialogProps) {
-  const [kind, setKind] = useState<'chat' | 'group'>('chat')
+  const [kind, setKind] = useState(initialKind)
   const [title, setTitle] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)

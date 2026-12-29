@@ -619,6 +619,25 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.queryByRole('separator', { name: '调整代码工作区与智能体的宽度' })).toBeNull()
   })
 
+  it('恢复会话文件深链后，切换会话会收起旧预览并清除 URL 中的文件', async () => {
+    window.history.replaceState({}, '', '/?session=s1&file=README.md')
+    apiMocks.listSessions.mockResolvedValue([
+      { ...META, cwd: '/repo' },
+      { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' },
+    ])
+    apiMocks.file.mockResolvedValue({
+      kind: 'text', content: 'hello', size: 5, lines: 1, mime: 'text/markdown', truncated: false,
+    })
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    expect(screen.getByRole('region', { name: '代码工作区' })).toBeInTheDocument()
+    fireEvent.click(await screen.findByText('另一个项目'))
+    expect(screen.queryByRole('region', { name: '代码工作区' })).toBeNull()
+    const url = new URL(window.location.href)
+    expect(url.searchParams.get('session')).toBe('s2')
+    expect(url.searchParams.has('file')).toBe(false)
+  })
+
   it('?view=ops：旧操作台链接兼容进入 系统设置 › 记忆与数据；通知中心展示后端历史并上报已读游标', async () => {
     window.history.replaceState({}, '', '/?view=ops')
     apiMocks.noticesHistory.mockResolvedValue({

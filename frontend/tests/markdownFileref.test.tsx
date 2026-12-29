@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import { Markdown } from '../src/shared/Markdown'
 import { OPEN_FILE_EVENT } from '../src/shared/bus'
@@ -16,6 +16,17 @@ function captureOpenFile(): { paths: () => string[]; stop: () => void } {
 }
 
 describe('Markdown 正文里的文件路径（点击 → 右侧文件抽屉）', () => {
+  it('独立的中文文档路径显示为文件卡片，行内路径保持原位', async () => {
+    const capture = captureOpenFile()
+    render(<Markdown text={'`学习指南.html` `文档/学习指南.md`\n\n另见 `README.md`'} />)
+    expect(document.querySelectorAll('.md__files .md__fileref')).toHaveLength(2)
+    const md = screen.getByRole('button', { name: '预览文件 文档/学习指南.md' })
+    expect(md).toHaveAttribute('data-format', 'MD')
+    await userEvent.click(md)
+    expect(capture.paths()).toEqual(['文档/学习指南.md'])
+    capture.stop()
+  })
+
   it('行内 code 是文件路径 → 渲染为按钮，点击派发 open-file', async () => {
     const capture = captureOpenFile()
     render(<Markdown text={'已写好 `two_sum.py` 并运行通过'} />)

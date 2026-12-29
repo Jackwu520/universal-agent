@@ -6,6 +6,9 @@ import { defineConfig } from 'vite'
 const BACKEND = process.env.UA_BACKEND ?? 'http://127.0.0.1:8000'
 const API_ROUTES = [
   '/sessions',
+  '/models',
+  '/agenthub',
+  '/worktrees',
   '/tools',
   '/skills',
   '/workspace',

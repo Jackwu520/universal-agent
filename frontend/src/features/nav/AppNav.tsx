@@ -24,6 +24,8 @@ const TOOL_ITEMS: NavItem[] = [
 
 interface AppNavProps {
   view: View
+  /** 对话页将工作入口与工具入口嵌入会话栏。 */
+  section?: 'work' | 'tools'
   /** 窄屏抽屉是否展开（桌面端常驻）。 */
   open: boolean
   onClose: () => void
@@ -37,6 +39,7 @@ interface AppNavProps {
 
 export function AppNav({
   view,
+  section,
   open,
   onClose,
   onNavigate,
@@ -44,7 +47,7 @@ export function AppNav({
   pendingApprovals,
 }: AppNavProps) {
   // 窄屏抽屉打开时按 Esc 收起（和旧侧栏一致的行为）。
-  useEscape(open, onClose)
+  useEscape(open && !section, onClose)
 
   const renderItem = (item: NavItem) => {
     const isActive = item.target === view
@@ -55,10 +58,13 @@ export function AppNav({
         type="button"
         className={`navrail__item${isActive ? ' is-on' : ''}`}
         aria-current={isActive ? 'page' : undefined}
+        title={item.label}
         onClick={() => onNavigate(item.target)}
       >
         <Icon name={item.icon} size={20} className="navrail__icon" />
-        <span className="navrail__label">{item.label}</span>
+        <span className="navrail__label">
+          {item.label}{section && item.target === 'tasks' && <span aria-hidden="true">中心</span>}
+        </span>
         {isChat && pendingApprovals > 0 && (
           <span
             className="navrail__badge"
@@ -73,6 +79,15 @@ export function AppNav({
           <span className="session-spin navrail__spin" role="status" aria-label="对话运行中" />
         )}
       </button>
+    )
+  }
+
+  if (section) {
+    const tools = section === 'tools'
+    return (
+      <nav className={tools ? 'console-tools' : 'console-work'} aria-label={tools ? '工具' : '主导航'}>
+        {(tools ? TOOL_ITEMS : WORK_ITEMS.filter((item) => item.target !== view)).map(renderItem)}
+      </nav>
     )
   }
 
