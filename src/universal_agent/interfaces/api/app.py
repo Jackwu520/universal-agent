@@ -44,6 +44,7 @@ from universal_agent.agent.loop import (
     Agent,
     AgentStatus,
 )
+from universal_agent.agent.loop_support import TurnResult
 from universal_agent.agent.runtime_events import (
     EVENT_ASSISTANT,
     EVENT_CHUNK,
@@ -240,11 +241,12 @@ from universal_agent.session.goal import (
     SessionGoalService,
     fold_goal,
 )
-from universal_agent.session.log import Participant, SessionLog
+from universal_agent.session.log import SessionLog
 from universal_agent.session.projection import (
     goal_of,
     latest_todos,
 )
+from universal_agent.session.store import Participant
 from universal_agent.skill.skill import SkillError
 from universal_agent.task.driver import (
     DRIVER_INBOX_SOURCE,
@@ -2245,9 +2247,10 @@ def create_app(
                 raise GroupError(
                     "WRITE_TOKEN_REQUIRED", "该参与者没有写令牌：请先领取写任务", status=409
                 )
-            workdir: Path | None = Path(str(active_task.get("worktree") or ""))
-            if not workdir.is_dir():  # noqa: ASYNC240
+            worktree_dir = Path(str(active_task.get("worktree") or ""))
+            if not worktree_dir.is_dir():  # noqa: ASYNC240
                 raise GroupError("WORKTREE_MISSING", "写任务的 worktree 不存在或已归档", status=409)
+            workdir: Path | None = worktree_dir
         else:
             workdir = _session_workspace(log, rt)
             if card_id is None:
@@ -2559,7 +2562,7 @@ def create_app(
         text: str,
         *,
         emit: Callable[[str, Any], Awaitable[None]],
-    ) -> Any:
+    ) -> TurnResult:
         """跑一轮外部智能体单聊（调用方已持有会话 turn 锁）。"""
         agent_id = log.meta.agent_id
         if not agent_id:  # pragma: no cover - 调用方只在已绑定时进入
@@ -3009,10 +3012,10 @@ def create_app(
                     except GroupError as exc:
                         raise _group_http_error(exc) from exc
                 if probe_log.meta.agent_id:
-                    result = await _run_external_session(
+                    external_result = await _run_external_session(
                         rt, session_id, probe_log, payload.text, emit=_noop_emit
                     )
-                    return result.model_dump(mode="json")
+                    return external_result.model_dump(mode="json")
                 log, agent = await _resident(
                     rt, session_id, permission=payload.permission, max_steps=payload.max_steps
                 )

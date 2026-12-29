@@ -29,7 +29,7 @@ def _git(root: Path, *args: str) -> bytes:
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        result = subprocess.run(
+        result: subprocess.CompletedProcess[bytes] = subprocess.run(
             command,
             cwd=root,
             env=env,

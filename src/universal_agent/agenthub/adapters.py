@@ -128,13 +128,6 @@ def _prompt_via_stdin(prompt: str) -> bool:
     return len(prompt) > _PROMPT_ARGV_LIMIT or "\n" in prompt or "\r" in prompt
 
 
-def _prompt_via_stdin(prompt: str) -> bool:
-    """提示词是否改走 stdin：过长，或含换行（Windows `.cmd` 垫片经 cmd.exe 解析时
-    引号内的换行会被截断/注入命令，多行群聊上下文必须走 stdin 才可靠）。
-    """
-    return len(prompt) > _PROMPT_ARGV_LIMIT or "\n" in prompt or "\r" in prompt
-
-
 # —— 公共解析助手 ——
 
 

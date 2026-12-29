@@ -265,7 +265,7 @@ class McpStdioClient:
                 # Windows 下 node.exe / cmd.exe 子进程默认弹黑色控制台窗口，
                 # 桌面版双击启动时会闪一堆黑框；CREATE_NO_WINDOW 只隐藏窗口，
                 # stdio 管道照常工作（stderr 仍由 _drain_stderr 收集）。
-                popen_kwargs: dict[str, object] = {}
+                popen_kwargs: dict[str, Any] = {}
                 if os.name == "nt":
                     popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 self._proc = await asyncio.create_subprocess_exec(

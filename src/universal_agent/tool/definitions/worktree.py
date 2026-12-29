@@ -72,7 +72,7 @@ class WorktreeService(Protocol):
         base_ref: str = "",
     ) -> dict[str, Any]: ...
 
-    def list(self, *, session_id: str) -> dict[str, Any]: ...
+    def list_snapshots(self, *, session_id: str) -> dict[str, Any]: ...
 
     async def stat(self, *, session_id: str, snapshot_id: str) -> dict[str, Any]: ...
 
@@ -283,7 +283,7 @@ async def _worktree_manage(ctx: ToolContext, args: WorktreeArgs) -> ToolOutcome:
                     session_id=ctx.session_id, label=args.label.strip(), reason=args.reason
                 )
         elif action == "list":
-            result = service.list(session_id=ctx.session_id)
+            result = service.list_snapshots(session_id=ctx.session_id)
         else:
             if not args.snapshot_id.strip():
                 return _invalid(

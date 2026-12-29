@@ -107,7 +107,10 @@ async def test_git_worktree_uses_fixed_commit_and_keeps_changes_after_archive(
     assert "-hello" in preview["patch"] and "+Git branch change" in preview["patch"]
     assert "-remove me" in preview["patch"] and "+untracked change" in preview["patch"]
     assert "保留原工作区" not in preview["patch"]
-    assert env.new_manager().list(session_id="s1")["snapshots"][0]["branch"] == result["branch"]
+    assert (
+        env.new_manager().list_snapshots(session_id="s1")["snapshots"][0]["branch"]
+        == result["branch"]
+    )
     assert (await env.manager.stat(session_id="s2", snapshot_id=snapshot_id))["code"] == "denied"
 
     archived = await env.manager.discard(session_id="s1", snapshot_id=snapshot_id, reason="")
@@ -133,7 +136,7 @@ async def test_invalid_git_ref_leaves_route_and_branches_intact(tmp_path: Path) 
     )
     assert result["ok"] is False
     assert env.current == env.source
-    assert env.manager.list(session_id="s1")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="s1")["snapshots"] == []
     assert await asyncio.to_thread(_git, env.source, "branch", "--list", "ua/*") == ""
 
 
@@ -164,7 +167,7 @@ async def test_cancelled_git_creation_archives_worktree_without_switching(
         with pytest.raises(asyncio.CancelledError):
             await pending
     assert env.current == env.source
-    assert env.manager.list(session_id="s1")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="s1")["snapshots"] == []
     [archived] = env.trash_entries()
     assert (
         await asyncio.to_thread(_git, archived / "cancel", "branch", "--show-current")
@@ -429,7 +432,7 @@ async def test_create_aborts_over_scale_limit_and_archives_partial(
     assert env.switch_calls == []
     assert env.routed == []
     assert await env.cwd_of("s1") == str(env.source)
-    assert env.manager.list(session_id="s1")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="s1")["snapshots"] == []
     assert env.manager.managed_roots() == frozenset()
 
 
@@ -445,7 +448,7 @@ async def test_create_second_snapshot_for_same_session_blocked(tmp_path: Path) -
     assert second["code"] == "blocked"
     assert first["snapshot_id"] in second["error"]
     assert len(env.switch_calls) == 1
-    assert len(env.manager.list(session_id="s1")["snapshots"]) == 1
+    assert len(env.manager.list_snapshots(session_id="s1")["snapshots"]) == 1
 
 
 async def test_create_unknown_session_not_found(tmp_path: Path) -> None:
@@ -455,7 +458,7 @@ async def test_create_unknown_session_not_found(tmp_path: Path) -> None:
 
     assert result == {"ok": False, "code": "not_found", "error": "会话不存在：ghost"}
     assert env.switch_calls == []
-    assert env.manager.list(session_id="ghost")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="ghost")["snapshots"] == []
 
 
 async def test_create_empty_session_invalid(tmp_path: Path) -> None:
@@ -477,7 +480,7 @@ async def test_create_switch_failure_rolls_back_registry_and_archives(tmp_path: 
     assert result["code"] == "failed"
     assert "切换" in result["error"]
     assert env.registry()["snapshots"] == {}
-    assert env.manager.list(session_id="s1")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="s1")["snapshots"] == []
     assert env.manager.managed_roots() == frozenset()
     entries = env.trash_entries()
     assert len(entries) == 1 and "_partial" in entries[0].name
@@ -648,7 +651,7 @@ async def test_discard_restores_source_archives_snapshot_and_never_rmtree(
     assert record["discard_reason"] == "收工"
     assert record["archived_to"] == str(archived)
     assert env.manager.managed_roots() == frozenset()
-    listed = env.manager.list(session_id="s1")["snapshots"]
+    listed = env.manager.list_snapshots(session_id="s1")["snapshots"]
     assert [item["status"] for item in listed] == [DISCARDED]
     again = await env.manager.discard(
         session_id="s1", snapshot_id=created["snapshot_id"], reason=""
@@ -702,7 +705,7 @@ async def test_registry_reloads_across_manager_instances(tmp_path: Path) -> None
     created = await env.manager.create(session_id="s1", label="snap", reason="")
 
     reloaded = env.new_manager()
-    listed = reloaded.list(session_id="s1")
+    listed = reloaded.list_snapshots(session_id="s1")
 
     assert listed["ok"] is True
     assert listed["current_root"] == str(_resolved(created["path"]))
@@ -712,7 +715,7 @@ async def test_registry_reloads_across_manager_instances(tmp_path: Path) -> None
     assert item["current"] is True
     assert item["status"] == ACTIVE
     assert reloaded.managed_roots() == frozenset({_resolved(created["path"])})
-    assert env.manager.list(session_id="other")["snapshots"] == []
+    assert env.manager.list_snapshots(session_id="other")["snapshots"] == []
 
 
 async def test_corrupt_registry_is_tolerated_and_rewritten(tmp_path: Path) -> None:
@@ -722,7 +725,7 @@ async def test_corrupt_registry_is_tolerated_and_rewritten(tmp_path: Path) -> No
     env.registry_path.write_text("{ not json", encoding="utf-8")
 
     with_corrupt = env.new_manager()
-    assert with_corrupt.list(session_id="s1") == {
+    assert with_corrupt.list_snapshots(session_id="s1") == {
         "ok": True,
         "snapshots": [],
         "current_root": str(env.source),

@@ -26,7 +26,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 # —— 与 ipc.h 保持一致的常量 ——
 
@@ -129,8 +129,12 @@ assert L2dFrameHeader.buffer_seq.offset == 40
 assert L2dFrameHeader.reserved.offset == 48
 
 
+# Windows 专属 ctypes 成员：非 Windows 的 typeshed 没有 get_last_error。
+_get_last_error: Any = getattr(ctypes, "get_last_error", None)
+
 # ———————————————————————————— Win32 映射 ————————————————————————————
 
+_k32: Any
 if sys.platform == "win32":
     from ctypes import wintypes
 
@@ -164,11 +168,11 @@ class _Mapping:
         access = _FILE_MAP_READ | (_FILE_MAP_WRITE if writable else 0)
         handle = _k32.OpenFileMappingW(access, False, name)
         if not handle:
-            raise IpcError(f"打开映射 {name} 失败（helper 未启动？err={ctypes.get_last_error()}）")
+            raise IpcError(f"打开映射 {name} 失败（helper 未启动？err={_get_last_error()}）")
         try:
             view = _k32.MapViewOfFile(handle, access, 0, 0, 0)
             if not view:
-                raise IpcError(f"映射视图 {name} 失败（err={ctypes.get_last_error()}）")
+                raise IpcError(f"映射视图 {name} 失败（err={_get_last_error()}）")
             self._view = int(view)
         finally:
             _k32.CloseHandle(handle)
@@ -449,83 +453,84 @@ class Live2dHelper:
         if self.running and self.frames is not None and self.control is not None:
             return True
         self.error = ""
-        if sys.platform != "win32":
-            self.error = "Live2D helper 只在 Windows 上可用"
-            return False
-        if not self.exe.is_file():
-            self.error = f"找不到 {self.exe}"
-            return False
-        if not self.model.is_file():
-            self.error = f"找不到模型 {self.model}"
-            return False
-        args = [
-            str(self.exe),
-            "--model",
-            str(self.model),
-            "--width",
-            str(self.width),
-            "--height",
-            str(self.height),
-            "--fps",
-            str(self.fps),
-            "--zoom",
-            f"{self.zoom:.4f}",
-            "--offset-x",
-            f"{self.offset_x:.4f}",
-            "--offset-y",
-            f"{self.offset_y:.4f}",
-            "--parent-pid",
-            str(os.getpid()),
-        ]
-        if self.log_path is not None:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            args += ["--log", str(self.log_path)]
-        self._proc = subprocess.Popen(
-            args,
-            cwd=str(self.exe.parent),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=_CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-        )
-        deadline = time.monotonic() + timeout
-        try:
-            while time.monotonic() < deadline:
-                rc = self._proc.poll()
-                if rc is not None:
-                    self.error = f"helper 已退出（code={rc}）"
-                    self._close_maps()
-                    return False
-                if self.frames is None:
-                    try:
-                        self.frames = SharedFrames()
-                    except IpcError:
-                        time.sleep(0.05)
-                        continue
-                try:
-                    info = self.frames.header()
-                except IpcError:
-                    time.sleep(0.05)
-                    continue
-                if info.state == HelperState.RUNNING:
-                    if self.control is None:
+        if sys.platform == "win32":
+            if not self.exe.is_file():
+                self.error = f"找不到 {self.exe}"
+                return False
+            if not self.model.is_file():
+                self.error = f"找不到模型 {self.model}"
+                return False
+            args = [
+                str(self.exe),
+                "--model",
+                str(self.model),
+                "--width",
+                str(self.width),
+                "--height",
+                str(self.height),
+                "--fps",
+                str(self.fps),
+                "--zoom",
+                f"{self.zoom:.4f}",
+                "--offset-x",
+                f"{self.offset_x:.4f}",
+                "--offset-y",
+                f"{self.offset_y:.4f}",
+                "--parent-pid",
+                str(os.getpid()),
+            ]
+            if self.log_path is not None:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                args += ["--log", str(self.log_path)]
+            self._proc = subprocess.Popen(
+                args,
+                cwd=str(self.exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+            deadline = time.monotonic() + timeout
+            try:
+                while time.monotonic() < deadline:
+                    rc = self._proc.poll()
+                    if rc is not None:
+                        self.error = f"helper 已退出（code={rc}）"
+                        self._close_maps()
+                        return False
+                    if self.frames is None:
                         try:
-                            self.control = SharedControl()
+                            self.frames = SharedFrames()
                         except IpcError:
                             time.sleep(0.05)
                             continue
-                    return True
-                if info.state == HelperState.ERROR:
-                    self.error = "helper 加载模型失败（详见日志）"
-                    self.kill()
-                    return False
-                time.sleep(0.02)
-            self.error = f"等待 helper 就绪超时（{timeout:.0f}s）"
-            self.kill()
+                    try:
+                        info = self.frames.header()
+                    except IpcError:
+                        time.sleep(0.05)
+                        continue
+                    if info.state == HelperState.RUNNING:
+                        if self.control is None:
+                            try:
+                                self.control = SharedControl()
+                            except IpcError:
+                                time.sleep(0.05)
+                                continue
+                        return True
+                    if info.state == HelperState.ERROR:
+                        self.error = "helper 加载模型失败（详见日志）"
+                        self.kill()
+                        return False
+                    time.sleep(0.02)
+                self.error = f"等待 helper 就绪超时（{timeout:.0f}s）"
+                self.kill()
+                return False
+            except Exception:
+                self.kill()
+                raise
+        else:
+            self.error = "Live2D helper 只在 Windows 上可用"
             return False
-        except Exception:
-            self.kill()
-            raise
 
     def send(
         self,

@@ -94,7 +94,9 @@ def _call_id(event: SessionEvent) -> str:
     # tool/result 的关联 ID 只在校验后的消息体内（不读顶层），其余事件在 data 顶层。
     if event.type is SessionEventType.TOOL_RESULT:
         message = event.message()
-        return message_tool_call_id(message) if isinstance(message, ToolResultMessage) else ""
+        return (
+            (message_tool_call_id(message) or "") if isinstance(message, ToolResultMessage) else ""
+        )
     return event.tool_call_id(message="none") or ""
 
 

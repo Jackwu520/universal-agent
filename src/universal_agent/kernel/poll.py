@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 from universal_agent.kernel.clock import Clock
@@ -19,9 +19,13 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def start_poll(
-    coro_factory: Callable[[], Awaitable[None]], *, task_name: str
+    coro_factory: Callable[[], Coroutine[Any, Any, None]], *, task_name: str
 ) -> asyncio.Task[None]:
-    """创建带明确任务名的后台轮询任务（由调用方管理幂等启停）。"""
+    """创建带明确任务名的后台轮询任务（由调用方管理幂等启停）。
+
+    `asyncio.create_task` 只接受协程：工厂必须是 `async def` 调用（返回 Coroutine），
+    不能是任意 `Awaitable`（Future 等），在类型上就钉住。
+    """
     return asyncio.create_task(coro_factory(), name=task_name)
 
 

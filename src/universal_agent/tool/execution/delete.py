@@ -561,7 +561,9 @@ class DeleteExecutor:
                 ("lpszProgressTitle", ctypes.c_wchar_p),
             ]
 
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        # 非 Windows 的 typeshed 没有 WinDLL；本方法只在 Windows 被调用。
+        win_dll: Any = getattr(ctypes, "WinDLL", None)
+        shell32 = win_dll("shell32", use_last_error=True)
         shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
         shell32.SHFileOperationW.restype = ctypes.c_int
         op = SHFILEOPSTRUCTW()

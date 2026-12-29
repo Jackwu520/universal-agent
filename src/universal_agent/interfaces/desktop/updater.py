@@ -92,7 +92,10 @@ def _manifest_via_api(timeout: float) -> dict[str, Any]:
         ),
         timeout=timeout,
     ) as resp:
-        return json.loads(resp.read(64 * 1024).decode("utf-8"))
+        payload = json.loads(resp.read(64 * 1024).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("latest.json 不是 JSON 对象")
+    return payload
 
 
 def fetch_manifest(url: str | None = None, timeout: float = 6.0) -> dict[str, Any]:
@@ -228,14 +231,16 @@ def _wait_pid(pid: int, timeout_s: float = 45.0) -> None:
     """等触发更新的后端进程真正退出，避免安装器撞上文件占用。"""
     if pid <= 0:
         return
-    kernel = ctypes.windll.kernel32
-    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-    if not handle:
-        return
-    try:
-        kernel.WaitForSingleObject(handle, int(timeout_s * 1000))
-    finally:
-        kernel.CloseHandle(handle)
+    if sys.platform == "win32":
+        windll: Any = getattr(ctypes, "windll", None)
+        kernel: Any = windll.kernel32
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return
+        try:
+            kernel.WaitForSingleObject(handle, int(timeout_s * 1000))
+        finally:
+            kernel.CloseHandle(handle)
 
 
 def apply_update(setup: Path, target: Path, *, wait_pid: int = 0, launch: bool = True) -> int:

@@ -85,6 +85,7 @@ from universal_agent.session.repair import (
     UncertainCallTracker,
     call_signature,
 )
+from universal_agent.session.store import SessionMeta
 from universal_agent.subagent.tools import (
     SubagentRequest,
     SubagentResult,
@@ -665,6 +666,10 @@ class RuntimeSupport:
         self, target_session: str, text: str, *, from_session: str
     ) -> dict[str, Any]:
         """向同工作区另一会话发送一条用户消息并运行一轮；实现在 `Runtime`。"""
+        raise NotImplementedError
+
+    async def _session_meta_exact(self, session_id: str) -> SessionMeta | None:
+        """按会话 id 精确匹配 meta；实现在 `Runtime._session_meta_exact`。"""
         raise NotImplementedError
 
     async def ask_user(

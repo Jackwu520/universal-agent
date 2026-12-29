@@ -1267,11 +1267,12 @@ class MemorySource(ContextSource):
         return "相关记忆：\n" + "\n".join(lines)
 
 
-def rule_usage_chars(store: MemoryStore, scopes: Collection[str]) -> int:
+def rule_usage_chars(store: MemoryStore, scopes: Collection[str] | None) -> int:
     """当前规则占用的注入预算（与 `_rule_section` 同一套算式、同一个 scope 集合）。
 
-    `scopes` **必填**：漏传是 `TypeError`，而不是静默退化成"全域统计"。两者算错的
-    方向不对称——统计偏小会让"写成功的规则其实注入不了"悄悄发生（正是 `RULE_BUDGET_CHARS`
+    `scopes` **必填**（漏传是 `TypeError`，而不是静默退化成"全域统计"）；`None` 的
+    语义与 `store.rules(scopes=None)` 一致——不按作用域筛（低层 API 的"全部"）。
+    统计偏小会让"写成功的规则其实注入不了"悄悄发生（正是 `RULE_BUDGET_CHARS`
     要防的那件事），偏大只是无谓地拒写。
     """
     return sum(len(memory_line(record)) + 1 for record in store.rules(scopes=scopes))

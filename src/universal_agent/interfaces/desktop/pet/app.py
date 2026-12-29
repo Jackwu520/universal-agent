@@ -730,25 +730,26 @@ def _acquire_single_instance(home: Path) -> bool:
     命名互斥体由桌宠进程持有至退出；主窗口关闭不影响它，右键「退出桌宠」才释放。
     """
     global _PET_MUTEX_HANDLE
-    if sys.platform != "win32":
-        return True
-    import ctypes
-    import hashlib
-    from ctypes import wintypes
+    if sys.platform == "win32":
+        import ctypes
+        import hashlib
+        from ctypes import wintypes
 
-    digest = hashlib.sha1(str(home.resolve()).encode("utf-8")).hexdigest()[:16]
-    name = f"Local\\UniversalAgentPet_{digest}"
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    handle = kernel32.CreateMutexW(None, False, name)
-    if not handle:
+        digest = hashlib.sha1(str(home.resolve()).encode("utf-8")).hexdigest()[:16]
+        name = f"Local\\UniversalAgentPet_{digest}"
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, False, name)
+        if not handle:
+            return True
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            kernel32.CloseHandle(handle)
+            return False
+        _PET_MUTEX_HANDLE = handle
         return True
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        kernel32.CloseHandle(handle)
-        return False
-    _PET_MUTEX_HANDLE = handle
-    return True
+    else:
+        return True
 
 
 def _resolve_backend(
@@ -896,85 +897,88 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_autostart(args)
     if args.snapshot:
         return _snapshot(Path(args.snapshot))
-    if sys.platform != "win32":
+    if sys.platform == "win32":
+        try:
+            from universal_agent.interfaces.desktop.pet import win32
+            from universal_agent.interfaces.desktop.pet.render import Renderer
+        except ImportError as exc:
+            print(f"缺少依赖：{exc}。请安装 Pillow：pip install Pillow", file=sys.stderr)
+            return 2
+
+        resolved = _resolve_backend(args.home, args.host, allow_spawn=not args.no_spawn)
+        if resolved is None:
+            return 1
+        base_url, home, data_dir = resolved
+        if not _acquire_single_instance(home):
+            return 0
+        win32.dpi_aware()
+        from universal_agent.interfaces.api.server import read_control
+
+        info = read_control(data_dir)
+        if info is None:
+            print("读不到后端控制凭据（backend.json）。", file=sys.stderr)
+            return 1
+        client = BackendClient(base_url, str(info["token"]))
+
+        bounds = win32.virtual_screen_rect()
+        left, top, width, height = bounds
+        view = Rect(float(left), float(top), float(width), float(height))
+        pl, pt, pw, ph = win32.primary_monitor_rect()
+        anchor = Rect(float(pl), float(pt), float(pw), float(ph))
+        scene = Scene(view, anchor=anchor)
+        renderer = Renderer(_SPRITE, (width, height))
+        events: EventQueue = queue.Queue()
+        controller = PetController(client, events, home=home, data_dir=data_dir, host=args.host)
+
+        stage: Live2dStage | None = None
+        if not args.no_live2d:
+            candidate = Live2dStage(now=time.time())
+            try:
+                if candidate.start():
+                    stage = candidate
+                else:
+                    print(f"Live2D 没起来，先用静态立绘：{candidate.error}", file=sys.stderr)
+            except Exception as exc:
+                print(f"Live2D 初始化失败，先用静态立绘：{exc}", file=sys.stderr)
+                with contextlib.suppress(Exception):
+                    candidate.stop()
+
+        app_ref: dict[str, PetApp] = {}
+        overlay = win32.PetOverlayWindow(
+            bounds=bounds,
+            on_hit_test=lambda x, y: (
+                app_ref["app"].on_hit_test(x, y) if "app" in app_ref else False
+            ),
+            on_mouse=lambda kind, x, y: (
+                app_ref["app"].on_mouse(kind, x, y) if "app" in app_ref else None
+            ),
+            on_hotkey=lambda: app_ref["app"].on_hotkey() if "app" in app_ref else None,
+        )
+
+        def on_submit(text: str) -> None:
+            if "app" in app_ref:
+                app_ref["app"].submit_text(text)
+
+        def on_cancel() -> None:
+            if "app" in app_ref:
+                app_ref["app"].input_cancelled()
+
+        input_bar = win32.InputBar(bounds=bounds, on_submit=on_submit, on_cancel=on_cancel)
+        app = PetApp(
+            scene=scene,
+            renderer=renderer,
+            win32_mod=win32,
+            overlay=overlay,
+            input_bar=input_bar,
+            controller=controller,
+            bounds=bounds,
+            stage=stage,
+        )
+        app_ref["app"] = app
+        return app.run()
+    else:
         print("桌宠（透明覆盖层）目前只在 Windows 上可用。", file=sys.stderr)
         return 2
-    try:
-        from universal_agent.interfaces.desktop.pet import win32
-        from universal_agent.interfaces.desktop.pet.render import Renderer
-    except ImportError as exc:
-        print(f"缺少依赖：{exc}。请安装 Pillow：pip install Pillow", file=sys.stderr)
-        return 2
-
-    resolved = _resolve_backend(args.home, args.host, allow_spawn=not args.no_spawn)
-    if resolved is None:
-        return 1
-    base_url, home, data_dir = resolved
-    if not _acquire_single_instance(home):
-        return 0
-    win32.dpi_aware()
-    from universal_agent.interfaces.api.server import read_control
-
-    info = read_control(data_dir)
-    if info is None:
-        print("读不到后端控制凭据（backend.json）。", file=sys.stderr)
-        return 1
-    client = BackendClient(base_url, str(info["token"]))
-
-    bounds = win32.virtual_screen_rect()
-    left, top, width, height = bounds
-    view = Rect(float(left), float(top), float(width), float(height))
-    pl, pt, pw, ph = win32.primary_monitor_rect()
-    anchor = Rect(float(pl), float(pt), float(pw), float(ph))
-    scene = Scene(view, anchor=anchor)
-    renderer = Renderer(_SPRITE, (width, height))
-    events: EventQueue = queue.Queue()
-    controller = PetController(client, events, home=home, data_dir=data_dir, host=args.host)
-
-    stage: Live2dStage | None = None
-    if not args.no_live2d:
-        candidate = Live2dStage(now=time.time())
-        try:
-            if candidate.start():
-                stage = candidate
-            else:
-                print(f"Live2D 没起来，先用静态立绘：{candidate.error}", file=sys.stderr)
-        except Exception as exc:
-            print(f"Live2D 初始化失败，先用静态立绘：{exc}", file=sys.stderr)
-            with contextlib.suppress(Exception):
-                candidate.stop()
-
-    app_ref: dict[str, PetApp] = {}
-    overlay = win32.PetOverlayWindow(
-        bounds=bounds,
-        on_hit_test=lambda x, y: app_ref["app"].on_hit_test(x, y) if "app" in app_ref else False,
-        on_mouse=lambda kind, x, y: (
-            app_ref["app"].on_mouse(kind, x, y) if "app" in app_ref else None
-        ),
-        on_hotkey=lambda: app_ref["app"].on_hotkey() if "app" in app_ref else None,
-    )
-
-    def on_submit(text: str) -> None:
-        if "app" in app_ref:
-            app_ref["app"].submit_text(text)
-
-    def on_cancel() -> None:
-        if "app" in app_ref:
-            app_ref["app"].input_cancelled()
-
-    input_bar = win32.InputBar(bounds=bounds, on_submit=on_submit, on_cancel=on_cancel)
-    app = PetApp(
-        scene=scene,
-        renderer=renderer,
-        win32_mod=win32,
-        overlay=overlay,
-        input_bar=input_bar,
-        controller=controller,
-        bounds=bounds,
-        stage=stage,
-    )
-    app_ref["app"] = app
-    return app.run()
 
 
 if __name__ == "__main__":  # pragma: no cover

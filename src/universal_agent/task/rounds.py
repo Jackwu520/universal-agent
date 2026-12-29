@@ -247,7 +247,7 @@ async def settle_task_cancellation(
         return None
     actor_value = actor.value if isinstance(actor, TaskActor) else str(actor)
     try:
-        result = await approvals.cancel_for_task_settlement(
+        result: dict[str, Any] | None = await approvals.cancel_for_task_settlement(
             task_id,
             reason,
             actor=actor_value,

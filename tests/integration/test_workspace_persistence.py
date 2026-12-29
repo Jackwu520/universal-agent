@@ -119,7 +119,7 @@ async def test_agent_edits_and_runs_git_in_worktree_after_restart(
         assert result is not None and result.reason is TurnEndReason.COMPLETED
         assert [request.tool for request in approval.requests] == ["worktree_manage"]
         assert first.worktrees is not None
-        [worktree] = first.worktrees.list(session_id=str(log.session_id))["snapshots"]
+        [worktree] = first.worktrees.list_snapshots(session_id=str(log.session_id))["snapshots"]
         target = Path(worktree["path"])
         assert first.execution.workspace.root == target
     finally:

@@ -35,46 +35,51 @@ def launch_command(home: Path | None = None) -> str:
 
 def install(home: Path | None = None) -> tuple[bool, str]:
     """登记（覆盖）当前用户的开机自启项。返回 `(是否成功, 人话说明)`。"""
-    if sys.platform != "win32":
-        return False, "开机自启目前只支持 Windows。"
-    import winreg
+    if sys.platform == "win32":
+        import winreg
 
-    command = launch_command(home)
-    try:
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, command)
-    except OSError as exc:
-        return False, f"写入开机自启失败：{exc}"
-    return True, f"已设置开机只启动桌宠（不弹工作台）：{command}\n点一下桌宠即可打开工作台。"
+        command = launch_command(home)
+        try:
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, command)
+        except OSError as exc:
+            return False, f"写入开机自启失败：{exc}"
+        return True, f"已设置开机只启动桌宠（不弹工作台）：{command}\n点一下桌宠即可打开工作台。"
+    else:
+        return False, "开机自启目前只支持 Windows。"
 
 
 def uninstall() -> tuple[bool, str]:
     """移除当前用户的开机自启项；本来没有也算成功。"""
-    if sys.platform != "win32":
-        return False, "开机自启目前只支持 Windows。"
-    import winreg
+    if sys.platform == "win32":
+        import winreg
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            winreg.DeleteValue(key, VALUE_NAME)
-    except FileNotFoundError:
-        return True, "本来就没有登记开机自启。"
-    except OSError as exc:
-        return False, f"移除开机自启失败：{exc}"
-    return True, "已取消开机自启。"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, VALUE_NAME)
+        except FileNotFoundError:
+            return True, "本来就没有登记开机自启。"
+        except OSError as exc:
+            return False, f"移除开机自启失败：{exc}"
+        return True, "已取消开机自启。"
+    else:
+        return False, "开机自启目前只支持 Windows。"
 
 
 def status() -> tuple[bool, str]:
     """查看当前是否登记了桌宠开机自启。返回 `(是否已登记, 说明)`。"""
-    if sys.platform != "win32":
-        return False, "开机自启目前只支持 Windows。"
-    import winreg
+    if sys.platform == "win32":
+        import winreg
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
-            value, _kind = winreg.QueryValueEx(key, VALUE_NAME)
-    except FileNotFoundError:
-        return False, "未登记开机自启（登录后不会自动启动桌宠）。"
-    except OSError as exc:
-        return False, f"读取开机自启失败：{exc}"
-    return True, f"已登记开机自启：{value}"
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
+                value, _kind = winreg.QueryValueEx(key, VALUE_NAME)
+        except FileNotFoundError:
+            return False, "未登记开机自启（登录后不会自动启动桌宠）。"
+        except OSError as exc:
+            return False, f"读取开机自启失败：{exc}"
+        return True, f"已登记开机自启：{value}"
+    else:
+        return False, "开机自启目前只支持 Windows。"

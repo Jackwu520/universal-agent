@@ -65,6 +65,7 @@ from universal_agent.model.types import (
     ReasoningDelta,
     TextBlock,
     TextDelta,
+    ToolCallBlock,
     ToolResultMessage,
     Usage,
 )
@@ -212,7 +213,7 @@ async def run_external_turn(
     async def flush_segment() -> None:
         if not segment_text and not segment_reasoning:
             return
-        blocks: list[TextBlock | ReasoningBlock] = []
+        blocks: list[TextBlock | ReasoningBlock | ToolCallBlock] = []
         if segment_reasoning:
             blocks.append(ReasoningBlock(text="".join(segment_reasoning)))
         if segment_text:

@@ -58,6 +58,14 @@ import sys
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
+# Windows 专属 ctypes 成员：非 Windows 的 typeshed 没有这几个名字（WinDLL /
+# get_last_error / FormatError），而本模块在非 Windows 上根本不会走到这些实现
+# （入口要么 fail-closed，要么只用 pandas-free 的子集）。从 getattr 取成 Any，
+# 让类型检查在 Linux/Windows 上都能过而不必把整文件包进平台分支。
+_WinDLL: Any = getattr(ctypes, "WinDLL", None)
+_get_last_error: Any = getattr(ctypes, "get_last_error", None)
+_FormatError: Any = getattr(ctypes, "FormatError", None)
+
 SETUP_FAILED_EXIT_CODE = 126
 SETUP_FAILED_MARKER = "SANDBOX_SETUP_FAILED"
 
@@ -366,8 +374,8 @@ if TYPE_CHECKING or os.name == "nt":
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
-    k32: Any = ctypes.WinDLL("kernel32", use_last_error=True)
-    adv: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32: Any = _WinDLL("kernel32", use_last_error=True)
+    adv: Any = _WinDLL("advapi32", use_last_error=True)
 
     k32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
     k32.OpenProcessToken.restype = ctypes.c_int
@@ -486,8 +494,8 @@ if TYPE_CHECKING or os.name == "nt":
 
 
 def _winerr(prefix: str) -> str:
-    err = int(ctypes.get_last_error())
-    return f"{prefix}: winerror={err} ({ctypes.FormatError(err).strip()})"
+    err = int(_get_last_error())
+    return f"{prefix}: winerror={err} ({_FormatError(err).strip()})"
 
 
 def workspace_restrict_sid(workspace: str) -> str:
@@ -529,9 +537,9 @@ def _sddl_to_sd(sddl: str, stage: str) -> ctypes.c_void_p:
     if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, 1, ctypes.byref(sd), None
     ):
-        err = int(ctypes.get_last_error())
+        err = int(_get_last_error())
         raise SandboxSetupError(
-            stage, f"bad SDDL {sddl!r}: winerror={err} ({ctypes.FormatError(err).strip()})", err
+            stage, f"bad SDDL {sddl!r}: winerror={err} ({_FormatError(err).strip()})", err
         )
     return sd
 
@@ -592,7 +600,7 @@ def prepare_workspace(workspace: str, restrict_sid: str | None = None) -> str:
             raise SandboxSetupError(
                 "workspace_label",
                 f"SetNamedSecurityInfoW(LABEL, Low) failed on {ws}: winerror={rc} "
-                f"({ctypes.FormatError(rc).strip()}); needs WRITE_OWNER on the directory",
+                f"({_FormatError(rc).strip()}); needs WRITE_OWNER on the directory",
                 rc,
             )
     finally:
@@ -667,12 +675,12 @@ def make_sandbox_token(
             if not adv.SetTokenInformation(
                 token, TOKEN_INTEGRITY_LEVEL_CLASS, ctypes.byref(label), size
             ):
-                err = int(ctypes.get_last_error())
+                err = int(_get_last_error())
                 k32.CloseHandle(token)
                 raise SandboxSetupError(
                     "set_token_integrity_low",
                     f"SetTokenInformation(TokenIntegrityLevel=Low): winerror={err} "
-                    f"({ctypes.FormatError(err).strip()})",
+                    f"({_FormatError(err).strip()})",
                 )
         finally:
             k32.LocalFree(low_sid)
@@ -691,7 +699,7 @@ def create_kill_on_close_job() -> int:
     if not k32.SetInformationJobObject(
         job, JOB_OBJECT_EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
     ):
-        err = int(ctypes.get_last_error())
+        err = int(_get_last_error())
         k32.CloseHandle(job)
         raise SandboxSetupError("set_job_info", f"SetInformationJobObject: winerror={err}", err)
     return int(job)
@@ -780,15 +788,15 @@ def run_in_sandbox(cmdline: str, workspace: str, *, low: bool = True) -> int:
         in_h = out_h = err_h = None
 
         if not k32.AssignProcessToJobObject(job, pi.hProcess):
-            err = int(ctypes.get_last_error())
+            err = int(_get_last_error())
             k32.TerminateProcess(pi.hProcess, 1)
             raise SandboxSetupError(
                 "assign_job",
-                f"AssignProcessToJobObject: winerror={err} ({ctypes.FormatError(err).strip()})",
+                f"AssignProcessToJobObject: winerror={err} ({_FormatError(err).strip()})",
                 err,
             )
         if int(k32.ResumeThread(pi.hThread)) == 0xFFFFFFFF:
-            err = int(ctypes.get_last_error())
+            err = int(_get_last_error())
             k32.TerminateProcess(pi.hProcess, 1)
             raise SandboxSetupError("resume_thread", f"ResumeThread: winerror={err}", err)
         k32.CloseHandle(pi.hThread)

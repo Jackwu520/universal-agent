@@ -242,7 +242,7 @@ class SessionLog:
         blocks: list[TextBlock | ImageBlock] = [TextBlock(text=text)]
         blocks.extend(images)
         message = UserMessage(content=blocks, program_note=program_note)
-        data = {"message": message_payload(message)}
+        data: dict[str, JsonValue] = {"message": message_payload(message)}
         if extra:
             data.update(dict(extra))
         return self.append(SessionEventType.USER_MESSAGE, data)

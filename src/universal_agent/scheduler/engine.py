@@ -356,6 +356,8 @@ class UnifiedScheduler:
                     detail="stale_trigger",
                 )
                 continue
+            if schedule is None:  # pragma: no cover - 定义缺失已被 stale 判定拦下
+                continue
             if (
                 schedule.id in recovered
                 or schedule.status is not ScheduleStatus.ACTIVE

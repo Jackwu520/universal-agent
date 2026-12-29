@@ -1979,7 +1979,7 @@ class Runtime(RuntimeSupport):
         只认白名单键：`UA_LLM_API_KEY` 优先于 `OPENAI_API_KEY` 别名；
         其余已登记变量不会注入这里，避免把用户私密值扩散到环境映射。
         """
-        store = getattr(self, "env_store", None)
+        store = self.env_store
         if store is None:
             return None
         for name in ("UA_LLM_API_KEY", "OPENAI_API_KEY"):

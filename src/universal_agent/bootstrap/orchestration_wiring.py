@@ -487,7 +487,7 @@ class OrchestrationService:
         return task, None
 
     def _start_or_already_running(
-        self, record: dict[str, Any], spawner: SubagentSpawner | None
+        self, record: dict[str, Any], spawner: SubagentSpawner
     ) -> dict[str, Any] | None:
         """清空 last_error 并启动驱动；驱动已在运行时返回原“已在运行中”提示。"""
         record["last_error"] = ""
@@ -637,6 +637,7 @@ class OrchestrationService:
         record, failed = self._resolve_or_fail(session_id, orchestration_id)
         if failed is not None:
             return failed
+        assert record is not None  # `_resolve_or_fail` 保证 record/failed 恰有一个非空
         task = self._tasks.get(str(record["task_id"]))
         steps_by_id = {step.id: step for step in task.plan.steps} if task is not None else {}
         attempts: Mapping[str, Any] = (
@@ -697,6 +698,7 @@ class OrchestrationService:
         record, failed = self._resolve_or_fail(session_id, orchestration_id)
         if failed is not None:
             return failed
+        assert record is not None  # `_resolve_or_fail` 保证 record/failed 恰有一个非空
         if action == "start":
             return self._control_start(record, spawner)
         if action == "pause":
@@ -729,7 +731,7 @@ class OrchestrationService:
                 "conflict",
                 f'编排 {orch_id} 已暂停（paused），请用 orchestration_control(action="resume") 继续',
             )
-        if not callable(spawner):
+        if spawner is None or not callable(spawner):
             return _fail("blocked", "当前上下文没有可用的子代理派发通道，无法启动编排驱动")
         task, failed = self._ensure_startable_task(record, "启动")
         if failed is not None:
@@ -800,7 +802,7 @@ class OrchestrationService:
                 "changed": True,
                 "message": "编排已恢复：驱动继续派发后续批次",
             }
-        if not callable(spawner):
+        if spawner is None or not callable(spawner):
             return _fail(
                 "blocked",
                 "编排驱动不在运行且当前上下文没有可用的子代理派发通道，无法恢复；请在主会话执行 resume",
@@ -870,7 +872,7 @@ class OrchestrationService:
             return _fail("invalid", "action=retry 必须提供 batch_id（要重试的批次 id）")
         if self._batch_by_id(record, target) is None:
             return _fail("invalid", f"编排 {orch_id} 中没有批次 {target!r}")
-        if not callable(spawner):
+        if spawner is None or not callable(spawner):
             return _fail("blocked", "当前上下文没有可用的子代理派发通道，无法重试批次")
         if self._driver_alive(orch_id):
             return _fail(

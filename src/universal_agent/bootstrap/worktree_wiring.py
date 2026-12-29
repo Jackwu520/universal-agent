@@ -229,7 +229,7 @@ class WorktreeManager:
                 return str(record["session_id"]), Path(str(record["source_workspace"]))
         return None
 
-    def list(self, *, session_id: str) -> dict[str, Any]:
+    def list_snapshots(self, *, session_id: str) -> dict[str, Any]:
         """列出本会话的快照记录（含已归档），标出当前工作区对应的那条。"""
         current = self._safe_current_root()
         snapshots: list[dict[str, Any]] = []

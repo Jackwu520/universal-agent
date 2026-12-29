@@ -145,7 +145,7 @@ def resolve_mentions(prompt: str, participants: Sequence[Participant]) -> list[s
     """按参与者在提示词里出现的顺序解析 `@点名`（支持完整 id、后缀与显示名）。"""
     text = prompt or ""
     lowered = text.lower()
-    matched: list[str] = []
+    matched: list[tuple[int, str]] = []
     for participant in participants:
         tokens = _match_tokens(participant)
         hit = any(f"@{token}" in lowered for token in tokens if token)
@@ -367,13 +367,19 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
         if operation == "submit":
             entry["status"] = "submitted"
             entry["summary"] = str(data.get("summary") or "")
-            entry["files"] = list(data.get("files") or [])
+            raw_files = data.get("files")
+            entry["files"] = (
+                [str(item) for item in raw_files] if isinstance(raw_files, list) else []
+            )
             entry["diff"] = str(data.get("diff") or "")
             entry["diff_truncated"] = bool(data.get("diff_truncated"))
             entry["submitted_at"] = str(data.get("created_at") or event.ts.isoformat())
         elif operation == "merge":
             entry["status"] = "merged"
-            entry["change_ids"] = list(data.get("change_ids") or [])
+            raw_change_ids = data.get("change_ids")
+            entry["change_ids"] = (
+                [str(item) for item in raw_change_ids] if isinstance(raw_change_ids, list) else []
+            )
             entry["note"] = data.get("note")
             entry["merged_at"] = str(data.get("created_at") or event.ts.isoformat())
         elif operation == "reject":
@@ -384,7 +390,10 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
 
 
 def find_task(tasks: Sequence[dict[str, Any]], task_id: str) -> dict[str, Any] | None:
-    return next((item for item in tasks if item.get("task_id") == task_id), None)
+    for item in tasks:
+        if item.get("task_id") == task_id:
+            return item
+    return None
 
 
 def active_task_for_participant(
@@ -393,7 +402,11 @@ def active_task_for_participant(
     *,
     statuses: frozenset[str] = TASK_OPEN_STATUSES,
 ) -> dict[str, Any] | None:
-    for item in reversed(list(tasks)):
+    ordered: list[dict[str, Any]] = list(tasks)
+    for index in range(len(ordered) - 1, -1, -1):
+        # 不用 `reversed()`：当前 typeshed 下 `reversed(list[dict…])` 被推断成 Any，
+        # 返回值会丢掉类型信息（mypy 报 no-any-return）。
+        item = ordered[index]
         if item.get("participant") == participant and item.get("status") in statuses:
             return item
     return None
