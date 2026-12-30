@@ -1,0 +1,106 @@
+"""多智能体编排域：任务台账、结算判定、监督器与看护。
+
+独立于外部 Agent CLI 接入（`agenthub`）：本域只认任务/派发/门禁/邮件这些
+编排事实与状态机，不知道具体是哪家 CLI 在干活。分两层：
+
+- `core`：纯逻辑（状态闭集、标识、worker 收尾块解析、结算与活性判定），只用标准库；
+- `store`：独立 SQLite 持久化（`orchestration.db`），所有状态迁移都在这一层。
+
+HTTP 接线在 `interfaces/api/app.py`，群聊事件投影在 `agenthub/group.py`。
+"""
+
+from __future__ import annotations
+
+from universal_agent.orchestration.core import (
+    DEFAULT_DEAD_GRACE_SECONDS,
+    DEFAULT_DISPATCH_TIMEOUT,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY,
+    DEFAULT_STALL_SECONDS,
+    DISPATCH_STATUSES,
+    FAILURE_ABORTED,
+    FAILURE_BLOCKED,
+    FAILURE_ERROR,
+    FAILURE_ESCALATION,
+    FAILURE_LOST,
+    FAILURE_STALLED,
+    FAILURE_TIMEOUT,
+    FAILURE_UNREPORTED,
+    FAILURE_WORKER_FAILED,
+    GATE_STATUSES,
+    LIVENESS_OK,
+    LIVENESS_STALLED,
+    LIVENESS_TIMEOUT,
+    MESSAGE_TYPES,
+    REPORT_END,
+    REPORT_START,
+    RUN_STATUSES,
+    TASK_STATUSES,
+    WORKER_OUTCOMES,
+    OrchestrationError,
+    SettlementPlan,
+    WorkerReport,
+    classify_liveness,
+    deps_satisfied,
+    duration_seconds,
+    iso_after,
+    message_payload,
+    new_id,
+    parse_worker_report,
+    plan_settlement,
+    retry_due,
+    run_status_for,
+    split_worker_report,
+    valid_id,
+)
+from universal_agent.orchestration.store import (
+    DB_FILE_NAME,
+    SCHEMA_VERSION,
+    OrchestrationStore,
+)
+
+__all__ = [
+    "DB_FILE_NAME",
+    "DEFAULT_DEAD_GRACE_SECONDS",
+    "DEFAULT_DISPATCH_TIMEOUT",
+    "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_RETRY_DELAY",
+    "DEFAULT_STALL_SECONDS",
+    "DISPATCH_STATUSES",
+    "FAILURE_ABORTED",
+    "FAILURE_BLOCKED",
+    "FAILURE_ERROR",
+    "FAILURE_ESCALATION",
+    "FAILURE_LOST",
+    "FAILURE_STALLED",
+    "FAILURE_TIMEOUT",
+    "FAILURE_UNREPORTED",
+    "FAILURE_WORKER_FAILED",
+    "GATE_STATUSES",
+    "LIVENESS_OK",
+    "LIVENESS_STALLED",
+    "LIVENESS_TIMEOUT",
+    "MESSAGE_TYPES",
+    "REPORT_END",
+    "REPORT_START",
+    "RUN_STATUSES",
+    "SCHEMA_VERSION",
+    "TASK_STATUSES",
+    "WORKER_OUTCOMES",
+    "OrchestrationError",
+    "OrchestrationStore",
+    "SettlementPlan",
+    "WorkerReport",
+    "classify_liveness",
+    "deps_satisfied",
+    "duration_seconds",
+    "iso_after",
+    "message_payload",
+    "new_id",
+    "parse_worker_report",
+    "plan_settlement",
+    "retry_due",
+    "run_status_for",
+    "split_worker_report",
+    "valid_id",
+]

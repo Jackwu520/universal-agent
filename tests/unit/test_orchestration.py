@@ -8,8 +8,8 @@ from typing import Any
 
 import pytest
 
-from universal_agent.agenthub import orchestration as orch
-from universal_agent.agenthub.orchestration_store import DB_FILE_NAME, OrchestrationStore
+from universal_agent.orchestration import core as orch
+from universal_agent.orchestration.store import DB_FILE_NAME, OrchestrationStore
 
 
 @pytest.fixture
@@ -738,7 +738,7 @@ def test_review_note_feedback_to_worker(store: OrchestrationStore) -> None:
 def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
     import sqlite3
 
-    from universal_agent.agenthub.orchestration_store import _SCHEMA_V1
+    from universal_agent.orchestration.store import _SCHEMA_V1
 
     data = tmp_path / "data"
     data.mkdir(parents=True, exist_ok=True)

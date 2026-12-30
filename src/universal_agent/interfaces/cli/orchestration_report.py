@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agenthub.orchestration_store import OrchestrationStore
+from universal_agent.orchestration.store import OrchestrationStore
 
 
 def resolve_data_dir(explicit: str | Path | None = None) -> Path:

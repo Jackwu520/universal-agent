@@ -10,7 +10,7 @@
 - 所有状态迁移都在本层（`start_dispatch` / `settle_dispatch` / `resolve_gate`），
   调用方只能通过方法改状态，不直接碰 SQL。
 
-结算判定（`plan_settlement`）在 `orchestration.py`（纯函数，可单测）；本层只负责落库。
+结算判定（`plan_settlement`）在 `core.py`（纯函数，可单测）；本层只负责落库。
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from universal_agent.agenthub.orchestration import (
+from universal_agent.orchestration.core import (
     DEFAULT_DEAD_GRACE_SECONDS,
     DEFAULT_DISPATCH_TIMEOUT,
     DEFAULT_MAX_ATTEMPTS,

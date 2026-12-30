@@ -9,7 +9,7 @@
 - `Message`：派发/汇报/升级/门禁等编排邮件（收件箱事实，不是模型 surface）；
 - `DecisionGate`：阻塞任务直到有人拍板的问题（第一次决议生效）。
 
-持久化在 `orchestration_store.py`（独立 SQLite）；HTTP 接线在 `interfaces/api/app.py`。
+持久化在 `store.py`（独立 SQLite）；HTTP 接线在 `interfaces/api/app.py`。
 本模块不依赖 FastAPI / Runtime / 存储，方便单测。
 """
 

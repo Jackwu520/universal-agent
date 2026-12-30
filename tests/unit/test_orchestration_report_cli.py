@@ -13,9 +13,9 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from universal_agent.agenthub.orchestration_store import OrchestrationStore
 from universal_agent.interfaces.cli import orchestration_report as report_client
 from universal_agent.interfaces.cli.cli import app as cli_app
+from universal_agent.orchestration.store import OrchestrationStore
 
 
 class _StubBackend:

@@ -27,7 +27,7 @@
 | 1–2 | `model` · `security` | 模型接入与路由 / 权限档位、审批、敏感特性 |
 | 3–4 | `tool` · `config` · `observability` | 工具运行时与配置 / 执行、日志、指标 |
 | 5–8 | `memory` · `session` · `experience` · `context` | 长期记忆 / 会话事实 / 经验 / 上下文装配 |
-| 9–10 | `agent` · `skill` · `attachment` · `task` · `subagent` | 主循环、技能、附件、任务、子智能体 |
+| 9–10 | `agent` · `skill` · `attachment` · `orchestration` · `agenthub` · `task` · `subagent` | 主循环、技能、附件、多智能体编排、外部编码 CLI 接入与群聊、任务、子智能体 |
 | 11–12 | `scheduler` · `event` · `heartbeat` · `notification` | 调度、事件、心跳、通知 |
 | 13 | `proactive` · `world` · `integration` | 主动体系、外部世界、外部接入 |
 | 14 | `mcp` · `voice` | MCP 协议接入、本地语音引擎 |
