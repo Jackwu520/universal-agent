@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
-from fakes.fake_llm import FakeLlm, text_stream
+from fakes.fake_llm import FakeLlm, text_stream, tool_stream
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.app import create_app
@@ -3411,3 +3411,111 @@ async def test_orchestration_message_waiting_delivery_reply_to_and_resume_prompt
             for e in events
         )
         assert all("===WORKER_QUESTION===" not in json.dumps(e, ensure_ascii=False) for e in events)
+
+
+async def test_builtin_agent_drives_orchestration_with_tools(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """内置 `builtin:amo` 用 orchestration_* 工具驱动编排（M4 任务 #24）。
+
+    - 群聊顶层：调 `orchestration_task_create(assignee="amo")` 建任务并自动派发；
+    - 监督器把任务派发给内置 worker：它调 `orchestration_report` 结算任务；
+    - 前置条件：Runtime 与 AppState 共用同一编排台账、内置技能 `orchestration` 常驻、
+      提示词分别注入【编排工具】/【编排通道】。
+    """
+    monkeypatch.setenv("UA_ORCH_SUPERVISOR_INTERVAL", "0.05")
+    monkeypatch.setenv("UA_ORCH_RETRY_DELAY", "0.05")
+    app = await _build_app(
+        tmp_path,
+        [],
+        scripts=[
+            # 1) 顶层内置协调者：调 orchestration_task_create（assignee=amo）。
+            tool_stream(
+                [
+                    (
+                        "call-task",
+                        "orchestration_task_create",
+                        {"spec": "汇总一条结论", "title": "内置任务", "assignee": "amo"},
+                    )
+                ]
+            ),
+            text_stream("已安排任务"),
+            # 2) 监督器派发给内置 worker：调 orchestration_report 结算。
+            tool_stream(
+                [
+                    (
+                        "call-report",
+                        "orchestration_report",
+                        {"outcome": "succeeded", "summary": "工具驱动完成"},
+                    )
+                ]
+            ),
+            text_stream("完成"),
+        ],
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        runtime = app.state.ua_runtime
+        # Runtime 持有编排台账（HTTP 视图稍后读到的就是工具写进的同一份）。
+        assert runtime.orchestration is not None
+        # 内置技能常驻且可被发现。
+        assert "orchestration" in runtime.skills.discoverable_names
+        assert runtime.skills.get("orchestration") is not None
+
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "builtin:amo"}], title="内置编排群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        dispatched = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "安排一件事", "targets": ["builtin:amo"]},
+            headers=headers,
+        )
+        assert dispatched.status_code == 200, dispatched.text
+        body = dispatched.json()
+        assert body["results"][0]["participant"] == "builtin:amo"
+        assert body["results"][0]["status"] == "completed"
+        assert body["results"][0]["text"] == "已安排任务"
+
+        view = await _wait_orchestration(
+            client,
+            sid,
+            headers,
+            lambda payload: any(
+                t["assignee"] == "builtin:amo" and t["status"] == "completed"
+                for t in payload["tasks"]
+            ),
+        )
+        task = next(t for t in view["tasks"] if t["assignee"] == "builtin:amo")
+        assert task["title"] == "内置任务"
+        assert task["status"] == "completed"
+        assert task["result"] == "工具驱动完成"
+        assert len(task["dispatches"]) == 1
+        assert task["dispatches"][0]["outcome"] == "succeeded"
+
+        # 提示词：顶层内置成员带【编排工具】，内置 worker 带【编排通道】+ 派发 id。
+        detail = client.get(f"/sessions/{sid}", headers=headers)
+        assert detail.status_code == 200, detail.text
+        events = detail.json().get("events", [])
+        output_sessions = [
+            str(event["data"].get("output_session") or "")
+            for event in events
+            if event.get("type") == "group/turn" and event["data"].get("output_session")
+        ]
+        assert len(output_sessions) >= 2
+        prompts: list[str] = []
+        for sub_sid in output_sessions:
+            sub = client.get(f"/sessions/{sub_sid}", headers=headers)
+            assert sub.status_code == 200, sub.text
+            prompts.append(json.dumps(sub.json(), ensure_ascii=False))
+        blob = "\n".join(prompts)
+        assert "【编排工具】" in blob
+        assert "orchestration_task_create" in blob
+        assert "【编排通道】" in blob
+        assert "orchestration_report" in blob
+        assert str(task["dispatches"][0]["id"]) in blob

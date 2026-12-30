@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     from universal_agent.memory.store import MemoryStore
     from universal_agent.model.prompt import ContextSource
     from universal_agent.model.registry import LlmRegistry, ModelSelection
+    from universal_agent.orchestration import OrchestrationStore
     from universal_agent.proactive.service import ProactiveEngine
     from universal_agent.scheduler.reminders import ReminderScheduler
     from universal_agent.security.env_store import EnvVarStore
@@ -616,6 +617,9 @@ class RuntimeSupport:
     # 多智能体编排（P1-C2）：记录落 `<data_dir>/task_batches/`，驱动复用统一任务 DAG
     # 与既有子代理 spawner；`Runtime.__init__` 在 unified_tasks 之后立即装配。
     task_batches: TaskBatchService
+    # 群聊多智能体编排台账（`<data_dir>/orchestration.db`）：Runtime 与 API 宿主共享同一
+    # 实例（`orchestration_*` 工具经服务袋拿它，监督器/HTTP 走同一份事实）。
+    orchestration: OrchestrationStore
     # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
     # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
     _live_subagents: dict[str, Agent]
@@ -709,6 +713,7 @@ class RuntimeSupport:
         subject: str | None = None,
         max_chars_override: int | None = None,
         is_subagent: bool = False,
+        orchestration_dispatch: Mapping[str, object] | None = None,
     ) -> Agent:
         raise NotImplementedError
 
@@ -1193,6 +1198,7 @@ class RuntimeSupport:
         subject: str | None = None,
         max_chars_override: int | None = None,
         is_subagent: bool = False,
+        orchestration_dispatch: Mapping[str, object] | None = None,
     ) -> tuple[ToolExecutor, dict[str, object], AgentConfig]:
         """造**这一轮**要用的三样东西：执行器、服务袋、Agent 配置。
 
@@ -1490,11 +1496,18 @@ class RuntimeSupport:
             "worktrees": self.worktrees,
             # P1-C2 多智能体编排：task_batch_* 经服务袋拿编排服务（bootstrap 装配）。
             "task_batches": self.task_batches,
+            # 群聊多智能体编排：orchestration_* 工具读写的编排台账（SQLite）。
+            "orchestration": self.orchestration,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。
         if is_subagent:
             services["is_subagent"] = True
+        # 编排派发绑定：内置参与者被派发为 worker 时由 API 宿主注入（dispatch_id /
+        # participant / session_id / task_id / run_id）；非 worker 回合没有这个键，
+        # worker 侧工具据此明确返回 TOOL_BLOCKED。
+        if orchestration_dispatch:
+            services["orchestration_dispatch"] = dict(orchestration_dispatch)
         # 主动提醒：工具通过服务袋拿到调度器（与会话总线解耦，分层守门允许）。
         # P2-1：调度引擎 / 进程内计时器 / 统一通知服务（由 Runtime.create 装配，
         # 直接构造 Runtime 的测试可能为 None → 对应工具返回明确不可用）。

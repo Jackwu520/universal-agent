@@ -248,7 +248,6 @@ from universal_agent.orchestration import (
     ADDRESS_ALL,
     DEFAULT_DEAD_GRACE_SECONDS,
     DEFAULT_DISPATCH_TIMEOUT,
-    DEFAULT_RETRY_DELAY,
     DEFAULT_STALL_SECONDS,
     LIVENESS_TIMEOUT,
     WORKER_OUTCOMES,
@@ -258,6 +257,7 @@ from universal_agent.orchestration import (
     is_coordinator_address,
     message_reaches,
     parse_message_address,
+    retry_delay_from_env,
     split_worker_question,
     split_worker_report,
 )
@@ -523,12 +523,7 @@ def _orch_supervisor_interval() -> float:
 
 
 def _orch_retry_delay() -> float:
-    raw = os.environ.get("UA_ORCH_RETRY_DELAY", "").strip()
-    try:
-        value = float(raw) if raw else DEFAULT_RETRY_DELAY
-    except ValueError:
-        value = DEFAULT_RETRY_DELAY
-    return max(0.0, value)
+    return retry_delay_from_env()
 
 
 def _orch_env_seconds(name: str, default: float) -> float:
@@ -1047,6 +1042,16 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings, desktop_notify=state.desktop_notify)
         state.runtime = rt
+        # 编排台账统一：Runtime 自建/持有的 `orchestration` 与 AppState 共用同一实例，
+        # 使 HTTP 接口、监督器与内置 `orchestration_*` 工具看到同一份事实（否则工具写进
+        # Runtime 的独立 SQLite，监督器/界面在另一份里永远看不到）。预建实例随即关闭。
+        runtime_orchestration = getattr(rt, "orchestration", None)
+        if isinstance(runtime_orchestration, OrchestrationStore):
+            previous_orchestration = state.orchestration
+            state.orchestration = runtime_orchestration
+            if previous_orchestration is not runtime_orchestration:
+                with contextlib.suppress(Exception):
+                    previous_orchestration.close()
         # 重启对账（P0）：上一个进程遗留的 `dispatched` 尝试已无人收尾，按 `lost` 结算并
         # 让任务回到可重试/可熔断轨道；存储异常不阻止服务启动。
         try:
@@ -2562,6 +2567,20 @@ def create_app(
         # 后端与上报令牌）；派发 id 只随提示词下发，不依赖子进程环境（常驻 app-server
         # 的进程环境不能按次修改）。
         worker_env: dict[str, str] = {"UA_DATA_DIR": str(state.settings.data_dir)}
+        # 编排派发绑定：传给内置 Agent 的服务袋（worker 侧工具据此拿到 dispatch_id 等）。
+        dispatch_binding: dict[str, object] | None = None
+        if orch_dispatch_id is not None:
+            try:
+                dispatch_record = state.orchestration.get_dispatch(orch_dispatch_id)
+            except Exception:  # pragma: no cover - 台账读取失败不阻断群聊轮次
+                dispatch_record = None
+            dispatch_binding = {
+                "dispatch_id": orch_dispatch_id,
+                "participant": pid,
+                "session_id": str(session_id),
+                "task_id": (dispatch_record or {}).get("task_id"),
+                "run_id": (dispatch_record or {}).get("run_id"),
+            }
         if card_id is not None and orch_dispatch_id:
             rendered += (
                 f"\n\n【上报通道】本次派发 id：{orch_dispatch_id}。除末尾收尾块外，也可在收工时执行：\n"
@@ -2576,6 +2595,34 @@ def create_app(
                 "给协调者发进展或升级（收尾仍用 report/收尾块，不要把收尾当消息发）：\n"
                 f"ua orchestration send --dispatch {orch_dispatch_id} --type status "
                 '--subject "进展" --body "……"'
+            )
+        elif builtin and orch_dispatch_id:
+            # 内置 worker：没有子进程 CLI，直接用进程内工具（与 CLI 通道读写同一台账）。
+            rendered += (
+                f"\n\n【编排通道】本次派发 id：{orch_dispatch_id}。除末尾收尾块外，也可用以下工具"
+                "（与 `ua orchestration ... --dispatch` CLI 等价）：\n"
+                "- orchestration_report(outcome, summary, files)：收工时上报并结算"
+                "（outcome 可为 succeeded / failed / blocked；与收尾块二选一，先到者生效）；\n"
+                "- orchestration_ask(question, options, timeout_s)：中途向协调者确认"
+                "（阻塞等待答复，拿到后继续本次回合；超时则问题保持待答、本轮可先收尾，"
+                "答复到达后会被唤醒续跑同一任务）；\n"
+                "- orchestration_check(peek, ack)：查看协调者/群聊发给你的消息"
+                "（默认读取即标记已读；ack=true 同时确认收到）；\n"
+                "- orchestration_send(subject, body, to, type)：给协调者/群聊发进展或升级"
+                "（收尾仍用 orchestration_report/收尾块，不要把收尾当消息发）。"
+            )
+        if builtin:
+            # 群聊内置成员（含被派发为 worker 的同一成员）：协调者工具（建任务/查看状态/
+            # 发消息/答复提问）。内置成员在群聊轮次里既可能被派发任务、也可能安排别人，
+            # 两组工具同时给出，收尾时按上面【编排通道】用 report/收尾块即可。
+            rendered += (
+                "\n\n【编排工具】作为群聊内置成员，你可以用以下工具驱动本群聊的多智能体编排：\n"
+                "- orchestration_task_create(spec, title, assignee, deps, task_id)：新建编排任务；"
+                "assignee 填参与者引用（如 cli:codex）时，任务就绪后监督器会自动派发给它；\n"
+                "- orchestration_status()：查看当前编排运行（任务/派发/提问/消息）；\n"
+                "- orchestration_message_send(subject, body, to, type, reply_to)：给参与者/派发/"
+                "群组发消息；reply_to 指向待答提问的提问消息时自动作为答复并唤醒 worker；\n"
+                "- orchestration_answer(question_id, answer)：直接答复 worker 的待答提问。"
             )
         # 看护心跳：外部 CLI 的事件（emit）与内置 Agent 的总线事件都算进展信号，
         # 节流后刷新 Dispatch 的 last_heartbeat_at；看护据此区分"活着但无进展"与失联。
@@ -2647,6 +2694,8 @@ def create_app(
                     approver=state.broker,
                     permission=PermissionMode.READONLY,
                     bus=bus,
+                    allow_subagents=False,
+                    orchestration_dispatch=dispatch_binding,
                 )
                 handle = agent
                 run_state["runners"][pid] = handle

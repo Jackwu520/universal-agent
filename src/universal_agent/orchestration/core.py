@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -52,6 +53,22 @@ DEFAULT_MAX_ATTEMPTS = 3
 
 # 监督器自动重试的默认退避秒数（失败/中止的任务回到 ready 后等这么久再自动重派）。
 DEFAULT_RETRY_DELAY = 5.0
+
+
+def retry_delay_from_env(environ: Mapping[str, str] | None = None) -> float:
+    """从环境变量读取自动重试退避秒数（`UA_ORCH_RETRY_DELAY`，默认 `DEFAULT_RETRY_DELAY`）。
+
+    非法/空值回落默认值，负值按 0 处理。API 层与 Runtime 使用同一口径（`Runtime` 的
+    orchestration store 与接口层的 `AppState` 共享同一实例，不再各算一份）。
+    """
+    env = os.environ if environ is None else environ
+    raw = str(env.get("UA_ORCH_RETRY_DELAY", "") or "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_RETRY_DELAY
+    except ValueError:
+        value = DEFAULT_RETRY_DELAY
+    return max(0.0, value)
+
 
 # 看护（P2）默认值：单次派发硬超时、无心跳判定阈值、失联判定宽限（秒）。
 # 硬超时留得比外部 CLI 单轮上限（1800s）宽，作为"进程还活着但不收尾"的兜底；
