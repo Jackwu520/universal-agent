@@ -289,6 +289,7 @@ export default function App() {
   const [teamHome, setTeamHome] = useState(false)
   const [monitor, setMonitor] = useState<'side'|'full'|null>(null)
   const [preset,setPreset] = useState<Team>()
+  const [editingTeam, setEditingTeam] = useState(false)
   const [newSessionKind, setNewSessionKind] = useState<'chat' | 'group' | null>(null)
   const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState<boolean | 'new'>(false)
   const newWorkspace = () => {
@@ -1622,7 +1623,8 @@ export default function App() {
     closeFile()
     setInspectorOpen(false)
   }
-  const newTeam = (team?: Team) => {
+  const newTeam = (team?: Team, edit = false) => {
+    setEditingTeam(edit)
     setPreset(team)
     setNewSessionKind('group')
     setNavOpen(false)
@@ -1659,6 +1661,7 @@ export default function App() {
       onBrowse={openBrowse}
       mentionRef={isGroupSession ? mentionRef : undefined}
       groupRouting={routing}
+      groupSize={group?.participants.length ?? currentMeta?.participants?.length}
       onToggleGroup={group ? toggleGroup : undefined}
       groupExpanded={groupExpanded}
       streaming={active}
@@ -1666,7 +1669,9 @@ export default function App() {
       disabled={false}
       sessionId={currentId}
       modelId={currentId ? (currentMeta?.model_id ?? null) : pendingModelId}
-      onModelChange={changeModel}
+      onModelChange={!isGroupSession || (group?.participants ?? currentMeta?.participants)?.some(
+        p => p.agent_id === 'builtin:amo'
+      ) ? changeModel : undefined}
       agents={isGroupSession ? [] : chatAgents}
       agentId={selectedAgentId ?? null}
       onAgentChange={isGroupSession ? undefined : changeAgent}
@@ -2182,10 +2187,19 @@ export default function App() {
         <NewSessionDialog
           initialKind={newSessionKind}
           preset={preset}
+          editingTeam={editingTeam}
+          onSaveTeam={input=>{
+            saveTeam(input, preset?.title)
+            setEditingTeam(false)
+            setEditingTeam(false)
+            setPreset(undefined)
+            setNewSessionKind(null)
+            showFlash('常用团队已更新')
+          }}
           models={modelsView}
           initialModelId={pendingModelId}
           onRemember={input=>{try { saveTeam(input) } catch { showFlash('群聊已创建，常用团队保存失败') }}}
-          onClose={() => {setPreset(undefined);setNewSessionKind(null)}}
+          onClose={() => {setEditingTeam(false);setPreset(undefined);setNewSessionKind(null)}}
           onCreate={createSession}
           agents={chatAgents}
           allAgents={agentHub?.items ?? []}

@@ -604,6 +604,7 @@ class _ResourceMeter:
 
     def __init__(self) -> None:
         self.usage: dict[str, dict[str, int]] = {}
+        self.history: list[str] | None = None
         self.last: dict[tuple[int, float], tuple[float, float, float | None]] = {}
         self.lock = asyncio.Lock()
 
@@ -619,6 +620,27 @@ class _ResourceMeter:
                 if isinstance(sent, int) and isinstance(received, int) and min(sent, received) >= 0:
                     totals[sender] = totals.get(sender, 0) + sent + received
         self.usage[sid] = totals
+
+    async def restore_history(self, rt: Runtime) -> None:
+        """Backfill old groups in bounded batches, without taking over their logs."""
+        if self.history is None:
+            self.history = [
+                str(meta.session_id)
+                for meta in reversed(await rt.list_sessions())
+                if meta.kind == "group"
+            ]
+        for _ in range(min(8, len(self.history))):
+            sid = self.history[-1]
+            if sid not in self.usage:
+                try:
+                    log = await rt.open_session(sid)
+                except Exception:
+                    _LOGGER.warning("Unable to read historical group usage for %s", sid)
+                else:
+                    # A live dispatch can finish while the log is being read.
+                    if sid not in self.usage:
+                        self.record(sid, log)
+            self.history.pop()
 
     def sample(self, pids: list[int]) -> dict[int, dict[str, Any]]:
         # Older packaged desktops may lack the dependency. Keep token reporting available.
@@ -1797,6 +1819,7 @@ def create_app(
     @api.get("/group-resources")
     async def group_resources() -> dict[str, Any]:
         async with meter.lock:
+            await meter.restore_history(get_runtime())
             empty = {"cpu_percent": None, "memory_bytes": None}
             active: dict[tuple[str, str], tuple[int | None, str | None]] = {}
             for sid, run in state.group_runs.items():
@@ -2514,19 +2537,27 @@ def create_app(
             if isinstance(output, str) and output and output != session_id:
                 previous = output
                 break
-        existing: Any | None = None
+        # Check identity before resume_session, which can repair and append to a log.
         if previous is not None:
             try:
+                prior = await rt.store.read_meta(SessionId(previous))
+            except (SessionError, FileNotFoundError, KeyError):
+                prior = None
+            if (
+                prior is not None
+                and prior.kind != "group"
+                and prior.agent_id == card_id
+                and prior.parent_session == session_id
+                and prior.cwd
+                and Path(prior.cwd) == Path(workdir or rt.settings.workspace)
+            ):
                 existing = await rt.resume_session(previous)
-            except Exception:
-                existing = None
-        if (
-            existing is not None
-            and getattr(existing.meta, "kind", "chat") != "group"
-            and (getattr(existing.meta, "agent_id", None) or None) == card_id
-            and getattr(existing.meta, "parent_session", None) == session_id
-        ):
-            return existing
+                # The built-in agent uses its own log's profile, not the parent log.
+                if card_id is None and existing.meta.model_id != log_obj.meta.model_id:
+                    updated = existing.meta.model_copy(update={"model_id": log_obj.meta.model_id})
+                    await rt.store.update_meta(updated)
+                    existing.set_meta(updated)
+                return existing
         return await rt.new_session(
             title=title,
             cwd=workdir,

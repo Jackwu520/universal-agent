@@ -34,6 +34,8 @@ export interface NewSessionInput {
 }
 
 interface NewSessionDialogProps {
+  editingTeam?: boolean
+  onSaveTeam?: (input:NewSessionInput)=>void
   models?: ModelsView | null
   initialModelId?: string | null
   preset?: Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'|'modelId'>
@@ -75,6 +77,7 @@ const ROUTINGS: Array<{ value: GroupRouting; label: string; hint: string }> = [
  * 创建时选择参与者、路由方式与轮次预算；默认只读，需要改文件在群聊里领取写任务。
  */
 export function NewSessionDialog({
+  editingTeam = false, onSaveTeam,
   initialKind = 'chat', preset, onRemember, models, initialModelId,
   onClose,
   onCreate,
@@ -226,12 +229,17 @@ export function NewSessionDialog({
       }
       return
     }
-    if (!workspace) {
+    if (!editingTeam && !workspace) {
       setError('群聊需要先确认当前工作区：当前没有可用工作区（群聊会话建在当前 Git 仓库上）')
       return
     }
     if (chosen.length === 0) {
       setError('至少选择一位参与者')
+      return
+    }
+    const blank = chosen.find(p=>manual[p.agent_id] && !overrides[p.agent_id]?.trim())
+    if (blank) {
+      setError(blank.name+' 的自定义模型 ID 不能为空，或请选择跟随本机配置')
       return
     }
     if (chosen.length > 8) {
@@ -250,7 +258,11 @@ export function NewSessionDialog({
         return
       }
     }
-    if (remember && !title.trim()) {
+    if (editingTeam && preset?.participants?.some(p=>!options.some(o=>o.agent_id===p.agent_id))) {
+      setError('原团队有成员不可用，请先重新探测或启用，避免保存时丢失成员')
+      return
+    }
+    if ((editingTeam || remember) && !title.trim()) {
       setError('保存为常用团队前，请填写会话名称')
       return
     }
@@ -265,7 +277,7 @@ export function NewSessionDialog({
       const input: NewSessionInput = {
         title: title.trim() || '群聊',
         personal: false,
-        workspaceRoot: workspace,
+        ...(!editingTeam && workspace ? {workspaceRoot:workspace} : {}),
         kind: 'group',
         ...(usingAmo && amo ? { modelId: amo } : {}),
         participants: chosen.map((option) => ({
@@ -278,6 +290,11 @@ export function NewSessionDialog({
         routing,
         turnBudget: budget,
       }
+      if (editingTeam) {
+        if (!onSaveTeam) throw new Error('暂时无法保存团队')
+        onSaveTeam(input)
+        return
+      }
       await onCreate(input)
       if (remember) onRemember?.(input)
     } catch (err) {
@@ -289,13 +306,13 @@ export function NewSessionDialog({
   return (
     <Modal
       onClose={onClose}
-      label="新建会话"
+      label={editingTeam ? '编辑常用团队' : '新建会话'}
       className={kind === 'group' ? 'newsession__box team-builder' : 'newsession__box'}
       backdropClosable={!busy}
       escapeClosable={false}
     >
       <div className="newsession__head">
-        <h2 className="newsession__title">{kind === 'group' ? '组建协作团队' : '新建会话'}</h2>
+        <h2 className="newsession__title">{editingTeam ? '编辑常用团队' : kind === 'group' ? '组建协作团队' : '新建会话'}</h2>
         <button
           type="button"
           className="icon-btn"
@@ -307,7 +324,7 @@ export function NewSessionDialog({
         </button>
       </div>
 
-      <div className="newsession__modes" role="group" aria-label="会话类型">
+      {!editingTeam && <div className="newsession__modes" role="group" aria-label="会话类型">
         <button
           type="button"
           className={`newsession__mode${kind === 'chat' ? ' is-on' : ''}`}
@@ -326,16 +343,16 @@ export function NewSessionDialog({
         >
           多智能体群聊
         </button>
-      </div>
+      </div>}
 
       <p className="newsession__hint">
-        {kind === 'chat'
+        {editingTeam ? '修改名称、成员或模型只影响以后创建的群聊。' : kind === 'chat'
           ? '新会话默认不绑定项目。创建后可以随时在会话顶部选择电脑上的任意项目文件夹、切换工作区，或为这个会话创建独立 Git Worktree。'
           : '群聊共享只读目录。外部成员领取独立写任务后才能改文件，提交后由你审阅。'}
       </p>
 
       <label className="newsession__titlefield">
-        <span>会话名称（可选）</span>
+        <span>{editingTeam ? '团队名称' : '会话名称（可选）'}</span>
         <input
           type="text"
           value={title}
@@ -351,7 +368,7 @@ export function NewSessionDialog({
 
       {kind === 'group' && (
         <div className="newsession__group">
-          <div className="newsession__field">
+          {!editingTeam && <div className="newsession__field">
             <span>工作区</span>
             <div className="newsession__wsrow">
               <select
@@ -381,7 +398,7 @@ export function NewSessionDialog({
             <span className="newsession__wshint">
               领取写任务需要 Git 仓库根目录。
             </span>
-          </div>
+          </div>}
 
           <div className="newsession__field member-list">
             <div className="newsession__fieldhead">
@@ -456,7 +473,7 @@ export function NewSessionDialog({
                 </div>
               })}
               {chosen.some(p=>p.agent_id.startsWith('cli:')) && <small className="model-tip">
-                外部模型建议来自本机同厂商档案和团队预设。仅传模型 ID，账号权限及密钥由各自的 CLI 管理。
+                本机档案和团队预设仅供参考。外部模型的可用性由 CLI 在执行时确认，不确定时请使用本机默认。
               </small>}
               {agents.length === 0 && (
                 <p className="newsession__note">
@@ -475,7 +492,7 @@ export function NewSessionDialog({
 
           {preset?.participants?.some(p=>!options.some(o=>o.agent_id===p.agent_id)) &&
             <p role="status">部分预设成员不可用，仅会添加上方已勾选的成员。</p>}
-          {onRemember && <label className="remember-team"><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
+          {!editingTeam && onRemember && <label className="remember-team"><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
           <div className="team-rules">
           <strong>协作方式</strong>
           <div className="newsession__field newsession__field--row">
@@ -547,7 +564,7 @@ export function NewSessionDialog({
           onClick={() => void submit()}
           disabled={busy}
         >
-          {busy ? '创建中…' : kind === 'group' ? '创建群聊' : '创建会话'}
+          {editingTeam ? '保存团队' : busy ? '创建中…' : kind === 'group' ? '创建群聊' : '创建会话'}
         </button>
       </div>
     </Modal>

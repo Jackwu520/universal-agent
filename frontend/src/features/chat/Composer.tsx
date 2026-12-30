@@ -29,6 +29,7 @@ import {
 
 interface ComposerProps {
   mentionRef?: Ref<(name: string) => void>
+  groupSize?: number
   groupRouting?: GroupRouting
   workbench?: boolean
   home?: boolean
@@ -132,6 +133,7 @@ function nextKey(): string {
 export function Composer({
   mentionRef,
   groupRouting,
+  groupSize,
   streaming,
   disabled,
   permission,
@@ -954,7 +956,11 @@ export function Composer({
               title="成员、路由与写任务"
             >
               <Icon name="users" size={15} />协作组<Icon name="chevronDown" size={12} />
-              <span className="composer__group-mode">默认只读</span>
+              <span className="composer__group-mode">
+                {groupRouting === 'parallel' && groupSize
+                  ? '并行发给 ' + groupSize + ' 人 · 用量分别累计'
+                  : '默认只读'}
+              </span>
             </button>
           )}
           {showAgentPicker && (
@@ -1033,11 +1039,11 @@ export function Composer({
                 aria-expanded={modelOpen}
                 disabled={modelBusy}
                 onClick={() => setModelOpen((prev) => !prev)}
-                title="切换当前会话使用的模型（下一轮生效）"
+                title={group ? '只切换阿墨的模型，外部成员沿用各自配置' : '切换当前会话使用的模型（下一轮生效）'}
               >
                 <Icon name="zap" size={12} />
                 <span className="composer__model-name">
-                  {effectiveModel?.name ?? '默认模型'}
+                  {group && '阿墨 · '}{effectiveModel?.name ?? '默认模型'}
                 </span>
                 {!boundModel && <span className="composer__model-tag">默认</span>}
                 <Icon name="chevronDown" size={12} />
@@ -1045,7 +1051,7 @@ export function Composer({
               {modelOpen && (
                 <div className="modelmenu" role="listbox" aria-label="选择当前会话使用的模型">
                   <div className="modelmenu__head">
-                    <span>本会话使用的模型</span>
+                    <span>{group ? '仅切换阿墨的模型' : '本会话使用的模型'}</span>
                     <span className="faint small">切换后下一轮生效</span>
                   </div>
                   <button
