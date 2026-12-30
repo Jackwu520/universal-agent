@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
 import type { WorkspaceOption } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import { Modal } from '../../shared/Modal'
-import { useEscape } from '../../shared/useDismiss'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 
 export interface SessionWorkspaceInput {
   path: string | null
@@ -32,6 +33,7 @@ export function SessionWorkspaceDialog({
   onApply,
 }: SessionWorkspaceDialogProps) {
   const [options, setOptions] = useState<WorkspaceOption[] | null>(null)
+  const [hiddenOptions, setHiddenOptions] = useState<WorkspaceOption[]>([])
   const [selected, setSelected] = useState<string | null>(currentPath)
   const [worktree, setWorktree] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -42,7 +44,17 @@ export function SessionWorkspaceDialog({
   const [parentPath, setParentPath] = useState<string | null>(null)
   const [manualPath, setManualPath] = useState('')
   const [adding, setAdding] = useState(false)
+  const [restoring, setRestoring] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // 候选目录行右键菜单：confirming=true 时按钮变朱砂色并要求二次确认。
+  const [rowMenu, setRowMenu] = useState<{
+    x: number
+    y: number
+    option: WorkspaceOption
+    confirming: boolean
+  } | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const closeMenu = useCallback(() => setRowMenu(null), [])
 
   useEffect(() => {
     let cancelled = false
@@ -53,6 +65,7 @@ export function SessionWorkspaceDialog({
         setOptions(
           view.options.filter((item) => item.exists || item.path === currentPath),
         )
+        setHiddenOptions(view.hidden ?? [])
       })
       .catch(() => {
         if (!cancelled) setOptions([])
@@ -62,7 +75,71 @@ export function SessionWorkspaceDialog({
     }
   }, [currentPath])
 
-  useEscape(!busy && !picking && !creatingBusy, !creating ? onClose : () => setCreating(false))
+  useClickOutside(menuRef, Boolean(rowMenu), closeMenu, {
+    target: 'window',
+    event: 'pointerdown',
+    capture: true,
+  })
+  useEscape(Boolean(rowMenu), closeMenu)
+  useEffect(() => {
+    if (!rowMenu) return
+    window.addEventListener('blur', closeMenu)
+    window.addEventListener('resize', closeMenu)
+    window.addEventListener('scroll', closeMenu, true)
+    return () => {
+      window.removeEventListener('blur', closeMenu)
+      window.removeEventListener('resize', closeMenu)
+      window.removeEventListener('scroll', closeMenu, true)
+    }
+  }, [rowMenu, closeMenu])
+
+  useEscape(
+    !busy && !picking && !creatingBusy && !rowMenu,
+    !creating ? onClose : () => setCreating(false),
+  )
+
+  const openRowMenu = (event: React.MouseEvent, option: WorkspaceOption) => {
+    event.preventDefault()
+    event.stopPropagation()
+    const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 236))
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 128))
+    setRowMenu({ x, y, option, confirming: false })
+  }
+
+  const hideOption = async (option: WorkspaceOption) => {
+    closeMenu()
+    setError(null)
+    try {
+      const view = await api.hideWorkspace(option.path)
+      setOptions(
+        (view?.options ?? (options ?? []).filter((item) => item.path !== option.path)).filter(
+          (item) => item.exists || item.path === currentPath,
+        ),
+      )
+      setHiddenOptions(view?.hidden ?? [])
+      setSelected((prev) => (prev === option.path ? null : prev))
+      setWorktree(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const restoreHidden = async () => {
+    if (restoring) return
+    setRestoring(true)
+    setError(null)
+    try {
+      const view = await api.restoreWorkspace()
+      setOptions(
+        (view?.options ?? []).filter((item) => item.exists || item.path === currentPath),
+      )
+      setHiddenOptions(view?.hidden ?? [])
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRestoring(false)
+    }
+  }
 
   const pickParent = async () => {
     if (busy || picking || creatingBusy) return
@@ -181,30 +258,44 @@ export function SessionWorkspaceDialog({
       <div className="newsession__list" role="radiogroup" aria-label="工作区">
         {options === null && <p className="railfoot">正在读取工作区列表…</p>}
         {options?.map((item) => (
-          <button
+          <div
             key={item.path}
-            type="button"
-            role="radio"
-            aria-checked={selected === item.path}
-            className={`newsession__opt${selected === item.path ? ' is-on' : ''}`}
-            disabled={!item.exists}
-            onClick={() => {
-              setSelected(item.path)
-              setWorktree(false)
-            }}
+            className="newsession__optrow"
+            onContextMenu={(event) => openRowMenu(event, item)}
           >
-            <span className="newsession__radio" aria-hidden="true" />
-            <span className="newsession__text">
-              <span className="newsession__name">
-                {item.name}
-                {item.path === currentPath && <span className="newsession__tag">当前</span>}
-                {!item.exists && <span className="newsession__tag">目录不存在</span>}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selected === item.path}
+              className={`newsession__opt${selected === item.path ? ' is-on' : ''}`}
+              disabled={!item.exists}
+              onClick={() => {
+                setSelected(item.path)
+                setWorktree(false)
+              }}
+            >
+              <span className="newsession__radio" aria-hidden="true" />
+              <span className="newsession__text">
+                <span className="newsession__name">
+                  {item.name}
+                  {item.path === currentPath && <span className="newsession__tag">当前</span>}
+                  {!item.exists && <span className="newsession__tag">目录不存在</span>}
+                </span>
+                <span className="newsession__path" title={item.path}>
+                  {item.path}
+                </span>
               </span>
-              <span className="newsession__path" title={item.path}>
-                {item.path}
-              </span>
-            </span>
-          </button>
+            </button>
+            <button
+              type="button"
+              className="newsession__optmore"
+              aria-label={`更多操作 ${item.name}`}
+              title="更多操作（移除登记 / 复制路径）"
+              onClick={(event) => openRowMenu(event, item)}
+            >
+              ⋮
+            </button>
+          </div>
         ))}
         {options !== null && options.length === 0 && (
           <p className="railfoot">还没有登记的工作区，可以从电脑直接选一个项目目录。</p>
@@ -338,6 +429,16 @@ export function SessionWorkspaceDialog({
             取消挂载
           </button>
         )}
+        {hiddenOptions.length > 0 && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void restoreHidden()}
+            disabled={busy || restoring}
+          >
+            {restoring ? '恢复中…' : `恢复已隐藏 ${hiddenOptions.length} 项`}
+          </button>
+        )}
         <span className="chathead__spacer" />
         <button type="button" className="btn" onClick={onClose} disabled={busy}>
           取消
@@ -351,6 +452,49 @@ export function SessionWorkspaceDialog({
           {busy ? '切换中…' : starting ? '在此新建任务' : '挂载到会话'}
         </button>
       </div>
+
+      {rowMenu &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="ctxmenu wsctx"
+            role="menu"
+            aria-label={`${rowMenu.option.name} 工作区操作`}
+            style={{ left: rowMenu.x, top: rowMenu.y }}
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            <button
+              type="button"
+              className={`ctxmenu__item wsctx__hide${rowMenu.confirming ? ' is-confirm' : ''}`}
+              role="menuitem"
+              autoFocus
+              onClick={() => {
+                if (!rowMenu.confirming) {
+                  setRowMenu({ ...rowMenu, confirming: true })
+                  return
+                }
+                void hideOption(rowMenu.option)
+              }}
+            >
+              <Icon name="trash" size={14} />
+              <span>{rowMenu.confirming ? '确认从列表隐藏？' : '移除登记（不删磁盘）'}</span>
+            </button>
+            <button
+              type="button"
+              className="ctxmenu__item"
+              role="menuitem"
+              onClick={() => {
+                void navigator.clipboard?.writeText(rowMenu.option.path).catch(() => undefined)
+                closeMenu()
+              }}
+            >
+              <Icon name="copy" size={14} />
+              <span>复制路径</span>
+            </button>
+            <p className="wsctx__note">只从列表隐藏，不删磁盘文件、不改配置、不影响已有会话</p>
+          </div>,
+          document.body,
+        )}
     </Modal>
   )
 }

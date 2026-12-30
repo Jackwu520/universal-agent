@@ -1067,6 +1067,20 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
 
+  /** 从候选列表隐藏目录（不删磁盘文件、不改配置）；返回更新后的完整工作区视图。 */
+  hideWorkspace: (path: string) =>
+    request<WorkspacesView>('/workspaces', {
+      method: 'DELETE',
+      body: JSON.stringify({ path }),
+    }),
+
+  /** 恢复已隐藏的候选；path 省略时恢复全部。 */
+  restoreWorkspace: (path?: string) =>
+    request<WorkspacesView>('/workspaces/restore', {
+      method: 'POST',
+      body: JSON.stringify({ path: path ?? null }),
+    }),
+
   createWorkspace: (name: string, parent: string | null = null) =>
     request<WorkspaceOption>('/workspaces/create', {
       method: 'POST',

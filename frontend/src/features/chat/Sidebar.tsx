@@ -47,6 +47,8 @@ interface SidebarProps {
   approvalId?: string | null
   /** 工作区分组右键菜单「查看文件」：打开中间代码工作区（浏览当前工作区目录）。 */
   onViewFiles?: (root?: string | null) => void
+  /** 已归属工作区会话项右键菜单「移出工作区归属」：解绑回个人分组。 */
+  onDetachSession?: (sessionId: string) => Promise<void> | void
   /** 阿墨此刻的状态（底部状态条展示，仅信息展示，不再跳转角色页面）。 */
   companionMood?: AvatarMood
   /** 本机探索到且已启用的智能体（侧栏「智能体」分组展示）。 */
@@ -129,6 +131,7 @@ export function Sidebar({
   runningId = null,
   approvalId = null,
   onViewFiles,
+  onDetachSession,
   companionMood,
   agents = [],
   onOpenAgents,
@@ -143,13 +146,11 @@ export function Sidebar({
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(readCollapsed)
-  // 工作区分组右键菜单：只在右键工作区（非个人会话）分组时出现。
-  const [menu, setMenu] = useState<{
-    x: number
-    y: number
-    label: string
-    cwd: string | null
-  } | null>(null)
+  // 右键菜单：工作区分组（查看文件）与已归属工作区的会话项（移出归属）共用一套弹层。
+  type SidebarMenu =
+    | { kind: 'group'; x: number; y: number; label: string; cwd: string | null }
+    | { kind: 'session'; x: number; y: number; label: string; sessionId: string }
+  const [menu, setMenu] = useState<SidebarMenu | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [worktrees, setWorktrees] = useState<Record<string, WorktreeInfo>>({})
 
@@ -197,7 +198,22 @@ export function Sidebar({
     // 估算菜单尺寸，贴边时往里收，避免溢出视口。
     const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 176))
     const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 48))
-    setMenu({ x, y, label: group.label, cwd: group.items[0]?.cwd ?? null })
+    setMenu({ kind: 'group', x, y, label: group.label, cwd: group.items[0]?.cwd ?? null })
+  }
+
+  const openSessionMenu = (event: React.MouseEvent, item: SessionMeta) => {
+    if (item.personal || !item.cwd || !onDetachSession) return
+    event.preventDefault()
+    event.stopPropagation()
+    const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 196))
+    const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 48))
+    setMenu({
+      kind: 'session',
+      x,
+      y,
+      label: item.title || '未命名会话',
+      sessionId: item.session_id,
+    })
   }
 
   const toggleGroup = (key: string) => {
@@ -496,6 +512,7 @@ export function Sidebar({
                         key={item.session_id}
                         className={`session-item${active ? ' active' : ''}`}
                         onClick={() => onSelect(item.session_id)}
+                        onContextMenu={(event) => openSessionMenu(event, item)}
                         role="button"
                         tabIndex={0}
                         aria-current={active ? 'page' : undefined}
@@ -591,7 +608,7 @@ export function Sidebar({
       </div>
 
       {menu &&
-        onViewFiles &&
+        (menu.kind === 'group' ? Boolean(onViewFiles) : Boolean(onDetachSession)) &&
         createPortal(
           <div
             ref={menuRef}
@@ -601,19 +618,37 @@ export function Sidebar({
             style={{ left: menu.x, top: menu.y }}
             onContextMenu={(event) => event.preventDefault()}
           >
-            <button
-              type="button"
-              className="ctxmenu__item"
-              role="menuitem"
-              autoFocus
-              onClick={() => {
-                setMenu(null)
-                onViewFiles(menu.cwd)
-              }}
-            >
-              <Icon name="folderOpen" size={14} />
-              <span>查看文件</span>
-            </button>
+            {menu.kind === 'group' && onViewFiles && (
+              <button
+                type="button"
+                className="ctxmenu__item"
+                role="menuitem"
+                autoFocus
+                onClick={() => {
+                  setMenu(null)
+                  onViewFiles(menu.cwd)
+                }}
+              >
+                <Icon name="folderOpen" size={14} />
+                <span>查看文件</span>
+              </button>
+            )}
+            {menu.kind === 'session' && onDetachSession && (
+              <button
+                type="button"
+                className="ctxmenu__item"
+                role="menuitem"
+                autoFocus
+                onClick={() => {
+                  const sessionId = menu.sessionId
+                  setMenu(null)
+                  void onDetachSession(sessionId)
+                }}
+              >
+                <Icon name="x" size={14} />
+                <span>移出工作区归属</span>
+              </button>
+            )}
           </div>,
           document.body,
         )}

@@ -525,6 +525,8 @@ class Runtime(RuntimeSupport):
         # 不改写 .env / UA_WORKSPACES，重启后仍可作为会话工作区复用。
         self._user_workspaces_path = settings.data_dir / "user_workspaces.json"
         self._user_workspaces = self._load_user_workspaces()
+        # 从候选列表隐藏的路径：只影响 UI 展示，`paths` 与磁盘文件一律不动。
+        self._hidden_workspaces = self._load_hidden_workspaces()
         # 个人会话（meta.personal=True / cwd=None）的专属目录：与项目工作区严格隔离，
         # 绝不跟随全局执行根，避免取消挂载后隐式写入其他项目。
         self.personal_workspace = (settings.data_dir / "personal").resolve()
@@ -2321,12 +2323,28 @@ class Runtime(RuntimeSupport):
         except (OSError, ValueError, TypeError):
             return set()
 
+    def _load_hidden_workspaces(self) -> set[Path]:
+        """读取 UI 隐藏集合；旧版只有 `paths` 的文件按空集合兼容。"""
+        try:
+            raw = json.loads(self._user_workspaces_path.read_text(encoding="utf-8"))
+            hidden = raw.get("hidden", []) if isinstance(raw, dict) else []
+            return {
+                Path(str(item)).expanduser().resolve()
+                for item in hidden
+                if isinstance(item, str) and item.strip()
+            }
+        except (OSError, ValueError, TypeError):
+            return set()
+
     def _save_user_workspaces(self) -> None:
         try:
             atomic_write_text(
                 self._user_workspaces_path,
                 json.dumps(
-                    {"paths": [str(p) for p in sorted(self._user_workspaces)]},
+                    {
+                        "paths": [str(p) for p in sorted(self._user_workspaces)],
+                        "hidden": [str(p) for p in sorted(self._hidden_workspaces)],
+                    },
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -2334,11 +2352,22 @@ class Runtime(RuntimeSupport):
         except OSError as exc:
             _LOGGER.warning("用户工作区列表持久化失败（本次添加不受影响）：%s", exc)
 
+    def _workspace_option(self, path: Path) -> dict[str, Any]:
+        """工作区候选的统一投影：`exists` 与 `current` 由前端按实时状态渲染。"""
+        resolved = path.resolve()
+        return {
+            "path": str(resolved),
+            "name": resolved.name or str(resolved),
+            "current": resolved == self.settings.workspace.resolve(),
+            "exists": resolved.is_dir(),
+        }
+
     def add_workspace(self, raw: str | Path) -> dict[str, Any]:
         """登记用户从本机选中的项目文件夹，供后续会话/切换使用。
 
         仍要校验目录真实存在并排除内部目录：文件夹选择框可能选中数据目录本身，
         把内部存储当项目工作区会让工具读到会话日志与索引，故明确拒绝。
+        重新登记一个已隐藏的路径时自动取消隐藏。
         """
         text = str(raw).strip()
         if not text:
@@ -2349,13 +2378,49 @@ class Runtime(RuntimeSupport):
         if self.worktrees is not None and self.worktrees.is_internal_path(candidate):
             raise ConfigError(f"不能把内部目录作为工作区：{candidate}")
         self._user_workspaces.add(candidate)
+        self._hidden_workspaces.discard(candidate)
         self._save_user_workspaces()
-        return {
-            "path": str(candidate),
-            "name": candidate.name or str(candidate),
-            "current": candidate == self.settings.workspace.resolve(),
-            "exists": True,
-        }
+        return self._workspace_option(candidate)
+
+    def hide_workspace(self, raw: str | Path) -> dict[str, Any]:
+        """从候选列表隐藏一个目录：只写 `hidden`，不删 `paths`、不碰磁盘。"""
+        text = str(raw).strip()
+        if not text:
+            raise ConfigError("工作区路径不能为空")
+        candidate = Path(text).expanduser().resolve()
+        if candidate == self.settings.workspace.resolve():
+            raise ConfigError("当前执行根不能从候选列表隐藏")
+        if (
+            candidate not in self._workspace_allowlist
+            and candidate not in self._user_workspaces
+        ) or (self.worktrees is not None and self.worktrees.is_internal_path(candidate)):
+            raise ConfigError(f"目录不是可用的工作区候选：{candidate}")
+        self._hidden_workspaces.add(candidate)
+        self._save_user_workspaces()
+        return self._workspace_option(candidate)
+
+    def restore_workspaces(self, paths: list[str] | None = None) -> list[dict[str, Any]]:
+        """恢复隐藏候选；`paths` 为空/None 表示全部恢复。"""
+        if not paths:
+            restored = set(self._hidden_workspaces)
+            self._hidden_workspaces.clear()
+        else:
+            restored = {
+                Path(str(item)).expanduser().resolve()
+                for item in paths
+                if isinstance(item, str) and item.strip()
+            }
+            self._hidden_workspaces -= restored
+        self._save_user_workspaces()
+        return [self._workspace_option(path) for path in sorted(restored)]
+
+    def hidden_workspace_options(self) -> list[dict[str, Any]]:
+        """已隐藏候选的投影，供前端「恢复已隐藏 N 项」入口使用。"""
+        return [
+            self._workspace_option(path)
+            for path in sorted(self._hidden_workspaces)
+            if self.worktrees is None or not self.worktrees.is_internal_path(path)
+        ]
 
     def create_workspace(self, name: str, parent: str | Path | None = None) -> dict[str, Any]:
         """在指定父目录下新建项目文件夹并登记为工作区，供会话直接挂载。
@@ -2401,21 +2466,17 @@ class Runtime(RuntimeSupport):
         options: list[dict[str, Any]] = []
         for path in candidates:
             resolved = path.resolve()
-            if resolved in seen:
+            if resolved in seen or (
+                resolved in self._hidden_workspaces
+                and resolved != self.settings.workspace.resolve()
+            ):
                 continue
             # 内部快照/回收站目录不是用户工作区候选：即使配置把 data_dir 纳进白名单，
             # 也不让快照根以「可切换工作区」的身份出现在 UI 列表里。
             if self.worktrees is not None and self.worktrees.is_internal_path(resolved):
                 continue
             seen.add(resolved)
-            options.append(
-                {
-                    "path": str(resolved),
-                    "name": resolved.name or str(resolved),
-                    "current": resolved == self.settings.workspace.resolve(),
-                    "exists": resolved.is_dir(),
-                }
-            )
+            options.append(self._workspace_option(resolved))
         return options
 
     def switch_workspace(self, raw: str | Path) -> dict[str, Any]:

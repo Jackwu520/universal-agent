@@ -164,7 +164,9 @@ from universal_agent.interfaces.api.requests import (
     UnifiedTaskReverifyRequest,
     UnifiedTaskVerifyRequest,
     WorkspaceCreateRequest,
+    WorkspaceHideRequest,
     WorkspacePickRequest,
+    WorkspaceRestoreRequest,
     WorkspaceSwitchRequest,
     WorldToggle,
 )
@@ -4585,12 +4587,36 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"unknown skill {name!r}")
         return runtime.read_skill_resource(name, path)
 
+    def _workspaces_view(rt: Runtime) -> dict[str, Any]:
+        """工作区完整视图：可见候选 + 已隐藏候选（供恢复入口）。"""
+        return {
+            "current": rt.settings.workspace.resolve().as_posix(),
+            "options": rt.workspace_options(),
+            "hidden": rt.hidden_workspace_options(),
+        }
+
     @api.get("/workspaces")
     async def workspaces() -> dict[str, Any]:
         """工作区候选。当前项排在首位，前端下拉直接渲染。"""
+        return _workspaces_view(get_runtime())
+
+    @api.delete("/workspaces", dependencies=_ADMIN_WITH_ORIGIN)
+    async def workspace_hide(payload: WorkspaceHideRequest) -> dict[str, Any]:
+        """从候选列表隐藏目录：不删磁盘文件、不删登记、不改 UA_WORKSPACES。"""
         rt = get_runtime()
-        options = rt.workspace_options()
-        return {"current": rt.settings.workspace.resolve().as_posix(), "options": options}
+        try:
+            rt.hide_workspace(payload.path)
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _workspaces_view(rt)
+
+    @api.post("/workspaces/restore", dependencies=_ADMIN_WITH_ORIGIN)
+    async def workspace_restore(payload: WorkspaceRestoreRequest | None = None) -> dict[str, Any]:
+        """恢复已隐藏的工作区候选；`path` 为空/省略表示全部恢复。"""
+        rt = get_runtime()
+        path = payload.path if payload is not None else None
+        rt.restore_workspaces([path] if path else None)
+        return _workspaces_view(rt)
 
     @api.get("/worktrees")
     async def worktrees() -> dict[str, Any]:
