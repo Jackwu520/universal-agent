@@ -477,6 +477,22 @@ async def test_group_dispatch_mention_stream_and_sub_session(
         assert body["group"]["used"] == 1
         assert body["group"]["remaining"] == 23
 
+        snapshot = client.get("/group-resources", headers=headers).json()
+        assert snapshot["host"]["memory_bytes"] > 0
+        assert snapshot["members"] == [
+            {
+                "session_id": sid,
+                "agent_id": "cli:claude-code",
+                "active": False,
+                "cpu_percent": None,
+                "memory_bytes": None,
+                "tokens": 17,
+                "worktree": None,
+            }
+        ]
+        second = client.get("/group-resources", headers=headers).json()
+        assert 0 <= second["host"]["cpu_percent"] <= 100
+
         invocations = [
             json.loads(line) for line in cli_log.read_text(encoding="utf-8").splitlines()
         ]
@@ -697,6 +713,43 @@ async def test_group_parallel_host_routing_and_budget(tmp_path: Path, monkeypatc
         assert explicit.status_code == 200, explicit.text
         assert explicit.json()["targets"] == ["cli:claude-code"]
         assert explicit.json()["results"][0]["status"] == "completed"
+
+
+async def test_group_meter_tracks_exclusive_process(tmp_path: Path, monkeypatch: Any) -> None:
+    executable = _fake_cli(tmp_path)
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    monkeypatch.setenv("UA_FAKE_BARRIER_DIR", str(tmp_path))
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions", json=_group_body([{"agent_id": "cli:claude-code"}]), headers=headers
+        )
+        sid = created.json()["session_id"]
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                client.post,
+                f"/sessions/{sid}/group/dispatch",
+                json={"prompt": "@claude-code barrier"},
+                headers=headers,
+            )
+        )
+        try:
+            for _ in range(200):
+                if (tmp_path / "claude.started").exists():
+                    break
+                await asyncio.sleep(0.02)
+            assert (tmp_path / "claude.started").exists()
+            snapshot = client.get("/group-resources", headers=headers).json()
+            (member,) = snapshot["members"]
+            assert member["active"] and member["session_id"] == sid
+            assert member["memory_bytes"] > 0
+            assert member["tokens"] is None
+            second = client.get("/group-resources", headers=headers).json()
+            assert 0 <= second["members"][0]["cpu_percent"] <= 100
+        finally:
+            (tmp_path / "codex.started").touch()
+            response = await task
+        assert response.status_code == 200
 
 
 async def test_group_pause_resume_and_interrupt(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1358,6 +1411,11 @@ async def test_group_interrupt_cancels_codex_appserver_turn(
                 break
             await asyncio.sleep(0.02)
         assert started, "app-server 回合未启动"
+        snapshot = client.get("/group-resources", headers=headers).json()
+        assert snapshot["codex_shared"]["memory_bytes"] > 0
+        assert snapshot["members"][0]["active"]
+        assert snapshot["members"][0]["memory_bytes"] is None
+        assert snapshot["members"][0]["cpu_percent"] is None
         interrupted = client.post(
             f"/sessions/{sid}/participants/cli:codex/interrupt", headers=headers
         )

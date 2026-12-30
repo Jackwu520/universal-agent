@@ -26,6 +26,7 @@ def test_pyinstaller_args_include_frontend_resources_and_hidden_imports() -> Non
     assert any("sensitive_features.json" in item for item in add_datas)
     hidden = {args[i + 1] for i, item in enumerate(args) if item == "--hidden-import"}
     assert "uvicorn.logging" in hidden
+    assert "psutil" in hidden
     assert "uvicorn.lifespan.on" in hidden
 
 

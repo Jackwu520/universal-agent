@@ -25,6 +25,9 @@ const STATUS_TEXT: Record<AvatarMood, string> = {
  * 按项目文件夹分组、可折叠，搜索、重命名、删除、运行中/待审批状态点保持不变。
  */
 interface SidebarProps {
+  teamMode?: boolean
+  onChatHome?: () => void
+  onMonitor?: () => void
   navigation?: ReactNode
   tools?: ReactNode
   onCollapse?: () => void
@@ -129,7 +132,7 @@ export function Sidebar({
   companionMood,
   agents = [],
   onOpenAgents,
-  onCreateGroup,
+  onCreateGroup, teamMode, onChatHome, onMonitor,
   onOpenTasks,
   onOpenProactive,
   onOpenSettings,
@@ -306,7 +309,7 @@ export function Sidebar({
         >
           <Icon name="plus" size={17} />
         </button>
-        {railButton('协作', '智能体协作：新建多智能体群聊', 'users', onCreateGroup)}
+        {railButton('协作', '团队工作台', 'users', onCreateGroup, teamMode)}
         {railButton('任务', '任务中心', 'list', onOpenTasks, activeRail === 'tasks', pendingCount, '任务中心')}
         {railButton('主动', '主动服务', 'bell', onOpenProactive, activeRail === 'proactive')}
         {railButton('文件', '工作区文件：浏览当前工作区目录', 'book', onViewFiles ? () => onViewFiles() : undefined, activeRail === 'files')}
@@ -389,10 +392,14 @@ export function Sidebar({
           </button>
         </div>
 
-        <button className="newchat" onClick={onCreate} type="button" aria-label={navigation ? '新建任务（新建会话）' : undefined}>
+        {onChatHome && <div className="ut-switch">
+          <button aria-label="普通对话" aria-pressed={!teamMode} onClick={onChatHome}><Icon name="message" size={15}/>对话</button>
+          <button aria-label="团队工作台" aria-pressed={!!teamMode} onClick={onCreateGroup}><Icon name="users" size={15}/>协作</button>
+        </div>}
+        <button className="newchat" onClick={onCreate} type="button" aria-label={teamMode ? '新建协作' : navigation ? '新建任务（新建会话）' : undefined}>
           <Icon name="plus" size={16} />
-          {navigation ? '新建任务' : '新建会话'}
-          {navigation && <kbd aria-hidden="true">Ctrl I</kbd>}
+          {teamMode ? '新建协作' : navigation ? '新建任务' : '新建会话'}
+          {navigation && !teamMode && <kbd aria-hidden="true">Ctrl I</kbd>}
         </button>
 
         <label className="searchbox">
@@ -400,7 +407,7 @@ export function Sidebar({
           <input
             className="searchbox__input"
             data-sidebar-search
-            placeholder={navigation ? '搜索任务' : '搜索会话、项目'}
+            placeholder={teamMode ? '搜索协作' : navigation ? '搜索任务' : '搜索会话、项目'}
             aria-label="搜索会话"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -423,6 +430,7 @@ export function Sidebar({
         </label>
       </div>
 
+      {teamMode && <button className="studio-create" onClick={onMonitor}><Icon name="activity"/>资源看板<Icon name="expand" size={15}/></button>}
       {onNewWorkspace && <button type="button" className="studio-create" onClick={onNewWorkspace}><Icon name="folderOpen"/>新建工作区<Icon name="plus" size={15}/></button>}
       <nav className="session-list" aria-label="会话列表">
         {navigation ? (searching ? <div className="session-list__label">搜索结果</div> : navigation)

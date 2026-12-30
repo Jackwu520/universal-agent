@@ -49,6 +49,7 @@ import { ContextUsage } from '../features/chat/ContextUsage'
 import { GoalBar } from '../features/chat/GoalBar'
 import { GoalEditor } from '../features/chat/GoalEditor'
 import { GroupBar, GroupMentions } from '../features/chat/GroupBar'
+import { TeamHome, ResourcePanel, saveTeam, type Team } from '../features/chat/TeamWorkspace'
 import { NewSessionDialog, type NewSessionInput } from '../features/chat/NewSessionDialog'
 import { NoticeCenter, type NoticeRecord } from '../features/chat/NoticeCenter'
 import { AssistantMessage, NoteMessage, UserMessage } from '../features/chat/Message'
@@ -285,6 +286,9 @@ export default function App() {
     null | { mode: 'create' } | { mode: 'amend'; goal: Goal }
   >(null)
   // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
+  const [teamHome, setTeamHome] = useState(false)
+  const [monitor, setMonitor] = useState<'side'|'full'|null>(null)
+  const [preset,setPreset] = useState<Team>()
   const [newSessionKind, setNewSessionKind] = useState<'chat' | 'group' | null>(null)
   const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState<boolean | 'new'>(false)
   const newWorkspace = () => {
@@ -408,6 +412,8 @@ export default function App() {
   const openFile = useCallback(
     (path: string, root: string | null = null) => {
       setNavOpen(false)
+      setTeamHome(false)
+      setMonitor(null)
       setBrowseRoot(root)
       setView('chat')
       setCodeOpen(true)
@@ -541,7 +547,7 @@ export default function App() {
       } else if (key === 'i' && view === 'chat') {
         event.preventDefault()
         setNavOpen(false)
-        setNewSessionKind('chat')
+        setNewSessionKind(teamHome || group ? 'group' : 'chat')
       } else if (key === '\\' && view === 'chat') {
         event.preventDefault()
         toggleInspector()
@@ -553,7 +559,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [view, toggleInspector, toggleTerminal, codeOpen, toggleEditorTerminal])
+  }, [view, toggleInspector, toggleTerminal, codeOpen, toggleEditorTerminal, teamHome, group])
 
   // 对话里的路径始终从会话工作区打开，不能沿用右键浏览其他项目时的 root。
   useEffect(() => {
@@ -720,7 +726,9 @@ export default function App() {
   }, [applyDetail])
 
   const openSession = useCallback(
-    async (id: string, restoreFromUrl = false) => {
+    async (id: string | null, restoreFromUrl = false) => {
+      setTeamHome(false)
+      setMonitor(null)
       // 只在首次恢复深链时保留文件，切换会话不能继续展示上一个项目的预览。
       if (!restoreFromUrl) closeFile()
       setExpandedGroupId(null)
@@ -750,6 +758,7 @@ export default function App() {
       setGoalEditor(null)
       // 会话 id 写进 URL：刷新后还停在这个会话，链接也能直接发给别人。
       setUrlParams({ session: id })
+      if (!id) return
       try {
         const detail = await api.getSession(id, controller.signal)
         if (seq !== openSeq.current || controller.signal.aborted) return
@@ -797,6 +806,7 @@ export default function App() {
         await openSession(meta.session_id)
         void loadEnvironmentInfo()
         broadcastSessionsChanged()
+        setPreset(undefined)
         setNewSessionKind(null)
       } catch (err) {
         const message = errorText(err)
@@ -1567,7 +1577,24 @@ export default function App() {
   const assistantName = selectedAgentId
     ? chatAgents.find(agent => agent.id === selectedAgentId)?.name ?? selectedAgentId
     : '阿墨'
+  const teamMode = teamHome || isGroupSession
+  const visibleSessions = sessions.filter(s => (s.kind === 'group') === teamMode)
+  const enterTeams = () => {
+    setTeamHome(true)
+    setNavOpen(false)
+    setMonitor(null)
+    closeFile()
+    setInspectorOpen(false)
+  }
+  const newTeam = (team?: Team) => {
+    setPreset(team)
+    setNewSessionKind('group')
+    setNavOpen(false)
+  }
+  const toggleMonitor = () => setMonitor(prev => prev ? null : 'side')
   const selectSession = (id: string) => {
+    setTeamHome(false)
+    setMonitor(null)
     setNavOpen(false)
     if (view !== 'chat') switchView('chat')
     if (id !== currentId) void openSession(id)
@@ -1770,8 +1797,16 @@ export default function App() {
 
       <div className="app__body" inert={view !== 'chat'}>
           <Sidebar
-            navigation={
-              <TaskShelf sessions={sessions} refreshToken={refreshToken} visible={view === 'chat'}
+            teamMode={teamMode}
+            onChatHome={()=>{
+              setNavOpen(false)
+              setTeamHome(false)
+              setMonitor(null)
+              if (isGroupSession) void openSession(null)
+            }}
+            onMonitor={()=>{setNavOpen(false);setMonitor('full')}}
+            navigation={teamMode ? <div className="session-list__label">最近协作</div> :
+              <TaskShelf sessions={visibleSessions} refreshToken={refreshToken} visible={view === 'chat'}
                 onTask={id => { setTaskFocus(id); switchView('tasks') }}
                 onSchedules={() => switchView('proactive')} onSession={selectSession} />
             }
@@ -1779,12 +1814,13 @@ export default function App() {
               setNavOpen(false)
               setSidebarHidden(true)
             }}
-            sessions={sessions}
-            currentId={currentId}
+            sessions={visibleSessions}
+            currentId={teamHome ? null : currentId}
             open={navOpen}
             onClose={() => setNavOpen(false)}
             onSelect={selectSession}
             onCreate={() => {
+              if (teamMode) return newTeam()
               setNavOpen(false)
               setNewSessionKind('chat')
             }}
@@ -1795,10 +1831,7 @@ export default function App() {
             onViewFiles={openBrowse}
             onNewWorkspace={newWorkspace}
             companionMood={fishMood}
-            onCreateGroup={() => {
-              setNavOpen(false)
-              setNewSessionKind('group')
-            }}
+            onCreateGroup={enterTeams}
             onOpenTasks={() => {
               setTaskFocus(undefined)
               switchView('tasks')
@@ -1819,12 +1852,16 @@ export default function App() {
         )}
 
         <main
-          className={`main${inspectorOpen ? ' main--with-inspector' : ''}`}
+          className={`main${teamMode && monitor ? " ut-monitor-open" : ""}${inspectorOpen ? ' main--with-inspector' : ''}`}
         >
+            {teamHome && <TeamHome agents={chatAgents} sessions={visibleSessions} onSelect={selectSession}
+              onNew={newTeam} onManage={()=>setAgentsOpen(true)} onToggle={toggleMonitor} monitoring={!!monitor}
+              onExpand={()=>{setSidebarHidden(false);setNavOpen(true)}}/>}
             <div
               className={`split${splitDragging ? ' is-dragging' : ''}${codeOpen ? '' : ' split--solo'}`}
               ref={splitRef}
-              style={{ '--agent-w': `${agentWidth}px` } as CSSProperties}
+              inert={teamHome || (teamMode && monitor === 'full')}
+              style={{ '--agent-w': `${agentWidth}px`, display: teamHome ? 'none' : undefined } as CSSProperties}
             >
               {codeOpen && (
                 <>
@@ -1917,6 +1954,7 @@ export default function App() {
                     <Icon name="chevronDown" size={13} />
                   </button>
                 )}
+                {isGroupSession && <button className="icon-btn" onClick={toggleMonitor} title="资源监控" aria-label="资源监控"><Icon name="activity"/></button>}
                 <RevertAllChanges sessionId={currentId} />
                 {view === 'chat' && topbarActions}
                 {(currentId || inspectorOpen) && <button
@@ -1984,7 +2022,7 @@ export default function App() {
               {composer}
               {home && !codeOpen && (
                 <div className="studio-cards">
-                  <button onClick={() => setNewSessionKind('group')}><span>组建协作<small>选择智能体成员</small></span><Icon name="users" size={29}/></button>
+                  <button onClick={enterTeams}><span>组建协作<small>选择智能体成员</small></span><Icon name="users" size={29}/></button>
                   <button onClick={() => openBrowse()}><span>编辑与运行<small>打开工作区代码</small></span><Icon name="terminal" size={29}/></button>
                   <button onClick={newWorkspace}><span>新建工作区<small>选择本地文件夹</small></span><Icon name="folderOpen" size={29}/></button>
                 </div>
@@ -1998,10 +2036,12 @@ export default function App() {
                   ))}
                 </div>
               )}
-              {home && !codeOpen && sessions.length > 0 && <section className="studio-recent"><h3>继续工作</h3>{sessions.slice(0,3).map(s => <button key={s.session_id} onClick={()=>selectSession(s.session_id)}><Icon name="message"/><span>{s.title || "未命名会话"}</span><Icon name="chevronRight"/></button>)}</section>}
+              {home && !codeOpen && visibleSessions.length > 0 && <section className="studio-recent"><h3>继续工作</h3>{visibleSessions.slice(0,3).map(s => <button key={s.session_id} onClick={()=>selectSession(s.session_id)}><Icon name="message"/><span>{s.title || "未命名会话"}</span><Icon name="chevronRight"/></button>)}</section>}
               {terminalOpen && <TerminalDock open onToggle={toggleTerminal} workspace={workspacePath} />}
               </section>
             </div>
+            {teamMode && monitor && view==='chat' && <ResourcePanel sessions={visibleSessions}
+              full={monitor==='full'} toggle={()=>setMonitor(monitor==='full'?'side':'full')} close={()=>setMonitor(null)}/>}
         </main>
 
           <InspectorPanel
@@ -2103,12 +2143,15 @@ export default function App() {
       {newSessionKind && (
         <NewSessionDialog
           initialKind={newSessionKind}
-          onClose={() => setNewSessionKind(null)}
+          preset={preset}
+          onRemember={input=>{try { saveTeam(input) } catch { showFlash('群聊已创建，常用团队保存失败') }}}
+          onClose={() => {setPreset(undefined);setNewSessionKind(null)}}
           onCreate={createSession}
           agents={chatAgents}
           allAgents={agentHub?.items ?? []}
           onRefreshAgents={refreshAgents}
           onOpenAgents={() => {
+            setPreset(undefined)
             setNewSessionKind(null)
             setAgentsOpen(true)
           }}

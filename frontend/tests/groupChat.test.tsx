@@ -13,6 +13,7 @@ import type {
 } from '../src/core/contracts/types'
 
 const apiMocks = vi.hoisted(() => ({
+  groupResources: vi.fn(),
   health: vi.fn(),
   listSessions: vi.fn(),
   createSession: vi.fn(),
@@ -816,6 +817,29 @@ describe('GroupBar 群聊参与者与写任务（Agent Hub M2/M3）', () => {
 describe('App 群聊集成（Agent Hub M2）', () => {
   beforeEach(() => {
     setupAppDefaults()
+  })
+
+  it('协作独立展示，侧栏与全景看板共享采样和选中状态', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.groupResources.mockResolvedValue({
+      host: {cpu_percent: 4, memory_bytes: 104857600},
+      members: [{session_id:'g1', agent_id:'cli:claude-code', active:true,
+        cpu_percent: 13, memory_bytes: 209715200, tokens: 321}],
+    })
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', {name:'团队工作台'}))
+    expect(await screen.findByRole('region', {name:'团队工作台'})).toBeVisible()
+    fireEvent.click(screen.getByRole('button', {name:'资源监控'}))
+    const monitor = within(await screen.findByRole('region', {name:'协作资源监控'}))
+    expect(await monitor.findByText(/1 运行中/)).toBeVisible()
+    fireEvent.click(monitor.getByText('Claude Code'))
+    fireEvent.click(monitor.getByTitle('展开全景看板'))
+    expect(monitor.getByText('Claude Code · 群聊 · 联调 · CPU')).toBeVisible()
+    expect(monitor.getAllByText('321').length).toBeGreaterThan(0)
+    fireEvent.click(monitor.getByText('暂停刷新'))
+    expect(monitor.getByText('继续刷新')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', {name:'普通对话'}))
+    expect(screen.queryByRole('region', {name:'协作资源监控'})).toBeNull()
   })
 
   it('工作台协作入口直达建群，普通新建快捷键仍默认单聊', async () => {

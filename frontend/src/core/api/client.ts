@@ -977,6 +977,19 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
+  groupResources: (signal?: AbortSignal) => request<{
+    host: {cpu_percent: number | null; memory_bytes: number | null}
+    codex_shared?: {cpu_percent: number | null; memory_bytes: number | null} | null
+    members: Array<{
+      session_id: string
+      agent_id: string
+      active: boolean
+      cpu_percent: number | null
+      memory_bytes: number | null
+      tokens: number | null
+      worktree?: string | null
+    }>
+  }>('/group-resources', { signal }),
   usage: () => request<UsageView>('/usage'),
 
   // —— 多模型档案（models.json）：列表 / 增删改 / 测试连接 / 默认与辅助模型 ——

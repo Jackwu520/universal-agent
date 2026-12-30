@@ -141,7 +141,8 @@ def pyinstaller_args() -> list[str]:
         "--add-data",
         f"{PET_BIN}{os.pathsep}universal_agent/interfaces/desktop/pet/bin",
     ]
-    for name in UVICORN_HIDDEN:
+    # Group resource sampling imports psutil lazily for older desktop installations.
+    for name in (*UVICORN_HIDDEN, "psutil"):
         args.extend(["--hidden-import", name])
     args.append(str(ENTRY))
     return args

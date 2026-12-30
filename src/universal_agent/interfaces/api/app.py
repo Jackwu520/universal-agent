@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import importlib
 import inspect
 import logging
 import mimetypes
@@ -60,7 +61,7 @@ from universal_agent.agent.runtime_events import (
 )
 from universal_agent.agenthub import adapters as agent_adapters
 from universal_agent.agenthub import group as agent_group
-from universal_agent.agenthub.appserver import close_codex_pool
+from universal_agent.agenthub.appserver import close_codex_pool, get_codex_pool
 from universal_agent.agenthub.group import GroupError
 from universal_agent.agenthub.runner import ExternalRunHandle, run_external_turn
 from universal_agent.agenthub.store import AgentHubStore
@@ -470,6 +471,64 @@ EVENT_QUESTION_ANSWERED = "question/answered"
 MAX_CREATE_LOCKS = 256
 
 
+class _ResourceMeter:
+    """Keep only numeric samples. Shared processes must never be charged to every participant."""
+
+    def __init__(self) -> None:
+        self.usage: dict[str, dict[str, int]] = {}
+        self.last: dict[tuple[int, float], tuple[float, float, float | None]] = {}
+        self.lock = asyncio.Lock()
+
+    def record(self, sid: str, log: Any) -> None:
+        totals: dict[str, int] = {}
+        for event in log.events:
+            if event.type is not SessionEventType.ASSISTANT_MESSAGE:
+                continue
+            sender = event.data.get("sender")
+            usage = event.data.get("usage")
+            if isinstance(sender, str) and isinstance(usage, dict):
+                sent, received = usage.get("input_tokens"), usage.get("output_tokens")
+                if isinstance(sent, int) and isinstance(received, int) and min(sent, received) >= 0:
+                    totals[sender] = totals.get(sender, 0) + sent + received
+        self.usage[sid] = totals
+
+    def sample(self, pids: list[int]) -> dict[int, dict[str, Any]]:
+        # Older packaged desktops may lack the dependency. Keep token reporting available.
+        try:
+            ps = importlib.import_module("psutil")
+        except ImportError:
+            return {}
+        cores = os.cpu_count() or 1
+        next_samples: dict[tuple[int, float], tuple[float, float, float | None]] = {}
+        result: dict[int, dict[str, Any]] = {}
+        for pid in set(pids):
+            try:
+                proc = ps.Process(pid)
+                with proc.oneshot():
+                    key = (pid, proc.create_time())
+                    times = proc.cpu_times()
+                    rss = proc.memory_info().rss
+            except (ps.Error, OSError):
+                continue
+            now = time.monotonic()
+            cpu = times.user + times.system
+            old = self.last.get(key)
+            # Reuse a recent measurement across simultaneous dashboards.
+            if old and old[2] is not None and now - old[0] < 0.5:
+                next_samples[key] = old
+                result[pid] = {"cpu_percent": old[2], "memory_bytes": rss}
+                continue
+            percent = None
+            if old and 0 < now - old[0] <= 10:
+                percent = round(
+                    min(100.0, max(0.0, (cpu - old[1]) * 100 / (now - old[0]) / cores)), 2
+                )
+            next_samples[key] = (now, cpu, percent)
+            result[pid] = {"cpu_percent": percent, "memory_bytes": rss}
+        self.last = next_samples
+        return result
+
+
 class AppState:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -602,6 +661,7 @@ def create_app(
     调用保持默认关闭，避免测试跑出真实弹窗。
     """
     state = AppState(settings or Settings.load())
+    meter = _ResourceMeter()
 
     def _workspace_route_blocker(session_id: str) -> str | None:
         if any(item["session_id"] != session_id for item in _workspace_occupants(state)):
@@ -1562,6 +1622,40 @@ def create_app(
             # 缺配置导致这一组装不起来：409 而不是 400——请求本身没问题，是环境不满足。
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @api.get("/group-resources")
+    async def group_resources() -> dict[str, Any]:
+        async with meter.lock:
+            empty = {"cpu_percent": None, "memory_bytes": None}
+            active: dict[tuple[str, str], tuple[int | None, str | None]] = {}
+            for sid, run in state.group_runs.items():
+                for member, handle in run["runners"].items():
+                    pid = handle.process_id if isinstance(handle, ExternalRunHandle) else None
+                    active[sid, member] = (pid, run["worktrees"].get(member))
+            shared = get_codex_pool().process_ids()
+            host = os.getpid()
+            pids = [host, *shared, *(pid for pid, _ in active.values() if pid is not None)]
+            samples = await asyncio.to_thread(meter.sample, pids)
+            aggregate = {}
+            for field in empty:
+                values = [samples.get(pid, empty)[field] for pid in shared]
+                aggregate[field] = sum(values) if values and None not in values else None
+            keys = set(active)
+            keys.update((sid, agent) for sid, counts in meter.usage.items() for agent in counts)
+            rows = []
+            for sid, member in sorted(keys):
+                pid, worktree = active.get((sid, member), (None, None))
+                rows.append(
+                    {
+                        "session_id": sid,
+                        "agent_id": member,
+                        "active": (sid, member) in active,
+                        "tokens": meter.usage.get(sid, {}).get(member),
+                        "worktree": worktree,
+                        **(samples.get(pid, empty) if pid is not None else empty),
+                    }
+                )
+            return {"host": samples.get(host, empty), "codex_shared": aggregate, "members": rows}
+
     @api.get("/sessions")
     async def list_sessions() -> list[dict[str, Any]]:
         metas = await get_runtime().list_sessions()
@@ -1753,6 +1847,7 @@ def create_app(
             "pending_questions": rt.questions.pending(session_id),
         }
         if log.meta.kind == "group":
+            meter.record(session_id, log)
             run_state = state.group_runs.get(session_id)
             active = {pid: True for pid in ((run_state or {}).get("runners") or {})}
             response["group"] = agent_group.group_state(log.meta, log.events, active=active)
@@ -2345,6 +2440,8 @@ def create_app(
             if card_id is not None:
                 _card, executable = _external_card(card_id)
                 handle = ExternalRunHandle(card_id)
+                if mode == "write":
+                    run_state["worktrees"][pid] = str(workdir)
                 run_state["runners"][pid] = handle
                 state.runners[str(sub.session_id)] = handle
                 result = await run_external_turn(
@@ -2432,6 +2529,7 @@ def create_app(
             if active_task is not None:
                 turn_data["task_id"] = active_task["task_id"]
             log.group_turn(turn_data)
+            meter.record(session_id, log)
             await log.flush(durable=True)
         return {
             "participant": pid,
@@ -2497,9 +2595,11 @@ def create_app(
             "dispatch_id": dispatch_id,
             "targets": list(resolved_targets),
             "runners": {},
+            "worktrees": {},
             "log": log,
             "write_lock": write_lock,
         }
+        meter.record(session_id, log)
         state.group_runs[session_id] = run_state
         results: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
@@ -4185,6 +4285,7 @@ def create_app(
             raise HTTPException(status_code=409, detail="session is running a turn")
         # 常驻 Agent 持有这个会话的 log。删了会话却留着它，下一次投递会往一个
         # 已经被移进 _trash 的路径里写，得到"删了但又冒出来"的幽灵会话。
+        meter.usage.pop(session_id, None)
         state.residents.pop(session_id, None)
         state.group_runs.pop(session_id, None)
         # 过期标记一起清掉：留着它只会让这个 set 随"切工作区期间删掉的会话"无限长。

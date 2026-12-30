@@ -31,6 +31,8 @@ export interface NewSessionInput {
 }
 
 interface NewSessionDialogProps {
+  preset?: Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'>
+  onRemember?: (team: NewSessionInput) => void
   initialKind?: 'chat' | 'group'
   onClose: () => void
   /** 创建成功后由调用方关闭弹层；失败时抛错，这里显示原因。 */
@@ -68,7 +70,7 @@ const ROUTINGS: Array<{ value: GroupRouting; label: string; hint: string }> = [
  * 创建时选择参与者、路由方式与轮次预算；默认只读，需要改文件在群聊里领取写任务。
  */
 export function NewSessionDialog({
-  initialKind = 'chat',
+  initialKind = 'chat', preset, onRemember,
   onClose,
   onCreate,
   agents = [],
@@ -78,15 +80,16 @@ export function NewSessionDialog({
   workspacePath = null,
 }: NewSessionDialogProps) {
   const [kind, setKind] = useState(initialKind)
-  const [title, setTitle] = useState('')
+  const [title, setTitle] = useState(preset?.title ?? '')
+  const [remember, setRemember] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<Record<string, boolean>>({
-    [BUILTIN_OPTION.agent_id]: true,
+    ...(preset?.participants ? Object.fromEntries(preset.participants.map(p=>[p.agent_id,true])) : {[BUILTIN_OPTION.agent_id]: true}),
   })
-  const [hostId, setHostId] = useState('')
-  const [routing, setRouting] = useState<GroupRouting>('mention')
-  const [budgetText, setBudgetText] = useState('24')
+  const [hostId, setHostId] = useState(preset?.participants?.find(p=>p.role==='host')?.agent_id ?? '')
+  const [routing, setRouting] = useState<GroupRouting>(preset?.routing ?? 'mention')
+  const [budgetText, setBudgetText] = useState(String(preset?.turnBudget ?? 24))
   // —— 群聊工作区：创建时即可从已有工作区/本机任意文件夹里选 ——
   const [workspace, setWorkspace] = useState<string | null>(workspacePath)
   const [wsOptions, setWsOptions] = useState<WorkspaceOption[]>([])
@@ -219,6 +222,10 @@ export function NewSessionDialog({
       setError('至少选择一位参与者')
       return
     }
+    if (remember && !title.trim()) {
+      setError('保存为常用团队前，请填写会话名称')
+      return
+    }
     const budget = Number(budgetText)
     if (!Number.isInteger(budget) || budget < 1 || budget > 200) {
       setError('轮次预算需为 1–200 的整数')
@@ -228,7 +235,7 @@ export function NewSessionDialog({
       chosen.find((option) => option.agent_id === hostId)?.agent_id ?? chosen[0].agent_id
     setBusy(true)
     try {
-      await onCreate({
+      const input: NewSessionInput = {
         title: title.trim() || '群聊',
         personal: false,
         workspaceRoot: workspace,
@@ -240,7 +247,9 @@ export function NewSessionDialog({
         })),
         routing,
         turnBudget: budget,
-      })
+      }
+      await onCreate(input)
+      if (remember) onRemember?.(input)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       setBusy(false)
@@ -398,6 +407,11 @@ export function NewSessionDialog({
             </div>
           </div>
 
+          {preset?.participants?.some(p=>!options.some(o=>o.agent_id===p.agent_id)) &&
+            <p role="status">部分预设成员不可用，仅会添加上方已勾选的成员。</p>}
+          {onRemember && <label><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
+          <details open={initialKind!=='group'||!onRemember}>
+          <summary>高级设置 · {ROUTINGS.find(r=>r.value===routing)?.label} · {budgetText} 轮</summary>
           <div className="newsession__field newsession__field--row">
             <label>
               <span>主持</span>
@@ -442,6 +456,7 @@ export function NewSessionDialog({
               />
             </label>
           </div>
+          </details>
         </div>
       )}
 

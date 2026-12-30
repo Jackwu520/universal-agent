@@ -134,6 +134,12 @@ class ExternalRunHandle:
         self.cancel_reason: str | None = None
         self._process: asyncio.subprocess.Process | None = None
 
+    @property
+    def process_id(self) -> int | None:
+        """Only an exclusive CLI subprocess, never a shared app-server."""
+        proc = self._process
+        return proc.pid if proc is not None and proc.returncode is None else None
+
     def attach(self, process: asyncio.subprocess.Process) -> None:
         self._process = process
         if self.cancelled:

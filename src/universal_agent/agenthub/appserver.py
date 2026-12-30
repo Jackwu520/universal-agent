@@ -164,6 +164,10 @@ class CodexAppServer:
 
     # —— 状态 ——
 
+    @property
+    def process_id(self) -> int | None:
+        return self._process.pid if self._process is not None and self.alive() else None
+
     def alive(self) -> bool:
         process = self._process
         return (
@@ -501,6 +505,9 @@ class CodexAppServerPool:
             await fresh.start()
             self._servers[key] = fresh
             return fresh
+
+    def process_ids(self) -> list[int]:
+        return [pid for server in self._servers.values() if (pid := server.process_id) is not None]
 
     async def close(self) -> None:
         servers = list(self._servers.values())
