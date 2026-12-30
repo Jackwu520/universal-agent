@@ -132,6 +132,73 @@ def test_plan_settlement_matrix() -> None:
     errored = orch.plan_settlement(None, "error", failure_count=0)
     assert errored.last_failure == orch.FAILURE_ERROR and errored.failure_increment is True
 
+    timed_out = orch.plan_settlement(None, "timeout", failure_count=0)
+    assert timed_out.last_failure == orch.FAILURE_TIMEOUT and timed_out.failure_increment is True
+    assert timed_out.task_status == "ready" and timed_out.message_type == "status"
+    stalled = orch.plan_settlement(None, "stalled", failure_count=2)
+    assert stalled.last_failure == orch.FAILURE_STALLED and stalled.task_status == "failed"
+
+
+def test_classify_liveness_and_duration() -> None:
+    base = "2026-01-01T00:00:00+00:00"
+    assert (
+        orch.classify_liveness(
+            created_at=base,
+            last_heartbeat_at=None,
+            now="2026-01-01T00:00:04+00:00",
+            timeout_s=3600,
+            stall_s=5,
+        )
+        == orch.LIVENESS_OK
+    )
+    # 超过无心跳阈值但未超总时限 → stalled；心跳推进后恢复。
+    assert (
+        orch.classify_liveness(
+            created_at=base,
+            last_heartbeat_at=base,
+            now="2026-01-01T00:00:05+00:00",
+            timeout_s=3600,
+            stall_s=5,
+        )
+        == orch.LIVENESS_STALLED
+    )
+    assert (
+        orch.classify_liveness(
+            created_at=base,
+            last_heartbeat_at="2026-01-01T00:00:05+00:00",
+            now="2026-01-01T00:00:06+00:00",
+            timeout_s=3600,
+            stall_s=5,
+        )
+        == orch.LIVENESS_OK
+    )
+    # 总时长超限优先判 timeout（即使心跳还算新鲜）。
+    assert (
+        orch.classify_liveness(
+            created_at=base,
+            last_heartbeat_at="2026-01-01T00:00:09+00:00",
+            now="2026-01-01T00:00:10+00:00",
+            timeout_s=10,
+            stall_s=100,
+        )
+        == orch.LIVENESS_TIMEOUT
+    )
+    # 时间戳脏/缺失按存活处理（fail-open）。
+    assert (
+        orch.classify_liveness(
+            created_at="坏", last_heartbeat_at=None, now=base, timeout_s=1, stall_s=1
+        )
+        == orch.LIVENESS_OK
+    )
+
+    assert (
+        orch.duration_seconds("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:02.500+00:00") == 2.5
+    )
+    assert orch.duration_seconds("坏时间", base) == 0.0
+    assert orch.duration_seconds(base, None) == 0.0
+    # 倒序按 0 计。
+    assert orch.duration_seconds("2026-01-01T00:00:02+00:00", base) == 0.0
+
 
 def test_ids_deps_and_run_status() -> None:
     assert orch.valid_id("t-1_a") and not orch.valid_id("bad.id") and not orch.valid_id("")
@@ -401,12 +468,13 @@ def test_reconcile_lost_and_run_view(tmp_path: Path) -> None:
             "dispatch",
             "status",
         ]
-        assert second.run_view("no-such") == {
-            "run": None,
-            "tasks": [],
-            "gates": [],
-            "messages": [],
-        }
+        empty_view = second.run_view("no-such")
+        assert empty_view["run"] is None
+        assert empty_view["tasks"] == []
+        assert empty_view["gates"] == []
+        assert empty_view["messages"] == []
+        assert empty_view["stats"]["tasks_total"] == 0
+        assert empty_view["stats"]["dispatches_total"] == 0
     finally:
         second.close()
 
@@ -540,6 +608,133 @@ def test_submit_report_via_channel_and_token(tmp_path: Path) -> None:
         reopened.close()
 
 
+# —— P2：看护（心跳/超时/失联）、用量统计、评审意见回灌 ——
+
+
+def test_watchdog_dispatches_and_heartbeat(tmp_path: Path) -> None:
+    ticks = ["2026-01-01T00:00:00+00:00"]
+
+    def clock() -> str:
+        return ticks[0]
+
+    store = OrchestrationStore(tmp_path / "data", clock=clock)
+    try:
+        run = store.ensure_run("s1", objective="目标")
+        store.create_task(run["id"], "任务", task_id="t1")
+        dispatch = _start(store, run["id"], "t1", participant="cli:a")
+        assert dispatch["last_heartbeat_at"] == ticks[0]
+        assert dispatch["usage"] is None
+        assert store.watchdog_dispatches() == []
+
+        # 4 秒无推进：未到 5 秒阈值，不算无心跳。
+        ticks[0] = "2026-01-01T00:00:04+00:00"
+        assert store.watchdog_dispatches(timeout_s=3600.0, stall_s=5.0) == []
+
+        # 6 秒无推进 → stalled；推进心跳后恢复。
+        ticks[0] = "2026-01-01T00:00:06+00:00"
+        flagged = store.watchdog_dispatches(timeout_s=3600.0, stall_s=5.0)
+        assert [(item["id"], item["liveness"]) for item in flagged] == [
+            (dispatch["id"], orch.LIVENESS_STALLED)
+        ]
+        assert store.touch_dispatch(dispatch["id"]) is True
+        assert store.watchdog_dispatches(timeout_s=3600.0, stall_s=5.0) == []
+
+        # 总时长超过时限 → timeout（优先于心跳判断）。
+        ticks[0] = "2026-01-01T00:00:10+00:00"
+        store.touch_dispatch(dispatch["id"])
+        over = store.watchdog_dispatches(timeout_s=10.0, stall_s=100.0)
+        assert [(item["id"], item["liveness"]) for item in over] == [
+            (dispatch["id"], orch.LIVENESS_TIMEOUT)
+        ]
+
+        # 已结算的派发不再出现在看护扫描里，心跳更新也不命中。
+        settled = store.settle_dispatch(dispatch["id"], report=None, turn_status="stalled")
+        assert settled["dispatch"]["last_failure"] == orch.FAILURE_STALLED
+        assert settled["task"]["status"] == "ready" and settled["task"]["failure_count"] == 1
+        assert store.watchdog_dispatches(timeout_s=0.0, stall_s=0.0) == []
+        assert store.touch_dispatch(dispatch["id"]) is False
+        assert store.touch_dispatch("dsp_missing") is False
+    finally:
+        store.close()
+
+
+def test_usage_and_run_view_stats(tmp_path: Path) -> None:
+    ticks = ["2026-01-01T00:00:00+00:00"]
+
+    def clock() -> str:
+        return ticks[0]
+
+    store = OrchestrationStore(tmp_path / "data", clock=clock)
+    try:
+        run = store.ensure_run("s1", objective="目标")
+        store.create_task(run["id"], "任务", task_id="t1")
+        d1 = _start(store, run["id"], "t1", participant="cli:a")
+        ticks[0] = "2026-01-01T00:00:02+00:00"
+        store.settle_dispatch(
+            d1["id"],
+            report=orch.WorkerReport(outcome="succeeded", summary="ok", files=("a.py",)),
+            usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        )
+        store.create_task(run["id"], "二", task_id="t2")
+        d2 = _start(store, run["id"], "t2", participant="cli:b")
+        ticks[0] = "2026-01-01T00:00:05+00:00"
+        store.settle_dispatch(
+            d2["id"],
+            report=None,
+            turn_status="error",
+            error="boom",
+            usage={"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        )
+        view = store.run_view("s1")
+        stats = view["stats"]
+        assert stats["tasks_total"] == 2
+        assert stats["tasks_by_status"] == {"completed": 1, "ready": 1}
+        assert stats["dispatches_total"] == 2
+        assert stats["dispatches_failed"] == 1
+        assert stats["files_changed"] == ["a.py"]
+        assert stats["duration_seconds"] == 5.0
+        assert stats["tokens"] == {"input_tokens": 13, "output_tokens": 6, "total_tokens": 19}
+
+        by_id = {item["id"]: item for item in view["tasks"]}
+        assert by_id["t1"]["stats"]["dispatches_total"] == 1
+        assert by_id["t1"]["stats"]["files_modified"] == ["a.py"]
+        assert by_id["t1"]["stats"]["tokens"]["total_tokens"] == 15
+        assert by_id["t1"]["dispatches"][0]["usage"]["total_tokens"] == 15
+        assert by_id["t2"]["stats"]["dispatches_failed"] == 1
+        assert by_id["t2"]["stats"]["duration_seconds"] == 3.0
+    finally:
+        store.close()
+
+
+def test_review_note_feedback_to_worker(store: OrchestrationStore) -> None:
+    run = _run(store)
+    store.ensure_claimed_task(run["id"], "w1", spec="改", title="改")
+    dispatch = _start(store, run["id"], "w1", participant="cli:a", mode="write", worktree="/w")
+    store.settle_dispatch(
+        dispatch["id"],
+        report=orch.WorkerReport(outcome="succeeded", summary="ok"),
+        write_task=True,
+    )
+    rejected = store.record_review("w1", approved=False, note="请补测试")
+    assert rejected is not None
+    assert rejected["status"] == "failed" and rejected["review_note"] == "请补测试"
+    worker_msgs = [
+        item
+        for item in store.list_messages(run["id"])
+        if item["to"] == "cli:a" and item["subject"] == "review: rejected"
+    ]
+    assert len(worker_msgs) == 1
+    assert worker_msgs[0]["body"] == "请补测试"
+    assert worker_msgs[0]["payload"]["note"] == "请补测试"
+    assert worker_msgs[0]["payload"]["approved"] is False
+
+    # 无备注的评审不产生 worker 邮件；重新领取后保留上轮评审意见（回灌给下次写派发）。
+    assert store.record_review("w1", approved=False, note=None) is not None
+    reclaimed = store.ensure_claimed_task(run["id"], "w1", spec="改", title="改")
+    assert reclaimed["status"] == "ready"
+    assert reclaimed["review_note"] == "请补测试"
+
+
 def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
     import sqlite3
 
@@ -559,6 +754,10 @@ def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
         store.create_task(run["id"], "老库新列", task_id="t1", assignee="cli:a")
         task = store.get_task("t1")
         assert task["assignee"] == "cli:a" and task["retry_at"] is None
+        assert task["review_note"] is None
         assert [item["id"] for item in store.due_tasks()] == ["t1"]
+        dispatch = _start(store, run["id"], "t1", participant="cli:a")
+        assert dispatch["last_heartbeat_at"] and dispatch["usage"] is None
+        assert store.touch_dispatch(dispatch["id"]) is True
     finally:
         store.close()

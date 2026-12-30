@@ -64,7 +64,11 @@ from universal_agent.agenthub import group as agent_group
 from universal_agent.agenthub.appserver import close_codex_pool
 from universal_agent.agenthub.group import GroupError
 from universal_agent.agenthub.orchestration import (
+    DEFAULT_DEAD_GRACE_SECONDS,
+    DEFAULT_DISPATCH_TIMEOUT,
     DEFAULT_RETRY_DELAY,
+    DEFAULT_STALL_SECONDS,
+    LIVENESS_TIMEOUT,
     WORKER_OUTCOMES,
     OrchestrationError,
     WorkerReport,
@@ -83,12 +87,16 @@ from universal_agent.bootstrap.persistent import (
 )
 from universal_agent.bootstrap.worktree_git import (
     GitWorktreeError,
+    apply_worktree_includes,
     create_git_worktree,
+    git_base_drift,
     git_head_commit,
+    git_merge_conflicts,
     git_root,
     git_stage_all,
     git_staged_diff,
     git_worktree_changes,
+    remove_git_worktree,
 )
 from universal_agent.config.settings import (
     Settings,
@@ -145,6 +153,7 @@ from universal_agent.interfaces.api.requests import (
     GroupParticipantInput,
     GroupPauseRequest,
     GroupTaskClaimRequest,
+    GroupTaskCleanupRequest,
     GroupTaskDecisionRequest,
     GroupTaskSubmitRequest,
     HeartbeatAction,
@@ -510,6 +519,69 @@ def _orch_retry_delay() -> float:
     return max(0.0, value)
 
 
+def _orch_env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(0.0, value)
+
+
+def _orch_dispatch_timeout() -> float:
+    """单次派发硬超时秒数（`UA_ORCH_DISPATCH_TIMEOUT`，默认 3600）。"""
+    return _orch_env_seconds("UA_ORCH_DISPATCH_TIMEOUT", DEFAULT_DISPATCH_TIMEOUT)
+
+
+def _orch_stall_seconds() -> float:
+    """无心跳判定阈值秒数（`UA_ORCH_STALL_SECONDS`，默认 900）。"""
+    return _orch_env_seconds("UA_ORCH_STALL_SECONDS", DEFAULT_STALL_SECONDS)
+
+
+def _orch_dead_grace() -> float:
+    """失联判定宽限秒数（`UA_ORCH_DEAD_GRACE`，默认 60）：留出派发登记执行器的窗口。"""
+    return _orch_env_seconds("UA_ORCH_DEAD_GRACE", DEFAULT_DEAD_GRACE_SECONDS)
+
+
+DEFAULT_GROUP_BASE_DRIFT_LIMIT = 20
+
+
+def _group_base_drift_limit() -> int:
+    """写任务基线允许落后主仓的提交数阈值（`UA_GROUP_BASE_DRIFT_LIMIT`，默认 20）。"""
+    raw = os.environ.get("UA_GROUP_BASE_DRIFT_LIMIT", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_GROUP_BASE_DRIFT_LIMIT
+    except ValueError:
+        value = DEFAULT_GROUP_BASE_DRIFT_LIMIT
+    return max(0, value)
+
+
+# 心跳节流：事件密集时最多每秒写一次库（心跳只用于看护判断，不需要逐事件落盘）。
+_ORCH_HEARTBEAT_MIN_INTERVAL = 1.0
+
+# 任务输出回看：单个派发的原始输出最大返回字符数（超出截断并标记 output_truncated）。
+_ORCH_OUTPUT_TEXT_LIMIT = 20_000
+
+
+def _orchestration_usage(result: Any) -> dict[str, int] | None:
+    """从回合结果里取 token 用量（无用量/为 0 返回 None），供编排统计展示。"""
+    usage = getattr(result, "usage", None)
+    if usage is None:
+        return None
+    total_fn = getattr(usage, "total", None)
+    try:
+        total = int(total_fn()) if callable(total_fn) else 0
+    except Exception:  # pragma: no cover - 第三方 usage 形状异常时不影响结算
+        return None
+    if total <= 0:
+        return None
+    return {
+        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+        "total_tokens": total,
+    }
+
+
 # 创建互斥锁表的有界上限。`create_locks` 按 session_id 累积、会话删除后也未必清空；
 # 设上限防止长跑进程无限增长。超限时只回收最早的"无人持有且无人等待"的锁——
 # 正在使用/排队的锁绝不回收，否则同会话会同时存在两把锁，破坏常驻 Agent 的
@@ -540,6 +612,9 @@ class AppState:
         # 群聊派发进行中的会话：session_id → {"dispatch_id", "targets", "runners": {pid: handle}}。
         # 每个群聊同一时刻只允许一次派发（由该会话的 turn 锁串行化）。
         self.group_runs: dict[str, dict[str, Any]] = {}
+        # 编排派发的活跃执行器：orch dispatch_id → 执行句柄。看护据此区分
+        # "进程还活着但没心跳"（stalled）与"根本没有执行器"（lost）。
+        self.orch_runners: dict[str, Any] = {}
         # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
         # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
         self.interactive_sessions: set[str] = set()
@@ -2419,6 +2494,7 @@ def create_app(
         write_lock: asyncio.Lock | None = None,
         orch_dispatch_id: str | None = None,
         write_task: bool = False,
+        extra_prompt: str | None = None,
     ) -> dict[str, Any]:
         """执行一位参与者的群聊轮次：完整过程落输出子会话，只把答复写回群聊日志。"""
         pid = participant.agent_id
@@ -2467,6 +2543,9 @@ def create_app(
             routing=routing,
             mode=mode,
         )
+        if extra_prompt:
+            # 写模式补充上下文：基线漂移提示、上轮评审意见（由派发方按任务现场计算）。
+            rendered += "\n\n" + extra_prompt
         # 编排通道：worker 子进程拿到数据目录（`ua orchestration report` 据此发现本机
         # 后端与上报令牌）；派发 id 只随提示词下发，不依赖子进程环境（常驻 app-server
         # 的进程环境不能按次修改）。
@@ -2478,6 +2557,30 @@ def create_app(
                 '--outcome succeeded --summary "一句话结论" --files a.py,b.py\n'
                 "（outcome 可为 succeeded / failed / blocked；files 可省略；通道上报与收尾块等价）"
             )
+        # 看护心跳：外部 CLI 的事件（emit）与内置 Agent 的总线事件都算进展信号，
+        # 节流后刷新 Dispatch 的 last_heartbeat_at；看护据此区分"活着但无进展"与失联。
+        last_beat = time.monotonic()
+
+        def _touch_heartbeat() -> None:
+            nonlocal last_beat
+            if orch_dispatch_id is None:
+                return
+            current = time.monotonic()
+            if current - last_beat < _ORCH_HEARTBEAT_MIN_INTERVAL:
+                return
+            last_beat = current
+            try:
+                state.orchestration.touch_dispatch(orch_dispatch_id)
+            except Exception:  # pragma: no cover - 心跳失败不影响回合
+                _LOGGER.debug("orchestration heartbeat failed: %s", orch_dispatch_id)
+
+        async def heartbeat_emit(event_type: str, payload: Any) -> None:
+            await emit(event_type, payload)
+            _touch_heartbeat()
+
+        async def heartbeat_bus_event(_payload: Any) -> None:
+            _touch_heartbeat()
+
         sub_title = f"{(log.meta.title or '群聊')[:60]} · {pname}"
         sub = await _group_participant_session(
             rt,
@@ -2495,19 +2598,22 @@ def create_app(
         handle: Any = None
         result: Any = None
         error_message: str | None = None
+        unsubscribe_bus: Callable[[], None] | None = None
         try:
             if card_id is not None:
                 _card, executable = _external_card(card_id)
                 handle = ExternalRunHandle(card_id)
                 run_state["runners"][pid] = handle
                 state.runners[str(sub.session_id)] = handle
+                if orch_dispatch_id is not None:
+                    state.orch_runners[orch_dispatch_id] = handle
                 result = await run_external_turn(
                     runtime=rt,
                     log=sub,
                     agent_id=card_id,
                     executable=executable,
                     prompt=rendered,
-                    emit=emit,
+                    emit=heartbeat_emit,
                     handle=handle,
                     workdir=workdir,
                     write=mode == "write",
@@ -2515,14 +2621,19 @@ def create_app(
                     approval_handler=_external_approval_handler(str(sub.session_id), pname),
                 )
             else:
+                bus = TypedEventBus()
                 agent = rt.agent(
                     sub,
                     approver=state.broker,
                     permission=PermissionMode.READONLY,
+                    bus=bus,
                 )
                 handle = agent
                 run_state["runners"][pid] = handle
                 state.runners[str(sub.session_id)] = handle
+                if orch_dispatch_id is not None:
+                    state.orch_runners[orch_dispatch_id] = handle
+                unsubscribe_bus = bus.on_any(heartbeat_bus_event)
                 agent.send(rendered)
                 result = await agent.run_turn()
         except HTTPException as exc:
@@ -2531,10 +2642,15 @@ def create_app(
             _LOGGER.exception("group participant failed: %s", pid)
             error_message = f"{type(exc).__name__}: {exc}"
         finally:
+            if unsubscribe_bus is not None:
+                with contextlib.suppress(Exception):
+                    unsubscribe_bus()
             if run_state["runners"].get(pid) is handle:
                 run_state["runners"].pop(pid, None)
             if state.runners.get(str(sub.session_id)) is handle:
                 state.runners.pop(str(sub.session_id), None)
+            if orch_dispatch_id is not None and state.orch_runners.get(orch_dispatch_id) is handle:
+                state.orch_runners.pop(orch_dispatch_id, None)
             if active_sessions.get(pid) == str(sub.session_id):
                 active_sessions.pop(pid, None)
         text = str(getattr(result, "text", "") or "")
@@ -2605,6 +2721,7 @@ def create_app(
                     error=error_message,
                     output_session=str(sub.session_id),
                     write_task=write_task,
+                    usage=_orchestration_usage(result),
                 )
             except Exception:  # pragma: no cover - 编排库异常不丢弃已落盘的群聊回合
                 _LOGGER.exception("orchestration settle failed: %s", orch_dispatch_id)
@@ -2647,6 +2764,7 @@ def create_app(
         tasks = agent_group.tasks_from_events(log.events)
         modes: dict[str, str] = {}
         write_tasks: dict[str, dict[str, Any]] = {}
+        write_drifts: dict[str, dict[str, Any]] = {}
         for pid in resolved_targets:
             participant = agent_group.find_participant(log.meta.participants, pid)
             if participant is None:
@@ -2664,7 +2782,31 @@ def create_app(
                     raise GroupError(
                         "WRITE_TOKEN_REQUIRED", "该参与者没有写令牌：请先领取写任务", status=409
                     )
+                # 基线漂移：主仓在领取任务后前进太多提交时拒绝派发（须在任何日志写入前判定）。
+                source_repo = str(claimed.get("source_workspace") or "")
+                drift = await asyncio.to_thread(
+                    git_base_drift, Path(source_repo), str(claimed.get("base_commit") or "")
+                )
+                drift_limit = _group_base_drift_limit()
+                if int(drift.get("behind") or 0) > drift_limit:
+                    raise GroupError(
+                        "BASE_DRIFT",
+                        (
+                            f"主仓在领取任务后已前进 {drift['behind']} 个提交，超过上限 {drift_limit}；"
+                            "请清理后重新领取任务（或先合入最新基线）再派发"
+                        ),
+                        status=409,
+                        details={
+                            "task_id": str(claimed.get("task_id") or ""),
+                            "behind": int(drift["behind"]),
+                            "limit": drift_limit,
+                            "commits": list(drift.get("commits") or []),
+                            "base_commit": str(claimed.get("base_commit") or ""),
+                            "head": str(drift.get("head") or ""),
+                        },
+                    )
                 write_tasks[pid] = claimed
+                write_drifts[pid] = drift
             modes[pid] = effective_mode
         dispatch_id = f"gd_{secrets.token_hex(6)}"
         log.user_message(prompt, extra={"sender": "user", "kind": "chat"})
@@ -2692,6 +2834,7 @@ def create_app(
         skipped: list[dict[str, Any]] = []
         orch_dispatch_ids: dict[str, str] = {}
         write_flags: dict[str, bool] = {}
+        write_hints: dict[str, str] = {}
         try:
             # 预算名额按 targets 顺序预留：并行派发不能等别人跑完再数，否则会超支。
             paused = agent_group.group_paused(log.events)
@@ -2754,6 +2897,31 @@ def create_app(
                             spec=str(claimed.get("title") or task_id),
                             title=str(claimed.get("title") or task_id),
                         )
+                        hints: list[str] = []
+                        drift = write_drifts.get(pid) or {}
+                        behind = int(drift.get("behind") or 0)
+                        if behind > 0:
+                            commits_txt = "\n".join(
+                                f"- {item}" for item in (drift.get("commits") or [])
+                            )
+                            hints.append(
+                                f"【基线漂移提示】主仓在你领取任务后已新增 {behind} 个提交"
+                                f"（当前 HEAD {str(drift.get('head') or '')[:12]}），"
+                                f"你的工作树基线为 {str(claimed.get('base_commit') or '')[:12]}。"
+                                "合并时若同一文件也被主仓改动会被判为冲突，请避免覆盖这些提交的改动。"
+                                + (f"最近提交：\n{commits_txt}" if commits_txt else "")
+                            )
+                        orch_task = state.orchestration.get_task(task_id)
+                        review_note = str((orch_task or {}).get("review_note") or "").strip()
+                        if not review_note:
+                            review_note = str(claimed.get("note") or "").strip()
+                        if review_note:
+                            hints.append(
+                                f"【上轮评审意见】上一轮该任务的提交被驳回，评审意见：{review_note}\n"
+                                "请先针对该意见修正，再重新提交并在 summary 中说明如何处理。"
+                            )
+                        if hints:
+                            write_hints[pid] = "\n\n".join(hints)
                     elif pid in bound:
                         task_id = bound[pid]
                         bound_task = state.orchestration.get_task(task_id)
@@ -2797,6 +2965,7 @@ def create_app(
                         write_lock=write_lock,
                         orch_dispatch_id=orch_dispatch_ids.get(pid),
                         write_task=write_flags.get(pid, False),
+                        extra_prompt=write_hints.get(pid),
                     )
                 )
                 for pid, participant in runnable
@@ -3815,7 +3984,10 @@ def create_app(
                         status=400,
                     )
                 tasks = agent_group.tasks_from_events(log.events)
-                if agent_group.find_task(tasks, task_id) is not None:
+                existing = agent_group.find_task(tasks, task_id)
+                # 被驳回的任务允许重新领取（新一轮工作，会分配新 worktree 并保留上轮意见）；
+                # 其余已存在的任务（进行中/已合并）仍拒绝重复领取。
+                if existing is not None and existing.get("status") != "rejected":
                     raise GroupError("TASK_EXISTS", f"写任务已存在：{task_id}", status=409)
                 if agent_group.active_task_for_participant(tasks, pid) is not None:
                     raise GroupError(
@@ -3839,6 +4011,25 @@ def create_app(
                     raise GroupError(
                         "WORKTREE_CREATE_FAILED", f"创建 Git worktree 失败：{exc}", status=409
                     ) from exc
+                # `.worktreeinclude`：把主仓里被 gitignore 的共享本地文件（.env 等）带进新工作树。
+                try:
+                    included = await asyncio.to_thread(apply_worktree_includes, repo, target)
+                except GitWorktreeError as exc:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            remove_git_worktree, repo, target, delete_branch=branch
+                        )
+                    raise GroupError(
+                        "WORKTREE_INCLUDE_FAILED",
+                        f"复制 .worktreeinclude 文件失败：{exc}",
+                        status=409,
+                    ) from exc
+                # 重新领取被驳回的任务：顺手清理上一轮的旧工作树（保留其分支供审计）。
+                if existing is not None:
+                    old_worktree = str(existing.get("worktree") or "")
+                    if old_worktree and old_worktree != str(target):
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(remove_git_worktree, repo, Path(old_worktree))
                 pname = participant.name or agent_group.default_participant_name(pid)
                 now = rt.clock.now().isoformat()
                 new_meta = _update_participant_write(log, pid, mode="write", worktree=str(target))
@@ -3855,6 +4046,7 @@ def create_app(
                         "branch": branch,
                         "base_commit": base_commit,
                         "source_workspace": str(repo),
+                        "included": included,
                         "created_at": now,
                     }
                 )
@@ -3998,6 +4190,27 @@ def create_app(
                     raise GroupError(
                         "GIT_FAILED", f"读取 worktree 改动失败：{exc}", status=409
                     ) from exc
+                # 合并冲突预检：主仓在任务基线之后也改过同一文件时，直接落盘会覆盖他人改动。
+                conflicts = await asyncio.to_thread(
+                    git_merge_conflicts, repo, worktree, base, changes
+                )
+                conflict_policy = (
+                    payload.conflict_policy
+                    if payload is not None and payload.conflict_policy
+                    else "abort"
+                )
+                if conflicts and conflict_policy != "overwrite":
+                    raise GroupError(
+                        "MERGE_CONFLICT",
+                        f"主仓在任务基线之后也修改了 {len(conflicts)} 个文件，合并会覆盖这些改动；"
+                        "确认覆盖请显式传 conflict_policy=overwrite",
+                        status=409,
+                        details={
+                            "task_id": task_id,
+                            "conflicts": conflicts,
+                            "policy": conflict_policy,
+                        },
+                    )
                 applied_changes: list[dict[str, Any]] = []
                 change_ids: list[str] = []
                 try:
@@ -4097,6 +4310,7 @@ def create_app(
                     "ok": True,
                     "task": agent_group.find_task(tasks, task_id),
                     "changes": applied_changes,
+                    "conflicts": conflicts,
                     "group": agent_group.group_state(new_meta, log.events),
                 }
             except GroupError as exc:
@@ -4156,6 +4370,94 @@ def create_app(
             except GroupError as exc:
                 raise _group_http_error(exc) from exc
 
+    @api.post("/sessions/{session_id}/group/tasks/cleanup", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_cleanup_tasks(
+        session_id: str, payload: GroupTaskCleanupRequest | None = None
+    ) -> dict[str, Any]:
+        """清理已终结（merged/rejected）写任务的 Git worktree：只删有退出证据的任务，分支保留。"""
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                tasks = agent_group.tasks_from_events(log.events)
+                wanted = (
+                    payload.task_id.strip()
+                    if payload is not None and payload.task_id and payload.task_id.strip()
+                    else None
+                )
+                if wanted is not None:
+                    only = agent_group.find_task(tasks, wanted)
+                    if only is None:
+                        raise GroupError("TASK_NOT_FOUND", f"未知写任务：{wanted}", status=404)
+                    if only.get("status") not in agent_group.TASK_CLOSED_STATUSES:
+                        raise GroupError(
+                            "TASK_NOT_CLOSED",
+                            "只有已合并或已拒绝的任务可以清理 worktree",
+                            status=409,
+                        )
+                    candidates: list[dict[str, Any]] = [only]
+                else:
+                    candidates = list(tasks)
+                cleaned: list[dict[str, Any]] = []
+                skipped: list[dict[str, Any]] = []
+                for task in candidates:
+                    tid = str(task.get("task_id") or "")
+                    if task.get("status") not in agent_group.TASK_CLOSED_STATUSES:
+                        skipped.append({"task_id": tid, "reason": "not_closed"})
+                        continue
+                    if task.get("cleaned"):
+                        skipped.append({"task_id": tid, "reason": "already_cleaned"})
+                        continue
+                    worktree = str(task.get("worktree") or "")
+                    if not worktree:
+                        skipped.append({"task_id": tid, "reason": "no_worktree"})
+                        continue
+                    repo = Path(str(task.get("source_workspace") or ""))
+                    path = Path(worktree)
+                    existed = await asyncio.to_thread(path.exists)
+                    try:
+                        await asyncio.to_thread(remove_git_worktree, repo, path)
+                    except GitWorktreeError as exc:
+                        skipped.append(
+                            {"task_id": tid, "reason": "remove_failed", "message": str(exc)}
+                        )
+                        continue
+                    log.group_task(
+                        {
+                            "operation": "cleanup",
+                            "task_id": tid,
+                            "worktree": worktree,
+                            "branch": str(task.get("branch") or ""),
+                            "removed": existed,
+                            "created_at": rt.clock.now().isoformat(),
+                        }
+                    )
+                    cleaned.append(
+                        {
+                            "task_id": tid,
+                            "worktree": worktree,
+                            "branch": str(task.get("branch") or ""),
+                            "removed": existed,
+                        }
+                    )
+                if cleaned:
+                    await log.flush(durable=True)
+                return {
+                    "ok": True,
+                    "cleaned": cleaned,
+                    "skipped": skipped,
+                    "group": agent_group.group_state(log.meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+
     # —— 多智能体编排（P0 任务层）：Run / Task / Dispatch / Gate / Message ——
 
     # —— P1 监督器：就绪的带 assignee 任务自动派发（全局并发上限 + 退避重试） ——
@@ -4199,6 +4501,53 @@ def create_app(
         finally:
             supervisor_claims.discard(task_id)
 
+    async def _watchdog_once() -> None:
+        """看护扫描：超时 / 无心跳（stalled）/ 失联（lost）三类信号分别结算。
+
+        超时与无心跳先落失败结算（幂等，回合迟到的结算会被忽略），再取消仍在跑的
+        执行器让它尽快退出；失联针对"记录还在途、进程里已无执行器"的孤儿。
+        """
+        if state.runtime is None:
+            return
+        flagged = state.orchestration.watchdog_dispatches(
+            timeout_s=_orch_dispatch_timeout(), stall_s=_orch_stall_seconds()
+        )
+        for dispatch in flagged:
+            dispatch_id = str(dispatch["id"])
+            timed_out = dispatch.get("liveness") == LIVENESS_TIMEOUT
+            turn_status = "timeout" if timed_out else "stalled"
+            message = (
+                "派发执行超过看护时限，已判定失败"
+                if timed_out
+                else "派发长时间没有心跳（无进展信号），已判定失败"
+            )
+            try:
+                state.orchestration.settle_dispatch(
+                    dispatch_id, report=None, turn_status=turn_status, error=message
+                )
+            except Exception:  # pragma: no cover - 看护结算失败不终止扫描
+                _LOGGER.exception("watchdog settle failed: %s", dispatch_id)
+            handle = state.orch_runners.get(dispatch_id)
+            if handle is not None:
+                with contextlib.suppress(Exception):
+                    handle.cancel(CancelCause.DISPOSED, reason=message)
+        active = set(state.orch_runners)
+        for dispatch in state.orchestration.orphan_dispatches(
+            active_ids=active, grace_s=_orch_dead_grace()
+        ):
+            dispatch_id = str(dispatch["id"])
+            if dispatch_id in active:
+                continue
+            try:
+                state.orchestration.settle_dispatch(
+                    dispatch_id,
+                    report=None,
+                    turn_status="lost",
+                    error="派发已无活跃执行器（执行器退出或异常跳过收尾），按失联结算",
+                )
+            except Exception:  # pragma: no cover - 看护结算失败不终止扫描
+                _LOGGER.exception("watchdog lost settle failed: %s", dispatch_id)
+
     async def _supervise_once() -> None:
         if state.runtime is None:
             return
@@ -4225,6 +4574,7 @@ def create_app(
     async def _supervisor_loop() -> None:
         while True:
             try:
+                await _watchdog_once()
                 await _supervise_once()
             except asyncio.CancelledError:
                 raise
@@ -4272,6 +4622,59 @@ def create_app(
         log = await _open(rt, session_id)
         _require_group_log(log)
         return _orchestration_view(session_id)
+
+    @api.get("/sessions/{session_id}/orchestration/tasks/{task_id}/output", dependencies=_ADMIN)
+    async def get_orchestration_task_output(session_id: str, task_id: str) -> dict[str, Any]:
+        """任务输出回看：按派发列出 worker 输出子会话里的原始答复（只读，定长截断）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run, task = _orch_session_task(session_id, task_id)
+        dispatches = [
+            item
+            for item in state.orchestration.list_dispatches(run["id"])
+            if item.get("task_id") == task_id
+        ]
+        outputs: list[dict[str, Any]] = []
+        for item in dispatches:
+            entry: dict[str, Any] = {
+                "id": item.get("id"),
+                "attempt": item.get("attempt"),
+                "status": item.get("status"),
+                "participant": item.get("participant"),
+                "mode": item.get("mode"),
+                "output_session": item.get("output_session"),
+                "created_at": item.get("created_at"),
+                "completed_at": item.get("completed_at"),
+                "output": "",
+                "output_truncated": False,
+                "output_available": False,
+            }
+            sub_id = item.get("output_session")
+            if isinstance(sub_id, str) and sub_id:
+                sub_log: Any = None
+                try:
+                    sub_log = await _open(rt, sub_id)
+                except HTTPException:
+                    sub_log = None
+                if sub_log is not None:
+                    chunks: list[str] = []
+                    for event in sub_log.events:
+                        if event.type is not SessionEventType.ASSISTANT_MESSAGE:
+                            continue
+                        if event.data.get("kind") not in (None, "chat"):
+                            continue
+                        text = agent_group.group_message_text(event).strip()
+                        if text:
+                            chunks.append(text)
+                    joined = "\n\n".join(chunks)
+                    entry["output_available"] = True
+                    if len(joined) > _ORCH_OUTPUT_TEXT_LIMIT:
+                        joined = joined[:_ORCH_OUTPUT_TEXT_LIMIT] + "\n…（输出过长已截断）"
+                        entry["output_truncated"] = True
+                    entry["output"] = joined
+            outputs.append(entry)
+        return {"task_id": task_id, "run_id": run["id"], "task": task, "dispatches": outputs}
 
     @api.post("/sessions/{session_id}/orchestration/tasks", dependencies=_ADMIN_WITH_ORIGIN)
     async def create_orchestration_task(

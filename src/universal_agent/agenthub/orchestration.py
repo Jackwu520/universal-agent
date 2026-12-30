@@ -50,6 +50,13 @@ DEFAULT_MAX_ATTEMPTS = 3
 # 监督器自动重试的默认退避秒数（失败/中止的任务回到 ready 后等这么久再自动重派）。
 DEFAULT_RETRY_DELAY = 5.0
 
+# 看护（P2）默认值：单次派发硬超时、无心跳判定阈值、失联判定宽限（秒）。
+# 硬超时留得比外部 CLI 单轮上限（1800s）宽，作为"进程还活着但不收尾"的兜底；
+# 无心跳阈值只看最后一次事件推进时间，比硬超时短得多，用来尽早识别"卡死"。
+DEFAULT_DISPATCH_TIMEOUT = 3600.0
+DEFAULT_STALL_SECONDS = 900.0
+DEFAULT_DEAD_GRACE_SECONDS = 60.0
+
 # Task / Dispatch 标识允许的形态：与写任务 `TASK_ID_RE` 一致，便于写任务 id 直接当 Task id。
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 
@@ -65,6 +72,13 @@ FAILURE_ERROR = "error"
 FAILURE_LOST = "lost"
 FAILURE_WORKER_FAILED = "worker_failed"
 FAILURE_ESCALATION = "escalation"
+FAILURE_TIMEOUT = "timeout"
+FAILURE_STALLED = "stalled"
+
+# 看护信号（三类明确区分）：超时 / 无心跳 / 失联（无活跃执行器）。
+LIVENESS_OK = "ok"
+LIVENESS_TIMEOUT = "timeout"
+LIVENESS_STALLED = "stalled"
 
 
 class OrchestrationError(Exception):
@@ -263,6 +277,12 @@ def plan_settlement(
     elif turn_status == "lost":
         last_failure = FAILURE_LOST
         body = error or "派发所在进程已结束（重启对账），无法确认结果"
+    elif turn_status == "timeout":
+        last_failure = FAILURE_TIMEOUT
+        body = error or "派发执行超过看护时限，已判定失败"
+    elif turn_status == "stalled":
+        last_failure = FAILURE_STALLED
+        body = error or "派发长时间没有心跳（无进展信号），已判定失败"
     else:
         last_failure = FAILURE_ERROR
         body = error or "回合执行出错"
@@ -329,6 +349,52 @@ def retry_due(retry_at: str | None, now: str) -> bool:
     return current >= due
 
 
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def duration_seconds(start: str | None, end: str | None) -> float:
+    """两个 ISO 时间戳之间的秒数（不可解析或倒序按 0 计，只用于展示统计）。"""
+    begin = _parse_iso(start)
+    finish = _parse_iso(end)
+    if begin is None or finish is None:
+        return 0.0
+    return max(0.0, (finish - begin).total_seconds())
+
+
+def classify_liveness(
+    *,
+    created_at: str | None,
+    last_heartbeat_at: str | None,
+    now: str,
+    timeout_s: float,
+    stall_s: float,
+) -> str:
+    """看护判定（纯函数）：`timeout`（总时长超限）优先于 `stalled`（长期无心跳）。
+
+    只看时间戳，不看进程状态：进程是否还活着由调用方用活跃执行器表另行判断（失联）。
+    时间戳脏/缺失时按"仍存活"处理（fail-open），避免脏数据把在途任务误判失败。
+    """
+    current = _parse_iso(now)
+    created = _parse_iso(created_at)
+    if current is None or created is None:
+        return LIVENESS_OK
+    if timeout_s > 0 and (current - created).total_seconds() >= timeout_s:
+        return LIVENESS_TIMEOUT
+    heartbeat = _parse_iso(last_heartbeat_at) or created
+    if stall_s > 0 and (current - heartbeat).total_seconds() >= stall_s:
+        return LIVENESS_STALLED
+    return LIVENESS_OK
+
+
 def deps_satisfied(deps: list[str], statuses: dict[str, str]) -> bool:
     """任务依赖是否全部完成：依赖缺失或未完成都视为未满足（fail-closed）。"""
     return all(statuses.get(dep) == "completed" for dep in deps)
@@ -351,18 +417,26 @@ def message_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_DEAD_GRACE_SECONDS",
+    "DEFAULT_DISPATCH_TIMEOUT",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_RETRY_DELAY",
+    "DEFAULT_STALL_SECONDS",
     "DISPATCH_STATUSES",
     "FAILURE_ABORTED",
     "FAILURE_BLOCKED",
     "FAILURE_ERROR",
     "FAILURE_ESCALATION",
     "FAILURE_LOST",
+    "FAILURE_STALLED",
+    "FAILURE_TIMEOUT",
     "FAILURE_UNREPORTED",
     "FAILURE_WORKER_FAILED",
     "GATE_STATUSES",
     "ID_RE",
+    "LIVENESS_OK",
+    "LIVENESS_STALLED",
+    "LIVENESS_TIMEOUT",
     "MESSAGE_TYPES",
     "REPORT_END",
     "REPORT_START",
@@ -372,7 +446,9 @@ __all__ = [
     "OrchestrationError",
     "SettlementPlan",
     "WorkerReport",
+    "classify_liveness",
     "deps_satisfied",
+    "duration_seconds",
     "iso_after",
     "message_payload",
     "new_id",

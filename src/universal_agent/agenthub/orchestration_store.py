@@ -6,7 +6,7 @@
 - 独立 SQLite（`<data_dir>/orchestration.db`）而不是塞进会话 JSONL：这两类事实的生命周期
   不同——会话日志是逐轮追加的对话事实，编排记录是跨会话/可查询的任务状态；
 - 一个锁 + 显式事务，单进程串行写；`journal_mode=WAL` + `busy_timeout` 兜底；
-- `PRAGMA user_version` 做迁移版本（当前 v1，整表建表脚本幂等）；
+- `PRAGMA user_version` 做迁移版本（当前 v3：v1 五表、v2 自动派发/退避与令牌、v3 看护心跳/用量/评审意见）；
 - 所有状态迁移都在本层（`start_dispatch` / `settle_dispatch` / `resolve_gate`），
   调用方只能通过方法改状态，不直接碰 SQL。
 
@@ -19,18 +19,24 @@ import json
 import secrets
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from universal_agent.agenthub.orchestration import (
+    DEFAULT_DEAD_GRACE_SECONDS,
+    DEFAULT_DISPATCH_TIMEOUT,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_DELAY,
+    DEFAULT_STALL_SECONDS,
+    LIVENESS_OK,
     OrchestrationError,
     WorkerReport,
+    classify_liveness,
     deps_satisfied,
+    duration_seconds,
     iso_after,
     new_id,
     plan_settlement,
@@ -40,7 +46,7 @@ from universal_agent.agenthub.orchestration import (
 )
 
 DB_FILE_NAME = "orchestration.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS orch_runs (
@@ -142,7 +148,14 @@ CREATE TABLE IF NOT EXISTS orch_meta (
 );
 """
 
-_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2}
+# v3（P2）：看护心跳与用量、评审意见（回灌给 worker 的上一轮反馈）。
+_SCHEMA_V3 = """
+ALTER TABLE orch_dispatches ADD COLUMN last_heartbeat_at TEXT;
+ALTER TABLE orch_dispatches ADD COLUMN usage TEXT;
+ALTER TABLE orch_tasks ADD COLUMN review_note TEXT;
+"""
+
+_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2, 3: _SCHEMA_V3}
 
 
 def _now_iso() -> str:
@@ -183,6 +196,7 @@ def _task(row: sqlite3.Row) -> dict[str, Any]:
         "status": row["status"],
         "failure_count": int(row["failure_count"]),
         "retry_at": row["retry_at"],
+        "review_note": row["review_note"],
         "result": row["result"],
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
@@ -191,6 +205,7 @@ def _task(row: sqlite3.Row) -> dict[str, Any]:
 
 def _dispatch(row: sqlite3.Row) -> dict[str, Any]:
     files = _loads(row["files_modified"], [])
+    usage = _loads(row["usage"], None)
     return {
         "id": row["id"],
         "run_id": row["run_id"],
@@ -208,6 +223,8 @@ def _dispatch(row: sqlite3.Row) -> dict[str, Any]:
         "worktree": row["worktree"],
         "output_session": row["output_session"],
         "retry_of": row["retry_of"],
+        "usage": usage if isinstance(usage, dict) else None,
+        "last_heartbeat_at": row["last_heartbeat_at"],
         "created_at": row["created_at"],
         "settled_at": row["settled_at"],
     }
@@ -242,6 +259,56 @@ def _gate(row: sqlite3.Row) -> dict[str, Any]:
         "resolution": row["resolution"],
         "created_at": row["created_at"],
         "resolved_at": row["resolved_at"],
+    }
+
+
+def _empty_tokens() -> dict[str, int]:
+    return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+
+def _dispatch_stats(dispatches: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """一组派发的汇总：次数、失败数、改动文件、耗时（已结算）与 token 用量。"""
+    tokens = _empty_tokens()
+    files: set[str] = set()
+    duration = 0.0
+    failed = 0
+    for item in dispatches:
+        if item.get("status") in ("failed", "circuit_broken"):
+            failed += 1
+        for path in item.get("files_modified") or []:
+            files.add(str(path))
+        duration += duration_seconds(item.get("created_at"), item.get("settled_at"))
+        usage = item.get("usage")
+        if isinstance(usage, Mapping):
+            tokens["input_tokens"] += int(usage.get("input_tokens", 0) or 0)
+            tokens["output_tokens"] += int(usage.get("output_tokens", 0) or 0)
+            tokens["total_tokens"] += int(usage.get("total_tokens", 0) or 0)
+    return {
+        "dispatches_total": len(dispatches),
+        "dispatches_failed": failed,
+        "files_modified": sorted(files),
+        "duration_seconds": round(duration, 3),
+        "tokens": tokens,
+    }
+
+
+def _run_stats(
+    tasks: Sequence[dict[str, Any]], dispatches: Sequence[dict[str, Any]]
+) -> dict[str, Any]:
+    by_status: dict[str, int] = {}
+    for task in tasks:
+        status = str(task.get("status") or "")
+        if status:
+            by_status[status] = by_status.get(status, 0) + 1
+    aggregate = _dispatch_stats(dispatches)
+    return {
+        "tasks_total": len(tasks),
+        "tasks_by_status": by_status,
+        "dispatches_total": aggregate["dispatches_total"],
+        "dispatches_failed": aggregate["dispatches_failed"],
+        "files_changed": aggregate["files_modified"],
+        "duration_seconds": aggregate["duration_seconds"],
+        "tokens": aggregate["tokens"],
     }
 
 
@@ -590,8 +657,8 @@ class OrchestrationStore:
             with self._tx() as tx:
                 tx.execute(
                     "INSERT INTO orch_dispatches (id, run_id, task_id, session_id, participant,"
-                    " attempt, mode, status, worktree, retry_of, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?, ?)",
+                    " attempt, mode, status, worktree, retry_of, last_heartbeat_at, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'dispatched', ?, ?, ?, ?)",
                     (
                         dispatch_id,
                         run_id,
@@ -602,6 +669,7 @@ class OrchestrationStore:
                         mode,
                         worktree,
                         retry_of,
+                        now,
                         now,
                     ),
                 )
@@ -637,6 +705,82 @@ class OrchestrationStore:
                 .fetchall()
             )
             return [_dispatch(row) for row in rows]
+
+    def touch_dispatch(self, dispatch_id: str, *, now: str | None = None) -> bool:
+        """记录在途派发的心跳（事件推进时间）；已结算/未知的派发不更新，返回是否命中。"""
+        stamp = now or self._clock()
+        with self._lock:
+            with self._tx() as tx:
+                cursor = tx.execute(
+                    "UPDATE orch_dispatches SET last_heartbeat_at = ?"
+                    " WHERE id = ? AND status = 'dispatched'",
+                    (stamp, dispatch_id),
+                )
+                return int(cursor.rowcount or 0) > 0
+
+    def watchdog_dispatches(
+        self,
+        *,
+        now: str | None = None,
+        timeout_s: float = DEFAULT_DISPATCH_TIMEOUT,
+        stall_s: float = DEFAULT_STALL_SECONDS,
+    ) -> list[dict[str, Any]]:
+        """看护扫描：返回已超时（`timeout`）或长期无心跳（`stalled`）的在途派发。
+
+        仅看时间信号；进程是否仍存活由调用方的活跃执行器表判断（失联走 `lost`）。
+        """
+        current = now or self._clock()
+        with self._lock:
+            rows = (
+                self._db()
+                .execute("SELECT * FROM orch_dispatches WHERE status = 'dispatched'")
+                .fetchall()
+            )
+            flagged: list[dict[str, Any]] = []
+            for row in rows:
+                item = _dispatch(row)
+                liveness = classify_liveness(
+                    created_at=item["created_at"],
+                    last_heartbeat_at=item["last_heartbeat_at"],
+                    now=current,
+                    timeout_s=timeout_s,
+                    stall_s=stall_s,
+                )
+                if liveness != LIVENESS_OK:
+                    item["liveness"] = liveness
+                    flagged.append(item)
+            return flagged
+
+    def orphan_dispatches(
+        self,
+        *,
+        active_ids: Iterable[str] = (),
+        grace_s: float = DEFAULT_DEAD_GRACE_SECONDS,
+        now: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """失联扫描：状态仍在途、但不在活跃执行器集合里且超过宽限期的派发。
+
+        与 `reconcile_lost` 的区别：那个只看重启对账（启动时一次性），这个在运行中
+        周期调用，用来发现"记录还是 dispatched、但进程里已经没有任何执行器在跑"的孤儿
+        （执行器提前退出、异常跳过收尾等）。
+        """
+        active = {str(item) for item in active_ids}
+        current = now or self._clock()
+        with self._lock:
+            rows = (
+                self._db()
+                .execute("SELECT * FROM orch_dispatches WHERE status = 'dispatched'")
+                .fetchall()
+            )
+            orphans: list[dict[str, Any]] = []
+            for row in rows:
+                item = _dispatch(row)
+                if item["id"] in active:
+                    continue
+                reference = item["last_heartbeat_at"] or item["created_at"]
+                if duration_seconds(reference, current) >= grace_s:
+                    orphans.append(item)
+            return orphans
 
     def in_flight_count(self) -> int:
         """当前在途（`dispatched`）的派发总数：监督器据此控制并发上限。"""
@@ -685,6 +829,7 @@ class OrchestrationStore:
         error: str | None = None,
         output_session: str | None = None,
         write_task: bool = False,
+        usage: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """结算一次在途 Dispatch：写回结论、推进任务与 Run、投递汇报邮件。
 
@@ -746,7 +891,8 @@ class OrchestrationStore:
                 tx.execute(
                     "UPDATE orch_dispatches SET status = ?, outcome = ?, last_failure = ?,"
                     " summary = ?, files_modified = ?, error = ?,"
-                    " output_session = COALESCE(?, output_session), settled_at = ?"
+                    " output_session = COALESCE(?, output_session),"
+                    " usage = COALESCE(?, usage), settled_at = ?"
                     " WHERE id = ?",
                     (
                         plan.dispatch_status,
@@ -756,6 +902,7 @@ class OrchestrationStore:
                         json.dumps(files, ensure_ascii=False),
                         (error or plan.message_body)[:1000] if error else None,
                         output_session,
+                        json.dumps(usage, ensure_ascii=False) if usage is not None else None,
                         now,
                         dispatch_id,
                     ),
@@ -781,6 +928,7 @@ class OrchestrationStore:
                         "last_failure": plan.last_failure,
                         "files_modified": files,
                         "awaiting_review": waiting_review,
+                        **({"usage": usage} if usage is not None else {}),
                     },
                     now=now,
                 )
@@ -820,10 +968,12 @@ class OrchestrationStore:
             now = self._clock()
             clean_note = (note or "").strip()
             result = clean_note or ("merged" if approved else "rejected")
+            subject = f"review: {'merged' if approved else 'rejected'}"
             with self._tx() as tx:
                 tx.execute(
-                    "UPDATE orch_tasks SET status = ?, result = ?, completed_at = ? WHERE id = ?",
-                    (target, result, now, task_id),
+                    "UPDATE orch_tasks SET status = ?, result = ?, review_note = ?,"
+                    " completed_at = ? WHERE id = ?",
+                    (target, result, clean_note or None, now, task_id),
                 )
                 self._insert_message(
                     tx,
@@ -832,11 +982,36 @@ class OrchestrationStore:
                     from_addr=run["coordinator"],
                     to_addr=run["coordinator"],
                     message_type="status",
-                    subject=f"review: {'merged' if approved else 'rejected'}",
+                    subject=subject,
                     body=clean_note or result,
                     payload={"task_id": task_id, "approved": approved},
                     now=now,
                 )
+                if clean_note:
+                    # 评审意见同时投递给最近一次执行该任务的 worker 邮箱，并随下次
+                    # 写派发的提示词回灌（`review_note`）。
+                    worker = conn.execute(
+                        "SELECT participant FROM orch_dispatches WHERE task_id = ?"
+                        " ORDER BY rowid DESC LIMIT 1",
+                        (task_id,),
+                    ).fetchone()
+                    if worker is not None:
+                        self._insert_message(
+                            tx,
+                            run=run,
+                            session_id=run["session_id"],
+                            from_addr=run["coordinator"],
+                            to_addr=str(worker["participant"]),
+                            message_type="status",
+                            subject=subject,
+                            body=clean_note,
+                            payload={
+                                "task_id": task_id,
+                                "approved": approved,
+                                "note": clean_note,
+                            },
+                            now=now,
+                        )
                 if approved:
                     self._promote_tasks(tx, run["id"])
                 self._refresh_run_status(tx, run["id"], now)
@@ -1047,22 +1222,31 @@ class OrchestrationStore:
     # —— 视图 ——
 
     def run_view(self, session_id: str, *, message_limit: int = 100) -> dict[str, Any]:
-        """给界面/接口的完整投影：Run + 任务（含各自 Dispatch）+ 门禁 + 最近邮件。"""
+        """给界面/接口的完整投影：Run + 任务（含各自 Dispatch 与统计）+ 门禁 + 最近邮件。"""
         run = self.latest_run(session_id)
         if run is None:
-            return {"run": None, "tasks": [], "gates": [], "messages": []}
+            return {
+                "run": None,
+                "tasks": [],
+                "gates": [],
+                "messages": [],
+                "stats": _run_stats([], []),
+            }
         tasks = self.list_tasks(run["id"])
         dispatches = self.list_dispatches(run["id"])
         by_task: dict[str, list[dict[str, Any]]] = {}
         for item in dispatches:
             by_task.setdefault(str(item["task_id"]), []).append(item)
         for task in tasks:
-            task["dispatches"] = by_task.get(str(task["id"]), [])
+            task_dispatches = by_task.get(str(task["id"]), [])
+            task["dispatches"] = task_dispatches
+            task["stats"] = _dispatch_stats(task_dispatches)
         return {
             "run": run,
             "tasks": tasks,
             "gates": self.list_gates(run["id"]),
             "messages": self.list_messages(run["id"], limit=message_limit),
+            "stats": _run_stats(tasks, dispatches),
         }
 
 

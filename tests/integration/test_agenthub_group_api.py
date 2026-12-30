@@ -46,6 +46,15 @@ def read_prompt():
 
 
 prompt = read_prompt()
+# 完成协议：只看【本次请求】段（群聊历史里可能带着上一轮的标记）。
+request_text = prompt.rsplit("【本次请求】", 1)[-1] if "【本次请求】" in prompt else prompt
+if "HANG" in request_text:
+    # 看护测试：不出任何事件，模拟卡死的进程（被看护取消后尽快结束）。
+    for _ in range(400):
+        time.sleep(0.05)
+if "SLOW" in request_text:
+    # 心跳测试：首事件晚于心跳节流窗口，验证事件推进 last_heartbeat_at。
+    time.sleep(1.3)
 barrier_dir = os.environ.get("UA_FAKE_BARRIER_DIR")
 barrier_seen = None
 if barrier_dir and "barrier" in prompt:
@@ -124,8 +133,6 @@ out({
     "session_id": sid,
     "message": {"id": "msg_3", "content": [{"type": "text", "text": "完成了"}]},
 })
-# 完成协议：只看【本次请求】段（群聊历史里可能带着上一轮的标记）。
-request_text = prompt.rsplit("【本次请求】", 1)[-1] if "【本次请求】" in prompt else prompt
 report_outcome = None
 if "REPORT_BLOCKED" in request_text:
     report_outcome = "blocked"
@@ -1617,7 +1624,16 @@ async def test_orchestration_task_api_deps_gate_and_run_completion(
         # 尚无 Run：视图为空；按任务派发 404 RUN_NOT_FOUND。
         empty = client.get(f"/sessions/{sid}/orchestration", headers=headers)
         assert empty.status_code == 200
-        assert empty.json() == {"run": None, "tasks": [], "gates": [], "messages": []}
+        empty_body = empty.json()
+        assert empty_body["run"] is None
+        assert empty_body["tasks"] == []
+        assert empty_body["gates"] == [] and empty_body["messages"] == []
+        assert empty_body["stats"]["tasks_total"] == 0
+        assert empty_body["stats"]["tokens"] == {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        }
         missing_run = client.post(
             f"/sessions/{sid}/orchestration/tasks/step1/dispatch",
             json={"participant": "claude-code"},
@@ -2118,3 +2134,370 @@ async def test_orchestration_report_endpoint_via_token(tmp_path: Path) -> None:
         assert payload["task"]["failure_count"] == 1
         # 未指定 assignee 的任务不做自动退避（只有人工派发路径）。
         assert payload["task"]["retry_at"] is None
+
+
+async def test_orchestration_watchdog_heartbeat_stalled_timeout_lost(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P2 看护：事件推进心跳并入账 usage；无心跳 stalled、超时 timeout、失联 lost 分别结算。"""
+    executable = _fake_cli(tmp_path)
+    monkeypatch.setenv("UA_ORCH_SUPERVISOR_INTERVAL", "0.05")
+    monkeypatch.setenv("UA_ORCH_RETRY_DELAY", "0.05")
+    monkeypatch.setenv("UA_ORCH_STALL_SECONDS", "30")
+    monkeypatch.setenv("UA_ORCH_DISPATCH_TIMEOUT", "30")
+    monkeypatch.setenv("UA_ORCH_DEAD_GRACE", "0.1")
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    data_dir = tmp_path / ".ua"
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="看护群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 慢回合（首事件晚于 1s 节流窗口）：事件推进心跳，usage 落库并汇总进统计视图。
+        slow = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code SLOW REPORT_OK 慢一点"},
+            headers=headers,
+        )
+        assert slow.status_code == 200, slow.text
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        task = view["tasks"][0]
+        dispatch = task["dispatches"][0]
+        assert dispatch["status"] == "completed"
+        assert dispatch["last_heartbeat_at"] > dispatch["created_at"]
+        assert dispatch["usage"] == {
+            "input_tokens": 12,
+            "output_tokens": 5,
+            "total_tokens": 17,
+        }
+        assert task["stats"]["tokens"]["total_tokens"] == 17
+        assert view["stats"]["dispatches_total"] == 1
+        assert view["stats"]["tokens"]["total_tokens"] == 17
+
+        # 挂起回合：长时间没有事件心跳 → 看护按 stalled 结算并取消进程，任务回 ready 计失败。
+        monkeypatch.setenv("UA_ORCH_STALL_SECONDS", "0.4")
+        stalled = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code HANG 一动不动"},
+            headers=headers,
+        )
+        assert stalled.status_code == 200, stalled.text
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        stalled_task = next(t for t in view["tasks"] if "HANG" in (t["spec"] or ""))
+        stalled_dispatch = stalled_task["dispatches"][0]
+        assert stalled_dispatch["status"] == "failed"
+        assert stalled_dispatch["last_failure"] == "stalled"
+        assert stalled_task["status"] == "ready" and stalled_task["failure_count"] == 1
+        assert any(m["subject"] == "status: stalled" for m in view["messages"])
+
+        # 超时：总时长超过看护时限（优先级高于无心跳）→ timeout 结算并取消进程。
+        monkeypatch.setenv("UA_ORCH_STALL_SECONDS", "30")
+        monkeypatch.setenv("UA_ORCH_DISPATCH_TIMEOUT", "0.4")
+        timed = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code HANG 超时"},
+            headers=headers,
+        )
+        assert timed.status_code == 200, timed.text
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        timed_task = next(t for t in view["tasks"] if "超时" in (t["spec"] or ""))
+        timed_dispatch = timed_task["dispatches"][0]
+        assert timed_dispatch["status"] == "failed"
+        assert timed_dispatch["last_failure"] == "timeout"
+        assert timed_task["status"] == "ready" and timed_task["failure_count"] == 1
+        assert any(m["subject"] == "status: timeout" for m in view["messages"])
+
+        # 失联：记录仍在途、但进程内已无活跃执行器，超过宽限期 → lost 结算。
+        monkeypatch.setenv("UA_ORCH_DISPATCH_TIMEOUT", "30")
+        store = OrchestrationStore(data_dir)
+        try:
+            run = store.ensure_run(sid, objective="失联测试")
+            store.create_task(run["id"], "孤儿任务", task_id="orphan1")
+            orphan = store.start_dispatch(
+                run["id"],
+                "orphan1",
+                session_id=sid,
+                participant="cli:claude-code",
+                mode="readonly",
+            )
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 10.0
+            current: dict[str, Any] | None = None
+            while loop.time() < deadline:
+                current = store.get_dispatch(orphan["id"])
+                if current is not None and current["status"] != "dispatched":
+                    break
+                await asyncio.sleep(0.05)
+            assert current is not None and current["status"] == "failed", current
+            assert current["last_failure"] == "lost"
+            orphan_task = store.get_task("orphan1")
+            assert orphan_task is not None and orphan_task["status"] == "ready"
+            assert orphan_task["failure_count"] == 1
+        finally:
+            store.close()
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        assert any(m["subject"] == "status: lost" for m in view["messages"])
+
+
+async def test_group_worktree_include_conflict_output_and_cleanup(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P2 工作区补全：.worktreeinclude 复制、合并冲突预检/覆盖、任务输出回看、worktree 清理。"""
+    executable = _fake_cli(tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    (repo / ".gitignore").write_text(".env\nsecrets/\n", encoding="utf-8")
+    (repo / ".worktreeinclude").write_text(".env\nsecrets/\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "ignore and include")
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / "secrets").mkdir()
+    (repo / "secrets" / "key.pem").write_text("key\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("not ignored\n", encoding="utf-8")
+    data_dir = tmp_path / ".ua"
+    app = await _build_app(
+        tmp_path,
+        [_card("claude-code", "Claude Code", executable)],
+        workspace=repo,
+        data_dir=data_dir,
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    cli_log = tmp_path / "cli.jsonl"
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(cli_log))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="工作区补全"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 领取写任务：按 .worktreeinclude 把被忽略的本地文件带进工作树（未忽略的未跟踪文件不带）。
+        claimed = client.post(
+            f"/sessions/{sid}/group/tasks/t1/claim",
+            json={"participant": "claude-code", "title": "改 README"},
+            headers=headers,
+        )
+        assert claimed.status_code == 200, claimed.text
+        task = claimed.json()["task"]
+        worktree = Path(task["worktree"])
+        branch1 = task["branch"]
+        assert task["included_files"] == [".env", "secrets/key.pem"]
+        assert (worktree / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
+        assert (worktree / "secrets" / "key.pem").is_file()
+        assert not (worktree / "untracked.txt").exists()
+
+        # 写一轮（REPORT_OK）：worker 输出子会话可回看；被忽略文件不进待审 diff。
+        wrote = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={
+                "prompt": "@claude-code REPORT_OK 改 README、加 note 并删掉 OLD.txt",
+                "mode": "write",
+            },
+            headers=headers,
+        )
+        assert wrote.status_code == 200, wrote.text
+        result = wrote.json()["results"][0]
+        assert result["status"] == "completed"
+        output = client.get(f"/sessions/{sid}/orchestration/tasks/t1/output", headers=headers)
+        assert output.status_code == 200, output.text
+        body = output.json()
+        assert body["task_id"] == "t1" and body["task"]["id"] == "t1"
+        assert len(body["dispatches"]) == 1
+        entry = body["dispatches"][0]
+        assert entry["output_available"] is True and entry["output_truncated"] is False
+        assert "完成了" in entry["output"]
+        assert entry["output_session"] == result["output_session"]
+        missing = client.get(f"/sessions/{sid}/orchestration/tasks/t404/output", headers=headers)
+        assert missing.status_code == 404
+
+        submitted = client.post(
+            f"/sessions/{sid}/group/tasks/t1/submit",
+            json={"summary": "按说明修改"},
+            headers=headers,
+        )
+        assert submitted.status_code == 200, submitted.text
+        assert submitted.json()["task"]["files"] == ["OLD.txt", "README.md", "note.txt"]
+
+        # 主仓在基线之后也改了 README：默认合并策略 abort，拒绝覆盖并返回冲突清单。
+        (repo / "README.md").write_text("upstream readme\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-q", "-m", "upstream readme")
+        conflict = client.post(f"/sessions/{sid}/group/tasks/t1/merge", json={}, headers=headers)
+        assert conflict.status_code == 409, conflict.text
+        detail = conflict.json()["detail"]
+        assert detail["code"] == "MERGE_CONFLICT"
+        assert detail["conflicts"] == [
+            {"path": "README.md", "action": "modified", "reason": "upstream_modified"}
+        ]
+        assert (repo / "README.md").read_text(encoding="utf-8") == "upstream readme\n"
+        assert not (repo / "note.txt").exists()
+        assert (repo / "OLD.txt").is_file()
+        still = client.get(f"/sessions/{sid}", headers=headers).json()["group"]["tasks"][0]
+        assert still["status"] == "submitted"
+
+        # 显式 conflict_policy=overwrite 才覆盖落盘。
+        merged = client.post(
+            f"/sessions/{sid}/group/tasks/t1/merge",
+            json={"conflict_policy": "overwrite", "note": "确认覆盖"},
+            headers=headers,
+        )
+        assert merged.status_code == 200, merged.text
+        assert merged.json()["conflicts"] == detail["conflicts"]
+        assert (repo / "README.md").read_text(encoding="utf-8") == "updated by claude\n"
+        assert (repo / "note.txt").is_file()
+        assert not (repo / "OLD.txt").exists()
+
+        # 清理：只删已终结任务（merged/rejected）的 worktree，分支保留；未终结任务跳过。
+        claimed2 = client.post(
+            f"/sessions/{sid}/group/tasks/t2/claim",
+            json={"participant": "claude-code"},
+            headers=headers,
+        )
+        assert claimed2.status_code == 200, claimed2.text
+        worktree2 = Path(claimed2.json()["task"]["worktree"])
+        assert worktree2.is_dir()  # noqa: ASYNC240
+        blocked = client.post(
+            f"/sessions/{sid}/group/tasks/cleanup", json={"task_id": "t2"}, headers=headers
+        )
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()["detail"]["code"] == "TASK_NOT_CLOSED"
+        cleaned = client.post(f"/sessions/{sid}/group/tasks/cleanup", json={}, headers=headers)
+        assert cleaned.status_code == 200, cleaned.text
+        cbody = cleaned.json()
+        assert [item["task_id"] for item in cbody["cleaned"]] == ["t1"]
+        assert {"task_id": "t2", "reason": "not_closed"} in cbody["skipped"]
+        assert not worktree.exists()  # noqa: ASYNC240
+        assert worktree2.is_dir()  # noqa: ASYNC240
+        assert branch1 in _git(repo, "branch", "--format=%(refname:short)").splitlines()
+        tasks = {item["task_id"]: item for item in cbody["group"]["tasks"]}
+        assert tasks["t1"]["cleaned"] is True and tasks["t1"]["cleaned_at"]
+        again = client.post(f"/sessions/{sid}/group/tasks/cleanup", headers=headers)
+        assert again.status_code == 200, again.text
+        assert again.json()["cleaned"] == []
+        reasons = {item["task_id"]: item["reason"] for item in again.json()["skipped"]}
+        assert reasons == {"t1": "already_cleaned", "t2": "not_closed"}
+
+
+async def test_group_review_note_feedback_and_base_drift(tmp_path: Path, monkeypatch: Any) -> None:
+    """P2：驳回后可重新领取并把评审意见回灌到写派发提示词；基线漂移超阈值拒绝派发。"""
+    executable = _fake_cli(tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    data_dir = tmp_path / ".ua"
+    app = await _build_app(
+        tmp_path,
+        [_card("claude-code", "Claude Code", executable)],
+        workspace=repo,
+        data_dir=data_dir,
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    cli_log = tmp_path / "cli.jsonl"
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(cli_log))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="回灌群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        claimed = client.post(
+            f"/sessions/{sid}/group/tasks/t1/claim",
+            json={"participant": "claude-code", "title": "改 README"},
+            headers=headers,
+        )
+        assert claimed.status_code == 200, claimed.text
+        old_worktree = Path(claimed.json()["task"]["worktree"])
+        wrote = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK 改 README", "mode": "write"},
+            headers=headers,
+        )
+        assert wrote.status_code == 200, wrote.text
+        submitted = client.post(
+            f"/sessions/{sid}/group/tasks/t1/submit",
+            json={"summary": "第一版"},
+            headers=headers,
+        )
+        assert submitted.status_code == 200, submitted.text
+        rejected = client.post(
+            f"/sessions/{sid}/group/tasks/t1/reject",
+            json={"note": "请补测试"},
+            headers=headers,
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["task"]["note"] == "请补测试"
+
+        # 被驳回的任务允许重新领取：新 worktree、旧 worktree 自动清理、评审意见保留。
+        reclaimed = client.post(
+            f"/sessions/{sid}/group/tasks/t1/claim",
+            json={"participant": "claude-code"},
+            headers=headers,
+        )
+        assert reclaimed.status_code == 200, reclaimed.text
+        task = reclaimed.json()["task"]
+        assert task["status"] == "claimed"
+        assert task["note"] == "请补测试"
+        new_worktree = Path(task["worktree"])
+        assert new_worktree != old_worktree
+        assert new_worktree.is_dir() and not old_worktree.exists()  # noqa: ASYNC240
+        orch = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        orch_task = next(t for t in orch["tasks"] if t["id"] == "t1")
+        assert orch_task["status"] == "ready"
+        assert orch_task["review_note"] == "请补测试"
+
+        # 写派发把上轮评审意见回灌进提示词。
+        before = len(_jsonl(cli_log))
+        again = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK 按意见修改", "mode": "write"},
+            headers=headers,
+        )
+        assert again.status_code == 200, again.text
+        invocations = _jsonl(cli_log)
+        assert len(invocations) == before + 1
+        prompt = invocations[-1]["prompt"]
+        assert "【上轮评审意见】" in prompt and "请补测试" in prompt
+
+        # 主仓前进 3 个提交超过阈值 2：拒绝派发（不启动 worker、不写群聊记录）。
+        for index in range(3):
+            (repo / "upstream.txt").write_text(f"u{index}\n", encoding="utf-8")
+            _git(repo, "add", "upstream.txt")
+            _git(repo, "commit", "-q", "-m", f"upstream {index}")
+        monkeypatch.setenv("UA_GROUP_BASE_DRIFT_LIMIT", "2")
+        calls_before = len(_jsonl(cli_log))
+        blocked = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code 再改一次", "mode": "write"},
+            headers=headers,
+        )
+        assert blocked.status_code == 409, blocked.text
+        drift_detail = blocked.json()["detail"]
+        assert drift_detail["code"] == "BASE_DRIFT"
+        assert drift_detail["task_id"] == "t1"
+        assert drift_detail["behind"] == 3 and drift_detail["limit"] == 2
+        assert len(drift_detail["commits"]) == 3
+        assert drift_detail["commits"][0].endswith("upstream 2")
+        assert len(_jsonl(cli_log)) == calls_before
+
+        # 放宽阈值后在阈值内：派发成功，并在提示词里给出基线漂移提示。
+        monkeypatch.setenv("UA_GROUP_BASE_DRIFT_LIMIT", "10")
+        hinted = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK 再改一次", "mode": "write"},
+            headers=headers,
+        )
+        assert hinted.status_code == 200, hinted.text
+        prompt2 = _jsonl(cli_log)[-1]["prompt"]
+        assert "【基线漂移提示】" in prompt2
+        assert "3 个提交" in prompt2
+        assert "upstream 2" in prompt2

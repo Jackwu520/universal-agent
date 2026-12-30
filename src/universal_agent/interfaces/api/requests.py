@@ -421,9 +421,16 @@ class GroupTaskSubmitRequest(BaseModel):
 
 
 class GroupTaskDecisionRequest(BaseModel):
-    """合并/拒绝写任务时的用户备注。"""
+    """合并/拒绝写任务时的用户备注；合并冲突策略 abort=拒绝（默认）/ overwrite=覆盖。"""
 
     note: str | None = Field(default=None, max_length=500)
+    conflict_policy: Literal["abort", "overwrite"] | None = None
+
+
+class GroupTaskCleanupRequest(BaseModel):
+    """清扫已终结写任务 worktree 的范围（缺省清扫本会话全部已终结任务）。"""
+
+    task_id: str | None = Field(default=None, max_length=48)
 
 
 class OrchestrationTaskCreateRequest(BaseModel):

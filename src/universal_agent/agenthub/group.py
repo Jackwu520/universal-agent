@@ -348,10 +348,11 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
         if not isinstance(task_id, str) or not isinstance(operation, str):
             continue
         if operation == "claim":
-            if task_id in tasks:
-                continue
-            tasks[task_id] = {
-                "task_id": task_id,
+            raw_included = data.get("included")
+            included: list[str] = (
+                [str(item) for item in raw_included] if isinstance(raw_included, list) else []
+            )
+            claim_fields: dict[str, Any] = {
                 "participant": str(data.get("participant") or ""),
                 "participant_name": str(
                     data.get("participant_name") or data.get("participant") or ""
@@ -368,7 +369,20 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
                 "diff": "",
                 "diff_truncated": False,
                 "change_ids": [],
+                "included_files": included,
+                "cleaned": False,
+                "cleaned_at": None,
+            }
+            if task_id in tasks:
+                # 仅被驳回的任务允许重新领取（新一轮工作）：重置执行态，保留上轮评审意见。
+                if tasks[task_id].get("status") != "rejected":
+                    continue
+                tasks[task_id].update(claim_fields)
+                continue
+            tasks[task_id] = {
+                "task_id": task_id,
                 "note": None,
+                **claim_fields,
             }
             order.append(task_id)
             continue
@@ -398,6 +412,9 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
             entry["status"] = "rejected"
             entry["note"] = data.get("note")
             entry["rejected_at"] = str(data.get("created_at") or event.ts.isoformat())
+        elif operation == "cleanup":
+            entry["cleaned"] = True
+            entry["cleaned_at"] = str(data.get("created_at") or event.ts.isoformat())
     return [tasks[task_id] for task_id in order]
 
 
