@@ -32,6 +32,7 @@ from universal_agent.orchestration.core import (
     DEFAULT_RETRY_DELAY,
     DEFAULT_STALL_SECONDS,
     LIVENESS_OK,
+    MESSAGE_TYPES,
     OrchestrationError,
     WorkerReport,
     classify_liveness,
@@ -1205,6 +1206,59 @@ class OrchestrationStore:
             return [_gate(row) for row in rows]
 
     # —— Message ——
+
+    def send_message(
+        self,
+        session_id: str,
+        *,
+        subject: str,
+        body: str = "",
+        to_addr: str = "",
+        message_type: str = "status",
+        from_addr: str = "user",
+    ) -> dict[str, Any]:
+        """记录一条编排邮件（收件箱事实）：不触发调度、不改变任务状态。
+
+        归属该会话最近一个 Run（没有则新建，使消息落在 `run_view().messages` 里）；
+        `to_addr` 留空表示发给整个 Run（`run:<run_id>`），发件人留空取 Run coordinator。
+        """
+        clean_subject = subject.strip()
+        if not clean_subject:
+            raise OrchestrationError("INVALID_MESSAGE", "消息主题不能为空", status=400)
+        if message_type not in MESSAGE_TYPES:
+            allowed = "、".join(sorted(MESSAGE_TYPES))
+            raise OrchestrationError(
+                "INVALID_MESSAGE_TYPE",
+                f"未知消息类型：{message_type}（可选：{allowed}）",
+                status=400,
+            )
+        with self._lock:
+            run = self.latest_run(session_id)
+            if run is None:
+                run = self.ensure_run(session_id, objective=clean_subject)
+            clean_from = from_addr.strip() or str(run["coordinator"])
+            clean_to = to_addr.strip() or f"run:{run['id']}"
+            now = self._clock()
+            with self._tx() as tx:
+                message_id = self._insert_message(
+                    tx,
+                    run=run,
+                    session_id=session_id,
+                    from_addr=clean_from,
+                    to_addr=clean_to,
+                    message_type=message_type,
+                    subject=clean_subject,
+                    body=body,
+                    payload=None,
+                    now=now,
+                )
+            row = (
+                self._db()
+                .execute("SELECT * FROM orch_messages WHERE id = ?", (message_id,))
+                .fetchone()
+            )
+            assert row is not None
+            return _message(row)
 
     def list_messages(self, run_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:

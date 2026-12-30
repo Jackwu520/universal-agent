@@ -735,6 +735,53 @@ def test_review_note_feedback_to_worker(store: OrchestrationStore) -> None:
     assert reclaimed["review_note"] == "请补测试"
 
 
+def test_send_message_records_inbox_defaults_and_validates(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path / "data")
+    try:
+        # 无 Run 时自动建 Run；收件人留空=整个运行、发件人留空=coordinator；不改任务状态。
+        created = store.send_message("s1", subject="  开工  ", body="先读代码")
+        run = store.latest_run("s1")
+        assert run is not None and run["objective"] == "开工"
+        assert created["id"].startswith("msg_")
+        assert (created["subject"], created["body"], created["type"]) == (
+            "开工",
+            "先读代码",
+            "status",
+        )
+        assert created["to"] == f"run:{run['id']}"
+        assert created["from"] == run["coordinator"]
+        assert created["read"] is False and created["payload"] is None
+        assert [item["id"] for item in store.run_view("s1")["messages"]] == [created["id"]]
+
+        explicit = store.send_message(
+            "s1",
+            subject="继续？",
+            body="等你拍板",
+            to_addr=" cli:codex ",
+            message_type="question",
+            from_addr="coordinator",
+        )
+        assert (explicit["to"], explicit["from"], explicit["type"]) == (
+            "cli:codex",
+            "coordinator",
+            "question",
+        )
+        assert store.latest_run("s1")["id"] == run["id"]
+        assert [item["id"] for item in store.list_messages(run["id"])] == [
+            created["id"],
+            explicit["id"],
+        ]
+
+        with pytest.raises(orch.OrchestrationError) as blank:
+            store.send_message("s1", subject="   ")
+        assert blank.value.code == "INVALID_MESSAGE" and blank.value.status == 400
+        with pytest.raises(orch.OrchestrationError) as bad_type:
+            store.send_message("s1", subject="x", message_type="bogus")
+        assert bad_type.value.code == "INVALID_MESSAGE_TYPE" and bad_type.value.status == 400
+    finally:
+        store.close()
+
+
 def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
     import sqlite3
 

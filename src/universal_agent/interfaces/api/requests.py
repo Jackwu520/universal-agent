@@ -464,6 +464,24 @@ class OrchestrationGateResolveRequest(BaseModel):
     resolution: str = Field(min_length=1, max_length=2_000)
 
 
+class OrchestrationMessageSendRequest(BaseModel):
+    """写一条编排邮件（收件箱事实）：只落库展示，不触发调度、不改变任务状态。"""
+
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=4_000)
+    to: str = Field(default="", max_length=120)
+    type: Literal[
+        "status",
+        "dispatch",
+        "worker_done",
+        "escalation",
+        "question",
+        "decision_gate",
+        "heartbeat",
+    ] = "status"
+    sender: str = Field(default="user", max_length=60)
+
+
 class OrchestrationReportRequest(BaseModel):
     """worker 经本机 HTTP 通道上报的收尾块（与答复末尾的收尾块语义等价）。"""
 

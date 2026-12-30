@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import json
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Annotated, Any
 
 import typer
@@ -537,6 +537,241 @@ def orchestration_report(
     )
 
 
+def _orch_call(call: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
+    """创建编排控制面客户端并调用；失败统一转非零退出码。"""
+    from universal_agent.interfaces.cli.orchestration_client import (
+        OrchestrationClient,
+        OrchestrationClientError,
+    )
+
+    try:
+        return call(OrchestrationClient())
+    except OrchestrationClientError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+
+def _emit_json(data: dict[str, Any]) -> None:
+    typer.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    """把响应里可能是任意值的字段收敛成 dict，便于安全取值。"""
+    return value if isinstance(value, dict) else {}
+
+
+@orchestration_cli.command("status")
+def orchestration_status(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """查看会话最近一个编排运行：任务 / 门禁 / 最近邮件。"""
+    data = _orch_call(lambda client: client.view(session_id))
+    if as_json:
+        _emit_json(data)
+        return
+    run = _as_dict(data.get("run"))
+    if not run:
+        typer.echo("该会话还没有编排运行")
+        return
+    typer.echo(f"run {run.get('id')}  status={run.get('status')}  {run.get('objective') or ''}")
+    for task in data.get("tasks") or []:
+        dispatches = task.get("dispatches") or []
+        assignee = task.get("assignee") or "-"
+        title = task.get("title") or ""
+        typer.echo(
+            f"  task {task.get('id')}  {task.get('status')}  assignee={assignee}"
+            f"  dispatch={len(dispatches)}  {title}"
+        )
+    for gate in data.get("gates") or []:
+        typer.echo(
+            f"  gate {gate.get('id')}  task={gate.get('task_id')}  {gate.get('status')}"
+            f"  {gate.get('question') or ''}"
+        )
+    messages = data.get("messages") or []
+    latest = messages[-1].get("subject") if messages else ""
+    typer.echo(f"messages: {len(messages)}" + (f"（最近：{latest}）" if latest else ""))
+
+
+orchestration_task_cli = typer.Typer(add_completion=False, help="编排任务：创建 / 派发 / 查看输出")
+orchestration_gate_cli = typer.Typer(add_completion=False, help="决策门禁：创建 / 决议")
+orchestration_message_cli = typer.Typer(add_completion=False, help="编排邮件：发送一条消息")
+
+
+@orchestration_task_cli.command("create")
+def orchestration_task_create(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    spec: Annotated[str, typer.Option("--spec", help="任务工作说明")],
+    title: Annotated[str | None, typer.Option("--title", help="任务标题")] = None,
+    task_id: Annotated[str | None, typer.Option("--task-id", help="显式任务 id")] = None,
+    deps: Annotated[str, typer.Option("--deps", help="依赖任务 id，逗号分隔")] = "",
+    parent_id: Annotated[str | None, typer.Option("--parent", help="父任务 id")] = None,
+    assignee: Annotated[
+        str | None,
+        typer.Option("--assignee", help="执行者引用（如 cli:codex）；填了会由监督器自动派发"),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """新建编排任务（依赖未完成的为 pending，否则 ready）。"""
+    dep_ids = [item.strip() for item in deps.split(",") if item.strip()]
+    data = _orch_call(
+        lambda client: client.create_task(
+            session_id,
+            spec=spec,
+            title=title,
+            task_id=task_id,
+            deps=dep_ids,
+            parent_id=parent_id,
+            assignee=assignee,
+        )
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    task = _as_dict(data.get("task"))
+    run = _as_dict(data.get("run"))
+    typer.echo(f"已创建任务 {task.get('id')}（status={task.get('status')}，run={run.get('id')}）")
+
+
+@orchestration_task_cli.command("dispatch")
+def orchestration_task_dispatch(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    task_id: Annotated[str, typer.Argument(help="任务 id")],
+    participant: Annotated[str, typer.Option("--participant", help="执行者引用（如 cli:codex）")],
+    prompt: Annotated[str | None, typer.Option("--prompt", help="覆盖派发提示词")] = None,
+    timeout_s: Annotated[
+        float, typer.Option("--timeout", help="等待 worker 整轮结束的秒数（同步阻塞）")
+    ] = 600.0,
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """把 ready 任务立即派发给指定执行者（会等到该轮 worker 结束才返回）。"""
+    data = _orch_call(
+        lambda client: client.dispatch_task(
+            session_id,
+            task_id,
+            participant=participant,
+            prompt=prompt,
+            timeout_s=timeout_s,
+        )
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    task = _as_dict(data.get("task"))
+    typer.echo(f"已派发任务 {task.get('id') or task_id}（status={task.get('status')}）")
+
+
+@orchestration_task_cli.command("output")
+def orchestration_task_output(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    task_id: Annotated[str, typer.Argument(help="任务 id")],
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """回看任务各次派发的 worker 原始输出。"""
+    data = _orch_call(lambda client: client.task_output(session_id, task_id))
+    if as_json:
+        _emit_json(data)
+        return
+    dispatches = data.get("dispatches") or []
+    if not dispatches:
+        typer.echo(f"任务 {task_id} 还没有派发记录")
+        return
+    for item in dispatches:
+        typer.echo(
+            f"—— dispatch {item.get('id')}  attempt={item.get('attempt')}"
+            f"  status={item.get('status')}  participant={item.get('participant')} ——"
+        )
+        if item.get("output_available"):
+            typer.echo(str(item.get("output") or ""))
+        else:
+            typer.echo("（无输出子会话记录）")
+
+
+@orchestration_gate_cli.command("create")
+def orchestration_gate_create(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    task_id: Annotated[str, typer.Argument(help="任务 id")],
+    question: Annotated[str, typer.Option("--question", help="需要拍板的问题")],
+    options: Annotated[str, typer.Option("--options", help="选项，逗号分隔")] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """给 pending/ready 任务加决策门禁（任务转 blocked 直到首次决议）。"""
+    option_list = [item.strip() for item in options.split(",") if item.strip()]
+    data = _orch_call(
+        lambda client: client.create_gate(
+            session_id, task_id, question=question, options=option_list
+        )
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    gate = _as_dict(data.get("gate"))
+    task = _as_dict(data.get("task"))
+    typer.echo(f"已创建门禁 {gate.get('id')}（任务 {task.get('id')} status={task.get('status')}）")
+
+
+@orchestration_gate_cli.command("resolve")
+def orchestration_gate_resolve(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    gate_id: Annotated[str, typer.Argument(help="门禁 id")],
+    resolution: Annotated[str, typer.Option("--resolution", help="决议内容")],
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """决议门禁：第一次生效；重复同答案幂等，不同答案 409。"""
+    data = _orch_call(
+        lambda client: client.resolve_gate(session_id, gate_id, resolution=resolution)
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    gate = _as_dict(data.get("gate"))
+    task = _as_dict(data.get("task"))
+    typer.echo(
+        f"已决议门禁 {gate.get('id') or gate_id}（resolution={gate.get('resolution')}，"
+        f"任务 {task.get('id')} status={task.get('status')}）"
+    )
+
+
+@orchestration_message_cli.command("send")
+def orchestration_message_send(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    subject: Annotated[str, typer.Option("--subject", help="消息主题")],
+    body: Annotated[str, typer.Option("--body", help="消息正文")] = "",
+    to: Annotated[
+        str, typer.Option("--to", help="收件人（参与者 id 或 run:<id>）；空=整个运行")
+    ] = "",
+    message_type: Annotated[
+        str,
+        typer.Option(
+            "--type", help="status|dispatch|worker_done|escalation|question|decision_gate|heartbeat"
+        ),
+    ] = "status",
+    sender: Annotated[str, typer.Option("--sender", help="发件人标识")] = "user",
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """记录一条编排邮件（收件箱事实，不触发调度）。"""
+    data = _orch_call(
+        lambda client: client.send_message(
+            session_id,
+            subject=subject,
+            body=body,
+            to=to,
+            message_type=message_type,
+            sender=sender,
+        )
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    message = _as_dict(data.get("message"))
+    typer.echo(
+        f"已记录消息 {message.get('id')}（type={message.get('type')}，to={message.get('to')}）"
+    )
+
+
+orchestration_cli.add_typer(orchestration_task_cli, name="task")
+orchestration_cli.add_typer(orchestration_gate_cli, name="gate")
+orchestration_cli.add_typer(orchestration_message_cli, name="message")
 app.add_typer(orchestration_cli, name="orchestration")
 
 

@@ -155,6 +155,7 @@ from universal_agent.interfaces.api.requests import (
     ModelProfilePatch,
     NewSession,
     OrchestrationGateResolveRequest,
+    OrchestrationMessageSendRequest,
     OrchestrationReportRequest,
     OrchestrationTaskCreateRequest,
     OrchestrationTaskDispatchRequest,
@@ -4788,6 +4789,24 @@ def create_app(
             "task": state.orchestration.get_task(str(resolved["task_id"])),
             "orchestration": _orchestration_view(session_id),
         }
+
+    @api.post("/sessions/{session_id}/orchestration/messages", dependencies=_ADMIN_WITH_ORIGIN)
+    async def send_orchestration_message(
+        session_id: str, payload: OrchestrationMessageSendRequest
+    ) -> dict[str, Any]:
+        """写一条编排邮件（coordinator/用户）：只落收件箱事实，不触发调度、不改任务状态。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        message = state.orchestration.send_message(
+            session_id,
+            subject=payload.subject,
+            body=payload.body,
+            to_addr=payload.to,
+            message_type=payload.type,
+            from_addr=payload.sender,
+        )
+        return {"message": message, "orchestration": _orchestration_view(session_id)}
 
     @api.post("/internal/orchestration/dispatches/{dispatch_id}/report")
     async def report_orchestration_dispatch(

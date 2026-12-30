@@ -1749,6 +1749,86 @@ async def test_orchestration_task_api_deps_gate_and_run_completion(
         assert view["gates"][0]["resolution"] == "继续"
 
 
+async def test_orchestration_message_api_validation_and_inbox(tmp_path: Path) -> None:
+    """P3-12 消息接口：只落收件箱事实（自动建 Run / 默认收件人），校验主题与类型，非群聊拒绝。"""
+    executable = _fake_cli(tmp_path)
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        plain = client.post(
+            "/sessions", json={"title": "普通", "personal": True}, headers=headers
+        ).json()["session_id"]
+        not_group = client.post(
+            f"/sessions/{plain}/orchestration/messages",
+            json={"subject": "开工"},
+            headers=headers,
+        )
+        assert not_group.status_code == 400
+        assert not_group.json()["detail"]["code"] == "NOT_GROUP_SESSION"
+
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="编排群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 错误管理令牌一律 403（测试形态未注入 control_token 时，无头回环请求按可信来源放行）。
+        bad_token = client.post(
+            f"/sessions/{sid}/orchestration/messages",
+            json={"subject": "开工"},
+            headers={"x-ua-control-token": "wrong-token"},
+        )
+        assert bad_token.status_code == 403
+
+        # 参数校验失败不落库、不建 Run。
+        blank = client.post(
+            f"/sessions/{sid}/orchestration/messages", json={"subject": ""}, headers=headers
+        )
+        assert blank.status_code == 422
+        bad_type = client.post(
+            f"/sessions/{sid}/orchestration/messages",
+            json={"subject": "x", "type": "bogus"},
+            headers=headers,
+        )
+        assert bad_type.status_code == 422
+        assert client.get(f"/sessions/{sid}/orchestration", headers=headers).json()["run"] is None
+
+        # 首条消息自动建 Run；留空收件人=整个运行，默认发件人 user。
+        first = client.post(
+            f"/sessions/{sid}/orchestration/messages",
+            json={"subject": "开工", "body": "先读代码"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        message = first.json()["message"]
+        run = first.json()["orchestration"]["run"]
+        assert message["subject"] == "开工" and message["type"] == "status"
+        assert message["to"] == f"run:{run['id']}" and message["from"] == "user"
+        assert run["objective"] == "开工"
+        assert first.json()["orchestration"]["stats"]["tasks_total"] == 0
+
+        # 第二条显式收件人/类型/发件人：仍在同一个 Run，不重复建 Run。
+        second = client.post(
+            f"/sessions/{sid}/orchestration/messages",
+            json={
+                "subject": "继续？",
+                "to": "cli:claude-code",
+                "type": "question",
+                "sender": "coordinator",
+            },
+            headers=headers,
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["message"]["to"] == "cli:claude-code"
+        assert second.json()["message"]["from"] == "coordinator"
+        assert second.json()["orchestration"]["run"]["id"] == run["id"]
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        assert [item["subject"] for item in view["messages"]] == ["开工", "继续？"]
+
+
 async def test_group_write_task_orchestration_mapping(tmp_path: Path, monkeypatch: Any) -> None:
     """P0 统一映射：写任务 claim=Task ready、写回合 Dispatch 带 worktree、merge/reject 定稿。"""
     executable = _fake_cli(tmp_path)
