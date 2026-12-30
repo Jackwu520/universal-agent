@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../../core/api/client'
-import type { AgentCard, GroupRouting, WorkspaceOption } from '../../core/contracts/types'
+import { MemberIcon } from './MemberIcon'
+import type { ModelsView, AgentCard, GroupRouting, WorkspaceOption } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 import { Modal } from '../../shared/Modal'
 import { useEscape } from '../../shared/useDismiss'
@@ -13,12 +14,14 @@ function samePath(a: string, b: string): boolean {
 }
 
 export interface NewSessionParticipantInput {
+  model?: string
   agent_id: string
   name?: string | null
   role?: 'host' | 'member'
 }
 
 export interface NewSessionInput {
+  modelId?: string | null
   title: string
   personal: boolean
   workspaceRoot?: string
@@ -31,7 +34,9 @@ export interface NewSessionInput {
 }
 
 interface NewSessionDialogProps {
-  preset?: Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'>
+  models?: ModelsView | null
+  initialModelId?: string | null
+  preset?: Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'|'modelId'>
   onRemember?: (team: NewSessionInput) => void
   initialKind?: 'chat' | 'group'
   onClose: () => void
@@ -59,7 +64,7 @@ const BUILTIN_OPTION: Option = { agent_id: 'builtin:amo', name: '阿墨', hint: 
 
 const ROUTINGS: Array<{ value: GroupRouting; label: string; hint: string }> = [
   { value: 'mention', label: '@点名', hint: '消息里 @某人 才派发（默认）' },
-  { value: 'host', label: '主持人', hint: '只派发给主持人（阿墨）汇总' },
+  { value: 'host', label: '主持人', hint: '只派发给所选主持人' },
   { value: 'parallel', label: '并行全体', hint: '每位参与者各答一次' },
 ]
 
@@ -70,7 +75,7 @@ const ROUTINGS: Array<{ value: GroupRouting; label: string; hint: string }> = [
  * 创建时选择参与者、路由方式与轮次预算；默认只读，需要改文件在群聊里领取写任务。
  */
 export function NewSessionDialog({
-  initialKind = 'chat', preset, onRemember,
+  initialKind = 'chat', preset, onRemember, models, initialModelId,
   onClose,
   onCreate,
   agents = [],
@@ -81,6 +86,10 @@ export function NewSessionDialog({
 }: NewSessionDialogProps) {
   const [kind, setKind] = useState(initialKind)
   const [title, setTitle] = useState(preset?.title ?? '')
+  const [amo, setAmo] = useState(preset?.modelId === undefined ? initialModelId ?? '' : preset.modelId ?? '')
+  const [overrides, setOverrides] = useState<Record<string,string>>(() =>
+    Object.fromEntries((preset?.participants ?? []).map(p=>[p.agent_id,typeof p.model === 'string' ? p.model : ''])))
+  const [manual, setManual] = useState<Record<string,boolean>>({})
   const [remember, setRemember] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -197,6 +206,9 @@ export function NewSessionDialog({
   )
   const chosen = options.filter((option) => selected[option.agent_id])
 
+  const selectedHost = chosen.find(p=>p.agent_id === hostId) ?? chosen[0]
+  const usingAmo = chosen.some(p=>p.agent_id === BUILTIN_OPTION.agent_id)
+  const missingModel = amo && !models?.models.some(p=>p.id === amo)
   const toggle = (agentId: string) => {
     setSelected((prev) => ({ ...prev, [agentId]: !prev[agentId] }))
   }
@@ -222,6 +234,22 @@ export function NewSessionDialog({
       setError('至少选择一位参与者')
       return
     }
+    if (chosen.length > 8) {
+      setError('最多选择 8 位参与者')
+      return
+    }
+    if (usingAmo && missingModel) {
+      setError('阿墨的模型档案不可用，请重新选择或跟随默认模型')
+      return
+    }
+    for (const member of chosen) {
+      if (member.agent_id === BUILTIN_OPTION.agent_id) continue
+      const model = overrides[member.agent_id]?.trim()
+      if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(model)) {
+        setError(member.name + ' 的模型 ID 需以字母或数字开头，最多 96 位，可包含 . _ : / -')
+        return
+      }
+    }
     if (remember && !title.trim()) {
       setError('保存为常用团队前，请填写会话名称')
       return
@@ -231,8 +259,7 @@ export function NewSessionDialog({
       setError('轮次预算需为 1–200 的整数')
       return
     }
-    const host =
-      chosen.find((option) => option.agent_id === hostId)?.agent_id ?? chosen[0].agent_id
+    const host = selectedHost.agent_id
     setBusy(true)
     try {
       const input: NewSessionInput = {
@@ -240,9 +267,12 @@ export function NewSessionDialog({
         personal: false,
         workspaceRoot: workspace,
         kind: 'group',
+        ...(usingAmo && amo ? { modelId: amo } : {}),
         participants: chosen.map((option) => ({
           agent_id: option.agent_id,
           name: option.name,
+          ...(option.agent_id !== BUILTIN_OPTION.agent_id && overrides[option.agent_id]?.trim()
+            ? { model: overrides[option.agent_id].trim() } : {}),
           role: option.agent_id === host ? 'host' : 'member',
         })),
         routing,
@@ -260,12 +290,12 @@ export function NewSessionDialog({
     <Modal
       onClose={onClose}
       label="新建会话"
-      className="newsession__box"
+      className={kind === 'group' ? 'newsession__box team-builder' : 'newsession__box'}
       backdropClosable={!busy}
       escapeClosable={false}
     >
       <div className="newsession__head">
-        <h2 className="newsession__title">新建会话</h2>
+        <h2 className="newsession__title">{kind === 'group' ? '组建协作团队' : '新建会话'}</h2>
         <button
           type="button"
           className="icon-btn"
@@ -301,7 +331,7 @@ export function NewSessionDialog({
       <p className="newsession__hint">
         {kind === 'chat'
           ? '新会话默认不绑定项目。创建后可以随时在会话顶部选择电脑上的任意项目文件夹、切换工作区，或为这个会话创建独立 Git Worktree。'
-          : '选择协作成员和主持人。群聊共享只读目录，写入需领取独立任务并提交审阅。'}
+          : '群聊共享只读目录。外部成员领取独立写任务后才能改文件，提交后由你审阅。'}
       </p>
 
       <label className="newsession__titlefield">
@@ -349,11 +379,11 @@ export function NewSessionDialog({
               </button>
             </div>
             <span className="newsession__wshint">
-              群聊只读共享这个目录；领取写任务要求它是 Git 仓库根目录。创建后也能在会话顶部随时更换。
+              领取写任务需要 Git 仓库根目录。
             </span>
           </div>
 
-          <div className="newsession__field">
+          <div className="newsession__field member-list">
             <div className="newsession__fieldhead">
               <span className="newsession__fieldlabel">参与者（{chosen.length}/8）</span>
               <span className="newsession__links">
@@ -380,38 +410,74 @@ export function NewSessionDialog({
               </span>
             </div>
             <div className="newsession__participants">
-              {options.map((option) => (
-                <label key={option.agent_id} className="newsession__participant">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(selected[option.agent_id])}
-                    disabled={busy}
-                    onChange={() => toggle(option.agent_id)}
-                  />
-                  <span className="newsession__participant-name">{option.name}</span>
-                  <span className="newsession__participant-hint">{option.hint}</span>
-                </label>
-              ))}
+              {options.map(({agent_id:id, name, hint}) => {
+                const enabled = Boolean(selected[id])
+                const builtin = id === BUILTIN_OPTION.agent_id
+                const host = selectedHost?.agent_id === id
+                const model = overrides[id] ?? ''
+                const candidates = new Set((models?.models ?? [])
+                  .filter(p => id === 'cli:codex' ? /openai|codex/i.test(p.provider) : /anthropic|claude/i.test(p.provider))
+                  .map(p => p.model).filter(v=>/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/.test(v)))
+                const saved = preset?.participants?.find(p=>p.agent_id===id)?.model
+                if (saved) candidates.add(saved)
+                return <div key={id} className={'member-card' + (enabled ? ' selected' : '')}>
+                  <div className="member-heading">
+                    <label>
+                      <input type="checkbox" checked={enabled} aria-label={name}
+                        disabled={busy || (!enabled && chosen.length >= 8)} onChange={()=>toggle(id)}/>
+                      <MemberIcon id={id}/>
+                      <span><b>{name}</b><small>{hint}</small></span>
+                    </label>
+                    {enabled && <button type="button" disabled={busy || host} className="host-pick"
+                      onClick={()=>setHostId(id)}>{host?'主持人':'设为主持'}</button>}
+                  </div>
+                  {enabled && <div className="member-model">
+                    <span>模型</span>
+                    {builtin ? <select aria-label="阿墨模型" value={amo} disabled={busy} onChange={e=>setAmo(e.target.value)}>
+                      <option value="">跟随默认 · {models?.models.find(p=>p.id===models.default_id)?.model || '系统配置'}</option>
+                      {missingModel && <option value={amo} disabled>原档案不可用，请重新选择</option>}
+                      {models?.models.map(p=><option key={p.id} value={p.id}>{p.name} · {p.model}</option>)}
+                    </select> : <>
+                      <select aria-label={name+' 模型'} value={manual[id] ? '@custom' : model} disabled={busy}
+                        onChange={e=>{
+                          const value=e.target.value
+                          setManual(prev=>({...prev,[id]:value==='@custom'}))
+                          if(value!=='@custom') setOverrides(prev=>({...prev,[id]:value}))
+                        }}>
+                        <option value="">跟随本机配置</option>
+                        {[...candidates].map(v=><option value={v} key={v}>{v}</option>)}
+                        <option value="@custom">输入模型 ID…</option>
+                      </select>
+                      {manual[id] && <input type="text" value={model} disabled={busy} maxLength={96}
+                        placeholder="填写 CLI 支持的模型 ID" aria-label={name+' 模型 ID'}
+                        onChange={e=>setOverrides(prev=>({...prev,[id]:e.target.value}))}/>}
+                    </>}
+                  </div>}
+                </div>
+              })}
+              {chosen.some(p=>p.agent_id.startsWith('cli:')) && <small className="model-tip">
+                外部模型建议来自本机同厂商档案和团队预设。仅传模型 ID，账号权限及密钥由各自的 CLI 管理。
+              </small>}
               {agents.length === 0 && (
                 <p className="newsession__note">
                   没有探测到已启用的外部智能体（Claude Code / Codex）：可在左侧「智能体」面板里发现并启用，或点上方「重新探测」。
                 </p>
               )}
               {otherInstalled.length > 0 && (
-                <p className="newsession__note">
+                <details className="newsession__note"><summary>其他已安装的智能体（{otherInstalled.length}）</summary><p>
                   已安装但暂不能加入群聊：
                   {otherInstalled.map((item) => `${item.name}（${item.reason}）`).join('、')}。
                   群聊目前仅适配 Claude Code / Codex（需本机已安装并启用）。
-                </p>
+                </p></details>
               )}
             </div>
           </div>
 
           {preset?.participants?.some(p=>!options.some(o=>o.agent_id===p.agent_id)) &&
             <p role="status">部分预设成员不可用，仅会添加上方已勾选的成员。</p>}
-          {onRemember && <label><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
-          <details open={initialKind!=='group'||!onRemember}>
-          <summary>高级设置 · {ROUTINGS.find(r=>r.value===routing)?.label} · {budgetText} 轮</summary>
+          {onRemember && <label className="remember-team"><input type="checkbox" checked={remember} disabled={busy} onChange={e=>setRemember(e.target.checked)}/> 保存为常用团队（同名覆盖，仅本机）</label>}
+          <div className="team-rules">
+          <strong>协作方式</strong>
           <div className="newsession__field newsession__field--row">
             <label>
               <span>主持</span>
@@ -429,7 +495,7 @@ export function NewSessionDialog({
               </select>
             </label>
             <label>
-              <span>路由</span>
+              <span>消息发给谁</span>
               <select
                 aria-label="默认路由"
                 value={routing}
@@ -444,7 +510,7 @@ export function NewSessionDialog({
               </select>
             </label>
             <label>
-              <span>轮次预算</span>
+              <span>最多轮次</span>
               <input
                 type="number"
                 min={1}
@@ -456,7 +522,12 @@ export function NewSessionDialog({
               />
             </label>
           </div>
-          </details>
+          <p className="route-preview" aria-live="polite">
+            {routing==='host' ? '只发给主持人 ' + (selectedHost?.name ?? '（未选择）') :
+              routing==='parallel' ? '每条消息同时发给 ' + chosen.length + ' 位成员，每人回复一次。' :
+              '使用 @ 点名，只让指定的成员回复。'}
+          </p>
+          </div>
         </div>
       )}
 

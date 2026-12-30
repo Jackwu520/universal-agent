@@ -207,6 +207,7 @@ async def run_external_turn(
     handle: ExternalRunHandle,
     workdir: Path | None = None,
     write: bool = False,
+    model: str | None = None,
     timeout_s: float = MAX_TURN_SECONDS,
 ) -> TurnResult:
     """执行一次外部智能体单聊轮次（调用方需持有会话 turn 锁）。"""
@@ -433,7 +434,7 @@ async def run_external_turn(
         try:
             try:
                 turn_id = await client.turn_start(
-                    thread, prompt, sandbox=sandbox, approval_policy="never"
+                    thread, prompt, sandbox=sandbox, approval_policy="never", model=model
                 )
             except Exception as exc:
                 finished = CliFinished(ok=False, error=f"Codex 启动回合失败：{exc}")
@@ -488,7 +489,7 @@ async def run_external_turn(
     # —— 执行路径二：一次性外部 CLI 进程（claude-code，以及 codex app-server 不可用时的兜底）——
     if not appserver_handled and not handle.cancelled:
         argv, stdin_text = adapter.build_command(
-            executable, prompt, thread_id=thread_id, write=write
+            executable, prompt, thread_id=thread_id, write=write, model=model
         )
         parser = adapter.new_parser()
         try:

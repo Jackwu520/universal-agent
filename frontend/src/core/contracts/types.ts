@@ -1550,6 +1550,7 @@ export type GroupRouting = 'mention' | 'host' | 'parallel'
 
 /** 群聊参与者（`builtin:amo` 内置阿墨，或 `cli:<卡片id>` 外部智能体）。 */
 export interface GroupParticipant {
+  model?: string | null
   agent_id: string
   name?: string | null
   role?: 'host' | 'member' | string
