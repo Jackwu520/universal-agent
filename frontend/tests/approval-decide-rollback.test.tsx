@@ -149,8 +149,8 @@ function stubMedia(): void {
 }
 
 function expectAskPermission(): void {
-  expect(screen.getByRole('radio', { name: '询问' })).toHaveAttribute('aria-checked', 'true')
-  expect(screen.getByRole('radio', { name: '全自动' })).toHaveAttribute('aria-checked', 'false')
+  // 工作台输入台里的权限档位是紧凑下拉（slim select），不再是一排单选按钮。
+  expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('ask')
 }
 
 beforeEach(() => {
@@ -285,7 +285,7 @@ describe('B4 审批 decide 失败恢复、权威重查与防重复（12-03）', 
       ),
     )
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
-    expect(screen.getByRole('radio', { name: '全自动' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('combobox', { name: '操作权限' })).toHaveValue('allow')
   })
 
   it('单次允许成功但不放宽权限档位', async () => {
