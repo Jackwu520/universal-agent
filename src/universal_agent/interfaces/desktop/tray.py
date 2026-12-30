@@ -167,9 +167,7 @@ def client_command(
     return cmd
 
 
-def open_main_window(
-    home: Path, host: str = "127.0.0.1", *, companion: bool | None = None
-) -> int:
+def open_main_window(home: Path, host: str = "127.0.0.1", *, companion: bool | None = None) -> int:
     """拉起桌面客户端进程（已有窗口时客户端自己聚焦旧窗口）。返回 pid。"""
     cmd = client_command(home, host, companion=companion)
     log_path = Path(home) / "logs" / "tray-open.log"

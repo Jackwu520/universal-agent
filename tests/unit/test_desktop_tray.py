@@ -234,7 +234,7 @@ def test_stop_pet_missing_pid_file(tmp_path: Path) -> None:
     assert tray.stop_pet(tmp_path) is False
 
 
-def test_stop_pet_kills_pid_tree_and_clears_pid_file(tmp_path: Path, monkeypatch) -> None:
+def test_stop_pet_kills_pid_tree_and_clears_pid_file_regression(tmp_path: Path, monkeypatch) -> None:
     calls: list[list[str]] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> object:
@@ -253,5 +253,5 @@ def test_stop_pet_kills_pid_tree_and_clears_pid_file(tmp_path: Path, monkeypatch
     assert not pid_file.exists()
 
 
-def test_stop_pet_missing_pid_file(tmp_path: Path) -> None:
+def test_stop_pet_missing_pid_file_regression(tmp_path: Path) -> None:
     assert tray.stop_pet(tmp_path) is False
