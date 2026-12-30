@@ -2391,8 +2391,7 @@ class Runtime(RuntimeSupport):
         if candidate == self.settings.workspace.resolve():
             raise ConfigError("当前执行根不能从候选列表隐藏")
         if (
-            candidate not in self._workspace_allowlist
-            and candidate not in self._user_workspaces
+            candidate not in self._workspace_allowlist and candidate not in self._user_workspaces
         ) or (self.worktrees is not None and self.worktrees.is_internal_path(candidate)):
             raise ConfigError(f"目录不是可用的工作区候选：{candidate}")
         self._hidden_workspaces.add(candidate)
