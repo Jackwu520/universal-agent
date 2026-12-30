@@ -507,6 +507,39 @@ def list_skills() -> None:
         print(f"{skill.name:20} {skill.description}")
 
 
+orchestration_cli = typer.Typer(add_completion=False, help="多智能体编排：worker 上报等")
+
+
+@orchestration_cli.command("report")
+def orchestration_report(
+    dispatch: Annotated[str, typer.Option("--dispatch", help="派发 id（dsp_...）")],
+    outcome: Annotated[str, typer.Option("--outcome", help="succeeded|failed|blocked")],
+    summary: Annotated[str, typer.Option("--summary", help="一句话结论")] = "",
+    files: Annotated[str, typer.Option("--files", help="改动或涉及的文件，逗号分隔")] = "",
+) -> None:
+    """向本机后端上报本次派发的收尾结论（与答复末尾的收尾块等价）。"""
+    from universal_agent.interfaces.cli.orchestration_report import post_orchestration_report
+
+    try:
+        result = post_orchestration_report(
+            dispatch_id=dispatch,
+            outcome=outcome,
+            summary=summary,
+            files=[item.strip() for item in files.split(",") if item.strip()],
+        )
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    raw_task = result.get("task")
+    task: dict[str, Any] = raw_task if isinstance(raw_task, dict) else {}
+    typer.echo(
+        f"已上报：dispatch={dispatch} task={task.get('id', '')} status={task.get('status', '')}"
+    )
+
+
+app.add_typer(orchestration_cli, name="orchestration")
+
+
 def main() -> None:
     app()
 

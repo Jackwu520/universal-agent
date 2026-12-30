@@ -32,6 +32,7 @@ from universal_agent.agenthub.adapters import (
     CodexAppServerTranslator,
 )
 from universal_agent.agenthub.appserver import (
+    SERVER_REQUEST_DECISION,
     SERVER_REQUEST_DENIED,
     CodexAppServerError,
     CodexAppServerPool,
@@ -459,6 +460,30 @@ def test_translator_surfaces_server_request_denied_and_error_notices() -> None:
     assert "item/commandExecution/requestApproval" in denied[0].text
     assert "不代为批准" in denied[0].text
 
+    approved = tr.handle(
+        {
+            "method": SERVER_REQUEST_DECISION,
+            "params": {
+                "request": "item/commandExecution/requestApproval",
+                "approved": True,
+                "threadId": "th-5",
+            },
+        }
+    )
+    assert len(approved) == 1 and isinstance(approved[0], CliNotice)
+    assert "已获用户批准" in approved[0].text
+    rejected = tr.handle(
+        {
+            "method": SERVER_REQUEST_DECISION,
+            "params": {
+                "request": "item/commandExecution/requestApproval",
+                "approved": False,
+                "threadId": "th-5",
+            },
+        }
+    )
+    assert "已被用户拒绝" in rejected[0].text
+
     err = tr.handle(
         {"method": "error", "params": {"threadId": "th-5", "error": {"message": "rate limited"}}}
     )
@@ -628,6 +653,57 @@ async def test_client_rejects_server_requests_and_notifies_turn(
     await pool.close()
 
 
+async def test_client_routes_approval_requests_to_registered_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed_pool: None
+) -> None:
+    launcher = _fake_app_server(tmp_path)
+    as_log = tmp_path / "as.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    pool = CodexAppServerPool()
+    client = await pool.acquire(launcher, cwd=str(tmp_path))
+    thread_id = await client.thread_start(approval_policy="on-request")
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+    verdict = {"approved": True}
+
+    async def handler(method: str, params: Any) -> bool:
+        seen.append((method, dict(params)))
+        return bool(verdict["approved"])
+
+    async def run_turn_async() -> list[Any]:
+        queue = client.register_thread(thread_id, on_server_request=handler)
+        try:
+            turn_id = await client.turn_start(thread_id, "ask", approval_policy="on-request")
+            translator = CodexAppServerTranslator(turn_id=turn_id, thread_id=thread_id)
+            events: list[Any] = []
+            while not translator.terminal:
+                msg = await asyncio.wait_for(queue.get(), timeout=10)
+                assert msg is not None, "app-server 意外退出"
+                events.extend(translator.handle(msg))
+            assert translator.finished is not None and translator.finished.ok is True
+            return events
+        finally:
+            client.unregister_thread(thread_id, queue)
+
+    events = await run_turn_async()
+    assert seen and seen[0][0] == "item/commandExecution/requestApproval"
+    assert seen[0][1]["threadId"] == thread_id
+    assert seen[0][1]["command"] == "echo hi"
+    notices = [e.text for e in events if isinstance(e, CliNotice)]
+    assert any("已获用户批准" in text for text in notices)
+    replies = [e["server_reply"] for e in _log_entries(as_log) if e.get("server_reply")]
+    assert replies[0] == {"id": 99, "result": {"decision": "accept"}}
+
+    verdict["approved"] = False
+    events = await run_turn_async()
+    assert len(seen) == 2
+    notices = [e.text for e in events if isinstance(e, CliNotice)]
+    assert any("已被用户拒绝" in text for text in notices)
+    replies = [e["server_reply"] for e in _log_entries(as_log) if e.get("server_reply")]
+    assert replies[1] == {"id": 100, "result": {"decision": "decline"}}
+    await pool.close()
+
+
 # —— 执行器（经 app-server） ——
 
 
@@ -757,6 +833,77 @@ async def test_codex_appserver_runner_drops_commentary_and_reports_tool_and_noti
 
     notices = [payload.text for name, payload in emitted if name == "agent/notice"]
     assert any("requestApproval" in text and "不代为批准" in text for text in notices)
+
+
+async def test_codex_appserver_runner_routes_approvals_when_handler_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed_pool: None
+) -> None:
+    launcher = _fake_app_server(tmp_path)
+    as_log = tmp_path / "as.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    monkeypatch.setenv("UA_CODEX_APPSERVER", "1")
+    log, store = await _new_codex_log(tmp_path)
+    runtime = SimpleNamespace(store=store)
+    emitted: list[tuple[str, Any]] = []
+
+    async def emit(name: str, payload: Any) -> None:
+        emitted.append((name, payload))
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    verdict = {"approved": True}
+
+    async def approval_handler(method: str, params: Any) -> bool:
+        calls.append((method, dict(params)))
+        return bool(verdict["approved"])
+
+    first = await run_external_turn(
+        runtime=runtime,
+        log=log,
+        agent_id="codex",
+        executable=launcher,
+        prompt="ask",
+        emit=emit,
+        handle=ExternalRunHandle("codex"),
+        workdir=tmp_path,
+        timeout_s=20,
+        approval_handler=approval_handler,
+    )
+    assert str(first.reason) == "completed" and first.text == "你好"
+    assert len(calls) == 1 and calls[0][0] == "item/commandExecution/requestApproval"
+    assert calls[0][1]["command"] == "echo hi"
+
+    # 有处理器时接审批：线程/回合策略切到 on-request，批准回 accept。
+    entries = _log_entries(as_log)
+    thread_start = next(e for e in entries if e.get("method") == "thread/start")
+    assert thread_start["params"]["approvalPolicy"] == "on-request"
+    turns = [e for e in entries if e.get("method") == "turn/start"]
+    assert turns[0]["params"]["approvalPolicy"] == "on-request"
+    replies = [e["server_reply"] for e in entries if e.get("server_reply")]
+    assert replies[0] == {"id": 99, "result": {"decision": "accept"}}
+
+    # 续聊 + 拒绝：resume 也保持 on-request，回 decline。
+    verdict["approved"] = False
+    second = await run_external_turn(
+        runtime=runtime,
+        log=log,
+        agent_id="codex",
+        executable=launcher,
+        prompt="ask",
+        emit=emit,
+        handle=ExternalRunHandle("codex"),
+        workdir=tmp_path,
+        timeout_s=20,
+        approval_handler=approval_handler,
+    )
+    assert str(second.reason) == "completed"
+    assert len(calls) == 2
+    entries = _log_entries(as_log)
+    resume = next(e for e in entries if e.get("method") == "thread/resume")
+    assert resume["params"]["approvalPolicy"] == "on-request"
+    replies = [e["server_reply"] for e in entries if e.get("server_reply")]
+    assert replies[1] == {"id": 100, "result": {"decision": "decline"}}
+    notices = [payload.text for name, payload in emitted if name == "agent/notice"]
+    assert any("已被用户拒绝" in text for text in notices)
 
 
 async def test_codex_appserver_runner_cancel_interrupts_without_killing_process(

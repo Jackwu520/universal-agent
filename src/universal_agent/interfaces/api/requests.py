@@ -426,6 +426,45 @@ class GroupTaskDecisionRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class OrchestrationTaskCreateRequest(BaseModel):
+    """新建编排任务（P0 任务层）：工作说明 + 可选依赖/标题/显式 id + 自动派发归属。"""
+
+    spec: str = Field(min_length=1, max_length=8_000)
+    title: str | None = Field(default=None, max_length=200)
+    task_id: str | None = Field(default=None, max_length=48)
+    deps: list[str] = Field(default_factory=list, max_length=32)
+    parent_id: str | None = Field(default=None, max_length=48)
+    assignee: str | None = Field(default=None, max_length=120)
+
+
+class OrchestrationTaskDispatchRequest(BaseModel):
+    """把 ready 任务派发给指定参与者（只读回合；默认用任务 worktree/spec）。"""
+
+    participant: str = Field(min_length=1, max_length=120)
+    prompt: str | None = Field(default=None, max_length=20_000)
+
+
+class OrchestrationTaskGateRequest(BaseModel):
+    """给 pending/ready 任务加决策门禁：任务转 blocked，等第一次决议。"""
+
+    question: str = Field(min_length=1, max_length=2_000)
+    options: list[str] = Field(default_factory=list, max_length=16)
+
+
+class OrchestrationGateResolveRequest(BaseModel):
+    """决议门禁：第一次决议生效，重复同答案幂等，不同答案冲突。"""
+
+    resolution: str = Field(min_length=1, max_length=2_000)
+
+
+class OrchestrationReportRequest(BaseModel):
+    """worker 经本机 HTTP 通道上报的收尾块（与答复末尾的收尾块语义等价）。"""
+
+    outcome: str = Field(min_length=1, max_length=32)
+    summary: str = Field(default="", max_length=4_000)
+    files: list[str] = Field(default_factory=list, max_length=64)
+
+
 class HeartbeatTaskCreate(BaseModel):
     """创建长期关注任务（用户控制面）。"""
 

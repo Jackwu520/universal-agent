@@ -19,6 +19,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from fakes.fake_llm import FakeLlm, text_stream
+from universal_agent.agenthub.orchestration_store import OrchestrationStore
 from universal_agent.bootstrap.application import Runtime
 from universal_agent.config.settings import Settings
 from universal_agent.interfaces.api.app import create_app
@@ -68,6 +69,7 @@ if log_path:
                     "args": args,
                     "prompt": prompt,
                     "barrier_peer_seen": barrier_seen,
+                    "data_dir_env": os.environ.get("UA_DATA_DIR"),
                 },
                 ensure_ascii=False,
             )
@@ -122,6 +124,32 @@ out({
     "session_id": sid,
     "message": {"id": "msg_3", "content": [{"type": "text", "text": "完成了"}]},
 })
+# 完成协议：只看【本次请求】段（群聊历史里可能带着上一轮的标记）。
+request_text = prompt.rsplit("【本次请求】", 1)[-1] if "【本次请求】" in prompt else prompt
+report_outcome = None
+if "REPORT_BLOCKED" in request_text:
+    report_outcome = "blocked"
+elif "REPORT_OK" in request_text:
+    report_outcome = "succeeded"
+if report_outcome:
+    report_summary = "已完成评审" if report_outcome == "succeeded" else "阻塞等待确认"
+    out({
+        "type": "assistant",
+        "session_id": sid,
+        "message": {
+            "id": "msg_report",
+            "content": [{
+                "type": "text",
+                "text": (
+                    "\n===WORKER_REPORT===\n"
+                    f"outcome: {report_outcome}\n"
+                    f"summary: {report_summary}\n"
+                    "files: README.md, note.txt\n"
+                    "===END==="
+                ),
+            }],
+        },
+    })
 out({
     "type": "result",
     "subtype": "success",
@@ -1376,3 +1404,717 @@ async def test_group_interrupt_cancels_codex_appserver_turn(
         detail = client.get(f"/sessions/{sid}", headers=headers).json()
         turns = [e["data"] for e in detail["events"] if e["type"] == "group/turn"]
         assert len(turns) == 1 and turns[0]["status"] == "aborted"
+
+
+async def test_group_codex_approval_routes_through_unified_broker(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P1-C：Codex app-server 的审批请求进统一审批服务，群聊里可批准/拒绝并回写决定。"""
+    codex = _fake_app_server(tmp_path)
+    app = await _build_app(tmp_path, [_card("codex", "Codex", codex)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    as_log = tmp_path / "as.jsonl"
+    monkeypatch.setenv("UA_FAKE_AS_LOG", str(as_log))
+    monkeypatch.setenv("UA_CODEX_APPSERVER", "1")
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:codex"}], title="审批群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        async def run_with_approval(prompt: str, *, approved: bool) -> dict[str, Any]:
+            outcome: dict[str, Any] = {}
+
+            def dispatch() -> None:
+                outcome["response"] = client.post(
+                    f"/sessions/{sid}/group/dispatch",
+                    json={"prompt": prompt},
+                    headers=headers,
+                )
+
+            worker = threading.Thread(target=dispatch, daemon=True)
+            worker.start()
+            pending: list[dict[str, Any]] = []
+            for _ in range(200):
+                listed = client.get(f"/sessions/{sid}/approvals", headers=headers)
+                assert listed.status_code == 200, listed.text
+                pending = [item for item in listed.json() if item["approval_id"] == "call-ask"]
+                if pending:
+                    break
+                await asyncio.sleep(0.05)
+            assert pending, "回合中未在群聊审批聚合里看到 Codex 审批请求"
+            item = pending[0]
+            assert item["tool"] == "shell" and item["danger"] == "exec"
+            assert item["arguments"]["command"] == "echo hi"
+            assert "需要执行命令" in item["reason"]
+            assert item["output_session"]
+            detail = client.get(f"/sessions/{sid}", headers=headers).json()
+            assert {p["approval_id"] for p in detail["pending_approvals"]} == {"call-ask"}
+
+            resolved = client.post(
+                f"/sessions/{sid}/approvals/{item['id']}",
+                json={"approved": approved},
+                headers=headers,
+            )
+            assert resolved.status_code == 200, resolved.text
+            assert resolved.json() == {"resolved": True, "approval_id": item["id"]}
+            worker.join(timeout=15)
+            assert not worker.is_alive(), "审批后 Codex 回合仍未收尾"
+            response = outcome["response"]
+            assert response.status_code == 200, response.text
+            result = response.json()["results"][0]
+            assert result["participant"] == "cli:codex" and result["status"] == "completed"
+            assert result["text"] == "你好"
+            assert client.get(f"/sessions/{sid}/approvals", headers=headers).json() == []
+            return {"pending": item, "result": result, "response": response}
+
+        first = await run_with_approval("@codex ask 第一条命令", approved=True)
+        second = await run_with_approval("@codex ask 第二条命令", approved=False)
+        # 同一参与者复用固定子会话与 Codex 线程。
+        assert first["pending"]["output_session"] == second["pending"]["output_session"]
+
+        # 决定写回 app-server：批准 → accept，拒绝 → decline；策略按需询问。
+        for _ in range(100):
+            entries = _jsonl(as_log)
+            replies = [e["server_reply"] for e in entries if e.get("server_reply")]
+            if len(replies) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        replies = [e["server_reply"] for e in _jsonl(as_log) if e.get("server_reply")]
+        assert replies[0] == {"id": 99, "result": {"decision": "accept"}}
+        assert replies[1] == {"id": 100, "result": {"decision": "decline"}}
+        entries = _jsonl(as_log)
+        thread_start = next(e for e in entries if e.get("method") == "thread/start")
+        assert thread_start["params"]["approvalPolicy"] == "on-request"
+        resume = next(e for e in entries if e.get("method") == "thread/resume")
+        assert resume["params"]["approvalPolicy"] == "on-request"
+        turns = [e for e in entries if e.get("method") == "turn/start"]
+        assert all(e["params"]["approvalPolicy"] == "on-request" for e in turns)
+
+
+async def test_orchestration_dispatch_settlement_and_messages(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P0 完成协议：未交收尾块不算完成；收尾块成功/阻塞分别结算并投递编排邮件。"""
+    executable = _fake_cli(tmp_path)
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(tmp_path / "cli.jsonl"))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="编排群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 未交收尾块：回合 completed 但任务不算完成（unreported），Dispatch 失败计 1 次。
+        first = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code 先评估"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        entry = first.json()["results"][0]
+        assert entry["status"] == "completed"
+        assert entry["text"] == "你好完成了"
+        assert entry["report"] is None
+
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        assert view["run"]["status"] == "active"
+        assert len(view["tasks"]) == 1
+        task = view["tasks"][0]
+        assert task["status"] == "ready" and task["failure_count"] == 1
+        assert len(task["dispatches"]) == 1
+        dispatch = task["dispatches"][0]
+        assert dispatch["status"] == "failed" and dispatch["outcome"] is None
+        assert dispatch["last_failure"] == "unreported"
+        assert dispatch["attempt"] == 1 and dispatch["mode"] == "readonly"
+        assert dispatch["output_session"] == entry["output_session"]
+        assert [m["type"] for m in view["messages"]] == ["dispatch", "status"]
+        assert view["messages"][-1]["subject"] == "status: unreported"
+        assert view["messages"][-1]["payload"]["dispatch_id"] == dispatch["id"]
+
+        # 带收尾块：可见文本剥掉收尾块，Dispatch completed / Task completed / worker_done。
+        second = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK 给出结论"},
+            headers=headers,
+        )
+        assert second.status_code == 200, second.text
+        entry = second.json()["results"][0]
+        assert entry["status"] == "completed"
+        assert entry["text"] == "你好完成了"
+        assert entry["report"] == {
+            "outcome": "succeeded",
+            "summary": "已完成评审",
+            "files": ["README.md", "note.txt"],
+        }
+
+        detail = client.get(f"/sessions/{sid}", headers=headers).json()
+        # 群聊日志只落可见文本（收尾块不进对话记录）。
+        assistant_events = [
+            event for event in detail["events"] if event["type"] == "assistant/message"
+        ]
+        assert all("===WORKER_REPORT===" not in _message_text(e) for e in assistant_events)
+        assert _message_text(assistant_events[-1]) == "你好完成了"
+        view = detail["orchestration"]
+        assert len(view["tasks"]) == 2
+        done_task = view["tasks"][1]
+        assert done_task["status"] == "completed"
+        assert done_task["result"] == "已完成评审"
+        done_dispatch = done_task["dispatches"][0]
+        assert done_dispatch["status"] == "completed" and done_dispatch["outcome"] == "succeeded"
+        assert done_dispatch["files_modified"] == ["README.md", "note.txt"]
+        worker_done = [m for m in view["messages"] if m["type"] == "worker_done"]
+        assert len(worker_done) == 1
+        assert worker_done[0]["payload"]["task_id"] == done_task["id"]
+        assert worker_done[0]["payload"]["files_modified"] == ["README.md", "note.txt"]
+
+        # 收尾块报 blocked：Dispatch 失败（escalation，不计失败次数），Task 阻塞等拍板。
+        third = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_BLOCKED 需要确认权限"},
+            headers=headers,
+        )
+        assert third.status_code == 200, third.text
+        entry = third.json()["results"][0]
+        assert entry["report"]["outcome"] == "blocked"
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        blocked_task = view["tasks"][2]
+        assert blocked_task["status"] == "blocked" and blocked_task["failure_count"] == 0
+        blocked_dispatch = blocked_task["dispatches"][0]
+        assert blocked_dispatch["status"] == "failed"
+        assert blocked_dispatch["last_failure"] == "escalation"
+        assert view["messages"][-1]["type"] == "escalation"
+        assert view["run"]["status"] == "active"
+
+
+async def test_orchestration_task_api_deps_gate_and_run_completion(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P0 编排接口：任务依赖解锁、ready 绑定派发、门禁阻塞/首次决议生效、Run 收敛。"""
+    executable = _fake_cli(tmp_path)
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(tmp_path / "cli.jsonl"))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="任务编排群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # 尚无 Run：视图为空；按任务派发 404 RUN_NOT_FOUND。
+        empty = client.get(f"/sessions/{sid}/orchestration", headers=headers)
+        assert empty.status_code == 200
+        assert empty.json() == {"run": None, "tasks": [], "gates": [], "messages": []}
+        missing_run = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step1/dispatch",
+            json={"participant": "claude-code"},
+            headers=headers,
+        )
+        assert missing_run.status_code == 404
+        assert missing_run.json()["detail"]["code"] == "RUN_NOT_FOUND"
+
+        step1 = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "step1", "title": "第一步", "spec": "先调研"},
+            headers=headers,
+        )
+        assert step1.status_code == 200, step1.text
+        assert step1.json()["task"]["status"] == "ready"
+        assert step1.json()["run"]["status"] == "active"
+        step2 = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "step2", "spec": "第二步", "deps": ["step1"]},
+            headers=headers,
+        )
+        assert step2.status_code == 200 and step2.json()["task"]["status"] == "pending"
+        duplicate = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "step1", "spec": "重复 id"},
+            headers=headers,
+        )
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["code"] == "TASK_EXISTS"
+
+        # 依赖未完成：dispatch pending 任务 409 TASK_NOT_READY。
+        blocked_dispatch = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step2/dispatch",
+            json={"participant": "claude-code", "prompt": "REPORT_OK 第二步"},
+            headers=headers,
+        )
+        assert blocked_dispatch.status_code == 409
+        assert blocked_dispatch.json()["detail"]["code"] == "TASK_NOT_READY"
+
+        # 绑定已有 Task 派发 step1：收尾块成功 → step1 completed，step2 自动 ready。
+        dispatched = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step1/dispatch",
+            json={"participant": "claude-code", "prompt": "REPORT_OK 完成第一步"},
+            headers=headers,
+        )
+        assert dispatched.status_code == 200, dispatched.text
+        body = dispatched.json()
+        assert body["results"][0]["status"] == "completed"
+        assert body["results"][0]["report"]["outcome"] == "succeeded"
+        assert body["task"]["status"] == "completed"
+        tasks = {item["id"]: item for item in body["orchestration"]["tasks"]}
+        assert tasks["step1"]["dispatches"][0]["status"] == "completed"
+        assert tasks["step2"]["status"] == "ready"
+        assert body["orchestration"]["run"]["status"] == "active"
+
+        # 决策门禁：blocked 任务不能派发；第一次决议生效、同答案幂等、不同答案 409。
+        gate = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step2/gate",
+            json={"question": "是否继续第二步？", "options": ["继续", "停止"]},
+            headers=headers,
+        )
+        assert gate.status_code == 200, gate.text
+        gate_id = gate.json()["gate"]["id"]
+        assert gate.json()["gate"]["status"] == "pending"
+        assert gate.json()["task"]["status"] == "blocked"
+        busy_dispatch = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step2/dispatch",
+            json={"participant": "claude-code", "prompt": "REPORT_OK 第二步"},
+            headers=headers,
+        )
+        assert busy_dispatch.status_code == 409
+        assert busy_dispatch.json()["detail"]["code"] == "TASK_NOT_READY"
+        resolved = client.post(
+            f"/sessions/{sid}/orchestration/gates/{gate_id}/resolve",
+            json={"resolution": "继续"},
+            headers=headers,
+        )
+        assert resolved.status_code == 200, resolved.text
+        assert resolved.json()["gate"]["status"] == "resolved"
+        assert resolved.json()["task"]["status"] == "ready"
+        again = client.post(
+            f"/sessions/{sid}/orchestration/gates/{gate_id}/resolve",
+            json={"resolution": "继续"},
+            headers=headers,
+        )
+        assert again.status_code == 200
+        conflict = client.post(
+            f"/sessions/{sid}/orchestration/gates/{gate_id}/resolve",
+            json={"resolution": "停止"},
+            headers=headers,
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["code"] == "ANSWER_CONFLICT"
+        unknown_gate = client.post(
+            f"/sessions/{sid}/orchestration/gates/gate_missing/resolve",
+            json={"resolution": "x"},
+            headers=headers,
+        )
+        assert unknown_gate.status_code == 404
+        assert unknown_gate.json()["detail"]["code"] == "GATE_NOT_FOUND"
+
+        # 派发 step2 → 两个任务都完成，Run 收敛为 completed。
+        second = client.post(
+            f"/sessions/{sid}/orchestration/tasks/step2/dispatch",
+            json={"participant": "claude-code", "prompt": "REPORT_OK 完成第二步"},
+            headers=headers,
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["task"]["status"] == "completed"
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        assert view["run"]["status"] == "completed" and view["run"]["finished_at"]
+        assert [t["status"] for t in view["tasks"]] == ["completed", "completed"]
+        assert view["gates"][0]["resolution"] == "继续"
+
+
+async def test_group_write_task_orchestration_mapping(tmp_path: Path, monkeypatch: Any) -> None:
+    """P0 统一映射：写任务 claim=Task ready、写回合 Dispatch 带 worktree、merge/reject 定稿。"""
+    executable = _fake_cli(tmp_path)
+    repo = _make_repo(tmp_path / "repo")
+    data_dir = tmp_path / ".ua"
+    app = await _build_app(
+        tmp_path,
+        [_card("claude-code", "Claude Code", executable)],
+        workspace=repo,
+        data_dir=data_dir,
+    )
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(tmp_path / "cli.jsonl"))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="写任务编排群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        claimed = client.post(
+            f"/sessions/{sid}/group/tasks/t1/claim",
+            json={"participant": "claude-code", "title": "更新说明"},
+            headers=headers,
+        )
+        assert claimed.status_code == 200, claimed.text
+        worktree = claimed.json()["task"]["worktree"]
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        assert view["run"]["status"] == "active"
+        assert len(view["tasks"]) == 1
+        task = view["tasks"][0]
+        assert task["id"] == "t1" and task["title"] == "更新说明"
+        assert task["status"] == "ready" and task["dispatches"] == []
+
+        # 写回合未汇报：Dispatch 带 worktree、failed/unreported；Task 回 ready 计失败。
+        first = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code 更新 README", "mode": "write"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        task = view["tasks"][0]
+        assert task["status"] == "ready" and task["failure_count"] == 1
+        dispatch = task["dispatches"][0]
+        assert dispatch["participant"] == "cli:claude-code" and dispatch["mode"] == "write"
+        assert dispatch["worktree"] == worktree
+        assert dispatch["status"] == "failed" and dispatch["last_failure"] == "unreported"
+
+        # 写回合回报成功：Dispatch completed、Task 仍 ready（等评审），不提前定稿。
+        second = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK 再改一遍 README", "mode": "write"},
+            headers=headers,
+        )
+        assert second.status_code == 200, second.text
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        task = view["tasks"][0]
+        assert task["status"] == "ready" and task["result"] == "已完成评审"
+        assert task["completed_at"] is None
+        assert len(task["dispatches"]) == 2
+        first_dispatch, second_dispatch = task["dispatches"]
+        assert second_dispatch["status"] == "completed" and second_dispatch["attempt"] == 2
+        assert second_dispatch["retry_of"] == first_dispatch["id"]
+        assert second_dispatch["worktree"] == worktree
+
+        # 提交：编排层不改结论（仍等评审）。
+        submitted = client.post(
+            f"/sessions/{sid}/group/tasks/t1/submit",
+            json={"summary": "按说明修改"},
+            headers=headers,
+        )
+        assert submitted.status_code == 200, submitted.text
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        assert view["tasks"][0]["status"] == "ready"
+
+        # 合并 = 评审通过 → Task completed，Run completed。
+        merged = client.post(
+            f"/sessions/{sid}/group/tasks/t1/merge",
+            json={"note": "可以"},
+            headers=headers,
+        )
+        assert merged.status_code == 200, merged.text
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        assert view["tasks"][0]["status"] == "completed"
+        assert view["tasks"][0]["result"] == "可以"
+        assert view["run"]["status"] == "completed"
+        assert any(m["subject"] == "review: merged" for m in view["messages"])
+
+        # 拒绝 = 评审不通过 → Task failed，并留下评审邮件。
+        claimed2 = client.post(
+            f"/sessions/{sid}/group/tasks/t2/claim",
+            json={"participant": "claude-code", "title": "另一个改动"},
+            headers=headers,
+        )
+        assert claimed2.status_code == 200, claimed2.text
+        rejected = client.post(
+            f"/sessions/{sid}/group/tasks/t2/reject",
+            json={"note": "不采纳"},
+            headers=headers,
+        )
+        assert rejected.status_code == 200, rejected.text
+        view = client.get(f"/sessions/{sid}", headers=headers).json()["orchestration"]
+        by_id = {item["id"]: item for item in view["tasks"]}
+        assert by_id["t1"]["status"] == "completed"
+        assert by_id["t2"]["status"] == "failed" and by_id["t2"]["result"] == "不采纳"
+        assert any(m["subject"] == "review: rejected" for m in view["messages"])
+
+
+async def test_orchestration_startup_reconcile_lost(tmp_path: Path) -> None:
+    """重启对账：启动 lifespan 时把上次进程遗留的 dispatched 尝试结算为 lost。"""
+    executable = _fake_cli(tmp_path)
+    data_dir = tmp_path / ".ua"
+    store = OrchestrationStore(data_dir)
+    try:
+        run = store.ensure_run("sess-reconcile", objective="重启对账")
+        store.create_task(run["id"], "残留任务", task_id="stale1")
+        stale = store.start_dispatch(
+            run["id"],
+            "stale1",
+            session_id="sess-reconcile",
+            participant="cli:claude-code",
+            mode="readonly",
+        )
+        assert stale["status"] == "dispatched"
+    finally:
+        store.close()
+
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    with TestClient(app, client=("127.0.0.1", 50000)):
+        pass
+
+    reopened = OrchestrationStore(data_dir)
+    try:
+        dispatch = reopened.get_dispatch(stale["id"])
+        assert dispatch is not None
+        assert dispatch["status"] == "failed" and dispatch["last_failure"] == "lost"
+        assert dispatch["settled_at"]
+        task = reopened.get_task("stale1")
+        assert task is not None
+        assert task["status"] == "ready" and task["failure_count"] == 1
+        messages = reopened.list_messages(run["id"])
+        assert [m["type"] for m in messages] == ["dispatch", "status"]
+        assert messages[-1]["subject"] == "status: lost"
+    finally:
+        reopened.close()
+
+
+async def _wait_orchestration(
+    client: Any,
+    session_id: str,
+    headers: dict[str, str],
+    predicate: Any,
+    *,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    last: dict[str, Any] | None = None
+    while loop.time() < deadline:
+        response = client.get(f"/sessions/{session_id}/orchestration", headers=headers)
+        assert response.status_code == 200, response.text
+        last = response.json()
+        if predicate(last):
+            return last
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"等待编排状态超时：{last}")
+
+
+async def test_orchestration_supervisor_auto_dispatch_and_retry(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P1 监督器：带 assignee 的 ready 任务自动派发；失败按退避自动重试直到熔断；无 assignee 不自动派发。"""
+    executable = _fake_cli(tmp_path)
+    monkeypatch.setenv("UA_ORCH_SUPERVISOR_INTERVAL", "0.05")
+    monkeypatch.setenv("UA_ORCH_RETRY_DELAY", "0.2")
+    monkeypatch.setenv("UA_ORCH_CONCURRENCY", "2")
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(tmp_path / "cli.jsonl"))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="监督器群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        # assignee 必须是本群参与者。
+        bad = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "bad", "spec": "x", "assignee": "nobody"},
+            headers=headers,
+        )
+        assert bad.status_code == 400
+        assert bad.json()["detail"]["code"] == "UNKNOWN_PARTICIPANT"
+
+        manual = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "manual", "spec": "REPORT_OK 手动任务"},
+            headers=headers,
+        )
+        assert manual.status_code == 200
+        assert manual.json()["task"]["assignee"] is None
+
+        auto1 = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "auto1", "spec": "REPORT_OK 自动一", "assignee": "claude-code"},
+            headers=headers,
+        )
+        assert auto1.status_code == 200, auto1.text
+        assert auto1.json()["task"]["assignee"] == "cli:claude-code"
+        chained = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={
+                "task_id": "auto2",
+                "spec": "REPORT_OK 自动二",
+                "assignee": "claude-code",
+                "deps": ["auto1"],
+            },
+            headers=headers,
+        )
+        assert chained.status_code == 200 and chained.json()["task"]["status"] == "pending"
+
+        # 未交收尾块的任务：每轮都按 unreported 失败，退避后自动重试，达上限熔断为 failed。
+        flaky = client.post(
+            f"/sessions/{sid}/orchestration/tasks",
+            json={"task_id": "flaky", "spec": "这轮不交收尾块", "assignee": "claude-code"},
+            headers=headers,
+        )
+        assert flaky.status_code == 200
+
+        def all_settled(view: dict[str, Any]) -> bool:
+            tasks = {item["id"]: item for item in view["tasks"]}
+            return (
+                tasks["auto1"]["status"] == "completed"
+                and tasks["auto2"]["status"] == "completed"
+                and tasks["flaky"]["status"] == "failed"
+                and tasks["flaky"]["failure_count"] == 3
+            )
+
+        view = await _wait_orchestration(client, sid, headers, all_settled)
+        tasks = {item["id"]: item for item in view["tasks"]}
+
+        # 自动派发绑定了原任务，只读回合，收尾块结论落回任务。
+        assert len(tasks["auto1"]["dispatches"]) == 1
+        first = tasks["auto1"]["dispatches"][0]
+        assert first["participant"] == "cli:claude-code" and first["mode"] == "readonly"
+        assert first["status"] == "completed" and first["outcome"] == "succeeded"
+        assert tasks["auto1"]["result"] == "已完成评审"
+        # 依赖完成后自动就绪并被监督器继续派发（无需人工触发）。
+        assert len(tasks["auto2"]["dispatches"]) == 1
+        assert tasks["auto2"]["dispatches"][0]["status"] == "completed"
+
+        # 三轮失败自动重试：attempt 递增、retry_of 串起上一次失败，最终熔断。
+        flaky_dispatches = tasks["flaky"]["dispatches"]
+        assert [item["attempt"] for item in flaky_dispatches] == [1, 2, 3]
+        assert all(item["last_failure"] == "unreported" for item in flaky_dispatches)
+        assert flaky_dispatches[0]["retry_of"] is None
+        assert flaky_dispatches[1]["retry_of"] == flaky_dispatches[0]["id"]
+        assert flaky_dispatches[2]["retry_of"] == flaky_dispatches[1]["id"]
+        assert tasks["flaky"]["result"]
+
+        # 没有 assignee 的任务不会被监督器碰：仍是 ready、没有任何派发。
+        assert tasks["manual"]["status"] == "ready"
+        assert tasks["manual"]["dispatches"] == []
+
+        # 带 assignee 的任务已全部收尾；只有未指定的 manual 仍是 ready，Run 保持 active。
+        assert view["run"]["status"] == "active"
+        assert all(
+            item["participant"] != "cli:claude-code" or item["task_id"] != "manual"
+            for item in [d for task in view["tasks"] for d in task["dispatches"]]
+        )
+
+        # worker 侧：子进程拿到数据目录（用于 `ua orchestration report` 发现后端），
+        # 提示词带上报通道与本次派发 id。
+        entries = _jsonl(tmp_path / "cli.jsonl")
+        assert entries
+        assert all(entry["data_dir_env"] == str(tmp_path / ".ua") for entry in entries)
+        assert any(
+            "【上报通道】" in entry["prompt"]
+            and "ua orchestration report --dispatch dsp_" in entry["prompt"]
+            for entry in entries
+        )
+
+
+async def test_orchestration_report_endpoint_via_token(tmp_path: Path) -> None:
+    """P1-B 上报端点：令牌鉴权、outcome 校验、结算在途派发、重复上报 409。"""
+    executable = _fake_cli(tmp_path)
+    data_dir = tmp_path / ".ua"
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        store = OrchestrationStore(data_dir)
+        try:
+            token = store.report_token()
+            run = store.ensure_run("sess-report", objective="上报通道测试")
+            store.create_task(run["id"], "写方案", task_id="write1")
+            write_dispatch = store.start_dispatch(
+                run["id"],
+                "write1",
+                session_id="sess-report",
+                participant="cli:claude-code",
+                mode="write",
+            )
+            store.create_task(run["id"], "做调研", task_id="read1")
+            read_dispatch = store.start_dispatch(
+                run["id"],
+                "read1",
+                session_id="sess-report",
+                participant="cli:claude-code",
+                mode="readonly",
+            )
+        finally:
+            store.close()
+
+        def post(dispatch_id: str, body: dict[str, Any], token_value: str | None) -> Any:
+            headers = {"x-ua-orch-token": token_value} if token_value is not None else {}
+            return client.post(
+                f"/internal/orchestration/dispatches/{dispatch_id}/report",
+                json=body,
+                headers=headers,
+            )
+
+        # 无令牌 / 错令牌 → 403 ORCH_TOKEN_INVALID（不依赖管理面 cookie）。
+        for bad_token in (None, "", "wrong-token"):
+            denied = post(write_dispatch["id"], {"outcome": "succeeded"}, bad_token)
+            assert denied.status_code == 403, denied.text
+            assert denied.json()["detail"]["code"] == "ORCH_TOKEN_INVALID"
+
+        # 令牌正确但 outcome 非法 → 400 INVALID_OUTCOME。
+        invalid = post(write_dispatch["id"], {"outcome": "done"}, token)
+        assert invalid.status_code == 400
+        assert invalid.json()["detail"]["code"] == "INVALID_OUTCOME"
+
+        # 未知派发 → 404 DISPATCH_NOT_FOUND。
+        missing = post("dsp_does_not_exist", {"outcome": "succeeded"}, token)
+        assert missing.status_code == 404
+        assert missing.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+
+        # 写任务经通道汇报成功：Dispatch completed、Task 回 ready 等评审（不提前定稿）。
+        reported = post(
+            write_dispatch["id"],
+            {"outcome": "succeeded", "summary": " 写完了 ", "files": ["docs/a.md", " ", "b.txt"]},
+            token,
+        )
+        assert reported.status_code == 200, reported.text
+        payload = reported.json()
+        assert payload["settled"] is True
+        assert payload["dispatch"]["status"] == "completed"
+        assert payload["dispatch"]["outcome"] == "succeeded"
+        assert payload["dispatch"]["files_modified"] == ["docs/a.md", "b.txt"]
+        assert payload["task"]["status"] == "ready"
+        assert payload["task"]["result"] == "写完了"
+        assert payload["task"]["completed_at"] is None
+
+        # 同一派发重复上报 → 409（先到者生效，迟到不能改写结论）。
+        duplicate = post(
+            write_dispatch["id"],
+            {"outcome": "failed", "summary": "推翻重来"},
+            token,
+        )
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["code"] == "DISPATCH_ALREADY_SETTLED"
+
+        # 只读任务经通道汇报失败：Dispatch 失败、Task 累计一次失败回到 ready。
+        failed = post(
+            read_dispatch["id"],
+            {"outcome": "failed", "summary": "资料拿不到"},
+            token,
+        )
+        assert failed.status_code == 200, failed.text
+        payload = failed.json()
+        assert payload["settled"] is True
+        assert payload["dispatch"]["status"] == "failed"
+        assert payload["dispatch"]["outcome"] == "failed"
+        assert payload["dispatch"]["last_failure"] == "worker_failed"
+        assert payload["task"]["status"] == "ready"
+        assert payload["task"]["failure_count"] == 1
+        # 未指定 assignee 的任务不做自动退避（只有人工派发路径）。
+        assert payload["task"]["retry_at"] is None

@@ -115,8 +115,20 @@ def test_cli_runner_root_help(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["--help"], env=_cli_env_override(tmp_path))
     assert result.exit_code == 0
     assert "Universal Agent 命令行" in result.output
-    for name in ("chat", "run", "mcp-serve", "tools", "status", "skills"):
+    for name in ("chat", "run", "mcp-serve", "tools", "status", "skills", "orchestration"):
         assert name in result.output
+
+
+def test_cli_runner_orchestration_report_help(tmp_path: Path) -> None:
+    runner = CliRunner()
+    env = _cli_env_override(tmp_path)
+    group_help = runner.invoke(app, ["orchestration", "--help"], env=env)
+    assert group_help.exit_code == 0, group_help.output
+    assert "report" in group_help.output
+    report_help = runner.invoke(app, ["orchestration", "report", "--help"], env=env)
+    assert report_help.exit_code == 0, report_help.output
+    for option in ("--dispatch", "--outcome", "--summary", "--files"):
+        assert option in report_help.output
 
 
 def test_cli_runner_readonly_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
