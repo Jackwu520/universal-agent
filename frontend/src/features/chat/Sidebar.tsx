@@ -1,24 +1,33 @@
+import { Robot } from '../../avatar/Robot'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
 import type { AvatarMood } from '../../avatar/AvatarStage'
 import type { AgentCard, SessionMeta, WorktreeInfo } from '../../core/contracts/types'
-import { STATUS_TEXT } from '../companion/CompanionView'
 import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
 import { useClickOutside, useEscape } from '../../shared/useDismiss'
 
+/** 阿墨此刻的状态标签（侧栏底部状态条用）。 */
+const STATUS_TEXT: Record<AvatarMood, string> = {
+  idle: '待命中',
+  streaming: '正在回复',
+  tool: '正在调用工具',
+  approval: '等你批准',
+  error: '出了点问题',
+  done: '已完成',
+}
+
 /**
- * 对话工作区侧栏。普通对话内嵌主导航，角色模式沿用独立导航。
+ * 对话工作区侧栏。普通对话内嵌主导航。
  * 按项目文件夹分组、可折叠，搜索、重命名、删除、运行中/待审批状态点保持不变。
  */
 interface SidebarProps {
   navigation?: ReactNode
   tools?: ReactNode
   onCollapse?: () => void
-  onCreateGroup?: () => void
   sessions: SessionMeta[]
   currentId: string | null
   /** 窄屏抽屉展开态（桌面端常驻）。 */
@@ -34,12 +43,8 @@ interface SidebarProps {
   approvalId?: string | null
   /** 工作区分组右键菜单「查看文件」：打开中间代码工作区（浏览当前工作区目录）。 */
   onViewFiles?: (root?: string | null) => void
-  /** 是否正处在「阿墨」会话形态（侧栏置顶项高亮）。 */
-  companionActive?: boolean
-  /** 阿墨此刻的状态（置顶项上的状态文字）。 */
+  /** 阿墨此刻的状态（底部状态条展示，仅信息展示，不再跳转角色页面）。 */
   companionMood?: AvatarMood
-  /** 点置顶的「阿墨」：进入 / 回到阿墨会话。不传则不显示置顶项。 */
-  onOpenCompanion?: () => void
   /** 本机探索到且已启用的智能体（侧栏「智能体」分组展示）。 */
   agents?: AgentCard[]
   /** 打开智能体发现页（点「发现更多」或某个智能体）。不传则不显示该分组。 */
@@ -96,7 +101,6 @@ export function Sidebar({
   navigation,
   tools,
   onCollapse,
-  onCreateGroup,
   sessions,
   currentId,
   open,
@@ -108,9 +112,7 @@ export function Sidebar({
   runningId = null,
   approvalId = null,
   onViewFiles,
-  companionActive = false,
-  companionMood = 'idle',
-  onOpenCompanion,
+  companionMood,
   agents = [],
   onOpenAgents,
 }: SidebarProps) {
@@ -231,17 +233,10 @@ export function Sidebar({
 
   const searching = query.trim().length > 0
 
-  const companionButton = onOpenCompanion && (
-    <button
-      type="button"
-      className={`pinchat${companionActive ? ' is-active' : ''}`}
-      onClick={onOpenCompanion}
-      aria-label="阿墨会话"
-      aria-current={companionActive ? 'page' : undefined}
-      title="阿墨：和人物一起做事"
-    >
+  const companionStatus = companionMood && (
+    <div className="pinchat" aria-label={`阿墨当前状态：${STATUS_TEXT[companionMood]}`} title="阿墨此刻的状态">
       <span className="pinchat__ava" aria-hidden="true">
-        <img src="/whale-head.png" alt="" draggable={false} />
+        <Robot mood={companionMood} compact />
       </span>
       <span className="pinchat__txt">
         <b>阿墨</b>
@@ -250,12 +245,12 @@ export function Sidebar({
           {STATUS_TEXT[companionMood]}
         </span>
       </span>
-    </button>
+    </div>
   )
 
   return (
     <aside className={`sidebar${open ? ' is-open' : ''}`} aria-label="会话">
-      {!navigation && companionButton}
+      {!navigation && companionStatus}
       {!navigation && onOpenAgents && (
         <div className="sidebar__agents" aria-label="智能体">
           <div className="sidebar__agents-head">
@@ -321,9 +316,9 @@ export function Sidebar({
           </button>
         </div>
 
-        <button className="newchat" onClick={onCreate} type="button">
+        <button className="newchat" onClick={onCreate} type="button" aria-label={navigation ? '新建任务（新建会话）' : undefined}>
           <Icon name="plus" size={16} />
-          新建会话
+          {navigation ? '新建任务' : '新建会话'}
           {navigation && <kbd aria-hidden="true">Ctrl I</kbd>}
         </button>
 
@@ -332,7 +327,7 @@ export function Sidebar({
           <input
             className="searchbox__input"
             data-sidebar-search
-            placeholder={navigation ? '搜索会话' : '搜索会话、项目'}
+            placeholder={navigation ? '搜索任务' : '搜索会话、项目'}
             aria-label="搜索会话"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -355,25 +350,9 @@ export function Sidebar({
         </label>
       </div>
 
-      {navigation && (
-        <div className="console-links">
-          <div className="console-collaboration">
-            <button type="button" onClick={onCreateGroup} title="新建多智能体群聊">
-              <Icon name="users" size={17} />智能体协作
-            </button>
-            <button type="button" className="icon-btn" onClick={onOpenAgents}
-              aria-label="发现更多" title="发现和管理本机智能体">
-              <Icon name="sliders" size={15} />
-            </button>
-          </div>
-          {navigation}
-          <button type="button" onClick={() => onViewFiles?.()} title="浏览工作区文件">
-            <Icon name="book" size={17} />工作区文件
-          </button>
-        </div>
-      )}
       <nav className="session-list" aria-label="会话列表">
-        <div className="session-list__label">{navigation ? '会话与项目' : '历史会话'}</div>
+        {navigation ? (searching ? <div className="session-list__label">搜索结果</div> : navigation)
+          : <div className="session-list__label">历史会话</div>}
         {visible.length === 0 && (
           <div className="session-empty">
             <Icon name="message" size={18} />
@@ -407,10 +386,10 @@ export function Sidebar({
               {!isCollapsed && (
                 <div className="sgroup__items">
                   {group.items.map((item) => {
-                    const active = item.session_id === currentId && !companionActive
+                    const active = item.session_id === currentId
                     const title = item.title || '未命名会话'
-                    const running = runningId === item.session_id
-                    const waiting = !running && approvalId === item.session_id
+                    const running = runningId === item.session_id && approvalId !== item.session_id
+                    const waiting = approvalId === item.session_id
 
                     if (editing === item.session_id) {
                       return (
@@ -522,7 +501,7 @@ export function Sidebar({
 
       <div className="sidebar__footer">
         {navigation ? (
-          <>{companionButton}{tools}</>
+          <>{companionStatus}{tools}</>
         ) : (
           <span className="sidebar__count">{sessions.length} 个会话</span>
         )}

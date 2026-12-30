@@ -43,6 +43,9 @@ const apiMocks = vi.hoisted(() => ({
   noticesHistory: vi.fn(),
   ackNotices: vi.fn(),
   tasks: vi.fn(),
+  schedules: vi.fn(),
+  scheduleAction: vi.fn(),
+  updateStatus: vi.fn(),
   task: vi.fn(),
   subagents: vi.fn(),
   memories: vi.fn(),
@@ -283,6 +286,8 @@ beforeEach(() => {
   })
   apiMocks.worlds.mockResolvedValue([])
   apiMocks.tasks.mockResolvedValue(EMPTY_TASKS_PAGE)
+  apiMocks.schedules.mockResolvedValue({ items: [], total: 0 })
+  apiMocks.updateStatus.mockResolvedValue({ current: 'test', available: false })
   apiMocks.memories.mockResolvedValue({
     items: [],
     total: 0,
@@ -307,6 +312,107 @@ beforeEach(() => {
 })
 
 describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽屉 / 任务中心）', () => {
+  it('从工作台打开五组设置，关闭后仍是原文件和原草稿', async () => {
+    window.history.replaceState({}, '', '/?session=s1&file=README.md')
+    apiMocks.file.mockResolvedValue({
+      kind: 'text', content: 'hello', size: 5, lines: 1, mime: 'text/markdown', truncated: false,
+    })
+    render(<App />)
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    const input = screen.getByLabelText('输入消息')
+    fireEvent.change(input, { target: { value: '根据这份文档整理提纲' } })
+    expect(screen.queryByRole('button', { name: '运行观测' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const groups = screen.getByRole('navigation', { name: '设置分组' })
+    expect(within(groups).getAllByRole('button').map(button => button.textContent))
+      .toEqual(['常规', '模型', '文件与权限', '阿墨', '帮助与诊断'])
+    fireEvent.click(within(groups).getByText('帮助与诊断'))
+    expect(screen.getByText('运行记录与模型请求')).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('navigation', { name: '设置分组' })).toBeNull()
+    expect(screen.getByLabelText('输入消息')).toBe(input)
+    expect(input).toHaveValue('根据这份文档整理提纲')
+    expect(screen.getByRole('region', { name: '代码工作区' })).toBeInTheDocument()
+    expect(new URL(location.href).searchParams.get('file')).toBe('README.md')
+  })
+
+  it('首页建议只填写草稿，选定工作区后继续编辑，不自动发送', async () => {
+    window.history.replaceState({}, '', '/')
+    const created = { ...META, title: '新任务', personal: false, cwd: '/repo' }
+    apiMocks.createSession.mockResolvedValue(created)
+    apiMocks.listSessions.mockResolvedValue([created])
+    apiMocks.getSession.mockResolvedValue({ ...detailWith([]), meta: created })
+    render(<App />)
+    fireEvent.click(screen.getByRole('button', { name: '检查代码' }))
+    const draft = screen.getByLabelText<HTMLTextAreaElement>('输入消息').value
+    expect(draft).toContain('代码')
+    expect(apiMocks.createSession).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '选择工作区' }))
+    fireEvent.click(await screen.findByRole('radio', { name: /repo/ }))
+    fireEvent.click(screen.getByRole('button', { name: '在此新建任务' }))
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalled())
+    expect(apiMocks.createSession).toHaveBeenCalledWith({ title: '新任务', personal: false, workspaceRoot: '/repo' })
+    expect(screen.getByLabelText('输入消息')).toHaveValue(draft)
+    expect(screen.getByRole('button', { name: '检查代码' })).toBeInTheDocument()
+    expect(streamMocks.streamTurn).not.toHaveBeenCalled()
+  })
+
+  it('切换会话隔离草稿，返回原任务时恢复原有文字', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    const other = { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' }
+    apiMocks.listSessions.mockResolvedValue([META, other])
+    apiMocks.getSession.mockImplementation(async id => ({
+      ...detailWith([]), meta: id === 's2' ? other : META,
+    }))
+    render(<App />)
+    const sidebar = within(screen.getByRole('complementary', { name: '会话' }))
+    await sidebar.findByText('另一个项目')
+    await waitFor(() => expect(sidebar.getByText('前端联调').closest('[aria-current]')).toHaveAttribute('aria-current', 'page'))
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '项目一的草稿' } })
+    fireEvent.click(sidebar.getByText('另一个项目'))
+    expect(screen.getByLabelText('输入消息')).toHaveValue('')
+    fireEvent.change(screen.getByLabelText('输入消息'), { target: { value: '项目二的草稿' } })
+    fireEvent.click(sidebar.getByText('前端联调'))
+    expect(screen.getByLabelText('输入消息')).toHaveValue('项目一的草稿')
+  })
+
+  it('删除当前会话后，即使列表还没刷新也不再按旧链接打开它', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    vi.stubGlobal('confirm', vi.fn(() => true))
+    apiMocks.deleteSession.mockResolvedValue({})
+    render(<App />)
+    await screen.findByText('帮我看看 README')
+    const calls = apiMocks.getSession.mock.calls.length
+    apiMocks.listSessions.mockImplementation(() => new Promise(() => undefined))
+    fireEvent.click(screen.getByRole('button', { name: '删除 前端联调' }))
+    await waitFor(() => expect(apiMocks.deleteSession).toHaveBeenCalledWith('s1'))
+    await screen.findByRole('button', { name: '检查代码' })
+    expect(new URL(location.href).searchParams.has('session')).toBe(false)
+    expect(apiMocks.getSession.mock.calls.length).toBe(calls)
+  })
+
+  it('侧栏展示待确认任务并打开所属会话，定时计划复用暂停操作', async () => {
+    window.history.replaceState({}, '', '/')
+    apiMocks.tasks.mockResolvedValue({
+      ...EMPTY_TASKS_PAGE, total: 1, items: [{
+        task_id: 'task1', source: 'unified', primary_session_id: 's1', session_ids: ['s1'],
+        session_id: 's1', goal_id: 'g1', objective: '核对周报', pending_approvals: 1,
+        task_status: 'running', phase: 'active', status: 'unknown', created_at: TS, updated_at: TS,
+      }],
+    })
+    apiMocks.schedules.mockResolvedValue({
+      items: [{ id: 'p1', name: '早间简报', status: 'active' }, { id: 'p2', name: '旧计划', status: 'cancelled' }],
+    })
+    apiMocks.scheduleAction.mockResolvedValue({})
+    render(<App />)
+    fireEvent.click(await screen.findByText('早间简报'))
+    expect(screen.queryByText('旧计划')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '暂停' }))
+    expect(apiMocks.scheduleAction).toHaveBeenCalledWith('p1', 'pause')
+    fireEvent.click(await screen.findByRole('button', { name: /核对周报.*待确认/ }))
+    await waitFor(() => expect(apiMocks.getSession).toHaveBeenCalledWith('s1', expect.anything()))
+  })
+
   it('运行时收起过程后即使有新推理并重新挂载也保持收起', async () => {
     window.history.replaceState({}, '', '/?session=s1')
     apiMocks.getSession.mockResolvedValue(detailWith([]))
@@ -402,26 +508,18 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
   })
 
-  it('侧栏置顶「阿墨」进入阿墨会话（?companion=1 直达）；点「完整对话」回到普通对话', () => {
+  it('不再有阿墨立绘会话页：?companion=1 也直接落在对话工作台', () => {
     window.history.replaceState({}, '', '/?companion=1')
     render(<App />)
-    // 阿墨会话：左侧立绘 + 右侧消息流；会话侧栏常驻（不再整页替换）
-    expect(screen.getByRole('button', { name: /完整对话/ })).toBeInTheDocument()
-    expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
-    expect(screen.getByRole('region', { name: '阿墨' })).toBeInTheDocument()
-    expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
-    expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
-
-    fireEvent.click(screen.getByRole('button', { name: /完整对话/ }))
-    expect(new URLSearchParams(window.location.search).get('companion')).toBeNull()
+    // 旧链接不再切到角色页：仍是标准对话工作台
+    expect(screen.queryByRole('button', { name: /完整对话/ })).toBeNull()
     expect(screen.queryByRole('region', { name: '阿墨' })).toBeNull()
     expect(screen.getByRole('complementary', { name: '会话' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { level: 2, name: '要做什么？' })).toBeInTheDocument()
-
-    // 普通对话里点侧栏置顶的阿墨：进入阿墨会话，地址同步 ?companion=1
-    fireEvent.click(screen.getByRole('button', { name: '阿墨会话' }))
-    expect(screen.getByRole('region', { name: '阿墨' })).toBeInTheDocument()
-    expect(new URLSearchParams(window.location.search).get('companion')).toBe('1')
+    expect(screen.getByLabelText('输入消息')).toBeInTheDocument()
+    // 侧栏底部的阿墨状态只是状态展示，不再是进入按钮
+    expect(screen.queryByRole('button', { name: '阿墨会话' })).toBeNull()
+    expect(screen.getByLabelText(/阿墨当前状态/)).toBeInTheDocument()
   })
 
   it('审批与拒绝：待审批弹出对话框，拒绝回传 approved=false 并关闭', async () => {

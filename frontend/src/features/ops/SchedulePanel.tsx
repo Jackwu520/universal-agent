@@ -156,8 +156,33 @@ function scheduleIntentText(item: ScheduleView): string {
   )
 }
 
-/** 卡片标题：有名称用名称；没名称时用意图顶上；都没有才退回中性占位。 */
-function scheduleTitle(item: ScheduleView): string {
+/** 侧栏和计划详情共用操作及状态约束。 */
+export function ScheduleActions({ item, busy, act }: {
+  item: ScheduleView
+  busy: boolean
+  act: (fn: () => Promise<unknown>, okText: string) => Promise<void>
+}) {
+  return (
+    <LifecycleActions
+      status={item.status}
+      busy={busy}
+      cancelDone={item.status === 'completed'}
+      onAction={(action) =>
+        void act(
+          () => api.scheduleAction(item.id, action),
+          action === 'pause'
+            ? '调度已暂停'
+            : action === 'resume'
+              ? '调度已恢复'
+              : '调度已取消',
+        )
+      }
+    />
+  )
+}
+
+/** 有名称用名称，否则显示调度意图。 */
+export function ScheduleTitle({ item }: { item: ScheduleView }) {
   const name = scheduleName(item)
   if (name) return name
   const intent = scheduleIntentText(item)
@@ -172,7 +197,7 @@ function scheduleIntent(item: ScheduleView): string {
   return '触发一次会话 / 任务'
 }
 
-function scheduleWhen(item: ScheduleView): string {
+export function ScheduleWhen({ item }: { item: ScheduleView }) {
   const raw = item as Record<string, unknown>
   const timing = (raw.timing ?? {}) as Record<string, unknown>
   const expr = ['rrule', 'cron', 'expression', 'every']
@@ -691,7 +716,7 @@ export function SchedulePanel() {
                   <article key={item.id} className={`acard${off ? ' is-off' : ''}`}>
                     <div className="acard__top">
                       <span className="tag">调度 · {item.kind ?? 'schedule'}</span>
-                      <span className="acard__name">{scheduleTitle(item)}</span>
+                      <span className="acard__name"><ScheduleTitle item={item} /></span>
                       <span className={`taskpill taskpill--${statusTone(item.status)}`}>
                         {statusText(item.status)}
                       </span>
@@ -699,7 +724,7 @@ export function SchedulePanel() {
                     <div className="acard__flow">
                       <div className="aflow">
                         <em>何时</em>
-                        <b>{scheduleWhen(item)}</b>
+                        <b><ScheduleWhen item={item} /></b>
                       </div>
                       <span className="aflow__arrow">→</span>
                       <div className="aflow">
@@ -711,21 +736,7 @@ export function SchedulePanel() {
                       <span>已触发 {item.fire_count ?? 0} 次</span>
                       {item.last_fired_at && <span>上次 {formatTime(item.last_fired_at)}</span>}
                       <span className="ops__spacer" />
-                      <LifecycleActions
-                        status={item.status}
-                        busy={busy}
-                        cancelDone={item.status === 'completed'}
-                        onAction={(action) =>
-                          void act(
-                            () => api.scheduleAction(item.id, action),
-                            action === 'pause'
-                              ? '调度已暂停'
-                              : action === 'resume'
-                                ? '调度已恢复'
-                                : '调度已取消',
-                          )
-                        }
-                      />
+                      <ScheduleActions item={item} busy={busy} act={act} />
                     </div>
                     <details className="auto__more">
                       <summary>技术字段</summary>

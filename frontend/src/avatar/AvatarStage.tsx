@@ -3,14 +3,7 @@ import type { ComponentType } from 'react'
 import type { AvatarId } from '../core/state/theme'
 import { Fish, type FishBaseMood } from './Fish'
 
-/**
- * 角色渲染边界（TASK-10 / FE-04 接入点）。
- *
- * 中台只认 `AvatarRendererProps`，不认具体是谁画的：现在唯一渲染器是静态素材 +
- * CSS 动效的案头鲸「阿墨」（`Fish`）；以后接 Live2D / 口型 / 视觉跟随 / 桌面人物时，
- * 新增一个渲染器并登记到 `AVATAR_RENDERERS` 即可，Composer 与中台不需要改。
- * 本阶段**不**引入任何语音、摄像头或 Live2D 依赖，也不替换现有素材。
- */
+/** 阿墨保留原有身份和行为，外观由月光银机器人绘制。 */
 export type AvatarMood = FishBaseMood
 
 export interface AvatarRendererProps {
@@ -32,7 +25,7 @@ interface AvatarMeta {
 }
 
 export const AVATARS: Record<AvatarId, AvatarMeta> = {
-  amo: { id: 'amo', label: '案头鲸 · 阿墨', Renderer: Fish },
+  amo: { id: 'amo', label: '月光银 · 阿墨', Renderer: Fish },
 }
 
 interface AvatarStageProps extends AvatarRendererProps {

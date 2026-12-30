@@ -41,7 +41,7 @@ export const SKINS: ReadonlyArray<{ id: SkinId; label: string; desc: string }> =
   {
     id: 'whale',
     label: '鲸鱼工坊',
-    desc: '深海女仆皮肤，保留案头鲸阿墨与完整角色动效（可选）',
+    desc: '深海蓝配色，搭配月光银阿墨。角色动效可单独设置',
   },
 ]
 

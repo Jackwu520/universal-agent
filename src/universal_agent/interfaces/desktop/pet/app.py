@@ -31,7 +31,8 @@ EventQueue = queue.Queue[dict[str, Any]]
 
 _POLL_S = 0.6
 _ASSETS = Path(__file__).resolve().parents[1] / "assets"
-_SPRITE = _ASSETS / "whale-girl.png"
+_SPRITE = _ASSETS / "silver-atlas.png"
+_LEGACY_SPRITE = _ASSETS / "whale-girl.png"
 
 
 # ———————————————————————————— 后端交互编排 ————————————————————————————
@@ -926,12 +927,14 @@ def main(argv: list[str] | None = None) -> int:
         pl, pt, pw, ph = win32.primary_monitor_rect()
         anchor = Rect(float(pl), float(pt), float(pw), float(ph))
         scene = Scene(view, anchor=anchor)
-        renderer = Renderer(_SPRITE, (width, height))
+        legacy = os.environ.get("UA_PET_STYLE", "").lower() == "live2d"
+        use_static = args.no_live2d or legacy or not _SPRITE.is_file()
+        renderer = Renderer(_LEGACY_SPRITE if use_static else _SPRITE, (width, height))
         events: EventQueue = queue.Queue()
         controller = PetController(client, events, home=home, data_dir=data_dir, host=args.host)
 
         stage: Live2dStage | None = None
-        if not args.no_live2d:
+        if legacy and not args.no_live2d:
             candidate = Live2dStage(now=time.time())
             try:
                 if candidate.start():

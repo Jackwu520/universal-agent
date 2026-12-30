@@ -153,7 +153,7 @@ export function NoticeCenter({
         aria-expanded={open}
         title="通知中心：审批、任务、调度、提醒与命令通知"
       >
-        <Icon name="alert" size={17} />
+        <Icon name="bell" size={17} />
         {unread > 0 && <span className="noticecenter__dot" aria-hidden="true" />}
       </button>
       {open && (

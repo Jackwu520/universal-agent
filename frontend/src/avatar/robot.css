@@ -1,0 +1,101 @@
+.pinchat__ava canvas[data-robot] {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform: scale(1.85) translateY(10%);
+  background: #152030;
+}
+.silver-intro {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  color: white;
+  background: radial-gradient(ellipse at 50% 37%, #1b222a, #060709 60%);
+  font:
+    14px Arial,
+    sans-serif;
+  transition: opacity 0.48s;
+  overflow: auto;
+}
+.silver-intro header {
+  position: absolute;
+  top: 4%;
+  left: 4%;
+  right: 4%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: bold;
+  z-index: 1;
+}
+.silver-intro button {
+  color: inherit;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.silver-intro header button {
+  color: #c3cbd6;
+  font-size: 13px;
+  padding: 10px;
+}
+.silver-intro .silver-bot {
+  width: min(59svh, 95vw);
+  aspect-ratio: 1;
+  transition: transform 0.55s;
+  margin-bottom: -5svh;
+}
+.silver-bot canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.silver-intro h1 {
+  font:
+    normal min(10vw, 8.8svh) Georgia,
+    serif;
+  letter-spacing: -0.055em;
+  margin: 0;
+}
+.silver-intro p {
+  letter-spacing: 3px;
+  color: #bcc1cb;
+  margin: 2svh 0 3.2svh;
+}
+.silver-intro .silver-enter {
+  background: #dce6f4;
+  color: #090d14;
+  border-radius: 60px;
+  font-weight: bold;
+  padding: 15px 26px;
+  letter-spacing: 1px;
+  z-index: 1;
+}
+.silver-intro .silver-enter:hover {
+  box-shadow: 0 0 30px #dce6f455;
+}
+.silver-exit {
+  opacity: 0;
+  pointer-events: none;
+}
+.silver-exit .silver-bot {
+  transform: scale(2.6);
+}
+@media (max-height: 480px) {
+  .silver-intro p {
+    display: none;
+  }
+  .silver-intro h1 {
+    margin-bottom: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .silver-intro,
+  .silver-intro .silver-bot {
+    transition: none;
+  }
+}

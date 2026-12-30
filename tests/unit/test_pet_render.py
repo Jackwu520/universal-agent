@@ -212,3 +212,27 @@ def test_live2d_frame_uses_its_own_box_for_pet_region(renderer: Renderer) -> Non
     renderer.render(scene, 1000.0)
     region2 = next(r for r in scene.regions if r.name == "pet")
     assert region2.w == renderer.sprite_w
+
+
+def test_silver_robot_frames_follow_task_and_approval(renderer: Renderer) -> None:
+    robot = Renderer(SPRITE.with_name("silver-atlas.png"), renderer.view_size)
+    scene = Scene(VIEW, now=1000.0)
+    idle = robot._sprite_frame(scene, 1000.0)
+    assert idle.size == (320, 320)
+    assert idle.getpixel((0, 0))[3] == 0
+    assert idle.getpixel((160, 125))[3] == 255
+    assert robot._sprite_frame(scene, 1000.25).tobytes() != idle.tobytes()
+    scene.start_task("测试", now=1000.0)
+    frames = [idle, robot._sprite_frame(scene, 1000.0)]
+    scene.tool_name = "read"
+    frames.append(robot._sprite_frame(scene, 1000.0))
+    scene.set_approvals([{"tool_call_id": "test", "name": "read"}], 1000.0)
+    frames.append(robot._sprite_frame(scene, 1000.0))
+    scene.bubble = None
+    scene.mode = "error"
+    frames.append(robot._sprite_frame(scene, 1000.0))
+    scene.mode = "done"
+    frames.append(robot._sprite_frame(scene, 1000.0))
+    assert len({frame.tobytes() for frame in frames}) == 6
+    robot.render(scene, 1000.0)
+    assert next(region for region in scene.regions if region.name == "pet").w == 320

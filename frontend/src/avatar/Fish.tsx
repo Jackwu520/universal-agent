@@ -1,3 +1,4 @@
+import { Robot } from './Robot'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   CSSProperties,
@@ -36,7 +37,7 @@ import {
 } from './fishBrain'
 
 /**
- * 案头鲸「阿墨」：趴在输入框上沿的鲸鱼娘（直接使用设定图里的原图）。
+ * 月光银「阿墨」沿用既有角色互动、位置与饱腹记录。
  *
  * 三层驱动（全在前端，不新增任何后端字段）：
  *   1. 事件反应：App 传入的 mood（思考 / 工具 / 等批准 / 出错 / 完成）→ 姿势 + 一句气泡；
@@ -67,7 +68,6 @@ interface FishProps {
   onQuota?: () => void
 }
 
-const ART_URL = '/whale-girl.png'
 /** 安静这么久就打盹；键盘、鼠标、滚动任一动作都会叫醒它。 */
 const SLEEP_AFTER_MS = 90_000
 /** 饱腹量多久重算一次（体型匀速往回缩的刷新节奏）。 */
@@ -680,13 +680,7 @@ export function Fish({ mood, typing = false, onPoke, paused = false, onQuota }: 
           )}
           <span className="fish__bob">
             <span ref={tiltRef} className="fish__tilt">
-              <img
-                className="fish__img"
-                src={ART_URL}
-                alt=""
-                aria-hidden="true"
-                draggable={false}
-              />
+              <Robot className="fish__img" mood={shown} paused={paused || mode === 'off'} greeting={eating} />
             </span>
           </span>
         </span>

@@ -325,6 +325,17 @@ export function isTaskCandidate(view: TaskView): boolean {
   return view.status !== 'no_goal' || view.running
 }
 
+export type TaskBucket = 'attention' | 'active' | 'done'
+
+/** 侧栏和任务面板使用同一分组，已结束的记录不占用侧栏。 */
+export function taskBucket(task: TaskView): TaskBucket {
+  if (task.pendingApprovals > 0 || ['waiting_approval', 'blocked', 'unverified', 'interrupted', 'exhausted'].includes(task.status)) {
+    return 'attention'
+  }
+  if (['running', 'background', 'paused'].includes(task.status)) return 'active'
+  return 'done'
+}
+
 export function taskTitle(view: TaskView): string {
   return view.goal?.objective || view.meta.title || '未命名会话'
 }

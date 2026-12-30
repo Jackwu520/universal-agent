@@ -11,8 +11,9 @@ export function ProactivePage({
 }) {
   return (
     <OpsPage
-      title="主动服务"
-      subtitle="主动决策、心跳长期任务、统一调度与提醒。后端未装配的能力如实显示不可用，不模拟、不伪造。"
+      embedded
+      title="定时任务与提醒"
+      subtitle="查看下次执行时间、管理计划，或核对最近的触发记录。"
       tabs={['schedule']}
       sessions={sessions}
       currentId={currentId}

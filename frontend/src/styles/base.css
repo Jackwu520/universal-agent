@@ -2283,7 +2283,7 @@ kbd {
 }
 
 /* ---- 案头鲸「阿墨」：趴在输入框上沿的鲸鱼娘 ------------------------------
-   直接用设定图原图（public/whale-girl.png，正面全身），不做二次重绘。
+   月光银复用原角色的交互容器。
    它不是装饰贴纸，是智能体现状的表情：状态类由 Fish.tsx 挂在 .fish 上；
    整套状态件都塞在 .fish__grow 里，喂胖放大时随体型一起缩放。 */
 .fish {
@@ -5904,12 +5904,12 @@ ul.kv li b {
   pointer-events: none;
 }
 
-/* 原来的 UA 方印换成鲸鱼娘圆形头像（原图放大裁出头部） */
+/* 原来的 UA 方印换成机器人圆形头像（原图放大裁出头部） */
 .topbar__seal {
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  background: #eaf2ff url("/whale-girl.png") 50% 13% / 260% auto no-repeat;
+  background: #eaf2ff url("/silver.png") center / cover no-repeat;
   border: 1.5px solid var(--whale-blue);
   box-shadow: 0 2px 8px rgba(47, 91, 183, 0.28), inset 0 0 0 2px rgba(255, 255, 255, 0.85);
 }
@@ -6079,7 +6079,7 @@ ul.kv li b {
   background-size: auto, auto, 22px 22px;
 }
 
-/* —— 空态：鲸鱼娘圆章 + 圆角卡片提示 —— */
+/* —— 空态：机器人圆章 + 圆角卡片提示 —— */
 .empty__mark {
   position: relative;
   width: 96px;
@@ -6087,7 +6087,7 @@ ul.kv li b {
   margin-bottom: 20px;
   border-radius: 50%;
   border: 2px solid var(--whale-sky);
-  background: #edf5ff url("/whale-girl.png") 50% 16% / 180% auto no-repeat;
+  background: #edf5ff url("/silver.png") center / cover no-repeat;
   box-shadow: 0 0 0 6px rgba(143, 199, 240, 0.22), 0 12px 30px rgba(47, 91, 183, 0.2),
     inset 0 0 0 3px rgba(255, 255, 255, 0.9);
 }
@@ -6137,7 +6137,7 @@ ul.kv li b {
   height: 30px;
   border-radius: 50%;
   border: 1.5px solid var(--whale-blue);
-  background: #e8f1ff url("/whale-girl.png") 50% 13% / 255% auto no-repeat;
+  background: #e8f1ff url("/silver.png") center / cover no-repeat;
   box-shadow: 0 3px 8px rgba(47, 91, 183, 0.26), inset 0 0 0 2px rgba(255, 255, 255, 0.85);
 }
 

@@ -1,3 +1,4 @@
+import { RobotEntrance } from './avatar/RobotEntrance'
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 
@@ -112,7 +113,7 @@ if (new URLSearchParams(location.search).get('reset') === '1') {
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
-      <App />
+      <RobotEntrance><App /></RobotEntrance>
     </ErrorBoundary>
   </StrictMode>,
 )

@@ -33,13 +33,28 @@ const OPTIONS: Option[] = [
 ]
 
 interface PermissionPickerProps {
+  compact?: boolean
   value: PermissionMode
   disabled?: boolean
   onChange: (mode: PermissionMode) => void
 }
 
-export function PermissionPicker({ value, disabled, onChange }: PermissionPickerProps) {
+export function PermissionPicker({ value, disabled, onChange, compact }: PermissionPickerProps) {
   const active = OPTIONS.find((option) => option.value === value) ?? OPTIONS[1]
+
+  if (compact) {
+    return (
+      <label className={`slim-permission is-${active.value}`} title={active.detail}>
+        <select aria-label="操作权限" value={value} disabled={disabled}
+          onChange={e => onChange(e.target.value as PermissionMode)}>
+          {OPTIONS.map(option => (
+            <option key={option.value} value={option.value} title={option.detail}>{option.label}</option>
+          ))}
+        </select>
+        {active.value === 'allow' && <small>{active.hint}</small>}
+      </label>
+    )
+  }
 
   const step = (delta: number) => {
     const index = OPTIONS.findIndex((option) => option.value === value)

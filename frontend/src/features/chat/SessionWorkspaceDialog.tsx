@@ -13,6 +13,7 @@ export interface SessionWorkspaceInput {
 }
 
 interface SessionWorkspaceDialogProps {
+  starting?: boolean
   currentPath: string | null
   onClose: () => void
   onApply: (input: SessionWorkspaceInput) => Promise<void>
@@ -23,6 +24,7 @@ interface SessionWorkspaceDialogProps {
  * 也可为这个会话单独创建 Git Worktree，或取消挂载回到个人会话。
  */
 export function SessionWorkspaceDialog({
+  starting = false,
   currentPath,
   onClose,
   onApply,
@@ -300,7 +302,7 @@ export function SessionWorkspaceDialog({
         </div>
       )}
 
-      <label className={`newsession__worktree${selected ? '' : ' is-disabled'}`}>
+      {!starting && <label className={`newsession__worktree${selected ? '' : ' is-disabled'}`}>
         <input
           type="checkbox"
           checked={worktree}
@@ -315,7 +317,7 @@ export function SessionWorkspaceDialog({
               : '请先选择一个项目工作区（或从电脑选择项目文件夹）'}
           </small>
         </span>
-      </label>
+      </label>}
 
       {error && (
         <p className="newsession__error" role="alert">
@@ -344,7 +346,7 @@ export function SessionWorkspaceDialog({
           disabled={busy || !selected || (!worktree && selected === currentPath)}
           onClick={() => void apply({ path: selected, worktree })}
         >
-          {busy ? '切换中…' : '挂载到会话'}
+          {busy ? '切换中…' : starting ? '在此新建任务' : '挂载到会话'}
         </button>
       </div>
     </Modal>

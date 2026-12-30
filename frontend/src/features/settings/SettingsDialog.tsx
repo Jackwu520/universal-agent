@@ -1326,9 +1326,11 @@ export function CapsPane() {
 // ————————————————— 外观 —————————————————
 
 export function LookPane({
+  section = 'all',
   appearance,
   onAppearance,
 }: {
+  section?: 'all' | 'general' | 'robot'
   appearance: AppearanceConfig
   onAppearance: (next: AppearanceConfig) => void
 }) {
@@ -1343,95 +1345,102 @@ export function LookPane({
 
   return (
     <div className="pane">
-      <h3 className="pane__title">主题皮肤</h3>
-      <div className="look-grid" role="radiogroup" aria-label="主题皮肤">
-        {SKINS.map((skin) => (
-          <button
-            key={skin.id}
-            type="button"
-            role="radio"
-            aria-checked={appearance.themeId === skin.id}
-            className={`look-card${appearance.themeId === skin.id ? ' is-on' : ''}`}
-            onClick={() => patch({ themeId: skin.id })}
-          >
-            <span
-              className={`look-card__swatch look-card__swatch--${skin.id === 'whale' ? 'whale' : 'pro'}`}
-              aria-hidden="true"
-            >
-              <i />
-              <i />
-              <i />
-            </span>
-            <span className="look-card__text">
-              <b>{skin.label}</b>
-              <span className="small faint">{skin.desc}</span>
-            </span>
-            {appearance.themeId === skin.id && <Icon name="check" size={14} />}
-          </button>
-        ))}
-      </div>
-      <p className="pane__hint">
-        皮肤只改变视觉：切换主题不会影响会话、任务、权限与长期记忆；角色与主题互相独立。
-      </p>
+      {section !== 'robot' && (
+        <>
+          <h3 className="pane__title">主题皮肤</h3>
+          <div className="look-grid" role="radiogroup" aria-label="主题皮肤">
+            {SKINS.map((skin) => (
+              <button
+                key={skin.id}
+                type="button"
+                role="radio"
+                aria-checked={appearance.themeId === skin.id}
+                className={`look-card${appearance.themeId === skin.id ? ' is-on' : ''}`}
+                onClick={() => patch({ themeId: skin.id })}
+              >
+                <span
+                  className={`look-card__swatch look-card__swatch--${skin.id === 'whale' ? 'whale' : 'pro'}`}
+                  aria-hidden="true"
+                >
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span className="look-card__text">
+                  <b>{skin.label}</b>
+                  <span className="small faint">{skin.desc}</span>
+                </span>
+                {appearance.themeId === skin.id && <Icon name="check" size={14} />}
+              </button>
+            ))}
+          </div>
+          <p className="pane__hint">
+            切换主题会保留会话、任务和权限。阿墨的动效可以单独设置。
+          </p>
 
-      <h3 className="pane__title pane__title--spaced">颜色模式</h3>
-      <div className="look-grid look-grid--three" role="radiogroup" aria-label="颜色模式">
-        {COLOR_MODES.map((mode: { id: ColorMode; label: string }) => (
-          <button
-            key={mode.id}
-            type="button"
-            role="radio"
-            aria-checked={appearance.colorMode === mode.id}
-            className={`look-card look-card--compact${appearance.colorMode === mode.id ? ' is-on' : ''}`}
-            onClick={() => patch({ colorMode: mode.id })}
-          >
-            <span className="look-card__text">
-              <b>{mode.label}</b>
-              <span className="small faint">
-                {mode.id === 'system' ? '跟随系统明暗自动切换' : mode.id === 'light' ? '明亮纸面' : '深色夜幕'}
-              </span>
-            </span>
-            {appearance.colorMode === mode.id && <Icon name="check" size={14} />}
-          </button>
-        ))}
-      </div>
-      <p className="pane__hint">
-        外观选择会记在这台设备上；顶栏的 ◐ 按钮可以随时在浅色 / 深色之间切换。
-      </p>
+          <h3 className="pane__title pane__title--spaced">颜色模式</h3>
+          <div className="look-grid look-grid--three" role="radiogroup" aria-label="颜色模式">
+            {COLOR_MODES.map((mode: { id: ColorMode; label: string }) => (
+              <button
+                key={mode.id}
+                type="button"
+                role="radio"
+                aria-checked={appearance.colorMode === mode.id}
+                className={`look-card look-card--compact${appearance.colorMode === mode.id ? ' is-on' : ''}`}
+                onClick={() => patch({ colorMode: mode.id })}
+              >
+                <span className="look-card__text">
+                  <b>{mode.label}</b>
+                  <span className="small faint">
+                    {mode.id === 'system' ? '跟随系统明暗自动切换' : mode.id === 'light' ? '明亮纸面' : '深色夜幕'}
+                  </span>
+                </span>
+                {appearance.colorMode === mode.id && <Icon name="check" size={14} />}
+              </button>
+            ))}
+          </div>
+          <p className="pane__hint">
+            外观选择会记在这台设备上；顶栏的 ◐ 按钮可以随时在浅色 / 深色之间切换。
+          </p>
+        </>
+      )}
+      {section !== 'general' && (
+        <>
+          <h3 className="pane__title pane__title--spaced">角色 · 月光银阿墨</h3>
+          <SwitchRow
+            checked={appearance.avatarEnabled}
+            title="显示角色"
+            hint="开启后可在输入框旁和阿墨互动，关闭后保留首页和账本里的小机器人"
+            onChange={() => patch({ avatarEnabled: !appearance.avatarEnabled })}
+          />
+          <div className="fishmode" role="radiogroup" aria-label="月光银互动频率">
+            {FISH_MODE_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={fishMode === option.value}
+                className={`fishmode__opt${fishMode === option.value ? ' is-on' : ''}`}
+                onClick={() => chooseFishMode(option.value)}
+              >
+                <b>{option.label}</b>
+                <span className="small faint">{option.desc}</span>
+              </button>
+            ))}
+          </div>
+          <p className="pane__hint">
+            它会在你空闲时自己动一动、说句话；喂白米饭、拖动换位、长按摸头这些互动一直可用。切换立刻生效。
+          </p>
 
-      <h3 className="pane__title pane__title--spaced">角色 · 案头鲸阿墨</h3>
-      <SwitchRow
-        checked={appearance.avatarEnabled}
-        title="显示角色"
-        hint="关闭后输入台不再挂载阿墨，其余功能不受影响"
-        onChange={() => patch({ avatarEnabled: !appearance.avatarEnabled })}
-      />
-      <div className="fishmode" role="radiogroup" aria-label="案头鲸互动频率">
-        {FISH_MODE_OPTIONS.map((option) => (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={fishMode === option.value}
-            className={`fishmode__opt${fishMode === option.value ? ' is-on' : ''}`}
-            onClick={() => chooseFishMode(option.value)}
-          >
-            <b>{option.label}</b>
-            <span className="small faint">{option.desc}</span>
-          </button>
-        ))}
-      </div>
-      <p className="pane__hint">
-        它会在你空闲时自己动一动、说句话；喂白米饭、拖动换位、长按摸头这些互动一直可用。切换立刻生效。
-      </p>
-
-      <h3 className="pane__title pane__title--spaced">动效</h3>
-      <SwitchRow
-        checked={appearance.motionEnabled}
-        title="界面动效与角色动作"
-        hint="关闭后减少过渡与动画，适合长时间专注或低性能设备"
-        onChange={() => patch({ motionEnabled: !appearance.motionEnabled })}
-      />
+          <h3 className="pane__title pane__title--spaced">动效</h3>
+          <SwitchRow
+            checked={appearance.motionEnabled}
+            title="界面动效与角色动作"
+            hint="关闭后减少过渡与动画，适合长时间专注或低性能设备"
+            onChange={() => patch({ motionEnabled: !appearance.motionEnabled })}
+          />
+        </>
+      )}
     </div>
   )
 }
@@ -1450,7 +1459,14 @@ export function AdvancedPane({
   return (
     <div className="pane">
       <WorkspaceSection onSwitched={onWorkspaceSwitched} />
+      <RunInfo metrics={metrics} sessionId={sessionId} />
+    </div>
+  )
+}
 
+export function RunInfo({ metrics, sessionId }: { metrics: Metrics | null; sessionId?: string | null }) {
+  return (
+    <>
       <h3 className="pane__title pane__title--spaced">运行统计</h3>
       {metrics ? (
         <div className="stats stats--pane" aria-label="本轮统计">
@@ -1465,7 +1481,7 @@ export function AdvancedPane({
           </span>
         </div>
       ) : (
-        <p className="pane__hint">还没有运行记录；发起一轮对话后，这里显示步数、工具调用与 token。</p>
+        <p className="pane__hint">发起一轮对话后，这里会显示运行步数、工具调用次数和 token 用量。</p>
       )}
 
       <UpdateSection />
@@ -1473,7 +1489,7 @@ export function AdvancedPane({
       <h3 className="pane__title pane__title--spaced">工具与技能清单</h3>
       <ToolSection key={sessionId ?? 'none'} sessionId={sessionId} />
       <SkillSection />
-    </div>
+    </>
   )
 }
 
@@ -1558,7 +1574,7 @@ function UpdateSection() {
   )
 }
 
-function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
+export function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
   const [view, setView] = useState<WorkspacesView | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -1624,7 +1640,7 @@ function WorkspaceSection({ onSwitched }: { onSwitched: () => void }) {
       </div>
       {notice ? <div className="small settings__notice">{notice}</div> : null}
       {error ? <div className="small cap__error">{error}</div> : null}
-      <p className="pane__hint">在 .env 的 UA_WORKSPACES 里添加目录。切换后文件预览会关闭，下一次打开按新工作区读取。</p>
+      <p className="pane__hint">切换工作区会关闭当前文件预览。要添加目录，请点击输入框下方的文件夹图标。</p>
     </>
   )
 }
@@ -1734,4 +1750,3 @@ function SkillSection() {
     </details>
   )
 }
-

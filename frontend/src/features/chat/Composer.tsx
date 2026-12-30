@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react'
 
+import { Robot } from '../../avatar/Robot'
 import { AvatarStage, type AvatarMood } from '../../avatar/AvatarStage'
 import { QuotaCard } from '../../avatar/QuotaCard'
 import { api } from '../../core/api/client'
@@ -15,7 +16,7 @@ import type { AvatarId } from '../../core/state/theme'
 import { stopAnnounce } from '../../core/voice/announcer'
 import { createMicCapture, fetchVoiceStatus, VoiceStream } from '../../core/voice/voiceClient'
 import { Icon } from '../../shared/Icon'
-import { useClickOutside } from '../../shared/useDismiss'
+import { useClickOutside, useEscape } from '../../shared/useDismiss'
 import { PermissionPicker } from './PermissionPicker'
 import {
   BUILTIN_COMMANDS,
@@ -30,6 +31,17 @@ interface ComposerProps {
   mentionRef?: Ref<(name: string) => void>
   groupRouting?: GroupRouting
   workbench?: boolean
+  home?: boolean
+  promptRef?: Ref<(prompt: string) => void>
+  project?: string | null
+  onProject?: () => void
+  models?: ModelsView | null
+  drafts?: Map<string | null, string>
+  onConfigureModel?: () => void
+  onBrowse?: () => void
+  onCollaborate?: () => void
+  onTerminal?: () => void
+  terminalOpen?: boolean
   onToggleGroup?: () => void
   groupExpanded?: boolean
   streaming: boolean
@@ -139,12 +151,24 @@ export function Composer({
   onAgentChange,
   group = false,
   workbench = false,
+  home = false,
+  promptRef,
+  project,
+  onProject,
+  models,
+  drafts,
+  onConfigureModel,
+  onBrowse,
+  onCollaborate,
+  onTerminal,
+  terminalOpen,
   onToggleGroup,
   groupExpanded,
 }: ComposerProps) {
-  const [text, setText] = useState('')
+  const [text, setText] = useState(() => drafts?.get(sessionId) ?? '')
   const [quotaOpen, setQuotaOpen] = useState(false)
-  const [catalog, setCatalog] = useState<ModelsView | null>(null)
+  const [localCatalog, setCatalog] = useState<ModelsView | null>(null)
+  const catalog = models === undefined ? localCatalog : models
   const [modelOpen, setModelOpen] = useState(false)
   const [modelBusy, setModelBusy] = useState(false)
   const modelRef = useRef<HTMLDivElement>(null)
@@ -167,12 +191,22 @@ export function Composer({
       input.setSelectionRange(input.value.length, input.value.length)
     })
   }, [])
+  useImperativeHandle(promptRef, () => (prompt: string) => {
+    setText(draft => draft.trim() ? draft + '\n' + prompt : prompt)
+    ref.current?.focus()
+  }, [])
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreRef = useRef<HTMLDivElement>(null)
+  const closeMore = useCallback(() => setMoreOpen(false), [])
+  useClickOutside(moreRef, moreOpen, closeMore)
+  useEscape(moreOpen, closeMore)
   const fileInput = useRef<HTMLInputElement>(null)
   const closeQuota = useCallback(() => setQuotaOpen(false), [])
   const toggleQuota = useCallback(() => setQuotaOpen((prev) => !prev), [])
 
-  // 模型档案：挂载时读一次；旧后端没有 /models 时整块不显示，不伪造可选项。
+  // 工作台在设置关闭后重新读取模型。独立使用输入框时才自行获取。
   useEffect(() => {
+    if (models !== undefined) return
     let alive = true
     ;(async () => {
       try {
@@ -185,7 +219,14 @@ export function Composer({
     return () => {
       alive = false
     }
-  }, [])
+  }, [models])
+
+  // 工作台按会话挂载输入框。只在内存里保留文字，附件和录音随旧会话卸载。
+  useEffect(() => {
+    if (!drafts) return
+    if (text) drafts.set(sessionId, text)
+    else drafts.delete(sessionId)
+  }, [drafts, sessionId, text])
 
   // 点菜单外面收起模型下拉 / 智能体下拉。
   const closeModel = useCallback(() => setModelOpen(false), [])
@@ -788,6 +829,7 @@ export function Composer({
                         ? `给 ${agentLabel} 发消息（Enter 发送；凭据与权限由它自己管理）`
                         : streaming
                           ? '运行中：可以在这里追加指令，会在下一步生效（Enter 发送）'
+                          : home ? '交给我一个任务，或输入 / 选择技能'
                           : '输入消息，/ 调用技能与命令，或拖入文件'
             }
             disabled={disabled}
@@ -865,7 +907,32 @@ export function Composer({
         </div>
         {notice && <div className="composer__notice">{notice}</div>}
         <div className="composer__footer">
-          <button
+          {workbench ? (
+            <>
+              <div className="slim-more" ref={moreRef}>
+                <button type="button" className="icon-btn" title="附件、文件与终端" aria-label="更多操作"
+                  aria-expanded={moreOpen} onClick={() => setMoreOpen(!moreOpen)}>
+                  <Icon name="plus" size={18}/>
+                </button>
+                {moreOpen && (
+                  <div className="slim-menu" onClick={closeMore}>
+                    <button type="button" onClick={() => fileInput.current?.click()} disabled={!sessionId}>
+                      <Icon name="paperclip" size={15}/>{sessionId ? '上传附件' : '创建任务后可上传附件'}
+                    </button>
+                    <button type="button" onClick={() => onBrowse?.()}><Icon name="folder" size={15}/>查看工作区文件</button>
+                    <button type="button" onClick={onTerminal}><Icon name="terminal" size={15}/>{terminalOpen ? '收起终端' : '打开终端'}</button>
+                  </div>
+                )}
+              </div>
+              <button className="slim-project" type="button" disabled={streaming} onClick={onProject}
+                title={project ? '工作区：' + project : '选择工作区'} aria-label={project ?? '选择工作区'}>
+                <Icon name="folderOpen" size={15}/><span>{project ?? '个人空间'}</span><Icon name="chevronDown" size={12}/>
+              </button>
+              {home && !sessionId && <button className="icon-btn slim-collab" type="button" aria-label="智能体协作"
+                title="新建多智能体群聊" onClick={onCollaborate}><Icon name="users" size={16}/></button>}
+            </>
+          ) : (
+            <button
             type="button"
             className="composer__attach"
             onClick={() => fileInput.current?.click()}
@@ -873,9 +940,10 @@ export function Composer({
             aria-label="附件"
             title="上传附件（TXT/MD/PDF/Word/Excel/CSV/JSON/源码/图片），也可 Ctrl+V 粘贴或拖入"
           >
-            <Icon name={workbench ? 'plus' : 'paperclip'} size={workbench ? 18 : 13} />
+            <Icon name="paperclip" size={13} />
             <span>附件</span>
           </button>
+          )}
           {group && onToggleGroup && (
             <button
               type="button"
@@ -948,7 +1016,13 @@ export function Composer({
             </div>
           )}
           {!external && !group && (
-            <PermissionPicker value={permission} onChange={onPermissionChange} />
+            <PermissionPicker compact={workbench} value={permission} onChange={onPermissionChange} />
+          )}
+          {onConfigureModel && !showModelPicker && !external && !group && (
+            <button type="button" className="composer__model-btn slim-configure" onClick={onConfigureModel}
+              aria-label="配置模型" title="前往模型设置">
+              <Icon name="zap" size={13} /><span>配置模型</span>
+            </button>
           )}
           {showModelPicker && !external && (
             <div className="composer__model" ref={modelRef}>
@@ -1014,13 +1088,19 @@ export function Composer({
           <button
             type="button"
             aria-label="阿墨账本"
-            className={`composer__quota${workbench && !avatarEnabled ? ' composer__sprout' : ''}${quotaOpen ? ' is-on' : ''}`}
+            className={`composer__quota${home ? ' quota-home' : ''}${workbench && !home && !avatarEnabled ? ' composer__sprout' : ''}${quotaOpen ? ' is-on' : ''}`}
             onClick={toggleQuota}
             aria-expanded={quotaOpen}
             title="阿墨的账本：看看当前模型的额度与用量（双击阿墨也行）"
           >
-            <Icon name="sparkles" size={12} />
-            <span className="composer__quota-text">阿墨账本</span>
+            {workbench && !home && !avatarEnabled ? (
+              <Robot mood={fishMood === 'idle' && text.length ? 'typing' : fishMood} paused={quotaOpen} className="quota-robot" />
+            ) : (
+              <>
+                <Icon name="sparkles" size={12} />
+                <span className="composer__quota-text">阿墨账本</span>
+              </>
+            )}
           </button>
           <span className="composer__meta">
             {external && (

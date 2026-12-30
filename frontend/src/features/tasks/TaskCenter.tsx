@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { ApiError, api, errorText } from '../../core/api/client'
 import { conditionText, verificationSourceLabel } from '../../core/state/goal'
@@ -7,12 +7,16 @@ import { Icon } from '../../shared/Icon'
 import {
   TASK_STATUS_TONE,
   confirmConflictMessage,
+  taskBucket,
+  type TaskBucket,
   taskTitle,
   type TaskView,
 } from './taskModel'
 import { loadTaskDetail, loadTaskOverview, loadTaskPage, mergeTaskViews } from './taskService'
 
 interface TaskCenterProps {
+  headerActions?: ReactNode
+  initialTaskId?: string
   sessions: SessionMeta[]
   currentId: string | null
   /** 在任务详情里点「打开会话」：切回对话视图并选中该会话。 */
@@ -32,8 +36,6 @@ const FILTERS: Array<{ key: 'all' | 'attention' | 'active' | 'done'; label: stri
 
 const PAGE_SIZE = 50
 
-type TaskBucket = 'attention' | 'active' | 'done'
-
 /** 收件箱分组标题（与状态胶囊文案区分，避免同一状态词在列表里重复出现）。 */
 const TASK_BUCKET_TITLE: Record<TaskBucket, string> = {
   attention: '需要你决定',
@@ -52,25 +54,7 @@ type GoalAction =
 type CancelScope = 'turn' | 'driver'
 
 function matchesFilter(task: TaskView, filter: (typeof FILTERS)[number]['key']): boolean {
-  if (filter === 'all') return true
-  if (filter === 'attention') {
-    return (
-      task.status === 'waiting_approval' ||
-      task.status === 'blocked' ||
-      task.status === 'unverified' ||
-      task.status === 'interrupted' ||
-      task.status === 'exhausted'
-    )
-  }
-  if (filter === 'active') {
-    return task.status === 'running' || task.status === 'background' || task.status === 'paused'
-  }
-  return (
-    task.status === 'verified' ||
-    task.status === 'no_goal' ||
-    task.status === 'cancelled' ||
-    task.status === 'archived'
-  )
+  return filter === 'all' || taskBucket(task) === filter
 }
 
 const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
@@ -84,6 +68,8 @@ const GOAL_ACTION_TEXT: Record<GoalAction, string> = {
 }
 
 export function TaskCenter({
+  headerActions,
+  initialTaskId,
   sessions,
   currentId,
   onOpenSession,
@@ -101,7 +87,7 @@ export function TaskCenter({
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [filter, setFilter] = useState<(typeof FILTERS)[number]['key']>('all')
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedId, setSelectedId] = useState<string | null>(initialTaskId ?? null)
   const [detail, setDetail] = useState<TaskView | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
   const [subagents, setSubagents] = useState<TaskAggregateItem[]>([])
@@ -173,14 +159,17 @@ export function TaskCenter({
   }, [tasks, selectedId, currentId])
 
   // 详情 + 子代理一次读取（聚合记录不再重复请求；子代理失败不影响详情）。
+  const detailRequest = useRef(0)
   const refreshDetail = useCallback(async (taskId: string) => {
+    const request = ++detailRequest.current
     try {
       const { view, subagents: subs } = await loadTaskDetail(taskId)
+      if (request !== detailRequest.current) return
       setDetail(view)
       setSubagents(subs)
       setDetailError(null)
     } catch (err) {
-      setDetailError(errorText(err))
+      if (request === detailRequest.current) setDetailError(errorText(err))
     }
   }, [])
 
@@ -461,14 +450,13 @@ export function TaskCenter({
       <header className="tasks__head">
         <div>
           <h2 className="tasks__title">任务中心</h2>
-          <p className="tasks__sub">
-            先看需要你决定的事；点开任意一条，在右侧查看目标、验收条件、计划与产出。状态全部来自后端任务投影，完成声明不等于已完成。
-          </p>
+          {tasks.length > 0 && <p className="tasks__sub">选择任务，查看进度、产出和核验结果。</p>}
         </div>
         <button type="button" className="btn btn--ghost" onClick={() => void reload()} disabled={loading}>
           <Icon name="refresh" size={14} />
           重新扫描
         </button>
+        {headerActions}
       </header>
 
       <div className="tasks__chips" role="tablist" aria-label="任务筛选">
@@ -494,7 +482,7 @@ export function TaskCenter({
             <Icon name="alert" size={12} /> {counts.unverified} 个任务等待核验
           </span>
         ) : null}
-        {source === 'api' && (
+        {source === 'api' && !loading && (
           <span className="tasks__hint tasks__hint--faint">聚合接口 · 已扫描 {scanned} 个会话</span>
         )}
       </div>
@@ -516,7 +504,7 @@ export function TaskCenter({
         </div>
       )}
 
-      <div className="tasks__body">
+      <div className={visible.length ? 'tasks__body' : 'tasks__body tasks__body--empty'}>
         <div className="tasks__list tasks__list--inbox" aria-label="任务列表">
           {loading && tasks.length === 0 && <div className="tasks__empty">正在读取任务…</div>}
           {!loading && visible.length === 0 && (
@@ -524,7 +512,7 @@ export function TaskCenter({
               <Icon name="zap" size={20} />
               <span>{tasks.length === 0 ? '还没有带目标的任务' : '这个筛选下没有任务'}</span>
               <span className="tasks__emptysub">
-                在对话里让智能体用目标工具（或由用户入口）创建目标后，任务会出现在这里。
+                {tasks.length ? '切换到「全部」查看其他任务。' : '在对话里点「设定目标」，就可以在这里跟踪进度。'}
               </span>
             </div>
           )}
@@ -656,7 +644,7 @@ export function TaskCenter({
           )}
         </div>
 
-        <section className="tasks__detail" aria-label="任务详情">
+        <section className="tasks__detail" aria-label="任务详情" hidden={!visible.length}>
           {detailError && <div className="err">{detailError}</div>}
           {!detail ? (
             <div className="tasks__empty">

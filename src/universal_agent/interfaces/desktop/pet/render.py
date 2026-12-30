@@ -110,6 +110,11 @@ class Renderer:
     def __init__(self, sprite_path: Path, view_size: tuple[int, int]) -> None:
         self.view_size = view_size
         sprite = Image.open(sprite_path).convert("RGBA")
+        # 与 frontend/e2e/export_silver.py 同步。普通立绘仍然只加载单帧。
+        self._atlas: Image.Image | None = None
+        if sprite_path.name == "silver-atlas.png":
+            self._atlas = sprite
+            sprite = sprite.crop((0, 0, self.SPRITE_H, self.SPRITE_H))
         scale = self.SPRITE_H / float(sprite.height)
         width = max(1, round(sprite.width * scale))
         self.sprite = sprite.resize((width, self.SPRITE_H), Image.Resampling.LANCZOS)
@@ -305,6 +310,23 @@ class Renderer:
             crop = src.crop((dx0 - x0, dy0 - y0, dx1 - x0, dy1 - y0))
         img.alpha_composite(crop, (dx0, dy0))
 
+    def _sprite_frame(self, scene: Scene, now: float) -> Image.Image:
+        if self._atlas is None:
+            return self.sprite_flip if scene.facing > 0 else self.sprite
+        if scene.bubble and scene.bubble.kind in {"approval", "question"}:
+            row = 3
+        elif scene.mode == "working":
+            row = 2 if scene.tool_name else 1
+        else:
+            row = {"idle": 0, "error": 4, "done": 5}[scene.mode]
+        # 往返采样避免动作跳变，待机时每个周期眨一次眼。
+        step = int(now * (4 if row == 0 else 8)) % 14
+        col = min(step, 14 - step)
+        size = self.SPRITE_H
+        x, y = col * size, row * size
+        frame = self._atlas.crop((x, y, x + size, y + size))
+        return frame.transpose(Image.Transpose.FLIP_LEFT_RIGHT) if scene.facing > 0 else frame
+
     def _draw_pet(
         self,
         img: Image.Image,
@@ -337,7 +359,7 @@ class Renderer:
                 (feet_x - shadow_w / 2.0, feet_y - 9.0, feet_x + shadow_w / 2.0, feet_y + 9.0),
                 fill=(15, 23, 42, 44),
             )
-            sprite = self.sprite_flip if scene.facing > 0 else self.sprite
+            sprite = self._sprite_frame(scene, now)
             self._composite_clipped(img, sprite, left, top)
         return (
             scene.pet_x - w / 2.0,

@@ -13,8 +13,9 @@ export function ObservabilityPage({
 }) {
   return (
     <OpsPage
-      title="运行观测"
-      subtitle="运行状态、当前会话上下文、模型请求与后台作业。工具清单、原始预算与会话明细已移到 系统设置 › 诊断。"
+      embedded
+      title="运行记录与模型请求"
+      subtitle="查看当前会话用到的上下文，或按请求排查模型错误。"
       tabs={['runtime', 'trace', 'jobs']}
       sessions={sessions}
       currentId={currentId}
