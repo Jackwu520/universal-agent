@@ -762,14 +762,15 @@ def _probe_through_server(workspace: object) -> None:
 
 
 def pet_enabled(no_pet: bool = False) -> bool:
-    """默认随桌面端拉起桌宠；`--no-pet` 或 `UA_DESKTOP_PET=0/false/no/off` 关闭。"""
+    """默认不随桌面端拉起桌宠；设 `UA_DESKTOP_PET=1` 才随桌面端自动拉起。"""
     if no_pet:
         return False
-    return os.environ.get("UA_DESKTOP_PET", "1").strip().lower() not in (
+    return os.environ.get("UA_DESKTOP_PET", "0").strip().lower() not in (
         "0",
         "false",
         "no",
         "off",
+        "",
     )
 
 
