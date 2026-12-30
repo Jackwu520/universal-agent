@@ -633,7 +633,7 @@ async def test_client_rejects_server_requests_and_notifies_turn(
     client = await pool.acquire(launcher, cwd=str(tmp_path))
     thread_id = await client.thread_start()
     queue = client.register_thread(thread_id)
-    turn_id = await client.turn_start(thread_id, "ask")
+    turn_id = await client.turn_start(thread_id, "needapproval")
     translator = CodexAppServerTranslator(turn_id=turn_id, thread_id=thread_id)
     events: list[Any] = []
     while not translator.terminal:
@@ -673,7 +673,7 @@ async def test_client_routes_approval_requests_to_registered_handler(
     async def run_turn_async() -> list[Any]:
         queue = client.register_thread(thread_id, on_server_request=handler)
         try:
-            turn_id = await client.turn_start(thread_id, "ask", approval_policy="on-request")
+            turn_id = await client.turn_start(thread_id, "needapproval", approval_policy="on-request")
             translator = CodexAppServerTranslator(turn_id=turn_id, thread_id=thread_id)
             events: list[Any] = []
             while not translator.terminal:
@@ -805,7 +805,7 @@ async def test_codex_appserver_runner_drops_commentary_and_reports_tool_and_noti
         log=log,
         agent_id="codex",
         executable=launcher,
-        prompt="tool commentary ask",
+        prompt="tool commentary needapproval",
         emit=emit,
         handle=ExternalRunHandle("codex"),
         workdir=tmp_path,
@@ -861,7 +861,7 @@ async def test_codex_appserver_runner_routes_approvals_when_handler_given(
         log=log,
         agent_id="codex",
         executable=launcher,
-        prompt="ask",
+        prompt="needapproval",
         emit=emit,
         handle=ExternalRunHandle("codex"),
         workdir=tmp_path,
@@ -888,7 +888,7 @@ async def test_codex_appserver_runner_routes_approvals_when_handler_given(
         log=log,
         agent_id="codex",
         executable=launcher,
-        prompt="ask",
+        prompt="needapproval",
         emit=emit,
         handle=ExternalRunHandle("codex"),
         workdir=tmp_path,
