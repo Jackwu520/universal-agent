@@ -673,7 +673,9 @@ async def test_client_routes_approval_requests_to_registered_handler(
     async def run_turn_async() -> list[Any]:
         queue = client.register_thread(thread_id, on_server_request=handler)
         try:
-            turn_id = await client.turn_start(thread_id, "needapproval", approval_policy="on-request")
+            turn_id = await client.turn_start(
+                thread_id, "needapproval", approval_policy="on-request"
+            )
             translator = CodexAppServerTranslator(turn_id=turn_id, thread_id=thread_id)
             events: list[Any] = []
             while not translator.terminal:
