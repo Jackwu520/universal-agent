@@ -202,7 +202,8 @@ export function Sidebar({
   }
 
   const openSessionMenu = (event: React.MouseEvent, item: SessionMeta) => {
-    if (item.personal || !item.cwd || !onDetachSession) return
+    // 群聊必须保留项目工作区，不提供「移出工作区归属」。
+    if (item.personal || !item.cwd || item.kind === 'group' || !onDetachSession) return
     event.preventDefault()
     event.stopPropagation()
     const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 196))

@@ -2960,6 +2960,22 @@ def create_app(
     ) -> dict[str, Any]:
         """一次群聊派发（调用方已持有会话 turn 锁且拥有 log 唯一写入权）。"""
         _require_group_log(log)
+        # 执行根是全局单例，会被其他会话或设置切换改变。群聊派发不像常驻对话那样
+        # 经过 `_resident` 绑定工作区，若不先对齐，只读参与者（内置阿墨）会因
+        # 「workdir != 当前执行根」报 WORKSPACE_MISMATCH。先按本群聊 cwd 绑定执行根。
+        try:
+            switched = rt.ensure_session_workspace(
+                session_id,
+                log.meta,
+                rebind=True,
+                blocker=lambda: _workspace_route_blocker(session_id),
+            )
+        except WorkspaceBindingError as exc:
+            detail = dict(exc.details or {})
+            code = detail.pop("code", "WORKSPACE_MISMATCH")
+            raise GroupError(code, str(exc), status=409, details=detail) from exc
+        if switched:
+            _drop_idle_residents()
         effective_routing, resolved_targets = _group_plan(
             log.meta, log.events, prompt, targets=targets, routing=routing
         )
@@ -3712,6 +3728,14 @@ def create_app(
             state.interactive_sessions.add(session_id)
             try:
                 probe_log = await _open(rt, session_id)
+                if getattr(probe_log.meta, "readonly", False):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "READONLY_SESSION",
+                            "message": "这是群聊的只读输出子会话，不能直接续聊；请在所属群聊里 @ 成员发言",
+                        },
+                    )
                 if probe_log.meta.kind == "group":
                     try:
                         return await _group_dispatch(
@@ -3774,6 +3798,14 @@ def create_app(
             raise HTTPException(status_code=409, detail="session is already running a turn")
         # 只读预检：外部智能体不可用时直接 4xx，不让 200 的 SSE 里才冒出错误提示。
         peek = await _open(rt, session_id)
+        if getattr(peek.meta, "readonly", False):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "READONLY_SESSION",
+                    "message": "这是群聊的只读输出子会话，不能直接续聊；请在所属群聊里 @ 成员发言",
+                },
+            )
         if peek.meta.kind == "group":
             try:
                 _group_plan(peek.meta, peek.events, payload.text, targets=None, routing=None)
@@ -5987,6 +6019,16 @@ def create_app(
             )
 
         if payload.detach or not payload.path:
+            # 群聊必须保留项目工作区：detach 后 `personal=True, cwd=None` 会让派发落在
+            # 个人目录，写任务/合并因 NOT_GIT_REPO / WORKSPACE_MISMATCH 失败。
+            if getattr(meta, "kind", "chat") == "group":
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "GROUP_WORKSPACE_REQUIRED",
+                        "message": "群聊会话必须保留项目工作区，不能移出工作区归属",
+                    },
+                )
             updated = meta.model_copy(update={"personal": True, "cwd": None})
             try:
                 await rt.store.update_meta(updated)

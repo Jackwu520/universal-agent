@@ -657,6 +657,19 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     )
   })
 
+  it('群聊只读输出子会话不出现在会话列表与首页「继续工作」', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.listSessions.mockResolvedValue([
+      { ...META, session_id: 'c1', title: '测试群 · 阿墨', parent_session: 'g1', readonly: true },
+      { ...META, session_id: 'g1', title: '测试群', kind: 'group' },
+      META,
+    ])
+    render(<App />)
+    await screen.findAllByText('前端联调')
+    expect(screen.queryByText('测试群 · 阿墨')).not.toBeInTheDocument()
+    expect(screen.queryByText('测试群')).not.toBeInTheDocument()
+  })
+
   it('代码工作区：默认不显示，右键工作区分组「查看文件」才展开；分隔条可调宽，关闭后收起', async () => {
     window.history.replaceState({}, '', '/?session=s1')
     apiMocks.listSessions.mockResolvedValue([
