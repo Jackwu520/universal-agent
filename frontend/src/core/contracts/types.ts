@@ -702,6 +702,8 @@ export interface WorkspaceOption {
 export interface WorkspacesView {
   current: string
   options: WorkspaceOption[]
+  /** 已从候选列表隐藏的目录，供「恢复已隐藏 N 项」入口使用。 */
+  hidden: WorkspaceOption[]
 }
 
 /** 会话级 Git Worktree 摘要（GET /worktrees）。 */

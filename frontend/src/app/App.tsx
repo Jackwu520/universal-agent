@@ -842,6 +842,33 @@ export default function App() {
     [closeFile, refreshSessions, showFlash, loadEnvironmentInfo],
   )
 
+  // 侧栏右键「移出工作区归属」：复用 detach 语义，会话回到个人分组，历史不动。
+  const detachSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        await api.setSessionWorkspace(sessionId, { path: null, detach: true })
+        await refreshSessions()
+        if (sessionId === currentIdRef.current) {
+          await refreshCurrentDetail(sessionId)
+          void loadEnvironmentInfo()
+          setWorkspaceKey((prev) => prev + 1)
+          closeFile()
+        }
+        broadcastSessionsChanged()
+        showFlash('已移出工作区归属，会话回到个人分组')
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && err.code === 'WORKSPACE_BUSY') {
+          const message = '该会话有在途任务，请稍后再移出归属'
+          setError(message)
+          showFlash(message)
+          return
+        }
+        setError(errorText(err))
+      }
+    },
+    [closeFile, loadEnvironmentInfo, refreshCurrentDetail, refreshSessions, showFlash],
+  )
+
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
   useEffect(() => {
     if (currentId || sessions.length === 0) return
@@ -1829,6 +1856,7 @@ export default function App() {
             onRename={rename}
             onDelete={remove}
             onViewFiles={openBrowse}
+            onDetachSession={detachSession}
             onNewWorkspace={newWorkspace}
             companionMood={fishMood}
             onCreateGroup={enterTeams}
