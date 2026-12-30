@@ -809,7 +809,23 @@ def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
         # 迁移到 v4：老库可直接使用提问表与 waiting 状态。
         asked = store.ask_question(dispatch["id"], "老库也能提问吗？")
         assert asked["status"] == "pending"
+        assert asked["message_id"] and asked["message_id"].startswith("msg_")
         assert store.get_dispatch(dispatch["id"])["status"] == "waiting"
+        # 迁移到 v5：老库也可用 reply_to 与逐读者收件箱。
+        notice = next(m for m in store.list_messages(run["id"]) if m["type"] == "dispatch")
+        sent = store.send_message(
+            "s1", subject="老库消息", to_addr=f"dispatch:{dispatch['id']}", from_addr="user"
+        )
+        assert sent["reply_to"] is None
+        assert [
+            item["id"]
+            for item in store.inbox(
+                run["id"],
+                f"dispatch:{dispatch['id']}",
+                participant="cli:a",
+                dispatch_id=dispatch["id"],
+            )
+        ] == [notice["id"], sent["id"]]
     finally:
         store.close()
 
@@ -950,5 +966,229 @@ def test_ask_question_answer_and_wakeup_state(tmp_path: Path) -> None:
         assert unknown_question.value.status == 404
         assert store.list_questions(run["id"], status="pending") == []
         assert len(store.list_questions(run["id"], status="expired")) == 1
+    finally:
+        store.close()
+
+
+# —— 消息投递语义：地址解析 / 收件箱匹配 / 已读与 ack / reply_to ——
+
+
+def test_parse_message_address_and_reach_rules() -> None:
+    assert orch.parse_message_address("", run_id="run_1").canonical == "run:run_1"
+    assert orch.parse_message_address("  ").canonical == ""
+    all_addr = orch.parse_message_address("@ALL")
+    assert (all_addr.kind, all_addr.canonical) == ("all", "@all")
+    run_addr = orch.parse_message_address("run:run_9")
+    assert (run_addr.kind, run_addr.value, run_addr.canonical) == ("run", "run_9", "run:run_9")
+    dsp_addr = orch.parse_message_address("dispatch:dsp_7")
+    assert (dsp_addr.kind, dsp_addr.canonical) == ("dispatch", "dispatch:dsp_7")
+    ref = orch.parse_message_address("@codex")
+    assert (ref.kind, ref.value) == ("participant", "codex")
+    user_ref = orch.parse_message_address("user")
+    assert (user_ref.kind, user_ref.value) == ("participant", "user")
+    with pytest.raises(orch.OrchestrationError) as missing_run:
+        orch.parse_message_address("run:")
+    assert missing_run.value.code == "INVALID_ADDRESS" and missing_run.value.status == 400
+    with pytest.raises(orch.OrchestrationError) as missing_dispatch:
+        orch.parse_message_address("dispatch: ")
+    assert missing_dispatch.value.code == "INVALID_ADDRESS"
+    assert orch.is_coordinator_address(" User ", "user")
+    assert orch.is_coordinator_address("coordinator", "user")
+    assert not orch.is_coordinator_address("cli:a", "user")
+
+    def reaches(message: dict[str, str], **overrides: Any) -> bool:
+        params: dict[str, Any] = {
+            "reader": "dispatch:dsp_1",
+            "run_id": "run_1",
+            "coordinator": "user",
+            "participant": "cli:a",
+            "dispatch_id": "dsp_1",
+        }
+        params.update(overrides)
+        return orch.message_reaches(message, **params)
+
+    assert reaches({"from": "user", "to": "dispatch:dsp_1"})
+    assert not reaches({"from": "user", "to": "dispatch:dsp_2"})
+    assert reaches({"from": "user", "to": "run:run_1"})
+    assert reaches({"from": "user", "to": "@all"})
+    assert not reaches({"from": "user", "to": "run:other"})
+    assert reaches({"from": "user", "to": "cli:a"})
+    assert reaches({"from": "user", "to": "@cli:a"})
+    assert reaches({"from": "user", "to": "aliased-name"}, aliases=["aliased-name"])
+    # 自己发的消息不回显（按参与者 id 或派发地址）。
+    assert not reaches({"from": "cli:a", "to": "run:run_1"})
+    assert not reaches({"from": "dispatch:dsp_1", "to": "@all"})
+    # 协调者收件箱：收到 run/@all/协调者地址与 worker 的消息，自己发的不回显。
+    coord = {"reader": "user", "participant": None, "dispatch_id": None}
+    assert reaches({"from": "cli:a", "to": "user"}, **coord)
+    assert reaches({"from": "cli:a", "to": "coordinator"}, **coord)
+    assert reaches({"from": "cli:a", "to": "@all"}, **coord)
+    assert not reaches({"from": "user", "to": "run:run_1"}, **coord)
+    assert not reaches({"from": "cli:a", "to": "cli:b"}, **coord)
+    # 空地址按运行广播兼容旧数据。
+    assert reaches({"from": "user", "to": ""})
+
+
+def test_message_reply_to_inbox_receipts_and_ack(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path / "data")
+    try:
+        run = store.ensure_run("s1", objective="消息投递")
+        store.create_task(run["id"], "任务A", task_id="t1")
+        store.create_task(run["id"], "任务B", task_id="t2")
+        d1 = _start(store, run["id"], "t1", participant="cli:a")
+        d2 = _start(store, run["id"], "t2", participant="cli:b")
+        # 派发登记时会写一条 `dispatch` 通知到参与者邮箱：先让两个派发读者各自读掉。
+        notices = [m for m in store.list_messages(run["id"]) if m["type"] == "dispatch"]
+        notice_a = next(m for m in notices if m["to"] == "cli:a")
+        notice_b = next(m for m in notices if m["to"] == "cli:b")
+        for dispatch_row in (d1, d2):
+            store.inbox(
+                run["id"],
+                f"dispatch:{dispatch_row['id']}",
+                participant=str(dispatch_row["participant"]),
+                dispatch_id=str(dispatch_row["id"]),
+            )
+
+        with pytest.raises(orch.OrchestrationError) as bad_reply:
+            store.send_message("s1", subject="x", reply_to="msg_nope")
+        assert bad_reply.value.code == "MESSAGE_NOT_FOUND" and bad_reply.value.status == 404
+
+        root = store.send_message(
+            "s1", subject="总纲", body="都看一下", to_addr=f"run:{run['id']}", from_addr="user"
+        )
+        direct = store.send_message(
+            "s1",
+            subject="给 A",
+            body="你先改",
+            to_addr=f"dispatch:{d1['id']}",
+            from_addr="user",
+            reply_to=root["id"],
+        )
+        assert direct["reply_to"] == root["id"]
+        other = store.send_message("s1", subject="给 B", body="你看另一个", to_addr="cli:b")
+        ask_msg = store.send_message("s1", subject="问 A", body="选哪个？", to_addr="cli:a")
+
+        # A 的派发收件箱：run 广播 + 直投该派发 + 发给该参与者的消息；不含发给别人的与自己的发言。
+        inbox_a = store.inbox(
+            run["id"], f"dispatch:{d1['id']}", participant="cli:a", dispatch_id=d1["id"]
+        )
+        assert [m["id"] for m in inbox_a] == [root["id"], direct["id"], ask_msg["id"]]
+        assert (
+            store.inbox(
+                run["id"], f"dispatch:{d1['id']}", participant="cli:a", dispatch_id=d1["id"]
+            )
+            == []
+        )
+        assert store.get_message(direct["id"])["read"] is True
+
+        # 逐读者回执：A 读过不影响 B（参与者读者仍未读过派发通知）；B 收件箱看到广播与点名的。
+        inbox_b = store.inbox(run["id"], "cli:b", participant="cli:b")
+        assert [m["id"] for m in inbox_b] == [notice_b["id"], root["id"], other["id"]]
+        assert notice_b["id"] != notice_a["id"]
+        assert {item["reader"] for item in store.message_receipts(root["id"])} == {
+            "cli:b",
+            f"dispatch:{d1['id']}",
+        }
+        # 回执按读者隔离：B 的参与者读者读过后，B 的派发读者仍能看到广播与点名的 `other`。
+        d2_left = store.inbox(
+            run["id"], f"dispatch:{d2['id']}", participant="cli:b", dispatch_id=d2["id"]
+        )
+        assert [m["id"] for m in d2_left] == [root["id"], other["id"]]
+
+        # peek：返回未读但不落回执、不标记已读；ack 幂等保留首次确认时间。
+        peek_msg = store.send_message(
+            "s1", subject="peek", to_addr=f"dispatch:{d2['id']}", from_addr="user"
+        )
+        peeked = store.inbox(
+            run["id"],
+            f"dispatch:{d2['id']}",
+            participant="cli:b",
+            dispatch_id=d2["id"],
+            mark_read=False,
+        )
+        assert [m["id"] for m in peeked] == [peek_msg["id"]]
+        assert store.get_message(peek_msg["id"])["read"] is False
+        acked = store.mark_message_read(peek_msg["id"], f"dispatch:{d2['id']}", ack=True)
+        assert acked["read"] is True
+        first_receipt = store.message_receipts(peek_msg["id"])[0]
+        assert first_receipt["acked_at"] and first_receipt["read_at"]
+        again = store.mark_message_read(peek_msg["id"], f"dispatch:{d2['id']}", ack=True)
+        assert again["read"] is True
+        assert store.message_receipts(peek_msg["id"])[0]["acked_at"] == first_receipt["acked_at"]
+        # 确认过的消息已读，再次读收件箱不再返回。
+        assert (
+            store.inbox(
+                run["id"], f"dispatch:{d2['id']}", participant="cli:b", dispatch_id=d2["id"]
+            )
+            == []
+        )
+
+        # 自己发的消息不回显：A 给 run 广播，A 自己的派发收件箱看不到。
+        own = store.send_message(
+            "s1", subject="我来汇报", to_addr=f"run:{run['id']}", from_addr="cli:a"
+        )
+        a_again = store.inbox(
+            run["id"], f"dispatch:{d1['id']}", participant="cli:a", dispatch_id=d1["id"]
+        )
+        assert own["id"] not in [m["id"] for m in a_again]
+        assert a_again == []
+
+        # 协调者收件箱（user）：只收到 worker 发来的（run 广播/点名），自己发的不回显。
+        coord_inbox = store.inbox(run["id"], "user")
+        assert [m["id"] for m in coord_inbox] == [own["id"]]
+        assert store.inbox(run["id"], "user") == []
+        # 显式空地址在读者身份之外仍可按运行广播投递。
+        late = store.send_message(
+            "s1", subject="再广播", to_addr=f"run:{run['id']}", from_addr="cli:b"
+        )
+        assert [m["id"] for m in store.inbox(run["id"], "user")] == [late["id"]]
+
+        with pytest.raises(orch.OrchestrationError) as unknown_msg:
+            store.mark_message_read("msg_nope", "user")
+        assert unknown_msg.value.code == "MESSAGE_NOT_FOUND" and unknown_msg.value.status == 404
+        with pytest.raises(orch.OrchestrationError) as blank_reader:
+            store.inbox(run["id"], "   ")
+        assert blank_reader.value.code == "INVALID_READER" and blank_reader.value.status == 400
+    finally:
+        store.close()
+
+
+def test_question_answer_reply_to_and_dispatch_inbox(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path / "data")
+    try:
+        run = store.ensure_run("s1", objective="提问邮件联动")
+        store.create_task(run["id"], "任务", task_id="t1")
+        dispatch = _start(store, run["id"], "t1", participant="cli:a")
+        # 先让该派发读掉派发通知，收件箱里剩下的才是后续投递。
+        store.inbox(
+            run["id"],
+            f"dispatch:{dispatch['id']}",
+            participant="cli:a",
+            dispatch_id=dispatch["id"],
+        )
+        asked = store.ask_question(dispatch["id"], "用哪个方案？", options=("A", "B"))
+        question_msg_id = asked["message_id"]
+        assert isinstance(question_msg_id, str) and question_msg_id.startswith("msg_")
+        question_msg = store.get_message(question_msg_id)
+        assert question_msg is not None and question_msg["type"] == "question"
+        assert question_msg["payload"]["question_id"] == asked["id"]
+        # 协调者收件箱能看到提问邮件。
+        assert [m["id"] for m in store.inbox(run["id"], "user")] == [question_msg_id]
+
+        answered = store.answer_question(asked["id"], "方案A", answered_by="user")
+        answer_msg = answered["message"]
+        assert answer_msg is not None and answer_msg["reply_to"] == question_msg_id
+        assert answer_msg["body"] == "方案A"
+        assert answer_msg["payload"]["question_id"] == asked["id"]
+        # 等待派发的收件箱收到答复邮件；同答案重复提交返回同一答复邮件。
+        inbox = store.inbox(
+            run["id"],
+            f"dispatch:{dispatch['id']}",
+            participant="cli:a",
+            dispatch_id=dispatch["id"],
+        )
+        assert [m["id"] for m in inbox] == [answer_msg["id"]]
+        again = store.answer_question(asked["id"], "方案A")
+        assert again["message"] is not None and again["message"]["id"] == answer_msg["id"]
     finally:
         store.close()

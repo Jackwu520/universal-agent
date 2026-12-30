@@ -3,7 +3,8 @@
 独立于外部 Agent CLI 接入（`agenthub`）：本域只认任务/派发/门禁/邮件这些
 编排事实与状态机，不知道具体是哪家 CLI 在干活。分两层：
 
-- `core`：纯逻辑（状态闭集、标识、worker 收尾块解析、结算与活性判定），只用标准库；
+- `core`：纯逻辑（状态闭集、标识、worker 收尾块解析、结算与活性判定、邮件地址与收件箱匹配），
+  只用标准库；
 - `store`：独立 SQLite 持久化（`orchestration.db`），所有状态迁移都在这一层。
 
 HTTP 接线在 `interfaces/api/app.py`，群聊事件投影在 `agenthub/group.py`。
@@ -12,11 +13,14 @@ HTTP 接线在 `interfaces/api/app.py`，群聊事件投影在 `agenthub/group.p
 from __future__ import annotations
 
 from universal_agent.orchestration.core import (
+    ADDRESS_ALL,
+    COORDINATOR_ADDRESSES,
     DEFAULT_DEAD_GRACE_SECONDS,
     DEFAULT_DISPATCH_TIMEOUT,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_DELAY,
     DEFAULT_STALL_SECONDS,
+    DISPATCH_ADDRESS_PREFIX,
     DISPATCH_STATUSES,
     FAILURE_ABORTED,
     FAILURE_BLOCKED,
@@ -37,9 +41,11 @@ from universal_agent.orchestration.core import (
     QUESTION_STATUSES,
     REPORT_END,
     REPORT_START,
+    RUN_ADDRESS_PREFIX,
     RUN_STATUSES,
     TASK_STATUSES,
     WORKER_OUTCOMES,
+    MessageAddress,
     OrchestrationError,
     SettlementPlan,
     WorkerQuestion,
@@ -47,9 +53,12 @@ from universal_agent.orchestration.core import (
     classify_liveness,
     deps_satisfied,
     duration_seconds,
+    is_coordinator_address,
     iso_after,
     message_payload,
+    message_reaches,
     new_id,
+    parse_message_address,
     parse_worker_question,
     parse_worker_report,
     plan_settlement,
@@ -66,12 +75,15 @@ from universal_agent.orchestration.store import (
 )
 
 __all__ = [
+    "ADDRESS_ALL",
+    "COORDINATOR_ADDRESSES",
     "DB_FILE_NAME",
     "DEFAULT_DEAD_GRACE_SECONDS",
     "DEFAULT_DISPATCH_TIMEOUT",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_RETRY_DELAY",
     "DEFAULT_STALL_SECONDS",
+    "DISPATCH_ADDRESS_PREFIX",
     "DISPATCH_STATUSES",
     "FAILURE_ABORTED",
     "FAILURE_BLOCKED",
@@ -92,10 +104,12 @@ __all__ = [
     "QUESTION_STATUSES",
     "REPORT_END",
     "REPORT_START",
+    "RUN_ADDRESS_PREFIX",
     "RUN_STATUSES",
     "SCHEMA_VERSION",
     "TASK_STATUSES",
     "WORKER_OUTCOMES",
+    "MessageAddress",
     "OrchestrationError",
     "OrchestrationStore",
     "SettlementPlan",
@@ -104,9 +118,12 @@ __all__ = [
     "classify_liveness",
     "deps_satisfied",
     "duration_seconds",
+    "is_coordinator_address",
     "iso_after",
     "message_payload",
+    "message_reaches",
     "new_id",
+    "parse_message_address",
     "parse_worker_question",
     "parse_worker_report",
     "plan_settlement",

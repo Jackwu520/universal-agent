@@ -172,6 +172,7 @@ class OrchestrationClient:
         to: str = "",
         message_type: str = "status",
         sender: str = "user",
+        reply_to: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "subject": subject,
@@ -180,7 +181,37 @@ class OrchestrationClient:
             "type": message_type,
             "sender": sender,
         }
+        if reply_to:
+            payload["reply_to"] = reply_to
         return self.request("POST", f"/sessions/{_seg(session_id)}/orchestration/messages", payload)
+
+    def inbox(
+        self,
+        session_id: str,
+        *,
+        reader: str = "user",
+        peek: bool = False,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        query = urllib.parse.urlencode(
+            {
+                "reader": reader,
+                "peek": "true" if peek else "false",
+                "limit": max(1, int(limit)),
+            }
+        )
+        return self.request("GET", f"/sessions/{_seg(session_id)}/orchestration/inbox?{query}")
+
+    def ack_message(
+        self,
+        session_id: str,
+        message_id: str,
+        *,
+        reader: str = "user",
+        ack: bool = True,
+    ) -> dict[str, Any]:
+        path = f"/sessions/{_seg(session_id)}/orchestration/messages/{_seg(message_id)}/ack"
+        return self.request("POST", path, {"reader": reader, "ack": ack})
 
     def list_questions(self, session_id: str, *, status: str | None = None) -> dict[str, Any]:
         path = f"/sessions/{_seg(session_id)}/orchestration/questions"

@@ -124,7 +124,18 @@ def test_cli_runner_orchestration_report_help(tmp_path: Path) -> None:
     env = _cli_env_override(tmp_path)
     group_help = runner.invoke(app, ["orchestration", "--help"], env=env)
     assert group_help.exit_code == 0, group_help.output
-    for name in ("report", "ask", "status", "questions", "answer", "task", "gate", "message"):
+    for name in (
+        "report",
+        "ask",
+        "check",
+        "send",
+        "status",
+        "questions",
+        "answer",
+        "task",
+        "gate",
+        "message",
+    ):
         assert name in group_help.output
     report_help = runner.invoke(app, ["orchestration", "report", "--help"], env=env)
     assert report_help.exit_code == 0, report_help.output
@@ -138,6 +149,14 @@ def test_cli_runner_orchestration_report_help(tmp_path: Path) -> None:
     assert answer_help.exit_code == 0, answer_help.output
     for option in ("--answer", "--by"):
         assert option in answer_help.output
+    check_help = runner.invoke(app, ["orchestration", "check", "--help"], env=env)
+    assert check_help.exit_code == 0, check_help.output
+    for option in ("--dispatch", "--reader", "--peek", "--ack", "--limit", "--json"):
+        assert option in check_help.output
+    send_help = runner.invoke(app, ["orchestration", "send", "--help"], env=env)
+    assert send_help.exit_code == 0, send_help.output
+    for option in ("--dispatch", "--subject", "--body", "--type", "--to", "--reply-to"):
+        assert option in send_help.output
 
 
 def test_cli_runner_orchestration_control_help(tmp_path: Path) -> None:
@@ -149,7 +168,8 @@ def test_cli_runner_orchestration_control_help(tmp_path: Path) -> None:
         ("task", "output"): (),
         ("gate", "create"): ("--question", "--options"),
         ("gate", "resolve"): ("--resolution",),
-        ("message", "send"): ("--subject", "--body", "--to", "--type"),
+        ("message", "send"): ("--subject", "--body", "--to", "--type", "--reply-to"),
+        ("message", "ack"): ("--reader", "--json"),
     }
     for (group, command), options in expectations.items():
         result = runner.invoke(app, ["orchestration", group, command, "--help"], env=env)

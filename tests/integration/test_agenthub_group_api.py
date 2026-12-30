@@ -2871,3 +2871,543 @@ async def test_orchestration_question_routes_via_token_and_admin(tmp_path: Path)
         )
         assert expired.status_code == 409
         assert expired.json()["detail"]["code"] == "QUESTION_EXPIRED"
+
+
+async def test_orchestration_message_delivery_admin_and_worker_channels(tmp_path: Path) -> None:
+    """消息投递语义（#23）：管理员/worker 通道的地址解析、收件箱逐读者已读、ack 与线程。"""
+    executable = _fake_cli(tmp_path)
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    data_dir = tmp_path / ".ua"
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="消息语义群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+        store = OrchestrationStore(data_dir)
+        try:
+            token = store.report_token()
+            run = store.ensure_run(sid, objective="消息语义")
+            store.create_task(run["id"], "在途任务", task_id="msg1")
+            active = store.start_dispatch(
+                run["id"], "msg1", session_id=sid, participant="cli:claude-code", mode="readonly"
+            )
+            store.create_task(run["id"], "已结束任务", task_id="msg2")
+            done = store.start_dispatch(
+                run["id"], "msg2", session_id=sid, participant="cli:claude-code", mode="readonly"
+            )
+            store.settle_dispatch(
+                done["id"],
+                report=WorkerReport(outcome="succeeded", summary="做完了"),
+                turn_status="completed",
+            )
+        finally:
+            store.close()
+
+        msgs_url = f"/sessions/{sid}/orchestration/messages"
+
+        # —— 管理员发送：地址解析与校验矩阵 ——
+        bad_participant = client.post(
+            msgs_url, json={"subject": "x", "to": "nobody"}, headers=headers
+        )
+        assert bad_participant.status_code == 400
+        assert bad_participant.json()["detail"]["code"] == "INVALID_ADDRESS"
+        for raw_to in ("run:", "dispatch:"):
+            bad_short = client.post(msgs_url, json={"subject": "x", "to": raw_to}, headers=headers)
+            assert bad_short.status_code == 400, raw_to
+            assert bad_short.json()["detail"]["code"] == "INVALID_ADDRESS"
+        unknown_run = client.post(
+            msgs_url, json={"subject": "x", "to": "run:run_missing"}, headers=headers
+        )
+        assert unknown_run.status_code == 404
+        assert unknown_run.json()["detail"]["code"] == "RUN_NOT_FOUND"
+        unknown_dispatch = client.post(
+            msgs_url, json={"subject": "x", "to": "dispatch:dsp_missing"}, headers=headers
+        )
+        assert unknown_dispatch.status_code == 404
+        assert unknown_dispatch.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+        closed_dispatch = client.post(
+            msgs_url,
+            json={"subject": "x", "to": f"dispatch:{done['id']}"},
+            headers=headers,
+        )
+        assert closed_dispatch.status_code == 409
+        assert closed_dispatch.json()["detail"]["code"] == "DISPATCH_NOT_ACTIVE"
+        for group_to in ("@all", ""):
+            worker_done = client.post(
+                msgs_url,
+                json={"subject": "x", "type": "worker_done", "to": group_to},
+                headers=headers,
+            )
+            assert worker_done.status_code == 400, group_to
+            assert worker_done.json()["detail"]["code"] == "INVALID_ADDRESS"
+        bad_reply = client.post(
+            msgs_url,
+            json={"subject": "x", "to": "user", "reply_to": "msg_missing"},
+            headers=headers,
+        )
+        assert bad_reply.status_code == 404
+        assert bad_reply.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+
+        default_sent = client.post(
+            msgs_url, json={"subject": "默认广播", "body": "看齐"}, headers=headers
+        )
+        assert default_sent.status_code == 200, default_sent.text
+        default_body = default_sent.json()
+        default_msg = default_body["message"]
+        assert default_msg["to"] == f"run:{run['id']}"
+        assert default_msg["from"] == "user" and default_msg["type"] == "status"
+        assert not default_msg["read"]
+        assert default_body["deliveries"] == []
+
+        dispatch_sent = client.post(
+            msgs_url,
+            json={
+                "subject": "补充要求",
+                "body": "先写测试",
+                "to": f"dispatch:{active['id']}",
+            },
+            headers=headers,
+        )
+        assert dispatch_sent.status_code == 200, dispatch_sent.text
+        dispatch_body = dispatch_sent.json()
+        sent_msg = dispatch_body["message"]
+        assert sent_msg["to"] == f"dispatch:{active['id']}"
+        assert dispatch_body["deliveries"] == [
+            {
+                "dispatch_id": active["id"],
+                "participant": "cli:claude-code",
+                "dispatch_status": "dispatched",
+                "pending_question": None,
+                "wake_requested": False,
+            }
+        ]
+
+        all_sent = client.post(
+            msgs_url,
+            json={"subject": "全体通知", "body": "注意时间", "to": "@all"},
+            headers=headers,
+        )
+        assert all_sent.status_code == 200, all_sent.text
+        all_msg = all_sent.json()["message"]
+        assert all_msg["to"] == "@all"
+        coord_sent = client.post(
+            msgs_url,
+            json={"subject": "给协调者", "to": "user", "sender": "reviewer"},
+            headers=headers,
+        )
+        assert coord_sent.status_code == 200, coord_sent.text
+        coord_msg = coord_sent.json()["message"]
+        assert coord_msg["to"] == "user" and coord_msg["from"] == "reviewer"
+        ref_sent = client.post(
+            msgs_url, json={"subject": "给参与者", "to": "@claude-code"}, headers=headers
+        )
+        assert ref_sent.status_code == 200, ref_sent.text
+        ref_msg = ref_sent.json()["message"]
+        assert ref_msg["to"] == "cli:claude-code"
+
+        # —— 管理员收件箱：按读者隔离，peek 不消费 ——
+        inbox_url = f"/sessions/{sid}/orchestration/inbox"
+        dispatch_peek = client.get(
+            inbox_url,
+            params={"reader": f"dispatch:{active['id']}", "peek": "true"},
+            headers=headers,
+        )
+        assert dispatch_peek.status_code == 200, dispatch_peek.text
+        dispatch_peek_body = dispatch_peek.json()
+        assert dispatch_peek_body["reader"] == f"dispatch:{active['id']}"
+        dispatch_ids = [m["id"] for m in dispatch_peek_body["messages"]]
+        for expected_id in (sent_msg["id"], default_msg["id"], all_msg["id"], ref_msg["id"]):
+            assert expected_id in dispatch_ids
+        assert coord_msg["id"] not in dispatch_ids
+        # 自己发的消息不回显：协调者广播不会进协调者收件箱；worker 收尾邮件进。
+        user_peek = client.get(
+            inbox_url, params={"reader": "user", "peek": "true"}, headers=headers
+        )
+        assert user_peek.status_code == 200, user_peek.text
+        assert user_peek.json()["reader"] == "user"
+        user_messages = user_peek.json()["messages"]
+        assert coord_msg["id"] in [m["id"] for m in user_messages]
+        assert {m["subject"] for m in user_messages} == {"worker_done: succeeded", "给协调者"}
+        no_dispatch_reader = client.get(
+            inbox_url, params={"reader": "dispatch:dsp_missing", "peek": "true"}, headers=headers
+        )
+        assert no_dispatch_reader.status_code == 404
+        assert no_dispatch_reader.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+        unknown_reader = client.get(
+            inbox_url, params={"reader": "nobody", "peek": "true"}, headers=headers
+        )
+        assert unknown_reader.status_code == 400
+        assert unknown_reader.json()["detail"]["code"] == "UNKNOWN_PARTICIPANT"
+
+        # —— worker 内部通道：令牌鉴权 ——
+        token_headers = {"x-ua-orch-token": token}
+        inbox_internal = f"/internal/orchestration/dispatches/{active['id']}/inbox"
+        ack_internal = f"/internal/orchestration/messages/{sent_msg['id']}/ack"
+        send_internal = f"/internal/orchestration/dispatches/{active['id']}/messages"
+        for bad_token in (None, "", "wrong-token"):
+            bad_headers = {"x-ua-orch-token": bad_token} if bad_token is not None else {}
+            for method, url, body in (
+                ("get", inbox_internal, None),
+                ("post", ack_internal, {"dispatch_id": active["id"]}),
+                ("post", send_internal, {"subject": "x"}),
+            ):
+                resp = getattr(client, method)(
+                    url, headers=bad_headers, **({"json": body} if body is not None else {})
+                )
+                assert resp.status_code == 403, f"{method} {url}: {resp.text}"
+                assert resp.json()["detail"]["code"] == "ORCH_TOKEN_INVALID"
+
+        worker_peek = client.get(inbox_internal, params={"peek": "true"}, headers=token_headers)
+        assert worker_peek.status_code == 200, worker_peek.text
+        worker_peek_body = worker_peek.json()
+        assert worker_peek_body["dispatch_id"] == active["id"]
+        assert worker_peek_body["reader"] == f"dispatch:{active['id']}"
+        worker_ids = [m["id"] for m in worker_peek_body["messages"]]
+        assert worker_peek_body["count"] == len(worker_ids)
+        for expected_id in (sent_msg["id"], default_msg["id"], all_msg["id"]):
+            assert expected_id in worker_ids
+        assert coord_msg["id"] not in worker_ids
+        worker_take = client.get(inbox_internal, headers=token_headers)
+        assert worker_take.status_code == 200
+        assert [m["id"] for m in worker_take.json()["messages"]] == worker_ids
+        worker_again = client.get(inbox_internal, headers=token_headers)
+        assert worker_again.status_code == 200 and worker_again.json()["messages"] == []
+        unknown_dispatch_inbox = client.get(
+            "/internal/orchestration/dispatches/dsp_missing/inbox", headers=token_headers
+        )
+        assert unknown_dispatch_inbox.status_code == 404
+        assert unknown_dispatch_inbox.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+
+        # worker 按派发身份 ack：幂等、逐读者回执；不在该派发收件箱的消息 404。
+        acked = client.post(
+            f"/internal/orchestration/messages/{sent_msg['id']}/ack",
+            json={"dispatch_id": active["id"]},
+            headers=token_headers,
+        )
+        assert acked.status_code == 200, acked.text
+        acked_body = acked.json()
+        assert acked_body["reader"] == f"dispatch:{active['id']}"
+        assert acked_body["message"]["read"]
+        receipt = next(
+            r for r in acked_body["receipts"] if r["reader"] == f"dispatch:{active['id']}"
+        )
+        assert receipt["acked_at"] is not None and receipt["read_at"] is not None
+        acked_again = client.post(
+            f"/internal/orchestration/messages/{sent_msg['id']}/ack",
+            json={"dispatch_id": active["id"]},
+            headers=token_headers,
+        )
+        assert acked_again.status_code == 200
+        assert acked_again.json()["receipts"] == acked_body["receipts"]
+        unknown_msg_ack = client.post(
+            "/internal/orchestration/messages/msg_missing/ack",
+            json={"dispatch_id": active["id"]},
+            headers=token_headers,
+        )
+        assert unknown_msg_ack.status_code == 404
+        assert unknown_msg_ack.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+        unknown_dispatch_ack = client.post(
+            f"/internal/orchestration/messages/{sent_msg['id']}/ack",
+            json={"dispatch_id": "dsp_missing"},
+            headers=token_headers,
+        )
+        assert unknown_dispatch_ack.status_code == 404
+        assert unknown_dispatch_ack.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+
+        # worker 发消息：按派发身份发言；地址、线程与在途校验。
+        to_coord = client.post(
+            send_internal,
+            json={"subject": "进展", "body": "完成一半", "to": "user"},
+            headers=token_headers,
+        )
+        assert to_coord.status_code == 200, to_coord.text
+        worker_msg = to_coord.json()["message"]
+        assert worker_msg["from"] == "cli:claude-code" and worker_msg["to"] == "user"
+        assert worker_msg["payload"]["dispatch_id"] == active["id"]
+        assert worker_msg["payload"]["task_id"] == "msg1"
+        assert worker_msg["reply_to"] is None
+        own_msg_ack = client.post(
+            f"/internal/orchestration/messages/{worker_msg['id']}/ack",
+            json={"dispatch_id": active["id"]},
+            headers=token_headers,
+        )
+        assert own_msg_ack.status_code == 404
+        assert own_msg_ack.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+
+        for raw_to, expected_to in (
+            ("@all", "@all"),
+            (f"run:{run['id']}", f"run:{run['id']}"),
+            (f"dispatch:{active['id']}", f"dispatch:{active['id']}"),
+            ("cli:claude-code", "cli:claude-code"),
+            ("", "user"),
+        ):
+            sent_worker = client.post(
+                send_internal,
+                json={"subject": "进展", "to": raw_to, "reply_to": sent_msg["id"]},
+                headers=token_headers,
+            )
+            assert sent_worker.status_code == 200, f"{raw_to}: {sent_worker.text}"
+            assert sent_worker.json()["message"]["to"] == expected_to
+            assert sent_worker.json()["message"]["reply_to"] == sent_msg["id"]
+        worker_bad_run = client.post(
+            send_internal, json={"subject": "x", "to": "run:missing"}, headers=token_headers
+        )
+        assert worker_bad_run.status_code == 404
+        assert worker_bad_run.json()["detail"]["code"] == "RUN_NOT_FOUND"
+        worker_bad_dispatch = client.post(
+            send_internal,
+            json={"subject": "x", "to": "dispatch:dsp_missing"},
+            headers=token_headers,
+        )
+        assert worker_bad_dispatch.status_code == 404
+        assert worker_bad_dispatch.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+        worker_closed = client.post(
+            send_internal,
+            json={"subject": "x", "to": f"dispatch:{done['id']}"},
+            headers=token_headers,
+        )
+        assert worker_closed.status_code == 409
+        assert worker_closed.json()["detail"]["code"] == "DISPATCH_NOT_ACTIVE"
+        for bad_to in ("nobody", "@claude-code"):
+            worker_bad_addr = client.post(
+                send_internal, json={"subject": "x", "to": bad_to}, headers=token_headers
+            )
+            assert worker_bad_addr.status_code == 400, bad_to
+            assert worker_bad_addr.json()["detail"]["code"] == "INVALID_ADDRESS"
+        worker_bad_reply = client.post(
+            send_internal,
+            json={"subject": "x", "to": "user", "reply_to": "msg_missing"},
+            headers=token_headers,
+        )
+        assert worker_bad_reply.status_code == 404
+        assert worker_bad_reply.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+        worker_done_type = client.post(
+            send_internal, json={"subject": "x", "type": "worker_done"}, headers=token_headers
+        )
+        assert worker_done_type.status_code == 422
+        unknown_dispatch_send = client.post(
+            "/internal/orchestration/dispatches/dsp_missing/messages",
+            json={"subject": "x"},
+            headers=token_headers,
+        )
+        assert unknown_dispatch_send.status_code == 404
+        assert unknown_dispatch_send.json()["detail"]["code"] == "DISPATCH_NOT_FOUND"
+        closed_dispatch_send = client.post(
+            f"/internal/orchestration/dispatches/{done['id']}/messages",
+            json={"subject": "x"},
+            headers=token_headers,
+        )
+        assert closed_dispatch_send.status_code == 409
+        assert closed_dispatch_send.json()["detail"]["code"] == "DISPATCH_NOT_ACTIVE"
+
+        # —— 管理员 ack：只在读者收件箱内可确认；逐读者回执可见 ——
+        ack_url = f"/sessions/{sid}/orchestration/messages"
+        ack_user = client.post(
+            f"{ack_url}/{coord_msg['id']}/ack",
+            json={"reader": "user", "ack": True},
+            headers=headers,
+        )
+        assert ack_user.status_code == 200, ack_user.text
+        assert ack_user.json()["reader"] == "user"
+        user_receipt = next(r for r in ack_user.json()["receipts"] if r["reader"] == "user")
+        assert user_receipt["acked_at"] is not None
+        not_in_inbox = client.post(
+            f"{ack_url}/{sent_msg['id']}/ack",
+            json={"reader": "user"},
+            headers=headers,
+        )
+        assert not_in_inbox.status_code == 404
+        assert not_in_inbox.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+        unknown_ack_msg = client.post(
+            f"{ack_url}/msg_missing/ack", json={"reader": "user"}, headers=headers
+        )
+        assert unknown_ack_msg.status_code == 404
+        assert unknown_ack_msg.json()["detail"]["code"] == "MESSAGE_NOT_FOUND"
+        ack_by_dispatch_reader = client.post(
+            f"{ack_url}/{coord_msg['id']}/ack",
+            json={"reader": f"dispatch:{active['id']}"},
+            headers=headers,
+        )
+        assert ack_by_dispatch_reader.status_code == 404
+
+
+async def test_orchestration_message_waiting_delivery_reply_to_and_resume_prompt(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """ask 与消息联动（#23）：等待答复期间的消息不打断，答复（可 reply_to 自动答复）唤醒时一并投递。"""
+    executable = _fake_cli(tmp_path)
+    monkeypatch.setenv("UA_ORCH_SUPERVISOR_INTERVAL", "0.05")
+    monkeypatch.setenv("UA_FAKE_CLI_LOG", str(tmp_path / "cli.jsonl"))
+    app = await _build_app(tmp_path, [_card("claude-code", "Claude Code", executable)])
+    headers = {"x-ua-control-token": app.state.admin_token}  # type: ignore[attr-defined]
+    data_dir = tmp_path / ".ua"
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        created = client.post(
+            "/sessions",
+            json=_group_body([{"agent_id": "cli:claude-code"}], title="消息联动群"),
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+
+        first = client.post(
+            f"/sessions/{sid}/group/dispatch",
+            json={"prompt": "@claude-code REPORT_OK ASK_ME 先问再做"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        outcome = first.json()["results"][0]
+        assert outcome["report"] is None
+        asked = outcome["question"]
+        assert asked["status"] == "pending"
+
+        view = client.get(f"/sessions/{sid}/orchestration", headers=headers).json()
+        task = next(item for item in view["tasks"] if "ASK_ME" in (item["spec"] or ""))
+        dispatch = task["dispatches"][0]
+        assert dispatch["status"] == "waiting"
+        question_mail = next(m for m in view["messages"] if m["type"] == "question")
+        assert question_mail["payload"]["question_id"] == asked["id"]
+        run_id = view["run"]["id"]
+
+        # 同 run 再挂一个在途派发：验证「回复提问时不能指定别的派发」。
+        store = OrchestrationStore(data_dir)
+        try:
+            store.create_task(run_id, "并行任务", task_id="parallel1")
+            other = store.start_dispatch(
+                run_id,
+                "parallel1",
+                session_id=sid,
+                participant="cli:claude-code",
+                mode="readonly",
+            )
+        finally:
+            store.close()
+
+        msgs_url = f"/sessions/{sid}/orchestration/messages"
+        wrong_target = client.post(
+            msgs_url,
+            json={
+                "subject": "答复",
+                "body": "方案A",
+                "to": f"dispatch:{other['id']}",
+                "reply_to": question_mail["id"],
+            },
+            headers=headers,
+        )
+        assert wrong_target.status_code == 400
+        assert wrong_target.json()["detail"]["code"] == "INVALID_ADDRESS"
+        still_pending = client.get(
+            f"/sessions/{sid}/orchestration/questions?status=pending", headers=headers
+        )
+        assert still_pending.json()["questions"][0]["id"] == asked["id"]
+
+        # 等待答复期间给该派发/群组发消息：不打断（等答复一并投递）。
+        to_dispatch = client.post(
+            msgs_url,
+            json={
+                "subject": "补充要求",
+                "body": "先写测试",
+                "to": f"dispatch:{dispatch['id']}",
+            },
+            headers=headers,
+        )
+        assert to_dispatch.status_code == 200, to_dispatch.text
+        to_dispatch_body = to_dispatch.json()
+        extra_msg = to_dispatch_body["message"]
+        assert to_dispatch_body["deliveries"] == [
+            {
+                "dispatch_id": dispatch["id"],
+                "participant": "cli:claude-code",
+                "dispatch_status": "waiting",
+                "pending_question": asked["id"],
+                "wake_requested": False,
+            }
+        ]
+        to_all = client.post(
+            msgs_url,
+            json={"subject": "群里通知", "body": "注意时间", "to": "@all"},
+            headers=headers,
+        )
+        assert to_all.status_code == 200, to_all.text
+        all_delivery = [
+            item for item in to_all.json()["deliveries"] if item["dispatch_id"] == dispatch["id"]
+        ]
+        assert all_delivery and all_delivery[0]["pending_question"] == asked["id"]
+        assert all_delivery[0]["wake_requested"] is False
+
+        await asyncio.sleep(0.3)
+        assert len(_jsonl(tmp_path / "cli.jsonl")) == 1
+
+        # 用消息回复提问邮件 = 自动答复并唤醒同一 worker。
+        auto = client.post(
+            msgs_url,
+            json={"subject": "答复", "body": "方案A", "reply_to": question_mail["id"]},
+            headers=headers,
+        )
+        assert auto.status_code == 200, auto.text
+        auto_body = auto.json()
+        assert auto_body["auto_answered"] == asked["id"]
+        assert auto_body["question"]["status"] == "answered"
+        assert auto_body["question"]["answer"] == "方案A"
+        assert auto_body["message"]["reply_to"] == question_mail["id"]
+        assert auto_body["dispatch"]["id"] == dispatch["id"]
+        assert auto_body["task"]["id"] == task["id"]
+        assert auto_body["deliveries"][0]["dispatch_id"] == dispatch["id"]
+        assert auto_body["deliveries"][0]["wake_requested"] is True
+
+        def completed_later(payload: dict[str, Any]) -> bool:
+            tasks = {item["id"]: item for item in payload["tasks"]}
+            target = tasks.get(task["id"])
+            return target is not None and target["status"] == "completed"
+
+        final = await _wait_orchestration(client, sid, headers, completed_later)
+        final_task = next(item for item in final["tasks"] if item["id"] == task["id"])
+        assert len(final_task["dispatches"]) == 1
+        final_dispatch = final_task["dispatches"][0]
+        assert final_dispatch["id"] == dispatch["id"]
+        assert final_dispatch["attempt"] == 1
+        assert final_dispatch["status"] == "completed"
+        assert final_dispatch["outcome"] == "succeeded"
+        assert final_task["result"] == "已完成评审"
+        assert any(
+            m["type"] == "status"
+            and m["to"] == "cli:claude-code"
+            and m["reply_to"] == question_mail["id"]
+            and "方案A" in m["body"]
+            for m in final["messages"]
+        )
+
+        # 续跑提示词同时带上答复与等待期间收到的消息。
+        invocations = _jsonl(tmp_path / "cli.jsonl")
+        assert len(invocations) == 2
+        assert "--resume" in invocations[1]["args"]
+        resume_prompt = invocations[1]["prompt"]
+        assert "【提问已获答复】" in resume_prompt and "方案A" in resume_prompt
+        assert "【等待期间收到的消息】" in resume_prompt
+        assert "补充要求" in resume_prompt and "先写测试" in resume_prompt
+        assert "群里通知" in resume_prompt and "注意时间" in resume_prompt
+        assert "worker_done" not in resume_prompt
+
+        # 随答复投递过的消息已为该派发读者落已读回执。
+        store = OrchestrationStore(data_dir)
+        try:
+            receipts = store.message_receipts(extra_msg["id"])
+        finally:
+            store.close()
+        worker_receipt = next(r for r in receipts if r["reader"] == f"dispatch:{dispatch['id']}")
+        assert worker_receipt["read_at"] is not None
+
+        # 群聊记录里带上「给 … 的消息」提示，且不出现提问块标记。
+        detail = client.get(f"/sessions/{sid}", headers=headers)
+        assert detail.status_code == 200, detail.text
+        events = detail.json().get("events", [])
+        assert any(
+            "（给 " in json.dumps(e, ensure_ascii=False)
+            and "的消息）" in json.dumps(e, ensure_ascii=False)
+            for e in events
+        )
+        assert all("===WORKER_QUESTION===" not in json.dumps(e, ensure_ascii=False) for e in events)

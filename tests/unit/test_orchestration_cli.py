@@ -544,3 +544,182 @@ def test_cli_questions_and_answer_subcommands(
     request = stub_backend.recorded[-1]
     assert request["path"] == "/sessions/s1/orchestration/questions/q1/answer"
     assert request["body"] == {"answer": "方案A", "answered_by": "user"}
+
+
+def test_client_inbox_ack_and_reply_to(tmp_path: Path, stub_backend: _StubBackend) -> None:
+    _write_backend(tmp_path, stub_backend.port, "tok-1")
+    client = OrchestrationClient(data_dir=tmp_path)
+
+    stub_backend.response_body = {"run": {"id": "run_1"}, "reader": "user", "messages": []}
+    client.inbox("s1", reader="dispatch:dsp_1", peek=True, limit=5)
+    request = stub_backend.recorded[-1]
+    assert request["method"] == "GET"
+    assert request["path"] == (
+        "/sessions/s1/orchestration/inbox?reader=dispatch%3Adsp_1&peek=true&limit=5"
+    )
+    assert request["headers"]["x-ua-control-token"] == "tok-1"
+
+    client.inbox("s1")
+    assert stub_backend.recorded[-1]["path"] == (
+        "/sessions/s1/orchestration/inbox?reader=user&peek=false&limit=100"
+    )
+
+    stub_backend.response_body = {"message": {"id": "msg_1", "read": True}, "reader": "user"}
+    client.ack_message("s1", "msg_1", reader="cli:codex")
+    request = stub_backend.recorded[-1]
+    assert (request["method"], request["path"]) == (
+        "POST",
+        "/sessions/s1/orchestration/messages/msg_1/ack",
+    )
+    assert request["body"] == {"reader": "cli:codex", "ack": True}
+
+    client.send_message("s1", subject="答复", body="方案A", reply_to="msg_0")
+    request = stub_backend.recorded[-1]
+    assert request["body"]["reply_to"] == "msg_0"
+
+
+def test_cli_check_send_ack_and_delivery_hints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_backend: _StubBackend
+) -> None:
+    _write_backend(tmp_path, stub_backend.port)
+
+    # 无参数：提示用法并非零退出。
+    missing = _invoke(monkeypatch, tmp_path, "orchestration", "check")
+    assert missing.exit_code == 1
+    assert "--dispatch" in missing.output
+
+    stub_backend.response_body = {"run": {"id": "run_1"}, "reader": "user", "messages": []}
+    empty = _invoke(monkeypatch, tmp_path, "orchestration", "check", "s1")
+    assert empty.exit_code == 0, empty.output
+    assert "没有新消息" in empty.output
+    assert stub_backend.recorded[-1]["path"] == (
+        "/sessions/s1/orchestration/inbox?reader=user&peek=false&limit=100"
+    )
+
+    stub_backend.response_body = {
+        "run": {"id": "run_1"},
+        "reader": "user",
+        "messages": [
+            {
+                "id": "msg_1",
+                "type": "question",
+                "from": "cli:a",
+                "to": "user",
+                "subject": "用哪个方案？",
+                "body": "选 A 还是 B",
+                "reply_to": None,
+            },
+            {
+                "id": "msg_2",
+                "type": "status",
+                "from": "cli:b",
+                "to": "user",
+                "subject": "进展",
+                "body": "",
+                "reply_to": "msg_1",
+            },
+        ],
+    }
+    listed = _invoke(monkeypatch, tmp_path, "orchestration", "check", "s1")
+    assert listed.exit_code == 0, listed.output
+    assert "[question] msg_1  cli:a → user  用哪个方案？" in listed.output
+    assert "  选 A 还是 B" in listed.output
+    assert "reply_to=msg_1" in listed.output
+
+    # --ack：逐条确认收到（使用服务端返回的规范 reader）。
+    acked = _invoke(monkeypatch, tmp_path, "orchestration", "check", "s1", "--ack")
+    assert acked.exit_code == 0, acked.output
+    assert "已确认 2 条消息" in acked.output
+    ack_requests = [item for item in stub_backend.recorded if item["path"].endswith("/ack")]
+    assert [item["path"] for item in ack_requests] == [
+        "/sessions/s1/orchestration/messages/msg_1/ack",
+        "/sessions/s1/orchestration/messages/msg_2/ack",
+    ]
+    assert ack_requests[0]["body"] == {"reader": "user", "ack": True}
+
+    # message send --reply-to + 自动答复/等待提示。
+    stub_backend.response_body = {
+        "message": {"id": "msg_9", "type": "status", "to": "cli:a"},
+        "auto_answered": "q1",
+        "deliveries": [
+            {
+                "dispatch_id": "dsp_1",
+                "dispatch_status": "waiting",
+                "pending_question": None,
+                "wake_requested": True,
+            }
+        ],
+    }
+    replied = _invoke(
+        monkeypatch,
+        tmp_path,
+        "orchestration",
+        "message",
+        "send",
+        "s1",
+        "--subject",
+        "答复",
+        "--body",
+        "方案A",
+        "--to",
+        "dispatch:dsp_1",
+        "--reply-to",
+        "msg_1",
+    )
+    assert replied.exit_code == 0, replied.output
+    assert "已记录消息 msg_9" in replied.output
+    assert "已作为提问 q1 的答复" in replied.output
+    assert "已安排唤醒" in replied.output
+    request = stub_backend.recorded[-1]
+    assert request["body"]["reply_to"] == "msg_1"
+    assert request["body"]["to"] == "dispatch:dsp_1"
+
+    stub_backend.response_body = {
+        "message": {"id": "msg_10", "type": "status", "to": "dispatch:dsp_1"},
+        "deliveries": [
+            {
+                "dispatch_id": "dsp_1",
+                "dispatch_status": "waiting",
+                "pending_question": "q2",
+                "wake_requested": False,
+            }
+        ],
+    }
+    queued = _invoke(
+        monkeypatch,
+        tmp_path,
+        "orchestration",
+        "message",
+        "send",
+        "s1",
+        "--subject",
+        "补充",
+        "--to",
+        "dispatch:dsp_1",
+    )
+    assert queued.exit_code == 0, queued.output
+    assert "正等待提问 q2" in queued.output
+    assert "随答复一并投递" in queued.output
+
+    # message ack 子命令。
+    stub_backend.response_body = {
+        "message": {"id": "msg_1", "read": True},
+        "reader": "cli:a",
+        "receipts": [],
+    }
+    acked_one = _invoke(
+        monkeypatch,
+        tmp_path,
+        "orchestration",
+        "message",
+        "ack",
+        "s1",
+        "msg_1",
+        "--reader",
+        "cli:a",
+    )
+    assert acked_one.exit_code == 0, acked_one.output
+    assert "已确认消息 msg_1（reader=cli:a）" in acked_one.output
+    request = stub_backend.recorded[-1]
+    assert request["path"] == "/sessions/s1/orchestration/messages/msg_1/ack"
+    assert request["body"] == {"reader": "cli:a", "ack": True}

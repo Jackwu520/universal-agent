@@ -509,7 +509,7 @@ def list_skills() -> None:
 
 orchestration_cli = typer.Typer(
     add_completion=False,
-    help="多智能体编排：worker 上报/提问，控制面状态/任务/门禁/消息/答复",
+    help="多智能体编排：worker 上报/提问/查消息/发消息，控制面状态/任务/门禁/消息/答复",
 )
 
 
@@ -576,6 +576,125 @@ def orchestration_ask(
     raise typer.Exit(2)
 
 
+def _print_orch_messages(messages: list[Any], acked: int = 0) -> None:
+    """打印收件箱消息列表：类型/消息 id/收发方/主题/线程/正文。"""
+    if not messages:
+        typer.echo("没有新消息")
+        return
+    for raw in messages:
+        item = raw if isinstance(raw, dict) else {}
+        reply = f"  reply_to={item.get('reply_to')}" if item.get("reply_to") else ""
+        typer.echo(
+            f"[{item.get('type')}] {item.get('id')}  {item.get('from')} → {item.get('to')}"
+            f"  {item.get('subject')}{reply}"
+        )
+        body = str(item.get("body") or "").strip()
+        if body:
+            typer.echo("  " + body.replace("\n", "\n  "))
+    if acked:
+        typer.echo(f"已确认 {acked} 条消息")
+
+
+@orchestration_cli.command("check")
+def orchestration_check(
+    session_id: Annotated[
+        str | None,
+        typer.Argument(help="群聊会话 ID（管理员/协调者查收件箱；worker 改用 --dispatch）"),
+    ] = None,
+    dispatch: Annotated[
+        str | None, typer.Option("--dispatch", help="派发 id（dsp_...；worker 通道）")
+    ] = None,
+    reader: Annotated[
+        str,
+        typer.Option("--reader", help="读者：参与者引用 / dispatch:<id> / user（默认协调者）"),
+    ] = "user",
+    peek: Annotated[bool, typer.Option("--peek", help="只看不标记已读")] = False,
+    ack: Annotated[bool, typer.Option("--ack", help="同时确认收到（ack）")] = False,
+    limit: Annotated[int, typer.Option("--limit", help="最多读取条数")] = 100,
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """查看发给自己的未读编排消息（默认读取即标记已读；--ack 同时确认收到）。"""
+    if dispatch and session_id:
+        typer.echo("--dispatch 与 session_id 只能给一个", err=True)
+        raise typer.Exit(1)
+    if dispatch:
+        from universal_agent.interfaces.cli.orchestration_report import (
+            check_orchestration_inbox,
+        )
+
+        try:
+            data = check_orchestration_inbox(dispatch, peek=peek, ack=ack, limit=limit)
+        except RuntimeError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        messages = data.get("messages") or []
+    elif session_id:
+        from universal_agent.interfaces.cli.orchestration_client import OrchestrationClient
+
+        def _run_admin(client: OrchestrationClient) -> dict[str, Any]:
+            result = client.inbox(session_id, reader=reader, peek=peek, limit=limit)
+            if ack:
+                canonical = str(result.get("reader") or reader)
+                count = 0
+                for item in result.get("messages") or []:
+                    message_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+                    if message_id:
+                        client.ack_message(session_id, message_id, reader=canonical)
+                        count += 1
+                result["acked"] = count
+            return result
+
+        data = _orch_call(_run_admin)
+        messages = data.get("messages") or []
+    else:
+        typer.echo(
+            "请给出群聊会话 ID（管理员/协调者），或用 --dispatch 以 worker 身份查看收件箱",
+            err=True,
+        )
+        raise typer.Exit(1)
+    if as_json:
+        _emit_json(data if isinstance(data, dict) else {"messages": messages})
+        return
+    _print_orch_messages(messages, acked=int(data.get("acked") or 0))
+
+
+@orchestration_cli.command("send")
+def orchestration_send(
+    dispatch: Annotated[str, typer.Option("--dispatch", help="派发 id（dsp_...）")],
+    subject: Annotated[str, typer.Option("--subject", help="消息主题")],
+    body: Annotated[str, typer.Option("--body", help="消息正文")] = "",
+    message_type: Annotated[
+        str, typer.Option("--type", help="status|escalation|question")
+    ] = "status",
+    to: Annotated[
+        str,
+        typer.Option("--to", help="收件人：run:<id> / dispatch:<id> / @all / 协调者；空=协调者"),
+    ] = "",
+    reply_to: Annotated[
+        str | None, typer.Option("--reply-to", help="回复的消息 id（msg_...）")
+    ] = None,
+) -> None:
+    """worker 通道：按派发身份给协调者/群聊发消息（收尾仍用 report/收尾块）。"""
+    from universal_agent.interfaces.cli.orchestration_report import send_orchestration_message
+
+    try:
+        data = send_orchestration_message(
+            dispatch_id=dispatch,
+            subject=subject,
+            body=body,
+            message_type=message_type,
+            to=to,
+            reply_to=reply_to,
+        )
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    message = _as_dict(data.get("message"))
+    typer.echo(
+        f"已发送消息 {message.get('id')}（type={message.get('type')}，to={message.get('to')}）"
+    )
+
+
 def _orch_call(call: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
     """创建编排控制面客户端并调用；失败统一转非零退出码。"""
     from universal_agent.interfaces.cli.orchestration_client import (
@@ -630,9 +749,10 @@ def orchestration_status(
     for item in data.get("questions") or []:
         if item.get("status") != "pending":
             continue
+        msg_ref = f"（消息 {item.get('message_id')}）" if item.get("message_id") else ""
         typer.echo(
             f"  question {item.get('id')}  dispatch={item.get('dispatch_id')}"
-            f"  {item.get('question') or ''}"
+            f"  {item.get('question') or ''}{msg_ref}"
         )
     messages = data.get("messages") or []
     latest = messages[-1].get("subject") if messages else ""
@@ -833,7 +953,11 @@ def orchestration_message_send(
     subject: Annotated[str, typer.Option("--subject", help="消息主题")],
     body: Annotated[str, typer.Option("--body", help="消息正文")] = "",
     to: Annotated[
-        str, typer.Option("--to", help="收件人（参与者 id 或 run:<id>）；空=整个运行")
+        str,
+        typer.Option(
+            "--to",
+            help="收件人：run:<id> / dispatch:<id> / @all / 参与者引用 / 协调者；空=整个运行",
+        ),
     ] = "",
     message_type: Annotated[
         str,
@@ -842,9 +966,15 @@ def orchestration_message_send(
         ),
     ] = "status",
     sender: Annotated[str, typer.Option("--sender", help="发件人标识")] = "user",
+    reply_to: Annotated[
+        str | None,
+        typer.Option(
+            "--reply-to", help="被回复的消息 id（msg_...）；回复待答提问会联动答复并唤醒 worker"
+        ),
+    ] = None,
     as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
 ) -> None:
-    """记录一条编排邮件（收件箱事实，不触发调度）。"""
+    """发一条编排邮件（地址解析 + 收件箱投递；回复待答提问时联动答复唤醒）。"""
     data = _orch_call(
         lambda client: client.send_message(
             session_id,
@@ -853,6 +983,7 @@ def orchestration_message_send(
             to=to,
             message_type=message_type,
             sender=sender,
+            reply_to=reply_to,
         )
     )
     if as_json:
@@ -862,6 +993,35 @@ def orchestration_message_send(
     typer.echo(
         f"已记录消息 {message.get('id')}（type={message.get('type')}，to={message.get('to')}）"
     )
+    if data.get("auto_answered"):
+        typer.echo(f"  （已作为提问 {data.get('auto_answered')} 的答复并唤醒同一 worker）")
+    for raw in data.get("deliveries") or []:
+        item = raw if isinstance(raw, dict) else {}
+        if item.get("pending_question"):
+            typer.echo(
+                f"  （派发 {item.get('dispatch_id')} 正等待提问 {item.get('pending_question')} "
+                "的答复；消息将在答复唤醒时随答复一并投递）"
+            )
+        elif item.get("wake_requested"):
+            typer.echo(f"  （派发 {item.get('dispatch_id')} 等待中，已安排唤醒并投递消息）")
+
+
+@orchestration_message_cli.command("ack")
+def orchestration_message_ack(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    message_id: Annotated[str, typer.Argument(help="消息 id（msg_...）")],
+    reader: Annotated[
+        str, typer.Option("--reader", help="读者：参与者引用 / dispatch:<id> / user")
+    ] = "user",
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """把一条编排邮件标为某读者已读并确认收到（幂等）。"""
+    data = _orch_call(lambda client: client.ack_message(session_id, message_id, reader=reader))
+    if as_json:
+        _emit_json(data)
+        return
+    message = _as_dict(data.get("message"))
+    typer.echo(f"已确认消息 {message.get('id') or message_id}（reader={data.get('reader')}）")
 
 
 orchestration_cli.add_typer(orchestration_task_cli, name="task")

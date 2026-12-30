@@ -1,13 +1,15 @@
 """多智能体编排状态存储（P0 任务层）：独立 SQLite。
 
-表：`orch_runs` / `orch_tasks` / `orch_dispatches` / `orch_messages` / `orch_gates`。
+表：`orch_runs` / `orch_tasks` / `orch_dispatches` / `orch_messages` / `orch_gates` /
+`orch_questions` / `orch_message_receipts`。
 设计取舍：
 
 - 独立 SQLite（`<data_dir>/orchestration.db`）而不是塞进会话 JSONL：这两类事实的生命周期
   不同——会话日志是逐轮追加的对话事实，编排记录是跨会话/可查询的任务状态；
 - 一个锁 + 显式事务，单进程串行写；`journal_mode=WAL` + `busy_timeout` 兜底；
-- `PRAGMA user_version` 做迁移版本（当前 v4：v1 五表、v2 自动派发/退避与令牌、
-  v3 看护心跳/用量/评审意见、v4 Worker 提问 `orch_questions` 与 Dispatch `waiting` 状态）；
+- `PRAGMA user_version` 做迁移版本（当前 v5：v1 五表、v2 自动派发/退避与令牌、
+  v3 看护心跳/用量/评审意见、v4 Worker 提问 `orch_questions` 与 Dispatch `waiting` 状态、
+  v5 邮件 `reply_to` 线程关联与逐读者已读/ack 回执 `orch_message_receipts`）；
 - 所有状态迁移都在本层（`start_dispatch` / `settle_dispatch` / `resolve_gate`），
   调用方只能通过方法改状态，不直接碰 SQL。
 
@@ -40,6 +42,7 @@ from universal_agent.orchestration.core import (
     deps_satisfied,
     duration_seconds,
     iso_after,
+    message_reaches,
     new_id,
     plan_settlement,
     retry_due,
@@ -48,7 +51,7 @@ from universal_agent.orchestration.core import (
 )
 
 DB_FILE_NAME = "orchestration.db"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS orch_runs (
@@ -216,7 +219,22 @@ CREATE INDEX IF NOT EXISTS idx_orch_questions_run ON orch_questions(run_id, crea
 CREATE INDEX IF NOT EXISTS idx_orch_questions_dispatch ON orch_questions(dispatch_id);
 """
 
-_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4}
+# v5（消息投递语义）：邮件 `reply_to` 线程关联、提问记下对应邮件 id、逐读者已读/ack 回执。
+_SCHEMA_V5 = """
+ALTER TABLE orch_messages ADD COLUMN reply_to TEXT;
+ALTER TABLE orch_questions ADD COLUMN message_id TEXT;
+CREATE TABLE IF NOT EXISTS orch_message_receipts (
+  message_id TEXT NOT NULL,
+  reader     TEXT NOT NULL,
+  read_at    TEXT,
+  acked_at   TEXT,
+  PRIMARY KEY (message_id, reader)
+);
+CREATE INDEX IF NOT EXISTS idx_orch_message_receipts_reader
+  ON orch_message_receipts(reader);
+"""
+
+_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4, 5: _SCHEMA_V5}
 
 
 def _now_iso() -> str:
@@ -303,6 +321,7 @@ def _message(row: sqlite3.Row) -> dict[str, Any]:
         "subject": row["subject"],
         "body": row["body"],
         "payload": payload if isinstance(payload, dict) else None,
+        "reply_to": row["reply_to"],
         "read": bool(row["read"]),
         "created_at": row["created_at"],
     }
@@ -337,6 +356,7 @@ def _question(row: sqlite3.Row) -> dict[str, Any]:
         "answer": row["answer"],
         "asked_by": row["asked_by"],
         "answered_by": row["answered_by"],
+        "message_id": row["message_id"],
         "created_at": row["created_at"],
         "answered_at": row["answered_at"],
     }
@@ -491,12 +511,14 @@ class OrchestrationStore:
         subject: str,
         body: str,
         payload: dict[str, Any] | None = None,
+        reply_to: str | None = None,
         now: str,
     ) -> str:
         message_id = new_id("msg")
         conn.execute(
             "INSERT INTO orch_messages (id, run_id, session_id, from_addr, to_addr, type,"
-            " subject, body, payload, read, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            " subject, body, payload, reply_to, read, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
             (
                 message_id,
                 run["id"],
@@ -507,6 +529,7 @@ class OrchestrationStore:
                 subject[:200],
                 body[:4000],
                 json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                reply_to,
                 now,
             ),
         )
@@ -571,6 +594,11 @@ class OrchestrationStore:
                     (run_id, session_id, objective[:500], coordinator[:60], now),
                 )
             return self._run_by_id(conn, run_id)
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db().execute("SELECT * FROM orch_runs WHERE id = ?", (run_id,)).fetchone()
+            return _run(row) if row is not None else None
 
     def latest_run(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1332,26 +1360,7 @@ class OrchestrationStore:
             now = self._clock()
             question_id = new_id("q")
             with self._tx() as tx:
-                tx.execute(
-                    "INSERT INTO orch_questions (id, run_id, session_id, dispatch_id, task_id,"
-                    " question, options, status, asked_by, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-                    (
-                        question_id,
-                        run["id"],
-                        dispatch["session_id"],
-                        dispatch_id,
-                        dispatch["task_id"],
-                        clean[:2000],
-                        json.dumps(option_list, ensure_ascii=False),
-                        asker[:60],
-                        now,
-                    ),
-                )
-                tx.execute(
-                    "UPDATE orch_dispatches SET status = 'waiting' WHERE id = ?", (dispatch_id,)
-                )
-                self._insert_message(
+                message_id = self._insert_message(
                     tx,
                     run=run,
                     session_id=dispatch["session_id"],
@@ -1367,6 +1376,26 @@ class OrchestrationStore:
                         "options": option_list,
                     },
                     now=now,
+                )
+                tx.execute(
+                    "INSERT INTO orch_questions (id, run_id, session_id, dispatch_id, task_id,"
+                    " question, options, status, asked_by, message_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    (
+                        question_id,
+                        run["id"],
+                        dispatch["session_id"],
+                        dispatch_id,
+                        dispatch["task_id"],
+                        clean[:2000],
+                        json.dumps(option_list, ensure_ascii=False),
+                        asker[:60],
+                        message_id,
+                        now,
+                    ),
+                )
+                tx.execute(
+                    "UPDATE orch_dispatches SET status = 'waiting' WHERE id = ?", (dispatch_id,)
                 )
             row = conn.execute(
                 "SELECT * FROM orch_questions WHERE id = ?", (question_id,)
@@ -1404,7 +1433,19 @@ class OrchestrationStore:
             task = self._task_by_id(conn, question["task_id"])
             if question["status"] == "answered":
                 if question["answer"] == clean:
-                    return {"question": question, "dispatch": dispatch, "task": task}
+                    message_row = None
+                    if question["message_id"]:
+                        message_row = conn.execute(
+                            "SELECT * FROM orch_messages WHERE run_id = ? AND type = 'status'"
+                            " AND reply_to = ? ORDER BY rowid DESC LIMIT 1",
+                            (question["run_id"], question["message_id"]),
+                        ).fetchone()
+                    return {
+                        "question": question,
+                        "dispatch": dispatch,
+                        "task": task,
+                        "message": _message(message_row) if message_row is not None else None,
+                    }
                 raise OrchestrationError(
                     "ANSWER_CONFLICT",
                     f"提问已答复为「{question['answer']}」，不能改判为「{clean}」",
@@ -1429,7 +1470,7 @@ class OrchestrationStore:
                 )
                 if int(cursor.rowcount or 0) == 0:
                     raise OrchestrationError("QUESTION_EXPIRED", "提问已不在待答状态", status=409)
-                self._insert_message(
+                answer_message_id = self._insert_message(
                     tx,
                     run=run,
                     session_id=question["session_id"],
@@ -1438,6 +1479,7 @@ class OrchestrationStore:
                     message_type="status",
                     subject=f"答复：{question['question'][:100]}",
                     body=clean,
+                    reply_to=question["message_id"],
                     payload={
                         "question_id": question_id,
                         "dispatch_id": dispatch["id"],
@@ -1450,11 +1492,15 @@ class OrchestrationStore:
             updated = conn.execute(
                 "SELECT * FROM orch_questions WHERE id = ?", (question_id,)
             ).fetchone()
-            assert updated is not None
+            answered_row = conn.execute(
+                "SELECT * FROM orch_messages WHERE id = ?", (answer_message_id,)
+            ).fetchone()
+            assert updated is not None and answered_row is not None
             return {
                 "question": _question(updated),
                 "dispatch": self._dispatch_by_id(conn, question["dispatch_id"]),
                 "task": self._task_by_id(conn, question["task_id"]),
+                "message": _message(answered_row),
             }
 
     def get_question(self, question_id: str) -> dict[str, Any] | None:
@@ -1510,6 +1556,15 @@ class OrchestrationStore:
 
     # —— Message ——
 
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = (
+                self._db()
+                .execute("SELECT * FROM orch_messages WHERE id = ?", (message_id,))
+                .fetchone()
+            )
+            return _message(row) if row is not None else None
+
     def send_message(
         self,
         session_id: str,
@@ -1519,11 +1574,15 @@ class OrchestrationStore:
         to_addr: str = "",
         message_type: str = "status",
         from_addr: str = "user",
+        reply_to: str | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """记录一条编排邮件（收件箱事实）：不触发调度、不改变任务状态。
 
         归属该会话最近一个 Run（没有则新建，使消息落在 `run_view().messages` 里）；
-        `to_addr` 留空表示发给整个 Run（`run:<run_id>`），发件人留空取 Run coordinator。
+        `to_addr` 留空表示发给整个 Run（`run:<run_id>`），发件人留空取 Run coordinator；
+        `reply_to` 必须是同一 Run 内已存在的邮件（线程关联，缺失 404 `MESSAGE_NOT_FOUND`）。
+        地址语义与收件箱匹配在 `core.parse_message_address` / `core.message_reaches`。
         """
         clean_subject = subject.strip()
         if not clean_subject:
@@ -1535,10 +1594,23 @@ class OrchestrationStore:
                 f"未知消息类型：{message_type}（可选：{allowed}）",
                 status=400,
             )
+        clean_reply = (reply_to or "").strip() or None
         with self._lock:
             run = self.latest_run(session_id)
             if run is None:
                 run = self.ensure_run(session_id, objective=clean_subject)
+            if clean_reply is not None:
+                parent = (
+                    self._db()
+                    .execute("SELECT * FROM orch_messages WHERE id = ?", (clean_reply,))
+                    .fetchone()
+                )
+                if parent is None or str(parent["run_id"]) != str(run["id"]):
+                    raise OrchestrationError(
+                        "MESSAGE_NOT_FOUND",
+                        f"被回复的消息不存在：{clean_reply}",
+                        status=404,
+                    )
             clean_from = from_addr.strip() or str(run["coordinator"])
             clean_to = to_addr.strip() or f"run:{run['id']}"
             now = self._clock()
@@ -1552,7 +1624,8 @@ class OrchestrationStore:
                     message_type=message_type,
                     subject=clean_subject,
                     body=body,
-                    payload=None,
+                    payload=payload,
+                    reply_to=clean_reply,
                     now=now,
                 )
             row = (
@@ -1575,6 +1648,133 @@ class OrchestrationStore:
             )
             # 取最近 limit 条后按原时间顺序（rowid 升序）返回。
             return [_message(row) for row in reversed(rows)]
+
+    def _mark_receipt(
+        self,
+        tx: sqlite3.Connection,
+        message_id: str,
+        reader: str,
+        *,
+        now: str,
+        ack: bool,
+    ) -> None:
+        """写入/更新逐读者回执：已读首次时间保留，ack 首次时间保留（幂等）。"""
+        tx.execute(
+            "INSERT OR IGNORE INTO orch_message_receipts (message_id, reader, read_at, acked_at)"
+            " VALUES (?, ?, ?, ?)",
+            (message_id, reader, now, now if ack else None),
+        )
+        tx.execute(
+            "UPDATE orch_message_receipts SET read_at = COALESCE(read_at, ?),"
+            " acked_at = CASE WHEN ? THEN COALESCE(acked_at, ?) ELSE acked_at END"
+            " WHERE message_id = ? AND reader = ?",
+            (now, 1 if ack else 0, now, message_id, reader),
+        )
+        tx.execute("UPDATE orch_messages SET read = 1 WHERE id = ?", (message_id,))
+
+    def mark_message_read(
+        self, message_id: str, reader: str, *, ack: bool = False
+    ) -> dict[str, Any]:
+        """把一条邮件标记为某读者已读（`ack=True` 同时确认）；幂等，未知邮件 404。"""
+        clean_reader = (reader or "").strip()
+        if not clean_reader:
+            raise OrchestrationError("INVALID_READER", "收件人标识不能为空", status=400)
+        with self._lock:
+            conn = self._db()
+            row = conn.execute("SELECT * FROM orch_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                raise OrchestrationError("MESSAGE_NOT_FOUND", f"未知消息：{message_id}", status=404)
+            now = self._clock()
+            with self._tx() as tx:
+                self._mark_receipt(tx, message_id, clean_reader, now=now, ack=ack)
+            updated = conn.execute(
+                "SELECT * FROM orch_messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            assert updated is not None
+            return _message(updated)
+
+    def inbox(
+        self,
+        run_id: str,
+        reader: str,
+        *,
+        participant: str | None = None,
+        dispatch_id: str | None = None,
+        aliases: Sequence[str] = (),
+        unread_only: bool = True,
+        mark_read: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """读取某读者的收件箱（时间顺序 FIFO）；默认把返回的邮件标为该读者已读。
+
+        读者身份与参与者的对应关系由调用方解析后传入（`participant` / `dispatch_id` /
+        `aliases`），本层只按 `core.message_reaches` 过滤并落回执；已读过的邮件
+        在 `unread_only=True` 时不再返回。
+        """
+        clean_reader = (reader or "").strip()
+        if not clean_reader:
+            raise OrchestrationError("INVALID_READER", "收件人标识不能为空", status=400)
+        cap = max(1, min(int(limit), 500))
+        with self._lock:
+            conn = self._db()
+            run = self._run_by_id(conn, run_id)
+            coordinator = str(run["coordinator"])
+            read_ids = {
+                str(row["message_id"])
+                for row in conn.execute(
+                    "SELECT message_id FROM orch_message_receipts"
+                    " WHERE reader = ? AND read_at IS NOT NULL",
+                    (clean_reader,),
+                ).fetchall()
+            }
+            rows = conn.execute(
+                "SELECT * FROM orch_messages WHERE run_id = ? ORDER BY rowid", (run_id,)
+            ).fetchall()
+            picked: list[dict[str, Any]] = []
+            for row in rows:
+                message = _message(row)
+                if unread_only and message["id"] in read_ids:
+                    continue
+                if not message_reaches(
+                    message,
+                    reader=clean_reader,
+                    run_id=run_id,
+                    coordinator=coordinator,
+                    participant=participant,
+                    dispatch_id=dispatch_id,
+                    aliases=aliases,
+                ):
+                    continue
+                picked.append(message)
+                if len(picked) >= cap:
+                    break
+            if mark_read and picked:
+                now = self._clock()
+                with self._tx() as tx:
+                    for message in picked:
+                        self._mark_receipt(tx, str(message["id"]), clean_reader, now=now, ack=False)
+            return picked
+
+    def message_receipts(self, message_id: str) -> list[dict[str, Any]]:
+        """一条邮件的全部逐读者回执（按读者排序）。"""
+        with self._lock:
+            rows = (
+                self._db()
+                .execute(
+                    "SELECT * FROM orch_message_receipts WHERE message_id = ? ORDER BY reader",
+                    (message_id,),
+                )
+                .fetchall()
+            )
+            return [
+                {
+                    "message_id": row["message_id"],
+                    "reader": row["reader"],
+                    "read_at": row["read_at"],
+                    "acked_at": row["acked_at"],
+                }
+                for row in rows
+            ]
 
     # —— 视图 ——
 

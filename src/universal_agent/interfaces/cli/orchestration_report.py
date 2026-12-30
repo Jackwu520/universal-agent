@@ -176,10 +176,109 @@ def wait_for_orchestration_answer(
         time.sleep(max(0.05, poll_s))
 
 
+def check_orchestration_inbox(
+    dispatch_id: str,
+    *,
+    peek: bool = False,
+    ack: bool = False,
+    limit: int = 100,
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """读取派发收件箱（默认把返回的消息标为已读；`ack=True` 再逐条确认收到）。
+
+    返回 `{"messages": [...], "acked": n}`；`ack=True` 时确认失败会抛 `RuntimeError`。
+    """
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    token = _channel_token(directory)
+    url = (
+        f"{base.rstrip('/')}/internal/orchestration/dispatches/{dispatch_id.strip()}/inbox"
+        f"?peek={'true' if peek else 'false'}&limit={max(1, int(limit))}"
+    )
+    payload = _request_json("GET", url, token, None, timeout_s=timeout_s, action="读取消息")
+    raw_messages = payload.get("messages")
+    messages: list[dict[str, Any]] = (
+        [dict(item) for item in raw_messages if isinstance(item, dict)]
+        if isinstance(raw_messages, list)
+        else []
+    )
+    acked = 0
+    if ack:
+        for item in messages:
+            message_id = str(item.get("id") or "")
+            if not message_id:
+                continue
+            ack_orchestration_message(
+                message_id,
+                dispatch_id=dispatch_id,
+                data_dir=directory,
+                base_url=base,
+                timeout_s=timeout_s,
+            )
+            acked += 1
+    return {"messages": messages, "acked": acked}
+
+
+def ack_orchestration_message(
+    message_id: str,
+    *,
+    dispatch_id: str,
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """以派发身份确认收到某条邮件（幂等）；返回后端响应。"""
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    url = f"{base.rstrip('/')}/internal/orchestration/messages/{message_id.strip()}/ack"
+    return _request_json(
+        "POST",
+        url,
+        _channel_token(directory),
+        {"dispatch_id": dispatch_id.strip()},
+        timeout_s=timeout_s,
+        action="确认消息",
+    )
+
+
+def send_orchestration_message(
+    *,
+    dispatch_id: str,
+    subject: str,
+    body: str = "",
+    message_type: str = "status",
+    to: str = "",
+    reply_to: str | None = None,
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """以 worker 派发身份给协调者/群聊发一条消息；返回 `{"message": {...}}`。"""
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    url = f"{base.rstrip('/')}/internal/orchestration/dispatches/{dispatch_id.strip()}/messages"
+    payload: dict[str, Any] = {
+        "subject": subject.strip(),
+        "body": body,
+        "type": message_type.strip() or "status",
+        "to": to.strip(),
+    }
+    if reply_to:
+        payload["reply_to"] = reply_to.strip()
+    return _request_json(
+        "POST", url, _channel_token(directory), payload, timeout_s=timeout_s, action="发送消息"
+    )
+
+
 __all__ = [
+    "ack_orchestration_message",
     "ask_orchestration_question",
+    "check_orchestration_inbox",
     "fetch_orchestration_question",
     "post_orchestration_report",
     "resolve_data_dir",
+    "send_orchestration_message",
     "wait_for_orchestration_answer",
 ]

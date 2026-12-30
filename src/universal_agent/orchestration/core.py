@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -70,6 +71,13 @@ REPORT_END = "===END==="
 QUESTION_START = "===WORKER_QUESTION==="
 QUESTION_END = "===END==="
 
+# 编排邮件地址：`@all`/`run:<id>` 广播给运行全体成员；`dispatch:<id>` 直投某派发；
+# 参与者 id / `@引用` 直投某参与者；`user`/`coordinator`/run.coordinator 为协调者地址。
+ADDRESS_ALL = "@all"
+RUN_ADDRESS_PREFIX = "run:"
+DISPATCH_ADDRESS_PREFIX = "dispatch:"
+COORDINATOR_ADDRESSES: frozenset[str] = frozenset({"user", "coordinator"})
+
 # 未汇报 / 通道异常的原因码：写入 Dispatch.last_failure，供监督器与界面区分。
 FAILURE_UNREPORTED = "unreported"
 FAILURE_ABORTED = "aborted"
@@ -112,6 +120,15 @@ class WorkerQuestion:
 
     question: str
     options: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MessageAddress:
+    """解析后的邮件收件人地址：`kind` ∈ all / run / dispatch / participant。"""
+
+    kind: str
+    value: str
+    canonical: str
 
 
 @dataclass(frozen=True)
@@ -267,6 +284,101 @@ def split_worker_question(text: str) -> tuple[str, WorkerQuestion | None]:
         return text, None
     start, _ = located
     return text[:start].rstrip(), question
+
+
+def parse_message_address(raw: str, *, run_id: str | None = None) -> MessageAddress:
+    """解析收件人地址（纯语法解析，不做参与者/运行存在性校验）。
+
+    - 空 → 发给当前运行（`run:<run_id>`；尚无运行时 canonical 为空，由调用方处理）；
+    - `@all` → 运行内广播；
+    - `run:<id>` → 某运行广播；
+    - `dispatch:<id>` → 某个派发；
+    - `@<引用>` 或其它文本 → 参与者引用（由调用方按会话参与者表解析成参与者 id）。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return MessageAddress("run", run_id or "", f"run:{run_id}" if run_id else "")
+    lowered = text.lower()
+    if lowered == ADDRESS_ALL:
+        return MessageAddress("all", "", ADDRESS_ALL)
+    if lowered.startswith(RUN_ADDRESS_PREFIX):
+        value = text[len(RUN_ADDRESS_PREFIX) :].strip()
+        if not value:
+            raise OrchestrationError("INVALID_ADDRESS", "run: 地址缺少运行 id", status=400)
+        return MessageAddress("run", value, f"run:{value}")
+    if lowered.startswith(DISPATCH_ADDRESS_PREFIX):
+        value = text[len(DISPATCH_ADDRESS_PREFIX) :].strip()
+        if not value:
+            raise OrchestrationError("INVALID_ADDRESS", "dispatch: 地址缺少派发 id", status=400)
+        return MessageAddress("dispatch", value, f"dispatch:{value}")
+    ref = text[1:].strip() if text.startswith("@") else text
+    if not ref:
+        raise OrchestrationError("INVALID_ADDRESS", "收件人地址不能为空", status=400)
+    return MessageAddress("participant", ref, ref)
+
+
+def is_coordinator_address(raw: str, coordinator: str) -> bool:
+    """`user` / `coordinator` / run.coordinator 都指向协调者地址。"""
+    clean = (raw or "").strip().lower()
+    return clean in COORDINATOR_ADDRESSES or clean == (coordinator or "").strip().lower()
+
+
+def message_reaches(
+    message: Mapping[str, Any],
+    *,
+    reader: str,
+    run_id: str,
+    coordinator: str,
+    participant: str | None = None,
+    dispatch_id: str | None = None,
+    aliases: Sequence[str] = (),
+) -> bool:
+    """一条邮件是否进入某个读者的收件箱（纯函数）。
+
+    - 自己发的消息不回显；
+    - `@all` / 本运行的 `run:<id>` 进入运行内所有成员（含协调者）收件箱；其它运行的广播不进入；
+    - `dispatch:<id>` 只进入该派发收件箱；
+    - 参与者 id / 别名（含 `@` 前缀）进入该参与者的派发/参与者收件箱；
+    - 协调者地址（`user` / `coordinator` / run.coordinator）进入协调者收件箱。
+    """
+    to_addr = str(message.get("to") or "").strip().lower()
+    from_addr = str(message.get("from") or "").strip().lower()
+    clean_reader = (reader or "").strip().lower()
+    clean_run = (run_id or "").strip().lower()
+    clean_coordinator = (coordinator or "").strip().lower()
+    if not to_addr:
+        return True
+    self_tokens = {clean_reader}
+    if participant:
+        self_tokens.add(participant.strip().lower())
+    if dispatch_id:
+        self_tokens.add(f"dispatch:{dispatch_id.strip().lower()}")
+    self_tokens.update(str(alias).strip().lower() for alias in aliases if str(alias).strip())
+    if from_addr in self_tokens:
+        return False
+    if to_addr == ADDRESS_ALL or to_addr == f"run:{clean_run}":
+        return True
+    if to_addr.startswith(RUN_ADDRESS_PREFIX):
+        return False
+    if to_addr.startswith(DISPATCH_ADDRESS_PREFIX):
+        return dispatch_id is not None and to_addr == f"dispatch:{dispatch_id.strip().lower()}"
+    if to_addr == clean_reader:
+        return True
+    if participant:
+        tokens = {participant.strip().lower(), f"@{participant.strip().lower()}"}
+        for alias in aliases:
+            clean = str(alias).strip().lower()
+            if clean:
+                tokens.add(clean)
+                tokens.add(f"@{clean}")
+        if to_addr in tokens:
+            return True
+    if clean_reader in COORDINATOR_ADDRESSES or clean_reader == clean_coordinator:
+        coord_tokens = {clean_coordinator, f"@{clean_coordinator}", *COORDINATOR_ADDRESSES}
+        coord_tokens.update(f"@{item}" for item in COORDINATOR_ADDRESSES)
+        if to_addr in coord_tokens:
+            return True
+    return False
 
 
 def plan_settlement(
@@ -486,11 +598,14 @@ def message_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "ADDRESS_ALL",
+    "COORDINATOR_ADDRESSES",
     "DEFAULT_DEAD_GRACE_SECONDS",
     "DEFAULT_DISPATCH_TIMEOUT",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_RETRY_DELAY",
     "DEFAULT_STALL_SECONDS",
+    "DISPATCH_ADDRESS_PREFIX",
     "DISPATCH_STATUSES",
     "FAILURE_ABORTED",
     "FAILURE_BLOCKED",
@@ -512,9 +627,11 @@ __all__ = [
     "QUESTION_STATUSES",
     "REPORT_END",
     "REPORT_START",
+    "RUN_ADDRESS_PREFIX",
     "RUN_STATUSES",
     "TASK_STATUSES",
     "WORKER_OUTCOMES",
+    "MessageAddress",
     "OrchestrationError",
     "SettlementPlan",
     "WorkerQuestion",
@@ -522,9 +639,12 @@ __all__ = [
     "classify_liveness",
     "deps_satisfied",
     "duration_seconds",
+    "is_coordinator_address",
     "iso_after",
     "message_payload",
+    "message_reaches",
     "new_id",
+    "parse_message_address",
     "parse_worker_question",
     "parse_worker_report",
     "plan_settlement",

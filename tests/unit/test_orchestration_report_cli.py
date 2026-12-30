@@ -363,3 +363,173 @@ def test_cli_orchestration_ask_command(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert failed.exit_code == 1
     assert "提问失败（HTTP 409）" in failed.output
+
+
+def test_check_inbox_ack_and_send_via_channel(tmp_path: Path, stub_backend: _StubBackend) -> None:
+    data_dir = tmp_path / "data"
+    _write_port(data_dir, stub_backend.port)
+    store = OrchestrationStore(data_dir)
+    try:
+        token = store.report_token()
+    finally:
+        store.close()
+
+    stub_backend.response_body = {
+        "messages": [
+            {"id": "msg_1", "type": "status", "subject": "改一下", "body": "先别提交"},
+            {"id": "msg_2", "type": "status", "subject": "补充", "body": ""},
+        ]
+    }
+    peeked = report_client.check_orchestration_inbox(
+        " dsp_1 ", peek=True, limit=5, data_dir=data_dir, timeout_s=5.0
+    )
+    assert [m["id"] for m in peeked["messages"]] == ["msg_1", "msg_2"] and peeked["acked"] == 0
+    request = stub_backend.recorded[-1]
+    assert request["method"] == "GET"
+    assert request["path"] == "/internal/orchestration/dispatches/dsp_1/inbox?peek=true&limit=5"
+    assert request["headers"]["x-ua-orch-token"] == token
+    assert request["body"] is None
+
+    # --ack：读取后逐条确认收到。
+    report_client.check_orchestration_inbox("dsp_1", ack=True, data_dir=data_dir, timeout_s=5.0)
+    paths = [item["method"] + " " + item["path"] for item in stub_backend.recorded[-3:]]
+    assert paths == [
+        "GET /internal/orchestration/dispatches/dsp_1/inbox?peek=false&limit=100",
+        "POST /internal/orchestration/messages/msg_1/ack",
+        "POST /internal/orchestration/messages/msg_2/ack",
+    ]
+    assert stub_backend.recorded[-1]["body"] == {"dispatch_id": "dsp_1"}
+    assert stub_backend.recorded[-1]["headers"]["x-ua-orch-token"] == token
+
+    report_client.ack_orchestration_message(" msg_2 ", dispatch_id="dsp_1", data_dir=data_dir)
+    assert stub_backend.recorded[-1]["path"] == "/internal/orchestration/messages/msg_2/ack"
+
+    stub_backend.response_body = {"message": {"id": "msg_3", "type": "status", "to": "@all"}}
+    sent = report_client.send_orchestration_message(
+        dispatch_id=" dsp_1 ",
+        subject=" 进展 ",
+        body="改了一半",
+        message_type="escalation",
+        to="@all",
+        reply_to="msg_1",
+        data_dir=data_dir,
+        timeout_s=5.0,
+    )
+    assert sent["message"]["id"] == "msg_3"
+    request = stub_backend.recorded[-1]
+    assert request["method"] == "POST"
+    assert request["path"] == "/internal/orchestration/dispatches/dsp_1/messages"
+    assert request["headers"]["x-ua-orch-token"] == token
+    assert request["body"] == {
+        "subject": "进展",
+        "body": "改了一半",
+        "type": "escalation",
+        "to": "@all",
+        "reply_to": "msg_1",
+    }
+
+
+def test_cli_orchestration_check_and_send_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = CliRunner()
+    check_calls: list[dict[str, Any]] = []
+    send_calls: list[dict[str, Any]] = []
+    inbox: dict[str, Any] = {
+        "messages": [
+            {
+                "id": "msg_1",
+                "type": "status",
+                "from": "user",
+                "to": "dispatch:dsp_1",
+                "subject": "改一下",
+                "body": "先别提交",
+                "reply_to": "msg_0",
+            }
+        ],
+        "acked": 1,
+    }
+
+    def fake_check(dispatch_id: str, **kwargs: Any) -> dict[str, Any]:
+        check_calls.append({"dispatch_id": dispatch_id, **kwargs})
+        return dict(inbox)
+
+    def fake_send(**kwargs: Any) -> dict[str, Any]:
+        send_calls.append(kwargs)
+        return {"message": {"id": "msg_2", "type": "status", "to": "@all"}}
+
+    monkeypatch.setattr(report_client, "check_orchestration_inbox", fake_check)
+    monkeypatch.setattr(report_client, "send_orchestration_message", fake_send)
+
+    checked = runner.invoke(
+        cli_app,
+        [
+            "orchestration",
+            "check",
+            "--dispatch",
+            "dsp_1",
+            "--ack",
+            "--peek",
+            "--limit",
+            "5",
+        ],
+    )
+    assert checked.exit_code == 0, checked.output
+    assert "[status] msg_1  user → dispatch:dsp_1  改一下  reply_to=msg_0" in checked.output
+    assert "  先别提交" in checked.output
+    assert "已确认 1 条消息" in checked.output
+    assert check_calls == [{"dispatch_id": "dsp_1", "peek": True, "ack": True, "limit": 5}]
+
+    inbox = {"messages": [], "acked": 0}
+    empty = runner.invoke(cli_app, ["orchestration", "check", "--dispatch", "dsp_1"])
+    assert empty.exit_code == 0, empty.output
+    assert "没有新消息" in empty.output
+
+    both = runner.invoke(cli_app, ["orchestration", "check", "s1", "--dispatch", "dsp_1"])
+    assert both.exit_code == 1 and "--dispatch 与 session_id 只能给一个" in both.output
+
+    sent = runner.invoke(
+        cli_app,
+        [
+            "orchestration",
+            "send",
+            "--dispatch",
+            "dsp_1",
+            "--subject",
+            "进展",
+            "--body",
+            "改了一半",
+            "--type",
+            "escalation",
+            "--to",
+            "@all",
+            "--reply-to",
+            "msg_1",
+        ],
+    )
+    assert sent.exit_code == 0, sent.output
+    assert "已发送消息 msg_2（type=status，to=@all）" in sent.output
+    assert send_calls == [
+        {
+            "dispatch_id": "dsp_1",
+            "subject": "进展",
+            "body": "改了一半",
+            "message_type": "escalation",
+            "to": "@all",
+            "reply_to": "msg_1",
+        }
+    ]
+
+    def failing_check(dispatch_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("读取消息失败（HTTP 404）：未知派发")
+
+    monkeypatch.setattr(report_client, "check_orchestration_inbox", failing_check)
+    failed = runner.invoke(cli_app, ["orchestration", "check", "--dispatch", "dsp_1"])
+    assert failed.exit_code == 1 and "读取消息失败（HTTP 404）" in failed.output
+
+    def failing_send(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("发送消息失败（HTTP 409）：派发已结算")
+
+    monkeypatch.setattr(report_client, "send_orchestration_message", failing_send)
+    failed_send = runner.invoke(
+        cli_app, ["orchestration", "send", "--dispatch", "dsp_1", "--subject", "x"]
+    )
+    assert failed_send.exit_code == 1 and "发送消息失败（HTTP 409）" in failed_send.output

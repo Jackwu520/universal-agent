@@ -465,7 +465,7 @@ class OrchestrationGateResolveRequest(BaseModel):
 
 
 class OrchestrationMessageSendRequest(BaseModel):
-    """写一条编排邮件（收件箱事实）：只落库展示，不触发调度、不改变任务状态。"""
+    """写一条编排邮件（收件箱事实）：落库 + 地址解析；回复提问时联动答复唤醒。"""
 
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(default="", max_length=4_000)
@@ -480,6 +480,30 @@ class OrchestrationMessageSendRequest(BaseModel):
         "heartbeat",
     ] = "status"
     sender: str = Field(default="user", max_length=60)
+    reply_to: str | None = Field(default=None, max_length=48)
+
+
+class OrchestrationMessageAckRequest(BaseModel):
+    """把一条编排邮件标为某读者已读并确认（默认协调者）。"""
+
+    reader: str = Field(default="user", min_length=1, max_length=60)
+    ack: bool = True
+
+
+class OrchestrationWorkerMessageRequest(BaseModel):
+    """worker 经本机 HTTP 通道给协调者/群聊发消息（按派发身份发言）。"""
+
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=4_000)
+    to: str = Field(default="", max_length=120)
+    type: Literal["status", "escalation", "question"] = "status"
+    reply_to: str | None = Field(default=None, max_length=48)
+
+
+class OrchestrationWorkerAckRequest(BaseModel):
+    """worker 确认收到某条邮件（按派发身份）。"""
+
+    dispatch_id: str = Field(min_length=1, max_length=48)
 
 
 class OrchestrationReportRequest(BaseModel):
