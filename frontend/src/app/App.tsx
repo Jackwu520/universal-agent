@@ -1753,8 +1753,6 @@ export default function App() {
                 onTask={id => { setTaskFocus(id); switchView('tasks') }}
                 onSchedules={() => switchView('proactive')} onSession={selectSession} />
             }
-            tools={<button type="button" className="icon-btn" title="设置" aria-label="设置"
-              onClick={() => openSettings()}><Icon name="settings" size={18} /></button>}
             onCollapse={() => {
               setNavOpen(false)
               setSidebarHidden(true)
@@ -1774,6 +1772,24 @@ export default function App() {
             onDelete={remove}
             onViewFiles={openBrowse}
             companionMood={fishMood}
+            onCreateGroup={() => {
+              setNavOpen(false)
+              setNewSessionKind('group')
+            }}
+            onOpenTasks={() => {
+              setTaskFocus(undefined)
+              switchView('tasks')
+            }}
+            onOpenProactive={() => switchView('proactive')}
+            onOpenSettings={() => openSettings()}
+            activeRail={
+              view === 'tasks' ? 'tasks'
+                : view === 'proactive' ? 'proactive'
+                  : view === 'settings' ? 'settings'
+                    : view === 'chat' && codeOpen ? 'files'
+                      : undefined
+            }
+            pendingCount={approvalCount}
           />
         {navOpen && (
           <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />

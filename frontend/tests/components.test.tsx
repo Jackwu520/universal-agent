@@ -495,7 +495,7 @@ describe('ApprovalDialog（审批与拒绝）', () => {
 })
 
 describe('Sidebar（左侧导航）', () => {
-  it('渲染历史会话、搜索过滤；新建会话走回调，不再承载页面导航', async () => {
+  it('渲染历史会话、搜索过滤；新建会话走回调，工作台入口固定在左侧图标轨', async () => {
     const user = userEvent.setup()
     const onCreate = vi.fn()
     const onSelect = vi.fn()
@@ -522,9 +522,60 @@ describe('Sidebar（左侧导航）', () => {
 
     await user.click(screen.getByRole('button', { name: /新建会话/ }))
     expect(onCreate).toHaveBeenCalledTimes(1)
-    // 页面导航只在左侧主导航栏里，会话二级栏不再重复入口
-    expect(screen.queryByRole('button', { name: /任务中心/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '设置' })).not.toBeInTheDocument()
+    // 工作台入口统一在左侧图标轨，回调由 App 注入。
+    const rail = screen.getByRole('navigation', { name: '工作台导航' })
+    expect(within(rail).getByRole('button', { name: '协作' })).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '任务中心' })).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '主动' })).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '文件' })).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '设置' })).toBeInTheDocument()
+  })
+
+  it('左侧图标轨：入口回调、当前项高亮与任务待处理徽标', async () => {
+    const user = userEvent.setup()
+    const onCreate = vi.fn()
+    const onCreateGroup = vi.fn()
+    const onOpenTasks = vi.fn()
+    const onOpenProactive = vi.fn()
+    const onViewFiles = vi.fn()
+    const onOpenSettings = vi.fn()
+    render(
+      <Sidebar
+        sessions={[meta('s1', '前端联调')]}
+        currentId={null}
+        open={false}
+        onClose={() => undefined}
+        onSelect={() => undefined}
+        onCreate={onCreate}
+        onRename={() => undefined}
+        onDelete={() => undefined}
+        onCreateGroup={onCreateGroup}
+        onOpenTasks={onOpenTasks}
+        onOpenProactive={onOpenProactive}
+        onViewFiles={onViewFiles}
+        onOpenSettings={onOpenSettings}
+        activeRail="tasks"
+        pendingCount={2}
+      />,
+    )
+    const rail = screen.getByRole('navigation', { name: '工作台导航' })
+    expect(within(rail).getByRole('button', { name: '新建任务' })).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '任务中心' })).toHaveAttribute('aria-current', 'page')
+    expect(within(rail).getByText('2')).toBeInTheDocument()
+    expect(within(rail).getByRole('button', { name: '主动' })).not.toHaveAttribute('aria-current')
+
+    await user.click(within(rail).getByRole('button', { name: '新建任务' }))
+    await user.click(within(rail).getByRole('button', { name: '协作' }))
+    await user.click(within(rail).getByRole('button', { name: '任务中心' }))
+    await user.click(within(rail).getByRole('button', { name: '主动' }))
+    await user.click(within(rail).getByRole('button', { name: '文件' }))
+    await user.click(within(rail).getByRole('button', { name: '设置' }))
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    expect(onCreateGroup).toHaveBeenCalledTimes(1)
+    expect(onOpenTasks).toHaveBeenCalledTimes(1)
+    expect(onOpenProactive).toHaveBeenCalledTimes(1)
+    expect(onViewFiles).toHaveBeenCalledTimes(1)
+    expect(onOpenSettings).toHaveBeenCalledTimes(1)
   })
 
   it('按项目文件夹分组会话：组头可折叠、运行中显示转圈、等待批准显示红点', async () => {

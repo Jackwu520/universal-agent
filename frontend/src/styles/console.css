@@ -685,3 +685,117 @@
     .slim-subtabs { padding: 0 12px 8px; }
   }
 }
+
+/* —— 侧栏方案 B：左侧常驻图标轨 + 右侧任务/会话栏 —— */
+:root[data-skin] .app--console .sidebar {
+  flex-direction: row;
+  width: calc(clamp(246px, 19.5vw, 286px) + 62px);
+  padding: 0;
+  overflow: hidden;
+}
+:root[data-skin] .app--console .sidebar__rail {
+  width: 62px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 16px 0 10px;
+  background: var(--rail-bg, var(--surface));
+  border-right: 1px solid var(--rule);
+}
+:root[data-skin] .app--console .sidebar__rail-logo {
+  width: 30px;
+  height: 30px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: var(--mark);
+  flex: none;
+}
+:root[data-skin] .app--console .sidebar__rail-add {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  margin-bottom: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--moss-soft);
+  color: var(--moss-ink);
+  cursor: pointer;
+}
+:root[data-skin] .app--console .sidebar__rail-add:hover {
+  background: var(--moss);
+  color: var(--on-moss);
+}
+:root[data-skin] .app--console .sidebar__rail-btn {
+  position: relative;
+  width: 48px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 0 6px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-2);
+  font: 10px/1.1 var(--sans);
+  cursor: pointer;
+}
+:root[data-skin] .app--console .sidebar__rail-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+:root[data-skin] .app--console .sidebar__rail-btn.is-active {
+  background: var(--moss-soft);
+  color: var(--moss-ink);
+  font-weight: 600;
+}
+:root[data-skin] .app--console .sidebar__rail-btn.is-active::before {
+  content: '';
+  position: absolute;
+  left: -7px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--moss);
+}
+:root[data-skin] .app--console .sidebar__rail-settings {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  justify-content: center;
+}
+:root[data-skin] .app--console .sidebar__rail-spacer { flex: 1; }
+:root[data-skin] .app--console .sidebar__rail-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--moss);
+  color: var(--on-moss);
+  font: 700 9px/1 var(--sans);
+}
+:root[data-skin] .app--console .sidebar__pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  :root[data-skin] .app--console .sidebar.is-open {
+    width: min(340px, 92vw);
+  }
+}

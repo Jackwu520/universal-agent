@@ -49,6 +49,18 @@ interface SidebarProps {
   agents?: AgentCard[]
   /** 打开智能体发现页（点「发现更多」或某个智能体）。不传则不显示该分组。 */
   onOpenAgents?: () => void
+  /** 图标轨「协作」：新建多智能体群聊。 */
+  onCreateGroup?: () => void
+  /** 图标轨「任务」：打开任务中心。 */
+  onOpenTasks?: () => void
+  /** 图标轨「主动」：打开主动服务。 */
+  onOpenProactive?: () => void
+  /** 图标轨「设置」。 */
+  onOpenSettings?: () => void
+  /** 图标轨当前高亮项。 */
+  activeRail?: 'tasks' | 'proactive' | 'files' | 'settings'
+  /** 任务中心待处理数量（有值且大于 0 时在任务图标上显示徽标）。 */
+  pendingCount?: number
 }
 
 interface SessionGroup {
@@ -115,6 +127,12 @@ export function Sidebar({
   companionMood,
   agents = [],
   onOpenAgents,
+  onCreateGroup,
+  onOpenTasks,
+  onOpenProactive,
+  onOpenSettings,
+  activeRail,
+  pendingCount = 0,
 }: SidebarProps) {
   const [query, setQuery] = useState('')
   const [editing, setEditing] = useState<string | null>(null)
@@ -248,8 +266,61 @@ export function Sidebar({
     </div>
   )
 
+  const railButton = (
+    label: string,
+    title: string,
+    icon: 'users' | 'list' | 'bell' | 'book',
+    onClick?: () => void,
+    active = false,
+    badge = 0,
+    ariaLabel?: string,
+  ) => (
+    <button
+      type="button"
+      className={`sidebar__rail-btn${active ? ' is-active' : ''}`}
+      title={title}
+      aria-label={ariaLabel}
+      aria-current={active ? 'page' : undefined}
+      onClick={onClick}
+    >
+      <Icon name={icon} size={17} />
+      <span>{label}</span>
+      {badge > 0 && (
+        <span className="sidebar__rail-badge" aria-hidden="true">{badge > 99 ? '99+' : badge}</span>
+      )}
+    </button>
+  )
+
   return (
     <aside className={`sidebar${open ? ' is-open' : ''}`} aria-label="会话">
+      <nav className="sidebar__rail" aria-label="工作台导航">
+        <span className="amo-mark sidebar__rail-logo" aria-hidden="true" />
+        <button
+          type="button"
+          className="sidebar__rail-add"
+          title="新建任务（Ctrl I）"
+          aria-label="新建任务"
+          onClick={onCreate}
+        >
+          <Icon name="plus" size={17} />
+        </button>
+        {railButton('协作', '智能体协作：新建多智能体群聊', 'users', onCreateGroup)}
+        {railButton('任务', '任务中心', 'list', onOpenTasks, activeRail === 'tasks', pendingCount, '任务中心')}
+        {railButton('主动', '主动服务', 'bell', onOpenProactive, activeRail === 'proactive')}
+        {railButton('文件', '工作区文件：浏览当前工作区目录', 'book', onViewFiles ? () => onViewFiles() : undefined, activeRail === 'files')}
+        <span className="sidebar__rail-spacer" />
+        <button
+          type="button"
+          className={`sidebar__rail-btn sidebar__rail-settings${activeRail === 'settings' ? ' is-active' : ''}`}
+          title="设置"
+          aria-label="设置"
+          aria-current={activeRail === 'settings' ? 'page' : undefined}
+          onClick={onOpenSettings}
+        >
+          <Icon name="settings" size={17} />
+        </button>
+      </nav>
+      <div className="sidebar__pane">
       {!navigation && companionStatus}
       {!navigation && onOpenAgents && (
         <div className="sidebar__agents" aria-label="智能体">
@@ -301,7 +372,7 @@ export function Sidebar({
       <div className="sidebar__top">
         <div className="sidebar__toprow">
           {navigation ? (
-            <strong className="console-brand"><span className="amo-mark" />Universal Agent</strong>
+            <strong className="console-brand">Universal Agent</strong>
           ) : (
             <span className="sidebar__eyebrow">会话</span>
           )}
@@ -505,6 +576,7 @@ export function Sidebar({
         ) : (
           <span className="sidebar__count">{sessions.length} 个会话</span>
         )}
+      </div>
       </div>
 
       {menu &&
