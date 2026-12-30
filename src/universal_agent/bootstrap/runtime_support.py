@@ -20,8 +20,8 @@ from universal_agent.agent.loop import (
     AgentConfig,
     TurnResult,
 )
-from universal_agent.bootstrap.orchestration_wiring import ownership_block
 from universal_agent.bootstrap.question_wiring import QuestionBroker
+from universal_agent.bootstrap.task_batch_wiring import ownership_block
 from universal_agent.config.settings import (
     Settings,
 )
@@ -111,7 +111,7 @@ from universal_agent.world.mobile.resources.vision import OpenAiVisionLocator
 if TYPE_CHECKING:
     from universal_agent.agent.runtime_config import AgentConfig
     from universal_agent.bootstrap.application import _McpServerRecord
-    from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
+    from universal_agent.bootstrap.task_batch_wiring import TaskBatchService
     from universal_agent.bootstrap.worktree_wiring import WorktreeManager
     from universal_agent.heartbeat.service import HeartbeatService
     from universal_agent.kernel.clock import Clock
@@ -154,11 +154,11 @@ _HEARTBEAT_CONTROL_TOOLS = frozenset({"heartbeat_report", "heartbeat_schedule"})
 # P1-C2 文件所有权隔离：编排批次子代理（`_batch_owns[session]` 非空）的非 READ 工具白名单。
 # 只有写文件三件套由 `_finalize_admission` 的 `ownership_block` 做参数级路径校验；
 # 其余非 READ 工具（shell / exec_argv / delete_path / apply_change / revert_change /
-# task / session_send 等）一律在 `_validity_guard` 拒绝。`orchestration_report` 是批次
-# 子代理的**唯一上报通道**：它不写工作区（只往 data_dir/orchestrations 记录上报），
+# task / session_send 等）一律在 `_validity_guard` 拒绝。`task_batch_report` 是批次
+# 子代理的**唯一上报通道**：它不写工作区（只往 data_dir/task_batches 记录上报），
 # 且 handler 校验调用者必须是绑定该批次的活动子会话——放行它不放松任何文件写入边界。
 _OWNED_ALLOWED_WRITE_TOOLS: frozenset[str] = frozenset(
-    {"write_file", "edit_file", "propose_patch", "orchestration_report"}
+    {"write_file", "edit_file", "propose_patch", "task_batch_report"}
 )
 
 
@@ -613,9 +613,9 @@ class RuntimeSupport:
     question_host: bool
     # 隔离工作区（P1-C1）：快照登记/切换/对比/导出/丢弃；Runtime.create 装配，缺省 None。
     worktrees: WorktreeManager | None
-    # 多智能体编排（P1-C2）：记录落 `<data_dir>/orchestrations/`，驱动复用统一任务 DAG
+    # 多智能体编排（P1-C2）：记录落 `<data_dir>/task_batches/`，驱动复用统一任务 DAG
     # 与既有子代理 spawner；`Runtime.__init__` 在 unified_tasks 之后立即装配。
-    orchestrations: OrchestrationService
+    task_batches: TaskBatchService
     # 运行中的子代理 Agent（子会话 id -> Agent）。由 `_make_spawner` 在派发后登记、
     # 结束/异常/取消时清理；`agent_send` 只对这里仍在跑的注入消息（Agent.steer）。
     _live_subagents: dict[str, Agent]
@@ -1299,7 +1299,7 @@ class RuntimeSupport:
             ):
                 return (
                     "文件所有权隔离：编排批次子代理只能修改本批次 owns 范围内的文件"
-                    "（可用工具：write_file / edit_file / propose_patch / orchestration_report；"
+                    "（可用工具：write_file / edit_file / propose_patch / task_batch_report；"
                     f"{tool_name} 属于写/执行类工具，已被拒绝）"
                 )
             if heartbeat is None or tool_name in _HEARTBEAT_CONTROL_TOOLS:
@@ -1488,8 +1488,8 @@ class RuntimeSupport:
             "ask_user": self.ask_user,
             # P1-C1 隔离工作区：worktree_manage 经服务袋拿管理器；未装配时工具返回 TOOL_BLOCKED。
             "worktrees": self.worktrees,
-            # P1-C2 多智能体编排：orchestration_* 经服务袋拿编排服务（bootstrap 装配）。
-            "orchestrations": self.orchestrations,
+            # P1-C2 多智能体编排：task_batch_* 经服务袋拿编排服务（bootstrap 装配）。
+            "task_batches": self.task_batches,
         }
         # 子代理标记：shell 工具族的 `sandbox_mode=subagent` 据此把本回合的 shell /
         # exec_argv 命令放进进程沙箱；主会话/其他入口不带这个键（保持非沙箱）。

@@ -45,7 +45,6 @@ from universal_agent.bootstrap.lifecycle import (
     StartupCleanup,
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
-from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
@@ -62,6 +61,7 @@ from universal_agent.bootstrap.runtime_support import (
     _mcp_started_detail,
     _mcp_startup_gate_reason,
 )
+from universal_agent.bootstrap.task_batch_wiring import TaskBatchService
 from universal_agent.bootstrap.worktree_wiring import WorktreeManager
 from universal_agent.config.settings import (
     Settings,
@@ -554,15 +554,15 @@ class Runtime(RuntimeSupport):
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
-        # P1-C2 多智能体编排：记录落 `<data_dir>/orchestrations/<orch_id>.json`，驱动复用
+        # P1-C2 多智能体编排：记录落 `<data_dir>/task_batches/<plan_id>.json`，驱动复用
         # 上面这份统一任务 DAG 与既有子代理 spawner；构造时加载记录（running→interrupted）。
-        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["orchestrations"]
+        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["task_batches"]
         # 与编排驱动看到的是同一个 UnifiedTaskService 实例。
-        self.orchestrations = OrchestrationService(
+        self.task_batches = TaskBatchService(
             tasks=self.unified_tasks,
             data_dir=settings.data_dir,
             clock=self.clock,
-            on_cancel_settlement=self._settle_orchestration_cancel,
+            on_cancel_settlement=self._settle_task_batch_cancel,
         )
         # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
         # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
@@ -1012,7 +1012,7 @@ class Runtime(RuntimeSupport):
         )
         return updated is not None
 
-    async def _settle_orchestration_cancel(self, task_id: str, reason: str) -> None:
+    async def _settle_task_batch_cancel(self, task_id: str, reason: str) -> None:
         """编排停止/清理取消任务后走 task 域统一取消结算链（审批/授权/子代理）。"""
         from universal_agent.task.rounds import settle_task_cancellation
 
@@ -3542,7 +3542,7 @@ class Runtime(RuntimeSupport):
         # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
         # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
         with contextlib.suppress(Exception):
-            await self.orchestrations.shutdown()
+            await self.task_batches.shutdown()
         # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):

@@ -1,9 +1,9 @@
-"""P1-C2 `orchestration_*` 工具面测试：契约、危险等级、参数校验、拦截与失败码映射。
+"""P1-C2 `task_batch_*` 工具面测试：契约、危险等级、参数校验、拦截与失败码映射。
 
 安全口径：
-- `orchestration_plan` 静态 `DESTRUCTIVE`（R4，不记忆）；`orchestration_status` READ；
-  `orchestration_control` 基础 WRITE + `danger_when`（start/retry/resume → EXEC，其余 WRITE）；
-  `orchestration_report` WRITE；
+- `task_batch_plan` 静态 `DESTRUCTIVE`（R4，不记忆）；`task_batch_status` READ；
+  `task_batch_control` 基础 WRITE + `danger_when`（start/retry/resume → EXEC，其余 WRITE）；
+  `task_batch_report` WRITE；
 - plan/status/control 对子代理 `TOOL_BLOCKED`；report 不拦子代理；
 - 服务缺失 / 不满足 Protocol → `TOOL_BLOCKED`；
 - 服务失败码固定映射，异常 / 非 dict 返回收敛为 `TOOL_FAILED`，绝不向 loop 抛。
@@ -21,22 +21,22 @@ from pydantic import ValidationError
 from universal_agent.kernel.errors import ErrorCode
 from universal_agent.security.permission import DangerLevel
 from universal_agent.subagent.tools import SubagentRequest
-from universal_agent.task.tools.orchestration import (
-    BatchSpec,
-    OrchestrationControlArgs,
-    OrchestrationPlanArgs,
-    OrchestrationPolicy,
-    OrchestrationReportArgs,
-    OrchestrationStatusArgs,
-    build_orchestration_tools,
+from universal_agent.task.tools.task_batch import (
+    TaskBatchControlArgs,
+    TaskBatchPlanArgs,
+    TaskBatchPolicy,
+    TaskBatchReportArgs,
+    TaskBatchSpec,
+    TaskBatchStatusArgs,
+    build_task_batch_tools,
 )
 from universal_agent.tool.types import ToolContext, ToolDefinition, ToolOutcome
 
-SESSION = "s_orch_tools"
+SESSION = "s_batch_tools"
 
 
 class _FakeService:
-    """满足 `OrchestrationServiceLike` 形状：记录调用参数，按方法名返回预设结果或抛错。"""
+    """满足 `TaskBatchServiceLike` 形状：记录调用参数，按方法名返回预设结果或抛错。"""
 
     def __init__(
         self,
@@ -70,7 +70,7 @@ class _FakeService:
 
 
 def _definitions() -> dict[str, ToolDefinition]:
-    return {item.name: item for item in build_orchestration_tools()}
+    return {item.name: item for item in build_task_batch_tools()}
 
 
 def _ctx(services: dict[str, object], *, session_id: str = SESSION) -> ToolContext:
@@ -104,7 +104,7 @@ def _plan_payload() -> dict[str, Any]:
 def _huge_status_payload() -> dict[str, Any]:
     return {
         "ok": True,
-        "orchestration_id": "orch_1",
+        "task_batch_id": "tb_1",
         "task_id": "orch-task-1",
         "status": "failed",
         "task_status": "blocked",
@@ -119,34 +119,34 @@ def _huge_status_payload() -> dict[str, Any]:
 
 
 def test_tool_definitions_contract() -> None:
-    tools = build_orchestration_tools()
+    tools = build_task_batch_tools()
     assert [item.name for item in tools] == [
-        "orchestration_plan",
-        "orchestration_status",
-        "orchestration_control",
-        "orchestration_report",
+        "task_batch_plan",
+        "task_batch_status",
+        "task_batch_control",
+        "task_batch_report",
     ]
     by_name = _definitions()
     expected_args: dict[str, type[Any]] = {
-        "orchestration_plan": OrchestrationPlanArgs,
-        "orchestration_status": OrchestrationStatusArgs,
-        "orchestration_control": OrchestrationControlArgs,
-        "orchestration_report": OrchestrationReportArgs,
+        "task_batch_plan": TaskBatchPlanArgs,
+        "task_batch_status": TaskBatchStatusArgs,
+        "task_batch_control": TaskBatchControlArgs,
+        "task_batch_report": TaskBatchReportArgs,
     }
     expected_timeouts = {
-        "orchestration_plan": 60.0,
-        "orchestration_status": 30.0,
-        "orchestration_control": 60.0,
-        "orchestration_report": 30.0,
+        "task_batch_plan": 60.0,
+        "task_batch_status": 30.0,
+        "task_batch_control": 60.0,
+        "task_batch_report": 30.0,
     }
     expected_safe = {
-        "orchestration_plan": False,
-        "orchestration_status": True,
-        "orchestration_control": False,
-        "orchestration_report": False,
+        "task_batch_plan": False,
+        "task_batch_status": True,
+        "task_batch_control": False,
+        "task_batch_report": False,
     }
     for name, definition in by_name.items():
-        assert definition.category == "orchestration"
+        assert definition.category == "task_batch"
         assert definition.priority == 8
         assert definition.always_visible is False
         assert definition.timeout_s == expected_timeouts[name]
@@ -158,10 +158,10 @@ def test_tool_definitions_contract() -> None:
 
 def test_static_danger_levels_and_danger_when() -> None:
     by_name = _definitions()
-    plan = by_name["orchestration_plan"]
-    status = by_name["orchestration_status"]
-    control = by_name["orchestration_control"]
-    report = by_name["orchestration_report"]
+    plan = by_name["task_batch_plan"]
+    status = by_name["task_batch_status"]
+    control = by_name["task_batch_control"]
+    report = by_name["task_batch_report"]
     assert plan.danger is DangerLevel.DESTRUCTIVE
     assert plan.danger_when is None
     assert "R4" in plan.description
@@ -190,13 +190,13 @@ def test_static_danger_levels_and_danger_when() -> None:
     ],
 )
 def test_control_danger_when_maps_action(action: str, expected: DangerLevel) -> None:
-    danger_when = _definitions()["orchestration_control"].danger_when
+    danger_when = _definitions()["task_batch_control"].danger_when
     assert danger_when is not None
     assert danger_when({"action": action}) is expected
 
 
 def test_control_danger_when_missing_or_non_string_is_write_fail_safe() -> None:
-    danger_when = _definitions()["orchestration_control"].danger_when
+    danger_when = _definitions()["task_batch_control"].danger_when
     assert danger_when is not None
     assert danger_when({}) is DangerLevel.WRITE
     assert danger_when({"action": None}) is DangerLevel.WRITE
@@ -208,15 +208,15 @@ def test_control_danger_when_missing_or_non_string_is_write_fail_safe() -> None:
 
 
 def test_plan_args_defaults_and_autofilled_ids() -> None:
-    args = OrchestrationPlanArgs.model_validate(
+    args = TaskBatchPlanArgs.model_validate(
         {"title": "编排", "goal": "目标", "batches": [{"title": "一", "spec": "做一"}]}
     )
-    assert args.policy == OrchestrationPolicy(max_parallel=2, max_attempts=2, auto_run=False)
+    assert args.policy == TaskBatchPolicy(max_parallel=2, max_attempts=2, auto_run=False)
     assert [batch.id for batch in args.batches] == ["b1"]
     assert args.batches[0].owns == []
     assert args.batches[0].depends_on == []
 
-    explicit = OrchestrationPlanArgs.model_validate(
+    explicit = TaskBatchPlanArgs.model_validate(
         {
             "title": "编排",
             "goal": "目标",
@@ -231,30 +231,30 @@ def test_plan_args_defaults_and_autofilled_ids() -> None:
     assert explicit.policy.max_parallel == 4
     assert explicit.policy.max_attempts == 1
     assert explicit.policy.auto_run is True
-    assert OrchestrationPolicy().max_parallel == 2
-    assert OrchestrationPolicy().max_attempts == 2
+    assert TaskBatchPolicy().max_parallel == 2
+    assert TaskBatchPolicy().max_attempts == 2
 
 
 def test_plan_args_reject_empty_excess_and_out_of_range_fields() -> None:
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate({"title": "t", "goal": "g", "batches": []})
+        TaskBatchPlanArgs.model_validate({"title": "t", "goal": "g", "batches": []})
     too_many = {
         "title": "t",
         "goal": "g",
         "batches": [{"title": f"t{i}", "spec": "s"} for i in range(13)],
     }
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(too_many)
+        TaskBatchPlanArgs.model_validate(too_many)
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {"title": "", "goal": "g", "batches": [{"title": "a", "spec": "s"}]}
         )
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {"title": "t", "goal": "g", "batches": [{"title": "a", "spec": ""}]}
         )
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -263,7 +263,7 @@ def test_plan_args_reject_empty_excess_and_out_of_range_fields() -> None:
             }
         )
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -272,16 +272,16 @@ def test_plan_args_reject_empty_excess_and_out_of_range_fields() -> None:
             }
         )
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {"title": "t", "goal": "g", "batches": [{"title": "a", "spec": "s", "x": 1}]}
         )
     with pytest.raises(ValidationError):
-        BatchSpec.model_validate({"id": "bad id!", "title": "a", "spec": "s"})
+        TaskBatchSpec.model_validate({"id": "bad id!", "title": "a", "spec": "s"})
 
 
 def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> None:
     with pytest.raises(ValidationError, match="不存在的批次"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -289,7 +289,7 @@ def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> Non
             }
         )
     with pytest.raises(ValidationError, match="不能依赖自身"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -297,7 +297,7 @@ def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> Non
             }
         )
     with pytest.raises(ValidationError, match="不能重复"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -308,7 +308,7 @@ def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> Non
             }
         )
     with pytest.raises(ValidationError, match="成环"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -322,7 +322,7 @@ def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> Non
 
 def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> None:
     with pytest.raises(ValidationError, match="owns 有交叉"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -332,7 +332,7 @@ def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> 
                 ],
             }
         )
-    ordered = OrchestrationPlanArgs.model_validate(
+    ordered = TaskBatchPlanArgs.model_validate(
         {
             "title": "t",
             "goal": "g",
@@ -344,7 +344,7 @@ def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> 
     )
     assert [batch.id for batch in ordered.batches] == ["a", "b"]
     with pytest.raises(ValidationError, match="不能包含"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -352,7 +352,7 @@ def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> 
             }
         )
     with pytest.raises(ValidationError, match="相对工作区"):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -360,7 +360,7 @@ def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> 
             }
         )
     with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
+        TaskBatchPlanArgs.model_validate(
             {
                 "title": "t",
                 "goal": "g",
@@ -370,8 +370,8 @@ def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> 
 
 
 def test_control_args_validation() -> None:
-    defaults = OrchestrationControlArgs.model_validate({"action": "start"})
-    assert defaults.orchestration_id == ""
+    defaults = TaskBatchControlArgs.model_validate({"action": "start"})
+    assert defaults.task_batch_id == ""
     assert defaults.batch_id == ""
     assert defaults.reason == ""
     for action in (
@@ -388,26 +388,26 @@ def test_control_args_validation() -> None:
         payload: dict[str, Any] = {"action": action}
         if action == "retry":
             payload["batch_id"] = "b1"
-        assert OrchestrationControlArgs.model_validate(payload).action == action
+        assert TaskBatchControlArgs.model_validate(payload).action == action
     with pytest.raises(ValidationError, match="batch_id"):
-        OrchestrationControlArgs.model_validate({"action": "retry"})
+        TaskBatchControlArgs.model_validate({"action": "retry"})
     with pytest.raises(ValidationError, match="batch_id"):
-        OrchestrationControlArgs.model_validate({"action": "retry", "batch_id": "   "})
+        TaskBatchControlArgs.model_validate({"action": "retry", "batch_id": "   "})
     with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({"action": "bogus"})
+        TaskBatchControlArgs.model_validate({"action": "bogus"})
     with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({})
+        TaskBatchControlArgs.model_validate({})
     with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({"action": "stop", "reason": "x" * 201})
+        TaskBatchControlArgs.model_validate({"action": "stop", "reason": "x" * 201})
 
 
 def test_report_args_validation() -> None:
-    defaults = OrchestrationReportArgs.model_validate({"batch_id": "b1"})
+    defaults = TaskBatchReportArgs.model_validate({"batch_id": "b1"})
     assert defaults.status == "done"
     assert defaults.changed_files == []
     assert defaults.notes == ""
     assert defaults.blocking_issue == ""
-    blocked = OrchestrationReportArgs.model_validate(
+    blocked = TaskBatchReportArgs.model_validate(
         {
             "batch_id": "b1",
             "status": "blocked",
@@ -419,11 +419,11 @@ def test_report_args_validation() -> None:
     assert blocked.status == "blocked"
     assert blocked.changed_files == ["src/a.py"]
     with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": ""})
+        TaskBatchReportArgs.model_validate({"batch_id": ""})
     with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": "b1", "status": "failed"})
+        TaskBatchReportArgs.model_validate({"batch_id": "b1", "status": "failed"})
     with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": "b1", "notes": "x" * 2001})
+        TaskBatchReportArgs.model_validate({"batch_id": "b1", "notes": "x" * 2001})
 
 
 # —— 拦截 ——
@@ -432,14 +432,14 @@ def test_report_args_validation() -> None:
 @pytest.mark.parametrize(
     ("name", "payload"),
     [
-        ("orchestration_plan", _plan_payload()),
-        ("orchestration_status", {}),
-        ("orchestration_control", {"action": "start"}),
+        ("task_batch_plan", _plan_payload()),
+        ("task_batch_status", {}),
+        ("task_batch_control", {"action": "start"}),
     ],
 )
 async def test_plan_status_control_blocked_for_subagent(name: str, payload: dict[str, Any]) -> None:
     service = _FakeService()
-    outcome = await _call(name, payload, {"is_subagent": True, "orchestrations": service})
+    outcome = await _call(name, payload, {"is_subagent": True, "task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_BLOCKED)
     assert outcome.content == "子代理不能创建或控制编排，请在父会话操作"
@@ -449,14 +449,14 @@ async def test_plan_status_control_blocked_for_subagent(name: str, payload: dict
 @pytest.mark.parametrize(
     ("name", "payload"),
     [
-        ("orchestration_plan", _plan_payload()),
-        ("orchestration_status", {}),
-        ("orchestration_control", {"action": "start"}),
-        ("orchestration_report", {"batch_id": "b1"}),
+        ("task_batch_plan", _plan_payload()),
+        ("task_batch_status", {}),
+        ("task_batch_control", {"action": "start"}),
+        ("task_batch_report", {"batch_id": "b1"}),
     ],
 )
 async def test_missing_or_foreign_service_is_blocked(name: str, payload: dict[str, Any]) -> None:
-    for services in ({}, {"orchestrations": object()}, {"orchestrations": None}):
+    for services in ({}, {"task_batches": object()}, {"task_batches": None}):
         outcome = await _call(name, payload, services)
         assert outcome.is_error
         assert outcome.code == str(ErrorCode.TOOL_BLOCKED)
@@ -471,7 +471,7 @@ async def test_plan_success_started_forwards_context(tmp_path: Path) -> None:
         {
             "plan": {
                 "ok": True,
-                "orchestration_id": "orch_1",
+                "task_batch_id": "tb_1",
                 "task_id": "orch-task-1",
                 "status": "running",
                 "batches": ["b1", "b2"],
@@ -487,20 +487,20 @@ async def test_plan_success_started_forwards_context(tmp_path: Path) -> None:
         raise AssertionError("handler 不应直接调用 spawner")
 
     execution = SimpleNamespace(workspace=SimpleNamespace(root=tmp_path))
-    ctx = _ctx({"orchestrations": service, "subagent": spawner, "execution": execution})
-    definition = _definitions()["orchestration_plan"]
+    ctx = _ctx({"task_batches": service, "subagent": spawner, "execution": execution})
+    definition = _definitions()["task_batch_plan"]
     args = definition.args_model.model_validate(_plan_payload())
     outcome = await definition.handler(ctx, args)
     assert not outcome.is_error
     assert outcome.code is None
     assert isinstance(outcome.value, dict)
     assert outcome.value["ok"] is True
-    assert outcome.value["orchestration_id"] == "orch_1"
+    assert outcome.value["task_batch_id"] == "tb_1"
     assert "已写入任务 DAG" in outcome.content
     assert "task_id=orch-task-1" in outcome.content
     assert "b1、b2" in outcome.content
     assert "后台波次派发已启动" in outcome.content
-    assert "orchestration_status" in outcome.content
+    assert "task_batch_status" in outcome.content
     assert "\n{" in outcome.content
 
     assert len(service.calls) == 1
@@ -521,7 +521,7 @@ async def test_plan_success_not_started_renders_note_and_missing_services() -> N
         {
             "plan": {
                 "ok": True,
-                "orchestration_id": "orch_2",
+                "task_batch_id": "tb_2",
                 "task_id": "orch-task-2",
                 "status": "idle",
                 "batches": ["b1"],
@@ -532,14 +532,14 @@ async def test_plan_success_not_started_renders_note_and_missing_services() -> N
         }
     )
     outcome = await _call(
-        "orchestration_plan",
+        "task_batch_plan",
         _plan_payload(),
-        {"orchestrations": service, "subagent": "not-callable"},
+        {"task_batches": service, "subagent": "not-callable"},
     )
     assert not outcome.is_error
     assert "后台波次派发未启动" in outcome.content
     assert "auto_run=true 但当前上下文没有可用的子代理派发通道" in outcome.content
-    assert 'orchestration_control(action="start")' in outcome.content
+    assert 'task_batch_control(action="start")' in outcome.content
     kwargs = service.calls[0][1]
     assert kwargs["workspace"] == ""
     assert kwargs["spawner"] is None
@@ -548,7 +548,7 @@ async def test_plan_success_not_started_renders_note_and_missing_services() -> N
 async def test_status_success_renders_batches_and_report_summary() -> None:
     payload = {
         "ok": True,
-        "orchestration_id": "orch_1",
+        "task_batch_id": "tb_1",
         "task_id": "orch-task-1",
         "status": "failed",
         "task_status": "blocked",
@@ -580,21 +580,21 @@ async def test_status_success_renders_batches_and_report_summary() -> None:
     }
     service = _FakeService({"status": payload})
     outcome = await _call(
-        "orchestration_status",
-        {"orchestration_id": "orch_1"},
-        {"orchestrations": service, "is_subagent": False},
+        "task_batch_status",
+        {"task_batch_id": "tb_1"},
+        {"task_batches": service, "is_subagent": False},
         session_id="s_main",
     )
     assert not outcome.is_error
     assert outcome.value == payload
-    assert "编排 orch_1「重构」" in outcome.content
+    assert "编排 tb_1「重构」" in outcome.content
     assert "状态 failed" in outcome.content
     assert "任务 orch-task-1（blocked）" in outcome.content
     assert "批次 b1「改 a」：done · 尝试 2 次 · 子会话 child-1" in outcome.content
     assert "上报 done（越界 1 个文件）" in outcome.content
     assert "批次 b2「改 b」：failed · 尝试 1 次" in outcome.content
     assert "最近错误：批次 b2 失败：boom" in outcome.content
-    assert service.calls == [("status", {"session_id": "s_main", "orchestration_id": "orch_1"})]
+    assert service.calls == [("status", {"session_id": "s_main", "task_batch_id": "tb_1"})]
 
 
 async def test_control_success_text_changed_and_idempotent() -> None:
@@ -602,14 +602,14 @@ async def test_control_success_text_changed_and_idempotent() -> None:
         {
             "control": {
                 "ok": True,
-                "orchestration_id": "orch_1",
+                "task_batch_id": "tb_1",
                 "status": "running",
                 "changed": True,
                 "message": "编排驱动已启动：按依赖图分波派发子代理",
             }
         }
     )
-    outcome = await _call("orchestration_control", {"action": "start"}, {"orchestrations": changed})
+    outcome = await _call("task_batch_control", {"action": "start"}, {"task_batches": changed})
     assert not outcome.is_error
     assert outcome.value["changed"] is True
     assert "action=start 已处理" in outcome.content
@@ -627,13 +627,13 @@ async def test_control_success_text_changed_and_idempotent() -> None:
         {
             "control": {
                 "ok": True,
-                "orchestration_id": "orch_1",
+                "task_batch_id": "tb_1",
                 "status": "paused",
                 "changed": False,
             }
         }
     )
-    outcome = await _call("orchestration_control", {"action": "pause"}, {"orchestrations": same})
+    outcome = await _call("task_batch_control", {"action": "pause"}, {"task_batches": same})
     assert not outcome.is_error
     assert "无变化，幂等" in outcome.content
     assert outcome.value["status"] == "paused"
@@ -645,11 +645,11 @@ async def test_unsupported_control_action_maps_to_invalid_arguments() -> None:
             "control": {
                 "ok": False,
                 "code": "unsupported",
-                "error": "orchestration_control 暂不支持 action=skip（MVP 仅支持 start/pause/resume/stop/retry）",
+                "error": "task_batch_control 暂不支持 action=skip（MVP 仅支持 start/pause/resume/stop/retry）",
             }
         }
     )
-    outcome = await _call("orchestration_control", {"action": "skip"}, {"orchestrations": service})
+    outcome = await _call("task_batch_control", {"action": "skip"}, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
     assert "暂不支持 action=skip" in outcome.content
@@ -682,7 +682,7 @@ async def test_failure_codes_map_to_fixed_tool_error_codes(
     raw_code: str, expected: ErrorCode
 ) -> None:
     service = _FakeService({"status": {"ok": False, "code": raw_code, "error": "服务给出的原因"}})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
+    outcome = await _call("task_batch_status", {}, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(expected)
     assert outcome.value == {"ok": False, "code": str(expected), "reason": raw_code}
@@ -695,7 +695,7 @@ async def test_failure_codes_map_to_fixed_tool_error_codes(
 
 async def test_failure_without_error_text_uses_default_message() -> None:
     service = _FakeService({"status": {"ok": False, "code": "conflict"}})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
+    outcome = await _call("task_batch_status", {}, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_FAILED)
     assert "编排操作失败" in outcome.content
@@ -709,19 +709,19 @@ async def test_failure_without_error_text_uses_default_message() -> None:
 def _handler_cases() -> list[tuple[str, dict[str, Any], str, str]]:
     return [
         (
-            "orchestration_plan",
+            "task_batch_plan",
             _plan_payload(),
             "plan",
             "创建编排失败",
         ),
-        ("orchestration_status", {}, "status", "查询编排状态失败"),
+        ("task_batch_status", {}, "status", "查询编排状态失败"),
         (
-            "orchestration_control",
+            "task_batch_control",
             {"action": "pause"},
             "control",
             "编排控制失败",
         ),
-        ("orchestration_report", {"batch_id": "b1"}, "report", "上报编排批次失败"),
+        ("task_batch_report", {"batch_id": "b1"}, "report", "上报编排批次失败"),
     ]
 
 
@@ -730,7 +730,7 @@ async def test_service_exception_collapses_to_tool_failed(
     name: str, payload: dict[str, Any], method: str, prefix: str
 ) -> None:
     service = _FakeService(errors={method: RuntimeError("boom")})
-    outcome = await _call(name, payload, {"orchestrations": service})
+    outcome = await _call(name, payload, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_FAILED)
     assert prefix in outcome.content
@@ -743,7 +743,7 @@ async def test_service_non_dict_result_collapses_to_tool_failed(
     name: str, payload: dict[str, Any], method: str, _prefix: str
 ) -> None:
     service = _FakeService(responses={method: "not-a-dict"})
-    outcome = await _call(name, payload, {"orchestrations": service})
+    outcome = await _call(name, payload, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_FAILED)
     assert "无法识别的结果" in outcome.content
@@ -755,7 +755,7 @@ async def test_service_non_dict_result_collapses_to_tool_failed(
 async def test_report_from_subagent_records_and_warns_out_of_owns() -> None:
     payload = {
         "ok": True,
-        "orchestration_id": "orch_1",
+        "task_batch_id": "tb_1",
         "batch_id": "a",
         "recorded": True,
         "status": "done",
@@ -764,7 +764,7 @@ async def test_report_from_subagent_records_and_warns_out_of_owns() -> None:
         "owned": False,
     }
     service = _FakeService({"report": payload})
-    definition = _definitions()["orchestration_report"]
+    definition = _definitions()["task_batch_report"]
     args = definition.args_model.model_validate(
         {
             "batch_id": "a",
@@ -774,7 +774,7 @@ async def test_report_from_subagent_records_and_warns_out_of_owns() -> None:
             "blocking_issue": "",
         }
     )
-    ctx = _ctx({"orchestrations": service, "is_subagent": True}, session_id="child-a-1")
+    ctx = _ctx({"task_batches": service, "is_subagent": True}, session_id="child-a-1")
     outcome = await definition.handler(ctx, args)
     assert not outcome.is_error
     assert outcome.value == payload
@@ -794,7 +794,7 @@ async def test_report_from_subagent_records_and_warns_out_of_owns() -> None:
         {"report": {**payload, "out_of_owns": [], "owned": True, "changed_files": ["src/a.py"]}}
     )
     owned = await definition.handler(
-        _ctx({"orchestrations": owned_service}, session_id="child-a-1"), args
+        _ctx({"task_batches": owned_service}, session_id="child-a-1"), args
     )
     assert not owned.is_error
     assert "均在 owns 范围内" in owned.content
@@ -811,7 +811,7 @@ async def test_report_main_session_denied_maps_to_tool_denied() -> None:
             }
         }
     )
-    outcome = await _call("orchestration_report", {"batch_id": "a"}, {"orchestrations": service})
+    outcome = await _call("task_batch_report", {"batch_id": "a"}, {"task_batches": service})
     assert outcome.is_error
     assert outcome.code == str(ErrorCode.TOOL_DENIED)
     assert "只有编排批次的子会话可以上报" in outcome.content
@@ -825,7 +825,7 @@ async def test_report_main_session_denied_maps_to_tool_denied() -> None:
 async def test_huge_payload_content_is_truncated_but_value_survives() -> None:
     payload = _huge_status_payload()
     service = _FakeService({"status": payload})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
+    outcome = await _call("task_batch_status", {}, {"task_batches": service})
     assert not outcome.is_error
     assert len(outcome.content) <= 8_000
     assert "已截断" in outcome.content

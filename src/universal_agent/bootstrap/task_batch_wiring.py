@@ -1,13 +1,16 @@
-"""多智能体编排接线：`OrchestrationService` + 文件所有权隔离（P1-C2）。
+"""任务批次编排接线：`TaskBatchService` + 文件所有权隔离（P1-C2）。
+
+面向主 Agent 会话内的内置子代理批次；与后端群聊编排域 `universal_agent.orchestration`
+（Run/Task/Dispatch/Gate + `orchestration.db`，面向外部 CLI worker）是两套独立实现。
 
 设计约束（DEC-016）：编排**复用**统一任务 DAG（`task/service.py`）、既有子代理派发
 （`ctx.services["subagent"]` / `SubagentSpawner`）与执行层准入（`_finalize_admission` /
 `_validity_guard`），不新增第二套调度器、锁、存储或审批通道：
 
-- **记录**：`<data_dir>/orchestrations/<orch_id>.json`（`atomic_write_text` 原子写）。
+- **记录**：`<data_dir>/task_batches/<plan_id>.json`（`atomic_write_text` 原子写）。
   构造时加载；缺失/损坏按无记录处理；`status == "running"` 的记录在重启后标为
   `interrupted`（`last_error="driver lost on process restart"`），保留 attempts/reports，
-  可用 `orchestration_control(action="resume"|"start")` 重新驱动。
+  可用 `task_batch_control(action="resume"|"start")` 重新驱动。
 - **计划**：`plan` 校验批次图（复用 `validate_batches`）→ 创建当前会话的
   `UnifiedTask`（`category=MULTI_STEP`、`source=USER`、`actor=SYSTEM` → 直接 ACTIVE 并
   绑定主会话）→ `set_plan(mode=DAG, actor=SYSTEM)` → 落盘记录；`auto_run` 且有 spawner
@@ -23,7 +26,7 @@
   `tasks.pause`，避免误伤子任务）；`stop` 取消驱动并 `tasks.cancel`。
 - **文件所有权（执行层强制）**：批次子会话的 owns 在 `_make_spawner.spawn` 登记到
   `Runtime._batch_owns[child_session]`；`_validity_guard` 拒绝该子会话除白名单
-  （`write_file` / `edit_file` / `propose_patch` / 只做上报记录的 `orchestration_report`）
+  （`write_file` / `edit_file` / `propose_patch` / 只做上报记录的 `task_batch_report`）
   外的全部非 READ 工具；`_finalize_admission` 的 `pre_check` 对写文件工具按
   `ownership_block` 做路径校验（越出工作区或不在 owns 内一律 DENY，且不消耗授权额度）。
   本模块只提供纯函数与编排服务，不 import `tool/executor.py` / `security/` 实现。
@@ -64,8 +67,8 @@ from universal_agent.task.service import TaskManagementError, UnifiedTaskService
 _LOGGER = logging.getLogger(__name__)
 
 # 记录目录（相对 data_dir）与 id 形状（同时用作落盘文件名校验，杜绝路径穿越）。
-ORCHESTRATIONS_DIRNAME = "orchestrations"
-_ORCH_ID_PATTERN = re.compile(r"^orch_[A-Za-z0-9]+$")
+TASK_BATCH_DIRNAME = "task_batches"
+_TASK_BATCH_ID_PATTERN = re.compile(r"^tb_[A-Za-z0-9]+$")
 _BATCH_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 # 批次与 owns 规模上限（与工具层参数模型同口径；服务层兜底校验）。
@@ -93,8 +96,8 @@ def _fail(code: str, error: str) -> dict[str, Any]:
     return {"ok": False, "code": code, "error": error}
 
 
-def _ok(orch_id: str, status: str) -> dict[str, Any]:
-    return {"ok": True, "orchestration_id": orch_id, "status": status}
+def _ok(plan_id: str, status: str) -> dict[str, Any]:
+    return {"ok": True, "task_batch_id": plan_id, "status": status}
 
 
 def _now(clock: Clock | Callable[[], datetime]) -> datetime:
@@ -296,12 +299,12 @@ class _DriverControl:
         self.wake = asyncio.Event()
 
 
-class OrchestrationService:
+class TaskBatchService:
     """多智能体编排服务：计划落成任务 DAG + 记录落盘 + 波次驱动 + 上报 + 控制。
 
     `clock` 接受 `Clock`（`.now()`）或 `Callable[[], datetime]`；`Runtime.__init__`
     传入 `self.clock`。服务**不持久化 spawner**：spawner 只在进程内当前调用（plan/control）
-    使用，重启后需由主会话经 `orchestration_control(action="start"|"resume")` 重新提供。
+    使用，重启后需由主会话经 `task_batch_control(action="start"|"resume")` 重新提供。
     """
 
     def __init__(
@@ -313,7 +316,7 @@ class OrchestrationService:
         on_cancel_settlement: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._tasks = tasks
-        self._root = Path(data_dir) / ORCHESTRATIONS_DIRNAME
+        self._root = Path(data_dir) / TASK_BATCH_DIRNAME
         self._clock = clock
         # 取消编排任务后的统一异步结算回调（组合根注入 task 域取消结算链）；
         # 未注入（纯单测）时跳过，保持既有行为。
@@ -336,22 +339,22 @@ class OrchestrationService:
             await self._on_cancel_settlement(task_id, reason)
         except Exception:
             _LOGGER.warning(
-                "orchestration cancel settlement failed for task %s", task_id, exc_info=True
+                "task batch cancel settlement failed for task %s", task_id, exc_info=True
             )
 
     def _touch(self, record: dict[str, Any]) -> None:
         record["updated_at"] = self._now_iso()
 
-    def _record_path(self, orch_id: str) -> Path:
-        return self._root / f"{orch_id}.json"
+    def _record_path(self, plan_id: str) -> Path:
+        return self._root / f"{plan_id}.json"
 
     def _save(self, record: Mapping[str, Any]) -> None:
         """原子写：经 `atomic_write_text` 落盘（损坏/半截 JSON 不会被当成合法记录）。"""
-        orch_id = str(record.get("orchestration_id") or "")
-        if _ORCH_ID_PATTERN.fullmatch(orch_id) is None:
-            raise OSError(f"非法编排 id：{orch_id!r}")
+        plan_id = str(record.get("task_batch_id") or "")
+        if _TASK_BATCH_ID_PATTERN.fullmatch(plan_id) is None:
+            raise OSError(f"非法编排 id：{plan_id!r}")
         self._root.mkdir(parents=True, exist_ok=True)
-        path = self._record_path(orch_id)
+        path = self._record_path(plan_id)
         atomic_write_text(path, json.dumps(record, ensure_ascii=False, indent=2))
 
     def _save_quiet(self, record: dict[str, Any]) -> bool:
@@ -361,8 +364,8 @@ class OrchestrationService:
             return True
         except OSError as exc:
             _LOGGER.warning(
-                "orchestration record save failed for %s: %s",
-                record.get("orchestration_id"),
+                "task batch record save failed for %s: %s",
+                record.get("task_batch_id"),
                 exc,
             )
             record["last_error"] = f"编排记录落盘失败：{exc}"[:2000]
@@ -375,20 +378,20 @@ class OrchestrationService:
             try:
                 raw: Any = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                _LOGGER.warning("orchestration record unreadable: %s", path)
+                _LOGGER.warning("task batch record unreadable: %s", path)
                 continue
             if not isinstance(raw, dict):
                 continue
-            orch_id = str(raw.get("orchestration_id") or path.stem)
+            plan_id = str(raw.get("task_batch_id") or path.stem)
             # 只认规范文件名（防路径穿越/手工垃圾文件）：文件名必须就是编排 id。
-            if _ORCH_ID_PATTERN.fullmatch(orch_id) is None or orch_id != path.stem:
+            if _TASK_BATCH_ID_PATTERN.fullmatch(plan_id) is None or plan_id != path.stem:
                 continue
             if not isinstance(raw.get("batches"), list) or not isinstance(raw.get("policy"), dict):
                 continue
             if not raw.get("task_id") or not raw.get("session_id"):
                 continue
             record: dict[str, Any] = dict(raw)
-            record["orchestration_id"] = orch_id
+            record["task_batch_id"] = plan_id
             record["status"] = str(record.get("status") or "idle")
             attempts = record.get("attempts")
             record["attempts"] = dict(attempts) if isinstance(attempts, dict) else {}
@@ -402,13 +405,13 @@ class OrchestrationService:
                 record["last_error"] = "driver lost on process restart"
                 record["updated_at"] = self._now_iso()
                 self._save_quiet(record)
-            self._records[orch_id] = record
+            self._records[plan_id] = record
 
     # —— 查询辅助 ——
 
-    def _resolve(self, session_id: str, orchestration_id: str) -> dict[str, Any] | None:
+    def _resolve(self, session_id: str, task_batch_id: str) -> dict[str, Any] | None:
         """按 id 解析编排记录；只返回属于 `session_id` 的记录（不泄露别的会话存在性）。"""
-        oid = orchestration_id.strip()
+        oid = task_batch_id.strip()
         if oid:
             record = self._records.get(oid)
             if record is None or str(record.get("session_id")) != session_id:
@@ -426,7 +429,7 @@ class OrchestrationService:
             key=lambda rec: (
                 str(rec.get("updated_at") or ""),
                 str(rec.get("created_at") or ""),
-                str(rec.get("orchestration_id") or ""),
+                str(rec.get("task_batch_id") or ""),
             ),
         )
 
@@ -444,7 +447,7 @@ class OrchestrationService:
             key=lambda rec: (
                 str(rec.get("updated_at") or ""),
                 str(rec.get("created_at") or ""),
-                str(rec.get("orchestration_id") or ""),
+                str(rec.get("task_batch_id") or ""),
             ),
         )
 
@@ -455,19 +458,19 @@ class OrchestrationService:
                 return dict(batch)
         return None
 
-    def _driver_alive(self, orch_id: str) -> bool:
-        task = self._drivers.get(orch_id)
+    def _driver_alive(self, plan_id: str) -> bool:
+        task = self._drivers.get(plan_id)
         return task is not None and not task.done()
 
     def _resolve_or_fail(
-        self, session_id: str, orchestration_id: str
+        self, session_id: str, task_batch_id: str
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """解析编排记录；缺失时返回与原调用点一致的 not_found 失败字典。"""
-        record = self._resolve(session_id, orchestration_id)
+        record = self._resolve(session_id, task_batch_id)
         if record is None:
-            if orchestration_id.strip():
+            if task_batch_id.strip():
                 return None, _fail(
-                    "not_found", f"未找到编排 {orchestration_id.strip()}（或不属于当前会话）"
+                    "not_found", f"未找到编排 {task_batch_id.strip()}（或不属于当前会话）"
                 )
             return None, _fail("not_found", "当前会话没有编排记录")
         return record, None
@@ -493,9 +496,9 @@ class OrchestrationService:
         record["last_error"] = ""
         if self._start_driver(record, spawner):
             return None
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         return {
-            **_ok(orch_id, str(record["status"])),
+            **_ok(plan_id, str(record["status"])),
             "changed": False,
             "message": "编排驱动已在运行中",
         }
@@ -517,7 +520,7 @@ class OrchestrationService:
         if active is not None:
             return _fail(
                 "conflict",
-                f"当前会话已有进行中的编排 {active['orchestration_id']}"
+                f"当前会话已有进行中的编排 {active['task_batch_id']}"
                 f"（状态 {active['status']}），请先完成或 stop 后再创建新编排",
             )
         existing = self._tasks.current_for_session(session_id)
@@ -533,7 +536,7 @@ class OrchestrationService:
         except ValueError as exc:
             return _fail("invalid", str(exc))
         task_id = f"orch-task-{secrets.token_hex(4)}"
-        orch_id = f"orch_{secrets.token_hex(4)}"
+        plan_id = f"tb_{secrets.token_hex(4)}"
         try:
             self._tasks.create(
                 task_id,
@@ -564,18 +567,18 @@ class OrchestrationService:
                 steps,
                 mode=PlanMode.DAG,
                 actor=TaskActor.SYSTEM,
-                reason="orchestration_plan",
+                reason="task_batch_plan",
             )
         except TaskManagementError as exc:
             with contextlib.suppress(Exception):
                 self._tasks.cancel(
-                    task_id, actor=TaskActor.SYSTEM, reason="orchestration plan rejected"
+                    task_id, actor=TaskActor.SYSTEM, reason="task batch plan rejected"
                 )
-            await self._settle_cancel(task_id, "orchestration plan rejected")
+            await self._settle_cancel(task_id, "task batch plan rejected")
             return _fail("invalid", f"编排计划写入任务 DAG 失败：{exc.message}")
         now = self._now_iso()
         record: dict[str, Any] = {
-            "orchestration_id": orch_id,
+            "task_batch_id": plan_id,
             "task_id": task_id,
             "session_id": session_id,
             "workspace": workspace,
@@ -590,16 +593,16 @@ class OrchestrationService:
             "updated_at": now,
             "last_error": "",
         }
-        self._records[orch_id] = record
+        self._records[plan_id] = record
         try:
             self._save(record)
         except OSError as exc:
-            self._records.pop(orch_id, None)
+            self._records.pop(plan_id, None)
             with contextlib.suppress(Exception):
                 self._tasks.cancel(
-                    task_id, actor=TaskActor.SYSTEM, reason="orchestration record save failed"
+                    task_id, actor=TaskActor.SYSTEM, reason="task batch record save failed"
                 )
-            await self._settle_cancel(task_id, "orchestration record save failed")
+            await self._settle_cancel(task_id, "task batch record save failed")
             return _fail("failed", f"编排记录落盘失败：{exc}")
         started = False
         if policy_norm["auto_run"]:
@@ -613,15 +616,15 @@ class OrchestrationService:
             else:
                 note = (
                     "auto_run=true 但当前上下文没有可用的子代理派发通道，"
-                    '记录保持 idle；可在主会话用 orchestration_control(action="start") 启动'
+                    '记录保持 idle；可在主会话用 task_batch_control(action="start") 启动'
                 )
         else:
-            note = 'auto_run=false：记录保持 idle，用 orchestration_control(action="start") 启动'
+            note = 'auto_run=false：记录保持 idle，用 task_batch_control(action="start") 启动'
         self._touch(record)
         self._save_quiet(record)
         return {
             "ok": True,
-            "orchestration_id": orch_id,
+            "task_batch_id": plan_id,
             "task_id": task_id,
             "status": str(record["status"]),
             "batches": [str(batch["id"]) for batch in normalized],
@@ -633,8 +636,8 @@ class OrchestrationService:
 
     # —— status ——
 
-    def status(self, *, session_id: str, orchestration_id: str = "") -> dict[str, Any]:
-        record, failed = self._resolve_or_fail(session_id, orchestration_id)
+    def status(self, *, session_id: str, task_batch_id: str = "") -> dict[str, Any]:
+        record, failed = self._resolve_or_fail(session_id, task_batch_id)
         if failed is not None:
             return failed
         assert record is not None  # `_resolve_or_fail` 保证 record/failed 恰有一个非空
@@ -668,7 +671,7 @@ class OrchestrationService:
             )
         return {
             "ok": True,
-            "orchestration_id": str(record["orchestration_id"]),
+            "task_batch_id": str(record["task_batch_id"]),
             "task_id": str(record["task_id"]),
             "status": str(record["status"]),
             "task_status": task.status.value if task is not None else "missing",
@@ -685,7 +688,7 @@ class OrchestrationService:
         *,
         session_id: str,
         action: str,
-        orchestration_id: str = "",
+        task_batch_id: str = "",
         batch_id: str = "",
         reason: str = "",
         spawner: SubagentSpawner | None,
@@ -693,9 +696,9 @@ class OrchestrationService:
         if action not in SUPPORTED_ACTIONS:
             return _fail(
                 "unsupported",
-                f"orchestration_control 暂不支持 action={action}（MVP 仅支持 start/pause/resume/stop/retry）",
+                f"task_batch_control 暂不支持 action={action}（MVP 仅支持 start/pause/resume/stop/retry）",
             )
-        record, failed = self._resolve_or_fail(session_id, orchestration_id)
+        record, failed = self._resolve_or_fail(session_id, task_batch_id)
         if failed is not None:
             return failed
         assert record is not None  # `_resolve_or_fail` 保证 record/failed 恰有一个非空
@@ -712,24 +715,24 @@ class OrchestrationService:
     def _control_start(
         self, record: dict[str, Any], spawner: SubagentSpawner | None
     ) -> dict[str, Any]:
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         status = str(record["status"])
-        if status == "running" and self._driver_alive(orch_id):
+        if status == "running" and self._driver_alive(plan_id):
             return {
-                **_ok(orch_id, "running"),
+                **_ok(plan_id, "running"),
                 "changed": False,
                 "message": "编排已在运行中",
             }
         if status in ("completed", "failed", "stopped"):
             return _fail(
                 "conflict",
-                f"编排 {orch_id} 已处于终态 {status}，不能再次 start；"
-                '失败批次可用 orchestration_control(action="retry", batch_id=...) 重试',
+                f"编排 {plan_id} 已处于终态 {status}，不能再次 start；"
+                '失败批次可用 task_batch_control(action="retry", batch_id=...) 重试',
             )
         if status == "paused":
             return _fail(
                 "conflict",
-                f'编排 {orch_id} 已暂停（paused），请用 orchestration_control(action="resume") 继续',
+                f'编排 {plan_id} 已暂停（paused），请用 task_batch_control(action="resume") 继续',
             )
         if spawner is None or not callable(spawner):
             return _fail("blocked", "当前上下文没有可用的子代理派发通道，无法启动编排驱动")
@@ -747,31 +750,31 @@ class OrchestrationService:
         if already_running is not None:
             return already_running
         return {
-            **_ok(orch_id, str(record["status"])),
+            **_ok(plan_id, str(record["status"])),
             "changed": True,
             "message": "编排驱动已启动：按依赖图分波派发子代理",
         }
 
     def _control_pause(self, record: dict[str, Any]) -> dict[str, Any]:
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         status = str(record["status"])
         if status == "paused":
-            control = self._controls.get(orch_id)
+            control = self._controls.get(plan_id)
             if control is not None:
                 control.paused = True
-            return {**_ok(orch_id, "paused"), "changed": False, "message": "编排已处于暂停状态"}
+            return {**_ok(plan_id, "paused"), "changed": False, "message": "编排已处于暂停状态"}
         if status != "running":
             return _fail(
-                "conflict", f"编排 {orch_id} 当前状态为 {status}，只有运行中的编排可以 pause"
+                "conflict", f"编排 {plan_id} 当前状态为 {status}，只有运行中的编排可以 pause"
             )
-        control = self._controls.get(orch_id)
+        control = self._controls.get(plan_id)
         if control is not None:
             control.paused = True
         record["status"] = "paused"
         self._touch(record)
         self._save_quiet(record)
         return {
-            **_ok(orch_id, "paused"),
+            **_ok(plan_id, "paused"),
             "changed": True,
             "message": "编排已暂停：在跑的批次收尾后不再派发新批次（不暂停统一任务本身）",
         }
@@ -779,16 +782,16 @@ class OrchestrationService:
     async def _control_resume(
         self, record: dict[str, Any], spawner: SubagentSpawner | None
     ) -> dict[str, Any]:
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         status = str(record["status"])
-        if status == "running" and self._driver_alive(orch_id):
-            return {**_ok(orch_id, "running"), "changed": False, "message": "编排已在运行中"}
+        if status == "running" and self._driver_alive(plan_id):
+            return {**_ok(plan_id, "running"), "changed": False, "message": "编排已在运行中"}
         if status not in ("paused", "interrupted"):
             return _fail(
-                "conflict", f"编排 {orch_id} 当前状态为 {status}，只有已暂停或中断的编排可以 resume"
+                "conflict", f"编排 {plan_id} 当前状态为 {status}，只有已暂停或中断的编排可以 resume"
             )
-        control = self._controls.get(orch_id)
-        driver = self._drivers.get(orch_id)
+        control = self._controls.get(plan_id)
+        driver = self._drivers.get(plan_id)
         if status == "paused" and driver is not None and not driver.done() and control is not None:
             # 驱动还活着（在等 wake）：清暂停标志并唤醒，不重启驱动。
             control.paused = False
@@ -798,7 +801,7 @@ class OrchestrationService:
             self._save_quiet(record)
             control.wake.set()
             return {
-                **_ok(orch_id, "running"),
+                **_ok(plan_id, "running"),
                 "changed": True,
                 "message": "编排已恢复：驱动继续派发后续批次",
             }
@@ -820,21 +823,21 @@ class OrchestrationService:
         already_running = self._start_or_already_running(record, spawner)
         if already_running is not None:
             return already_running
-        return {**_ok(orch_id, "running"), "changed": True, "message": "编排驱动已重新启动"}
+        return {**_ok(plan_id, "running"), "changed": True, "message": "编排驱动已重新启动"}
 
     async def _control_stop(self, record: dict[str, Any], reason: str) -> dict[str, Any]:
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         status = str(record["status"])
         if status == "stopped":
-            return {**_ok(orch_id, "stopped"), "changed": False, "message": "编排已处于停止状态"}
+            return {**_ok(plan_id, "stopped"), "changed": False, "message": "编排已处于停止状态"}
         if status == "completed":
-            return _fail("conflict", f"编排 {orch_id} 已完成，不能 stop")
-        control = self._controls.get(orch_id)
+            return _fail("conflict", f"编排 {plan_id} 已完成，不能 stop")
+        control = self._controls.get(plan_id)
         if control is not None:
             control.stopped = True
             control.paused = False
             control.wake.set()
-        driver = self._drivers.get(orch_id)
+        driver = self._drivers.get(plan_id)
         if driver is not None and not driver.done():
             # 先置 stopped 再取消：驱动收尾时保留该状态，不会误标 interrupted。
             record["status"] = "stopped"
@@ -846,19 +849,19 @@ class OrchestrationService:
             except (TimeoutError, asyncio.CancelledError):
                 pass
             except Exception:  # 收尾失败不阻塞 stop：下面的 cancel 仍会收敛任务
-                _LOGGER.debug("orchestration driver drain failed for %s", orch_id, exc_info=True)
+                _LOGGER.debug("task batch driver drain failed for %s", plan_id, exc_info=True)
         task = self._tasks.get(str(record["task_id"]))
         if task is not None and task.status.value not in ("completed", "cancelled", "archived"):
-            stop_reason = reason or "orchestration stopped"
+            stop_reason = reason or "task batch stopped"
             with contextlib.suppress(TaskManagementError):
                 self._tasks.cancel(task.id, actor=TaskActor.USER, reason=stop_reason)
                 await self._settle_cancel(task.id, stop_reason)
         record["status"] = "stopped"
         self._touch(record)
         self._save_quiet(record)
-        self._controls.pop(orch_id, None)
+        self._controls.pop(plan_id, None)
         return {
-            **_ok(orch_id, "stopped"),
+            **_ok(plan_id, "stopped"),
             "changed": True,
             "message": f"编排已停止并取消编排任务 {record['task_id']}",
         }
@@ -866,17 +869,17 @@ class OrchestrationService:
     def _control_retry(
         self, record: dict[str, Any], batch_id: str, spawner: SubagentSpawner | None
     ) -> dict[str, Any]:
-        orch_id = str(record["orchestration_id"])
+        plan_id = str(record["task_batch_id"])
         target = batch_id.strip()
         if not target:
             return _fail("invalid", "action=retry 必须提供 batch_id（要重试的批次 id）")
         if self._batch_by_id(record, target) is None:
-            return _fail("invalid", f"编排 {orch_id} 中没有批次 {target!r}")
+            return _fail("invalid", f"编排 {plan_id} 中没有批次 {target!r}")
         if spawner is None or not callable(spawner):
             return _fail("blocked", "当前上下文没有可用的子代理派发通道，无法重试批次")
-        if self._driver_alive(orch_id):
+        if self._driver_alive(plan_id):
             return _fail(
-                "conflict", f"编排 {orch_id} 的驱动仍在运行，请先 pause 或 stop 再 retry 指定批次"
+                "conflict", f"编排 {plan_id} 的驱动仍在运行，请先 pause 或 stop 再 retry 指定批次"
             )
         task_id = str(record["task_id"])
         task, failed = self._ensure_startable_task(record, "retry")
@@ -885,15 +888,15 @@ class OrchestrationService:
         step = next((item for item in task.plan.steps if item.id == target), None)
         if step is None:
             return _fail("invalid", f"任务 {task_id} 的计划里没有批次 {target!r}")
-        orch_status = str(record["status"])
+        plan_status = str(record["status"])
         allowed = step.status is PlanStepStatus.FAILED or (
-            orch_status in ("failed", "interrupted", "paused")
+            plan_status in ("failed", "interrupted", "paused")
             and step.status is PlanStepStatus.PENDING
         )
         if not allowed:
             return _fail(
                 "conflict",
-                f"批次 {target} 当前步骤状态 {step.status.value}（编排 {orch_status}）；"
+                f"批次 {target} 当前步骤状态 {step.status.value}（编排 {plan_status}）；"
                 "只有失败步骤，或失败/中断/暂停编排中的待执行批次可以 retry",
             )
         try:
@@ -905,7 +908,7 @@ class OrchestrationService:
             return already_running
         attempts = record["attempts"] if isinstance(record.get("attempts"), Mapping) else {}
         return {
-            **_ok(orch_id, "running"),
+            **_ok(plan_id, "running"),
             "changed": True,
             "batch_id": target,
             "attempts": attempts.get(target, 0),
@@ -1009,7 +1012,7 @@ class OrchestrationService:
         self._save_quiet(record)
         return {
             "ok": True,
-            "orchestration_id": str(record["orchestration_id"]),
+            "task_batch_id": str(record["task_batch_id"]),
             "batch_id": step.id,
             "recorded": True,
             "status": status,
@@ -1021,21 +1024,21 @@ class OrchestrationService:
     # —— 驱动 ——
 
     def _start_driver(self, record: dict[str, Any], spawner: SubagentSpawner) -> bool:
-        orch_id = str(record["orchestration_id"])
-        existing = self._drivers.get(orch_id)
+        plan_id = str(record["task_batch_id"])
+        existing = self._drivers.get(plan_id)
         if existing is not None and not existing.done():
             return False
-        control = self._controls.get(orch_id)
+        control = self._controls.get(plan_id)
         if control is None:
             control = _DriverControl()
-            self._controls[orch_id] = control
+            self._controls[plan_id] = control
         control.stopped = False
         control.paused = False
         control.wake.clear()
         record["status"] = "running"
         self._touch(record)
-        driver: asyncio.Task[None] = asyncio.create_task(self._run(orch_id, spawner, control))
-        self._drivers[orch_id] = driver
+        driver: asyncio.Task[None] = asyncio.create_task(self._run(plan_id, spawner, control))
+        self._drivers[plan_id] = driver
         self._save_quiet(record)
         return True
 
@@ -1058,7 +1061,7 @@ class OrchestrationService:
         else:
             lines.append("本批次是只读批次（owns 为空）：只能读/搜索，不能写文件或执行命令。")
         lines.append(
-            f'完成后调用 orchestration_report(batch_id="{batch.get("id", "?")}", status="done", '
+            f'完成后调用 task_batch_report(batch_id="{batch.get("id", "?")}", status="done", '
             'changed_files=[...], notes="...") 上报；被阻塞时 status="blocked" 并填 blocking_issue。'
         )
         return "\n".join(lines)
@@ -1094,8 +1097,8 @@ class OrchestrationService:
         with contextlib.suppress(Exception):
             self._tasks.fail_step(task_id, step_id, reason[:2000])
 
-    async def _run(self, orch_id: str, spawner: SubagentSpawner, control: _DriverControl) -> None:
-        record = self._records.get(orch_id)
+    async def _run(self, plan_id: str, spawner: SubagentSpawner, control: _DriverControl) -> None:
+        record = self._records.get(plan_id)
         if record is None:
             return
         running: dict[str, asyncio.Task[SubagentResult]] = {}
@@ -1226,7 +1229,7 @@ class OrchestrationService:
                             task_id,
                             TaskVerification(
                                 verified=False,
-                                reason="orchestration finished; awaiting user verification",
+                                reason="task batch finished; awaiting user verification",
                                 evidence=(str(record["session_id"]),),
                             ),
                             actor=TaskActor.SYSTEM,
@@ -1273,7 +1276,7 @@ class OrchestrationService:
             with contextlib.suppress(BaseException):
                 self._touch(record)
                 self._save_quiet(record)
-                self._drivers.pop(orch_id, None)
+                self._drivers.pop(plan_id, None)
 
     # —— 生命周期 ——
 
@@ -1311,10 +1314,10 @@ def _report_summary(report: object) -> dict[str, Any] | None:
 __all__ = [
     "ACTIVE_STATUSES",
     "MAX_BATCHES",
-    "ORCHESTRATIONS_DIRNAME",
     "SUPPORTED_ACTIONS",
+    "TASK_BATCH_DIRNAME",
     "WRITE_PATH_TOOLS",
-    "OrchestrationService",
+    "TaskBatchService",
     "normalize_rel",
     "ownership_block",
     "owns_matches",
