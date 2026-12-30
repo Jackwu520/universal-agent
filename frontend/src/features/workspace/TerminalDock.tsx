@@ -23,6 +23,7 @@ function readHeight(): number {
 }
 
 interface TerminalDockProps {
+  command?: string
   /** 终端面板是否展开。 */
   open: boolean
   onToggle: () => void
@@ -36,7 +37,7 @@ interface TerminalDockProps {
  *
  * 终端只在展开期间挂载：收起即断开 WebSocket，后端随即终止子进程。
  */
-export function TerminalDock({ open, onToggle, workspace }: TerminalDockProps) {
+export function TerminalDock({ command, open, onToggle, workspace }: TerminalDockProps) {
   const [height, setHeight] = useState(readHeight)
   const dragRef = useRef<{ startY: number; startHeight: number } | null>(null)
 
@@ -91,7 +92,7 @@ export function TerminalDock({ open, onToggle, workspace }: TerminalDockProps) {
             onPointerCancel={onGripUp}
           />
           <div className="termdock__body">
-            <TerminalTab key={workspace ?? ''} active workspace={workspace} onClose={onToggle} />
+            <TerminalTab command={command} key={workspace ?? ''} active workspace={workspace} onClose={onToggle} />
           </div>
         </>
       )}

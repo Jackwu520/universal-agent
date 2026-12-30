@@ -9,6 +9,7 @@ import { baseName } from '../../shared/path'
 type ConnState = 'connecting' | 'ready' | 'closed' | 'error'
 
 interface TerminalTabProps {
+  command?: string
   /** 面板打开且停在本页签时为真；隐藏时不抢占焦点，但连接保持。 */
   active: boolean
   /** 当前工作区路径（仅展示；后端把终端 cwd 固定为工作区根目录）。 */
@@ -67,7 +68,7 @@ function errorMessage(code: string, message: string): string {
  * 只在用户点开「终端」页签后挂载；切换页签时只隐藏不卸载，会话保持；
  * 收起检视面板或离开对话页才真正断开（后端随即终止子进程）。
  */
-export function TerminalTab({ active, workspace, onClose }: TerminalTabProps) {
+export function TerminalTab({ command, active, workspace, onClose }: TerminalTabProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -296,6 +297,11 @@ export function TerminalTab({ active, workspace, onClose }: TerminalTabProps) {
           )}
         </div>
         <span className="term__spacer" />
+        {command && conn==='ready' && cwd && workspace && cwd.replaceAll('\\','/')===workspace.replaceAll('\\','/') &&
+          <button type="button" title="仅填入，不自动执行" onClick={()=>{
+            termRef.current?.paste(command)
+            termRef.current?.focus()
+          }}>填入命令</button>}
         <span
           className={`term__state is-${conn}`}
           role="status"

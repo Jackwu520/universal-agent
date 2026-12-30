@@ -242,6 +242,8 @@ export default function App() {
   // 右侧检视面板（模型输入 / 运行 / 文件）：收展不再影响中间代码区。
   const [inspectorOpen, setInspectorOpen] = useState(defaultInspectorOpen)
   // 底部终端面板（PyCharm 式底部工具窗）：默认收起，状态记在本地。
+  const [editorTerminalOpen, setEditorTerminalOpen] = useState(false)
+  const toggleEditorTerminal = useCallback(() => setEditorTerminalOpen(open => !open), [])
   const [terminalOpen, setTerminalOpen] = useState(defaultTerminalOpen)
   const [taskFocus, setTaskFocus] = useState<string>()
   const [suggestions, setSuggestions] = useState(() => enabled('suggestions'))
@@ -284,7 +286,21 @@ export default function App() {
   >(null)
   // 新建会话弹层：只建空白会话，工作区在会话顶部随时挂载。
   const [newSessionKind, setNewSessionKind] = useState<'chat' | 'group' | null>(null)
-  const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState(false)
+  const [workspaceDialogOpen, setWorkspaceDialogOpen] = useState<boolean | 'new'>(false)
+  const newWorkspace = () => {
+    setNavOpen(false)
+    setWorkspaceDialogOpen('new')
+  }
+  const [editorDrafts] = useState(() => new Map<string, string>())
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!editorDrafts.size) return
+      event.preventDefault()
+      event.returnValue = true
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [editorDrafts])
   const [agentHub, setAgentHub] = useState<AgentHubView | null>(null)
   const [agentsOpen, setAgentsOpen] = useState(false)
   // 还没有会话时在输入框选的模型：首次发送自动建会话时随请求带上，建完清空。
@@ -406,6 +422,7 @@ export default function App() {
   }, [openFile])
 
   const closeFile = useCallback(() => {
+    setEditorTerminalOpen(false)
     setCodeOpen(false)
     setBrowseRoot(null)
     setFilePath(null)
@@ -530,12 +547,13 @@ export default function App() {
         toggleInspector()
       } else if (event.key === '`' && view === 'chat') {
         event.preventDefault()
-        toggleTerminal()
+        if (codeOpen) toggleEditorTerminal()
+        else toggleTerminal()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [view, toggleInspector, toggleTerminal])
+  }, [view, toggleInspector, toggleTerminal, codeOpen, toggleEditorTerminal])
 
   // 对话里的路径始终从会话工作区打开，不能沿用右键浏览其他项目时的 root。
   useEffect(() => {
@@ -777,6 +795,7 @@ export default function App() {
           drafts.delete(null)
         }
         await openSession(meta.session_id)
+        void loadEnvironmentInfo()
         broadcastSessionsChanged()
         setNewSessionKind(null)
       } catch (err) {
@@ -785,16 +804,16 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [openSession, refreshSessions, pendingAgentId, pendingModelId, drafts],
+    [openSession, refreshSessions, pendingAgentId, pendingModelId, drafts, loadEnvironmentInfo],
   )
 
   const applySessionWorkspace = useCallback(
     async (sessionId: string, input: SessionWorkspaceInput) => {
       try {
-        const meta = await api.setSessionWorkspace(sessionId, input)
+        await api.setSessionWorkspace(sessionId, input)
         await refreshSessions()
         closeFile()
-        setWorkspacePath(meta.cwd)
+        void loadEnvironmentInfo()
         setWorkspaceKey((prev) => prev + 1)
         setWorkspaceDialogOpen(false)
         showFlash(
@@ -810,7 +829,7 @@ export default function App() {
         throw new Error(message)
       }
     },
-    [closeFile, refreshSessions, showFlash],
+    [closeFile, refreshSessions, showFlash, loadEnvironmentInfo],
   )
 
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
@@ -1482,6 +1501,7 @@ export default function App() {
     () => sessions.find((item) => item.session_id === currentId) ?? null,
     [sessions, currentId],
   )
+  const editorRoot = browseRoot ?? (currentMeta?.personal ? null : currentMeta?.cwd ?? null)
   const title = currentMeta?.title ?? '未选择会话'
   // 前端有活跃 SSE，或探测到后端仍在跑这一轮：都算"正在执行"。
   // 刷新/断线后靠后者兜底，界面不会停在一行"未完成"上。
@@ -1605,7 +1625,9 @@ export default function App() {
     <div className="chat__inner">
       {chat.items.length === 0 ? (
         <div className="empty">
-          {home ? !appearance.avatarEnabled && (
+          {home && !codeOpen && <div className="studio-intro"><b>UNIVERSAL AGENT　 /　 {currentProject ?? '个人空间'}</b>
+            <div>从一个想法开始，或继续上次的工作。</div></div>}
+          {home ? !codeOpen && !appearance.avatarEnabled && (
             <button className="welcome-bot" aria-label="和阿墨打招呼" type="button" onClick={() => setGreeting(n => n + 1)}>
               <Robot key={greeting} mood={fishMood} greeting={greeting > 0} paused={view !== 'chat'} />
             </button>
@@ -1771,6 +1793,7 @@ export default function App() {
             onRename={rename}
             onDelete={remove}
             onViewFiles={openBrowse}
+            onNewWorkspace={newWorkspace}
             companionMood={fishMood}
             onCreateGroup={() => {
               setNavOpen(false)
@@ -1806,9 +1829,14 @@ export default function App() {
               {codeOpen && (
                 <>
                   <FileDrawer
-                    key={`${workspaceKey}:${browseRoot ?? ''}`}
+                    key={JSON.stringify([workspaceKey, browseRoot, editorRoot ?? workspacePath])}
                     path={filePath}
-                    root={browseRoot}
+                    root={editorRoot}
+                    workspace={workspacePath}
+                    drafts={editorDrafts}
+                    onTerminal={toggleEditorTerminal}
+                    terminalOpen={editorTerminalOpen}
+                    onNewWorkspace={newWorkspace}
                     maximized={false}
                     inline
                     onPick={(path) => openFile(path, browseRoot)}
@@ -1833,7 +1861,7 @@ export default function App() {
                   />
                 </>
               )}
-              <section className={home ? 'split__agent is-welcome' : 'split__agent'} aria-label="智能体">
+              <section className={home && !codeOpen ? 'split__agent is-welcome studio-start' : 'split__agent'} aria-label="智能体">
               <div className="chathead">
                 <button
                   type="button"
@@ -1954,7 +1982,14 @@ export default function App() {
               </div>
 
               {composer}
-              {home && suggestions && (
+              {home && !codeOpen && (
+                <div className="studio-cards">
+                  <button onClick={() => setNewSessionKind('group')}><span>组建协作<small>选择智能体成员</small></span><Icon name="users" size={29}/></button>
+                  <button onClick={() => openBrowse()}><span>编辑与运行<small>打开工作区代码</small></span><Icon name="terminal" size={29}/></button>
+                  <button onClick={newWorkspace}><span>新建工作区<small>选择本地文件夹</small></span><Icon name="folderOpen" size={29}/></button>
+                </div>
+              )}
+              {home && !codeOpen && suggestions && (
                 <div className="welcome-prompts">
                   {PROMPTS.map(([name, prompt, icon]) => (
                     <button key={name} type="button" onClick={() => promptRef.current?.(prompt)}>
@@ -1963,6 +1998,7 @@ export default function App() {
                   ))}
                 </div>
               )}
+              {home && !codeOpen && sessions.length > 0 && <section className="studio-recent"><h3>继续工作</h3>{sessions.slice(0,3).map(s => <button key={s.session_id} onClick={()=>selectSession(s.session_id)}><Icon name="message"/><span>{s.title || "未命名会话"}</span><Icon name="chevronRight"/></button>)}</section>}
               {terminalOpen && <TerminalDock open onToggle={toggleTerminal} workspace={workspacePath} />}
               </section>
             </div>
@@ -2082,13 +2118,14 @@ export default function App() {
 
       {workspaceDialogOpen && (
         <SessionWorkspaceDialog
-          starting={!currentId}
-          currentPath={currentMeta?.personal === true ? null : (currentMeta?.cwd ?? null)}
+          starting={!currentId || workspaceDialogOpen === 'new'}
+          creatingInitially={workspaceDialogOpen === 'new'}
+          currentPath={workspaceDialogOpen === "new" || currentMeta?.personal === true ? null : (currentMeta?.cwd ?? null)}
           onClose={() => setWorkspaceDialogOpen(false)}
           onApply={async (input) => {
-            if (currentId) return applySessionWorkspace(currentId, input)
+            if (currentId && workspaceDialogOpen !== "new") return applySessionWorkspace(currentId, input)
             if (!input.path) return
-            await createSession({ title: '新任务', personal: false, workspaceRoot: input.path }, true)
+            await createSession({ title: '新任务', personal: false, workspaceRoot: input.path }, !currentId)
             setWorkspaceDialogOpen(false)
           }}
         />

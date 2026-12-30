@@ -34,6 +34,7 @@ interface SidebarProps {
   open: boolean
   onClose: () => void
   onSelect: (id: string) => void
+  onNewWorkspace?: () => void
   onCreate: () => void
   onRename: (id: string, title: string) => void
   onDelete: (id: string) => void
@@ -118,6 +119,7 @@ export function Sidebar({
   open,
   onClose,
   onSelect,
+  onNewWorkspace,
   onCreate,
   onRename,
   onDelete,
@@ -421,6 +423,7 @@ export function Sidebar({
         </label>
       </div>
 
+      {onNewWorkspace && <button type="button" className="studio-create" onClick={onNewWorkspace}><Icon name="folderOpen"/>新建工作区<Icon name="plus" size={15}/></button>}
       <nav className="session-list" aria-label="会话列表">
         {navigation ? (searching ? <div className="session-list__label">搜索结果</div> : navigation)
           : <div className="session-list__label">历史会话</div>}

@@ -717,6 +717,27 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     expect(screen.queryByRole('separator', { name: '调整代码工作区与智能体的宽度' })).toBeNull()
   })
 
+  it.each([true, false])('只允许完整文本进入编辑状态，截断=%s', async (truncated) => {
+    window.history.replaceState({}, '', '/?session=s1&file=README.md')
+    apiMocks.listSessions.mockResolvedValue([{ ...META, cwd: '/other' }])
+    apiMocks.file.mockResolvedValue({
+      kind: 'text', content: 'hello', size: 5, lines: 1, mime: 'text/markdown', truncated,
+    })
+    render(<App />)
+    if (truncated) {
+      expect(await screen.findByText(/文件较大/)).toBeInTheDocument()
+      expect(screen.queryByLabelText('编辑代码')).toBeNull()
+      expect(screen.getByText('另存为')).toBeDisabled()
+    } else {
+      const editor = await screen.findByLabelText('编辑代码')
+      fireEvent.change(editor, { target: { value: 'updated' } })
+      fireEvent.click(screen.getByTitle('切换编辑器主题'))
+      expect(apiMocks.file).toHaveBeenLastCalledWith('README.md', '/other')
+      expect(editor).toHaveValue('updated')
+      expect(screen.getByText('另存为')).toBeEnabled()
+    }
+  })
+
   it('恢复会话文件深链后，切换会话会收起旧预览并清除 URL 中的文件', async () => {
     window.history.replaceState({}, '', '/?session=s1&file=README.md')
     apiMocks.listSessions.mockResolvedValue([

@@ -14,6 +14,7 @@ export interface SessionWorkspaceInput {
 
 interface SessionWorkspaceDialogProps {
   starting?: boolean
+  creatingInitially?: boolean
   currentPath: string | null
   onClose: () => void
   onApply: (input: SessionWorkspaceInput) => Promise<void>
@@ -25,6 +26,7 @@ interface SessionWorkspaceDialogProps {
  */
 export function SessionWorkspaceDialog({
   starting = false,
+  creatingInitially = false,
   currentPath,
   onClose,
   onApply,
@@ -34,7 +36,7 @@ export function SessionWorkspaceDialog({
   const [worktree, setWorktree] = useState(false)
   const [busy, setBusy] = useState(false)
   const [picking, setPicking] = useState(false)
-  const [creating, setCreating] = useState(false)
+  const [creating, setCreating] = useState(creatingInitially)
   const [creatingBusy, setCreatingBusy] = useState(false)
   const [newName, setNewName] = useState('')
   const [parentPath, setParentPath] = useState<string | null>(null)
@@ -160,7 +162,7 @@ export function SessionWorkspaceDialog({
       escapeClosable={false}
     >
       <div className="newsession__head">
-        <h2 className="newsession__title">选择会话工作区</h2>
+        <h2 className="newsession__title">{creatingInitially ? '新建工作区' : '选择会话工作区'}</h2>
         <button
           type="button"
           className="icon-btn"

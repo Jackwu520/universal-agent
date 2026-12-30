@@ -292,7 +292,7 @@ export function NewSessionDialog({
       <p className="newsession__hint">
         {kind === 'chat'
           ? '新会话默认不绑定项目。创建后可以随时在会话顶部选择电脑上的任意项目文件夹、切换工作区，或为这个会话创建独立 Git Worktree。'
-          : '群聊共享只读：消息按路由派发给参与的外部编码智能体（与内置阿墨），需要审批的操作进入统一审批卡；需要改文件时在群聊里领取写任务（独立 Git worktree），提交 diff 后由你审阅再合并。'}
+          : '选择协作成员和主持人。群聊共享只读目录，写入需领取独立任务并提交审阅。'}
       </p>
 
       <label className="newsession__titlefield">

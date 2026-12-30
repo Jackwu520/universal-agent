@@ -5,6 +5,7 @@ import type { MouseEvent } from 'react'
 import { highlightCode, type LangInfo } from '../../shared/lang'
 
 interface CodeViewProps {
+  onEdit?: (text: string) => void
   content: string
   lang: LangInfo
   /** 当前行变化时通知外层（1 起算），给底部状态栏显示 Ln。 */
@@ -12,7 +13,7 @@ interface CodeViewProps {
 }
 
 /**
- * 只读代码视图：行号 + 语法高亮 + 当前行。
+ * 代码视图：行号 + 语法高亮 + 当前行。
  *
  * 行号单独一列而不是拼进代码文本：拼进去复制时会连行号一起复制走，
  * 而复制代码是这个界面最常用的动作。两列的 line-height 必须完全一致
@@ -21,7 +22,7 @@ interface CodeViewProps {
  * 当前行是一层绝对定位的色块，垫在代码下面，而不是把代码按行拆成 div：
  * highlight.js 输出的 <span> 会跨行，按行切割会切坏标签，只能整块渲染。
  */
-export function CodeView({ content, lang, onCaret }: CodeViewProps) {
+export function CodeView({ content, lang, onCaret, onEdit }: CodeViewProps) {
   const lines = useMemo(() => content.split('\n'), [content])
   // 高亮结果是 HTML 字符串，本地文件也可能含 <script>：统一过一遍 DOMPurify。
   const html = useMemo(
@@ -66,12 +67,25 @@ export function CodeView({ content, lang, onCaret }: CodeViewProps) {
             aria-hidden="true"
             style={{ top: `calc(var(--code-pad-y) + ${active} * var(--code-line-h))` }}
           />
-          <pre className="codeview__pre" tabIndex={0}>
+          <pre className="codeview__pre" aria-hidden={!!onEdit} tabIndex={onEdit ? -1 : 0}>
             <code
               className={`hljs language-${lang.id}`}
               dangerouslySetInnerHTML={{ __html: html }}
             />
           </pre>
+          {onEdit && <textarea className="ide-input" aria-label="编辑代码" spellCheck={false}
+            wrap="off" value={content}
+            onChange={e=>onEdit(e.currentTarget.value)}
+            onSelect={e=>setActive(e.currentTarget.value.slice(0,e.currentTarget.selectionStart).split('\n').length-1)}
+            onKeyDown={e=>{
+              if(e.key!=='Tab'||e.shiftKey)return
+              e.preventDefault()
+              const el=e.currentTarget
+              const pos=el.selectionStart
+              onEdit(content.slice(0,pos)+'    '+content.slice(el.selectionEnd))
+              requestAnimationFrame(()=>el.setSelectionRange(pos+4,pos+4))
+            }} />}
+
         </div>
       </div>
     </div>

@@ -4,6 +4,7 @@ import { api } from '../../core/api/client'
 import type { FilePreview, TreeEntry } from '../../core/contracts/types'
 import { formatBytes } from '../../shared/format'
 import { langOf } from '../../shared/lang'
+import { TerminalDock } from './TerminalDock'
 import { CodeView } from './CodeView'
 import { FileBadge } from './FileBadge'
 import { Icon } from '../../shared/Icon'
@@ -22,6 +23,11 @@ interface FileDrawerProps {
    * 不画遮罩、不响应 Esc 关闭、不提供放大/关闭按钮；宽度由外层分隔条拖拽。
    */
   inline?: boolean
+  drafts?: Map<string, string>
+  workspace?: string | null
+  onTerminal?: () => void
+  terminalOpen?: boolean
+  onNewWorkspace?: () => void
   /** 只读浏览的目标工作区根；不传时跟随全局当前工作区。 */
   root?: string | null
 }
@@ -40,8 +46,17 @@ export function FileDrawer({
   onMaximize,
   onClose,
   inline = false,
+  drafts, workspace, onTerminal, terminalOpen, onNewWorkspace,
   root = null,
 }: FileDrawerProps) {
+  const [tabs, setTabs] = useState<string[]>([])
+  const [wide, setWide] = useState(false)
+  const [tree, setTree] = useState(!path)
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const [light, setLight] = useState(false)
+  const [line, setLine] = useState(1)
+  const [run, setRun] = useState(false)
+  const [version, setVersion] = useState(0)
   const [mode, setMode] = useState<'preview' | 'browse'>(path ? 'preview' : 'browse')
   const [data, setData] = useState<FilePreview | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -54,8 +69,11 @@ export function FileDrawer({
 
   // 外部换文件（工具卡再点一个路径、或点「文件」清空路径）时跟着切换模式。
   useEffect(() => {
+    if (inline && path) setTabs(prev => prev.includes(path) ? prev : [...prev,path])
+    if (!path) setTree(true)
+    setRun(false)
     setMode(path ? 'preview' : 'browse')
-  }, [path])
+  }, [path, inline])
 
   // 切换目标工作区时清掉按相对路径缓存的预览，避免 A 的同名文件串到 B。
   useEffect(() => {
@@ -117,6 +135,7 @@ export function FileDrawer({
 
   const pick = useCallback(
     (next: string) => {
+      if (bodyRef.current && bodyRef.current.clientWidth <= 460) setTree(false)
       setMode('preview')
       onPick(next)
     },
@@ -237,14 +256,103 @@ export function FileDrawer({
   )
 
   if (inline) {
+    const key = (name: string) => JSON.stringify([root || workspace, name])
+    const selected = path && !browsing && data && cache.current.get(path) === data ? data : null
+    const editable = selected?.kind === 'text' && !selected.truncated && path && (root || workspace) && drafts
+    const buffer = selected?.kind === 'text' && path ? drafts?.get(key(path)) ?? selected.content : ''
+    const dirty = path && drafts?.has(key(path))
+    const save = () => {
+      if (!path || !editable) return
+      const url = URL.createObjectURL(new Blob([buffer], {type:'text/plain;charset=utf-8'}))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = baseName(path)
+      a.click()
+      window.setTimeout(()=>URL.revokeObjectURL(url),3000)
+    }
+    const executable = path && /\.(py|js|mjs|cjs)$/i.test(path)
+    const safePath = path && /^[\p{L}\p{N}_. /-]+$/u.test(path) &&
+      !path.split('/').some(part=>!part || part==='..' || part==='.')
+    // The user may have changed directory since the terminal connected.
+    const directory = (root || workspace || '').replaceAll('\\', '/').replace(/\/$/, '')
+    const safeDirectory = /^(?:[A-Za-z]:)?\/[\p{L}\p{N}_. /-]+$/u.test(directory)
+    const command = editable && !dirty && safePath && safeDirectory && executable && (!root || root === workspace)
+      ? (path.toLowerCase().endsWith('.py') ? 'python' : 'node') + ' "' + directory + '/' + path + '"' : undefined
+    const showRun = () => {
+      setRun(true)
+      if (!terminalOpen) onTerminal?.()
+    }
+    const closeTab = (name:string) => {
+      const rest = tabs.filter(t=>t!==name)
+      setTabs(rest)
+      if (path === name) onPick(rest.at(-1) ?? '.')
+    }
     return (
       <section
-        className="file-drawer file-drawer--inline"
+        className={'file-drawer file-drawer--inline ide' + (wide?' ide-wide':'') + (light?' ide-light':'')}
+        data-version={version}
+        onKeyDown={event=>{
+          if ((event.target as HTMLElement).closest('.termdock__body')) return
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's' && editable) {
+            event.preventDefault()
+            save()
+          }
+          if (event.shiftKey && event.key==='F10' && editable && executable) {
+            event.preventDefault()
+            showRun()
+          }
+        }}
         role="region"
         aria-label="代码工作区"
         aria-busy={loading || undefined}
       >
-        {pane}
+        <div className="ide-top">
+          <button title="切换项目树" onClick={()=>setTree(!tree)}><Icon name="menu"/></button>
+          <b>{rootName ?? '项目'}</b>
+          <span className="ide-fill" />
+          <button onClick={save} disabled={!editable} title="导出当前编辑副本 (Ctrl+S)">另存为</button>
+          <button className="ide-play" disabled={!executable || !editable} onClick={showRun}
+            title="在终端手动运行磁盘文件 (Shift+F10)">▷ 运行</button>
+          <button title="切换编辑器主题" onClick={()=>setLight(!light)}><Icon name={light?'moon':'sun'}/></button>
+          <button title={wide?'还原':'全屏编辑'} onClick={()=>setWide(!wide)}><Icon name={wide?'collapse':'expand'}/></button>
+          <button aria-label="关闭代码工作区" title="返回工作台" onClick={onClose}><Icon name="x"/></button>
+        </div>
+        <div className="ide-main" ref={bodyRef}>
+          <div className="ide-rail">
+            <button title="项目" aria-pressed={tree} onClick={()=>setTree(!tree)}><Icon name="folderOpen" size={19}/></button>
+            <button title="新建工作区" onClick={()=>{setWide(false);onNewWorkspace?.()}}><Icon name="plus" size={19}/></button>
+            <div className="ide-fill"/>
+            <button title="终端" aria-pressed={terminalOpen} onClick={onTerminal}><Icon name="terminal" size={19}/></button>
+          </div>
+          {tree && <div className="ide-project">
+            <strong>项目　⌄</strong>
+            <Dir path="." depth={0} onOpen={pick} activePath={path} defaultOpen root={root}/>
+          </div>}
+          <div className="ide-center">
+            <div className="ide-tabs">{tabs.map(t=><div className={t===path?'current':''} key={t}>
+              <button title={t} onClick={()=>pick(t)}><FileBadge name={t}/>{baseName(t)}{drafts?.has(key(t))?' ●':''}</button>
+              <button title="关闭标签，保留草稿" aria-label={'关闭 '+t} onClick={()=>closeTab(t)}><Icon name="x" size={13}/></button>
+            </div>)}</div>
+            {!path ? <div className="ide-hint"><Icon name="terminal" size={38}/><strong>选择项目文件</strong>从项目树打开文件，编辑副本或启动终端。<button onClick={()=>setTree(true)}>查看项目</button></div>
+            : error ? <div className="ide-hint" role="alert">{error}</div>
+            : !selected ? <div className="ide-hint">正在打开…</div>
+            : editable && lang ? <CodeView key={path} content={buffer} lang={lang} onCaret={setLine}
+              onEdit={value=>{
+                if (value===selected.content) drafts.delete(key(path))
+                else drafts.set(key(path),value)
+                setVersion(v=>v+1)
+              }}/> : <div className="file-drawer__body"><FileBody path={path} data={selected}/></div>}
+          </div>
+        </div>
+        {run && path && terminalOpen && <div className="ide-run">
+          <b>运行 · {baseName(path)}</b>　{dirty?'草稿尚未写回，另存后请在终端运行保存的文件。':root && root !== workspace?'终端从默认工作区启动，请核对项目路径后手动运行。':command?'确认当前目录后填入命令，按回车执行。':'请核对终端目录和文件路径，手动执行。'}
+          {command && <code>{command}</code>}
+          <button title="收起运行提示" onClick={()=>setRun(false)}><Icon name="x"/></button>
+        </div>}
+        {terminalOpen && onTerminal && <TerminalDock command={run ? command : undefined} open onToggle={onTerminal} workspace={workspace ?? null}/>}
+        <div className="ide-foot"><span>{path ?? rootName}</span><span className="ide-fill"/>
+          {editable ? <>{dirty?'草稿 · 未写回':'编辑副本'}　第 {line} 行　 UTF-8　{lang?.label}</> : '只读'}
+        </div>
       </section>
     )
   }
