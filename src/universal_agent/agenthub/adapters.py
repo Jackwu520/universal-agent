@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from universal_agent.agenthub.appserver import SERVER_REQUEST_DENIED
+from universal_agent.agenthub.appserver import SERVER_REQUEST_DECISION, SERVER_REQUEST_DENIED
 
 # —— 归一化事件 ——
 
@@ -114,6 +114,7 @@ class CliAdapter(Protocol):
         *,
         thread_id: str | None = None,
         write: bool = False,
+        model: str | None = None,
     ) -> tuple[list[str], str | None]: ...
 
     def new_parser(self) -> CliParser: ...
@@ -362,12 +363,15 @@ class ClaudeAdapter:
         *,
         thread_id: str | None = None,
         write: bool = False,
+        model: str | None = None,
     ) -> tuple[list[str], str | None]:
         flags = ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         if write:
             # 写任务（M3）：只在用户已授予写令牌、且工作目录是独立 worktree 时启用。
             # 只放行文件编辑（acceptEdits），不跳过权限询问，也不授予任意命令执行。
             flags.extend(["--permission-mode", "acceptEdits"])
+        if model:
+            flags.extend(["--model", model])
         if thread_id:
             flags.extend(["--resume", thread_id])
         if _prompt_via_stdin(prompt):
@@ -538,19 +542,21 @@ class CodexAdapter:
         *,
         thread_id: str | None = None,
         write: bool = False,
+        model: str | None = None,
     ) -> tuple[list[str], str | None]:
+        model_args = ["--model", model] if model else []
         long_prompt = _prompt_via_stdin(prompt)
         # 写任务（M3）只在已授予写令牌、工作目录是独立 worktree 时使用 workspace-write；
         # 其余情况一律只读沙箱。不传 dangerously-bypass 一类参数。
         sandbox = "workspace-write" if write else "read-only"
         if thread_id:
             # 续聊：`codex exec resume <SESSION_ID> <PROMPT>`（`-` 表示从 stdin 读）。
-            argv = [executable, "exec", "resume", "--json", thread_id]
+            argv = [executable, "exec", "resume", "--json", *model_args, thread_id]
             if long_prompt:
                 return [*argv, "-"], prompt
             return [*argv, prompt], None
         # 首轮：JSON 事件 + 沙箱档位；权限仍由 Codex 自身配置管理。
-        argv = [executable, "exec", "--json", "--sandbox", sandbox]
+        argv = [executable, "exec", "--json", "--sandbox", sandbox, *model_args]
         if long_prompt:
             return [*argv, "-"], prompt
         return [*argv, prompt], None
@@ -719,6 +725,12 @@ class CodexAppServerTranslator:
                     f"外部智能体发起的 {label} 需要审批或输入，Universal Agent 不代为批准，已拒绝"
                 )
             ]
+        if method == SERVER_REQUEST_DECISION:
+            request = params.get("request")
+            label = request if isinstance(request, str) else "交互请求"
+            approved = bool(params.get("approved"))
+            verdict = "已获用户批准" if approved else "已被用户拒绝"
+            return [CliNotice(f"外部智能体发起的 {label} 审批{verdict}")]
         if method == "error":
             message = _flatten_content(params.get("error") or params.get("message"))
             return [CliNotice(message)] if message else []

@@ -1,853 +1,651 @@
-"""P1-C2 `orchestration_*` 工具面测试：契约、危险等级、参数校验、拦截与失败码映射。
+"""编排域内置工具（`orchestration_*`）与内置技能的单测。
 
-安全口径：
-- `orchestration_plan` 静态 `DESTRUCTIVE`（R4，不记忆）；`orchestration_status` READ；
-  `orchestration_control` 基础 WRITE + `danger_when`（start/retry/resume → EXEC，其余 WRITE）；
-  `orchestration_report` WRITE；
-- plan/status/control 对子代理 `TOOL_BLOCKED`；report 不拦子代理；
-- 服务缺失 / 不满足 Protocol → `TOOL_BLOCKED`；
-- 服务失败码固定映射，异常 / 非 dict 返回收敛为 `TOOL_FAILED`，绝不向 loop 抛。
+覆盖：
+- 工具契约：名字集合、全部 `danger=READ`（builtin:amo 以 READONLY 运行）、
+  `orchestration_status` 并发安全、`orchestration_ask` 超时覆盖参数上限；
+- 阻断：无服务 / worker 工具无派发绑定 / 协调者工具非群聊或子代理；
+- worker 侧：report（结算一次、写任务回到 ready）、ask（答复返回 / 超时保持待答）、
+  check（peek / 读取标已读 / ack）、send（地址解析与状态校验）；
+- 协调者侧：task_create（参与者解析）、status、message_send（reply_to 自动答复 /
+  worker_done 不能发群组）、answer；
+- 内置技能文档可被 `parse_skill_markdown` 解析且 `path=None`；`retry_delay_from_env` 口径。
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from universal_agent.kernel.errors import ErrorCode
-from universal_agent.security.permission import DangerLevel
-from universal_agent.subagent.tools import SubagentRequest
-from universal_agent.task.tools.orchestration import (
-    BatchSpec,
-    OrchestrationControlArgs,
-    OrchestrationPlanArgs,
-    OrchestrationPolicy,
-    OrchestrationReportArgs,
-    OrchestrationStatusArgs,
-    build_orchestration_tools,
+from universal_agent.orchestration import (
+    DEFAULT_RETRY_DELAY,
+    ORCHESTRATION_SKILL_MD,
+    ORCHESTRATION_SKILL_NAME,
+    OrchestrationStore,
+    WorkerReport,
+    retry_delay_from_env,
 )
+from universal_agent.orchestration import tools as orch_tools
+from universal_agent.orchestration.tools import build_orchestration_tools
+from universal_agent.security.permission import DangerLevel
+from universal_agent.skill.skill import parse_skill_markdown
 from universal_agent.tool.types import ToolContext, ToolDefinition, ToolOutcome
 
 SESSION = "s_orch_tools"
+PARTICIPANT = "builtin:amo"
+OTHER = "cli:codex"
+
+_WORKER_TOOLS = (
+    "orchestration_report",
+    "orchestration_ask",
+    "orchestration_check",
+    "orchestration_send",
+)
+_COORDINATOR_TOOLS = (
+    "orchestration_task_create",
+    "orchestration_status",
+    "orchestration_message_send",
+    "orchestration_answer",
+)
 
 
-class _FakeService:
-    """满足 `OrchestrationServiceLike` 形状：记录调用参数，按方法名返回预设结果或抛错。"""
+class _FakeSessions:
+    def __init__(self, meta: Any) -> None:
+        self.metas: dict[str, Any] = meta if isinstance(meta, dict) else {"*": meta}
 
-    def __init__(
-        self,
-        responses: dict[str, Any] | None = None,
-        errors: dict[str, Exception] | None = None,
-    ) -> None:
-        self.responses = responses or {}
-        self.errors = errors or {}
-        self.calls: list[tuple[str, dict[str, Any]]] = []
+    async def read_meta(self, session_id: Any) -> Any:
+        meta = self.metas.get(str(session_id)) or self.metas.get("*")
+        if meta is None:
+            raise KeyError(f"unknown session: {session_id}")
+        return meta
 
-    def _resolve(self, name: str, kwargs: dict[str, Any]) -> Any:
-        self.calls.append((name, kwargs))
-        error = self.errors.get(name)
-        if error is not None:
-            raise error
-        if name in self.responses:
-            return self.responses[name]
-        return {"ok": False, "code": "failed", "error": "未配置响应"}
 
-    async def plan(self, **kwargs: Any) -> Any:
-        return self._resolve("plan", kwargs)
-
-    def status(self, **kwargs: Any) -> Any:
-        return self._resolve("status", kwargs)
-
-    async def control(self, **kwargs: Any) -> Any:
-        return self._resolve("control", kwargs)
-
-    async def report(self, **kwargs: Any) -> Any:
-        return self._resolve("report", kwargs)
+def _group_meta() -> Any:
+    return SimpleNamespace(
+        session_id=SESSION,
+        kind="group",
+        participants=[
+            SimpleNamespace(agent_id=PARTICIPANT, name="阿墨"),
+            SimpleNamespace(agent_id=OTHER, name="Codex"),
+        ],
+    )
 
 
 def _definitions() -> dict[str, ToolDefinition]:
     return {item.name: item for item in build_orchestration_tools()}
 
 
-def _ctx(services: dict[str, object], *, session_id: str = SESSION) -> ToolContext:
-    return ToolContext(session_id=session_id, turn=1, step=1, services=services)
-
-
-async def _call(
-    name: str,
-    payload: dict[str, Any],
-    services: dict[str, object],
+def _ctx(
+    store: OrchestrationStore | None,
     *,
+    binding: dict[str, object] | None = None,
+    meta: Any = None,
+    is_subagent: bool = False,
     session_id: str = SESSION,
-) -> ToolOutcome:
+    cancel: Any = None,
+) -> ToolContext:
+    services: dict[str, object] = {}
+    if store is not None:
+        services["orchestration"] = store
+    if binding is not None:
+        services["orchestration_dispatch"] = binding
+    if meta is not None:
+        services["session_store"] = _FakeSessions(meta)
+    if is_subagent:
+        services["is_subagent"] = True
+    return ToolContext(session_id=session_id, turn=1, step=1, services=services, cancel=cancel)
+
+
+def _binding(dispatch_id: str) -> dict[str, object]:
+    return {
+        "dispatch_id": dispatch_id,
+        "participant": PARTICIPANT,
+        "session_id": SESSION,
+        "task_id": None,
+        "run_id": None,
+    }
+
+
+async def _call(name: str, payload: dict[str, Any], ctx: ToolContext) -> ToolOutcome:
     definition = _definitions()[name]
     args = definition.args_model.model_validate(payload)
-    return await definition.handler(_ctx(services, session_id=session_id), args)
+    return await definition.handler(ctx, args)
 
 
-def _plan_payload() -> dict[str, Any]:
-    return {
-        "title": "重构",
-        "goal": "先改 a 再改 b",
-        "batches": [
-            {"id": "b1", "title": "改 a", "spec": "改 a", "owns": ["src/a/**"]},
-            {"title": "改 b", "spec": "改 b", "depends_on": ["b1"]},
-        ],
-        "policy": {"max_parallel": 2, "max_attempts": 2, "auto_run": False},
-    }
+def _dispatch_fixture(
+    store: OrchestrationStore,
+    *,
+    mode: str = "readonly",
+    task_id: str = "task-1",
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    run = store.ensure_run(SESSION, objective="把事做完")
+    task = store.create_task(run["id"], "把事做完", task_id=task_id)
+    dispatch = store.start_dispatch(
+        run["id"], task["id"], session_id=SESSION, participant=PARTICIPANT, mode=mode
+    )
+    return run, task, dispatch
 
 
-def _huge_status_payload() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "orchestration_id": "orch_1",
-        "task_id": "orch-task-1",
-        "status": "failed",
-        "task_status": "blocked",
-        "title": "长文本",
-        "policy": {"max_parallel": 2},
-        "batches": [],
-        "last_error": "错" * 50_000,
-    }
-
-
-# —— 定义契约 ——
-
-
-def test_tool_definitions_contract() -> None:
-    tools = build_orchestration_tools()
-    assert [item.name for item in tools] == [
-        "orchestration_plan",
-        "orchestration_status",
-        "orchestration_control",
-        "orchestration_report",
-    ]
-    by_name = _definitions()
-    expected_args: dict[str, type[Any]] = {
-        "orchestration_plan": OrchestrationPlanArgs,
-        "orchestration_status": OrchestrationStatusArgs,
-        "orchestration_control": OrchestrationControlArgs,
-        "orchestration_report": OrchestrationReportArgs,
-    }
-    expected_timeouts = {
-        "orchestration_plan": 60.0,
-        "orchestration_status": 30.0,
-        "orchestration_control": 60.0,
-        "orchestration_report": 30.0,
-    }
-    expected_safe = {
-        "orchestration_plan": False,
-        "orchestration_status": True,
-        "orchestration_control": False,
-        "orchestration_report": False,
-    }
-    for name, definition in by_name.items():
+def test_build_orchestration_tools_contract(tmp_path: Path) -> None:
+    definitions = _definitions()
+    assert set(definitions) == set(_WORKER_TOOLS) | set(_COORDINATOR_TOOLS)
+    for definition in definitions.values():
+        assert definition.danger is DangerLevel.READ
         assert definition.category == "orchestration"
-        assert definition.priority == 8
-        assert definition.always_visible is False
-        assert definition.timeout_s == expected_timeouts[name]
-        assert definition.concurrency_safe is expected_safe[name]
-        assert definition.args_model is expected_args[name]
-        assert definition.handler is not None
-        assert definition.description
+        assert definition.source == "builtin"
+        assert definition.target_args == ()
+    assert definitions["orchestration_status"].concurrency_safe is True
+    for name in set(definitions) - {"orchestration_status"}:
+        assert definitions[name].concurrency_safe is False
+    # ask 内部可等满参数上限 1800s，工具总超时必须覆盖它。
+    assert definitions["orchestration_ask"].timeout_s is not None
+    assert definitions["orchestration_ask"].timeout_s >= 1800.0
+
+    skill = parse_skill_markdown(ORCHESTRATION_SKILL_MD)
+    assert skill.name == ORCHESTRATION_SKILL_NAME == "orchestration"
+    assert skill.path is None
+    assert "orchestration_task_create" in skill.instructions
+    assert "orchestration_report" in skill.instructions
+
+    store = OrchestrationStore(tmp_path)
+    try:
+        # 只构造不落盘也合法（store 属性存在即可）；这里顺带验证 close 幂等。
+        store.close()
+        store.close()
+    except Exception as exc:  # pragma: no cover - 显式失败信息
+        raise AssertionError(f"OrchestrationStore 构造/关闭异常：{exc}") from exc
 
 
-def test_static_danger_levels_and_danger_when() -> None:
-    by_name = _definitions()
-    plan = by_name["orchestration_plan"]
-    status = by_name["orchestration_status"]
-    control = by_name["orchestration_control"]
-    report = by_name["orchestration_report"]
-    assert plan.danger is DangerLevel.DESTRUCTIVE
-    assert plan.danger_when is None
-    assert "R4" in plan.description
-    assert status.danger is DangerLevel.READ
-    assert status.danger_when is None
-    assert control.danger is DangerLevel.WRITE
-    assert control.danger_when is not None
-    assert report.danger is DangerLevel.WRITE
-    assert report.danger_when is None
+def test_retry_delay_from_env() -> None:
+    assert retry_delay_from_env({}) == DEFAULT_RETRY_DELAY
+    assert retry_delay_from_env({"UA_ORCH_RETRY_DELAY": "2.5"}) == pytest.approx(2.5)
+    assert retry_delay_from_env({"UA_ORCH_RETRY_DELAY": "oops"}) == DEFAULT_RETRY_DELAY
+    assert retry_delay_from_env({"UA_ORCH_RETRY_DELAY": "-1"}) == 0.0
 
 
-@pytest.mark.parametrize(
-    ("action", "expected"),
-    [
-        ("start", DangerLevel.EXEC),
-        ("retry", DangerLevel.EXEC),
-        ("resume", DangerLevel.EXEC),
-        ("pause", DangerLevel.WRITE),
-        ("stop", DangerLevel.WRITE),
-        ("skip", DangerLevel.WRITE),
-        ("update_batch", DangerLevel.WRITE),
-        ("answer", DangerLevel.WRITE),
-        ("resolve_arbitration", DangerLevel.WRITE),
-        ("bogus", DangerLevel.WRITE),
-        ("", DangerLevel.WRITE),
-    ],
-)
-def test_control_danger_when_maps_action(action: str, expected: DangerLevel) -> None:
-    danger_when = _definitions()["orchestration_control"].danger_when
-    assert danger_when is not None
-    assert danger_when({"action": action}) is expected
+def test_tools_blocked_without_store_binding_or_group(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            # 服务缺失：八件工具全部 TOOL_BLOCKED，不抛异常。
+            empty = _ctx(None)
+            for name, payload in (
+                ("orchestration_report", {"outcome": "succeeded"}),
+                ("orchestration_ask", {"question": "怎么做？"}),
+                ("orchestration_check", {}),
+                ("orchestration_send", {"subject": "进展"}),
+                ("orchestration_task_create", {"spec": "做事"}),
+                ("orchestration_status", {}),
+                ("orchestration_message_send", {"subject": "提醒"}),
+                ("orchestration_answer", {"question_id": "q_x", "answer": "好"}),
+            ):
+                outcome = await _call(name, payload, empty)
+                assert outcome.is_error and outcome.code == str(ErrorCode.TOOL_BLOCKED), name
+
+            # worker 工具：有服务但不在派发中 → TOOL_BLOCKED。
+            plain = _ctx(store, meta=_group_meta())
+            for name, payload in (
+                ("orchestration_report", {"outcome": "succeeded"}),
+                ("orchestration_ask", {"question": "怎么做？"}),
+                ("orchestration_check", {}),
+                ("orchestration_send", {"subject": "进展"}),
+            ):
+                outcome = await _call(name, payload, plain)
+                assert outcome.is_error and outcome.code == str(ErrorCode.TOOL_BLOCKED), name
+
+            # 协调者工具：非群聊会话 / 无会话存储 / 子代理 → TOOL_BLOCKED。
+            chat_ctx = _ctx(store, meta=SimpleNamespace(kind="chat", participants=[]))
+            sub_ctx = _ctx(store, meta=_group_meta(), is_subagent=True)
+            for ctx in (chat_ctx, sub_ctx, _ctx(store)):
+                outcome = await _call("orchestration_task_create", {"spec": "做事"}, ctx)
+                assert outcome.is_error and outcome.code == str(ErrorCode.TOOL_BLOCKED)
+            assert "群聊" in _blocked_text(await _call("orchestration_status", {}, chat_ctx))
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-def test_control_danger_when_missing_or_non_string_is_write_fail_safe() -> None:
-    danger_when = _definitions()["orchestration_control"].danger_when
-    assert danger_when is not None
-    assert danger_when({}) is DangerLevel.WRITE
-    assert danger_when({"action": None}) is DangerLevel.WRITE
-    assert danger_when({"action": 3}) is DangerLevel.WRITE
-    assert danger_when({"action": ["start"]}) is DangerLevel.WRITE
+def _blocked_text(outcome: ToolOutcome) -> str:
+    return outcome.content
 
 
-# —— 参数模型校验 ——
+def test_worker_report_settles_once(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            run_row, task, dispatch = _dispatch_fixture(store)
+            ctx = _ctx(store, binding=_binding(dispatch["id"]))
+            first = await _call(
+                "orchestration_report",
+                {"outcome": "succeeded", "summary": "已完成", "files": [" a.py ", ""]},
+                ctx,
+            )
+            assert not first.is_error, first.content
+            assert isinstance(first.value, dict)
+            assert first.value["task_status"] == "completed"
+            settled_task = store.get_task(task["id"])
+            assert settled_task is not None and settled_task["status"] == "completed"
+            assert settled_task["result"] == "已完成"
+            dispatch_row = store.get_dispatch(dispatch["id"])
+            assert dispatch_row is not None and dispatch_row["status"] == "completed"
+
+            again = await _call("orchestration_report", {"outcome": "failed"}, ctx)
+            assert again.is_error and again.code == str(ErrorCode.TOOL_FAILED)
+            assert "已结算" in again.content
+            # 先到者生效：第二次上报不改写结论。
+            assert store.get_task(task["id"])["status"] == "completed"  # type: ignore[index]
+
+            # 写任务成功 → 任务回到 ready 等待评审。
+            write_dispatch = store.start_dispatch(
+                run_row["id"],
+                (store.create_task(run_row["id"], "改文件", task_id="task-w")).get("id", ""),
+                session_id=SESSION,
+                participant=PARTICIPANT,
+                mode="write",
+            )
+            write_ctx = _ctx(store, binding=_binding(write_dispatch["id"]))
+            written = await _call(
+                "orchestration_report",
+                {"outcome": "succeeded", "summary": "已改"},
+                write_ctx,
+            )
+            assert not written.is_error, written.content
+            assert isinstance(written.value, dict)
+            assert written.value["task_status"] == "ready"
+            assert "评审" in written.content
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-def test_plan_args_defaults_and_autofilled_ids() -> None:
-    args = OrchestrationPlanArgs.model_validate(
-        {"title": "编排", "goal": "目标", "batches": [{"title": "一", "spec": "做一"}]}
-    )
-    assert args.policy == OrchestrationPolicy(max_parallel=2, max_attempts=2, auto_run=False)
-    assert [batch.id for batch in args.batches] == ["b1"]
-    assert args.batches[0].owns == []
-    assert args.batches[0].depends_on == []
+def test_worker_ask_waits_for_answer(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
 
-    explicit = OrchestrationPlanArgs.model_validate(
-        {
-            "title": "编排",
-            "goal": "目标",
-            "batches": [
-                {"id": "first", "title": "一", "spec": "s"},
-                {"title": "二", "spec": "s", "depends_on": ["first"]},
-            ],
-            "policy": {"max_parallel": 4, "max_attempts": 1, "auto_run": True},
-        }
-    )
-    assert [batch.id for batch in explicit.batches] == ["first", "b2"]
-    assert explicit.policy.max_parallel == 4
-    assert explicit.policy.max_attempts == 1
-    assert explicit.policy.auto_run is True
-    assert OrchestrationPolicy().max_parallel == 2
-    assert OrchestrationPolicy().max_attempts == 2
+    async def run() -> None:
+        try:
+            _, _, dispatch = _dispatch_fixture(store)
+            ctx = _ctx(store, binding=_binding(dispatch["id"]))
 
+            async def answer_soon() -> None:
+                for _ in range(100):
+                    question = store.latest_question_for_dispatch(dispatch["id"])
+                    if question is not None:
+                        store.answer_question(question["id"], "用方案 A")
+                        return
+                    await asyncio.sleep(0.02)
+                raise AssertionError("提问未登记")
 
-def test_plan_args_reject_empty_excess_and_out_of_range_fields() -> None:
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate({"title": "t", "goal": "g", "batches": []})
-    too_many = {
-        "title": "t",
-        "goal": "g",
-        "batches": [{"title": f"t{i}", "spec": "s"} for i in range(13)],
-    }
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(too_many)
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {"title": "", "goal": "g", "batches": [{"title": "a", "spec": "s"}]}
-        )
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {"title": "t", "goal": "g", "batches": [{"title": "a", "spec": ""}]}
-        )
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"title": "a", "spec": "s"}],
-                "policy": {"max_parallel": 5},
-            }
-        )
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"title": "a", "spec": "s"}],
-                "policy": {"max_attempts": 3},
-            }
-        )
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {"title": "t", "goal": "g", "batches": [{"title": "a", "spec": "s", "x": 1}]}
-        )
-    with pytest.raises(ValidationError):
-        BatchSpec.model_validate({"id": "bad id!", "title": "a", "spec": "s"})
+            ask_task = asyncio.create_task(
+                _call(
+                    "orchestration_ask",
+                    {"question": "选哪个方案？", "options": ["A", "B"], "timeout_s": 5},
+                    ctx,
+                )
+            )
+            await answer_soon()
+            outcome = await ask_task
+            assert not outcome.is_error, outcome.content
+            assert isinstance(outcome.value, dict)
+            assert outcome.value["status"] == "answered"
+            assert outcome.value["answer"] == "用方案 A"
+            assert "用方案 A" in outcome.content
+            # 答复后派发仍是 waiting，等待唤醒循环续跑（不是工具直接改状态）。
+            dispatch_row = store.get_dispatch(dispatch["id"])
+            assert dispatch_row is not None and dispatch_row["status"] == "waiting"
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-def test_plan_args_reject_unknown_self_duplicate_and_cycle_dependencies() -> None:
-    with pytest.raises(ValidationError, match="不存在的批次"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"id": "a", "title": "a", "spec": "s", "depends_on": ["ghost"]}],
-            }
-        )
-    with pytest.raises(ValidationError, match="不能依赖自身"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"id": "a", "title": "a", "spec": "s", "depends_on": ["a"]}],
-            }
-        )
-    with pytest.raises(ValidationError, match="不能重复"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [
-                    {"id": "a", "title": "一", "spec": "s"},
-                    {"id": "a", "title": "二", "spec": "s"},
-                ],
-            }
-        )
-    with pytest.raises(ValidationError, match="成环"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [
-                    {"id": "a", "title": "一", "spec": "s", "depends_on": ["b"]},
-                    {"id": "b", "title": "二", "spec": "s", "depends_on": ["a"]},
-                ],
-            }
-        )
-
-
-def test_plan_args_reject_overlapping_owns_without_dependency_and_bad_owns() -> None:
-    with pytest.raises(ValidationError, match="owns 有交叉"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [
-                    {"id": "a", "title": "一", "spec": "s", "owns": ["src/**"]},
-                    {"id": "b", "title": "二", "spec": "s", "owns": ["src/a.py"]},
-                ],
-            }
-        )
-    ordered = OrchestrationPlanArgs.model_validate(
-        {
-            "title": "t",
-            "goal": "g",
-            "batches": [
-                {"id": "a", "title": "一", "spec": "s", "owns": ["src/**"]},
-                {"id": "b", "title": "二", "spec": "s", "owns": ["src/a.py"], "depends_on": ["a"]},
-            ],
-        }
-    )
-    assert [batch.id for batch in ordered.batches] == ["a", "b"]
-    with pytest.raises(ValidationError, match="不能包含"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"id": "a", "title": "一", "spec": "s", "owns": ["../x/**"]}],
-            }
-        )
-    with pytest.raises(ValidationError, match="相对工作区"):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"id": "a", "title": "一", "spec": "s", "owns": ["/etc/passwd"]}],
-            }
-        )
-    with pytest.raises(ValidationError):
-        OrchestrationPlanArgs.model_validate(
-            {
-                "title": "t",
-                "goal": "g",
-                "batches": [{"id": "a", "title": "一", "spec": "s", "owns": ["x" * 201]}],
-            }
-        )
-
-
-def test_control_args_validation() -> None:
-    defaults = OrchestrationControlArgs.model_validate({"action": "start"})
-    assert defaults.orchestration_id == ""
-    assert defaults.batch_id == ""
-    assert defaults.reason == ""
-    for action in (
-        "start",
-        "pause",
-        "resume",
-        "stop",
-        "retry",
-        "skip",
-        "update_batch",
-        "answer",
-        "resolve_arbitration",
-    ):
-        payload: dict[str, Any] = {"action": action}
-        if action == "retry":
-            payload["batch_id"] = "b1"
-        assert OrchestrationControlArgs.model_validate(payload).action == action
-    with pytest.raises(ValidationError, match="batch_id"):
-        OrchestrationControlArgs.model_validate({"action": "retry"})
-    with pytest.raises(ValidationError, match="batch_id"):
-        OrchestrationControlArgs.model_validate({"action": "retry", "batch_id": "   "})
-    with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({"action": "bogus"})
-    with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({})
-    with pytest.raises(ValidationError):
-        OrchestrationControlArgs.model_validate({"action": "stop", "reason": "x" * 201})
-
-
-def test_report_args_validation() -> None:
-    defaults = OrchestrationReportArgs.model_validate({"batch_id": "b1"})
-    assert defaults.status == "done"
-    assert defaults.changed_files == []
-    assert defaults.notes == ""
-    assert defaults.blocking_issue == ""
-    blocked = OrchestrationReportArgs.model_validate(
-        {
-            "batch_id": "b1",
-            "status": "blocked",
-            "changed_files": ["src/a.py"],
-            "notes": "缺依赖",
-            "blocking_issue": "等接口",
-        }
-    )
-    assert blocked.status == "blocked"
-    assert blocked.changed_files == ["src/a.py"]
-    with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": ""})
-    with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": "b1", "status": "failed"})
-    with pytest.raises(ValidationError):
-        OrchestrationReportArgs.model_validate({"batch_id": "b1", "notes": "x" * 2001})
-
-
-# —— 拦截 ——
-
-
-@pytest.mark.parametrize(
-    ("name", "payload"),
-    [
-        ("orchestration_plan", _plan_payload()),
-        ("orchestration_status", {}),
-        ("orchestration_control", {"action": "start"}),
-    ],
-)
-async def test_plan_status_control_blocked_for_subagent(name: str, payload: dict[str, Any]) -> None:
-    service = _FakeService()
-    outcome = await _call(name, payload, {"is_subagent": True, "orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_BLOCKED)
-    assert outcome.content == "子代理不能创建或控制编排，请在父会话操作"
-    assert service.calls == []
-
-
-@pytest.mark.parametrize(
-    ("name", "payload"),
-    [
-        ("orchestration_plan", _plan_payload()),
-        ("orchestration_status", {}),
-        ("orchestration_control", {"action": "start"}),
-        ("orchestration_report", {"batch_id": "b1"}),
-    ],
-)
-async def test_missing_or_foreign_service_is_blocked(name: str, payload: dict[str, Any]) -> None:
-    for services in ({}, {"orchestrations": object()}, {"orchestrations": None}):
-        outcome = await _call(name, payload, services)
-        assert outcome.is_error
-        assert outcome.code == str(ErrorCode.TOOL_BLOCKED)
-        assert "编排服务没有装配" in outcome.content
-
-
-# —— 成功路径与文案 ——
-
-
-async def test_plan_success_started_forwards_context(tmp_path: Path) -> None:
-    service = _FakeService(
-        {
-            "plan": {
-                "ok": True,
-                "orchestration_id": "orch_1",
-                "task_id": "orch-task-1",
-                "status": "running",
-                "batches": ["b1", "b2"],
-                "auto_run": True,
-                "started": True,
-                "policy": {"max_parallel": 2, "max_attempts": 2, "auto_run": True},
-                "note": "",
-            }
-        }
-    )
-
-    async def spawner(request: Any, cancel: Any) -> Any:  # pragma: no cover - 只验证透传
-        raise AssertionError("handler 不应直接调用 spawner")
-
-    execution = SimpleNamespace(workspace=SimpleNamespace(root=tmp_path))
-    ctx = _ctx({"orchestrations": service, "subagent": spawner, "execution": execution})
-    definition = _definitions()["orchestration_plan"]
-    args = definition.args_model.model_validate(_plan_payload())
-    outcome = await definition.handler(ctx, args)
-    assert not outcome.is_error
-    assert outcome.code is None
-    assert isinstance(outcome.value, dict)
-    assert outcome.value["ok"] is True
-    assert outcome.value["orchestration_id"] == "orch_1"
-    assert "已写入任务 DAG" in outcome.content
-    assert "task_id=orch-task-1" in outcome.content
-    assert "b1、b2" in outcome.content
-    assert "后台波次派发已启动" in outcome.content
-    assert "orchestration_status" in outcome.content
-    assert "\n{" in outcome.content
-
-    assert len(service.calls) == 1
-    method, kwargs = service.calls[0]
-    assert method == "plan"
-    assert kwargs["session_id"] == SESSION
-    assert kwargs["workspace"] == str(tmp_path)
-    assert kwargs["title"] == "重构"
-    assert kwargs["goal"] == "先改 a 再改 b"
-    assert [batch["id"] for batch in kwargs["batches"]] == ["b1", "b2"]
-    assert kwargs["batches"][1]["spec"] == "改 b"
-    assert kwargs["policy"] == {"max_parallel": 2, "max_attempts": 2, "auto_run": False}
-    assert kwargs["spawner"] is spawner
-
-
-async def test_plan_success_not_started_renders_note_and_missing_services() -> None:
-    service = _FakeService(
-        {
-            "plan": {
-                "ok": True,
-                "orchestration_id": "orch_2",
-                "task_id": "orch-task-2",
-                "status": "idle",
-                "batches": ["b1"],
-                "auto_run": True,
-                "started": False,
-                "note": "auto_run=true 但当前上下文没有可用的子代理派发通道",
-            }
-        }
-    )
-    outcome = await _call(
-        "orchestration_plan",
-        _plan_payload(),
-        {"orchestrations": service, "subagent": "not-callable"},
-    )
-    assert not outcome.is_error
-    assert "后台波次派发未启动" in outcome.content
-    assert "auto_run=true 但当前上下文没有可用的子代理派发通道" in outcome.content
-    assert 'orchestration_control(action="start")' in outcome.content
-    kwargs = service.calls[0][1]
-    assert kwargs["workspace"] == ""
-    assert kwargs["spawner"] is None
-
-
-async def test_status_success_renders_batches_and_report_summary() -> None:
-    payload = {
-        "ok": True,
-        "orchestration_id": "orch_1",
-        "task_id": "orch-task-1",
-        "status": "failed",
-        "task_status": "blocked",
-        "title": "重构",
-        "policy": {"max_parallel": 2, "max_attempts": 2, "auto_run": False},
-        "batches": [
-            {
-                "id": "b1",
-                "title": "改 a",
-                "status": "done",
-                "attempts": 2,
-                "depends_on": [],
-                "owns": ["src/a/**"],
-                "session_id": "child-1",
-                "report": {"status": "done", "notes": "ok", "out_of_owns": 1},
-            },
-            {
-                "id": "b2",
-                "title": "改 b",
-                "status": "failed",
-                "attempts": 1,
-                "depends_on": ["b1"],
-                "owns": [],
-                "session_id": "",
-                "report": None,
-            },
-        ],
-        "last_error": "批次 b2 失败：boom",
-    }
-    service = _FakeService({"status": payload})
-    outcome = await _call(
-        "orchestration_status",
-        {"orchestration_id": "orch_1"},
-        {"orchestrations": service, "is_subagent": False},
-        session_id="s_main",
-    )
-    assert not outcome.is_error
-    assert outcome.value == payload
-    assert "编排 orch_1「重构」" in outcome.content
-    assert "状态 failed" in outcome.content
-    assert "任务 orch-task-1（blocked）" in outcome.content
-    assert "批次 b1「改 a」：done · 尝试 2 次 · 子会话 child-1" in outcome.content
-    assert "上报 done（越界 1 个文件）" in outcome.content
-    assert "批次 b2「改 b」：failed · 尝试 1 次" in outcome.content
-    assert "最近错误：批次 b2 失败：boom" in outcome.content
-    assert service.calls == [("status", {"session_id": "s_main", "orchestration_id": "orch_1"})]
-
-
-async def test_control_success_text_changed_and_idempotent() -> None:
-    changed = _FakeService(
-        {
-            "control": {
-                "ok": True,
-                "orchestration_id": "orch_1",
-                "status": "running",
-                "changed": True,
-                "message": "编排驱动已启动：按依赖图分波派发子代理",
-            }
-        }
-    )
-    outcome = await _call("orchestration_control", {"action": "start"}, {"orchestrations": changed})
-    assert not outcome.is_error
-    assert outcome.value["changed"] is True
-    assert "action=start 已处理" in outcome.content
-    assert "当前状态 running" in outcome.content
-    assert "编排驱动已启动" in outcome.content
-    assert "幂等" not in outcome.content
-    method, kwargs = changed.calls[0]
-    assert method == "control"
-    assert kwargs["action"] == "start"
-    assert kwargs["batch_id"] == ""
-    assert kwargs["reason"] == ""
-    assert kwargs["spawner"] is None
-
-    same = _FakeService(
-        {
-            "control": {
-                "ok": True,
-                "orchestration_id": "orch_1",
-                "status": "paused",
-                "changed": False,
-            }
-        }
-    )
-    outcome = await _call("orchestration_control", {"action": "pause"}, {"orchestrations": same})
-    assert not outcome.is_error
-    assert "无变化，幂等" in outcome.content
-    assert outcome.value["status"] == "paused"
-
-
-async def test_unsupported_control_action_maps_to_invalid_arguments() -> None:
-    service = _FakeService(
-        {
-            "control": {
-                "ok": False,
-                "code": "unsupported",
-                "error": "orchestration_control 暂不支持 action=skip（MVP 仅支持 start/pause/resume/stop/retry）",
-            }
-        }
-    )
-    outcome = await _call("orchestration_control", {"action": "skip"}, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
-    assert "暂不支持 action=skip" in outcome.content
-    assert outcome.value == {
-        "ok": False,
-        "code": str(ErrorCode.TOOL_INVALID_ARGUMENTS),
-        "reason": "unsupported",
-    }
-
-
-@pytest.mark.parametrize(
-    ("raw_code", "expected"),
-    [
-        ("conflict", ErrorCode.TOOL_FAILED),
-        ("not_found", ErrorCode.TOOL_NOT_FOUND),
-        ("denied", ErrorCode.TOOL_DENIED),
-        ("blocked", ErrorCode.TOOL_BLOCKED),
-        ("invalid", ErrorCode.TOOL_INVALID_ARGUMENTS),
-        ("unsupported", ErrorCode.TOOL_INVALID_ARGUMENTS),
-        ("failed", ErrorCode.TOOL_FAILED),
-        ("something_new", ErrorCode.TOOL_FAILED),
-        ("", ErrorCode.TOOL_FAILED),
-        (str(ErrorCode.TOOL_DENIED), ErrorCode.TOOL_DENIED),
-        (str(ErrorCode.TOOL_NOT_FOUND), ErrorCode.TOOL_NOT_FOUND),
-        (str(ErrorCode.TOOL_BLOCKED), ErrorCode.TOOL_BLOCKED),
-        (str(ErrorCode.TOOL_FAILED), ErrorCode.TOOL_FAILED),
-    ],
-)
-async def test_failure_codes_map_to_fixed_tool_error_codes(
-    raw_code: str, expected: ErrorCode
+def test_worker_ask_timeout_leaves_question_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    service = _FakeService({"status": {"ok": False, "code": raw_code, "error": "服务给出的原因"}})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(expected)
-    assert outcome.value == {"ok": False, "code": str(expected), "reason": raw_code}
-    assert "服务给出的原因" in outcome.content
-    if raw_code:
-        assert f"编排操作失败（{raw_code}）" in outcome.content
-    else:
-        assert "编排操作失败（failed）" in outcome.content
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            _, _, dispatch = _dispatch_fixture(store)
+            ctx = _ctx(store, binding=_binding(dispatch["id"]))
+            ticks = iter([0.0, 100.0])
+            monkeypatch.setattr(orch_tools, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+            outcome = await _call(
+                "orchestration_ask", {"question": "选哪个？", "timeout_s": 5}, ctx
+            )
+            assert not outcome.is_error, outcome.content
+            assert isinstance(outcome.value, dict)
+            assert outcome.value["status"] == "pending"
+            assert outcome.value["timed_out"] is True
+            question = store.latest_question_for_dispatch(dispatch["id"])
+            assert question is not None and question["status"] == "pending"
+            dispatch_row = store.get_dispatch(dispatch["id"])
+            assert dispatch_row is not None and dispatch_row["status"] == "waiting"
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-async def test_failure_without_error_text_uses_default_message() -> None:
-    service = _FakeService({"status": {"ok": False, "code": "conflict"}})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_FAILED)
-    assert "编排操作失败" in outcome.content
-    assert outcome.value == {
-        "ok": False,
-        "code": str(ErrorCode.TOOL_FAILED),
-        "reason": "conflict",
-    }
+def test_worker_check_peek_read_and_ack(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            _, _, dispatch = _dispatch_fixture(store)
+            message = store.send_message(
+                SESSION,
+                subject="协调者消息",
+                body="请继续推进",
+                to_addr=f"dispatch:{dispatch['id']}",
+                message_type="status",
+                from_addr="user",
+                payload={"dispatch_id": dispatch["id"]},
+            )
+            ctx = _ctx(store, binding=_binding(dispatch["id"]))
+
+            peek = await _call("orchestration_check", {"peek": True}, ctx)
+            assert not peek.is_error and "请继续推进" in peek.content
+            assert isinstance(peek.value, dict)
+            ids = [item["id"] for item in peek.value["messages"]]
+            assert message["id"] in ids
+            assert store.message_receipts(message["id"]) == []
+
+            acked = await _call("orchestration_check", {"ack": True}, ctx)
+            assert not acked.is_error
+            assert isinstance(acked.value, dict)
+            assert message["id"] in acked.value["acknowledged"]
+            receipts = store.message_receipts(message["id"])
+            assert len(receipts) == 1
+            assert receipts[0]["acked_at"]
+
+            # 已读后默认 unread_only 再查为空。
+            empty = await _call("orchestration_check", {}, ctx)
+            assert not empty.is_error and "收件箱为空" in empty.content
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-def _handler_cases() -> list[tuple[str, dict[str, Any], str, str]]:
-    return [
-        (
-            "orchestration_plan",
-            _plan_payload(),
-            "plan",
-            "创建编排失败",
-        ),
-        ("orchestration_status", {}, "status", "查询编排状态失败"),
-        (
-            "orchestration_control",
-            {"action": "pause"},
-            "control",
-            "编排控制失败",
-        ),
-        ("orchestration_report", {"batch_id": "b1"}, "report", "上报编排批次失败"),
-    ]
+def test_worker_send_address_resolution_and_state_checks(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            run_row, _, dispatch = _dispatch_fixture(store)
+            peer_task = store.create_task(
+                run_row["id"], "另一件事", task_id="task-2", assignee=OTHER
+            )
+            peer_dispatch = store.start_dispatch(
+                run_row["id"],
+                peer_task["id"],
+                session_id=SESSION,
+                participant=OTHER,
+                mode="readonly",
+            )
+            ctx = _ctx(store, binding=_binding(dispatch["id"]))
+
+            default = await _call("orchestration_send", {"subject": "进展", "body": "一半"}, ctx)
+            assert not default.is_error, default.content
+            assert isinstance(default.value, dict)
+            sent = default.value["message"]
+            assert isinstance(sent, dict)
+            assert sent["to"] == "user" and sent["from"] == PARTICIPANT
+            assert sent["payload"]["dispatch_id"] == dispatch["id"]
+            assert sent["payload"]["task_id"] == dispatch["task_id"]
+
+            broadcast = await _call("orchestration_send", {"subject": "同步", "to": "@all"}, ctx)
+            assert not broadcast.is_error
+            assert isinstance(broadcast.value, dict)
+            assert broadcast.value["message"]["to"] == "@all"
+
+            to_peer = await _call(
+                "orchestration_send",
+                {"subject": "给你", "to": f"dispatch:{peer_dispatch['id']}"},
+                ctx,
+            )
+            assert not to_peer.is_error
+            assert isinstance(to_peer.value, dict)
+            assert to_peer.value["message"]["to"] == f"dispatch:{peer_dispatch['id']}"
+
+            unknown_dispatch = await _call(
+                "orchestration_send", {"subject": "?", "to": "dispatch:dsp_missing"}, ctx
+            )
+            assert unknown_dispatch.is_error
+            assert unknown_dispatch.code == str(ErrorCode.TOOL_NOT_FOUND)
+
+            bad_address = await _call(
+                "orchestration_send", {"subject": "?", "to": "外人不认识"}, ctx
+            )
+            assert bad_address.is_error
+            assert bad_address.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
+
+            # 派发结算后不能再发消息。
+            store.submit_report(dispatch["id"], WorkerReport(outcome="succeeded", summary="完成"))
+            settled = await _call("orchestration_send", {"subject": "晚了"}, ctx)
+            assert settled.is_error and settled.code == str(ErrorCode.TOOL_FAILED)
+            assert "已结算" in settled.content
+        finally:
+            store.close()
+
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize(("name", "payload", "method", "prefix"), _handler_cases())
-async def test_service_exception_collapses_to_tool_failed(
-    name: str, payload: dict[str, Any], method: str, prefix: str
+def test_coordinator_task_create_status_answer_and_message(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            meta = _group_meta()
+            ctx = _ctx(store, meta=meta)
+
+            created = await _call(
+                "orchestration_task_create",
+                {"spec": "排查登录失败", "title": "排查", "assignee": "codex"},
+                ctx,
+            )
+            assert not created.is_error, created.content
+            assert isinstance(created.value, dict)
+            task = created.value["task"]
+            assert isinstance(task, dict)
+            assert task["assignee"] == OTHER
+            assert task["status"] == "ready"
+            task_id = str(task["id"])
+            assert task_id in created.content
+
+            bad_assignee = await _call(
+                "orchestration_task_create", {"spec": "x", "assignee": "ghost"}, ctx
+            )
+            assert bad_assignee.is_error
+            assert bad_assignee.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
+            assert OTHER in bad_assignee.content
+
+            status = await _call("orchestration_status", {}, ctx)
+            assert not status.is_error
+            assert task_id in status.content
+            assert isinstance(status.value, dict)
+            assert status.value["run"]["id"]
+            assert len(status.value["tasks"]) == 1
+
+            # 派发 + 提问，然后分别用 answer 与 reply_to 答复。
+            dispatch = store.start_dispatch(
+                str(created.value["run"]["id"]),
+                task_id,
+                session_id=SESSION,
+                participant=OTHER,
+                mode="readonly",
+            )
+            question = store.ask_question(dispatch["id"], "要不要动数据库？", asked_by=OTHER)
+            with_question = await _call("orchestration_status", {}, ctx)
+            assert "待答提问" in with_question.content
+            assert question["id"] in with_question.content
+
+            answered = await _call(
+                "orchestration_answer",
+                {"question_id": question["id"], "answer": "先不动"},
+                ctx,
+            )
+            assert not answered.is_error, answered.content
+            assert isinstance(answered.value, dict)
+            assert answered.value["question"]["status"] == "answered"
+            assert store.get_dispatch(dispatch["id"])["status"] == "waiting"  # type: ignore[index]
+
+            # 另一条派发：message_send(reply_to=提问邮件) 自动答复。
+            run_id = str(created.value["run"]["id"])
+            second_task = store.create_task(run_id, "第二件事", task_id="task-2", assignee=OTHER)
+            second_dispatch = store.start_dispatch(
+                run_id,
+                second_task["id"],
+                session_id=SESSION,
+                participant=OTHER,
+                mode="readonly",
+            )
+            second_q = store.ask_question(second_dispatch["id"], "用哪个方案？", asked_by=OTHER)
+            replied = await _call(
+                "orchestration_message_send",
+                {
+                    "subject": "答复：用 A",
+                    "body": "用方案 A",
+                    "to": f"dispatch:{second_dispatch['id']}",
+                    "reply_to": second_q["message_id"],
+                },
+                ctx,
+            )
+            assert not replied.is_error, replied.content
+            assert isinstance(replied.value, dict)
+            assert replied.value["auto_answered"] == second_q["id"]
+            assert store.get_question(second_q["id"])["answer"] == "用方案 A"  # type: ignore[index]
+
+            # 发群组消息：留空 to → 整个运行（run:<id>），发送者为协调者。
+            group_msg = await _call(
+                "orchestration_message_send",
+                {"subject": "请留意", "body": "进度同步"},
+                ctx,
+            )
+            assert not group_msg.is_error, group_msg.content
+            assert isinstance(group_msg.value, dict)
+            assert group_msg.value["message"]["to"] == f"run:{run_id}"
+            assert group_msg.value["message"]["from"] == "user"
+
+            # worker_done 不能发群组地址。
+            worker_done = await _call(
+                "orchestration_message_send",
+                {"subject": "完工", "type": "worker_done"},
+                ctx,
+            )
+            assert worker_done.is_error
+            assert worker_done.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
+
+            # 按参与者引用发给非协调者的其他参与者；未知地址 → INVALID_ARGUMENTS。
+            to_peer = await _call(
+                "orchestration_message_send",
+                {"subject": "催一下", "to": "cli:codex"},
+                ctx,
+            )
+            assert not to_peer.is_error, to_peer.content
+            assert isinstance(to_peer.value, dict)
+            assert to_peer.value["message"]["to"] == OTHER
+            unknown = await _call(
+                "orchestration_message_send", {"subject": "?", "to": "不存在的人"}, ctx
+            )
+            assert unknown.is_error and unknown.code == str(ErrorCode.TOOL_INVALID_ARGUMENTS)
+
+            # 已结算派发不可再投递。
+            store.submit_report(dispatch["id"], WorkerReport(outcome="succeeded", summary="完成"))
+            late = await _call(
+                "orchestration_message_send",
+                {"subject": "晚了", "to": f"dispatch:{dispatch['id']}"},
+                ctx,
+            )
+            assert late.is_error and late.code == str(ErrorCode.TOOL_FAILED)
+
+            # 未知提问 / 跨会话提问 → NOT_FOUND。
+            missing = await _call(
+                "orchestration_answer", {"question_id": "q_missing", "answer": "x"}, ctx
+            )
+            assert missing.is_error and missing.code == str(ErrorCode.TOOL_NOT_FOUND)
+            other_session = _ctx(store, meta=meta, session_id="s_other")
+            foreign = await _call(
+                "orchestration_answer",
+                {"question_id": question["id"], "answer": "x"},
+                other_session,
+            )
+            assert foreign.is_error and foreign.code == str(ErrorCode.TOOL_NOT_FOUND)
+        finally:
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_coordinator_status_empty_run(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path)
+
+    async def run() -> None:
+        try:
+            ctx = _ctx(store, meta=_group_meta())
+            outcome = await _call("orchestration_status", {}, ctx)
+            assert not outcome.is_error
+            assert "还没有编排运行" in outcome.content
+            assert isinstance(outcome.value, dict)
+            assert outcome.value["run"] is None
+        finally:
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_coordinator_tools_resolve_group_session_from_participant_sub_session(
+    tmp_path: Path,
 ) -> None:
-    service = _FakeService(errors={method: RuntimeError("boom")})
-    outcome = await _call(name, payload, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_FAILED)
-    assert prefix in outcome.content
-    assert "RuntimeError: boom" in outcome.content
-    assert len(service.calls) == 1
+    """内置参与者在输出子会话（kind=chat、parent_session=群聊）里运行：
+    编排台账挂在群聊会话上，协调者工具应解析到父会话而不是子会话。"""
+    store = OrchestrationStore(tmp_path)
 
+    async def run() -> None:
+        try:
+            group = _group_meta()
+            child = SimpleNamespace(
+                session_id="s_child", kind="chat", parent_session=SESSION, participants=[]
+            )
+            sessions = _FakeSessions({SESSION: group, "s_child": child})
+            ctx = ToolContext(
+                session_id="s_child",
+                turn=1,
+                step=1,
+                services={"orchestration": store, "session_store": sessions},
+            )
+            created = await _call("orchestration_task_create", {"spec": "子会话里建任务"}, ctx)
+            assert not created.is_error, created.content
+            assert isinstance(created.value, dict)
+            group_run = store.latest_run(SESSION)
+            assert group_run is not None
+            assert created.value["run"]["id"] == group_run["id"]
+            assert store.latest_run("s_child") is None
+            status = await _call("orchestration_status", {}, ctx)
+            assert not status.is_error and "子会话里建任务" in status.content
 
-@pytest.mark.parametrize(("name", "payload", "method", "_prefix"), _handler_cases())
-async def test_service_non_dict_result_collapses_to_tool_failed(
-    name: str, payload: dict[str, Any], method: str, _prefix: str
-) -> None:
-    service = _FakeService(responses={method: "not-a-dict"})
-    outcome = await _call(name, payload, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_FAILED)
-    assert "无法识别的结果" in outcome.content
+            # 非群聊且父会话也不是群聊 → 仍被阻断。
+            orphan = SimpleNamespace(
+                session_id="s_orphan", kind="chat", parent_session=None, participants=[]
+            )
+            orphan_sessions = _FakeSessions(orphan)
+            orphan_ctx = ToolContext(
+                session_id="s_orphan",
+                turn=1,
+                step=1,
+                services={"orchestration": store, "session_store": orphan_sessions},
+            )
+            blocked = await _call("orchestration_task_create", {"spec": "x"}, orphan_ctx)
+            assert blocked.is_error and blocked.code == str(ErrorCode.TOOL_BLOCKED)
+        finally:
+            store.close()
 
-
-# —— 批次上报 ——
-
-
-async def test_report_from_subagent_records_and_warns_out_of_owns() -> None:
-    payload = {
-        "ok": True,
-        "orchestration_id": "orch_1",
-        "batch_id": "a",
-        "recorded": True,
-        "status": "done",
-        "changed_files": ["src/a.py", "src/b.py"],
-        "out_of_owns": ["src/b.py"],
-        "owned": False,
-    }
-    service = _FakeService({"report": payload})
-    definition = _definitions()["orchestration_report"]
-    args = definition.args_model.model_validate(
-        {
-            "batch_id": "a",
-            "status": "done",
-            "changed_files": ["src/a.py", "src/b.py"],
-            "notes": "改完",
-            "blocking_issue": "",
-        }
-    )
-    ctx = _ctx({"orchestrations": service, "is_subagent": True}, session_id="child-a-1")
-    outcome = await definition.handler(ctx, args)
-    assert not outcome.is_error
-    assert outcome.value == payload
-    assert "有 1 个文件不在本批次 owns 范围内" in outcome.content
-    assert "out_of_owns" in outcome.content
-    assert "src/b.py" in outcome.content
-    assert "越界改动不计入本批次成功" in outcome.content
-    method, kwargs = service.calls[0]
-    assert method == "report"
-    assert kwargs["session_id"] == "child-a-1"
-    assert kwargs["batch_id"] == "a"
-    assert kwargs["status"] == "done"
-    assert kwargs["changed_files"] == ["src/a.py", "src/b.py"]
-    assert kwargs["notes"] == "改完"
-
-    owned_service = _FakeService(
-        {"report": {**payload, "out_of_owns": [], "owned": True, "changed_files": ["src/a.py"]}}
-    )
-    owned = await definition.handler(
-        _ctx({"orchestrations": owned_service}, session_id="child-a-1"), args
-    )
-    assert not owned.is_error
-    assert "均在 owns 范围内" in owned.content
-    assert "改动 1 个文件" in owned.content
-
-
-async def test_report_main_session_denied_maps_to_tool_denied() -> None:
-    service = _FakeService(
-        {
-            "report": {
-                "ok": False,
-                "code": "denied",
-                "error": "只有编排批次的子会话可以上报（当前会话没有绑定到任何编排批次）",
-            }
-        }
-    )
-    outcome = await _call("orchestration_report", {"batch_id": "a"}, {"orchestrations": service})
-    assert outcome.is_error
-    assert outcome.code == str(ErrorCode.TOOL_DENIED)
-    assert "只有编排批次的子会话可以上报" in outcome.content
-    assert outcome.value == {
-        "ok": False,
-        "code": str(ErrorCode.TOOL_DENIED),
-        "reason": "denied",
-    }
-
-
-async def test_huge_payload_content_is_truncated_but_value_survives() -> None:
-    payload = _huge_status_payload()
-    service = _FakeService({"status": payload})
-    outcome = await _call("orchestration_status", {}, {"orchestrations": service})
-    assert not outcome.is_error
-    assert len(outcome.content) <= 8_000
-    assert "已截断" in outcome.content
-    assert isinstance(outcome.value, dict)
-    assert isinstance(outcome.value["last_error"], str)
-    assert len(outcome.value["last_error"]) == 50_000
-
-
-def test_subagent_request_owns_defaults_to_empty_and_keeps_explicit_value() -> None:
-    plain = SubagentRequest(prompt="p", title="t", parent_session="s", turn=1)
-    assert plain.owns == ()
-    assert plain.step_id is None
-    assert plain.readonly is False
-    batch = SubagentRequest(
-        prompt="p",
-        title="t",
-        parent_session="s",
-        turn=0,
-        step_id="a",
-        readonly=False,
-        owns=("src/a/**",),
-    )
-    assert batch.owns == ("src/a/**",)
-    assert batch.step_id == "a"
-    assert batch.turn == 0
+    asyncio.run(run())

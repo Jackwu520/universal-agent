@@ -1897,8 +1897,8 @@ class Agent(AgentSupport):
         ("命令执行", frozenset({"shell", "env"}), frozenset(), ()),
         (
             "任务规划与子代理",
-            # P1-C2：orchestration_*（category="orchestration"）归入本域。
-            frozenset({"planning", "plan", "delegation", "goal", "orchestration"}),
+            # P1-C2：task_batch_*（category="task_batch"）归入本域。
+            frozenset({"planning", "plan", "delegation", "goal", "task_batch"}),
             frozenset(),
             (),
         ),

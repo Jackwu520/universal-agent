@@ -309,6 +309,7 @@ export const api = {
           participants?: Array<{
             agent_id: string
             name?: string | null
+            model?: string
             role?: 'host' | 'member'
           }>
           routing?: GroupRouting
@@ -326,6 +327,7 @@ export const api = {
       participants?: Array<{
         agent_id: string
         name?: string | null
+        model?: string
         role?: 'host' | 'member'
       }>
       routing?: GroupRouting

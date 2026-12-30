@@ -1,6 +1,6 @@
 """编排批次工作范围（owns）与依赖图的公共纯函数（UA-CLEAN-01A）。
 
-合并前 `bootstrap/orchestration_wiring.py`（服务层）与 `task/tools/orchestration.py`
+合并前 `bootstrap/task_batch_wiring.py`（服务层）与 `task/tools/task_batch.py`
 （pydantic 参数层）各有一份实现。两者语义经 26×26 穷举 + 20000 对 fuzz 验证：
 
 - `normalize_rel` 与工具层 `_normalize_pattern` 逐字等价；

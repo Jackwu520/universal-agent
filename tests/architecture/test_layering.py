@@ -1,6 +1,6 @@
 """分层守门：28 个功能域，用 AST 扫描 import 方向，而不是靠自觉。
 
-R1 重组后不再有"分区"——顶层就是 27 个功能域，每个域一个依赖坐标。
+R1 重组后不再有"分区"——顶层就是 28 个功能域，每个域一个依赖坐标。
 真正的依赖方向编码在 `RANK` 里：数字小的在下，只能被上面依赖。
 
     kernel        0   不认识任何域：不变式、错误、ID、时钟、事件总线
@@ -11,7 +11,7 @@ R1 重组后不再有"分区"——顶层就是 27 个功能域，每个域一�
     memory        5   长期记忆            session        6   会话事实
     experience    7   经验沉淀            context        8   上下文装配
     agent         9   智能体循环          skill          9   技能
-    attachment    9   附件
+    attachment    9   附件                orchestration  9   多智能体编排
     task          10  任务驱动            subagent       10  子智能体
     scheduler     11  调度
     event         12  外部事件            heartbeat      12  心跳
@@ -44,7 +44,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src" / "universal_agent"
 ROOT = "universal_agent"
 
-# 27 个功能域 -> 一句话职责。顶层只允许这些目录。
+# 28 个功能域 -> 一句话职责。顶层只允许这些目录。
 DOMAINS: dict[str, str] = {
     "kernel": "全系统汇点：不变式、错误、ID、时钟、事件总线、取消令牌",
     "model": "模型接入：LLM 路由、提示词、token 计费",
@@ -70,7 +70,8 @@ DOMAINS: dict[str, str] = {
     "integration": "外部服务接入",
     "mcp": "MCP 协议接入",
     "voice": "语音交互：语音识别/合成引擎适配与语音会话编排",
-    "agenthub": "外部编码智能体接入：本机 Agent CLI 的发现、外部单聊与多智能体群聊编排",
+    "orchestration": "多智能体编排：任务台账、结算判定、监督器与看护（与外部 Agent CLI 接入解耦）",
+    "agenthub": "外部编码智能体接入：本机 Agent CLI 的发现、外部单聊与多智能体群聊",
     "interfaces": "人和设备从哪里进来：HTTP / CLI / 桌面",
     "bootstrap": "组合根：唯一知道「这是一个产品」的地方",
 }
@@ -89,6 +90,7 @@ RANK: dict[str, int] = {
     "agent": 9,
     "skill": 9,
     "attachment": 9,
+    "orchestration": 9,
     "agenthub": 10,
     "task": 10,
     "subagent": 10,
@@ -166,6 +168,11 @@ STORE_ACCESS: dict[tuple[str, str], str] = {
     ("interfaces", "agenthub"): (
         "Agent Hub 管理路由（发现/启用/自定义 CLI）直接读写 agents.json 的 AgentHubStore："
         "store 本身就是对外的管理面，再包一层只会复制它的全部方法。"
+    ),
+    ("interfaces", "orchestration"): (
+        "编排 HTTP 路由与编排报告 CLI 直接读写 orchestration.db 的 OrchestrationStore："
+        "任务/派发/门禁的状态迁移都在 store 内完成，接口层只做参数校验与投影，"
+        "再包一层只会复制它的全部方法。"
     ),
     ("interfaces", "attachment"): (
         "HTTP 适配层直接流式转发附件存储：附件字节不走 JSON 化的公共接口，"
@@ -425,9 +432,9 @@ def test_kernel_depends_on_nothing() -> None:
 
 
 def test_top_level_is_exactly_the_registered_domains() -> None:
-    """顶层目录必须恰好是 RANK 里登记的 27 个域。
+    """顶层目录必须恰好是 RANK 里登记的 28 个域。
 
-    一旦有人图省事在顶层建第 28 个目录，树就不再表达职责划分，而且它会落进
+    一旦有人图省事在顶层建第 29 个目录，树就不再表达职责划分，而且它会落进
     `domain_of` 的 None 分支，被所有规则静默跳过——一个新包可以毫无约束地
     import 任何东西，而测试全绿。
     """

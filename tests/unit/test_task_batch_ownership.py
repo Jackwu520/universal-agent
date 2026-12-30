@@ -4,7 +4,7 @@
 - `_finalize_admission` → 授权 `pre_check` → `ownership_block`：写文件三件套
   （write_file / edit_file / propose_patch）只能写 owns 匹配的相对路径（越界/不匹配 → DENY）；
 - `_validity_guard` → 白名单拦截：编排批次子会话的其余非 READ 工具（shell / delete_path 等）
-  在 handler 前确定性拒绝；READ 工具与批次上报 `orchestration_report` 放行。
+  在 handler 前确定性拒绝；READ 工具与批次上报 `task_batch_report` 放行。
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ from typing import Any
 
 from fakes.fake_llm import FakeLlm
 from universal_agent.bootstrap.application import Runtime
-from universal_agent.bootstrap.orchestration_wiring import (
-    OrchestrationService,
+from universal_agent.bootstrap.task_batch_wiring import (
+    TaskBatchService,
     normalize_rel,
     ownership_block,
     owns_matches,
@@ -96,7 +96,7 @@ async def _batch_session(
     runtime: Runtime,
     owns: tuple[str, ...],
     *,
-    parent: str | None = "s_orch_parent",
+    parent: str | None = "s_batch_parent",
 ) -> tuple[SessionLog, Any, dict[str, object], ToolContext]:
     log = await runtime.new_session(title="orch-batch", parent_session=parent)
     runtime._batch_owns[str(log.session_id)] = owns
@@ -182,14 +182,14 @@ def test_ownership_block_rejects_escapes_and_missing_path(tmp_path: Path) -> Non
 # —— 执行层强制（真实 Runtime / _turn_deps / ToolExecutor） ——
 
 
-async def test_runtime_wires_orchestrations_service_and_empty_batch_owns(tmp_path: Path) -> None:
+async def test_runtime_wires_task_batches_service_and_empty_batch_owns(tmp_path: Path) -> None:
     runtime = await _runtime(tmp_path)
     try:
-        assert isinstance(runtime.orchestrations, OrchestrationService)
+        assert isinstance(runtime.task_batches, TaskBatchService)
         assert runtime._batch_owns == {}
         log = await runtime.new_session(title="main")
         _executor, services, _ctx = _turn(runtime, log)
-        assert services["orchestrations"] is runtime.orchestrations
+        assert services["task_batches"] is runtime.task_batches
     finally:
         await runtime.close()
 
@@ -339,12 +339,12 @@ async def test_batch_session_read_tools_and_report_pass_the_ownership_gate(
         outside = await _run(executor, ctx, "read_file", {"path": "src/other.txt"}, call_id="c2")
         assert "文件所有权隔离" not in outside.content
 
-        # orchestration_report 是批次子代理唯一上报通道：不被所有权守卫拦截，
+        # task_batch_report 是批次子代理唯一上报通道：不被所有权守卫拦截，
         # 而是进入 handler 由服务判定「只有编排批次的子会话可以上报」→ TOOL_DENIED。
         report = await _run(
             executor,
             ctx,
-            "orchestration_report",
+            "task_batch_report",
             {"batch_id": "a", "status": "done", "changed_files": []},
             call_id="c3",
         )

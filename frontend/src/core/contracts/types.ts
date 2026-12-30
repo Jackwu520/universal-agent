@@ -72,6 +72,8 @@ export interface SessionMeta {
   created: string
   cwd: string | null
   parent_session: string | null
+  /** 群聊参与者的只读输出子会话：不能续聊，也不该出现在普通会话列表里。 */
+  readonly?: boolean
   personal?: boolean
   format_version: number
   /** 会话绑定的模型档案 id（models.json）；null/缺省 = 跟随默认模型。 */
@@ -1552,6 +1554,7 @@ export type GroupRouting = 'mention' | 'host' | 'parallel'
 
 /** 群聊参与者（`builtin:amo` 内置阿墨，或 `cli:<卡片id>` 外部智能体）。 */
 export interface GroupParticipant {
+  model?: string | null
   agent_id: string
   name?: string | null
   role?: 'host' | 'member' | string

@@ -1,20 +1,23 @@
-"""`orchestration_*`：多智能体编排面（P1-C2，复用任务 DAG + 子代理派发 + 文件所有权隔离）。
+"""`task_batch_*`：任务批次编排工具面（P1-C2，复用任务 DAG + 子代理派发 + 文件所有权隔离）。
+
+区别于后端群聊编排域 `universal_agent.orchestration`（外部 CLI worker，HTTP 路由
+`/orchestration/...`）：这里是主 Agent 在会话内用 `task_batch_*` 工具派发内置子代理批次。
 
 四个工具组成一个编排面，不新增第二套调度器 / 锁 / 存储 / 审批通道（DEC-016）：
 
-- `orchestration_plan`：提交编排计划（**R4 强制审批**）。批准后把批次写成当前会话的
-  统一任务 DAG 计划，并持久化编排记录（`data_dir/orchestrations/<orch_id>.json`）；
+- `task_batch_plan`：提交编排计划（**R4 强制审批**）。批准后把批次写成当前会话的
+  统一任务 DAG 计划，并持久化编排记录（`data_dir/task_batches/<plan_id>.json`）；
   `auto_run=True` 时立即在后台启动波次驱动；
-- `orchestration_status`：查询编排状态（批次状态 / 尝试次数 / 子会话 id / 报告摘要）；
-- `orchestration_control`：`start` / `pause` / `resume` / `stop` / `retry`；未支持动作
+- `task_batch_status`：查询编排状态（批次状态 / 尝试次数 / 子会话 id / 报告摘要）；
+- `task_batch_control`：`start` / `pause` / `resume` / `stop` / `retry`；未支持动作
   （`skip` / `update_batch` / `answer` / `resolve_arbitration`）明确返回「MVP 未支持」；
-- `orchestration_report`：**供编排批次的子代理会话调用**：上报完成/阻塞、改动文件与说明；
+- `task_batch_report`：**供编排批次的子代理会话调用**：上报完成/阻塞、改动文件与说明；
   越界文件记入 `out_of_owns`，不计为成功。
 
 安全口径：
-- `orchestration_plan` 静态 `danger=DESTRUCTIVE`（R4 逐次确认、不记忆）；handler 能运行
+- `task_batch_plan` 静态 `danger=DESTRUCTIVE`（R4 逐次确认、不记忆）；handler 能运行
   即代表审批已过（与 `submit_plan` 同一先例），handler 内不再、也不能自判「是否已批准」；
-- `orchestration_control` 基础 `WRITE` + `danger_when`：`start` / `retry` / `resume` 会启动
+- `task_batch_control` 基础 `WRITE` + `danger_when`：`start` / `retry` / `resume` 会启动
   子代理派发与写工作区，抬到 `EXEC`；`pause` / `stop` 与未支持动作保持 `WRITE`；
 - `plan` / `status` / `control` 子代理禁用（`is_subagent` → `TOOL_BLOCKED`）；`report`
   允许子代理调用（它本来就是给批次子会话用的），主会话调用由服务以 `denied` 拒绝；
@@ -23,9 +26,9 @@
   `TOOL_NOT_FOUND`、`denied` → `TOOL_DENIED`、`blocked` → `TOOL_BLOCKED`、`invalid` /
   `unsupported` → `TOOL_INVALID_ARGUMENTS`。
 
-本模块只依赖 tool/kernel/security/model 与 pydantic：服务实现经 `ctx.services["orchestrations"]`
-注入（bootstrap 装配 `OrchestrationService`），子代理通道经 `ctx.services["subagent"]` 取，
-工具本身不 import 运行时（`OrchestrationServiceLike` 是本地结构 Protocol）。
+本模块只依赖 tool/kernel/security/model 与 pydantic：服务实现经 `ctx.services["task_batches"]`
+注入（bootstrap 装配 `TaskBatchService`），子代理通道经 `ctx.services["subagent"]` 取，
+工具本身不 import 运行时（`TaskBatchServiceLike` 是本地结构 Protocol）。
 """
 
 from __future__ import annotations
@@ -47,7 +50,7 @@ from universal_agent.tool.types import (
 )
 
 _SUBAGENT_BLOCKED = "子代理不能创建或控制编排，请在父会话操作"
-_NO_SERVICE_BLOCKED = "编排服务没有装配（当前运行不支持 orchestration_*）"
+_NO_SERVICE_BLOCKED = "编排服务没有装配（当前运行不支持 task_batch_*）"
 
 # 批次 id：自动补 b1..bN；显式给出（含自动补后）必须是 1..32 位字母/数字/下划线/连字符。
 _BATCH_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -74,8 +77,8 @@ _FAILURE_CODE_MAP: dict[str, ErrorCode] = {
 
 
 @runtime_checkable
-class OrchestrationServiceLike(Protocol):
-    """编排服务的最小形状（bootstrap 的 `OrchestrationService` 实现）。
+class TaskBatchServiceLike(Protocol):
+    """编排服务的最小形状（bootstrap 的 `TaskBatchService` 实现）。
 
     约定：方法返回普通 dict；`{"ok": True, ...}` 成功，
     `{"ok": False, "code": "...", "error": "..."}` 失败，`code` 取
@@ -94,14 +97,14 @@ class OrchestrationServiceLike(Protocol):
         spawner: Any | None,
     ) -> dict[str, Any]: ...
 
-    def status(self, *, session_id: str, orchestration_id: str = "") -> dict[str, Any]: ...
+    def status(self, *, session_id: str, task_batch_id: str = "") -> dict[str, Any]: ...
 
     async def control(
         self,
         *,
         session_id: str,
         action: str,
-        orchestration_id: str = "",
+        task_batch_id: str = "",
         batch_id: str = "",
         reason: str = "",
         spawner: Any | None,
@@ -133,7 +136,7 @@ _owns_patterns_overlap = scope.patterns_overlap
 _owns_overlap = scope.owns_overlap
 
 
-def _check_ownership_conflicts(batches: list[BatchSpec]) -> None:
+def _check_ownership_conflicts(batches: list[TaskBatchSpec]) -> None:
     """owns 有交叉的两批次必须存在（传递）依赖关系，否则并发写同一文件无法归因。"""
     deps: dict[str, list[str]] = {batch.id: list(batch.depends_on) for batch in batches}
     closures = {batch.id: scope.reachable_nodes(deps, batch.id) for batch in batches}
@@ -149,12 +152,12 @@ def _check_ownership_conflicts(batches: list[BatchSpec]) -> None:
             )
 
 
-def _check_cycles(batches: list[BatchSpec]) -> None:
+def _check_cycles(batches: list[TaskBatchSpec]) -> None:
     deps: dict[str, list[str]] = {batch.id: list(batch.depends_on) for batch in batches}
     scope.check_batch_cycles(deps, [batch.id for batch in batches])
 
 
-class BatchSpec(BaseModel):
+class TaskBatchSpec(BaseModel):
     """一个编排批次：交给一个子代理会话的任务说明 + 它可写的路径范围。"""
 
     model_config = ConfigDict(extra="forbid")
@@ -180,13 +183,13 @@ class BatchSpec(BaseModel):
     )
 
     @model_validator(mode="after")
-    def _check_id_pattern(self) -> BatchSpec:
+    def _check_id_pattern(self) -> TaskBatchSpec:
         if self.id and _BATCH_ID_PATTERN.fullmatch(self.id) is None:
             raise ValueError("批次 id 只能由字母、数字、下划线、连字符组成（1..32 位）")
         return self
 
 
-class OrchestrationPolicy(BaseModel):
+class TaskBatchPolicy(BaseModel):
     # 不要加 docstring：pydantic 会把它写进嵌套 $defs 的 description，计入每次请求的 schema 预算。
     model_config = ConfigDict(extra="forbid")
 
@@ -203,20 +206,20 @@ class OrchestrationPolicy(BaseModel):
     )
 
 
-class OrchestrationPlanArgs(BaseModel):
+class TaskBatchPlanArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1, max_length=120, description="编排标题")
     goal: str = Field(min_length=1, max_length=2000, description="编排目标与验收口径")
-    batches: list[BatchSpec] = Field(
+    batches: list[TaskBatchSpec] = Field(
         min_length=1, max_length=_BATCHES_MAX, description="批次列表（1–12 个）"
     )
-    policy: OrchestrationPolicy = Field(default_factory=OrchestrationPolicy, description="驱动策略")
+    policy: TaskBatchPolicy = Field(default_factory=TaskBatchPolicy, description="驱动策略")
 
     @model_validator(mode="after")
-    def _resolve_batches(self) -> OrchestrationPlanArgs:
+    def _resolve_batches(self) -> TaskBatchPlanArgs:
         # 省略 id 时按位置补 b1..bN；补完后再校验唯一性、未知依赖、自依赖、环、owns 合法性与冲突。
-        resolved: list[BatchSpec] = []
+        resolved: list[TaskBatchSpec] = []
         for index, batch in enumerate(self.batches, start=1):
             resolved.append(batch.model_copy(update={"id": f"b{index}"}) if not batch.id else batch)
         ids = [batch.id for batch in resolved]
@@ -240,15 +243,15 @@ class OrchestrationPlanArgs(BaseModel):
         return self
 
 
-class OrchestrationStatusArgs(BaseModel):
+class TaskBatchStatusArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    orchestration_id: str = Field(
+    task_batch_id: str = Field(
         default="", max_length=40, description="编排 id；留空取本会话最近一条"
     )
 
 
-class OrchestrationControlArgs(BaseModel):
+class TaskBatchControlArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal[
@@ -262,20 +265,20 @@ class OrchestrationControlArgs(BaseModel):
         "answer",
         "resolve_arbitration",
     ] = Field(description="start/pause/resume/stop/retry；其余为未支持动作")
-    orchestration_id: str = Field(
+    task_batch_id: str = Field(
         default="", max_length=40, description="编排 id；留空取本会话最近一条"
     )
     batch_id: str = Field(default="", max_length=32, description="批次 id（retry 必填）")
     reason: str = Field(default="", max_length=200, description="操作原因（可选）")
 
     @model_validator(mode="after")
-    def _check_retry_batch(self) -> OrchestrationControlArgs:
+    def _check_retry_batch(self) -> TaskBatchControlArgs:
         if self.action == "retry" and not self.batch_id.strip():
             raise ValueError("action=retry 必须提供 batch_id（要重试的批次 id）")
         return self
 
 
-class OrchestrationReportArgs(BaseModel):
+class TaskBatchReportArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     batch_id: str = Field(min_length=1, max_length=32, description="你负责的批次 id")
@@ -340,9 +343,9 @@ def _failure_outcome(result: dict[str, Any]) -> ToolOutcome:
     )
 
 
-def _service(ctx: ToolContext) -> OrchestrationServiceLike | None:
-    raw = ctx.services.get("orchestrations")
-    if isinstance(raw, OrchestrationServiceLike):
+def _service(ctx: ToolContext) -> TaskBatchServiceLike | None:
+    raw = ctx.services.get("task_batches")
+    if isinstance(raw, TaskBatchServiceLike):
         return raw
     return None
 
@@ -362,7 +365,7 @@ def _workspace(ctx: ToolContext) -> str:
 
 def _status_text(payload: dict[str, Any]) -> str:
     lines = [
-        f"编排 {payload.get('orchestration_id', '?')}「{payload.get('title', '')}」："
+        f"编排 {payload.get('task_batch_id', '?')}「{payload.get('title', '')}」："
         f"状态 {payload.get('status', '?')} · 任务 {payload.get('task_id', '?')}"
         f"（{payload.get('task_status', '?')}）"
     ]
@@ -393,7 +396,7 @@ def _status_text(payload: dict[str, Any]) -> str:
 
 def _control_text(action: str, payload: dict[str, Any]) -> str:
     head = (
-        f"编排 {payload.get('orchestration_id', '?')}：action={action} 已处理，"
+        f"编排 {payload.get('task_batch_id', '?')}：action={action} 已处理，"
         f"当前状态 {payload.get('status', '?')}"
     )
     if payload.get("changed") is not True:
@@ -402,7 +405,7 @@ def _control_text(action: str, payload: dict[str, Any]) -> str:
     return f"{head}。{message}" if message else f"{head}。"
 
 
-async def orchestration_plan(ctx: ToolContext, args: OrchestrationPlanArgs) -> ToolOutcome:
+async def task_batch_plan(ctx: ToolContext, args: TaskBatchPlanArgs) -> ToolOutcome:
     if ctx.services.get("is_subagent"):
         return _blocked(_SUBAGENT_BLOCKED)
     service = _service(ctx)
@@ -450,28 +453,28 @@ async def orchestration_plan(ctx: ToolContext, args: OrchestrationPlanArgs) -> T
         )
     if payload.get("ok") is not True:
         return _failure_outcome(payload)
-    orch_id = str(payload.get("orchestration_id") or "?")
+    plan_id = str(payload.get("task_batch_id") or "?")
     task_id = str(payload.get("task_id") or "?")
     raw_batches = payload.get("batches")
     batch_ids = [str(item) for item in raw_batches] if isinstance(raw_batches, list) else []
     note = str(payload.get("note") or "").strip()
     if payload.get("started") is True:
         human = (
-            f"编排已创建：orchestration_id={orch_id}，已写入任务 DAG（task_id={task_id}，"
+            f"编排已创建：task_batch_id={plan_id}，已写入任务 DAG（task_id={task_id}，"
             f"{len(batch_ids)} 个批次：{'、'.join(batch_ids)}），后台波次派发已启动；"
-            "用 orchestration_status 查看进度，用 orchestration_control 暂停/停止。"
+            "用 task_batch_status 查看进度，用 task_batch_control 暂停/停止。"
         )
     else:
         tail = f"（{note}）" if note else ""
         human = (
-            f"编排已创建：orchestration_id={orch_id}，已写入任务 DAG（task_id={task_id}，"
+            f"编排已创建：task_batch_id={plan_id}，已写入任务 DAG（task_id={task_id}，"
             f"{len(batch_ids)} 个批次：{'、'.join(batch_ids)}），后台波次派发未启动{tail}；"
-            '可在主会话用 orchestration_control(action="start") 启动。'
+            '可在主会话用 task_batch_control(action="start") 启动。'
         )
     return ToolOutcome(content=_render(human, payload), value=_json_value(payload))
 
 
-async def orchestration_status(ctx: ToolContext, args: OrchestrationStatusArgs) -> ToolOutcome:
+async def task_batch_status(ctx: ToolContext, args: TaskBatchStatusArgs) -> ToolOutcome:
     if ctx.services.get("is_subagent"):
         return _blocked(_SUBAGENT_BLOCKED)
     service = _service(ctx)
@@ -479,7 +482,7 @@ async def orchestration_status(ctx: ToolContext, args: OrchestrationStatusArgs) 
         return _blocked(_NO_SERVICE_BLOCKED)
     try:
         raw: object = service.status(
-            session_id=ctx.session_id, orchestration_id=args.orchestration_id.strip()
+            session_id=ctx.session_id, task_batch_id=args.task_batch_id.strip()
         )
     except Exception as exc:
         return ToolOutcome(
@@ -499,7 +502,7 @@ async def orchestration_status(ctx: ToolContext, args: OrchestrationStatusArgs) 
     return ToolOutcome(content=_render(_status_text(payload), payload), value=_json_value(payload))
 
 
-async def orchestration_control(ctx: ToolContext, args: OrchestrationControlArgs) -> ToolOutcome:
+async def task_batch_control(ctx: ToolContext, args: TaskBatchControlArgs) -> ToolOutcome:
     if ctx.services.get("is_subagent"):
         return _blocked(_SUBAGENT_BLOCKED)
     service = _service(ctx)
@@ -509,7 +512,7 @@ async def orchestration_control(ctx: ToolContext, args: OrchestrationControlArgs
         raw: object = await service.control(
             session_id=ctx.session_id,
             action=args.action,
-            orchestration_id=args.orchestration_id.strip(),
+            task_batch_id=args.task_batch_id.strip(),
             batch_id=args.batch_id.strip(),
             reason=args.reason.strip(),
             spawner=_spawner(ctx),
@@ -535,7 +538,7 @@ async def orchestration_control(ctx: ToolContext, args: OrchestrationControlArgs
     )
 
 
-async def orchestration_report(ctx: ToolContext, args: OrchestrationReportArgs) -> ToolOutcome:
+async def task_batch_report(ctx: ToolContext, args: TaskBatchReportArgs) -> ToolOutcome:
     # 刻意不拦子代理：这个工具就是给编排批次的子代理会话上报用的；主会话调用由服务以
     # 「只有编排批次的子会话可以上报」拒绝（TOOL_DENIED）。
     service = _service(ctx)
@@ -586,21 +589,21 @@ async def orchestration_report(ctx: ToolContext, args: OrchestrationReportArgs) 
     return ToolOutcome(content=_render(human, payload), value=_json_value(payload))
 
 
-def build_orchestration_tools() -> list[ToolDefinition]:
+def build_task_batch_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
-            name="orchestration_plan",
+            name="task_batch_plan",
             priority=8,
-            category="orchestration",
+            category="task_batch",
             always_visible=False,
             description=(
                 "提交多智能体编排计划（R4 逐次确认）：批次按 depends_on 构成 DAG，批准后写入"
                 "任务计划并派发子代理。每批次用 owns 声明可写 glob（空=只读，交叉须有依赖先后），"
-                "执行层强制隔离；用 orchestration_status 查进度、orchestration_control 控制。"
+                "执行层强制隔离；用 task_batch_status 查进度、task_batch_control 控制。"
                 "仅主会话可用。"
             ),
-            args_model=OrchestrationPlanArgs,
-            handler=orchestration_plan,
+            args_model=TaskBatchPlanArgs,
+            handler=task_batch_plan,
             # R4：批准意味着允许按依赖图派发子代理并写工作区，必须逐次确认（默认 ALLOW 也弹、
             # 不记忆）；不得降低为更低危险等级。
             danger=DangerLevel.DESTRUCTIVE,
@@ -608,32 +611,32 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             timeout_s=60.0,
         ),
         ToolDefinition(
-            name="orchestration_status",
+            name="task_batch_status",
             priority=8,
-            category="orchestration",
+            category="task_batch",
             always_visible=False,
             description=(
                 "查询编排状态（批次进度、尝试次数、子会话 id、上报摘要）；"
-                "orchestration_id 留空取本会话最近一条。仅主会话可用。"
+                "task_batch_id 留空取本会话最近一条。仅主会话可用。"
             ),
-            args_model=OrchestrationStatusArgs,
-            handler=orchestration_status,
+            args_model=TaskBatchStatusArgs,
+            handler=task_batch_status,
             danger=DangerLevel.READ,
             concurrency_safe=True,
             timeout_s=30.0,
         ),
         ToolDefinition(
-            name="orchestration_control",
+            name="task_batch_control",
             priority=8,
-            category="orchestration",
+            category="task_batch",
             always_visible=False,
             description=(
                 "控制多智能体编排：start 启动派发（EXEC）；pause 暂停；resume 恢复；stop 停止；"
                 "retry 重试失败批次（需 batch_id）；其余动作未支持。"
-                "orchestration_id 留空取本会话最近一条。仅主会话可用。"
+                "task_batch_id 留空取本会话最近一条。仅主会话可用。"
             ),
-            args_model=OrchestrationControlArgs,
-            handler=orchestration_control,
+            args_model=TaskBatchControlArgs,
+            handler=task_batch_control,
             # 基础 WRITE；start/retry/resume 会派发子代理写工作区，由 danger_when 抬到 EXEC。
             danger=DangerLevel.WRITE,
             danger_when=_control_danger,
@@ -641,17 +644,17 @@ def build_orchestration_tools() -> list[ToolDefinition]:
             timeout_s=60.0,
         ),
         ToolDefinition(
-            name="orchestration_report",
+            name="task_batch_report",
             priority=8,
-            category="orchestration",
+            category="task_batch",
             always_visible=False,
             description=(
                 "编排批次子代理上报：batch_id、status（done/blocked）、changed_files"
                 "（与 owns 比对，越界记入 out_of_owns）、notes、blocking_issue；"
                 "仅绑定该批次的活动子会话可上报。"
             ),
-            args_model=OrchestrationReportArgs,
-            handler=orchestration_report,
+            args_model=TaskBatchReportArgs,
+            handler=task_batch_report,
             danger=DangerLevel.WRITE,
             concurrency_safe=False,
             timeout_s=30.0,
@@ -660,12 +663,12 @@ def build_orchestration_tools() -> list[ToolDefinition]:
 
 
 __all__ = [
-    "BatchSpec",
-    "OrchestrationControlArgs",
-    "OrchestrationPlanArgs",
-    "OrchestrationPolicy",
-    "OrchestrationReportArgs",
-    "OrchestrationServiceLike",
-    "OrchestrationStatusArgs",
-    "build_orchestration_tools",
+    "TaskBatchControlArgs",
+    "TaskBatchPlanArgs",
+    "TaskBatchPolicy",
+    "TaskBatchReportArgs",
+    "TaskBatchServiceLike",
+    "TaskBatchSpec",
+    "TaskBatchStatusArgs",
+    "build_task_batch_tools",
 ]

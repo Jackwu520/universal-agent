@@ -6,7 +6,8 @@
 - 环境变量 `UA_FAKE_BARRIER_DIR`：提示词含 `barrier` 时在目录里落 `.started` 标记，
   与同伴（假 Claude CLI）互相等待，用来证明两个参与者是**并行**执行的；
 - 提示词关键字：`slow`（不回 turn/completed，等 turn/interrupt）、`fail`（turn/failed）、
-  `crash`（直接退出进程）、`ask`（发一个服务端审批请求）、`tool`（命令执行失败）、
+  `crash`（直接退出进程）、`needapproval`（发一个服务端审批请求；不用 `ask` 是因为
+  提示词里的 `ua orchestration ask` 协议会误触发）、`tool`（命令执行失败）、
   `commentary`（中间播报）、`delay`（睡 0.4 秒）、`barrier`（并行屏障）。
 """
 
@@ -14,15 +15,25 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
 
 LOG = os.environ.get("UA_FAKE_AS_LOG")
+
+
+def _kw(prompt: str, word: str) -> bool:
+    """按整词匹配触发词：`failed` 这类词不能误触发 `fail`。"""
+    return re.search(rf"\b{re.escape(word)}\b", prompt) is not None
+
+
 ARGS = sys.argv[1:]
 BARRIER = os.environ.get("UA_FAKE_BARRIER_DIR")
 LOCK = threading.Lock()
-STATE: dict[str, object] = {"threads": 0, "turns": 0, "curturn": {}}
+STATE: dict[str, object] = {"threads": 0, "turns": 0, "curturn": {}, "next_req": 98}
+# 服务端发起的请求（审批）等客户端回复再继续：键是请求 id，值是唤醒事件。
+REPLY_EVENTS: dict[object, threading.Event] = {}
 
 
 def _log(obj: dict[str, object]) -> None:
@@ -64,18 +75,30 @@ def _agent_message_item(item_id: str, phase: str) -> dict[str, object]:
 def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
     _notif("turn/started", {"threadId": thread_id, "turn": {"id": turn_id, "status": "inProgress"}})
     time.sleep(0.02)
-    if "crash" in prompt:
+    if _kw(prompt, "crash"):
         os._exit(3)
-    if "ask" in prompt:
+    if _kw(prompt, "needapproval"):
+        with LOCK:
+            STATE["next_req"] = int(STATE["next_req"]) + 1
+            req_id = int(STATE["next_req"])
+            reply_event = threading.Event()
+            REPLY_EVENTS[req_id] = reply_event
         _send(
             {
-                "id": 99,
+                "id": req_id,
                 "method": "item/commandExecution/requestApproval",
-                "params": {"threadId": thread_id, "turnId": turn_id},
+                "params": {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "itemId": "call-ask",
+                    "command": "echo hi",
+                    "reason": "需要执行命令",
+                },
             }
         )
-        time.sleep(0.2)
-    if "tool" in prompt:
+        # 真实 codex 在收到客户端决定前不会继续；等回复（超时兜底避免测试挂死）。
+        reply_event.wait(timeout=10.0)
+    if _kw(prompt, "tool"):
         base: dict[str, object] = {"type": "commandExecution", "id": "exec-1", "command": "echo hi"}
         _notif(
             "item/started",
@@ -89,7 +112,7 @@ def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
                 "item": dict(base, status="failed", exitCode=-1, aggregatedOutput="命令失败"),
             },
         )
-    if "commentary" in prompt:
+    if _kw(prompt, "commentary"):
         _notif(
             "item/started",
             {
@@ -110,7 +133,7 @@ def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
                 "item": dict(_agent_message_item("c1", "commentary"), text="中间播报"),
             },
         )
-    if "slow" in prompt:
+    if _kw(prompt, "slow"):
         _notif(
             "item/started",
             {
@@ -124,7 +147,7 @@ def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
             {"threadId": thread_id, "turnId": turn_id, "itemId": "m-slow", "delta": "慢"},
         )
         return
-    if "fail" in prompt:
+    if _kw(prompt, "fail"):
         _notif(
             "item/started",
             {
@@ -142,10 +165,10 @@ def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
             {"threadId": thread_id, "turnId": turn_id, "error": {"message": "boom"}},
         )
         return
-    if "barrier" in prompt:
+    if _kw(prompt, "barrier"):
         peer = _wait_peer("codex")
         _log({"barrier": "codex", "peer_seen": peer, "pid": os.getpid()})
-    if "delay" in prompt:
+    if _kw(prompt, "delay"):
         time.sleep(0.4)
     _notif(
         "item/started",
@@ -192,6 +215,10 @@ def _handle(msg: dict[str, object]) -> None:
     method = msg.get("method")
     if method is None:
         _log({"server_reply": msg})
+        with LOCK:
+            waiter = REPLY_EVENTS.get(msg.get("id"))
+        if waiter is not None:
+            waiter.set()
         return
     params = msg.get("params") or {}
     if not isinstance(params, dict):

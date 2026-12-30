@@ -1,4 +1,4 @@
-"""P1-C2 `OrchestrationService` 单元测试。
+"""P1-C2 `TaskBatchService` 单元测试。
 
 覆盖：计划落成任务 DAG + 记录落盘、冲突拒绝、批次图校验纯函数、波次驱动（顺序波次 /
 并发上限 / 成功收尾 / 失败重试 / 达上限失败）、控制面（start / pause / resume / stop /
@@ -21,9 +21,9 @@ from typing import Any
 
 import pytest
 
-from universal_agent.bootstrap.orchestration_wiring import (
-    ORCHESTRATIONS_DIRNAME,
-    OrchestrationService,
+from universal_agent.bootstrap.task_batch_wiring import (
+    TASK_BATCH_DIRNAME,
+    TaskBatchService,
     validate_batches,
 )
 from universal_agent.kernel.clock import SystemClock
@@ -36,7 +36,7 @@ from universal_agent.kernel.task import (
 from universal_agent.subagent.tools import SubagentRequest, SubagentResult
 from universal_agent.task.service import UnifiedTaskService
 
-SESSION = "s_orch_parent"
+SESSION = "s_batch_parent"
 DATA_DIRNAME = "data"
 
 
@@ -44,8 +44,8 @@ def _tasks(tmp_path: Path) -> UnifiedTaskService:
     return UnifiedTaskService(tmp_path / "tasks.json", clock=SystemClock())
 
 
-def _service(tmp_path: Path, tasks: UnifiedTaskService) -> OrchestrationService:
-    return OrchestrationService(tasks=tasks, data_dir=tmp_path / DATA_DIRNAME, clock=SystemClock())
+def _service(tmp_path: Path, tasks: UnifiedTaskService) -> TaskBatchService:
+    return TaskBatchService(tasks=tasks, data_dir=tmp_path / DATA_DIRNAME, clock=SystemClock())
 
 
 def _batch(
@@ -71,8 +71,8 @@ def _policy(**overrides: Any) -> dict[str, Any]:
     return policy
 
 
-def _record_file(tmp_path: Path, orch_id: str) -> dict[str, Any]:
-    path = tmp_path / DATA_DIRNAME / ORCHESTRATIONS_DIRNAME / f"{orch_id}.json"
+def _record_file(tmp_path: Path, plan_id: str) -> dict[str, Any]:
+    path = tmp_path / DATA_DIRNAME / TASK_BATCH_DIRNAME / f"{plan_id}.json"
     raw: Any = json.loads(path.read_text(encoding="utf-8"))
     assert isinstance(raw, dict)
     return raw
@@ -92,16 +92,16 @@ async def _settle(rounds: int = 10) -> None:
         await asyncio.sleep(0)
 
 
-def _driver_done_or_gone(service: OrchestrationService, orch_id: str) -> bool:
-    driver = service._drivers.get(orch_id)
+def _driver_done_or_gone(service: TaskBatchService, plan_id: str) -> bool:
+    driver = service._drivers.get(plan_id)
     return driver is None or driver.done()
 
 
-async def _wait_done(service: OrchestrationService, orch_id: str) -> dict[str, Any]:
-    driver = service._drivers.get(orch_id)
+async def _wait_done(service: TaskBatchService, plan_id: str) -> dict[str, Any]:
+    driver = service._drivers.get(plan_id)
     if driver is not None:
         await asyncio.wait_for(asyncio.shield(driver), timeout=3.0)
-    payload = service.status(session_id=SESSION, orchestration_id=orch_id)
+    payload = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert payload["ok"] is True
     return payload
 
@@ -206,9 +206,9 @@ async def test_plan_creates_task_dag_persists_record_and_returns_fields(tmp_path
     assert result["started"] is False
     assert result["auto_run"] is False
     assert result["status"] == "idle"
-    orch_id = result["orchestration_id"]
+    plan_id = result["task_batch_id"]
     task_id = result["task_id"]
-    assert orch_id.startswith("orch_")
+    assert plan_id.startswith("tb_")
     assert task_id.startswith("orch-task-")
     assert result["batches"] == ["a", "b"]
     assert result["policy"] == {"max_parallel": 2, "max_attempts": 2, "auto_run": False}
@@ -225,10 +225,10 @@ async def test_plan_creates_task_dag_persists_record_and_returns_fields(tmp_path
         ("b", "改 b", ("a",)),
     ]
     assert task.history[-1].action == "set_plan"
-    assert task.history[-1].reason == "orchestration_plan"
+    assert task.history[-1].reason == "task_batch_plan"
 
-    record = _record_file(tmp_path, orch_id)
-    assert record["orchestration_id"] == orch_id
+    record = _record_file(tmp_path, plan_id)
+    assert record["task_batch_id"] == plan_id
     assert record["task_id"] == task_id
     assert record["session_id"] == SESSION
     assert record["workspace"] == str(tmp_path)
@@ -241,7 +241,7 @@ async def test_plan_creates_task_dag_persists_record_and_returns_fields(tmp_path
 
     status = service.status(session_id=SESSION)
     assert status["ok"] is True
-    assert status["orchestration_id"] == orch_id
+    assert status["task_batch_id"] == plan_id
     assert status["task_id"] == task_id
     assert status["status"] == "idle"
     assert status["task_status"] == "active"
@@ -253,11 +253,9 @@ async def test_plan_creates_task_dag_persists_record_and_returns_fields(tmp_path
     assert status["batches"][0]["report"] is None
 
     # 未找到 / 不属于当前会话：都不泄露别的会话存在性。
-    assert service.status(session_id=SESSION, orchestration_id="orch_missing")["code"] == (
-        "not_found"
-    )
+    assert service.status(session_id=SESSION, task_batch_id="tb_missing")["code"] == ("not_found")
     assert service.status(session_id="s_other")["code"] == "not_found"
-    assert service.status(session_id="s_other", orchestration_id=orch_id)["code"] == "not_found"
+    assert service.status(session_id="s_other", task_batch_id=plan_id)["code"] == "not_found"
 
 
 async def test_plan_autofills_batch_ids_when_omitted(tmp_path: Path) -> None:
@@ -280,7 +278,7 @@ async def test_plan_autofills_batch_ids_when_omitted(tmp_path: Path) -> None:
     assert task.links.workspace == ""
 
 
-async def test_plan_conflicts_when_session_has_active_orchestration(tmp_path: Path) -> None:
+async def test_plan_conflicts_when_session_has_active_task_batch(tmp_path: Path) -> None:
     tasks = _tasks(tmp_path)
     service = _service(tmp_path, tasks)
     first = await service.plan(
@@ -304,7 +302,7 @@ async def test_plan_conflicts_when_session_has_active_orchestration(tmp_path: Pa
     )
     assert second["ok"] is False
     assert second["code"] == "conflict"
-    assert first["orchestration_id"] in second["error"]
+    assert first["task_batch_id"] in second["error"]
     assert "进行中的编排" in second["error"]
     assert len(tasks.list_tasks()) == 1
 
@@ -348,7 +346,7 @@ async def test_plan_auto_run_without_spawner_stays_idle(tmp_path: Path) -> None:
     assert result["status"] == "idle"
     assert "auto_run=true" in result["note"]
     assert "没有可用的子代理派发通道" in result["note"]
-    status = service.status(session_id=SESSION, orchestration_id=result["orchestration_id"])
+    status = service.status(session_id=SESSION, task_batch_id=result["task_batch_id"])
     assert status["status"] == "idle"
     assert status["last_error"] == ""
 
@@ -454,7 +452,7 @@ async def test_driver_dispatches_dependent_batches_in_waves(tmp_path: Path) -> N
         policy=_policy(),
         spawner=None,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     started = await service.control(session_id=SESSION, action="start", spawner=spawner)
     assert started["ok"] is True
     assert started["changed"] is True
@@ -471,13 +469,13 @@ async def test_driver_dispatches_dependent_batches_in_waves(tmp_path: Path) -> N
     assert first.readonly is False
     assert first.turn == 0
     assert first.title.startswith("编排 a")
-    assert "orchestration_report" in first.prompt
+    assert "task_batch_report" in first.prompt
     assert "src/a/**" in first.prompt
-    pending = service.status(session_id=SESSION, orchestration_id=orch_id)
+    pending = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert [batch["status"] for batch in pending["batches"]] == ["running", "pending", "pending"]
 
     spawner.gate("a").set()
-    payload = await _wait_done(service, orch_id)
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert payload["last_error"] == ""
     assert [call.step_id for call in spawner.calls] == ["a", "b", "c"]
@@ -495,7 +493,7 @@ async def test_driver_dispatches_dependent_batches_in_waves(tmp_path: Path) -> N
     assert all(step.status is PlanStepStatus.DONE for step in task.plan.steps)
     assert [step.id for step in task.plan.steps] == ["a", "b", "c"]
     assert task.progress == 1.0
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "completed"
     assert record["attempts"] == {"a": 1, "b": 1, "c": 1}
     assert record["last_error"] == ""
@@ -517,8 +515,8 @@ async def test_driver_marks_completed_without_faking_verification(tmp_path: Path
     assert planned["ok"] is True
     assert planned["started"] is True
     assert planned["status"] == "running"
-    orch_id = planned["orchestration_id"]
-    payload = await _wait_done(service, orch_id)
+    plan_id = planned["task_batch_id"]
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert payload["task_status"] == "active"
     task = tasks.get(planned["task_id"])
@@ -553,7 +551,7 @@ async def test_driver_respects_max_parallel(tmp_path: Path) -> None:
         policy=_policy(max_parallel=2),
         spawner=None,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     started = await service.control(session_id=SESSION, action="start", spawner=spawner)
     assert started["ok"] is True
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
@@ -570,7 +568,7 @@ async def test_driver_respects_max_parallel(tmp_path: Path) -> None:
     assert spawner.max_active <= 2
 
     spawner.gate("b").set()
-    payload = await _wait_done(service, orch_id)
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert spawner.max_active == 2
 
@@ -588,8 +586,8 @@ async def test_driver_fails_when_attempts_exhausted_and_task_blocked(tmp_path: P
         policy=_policy(max_attempts=1, auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
-    payload = await _wait_done(service, orch_id)
+    plan_id = planned["task_batch_id"]
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "failed"
     assert payload["task_status"] == "blocked"
     assert payload["batches"][0]["status"] == "failed"
@@ -604,7 +602,7 @@ async def test_driver_fails_when_attempts_exhausted_and_task_blocked(tmp_path: P
     assert step.status is PlanStepStatus.FAILED
     assert step.failure is not None
     assert "失败（第 1 次）" in step.failure
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "failed"
     assert record["attempts"] == {"a": 1}
 
@@ -622,8 +620,8 @@ async def test_driver_retries_failed_batch_then_succeeds(tmp_path: Path) -> None
         policy=_policy(max_attempts=2, auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
-    payload = await _wait_done(service, orch_id)
+    plan_id = planned["task_batch_id"]
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert payload["task_status"] == "active"
     assert payload["batches"][0]["status"] == "done"
@@ -634,7 +632,7 @@ async def test_driver_retries_failed_batch_then_succeeds(tmp_path: Path) -> None
     assert task is not None
     assert task.plan.steps[0].status is PlanStepStatus.DONE
     assert "第 2 次" in (task.plan.steps[0].result or "")
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "completed"
     assert record["attempts"] == {"a": 2}
 
@@ -659,7 +657,7 @@ async def test_control_pause_stops_new_dispatch_and_resume_continues(tmp_path: P
         policy=_policy(),
         spawner=None,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await service.control(session_id=SESSION, action="start", spawner=spawner)
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
 
@@ -676,13 +674,13 @@ async def test_control_pause_stops_new_dispatch_and_resume_continues(tmp_path: P
     spawner.gate("a").set()
     await _until(
         lambda: (
-            service.status(session_id=SESSION, orchestration_id=orch_id)["batches"][0]["status"]
+            service.status(session_id=SESSION, task_batch_id=plan_id)["batches"][0]["status"]
             == "done"
         )
     )
     await _settle()
     assert [call.step_id for call in spawner.calls] == ["a"]
-    during = service.status(session_id=SESSION, orchestration_id=orch_id)
+    during = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert during["status"] == "paused"
     assert [batch["status"] for batch in during["batches"]] == ["done", "pending"]
     # 不调用任务 pause：统一任务本身仍为 active（只暂停编排派发）。
@@ -694,7 +692,7 @@ async def test_control_pause_stops_new_dispatch_and_resume_continues(tmp_path: P
     assert resumed["ok"] is True
     assert resumed["changed"] is True
     assert resumed["status"] == "running"
-    payload = await _wait_done(service, orch_id)
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert [call.step_id for call in spawner.calls] == ["a", "b"]
     assert [batch["status"] for batch in payload["batches"]] == ["done", "done"]
@@ -714,7 +712,7 @@ async def test_control_stop_cancels_task_and_marks_stopped(tmp_path: Path) -> No
         policy=_policy(),
         spawner=None,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await service.control(session_id=SESSION, action="start", spawner=spawner)
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
 
@@ -724,8 +722,8 @@ async def test_control_stop_cancels_task_and_marks_stopped(tmp_path: Path) -> No
     assert stopped["ok"] is True
     assert stopped["changed"] is True
     assert stopped["status"] == "stopped"
-    await _until(lambda: _driver_done_or_gone(service, orch_id))
-    payload = service.status(session_id=SESSION, orchestration_id=orch_id)
+    await _until(lambda: _driver_done_or_gone(service, plan_id))
+    payload = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert payload["status"] == "stopped"
     assert payload["task_status"] == "cancelled"
     # 取消会把未完成步骤（RUNNING/PENDING）统一置 FAILED。
@@ -745,7 +743,7 @@ async def test_control_stop_cancels_task_and_marks_stopped(tmp_path: Path) -> No
     assert restarted["ok"] is False
     assert restarted["code"] == "conflict"
     assert "终态" in restarted["error"]
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "stopped"
 
 
@@ -762,8 +760,8 @@ async def test_control_retry_resets_failed_batch_and_redispatches(tmp_path: Path
         policy=_policy(max_attempts=1, auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
-    failed = await _wait_done(service, orch_id)
+    plan_id = planned["task_batch_id"]
+    failed = await _wait_done(service, plan_id)
     assert failed["status"] == "failed"
     statuses = {batch["id"]: batch["status"] for batch in failed["batches"]}
     assert statuses == {"a": "failed", "b": "done"}
@@ -789,7 +787,7 @@ async def test_control_retry_resets_failed_batch_and_redispatches(tmp_path: Path
     assert retried["status"] == "running"
     assert retried["batch_id"] == "a"
     assert retried["attempts"] == 1
-    payload = await _wait_done(service, orch_id)
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
     assert [call.step_id for call in spawner.calls].count("a") == 2
     by_id = {batch["id"]: batch for batch in payload["batches"]}
@@ -800,7 +798,7 @@ async def test_control_retry_resets_failed_batch_and_redispatches(tmp_path: Path
     task = tasks.get(planned["task_id"])
     assert task is not None
     assert all(step.status is PlanStepStatus.DONE for step in task.plan.steps)
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "completed"
     assert record["attempts"] == {"a": 2, "b": 1}
 
@@ -819,7 +817,7 @@ async def test_control_start_requires_spawner_and_unsupported_actions_rejected(
         policy=_policy(),
         spawner=None,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     blocked = await service.control(session_id=SESSION, action="start", spawner=None)
     assert blocked["ok"] is False
     assert blocked["code"] == "blocked"
@@ -843,7 +841,7 @@ async def test_control_start_requires_spawner_and_unsupported_actions_rejected(
     not_paused = await service.control(session_id=SESSION, action="resume", spawner=None)
     assert not_paused["ok"] is False
     assert not_paused["code"] == "conflict"
-    assert service.status(session_id=SESSION, orchestration_id=orch_id)["status"] == "idle"
+    assert service.status(session_id=SESSION, task_batch_id=plan_id)["status"] == "idle"
 
 
 # —— 重启加载 / 上报 / 清理 ——
@@ -868,7 +866,7 @@ async def test_restart_marks_running_record_interrupted_and_keeps_attempts_repor
         policy=_policy(auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await asyncio.wait_for(spawner.arrive_event("b", 1).wait(), timeout=2.0)
     # a 已完成（attempts 已落盘），b 正在子会话 child-b-1 中运行。
     assert spawner.calls[0].step_id == "a"
@@ -882,13 +880,13 @@ async def test_restart_marks_running_record_interrupted_and_keeps_attempts_repor
     )
     assert reported["ok"] is True
     assert reported["owned"] is True
-    assert _record_file(tmp_path, orch_id)["status"] == "running"
+    assert _record_file(tmp_path, plan_id)["status"] == "running"
 
     # 模拟进程重启：新建服务读同一 data_dir。
     reloaded = _service(tmp_path, tasks)
     status = reloaded.status(session_id=SESSION)
     assert status["ok"] is True
-    assert status["orchestration_id"] == orch_id
+    assert status["task_batch_id"] == plan_id
     assert status["status"] == "interrupted"
     assert status["last_error"] == "driver lost on process restart"
     by_id = {batch["id"]: batch for batch in status["batches"]}
@@ -898,7 +896,7 @@ async def test_restart_marks_running_record_interrupted_and_keeps_attempts_repor
     assert by_id["b"]["report"]["status"] == "done"
     assert by_id["b"]["report"]["changed_files"] == 1
     assert by_id["b"]["report"]["out_of_owns"] == 0
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "interrupted"
     assert record["attempts"] == {"a": 1}
     assert record["reports"]["b"]["changed_files"] == ["src/b/x.py"]
@@ -920,7 +918,7 @@ async def test_report_records_batch_session_and_flags_out_of_owns(tmp_path: Path
         policy=_policy(auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
 
     result = await service.report(
@@ -939,7 +937,7 @@ async def test_report_records_batch_session_and_flags_out_of_owns(tmp_path: Path
     assert result["out_of_owns"] == ["src/b/z.py", "README.md"]
     assert result["owned"] is False
 
-    status = service.status(session_id=SESSION, orchestration_id=orch_id)
+    status = service.status(session_id=SESSION, task_batch_id=plan_id)
     summary = status["batches"][0]["report"]
     assert summary["status"] == "done"
     assert summary["notes"] == "做了 a"
@@ -958,14 +956,14 @@ async def test_report_records_batch_session_and_flags_out_of_owns(tmp_path: Path
     assert owned["ok"] is True
     assert owned["owned"] is True
     assert owned["out_of_owns"] == []
-    status = service.status(session_id=SESSION, orchestration_id=orch_id)
+    status = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert status["batches"][0]["status"] == "running"
     assert status["batches"][0]["report"]["status"] == "blocked"
     assert status["batches"][0]["report"]["blocking_issue"] == "等接口"
     assert status["batches"][0]["report"]["out_of_owns"] == 0
 
     spawner.gate("a").set()
-    payload = await _wait_done(service, orch_id)
+    payload = await _wait_done(service, plan_id)
     assert payload["status"] == "completed"
 
 
@@ -983,7 +981,7 @@ async def test_report_denied_for_parent_or_wrong_batch(tmp_path: Path) -> None:
         policy=_policy(auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
 
     parent = await service.report(
@@ -1020,7 +1018,7 @@ async def test_report_denied_for_parent_or_wrong_batch(tmp_path: Path) -> None:
     assert wrong_batch["ok"] is False
     assert wrong_batch["code"] == "denied"
     assert "绑定的是批次 a" in wrong_batch["error"]
-    assert _record_file(tmp_path, orch_id)["reports"] == {}
+    assert _record_file(tmp_path, plan_id)["reports"] == {}
     await service.shutdown()
 
 
@@ -1038,10 +1036,10 @@ async def test_shutdown_cancels_driver_and_marks_interrupted(tmp_path: Path) -> 
         policy=_policy(auto_run=True),
         spawner=spawner,
     )
-    orch_id = planned["orchestration_id"]
+    plan_id = planned["task_batch_id"]
     await asyncio.wait_for(spawner.arrive_event("a", 1).wait(), timeout=2.0)
     await service.shutdown()
-    payload = service.status(session_id=SESSION, orchestration_id=orch_id)
+    payload = service.status(session_id=SESSION, task_batch_id=plan_id)
     assert payload["status"] == "interrupted"
     assert payload["last_error"] != ""
     assert "取消" in payload["last_error"] or "resume" in payload["last_error"]
@@ -1050,5 +1048,5 @@ async def test_shutdown_cancels_driver_and_marks_interrupted(tmp_path: Path) -> 
     assert service._controls == {}
     # 再次 shutdown 幂等。
     await service.shutdown()
-    record = _record_file(tmp_path, orch_id)
+    record = _record_file(tmp_path, plan_id)
     assert record["status"] == "interrupted"

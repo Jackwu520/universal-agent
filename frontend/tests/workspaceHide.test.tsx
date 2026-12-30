@@ -154,4 +154,25 @@ describe('Sidebar 会话移出工作区归属', () => {
     await user.click(await screen.findByRole('menuitem', { name: '查看文件' }))
     expect(onViewFiles).toHaveBeenCalledWith('/repo')
   })
+
+
+  it('群聊会话右键不提供「移出工作区归属」（群聊必须保留项目工作区）', () => {
+    const onDetachSession = vi.fn()
+    render(
+      <Sidebar
+        sessions={[{ ...META, session_id: 'g1', title: '测试群', kind: 'group' }]}
+        currentId="g1"
+        teamMode
+        open
+        onClose={() => undefined}
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
+        onDetachSession={onDetachSession}
+      />,
+    )
+    fireEvent.contextMenu(screen.getByText('测试群'), { clientX: 60, clientY: 80 })
+    expect(screen.queryByRole('menuitem', { name: '移出工作区归属' })).not.toBeInTheDocument()
+  })
 })

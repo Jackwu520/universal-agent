@@ -781,7 +781,7 @@ export default function App() {
           title: choice.title,
           personal: choice.personal,
           ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
-          ...(pendingModelId ? { modelId: pendingModelId } : {}),
+          ...(isGroup ? { modelId: choice.modelId ?? null } : pendingModelId ? { modelId: pendingModelId } : {}),
           ...(!isGroup && pendingAgentId ? { agentId: pendingAgentId } : {}),
           ...(isGroup
             ? {
@@ -881,6 +881,11 @@ export default function App() {
     async (text: string, attachments: AttachmentRef[] = [], fresh = false) => {
       // 新一轮发送即打断正在播报的回答（基础打断）。
       stopAnnounce()
+      // 群聊参与者输出的只读子会话（readonly）不能当普通会话续聊。
+      if (currentId && !fresh && sessions.some(item => item.session_id === currentId && item.readonly)) {
+        setError('这是群聊的只读输出子会话，不能直接续聊；请在所属群聊里 @ 成员发言')
+        return
+      }
       // 没有选中会话（或从首页发起新对话 fresh）时先建会话：首页/空屏打了第一个字，
       // 就该把会话建出来、切到对话工作区，再发。
       let id = fresh ? null : currentId
@@ -1605,7 +1610,11 @@ export default function App() {
     ? chatAgents.find(agent => agent.id === selectedAgentId)?.name ?? selectedAgentId
     : '阿墨'
   const teamMode = teamHome || isGroupSession
-  const visibleSessions = sessions.filter(s => (s.kind === 'group') === teamMode)
+  // 群聊参与者的只读输出子会话（readonly / parent_session）是派发产物，不能出现在普通会话列表，
+  // 否则会在「对话」里冒出一堆「群聊名 · 成员」且可被当成普通会话续聊。
+  const visibleSessions = sessions.filter(
+    s => (s.kind === 'group') === teamMode && !s.readonly && !s.parent_session,
+  )
   const enterTeams = () => {
     setTeamHome(true)
     setNavOpen(false)
@@ -2022,6 +2031,7 @@ export default function App() {
               {group && currentId && (
                 <div id="group-controls" hidden={!groupExpanded}>
                   <GroupBar
+                    amoModel={boundModel?.model ?? (currentMeta?.model_id ? '档案不可用' : '跟随默认')}
                     sessionId={currentId}
                     group={group}
                     busy={active}
@@ -2172,6 +2182,8 @@ export default function App() {
         <NewSessionDialog
           initialKind={newSessionKind}
           preset={preset}
+          models={modelsView}
+          initialModelId={pendingModelId}
           onRemember={input=>{try { saveTeam(input) } catch { showFlash('群聊已创建，常用团队保存失败') }}}
           onClose={() => {setPreset(undefined);setNewSessionKind(null)}}
           onCreate={createSession}

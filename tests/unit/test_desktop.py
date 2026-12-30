@@ -504,12 +504,13 @@ def test_main_uses_first_run_setup_instead_of_error_page(tmp_path: Path, monkeyp
 
 
 def test_pet_switch_and_spawn_detached(tmp_path: Path, monkeypatch) -> None:
-    """桌宠默认随桌面端拉起，关主窗口后独立常驻；开关可显式关闭。"""
+    """桌宠默认不随桌面端拉起；显式设 UA_DESKTOP_PET=1 才拉起。"""
     monkeypatch.delenv("UA_DESKTOP_PET", raising=False)
+    assert desktop.pet_enabled() is False
+    assert desktop.pet_enabled(True) is False
+    monkeypatch.setenv("UA_DESKTOP_PET", "1")
     assert desktop.pet_enabled() is True
     assert desktop.pet_enabled(True) is False
-    monkeypatch.setenv("UA_DESKTOP_PET", "0")
-    assert desktop.pet_enabled() is False
     monkeypatch.delenv("UA_DESKTOP_PET")
 
     monkeypatch.setattr(desktop.sys, "platform", "win32")
