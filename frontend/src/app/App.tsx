@@ -869,6 +869,33 @@ export default function App() {
     [closeFile, loadEnvironmentInfo, refreshCurrentDetail, refreshSessions, showFlash],
   )
 
+  // 侧栏拖拽会话到其他工作区分组：挂载到目标工作区，历史消息不动。
+  const moveSession = useCallback(
+    async (sessionId: string, path: string) => {
+      try {
+        await api.setSessionWorkspace(sessionId, { path })
+        await refreshSessions()
+        if (sessionId === currentIdRef.current) {
+          await refreshCurrentDetail(sessionId)
+          void loadEnvironmentInfo()
+          setWorkspaceKey((prev) => prev + 1)
+          closeFile()
+        }
+        broadcastSessionsChanged()
+        showFlash('已把会话移到所选工作区')
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && err.code === 'WORKSPACE_BUSY') {
+          const message = '该会话有在途任务，请稍后再移动'
+          setError(message)
+          showFlash(message)
+          return
+        }
+        setError(errorText(err))
+      }
+    },
+    [closeFile, loadEnvironmentInfo, refreshCurrentDetail, refreshSessions, showFlash],
+  )
+
   // 打开页面时**不自动进入任何会话**，只有 URL 里明确给了 session 才恢复。
   useEffect(() => {
     if (currentId || sessions.length === 0) return
@@ -1866,6 +1893,7 @@ export default function App() {
             onDelete={remove}
             onViewFiles={openBrowse}
             onDetachSession={detachSession}
+            onMoveSession={moveSession}
             onNewWorkspace={newWorkspace}
             companionMood={fishMood}
             onCreateGroup={enterTeams}

@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 
 import { api } from '../../core/api/client'
 import type { AvatarMood } from '../../avatar/AvatarStage'
-import type { AgentCard, SessionMeta, WorktreeInfo } from '../../core/contracts/types'
+import type { AgentCard, SessionMeta, WorkspaceOption, WorktreeInfo } from '../../core/contracts/types'
 import { confirmRemove } from '../../shared/confirm'
 import { Icon } from '../../shared/Icon'
 import { baseName } from '../../shared/path'
@@ -49,6 +49,8 @@ interface SidebarProps {
   onViewFiles?: (root?: string | null) => void
   /** 已归属工作区会话项右键菜单「移出工作区归属」：解绑回个人分组。 */
   onDetachSession?: (sessionId: string) => Promise<void> | void
+  /** 拖拽会话到其他工作区分组：把会话切换挂载到该工作区。 */
+  onMoveSession?: (sessionId: string, workspacePath: string) => Promise<void> | void
   /** 阿墨此刻的状态（底部状态条展示，仅信息展示，不再跳转角色页面）。 */
   companionMood?: AvatarMood
   /** 本机探索到且已启用的智能体（侧栏「智能体」分组展示）。 */
@@ -73,6 +75,8 @@ interface SessionGroup {
   key: string
   label: string
   personal: boolean
+  /** 项目分组的根目录路径（个人分组为 null），拖拽投放时用于切工作区。 */
+  path: string | null
   items: SessionMeta[]
   latest: number
 }
@@ -103,16 +107,26 @@ function folderLabel(cwd: string): { key: string; label: string } {
   return { key: normalized || label, label }
 }
 
+/** 路径归一：统一斜杠、去尾斜杠；Windows 盘符路径大小写不敏感。 */
+function normPath(path: string): string {
+  const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^[a-zA-Z]:/.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+function samePath(a: string, b: string): boolean {
+  return normPath(a) === normPath(b)
+}
+
 /** 会话归属的项目分组：个人会话单列，其余按工作区目录（worktree 归回源仓库）聚合。 */
 function groupOf(
   item: SessionMeta,
   worktrees: Record<string, WorktreeInfo>,
-): { key: string; label: string; personal: boolean } {
+): { key: string; label: string; personal: boolean; path: string | null } {
   if (item.personal === true || !item.cwd) {
-    return { key: '__personal__', label: '个人会话', personal: true }
+    return { key: '__personal__', label: '个人会话', personal: true, path: null }
   }
   const root = worktrees[item.session_id]?.source_workspace || item.cwd
-  return { ...folderLabel(root), personal: false }
+  return { ...folderLabel(root), personal: false, path: root }
 }
 
 export function Sidebar({
@@ -132,6 +146,7 @@ export function Sidebar({
   approvalId = null,
   onViewFiles,
   onDetachSession,
+  onMoveSession,
   companionMood,
   agents = [],
   onOpenAgents,
@@ -153,6 +168,10 @@ export function Sidebar({
   const [menu, setMenu] = useState<SidebarMenu | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const [worktrees, setWorktrees] = useState<Record<string, WorktreeInfo>>({})
+  // 会话拖拽到其他工作区：拖拽期间才拉取可选工作区清单（给没有会话的分组补投放位）。
+  const [dragging, setDragging] = useState<SessionMeta | null>(null)
+  const [dropKey, setDropKey] = useState<string | null>(null)
+  const [workspaceOptions, setWorkspaceOptions] = useState<WorkspaceOption[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -262,6 +281,84 @@ export function Sidebar({
       return b.latest - a.latest
     })
   }, [visible, worktrees])
+
+  const loadWorkspaceOptions = useCallback(async () => {
+    if (!onMoveSession || typeof api.workspaces !== 'function') return
+    try {
+      const view = await api.workspaces()
+      setWorkspaceOptions(view.options ?? [])
+    } catch {
+      setWorkspaceOptions([])
+    }
+  }, [onMoveSession])
+
+  const sourceGroup = dragging ? groupOf(dragging, worktrees) : null
+  const canDropOn = (target: { personal: boolean; path: string | null }): boolean => {
+    if (!dragging || !sourceGroup) return false
+    if (target.personal) {
+      // 个人分组是「移出工作区归属」的投放点：群聊必须保留项目工作区，不允许。
+      return (
+        Boolean(onDetachSession) &&
+        sourceGroup.personal !== true &&
+        dragging.kind !== 'group'
+      )
+    }
+    if (!onMoveSession || !target.path) return false
+    if (sourceGroup.path && samePath(sourceGroup.path, target.path)) return false
+    return true
+  }
+
+  const dropProps = (key: string, target: { personal: boolean; path: string | null }) => ({
+    onDragOver: (event: React.DragEvent) => {
+      if (!canDropOn(target)) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      if (dropKey !== key) setDropKey(key)
+    },
+    onDragLeave: (event: React.DragEvent) => {
+      const next = event.relatedTarget as Node | null
+      if (next && event.currentTarget.contains(next)) return
+      setDropKey((prev) => (prev === key ? null : prev))
+    },
+    onDrop: (event: React.DragEvent) => {
+      if (!canDropOn(target)) return
+      event.preventDefault()
+      event.stopPropagation()
+      const movedId = dragging?.session_id || event.dataTransfer?.getData('text/plain') || ''
+      const moved = dragging ?? sessions.find((item) => item.session_id === movedId) ?? null
+      setDragging(null)
+      setDropKey(null)
+      if (!moved) return
+      if (target.personal) {
+        void onDetachSession?.(moved.session_id)
+      } else if (target.path) {
+        void onMoveSession?.(moved.session_id, target.path)
+      }
+    },
+  })
+
+  const startDrag = (event: React.DragEvent, item: SessionMeta) => {
+    if (!onMoveSession && !onDetachSession) return
+    setDragging(item)
+    setDropKey(null)
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move'
+      event.dataTransfer.setData('text/plain', item.session_id)
+    }
+    void loadWorkspaceOptions()
+  }
+
+  const endDrag = () => {
+    setDragging(null)
+    setDropKey(null)
+  }
+
+  // 拖拽时补出「当前没有会话」的其他已登记工作区，作为可投放目标。
+  const extraDropOptions = useMemo(() => {
+    if (!dragging || !onMoveSession) return []
+    const shown = new Set(groups.filter((group) => group.path).map((group) => normPath(group.path as string)))
+    return workspaceOptions.filter((option) => option.exists && !shown.has(normPath(option.path)))
+  }, [dragging, onMoveSession, workspaceOptions, groups])
 
   const commit = () => {
     if (editing) {
@@ -462,11 +559,13 @@ export function Sidebar({
         {groups.map((group) => {
           const isCollapsed = !searching && collapsed[group.key] === true
           const groupIcon = group.personal ? 'message' : isCollapsed ? 'folder' : 'folderOpen'
+          const dropTarget = Boolean(dragging) && dropKey === group.key && canDropOn(group)
           return (
             <div
-              className={`sgroup${isCollapsed ? ' is-collapsed' : ''}`}
+              className={`sgroup${isCollapsed ? ' is-collapsed' : ''}${dropTarget ? ' is-drop-target' : ''}`}
               key={group.key}
               data-project={group.label}
+              {...dropProps(group.key, group)}
             >
               <button
                 type="button"
@@ -511,9 +610,13 @@ export function Sidebar({
                     return (
                       <div
                         key={item.session_id}
-                        className={`session-item${active ? ' active' : ''}`}
+                        className={`session-item${active ? ' active' : ''}${dragging?.session_id === item.session_id ? ' is-dragging' : ''}`}
                         onClick={() => onSelect(item.session_id)}
                         onContextMenu={(event) => openSessionMenu(event, item)}
+                        draggable={Boolean(onMoveSession || onDetachSession)}
+                        onDragStart={(event) => startDrag(event, item)}
+                        onDragEnd={endDrag}
+                        title={onMoveSession ? '拖动到其他工作区分组以移动会话' : undefined}
                         role="button"
                         tabIndex={0}
                         aria-current={active ? 'page' : undefined}
@@ -597,6 +700,30 @@ export function Sidebar({
             </div>
           )
         })}
+
+        {extraDropOptions.length > 0 && (
+          <div className="sidebar__drop-zone" aria-label="拖到其他工作区">
+            <div className="session-list__label">拖到其他工作区</div>
+            {extraDropOptions.map((option) => {
+              const key = `opt:${option.path}`
+              const target = { personal: false, path: option.path }
+              const active = dropKey === key && canDropOn(target)
+              return (
+                <div
+                  key={key}
+                  className={`sgroup sgroup--drop-option${active ? ' is-drop-target' : ''}`}
+                  data-workspace-drop={option.path}
+                  {...dropProps(key, target)}
+                >
+                  <div className="sgroup__head">
+                    <Icon name="folder" size={14} />
+                    <span className="sgroup__name">{option.name}</span>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
       </nav>
 
       <div className="sidebar__footer">

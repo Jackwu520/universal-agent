@@ -176,3 +176,101 @@ describe('Sidebar 会话移出工作区归属', () => {
     expect(screen.queryByRole('menuitem', { name: '移出工作区归属' })).not.toBeInTheDocument()
   })
 })
+
+function dragTransfer() {
+  const store: Record<string, string> = {}
+  return {
+    effectAllowed: '',
+    dropEffect: '',
+    setData(type: string, value: string) {
+      store[type] = value
+    },
+    getData(type: string) {
+      return store[type] ?? ''
+    },
+  }
+}
+
+describe('Sidebar 拖拽会话到其他工作区', () => {
+  const OTHER: SessionMeta = {
+    ...META,
+    session_id: 's2',
+    title: '另一个项目会话',
+    cwd: '/other',
+  }
+  const PERSONAL: SessionMeta = {
+    ...META,
+    session_id: 's3',
+    title: '个人会话项',
+    cwd: null,
+    personal: true,
+  }
+
+  const renderSidebar = (sessions: SessionMeta[], onMoveSession = vi.fn(), onDetachSession = vi.fn()) => {
+    render(
+      <Sidebar
+        sessions={sessions}
+        currentId="s1"
+        open
+        onClose={() => undefined}
+        onSelect={() => undefined}
+        onCreate={() => undefined}
+        onRename={() => undefined}
+        onDelete={() => undefined}
+        onDetachSession={onDetachSession}
+        onMoveSession={onMoveSession}
+      />,
+    )
+    return { onMoveSession, onDetachSession }
+  }
+
+  it('拖到另一个工作区分组 → 调用 onMoveSession；拖回原分组不触发', () => {
+    const { onMoveSession } = renderSidebar([META, OTHER])
+    const transfer = dragTransfer()
+    fireEvent.dragStart(screen.getByText('已归属会话'), { dataTransfer: transfer })
+
+    const otherHead = screen.getByTitle('项目：other')
+    fireEvent.dragOver(otherHead, { dataTransfer: transfer })
+    expect(otherHead.parentElement?.className).toContain('is-drop-target')
+    fireEvent.drop(otherHead, { dataTransfer: transfer })
+    expect(onMoveSession).toHaveBeenCalledWith('s1', '/other')
+    expect(onMoveSession).toHaveBeenCalledTimes(1)
+
+    onMoveSession.mockClear()
+    fireEvent.dragStart(screen.getByText('已归属会话'), { dataTransfer: transfer })
+    const ownHead = screen.getByTitle('项目：repo')
+    fireEvent.dragOver(ownHead, { dataTransfer: transfer })
+    expect(ownHead.parentElement?.className).not.toContain('is-drop-target')
+    fireEvent.drop(ownHead, { dataTransfer: transfer })
+    expect(onMoveSession).not.toHaveBeenCalled()
+  })
+
+  it('拖到「个人会话」分组 → 走移出工作区归属；群聊不可拖出', () => {
+    const GROUP: SessionMeta = { ...META, session_id: 'g1', title: '测试群', kind: 'group' }
+    const { onDetachSession } = renderSidebar([META, GROUP, PERSONAL])
+    const transfer = dragTransfer()
+    fireEvent.dragStart(screen.getByText('已归属会话'), { dataTransfer: transfer })
+    const personalGroup = screen.getByTitle('个人会话')
+    fireEvent.dragOver(personalGroup, { dataTransfer: transfer })
+    fireEvent.drop(personalGroup, { dataTransfer: transfer })
+    expect(onDetachSession).toHaveBeenCalledWith('s1')
+
+    onDetachSession.mockClear()
+    fireEvent.dragStart(screen.getByText('测试群'), { dataTransfer: transfer })
+    fireEvent.dragOver(personalGroup, { dataTransfer: transfer })
+    fireEvent.drop(personalGroup, { dataTransfer: transfer })
+    expect(onDetachSession).not.toHaveBeenCalled()
+  })
+
+  it('拖动时补出没有会话的其他工作区作为投放目标', async () => {
+    const { onMoveSession } = renderSidebar([META])
+    const transfer = dragTransfer()
+    fireEvent.dragStart(screen.getByText('已归属会话'), { dataTransfer: transfer })
+    const zone = await screen.findByLabelText('拖到其他工作区')
+    expect(zone.textContent).toContain('extra')
+    const target = document.querySelector('[data-workspace-drop="/extra"]') as HTMLElement
+    fireEvent.dragOver(target, { dataTransfer: transfer })
+    fireEvent.drop(target, { dataTransfer: transfer })
+    expect(onMoveSession).toHaveBeenCalledWith('s1', '/extra')
+  })
+})

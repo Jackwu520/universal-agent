@@ -35,6 +35,7 @@ const apiMocks = vi.hoisted(() => ({
   skillErrors: vi.fn(),
   extensions: vi.fn(),
   workspaces: vi.fn(),
+  setSessionWorkspace: vi.fn(),
   switchWorkspace: vi.fn(),
   tree: vi.fn(),
   file: vi.fn(),
@@ -655,6 +656,35 @@ describe('App 集成（历史回放 / 实时流 / 审批 / 恢复 / 主题 / 抽
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '新建会话' })).not.toBeInTheDocument(),
     )
+  })
+
+  it('拖动会话到另一个工作区分组：切换到目标工作区并提示', async () => {
+    window.history.replaceState({}, '', '/?session=s1')
+    apiMocks.listSessions.mockResolvedValue([
+      { ...META, cwd: '/repo' },
+      { ...META, session_id: 's2', title: '另一个项目', cwd: '/other' },
+    ])
+    apiMocks.setSessionWorkspace.mockResolvedValue({ ...META, cwd: '/other' })
+    render(<App />)
+    await screen.findByText('另一个项目')
+    const sidebar = screen.getByRole('complementary', { name: '会话' })
+    const store: Record<string, string> = {}
+    const transfer = {
+      effectAllowed: '',
+      dropEffect: '',
+      setData: (type: string, value: string) => {
+        store[type] = value
+      },
+      getData: (type: string) => store[type] ?? '',
+    }
+    fireEvent.dragStart(within(sidebar).getByText('前端联调'), { dataTransfer: transfer })
+    const target = screen.getByTitle('项目：other')
+    fireEvent.dragOver(target, { dataTransfer: transfer })
+    fireEvent.drop(target, { dataTransfer: transfer })
+    await waitFor(() =>
+      expect(apiMocks.setSessionWorkspace).toHaveBeenCalledWith('s1', { path: '/other' }),
+    )
+    expect(await screen.findByText('已把会话移到所选工作区')).toBeInTheDocument()
   })
 
   it('群聊只读输出子会话不出现在会话列表与首页「继续工作」', async () => {

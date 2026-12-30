@@ -69,6 +69,31 @@
   display: none;
 }
 
+/* 拖拽会话到其他工作区：拖起项半透明，可投放分组的描边高亮 */
+.sidebar .session-item.is-dragging {
+  opacity: 0.45;
+}
+
+.sgroup.is-drop-target {
+  outline: 1.5px dashed var(--moss);
+  outline-offset: 2px;
+  border-radius: 8px;
+  background: var(--moss-soft);
+}
+
+.sidebar__drop-zone {
+  margin-top: 6px;
+}
+
+.sgroup--drop-option {
+  border: 1px dashed var(--moss-soft);
+  border-radius: 7px;
+}
+
+.sgroup--drop-option.is-drop-target {
+  border-color: var(--moss);
+}
+
 .sidebar .session-item {
   padding-left: 28px;
 }
