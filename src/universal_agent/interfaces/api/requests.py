@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from universal_agent.kernel.goal import (
     AcceptanceCondition,
 )
+from universal_agent.kernel.ids import ExternalModelName
 from universal_agent.kernel.task import (
     PlanMode,
     PlanStep,
@@ -25,7 +26,6 @@ from universal_agent.security.contracts import (
 from universal_agent.security.permission import (
     PermissionMode,
 )
-from universal_agent.session.store import ExternalModelName
 
 
 class CreateUnifiedTaskRequest(BaseModel):

@@ -24,7 +24,7 @@ import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal, Protocol
+from typing import Literal, Protocol
 
 from pydantic import Field, ValidationError
 
@@ -33,7 +33,7 @@ from universal_agent.kernel.errors import (
     SessionError,
 )
 from universal_agent.kernel.fs import atomic_write_bytes as _atomic_write
-from universal_agent.kernel.ids import SessionId
+from universal_agent.kernel.ids import ExternalModelName, SessionId
 from universal_agent.model.types import StrictModel
 from universal_agent.session.events import (
     SessionEvent,
@@ -100,11 +100,6 @@ class _PendingAppend:
 _PENDING_APPENDS: dict[str, _PendingAppend] = {}
 # torn tail 安全截断失败时的读取快照与最后完整事件结尾：修复前拒绝对该日志追加。
 _UNRESOLVED_TAILS: dict[str, tuple[bytes, int]] = {}
-
-
-ExternalModelName = Annotated[
-    str, Field(max_length=96, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
-]
 
 
 class Participant(StrictModel):

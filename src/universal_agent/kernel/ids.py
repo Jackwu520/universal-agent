@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import secrets
 from datetime import UTC, datetime
-from typing import NewType
+from typing import Annotated, NewType
+
+from pydantic import Field
 
 SessionId = NewType("SessionId", str)
 
-__all__ = ["SessionId", "new_session_id"]
+# 外部 CLI 智能体模型 ID 的统一格式约束；群聊成员契约与 API 请求共用。
+ExternalModelName = Annotated[
+    str, Field(max_length=96, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
+]
+
+__all__ = ["ExternalModelName", "SessionId", "new_session_id"]
 
 
 def new_session_id(now: datetime | None = None) -> SessionId:
