@@ -4,7 +4,10 @@ import { api, errorText } from '../../core/api/client'
 import type { GroupRouting, GroupState, GroupTask } from '../../core/contracts/types'
 import { Icon } from '../../shared/Icon'
 
+import { MemberIcon } from './MemberIcon'
+
 interface GroupBarProps {
+  amoModel?: string
   onMention?: (name: string) => void
   sessionId: string
   group: GroupState
@@ -64,6 +67,7 @@ function taskTitle(task: GroupTask): string {
  * 消息正文仍在普通时间线里，审批仍走统一审批卡（聚合了各参与者输出子会话的请求）。
  */
 export function GroupBar({
+  amoModel,
   onMention,
   sessionId,
   group,
@@ -215,6 +219,7 @@ export function GroupBar({
                 participant.worktree ? ` · worktree：${participant.worktree}` : ''
               }`}
             >
+              <MemberIcon id={participant.agent_id}/>
               {active && <span className="session-spin" aria-label={`${name} 正在执行`} />}
               {onMention && routing === 'mention' ? (
                 <button
@@ -228,6 +233,9 @@ export function GroupBar({
               ) : (
                 <span className="group-chip__name">{name}</span>
               )}
+              <small className="member-model-name">
+                {participant.agent_id === 'builtin:amo' ? amoModel ?? '跟随默认' : participant.model || '本机默认'}
+              </small>
               <span className="group-chip__role">{isHost ? '主持' : '成员'}</span>
               <span className={`group-chip__mode${isWrite ? ' is-write' : ''}`}>
                 {isWrite ? '可写' : '只读'}

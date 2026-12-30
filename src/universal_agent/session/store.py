@@ -24,7 +24,7 @@ import os
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, ValidationError
 
@@ -102,6 +102,11 @@ _PENDING_APPENDS: dict[str, _PendingAppend] = {}
 _UNRESOLVED_TAILS: dict[str, tuple[bytes, int]] = {}
 
 
+ExternalModelName = Annotated[
+    str, Field(max_length=96, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$")
+]
+
+
 class Participant(StrictModel):
     """群聊会话的一位参与者（Agent Hub M2/M3）。
 
@@ -114,6 +119,7 @@ class Participant(StrictModel):
     agent_id: str
     name: str | None = None
     role: Literal["host", "member"] = "member"
+    model: ExternalModelName | None = None
     mode: Literal["readonly", "write"] = "readonly"
     worktree: str | None = None
     ext_ref: str | None = None

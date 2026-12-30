@@ -25,6 +25,7 @@ from universal_agent.security.contracts import (
 from universal_agent.security.permission import (
     PermissionMode,
 )
+from universal_agent.session.store import ExternalModelName
 
 
 class CreateUnifiedTaskRequest(BaseModel):
@@ -101,6 +102,7 @@ class GroupParticipantInput(BaseModel):
     agent_id: str = Field(min_length=1, max_length=120)
     name: str | None = Field(default=None, max_length=80)
     role: Literal["host", "member"] = "member"
+    model: ExternalModelName | None = None
 
 
 class NewSession(BaseModel):

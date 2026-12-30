@@ -532,6 +532,7 @@ class CodexAppServer:
         *,
         sandbox: Mapping[str, Any] | None = None,
         approval_policy: str | None = None,
+        model: str | None = None,
     ) -> str:
         params: dict[str, Any] = {
             "threadId": thread_id,
@@ -541,6 +542,8 @@ class CodexAppServer:
             params["sandboxPolicy"] = dict(sandbox)
         if approval_policy is not None:
             params["approvalPolicy"] = approval_policy
+        if model:
+            params["model"] = model
         result = await self.request("turn/start", params)
         turn_id = _dig(result, "turn", "id")
         if not isinstance(turn_id, str) or not turn_id:

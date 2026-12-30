@@ -4,10 +4,11 @@ import { Icon } from '../../shared/Icon'
 import { api, errorText } from '../../core/api/client'
 import type { SessionMeta, AgentCard } from '../../core/contracts/types'
 import type { NewSessionInput } from './NewSessionDialog'
+import { MemberIcon } from './MemberIcon'
 import './team.css'
 
 const presetKey = 'ua.team.presets.v1'
-export type Team = Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'>
+export type Team = Pick<NewSessionInput,'title'|'participants'|'routing'|'turnBudget'|'modelId'>
 export function readTeams(): Team[] {
   try {
     const data = JSON.parse(localStorage.getItem(presetKey) || '[]')
@@ -15,8 +16,8 @@ export function readTeams(): Team[] {
       Array.isArray(t.participants) && t.participants.every((p: {agent_id?:string}) => typeof p?.agent_id === 'string')) : []
   } catch { return [] }
 }
-export function saveTeam({title, participants, routing, turnBudget}: Team) {
-  localStorage.setItem(presetKey, JSON.stringify([{title,participants,routing,turnBudget},...readTeams().filter(t=>t.title!==title)]))
+export function saveTeam({title, participants, routing, turnBudget, modelId}: Team) {
+  localStorage.setItem(presetKey, JSON.stringify([{title,participants,routing,turnBudget,modelId:modelId ?? null},...readTeams().filter(t=>t.title!==title)]))
 }
 interface Props {
   agents: AgentCard[]
@@ -52,7 +53,7 @@ export function TeamHome({agents,sessions,onSelect,onNew,onManage,onToggle,onExp
           return <button key={title} onClick={()=>ready?onNew({title,participants:[builtin,...members],routing}):onManage()}>
             <span className="ut-art"><Icon name={icon} size={36}/></span>
             <b>{title}</b><small>{hint}</small>
-            <span>{ready?['阿墨',...members.map(x=>x.name)].join(' · '):['接入 Codex','接入 Claude Code','接入外部智能体'][idx]} →</span>
+            <span className="member-line">{ready && [builtin,...members].map(p=><MemberIcon key={p.agent_id} id={p.agent_id}/>)}{ready?['阿墨',...members.map(x=>x.name)].join(' · '):['接入 Codex','接入 Claude Code','接入外部智能体'][idx]} →</span>
           </button>
         })}
         {custom.map(t=><button key={t.title} onClick={()=>onNew(t)}><Icon name="users"/><b>{t.title}</b><small>{t.participants?.map(p=>p.name).join(' · ')}</small><span>使用团队 →</span></button>)}
@@ -207,7 +208,7 @@ export function ResourcePanel({full,toggle,close,sessions}:{full:boolean,toggle:
       <div className="ut-box ut-members"><b>智能体实例 · {rows.length}</b>
         {!rows.length&&<p>当前没有可展示的群聊实例。打开群聊并派发任务后查看。</p>}
         {rows.map(m=><button className={'ut-member '+(m===selected?'selected':'')} key={idOf(m)} onClick={()=>select(m===selected?'':idOf(m))}>
-          <span><b>{name(m)}</b><small>{m.active?'● 运行中':'未运行'} · {meta.get(m.session_id)?.title||m.session_id}</small></span>
+          <span><b className="member-line"><MemberIcon id={m.agent_id}/>{name(m)}</b><small>{m.active?'● 运行中':'未运行'} · {meta.get(m.session_id)?.title||m.session_id}</small></span>
           <span title={directory(m)}>{directory(m)}</span>
           {keys.map((k,j)=>{
             const value=m[k],base=sum(rows,k)

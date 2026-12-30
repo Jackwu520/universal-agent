@@ -781,7 +781,7 @@ export default function App() {
           title: choice.title,
           personal: choice.personal,
           ...(choice.workspaceRoot ? { workspaceRoot: choice.workspaceRoot } : {}),
-          ...(pendingModelId ? { modelId: pendingModelId } : {}),
+          ...(isGroup ? { modelId: choice.modelId ?? null } : pendingModelId ? { modelId: pendingModelId } : {}),
           ...(!isGroup && pendingAgentId ? { agentId: pendingAgentId } : {}),
           ...(isGroup
             ? {
@@ -2022,6 +2022,7 @@ export default function App() {
               {group && currentId && (
                 <div id="group-controls" hidden={!groupExpanded}>
                   <GroupBar
+                    amoModel={boundModel?.model ?? (currentMeta?.model_id ? '档案不可用' : '跟随默认')}
                     sessionId={currentId}
                     group={group}
                     busy={active}
@@ -2172,6 +2173,8 @@ export default function App() {
         <NewSessionDialog
           initialKind={newSessionKind}
           preset={preset}
+          models={modelsView}
+          initialModelId={pendingModelId}
           onRemember={input=>{try { saveTeam(input) } catch { showFlash('群聊已创建，常用团队保存失败') }}}
           onClose={() => {setPreset(undefined);setNewSessionKind(null)}}
           onCreate={createSession}

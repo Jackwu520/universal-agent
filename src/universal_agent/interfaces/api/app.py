@@ -2422,7 +2422,11 @@ def create_app(
                     detail={"code": "DUPLICATE_PARTICIPANT", "message": f"参与者重复：{raw}"},
                 )
             seen.add(raw)
-            participants.append(Participant(agent_id=raw, name=name, role=item.role))
+            if item.model is not None and raw not in {"cli:codex", "cli:claude-code"}:
+                raise HTTPException(status_code=400, detail="仅 Codex 和 Claude Code 支持外部模型")
+            participants.append(
+                Participant(agent_id=raw, name=name, role=item.role, model=item.model)
+            )
         return participants
 
     def _group_output_sessions(log_obj: Any) -> list[str]:
@@ -2785,6 +2789,7 @@ def create_app(
                     write=mode == "write",
                     extra_env=worker_env,
                     approval_handler=_external_approval_handler(str(sub.session_id), pname),
+                    model=participant.model,
                 )
             else:
                 bus = TypedEventBus()
