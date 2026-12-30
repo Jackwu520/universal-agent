@@ -16,14 +16,19 @@ export function readTeams(): Team[] {
       Array.isArray(t.participants) && t.participants.every((p: {agent_id?:string}) => typeof p?.agent_id === 'string')) : []
   } catch { return [] }
 }
-export function saveTeam({title, participants, routing, turnBudget, modelId}: Team) {
-  localStorage.setItem(presetKey, JSON.stringify([{title,participants,routing,turnBudget,modelId:modelId ?? null},...readTeams().filter(t=>t.title!==title)]))
+export function saveTeam({title, participants, routing, turnBudget, modelId}: Team, previous?: string) {
+  const stored=readTeams()
+  if(previous && previous!==title && stored.some(t=>t.title===title)){
+    throw new Error('该团队名称已存在，请换一个名称')
+  }
+  const others=stored.filter(t=>t.title!==(previous ?? title))
+  localStorage.setItem(presetKey, JSON.stringify([{title,participants,routing,turnBudget,modelId:modelId ?? null},...others]))
 }
 interface Props {
   agents: AgentCard[]
   sessions: SessionMeta[]
   onSelect: (id:string)=>void
-  onNew: (team?: Team)=>void
+  onNew: (team?: Team, edit?: boolean)=>void
   onManage: ()=>void
   onToggle: ()=>void
   onExpand: ()=>void
@@ -39,6 +44,15 @@ export function TeamHome({agents,sessions,onSelect,onNew,onManage,onToggle,onExp
     {title:'评审小组', hint:'邀请所有可用成员评审', icon:'users', members:extra.slice(0,7), routing:'parallel'}
   ] as const
   const custom=readTeams()
+  const [removing,setRemoving]=useState<string|null>(null)
+  const [notice,setNotice]=useState('')
+  function removeTeam(title:string){
+    try {
+      localStorage.setItem(presetKey,JSON.stringify(readTeams().filter(t=>t.title!==title)))
+      setRemoving(null)
+      setNotice('已删除常用团队，历史群聊仍保留')
+    } catch { setNotice('删除失败，请检查本地存储权限') }
+  }
   return <section className="ua-team" aria-label="团队工作台">
     <div className="ut-bar"><button onClick={onExpand} aria-label="显示会话导航"><Icon name="panel"/></button><b>团队工作台</b>
       <button onClick={onManage}><Icon name="sliders"/>智能体管理</button>
@@ -56,8 +70,22 @@ export function TeamHome({agents,sessions,onSelect,onNew,onManage,onToggle,onExp
             <span className="member-line">{ready && [builtin,...members].map(p=><MemberIcon key={p.agent_id} id={p.agent_id}/>)}{ready?['阿墨',...members.map(x=>x.name)].join(' · '):['接入 Codex','接入 Claude Code','接入外部智能体'][idx]} →</span>
           </button>
         })}
-        {custom.map(t=><button key={t.title} onClick={()=>onNew(t)}><Icon name="users"/><b>{t.title}</b><small>{t.participants?.map(p=>p.name).join(' · ')}</small><span>使用团队 →</span></button>)}
+        {custom.map(t=><div className="ut-saved" key={t.title}>
+          <button onClick={()=>onNew(t)}><Icon name="users"/><b>{t.title}</b>
+            <small>{t.participants?.map(p=>p.name).join(' · ')}</small><span>使用团队 →</span></button>
+          <div className="ut-actions">
+            {removing===t.title ? <>
+              <span>只删除预设？</span>
+              <button onClick={()=>setRemoving(null)}>取消</button>
+              <button onClick={()=>removeTeam(t.title)}>确认删除</button>
+            </> : <>
+              <button onClick={()=>onNew(t,true)}><Icon name="pencil" size={14}/>编辑</button>
+              <button onClick={()=>{setNotice('');setRemoving(t.title)}}><Icon name="trash" size={14}/>删除</button>
+            </>}
+          </div>
+        </div>)}
       </div>
+      {notice && <p role="status">{notice}</p>}
       <h2>最近协作</h2>
       {sessions.length===0&&<small>创建群聊后，可以在这里继续协作。</small>}
       {sessions.slice(0,8).map(s=><button className="ut-recent" key={s.session_id} onClick={()=>onSelect(s.session_id)}>
@@ -216,7 +244,7 @@ export function ResourcePanel({full,toggle,close,sessions}:{full:boolean,toggle:
           })}
         </button>)}
       </div>
-      <p>每 2 秒刷新，趋势从打开面板开始记录。服务进程单列，点击查看趋势。CPU 按整机核数折算，首次采样无读数。内存为进程 RSS，不含子进程。共享进程不分摊，成员只汇总独占进程或已上报用量。Token 按本次服务期间打开或调度过的群聊成员累计输入和输出，不按工作目录拆分。</p>
+      <p>每 2 秒刷新，趋势从打开面板开始记录。服务进程单列，点击查看趋势。CPU 按整机核数折算，首次采样无读数。内存为进程 RSS，不含子进程。共享进程不分摊，成员只汇总独占进程或已上报用量。Token 按群聊成员累计已上报的输入和输出，不按工作目录拆分。首次打开时分批读取历史记录。</p>
     </>}
   </section>
 }

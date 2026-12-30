@@ -145,3 +145,10 @@
   .member-heading {flex-wrap:wrap}
   .team-builder .member-card {padding:10px}
 }
+
+.ut-saved {display:flex;flex-direction:column;min-width:0;border-radius:16px;border:1px solid var(--rule);overflow:hidden}
+.ut-saved>button {width:100%;flex:1;border:0;border-radius:0}
+.ut-actions {display:flex;align-items:center;justify-content:flex-end;gap:5px;flex-wrap:wrap;padding:5px 10px;border-top:1px solid var(--rule);font-size:12px}
+.ut-cards .ut-actions button {flex-direction:row;align-items:center;gap:5px;background:none;border:0;border-radius:8px;color:var(--moss-ink);padding:7px}
+.ut-cards .ut-actions button:last-child {color:var(--danger,#bf5249)}
+.ut-cards .ut-actions button:hover {transform:none;background:var(--sunken);box-shadow:none}
