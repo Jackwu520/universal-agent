@@ -115,8 +115,67 @@ def test_cli_runner_root_help(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["--help"], env=_cli_env_override(tmp_path))
     assert result.exit_code == 0
     assert "Universal Agent 命令行" in result.output
-    for name in ("chat", "run", "mcp-serve", "tools", "status", "skills"):
+    for name in ("chat", "run", "mcp-serve", "tools", "status", "skills", "orchestration"):
         assert name in result.output
+
+
+def test_cli_runner_orchestration_report_help(tmp_path: Path) -> None:
+    runner = CliRunner()
+    env = _cli_env_override(tmp_path)
+    group_help = runner.invoke(app, ["orchestration", "--help"], env=env)
+    assert group_help.exit_code == 0, group_help.output
+    for name in (
+        "report",
+        "ask",
+        "check",
+        "send",
+        "status",
+        "questions",
+        "answer",
+        "task",
+        "gate",
+        "message",
+    ):
+        assert name in group_help.output
+    report_help = runner.invoke(app, ["orchestration", "report", "--help"], env=env)
+    assert report_help.exit_code == 0, report_help.output
+    for option in ("--dispatch", "--outcome", "--summary", "--files"):
+        assert option in report_help.output
+    ask_help = runner.invoke(app, ["orchestration", "ask", "--help"], env=env)
+    assert ask_help.exit_code == 0, ask_help.output
+    for option in ("--dispatch", "--question", "--options", "--timeout", "--no-wait"):
+        assert option in ask_help.output
+    answer_help = runner.invoke(app, ["orchestration", "answer", "--help"], env=env)
+    assert answer_help.exit_code == 0, answer_help.output
+    for option in ("--answer", "--by"):
+        assert option in answer_help.output
+    check_help = runner.invoke(app, ["orchestration", "check", "--help"], env=env)
+    assert check_help.exit_code == 0, check_help.output
+    for option in ("--dispatch", "--reader", "--peek", "--ack", "--limit", "--json"):
+        assert option in check_help.output
+    send_help = runner.invoke(app, ["orchestration", "send", "--help"], env=env)
+    assert send_help.exit_code == 0, send_help.output
+    for option in ("--dispatch", "--subject", "--body", "--type", "--to", "--reply-to"):
+        assert option in send_help.output
+
+
+def test_cli_runner_orchestration_control_help(tmp_path: Path) -> None:
+    runner = CliRunner()
+    env = _cli_env_override(tmp_path)
+    expectations = {
+        ("task", "create"): ("--spec", "--deps", "--assignee"),
+        ("task", "dispatch"): ("--participant", "--prompt", "--timeout"),
+        ("task", "output"): (),
+        ("gate", "create"): ("--question", "--options"),
+        ("gate", "resolve"): ("--resolution",),
+        ("message", "send"): ("--subject", "--body", "--to", "--type", "--reply-to"),
+        ("message", "ack"): ("--reader", "--json"),
+    }
+    for (group, command), options in expectations.items():
+        result = runner.invoke(app, ["orchestration", group, command, "--help"], env=env)
+        assert result.exit_code == 0, f"{group} {command} --help 失败: {result.output}"
+        for option in options:
+            assert option in result.output
 
 
 def test_cli_runner_readonly_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

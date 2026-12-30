@@ -16,6 +16,12 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
+from universal_agent.orchestration.core import (
+    QUESTION_END,
+    QUESTION_START,
+    REPORT_END,
+    REPORT_START,
+)
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
@@ -308,6 +314,25 @@ def render_group_prompt(
             "你已领取写任务并获得写令牌：当前工作目录是你独占的 Git worktree。"
             "请只在该目录内修改文件；完成后由用户审阅 diff 再决定是否合并，不要访问主工作区。"
         )
+    lines.extend(
+        [
+            "【收尾汇报协议】请在最终答复末尾附上收尾块（宿主据此结算任务；"
+            "正常结束但未附收尾块会被记为「未汇报」，任务不算完成）：",
+            REPORT_START,
+            "outcome: succeeded|failed|blocked",
+            "summary: 一句话结论或阻塞原因",
+            "files: 改动或涉及的文件，逗号分隔；没有可留空",
+            REPORT_END,
+            "【中途提问协议】若收工前必须先向协调者/用户确认（走哪条路、选哪个目录等），"
+            "请改用提问块（与收尾块二选一，不要同时给）：",
+            QUESTION_START,
+            "question: 需要确认的问题",
+            "options: 选项A, 选项B（可选，可省略）",
+            QUESTION_END,
+            "宿主会暂停本次任务并把问题转给协调者；答复后你会被唤醒继续同一任务，"
+            "届时再在最终答复末尾提交收尾块即可。",
+        ]
+    )
     history = transcript_lines(events)
     if history:
         lines.append("【群聊最近记录】")
@@ -336,10 +361,11 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
         if not isinstance(task_id, str) or not isinstance(operation, str):
             continue
         if operation == "claim":
-            if task_id in tasks:
-                continue
-            tasks[task_id] = {
-                "task_id": task_id,
+            raw_included = data.get("included")
+            included: list[str] = (
+                [str(item) for item in raw_included] if isinstance(raw_included, list) else []
+            )
+            claim_fields: dict[str, Any] = {
                 "participant": str(data.get("participant") or ""),
                 "participant_name": str(
                     data.get("participant_name") or data.get("participant") or ""
@@ -356,7 +382,20 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
                 "diff": "",
                 "diff_truncated": False,
                 "change_ids": [],
+                "included_files": included,
+                "cleaned": False,
+                "cleaned_at": None,
+            }
+            if task_id in tasks:
+                # 仅被驳回的任务允许重新领取（新一轮工作）：重置执行态，保留上轮评审意见。
+                if tasks[task_id].get("status") != "rejected":
+                    continue
+                tasks[task_id].update(claim_fields)
+                continue
+            tasks[task_id] = {
+                "task_id": task_id,
                 "note": None,
+                **claim_fields,
             }
             order.append(task_id)
             continue
@@ -386,6 +425,9 @@ def tasks_from_events(events: Sequence[SessionEvent]) -> list[dict[str, Any]]:
             entry["status"] = "rejected"
             entry["note"] = data.get("note")
             entry["rejected_at"] = str(data.get("created_at") or event.ts.isoformat())
+        elif operation == "cleanup":
+            entry["cleaned"] = True
+            entry["cleaned_at"] = str(data.get("created_at") or event.ts.isoformat())
     return [tasks[task_id] for task_id in order]
 
 

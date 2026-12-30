@@ -23,7 +23,7 @@ import logging
 import os
 import subprocess
 import weakref
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
@@ -41,6 +41,19 @@ _CLIENT_INFO: dict[str, str] = {
 }
 # 服务端请求被拒绝时给回合队列补的通知方法名（翻译在 adapters 里）。
 SERVER_REQUEST_DENIED = "ua/serverRequestDenied"
+# 服务端审批请求经用户决议后的通知方法名（翻译在 adapters 里）。
+SERVER_REQUEST_DECISION = "ua/serverRequestDecision"
+
+# 每线程的服务端请求处理器：(method, params) -> 是否批准。只有审批类请求会交给它，
+# 其余服务端请求仍按默认拒绝处理（不代用户批准外部智能体的任意交互请求）。
+ServerRequestHandler = Callable[[str, Mapping[str, Any]], Awaitable[bool]]
+
+# 会进入审批通道的服务端请求：v2 的 `item/*/requestApproval` 与旧式两种别名。
+_APPROVAL_METHODS = frozenset({"execCommandApproval", "applyPatchApproval"})
+
+
+def _is_approval_request(method: str) -> bool:
+    return method.endswith("/requestApproval") or method in _APPROVAL_METHODS
 
 
 class CodexAppServerError(RuntimeError):
@@ -157,6 +170,8 @@ class CodexAppServer:
         self._stderr_chunks: list[str] = []
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._queues: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
+        self._server_handlers: dict[str, ServerRequestHandler] = {}
+        self._server_tasks: set[asyncio.Task[Any]] = set()
         self._next_id = 0
         self._write_lock = asyncio.Lock()
         self._closed = False
@@ -230,7 +245,11 @@ class CodexAppServer:
                 process.kill()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(process.wait(), timeout=_EXIT_WAIT_SECONDS)
-        tasks = [task for task in (self._reader, self._stderr_task) if task is not None]
+        tasks = [
+            *(task for task in (self._reader, self._stderr_task) if task is not None),
+            *list(self._server_tasks),
+        ]
+        self._server_tasks.clear()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -334,11 +353,74 @@ class CodexAppServer:
                         future.set_result(msg.get("result"))
             return
         if msg_id is not None:
+            handler, thread_id = self._server_handler_for(method, msg)
+            if handler is not None:
+                # 审批可能等用户很久：放进独立任务，不阻塞读循环（否则回合通知也收不到）。
+                task = asyncio.create_task(
+                    self._handle_approval_request(method, msg_id, msg, handler, thread_id)
+                )
+                self._server_tasks.add(task)
+                task.add_done_callback(self._server_tasks.discard)
+                return
             await self._reject_server_request(method, msg_id, msg)
             return
         params = msg.get("params")
         thread_id = params.get("threadId") if isinstance(params, Mapping) else None
         self._enqueue(thread_id if isinstance(thread_id, str) else None, msg)
+
+    def _server_handler_for(
+        self, method: str, msg: dict[str, Any]
+    ) -> tuple[ServerRequestHandler | None, str | None]:
+        """取该服务端请求应走的审批处理器；非审批类请求即使注册了也不接管。"""
+        if not _is_approval_request(method):
+            return None, None
+        params = msg.get("params")
+        thread_id = params.get("threadId") if isinstance(params, Mapping) else None
+        if not isinstance(thread_id, str):
+            thread_id = None
+        handler = self._server_handlers.get(thread_id) if thread_id is not None else None
+        if handler is None and len(self._server_handlers) == 1:
+            # 单线程场景（或服务端未回传 threadId）只有唯一处理器可归属。
+            handler = next(iter(self._server_handlers.values()))
+        return handler, thread_id
+
+    async def _handle_approval_request(
+        self,
+        method: str,
+        msg_id: Any,
+        msg: dict[str, Any],
+        handler: ServerRequestHandler,
+        thread_id: str | None,
+    ) -> None:
+        """把审批请求交给注册的处理器（通常是 UnifiedApprovalBroker），回写决定。"""
+        params = msg.get("params")
+        params_map = dict(params) if isinstance(params, Mapping) else {}
+        try:
+            approved = bool(await handler(method, params_map))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("codex app-server 审批请求处理失败：%s", method)
+            approved = False
+        reply: dict[str, Any] = {
+            "id": msg_id,
+            "result": {"decision": "accept" if approved else "decline"},
+        }
+        _LOGGER.info("codex app-server 请求 %s 的审批结果：%s", method, reply["result"])
+        with contextlib.suppress(CodexAppServerError):
+            await self._send(reply)
+        if thread_id is not None or self._queues:
+            self._enqueue(
+                thread_id,
+                {
+                    "method": SERVER_REQUEST_DECISION,
+                    "params": {
+                        "request": method,
+                        "approved": approved,
+                        "threadId": thread_id,
+                    },
+                },
+            )
 
     async def _reject_server_request(self, method: str, msg_id: Any, msg: dict[str, Any]) -> None:
         _LOGGER.warning("codex app-server 发来请求 %s：UA 不自动批准，已拒绝", method)
@@ -381,11 +463,18 @@ class CodexAppServer:
 
     # —— 回合队列 ——
 
-    def register_thread(self, thread_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+    def register_thread(
+        self,
+        thread_id: str,
+        *,
+        on_server_request: ServerRequestHandler | None = None,
+    ) -> asyncio.Queue[dict[str, Any] | None]:
         if thread_id in self._queues:
             raise CodexAppServerError(f"线程 {thread_id} 已有进行中的回合")
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._queues[thread_id] = queue
+        if on_server_request is not None:
+            self._server_handlers[thread_id] = on_server_request
         return queue
 
     def unregister_thread(
@@ -393,6 +482,7 @@ class CodexAppServer:
     ) -> None:
         if self._queues.get(thread_id) is queue:
             self._queues.pop(thread_id, None)
+            self._server_handlers.pop(thread_id, None)
 
     # —— 业务请求 ——
 
@@ -471,7 +561,7 @@ class CodexAppServerPool:
     """按 (可执行文件, 代理) 复用的常驻 app-server 表；退出/崩溃后下次自动重建。"""
 
     def __init__(self) -> None:
-        self._servers: dict[tuple[str, str, str], CodexAppServer] = {}
+        self._servers: dict[tuple[str, str, str, str], CodexAppServer] = {}
         self._lock = asyncio.Lock()
 
     @staticmethod
@@ -492,6 +582,7 @@ class CodexAppServerPool:
             self._executable_key(executable),
             clean_env.get("HTTP_PROXY", ""),
             clean_env.get("HTTPS_PROXY", ""),
+            clean_env.get("UA_DATA_DIR", ""),
         )
         async with self._lock:
             server = self._servers.get(key)
@@ -543,10 +634,12 @@ async def close_codex_pool() -> None:
 
 
 __all__ = [
+    "SERVER_REQUEST_DECISION",
     "SERVER_REQUEST_DENIED",
     "CodexAppServer",
     "CodexAppServerError",
     "CodexAppServerPool",
+    "ServerRequestHandler",
     "close_codex_pool",
     "codex_subprocess_env",
     "get_codex_pool",

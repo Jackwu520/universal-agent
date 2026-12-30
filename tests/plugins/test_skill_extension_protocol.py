@@ -362,7 +362,9 @@ def test_runtime_skill_toggle_persists_across_restart(tmp_path: Path) -> None:
             assert again.skill_status("coding")["state"] == "installed_disabled"
             restored = again.set_skill_enabled("coding", True)
             assert restored["ok"] is True and restored["state"] == "enabled_available"
-            assert again.skills.discoverable_names == ("coding",)
+            # `orchestration` 是随运行时内置的技能（path=None，随仓库分发），与磁盘技能
+            # 并列出现在目录里；磁盘装回来的 `coding` 恢复启用。
+            assert again.skills.discoverable_names == ("coding", "orchestration")
             views = again.extensions_status()
             assert set(views["state_labels"]) == {
                 "not_installed",

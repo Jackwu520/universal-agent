@@ -45,7 +45,6 @@ from universal_agent.bootstrap.lifecycle import (
     StartupCleanup,
 )
 from universal_agent.bootstrap.notification_wiring import build_notification_service
-from universal_agent.bootstrap.orchestration_wiring import OrchestrationService
 from universal_agent.bootstrap.proactive_wiring import build_proactive_engine
 from universal_agent.bootstrap.question_wiring import QuestionBroker
 from universal_agent.bootstrap.reminder_trace import install_reminder_session_trace
@@ -62,6 +61,7 @@ from universal_agent.bootstrap.runtime_support import (
     _mcp_started_detail,
     _mcp_startup_gate_reason,
 )
+from universal_agent.bootstrap.task_batch_wiring import TaskBatchService
 from universal_agent.bootstrap.worktree_wiring import WorktreeManager
 from universal_agent.config.settings import (
     Settings,
@@ -153,6 +153,12 @@ from universal_agent.notification.channels.windows_toast import build_desktop_ch
 from universal_agent.notification.tools import build_notify_tools
 from universal_agent.observability.llm_trace import LlmTraceStore
 from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.orchestration import (
+    ORCHESTRATION_SKILL_MD,
+    OrchestrationStore,
+    retry_delay_from_env,
+)
+from universal_agent.orchestration.tools import build_orchestration_tools
 from universal_agent.proactive.contracts import (
     DecisionClaim,
     DecisionClaimStatus,
@@ -201,6 +207,7 @@ from universal_agent.skill.skill import (
     SkillError,
     SkillRegistry,
     SkillSource,
+    parse_skill_markdown,
 )
 from universal_agent.subagent.runs import SubagentRunRegistry
 from universal_agent.task.runtime import (
@@ -514,6 +521,7 @@ class Runtime(RuntimeSupport):
         heartbeat: HeartbeatService | None = None,
         unified_tasks: UnifiedTaskService | None = None,
         subagent_runs: SubagentRunRegistry | None = None,
+        orchestration: OrchestrationStore | None = None,
     ) -> None:
         self.settings = settings
         # 配置白名单在构造时冻结。不能用 settings.workspace 现算：切换会改它，
@@ -556,15 +564,24 @@ class Runtime(RuntimeSupport):
         self.unified_tasks = unified_tasks or UnifiedTaskService(
             settings.workspace / ".ua" / "unified_tasks.json", clock=self.clock
         )
-        # P1-C2 多智能体编排：记录落 `<data_dir>/orchestrations/<orch_id>.json`，驱动复用
+        # P1-C2 多智能体编排：记录落 `<data_dir>/task_batches/<plan_id>.json`，驱动复用
         # 上面这份统一任务 DAG 与既有子代理 spawner；构造时加载记录（running→interrupted）。
-        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["orchestrations"]
+        # 必须放在 `unified_tasks` 之后：`_turn_deps` 注入的 services["task_batches"]
         # 与编排驱动看到的是同一个 UnifiedTaskService 实例。
-        self.orchestrations = OrchestrationService(
+        self.task_batches = TaskBatchService(
             tasks=self.unified_tasks,
             data_dir=settings.data_dir,
             clock=self.clock,
-            on_cancel_settlement=self._settle_orchestration_cancel,
+            on_cancel_settlement=self._settle_task_batch_cancel,
+        )
+        # 群聊多智能体编排台账（SQLite）：`orchestration_*` 工具经服务袋读写同一实例；
+        # API 宿主在 lifespan 里改用 `rt.orchestration`（`AppState.orchestration`），
+        # 监督器、worker 工具与 HTTP 接口因此看到同一份事实。默认自建（独立 CLI/测试
+        # 构造 Runtime 时无需显式传），关闭由 `_perform_close` 收尾。
+        self.orchestration = (
+            orchestration
+            if orchestration is not None
+            else OrchestrationStore(settings.data_dir, retry_delay=retry_delay_from_env())
         )
         # 后台子代理登记处：跨会话只有一份，进程重启后从 JSONL 恢复终态。
         # 结果未知的运行不会被盲目重跑（见 SubagentRunRegistry._load）。
@@ -1014,7 +1031,7 @@ class Runtime(RuntimeSupport):
         )
         return updated is not None
 
-    async def _settle_orchestration_cancel(self, task_id: str, reason: str) -> None:
+    async def _settle_task_batch_cancel(self, task_id: str, reason: str) -> None:
         """编排停止/清理取消任务后走 task 域统一取消结算链（审批/授权/子代理）。"""
         from universal_agent.task.rounds import settle_task_cancellation
 
@@ -1200,6 +1217,9 @@ class Runtime(RuntimeSupport):
         # 统一任务与规划工具：服务由 Runtime 独持，子代理只拿到自己的注册表与同一个服务，
         # 权限收窄仍由 ToolExecutor + Policy 决定，工具本身不提供绕过审批的通路。
         tools.extend(build_unified_task_tools())
+        # 群聊多智能体编排：worker / 协调者两套内置工具（都只读写编排台账，danger=READ，
+        # 允许 builtin:amo 在 READONLY 档位下驱动编排；真正的派发/唤醒由监督器完成）。
+        tools.extend(build_orchestration_tools())
         # Context 2.0 的只读回查与模型笔记工具：两个开关都开才注册（关闭时模型看不到
         # 工具名，也就不会声称自己能回查）；会话层的服务由 Agent 自己按 log 构造。
         if settings.context_2_0 and settings.context_recall:
@@ -1729,6 +1749,9 @@ class Runtime(RuntimeSupport):
                 )
 
         skills = SkillRegistry.load_dir(settings.skills_dir)
+        # 内置技能（`path=None`，随仓库分发、不可卸载）：多智能体编排操作手册。先注册再
+        # 应用用户偏好的启停，使 `worlds.json` 的 `skill:orchestration: false` 也能禁用它。
+        skills.add(parse_skill_markdown(ORCHESTRATION_SKILL_MD))
         # 用户偏好的技能启停（worlds.json 的 `skill:<name>` 键）优先于默认启用。
         for skill in skills.all():
             if saved_worlds.get(f"skill:{skill.name}") is False:
@@ -3307,6 +3330,7 @@ class Runtime(RuntimeSupport):
         subject: str | None = None,
         max_chars_override: int | None = None,
         is_subagent: bool = False,
+        orchestration_dispatch: Mapping[str, object] | None = None,
     ) -> Agent:
         spec = resolve(profile)
         executor, services, cfg = self._turn_deps(
@@ -3324,6 +3348,7 @@ class Runtime(RuntimeSupport):
             subject=subject,
             max_chars_override=max_chars_override,
             is_subagent=is_subagent,
+            orchestration_dispatch=orchestration_dispatch,
         )
         created = Agent(
             log=log,
@@ -3445,6 +3470,7 @@ class Runtime(RuntimeSupport):
         allow_subagents: bool = True,
         background: bool = False,
         subject: str | None = None,
+        orchestration_dispatch: Mapping[str, object] | None = None,
     ) -> None:
         """给常驻 Agent 换上**这一次请求**的参数。
 
@@ -3464,6 +3490,7 @@ class Runtime(RuntimeSupport):
             config=None,
             background=background,
             subject=subject,
+            orchestration_dispatch=orchestration_dispatch,
         )
         # `llm=self.llm`：`reload_llm()` 换掉的是 Runtime 持有的 registry 对象；
         # 不把新对象交给常驻 Agent，设置页改的模型/窗口对后续 turn 全都不生效。
@@ -3602,7 +3629,11 @@ class Runtime(RuntimeSupport):
         # P1-C2 多智能体编排驱动：取消在飞驱动（记录标 interrupted 并落盘，重启后可 resume），
         # 必须在 llm/store 关闭前收敛；异常不阻断关闭。
         with contextlib.suppress(Exception):
-            await self.orchestrations.shutdown()
+            await self.task_batches.shutdown()
+        # 编排台账（SQLite）最后关闭：worker 上报/监督器唤醒在此之前已由生命周期停住；
+        # 幂等，API 宿主在 lifespan 末尾还会再调一次（同一实例）。
+        with contextlib.suppress(Exception):
+            self.orchestration.close()
         # 后台提炼紧随其后：它既要用模型也要写存储，必须在两者关掉之前收敛；
         # 排在调度器之后是因为 stop() 能保证不再产生新通知，而提炼已有自己的令牌。
         with contextlib.suppress(Exception):

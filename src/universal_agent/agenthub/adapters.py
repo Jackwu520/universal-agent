@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from universal_agent.agenthub.appserver import SERVER_REQUEST_DENIED
+from universal_agent.agenthub.appserver import SERVER_REQUEST_DECISION, SERVER_REQUEST_DENIED
 
 # —— 归一化事件 ——
 
@@ -719,6 +719,12 @@ class CodexAppServerTranslator:
                     f"外部智能体发起的 {label} 需要审批或输入，Universal Agent 不代为批准，已拒绝"
                 )
             ]
+        if method == SERVER_REQUEST_DECISION:
+            request = params.get("request")
+            label = request if isinstance(request, str) else "交互请求"
+            approved = bool(params.get("approved"))
+            verdict = "已获用户批准" if approved else "已被用户拒绝"
+            return [CliNotice(f"外部智能体发起的 {label} 审批{verdict}")]
         if method == "error":
             message = _flatten_content(params.get("error") or params.get("message"))
             return [CliNotice(message)] if message else []

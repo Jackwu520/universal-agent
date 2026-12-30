@@ -1,8 +1,8 @@
 """编排范围匹配与依赖环检测的行为对照测试（UA-CLEAN-01A）。
 
 冻结修前两份实现的实际语义（不是按函数名推断）：
-- `bootstrap/orchestration_wiring.py`（服务层 O）
-- `task/tools/orchestration.py`（工具层 OT）
+- `bootstrap/task_batch_wiring.py`（服务层 O）
+- `task/tools/task_batch.py`（工具层 OT）
 
 其中 `_normalize_pattern` 同名不同义（O 把末尾 `'/'` 补成 `'**'`，OT 不补），
 但 `_owns_overlap` 在 26×26 穷举与 20000 对 fuzz 中可观察等价（审计 `cmp_orch2.py` /
@@ -18,8 +18,8 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from universal_agent.bootstrap import orchestration_wiring as wiring
-from universal_agent.task.tools import orchestration as tools
+from universal_agent.bootstrap import task_batch_wiring as wiring
+from universal_agent.task.tools import task_batch as tools
 
 # —— 修前参考实现：逐字来自 main 72b61b8 ——
 
@@ -298,7 +298,7 @@ def test_cycle_detection_matches_frozen_reference() -> None:
         expected = _outcome(_ref_check_cycles, graph, order)
         got_wiring = _outcome(wiring._check_cycles, graph, order)
         batches = [
-            tools.BatchSpec(id=node, title=node, spec=node, depends_on=graph[node])
+            tools.TaskBatchSpec(id=node, title=node, spec=node, depends_on=graph[node])
             for node in order
         ]
         got_tools = _outcome(tools._check_cycles, batches)
@@ -316,7 +316,7 @@ def test_transitive_reachability_allows_overlap_only_with_ordering() -> None:
     assert len(wiring.validate_batches(chain)) == 3
     assert (
         len(
-            tools.OrchestrationPlanArgs.model_validate(
+            tools.TaskBatchPlanArgs.model_validate(
                 {"title": "T", "goal": "G", "batches": chain}
             ).batches
         )
@@ -338,7 +338,7 @@ def test_own_pattern_validation_matches_frozen_reference() -> None:
 
 
 def test_batch_graph_validation_error_semantics_preserved() -> None:
-    """服务层 validate_batches 与工具层 OrchestrationPlanArgs 的规则/文案对照。"""
+    """服务层 validate_batches 与工具层 TaskBatchPlanArgs 的规则/文案对照。"""
     valid = [
         {"id": "b1", "title": "t1", "spec": "s1", "owns": ["src/"], "depends_on": []},
         {"id": "b2", "title": "t2", "spec": "s2", "owns": ["src/a.py"], "depends_on": ["b1"]},
@@ -346,7 +346,7 @@ def test_batch_graph_validation_error_semantics_preserved() -> None:
     assert len(wiring.validate_batches(valid)) == 2
     assert (
         len(
-            tools.OrchestrationPlanArgs.model_validate(
+            tools.TaskBatchPlanArgs.model_validate(
                 {"title": "T", "goal": "G", "batches": valid}
             ).batches
         )
@@ -360,7 +360,7 @@ def test_batch_graph_validation_error_semantics_preserved() -> None:
     with pytest.raises(ValueError, match="owns 有交叉，但两者之间没有（传递）依赖关系"):
         wiring.validate_batches(conflict)
     with pytest.raises(ValueError, match="owns 有交叉，但两者之间没有（传递）依赖关系"):
-        tools.OrchestrationPlanArgs.model_validate({"title": "T", "goal": "G", "batches": conflict})
+        tools.TaskBatchPlanArgs.model_validate({"title": "T", "goal": "G", "batches": conflict})
 
     cyclic = [
         {"id": "b1", "title": "t1", "spec": "s1", "depends_on": ["b2"]},
@@ -369,4 +369,4 @@ def test_batch_graph_validation_error_semantics_preserved() -> None:
     with pytest.raises(ValueError, match="批次依赖成环：b1 -> b2 -> b1"):
         wiring.validate_batches(cyclic)
     with pytest.raises(ValueError, match="批次依赖成环：b1 -> b2 -> b1"):
-        tools.OrchestrationPlanArgs.model_validate({"title": "T", "goal": "G", "batches": cyclic})
+        tools.TaskBatchPlanArgs.model_validate({"title": "T", "goal": "G", "batches": cyclic})

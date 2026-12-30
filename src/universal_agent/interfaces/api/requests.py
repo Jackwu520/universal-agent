@@ -433,9 +433,112 @@ class GroupTaskSubmitRequest(BaseModel):
 
 
 class GroupTaskDecisionRequest(BaseModel):
-    """合并/拒绝写任务时的用户备注。"""
+    """合并/拒绝写任务时的用户备注；合并冲突策略 abort=拒绝（默认）/ overwrite=覆盖。"""
 
     note: str | None = Field(default=None, max_length=500)
+    conflict_policy: Literal["abort", "overwrite"] | None = None
+
+
+class GroupTaskCleanupRequest(BaseModel):
+    """清扫已终结写任务 worktree 的范围（缺省清扫本会话全部已终结任务）。"""
+
+    task_id: str | None = Field(default=None, max_length=48)
+
+
+class OrchestrationTaskCreateRequest(BaseModel):
+    """新建编排任务（P0 任务层）：工作说明 + 可选依赖/标题/显式 id + 自动派发归属。"""
+
+    spec: str = Field(min_length=1, max_length=8_000)
+    title: str | None = Field(default=None, max_length=200)
+    task_id: str | None = Field(default=None, max_length=48)
+    deps: list[str] = Field(default_factory=list, max_length=32)
+    parent_id: str | None = Field(default=None, max_length=48)
+    assignee: str | None = Field(default=None, max_length=120)
+
+
+class OrchestrationTaskDispatchRequest(BaseModel):
+    """把 ready 任务派发给指定参与者（只读回合；默认用任务 worktree/spec）。"""
+
+    participant: str = Field(min_length=1, max_length=120)
+    prompt: str | None = Field(default=None, max_length=20_000)
+
+
+class OrchestrationTaskGateRequest(BaseModel):
+    """给 pending/ready 任务加决策门禁：任务转 blocked，等第一次决议。"""
+
+    question: str = Field(min_length=1, max_length=2_000)
+    options: list[str] = Field(default_factory=list, max_length=16)
+
+
+class OrchestrationGateResolveRequest(BaseModel):
+    """决议门禁：第一次决议生效，重复同答案幂等，不同答案冲突。"""
+
+    resolution: str = Field(min_length=1, max_length=2_000)
+
+
+class OrchestrationMessageSendRequest(BaseModel):
+    """写一条编排邮件（收件箱事实）：落库 + 地址解析；回复提问时联动答复唤醒。"""
+
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=4_000)
+    to: str = Field(default="", max_length=120)
+    type: Literal[
+        "status",
+        "dispatch",
+        "worker_done",
+        "escalation",
+        "question",
+        "decision_gate",
+        "heartbeat",
+    ] = "status"
+    sender: str = Field(default="user", max_length=60)
+    reply_to: str | None = Field(default=None, max_length=48)
+
+
+class OrchestrationMessageAckRequest(BaseModel):
+    """把一条编排邮件标为某读者已读并确认（默认协调者）。"""
+
+    reader: str = Field(default="user", min_length=1, max_length=60)
+    ack: bool = True
+
+
+class OrchestrationWorkerMessageRequest(BaseModel):
+    """worker 经本机 HTTP 通道给协调者/群聊发消息（按派发身份发言）。"""
+
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(default="", max_length=4_000)
+    to: str = Field(default="", max_length=120)
+    type: Literal["status", "escalation", "question"] = "status"
+    reply_to: str | None = Field(default=None, max_length=48)
+
+
+class OrchestrationWorkerAckRequest(BaseModel):
+    """worker 确认收到某条邮件（按派发身份）。"""
+
+    dispatch_id: str = Field(min_length=1, max_length=48)
+
+
+class OrchestrationReportRequest(BaseModel):
+    """worker 经本机 HTTP 通道上报的收尾块（与答复末尾的收尾块语义等价）。"""
+
+    outcome: str = Field(min_length=1, max_length=32)
+    summary: str = Field(default="", max_length=4_000)
+    files: list[str] = Field(default_factory=list, max_length=64)
+
+
+class OrchestrationWorkerAskRequest(BaseModel):
+    """worker 经本机 HTTP 通道中途提问（与答复末尾的提问块语义等价）。"""
+
+    question: str = Field(min_length=1, max_length=2_000)
+    options: list[str] = Field(default_factory=list, max_length=16)
+    asked_by: str | None = Field(default=None, max_length=60)
+
+
+class OrchestrationQuestionAnswerRequest(BaseModel):
+    """答复 worker 中途提问：第一次答复生效，重复同答案幂等，不同答案 409。"""
+
+    answer: str = Field(min_length=1, max_length=4_000)
+    answered_by: str | None = Field(default=None, max_length=60)
 
 
 class HeartbeatTaskCreate(BaseModel):

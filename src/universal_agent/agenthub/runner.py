@@ -22,7 +22,7 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -208,8 +208,15 @@ async def run_external_turn(
     workdir: Path | None = None,
     write: bool = False,
     timeout_s: float = MAX_TURN_SECONDS,
+    extra_env: Mapping[str, str] | None = None,
+    approval_handler: appserver.ServerRequestHandler | None = None,
 ) -> TurnResult:
-    """执行一次外部智能体单聊轮次（调用方需持有会话 turn 锁）。"""
+    """执行一次外部智能体单聊轮次（调用方需持有会话 turn 锁）。
+
+    `extra_env` 追加到外部智能体子进程环境（如编排通道用的 `UA_DATA_DIR`）。
+    `approval_handler` 非空时，Codex app-server 的审批请求交给它决定（由调用方接到
+    统一审批服务并等待用户决议）；为空时保持默认策略：不代用户批准，直接拒绝。
+    """
     adapter = adapters.resolve_adapter(agent_id)
     if adapter is None:
         raise ValueError(f"unsupported external agent: {agent_id}")
@@ -399,17 +406,27 @@ async def run_external_turn(
         nonlocal finished, usage, timed_out
         pool = appserver.get_codex_pool()
         target_cwd = str(workdir) if workdir is not None else None
+        server_env = appserver.codex_subprocess_env()
+        if extra_env:
+            server_env.update(extra_env)
         try:
-            client = await pool.acquire(executable, cwd=target_cwd)
+            client = await pool.acquire(executable, cwd=target_cwd, env=server_env)
         except Exception as exc:
             _LOGGER.warning("codex app-server 不可用，回退 codex exec：%s", exc)
             return False
         sandbox = codex_sandbox_policy(workdir, write=write)
+        # 有审批处理器（群聊/单聊接入统一审批服务）时改为按需询问；否则保持 never。
+        approval_policy = "on-request" if approval_handler is not None else "never"
         thread: str | None = None
         try:
             if thread_id:
                 try:
-                    thread = await client.thread_resume(thread_id, cwd=target_cwd, sandbox=sandbox)
+                    thread = await client.thread_resume(
+                        thread_id,
+                        cwd=target_cwd,
+                        sandbox=sandbox,
+                        approval_policy=approval_policy,
+                    )
                 except appserver.CodexAppServerError as exc:
                     if not client.alive():
                         raise
@@ -417,7 +434,9 @@ async def run_external_turn(
                     _LOGGER.warning("codex 线程恢复失败，改建新线程：%s", exc)
                     thread = None
             if thread is None:
-                thread = await client.thread_start(cwd=target_cwd, sandbox=sandbox)
+                thread = await client.thread_start(
+                    cwd=target_cwd, sandbox=sandbox, approval_policy=approval_policy
+                )
                 if not write:
                     await apply([CliThread(thread)])
         except Exception as exc:
@@ -429,11 +448,11 @@ async def run_external_turn(
         if is_cancelled():
             return True
 
-        queue = client.register_thread(thread)
+        queue = client.register_thread(thread, on_server_request=approval_handler)
         try:
             try:
                 turn_id = await client.turn_start(
-                    thread, prompt, sandbox=sandbox, approval_policy="never"
+                    thread, prompt, sandbox=sandbox, approval_policy=approval_policy
                 )
             except Exception as exc:
                 finished = CliFinished(ok=False, error=f"Codex 启动回合失败：{exc}")
@@ -491,6 +510,11 @@ async def run_external_turn(
             executable, prompt, thread_id=thread_id, write=write
         )
         parser = adapter.new_parser()
+        proc_env: dict[str, str] | None = None
+        if agent_id == "codex" or extra_env:
+            proc_env = appserver.codex_subprocess_env()
+            if extra_env:
+                proc_env.update(extra_env)
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -502,7 +526,7 @@ async def run_external_turn(
                 ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=appserver.codex_subprocess_env() if agent_id == "codex" else None,
+                env=proc_env,
                 creationflags=creationflags,
                 limit=_READ_LIMIT,
             )

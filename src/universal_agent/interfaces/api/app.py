@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import hmac
 import importlib
 import inspect
 import logging
@@ -75,12 +76,16 @@ from universal_agent.bootstrap.persistent import (
 )
 from universal_agent.bootstrap.worktree_git import (
     GitWorktreeError,
+    apply_worktree_includes,
     create_git_worktree,
+    git_base_drift,
     git_head_commit,
+    git_merge_conflicts,
     git_root,
     git_stage_all,
     git_staged_diff,
     git_worktree_changes,
+    remove_git_worktree,
 )
 from universal_agent.config.settings import (
     Settings,
@@ -137,6 +142,7 @@ from universal_agent.interfaces.api.requests import (
     GroupParticipantInput,
     GroupPauseRequest,
     GroupTaskClaimRequest,
+    GroupTaskCleanupRequest,
     GroupTaskDecisionRequest,
     GroupTaskSubmitRequest,
     HeartbeatAction,
@@ -149,6 +155,17 @@ from universal_agent.interfaces.api.requests import (
     ModelProfileCreate,
     ModelProfilePatch,
     NewSession,
+    OrchestrationGateResolveRequest,
+    OrchestrationMessageAckRequest,
+    OrchestrationMessageSendRequest,
+    OrchestrationQuestionAnswerRequest,
+    OrchestrationReportRequest,
+    OrchestrationTaskCreateRequest,
+    OrchestrationTaskDispatchRequest,
+    OrchestrationTaskGateRequest,
+    OrchestrationWorkerAckRequest,
+    OrchestrationWorkerAskRequest,
+    OrchestrationWorkerMessageRequest,
     PluginClaimRequest,
     QuestionAnswerRequest,
     RenameSession,
@@ -230,11 +247,31 @@ from universal_agent.model.types import AssistantMessage, ImageBlock, TextBlock
 from universal_agent.notification.adapters import emit_security_notice
 from universal_agent.notification.routes import register_notification_routes
 from universal_agent.observability.metrics import SessionMetrics
+from universal_agent.orchestration import (
+    ADDRESS_ALL,
+    DEFAULT_DEAD_GRACE_SECONDS,
+    DEFAULT_DISPATCH_TIMEOUT,
+    DEFAULT_STALL_SECONDS,
+    LIVENESS_TIMEOUT,
+    WORKER_OUTCOMES,
+    OrchestrationError,
+    WorkerQuestion,
+    WorkerReport,
+    is_coordinator_address,
+    message_reaches,
+    parse_message_address,
+    retry_delay_from_env,
+    split_worker_question,
+    split_worker_report,
+)
+from universal_agent.orchestration.store import OrchestrationStore
 from universal_agent.security.contracts import (
     GrantStatus,
     ResumeStatus,
 )
 from universal_agent.security.permission import (
+    ApprovalRequest,
+    DangerLevel,
     PermissionMode,
 )
 from universal_agent.session import commands
@@ -465,6 +502,95 @@ _ENTITY_ID_RE = re.compile(r"^[a-z]+\.[a-z0-9_]+$")
 EVENT_QUESTION_ASKED = "question/asked"
 EVENT_QUESTION_ANSWERED = "question/answered"
 
+# 编排监督器默认值：全局在途派发上限与轮询间隔（环境变量可覆盖）。
+DEFAULT_ORCH_CONCURRENCY = 3
+DEFAULT_ORCH_SUPERVISOR_INTERVAL = 1.0
+
+
+def _orch_concurrency() -> int:
+    raw = os.environ.get("UA_ORCH_CONCURRENCY", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_ORCH_CONCURRENCY
+    except ValueError:
+        value = DEFAULT_ORCH_CONCURRENCY
+    return max(1, value)
+
+
+def _orch_supervisor_interval() -> float:
+    raw = os.environ.get("UA_ORCH_SUPERVISOR_INTERVAL", "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_ORCH_SUPERVISOR_INTERVAL
+    except ValueError:
+        value = DEFAULT_ORCH_SUPERVISOR_INTERVAL
+    return max(0.05, value)
+
+
+def _orch_retry_delay() -> float:
+    return retry_delay_from_env()
+
+
+def _orch_env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    return max(0.0, value)
+
+
+def _orch_dispatch_timeout() -> float:
+    """单次派发硬超时秒数（`UA_ORCH_DISPATCH_TIMEOUT`，默认 3600）。"""
+    return _orch_env_seconds("UA_ORCH_DISPATCH_TIMEOUT", DEFAULT_DISPATCH_TIMEOUT)
+
+
+def _orch_stall_seconds() -> float:
+    """无心跳判定阈值秒数（`UA_ORCH_STALL_SECONDS`，默认 900）。"""
+    return _orch_env_seconds("UA_ORCH_STALL_SECONDS", DEFAULT_STALL_SECONDS)
+
+
+def _orch_dead_grace() -> float:
+    """失联判定宽限秒数（`UA_ORCH_DEAD_GRACE`，默认 60）：留出派发登记执行器的窗口。"""
+    return _orch_env_seconds("UA_ORCH_DEAD_GRACE", DEFAULT_DEAD_GRACE_SECONDS)
+
+
+DEFAULT_GROUP_BASE_DRIFT_LIMIT = 20
+
+
+def _group_base_drift_limit() -> int:
+    """写任务基线允许落后主仓的提交数阈值（`UA_GROUP_BASE_DRIFT_LIMIT`，默认 20）。"""
+    raw = os.environ.get("UA_GROUP_BASE_DRIFT_LIMIT", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_GROUP_BASE_DRIFT_LIMIT
+    except ValueError:
+        value = DEFAULT_GROUP_BASE_DRIFT_LIMIT
+    return max(0, value)
+
+
+# 心跳节流：事件密集时最多每秒写一次库（心跳只用于看护判断，不需要逐事件落盘）。
+_ORCH_HEARTBEAT_MIN_INTERVAL = 1.0
+
+# 任务输出回看：单个派发的原始输出最大返回字符数（超出截断并标记 output_truncated）。
+_ORCH_OUTPUT_TEXT_LIMIT = 20_000
+
+
+def _orchestration_usage(result: Any) -> dict[str, int] | None:
+    """从回合结果里取 token 用量（无用量/为 0 返回 None），供编排统计展示。"""
+    usage = getattr(result, "usage", None)
+    if usage is None:
+        return None
+    total_fn = getattr(usage, "total", None)
+    try:
+        total = int(total_fn()) if callable(total_fn) else 0
+    except Exception:  # pragma: no cover - 第三方 usage 形状异常时不影响结算
+        return None
+    if total <= 0:
+        return None
+    return {
+        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+        "total_tokens": total,
+    }
+
 
 # 创建互斥锁表的有界上限。`create_locks` 按 session_id 累积、会话删除后也未必清空；
 # 设上限防止长跑进程无限增长。超限时只回收最早的"无人持有且无人等待"的锁——
@@ -554,6 +680,9 @@ class AppState:
         # 群聊派发进行中的会话：session_id → {"dispatch_id", "targets", "runners": {pid: handle}}。
         # 每个群聊同一时刻只允许一次派发（由该会话的 turn 锁串行化）。
         self.group_runs: dict[str, dict[str, Any]] = {}
+        # 编排派发的活跃执行器：orch dispatch_id → 执行句柄。看护据此区分
+        # "进程还活着但没心跳"（stalled）与"根本没有执行器"（lost）。
+        self.orch_runners: dict[str, Any] = {}
         # 正在处理用户实时请求（/messages、/stream）的会话：心跳资源让位探针据此判断
         # 用户是否在场；后台驱动/心跳自身不计入，避免互相让位成永远不跑。
         self.interactive_sessions: set[str] = set()
@@ -575,6 +704,9 @@ class AppState:
         self.desktop_notify: bool = False
         # 等轮次结束后补写的会话注记任务（持强引用，防止 asyncio 只持弱引用被回收）。
         self.note_tasks: set[asyncio.Task[Any]] = set()
+        # 多智能体编排状态（P0 任务层）：独立 SQLite（`<data_dir>/orchestration.db`），
+        # 存 Run / Task / Dispatch / Message / DecisionGate；连接在首次使用时才建立。
+        self.orchestration = OrchestrationStore(settings.data_dir, retry_delay=_orch_retry_delay())
 
     def issue_admin_pair_code(self, ttl_s: float = 60.0) -> str:
         """换发一次性配对码：只有持管理凭据的本机调用方能拿到。"""
@@ -972,6 +1104,22 @@ def create_app(
         # 任何一步失败都要把已创建的 Runtime 收干净（事件循环/连接/存储句柄不泄漏）。
         rt = runtime or await Runtime.create(state.settings, desktop_notify=state.desktop_notify)
         state.runtime = rt
+        # 编排台账统一：Runtime 自建/持有的 `orchestration` 与 AppState 共用同一实例，
+        # 使 HTTP 接口、监督器与内置 `orchestration_*` 工具看到同一份事实（否则工具写进
+        # Runtime 的独立 SQLite，监督器/界面在另一份里永远看不到）。预建实例随即关闭。
+        runtime_orchestration = getattr(rt, "orchestration", None)
+        if isinstance(runtime_orchestration, OrchestrationStore):
+            previous_orchestration = state.orchestration
+            state.orchestration = runtime_orchestration
+            if previous_orchestration is not runtime_orchestration:
+                with contextlib.suppress(Exception):
+                    previous_orchestration.close()
+        # 重启对账（P0）：上一个进程遗留的 `dispatched` 尝试已无人收尾，按 `lost` 结算并
+        # 让任务回到可重试/可熔断轨道；存储异常不阻止服务启动。
+        try:
+            state.orchestration.reconcile_lost()
+        except Exception:  # pragma: no cover - 存储损坏/权限异常时降级
+            _LOGGER.exception("orchestration reconcile on startup failed")
         # 语音工具与 WS 语音入口共用同一份 VoiceService（模型缓存与状态一致）。
         if getattr(rt, "voice", None) is not None:
             previous_voice = state.voice
@@ -1098,6 +1246,7 @@ def create_app(
                 with contextlib.suppress(Exception):
                     close_voice()
 
+        supervisor_task: asyncio.Task[Any] | None = None
         try:
             # 同一个 Runtime/App 被重复进入 lifespan（测试或嵌入式）且上一轮已完整
             # 停止时，重建登记表再启动；否则保留原生命周期（首次进入为 IDLE）。
@@ -1128,12 +1277,18 @@ def create_app(
             # 不运行"的静默失效；关闭时由 rt.close() 统一停止，不重复注册。
             if lifecycle_already_running and state.driver is not None:
                 state.driver.start()
+            # P1 编排监督器：后台扫描就绪的带 assignee 任务并自动派发。
+            supervisor_task = asyncio.create_task(_supervisor_loop())
         except BaseException:
             _unsubscribe_notices()
             state.driver = None
             state.runtime = None
             _close_voice()
             state.release_idle_create_locks()
+            with contextlib.suppress(Exception):
+                await _stop_supervisor(supervisor_task)
+            with contextlib.suppress(Exception):
+                state.orchestration.close()
             with contextlib.suppress(Exception):
                 await rt.close()
             with contextlib.suppress(Exception):
@@ -1161,9 +1316,24 @@ def create_app(
                     # 常驻 Codex app-server 子进程随应用退出一起收掉，不留孤儿进程。
                     with contextlib.suppress(Exception):
                         await close_codex_pool()
+                    with contextlib.suppress(Exception):
+                        await _stop_supervisor(supervisor_task)
+                    with contextlib.suppress(Exception):
+                        state.orchestration.close()
 
     api = FastAPI(title="Universal Agent", version="0.1.0", lifespan=lifespan)
     api.state.admin_token = admin_token  # 仅供可信本地装配/测试读取，不进响应体/日志
+
+    async def _orchestration_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+        """编排状态错误（不满足前提的迁移）→ 带 code 的 HTTP 错误。"""
+        if not isinstance(exc, OrchestrationError):  # pragma: no cover - 类型由注册表保证
+            raise exc
+        return JSONResponse(
+            status_code=exc.status,
+            content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    api.add_exception_handler(OrchestrationError, _orchestration_error_handler)
 
     def get_runtime() -> Runtime:
         if state.runtime is None:  # pragma: no cover - lifespan 保证
@@ -1853,9 +2023,11 @@ def create_app(
             run_state = state.group_runs.get(session_id)
             active = {pid: True for pid in ((run_state or {}).get("runners") or {})}
             response["group"] = agent_group.group_state(log.meta, log.events, active=active)
-            # 群聊审批聚合：本会话 + 各参与者输出子会话的待审批请求（统一审批卡）。
+            # P0 编排投影：Run / Task / Dispatch / Gate / Message（独立 SQLite 的事实源）。
+            response["orchestration"] = _orchestration_view(session_id)
+            # 群聊审批聚合：本会话 + 各参与者输出子会话（含在途）的待审批请求（统一审批卡）。
             payloads = _approval_payloads(session_id)
-            for sub_id in _group_output_sessions(log):
+            for sub_id in _group_approval_sessions(session_id, log):
                 for payload in _approval_payloads(sub_id):
                     payload["output_session"] = sub_id
                     payloads.append(payload)
@@ -2192,6 +2364,17 @@ def create_app(
     def _group_http_error(exc: GroupError) -> HTTPException:
         return HTTPException(status_code=exc.status, detail=exc.detail())
 
+    def _orchestration_view(session_id: str) -> dict[str, Any]:
+        """编排投影（只读）：读取异常降级为空视图，不让编排库故障拖垮会话详情。"""
+        try:
+            return state.orchestration.run_view(session_id)
+        except Exception:  # pragma: no cover - 存储损坏/权限异常时降级
+            _LOGGER.exception("orchestration view failed: %s", session_id)
+            return {"run": None, "tasks": [], "gates": [], "questions": [], "messages": []}
+
+    def _orch_run(session_id: str, *, objective: str) -> dict[str, Any]:
+        return state.orchestration.ensure_run(session_id, objective=objective)
+
     def _require_group_log(log_obj: Any) -> None:
         if getattr(log_obj.meta, "kind", "chat") != "group":
             raise HTTPException(
@@ -2252,6 +2435,53 @@ def create_app(
             if isinstance(sub, str) and sub and sub not in sessions:
                 sessions.append(sub)
         return sessions
+
+    def _group_approval_sessions(session_id: str, log_obj: Any) -> list[str]:
+        """审批聚合范围：历史输出子会话 + 当前在途参与者的输出子会话。
+
+        在途子会话要等回合结束才会写入 GROUP_TURN，这里从运行态补上，否则参与者
+        在回合中途发起的审批（例如 Codex app-server 的 requestApproval）在群聊里
+        看不到，会卡死在等人批准。
+        """
+        sessions = _group_output_sessions(log_obj)
+        run_state = state.group_runs.get(session_id) or {}
+        active = run_state.get("output_sessions") or {}
+        for sub in active.values():
+            if isinstance(sub, str) and sub and sub not in sessions:
+                sessions.append(sub)
+        return sessions
+
+    def _external_approval_handler(session_id: str, label: str) -> Any:
+        """外部智能体（Codex app-server）的审批请求 → 统一审批服务（等用户决议）。
+
+        请求挂在子会话名下、由群聊/会话的审批聚合展示；用户批准回 accept，拒绝或
+        等待超时按 fail-closed 回 decline（审批服务超时即拒绝）。
+        """
+
+        async def handle(method: str, params: Mapping[str, Any]) -> bool:
+            item_id = params.get("itemId") or params.get("approvalId")
+            turn_id = params.get("turnId")
+            call_id = str(item_id or f"codex-{turn_id or 'turn'}-{method.rsplit('/', 1)[-1]}")
+            is_patch = "fileChange" in method or "Patch" in method
+            command = params.get("command")
+            raw_reason = params.get("reason")
+            reason_text = raw_reason if isinstance(raw_reason, str) and raw_reason else method
+            arguments: dict[str, Any] = dict(params)
+            arguments["method"] = method
+            if isinstance(command, list):
+                arguments["command"] = " ".join(str(part) for part in command)
+            request = ApprovalRequest(
+                session_id=session_id,
+                tool_call_id=call_id,
+                tool="apply_patch" if is_patch else "shell",
+                arguments=arguments,
+                danger=DangerLevel.WRITE if is_patch else DangerLevel.EXEC,
+                reason=f"{label}（外部智能体）请求批准：{reason_text}",
+            )
+            outcome = await state.broker.approve(request)
+            return bool(outcome.approved)
+
+        return handle
 
     async def _group_participant_session(
         rt: Runtime,
@@ -2376,6 +2606,9 @@ def create_app(
         emit: Callable[[str, Any], Awaitable[None]],
         run_state: dict[str, Any],
         write_lock: asyncio.Lock | None = None,
+        orch_dispatch_id: str | None = None,
+        write_task: bool = False,
+        extra_prompt: str | None = None,
     ) -> dict[str, Any]:
         """执行一位参与者的群聊轮次：完整过程落输出子会话，只把答复写回群聊日志。"""
         pid = participant.agent_id
@@ -2424,6 +2657,94 @@ def create_app(
             routing=routing,
             mode=mode,
         )
+        if extra_prompt:
+            # 写模式补充上下文：基线漂移提示、上轮评审意见（由派发方按任务现场计算）。
+            rendered += "\n\n" + extra_prompt
+        # 编排通道：worker 子进程拿到数据目录（`ua orchestration report` 据此发现本机
+        # 后端与上报令牌）；派发 id 只随提示词下发，不依赖子进程环境（常驻 app-server
+        # 的进程环境不能按次修改）。
+        worker_env: dict[str, str] = {"UA_DATA_DIR": str(state.settings.data_dir)}
+        # 编排派发绑定：传给内置 Agent 的服务袋（worker 侧工具据此拿到 dispatch_id 等）。
+        dispatch_binding: dict[str, object] | None = None
+        if orch_dispatch_id is not None:
+            try:
+                dispatch_record = state.orchestration.get_dispatch(orch_dispatch_id)
+            except Exception:  # pragma: no cover - 台账读取失败不阻断群聊轮次
+                dispatch_record = None
+            dispatch_binding = {
+                "dispatch_id": orch_dispatch_id,
+                "participant": pid,
+                "session_id": str(session_id),
+                "task_id": (dispatch_record or {}).get("task_id"),
+                "run_id": (dispatch_record or {}).get("run_id"),
+            }
+        if card_id is not None and orch_dispatch_id:
+            rendered += (
+                f"\n\n【上报通道】本次派发 id：{orch_dispatch_id}。除末尾收尾块外，也可在收工时执行：\n"
+                f"ua orchestration report --dispatch {orch_dispatch_id} "
+                '--outcome succeeded --summary "一句话结论" --files a.py,b.py\n'
+                "（outcome 可为 succeeded / failed / blocked；files 可省略；通道上报与收尾块等价）\n"
+                "若需中途向协调者确认（命令会阻塞等待答复，拿到答复后继续本次回合）：\n"
+                f'ua orchestration ask --dispatch {orch_dispatch_id} --question "要确认的问题" '
+                '--options "选项A,选项B"\n'
+                "查看协调者/群聊发给你的消息（读取即标记已读；加 --ack 同时确认收到）：\n"
+                f"ua orchestration check --dispatch {orch_dispatch_id}\n"
+                "给协调者发进展或升级（收尾仍用 report/收尾块，不要把收尾当消息发）：\n"
+                f"ua orchestration send --dispatch {orch_dispatch_id} --type status "
+                '--subject "进展" --body "……"'
+            )
+        elif builtin and orch_dispatch_id:
+            # 内置 worker：没有子进程 CLI，直接用进程内工具（与 CLI 通道读写同一台账）。
+            rendered += (
+                f"\n\n【编排通道】本次派发 id：{orch_dispatch_id}。除末尾收尾块外，也可用以下工具"
+                "（与 `ua orchestration ... --dispatch` CLI 等价）：\n"
+                "- orchestration_report(outcome, summary, files)：收工时上报并结算"
+                "（outcome 可为 succeeded / failed / blocked；与收尾块二选一，先到者生效）；\n"
+                "- orchestration_ask(question, options, timeout_s)：中途向协调者确认"
+                "（阻塞等待答复，拿到后继续本次回合；超时则问题保持待答、本轮可先收尾，"
+                "答复到达后会被唤醒续跑同一任务）；\n"
+                "- orchestration_check(peek, ack)：查看协调者/群聊发给你的消息"
+                "（默认读取即标记已读；ack=true 同时确认收到）；\n"
+                "- orchestration_send(subject, body, to, type)：给协调者/群聊发进展或升级"
+                "（收尾仍用 orchestration_report/收尾块，不要把收尾当消息发）。"
+            )
+        if builtin:
+            # 群聊内置成员（含被派发为 worker 的同一成员）：协调者工具（建任务/查看状态/
+            # 发消息/答复提问）。内置成员在群聊轮次里既可能被派发任务、也可能安排别人，
+            # 两组工具同时给出，收尾时按上面【编排通道】用 report/收尾块即可。
+            rendered += (
+                "\n\n【编排工具】作为群聊内置成员，你可以用以下工具驱动本群聊的多智能体编排：\n"
+                "- orchestration_task_create(spec, title, assignee, deps, task_id)：新建编排任务；"
+                "assignee 填参与者引用（如 cli:codex）时，任务就绪后监督器会自动派发给它；\n"
+                "- orchestration_status()：查看当前编排运行（任务/派发/提问/消息）；\n"
+                "- orchestration_message_send(subject, body, to, type, reply_to)：给参与者/派发/"
+                "群组发消息；reply_to 指向待答提问的提问消息时自动作为答复并唤醒 worker；\n"
+                "- orchestration_answer(question_id, answer)：直接答复 worker 的待答提问。"
+            )
+        # 看护心跳：外部 CLI 的事件（emit）与内置 Agent 的总线事件都算进展信号，
+        # 节流后刷新 Dispatch 的 last_heartbeat_at；看护据此区分"活着但无进展"与失联。
+        last_beat = time.monotonic()
+
+        def _touch_heartbeat() -> None:
+            nonlocal last_beat
+            if orch_dispatch_id is None:
+                return
+            current = time.monotonic()
+            if current - last_beat < _ORCH_HEARTBEAT_MIN_INTERVAL:
+                return
+            last_beat = current
+            try:
+                state.orchestration.touch_dispatch(orch_dispatch_id)
+            except Exception:  # pragma: no cover - 心跳失败不影响回合
+                _LOGGER.debug("orchestration heartbeat failed: %s", orch_dispatch_id)
+
+        async def heartbeat_emit(event_type: str, payload: Any) -> None:
+            await emit(event_type, payload)
+            _touch_heartbeat()
+
+        async def heartbeat_bus_event(_payload: Any) -> None:
+            _touch_heartbeat()
+
         sub_title = f"{(log.meta.title or '群聊')[:60]} · {pname}"
         sub = await _group_participant_session(
             rt,
@@ -2434,10 +2755,14 @@ def create_app(
             title=sub_title,
             workdir=workdir,
         )
+        # 在途参与者先登记输出子会话：回合尚未写 GROUP_TURN 前列审批也能聚合到它。
+        active_sessions = run_state.setdefault("output_sessions", {})
+        active_sessions[pid] = str(sub.session_id)
         started_at = rt.clock.now().isoformat()
         handle: Any = None
         result: Any = None
         error_message: str | None = None
+        unsubscribe_bus: Callable[[], None] | None = None
         try:
             if card_id is not None:
                 _card, executable = _external_card(card_id)
@@ -2446,26 +2771,37 @@ def create_app(
                     run_state["worktrees"][pid] = str(workdir)
                 run_state["runners"][pid] = handle
                 state.runners[str(sub.session_id)] = handle
+                if orch_dispatch_id is not None:
+                    state.orch_runners[orch_dispatch_id] = handle
                 result = await run_external_turn(
                     runtime=rt,
                     log=sub,
                     agent_id=card_id,
                     executable=executable,
                     prompt=rendered,
-                    emit=emit,
+                    emit=heartbeat_emit,
                     handle=handle,
                     workdir=workdir,
                     write=mode == "write",
+                    extra_env=worker_env,
+                    approval_handler=_external_approval_handler(str(sub.session_id), pname),
                 )
             else:
+                bus = TypedEventBus()
                 agent = rt.agent(
                     sub,
                     approver=state.broker,
                     permission=PermissionMode.READONLY,
+                    bus=bus,
+                    allow_subagents=False,
+                    orchestration_dispatch=dispatch_binding,
                 )
                 handle = agent
                 run_state["runners"][pid] = handle
                 state.runners[str(sub.session_id)] = handle
+                if orch_dispatch_id is not None:
+                    state.orch_runners[orch_dispatch_id] = handle
+                unsubscribe_bus = bus.on_any(heartbeat_bus_event)
                 agent.send(rendered)
                 result = await agent.run_turn()
         except HTTPException as exc:
@@ -2474,10 +2810,17 @@ def create_app(
             _LOGGER.exception("group participant failed: %s", pid)
             error_message = f"{type(exc).__name__}: {exc}"
         finally:
+            if unsubscribe_bus is not None:
+                with contextlib.suppress(Exception):
+                    unsubscribe_bus()
             if run_state["runners"].get(pid) is handle:
                 run_state["runners"].pop(pid, None)
             if state.runners.get(str(sub.session_id)) is handle:
                 state.runners.pop(str(sub.session_id), None)
+            if orch_dispatch_id is not None and state.orch_runners.get(orch_dispatch_id) is handle:
+                state.orch_runners.pop(orch_dispatch_id, None)
+            if active_sessions.get(pid) == str(sub.session_id):
+                active_sessions.pop(pid, None)
         text = str(getattr(result, "text", "") or "")
         status = "error"
         if result is None:
@@ -2506,14 +2849,21 @@ def create_app(
                 error_message = error_message or f"turn ended: {reason}"
         if error_message:
             error_message = error_message[:500]
+        # 完成协议：答复末尾的收尾块（===WORKER_REPORT=== … ===END===）交给编排层结算，
+        # 聊天记录/群聊日志只落去掉收尾块后的可见文本；解析失败（无块/格式坏）不算完成。
+        # 无收尾块时再看提问块（===WORKER_QUESTION=== … ===END===）：登记提问并挂起派发。
+        visible_text, report = split_worker_report(text)
+        question_block: WorkerQuestion | None = None
+        if report is None:
+            visible_text, question_block = split_worker_question(visible_text)
         # 并行派发时多个参与者会同时收尾：群聊日志只有一份，追加 + 落盘须串行。
         group_write_lock = write_lock if write_lock is not None else asyncio.Lock()
         async with group_write_lock:
-            if text.strip():
+            if visible_text.strip():
                 usage = getattr(result, "usage", None)
                 usage_ok = usage is not None and getattr(usage, "total", lambda: 0)() > 0
                 log.assistant_message(
-                    AssistantMessage(content=[TextBlock(text=text)]),
+                    AssistantMessage(content=[TextBlock(text=visible_text)]),
                     usage=usage if usage_ok else None,
                     extra={"sender": pid, "sender_name": pname, "kind": "chat"},
                 )
@@ -2533,12 +2883,60 @@ def create_app(
             log.group_turn(turn_data)
             meter.record(session_id, log)
             await log.flush(durable=True)
+        # 提问与结算：回合正常收尾且带提问块 → 登记提问（派发转 waiting、通知协调者），
+        # 不结算，等答复后由监督器唤醒续跑同一 worker；经 CLI 提问（已登记 pending）后
+        # 本轮结束也保持 waiting。其余情况按收尾块/回合结局结算（幂等防迟到，安全重入）。
+        asked_question: dict[str, Any] | None = None
+        if orch_dispatch_id is not None:
+            try:
+                if report is None and question_block is not None and status == "completed":
+                    asked_question = state.orchestration.ask_question(
+                        orch_dispatch_id,
+                        question_block.question,
+                        options=question_block.options,
+                        asked_by=pid,
+                    )
+                hold_waiting = asked_question is not None
+                if asked_question is None:
+                    current = state.orchestration.get_dispatch(orch_dispatch_id)
+                    latest = state.orchestration.latest_question_for_dispatch(orch_dispatch_id)
+                    if (
+                        current is not None
+                        and current["status"] == "waiting"
+                        and latest is not None
+                        and latest["status"] == "pending"
+                    ):
+                        # 本轮已通过通道登记提问、尚未答复：保持 waiting 等答复唤醒。
+                        hold_waiting = True
+                        asked_question = latest
+                if not hold_waiting:
+                    state.orchestration.settle_dispatch(
+                        orch_dispatch_id,
+                        report=report,
+                        turn_status=status,
+                        error=error_message,
+                        output_session=str(sub.session_id),
+                        write_task=write_task,
+                        usage=_orchestration_usage(result),
+                    )
+            except Exception:  # pragma: no cover - 编排库异常不丢弃已落盘的群聊回合
+                _LOGGER.exception("orchestration settle failed: %s", orch_dispatch_id)
         return {
             "participant": pid,
             "sender_name": pname,
             "mode": mode,
             "status": status,
-            "text": text,
+            "text": visible_text,
+            "report": (
+                None
+                if report is None
+                else {
+                    "outcome": report.outcome,
+                    "summary": report.summary,
+                    "files": list(report.files),
+                }
+            ),
+            "question": asked_question,
             "output_session": str(sub.session_id),
             "error": error_message,
         }
@@ -2553,6 +2951,7 @@ def create_app(
         routing: str | None,
         mode: str | None,
         emit: Callable[[str, Any], Awaitable[None]],
+        task_bindings: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """一次群聊派发（调用方已持有会话 turn 锁且拥有 log 唯一写入权）。"""
         _require_group_log(log)
@@ -2561,6 +2960,8 @@ def create_app(
         )
         tasks = agent_group.tasks_from_events(log.events)
         modes: dict[str, str] = {}
+        write_tasks: dict[str, dict[str, Any]] = {}
+        write_drifts: dict[str, dict[str, Any]] = {}
         for pid in resolved_targets:
             participant = agent_group.find_participant(log.meta.participants, pid)
             if participant is None:
@@ -2578,6 +2979,31 @@ def create_app(
                     raise GroupError(
                         "WRITE_TOKEN_REQUIRED", "该参与者没有写令牌：请先领取写任务", status=409
                     )
+                # 基线漂移：主仓在领取任务后前进太多提交时拒绝派发（须在任何日志写入前判定）。
+                source_repo = str(claimed.get("source_workspace") or "")
+                drift = await asyncio.to_thread(
+                    git_base_drift, Path(source_repo), str(claimed.get("base_commit") or "")
+                )
+                drift_limit = _group_base_drift_limit()
+                if int(drift.get("behind") or 0) > drift_limit:
+                    raise GroupError(
+                        "BASE_DRIFT",
+                        (
+                            f"主仓在领取任务后已前进 {drift['behind']} 个提交，超过上限 {drift_limit}；"
+                            "请清理后重新领取任务（或先合入最新基线）再派发"
+                        ),
+                        status=409,
+                        details={
+                            "task_id": str(claimed.get("task_id") or ""),
+                            "behind": int(drift["behind"]),
+                            "limit": drift_limit,
+                            "commits": list(drift.get("commits") or []),
+                            "base_commit": str(claimed.get("base_commit") or ""),
+                            "head": str(drift.get("head") or ""),
+                        },
+                    )
+                write_tasks[pid] = claimed
+                write_drifts[pid] = drift
             modes[pid] = effective_mode
         dispatch_id = f"gd_{secrets.token_hex(6)}"
         log.user_message(prompt, extra={"sender": "user", "kind": "chat"})
@@ -2605,6 +3031,9 @@ def create_app(
         state.group_runs[session_id] = run_state
         results: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
+        orch_dispatch_ids: dict[str, str] = {}
+        write_flags: dict[str, bool] = {}
+        write_hints: dict[str, str] = {}
         try:
             # 预算名额按 targets 顺序预留：并行派发不能等别人跑完再数，否则会超支。
             paused = agent_group.group_paused(log.events)
@@ -2640,6 +3069,84 @@ def create_app(
                 runnable.append((pid, participant))
             if skipped:
                 await log.flush()
+            # P0 编排任务层：为本次实际执行的每个参与者建立 Task + Dispatch。
+            # 写任务：沿用写任务 id 作为 Task id（同一 id 即同一 Task），worktree 记在
+            # Dispatch 上；只读轮：每位参与者一个新 Task（spec=本次请求）。
+            if runnable:
+                orch_run = _orch_run(session_id, objective=prompt)
+                bound = dict(task_bindings or {})
+                for pid, participant in runnable:
+                    effective_mode = modes.get(pid, "readonly")
+                    is_write = effective_mode == "write"
+                    write_flags[pid] = is_write
+                    worktree: str | None = None
+                    if is_write:
+                        claimed = write_tasks.get(pid)
+                        if claimed is None:
+                            raise GroupError(
+                                "WRITE_TOKEN_REQUIRED",
+                                "该参与者没有写令牌：请先领取写任务",
+                                status=409,
+                            )
+                        task_id = str(claimed["task_id"])
+                        worktree = str(claimed.get("worktree") or "") or None
+                        state.orchestration.ensure_claimed_task(
+                            orch_run["id"],
+                            task_id,
+                            spec=str(claimed.get("title") or task_id),
+                            title=str(claimed.get("title") or task_id),
+                        )
+                        hints: list[str] = []
+                        drift = write_drifts.get(pid) or {}
+                        behind = int(drift.get("behind") or 0)
+                        if behind > 0:
+                            commits_txt = "\n".join(
+                                f"- {item}" for item in (drift.get("commits") or [])
+                            )
+                            hints.append(
+                                f"【基线漂移提示】主仓在你领取任务后已新增 {behind} 个提交"
+                                f"（当前 HEAD {str(drift.get('head') or '')[:12]}），"
+                                f"你的工作树基线为 {str(claimed.get('base_commit') or '')[:12]}。"
+                                "合并时若同一文件也被主仓改动会被判为冲突，请避免覆盖这些提交的改动。"
+                                + (f"最近提交：\n{commits_txt}" if commits_txt else "")
+                            )
+                        orch_task = state.orchestration.get_task(task_id)
+                        review_note = str((orch_task or {}).get("review_note") or "").strip()
+                        if not review_note:
+                            review_note = str(claimed.get("note") or "").strip()
+                        if review_note:
+                            hints.append(
+                                f"【上轮评审意见】上一轮该任务的提交被驳回，评审意见：{review_note}\n"
+                                "请先针对该意见修正，再重新提交并在 summary 中说明如何处理。"
+                            )
+                        if hints:
+                            write_hints[pid] = "\n\n".join(hints)
+                    elif pid in bound:
+                        task_id = bound[pid]
+                        bound_task = state.orchestration.get_task(task_id)
+                        if bound_task is None or bound_task["run_id"] != orch_run["id"]:
+                            raise OrchestrationError(
+                                "TASK_NOT_FOUND",
+                                f"任务不存在或不属于当前会话的编排运行：{task_id}",
+                                status=404,
+                            )
+                    else:
+                        pname = participant.name or agent_group.default_participant_name(pid)
+                        created_task = state.orchestration.create_task(
+                            orch_run["id"],
+                            prompt,
+                            title=f"{pname} · {prompt[:60]}",
+                        )
+                        task_id = str(created_task["id"])
+                    dispatch = state.orchestration.start_dispatch(
+                        orch_run["id"],
+                        task_id,
+                        session_id=session_id,
+                        participant=pid,
+                        mode=effective_mode,
+                        worktree=worktree,
+                    )
+                    orch_dispatch_ids[pid] = str(dispatch["id"])
             # 真并行：所有可跑参与者同时下发（Codex 走常驻 app-server，其余走各自子进程）。
             parallel_tasks: list[asyncio.Task[dict[str, Any]]] = [
                 asyncio.create_task(
@@ -2655,6 +3162,9 @@ def create_app(
                         emit=emit,
                         run_state=run_state,
                         write_lock=write_lock,
+                        orch_dispatch_id=orch_dispatch_ids.get(pid),
+                        write_task=write_flags.get(pid, False),
+                        extra_prompt=write_hints.get(pid),
                     )
                 )
                 for pid, participant in runnable
@@ -2672,6 +3182,19 @@ def create_app(
                     raise outcome
                 results.append(outcome)
         finally:
+            # 收尾兜底：参与者提前抛错或初始化中断时，已建的 Dispatch 不能留在 dispatched。
+            for orch_id in orch_dispatch_ids.values():
+                try:
+                    current = state.orchestration.get_dispatch(orch_id)
+                    if current is not None and current["status"] == "dispatched":
+                        state.orchestration.settle_dispatch(
+                            orch_id,
+                            report=None,
+                            turn_status="aborted",
+                            error="派发未执行或参与者提前失败",
+                        )
+                except Exception:  # pragma: no cover - 编排库异常不影响群聊收尾
+                    _LOGGER.exception("orchestration sweep failed: %s", orch_id)
             if state.group_runs.get(session_id) is run_state:
                 state.group_runs.pop(session_id, None)
         await log.flush(durable=True)
@@ -2764,6 +3287,9 @@ def create_app(
                 emit=emit,
                 handle=handle,
                 workdir=_session_workspace(log, rt),
+                approval_handler=_external_approval_handler(
+                    session_id, str(log.meta.title or agent_id)
+                ),
             )
         finally:
             if state.runners.get(session_id) is handle:
@@ -3478,7 +4004,7 @@ def create_app(
             return payloads
         if log.meta.kind != "group":
             return payloads
-        for sub_id in _group_output_sessions(log):
+        for sub_id in _group_approval_sessions(session_id, log):
             for payload in _approval_payloads(sub_id):
                 payload["output_session"] = sub_id
                 payloads.append(payload)
@@ -3495,8 +4021,8 @@ def create_app(
             # 群聊审批聚合：参与者子会话产生的审批可在群聊会话下统一答复。
             with contextlib.suppress(HTTPException):
                 group_log = await _open(rt, session_id)
-                if group_log.meta.kind == "group" and record.session_id in _group_output_sessions(
-                    group_log
+                if group_log.meta.kind == "group" and record.session_id in (
+                    _group_approval_sessions(session_id, group_log)
                 ):
                     allowed = True
         if not allowed or record is None:
@@ -3657,7 +4183,10 @@ def create_app(
                         status=400,
                     )
                 tasks = agent_group.tasks_from_events(log.events)
-                if agent_group.find_task(tasks, task_id) is not None:
+                existing = agent_group.find_task(tasks, task_id)
+                # 被驳回的任务允许重新领取（新一轮工作，会分配新 worktree 并保留上轮意见）；
+                # 其余已存在的任务（进行中/已合并）仍拒绝重复领取。
+                if existing is not None and existing.get("status") != "rejected":
                     raise GroupError("TASK_EXISTS", f"写任务已存在：{task_id}", status=409)
                 if agent_group.active_task_for_participant(tasks, pid) is not None:
                     raise GroupError(
@@ -3681,6 +4210,25 @@ def create_app(
                     raise GroupError(
                         "WORKTREE_CREATE_FAILED", f"创建 Git worktree 失败：{exc}", status=409
                     ) from exc
+                # `.worktreeinclude`：把主仓里被 gitignore 的共享本地文件（.env 等）带进新工作树。
+                try:
+                    included = await asyncio.to_thread(apply_worktree_includes, repo, target)
+                except GitWorktreeError as exc:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(
+                            remove_git_worktree, repo, target, delete_branch=branch
+                        )
+                    raise GroupError(
+                        "WORKTREE_INCLUDE_FAILED",
+                        f"复制 .worktreeinclude 文件失败：{exc}",
+                        status=409,
+                    ) from exc
+                # 重新领取被驳回的任务：顺手清理上一轮的旧工作树（保留其分支供审计）。
+                if existing is not None:
+                    old_worktree = str(existing.get("worktree") or "")
+                    if old_worktree and old_worktree != str(target):
+                        with contextlib.suppress(Exception):
+                            await asyncio.to_thread(remove_git_worktree, repo, Path(old_worktree))
                 pname = participant.name or agent_group.default_participant_name(pid)
                 now = rt.clock.now().isoformat()
                 new_meta = _update_participant_write(log, pid, mode="write", worktree=str(target))
@@ -3697,10 +4245,25 @@ def create_app(
                         "branch": branch,
                         "base_commit": base_commit,
                         "source_workspace": str(repo),
+                        "included": included,
                         "created_at": now,
                     }
                 )
                 await log.flush(durable=True)
+                # 统一映射（P0）：写任务领取即编排 Task 就绪（同一 task_id 即同一 Task），
+                # 后续写回合的 Dispatch 携带 worktree；映射失败不阻断领取（派发时自愈）。
+                try:
+                    orch_run = _orch_run(
+                        session_id, objective=(payload.title or "").strip() or task_id
+                    )
+                    state.orchestration.ensure_claimed_task(
+                        orch_run["id"],
+                        task_id,
+                        spec=(payload.title or "").strip() or task_id,
+                        title=(payload.title or "").strip() or task_id,
+                    )
+                except Exception:  # pragma: no cover - 编排库异常不阻断写任务领取
+                    _LOGGER.exception("orchestration claim mapping failed: %s", task_id)
                 tasks = agent_group.tasks_from_events(log.events)
                 return {
                     "ok": True,
@@ -3826,6 +4389,27 @@ def create_app(
                     raise GroupError(
                         "GIT_FAILED", f"读取 worktree 改动失败：{exc}", status=409
                     ) from exc
+                # 合并冲突预检：主仓在任务基线之后也改过同一文件时，直接落盘会覆盖他人改动。
+                conflicts = await asyncio.to_thread(
+                    git_merge_conflicts, repo, worktree, base, changes
+                )
+                conflict_policy = (
+                    payload.conflict_policy
+                    if payload is not None and payload.conflict_policy
+                    else "abort"
+                )
+                if conflicts and conflict_policy != "overwrite":
+                    raise GroupError(
+                        "MERGE_CONFLICT",
+                        f"主仓在任务基线之后也修改了 {len(conflicts)} 个文件，合并会覆盖这些改动；"
+                        "确认覆盖请显式传 conflict_policy=overwrite",
+                        status=409,
+                        details={
+                            "task_id": task_id,
+                            "conflicts": conflicts,
+                            "policy": conflict_policy,
+                        },
+                    )
                 applied_changes: list[dict[str, Any]] = []
                 change_ids: list[str] = []
                 try:
@@ -3915,11 +4499,17 @@ def create_app(
                     }
                 )
                 await log.flush(durable=True)
+                # 评审结论（P0）：合并 = Task 完成（解锁依赖并刷新 Run 汇总）。
+                try:
+                    state.orchestration.record_review(task_id, approved=True, note=note)
+                except Exception:  # pragma: no cover - 编排库异常不阻断合并落盘
+                    _LOGGER.exception("orchestration review failed: %s", task_id)
                 tasks = agent_group.tasks_from_events(log.events)
                 return {
                     "ok": True,
                     "task": agent_group.find_task(tasks, task_id),
                     "changes": applied_changes,
+                    "conflicts": conflicts,
                     "group": agent_group.group_state(new_meta, log.events),
                 }
             except GroupError as exc:
@@ -3965,6 +4555,11 @@ def create_app(
                     }
                 )
                 await log.flush(durable=True)
+                # 评审结论（P0）：拒绝 = Task 失败（同一 id 可重新领取时被重置为 ready）。
+                try:
+                    state.orchestration.record_review(task_id, approved=False, note=note)
+                except Exception:  # pragma: no cover - 编排库异常不阻断拒绝记录
+                    _LOGGER.exception("orchestration review failed: %s", task_id)
                 tasks = agent_group.tasks_from_events(log.events)
                 return {
                     "ok": True,
@@ -3973,6 +4568,1246 @@ def create_app(
                 }
             except GroupError as exc:
                 raise _group_http_error(exc) from exc
+
+    @api.post("/sessions/{session_id}/group/tasks/cleanup", dependencies=_ADMIN_WITH_ORIGIN)
+    async def group_cleanup_tasks(
+        session_id: str, payload: GroupTaskCleanupRequest | None = None
+    ) -> dict[str, Any]:
+        """清理已终结（merged/rejected）写任务的 Git worktree：只删有退出证据的任务，分支保留。"""
+        rt = get_runtime()
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                tasks = agent_group.tasks_from_events(log.events)
+                wanted = (
+                    payload.task_id.strip()
+                    if payload is not None and payload.task_id and payload.task_id.strip()
+                    else None
+                )
+                if wanted is not None:
+                    only = agent_group.find_task(tasks, wanted)
+                    if only is None:
+                        raise GroupError("TASK_NOT_FOUND", f"未知写任务：{wanted}", status=404)
+                    if only.get("status") not in agent_group.TASK_CLOSED_STATUSES:
+                        raise GroupError(
+                            "TASK_NOT_CLOSED",
+                            "只有已合并或已拒绝的任务可以清理 worktree",
+                            status=409,
+                        )
+                    candidates: list[dict[str, Any]] = [only]
+                else:
+                    candidates = list(tasks)
+                cleaned: list[dict[str, Any]] = []
+                skipped: list[dict[str, Any]] = []
+                for task in candidates:
+                    tid = str(task.get("task_id") or "")
+                    if task.get("status") not in agent_group.TASK_CLOSED_STATUSES:
+                        skipped.append({"task_id": tid, "reason": "not_closed"})
+                        continue
+                    if task.get("cleaned"):
+                        skipped.append({"task_id": tid, "reason": "already_cleaned"})
+                        continue
+                    worktree = str(task.get("worktree") or "")
+                    if not worktree:
+                        skipped.append({"task_id": tid, "reason": "no_worktree"})
+                        continue
+                    repo = Path(str(task.get("source_workspace") or ""))
+                    path = Path(worktree)
+                    existed = await asyncio.to_thread(path.exists)
+                    try:
+                        await asyncio.to_thread(remove_git_worktree, repo, path)
+                    except GitWorktreeError as exc:
+                        skipped.append(
+                            {"task_id": tid, "reason": "remove_failed", "message": str(exc)}
+                        )
+                        continue
+                    log.group_task(
+                        {
+                            "operation": "cleanup",
+                            "task_id": tid,
+                            "worktree": worktree,
+                            "branch": str(task.get("branch") or ""),
+                            "removed": existed,
+                            "created_at": rt.clock.now().isoformat(),
+                        }
+                    )
+                    cleaned.append(
+                        {
+                            "task_id": tid,
+                            "worktree": worktree,
+                            "branch": str(task.get("branch") or ""),
+                            "removed": existed,
+                        }
+                    )
+                if cleaned:
+                    await log.flush(durable=True)
+                return {
+                    "ok": True,
+                    "cleaned": cleaned,
+                    "skipped": skipped,
+                    "group": agent_group.group_state(log.meta, log.events),
+                }
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+
+    # —— 多智能体编排（P0 任务层）：Run / Task / Dispatch / Gate / Message ——
+
+    # —— P1 监督器：就绪的带 assignee 任务自动派发（全局并发上限 + 退避重试） ——
+    # 定义在路由段内是为了复用 `_group_dispatch`/`_open`/`_noop_emit`；lifespan 在
+    # create_app 返回之后才运行，届时这些闭包已全部绑定。
+    supervisor_tasks: set[asyncio.Task[Any]] = set()
+    supervisor_claims: set[str] = set()
+    resume_claims: set[str] = set()
+
+    async def _resume_orch_dispatch(session_id: str, dispatch_id: str) -> None:
+        """唤醒等待答复的派发：把最新答复注入同一 worker 的续跑回合（同派发/同任务）。
+
+        续跑沿用原 Dispatch 与参与者子会话（Codex 同线程 / Claude 走 --resume），
+        结束时按原协议收尾结算（`settle_dispatch` 接受 `waiting`）；再次提问则继续
+        等待下一轮答复。群聊被占用时直接返回，由监督器下一轮重试。
+        """
+        try:
+            dispatch = state.orchestration.get_dispatch(dispatch_id)
+            if dispatch is None or dispatch["status"] != "waiting":
+                return
+            if dispatch_id in state.orch_runners:
+                return  # worker 回合/进程仍在跑（CLI 提问等待中），它自己会取到答复继续
+            question = state.orchestration.latest_question_for_dispatch(dispatch_id)
+            if question is None or question["status"] != "answered":
+                return
+            rt = get_runtime()
+            lock = state.lock(session_id)
+            if lock.locked():
+                return
+            async with lock:
+                dispatch = state.orchestration.get_dispatch(dispatch_id)
+                if dispatch is None or dispatch["status"] != "waiting":
+                    return
+                if dispatch_id in state.orch_runners:
+                    return
+                question = state.orchestration.latest_question_for_dispatch(dispatch_id)
+                if question is None or question["status"] != "answered":
+                    return
+                log = await _open(rt, session_id)
+                _require_group_log(log)
+                participant = agent_group.find_participant(
+                    log.meta.participants, str(dispatch["participant"])
+                )
+                if participant is None:
+                    state.orchestration.settle_dispatch(
+                        dispatch_id,
+                        report=None,
+                        turn_status="aborted",
+                        error="参与者已不在群聊中，无法唤醒继续",
+                    )
+                    return
+                pname = participant.name or agent_group.default_participant_name(
+                    participant.agent_id
+                )
+                task = state.orchestration.get_task(str(dispatch["task_id"]))
+                prompt = str((task or {}).get("spec") or "")
+                answer_text = str(question.get("answer") or "")
+                responder = str(question.get("answered_by") or "协调者")
+                extra_prompt = (
+                    "【提问已获答复】你此前提出的问题："
+                    f"{question['question']}\n"
+                    f"{responder} 的答复：{answer_text}\n"
+                    "请基于该答复继续完成原任务；结束时在最终答复末尾提交收尾块"
+                    "（===WORKER_REPORT=== … ===END===）；若仍有疑问可再次提交提问块。"
+                )
+                # 等待期间发给该派发的消息随答复一并投递（标记已读；答复邮件本身不再重复列）。
+                reader_id = f"dispatch:{dispatch_id}"
+                delivered: list[dict[str, Any]] = []
+                try:
+                    delivered = state.orchestration.inbox(
+                        str(dispatch["run_id"]),
+                        reader_id,
+                        participant=str(dispatch["participant"]),
+                        dispatch_id=dispatch_id,
+                        mark_read=False,
+                    )
+                except Exception:  # pragma: no cover - 收件箱读取失败不影响唤醒
+                    _LOGGER.exception("resume inbox read failed: %s", dispatch_id)
+                    delivered = []
+                pending_messages = [
+                    item
+                    for item in delivered
+                    if item.get("type") != "dispatch"
+                    and not (
+                        isinstance(item.get("payload"), dict)
+                        and str(item["payload"].get("question_id") or "") == str(question["id"])
+                    )
+                ]
+                for item in delivered:
+                    try:
+                        state.orchestration.mark_message_read(str(item["id"]), reader_id)
+                    except Exception:  # pragma: no cover - 回执失败不影响唤醒
+                        _LOGGER.debug("resume mark read failed: %s", item.get("id"))
+                if pending_messages:
+                    extra_prompt += "\n\n【等待期间收到的消息】请一并处理：\n" + "\n".join(
+                        f"- [{item['type']}] 来自 {item['from']}：{item['subject']}"
+                        + (f"\n  {item['body']}" if item.get("body") else "")
+                        for item in pending_messages
+                    )
+                mode = str(dispatch.get("mode") or "readonly")
+                log.user_message(
+                    f"（答复 {pname} 的提问）{answer_text}",
+                    extra={"sender": "user", "kind": "chat"},
+                )
+                if pending_messages:
+                    log.user_message(
+                        f"（给 {pname} 的消息）"
+                        + "；".join(
+                            f"{item['subject']}：{item['body']}"
+                            if item.get("body")
+                            else str(item["subject"])
+                            for item in pending_messages
+                        ),
+                        extra={"sender": "user", "kind": "chat"},
+                    )
+                await log.flush(durable=True)
+                run_state: dict[str, Any] = {
+                    "dispatch_id": dispatch_id,
+                    "targets": [participant.agent_id],
+                    "runners": {},
+                    "log": log,
+                    "write_lock": asyncio.Lock(),
+                    "resumed": True,
+                }
+                state.group_runs[session_id] = run_state
+                try:
+                    await _run_group_participant(
+                        rt,
+                        session_id,
+                        log,
+                        participant=participant,
+                        prompt=prompt,
+                        dispatch_id=dispatch_id,
+                        routing="mention",
+                        mode=mode,
+                        emit=_noop_emit,
+                        run_state=run_state,
+                        write_lock=run_state["write_lock"],
+                        orch_dispatch_id=dispatch_id,
+                        write_task=mode == "write",
+                        extra_prompt=extra_prompt,
+                    )
+                except Exception as exc:
+                    _LOGGER.exception("resume dispatch failed: %s", dispatch_id)
+                    current = state.orchestration.get_dispatch(dispatch_id)
+                    latest = state.orchestration.latest_question_for_dispatch(dispatch_id)
+                    if (
+                        current is not None
+                        and current["status"] == "waiting"
+                        and (latest is None or latest["status"] == "answered")
+                    ):
+                        state.orchestration.settle_dispatch(
+                            dispatch_id,
+                            report=None,
+                            turn_status="aborted",
+                            error=f"唤醒失败：{type(exc).__name__}: {exc}",
+                        )
+                finally:
+                    if state.group_runs.get(session_id) is run_state:
+                        state.group_runs.pop(session_id, None)
+                    try:
+                        await log.flush(durable=True)
+                    except asyncio.CancelledError:
+                        pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # pragma: no cover - 唤醒异常不能拖垮后台任务
+            _LOGGER.exception("resume dispatch failed: %s", dispatch_id)
+        finally:
+            resume_claims.discard(dispatch_id)
+
+    def _schedule_resume(session_id: str, dispatch_id: str) -> bool:
+        """答复/消息到达后立即安排唤醒（去重）；群聊占用时交由监督器下一轮重试。"""
+        if dispatch_id in resume_claims or dispatch_id in state.orch_runners:
+            return False
+        if not session_id or state.lock(session_id).locked():
+            return False
+        dispatch = state.orchestration.get_dispatch(dispatch_id)
+        if dispatch is None or dispatch["status"] != "waiting":
+            return False
+        resume_claims.add(dispatch_id)
+        job = asyncio.create_task(_resume_orch_dispatch(session_id, dispatch_id))
+        supervisor_tasks.add(job)
+        job.add_done_callback(supervisor_tasks.discard)
+        return True
+
+    async def _wake_waiting() -> None:
+        """扫描已答复的等待派发并唤醒同一 worker 续跑（监督器每轮调用）。"""
+        if state.runtime is None:
+            return
+        for dispatch in state.orchestration.resumable_dispatches():
+            dispatch_id = str(dispatch["id"])
+            if dispatch_id in resume_claims or dispatch_id in state.orch_runners:
+                continue
+            session_id = str(dispatch.get("session_id") or "")
+            if not session_id or state.lock(session_id).locked():
+                continue
+            resume_claims.add(dispatch_id)
+            job = asyncio.create_task(_resume_orch_dispatch(session_id, dispatch_id))
+            supervisor_tasks.add(job)
+            job.add_done_callback(supervisor_tasks.discard)
+
+    async def _supervised_dispatch(session_id: str, task_id: str) -> None:
+        try:
+            rt = get_runtime()
+            lock = state.lock(session_id)
+            if lock.locked():
+                return
+            async with lock:
+                task = state.orchestration.get_task(task_id)
+                if task is None or task["status"] != "ready":
+                    return
+                assignee = str(task.get("assignee") or "").strip()
+                if not assignee:
+                    return
+                log = await _open(rt, session_id)
+                _require_group_log(log)
+                try:
+                    pid = agent_group.resolve_participant_ref(log.meta.participants, assignee)
+                    await _group_dispatch(
+                        rt,
+                        session_id,
+                        log,
+                        prompt=str(task.get("spec") or ""),
+                        targets=[pid],
+                        routing=None,
+                        mode="readonly",
+                        emit=_noop_emit,
+                        task_bindings={pid: task_id},
+                    )
+                except GroupError as exc:
+                    _LOGGER.info("supervisor dispatch skipped (task=%s): %s", task_id, exc.message)
+        except Exception:  # pragma: no cover - 监督器异常不能拖垮后台循环
+            _LOGGER.exception("supervisor dispatch failed: %s", task_id)
+        finally:
+            supervisor_claims.discard(task_id)
+
+    async def _watchdog_once() -> None:
+        """看护扫描：超时 / 无心跳（stalled）/ 失联（lost）三类信号分别结算。
+
+        超时与无心跳先落失败结算（幂等，回合迟到的结算会被忽略），再取消仍在跑的
+        执行器让它尽快退出；失联针对"记录还在途、进程里已无执行器"的孤儿。
+        """
+        if state.runtime is None:
+            return
+        flagged = state.orchestration.watchdog_dispatches(
+            timeout_s=_orch_dispatch_timeout(), stall_s=_orch_stall_seconds()
+        )
+        for dispatch in flagged:
+            dispatch_id = str(dispatch["id"])
+            timed_out = dispatch.get("liveness") == LIVENESS_TIMEOUT
+            turn_status = "timeout" if timed_out else "stalled"
+            message = (
+                "派发执行超过看护时限，已判定失败"
+                if timed_out
+                else "派发长时间没有心跳（无进展信号），已判定失败"
+            )
+            try:
+                state.orchestration.settle_dispatch(
+                    dispatch_id, report=None, turn_status=turn_status, error=message
+                )
+            except Exception:  # pragma: no cover - 看护结算失败不终止扫描
+                _LOGGER.exception("watchdog settle failed: %s", dispatch_id)
+            handle = state.orch_runners.get(dispatch_id)
+            if handle is not None:
+                with contextlib.suppress(Exception):
+                    handle.cancel(CancelCause.DISPOSED, reason=message)
+        active = set(state.orch_runners)
+        for dispatch in state.orchestration.orphan_dispatches(
+            active_ids=active, grace_s=_orch_dead_grace()
+        ):
+            dispatch_id = str(dispatch["id"])
+            if dispatch_id in active:
+                continue
+            try:
+                state.orchestration.settle_dispatch(
+                    dispatch_id,
+                    report=None,
+                    turn_status="lost",
+                    error="派发已无活跃执行器（执行器退出或异常跳过收尾），按失联结算",
+                )
+            except Exception:  # pragma: no cover - 看护结算失败不终止扫描
+                _LOGGER.exception("watchdog lost settle failed: %s", dispatch_id)
+
+    async def _supervise_once() -> None:
+        if state.runtime is None:
+            return
+        limit = _orch_concurrency()
+        in_flight = state.orchestration.in_flight_count()
+        if in_flight >= limit:
+            return
+        spawned = 0
+        for task in state.orchestration.due_tasks():
+            if in_flight + spawned >= limit:
+                break
+            task_id = str(task["id"])
+            if task_id in supervisor_claims:
+                continue
+            session_id = str(task["session_id"])
+            if state.lock(session_id).locked():
+                continue
+            supervisor_claims.add(task_id)
+            spawned += 1
+            job = asyncio.create_task(_supervised_dispatch(session_id, task_id))
+            supervisor_tasks.add(job)
+            job.add_done_callback(supervisor_tasks.discard)
+
+    async def _supervisor_loop() -> None:
+        while True:
+            try:
+                await _watchdog_once()
+                await _supervise_once()
+                await _wake_waiting()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # pragma: no cover - 单次扫描失败不终止监督器
+                _LOGGER.exception("orchestration supervisor tick failed")
+            await asyncio.sleep(_orch_supervisor_interval())
+
+    async def _stop_supervisor(job: asyncio.Task[Any] | None) -> None:
+        if job is not None:
+            job.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await job
+        pending = list(supervisor_tasks)
+        for item in pending:
+            item.cancel()
+        if pending:
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*pending, return_exceptions=True)
+        supervisor_tasks.clear()
+        supervisor_claims.clear()
+        resume_claims.clear()
+
+    def _orch_session_run(session_id: str) -> dict[str, Any]:
+        run = state.orchestration.latest_run(session_id)
+        if run is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "RUN_NOT_FOUND", "message": "该会话还没有编排运行（尚无派发）"},
+            )
+        return run
+
+    def _orch_session_task(session_id: str, task_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        run = _orch_session_run(session_id)
+        task = state.orchestration.get_task(task_id)
+        if task is None or task["run_id"] != run["id"]:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "TASK_NOT_FOUND", "message": f"未知任务：{task_id}"},
+            )
+        return run, task
+
+    @api.get("/sessions/{session_id}/orchestration", dependencies=_ADMIN)
+    async def get_orchestration(session_id: str) -> dict[str, Any]:
+        """编排投影：Run / 任务（含各自 Dispatch）/ 门禁 / 最近邮件。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        return _orchestration_view(session_id)
+
+    @api.get("/sessions/{session_id}/orchestration/tasks/{task_id}/output", dependencies=_ADMIN)
+    async def get_orchestration_task_output(session_id: str, task_id: str) -> dict[str, Any]:
+        """任务输出回看：按派发列出 worker 输出子会话里的原始答复（只读，定长截断）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run, task = _orch_session_task(session_id, task_id)
+        dispatches = [
+            item
+            for item in state.orchestration.list_dispatches(run["id"])
+            if item.get("task_id") == task_id
+        ]
+        outputs: list[dict[str, Any]] = []
+        for item in dispatches:
+            entry: dict[str, Any] = {
+                "id": item.get("id"),
+                "attempt": item.get("attempt"),
+                "status": item.get("status"),
+                "participant": item.get("participant"),
+                "mode": item.get("mode"),
+                "output_session": item.get("output_session"),
+                "created_at": item.get("created_at"),
+                "completed_at": item.get("completed_at"),
+                "output": "",
+                "output_truncated": False,
+                "output_available": False,
+            }
+            sub_id = item.get("output_session")
+            if isinstance(sub_id, str) and sub_id:
+                sub_log: Any = None
+                try:
+                    sub_log = await _open(rt, sub_id)
+                except HTTPException:
+                    sub_log = None
+                if sub_log is not None:
+                    chunks: list[str] = []
+                    for event in sub_log.events:
+                        if event.type is not SessionEventType.ASSISTANT_MESSAGE:
+                            continue
+                        if event.data.get("kind") not in (None, "chat"):
+                            continue
+                        text = agent_group.group_message_text(event).strip()
+                        if text:
+                            chunks.append(text)
+                    joined = "\n\n".join(chunks)
+                    entry["output_available"] = True
+                    if len(joined) > _ORCH_OUTPUT_TEXT_LIMIT:
+                        joined = joined[:_ORCH_OUTPUT_TEXT_LIMIT] + "\n…（输出过长已截断）"
+                        entry["output_truncated"] = True
+                    entry["output"] = joined
+            outputs.append(entry)
+        return {"task_id": task_id, "run_id": run["id"], "task": task, "dispatches": outputs}
+
+    @api.post("/sessions/{session_id}/orchestration/tasks", dependencies=_ADMIN_WITH_ORIGIN)
+    async def create_orchestration_task(
+        session_id: str, payload: OrchestrationTaskCreateRequest
+    ) -> dict[str, Any]:
+        """新建编排任务：无依赖为 ready，依赖未完成的 pending（依赖完成自动推进）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        assignee: str | None = None
+        if payload.assignee and payload.assignee.strip():
+            try:
+                assignee = agent_group.resolve_participant_ref(
+                    log.meta.participants, payload.assignee.strip()
+                )
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+        run = _orch_run(session_id, objective=payload.spec)
+        task = state.orchestration.create_task(
+            run["id"],
+            payload.spec,
+            task_id=payload.task_id,
+            title=payload.title,
+            parent_id=payload.parent_id,
+            deps=payload.deps,
+            assignee=assignee,
+        )
+        return {"run": run, "task": task}
+
+    @api.post(
+        "/sessions/{session_id}/orchestration/tasks/{task_id}/dispatch",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def dispatch_orchestration_task(
+        session_id: str, task_id: str, payload: OrchestrationTaskDispatchRequest
+    ) -> dict[str, Any]:
+        """把 ready 任务派发给指定参与者（只读回合；任务经收尾块结算）。"""
+        rt = get_runtime()
+        _run, task_view = _orch_session_task(session_id, task_id)
+        lock = state.lock(session_id)
+        if lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "GROUP_BUSY", "message": "群聊正在执行中，请稍后再试"},
+            )
+        async with lock:
+            log = await _open(rt, session_id)
+            _require_group_log(log)
+            try:
+                pid = agent_group.resolve_participant_ref(
+                    log.meta.participants, payload.participant
+                )
+                result = await _group_dispatch(
+                    rt,
+                    session_id,
+                    log,
+                    prompt=payload.prompt or str(task_view.get("spec") or ""),
+                    targets=[pid],
+                    routing=None,
+                    mode="readonly",
+                    emit=_noop_emit,
+                    task_bindings={pid: task_id},
+                )
+            except GroupError as exc:
+                raise _group_http_error(exc) from exc
+            result["task"] = state.orchestration.get_task(task_id)
+            result["orchestration"] = _orchestration_view(session_id)
+            return result
+
+    @api.post(
+        "/sessions/{session_id}/orchestration/tasks/{task_id}/gate",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def create_orchestration_gate(
+        session_id: str, task_id: str, payload: OrchestrationTaskGateRequest
+    ) -> dict[str, Any]:
+        """给 pending/ready 任务加决策门禁：任务转 blocked，直到第一次决议生效。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run, _task = _orch_session_task(session_id, task_id)
+        gate = state.orchestration.create_gate(
+            run["id"],
+            task_id,
+            question=payload.question,
+            options=payload.options,
+        )
+        return {"gate": gate, "task": state.orchestration.get_task(task_id)}
+
+    @api.post(
+        "/sessions/{session_id}/orchestration/gates/{gate_id}/resolve",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def resolve_orchestration_gate(
+        session_id: str, gate_id: str, payload: OrchestrationGateResolveRequest
+    ) -> dict[str, Any]:
+        """决议门禁：第一次决议生效；重复同答案幂等，不同答案 409 ANSWER_CONFLICT。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = _orch_session_run(session_id)
+        gate = state.orchestration.get_gate(gate_id)
+        if gate is None or gate["run_id"] != run["id"]:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "GATE_NOT_FOUND", "message": f"未知门禁：{gate_id}"},
+            )
+        resolved = state.orchestration.resolve_gate(gate_id, payload.resolution)
+        return {
+            "gate": resolved,
+            "task": state.orchestration.get_task(str(resolved["task_id"])),
+            "orchestration": _orchestration_view(session_id),
+        }
+
+    def _orch_raise(exc: OrchestrationError) -> HTTPException:
+        return HTTPException(
+            status_code=exc.status, detail={"code": exc.code, "message": exc.message}
+        )
+
+    def _orch_participant_aliases(log: Any, participant_id: str) -> list[str]:
+        """参与者的可寻址别名（id、显示名、`: ` 后的短名），用于收件箱匹配与防自回显。"""
+        aliases = [participant_id]
+        participant = agent_group.find_participant(log.meta.participants, participant_id)
+        if participant is not None:
+            name = (participant.name or "").strip()
+            if name and name not in aliases:
+                aliases.append(name)
+        try:
+            _kind, value = agent_group.participant_agent(participant_id)
+        except GroupError:
+            value = ""
+        if value and value not in aliases:
+            aliases.append(value)
+        return aliases
+
+    def _orch_reader_context(
+        log: Any, run: dict[str, Any], reader: str
+    ) -> tuple[str, dict[str, Any]]:
+        """把读者引用解析成规范读者标识 + 收件箱匹配上下文（participant/dispatch_id/aliases）。"""
+        raw = (reader or "").strip() or "user"
+        coordinator = str(run.get("coordinator") or "user")
+        if raw.lower().startswith("dispatch:"):
+            dispatch_id = raw.split(":", 1)[1].strip()
+            dispatch = state.orchestration.get_dispatch(dispatch_id)
+            if dispatch is None or dispatch["run_id"] != run["id"]:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "DISPATCH_NOT_FOUND", "message": f"未知派发：{dispatch_id}"},
+                )
+            participant = str(dispatch["participant"])
+            return (
+                f"dispatch:{dispatch_id}",
+                {
+                    "participant": participant,
+                    "dispatch_id": dispatch_id,
+                    "aliases": _orch_participant_aliases(log, participant),
+                },
+            )
+        if is_coordinator_address(raw, coordinator):
+            aliases = sorted({"user", "coordinator", coordinator})
+            return coordinator, {"participant": None, "dispatch_id": None, "aliases": aliases}
+        try:
+            pid = agent_group.resolve_participant_ref(log.meta.participants, raw)
+        except GroupError as exc:
+            raise _group_http_error(exc) from exc
+        return pid, {
+            "participant": pid,
+            "dispatch_id": None,
+            "aliases": _orch_participant_aliases(log, pid),
+        }
+
+    def _orch_resolve_address(
+        participants: Any, run: dict[str, Any] | None, raw_to: str, message_type: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        """解析收件人地址成规范地址；返回 `(规范地址, 命中的派发或 None)`。
+
+        支持 `run:<id>` / `dispatch:<id>` / `@all` / 参与者引用 / 协调者地址；
+        尚无运行时，只有空地址会留给 `send_message` 自动建 Run，其它地址报 404。
+        """
+        coordinator = str((run or {}).get("coordinator") or "user")
+        if not (raw_to or "").strip() and run is None:
+            return "", None
+        try:
+            parsed = parse_message_address(raw_to, run_id=str(run["id"]) if run else None)
+        except OrchestrationError as exc:
+            raise _orch_raise(exc) from exc
+        if parsed.kind in ("run", "all"):
+            if parsed.kind == "run" and (run is None or parsed.value != str(run["id"])):
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "RUN_NOT_FOUND",
+                        "message": f"未知运行：{parsed.value or raw_to}",
+                    },
+                )
+            if message_type == "worker_done":
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "INVALID_ADDRESS", "message": "worker_done 不能发给群组地址"},
+                )
+            return parsed.canonical, None
+        if parsed.kind == "dispatch":
+            dispatch = state.orchestration.get_dispatch(parsed.value) if run is not None else None
+            if dispatch is None or run is None or dispatch["run_id"] != run["id"]:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "DISPATCH_NOT_FOUND", "message": f"未知派发：{parsed.value}"},
+                )
+            if dispatch["status"] not in ("dispatched", "waiting"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "DISPATCH_NOT_ACTIVE",
+                        "message": f"派发已结算（{dispatch['status']}），不能再投递消息",
+                    },
+                )
+            return parsed.canonical, dispatch
+        if is_coordinator_address(parsed.value, coordinator):
+            return coordinator, None
+        try:
+            pid = agent_group.resolve_participant_ref(participants, parsed.value)
+        except GroupError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "INVALID_ADDRESS",
+                    "message": f"无法解析收件人地址：{parsed.value}",
+                },
+            ) from exc
+        return pid, None
+
+    def _orch_notify_delivery(
+        session_id: str,
+        run: dict[str, Any] | None,
+        canonical_to: str,
+        dispatch: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """消息投递与 ask 唤醒联动：目标派发仍 `waiting` 且无待决提问时立即安排续跑。
+
+        等待答复中的派发（有 `pending` 提问）不会被打断，消息入收件箱，在答复唤醒
+        续跑时随答复一并投递；返回每个命中派发的投递状态供调用方展示。
+        """
+        if run is None:
+            return []
+        coordinator = str(run.get("coordinator") or "user")
+        clean_to = (canonical_to or "").strip().lower()
+        group_address = clean_to in (ADDRESS_ALL, f"run:{str(run['id']).lower()}")
+        targets: list[dict[str, Any]] = []
+        if dispatch is not None:
+            current = state.orchestration.get_dispatch(str(dispatch["id"]))
+            if current is not None:
+                targets = [current]
+        elif group_address:
+            targets = [
+                item
+                for item in state.orchestration.list_dispatches(str(run["id"]))
+                if item.get("status") == "waiting"
+            ]
+        elif canonical_to and not is_coordinator_address(canonical_to, coordinator):
+            targets = [
+                item
+                for item in state.orchestration.list_dispatches(str(run["id"]))
+                if item.get("participant") == canonical_to and item.get("status") == "waiting"
+            ]
+        deliveries: list[dict[str, Any]] = []
+        for target in targets:
+            dispatch_id = str(target["id"])
+            latest = state.orchestration.latest_question_for_dispatch(dispatch_id)
+            pending_question: str | None = None
+            wake_requested = False
+            if latest is not None and latest.get("status") == "pending":
+                pending_question = str(latest["id"])
+            elif target["status"] == "waiting" and (
+                latest is None or latest.get("status") == "answered"
+            ):
+                wake_requested = _schedule_resume(session_id, dispatch_id)
+            deliveries.append(
+                {
+                    "dispatch_id": dispatch_id,
+                    "participant": target["participant"],
+                    "dispatch_status": target["status"],
+                    "pending_question": pending_question,
+                    "wake_requested": wake_requested,
+                }
+            )
+        return deliveries
+
+    @api.post("/sessions/{session_id}/orchestration/messages", dependencies=_ADMIN_WITH_ORIGIN)
+    async def send_orchestration_message(
+        session_id: str, payload: OrchestrationMessageSendRequest
+    ) -> dict[str, Any]:
+        """写一条编排邮件（coordinator/用户）：解析收件人/线程；回复未决提问时自动答复并唤醒。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = state.orchestration.latest_run(session_id)
+        canonical_to, dispatch = _orch_resolve_address(
+            log.meta.participants, run, payload.to, payload.type
+        )
+        parent: dict[str, Any] | None = None
+        if payload.reply_to:
+            if run is not None:
+                parent = state.orchestration.get_message(payload.reply_to)
+            if run is None or parent is None or parent["run_id"] != run["id"]:
+                raise HTTPException(
+                    status_code=404,
+                    detail={
+                        "code": "MESSAGE_NOT_FOUND",
+                        "message": f"被回复的消息不存在：{payload.reply_to}",
+                    },
+                )
+        parent_payload = parent.get("payload") if parent is not None else None
+        question_id = (
+            str(parent_payload.get("question_id") or "") if isinstance(parent_payload, dict) else ""
+        )
+        if question_id and parent is not None and parent.get("type") == "question":
+            question = state.orchestration.get_question(question_id)
+            if question is not None and question["status"] == "pending":
+                if dispatch is not None and str(dispatch["id"]) != str(question["dispatch_id"]):
+                    raise HTTPException(
+                        status_code=400,
+                        detail={
+                            "code": "INVALID_ADDRESS",
+                            "message": "回复的提问不属于该派发，不能自动答复",
+                        },
+                    )
+                answer_text = payload.body.strip() or payload.subject.strip()
+                try:
+                    answered = state.orchestration.answer_question(
+                        question_id, answer_text, answered_by=payload.sender
+                    )
+                except OrchestrationError as exc:
+                    raise _orch_raise(exc) from exc
+                answered_dispatch = answered.get("dispatch") or {}
+                wake_requested = False
+                if (
+                    isinstance(answered_dispatch, dict)
+                    and answered_dispatch.get("status") == "waiting"
+                ):
+                    wake_requested = _schedule_resume(session_id, str(answered_dispatch["id"]))
+                delivery = (
+                    {
+                        "dispatch_id": answered_dispatch.get("id"),
+                        "participant": answered_dispatch.get("participant"),
+                        "dispatch_status": answered_dispatch.get("status"),
+                        "pending_question": None,
+                        "wake_requested": wake_requested,
+                    }
+                    if isinstance(answered_dispatch, dict) and answered_dispatch
+                    else None
+                )
+                return {
+                    "message": answered.get("message"),
+                    "question": answered.get("question"),
+                    "dispatch": answered_dispatch,
+                    "task": answered.get("task"),
+                    "auto_answered": question_id,
+                    "deliveries": [delivery] if delivery is not None else [],
+                    "orchestration": _orchestration_view(session_id),
+                }
+        try:
+            message = state.orchestration.send_message(
+                session_id,
+                subject=payload.subject,
+                body=payload.body,
+                to_addr=canonical_to,
+                message_type=payload.type,
+                from_addr=payload.sender,
+                reply_to=payload.reply_to,
+                payload=(
+                    {"dispatch_id": dispatch["id"], "participant": dispatch["participant"]}
+                    if dispatch is not None
+                    else None
+                ),
+            )
+        except OrchestrationError as exc:
+            raise _orch_raise(exc) from exc
+        deliveries = _orch_notify_delivery(
+            session_id, state.orchestration.latest_run(session_id), canonical_to, dispatch
+        )
+        return {
+            "message": message,
+            "deliveries": deliveries,
+            "orchestration": _orchestration_view(session_id),
+        }
+
+    @api.get("/sessions/{session_id}/orchestration/inbox", dependencies=_ADMIN)
+    async def get_orchestration_inbox(
+        session_id: str, reader: str = "user", peek: bool = False, limit: int = 100
+    ) -> dict[str, Any]:
+        """读取某读者的未读编排邮件（默认标为已读；`peek=true` 只看不消费）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = state.orchestration.latest_run(session_id)
+        if run is None:
+            return {"run": None, "reader": (reader or "").strip() or "user", "messages": []}
+        canonical, ctx = _orch_reader_context(log, run, reader)
+        messages = state.orchestration.inbox(
+            run["id"],
+            canonical,
+            participant=ctx["participant"],
+            dispatch_id=ctx["dispatch_id"],
+            aliases=ctx["aliases"],
+            mark_read=not peek,
+            limit=limit,
+        )
+        return {"run": run, "reader": canonical, "messages": messages}
+
+    @api.post(
+        "/sessions/{session_id}/orchestration/messages/{message_id}/ack",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def ack_orchestration_message(
+        session_id: str, message_id: str, payload: OrchestrationMessageAckRequest
+    ) -> dict[str, Any]:
+        """把一条编排邮件标为某读者已读/确认（幂等；不在该读者收件箱时 404）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = _orch_session_run(session_id)
+        message = state.orchestration.get_message(message_id)
+        if message is None or message["run_id"] != run["id"]:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "MESSAGE_NOT_FOUND", "message": f"未知消息：{message_id}"},
+            )
+        canonical, ctx = _orch_reader_context(log, run, payload.reader)
+        if not message_reaches(
+            message,
+            reader=canonical,
+            run_id=str(run["id"]),
+            coordinator=str(run["coordinator"]),
+            participant=ctx["participant"],
+            dispatch_id=ctx["dispatch_id"],
+            aliases=ctx["aliases"],
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "MESSAGE_NOT_FOUND",
+                    "message": f"消息不在读者 {canonical} 的收件箱中：{message_id}",
+                },
+            )
+        updated = state.orchestration.mark_message_read(message_id, canonical, ack=payload.ack)
+        return {
+            "message": updated,
+            "reader": canonical,
+            "receipts": state.orchestration.message_receipts(message_id),
+        }
+
+    @api.get("/sessions/{session_id}/orchestration/questions", dependencies=_ADMIN)
+    async def list_orchestration_questions(
+        session_id: str, status: str | None = None
+    ) -> dict[str, Any]:
+        """列出当前编排运行的 worker 提问（可按 status=pending/answered/expired 过滤）。"""
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = state.orchestration.latest_run(session_id)
+        if run is None:
+            return {"run": None, "questions": []}
+        clean_status = (status or "").strip() or None
+        return {
+            "run": run,
+            "questions": state.orchestration.list_questions(run["id"], status=clean_status),
+        }
+
+    @api.post(
+        "/sessions/{session_id}/orchestration/questions/{question_id}/answer",
+        dependencies=_ADMIN_WITH_ORIGIN,
+    )
+    async def answer_orchestration_question(
+        session_id: str, question_id: str, payload: OrchestrationQuestionAnswerRequest
+    ) -> dict[str, Any]:
+        """答复 worker 中途提问：第一次答复生效；同答案重复提交幂等，不同答案 409。
+
+        答复就绪后若该派发仍在 `waiting` 且无活跃执行器，立即安排唤醒同一 worker 续跑；
+        群聊被占用或后端重启后的唤醒由监督器补位。
+        """
+        rt = get_runtime()
+        log = await _open(rt, session_id)
+        _require_group_log(log)
+        run = _orch_session_run(session_id)
+        question = state.orchestration.get_question(question_id)
+        if question is None or question["run_id"] != run["id"]:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "QUESTION_NOT_FOUND", "message": f"未知提问：{question_id}"},
+            )
+        result = state.orchestration.answer_question(
+            question_id, payload.answer, answered_by=payload.answered_by
+        )
+        dispatch = result.get("dispatch") or {}
+        if isinstance(dispatch, dict) and dispatch.get("status") == "waiting":
+            _schedule_resume(session_id, str(dispatch["id"]))
+        return {
+            "question": result.get("question"),
+            "dispatch": dispatch,
+            "task": result.get("task"),
+            "orchestration": _orchestration_view(session_id),
+        }
+
+    def _require_orch_token(request: Request) -> None:
+        """本机 worker 内部通道令牌校验（`x-ua-orch-token`，共享自 report_token）。"""
+        expected = state.orchestration.report_token()
+        provided = request.headers.get("x-ua-orch-token", "")
+        if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "ORCH_TOKEN_INVALID", "message": "编排上报令牌无效"},
+            )
+
+    @api.post("/internal/orchestration/dispatches/{dispatch_id}/report")
+    async def report_orchestration_dispatch(
+        dispatch_id: str, payload: OrchestrationReportRequest, request: Request
+    ) -> dict[str, Any]:
+        """worker 上报通道（本机、令牌认证）：直接结算在途派发，先到者生效。
+
+        令牌由 `OrchestrationStore.report_token()` 持久化共享，worker 的 CLI 通过数据
+        目录读取后放在 `x-ua-orch-token` 头里；不要求管理面 cookie（子进程没有）。
+        """
+        _require_orch_token(request)
+        outcome = payload.outcome.strip().lower()
+        if outcome not in WORKER_OUTCOMES:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "INVALID_OUTCOME",
+                    "message": "outcome 只能是 succeeded / failed / blocked",
+                },
+            )
+        files = [item.strip() for item in payload.files if item.strip()]
+        report = WorkerReport(outcome=outcome, summary=payload.summary.strip(), files=tuple(files))
+        return state.orchestration.submit_report(dispatch_id, report)
+
+    @api.post("/internal/orchestration/dispatches/{dispatch_id}/ask")
+    async def ask_orchestration_dispatch(
+        dispatch_id: str, payload: OrchestrationWorkerAskRequest, request: Request
+    ) -> dict[str, Any]:
+        """worker 中途提问通道（本机、令牌认证）：派发转 `waiting` 并登记提问。"""
+        _require_orch_token(request)
+        question = state.orchestration.ask_question(
+            dispatch_id,
+            payload.question,
+            options=payload.options,
+            asked_by=payload.asked_by,
+        )
+        return {"question": question}
+
+    @api.get("/internal/orchestration/questions/{question_id}")
+    async def get_orchestration_question(question_id: str, request: Request) -> dict[str, Any]:
+        """worker 轮询答复通道（本机、令牌认证）：`ua orchestration ask` 阻塞等待时轮询。"""
+        _require_orch_token(request)
+        question = state.orchestration.get_question(question_id)
+        if question is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "QUESTION_NOT_FOUND", "message": f"未知提问：{question_id}"},
+            )
+        return {"question": question}
+
+    @api.get("/internal/orchestration/dispatches/{dispatch_id}/inbox")
+    async def get_worker_inbox(
+        dispatch_id: str, request: Request, peek: bool = False, limit: int = 100
+    ) -> dict[str, Any]:
+        """worker 收件箱通道（本机、令牌认证）：读取发给该派发的未读邮件，默认标为已读。"""
+        _require_orch_token(request)
+        dispatch = state.orchestration.get_dispatch(dispatch_id)
+        if dispatch is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "DISPATCH_NOT_FOUND", "message": f"未知派发：{dispatch_id}"},
+            )
+        run = state.orchestration.get_run(str(dispatch["run_id"]))
+        if run is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "RUN_NOT_FOUND", "message": f"未知运行：{dispatch['run_id']}"},
+            )
+        reader = f"dispatch:{dispatch_id}"
+        member = str(dispatch["participant"])
+        messages = state.orchestration.inbox(
+            str(run["id"]),
+            reader,
+            participant=member,
+            dispatch_id=dispatch_id,
+            aliases=[member],
+            mark_read=not peek,
+            limit=limit,
+        )
+        return {
+            "dispatch_id": dispatch_id,
+            "reader": reader,
+            "messages": messages,
+            "count": len(messages),
+        }
+
+    @api.post("/internal/orchestration/messages/{message_id}/ack")
+    async def ack_worker_message(
+        message_id: str, payload: OrchestrationWorkerAckRequest, request: Request
+    ) -> dict[str, Any]:
+        """worker 确认收到某条邮件（本机、令牌认证；按派发身份，幂等）。"""
+        _require_orch_token(request)
+        dispatch = state.orchestration.get_dispatch(payload.dispatch_id)
+        if dispatch is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "DISPATCH_NOT_FOUND",
+                    "message": f"未知派发：{payload.dispatch_id}",
+                },
+            )
+        run = state.orchestration.get_run(str(dispatch["run_id"]))
+        message = state.orchestration.get_message(message_id)
+        reader = f"dispatch:{dispatch['id']}"
+        if (
+            run is None
+            or message is None
+            or message["run_id"] != run["id"]
+            or not message_reaches(
+                message,
+                reader=reader,
+                run_id=str(run["id"]),
+                coordinator=str(run["coordinator"]),
+                participant=str(dispatch["participant"]),
+                dispatch_id=str(dispatch["id"]),
+                aliases=[str(dispatch["participant"])],
+            )
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "MESSAGE_NOT_FOUND",
+                    "message": f"消息不在该派发收件箱中：{message_id}",
+                },
+            )
+        updated = state.orchestration.mark_message_read(message_id, reader, ack=True)
+        return {
+            "message": updated,
+            "reader": reader,
+            "receipts": state.orchestration.message_receipts(message_id),
+        }
+
+    @api.post("/internal/orchestration/dispatches/{dispatch_id}/messages")
+    async def send_worker_message(
+        dispatch_id: str, payload: OrchestrationWorkerMessageRequest, request: Request
+    ) -> dict[str, Any]:
+        """worker 发邮件通道（本机、令牌认证）：按派发身份给协调者/群聊发消息。"""
+        _require_orch_token(request)
+        dispatch = state.orchestration.get_dispatch(dispatch_id)
+        if dispatch is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "DISPATCH_NOT_FOUND", "message": f"未知派发：{dispatch_id}"},
+            )
+        if dispatch["status"] not in ("dispatched", "waiting"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "DISPATCH_NOT_ACTIVE",
+                    "message": f"派发已结算（{dispatch['status']}），不能再发消息",
+                },
+            )
+        run = state.orchestration.get_run(str(dispatch["run_id"]))
+        if run is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "RUN_NOT_FOUND", "message": f"未知运行：{dispatch['run_id']}"},
+            )
+        coordinator = str(run["coordinator"])
+        raw_to = (payload.to or "").strip()
+        target = coordinator
+        if raw_to:
+            try:
+                parsed = parse_message_address(raw_to, run_id=str(run["id"]))
+            except OrchestrationError as exc:
+                raise _orch_raise(exc) from exc
+            if parsed.kind == "all":
+                target = "@all"
+            elif parsed.kind == "run":
+                if parsed.value != str(run["id"]):
+                    raise HTTPException(
+                        status_code=404,
+                        detail={"code": "RUN_NOT_FOUND", "message": f"未知运行：{parsed.value}"},
+                    )
+                target = parsed.canonical
+            elif parsed.kind == "dispatch":
+                other = state.orchestration.get_dispatch(parsed.value)
+                if other is None or other["run_id"] != run["id"]:
+                    raise HTTPException(
+                        status_code=404,
+                        detail={
+                            "code": "DISPATCH_NOT_FOUND",
+                            "message": f"未知派发：{parsed.value}",
+                        },
+                    )
+                if other["status"] not in ("dispatched", "waiting"):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "DISPATCH_NOT_ACTIVE",
+                            "message": f"目标派发已结算（{other['status']}），不能收消息",
+                        },
+                    )
+                target = parsed.canonical
+            elif is_coordinator_address(parsed.value, coordinator):
+                target = coordinator
+            elif any(
+                str(item.get("participant")) == parsed.value
+                for item in state.orchestration.list_dispatches(str(run["id"]))
+            ):
+                target = parsed.value
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "INVALID_ADDRESS",
+                        "message": (
+                            "worker 通道只支持 run:<id> / dispatch:<id> / @all / "
+                            f"同运行参与者 / 协调者地址：{parsed.value}"
+                        ),
+                    },
+                )
+        try:
+            message = state.orchestration.send_message(
+                str(dispatch["session_id"]),
+                subject=payload.subject,
+                body=payload.body,
+                to_addr=target,
+                message_type=payload.type,
+                from_addr=str(dispatch["participant"]),
+                reply_to=payload.reply_to,
+                payload={"dispatch_id": dispatch_id, "task_id": dispatch["task_id"]},
+            )
+        except OrchestrationError as exc:
+            raise _orch_raise(exc) from exc
+        return {"message": message}
 
     # —— P1-B 结构化提问（`ask_user`）：与审批分表，语义是"用户回答内容"而非"是否允许" ——
 
