@@ -91,9 +91,7 @@ async def test_hide_removes_option_without_touching_disk_or_paths(
             assert str(b) in stored["hidden"]
             assert b.is_dir() and marker.read_text(encoding="utf-8") == "untouched"
             # 隐藏后不能以该目录新建项目会话
-            rejected = client.post(
-                "/sessions", json={"personal": False, "workspace_root": str(b)}
-            )
+            rejected = client.post("/sessions", json={"personal": False, "workspace_root": str(b)})
             assert rejected.status_code == 400
     finally:
         await runtime.close()
@@ -122,9 +120,7 @@ async def test_hide_survives_runtime_restart(
         assert str(b) not in options
         assert str(c) not in options
         assert str(a) in options
-        assert {str(b), str(c)} <= {
-            item["path"] for item in restarted.hidden_workspace_options()
-        }
+        assert {str(b), str(c)} <= {item["path"] for item in restarted.hidden_workspace_options()}
         assert c in restarted._user_workspaces
         assert b.is_dir() and c.is_dir()
     finally:
@@ -197,9 +193,7 @@ async def test_restore_all_and_single_path(
         app = create_app(_settings(a, b), runtime=runtime)
         with TestClient(app, client=("127.0.0.1", 50000)) as client:
             headers = _headers(app)
-            one = client.post(
-                "/workspaces/restore", headers=headers, json={"path": str(b)}
-            )
+            one = client.post("/workspaces/restore", headers=headers, json={"path": str(b)})
             assert one.status_code == 200, one.text
             view = one.json()
             assert str(b) in {item["path"] for item in view["options"]}
@@ -209,9 +203,7 @@ async def test_restore_all_and_single_path(
             assert all_restored.status_code == 200, all_restored.text
             view = all_restored.json()
             assert view["hidden"] == []
-            assert {str(a), str(b), str(c)} <= {
-                item["path"] for item in view["options"]
-            }
+            assert {str(a), str(b), str(c)} <= {item["path"] for item in view["options"]}
             stored = json.loads((a / ".ua" / "user_workspaces.json").read_text(encoding="utf-8"))
             assert stored["hidden"] == []
             assert str(c) in stored["paths"]
