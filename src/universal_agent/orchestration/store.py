@@ -6,7 +6,8 @@
 - 独立 SQLite（`<data_dir>/orchestration.db`）而不是塞进会话 JSONL：这两类事实的生命周期
   不同——会话日志是逐轮追加的对话事实，编排记录是跨会话/可查询的任务状态；
 - 一个锁 + 显式事务，单进程串行写；`journal_mode=WAL` + `busy_timeout` 兜底；
-- `PRAGMA user_version` 做迁移版本（当前 v3：v1 五表、v2 自动派发/退避与令牌、v3 看护心跳/用量/评审意见）；
+- `PRAGMA user_version` 做迁移版本（当前 v4：v1 五表、v2 自动派发/退避与令牌、
+  v3 看护心跳/用量/评审意见、v4 Worker 提问 `orch_questions` 与 Dispatch `waiting` 状态）；
 - 所有状态迁移都在本层（`start_dispatch` / `settle_dispatch` / `resolve_gate`），
   调用方只能通过方法改状态，不直接碰 SQL。
 
@@ -47,7 +48,7 @@ from universal_agent.orchestration.core import (
 )
 
 DB_FILE_NAME = "orchestration.db"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS orch_runs (
@@ -156,7 +157,66 @@ ALTER TABLE orch_dispatches ADD COLUMN usage TEXT;
 ALTER TABLE orch_tasks ADD COLUMN review_note TEXT;
 """
 
-_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2, 3: _SCHEMA_V3}
+# v4（ask）：Worker 中途提问表 + Dispatch 增加 `waiting` 状态（重建表以更新 CHECK 约束）。
+_SCHEMA_V4 = """
+CREATE TABLE orch_dispatches_v4 (
+  id            TEXT PRIMARY KEY,
+  run_id        TEXT NOT NULL,
+  task_id       TEXT NOT NULL,
+  session_id    TEXT NOT NULL,
+  participant   TEXT NOT NULL,
+  attempt       INTEGER NOT NULL DEFAULT 1,
+  mode          TEXT NOT NULL DEFAULT 'readonly',
+  status        TEXT NOT NULL DEFAULT 'dispatched'
+    CHECK (status IN ('pending', 'dispatched', 'waiting', 'completed', 'failed', 'circuit_broken')),
+  outcome       TEXT,
+  last_failure  TEXT,
+  summary       TEXT,
+  files_modified TEXT NOT NULL DEFAULT '[]',
+  error         TEXT,
+  worktree      TEXT,
+  output_session TEXT,
+  retry_of      TEXT,
+  created_at    TEXT NOT NULL,
+  settled_at    TEXT,
+  last_heartbeat_at TEXT,
+  usage         TEXT
+);
+INSERT INTO orch_dispatches_v4 (
+  id, run_id, task_id, session_id, participant, attempt, mode, status, outcome,
+  last_failure, summary, files_modified, error, worktree, output_session, retry_of,
+  created_at, settled_at, last_heartbeat_at, usage
+)
+SELECT
+  id, run_id, task_id, session_id, participant, attempt, mode, status, outcome,
+  last_failure, summary, files_modified, error, worktree, output_session, retry_of,
+  created_at, settled_at, last_heartbeat_at, usage
+FROM orch_dispatches;
+DROP TABLE orch_dispatches;
+ALTER TABLE orch_dispatches_v4 RENAME TO orch_dispatches;
+CREATE INDEX IF NOT EXISTS idx_orch_dispatches_task ON orch_dispatches(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orch_dispatches_session ON orch_dispatches(session_id, status);
+CREATE TABLE IF NOT EXISTS orch_questions (
+  id          TEXT PRIMARY KEY,
+  run_id      TEXT NOT NULL,
+  session_id  TEXT NOT NULL,
+  dispatch_id TEXT NOT NULL,
+  task_id     TEXT NOT NULL,
+  question    TEXT NOT NULL,
+  options     TEXT NOT NULL DEFAULT '[]',
+  status      TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'answered', 'expired')),
+  answer      TEXT,
+  asked_by    TEXT NOT NULL,
+  answered_by TEXT,
+  created_at  TEXT NOT NULL,
+  answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_orch_questions_run ON orch_questions(run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_orch_questions_dispatch ON orch_questions(dispatch_id);
+"""
+
+_MIGRATIONS: dict[int, str] = {2: _SCHEMA_V2, 3: _SCHEMA_V3, 4: _SCHEMA_V4}
 
 
 def _now_iso() -> str:
@@ -260,6 +320,25 @@ def _gate(row: sqlite3.Row) -> dict[str, Any]:
         "resolution": row["resolution"],
         "created_at": row["created_at"],
         "resolved_at": row["resolved_at"],
+    }
+
+
+def _question(row: sqlite3.Row) -> dict[str, Any]:
+    options = _loads(row["options"], [])
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "session_id": row["session_id"],
+        "dispatch_id": row["dispatch_id"],
+        "task_id": row["task_id"],
+        "question": row["question"],
+        "options": [str(item) for item in options] if isinstance(options, list) else [],
+        "status": row["status"],
+        "answer": row["answer"],
+        "asked_by": row["asked_by"],
+        "answered_by": row["answered_by"],
+        "created_at": row["created_at"],
+        "answered_at": row["answered_at"],
     }
 
 
@@ -834,8 +913,9 @@ class OrchestrationStore:
     ) -> dict[str, Any]:
         """结算一次在途 Dispatch：写回结论、推进任务与 Run、投递汇报邮件。
 
-        幂等且防迟到：只有 `dispatched` 状态可结算；重复/过期的汇报返回
-        `{"settled": False, "reason": "already_settled"}` 且不改任何状态。
+        幂等且防迟到：只有 `dispatched` / `waiting`（等待答复中又直接收尾）状态可结算；
+        重复/过期的汇报返回 `{"settled": False, "reason": "already_settled"}` 且不改任何状态。
+        结算会顺带把该派发未决的提问标记为 `expired`。
 
         `write_task=True` 时（写任务回合）：worker 汇报成功只把 Dispatch 置
         `completed`，Task 回到 `ready` 等待评审——写任务以评审结论定稿
@@ -848,7 +928,7 @@ class OrchestrationStore:
                 raise OrchestrationError(
                     "DISPATCH_NOT_FOUND", f"未知派发：{dispatch_id}", status=404
                 )
-            if dispatch["status"] != "dispatched":
+            if dispatch["status"] not in ("dispatched", "waiting"):
                 return {
                     "settled": False,
                     "reason": "already_settled",
@@ -912,6 +992,11 @@ class OrchestrationStore:
                     "UPDATE orch_tasks SET status = ?, failure_count = ?, result = ?,"
                     " completed_at = ?, retry_at = ? WHERE id = ?",
                     (task_status, failure_count, result, completed_at, retry_at, task["id"]),
+                )
+                tx.execute(
+                    "UPDATE orch_questions SET status = 'expired'"
+                    " WHERE dispatch_id = ? AND status = 'pending'",
+                    (dispatch_id,),
                 )
                 self._insert_message(
                     tx,
@@ -1070,7 +1155,7 @@ class OrchestrationStore:
                 raise OrchestrationError(
                     "DISPATCH_NOT_FOUND", f"未知派发：{dispatch_id}", status=404
                 )
-            if dispatch["status"] != "dispatched":
+            if dispatch["status"] not in ("dispatched", "waiting"):
                 raise OrchestrationError(
                     "DISPATCH_ALREADY_SETTLED",
                     f"派发已结算（{dispatch['status']}），上报不再生效",
@@ -1205,6 +1290,224 @@ class OrchestrationStore:
             )
             return [_gate(row) for row in rows]
 
+    # —— Question（worker 中途提问与答复唤醒） ——
+
+    def ask_question(
+        self,
+        dispatch_id: str,
+        question: str,
+        *,
+        options: Sequence[str] = (),
+        asked_by: str | None = None,
+    ) -> dict[str, Any]:
+        """worker 中途提问：派发转 `waiting`、登记未决提问并投递 `question` 邮件。
+
+        只有仍在途（`dispatched` / 已因上一次提问 `waiting`）的派发可以提问；同一派发
+        可先后提多个问题，未决以最新一条为准。登记后派发不参与超时/失联看护，直到
+        协调者答复后唤醒或随结算作废。
+        """
+        clean = (question or "").strip()
+        if not clean:
+            raise OrchestrationError("INVALID_QUESTION", "提问内容不能为空", status=400)
+        option_list: list[str] = []
+        for item in options:
+            text = str(item).strip()
+            if text and text not in option_list:
+                option_list.append(text[:120])
+        with self._lock:
+            conn = self._db()
+            dispatch = self._dispatch_by_id(conn, dispatch_id)
+            if dispatch is None:
+                raise OrchestrationError(
+                    "DISPATCH_NOT_FOUND", f"未知派发：{dispatch_id}", status=404
+                )
+            if dispatch["status"] not in ("dispatched", "waiting"):
+                raise OrchestrationError(
+                    "DISPATCH_NOT_ACTIVE",
+                    f"派发已结算（{dispatch['status']}），不能再提问",
+                    status=409,
+                )
+            run = self._run_by_id(conn, dispatch["run_id"])
+            asker = (asked_by or "").strip() or str(dispatch["participant"])
+            now = self._clock()
+            question_id = new_id("q")
+            with self._tx() as tx:
+                tx.execute(
+                    "INSERT INTO orch_questions (id, run_id, session_id, dispatch_id, task_id,"
+                    " question, options, status, asked_by, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                    (
+                        question_id,
+                        run["id"],
+                        dispatch["session_id"],
+                        dispatch_id,
+                        dispatch["task_id"],
+                        clean[:2000],
+                        json.dumps(option_list, ensure_ascii=False),
+                        asker[:60],
+                        now,
+                    ),
+                )
+                tx.execute(
+                    "UPDATE orch_dispatches SET status = 'waiting' WHERE id = ?", (dispatch_id,)
+                )
+                self._insert_message(
+                    tx,
+                    run=run,
+                    session_id=dispatch["session_id"],
+                    from_addr=asker,
+                    to_addr=run["coordinator"],
+                    message_type="question",
+                    subject=clean[:120],
+                    body=clean,
+                    payload={
+                        "question_id": question_id,
+                        "dispatch_id": dispatch_id,
+                        "task_id": dispatch["task_id"],
+                        "options": option_list,
+                    },
+                    now=now,
+                )
+            row = conn.execute(
+                "SELECT * FROM orch_questions WHERE id = ?", (question_id,)
+            ).fetchone()
+            assert row is not None
+            return _question(row)
+
+    def answer_question(
+        self,
+        question_id: str,
+        answer: str,
+        *,
+        answered_by: str | None = None,
+    ) -> dict[str, Any]:
+        """答复 worker 提问：`pending` → `answered` 并投递答复邮件；返回提问/派发/任务。
+
+        重复提交同一答案幂等（不重复投递）；不同答案报 `ANSWER_CONFLICT`；已随结算
+        作废（`expired`）报 `QUESTION_EXPIRED`。派发保持 `waiting`，由调用方/监督器
+        唤醒同一 worker 续跑（把答复注入续跑回合）。
+        """
+        clean = (answer or "").strip()
+        if not clean:
+            raise OrchestrationError("INVALID_ANSWER", "答复内容不能为空", status=400)
+        with self._lock:
+            conn = self._db()
+            row = conn.execute(
+                "SELECT * FROM orch_questions WHERE id = ?", (question_id,)
+            ).fetchone()
+            if row is None:
+                raise OrchestrationError(
+                    "QUESTION_NOT_FOUND", f"未知提问：{question_id}", status=404
+                )
+            question = _question(row)
+            dispatch = self._dispatch_by_id(conn, question["dispatch_id"])
+            task = self._task_by_id(conn, question["task_id"])
+            if question["status"] == "answered":
+                if question["answer"] == clean:
+                    return {"question": question, "dispatch": dispatch, "task": task}
+                raise OrchestrationError(
+                    "ANSWER_CONFLICT",
+                    f"提问已答复为「{question['answer']}」，不能改判为「{clean}」",
+                    status=409,
+                )
+            if question["status"] != "pending":
+                raise OrchestrationError(
+                    "QUESTION_EXPIRED", "提问已随派发结算作废，不能再答复", status=409
+                )
+            if dispatch is None or dispatch["status"] not in ("dispatched", "waiting"):
+                raise OrchestrationError(
+                    "QUESTION_EXPIRED", "提问所属派发已不在途，不能再答复", status=409
+                )
+            run = self._run_by_id(conn, question["run_id"])
+            responder = (answered_by or "").strip() or str(run["coordinator"])
+            now = self._clock()
+            with self._tx() as tx:
+                cursor = tx.execute(
+                    "UPDATE orch_questions SET status = 'answered', answer = ?, answered_by = ?,"
+                    " answered_at = ? WHERE id = ? AND status = 'pending'",
+                    (clean[:4000], responder[:60], now, question_id),
+                )
+                if int(cursor.rowcount or 0) == 0:
+                    raise OrchestrationError("QUESTION_EXPIRED", "提问已不在待答状态", status=409)
+                self._insert_message(
+                    tx,
+                    run=run,
+                    session_id=question["session_id"],
+                    from_addr=responder,
+                    to_addr=str(dispatch["participant"]),
+                    message_type="status",
+                    subject=f"答复：{question['question'][:100]}",
+                    body=clean,
+                    payload={
+                        "question_id": question_id,
+                        "dispatch_id": dispatch["id"],
+                        "task_id": question["task_id"],
+                        "answered_by": responder,
+                        "answer": clean,
+                    },
+                    now=now,
+                )
+            updated = conn.execute(
+                "SELECT * FROM orch_questions WHERE id = ?", (question_id,)
+            ).fetchone()
+            assert updated is not None
+            return {
+                "question": _question(updated),
+                "dispatch": self._dispatch_by_id(conn, question["dispatch_id"]),
+                "task": self._task_by_id(conn, question["task_id"]),
+            }
+
+    def get_question(self, question_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = (
+                self._db()
+                .execute("SELECT * FROM orch_questions WHERE id = ?", (question_id,))
+                .fetchone()
+            )
+            return _question(row) if row is not None else None
+
+    def list_questions(self, run_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            conn = self._db()
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM orch_questions WHERE run_id = ? AND status = ? ORDER BY rowid",
+                    (run_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM orch_questions WHERE run_id = ? ORDER BY rowid", (run_id,)
+                ).fetchall()
+            return [_question(row) for row in rows]
+
+    def latest_question_for_dispatch(self, dispatch_id: str) -> dict[str, Any] | None:
+        """该派发最近一次提问（判断是否仍等待答复/已可唤醒）。"""
+        with self._lock:
+            row = (
+                self._db()
+                .execute(
+                    "SELECT * FROM orch_questions WHERE dispatch_id = ? ORDER BY rowid DESC LIMIT 1",
+                    (dispatch_id,),
+                )
+                .fetchone()
+            )
+            return _question(row) if row is not None else None
+
+    def resumable_dispatches(self) -> list[dict[str, Any]]:
+        """可唤醒的派发：`waiting` 且最新一条提问已 `answered`（答复已就绪）。"""
+        with self._lock:
+            rows = (
+                self._db()
+                .execute(
+                    "SELECT d.* FROM orch_dispatches d WHERE d.status = 'waiting'"
+                    " AND (SELECT q.status FROM orch_questions q WHERE q.dispatch_id = d.id"
+                    " ORDER BY q.rowid DESC LIMIT 1) = 'answered'"
+                    " ORDER BY d.rowid"
+                )
+                .fetchall()
+            )
+            return [_dispatch(row) for row in rows]
+
     # —— Message ——
 
     def send_message(
@@ -1283,6 +1586,7 @@ class OrchestrationStore:
                 "run": None,
                 "tasks": [],
                 "gates": [],
+                "questions": [],
                 "messages": [],
                 "stats": _run_stats([], []),
             }
@@ -1299,6 +1603,7 @@ class OrchestrationStore:
             "run": run,
             "tasks": tasks,
             "gates": self.list_gates(run["id"]),
+            "questions": self.list_questions(run["id"]),
             "messages": self.list_messages(run["id"], limit=message_limit),
             "stats": _run_stats(tasks, dispatches),
         }

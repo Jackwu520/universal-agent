@@ -182,6 +182,26 @@ class OrchestrationClient:
         }
         return self.request("POST", f"/sessions/{_seg(session_id)}/orchestration/messages", payload)
 
+    def list_questions(self, session_id: str, *, status: str | None = None) -> dict[str, Any]:
+        path = f"/sessions/{_seg(session_id)}/orchestration/questions"
+        if status:
+            path += f"?status={urllib.parse.quote(status.strip(), safe='')}"
+        return self.request("GET", path)
+
+    def answer_question(
+        self,
+        session_id: str,
+        question_id: str,
+        *,
+        answer: str,
+        answered_by: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"answer": answer}
+        if answered_by:
+            payload["answered_by"] = answered_by
+        path = f"/sessions/{_seg(session_id)}/orchestration/questions/{_seg(question_id)}/answer"
+        return self.request("POST", path, payload)
+
 
 def _seg(value: str) -> str:
     """路径段编码：id 里的 `/`、`?` 不能破坏路由。"""

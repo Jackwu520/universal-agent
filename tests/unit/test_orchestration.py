@@ -806,5 +806,149 @@ def test_v1_database_migrates_to_v2(tmp_path: Path) -> None:
         dispatch = _start(store, run["id"], "t1", participant="cli:a")
         assert dispatch["last_heartbeat_at"] and dispatch["usage"] is None
         assert store.touch_dispatch(dispatch["id"]) is True
+        # 迁移到 v4：老库可直接使用提问表与 waiting 状态。
+        asked = store.ask_question(dispatch["id"], "老库也能提问吗？")
+        assert asked["status"] == "pending"
+        assert store.get_dispatch(dispatch["id"])["status"] == "waiting"
+    finally:
+        store.close()
+
+
+# —— ask：worker 中途提问与答复唤醒 ——
+
+
+def test_parse_and_split_worker_question() -> None:
+    text = (
+        "先确认一下\n===WORKER_QUESTION===\nquestion: 选 A 还是 B？\noptions: A, B / C\n===END==="
+    )
+    visible, question = orch.split_worker_question(text)
+    assert visible == "先确认一下"
+    assert question == orch.WorkerQuestion(question="选 A 还是 B？", options=("A", "B", "C"))
+    assert orch.parse_worker_question(text) == question
+
+    # 中文冒号、无选项；无 question 键时裸行即问题。
+    chinese = "===WORKER_QUESTION===\nquestion：用哪个端口？\n===END==="
+    parsed = orch.parse_worker_question(chinese)
+    assert parsed is not None and parsed.question == "用哪个端口？" and parsed.options == ()
+    bare = "===WORKER_QUESTION===\n要发布吗？\n===END==="
+    assert orch.parse_worker_question(bare) == orch.WorkerQuestion(question="要发布吗？")
+
+    # 空问题 / 缺标记：不剥离原文。
+    empty = "正文\n===WORKER_QUESTION===\noptions: A, B\n===END==="
+    assert orch.parse_worker_question(empty) is None
+    assert orch.split_worker_question(empty) == (empty, None)
+    assert orch.split_worker_question("没有提问块") == ("没有提问块", None)
+
+
+def test_ask_question_answer_and_wakeup_state(tmp_path: Path) -> None:
+    store = OrchestrationStore(tmp_path / "data")
+    try:
+        run = store.ensure_run("s1", objective="提问闭环")
+        store.create_task(run["id"], "调研", task_id="t1")
+        dispatch = _start(store, run["id"], "t1", participant="cli:a")
+
+        asked = store.ask_question(
+            dispatch["id"],
+            "  要跑全量测试吗？  ",
+            options=["是", "否", "是", " "],
+            asked_by="cli:a",
+        )
+        assert asked["id"].startswith("q_")
+        assert asked["status"] == "pending" and asked["answer"] is None
+        assert asked["question"] == "要跑全量测试吗？" and asked["options"] == ["是", "否"]
+        assert asked["dispatch_id"] == dispatch["id"] and asked["task_id"] == "t1"
+        assert store.get_dispatch(dispatch["id"])["status"] == "waiting"
+        question_messages = [m for m in store.list_messages(run["id"]) if m["type"] == "question"]
+        assert len(question_messages) == 1
+        assert question_messages[0]["from"] == "cli:a"
+        assert question_messages[0]["to"] == run["coordinator"]
+        assert question_messages[0]["payload"]["question_id"] == asked["id"]
+        # 等待答复的派发不参与看护/失联/并发计数，也不会被重启对账记为 lost。
+        assert store.watchdog_dispatches() == []
+        assert store.orphan_dispatches(active_ids=[], grace_s=0) == []
+        assert store.in_flight_count() == 0
+        assert store.reconcile_lost() == []
+        assert store.latest_question_for_dispatch(dispatch["id"])["status"] == "pending"
+        assert store.resumable_dispatches() == []
+        assert [q["id"] for q in store.run_view("s1")["questions"]] == [asked["id"]]
+
+        answered = store.answer_question(asked["id"], "  跑全量  ", answered_by="user")
+        assert answered["question"]["status"] == "answered"
+        assert answered["question"]["answer"] == "跑全量"
+        assert answered["question"]["answered_by"] == "user"
+        assert answered["question"]["answered_at"]
+        assert answered["dispatch"]["status"] == "waiting"
+        answer_messages = [
+            m
+            for m in store.list_messages(run["id"])
+            if m["payload"]
+            and m["payload"].get("question_id") == asked["id"]
+            and m["type"] == "status"
+        ]
+        assert len(answer_messages) == 1
+        assert answer_messages[0]["to"] == "cli:a" and answer_messages[0]["body"] == "跑全量"
+        assert [d["id"] for d in store.resumable_dispatches()] == [dispatch["id"]]
+
+        # 幂等：同答案重复提交不重复投递；不同答案冲突。
+        again = store.answer_question(asked["id"], "跑全量")
+        assert again["question"]["answered_at"] == answered["question"]["answered_at"]
+        assert (
+            len(
+                [
+                    m
+                    for m in store.list_messages(run["id"])
+                    if m["payload"] and m["payload"].get("question_id") == asked["id"]
+                ]
+            )
+            == 2
+        )
+        with pytest.raises(orch.OrchestrationError) as conflict:
+            store.answer_question(asked["id"], "只跑单测")
+        assert conflict.value.code == "ANSWER_CONFLICT" and conflict.value.status == 409
+
+        # 再次提问：派发仍 waiting 可提问；最新提问为 pending 时不可唤醒。
+        second = store.ask_question(dispatch["id"], "那 CI 呢？", options=("跑", "不跑"))
+        assert second["status"] == "pending"
+        assert store.resumable_dispatches() == []
+        assert store.latest_question_for_dispatch(dispatch["id"])["id"] == second["id"]
+
+        # 答复后即可唤醒；续跑结束直接用收尾块结算 waiting 派发，未决提问随结算作废。
+        store.answer_question(second["id"], "跑")
+        assert [d["id"] for d in store.resumable_dispatches()] == [dispatch["id"]]
+        third = store.ask_question(dispatch["id"], "最后一个问题")
+        settled = store.settle_dispatch(
+            dispatch["id"],
+            report=orch.WorkerReport(outcome="succeeded", summary="做完了"),
+            turn_status="completed",
+        )
+        assert settled["settled"] is True and settled["dispatch"]["status"] == "completed"
+        assert store.get_question(second["id"])["status"] == "answered"
+        assert store.get_question(third["id"])["status"] == "expired"
+        with pytest.raises(orch.OrchestrationError) as expired:
+            store.answer_question(third["id"], "晚了")
+        assert expired.value.code == "QUESTION_EXPIRED" and expired.value.status == 409
+        with pytest.raises(orch.OrchestrationError) as inactive:
+            store.ask_question(dispatch["id"], "还能问吗")
+        assert inactive.value.code == "DISPATCH_NOT_ACTIVE" and inactive.value.status == 409
+
+        # 校验：空问题 / 空答复 / 未知派发 / 未知提问。
+        with pytest.raises(orch.OrchestrationError) as blank_question:
+            store.ask_question(dispatch["id"], "   ")
+        assert (
+            blank_question.value.code == "INVALID_QUESTION" and blank_question.value.status == 400
+        )
+        with pytest.raises(orch.OrchestrationError) as unknown_dispatch:
+            store.ask_question("dsp_nope", "x")
+        assert unknown_dispatch.value.code == "DISPATCH_NOT_FOUND"
+        assert unknown_dispatch.value.status == 404
+        with pytest.raises(orch.OrchestrationError) as blank_answer:
+            store.answer_question(asked["id"], "   ")
+        assert blank_answer.value.code == "INVALID_ANSWER" and blank_answer.value.status == 400
+        with pytest.raises(orch.OrchestrationError) as unknown_question:
+            store.answer_question("q_nope", "x")
+        assert unknown_question.value.code == "QUESTION_NOT_FOUND"
+        assert unknown_question.value.status == 404
+        assert store.list_questions(run["id"], status="pending") == []
+        assert len(store.list_questions(run["id"], status="expired")) == 1
     finally:
         store.close()

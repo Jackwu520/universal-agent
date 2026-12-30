@@ -1,6 +1,6 @@
-"""worker 侧编排上报客户端：把收尾块 POST 到本机后端的 `internal` 上报通道。
+"""worker 侧编排通道客户端：把收尾块/中途提问送到本机后端的 `internal` 通道。
 
-独立可导入（不启动 Runtime、不抢写者锁）：`ua orchestration report` 与测试共用。
+独立可导入（不启动 Runtime、不抢写者锁）：`ua orchestration report|ask` 与测试共用。
 
 发现规则：
 - 数据目录：显式参数 > 环境变量 `UA_DATA_DIR`（宿主派发给 worker 的子进程环境）>
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -43,6 +44,44 @@ def _backend_base_url(data_dir: Path) -> str:
     return f"http://127.0.0.1:{port}"
 
 
+def _channel_token(directory: Path) -> str:
+    store = OrchestrationStore(directory)
+    try:
+        return store.report_token()
+    finally:
+        store.close()
+
+
+def _request_json(
+    method: str,
+    url: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout_s: float = 10.0,
+    action: str = "上报",
+) -> dict[str, Any]:
+    """发一次内部通道 JSON 请求；网络/HTTP 错误统一抛 `RuntimeError`。"""
+    body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"x-ua-orch-token": token}
+    if body is not None:
+        headers["content-type"] = "application/json"
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{action}失败（HTTP {exc.code}）：{detail[:300]}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"无法连接本机后端：{exc}") from exc
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {"raw": raw}
+    return dict(parsed) if isinstance(parsed, dict) else {"raw": parsed}
+
+
 def post_orchestration_report(
     *,
     dispatch_id: str,
@@ -61,38 +100,86 @@ def post_orchestration_report(
     directory = resolve_data_dir(data_dir)
     base = base_url or _backend_base_url(directory)
     url = f"{base.rstrip('/')}/internal/orchestration/dispatches/{dispatch_id.strip()}/report"
-    store = OrchestrationStore(directory)
-    try:
-        token = store.report_token()
-    finally:
-        store.close()
     payload = {
         "outcome": outcome.strip(),
         "summary": summary,
         "files": [item.strip() for item in files if item.strip()],
     }
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        method="POST",
-        headers={
-            "content-type": "application/json",
-            "x-ua-orch-token": token,
-        },
+    return _request_json("POST", url, _channel_token(directory), payload, timeout_s=timeout_s)
+
+
+def ask_orchestration_question(
+    *,
+    dispatch_id: str,
+    question: str,
+    options: Sequence[str] = (),
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """向本机后端登记一次 worker 中途提问；返回 `{"question": {...}}`。"""
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    url = f"{base.rstrip('/')}/internal/orchestration/dispatches/{dispatch_id.strip()}/ask"
+    payload = {
+        "question": question.strip(),
+        "options": [item.strip() for item in options if item.strip()],
+    }
+    return _request_json(
+        "POST", url, _channel_token(directory), payload, timeout_s=timeout_s, action="提问"
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            body = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"上报失败（HTTP {exc.code}）：{detail[:300]}") from exc
-    except OSError as exc:
-        raise RuntimeError(f"无法连接本机后端：{exc}") from exc
-    try:
-        parsed = json.loads(body)
-    except ValueError:
-        return {"raw": body}
-    return dict(parsed) if isinstance(parsed, dict) else {"raw": parsed}
 
 
-__all__ = ["post_orchestration_report", "resolve_data_dir"]
+def fetch_orchestration_question(
+    question_id: str,
+    *,
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """读取一次提问的当前状态（worker 轮询答复用）；返回 `{"question": {...}}`。"""
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    url = f"{base.rstrip('/')}/internal/orchestration/questions/{question_id.strip()}"
+    return _request_json(
+        "GET",
+        url,
+        _channel_token(directory),
+        None,
+        timeout_s=timeout_s,
+        action="查询答复",
+    )
+
+
+def wait_for_orchestration_answer(
+    question_id: str,
+    *,
+    data_dir: str | Path | None = None,
+    base_url: str | None = None,
+    poll_s: float = 0.5,
+    timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    """轮询提问直到 `answered` / `expired` 或超时；超时抛 `RuntimeError`。返回提问记录。"""
+    directory = resolve_data_dir(data_dir)
+    base = base_url or _backend_base_url(directory)
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    while True:
+        payload = fetch_orchestration_question(
+            question_id, data_dir=directory, base_url=base, timeout_s=10.0
+        )
+        raw = payload.get("question")
+        record: dict[str, Any] = raw if isinstance(raw, dict) else {}
+        if record.get("status") in ("answered", "expired"):
+            return record
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"等待答复超时（{int(timeout_s)} 秒）：提问 {question_id}")
+        time.sleep(max(0.05, poll_s))
+
+
+__all__ = [
+    "ask_orchestration_question",
+    "fetch_orchestration_question",
+    "post_orchestration_report",
+    "resolve_data_dir",
+    "wait_for_orchestration_answer",
+]

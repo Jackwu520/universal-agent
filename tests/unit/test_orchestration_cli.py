@@ -187,6 +187,25 @@ def test_client_methods_hit_routes_with_token_and_payload(
         "sender": "user",
     }
 
+    client.list_questions("s1", status="pending")
+    request = stub_backend.recorded[-1]
+    assert (request["method"], request["path"]) == (
+        "GET",
+        "/sessions/s1/orchestration/questions?status=pending",
+    )
+    client.list_questions("s1")
+    assert stub_backend.recorded[-1]["path"] == "/sessions/s1/orchestration/questions"
+
+    client.answer_question("s1", "q1", answer="方案A", answered_by="user")
+    request = stub_backend.recorded[-1]
+    assert (request["method"], request["path"]) == (
+        "POST",
+        "/sessions/s1/orchestration/questions/q1/answer",
+    )
+    assert request["body"] == {"answer": "方案A", "answered_by": "user"}
+    client.answer_question("s1", "q1", answer="方案A")
+    assert stub_backend.recorded[-1]["body"] == {"answer": "方案A"}
+
 
 def test_client_http_and_connection_errors_become_client_error(
     tmp_path: Path, stub_backend: _StubBackend
@@ -448,3 +467,80 @@ def test_cli_errors_exit_nonzero(
     missing = _invoke(monkeypatch, tmp_path / "no-backend", "orchestration", "status", "s1")
     assert missing.exit_code == 1
     assert "backend.json" in missing.output
+
+
+def test_cli_questions_and_answer_subcommands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub_backend: _StubBackend
+) -> None:
+    _write_backend(tmp_path, stub_backend.port)
+
+    stub_backend.response_body = {"run": {"id": "run_1"}, "questions": []}
+    empty = _invoke(monkeypatch, tmp_path, "orchestration", "questions", "s1")
+    assert empty.exit_code == 0, empty.output
+    assert "当前没有 worker 提问" in empty.output
+
+    stub_backend.response_body = {
+        "run": {"id": "run_1"},
+        "questions": [
+            {
+                "id": "q1",
+                "status": "pending",
+                "dispatch_id": "dsp_1",
+                "question": "选哪个方案？",
+                "answer": None,
+            },
+            {
+                "id": "q0",
+                "status": "answered",
+                "dispatch_id": "dsp_0",
+                "question": "跑全量吗？",
+                "answer": "跑",
+            },
+        ],
+    }
+    listed = _invoke(
+        monkeypatch, tmp_path, "orchestration", "questions", "s1", "--status", "pending"
+    )
+    assert listed.exit_code == 0, listed.output
+    assert "q1  pending  dispatch=dsp_1  选哪个方案？" in listed.output
+    assert (
+        stub_backend.recorded[-1]["path"] == "/sessions/s1/orchestration/questions?status=pending"
+    )
+    all_listed = _invoke(monkeypatch, tmp_path, "orchestration", "questions", "s1")
+    assert "答复：跑" in all_listed.output
+
+    # status 命令顺带展示待答提问。
+    stub_backend.response_body = {
+        "run": {"id": "run_1", "status": "active", "objective": "目标"},
+        "tasks": [],
+        "gates": [],
+        "questions": [
+            {"id": "q1", "status": "pending", "dispatch_id": "dsp_1", "question": "选哪个方案？"}
+        ],
+        "messages": [],
+    }
+    with_question = _invoke(monkeypatch, tmp_path, "orchestration", "status", "s1")
+    assert "question q1  dispatch=dsp_1  选哪个方案？" in with_question.output
+
+    stub_backend.response_body = {
+        "question": {"id": "q1", "status": "answered"},
+        "dispatch": {"id": "dsp_1", "status": "waiting"},
+        "task": {"id": "t1", "status": "dispatched"},
+    }
+    answered = _invoke(
+        monkeypatch,
+        tmp_path,
+        "orchestration",
+        "answer",
+        "s1",
+        "q1",
+        "--answer",
+        "方案A",
+        "--by",
+        "user",
+    )
+    assert answered.exit_code == 0, answered.output
+    assert "已回答提问 q1（dispatch dsp_1 status=waiting）" in answered.output
+    request = stub_backend.recorded[-1]
+    assert request["path"] == "/sessions/s1/orchestration/questions/q1/answer"
+    assert request["body"] == {"answer": "方案A", "answered_by": "user"}

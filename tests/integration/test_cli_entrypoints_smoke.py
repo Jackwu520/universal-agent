@@ -124,12 +124,20 @@ def test_cli_runner_orchestration_report_help(tmp_path: Path) -> None:
     env = _cli_env_override(tmp_path)
     group_help = runner.invoke(app, ["orchestration", "--help"], env=env)
     assert group_help.exit_code == 0, group_help.output
-    for name in ("report", "status", "task", "gate", "message"):
+    for name in ("report", "ask", "status", "questions", "answer", "task", "gate", "message"):
         assert name in group_help.output
     report_help = runner.invoke(app, ["orchestration", "report", "--help"], env=env)
     assert report_help.exit_code == 0, report_help.output
     for option in ("--dispatch", "--outcome", "--summary", "--files"):
         assert option in report_help.output
+    ask_help = runner.invoke(app, ["orchestration", "ask", "--help"], env=env)
+    assert ask_help.exit_code == 0, ask_help.output
+    for option in ("--dispatch", "--question", "--options", "--timeout", "--no-wait"):
+        assert option in ask_help.output
+    answer_help = runner.invoke(app, ["orchestration", "answer", "--help"], env=env)
+    assert answer_help.exit_code == 0, answer_help.output
+    for option in ("--answer", "--by"):
+        assert option in answer_help.output
 
 
 def test_cli_runner_orchestration_control_help(tmp_path: Path) -> None:

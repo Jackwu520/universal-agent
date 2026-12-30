@@ -6,7 +6,8 @@
 - 环境变量 `UA_FAKE_BARRIER_DIR`：提示词含 `barrier` 时在目录里落 `.started` 标记，
   与同伴（假 Claude CLI）互相等待，用来证明两个参与者是**并行**执行的；
 - 提示词关键字：`slow`（不回 turn/completed，等 turn/interrupt）、`fail`（turn/failed）、
-  `crash`（直接退出进程）、`ask`（发一个服务端审批请求）、`tool`（命令执行失败）、
+  `crash`（直接退出进程）、`needapproval`（发一个服务端审批请求；不用 `ask` 是因为
+  提示词里的 `ua orchestration ask` 协议会误触发）、`tool`（命令执行失败）、
   `commentary`（中间播报）、`delay`（睡 0.4 秒）、`barrier`（并行屏障）。
 """
 
@@ -76,7 +77,7 @@ def _drive_turn(thread_id: str, turn_id: str, prompt: str) -> None:
     time.sleep(0.02)
     if _kw(prompt, "crash"):
         os._exit(3)
-    if _kw(prompt, "ask"):
+    if _kw(prompt, "needapproval"):
         with LOCK:
             STATE["next_req"] = int(STATE["next_req"]) + 1
             req_id = int(STATE["next_req"])

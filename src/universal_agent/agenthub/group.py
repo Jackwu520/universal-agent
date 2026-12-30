@@ -16,7 +16,12 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from universal_agent.orchestration.core import REPORT_END, REPORT_START
+from universal_agent.orchestration.core import (
+    QUESTION_END,
+    QUESTION_START,
+    REPORT_END,
+    REPORT_START,
+)
 from universal_agent.session.events import (
     SessionEvent,
     SessionEventType,
@@ -318,6 +323,14 @@ def render_group_prompt(
             "summary: 一句话结论或阻塞原因",
             "files: 改动或涉及的文件，逗号分隔；没有可留空",
             REPORT_END,
+            "【中途提问协议】若收工前必须先向协调者/用户确认（走哪条路、选哪个目录等），"
+            "请改用提问块（与收尾块二选一，不要同时给）：",
+            QUESTION_START,
+            "question: 需要确认的问题",
+            "options: 选项A, 选项B（可选，可省略）",
+            QUESTION_END,
+            "宿主会暂停本次任务并把问题转给协调者；答复后你会被唤醒继续同一任务，"
+            "届时再在最终答复末尾提交收尾块即可。",
         ]
     )
     history = transcript_lines(events)

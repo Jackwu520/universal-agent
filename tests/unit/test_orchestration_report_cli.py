@@ -37,14 +37,15 @@ class _StubBackend:
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
+            def _record_and_respond(self, method: str) -> None:
                 length = int(self.headers.get("content-length", "0"))
-                raw = self.rfile.read(length).decode("utf-8")
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
                 stub.recorded.append(
                     {
+                        "method": method,
                         "path": self.path,
                         "headers": {k.lower(): v for k, v in self.headers.items()},
-                        "body": json.loads(raw),
+                        "body": json.loads(raw) if raw else None,
                     }
                 )
                 payload = json.dumps(stub.response_body, ensure_ascii=False).encode("utf-8")
@@ -53,6 +54,12 @@ class _StubBackend:
                 self.send_header("content-length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+
+            def do_POST(self) -> None:
+                self._record_and_respond("POST")
+
+            def do_GET(self) -> None:
+                self._record_and_respond("GET")
 
             def log_message(self, format: str, *args: Any) -> None:
                 return None
@@ -229,3 +236,130 @@ def test_cli_orchestration_report_command(monkeypatch: pytest.MonkeyPatch) -> No
     )
     assert failed.exit_code == 1
     assert "上报失败（HTTP 409）" in failed.output
+
+
+def test_ask_question_and_poll_answer_via_channel(
+    tmp_path: Path, stub_backend: _StubBackend
+) -> None:
+    data_dir = tmp_path / "data"
+    _write_port(data_dir, stub_backend.port)
+    store = OrchestrationStore(data_dir)
+    try:
+        token = store.report_token()
+    finally:
+        store.close()
+
+    stub_backend.response_body = {"question": {"id": "q_1", "status": "pending"}}
+    created = report_client.ask_orchestration_question(
+        dispatch_id=" dsp_1 ",
+        question=" 用哪个方案？ ",
+        options=["方案A", " ", "方案B"],
+        data_dir=data_dir,
+        timeout_s=5.0,
+    )
+    assert created["question"]["id"] == "q_1"
+    request = stub_backend.recorded[-1]
+    assert request["method"] == "POST"
+    assert request["path"] == "/internal/orchestration/dispatches/dsp_1/ask"
+    assert request["headers"]["x-ua-orch-token"] == token
+    assert request["body"] == {"question": "用哪个方案？", "options": ["方案A", "方案B"]}
+
+    # 轮询：已答复时立即返回提问记录。
+    stub_backend.response_body = {
+        "question": {"id": "q_1", "status": "answered", "answer": "方案A", "answered_by": "user"}
+    }
+    fetched = report_client.fetch_orchestration_question(" q_1 ", data_dir=data_dir)
+    assert fetched["question"]["status"] == "answered"
+    request = stub_backend.recorded[-1]
+    assert request["method"] == "GET"
+    assert request["path"] == "/internal/orchestration/questions/q_1"
+    assert request["headers"]["x-ua-orch-token"] == token
+
+    waited = report_client.wait_for_orchestration_answer(
+        "q_1", data_dir=data_dir, poll_s=0.05, timeout_s=1.0
+    )
+    assert waited["answer"] == "方案A"
+
+    # 作废提问也立即返回，不无限轮询。
+    stub_backend.response_body = {"question": {"id": "q_1", "status": "expired"}}
+    expired = report_client.wait_for_orchestration_answer(
+        "q_1", data_dir=data_dir, poll_s=0.05, timeout_s=1.0
+    )
+    assert expired["status"] == "expired"
+
+    # 一直 pending：超时抛 RuntimeError。
+    stub_backend.response_body = {"question": {"id": "q_1", "status": "pending"}}
+    with pytest.raises(RuntimeError, match="等待答复超时"):
+        report_client.wait_for_orchestration_answer(
+            "q_1", data_dir=data_dir, poll_s=0.05, timeout_s=0.2
+        )
+
+
+def test_cli_orchestration_ask_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    runner = CliRunner()
+    ask_calls: list[dict[str, Any]] = []
+    wait_calls: list[dict[str, Any]] = []
+    outcome: dict[str, Any] = {"status": "answered", "answer": "方案A"}
+
+    def fake_ask(**kwargs: Any) -> dict[str, Any]:
+        ask_calls.append(kwargs)
+        return {"question": {"id": "q_1", "status": "pending"}}
+
+    def fake_wait(question_id: str, **kwargs: Any) -> dict[str, Any]:
+        wait_calls.append({"question_id": question_id, **kwargs})
+        return dict(outcome)
+
+    monkeypatch.setattr(report_client, "ask_orchestration_question", fake_ask)
+    monkeypatch.setattr(report_client, "wait_for_orchestration_answer", fake_wait)
+
+    answered = runner.invoke(
+        cli_app,
+        [
+            "orchestration",
+            "ask",
+            "--dispatch",
+            "dsp_1",
+            "--question",
+            "用哪个方案？",
+            "--options",
+            "方案A, 方案B",
+            "--timeout",
+            "12",
+        ],
+    )
+    assert answered.exit_code == 0, answered.output
+    assert "答复：方案A" in answered.output
+    assert ask_calls == [
+        {"dispatch_id": "dsp_1", "question": "用哪个方案？", "options": ["方案A", "方案B"]}
+    ]
+    assert wait_calls == [{"question_id": "q_1", "timeout_s": 12.0}]
+
+    # --no-wait：只登记不等待。
+    ask_calls.clear()
+    wait_calls.clear()
+    no_wait = runner.invoke(
+        cli_app,
+        ["orchestration", "ask", "--dispatch", "dsp_1", "--question", "x", "--no-wait"],
+    )
+    assert no_wait.exit_code == 0, no_wait.output
+    assert "已提问：question=q_1 dispatch=dsp_1（未等待答复）" in no_wait.output
+    assert wait_calls == []
+
+    # 提问随派发作废 → 退出码 2。
+    outcome = {"status": "expired"}
+    expired = runner.invoke(
+        cli_app, ["orchestration", "ask", "--dispatch", "dsp_1", "--question", "x"]
+    )
+    assert expired.exit_code == 2
+    assert "提问未获答复" in expired.output
+
+    # 通道错误 → 退出码 1。
+    def failing_ask(**kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("提问失败（HTTP 409）：派发已结算")
+
+    monkeypatch.setattr(report_client, "ask_orchestration_question", failing_ask)
+    failed = runner.invoke(
+        cli_app, ["orchestration", "ask", "--dispatch", "dsp_1", "--question", "x"]
+    )
+    assert failed.exit_code == 1
+    assert "提问失败（HTTP 409）" in failed.output

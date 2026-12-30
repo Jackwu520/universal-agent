@@ -28,8 +28,10 @@ TASK_STATUSES: frozenset[str] = frozenset(
     {"pending", "ready", "dispatched", "completed", "failed", "blocked"}
 )
 DISPATCH_STATUSES: frozenset[str] = frozenset(
-    {"pending", "dispatched", "completed", "failed", "circuit_broken"}
+    {"pending", "dispatched", "waiting", "completed", "failed", "circuit_broken"}
 )
+# worker 提问（ask）：pending 等答复，answered 已答复，expired 随派发结算作废。
+QUESTION_STATUSES: frozenset[str] = frozenset({"pending", "answered", "expired"})
 MESSAGE_TYPES: frozenset[str] = frozenset(
     {
         "status",
@@ -63,6 +65,10 @@ ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 # worker 收尾块标记：worker 在最终答复末尾给出，宿主解析后结算 Dispatch。
 REPORT_START = "===WORKER_REPORT==="
 REPORT_END = "===END==="
+
+# worker 提问块标记：没有收尾块时解析，宿主挂起 Dispatch 等答复后唤醒同一 worker。
+QUESTION_START = "===WORKER_QUESTION==="
+QUESTION_END = "===END==="
 
 # 未汇报 / 通道异常的原因码：写入 Dispatch.last_failure，供监督器与界面区分。
 FAILURE_UNREPORTED = "unreported"
@@ -98,6 +104,14 @@ class WorkerReport:
     outcome: str
     summary: str = ""
     files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerQuestion:
+    """worker 在最终答复末尾提交的提问块（向 coordinator/用户确认后继续）。"""
+
+    question: str
+    options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -198,6 +212,61 @@ def split_worker_report(text: str) -> tuple[str, WorkerReport | None]:
         return text, None
     start, _ = located
     return text[:start].rstrip(), report
+
+
+def _question_block(text: str) -> tuple[int, str] | None:
+    """定位最后一个提问块；返回 `(块起始下标, 块正文)`，找不到标记返回 None。"""
+    start = text.rfind(QUESTION_START)
+    if start < 0:
+        return None
+    rest = text[start + len(QUESTION_START) :]
+    end = rest.find(QUESTION_END)
+    body = rest[:end] if end >= 0 else rest
+    return start, body
+
+
+def _parse_question_body(body: str) -> WorkerQuestion | None:
+    lines: list[str] = []
+    options: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        separator = "：" if "：" in stripped and ":" not in stripped else ":"
+        key = _normalize_key(stripped.split(separator, 1)[0]) if separator in stripped else ""
+        if key == "options":
+            options = [
+                item.strip() for item in re.split(r"[,，;；/|]", stripped.split(separator, 1)[1])
+            ]
+            options = [item for item in options if item]
+        elif key == "question":
+            lines.append(stripped.split(separator, 1)[1].strip())
+        else:
+            lines.append(stripped)
+    question = " ".join(part for part in lines if part)
+    if not question:
+        return None
+    return WorkerQuestion(question=question, options=tuple(options))
+
+
+def parse_worker_question(text: str) -> WorkerQuestion | None:
+    """从最终答复里解析提问块；缺失或格式无效返回 None。"""
+    located = _question_block(text)
+    if located is None:
+        return None
+    return _parse_question_body(located[1])
+
+
+def split_worker_question(text: str) -> tuple[str, WorkerQuestion | None]:
+    """拆出（去掉提问块后的可见文本, 提问块）；格式无效时不剥离原文。"""
+    located = _question_block(text)
+    if located is None:
+        return text, None
+    question = _parse_question_body(located[1])
+    if question is None:
+        return text, None
+    start, _ = located
+    return text[:start].rstrip(), question
 
 
 def plan_settlement(
@@ -438,6 +507,9 @@ __all__ = [
     "LIVENESS_STALLED",
     "LIVENESS_TIMEOUT",
     "MESSAGE_TYPES",
+    "QUESTION_END",
+    "QUESTION_START",
+    "QUESTION_STATUSES",
     "REPORT_END",
     "REPORT_START",
     "RUN_STATUSES",
@@ -445,6 +517,7 @@ __all__ = [
     "WORKER_OUTCOMES",
     "OrchestrationError",
     "SettlementPlan",
+    "WorkerQuestion",
     "WorkerReport",
     "classify_liveness",
     "deps_satisfied",
@@ -452,10 +525,12 @@ __all__ = [
     "iso_after",
     "message_payload",
     "new_id",
+    "parse_worker_question",
     "parse_worker_report",
     "plan_settlement",
     "retry_due",
     "run_status_for",
+    "split_worker_question",
     "split_worker_report",
     "valid_id",
 ]

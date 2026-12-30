@@ -490,6 +490,21 @@ class OrchestrationReportRequest(BaseModel):
     files: list[str] = Field(default_factory=list, max_length=64)
 
 
+class OrchestrationWorkerAskRequest(BaseModel):
+    """worker 经本机 HTTP 通道中途提问（与答复末尾的提问块语义等价）。"""
+
+    question: str = Field(min_length=1, max_length=2_000)
+    options: list[str] = Field(default_factory=list, max_length=16)
+    asked_by: str | None = Field(default=None, max_length=60)
+
+
+class OrchestrationQuestionAnswerRequest(BaseModel):
+    """答复 worker 中途提问：第一次答复生效，重复同答案幂等，不同答案 409。"""
+
+    answer: str = Field(min_length=1, max_length=4_000)
+    answered_by: str | None = Field(default=None, max_length=60)
+
+
 class HeartbeatTaskCreate(BaseModel):
     """创建长期关注任务（用户控制面）。"""
 

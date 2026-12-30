@@ -507,7 +507,10 @@ def list_skills() -> None:
         print(f"{skill.name:20} {skill.description}")
 
 
-orchestration_cli = typer.Typer(add_completion=False, help="多智能体编排：worker 上报等")
+orchestration_cli = typer.Typer(
+    add_completion=False,
+    help="多智能体编排：worker 上报/提问，控制面状态/任务/门禁/消息/答复",
+)
 
 
 @orchestration_cli.command("report")
@@ -535,6 +538,42 @@ def orchestration_report(
     typer.echo(
         f"已上报：dispatch={dispatch} task={task.get('id', '')} status={task.get('status', '')}"
     )
+
+
+@orchestration_cli.command("ask")
+def orchestration_ask(
+    dispatch: Annotated[str, typer.Option("--dispatch", help="派发 id（dsp_...）")],
+    question: Annotated[str, typer.Option("--question", help="要向协调者确认的问题")],
+    options: Annotated[str, typer.Option("--options", help="可选项，逗号分隔")] = "",
+    timeout_s: Annotated[float, typer.Option("--timeout", help="等待答复的最长秒数")] = 300.0,
+    no_wait: Annotated[bool, typer.Option("--no-wait", help="只登记提问，不等待答复")] = False,
+) -> None:
+    """向协调者/用户提问并等待答复（worker 通道；答复后打印答复内容继续工作）。"""
+    from universal_agent.interfaces.cli.orchestration_report import (
+        ask_orchestration_question,
+        wait_for_orchestration_answer,
+    )
+
+    option_list = [item.strip() for item in options.split(",") if item.strip()]
+    try:
+        created = ask_orchestration_question(
+            dispatch_id=dispatch, question=question, options=option_list
+        )
+        raw_question = created.get("question")
+        question_record: dict[str, Any] = raw_question if isinstance(raw_question, dict) else {}
+        question_id = str(question_record.get("id") or "")
+        if no_wait:
+            typer.echo(f"已提问：question={question_id} dispatch={dispatch}（未等待答复）")
+            return
+        answered = wait_for_orchestration_answer(question_id, timeout_s=timeout_s)
+    except RuntimeError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if str(answered.get("status") or "") == "answered":
+        typer.echo(f"答复：{answered.get('answer') or ''}")
+        return
+    typer.echo("提问未获答复（已随派发作废）；请按收尾协议如实汇报当前进展", err=True)
+    raise typer.Exit(2)
 
 
 def _orch_call(call: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
@@ -588,9 +627,65 @@ def orchestration_status(
             f"  gate {gate.get('id')}  task={gate.get('task_id')}  {gate.get('status')}"
             f"  {gate.get('question') or ''}"
         )
+    for item in data.get("questions") or []:
+        if item.get("status") != "pending":
+            continue
+        typer.echo(
+            f"  question {item.get('id')}  dispatch={item.get('dispatch_id')}"
+            f"  {item.get('question') or ''}"
+        )
     messages = data.get("messages") or []
     latest = messages[-1].get("subject") if messages else ""
     typer.echo(f"messages: {len(messages)}" + (f"（最近：{latest}）" if latest else ""))
+
+
+@orchestration_cli.command("questions")
+def orchestration_questions(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    status: Annotated[str, typer.Option("--status", help="pending|answered|expired")] = "",
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """列出当前编排运行的 worker 提问（含答复）。"""
+    data = _orch_call(lambda client: client.list_questions(session_id, status=status or None))
+    if as_json:
+        _emit_json(data)
+        return
+    questions = data.get("questions") or []
+    if not questions:
+        typer.echo("当前没有 worker 提问")
+        return
+    for item in questions:
+        typer.echo(
+            f"  {item.get('id')}  {item.get('status')}  dispatch={item.get('dispatch_id')}"
+            f"  {item.get('question') or ''}"
+        )
+        if item.get("answer"):
+            typer.echo(f"    答复：{item.get('answer')}")
+
+
+@orchestration_cli.command("answer")
+def orchestration_answer(
+    session_id: Annotated[str, typer.Argument(help="群聊会话 ID")],
+    question_id: Annotated[str, typer.Argument(help="提问 id（q_...）")],
+    answer: Annotated[str, typer.Option("--answer", help="答复内容")],
+    answered_by: Annotated[str | None, typer.Option("--by", help="答复人标识（默认 user）")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="输出完整 JSON")] = False,
+) -> None:
+    """答复 worker 的中途提问（答复后立即唤醒同一 worker 继续任务）。"""
+    data = _orch_call(
+        lambda client: client.answer_question(
+            session_id, question_id, answer=answer, answered_by=answered_by
+        )
+    )
+    if as_json:
+        _emit_json(data)
+        return
+    question = _as_dict(data.get("question"))
+    dispatch = _as_dict(data.get("dispatch"))
+    typer.echo(
+        f"已回答提问 {question.get('id') or question_id}"
+        f"（dispatch {dispatch.get('id')} status={dispatch.get('status')}）"
+    )
 
 
 orchestration_task_cli = typer.Typer(add_completion=False, help="编排任务：创建 / 派发 / 查看输出")
