@@ -470,6 +470,43 @@
   background: var(--moss-soft);
 }
 
+/* 候选目录行：悬停显示 ⋮ 更多操作，避免只依赖右键 */
+.newsession__optrow {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.newsession__optmore {
+  position: absolute;
+  right: 7px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink-3);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms, background 120ms, color 120ms;
+}
+
+.newsession__optrow:hover .newsession__optmore,
+.newsession__optmore:focus-visible {
+  opacity: 1;
+}
+
+.newsession__optmore:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
 .newsession__radio {
   flex: none;
   width: 15px;
@@ -2064,6 +2101,36 @@
 .ctxmenu__item svg {
   flex: none;
   color: var(--ink-3);
+}
+
+/* 工作区候选右键菜单：二次确认用朱砂色，说明只隐藏不删磁盘 */
+.wsctx {
+  min-width: 210px;
+}
+
+.wsctx__hide.is-confirm {
+  background: var(--seal-soft);
+  color: var(--danger);
+}
+
+.wsctx__hide.is-confirm:hover,
+.wsctx__hide.is-confirm:focus-visible {
+  background: var(--seal-soft);
+  color: var(--danger);
+}
+
+.wsctx__hide.is-confirm svg {
+  color: var(--danger);
+}
+
+.wsctx__note {
+  margin: 4px 6px 2px;
+  padding-top: 5px;
+  border-top: 1px solid var(--rule);
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: normal;
 }
 
 /* ============================================================================

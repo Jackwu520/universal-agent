@@ -295,6 +295,18 @@ class WorkspaceSwitchRequest(BaseModel):
     path: str = Field(min_length=1)
 
 
+class WorkspaceHideRequest(BaseModel):
+    """从工作区候选列表隐藏一个目录；只改 UI 隐藏集合，不删登记或磁盘文件。"""
+
+    path: str = Field(min_length=1, max_length=1_000)
+
+
+class WorkspaceRestoreRequest(BaseModel):
+    """恢复隐藏的工作区候选；`path` 为空/省略表示全部恢复。"""
+
+    path: str | None = Field(default=None, max_length=1_000)
+
+
 class WorkspaceCreateRequest(BaseModel):
     """新建本机文件夹并登记为会话工作区；`parent` 为空时落在用户主目录。"""
 
